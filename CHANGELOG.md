@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Fixed: faces in eclipse lost their direct sunlight under the chord and reference solar-disk
+  schemes (PTM-1053).** With `illumination.solar_disk_scheme: chord` or `reference`, a face whose
+  solar disk the primary overlaps (an eclipse; the Earth for the Moon) is computed by the legacy
+  disk sampler. The faces in eclipse were passed to it as a compacted list, and the sampler used
+  the position in that list where it needed the face id: as the source triangle that a shadow ray
+  must ignore, and as the seed of the sample rotation. When the shadow ray starts at the face
+  (`PTM_ILLUM_RISE_EPS=1` with `PTM_ILLUM_RISE_HABS=0`, or `PTM_ILLUM_TOPO_SELFSKIP=1`), about
+  half of the faces in eclipse then hit their own triangle and received zero direct flux, at
+  random, on every eclipse frame. With the edge-proportional rise-epsilon floor or the default
+  offset origin the lit fraction was right, but the floor and the sample pattern were those of
+  another face. The sampler now takes the face ids explicitly and reads every per-face quantity by
+  face id, so it cannot be given a compacted list. Each face in eclipse now gets exactly the value
+  of a `legacy`-scheme run. Frames without an eclipse, and runs with the `legacy` scheme, are
+  unchanged byte for byte. Affected releases and how to tell whether a run was affected:
+  [KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md#advisories-for-results-from-earlier-versions).
+  New test: `test_eclipse_subset_face_ids` (an eclipse on a synthetic open patch: the chord run
+  must equal the legacy run on every face for four shadow-ray configurations; the sampler on any
+  subset of face ids must equal the full call), run in CI.
+
 - **Ice stability from the retention of ice over an age (new default):** with
   `thermal.compute_ice_stability`, `statistics/ice_depth.bin` is now the depth of the ice table
   after an age (default one billion years). Each layer of the column starts with ice; ice is lost

@@ -232,3 +232,32 @@ recommend reading it before a long simulation. Problems that have been corrected
   versions are untested. Long GPU runs on macOS with AMD hardware can hang the machine. The
   precautions are described in [dev/gpu-wedge-guardrails.md](dev/gpu-wedge-guardrails.md).
 - On Windows, use WSL2 and the Linux instructions.
+
+## Advisories for results from earlier versions
+
+These are corrected problems that can affect results already computed with an earlier version.
+Each entry states the versions, the conditions and how to check a finished run.
+
+- **Faces in eclipse with the chord or reference solar-disk scheme (PTM-1053; corrected after
+  v1.2.0).**
+  - *Versions:* v1.2.0, and every development build from the introduction of
+    `illumination.solar_disk_scheme` (2026-11-05) to the correction. v1.1.1 and earlier have no
+    such scheme and are not affected.
+  - *Conditions, all required:* `solar_disk_scheme: chord` or `reference` (the default `legacy`
+    is not affected); a frame in which the primary overlaps the solar disk as seen from a face
+    (a solar eclipse seen from the surface; on the Moon, a lunar eclipse seen from Earth); and a
+    shadow ray that starts at the face: `PTM_ILLUM_RISE_EPS=1` with `PTM_ILLUM_RISE_HABS=0`, or
+    `PTM_ILLUM_TOPO_SELFSKIP=1`. GPU illumination does not run these schemes and is not involved.
+  - *Symptom:* on each such frame about half of the faces in eclipse, chosen at random, received
+    zero direct flux instead of the light of the uneclipsed part of the disk. Everything computed
+    from the direct flux on those frames follows: scattered and thermal radiation between faces,
+    temperatures (a lit face cools by tens of kelvin during the frame and recovers over the next
+    hours), statistics and ice-stability products. With the edge-proportional rise-epsilon floor
+    or the default offset origin, the fraction of lit faces was correct and only the sample
+    pattern differed from a `legacy` run.
+  - *How to check a run:* `provenance.txt` counts the face-frames that went to the eclipse path
+    (`eclipse-legacy N` in the `solar_disk_scheme_effect` line). If N is 0, the run is not
+    affected. If N > 0, the run log shows whether the shadow ray started at the face
+    (`OVERRIDE h_eps = 0.00 mm` or `topological self-skip ENABLED`). The count includes spin-up
+    frames, which are not written as output; an eclipse in the spin-up affects the output only
+    through the thermal memory of the column.

@@ -34,6 +34,7 @@
 #include <array>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 
@@ -452,6 +453,7 @@ bool IlluminationModel::initializeScene(
             std::cerr << "[IlluminationModel] initializeScene: empty mesh" << std::endl;
             return false;
         }
+        scene_core_faces_ = faces.size();
 
         // Occluder-only geometry: append the ring/annulus triangles to the
         // ray-tracing BVH so distant topography shadows the core. They are
@@ -4965,21 +4967,41 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDisk(
                                             direct_solar_values, num_samples);
         return;
     }
-    calculateDirectSolarBatchLegacy(face_centers, face_normals, sun_position, primary_position,
+    const size_t n = face_centers.size();
+    std::vector<size_t> all_faces(n);
+    for (size_t f = 0; f < n; ++f) all_faces[f] = f;
+    direct_solar_values.assign(n, 0.0);
+    calculateDirectSolarBatchLegacy(face_centers, face_normals, all_faces, sun_position, primary_position,
                                     direct_solar_values, num_samples);
 }
 
 void IlluminationModel::calculateDirectSolarBatchLegacy(
     const std::vector<std::array<double, 3>>& face_centers,
     const std::vector<std::array<double, 3>>& face_normals,
+    const std::vector<size_t>& face_ids,
     const std::array<double, 3>& sun_position,
     const std::array<double, 3>& primary_position,
     std::vector<double>& direct_solar_values,
     int num_samples)
 {
+    // Every array here is indexed by the real face id (see the header): the id is the self-skip /
+    // rise-epsilon source primitive and the sample-rotation seed (PTM-1053).
     const size_t n = face_centers.size();
-    direct_solar_values.assign(n, 0.0);
-    if (n == 0) return;
+    if (face_normals.size() != n)
+        throw std::invalid_argument("calculateDirectSolarBatchLegacy: face_normals size " +
+                                    std::to_string(face_normals.size()) + " != face_centers size " +
+                                    std::to_string(n));
+    if (scene_core_faces_ != 0 && n != scene_core_faces_)
+        throw std::invalid_argument("calculateDirectSolarBatchLegacy: " + std::to_string(n) +
+                                    " face centers, but the scene has " + std::to_string(scene_core_faces_) +
+                                    " core faces; pass the full mesh arrays and select faces by id");
+    for (size_t f : face_ids)
+        if (f >= n)
+            throw std::out_of_range("calculateDirectSolarBatchLegacy: face id " + std::to_string(f) +
+                                    " outside the mesh (" + std::to_string(n) + " faces)");
+    if (direct_solar_values.size() < n) direct_solar_values.resize(n, 0.0);
+    if (n == 0 || face_ids.empty()) return;
+    const size_t n_ids = face_ids.size();
 
     // Convert SPICE positions from km to meters for direction computation
     // (SPICE returns km; the Sun is far enough that the mesh-unit mismatch on
@@ -5015,7 +5037,8 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
     }
 
     #pragma omp parallel for schedule(dynamic, 256)
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t k = 0; k < n_ids; ++k) {
+        const size_t i = face_ids[k];   // the real face id, never a position in a subset
         const auto& fc = face_centers[i];
         const auto& fn = face_normals[i];
 
@@ -6088,8 +6111,12 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
         }
     }
 
-    // Eclipse faces: the legacy heavy path, on the subset (its per-face sample rotation is keyed by the
-    // subset index, so the pattern differs from a legacy run; the physics path is the same).
+    // Eclipse faces: the legacy heavy path for those face ids only. It reads the full arrays by real
+    // face id (self-skip / rise-epsilon source primitive, sample-rotation seed), so each eclipse face
+    // gets exactly the value a legacy-scheme run gives it. Before PTM-1053 this passed a compacted
+    // copy, and the subset position stood in for the face id: under rise-epsilon with
+    // PTM_ILLUM_RISE_HABS=0 or topological self-skip, about half of the eclipse faces hit their own
+    // triangle and read 0.
     std::vector<size_t> ecl;
     for (size_t i = 0; i < n; ++i) if (eclipse_face[i]) ecl.push_back(i);
     if (!ecl.empty()) {
@@ -6102,11 +6129,8 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
                           << solar_limb_darkening_ << " is not applied to them (count in provenance.txt)."
                           << std::endl;
         }
-        std::vector<std::array<double,3>> sc(ecl.size()), sn(ecl.size());
-        for (size_t k = 0; k < ecl.size(); ++k) { sc[k] = face_centers[ecl[k]]; sn[k] = face_normals[ecl[k]]; }
-        std::vector<double> sv;
-        calculateDirectSolarBatchLegacy(sc, sn, sun_position, primary_position, sv, num_samples);
-        for (size_t k = 0; k < ecl.size(); ++k) direct_solar_values[ecl[k]] = sv[k];
+        calculateDirectSolarBatchLegacy(face_centers, face_normals, ecl, sun_position, primary_position,
+                                        direct_solar_values, num_samples);
     }
 }
 
