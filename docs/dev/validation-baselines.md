@@ -786,12 +786,13 @@ The value of a regression test is bounded by what it touches. The suite does not
   view factors are unaudited by this work. Production scale (509,337 faces, and
   a view-factor spectral radius of 0.776 against the crater's 0.134) is
   therefore not covered by any current baseline on `main`.
-- `test_bowl_crater` is a smaller test on a CPU build than on a GPU build, and
-  it does not say so. It reports `PASS: 12 of 12 verdicts (0 skipped)` when
-  built with `PTM_ENABLE_GPU=OFF` and `PASS: 16 of 16 verdicts (0 skipped)` with
-  `ON`; the four missing verdicts are the GPU-against-CPU radiosity comparison,
-  which is compiled out rather than skipped. `0 skipped` reads as full coverage
-  in both cases. Quote the build configuration alongside the verdict.
+- `test_bowl_crater` is a smaller test on a CPU build than on a GPU build. It
+  reports `PASS: 12 of 12 verdicts (0 skipped)` when built with
+  `PTM_ENABLE_GPU=OFF`; the four GPU-against-CPU radiosity verdicts are compiled
+  out. A GPU build runs them only with `PTM_TEST_GPU=1` (`16 of 16`), because
+  they dispatch OpenCL work; without it they are skipped (`12 of 12 ... 4
+  skipped`), and its first line says `GPU arm: SKIPPED`, `ON` or `not built`.
+  Quote that line alongside the verdict.
 - The exosphere, camera, and merge-chunks binaries. Only `ptm_thermal_sim`
   is exercised here.
 - Illumination on the GPU. Every arm traces shadow rays on the CPU with

@@ -381,8 +381,11 @@ cmake --build build --target test_equilibration_dt -j && ./build/bin/test_equili
 python3 scripts/test_unknown_config_keys.py
 ```
 
-A GPU build adds four GPU radiosity checks to `test_bowl_crater` (16 of 16). The tests are
-standalone programs, and `ctest` is not used.
+A GPU build adds four GPU-against-CPU radiosity checks to `test_bowl_crater`. They run on an
+OpenCL device, so they are opt-in: `PTM_TEST_GPU=1 ./build/bin/test_bowl_crater` runs them
+(16 of 16; with no usable device the test then fails), and without the variable they are
+reported as skipped (12 of 12, 4 skipped). The tests are standalone programs, and `ctest` is not
+used.
 
 ## 8. First run
 

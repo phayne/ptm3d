@@ -33,6 +33,14 @@
   its `provenance.txt` records. `scripts/earth_phase_figure.py` draws the comparison with the
   measurements (`docs/figures/earth_phase_function.png`).
 
+- **`test_bowl_crater`: the GPU-against-CPU radiosity checks are opt-in.** On a GPU build they
+  dispatch OpenCL work, and they ran whenever a device existed, including in checks meant to use
+  the CPU only. They now run only with `PTM_TEST_GPU=1`; then a host with no usable OpenCL device
+  fails the test instead of skipping, so a request for GPU coverage cannot pass without it.
+  Without the variable the checks are reported as skipped on every case (`12 of 12 verdicts
+  passed (4 skipped)`), and the first line of the output says whether the GPU arm is on,
+  skipped or not built. An unparseable value is a usage error (exit 2). CI checks all three.
+
 - **Ice stability from the retention of ice over an age (new default):** with
   `thermal.compute_ice_stability`, `statistics/ice_depth.bin` is now the depth of the ice table
   after an age (default one billion years). Each layer of the column starts with ice; ice is lost
