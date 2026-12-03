@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **New, opt-in: Earth's measured phase curve for Earthshine**
+  (`illumination.primary_phase_function: auto | lambert | earth_empirical`). The sunlight a
+  primary body reflects onto the surface has been, and by default still is, that of a Lambert
+  sphere with the body's Bond albedo (Earth 0.306). `earth_empirical` treats Earth as a Lambert
+  sphere with a phase-dependent apparent albedo A\*(a) = 0.31024 − 0.34453 cos a +
+  0.36503 cos² a, fit to the 1998-2014 earthshine measurements, DSCOVR/EPIC near full phase and
+  EPOXI, and normalized to the bolometric Bond albedo 0.294 (geometric albedo 0.2205, phase
+  integral 1.333). Compared with the Lambert sphere it is 8% brighter at full Earth, 25% dimmer
+  near 60° phase, about the same at quarter phase, and 2-3 times brighter at crescent phases
+  beyond 135°; over a lunation the two differ by 2%. `auto` (the default) is `lambert` for every
+  primary in this release, and `lambert` reproduces earlier runs bit for bit (the seven CPU
+  validation cases, including the double-precision sums). `earth_empirical` is refused for a
+  primary other than Earth unless `primary_phase_function_force_any_primary: true`, and an
+  unknown name is an error. Every path that computes Earth's reflected flux uses the selected
+  law: the per-face fluxes, the per-face ray budget of the primary disk, and the flux cubes.
+  `provenance.txt` records the requested and resolved law. On the synthetic polar craters the
+  temperature changes are at most 0.11 K at any time and 0.023 K in the mean, on faces that see
+  Earth. Derivation, data and uncertainty: `docs/primary-reflected-flux-derivation.md` §8.
+  New tests: section 6 of `test_primary_disk` (the law against its fit table, its Bond albedo by
+  quadrature and in closed form, the Lambert limit bit for bit, limits and scaling) and
+  `scripts/test_earth_phase_function.py` (configuration refusals, and the engine's Earth flux
+  against an independent SPICE evaluation over one synodic month, within 6 × 10⁻⁸ for both
+  laws); both run in CI. `scripts/ptm_primary_flux_check.py phase` checks a run against the law
+  its `provenance.txt` records. `scripts/earth_phase_figure.py` draws the comparison with the
+  measurements (`docs/figures/earth_phase_function.png`).
+
 - **Ice stability from the retention of ice over an age (new default):** with
   `thermal.compute_ice_stability`, `statistics/ice_depth.bin` is now the depth of the ice table
   after an age (default one billion years). Each layer of the column starts with ice; ice is lost

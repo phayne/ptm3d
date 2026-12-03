@@ -185,6 +185,7 @@ When a per-face albedo map is loaded, the map takes precedence over `--albedo` a
 | `use_albedo_map` | Use a per-face Bond albedo map when one matches the mesh (default `true`). Maps for the Moon and Europa are in the `albedo-maps` dataset. |
 | `albedo_map` | A specific albedo map file. |
 | `include_primary_reflection` | Include sunlight reflected by the primary body (Earth or Jupiter). The primary's thermal emission is always included. |
+| `primary_phase_function` | `auto` (default; currently the Lambert sphere for every primary), `lambert`, or `earth_empirical` (Earth's measured phase curve). See [configuration.md](configuration.md#illumination). |
 
 ### Self-heating (`radiation`)
 

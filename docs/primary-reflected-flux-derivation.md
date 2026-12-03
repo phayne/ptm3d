@@ -197,8 +197,9 @@ Using Jupiter's visual geometric albedo `p_V ≈ 0.52` in place of the Lambert v
 Cassini-based `A_B = 0.503 ± 0.012` of Li et al. 2018 implies `q ≈ 0.97`). In
 addition, `p_V` is a V-band quantity and the flux here is bolometric. We therefore use
 the Lambert sphere, which is consistent in energy with the `*_BOND_ALBEDO` constants
-in `constants.cpp`. A body-specific pair `(p, Φ)` based on observations is not
-implemented.
+in `constants.cpp`. For Earth, an observed phase curve is available as an option (§8);
+for Jupiter and the other primaries, a body-specific pair `(p, Φ)` based on
+observations is not implemented.
 
 ## 5. Numerical verification
 
@@ -224,7 +225,8 @@ phase integral q (isotropic)        = 4.0000
 1. Lambert sphere. Real primaries are not Lambertian, and Jupiter is
    backscattering. From §4, a Jupiter with its observed geometric albedo would be
    up to ~2.3× brighter at full phase than the Lambert value used here. This is the
-   largest remaining physical uncertainty in the term.
+   largest remaining physical uncertainty in the term. For Earth, the measured phase
+   curve of §8 can be selected instead.
 2. Uniform primary. There is no zonal albedo structure and no shadows of Io or
    Ganymede.
 3. Far field. Equation (1) assumes parallel lines of sight. At full phase the exact
@@ -361,3 +363,188 @@ is not affected.
 The horizon ramp of §7 changes the flux in both directions. Faces immediately below the
 horizon of a point source gain up to `α·g·J·Ω/π`, and faces immediately above it lose the
 difference between `cos θ₀` and (9).
+
+## 8. Earth's measured phase curve (`earth_empirical`)
+
+The Lambert sphere is the default for every primary. For Earth, an observed phase curve can
+be selected with
+
+```yaml
+illumination:
+  primary_phase_function: earth_empirical    # auto (default) | lambert | earth_empirical
+```
+
+`auto` gives `lambert` for every primary in this release, so results are unchanged unless the
+key is set. `lambert` keeps the constant `EARTH_BOND_ALBEDO = 0.306` and reproduces earlier
+runs bit for bit. `earth_empirical` carries its own normalization, a Bond albedo of 0.294,
+so the two numbers are two models of the same planet, not an inconsistency. The law is
+refused for any primary other than Earth unless
+`primary_phase_function_force_any_primary: true` is also set, in which case the run warns.
+`provenance.txt` records the requested and resolved law (`primary_phase_function`,
+`primary_phase_function_effect`) with its Bond albedo, geometric albedo and phase integral.
+
+### 8.1 The law
+
+Earth is treated as a Lambert sphere whose albedo depends on phase. The disk-integrated
+irradiance on a face is (1) with `A_B` replaced by a Lambert-equivalent *apparent albedo*
+`A*(a)`, the quantity reported by the earthshine literature (Qiu et al. 2003; Pallé et al. 2016):
+
+```
+E = F · sin²α · (2/3) A*(a) · Φ_L(a) · ⟨cos θ⟩                              (10)
+
+A*(a) = c₀ + c₁ cos a + c₂ cos² a
+c₀ = 0.31024,  c₁ = −0.34453,  c₂ = 0.36503
+```
+
+Because `∫₀^π cos a Φ_L sin a da = 1/3` and `∫₀^π cos² a Φ_L sin a da = 9/32`, the Bond
+albedo, geometric albedo and phase integral are closed-form:
+
+```
+A_B = c₀ + (4/9) c₁ + (3/8) c₂ = 0.2940
+p   = (2/3)(c₀ + c₁ + c₂)      = 0.2205
+q   = A_B / p                   = 1.333        (Lambert: 3/2)
+```
+
+With `c₁ = c₂ = 0` the law is the Lambert sphere with `A_B = c₀`; the engine evaluates (10)
+through the same function as (1), so this limit is exact. `A*` has a minimum of 0.229 near
+62°, is 0.331 at full phase and rises toward 1.02 at 180°, while `E` itself falls
+monotonically to zero there through `Φ_L`. Everything else in (1) is unchanged: the finite
+disk, the horizon clip, terrain visibility, the far-field approximation, and the absorption
+of the reflected light with the face's solar-band albedo. The thermal emission of Earth
+(255 K, 240 W m⁻²) is not affected.
+
+### 8.2 Data and fit
+
+The coefficients are a weighted least-squares fit to
+
+* the earthshine apparent albedo of 1998-2014 (Pallé et al. 2016, Fig. 1; 12 points from
+  30° to 140°, visible), whose integral gives a Bond albedo of 0.297 ± 0.005 (Goode et
+  al. 2001);
+* the disk-mean reflectance of Earth at phase 2-12° from DSCOVR/EPIC (Jiang et al. 2018,
+  with the reflectance definition of Geogdzhayev & Marshak 2018), about 0.22 in the
+  551-780 nm channels, taken as a broadband geometric albedo 0.225 ± 0.03;
+* the EPOXI apparent albedo at 57° and 77°, 300-1000 nm (Cowan et al. 2009),
+
+and then scaled by 1.027 so that `A_B` equals 0.294, the mean of the bolometric
+determinations from CERES (0.291, as quoted by Lacis et al. 2022), EPIC (0.295 ± 0.008;
+Penttilä et al. 2022) and earthshine (0.297). The Moon absorbs the whole shortwave
+spectrum, so the engine needs a bolometric law: the shape of the curve is taken from the
+visible and broadband data, where clouds dominate and the reflectance is nearly gray, and
+the normalization from the bolometric Bond albedo.
+
+The 0.434 visual geometric albedo of the NASA Earth fact sheet is not used. It comes from
+EPOXI spectrophotometry at 57-77° extrapolated to zero phase with a model phase curve
+(Mallama & Hilton 2018). Combined with that magnitude law it implies a Bond albedo of
+0.57, twice every measured value, and the measured disk reflectance near full phase is
+about 0.22.
+
+![Earth's apparent albedo and reflected irradiance vs phase angle](figures/earth_phase_function.png)
+
+*Upper: apparent albedo `A*` of the two laws, the engine's output for one lunation
+(`scripts/test_earth_phase_function.py`, 5-degree means), and the measurements. Lower:
+irradiance on a surface normal to Earth at 384,400 km. Regenerate with
+`python3 scripts/earth_phase_figure.py --run <run>` on the `earth_empirical` Moon run that
+`scripts/test_earth_phase_function.py --keep <dir>` leaves in `<dir>/moon_earth_empirical`.*
+
+### 8.3 Comparison of the two laws
+
+At 384,400 km, with `F = 1361 W m⁻²` (normal irradiance):
+
+| phase | Earth | `lambert` (W m⁻²) | `earth_empirical` (W m⁻²) | ratio |
+| --- | --- | --- | --- | --- |
+| 0° | full | 0.0763 | 0.0824 | 1.08 |
+| 30° | | 0.0672 | 0.0627 | 0.93 |
+| 60° | gibbous | 0.0464 | 0.0348 | 0.75 |
+| 90° | quarter | 0.0243 | 0.0246 | 1.01 |
+| 120° | | 0.0083 | 0.0156 | 1.88 |
+| 135° | crescent | 0.0037 | 0.0089 | 2.41 |
+| 150° | thin crescent | 0.0011 | 0.0033 | 2.88 |
+| mean over a lunation | | 0.0309 | 0.0304 | 0.98 |
+
+The Lambert sphere is therefore close to the measurements near full Earth (8% low), up to
+25% too bright for a gibbous Earth, and too dim by a factor of 2 to 3 at crescent phases
+beyond about 135°, where forward scattering by clouds and the atmosphere and the glint of
+the ocean dominate. Averaged over a lunation, the two laws differ by 2%.
+
+Against the measurements, the mean absolute residual of `earth_empirical` in `A*` is 0.015
+for the 12 earthshine points, all within their 1σ band (Lambert: 0.134, one point of 12).
+The law is 10% and 20% above the EPOXI values at 57° and 77° (Lambert: 46%), gives a
+geometric albedo of 0.216 at 8° against 0.225 ± 0.03 from EPIC, and its Bond albedo
+integrated from the engine's own output over a lunation is 0.2940.
+
+### 8.4 Uncertainty and range of validity
+
+* The data constrain 8-140°. Below 8° (the opposition surge) and above 140° (forward
+  scattering and glint) the law is an extrapolation; these phases carry less than 1% of
+  the reflected energy.
+* Earth's albedo varies by 5-10% from day to day, 15-20% over a rotation, and by up to
+  about 20% between seasons (Goode et al. 2001; Cowan et al. 2009); the EPIC spherical albedo
+  varies by ±0.024 (3σ) over a year (Penttilä et al. 2022). The law is a mean Earth, with an
+  uncertainty of about ±12% from 0° to 100°.
+* At crescent phases the earthshine values may be high: models validated against the
+  LCROSS observations at 129° are 20-35% dimmer than the earthshine curve (Robinson et al.
+  2014). The uncertainty is therefore asymmetric beyond about 130°, down to −30%.
+* The shape is taken from visible and broadband data; the reflectance of the 0.7-3 µm band,
+  which carries about 45% of the solar energy, is lower than in the visible because of
+  water vapor and clouds. This is inside the ±12%.
+
+### 8.5 Effect on surface temperature
+
+The change is confined to faces that see Earth (or saw it during the spin-up), and to their
+neighbors through radiation exchange, and it is small. Measured with the shipped synthetic
+craters (`examples/tutorial04_crater80N_*.yaml` and the 85°N crater), `earth_empirical`
+against `lambert`:
+
+| case | largest instantaneous change | largest change of the mean |
+| --- | --- | --- |
+| 80°N crater, one lunation, no radiation exchange (a face at 35 K facing Earth) | −0.11 K | 0.023 K |
+| 80°N crater, one lunation, radiation exchange | −0.039 K | 0.0064 K (`temperature_avg`) |
+| permanently shadowed faces that see Earth, one year, 80°N and 85°N craters, Earth near the horizon (mean cos θ < 0.15) | 0.036 K | 0.0011 K |
+| the same, faces facing Earth (mean cos θ > 0.3) | 0.086 K | 0.0068 K |
+
+Faces cool while Earth is gibbous (40-80°) and warm while it is a crescent. `direct_solar`
+and `indirect_solar` are unchanged. `primary_ir` is unchanged except on faces whose view of
+Earth is partly blocked, where the ray budget of §8.6 can sample the disk differently (193 of
+1.5 million face-steps on the 80°N crater, at most 4.9 × 10⁻⁴ W m⁻²). The permanently
+shadowed faces of these synthetic craters are warm (85-99 K mean, heated by the sunlit
+walls); on a colder face the same change in flux is worth more kelvin, roughly as T⁻³.
+
+### 8.6 Where the law enters the engine
+
+`ptm::disk::primaryReflectedIrradiance` (`src/cpp/illumination/primary_disk.h`) is called
+by `IlluminationModel::calculatePrimaryReflectedLight` only, and every path that
+evaluates the reflected flux goes through that function: the per-face batch, the per-face
+ray budget of the primary disk (which prices the visibility of the disk against the face's
+full Earth flux, reflected light included), and the flux-cube probe. The GPU thermal
+solver and the merge of chunked runs use the fluxes computed there. The resolved image of
+the primary in the camera simulator is a separate model and remains a Lambertian sphere
+with the Lambert Bond albedo.
+
+Because the ray budget uses the reflected flux, the two laws can assign a different number
+of terrain rays to a face whose view of Earth is partly blocked. The visibility estimate of
+the disk, and therefore `primary_ir`, can then differ on such faces, always within the
+temperature budget of the sampler (0.163 K at the coldest lunar face).
+
+### 8.7 References
+
+* Cowan, N. B., et al. (2009), Alien maps of an ocean-bearing world, *ApJ*, 700, 915.
+* Geogdzhayev, I. V., & Marshak, A. (2018), Calibration of the DSCOVR EPIC visible and NIR
+  channels using MODIS Terra and Aqua data and EPIC lunar observations, *Atmos. Meas. Tech.*,
+  11, 359-368.
+* Goode, P. R., et al. (2001), Earthshine observations of the Earth's reflectance,
+  *Geophys. Res. Lett.*, 28, 1671-1674.
+* Jiang, J. H., et al. (2018), Using Deep Space Climate Observatory measurements to study the
+  Earth as an exoplanet, *AJ*, 156, 26.
+* Lacis, A. A., et al. (2022), Unique NISTAR-based climate GCM diagnostics of the Earth's
+  planetary albedo and spectral absorption through longitudinal data slicing,
+  *Front. Remote Sens.*, 3, 766917.
+* Mallama, A., & Hilton, J. L. (2018), Computing apparent planetary magnitudes for The
+  Astronomical Almanac, *Astron. Comput.*, 25, 10-24.
+* Pallé, E., et al. (2016), Earth's albedo variations 1998-2014 as measured from
+  ground-based earthshine observations, *Geophys. Res. Lett.*, 43, 4531.
+* Penttilä, A., et al. (2022), Temporal variation of the shortwave spherical albedo of the
+  Earth, *Front. Remote Sens.*, 3, 790723.
+* Qiu, J., et al. (2003), *J. Geophys. Res.*, 108, 4709 (the definition of the apparent
+  albedo, as restated by Pallé et al. 2016).
+* Robinson, T. D., et al. (2014), Detection of ocean glint and ozone absorption using LCROSS
+  Earth observations, *ApJ*, 787, 171.
