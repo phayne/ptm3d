@@ -16,7 +16,8 @@
   lower near 60° phase, about the same at quarter phase, and 2.4 to 2.9 times higher at crescent
   phases from 135° to 150°; the mean over a lunation is within 2% (−1.8%). Temperatures change
   only on faces that see Earth: on the shipped synthetic craters by at most 0.11 K at any time
-  and 0.023 K in the mean; direct sunlight, Earth's thermal
+  and 0.023 K in the mean, and on permanently shadowed faces near 50 K that see Earth (an
+  idealized 89°N bowl) by at most 0.11 K at any time and 0.0095 K in the mean; direct sunlight, Earth's thermal
   emission and every non-Earth primary (Europa, generic bodies) are unchanged. Validation cases
   and comparisons that span this release need `lambert` on the new side
   (`docs/dev/validation-baselines.md`). The run log and `provenance.txt` say which law a run

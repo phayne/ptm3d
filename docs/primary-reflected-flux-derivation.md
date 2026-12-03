@@ -502,13 +502,19 @@ against `lambert`:
 | 80°N crater, one lunation, radiation exchange | −0.039 K | 0.0064 K (`temperature_avg`) |
 | permanently shadowed faces that see Earth, one year, 80°N and 85°N craters, Earth near the horizon (mean cos θ < 0.15) | 0.036 K | 0.0011 K |
 | the same, faces facing Earth (mean cos θ > 0.3) | 0.086 K | 0.0068 K |
+| permanently shadowed faces that see Earth, one year, idealized 89°N bowl, d/D = 0.2 (mean 62-64 K, winter minimum 42 K) | 0.16 K | 0.012 K |
+| the same, d/D = 0.1 (mean 49-50 K, minimum 37 K) | 0.11 K | 0.0095 K |
 
 Faces cool while Earth is gibbous (40-80°) and warm while it is a crescent. `direct_solar`
 and `indirect_solar` are unchanged. `primary_ir` is unchanged except on faces whose view of
 Earth is partly blocked, where the ray budget of §8.6 can sample the disk differently (193 of
 1.5 million face-steps on the 80°N crater, at most 4.9 × 10⁻⁴ W m⁻²). The permanently
 shadowed faces of these synthetic craters are warm (85-99 K mean, heated by the sunlit
-walls); on a colder face the same change in flux is worth more kelvin, roughly as T⁻³.
+walls); on a colder face the same change in flux is worth more kelvin, roughly as T⁻³. The two
+idealized 89°N bowls give permanently shadowed faces near 50 K and 63 K. There the mean change agrees
+with the radiative balance of each face, (1 − A) ΔE / (4εσT³) averaged over the year, to within 20%,
+and thermal inertia holds the largest instantaneous change to between a third and a half of its
+quasi-static value.
 
 ### 8.6 Where the law enters the engine
 
