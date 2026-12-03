@@ -790,6 +790,17 @@ jobs:
           grep -q 'STAGE 0 VERDICT: PASS' flux_cube_identity.log \
             || { echo '::error::test_flux_cube_identity printed no PASS verdict'; exit 1; }
 
+      # Primary-body flux geometry and photometry (primary_disk.h): the
+      # Lambert sphere, the finite disk, the ray budget, and the primary phase
+      # laws (earth_empirical against its fit table, Bond albedo, the Lambert
+      # limit bit for bit). Header-only: no mesh, no SPICE, no GPU.
+      - name: Build + run primary-disk geometry and phase-law test
+        run: |
+          cmake --build build --target test_primary_disk -j2
+          ./build/bin/test_primary_disk | tee primary_disk.log
+          grep -q '^ALL CHECKS PASS (0 failures)' primary_disk.log \
+            || { echo '::error::test_primary_disk printed no PASS verdict'; exit 1; }
+
       # The radiosity pool batch rule (radiation.gpu_batch_size auto): RAM tiers,
       # device rounding, sweep cap/split, floor, the explicit override and its
       # PTM-829 floor-raise warning. Pure function: no mesh, no SPICE, no GPU.
@@ -919,6 +930,19 @@ jobs:
           python3 scripts/test_flux_cube_analytic.py --threads 2 | tee flux_cube_analytic.log
           grep -q '^\[test_flux_cube_analytic\] PASS' flux_cube_analytic.log \
             || { echo '::error::test_flux_cube_analytic printed no PASS verdict'; exit 1; }
+
+      # illumination.primary_phase_function: config refusals, and the engine's
+      # Earth flux against an independent spiceypy evaluation over one synodic
+      # month on a Moon icosphere (both laws, 1e-6). ubuntu only: it needs numpy
+      # and spiceypy. The engine arms must RUN here, so a SKIP fails the step.
+      - name: Primary phase law, config and engine vs SPICE (Moon, CPU)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -uo pipefail
+          python -m pip install --quiet numpy spiceypy
+          python3 scripts/test_earth_phase_function.py --threads 2 | tee earth_phase.log
+          grep -q '^\[test_earth_phase_function\] PASS$' earth_phase.log \
+            || { echo '::error::test_earth_phase_function printed no unskipped PASS verdict'; exit 1; }
 
   # ==========================================================================
   # The OFFLINE view-factor pipeline. A different code path from everything
