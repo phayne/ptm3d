@@ -20731,6 +20731,18 @@ int main(int argc, char** argv) {
     // "this run will start" would be wrong, and silence about the boundary is
     // how that mistake gets made.
     // ------------------------------------------------------------------
+    // illumination.primary_phase_function: an unknown law is fatal (a typo must
+    // not silently run the default). Whether the law fits the body's primary
+    // needs the body, so that half is checked at launch, below.
+    {
+        const std::string& law = sim_config.illumination.primary_phase_function;
+        if (!ptm::IlluminationModel::isKnownPrimaryPhaseFunction(law)) {
+            std::cerr << "[config] FATAL: illumination.primary_phase_function = '" << law
+                      << "' is not one of auto, lambert, earth_empirical." << std::endl;
+            return 1;
+        }
+    }
+
     if (validate_only) {
         // Unknown keys and arguments do not refuse the file (rc stays 0, as the
         // GUI expects), but they are the most common mistake a check exists to
@@ -20751,7 +20763,9 @@ int main(int argc, char** argv) {
                   << "[validate-config]            contract, enum values "
                      "(conductivity_model, coupling_mode,\n"
                   << "[validate-config]            exchange_selection, "
-                     "gpu.placement_policy, gpu.thin_margin_policy),\n"
+                     "gpu.placement_policy, gpu.thin_margin_policy,\n"
+                  << "[validate-config]            "
+                     "illumination.primary_phase_function),\n"
                   << "[validate-config]            numeric ranges "
                      "(nearfield_quadrature_order, min_shadow_fraction,\n"
                   << "[validate-config]            the gpu.* margins), the "
@@ -20768,8 +20782,10 @@ int main(int argc, char** argv) {
                      "resolved epoch grid, so it runs at launch),\n"
                   << "[validate-config]            property-map face counts, the "
                      "martinez2021 density guard, view\n"
-                  << "[validate-config]            factors, and the spin-up seed "
-                     "strings.\n"
+                  << "[validate-config]            factors, the spin-up seed "
+                     "strings, and whether\n"
+                  << "[validate-config]            "
+                     "primary_phase_function fits the body's primary.\n"
                   << "[validate-config]            ALSO NOT checked, and these "
                      "need nothing but the config -- they\n"
                   << "[validate-config]            simply live below this exit, "
@@ -22146,6 +22162,45 @@ int main(int argc, char** argv) {
 
         // Set the illumination model to use the same body
         illumination_model->setPlanetaryBody(body_enum);
+    }
+
+    // Phase law of the primary's reflected light (illumination.primary_phase_function).
+    // Checked here, once the primary is known and before SPICE or any illumination
+    // work: earth_empirical is Earth's measured curve and is refused for any other
+    // primary unless the config forces it.
+    {
+        const auto& il = sim_config.illumination;
+        if (!illumination_model->setPrimaryPhaseFunction(il.primary_phase_function,
+                                                         il.primary_phase_function_force_any_primary)) {
+            std::cerr << "[config] FATAL: illumination.primary_phase_function = '"
+                      << il.primary_phase_function
+                      << "' is not one of auto, lambert, earth_empirical." << std::endl;
+            return 1;
+        }
+        const std::string refusal = illumination_model->primaryPhaseFunctionRefusal();
+        if (!refusal.empty()) {
+            std::cerr << "[config] FATAL: " << refusal << std::endl;
+            return 1;
+        }
+        const std::string resolved = illumination_model->primaryPhaseFunctionResolved();
+        if (il.primary_phase_function_force_any_primary &&
+            il.primary_phase_function == "earth_empirical" &&
+            illumination_model->getPrimaryBodyName() != "EARTH" &&
+            illumination_model->hasPrimaryBody()) {
+            std::cerr << "[illumination] WARNING: primary_phase_function_force_any_primary: Earth's "
+                         "measured phase curve and Bond albedo 0.294 are applied to primary '"
+                      << illumination_model->getPrimaryBodyName()
+                      << "'. This is not that body's photometry." << std::endl;
+        } else if (il.primary_phase_function_force_any_primary) {
+            std::cerr << "[illumination] NOTICE: primary_phase_function_force_any_primary is set but has "
+                         "no effect (the law is '" << resolved << "' for primary '"
+                      << illumination_model->getPrimaryBodyName() << "')." << std::endl;
+        }
+        if (resolved != "lambert") {
+            std::cout << "[illumination] primary_phase_function = " << il.primary_phase_function
+                      << ": reflected light from " << illumination_model->getPrimaryBodyName()
+                      << " uses the '" << resolved << "' phase law (see provenance.txt)." << std::endl;
+        }
     }
 
     double default_visible_albedo = using_generic_body
@@ -29457,6 +29512,8 @@ int main(int argc, char** argv) {
             // which pass a GPU failure moved the run to the CPU (PTM-796).
             prov_out << illumination_model->gpuIlluminationProvenanceBlock();
             prov_out << illumination_model->solarDiskProvenanceBlock();
+            // Phase law of the primary's reflected light, as resolved for this primary.
+            prov_out << illumination_model->primaryPhaseFunctionProvenanceBlock();
             // The budget every GPU thermal dispatch was sized against
             // (dispatch boundaries only; results do not depend on it).
             prov_out << "gpu_dispatch_target_s=" << gpu::dispatchTargetSeconds() << "\n"

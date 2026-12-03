@@ -693,6 +693,170 @@ static void reportJupiterTable() {
     std::printf("     hard upper bound, p = 1:        %.6f W/m^2\n", F * (R / d) * (R / d));
 }
 
+// ---------------------------------------------------------------------------
+// 6. Primary phase laws: earth_empirical, and the Lambert limit of the
+//    quadratic apparent-albedo form (illumination.primary_phase_function).
+// ---------------------------------------------------------------------------
+
+// Reference table from the fit that produced EARTH_EMPIRICAL_PHASE_COEFFS
+// (numpy, independent of this code): phase [deg], A*(a), E/G with
+// G = F (R/d)^2 and E/G = (2/3) A*(a) Phi_L(a).
+struct EarthPhaseRow { double deg, astar, e_over_g; };
+static const EarthPhaseRow kEarthTable[] = {
+    {   0.0, 0.3307364810549066, 0.22049098736993772 },
+    {   8.0, 0.32701915526067465, 0.21595392918983233 },
+    {  30.0, 0.2856379387145083, 0.16773474392698856 },
+    {  45.0, 0.24913336046369633, 0.12546508252258867 },
+    {  60.0, 0.22923104594154897, 0.09306746554990077 },
+    {  90.0, 0.31023921659870246, 0.0658348064835209 },
+    { 110.0, 0.47077547075704024, 0.05213230023114691 },
+    { 120.0, 0.573760993026367, 0.04169245005973841 },
+    { 135.0, 0.7363722842747308, 0.02371235776832146 },
+    { 150.0, 0.88238131179443, 0.008716383660594774 },
+    { 165.0, 0.9836046153220062, 0.0012398939003523705 },
+    { 180.0, 1.019796375224543, 2.6502276698704486e-17 },
+};
+
+static double earthE(double a, double F = 1.0, double sin_alpha = 1.0) {
+    PrimaryPhotometry ph;
+    ph.law = PrimaryPhaseLaw::EarthEmpirical;
+    for (int k = 0; k < 3; ++k) ph.c[k] = EARTH_EMPIRICAL_PHASE_COEFFS[k];
+    return primaryReflectedIrradiance(ph, F, sin_alpha, a, 1.0);
+}
+
+static void testPrimaryPhaseLaws() {
+    std::printf("\n6. Primary phase laws (earth_empirical; Lambert limit)\n");
+    const double* c = EARTH_EMPIRICAL_PHASE_COEFFS;
+
+    // 6a. Tabulated values.
+    double worst_a = 0.0, worst_e = 0.0;
+    for (const auto& r : kEarthTable) {
+        const double a = r.deg * M_PI / 180.0;
+        worst_a = std::max(worst_a, std::fabs(quadraticApparentAlbedo(c, a) - r.astar));
+        worst_e = std::max(worst_e, std::fabs(earthE(a) - r.e_over_g));
+    }
+    check(worst_a <= 1e-12, "A*(a) at 12 tabulated phases, max |diff|", worst_a, 0.0, 1e-12);
+    check(worst_e <= 1e-12, "E/G at 12 tabulated phases, max |diff|", worst_e, 0.0, 1e-12);
+
+    // 6b. Bond albedo from the numerically integrated phase curve (composite
+    //     Simpson, N = 20000): (4/3) Int A* Phi_L sin a da, and the closed form.
+    const int N = 20000;
+    const double h = M_PI / N;
+    double s = 0.0;
+    for (int k = 0; k <= N; ++k) {
+        const double a = k * h;
+        const double f = quadraticApparentAlbedo(c, a) * lambertSpherePhase(a) * std::sin(a);
+        s += f * ((k == 0 || k == N) ? 1.0 : (k % 2 ? 4.0 : 2.0));
+    }
+    const double bond_num = (4.0 / 3.0) * s * h / 3.0;
+    checkClose("Bond albedo, Simpson integral = 0.2940", bond_num, 0.2940, 1e-4);
+    checkClose("Bond albedo, Simpson = closed form c0+4c1/9+3c2/8", bond_num,
+               quadraticBondAlbedo(c), 1e-9);
+    checkClose("geometric albedo p = (2/3)(c0+c1+c2) = 0.2205",
+               quadraticGeometricAlbedo(c), 0.2205, 1e-4);
+    checkClose("phase integral q = A_B / p = 1.333",
+               quadraticBondAlbedo(c) / quadraticGeometricAlbedo(c), 1.3334, 1e-3);
+
+    // Energy: irradiance integrated over a sphere of radius d returns
+    // A_B F pi R^2, the power the primary reflects.
+    {
+        const double F = 1361.0, R = 6371.0, d = 384400.0;
+        const int M = 200000;
+        double total = 0.0;
+        for (int k = 0; k < M; ++k) {
+            const double a = (k + 0.5) * M_PI / M;
+            total += earthE(a, F, R / d) * d * d * 2.0 * M_PI * std::sin(a) * (M_PI / M);
+        }
+        checkClose("emitted power / (A_B F pi R^2), earth_empirical",
+                   total / (quadraticBondAlbedo(c) * F * M_PI * R * R), 1.0, 1e-6);
+    }
+
+    // 6c. Lambert limit: c = (A, 0, 0) is the Lambert sphere bit for bit, and
+    //     the Lambert branch of the dispatcher is the existing call bit for bit.
+    {
+        const double A = 0.306, F = 1361.0, sa = 6371.0 / 384400.0;
+        const double cl[3] = {A, 0.0, 0.0};
+        PrimaryPhotometry lam;
+        lam.law = PrimaryPhaseLaw::Lambert;
+        lam.bond_albedo = A;
+        int n_diff_q = 0, n_diff_d = 0;
+        for (int k = 0; k <= 2000; ++k) {
+            const double a = k * M_PI / 2000.0;
+            const double ref = lambertSphereIrradiance(F, A, sa, a, 0.73);
+            if (quadraticPhaseIrradiance(cl, F, sa, a, 0.73) != ref) ++n_diff_q;
+            if (primaryReflectedIrradiance(lam, F, sa, a, 0.73) != ref) ++n_diff_d;
+        }
+        check(n_diff_q == 0, "c=(A_B,0,0) == Lambert bitwise, 2001 phases (n differ)",
+              n_diff_q, 0, 0);
+        check(n_diff_d == 0, "lambert dispatch == lambertSphereIrradiance bitwise (n differ)",
+              n_diff_d, 0, 0);
+        checkClose("Bond albedo of c=(A_B,0,0) is A_B", quadraticBondAlbedo(cl), A, 1e-15);
+    }
+
+    // 6d. Limits, continuity, sign, monotonicity, clamping.
+    {
+        const int K = 2000;
+        bool nonneg = true, mono = true;
+        double max_jump = 0.0, prev = earthE(0.0);
+        for (int k = 1; k <= K; ++k) {
+            const double v = earthE(k * M_PI / K);
+            if (v < 0.0) nonneg = false;
+            if (v > prev + 1e-15) mono = false;
+            max_jump = std::max(max_jump, std::fabs(v - prev));
+            prev = v;
+        }
+        check(nonneg, "E >= 0 on [0, pi] (2000 points)", nonneg, 1, 0);
+        check(mono, "E non-increasing on [0, pi] (2000 points)", mono, 1, 0);
+        // Largest slope of E/G is ~0.25 per radian, so a step of pi/2000 moves
+        // it by < 4e-4; a discontinuity would show as a much larger jump.
+        check(max_jump <= 5e-4, "E continuous: max step at pi/2000", max_jump, 0.0, 5e-4);
+        checkClose("E(pi) = 0 (new Earth)", earthE(M_PI), 0.0, 1e-15);
+        checkClose("E(0)/G = p = 0.2205 (full Earth)", earthE(0.0), 0.2205, 1e-4);
+        check(earthE(-0.3) == earthE(0.0), "phase < 0 clamps to 0", earthE(-0.3), earthE(0.0), 0);
+        check(earthE(M_PI + 0.3) == earthE(M_PI), "phase > pi clamps to pi",
+              earthE(M_PI + 0.3), earthE(M_PI), 0);
+        PrimaryPhotometry ph;
+        ph.law = PrimaryPhaseLaw::EarthEmpirical;
+        for (int k = 0; k < 3; ++k) ph.c[k] = c[k];
+        check(primaryReflectedIrradiance(ph, 1361.0, 0.0166, 1.0, 0.0) == 0.0 &&
+              primaryReflectedIrradiance(ph, 1361.0, 0.0166, 1.0, -0.2) == 0.0,
+              "E = 0 for <cos theta> <= 0", 0, 0, 0);
+    }
+
+    // 6e. Scaling with heliocentric distance (F = S0/r^2) and with the
+    //     face-primary distance (sin^2 alpha = (R/d)^2).
+    {
+        const double a = 1.1, S0 = 1361.0, R = 6371.0;
+        const double e1 = earthE(a, S0 / (0.983 * 0.983), R / 363300.0);
+        const double e2 = earthE(a, S0 / (1.017 * 1.017), R / 405500.0);
+        const double want = (0.983 * 0.983) / (1.017 * 1.017)
+                          * (363300.0 * 363300.0) / (405500.0 * 405500.0);
+        checkClose("E(r2,d2)/E(r1,d1) = (r1/r2)^2 (d1/d2)^2", e2 / e1, want, 1e-13);
+    }
+
+    // 6f. Synodic mean (phase uniform 0-180 deg), new / old, against the fit.
+    {
+        const int M = 18000;
+        double sn = 0.0, so = 0.0;
+        for (int k = 0; k <= M; ++k) {
+            const double a = k * M_PI / M;
+            sn += earthE(a);
+            so += lambertSphereIrradiance(1.0, 0.306, 1.0, a, 1.0);
+        }
+        checkClose("synodic-mean ratio earth_empirical / lambert(0.306)", sn / so,
+                   0.030355771427105886 / 0.030910257926713182, 1e-6);
+    }
+
+    std::printf("     phase  A*(a)    E/G new   E/G lambert  new/lambert\n");
+    for (const auto& r : kEarthTable) {
+        const double a = r.deg * M_PI / 180.0;
+        const double eo = lambertSphereIrradiance(1.0, 0.306, 1.0, a, 1.0);
+        std::printf("     %5.0f  %.4f   %.5f   %.5f      %s\n", r.deg,
+                    quadraticApparentAlbedo(c, a), earthE(a), eo,
+                    eo > 1e-12 ? std::to_string(earthE(a) / eo).substr(0, 5).c_str() : "n/a");
+    }
+}
+
 int main() {
     std::printf("test_primary_disk -- primary-body geometry gate\n");
     testPhaseFunction();
@@ -702,6 +866,7 @@ int main() {
     testPerFaceBudget();
     testTerrainReuseBudget();
     reportJupiterTable();
+    testPrimaryPhaseLaws();
     std::printf("\n%s (%d failure%s)\n",
                 g_failures == 0 ? "ALL CHECKS PASS" : "FAILURES PRESENT",
                 g_failures, g_failures == 1 ? "" : "s");
