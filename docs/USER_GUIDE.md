@@ -185,7 +185,7 @@ When a per-face albedo map is loaded, the map takes precedence over `--albedo` a
 | `use_albedo_map` | Use a per-face Bond albedo map when one matches the mesh (default `true`). Maps for the Moon and Europa are in the `albedo-maps` dataset. |
 | `albedo_map` | A specific albedo map file. |
 | `include_primary_reflection` | Include sunlight reflected by the primary body (Earth or Jupiter). The primary's thermal emission is always included. |
-| `primary_phase_function` | `auto` (default; currently the Lambert sphere for every primary), `lambert`, or `earth_empirical` (Earth's measured phase curve). See [configuration.md](configuration.md#illumination). |
+| `primary_phase_function` | `auto` (default: Earth's measured phase curve for Earth, the Lambert sphere for every other primary), `lambert`, or `earth_empirical` (Earth's measured phase curve). `lambert` reproduces runs made before this default. See [configuration.md](configuration.md#illumination). |
 
 ### Self-heating (`radiation`)
 
@@ -686,6 +686,7 @@ Run `./build/bin/ptm_thermal_sim --help` for the complete list. The most used op
 |---|---|
 | `--albedo-map FILE` | Albedo map to use |
 | `--no-primary-reflection` | Omit sunlight reflected by the primary body |
+| `--primary-phase-function LAW` | Phase law of the primary's reflected light, over `illumination.primary_phase_function`: `auto` (default), `lambert` (the law before Earth's measured curve became the default) or `earth_empirical` |
 | `--locations FILE` | Sites for time series |
 | `--depths FILE` | Depths for per-site profiles |
 | `--series-output FILE` | Per-site surface series (a name inside the output directory, or an absolute path) |

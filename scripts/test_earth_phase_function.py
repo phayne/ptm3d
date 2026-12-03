@@ -26,9 +26,17 @@ Runs ``ptm_thermal_sim`` on small generated configs and checks:
       the budget (|dIR| <= 2 dq; the budget prices the disk's visibility against
       the face's full Earth flux, reflected light included); every face-step
       whose primary_reflected differs has Earth above its horizon;
-  E4  provenance.txt records the requested and resolved law.
+  E4  provenance.txt records the requested and resolved law;
+  E5  the default: a Moon run that does not set the key (auto) is
+      byte-identical to `earth_empirical` in every per-step flux and every
+      statistics file, and its provenance says auto resolves to
+      earth_empirical; the same config with `--primary-phase-function lambert`
+      is byte-identical to `lambert` (the kill switch for comparisons across
+      the change of default);
+  C5  an unknown --primary-phase-function value is refused by
+      --validate-config (rc 1, named).
 
-E1-E4 need the Moon SPICE kernels (python3 scripts/fetch_kernels.py --bodies
+E1-E5 need the Moon SPICE kernels (python3 scripts/fetch_kernels.py --bodies
 moon) and spiceypy; without either they are SKIPPED with the reason printed,
 and the verdict line says so. Nothing here reads a path outside the repository
 and a temporary directory.
@@ -151,13 +159,13 @@ def engine_arms(a, work):
     try:
         import spiceypy as spice
     except ImportError:
-        SKIPS.append("E1-E4: spiceypy is not installed (pip install spiceypy)")
+        SKIPS.append("E1-E5: spiceypy is not installed (pip install spiceypy)")
         return
     mk = REPO / "data/kernels/moon.tm"
     need = ["lsk/naif0012.tls", "pck/pck00011.tpc", "spk/de440s.bsp"]
     missing = [n for n in need if not (REPO / "data/kernels" / n).exists()]
     if missing:
-        SKIPS.append("E1-E4: Moon SPICE kernels missing (" + ", ".join(missing)
+        SKIPS.append("E1-E5: Moon SPICE kernels missing (" + ", ".join(missing)
                      + "); run python3 scripts/fetch_kernels.py --bodies moon")
         return
 
@@ -248,6 +256,36 @@ def engine_arms(a, work):
         check(f"E4 provenance records {law}", f"primary_phase_function={law}" in prov
               and "primary_phase_function_effect=" in prov)
 
+    # E5 the default, and the command-line kill switch.
+    for tag, extra, ref, prov_must in (
+            ("auto", (), "earth_empirical", "primary_phase_function=auto (resolves to earth_empirical)"),
+            ("auto_cli_lambert", ("--primary-phase-function", "lambert"), "lambert",
+             "primary_phase_function=lambert\n")):
+        out = work / f"moon_{tag}"
+        cfg = write_cfg(work / f"moon_{tag}.yaml", "Moon", law=None, days=29.53, steps=709,
+                        out=str(out))
+        rc, log = run(a.binary, cfg, extra, threads=a.threads)
+        if rc != 0:
+            check(f"E5 Moon run ({tag}) completes", False, log[-600:])
+            continue
+        same, n, first = run_bytes_equal(out, runs[ref])
+        check(f"E5 {tag} byte-identical to {ref} ({n} output files)", same, first)
+        prov = (out / "provenance.txt").read_text()
+        check(f"E5 {tag}: provenance records the resolved law", prov_must in prov)
+
+
+def run_bytes_equal(run_a, run_b):
+    """Every per-step flux and statistics file of two runs, byte for byte."""
+    rel = sorted(str(f.relative_to(run_b)) for f in Path(run_b).rglob("*.bin"))
+    for r in rel:
+        fa = Path(run_a) / r
+        if not fa.exists() or fa.read_bytes() != (Path(run_b) / r).read_bytes():
+            return False, len(rel), f"first difference: {r}"
+    n_a = sum(1 for _ in Path(run_a).rglob("*.bin"))
+    if n_a != len(rel):
+        return False, len(rel), f"{n_a} vs {len(rel)} files"
+    return True, len(rel), ""
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
@@ -276,6 +314,11 @@ def main():
                           ["--validate-config"])
             check(f"C2 {law} accepted by --validate-config", rc == 0 and "ACCEPTED" in out,
                   f"rc={rc}")
+        rc, out = run(a.binary, write_cfg(work / "cli_bad.yaml", "Moon"),
+                      ["--primary-phase-function", "earth_emperical", "--validate-config"])
+        check("C5 unknown --primary-phase-function refused",
+              rc == 1 and "--primary-phase-function must be auto | lambert | earth_empirical; "
+                          "got 'earth_emperical'" in out, f"rc={rc}")
         rc, out = run(a.binary, write_cfg(work / "europa.yaml", "Europa", law="earth_empirical",
                                           out=str(work / "europa_out")))
         check("C3 earth_empirical refused for primary JUPITER",

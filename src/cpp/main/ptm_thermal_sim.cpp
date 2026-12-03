@@ -17139,6 +17139,8 @@ void showUsage(const char* programName) {
     std::cout << "  Illumination Options\n";
     std::cout << "═══════════════════════════════════════════════════════════════\n";
     std::cout << "  --no-primary-reflection    Disable reflected solar radiation from primary\n";
+    std::cout << "  --primary-phase-function L Phase law of the primary's reflected light:\n";
+    std::cout << "                             auto (default) | lambert | earth_empirical\n";
     std::cout << "  --no-batch                 Disable SIMD batch processing for illumination\n";
     std::cout << "  --albedo-map <file>        Custom albedo FITS map file\n";
     std::cout << "  --albedo-maps-directory    Directory containing albedo maps\n";
@@ -19983,6 +19985,20 @@ int main(int argc, char** argv) {
             series_output = argv[++i];
         } else if (arg == "--no-primary-reflection") {
             include_primary_reflection = false;
+        } else if (arg == "--primary-phase-function" && i + 1 < argc) {
+            // Overrides illumination.primary_phase_function without editing the config.
+            // `--primary-phase-function lambert` reproduces every run made before Earth's
+            // measured phase curve became the Earth default, byte-for-byte (the validation
+            // cases use it to compare across that change with their configs untouched).
+            const std::string v = argv[++i];
+            if (!ptm::IlluminationModel::isKnownPrimaryPhaseFunction(v)) {
+                std::cerr << "FATAL: --primary-phase-function must be auto | lambert | "
+                             "earth_empirical; got '" << v << "'" << std::endl;
+                return 1;
+            }
+            sim_config.illumination.primary_phase_function = v;
+            std::cout << "[illumination] --primary-phase-function " << v
+                      << " (overrides illumination.primary_phase_function)" << std::endl;
         } else if (arg == "--verbose") {
             verbose = true;
         } else if (arg == "--thermal-mesh") {
@@ -22199,7 +22215,12 @@ int main(int argc, char** argv) {
         if (resolved != "lambert") {
             std::cout << "[illumination] primary_phase_function = " << il.primary_phase_function
                       << ": reflected light from " << illumination_model->getPrimaryBodyName()
-                      << " uses the '" << resolved << "' phase law (see provenance.txt)." << std::endl;
+                      << " uses the '" << resolved << "' phase law (see provenance.txt)."
+                      << (il.primary_phase_function == "auto"
+                              ? " This is the default; primary_phase_function: lambert restores "
+                                "the earlier Lambert-sphere law."
+                              : "")
+                      << std::endl;
         }
     }
 

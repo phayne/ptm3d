@@ -7487,18 +7487,18 @@ double IlluminationModel::calculatePrimaryReflectedLightPhaseLaw(
 
 namespace {
 
-// >>> DEFAULT SWITCH (pending the maintainer's decision) <<<
-// The law `primary_phase_function: auto` gives EARTH. "lambert" keeps every
-// earlier result byte-identical. Changing this ONE value to "earth_empirical"
-// makes the observationally anchored law the Earth default; every other
-// primary stays Lambert either way. Code follows it automatically
-// (provenance.txt records the resolved law, and
-// scripts/ptm_primary_flux_check.py reads it from there). Prose that states the
-// current default and must change with it: docs/configuration.md and
+// >>> DEFAULT SWITCH <<<
+// The law `primary_phase_function: auto` (the default) gives EARTH: Earth's
+// measured phase curve. Every other primary is Lambert. Explicit "lambert"
+// reproduces engines before this default bit for bit, and is the kill switch
+// for any comparison across the change (docs/dev/validation-baselines.md).
+// Code follows this value automatically (provenance.txt records the resolved
+// law, and scripts/ptm_primary_flux_check.py reads it from there). Prose that
+// states the default and must change with it: docs/configuration.md and
 // docs/USER_GUIDE.md (the primary_phase_function rows),
 // docs/primary-reflected-flux-derivation.md section 8, docs/KNOWN_LIMITATIONS.md
-// item 15, CHANGELOG.md.
-constexpr const char* kAutoPhaseFunctionForEarth = "lambert";
+// item 15, docs/dev/validation-baselines.md, CHANGELOG.md.
+constexpr const char* kAutoPhaseFunctionForEarth = "earth_empirical";
 
 }  // namespace
 

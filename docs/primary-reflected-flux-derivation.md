@@ -226,7 +226,8 @@ phase integral q (isotropic)        = 4.0000
    backscattering. From §4, a Jupiter with its observed geometric albedo would be
    up to ~2.3× brighter at full phase than the Lambert value used here. This is the
    largest remaining physical uncertainty in the term. For Earth, the measured phase
-   curve of §8 can be selected instead.
+   curve of §8 is the default, and the Lambert sphere is selected with
+   `primary_phase_function: lambert`.
 2. Uniform primary. There is no zonal albedo structure and no shadows of Io or
    Ganymede.
 3. Far field. Equation (1) assumes parallel lines of sight. At full phase the exact
@@ -366,17 +367,17 @@ difference between `cos θ₀` and (9).
 
 ## 8. Earth's measured phase curve (`earth_empirical`)
 
-The Lambert sphere is the default for every primary. For Earth, an observed phase curve can
-be selected with
+For Earth, the default is Earth's observed phase curve, `earth_empirical`. Every other
+primary is a Lambert sphere. The law is selected with
 
 ```yaml
 illumination:
-  primary_phase_function: earth_empirical    # auto (default) | lambert | earth_empirical
+  primary_phase_function: auto    # auto (default) | lambert | earth_empirical
 ```
 
-`auto` gives `lambert` for every primary in this release, so results are unchanged unless the
-key is set. `lambert` keeps the constant `EARTH_BOND_ALBEDO = 0.306` and reproduces earlier
-runs bit for bit. `earth_empirical` carries its own normalization, a Bond albedo of 0.294,
+`auto` gives `earth_empirical` when the primary is Earth and `lambert` for every other
+primary. Before this release `auto` gave `lambert` for Earth too. `lambert` keeps the constant
+`EARTH_BOND_ALBEDO = 0.306` and reproduces those earlier runs bit for bit. `earth_empirical` carries its own normalization, a Bond albedo of 0.294,
 so the two numbers are two models of the same planet, not an inconsistency. The law is
 refused for any primary other than Earth unless
 `primary_phase_function_force_any_primary: true` is also set, in which case the run warns.

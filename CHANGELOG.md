@@ -2,24 +2,29 @@
 
 ## Unreleased
 
-- **New, opt-in: Earth's measured phase curve for Earthshine**
-  (`illumination.primary_phase_function: auto | lambert | earth_empirical`). The sunlight a
-  primary body reflects onto the surface has been, and by default still is, that of a Lambert
+- **Behavior change: Earth's reflected light now follows Earth's measured phase curve by
+  default** (`illumination.primary_phase_function: auto | lambert | earth_empirical`; `auto`, the
+  default, is `earth_empirical` when the primary is Earth and `lambert` for every other primary).
+  **`primary_phase_function: lambert` restores the previous behavior exactly**, bit for bit (the
+  seven CPU validation cases, including the double-precision sums, and the eight GPU cases).
+  Until now the sunlight a primary body reflects onto the surface was always that of a Lambert
   sphere with the body's Bond albedo (Earth 0.306). `earth_empirical` treats Earth as a Lambert
   sphere with a phase-dependent apparent albedo A\*(a) = 0.31024 − 0.34453 cos a +
   0.36503 cos² a, fit to the 1998-2014 earthshine measurements, DSCOVR/EPIC near full phase and
   EPOXI, and normalized to the bolometric Bond albedo 0.294 (geometric albedo 0.2205, phase
-  integral 1.333). Compared with the Lambert sphere it is 8% brighter at full Earth, 25% dimmer
-  near 60° phase, about the same at quarter phase, and 2-3 times brighter at crescent phases
-  beyond 135°; over a lunation the two differ by 2%. `auto` (the default) is `lambert` for every
-  primary in this release, and `lambert` reproduces earlier runs bit for bit (the seven CPU
-  validation cases, including the double-precision sums). `earth_empirical` is refused for a
+  integral 1.333). Size of the change: Earth's reflected flux is 8% higher at full Earth, 25%
+  lower near 60° phase, about the same at quarter phase, and 2.4 to 2.9 times higher at crescent
+  phases from 135° to 150°; the mean over a lunation is within 2% (−1.8%). Temperatures change
+  only on faces that see Earth: on the shipped synthetic craters by at most 0.11 K at any time
+  and 0.023 K in the mean; direct sunlight, Earth's thermal
+  emission and every non-Earth primary (Europa, generic bodies) are unchanged. Validation cases
+  and comparisons that span this release need `lambert` on the new side
+  (`docs/dev/validation-baselines.md`). The run log and `provenance.txt` say which law a run
+  used. `earth_empirical` is refused for a
   primary other than Earth unless `primary_phase_function_force_any_primary: true`, and an
   unknown name is an error. Every path that computes Earth's reflected flux uses the selected
   law: the per-face fluxes, the per-face ray budget of the primary disk, and the flux cubes.
-  `provenance.txt` records the requested and resolved law. On the synthetic polar craters the
-  temperature changes are at most 0.11 K at any time and 0.023 K in the mean, on faces that see
-  Earth. Derivation, data and uncertainty: `docs/primary-reflected-flux-derivation.md` §8.
+  Derivation, data and uncertainty: `docs/primary-reflected-flux-derivation.md` §8.
   New tests: section 6 of `test_primary_disk` (the law against its fit table, its Bond albedo by
   quadrature and in closed form, the Lambert limit bit for bit, limits and scaling) and
   `scripts/test_earth_phase_function.py` (configuration refusals, and the engine's Earth flux

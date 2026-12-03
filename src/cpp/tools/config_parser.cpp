@@ -2034,7 +2034,7 @@ bool ConfigParser::generateTemplate(const std::string& filename) {
     out << "illumination:\n";
     out << "  include_primary_reflection: true    # Include reflected sunlight from primary\n";
     out << "  primary_phase_function: auto        # auto | lambert | earth_empirical (primary's phase law;\n";
-    out << "                                      # auto = the engine default; provenance.txt says which)\n";
+    out << "                                      # auto = earth_empirical for Earth, lambert otherwise)\n";
     out << "  use_batch_processing: true          # Use SIMD batch processing\n";
     out << "  use_albedo_map: true                 # Auto-discover spatially-varying albedo maps\n";
     out << "  albedo_map: \"\"                      # Custom albedo map (FITS)\n";

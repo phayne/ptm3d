@@ -675,6 +675,34 @@ Without them, the flip's own intended change (measured at the time: 6 of 22
 files, 33 of 509,337 faces, at most 2.5e-5 K) is indistinguishable from a
 regression.
 
+### Earth's phase law, a later default
+
+Every bank named in this document was cut while the sunlight reflected by Earth was
+a Lambert sphere with a Bond albedo of 0.306. Since `illumination.primary_phase_function:
+auto` became Earth's measured phase curve (`earth_empirical`), every arm with Earth in view
+runs a different law from its bank:
+
+| Arms | Earth's reflected light | Against a bank cut before the change |
+|---|---|---|
+| `moon_crater80N_coupled_cpu`, `moon_crater80N_radoff_cpu`, `moon_crater80N_vfbuild_sparse`, `moon_crater80N_vfbuild_hmatrix` | in view | differ (faces that see Earth, and their neighbors through radiation exchange) |
+| `moon_crater80N_gputhermal_n{1,2,4}`, `moon_crater80N_radgpu_n{1,2,4}`, `moon_crater80N_radgpu_gray_n{1,4}` | in view | differ |
+| `asteroid_bennu_spice_cpu`, `asteroid_keplerian_cpu` | no primary | unchanged |
+| `europa_diurnal_cpu` | Jupiter, which stays `lambert` | unchanged |
+
+The kill switch is the command-line override `--primary-phase-function lambert`, which
+leaves the reference configs, and so their banked md5s, untouched. Putting
+`primary_phase_function: lambert` into a reference config instead would make `verify` report
+the config as changed, correctly: the arm would no longer run the default physics the suite
+is meant to cover. Compare across the change with the override on the new side:
+
+```
+python3 scripts/ptm_validate_baseline.py verify --rerun ... \
+    --engine-arg=--primary-phase-function --engine-arg=lambert
+```
+
+With it, the change was byte-identical to its parent on all seven CPU arms and all eight GPU
+arms. The next bank should be cut with the default in, as the 2026-08-15 defaults are.
+
 ### Other things that invalidate a comparison
 
 - Rebuilding between arms. Build once and run both arms with that binary, or
