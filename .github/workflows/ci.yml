@@ -880,6 +880,18 @@ jobs:
           grep -q '^\[test_ice_retention\] PASS' ice_retention.log \
             || { echo '::error::test_ice_retention printed no PASS verdict'; exit 1; }
 
+      # PTM-1058: float32 stagnation of the GPU thermal column and the compensated
+      # column. Compiles the GPU kernel's own source (thermal_kernels.cl, held equal
+      # to the embedded string by the sync check above) as C++ on the CPU: no OpenCL,
+      # no GPU. Float32 vs compensated vs float64, legacy and midpoint steps, restart
+      # through a PTMT v3 file, <E> sums. About 15 s on two cores (--quick).
+      - name: Build + run GPU column precision test (kernel source on the CPU)
+        run: |
+          cmake --build build --target test_gpu_column_compensation -j2
+          ./build/bin/test_gpu_column_compensation --quick | tee gpu_column_compensation.log
+          grep -q '^\[test_gpu_column_compensation\] PASS (0 failed)' gpu_column_compensation.log \
+            || { echo '::error::test_gpu_column_compensation printed no PASS verdict'; exit 1; }
+
       # Ice stability under production defaults (no pinned spin-up): the
       # retention product on every face against an independent reference
       # calculation, nesting between the two flux thresholds, offline equal to
