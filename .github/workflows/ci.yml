@@ -473,6 +473,11 @@ jobs:
       - name: Kernel single-source guard (F5 — .cl must match embedded)
         run: python3 scripts/sync_cl_from_embedded.py --check
 
+      - name: No clEnqueueFillBuffer in the OpenCL sources (PTM-1060)
+        run: |
+          python3 scripts/check_no_fill_buffer.py --self-test
+          python3 scripts/check_no_fill_buffer.py
+
       # --- Third-party dependencies -----------------------------------------
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
