@@ -12127,6 +12127,48 @@ static void ensureGpuCalibrated(const thermal::Config& config,
  *
  * For large meshes (>100K faces), processes faces in batches to fit in GPU memory.
  */
+// ---- PTM-1058: float32 GPU column stagnation, the user-facing criterion ----------------------------------------
+// A node of the float32 column moves only when its per-substep increment is at least half a float32 ulp of its
+// temperature: 2^-17 K = 7.6e-6 K at 128-256 K, 3.8e-6 K at 64-128 K. With the legacy kernel's substep
+// dt_sub = 0.49 min(dz)^2 / max(kappa) (held to [max(1 s, dt_out/200), dt_out]), the slowest secular rate a node
+// can follow is r_min = (ulp/2) / dt_sub; slower change is rounded away (bit-frozen), and change within a few
+// times r_min is kept with a bias. Printed once per run for a float32 GPU column that reaches 0.5 m or deeper,
+// where secular rates of 0.01-1 K/yr are physical. Uses the reference profile at 150 K: an estimate of the rule,
+// not a per-face figure.
+static void gpuColumnPrecisionAdvisory(const thermal::Profile& prof, const thermal::Planet& planet,
+                                       double dt_out_s) {
+    static std::atomic<bool> said{false};
+    if (gpu::opencl::columnCompensated() || said.exchange(true)) return;
+    const auto& z = prof.z();
+    const size_t nl = z.size();
+    if (nl < 3 || z[nl - 1] < 0.5 || !(dt_out_s > 0.0)) return;
+    const double T = 150.0;
+    double cp = planet.cp0, Tp = T;
+    for (double c : planet.cpCoeff) { cp += c * Tp; Tp *= T; }
+    if (cp <= 0.0) cp = 800.0;
+    double kmax = 0.0, dz2 = 1e10;
+    for (size_t i = 0; i < nl; ++i) {
+        const double k = prof.kc()[i] * (1.0 + prof.R350_val * T * T * T);
+        kmax = std::max(kmax, k / (prof.rho()[i] * cp));
+        if (i > 0) dz2 = std::min(dz2, (z[i] - z[i - 1]) * (z[i] - z[i - 1]));
+    }
+    double dt_sub = 0.49 * dz2 / kmax;
+    dt_sub = std::max(std::max(1.0, dt_out_s / 200.0), std::min(dt_sub, dt_out_s));
+    const double yr = 365.25 * 86400.0;
+    const double r_hi = 0.5 * std::ldexp(1.0, -16) / dt_sub * yr;   // half an ulp at 128-256 K, per year
+    std::ostringstream o;
+    o << std::setprecision(2) << "[GPU Thermal] PTM-1058 ADVISORY: this run's GPU column is float32 "
+         "(thermal.gpu_column_precision: float32) and reaches z_max = " << z[nl - 1] << " m. With a ~"
+      << std::setprecision(3) << dt_sub << " s substep, a node at 128-256 K cannot follow a secular change "
+         "slower than ~" << std::setprecision(2) << r_hi << " K/yr (~" << r_hi / 2 << " K/yr at 64-128 K): "
+         "slower change is rounded away (the node freezes) and change within a few times that is kept with a "
+         "bias. Deep layers of a column that is still relaxing (a multi-year history, a spin-up) come out "
+         "biased by tenths of a kelvin and deep ice tables too shallow. For multi-year or deep-ice work set "
+         "thermal.gpu_column_precision: compensated (agrees with a float64 column to ~1e-5 K). See "
+         "docs/thermal-model.md, 'GPU column precision'.";
+    std::cerr << o.str() << std::endl;
+}
+
 bool runThermalModelsForAllFaces_GPU_Persistent(
     const std::shared_ptr<Mesh>& mesh,
     const std::vector<double>& direct_solar_values,
@@ -12183,6 +12225,8 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                                        refGridHOverride(config));
     const auto& z_grid = reference_profile.z();
     const size_t n_layers = z_grid.size();
+    gpuColumnPrecisionAdvisory(reference_profile, planet,
+                               (total_time_steps > 1 && times.size() > 1) ? (times[1] - times[0]) : 0.0);
 
     // Shared-seed guards, reported after the batch loop (never silent).
     // Atomic: the multi-GPU pool seeds batches on several threads at once
@@ -12271,6 +12315,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     // This block used to be the only copy; the CPU paths had none, and the
     // coupled-checkpoint hand-off rewrite below had a third.
     std::vector<float> loaded_initial_T;
+    std::vector<float> loaded_initial_T_lo;   // PTM-1058: a compensated column's low part (PTMT v3)
     if (!initial_state_file.empty()) {
         std::string st_err;
         if (!thermal::state_io::read(initial_state_file, n_faces, n_layers,
@@ -12301,6 +12346,29 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
         if (!reportRestoreVerdict("[GPU Thermal]", initial_state_file, st,
                                   t_err, verdict)) {
             return false;
+        }
+        // PTM-1058: the compensated column's residual, carried by a v3 file.
+        // Restored when this run is compensated; otherwise said out loud, never
+        // dropped silently. A v1/v2 file into a compensated run starts from
+        // T_lo = 0, which is exact: a float32 state has no residual.
+        {
+            const bool comp = gpu::opencl::columnCompensated();
+            const bool has_lo = (st == thermal::state_io::TrailerStatus::Ok) && !tr.T_lo.empty();
+            if (has_lo && comp) {
+                loaded_initial_T_lo = std::move(tr.T_lo);
+                std::cout << "[GPU Thermal] PTM-1058: the checkpoint carries the compensated column's "
+                             "low part (PTMT v3); restored with T.\n";
+            } else if (has_lo) {
+                std::cerr << "[GPU Thermal] WARNING (PTM-1058): the checkpoint was written by a COMPENSATED "
+                             "column (PTMT v3, T + T_lo), but this run's column is float32 "
+                             "(thermal.gpu_column_precision: float32). It restores T only: the state rounded "
+                             "to float32 once (<= half an ulp per node), and from here on the float32 "
+                             "column's deep-layer stagnation applies again.\n";
+            } else if (comp) {
+                std::cout << "[GPU Thermal] PTM-1058: the checkpoint has no T_lo (PTMT v1/v2); the "
+                             "compensated column starts from T_lo = 0, which is exact for a float32 "
+                             "state.\n";
+            }
         }
         // Warm-start seam frame, GPU half, NOT fixed here. The CPU drivers now
         // re-solve a warm-started window's first frame at its own epoch, so a
@@ -12392,6 +12460,13 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     const bool dump_final_state = !final_state_file.empty();
     if (dump_final_state) {
         assembled_final_T.assign(n_layers * n_faces, 0.0f);
+    }
+    // PTM-1058: and its low part, when the column is compensated. Rides in the
+    // checkpoint (PTMT v3) so a chunked run continues the same compensated state.
+    std::vector<float> assembled_final_T_lo;
+    std::atomic<size_t> final_T_lo_failed_batches{0};
+    if (dump_final_state && gpu::opencl::columnCompensated()) {
+        assembled_final_T_lo.assign(n_layers * n_faces, 0.0f);
     }
 
     // Whole-mesh buffer to receive iter-0's POST-EQUILIBRATION T(z), if
@@ -13103,7 +13178,17 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 float*       dst = T_chunked.data() + layer * batch_n;
                 std::copy(src, src + batch_n, dst);
             }
-            solver.uploadAllTemps(T_chunked);
+            solver.uploadAllTemps(T_chunked);   // zeroes T_lo (PTM-1058)
+            if (!loaded_initial_T_lo.empty()) {
+                // PTM-1058: restore the compensated residual, same slicing.
+                std::vector<float> lo_chunk(batch_n * n_layers);
+                for (size_t layer = 0; layer < n_layers; ++layer) {
+                    const float* src = loaded_initial_T_lo.data()
+                                     + layer * n_faces + batch_start;
+                    std::copy(src, src + batch_n, lo_chunk.data() + layer * batch_n);
+                }
+                solver.uploadAllTempsLo(lo_chunk);
+            }
         }
 
         if (GPU_DEBUG_OUTPUT && batch_idx == 0) {
@@ -13480,6 +13565,25 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                     const float* src = batch_T_final.data() + layer * batch_n;
                     float*       dst = assembled_final_T.data() + layer * n_faces + batch_start;
                     std::copy(src, src + batch_n, dst);
+                }
+            }
+            if (!assembled_final_T_lo.empty()) {   // PTM-1058
+                std::vector<float> batch_T_lo_final;
+                try {
+                    solver.downloadAllTempsLo(batch_T_lo_final);
+                } catch (const std::exception& e) {
+                    std::cerr << "[GPU Thermal] WARNING (PTM-1058): downloadAllTempsLo failed: "
+                              << e.what() << "\n";
+                    batch_T_lo_final.clear();
+                }
+                if (batch_T_lo_final.size() == batch_n * n_layers) {
+                    for (size_t layer = 0; layer < n_layers; ++layer) {
+                        const float* src = batch_T_lo_final.data() + layer * batch_n;
+                        std::copy(src, src + batch_n,
+                                  assembled_final_T_lo.data() + layer * n_faces + batch_start);
+                    }
+                } else {
+                    ++final_T_lo_failed_batches;
                 }
             }
         }
@@ -13944,7 +14048,17 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 float*       dst = T_chunked.data() + layer * batch_n;
                 std::copy(src, src + batch_n, dst);
             }
-            solver.uploadAllTemps(T_chunked);
+            solver.uploadAllTemps(T_chunked);   // zeroes T_lo (PTM-1058)
+            if (!loaded_initial_T_lo.empty()) {
+                // PTM-1058: restore the compensated residual, same slicing.
+                std::vector<float> lo_chunk(batch_n * n_layers);
+                for (size_t layer = 0; layer < n_layers; ++layer) {
+                    const float* src = loaded_initial_T_lo.data()
+                                     + layer * n_faces + batch_start;
+                    std::copy(src, src + batch_n, lo_chunk.data() + layer * batch_n);
+                }
+                solver.uploadAllTempsLo(lo_chunk);
+            }
         }
 
         // Debug: show initial temperature profile
@@ -14298,6 +14412,25 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                     std::copy(src, src + batch_n, dst);
                 }
             }
+            if (!assembled_final_T_lo.empty()) {   // PTM-1058
+                std::vector<float> batch_T_lo_final;
+                try {
+                    solver.downloadAllTempsLo(batch_T_lo_final);
+                } catch (const std::exception& e) {
+                    std::cerr << "[GPU Thermal] WARNING (PTM-1058): downloadAllTempsLo failed: "
+                              << e.what() << "\n";
+                    batch_T_lo_final.clear();
+                }
+                if (batch_T_lo_final.size() == batch_n * n_layers) {
+                    for (size_t layer = 0; layer < n_layers; ++layer) {
+                        const float* src = batch_T_lo_final.data() + layer * batch_n;
+                        std::copy(src, src + batch_n,
+                                  assembled_final_T_lo.data() + layer * n_faces + batch_start);
+                    }
+                } else {
+                    ++final_T_lo_failed_batches;
+                }
+            }
         }
 
         // Debug: verify output_temps matches kernel output
@@ -14474,6 +14607,24 @@ post_batch_loop:
         std::string st_err;
         thermal::state_io::Trailer tr;
         const bool have_trailer = buildStateTrailer(z_grid.data(), n_layers, tr);
+        // PTM-1058: the compensated column's T_lo rides in the trailer (v3). It
+        // cannot without a trailer, or when a batch's residual did not come back;
+        // either way the checkpoint holds T rounded once, and the log says so.
+        bool wrote_lo = false;
+        if (!assembled_final_T_lo.empty()) {
+            if (!have_trailer) {
+                std::cerr << "[GPU Thermal] WARNING (PTM-1058): the compensated column's T_lo is NOT in the "
+                             "checkpoint (no identity trailer to carry it); the next chunk restarts from T "
+                             "rounded to float32 once.\n";
+            } else if (final_T_lo_failed_batches.load() > 0) {
+                std::cerr << "[GPU Thermal] WARNING (PTM-1058): " << final_T_lo_failed_batches.load()
+                          << " batch(es) did not return T_lo; the checkpoint is written WITHOUT it (PTMT v2): "
+                             "the next chunk restarts from T rounded to float32 once.\n";
+            } else {
+                tr.T_lo = assembled_final_T_lo;
+                wrote_lo = true;
+            }
+        }
         if (!thermal::state_io::write(final_state_file, n_faces, n_layers,
                                       assembled_final_T,
                                       have_trailer ? &tr : nullptr, st_err)) {
@@ -14483,7 +14634,9 @@ post_batch_loop:
                       << final_state_file << " ("
                       << (assembled_final_T.size() * sizeof(float)) / (1024.0*1024.0)
                       << " MiB, "
-                      << (have_trailer
+                      << (wrote_lo
+                              ? "PTMT v3: identity trailer + the compensated column's T_lo"
+                              : have_trailer
                               ? "PTMT v2 with identity trailer"
                               : "PTMT v1 -- NO identity trailer: this run never "
                                 "resolved its epoch grid, so the state cannot "
@@ -17013,6 +17166,7 @@ void showUsage(const char* programName) {
     std::cout << "  --gpu-batch-size N         Per-device max faces/batch (default: 0 = legacy 6 GB cap).\n";
     std::cout << "                             Smaller batches reduce macOS+AMD watchdog hang risk.\n";
     std::cout << "  --gpu-inter-batch-pause-ms N  Sleep ms between batches on the same device (default: 0).\n";
+    std::cout << "  --gpu-column-precision P   float32 (default) | compensated: the GPU column state (PTM-1058).\n";
     std::cout << "  --use-gpu-illumination     Use GPU BVH ray tracer for shadow rays (default: CPU Embree)\n";
     std::cout << "  --illum-gpu-devices N|auto Number of GPUs for the illumination pool (default: 1)\n";
     std::cout << "  --illum-gpu-device-ids 0,1,...  Explicit illumination GPU indices\n";
@@ -20072,6 +20226,10 @@ int main(int argc, char** argv) {
                       << sim_config.thermal.gpu_batch_size
                       << (sim_config.thermal.gpu_batch_size == 0 ? " (=legacy formula)" : "")
                       << std::endl;
+        } else if (arg == "--gpu-column-precision" && i + 1 < argc) {
+            sim_config.thermal.gpu_column_precision = argv[++i];   // validated with the config key below
+            std::cout << "[GPU Thermal] gpu_column_precision = " << sim_config.thermal.gpu_column_precision
+                      << " (command line)" << std::endl;
         } else if (arg == "--gpu-inter-batch-pause-ms" && i + 1 < argc) {
             sim_config.thermal.gpu_inter_batch_pause_ms = std::stoi(argv[++i]);
             std::cout << "[Multi-GPU] gpu_inter_batch_pause_ms = "
@@ -22818,6 +22976,30 @@ int main(int argc, char** argv) {
                          " flux[t] over each output interval (the pre-2026-11-04 behavior) instead of"
                          " interpolating as the CPU does; T_max and the sunrise/sunset frames differ"
                          " from the CPU path. Use only to reproduce archived GPU products.\n";
+        }
+    }
+    {   // PTM-1058: GPU column precision. float32 (default) | compensated; anything else is FATAL.
+        const std::string& mode = sim_config.thermal.gpu_column_precision;
+        if (mode != "float32" && mode != "compensated") {
+            std::cerr << "FATAL: thermal.gpu_column_precision must be float32 | compensated; got '" << mode
+                      << "'.\n";
+            return 1;
+        }
+        if (mode == "compensated") {
+#ifdef PTM_GPU_OPENCL
+            // Program selection: every GPU thermal solve of this run (the main solve and any GPU re-thermal).
+            gpu::opencl::setColumnCompensated(true);
+            std::cerr << "[GPU Thermal] PTM-1058: thermal.gpu_column_precision = compensated: the GPU column state "
+                         "is T + T_lo (two float32) integrated in increment form (legacy and midpoint steps); "
+                         "+4 bytes per face-layer of device memory; T_lo rides in the checkpoint (PTMT v3)."
+                      << (sim_config.thermal.use_gpu ? "" : " NOTE: thermal.use_gpu is false, so the main solve "
+                          "is the CPU's float64 column and this setting applies only to a GPU re-thermal, if any.")
+                      << std::endl;
+#else
+            std::cerr << "FATAL: thermal.gpu_column_precision = compensated, but this build has no OpenCL GPU "
+                         "path (the CPU column is float64 and needs no compensation). Remove the key.\n";
+            return 1;
+#endif
         }
     }
     {   // PTM-812: GPU re-thermal start mode. Env beats config; anything else is FATAL.
@@ -29038,6 +29220,21 @@ int main(int argc, char** argv) {
                                 merged[l * num_faces + f] =
                                     rad_final_T[l * num_faces + f];
                             }
+                        }
+                        // PTM-1058: a compensated (v3) checkpoint's T_lo belongs to
+                        // iter-0's column. A patched face now carries the coupled
+                        // column, whose re-thermal started from the post-eq state
+                        // uploaded as float32 (T_lo = 0), so its residual is not
+                        // carried: zero it rather than pair it with the wrong T.
+                        if (have_tr && keep_tr.T_lo.size() == merged.size()) {
+                            for (size_t f = 0; f < num_faces; ++f) {
+                                if (!rad_final_touched[f]) continue;
+                                for (size_t l = 0; l < f_nl; ++l)
+                                    keep_tr.T_lo[l * num_faces + f] = 0.0f;
+                            }
+                            std::cout << " PTM-1058: the " << n_touched << " re-thermal'd face(s) carry "
+                                         "T_lo = 0 in the re-archived checkpoint (their coupled column "
+                                         "is float32-rounded once at the re-thermal start)." << std::endl;
                         }
                         if (have_tr) stamp_coupling_flags(n_touched == num_faces);
                         if (!thermal::state_io::write(spath, num_faces, f_nl,

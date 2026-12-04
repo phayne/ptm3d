@@ -545,6 +545,20 @@ struct SimulationConfig {
         //     only to reproduce archived GPU products. Env PTM_GPU_FLUX_FORCING overrides.
         // The CPU solvers ignore it.
         std::string gpu_flux_forcing = "interpolate";
+        // Precision of the GPU persistent kernel's subsurface column state (PTM-1058).
+        //   "float32" (DEFAULT) -- the state is one float32 per node and each substep's
+        //     increment is added to it. Deep in a column the increment is below half a
+        //     float32 ulp of the temperature (3.8e-6 K at 64-128 K, 7.6e-6 K at
+        //     128-256 K), so slow secular change is rounded away (nodes freeze) or kept
+        //     with a bias. Matters for multi-year histories of deep columns (below
+        //     ~0.5 m): measured cold bias of tenths of a kelvin at 0.5-2.5 m and ice
+        //     tables too shallow. Byte-identical to every earlier GPU run.
+        //   "compensated" -- the state is two float32 (T + T_lo), the Crank-Nicolson
+        //     step is solved for the increment from neighbor differences, and the
+        //     increment is added with Fast2Sum. Agrees with a float64 column to ~1e-5 K.
+        //     Legacy and midpoint steps; T_lo rides in the checkpoint (PTMT v3).
+        // CLI --gpu-column-precision overrides. The CPU solvers (float64) ignore it.
+        std::string gpu_column_precision = "float32";
 
         // How a GPU radiation-coupling re-thermal pass starts its columns (PTM-808/PTM-812).
         //   "seed_series" (DEFAULT) -- the CPU's method (PTM_CPU_RETHERMAL=seed-series): every
