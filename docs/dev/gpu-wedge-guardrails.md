@@ -339,6 +339,20 @@ in the default state, with the pools separated, and at one device.
    overwriting them.
 6. A startup advisory reports unsafe macOS sleep settings before a GPU run.
 
+## 2c. OpenCL behavior that the code works around (AMD Radeon PRO W6800X, Apple OpenCL 1.2)
+
+These are not wedges, but each one gives a wrong answer or a crash with no error from the
+driver. Each is guarded in the code. Do not remove a guard because a CPU-side test passes: the
+OpenCL CPU device behaves correctly in every case below, so CPU tests cannot see them.
+
+| Behavior | Effect | Guard |
+|---|---|---|
+| `clEnqueueFillBuffer` returns `CL_SUCCESS` and leaves the buffer holding garbage (measured 2026-08-16: a buffer seeded to 12345.0 read back -1.57e6) | A buffer that should start at zero starts at a garbage value. In a 2026-12 development version of the compensated GPU column (PTM-1060), the low part of the column state started every equilibration at -7e-16 on one die and about 6e+31 on a two-die pool, and the two-die result was up to 18.9 K wrong on every face. No released version called it | `scripts/check_no_fill_buffer.py` (CI) refuses any OpenCL fill call in C, C++, OpenCL or Python source. At context creation, `OpenCLContext::verifyBufferZeroing` checks once per device that a buffer created from host data reads back that data and that a blocking write of zeros zeroes it, and stops the run with a FATAL message if not. Zero buffers with a blocking `clEnqueueWriteBuffer` of host zeros, `CL_MEM_COPY_HOST_PTR`, or a device copy from a buffer zeroed that way |
+| The device reports 32-bit addressing (`CL_DEVICE_ADDRESS_BITS` = 32), and a kernel that indexes a single buffer of 2^31 bytes or more aborts the process (SIGABRT, not catchable) | A view-factor CSR of 2 GiB or more crashes the radiosity solve | The CSR is split on row boundaries into sub-buffers below the limit (`radiosity_opencl.cpp`, `uploadViewFactors`) |
+| The driver kills a kernel that runs for more than about 2-3 s | `gpusKillClientExt`; at worst a wedge (section 1) | Dispatch self-chunking, and at most 200 substeps per output interval in the thermal kernel (section 2, G7) |
+| `-cl-fast-relaxed-math` permits reassociation, which may fold an error-free sum to zero | The compensated GPU column would run as plain float32 under a "compensated" label | Each build of the compensated program runs a Fast2Sum probe and refuses to run if the compensation did not survive |
+| The OpenCL CPU device (not a GPU) mis-executes the BVH shadow kernel (PTM-797) | Wrong shadows if the CPU device runs GPU illumination | The multi-device pools enumerate GPU devices only (the test override `PTM_OPENCL_DEVICE_TYPE=cpu` warns). The single-device path still falls back to the CPU device on a host with no GPU (PTM-1062, open): there, use the default CPU illumination (Embree) |
+
 ## 3. Platform-gating table
 
 | Guardrail | macOS + AMD | macOS + other GPU | Linux / other |

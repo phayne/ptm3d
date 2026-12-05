@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **GPU column precision (`thermal.gpu_column_precision: float32 | compensated`, default
+  `float32`).**
+  The GPU thermal solver stored each node of the subsurface column as one single-precision number
+  and added each substep's change to it. Below about 0.5 m that change is smaller than half a
+  float32 unit in the last place, so the slow relaxation of the deep column after spin-up, or a
+  seasonal trend, was rounded away or kept only in part. Over multi-year GPU histories the deep
+  column came out too cold, and deep ice tables too shallow. On the shipped 80° N synthetic crater
+  (2.51 m column, 6-hour step, three years) the single-precision GPU column was too cold against
+  the double-precision CPU column by a median of 0.17 K at 0.49 m and 0.26 K at 1.0 m (at most
+  0.55 K), and ice tables between 1.0 and 1.75 m were 6.4 cm too shallow (median). `compensated`
+  holds each node as two float32 numbers, solves the Crank-Nicolson step for the change, and adds
+  the change with an error-free sum. Legacy and midpoint steps both have this form. On the same
+  case it agreed with the CPU to 0.003 K at 1.0 m and to 0.12 cm in table depth. It costs 4 bytes of
+  device memory per face and node, and on these cases 13-19% more GPU kernel time and 2-3% more run
+  time.
+  The compensated state is written to the checkpoint (PTMT version 3); older checkpoints load with
+  the low part zero, which is exact. `float32` reproduces earlier GPU runs bit for bit, and the CPU
+  solvers ignore the key. GPU runs with a single-precision column reaching 0.5 m print a
+  `PTM-1058 ADVISORY` with the slowest rate the column can follow. Criterion and measurements:
+  `docs/thermal-model.md` §6.5. New tests: `test_gpu_column_compensation` (the kernel source on
+  the CPU in three precisions, in CI) and `test_gpu_pool_cpu_equivalence` (the multi-device
+  thermal pool on the OpenCL CPU device).
+- **GPU: the engine never zeroes an OpenCL buffer with a fill call, and checks its zeroing at
+  initialization.** On the AMD Radeon PRO W6800X under Apple OpenCL 1.2, `clEnqueueFillBuffer`
+  reports success and leaves garbage in the buffer. A development version of the compensated
+  column used it, and its two-GPU results were wrong by up to 18.9 K while every CPU test passed.
+  No released version called it. `scripts/check_no_fill_buffer.py` (in CI) now refuses any OpenCL
+  fill call in the repository, and at context creation the engine checks once per device that a
+  blocking write of zeros zeroes a buffer, and stops with an error if it does not
+  (`docs/dev/gpu-wedge-guardrails.md` §2c).
 - **Ice stability from the retention of ice over an age (new default):** with
   `thermal.compute_ice_stability`, `statistics/ice_depth.bin` is now the depth of the ice table
   after an age (default one billion years). Each layer of the column starts with ice; ice is lost
