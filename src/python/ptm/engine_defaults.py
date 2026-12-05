@@ -226,7 +226,7 @@ ENGINE_DEFAULTS = {
     'thermal.final_state_file': '',
     'thermal.geothermal_heat_flow': -1.0,
     'thermal.gpu_batch_size': None,
-    'thermal.gpu_column_precision': 'float32',
+    'thermal.gpu_column_precision': 'compensated',
     'thermal.gpu_device_ids': None,
     'thermal.gpu_devices': 1,
     'thermal.gpu_flux_forcing': 'interpolate',

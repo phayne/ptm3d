@@ -242,7 +242,7 @@ The surface and bottom boundary values $T_0^{n+1}$ and $T_n^{n+1}$ (computed as 
 
 ### 6.2 Thomas Algorithm
 
-The tridiagonal system is solved in $O(N_z)$ operations with the Thomas algorithm (`thermal_model.cpp`). The Crank–Nicolson matrix is strictly diagonally dominant for $\nu > 0$, since $|b_i| = 1 + \nu(\alpha + \beta) > \nu(\alpha + \beta) = |a_i| + |c_i|$, so the algorithm is stable without pivoting. The implicit solution is used for all profiles by default (`IMPLICIT_ALL = true`, `THOMAS_LIMIT = 4096`). The assembly of (B15)–(B16) is vectorized with AVX-512 or AVX2 instructions where available, and the profiles of different faces are solved in parallel with OpenMP. The whole integration can optionally be performed on AMD or Apple GPUs through OpenCL (`gpu/thermal_opencl.cpp`). The GPU solver integrates the same equations in single precision with its own substep count (§6.3). Single precision loses slow change deep in the column unless `thermal.gpu_column_precision: compensated` is set (§6.5). On a lunar crater mesh at a 6-hour output step, GPU minimum, mean and maximum temperatures agree with a time-converged CPU solution to within 0.1 K on nearly every face, and to about 1 K on a few strongly heated faces. Use one solver throughout any comparison.
+The tridiagonal system is solved in $O(N_z)$ operations with the Thomas algorithm (`thermal_model.cpp`). The Crank–Nicolson matrix is strictly diagonally dominant for $\nu > 0$, since $|b_i| = 1 + \nu(\alpha + \beta) > \nu(\alpha + \beta) = |a_i| + |c_i|$, so the algorithm is stable without pivoting. The implicit solution is used for all profiles by default (`IMPLICIT_ALL = true`, `THOMAS_LIMIT = 4096`). The assembly of (B15)–(B16) is vectorized with AVX-512 or AVX2 instructions where available, and the profiles of different faces are solved in parallel with OpenMP. The whole integration can optionally be performed on AMD or Apple GPUs through OpenCL (`gpu/thermal_opencl.cpp`). The GPU solver integrates the same equations in single precision with its own substep count (§6.3). By default the column state is compensated (`thermal.gpu_column_precision: compensated`); with `float32`, single precision loses slow change deep in the column (§6.5). On a lunar crater mesh at a 6-hour output step, GPU minimum, mean and maximum temperatures agree with a time-converged CPU solution to within 0.1 K on nearly every face, and to about 1 K on a few strongly heated faces. Use one solver throughout any comparison.
 
 ### 6.3 Substeps within an output interval
 
@@ -362,7 +362,7 @@ The principal parameters of the thermal solver are summarized below. The complet
 | `thermal.equilibration_samples_per_diurnal_cycle` | −1 | Equilibration steps per diurnal cycle (§7.2) |
 | `thermal.column_step` | `legacy` | `legacy` or `midpoint` (§6.3) |
 | `thermal.column_step_passes` | 2 | Midpoint re-evaluations per substep (§6.3) |
-| `thermal.gpu_column_precision` | `float32` | `float32` or `compensated`: precision of the GPU column state (§6.5) |
+| `thermal.gpu_column_precision` | `compensated` | `compensated` or `float32`: precision of the GPU column state (§6.5) |
 
 The lateral-conduction keys (`thermal.lateral_conduction`, `lateral_scheme`, `lateral_picard`, `lateral_activation_c`, `lateral_cg_rel_tol`, `lateral_zero_coupling`, `lateral_advisor`) are configuration-file keys. They are listed with their defaults in [configuration.md](configuration.md#thermal), and §2.1 explains when to use them.
 

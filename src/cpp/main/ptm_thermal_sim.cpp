@@ -17166,7 +17166,7 @@ void showUsage(const char* programName) {
     std::cout << "  --gpu-batch-size N         Per-device max faces/batch (default: 0 = legacy 6 GB cap).\n";
     std::cout << "                             Smaller batches reduce macOS+AMD watchdog hang risk.\n";
     std::cout << "  --gpu-inter-batch-pause-ms N  Sleep ms between batches on the same device (default: 0).\n";
-    std::cout << "  --gpu-column-precision P   float32 (default) | compensated: the GPU column state (PTM-1058).\n";
+    std::cout << "  --gpu-column-precision P   compensated (default) | float32: the GPU column state (PTM-1058).\n";
     std::cout << "  --use-gpu-illumination     Use GPU BVH ray tracer for shadow rays (default: CPU Embree)\n";
     std::cout << "  --illum-gpu-devices N|auto Number of GPUs for the illumination pool (default: 1)\n";
     std::cout << "  --illum-gpu-device-ids 0,1,...  Explicit illumination GPU indices\n";
@@ -20228,6 +20228,7 @@ int main(int argc, char** argv) {
                       << std::endl;
         } else if (arg == "--gpu-column-precision" && i + 1 < argc) {
             sim_config.thermal.gpu_column_precision = argv[++i];   // validated with the config key below
+            sim_config.thermal.gpu_column_precision_explicit = true;
             std::cout << "[GPU Thermal] gpu_column_precision = " << sim_config.thermal.gpu_column_precision
                       << " (command line)" << std::endl;
         } else if (arg == "--gpu-inter-batch-pause-ms" && i + 1 < argc) {
@@ -22978,8 +22979,9 @@ int main(int argc, char** argv) {
                          " from the CPU path. Use only to reproduce archived GPU products.\n";
         }
     }
-    {   // PTM-1058: GPU column precision. float32 (default) | compensated; anything else is FATAL.
+    {   // PTM-1058: GPU column precision. compensated (default) | float32; anything else is FATAL.
         const std::string& mode = sim_config.thermal.gpu_column_precision;
+        const bool explicit_mode = sim_config.thermal.gpu_column_precision_explicit;
         if (mode != "float32" && mode != "compensated") {
             std::cerr << "FATAL: thermal.gpu_column_precision must be float32 | compensated; got '" << mode
                       << "'.\n";
@@ -22989,16 +22991,24 @@ int main(int argc, char** argv) {
 #ifdef PTM_GPU_OPENCL
             // Program selection: every GPU thermal solve of this run (the main solve and any GPU re-thermal).
             gpu::opencl::setColumnCompensated(true);
-            std::cerr << "[GPU Thermal] PTM-1058: thermal.gpu_column_precision = compensated: the GPU column state "
-                         "is T + T_lo (two float32) integrated in increment form (legacy and midpoint steps); "
-                         "+4 bytes per face-layer of device memory; T_lo rides in the checkpoint (PTMT v3)."
-                      << (sim_config.thermal.use_gpu ? "" : " NOTE: thermal.use_gpu is false, so the main solve "
-                          "is the CPU's float64 column and this setting applies only to a GPU re-thermal, if any.")
-                      << std::endl;
+            // Announced for a GPU thermal run or an explicit request; a CPU run with the default
+            // has nothing to announce (its column is float64).
+            if (sim_config.thermal.use_gpu || explicit_mode)
+                std::cerr << "[GPU Thermal] PTM-1058: thermal.gpu_column_precision = compensated"
+                          << (explicit_mode ? "" : " (default)") << ": the GPU column state "
+                             "is T + T_lo (two float32) integrated in increment form (legacy and midpoint steps); "
+                             "+4 bytes per face-layer of device memory; T_lo rides in the checkpoint (PTMT v3)."
+                          << (sim_config.thermal.use_gpu ? "" : " NOTE: thermal.use_gpu is false, so the main solve "
+                              "is the CPU's float64 column and this setting applies only to a GPU re-thermal, if any.")
+                          << std::endl;
 #else
-            std::cerr << "FATAL: thermal.gpu_column_precision = compensated, but this build has no OpenCL GPU "
-                         "path (the CPU column is float64 and needs no compensation). Remove the key.\n";
-            return 1;
+            // The default is inert in a build without OpenCL (the CPU column is float64); an explicit
+            // request is refused, since it cannot be honored.
+            if (explicit_mode) {
+                std::cerr << "FATAL: thermal.gpu_column_precision = compensated, but this build has no OpenCL GPU "
+                             "path (the CPU column is float64 and needs no compensation). Remove the key.\n";
+                return 1;
+            }
 #endif
         }
     }
@@ -29620,6 +29630,9 @@ int main(int argc, char** argv) {
                << "eq_indirect_subcycle=" << sim_config.thermal.eq_indirect_subcycle << "\n"
                << "eq_indirect_subcycle_effect=" << g_eqi_subcycle_effect << "\n"
                << "gpu_flux_forcing=" << g_gpu_flux_forcing
+               << (sim_config.thermal.use_gpu ? "" : " [not used: no GPU thermal solve]") << "\n"
+               << "gpu_column_precision=" << sim_config.thermal.gpu_column_precision
+               << (sim_config.thermal.gpu_column_precision_explicit ? "" : " (default)")
                << (sim_config.thermal.use_gpu ? "" : " [not used: no GPU thermal solve]") << "\n"
                << "gpu_rethermal=" << g_gpu_rethermal_record
                << ((sim_config.thermal.use_gpu && sim_config.radiation.enabled) ? ""

@@ -62,8 +62,8 @@ recommend reading it before a long simulation. Problems that have been corrected
    0.55 K), and ice tables between 1.0 and 1.75 m were 6.4 cm too shallow (median; up to 10.7 cm).
    The year-to-year deep drift was underestimated: 61% of the true change at 1.0 m, none below
    1.6 m. The bias grows with the length of the history and with how far the deep column is from
-   equilibrium. Set `thermal.gpu_column_precision: compensated` for such runs (it agreed with the
-   CPU to 0.003 K at 1.0 m and to 0.12 cm in table depth), or use the CPU solver
+   equilibrium. The compensated column, the default from this release, removes it (it agreed with the
+   CPU to 0.003 K at 1.0 m and to 0.12 cm in table depth); `float32` keeps it, or use the CPU solver
    ([thermal-model.md §6.5](thermal-model.md#65-gpu-column-precision)). GPU runs with a
    single-precision column reaching 0.5 m print a `PTM-1058 ADVISORY` line with the slowest rate
    the column can follow.

@@ -2,8 +2,11 @@
 
 ## Unreleased
 
-- **GPU column precision (`thermal.gpu_column_precision: float32 | compensated`, default
-  `float32`).**
+- **Behavior change: the GPU thermal column is compensated by default**
+  (`thermal.gpu_column_precision: compensated | float32`). **`float32` restores the previous
+  behavior exactly**, bit for bit. GPU thermal runs change by about 1e-3 K on short cases (at most
+  1.2e-3 K on the crater validation arm) and by tenths of a kelvin at depth over multi-year
+  histories (below). `provenance.txt` records the column a run used (`gpu_column_precision`).
   The GPU thermal solver stored each node of the subsurface column as one single-precision number
   and added each substep's change to it. Below about 0.5 m that change is smaller than half a
   float32 unit in the last place, so the slow relaxation of the deep column after spin-up, or a
