@@ -8596,7 +8596,7 @@ bool runThermalModelsForAllFacesBatchSoA(
                 const double Da = (D > 0.0) ? D * (1.0 - occ_comp.visibleAlbedo(f, fr, D)) : 0.0;
                 Dabs[f] = Da;
                 Ef[f] = E;
-                if (E < 1.0 || D != d) {
+                if ((E < 1.0 || D != d) && (Da > 0.0 || d > 0.0)) {   // night faces: nothing to re-compose
                     const double Pc = (d > 0.0) ? d * (1.0 - occ_comp.visibleAlbedo(f, fr, d)) : 0.0;
                     col[f] += Da * E - Pc;
                     ++n_rep;
