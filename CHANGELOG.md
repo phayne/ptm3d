@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **New: eclipses by the primary resolved between output times (`illumination.resolve_occultations`,
+  default off; CPU SIMD-batch solver).** An ephemeris-only pass flags the intervals, in the
+  spin-up and the output window, in which the primary covers part of the Sun for any face. Inside
+  them each face's direct sunlight follows its own limb-darkened light curve, with the primary's
+  oblate limb from the SPICE figure, times its eclipse-free direct flux, integrated exactly over
+  every thermal substep; at the bracketing frames the forcing is rebuilt the same way, with the
+  albedo of the uncovered disk. With `thermal.column_step: midpoint` no substeps are added; with
+  the default step the substeps are shortened to at most 60 s from each partial phase to 1 h after
+  it. Measured against 7.5 s (Europa) and 15 s (Moon) references: Europa 0.08 K (26 min) and
+  0.15 K (1 h) frame error with the midpoint step, against 4.3 and 5.5 K without the key; Moon
+  total eclipse 0.10 K (15 min) and 0.59 K (1 h, a face whose sunrise falls in the egress).
+  Contact times agree with SPICE `gfoclt` to 0.08 s. With the key off, every output is
+  byte-identical to the previous version (7 CPU validation arms, 4,458 files). With the key on,
+  runs with no primary or no eclipse are unchanged; the Europa quickstart and the 80°N crater
+  tutorial (through the eclipses in its spin-up) change, by up to 0.09 K and 0.22 K in the
+  statistics. GPU, CPU scalar, streamed and lateral-conduction runs stop with an error when the
+  key is set. See [thermal-model.md §6.4](docs/thermal-model.md#64-eclipses).
+- **Found: during eclipse partial phases the default composition infers the incidence-angle albedo
+  from the occulted flux** (PTM-1067). A partly covered disk is treated as light at grazing
+  incidence, so the absorbed direct flux is too low by up to 15% (Hapke law) or 61% (Hayne law),
+  and lunar frame temperatures during a total eclipse run up to 30 K (Hapke) or 51 K (Hayne) too
+  cold, at any cadence. Unchanged with the key off; corrected inside eclipses with
+  `resolve_occultations: true`. Terrain sunrise frames have the same inference and are not
+  corrected. See [KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md).
+
 - **Fixed: faces in eclipse lost their direct sunlight under the chord and reference solar-disk
   schemes (PTM-1053).** With `illumination.solar_disk_scheme: chord` or `reference`, a face whose
   solar disk the primary overlaps (an eclipse; the Earth for the Moon) is computed by the legacy

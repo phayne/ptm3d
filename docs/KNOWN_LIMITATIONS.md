@@ -213,6 +213,23 @@ recommend reading it before a long simulation. Problems that have been corrected
 
     Runs in which the primary stays above the limb, and runs on closed meshes, are unaffected.
 
+15. **Eclipses by the primary are not resolved between output times by default.** With
+    `illumination.resolve_occultations: false` (the default in this version) the absorbed flux is
+    interpolated linearly between frames, so a Europa ingress of 1.5 minutes is spread over a
+    whole output interval: 4.3 K of frame error at 26 minutes and 5.5 K at 1 h on the Europa
+    tutorial mesh, 0.14 to 0.24 K in the time mean. Independently of the cadence, the default also
+    (a) infers the incidence-angle albedo from the occulted flux, which treats a partly covered
+    disk as light at grazing incidence, so lunar partial phases absorb up to 15% (Hapke law) or
+    61% (Hayne law) too little and frame temperatures run up to 30 K or 51 K too cold during a
+    lunar total eclipse; and (b) occults the Sun with a sphere of the primary's mean radius, which
+    shifts each contact by 1 to 2 minutes on Europa and 7 to 23 s on the Moon against the oblate
+    figure. Setting `resolve_occultations: true` removes all three from the thermal forcing
+    ([thermal-model.md §6.4](thermal-model.md#64-eclipses)); it acts in the spin-up and the output
+    window, and runs on the CPU SIMD-batch solver only in this version (the other solvers stop
+    with an error). The illumination outputs (`direct_solar`, flux cubes) and scattered light keep
+    the ray-traced frames with the mean-radius sphere either way. Sunrise and sunset behind
+    terrain are still interpolated between frames.
+
 ## Configuration
 
 - Very small generic-body properties are lost. A `generic_body.surface` value below 5e-7 is
