@@ -429,6 +429,16 @@ set_target_properties(test_solar_disk_chord
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
+# Occultation of the Sun by the primary, resolved between frames (illumination.resolve_occultations):
+# hidden-fraction closed form and limb-darkened table, oblate limb, per-face visible fraction, contacts,
+# substep integral, trigger completeness. Header-only under test; no SPICE, no mesh.
+add_executable(test_occultation test_occultation.cpp)
+target_include_directories(test_occultation PRIVATE ${CMAKE_SOURCE_DIR}/src/cpp)
+set_target_properties(test_occultation
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
 # lateral-conduction advisor: D*(T) vs the Moon3D paper, agreement with the engine's own
 # conductionLength (hence the libthermal link), and verdicts on synthetic meshes.
 add_executable(test_lateral_advisor

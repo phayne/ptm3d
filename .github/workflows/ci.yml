@@ -786,6 +786,13 @@ jobs:
           grep -q '^test_eclipse_subset_face_ids: PASSED (0 failures)' eclipse_subset_face_ids.log \
             || { echo '::error::test_eclipse_subset_face_ids printed no PASSED verdict'; exit 1; }
 
+      - name: Build + run occultation geometry test
+        run: |
+          cmake --build build --target test_occultation -j2
+          ./build/bin/test_occultation | tee occultation.log
+          grep -q '^test_occultation: PASSED (0 failures)' occultation.log \
+            || { echo '::error::test_occultation printed no PASSED verdict'; exit 1; }
+
       # The flux-cube post-solve pass on synthetic callbacks (closed forms and
       # refusals: moved named location, short ephemeris, foreign cache, gray
       # path) and the radiosity reconstruction it depends on. Each is under a
