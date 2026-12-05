@@ -70,11 +70,19 @@ inline double hiddenFractionUniform(double x, double rho) {
     x = std::fabs(x);
     if (x >= 1.0 + rho) return 0.0;
     if (x <= std::fabs(rho - 1.0)) return (rho >= 1.0) ? 1.0 : rho * rho;
-    // Lens of the unit circle and the circle of radius rho at distance x.
-    const double c1 = std::max(-1.0, std::min(1.0, (x*x + 1.0 - rho*rho) / (2.0 * x)));
-    const double c2 = std::max(-1.0, std::min(1.0, (x*x + rho*rho - 1.0) / (2.0 * x * rho)));
-    const double k = (-x + 1.0 + rho) * (x + 1.0 - rho) * (x - 1.0 + rho) * (x + 1.0 + rho);
-    const double area = std::acos(c1) + rho * rho * std::acos(c2) - 0.5 * std::sqrt(std::max(0.0, k));
+    // Lens of the unit circle and the circle of radius rho at distance x, written in the band
+    // coordinate z = x - rho (|z| < 1 here) so that no step subtracts two numbers of size rho^2:
+    //   cos(theta1) = (z (x + rho) + 1) / (2 x)                       (half-angle at the Sun's center)
+    //   theta2      = 2 asin(sqrt((1 - z^2) / (4 x rho)))              (half-angle at the occulter's center)
+    //   k           = (1 - z^2) ((x + rho)^2 - 1)                      (16 x the squared triangle area)
+    // Algebraically identical to the textbook form; in float32 (the GPU mirror) the textbook form loses
+    // ~1e-2 of B at rho ~ 117 (Europa) through acos near 1, this one keeps ~1e-5.
+    const double z = x - rho, s = x + rho;
+    const double omz2 = (1.0 - z) * (1.0 + z);
+    const double c1 = std::max(-1.0, std::min(1.0, (z * s + 1.0) / (2.0 * x)));
+    const double theta2 = 2.0 * std::asin(std::min(1.0, std::sqrt(std::max(0.0, omz2 / (4.0 * x * rho)))));
+    const double k = omz2 * (s * s - 1.0);
+    const double area = std::acos(c1) + rho * rho * theta2 - 0.5 * std::sqrt(std::max(0.0, k));
     return std::max(0.0, std::min(1.0, area / M_PI));
 }
 
@@ -178,6 +186,10 @@ public:
     double rhoLo() const { return rho_lo_; }
     double rhoHi() const { return rho_hi_; }
     size_t outOfRangeCalls() const { return out_of_range_; }
+    // Raw table for a device mirror (occultation_f32.h): n_rho rows of n_u values; empty when uniform.
+    const std::vector<double>& values() const { return table_; }
+    int nU() const { return n_u_; }
+    int nRho() const { return n_rho_; }
 
     double operator()(double x, double rho) const {
         if (uniform_) return hiddenFractionUniform(x, rho);

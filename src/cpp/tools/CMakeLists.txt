@@ -439,6 +439,15 @@ set_target_properties(test_occultation
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
+# float32 mirror of the occultation light curve (the GPU thermal kernel's arithmetic, occultation_f32.h)
+# against the double definition, on the CPU. Header-only under test; no GPU, no SPICE.
+add_executable(test_occultation_f32 test_occultation_f32.cpp)
+target_include_directories(test_occultation_f32 PRIVATE ${CMAKE_SOURCE_DIR}/src/cpp)
+set_target_properties(test_occultation_f32
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
 # Contact times of the occultation geometry vs SPICE gfoclt (ellipsoids) for real lunar and Europa
 # eclipses. Needs SPICE kernels at run time; prints SKIPPED and exits 77 without them.
 add_executable(test_occultation_spice test_occultation_spice.cpp)
