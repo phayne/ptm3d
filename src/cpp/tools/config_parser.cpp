@@ -905,6 +905,8 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                 "solar_disk_chord_fallback_n", config.illumination.solar_disk_chord_fallback_n);
             config.illumination.solar_disk_chord_temporal = getWithDefault(n,
                 "solar_disk_chord_temporal", config.illumination.solar_disk_chord_temporal);
+            config.illumination.resolve_occultations = getWithDefault(n,
+                "resolve_occultations", config.illumination.resolve_occultations);
         }
         
         // Parse Output section
@@ -1705,6 +1707,8 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
         if (config.illumination.solar_disk_chord_temporal != 0.0)
             out << YAML::Key << "solar_disk_chord_temporal" << YAML::Value
                 << config.illumination.solar_disk_chord_temporal;
+        if (config.illumination.resolve_occultations)
+            out << YAML::Key << "resolve_occultations" << YAML::Value << true;
         out << YAML::EndMap;
         
         // Output section

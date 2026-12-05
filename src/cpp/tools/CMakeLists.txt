@@ -439,6 +439,16 @@ set_target_properties(test_occultation
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
+# Contact times of the occultation geometry vs SPICE gfoclt (ellipsoids) for real lunar and Europa
+# eclipses. Needs SPICE kernels at run time; prints SKIPPED and exits 77 without them.
+add_executable(test_occultation_spice test_occultation_spice.cpp)
+target_include_directories(test_occultation_spice PRIVATE ${CMAKE_SOURCE_DIR}/src/cpp ${CSPICE_INCLUDE_DIR})
+target_link_libraries(test_occultation_spice PRIVATE ${CSPICE_LIBRARIES})
+set_target_properties(test_occultation_spice
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
 # lateral-conduction advisor: D*(T) vs the Moon3D paper, agreement with the engine's own
 # conductionLength (hence the libthermal link), and verdicts on synthetic meshes.
 add_executable(test_lateral_advisor

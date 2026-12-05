@@ -690,6 +690,29 @@ public:
     // case a probe treats it as absent, not as a point source at the origin).
     double primaryRadiusKm() const { return has_primary_body_ ? primary_radius_ : 0.0; }
     bool hasEmbreeScene() const { return embree_scene_ != nullptr; }
+
+    // ---- illumination.resolve_occultations (occultation.h) ------------------------------------------
+    // Keep a copy of the illumination normals calculateIlluminationFromMesh() derives (radial flip or
+    // true normals), so an eclipse-free retrace uses exactly the frames' normals. Off by default (no
+    // copy, no change).
+    void setRetainIlluminationNormals(bool on) { retain_illum_normals_ = on; }
+    const std::vector<std::array<double, 3>>& illuminationNormals() const { return illum_normals_; }
+    // The frame's direct solar flux with the primary's occultation switched off, for every face:
+    // the CPU direct-solar dispatcher (the configured solar-disk scheme, terrain, horizon, rise
+    // epsilon), with the primary-occultation tests disabled for the duration of the call. Those tests
+    // are all gated by primary_is_sun_, a runtime flag, so the traced code is the frames' own code.
+    void calculateDirectSolarUnocculted(const std::vector<std::array<double, 3>>& face_centers,
+                                        const std::vector<std::array<double, 3>>& face_normals,
+                                        const std::array<double, 3>& sun_position,
+                                        std::vector<double>& direct_solar_values);
+    // The primary's figure from the loaded SPICE kernels: equatorial and polar radii (bodvrd RADII,
+    // km) and its pole as a unit vector in the target's body-fixed frame at `et` (pxform). False, with
+    // the reason in `why`, when the kernels do not supply them or positions do not come from SPICE.
+    bool primaryFigureFromSpice(double et, double& a_km, double& c_km, std::array<double, 3>& pole,
+                                std::string& why);
+    // True when getSunPosition()/getPrimaryPosition() are SPICE ephemerides (not a precomputed
+    // positions file, not Keplerian), i.e. valid at any epoch between the frames.
+    bool positionsFromSpice() const { return !use_keplerian_ && !precomputed_positions_loaded_; }
     // Open-mesh body-sphere radius R_occ (native units; 0 until the scene is
     // built) and which geometry supplied it: "core" or "ring". Read-only; the
     // regression test test_rocc_core_plus_ring checks both.
@@ -768,6 +791,8 @@ private:
 
     // Primary body; flag to indicate if primary is the Sun
     bool primary_is_sun_ = false;
+    bool retain_illum_normals_ = false;                       // resolve_occultations
+    std::vector<std::array<double, 3>> illum_normals_;        // copy of the frames' illumination normals
     double primary_radius_ = constants::JUPITER_RADIUS;  // Default, updated when body changes
     bool has_primary_body_ = true;  // True for satellites (Europa→Jupiter), false for heliocentric
 

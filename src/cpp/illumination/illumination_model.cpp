@@ -4663,6 +4663,9 @@ bool IlluminationModel::calculateIlluminationFromMesh(
     // progress_prefix << "Computing " << time_steps_ << " time steps: ";
     // thermal::ProgressBar progress_bar(time_steps_, progress_prefix.str(), 50, show_progress_);
     
+    // resolve_occultations: the eclipse-free retrace must use these exact normals.
+    if (retain_illum_normals_) illum_normals_ = corrected_normals;
+
     // Generate time steps and get positions
     for (int t = 0; t < time_steps_; t++) {
         // Calculate ephemeris time
@@ -4973,6 +4976,65 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDisk(
     direct_solar_values.assign(n, 0.0);
     calculateDirectSolarBatchLegacy(face_centers, face_normals, all_faces, sun_position, primary_position,
                                     direct_solar_values, num_samples);
+}
+
+void IlluminationModel::calculateDirectSolarUnocculted(
+    const std::vector<std::array<double, 3>>& face_centers,
+    const std::vector<std::array<double, 3>>& face_normals,
+    const std::array<double, 3>& sun_position,
+    std::vector<double>& direct_solar_values)
+{
+    // Every primary-occultation test in the direct-solar paths (center-ray veto, heavy sampling,
+    // per-sample sphere clip, the chord scheme's eclipse routing) is gated by !primary_is_sun_.
+    // Setting it for the duration of the call disables them and nothing else; the primary position
+    // passed below is then never read. Restored on every exit path.
+    struct Restore {
+        bool& flag; bool saved;
+        ~Restore() { flag = saved; }
+    } restore{primary_is_sun_, primary_is_sun_};
+    primary_is_sun_ = true;
+    const std::array<double, 3> no_primary = {{0.0, 0.0, 0.0}};
+    calculateDirectSolarBatchWithFiniteDisk(face_centers, face_normals, sun_position, no_primary,
+                                            direct_solar_values);
+}
+
+bool IlluminationModel::primaryFigureFromSpice(double et, double& a_km, double& c_km,
+                                               std::array<double, 3>& pole, std::string& why) {
+    if (!has_primary_body_ || primary_is_sun_) { why = "this body has no primary"; return false; }
+    if (!positionsFromSpice()) { why = "positions do not come from SPICE"; return false; }
+    SpiceInt n = 0;
+    SpiceDouble radii[3] = {0.0, 0.0, 0.0};
+    SpiceInt code = 0;
+    SpiceBoolean found = SPICEFALSE;
+    bodn2c_c(primary_body_name_.c_str(), &code, &found);
+    if (failed_c()) { reset_c(); found = SPICEFALSE; }
+    if (!found || !bodfnd_c(code, "RADII")) {
+        why = "no RADII for " + primary_body_name_ + " in the loaded kernels";
+        return false;
+    }
+    bodvrd_c(primary_body_name_.c_str(), "RADII", 3, &n, radii);
+    if (failed_c() || n != 3) {
+        reset_c();
+        why = "bodvrd(" + primary_body_name_ + ", RADII) failed";
+        return false;
+    }
+    SpiceDouble R[3][3];
+    const std::string from = "IAU_" + primary_body_name_;
+    pxform_c(from.c_str(), target_body_frame_.c_str(), et, R);
+    if (failed_c()) {
+        reset_c();
+        why = "pxform(" + from + " -> " + target_body_frame_ + ") failed";
+        return false;
+    }
+    // Spheroid: equatorial radius = mean of the two equatorial axes (Jupiter 71492/71492, Earth
+    // 6378.1366/6378.1366 in pck00010/11), polar radius = the third.
+    a_km = 0.5 * (radii[0] + radii[1]);
+    c_km = radii[2];
+    pole = {{R[0][2], R[1][2], R[2][2]}};   // the primary's +z axis in the target frame
+    const double np = std::sqrt(pole[0]*pole[0] + pole[1]*pole[1] + pole[2]*pole[2]);
+    if (!(np > 0.5)) { why = "degenerate pole from pxform"; return false; }
+    pole = {{pole[0]/np, pole[1]/np, pole[2]/np}};
+    return true;
 }
 
 void IlluminationModel::calculateDirectSolarBatchLegacy(
