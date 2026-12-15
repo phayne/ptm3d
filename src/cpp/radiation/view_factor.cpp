@@ -8,6 +8,7 @@
 #include <iostream>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <atomic>
 #include <iomanip>
@@ -1059,6 +1060,22 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
         double savings_pct = 100.0 * (1.0 - static_cast<double>(actual_entries) / max_possible);
         std::cout << "    Memory savings vs fixed max: " << std::fixed << std::setprecision(1)
                   << savings_pct << "%" << std::endl;
+
+        // The memory budget is a hard ceiling shared by all faces: once it is
+        // reached, every face selected afterwards keeps fewer partners than its
+        // selection asked for, in thread-scheduling order. Such a matrix is
+        // truncated, so it is not used. This is the sparse method's only size
+        // limit; the method is never switched to make a mesh fit.
+        if (actual_entries >= max_total_entries) {
+            std::cerr << "\nFATAL: the sparse view-factor build reached its memory budget ("
+                      << max_total_entries << " entries, half of the memory available when it "
+                         "started, less overhead) on " << n_subset << " faces. Faces selected "
+                         "after that point lost partners, so the matrix is incomplete and is not "
+                         "used.\n  Remedy: run with more free memory, or load a precomputed "
+                         "matrix through radiation.view_factor_file (for large meshes, the offline "
+                         "pipeline of docs/radiation-exchange.md section 4.7)." << std::endl;
+            std::exit(3);
+        }
     }
 
     // Print debug summary after progress bar completes (only in verbose mode)

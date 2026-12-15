@@ -9,6 +9,17 @@
   element size. The sparse builder's structure is now private to its file. No change on x86-64,
   where the merged code was not used; H-matrix matrices that an arm64 build of an earlier version
   completed on rough meshes may be corrupt and should be rebuilt.
+- **Sparse view factors at every mesh size (changes results above 100,000 faces):** the engine
+  no longer switches to the H-matrix for meshes of more than 100,000 faces. A run that builds its
+  view factors gets the sparse matrix, the validated default, unless the configuration sets
+  `radiation.use_hmatrix: true`. A run that solves an H-matrix (built in the engine or loaded from
+  a file) prints a warning that a non-standard radiative-exchange method is in use; the empty
+  stub under a `PTM_HMATRIX_VF_REPLACE` matrix does not. Runs that load a view-factor file, and
+  runs of up to 100,000 faces, are unchanged. A sparse build that reaches its memory cap now
+  stops with an error instead of returning a matrix in which the faces selected last lost
+  partners, and a run that sets `PTM_HMATRIX_VF_REPLACE` without loading a view-factor file
+  stops instead of building a sparse matrix that Gauss-Seidel would solve in place of the
+  replacement. New test: `test_vf_method_default`.
 - **Ice stability from the retention of ice over an age (new default):** with
   `thermal.compute_ice_stability`, `statistics/ice_depth.bin` is now the depth of the ice table
   after an age (default one billion years). Each layer of the column starts with ice; ice is lost
