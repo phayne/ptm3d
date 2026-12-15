@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **H-matrix view-factor build on arm64 (crash fix):** on Apple silicon the in-engine H-matrix
+  build stopped with `Unhandled exception: vector` on rough meshes. Two different structures in
+  the radiation module shared the name `radiation::RayCandidate`, and the linker merged the
+  `std::vector` code generated for them, so one builder's vectors were reallocated with the other's
+  element size. The sparse builder's structure is now private to its file. No change on x86-64,
+  where the merged code was not used; H-matrix matrices that an arm64 build of an earlier version
+  completed on rough meshes may be corrupt and should be rebuilt.
 - **Ice stability from the retention of ice over an age (new default):** with
   `thermal.compute_ice_stability`, `statistics/ice_depth.bin` is now the depth of the ice table
   after an age (default one billion years). Each layer of the column starts with ice; ice is lost

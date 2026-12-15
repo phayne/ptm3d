@@ -117,13 +117,26 @@ static bool hasAVX512() {
 #endif
 }
 
-// Ray candidate for batch visibility testing
+// Ray candidate for batch visibility testing.
+//
+// File-local (anonymous namespace) on purpose. hmatrix_view_factor.cpp defines
+// a DIFFERENT radiation::RayCandidate (72 bytes against these 56). With both at
+// namespace scope the two were one type to the linker -- an ODR violation -- so
+// the out-of-line std::vector<RayCandidate> members the compiler emits in each
+// file were merged into one copy, built for one layout and run on the other.
+// In the arm64 Release build the reallocating push_back path is out of line,
+// the sparse builder's 56-byte copy won, and the H-matrix build crashed
+// ("Unhandled exception: vector") once an ACA row outgrew its 500-entry
+// reservation -- on rough meshes only. Which members are out of line depends
+// on the compiler and target, so the types must not share a name at all.
+namespace {
 struct RayCandidate {
     std::array<double, 3> origin;
     std::array<double, 3> dir;
     float tfar;
     int neighbor_idx;  // Track which neighbor this ray corresponds to
 };
+}  // namespace
 
 // AVX-512 16-wide ray packet visibility test
 static void batchedVisibilityTest16(
