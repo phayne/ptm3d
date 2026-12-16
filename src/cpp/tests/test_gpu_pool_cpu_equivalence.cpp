@@ -1,0 +1,266 @@
+// Multi-device thermal pool equivalence gate (PTM-1060), on the OpenCL CPU device ONLY.
+//
+// The GPU thermal driver splits a mesh into batches and hands them round-robin to a pool of per-device
+// solvers (ThermalGPUDevicePool); a device's solver is reused for its next batch, narrowed to the batch
+// with setActiveFaceCount. The single-device path instead makes a fresh solver per batch. Both must give
+// the SAME answer, bit for bit, for any device count, for the float32 column and the compensated column
+// (thermal.gpu_column_precision: compensated, PTM-1058), including an uneven last batch.
+//
+// This gate runs that dispatch on the OpenCL CPU device, listed N times (one context per "device", as the
+// pool makes one per GPU), so it needs no GPU and never selects one: GPU device ids are not even requested.
+// For N = 1..8 and three face counts (one an exact multiple of the batch, two with a remainder) it checks:
+//   1. every face is written exactly once by the pool (a write counter, not a re-derivation of the split);
+//   2. the surface frames and the final column (T, and T_lo when compensated) equal the serial path's
+//      byte for byte;
+//   3. the self-chunked dispatch is inert: a session split into 7-step sub-dispatches equals the unsplit one.
+// It does NOT test GPU hardware or the GPU driver. PTM-1060 is the example: a fill call that zeroes correctly
+// on the CPU device and leaves garbage on the GPU made a two-die GPU run wrong while this gate passed. A pass
+// here says the host partitioning and the kernel are deterministic and device-count invariant, nothing about
+// the dies; the device-count equivalence on GPU hardware is checked by the GPU validation arms
+// (docs/dev/validation-baselines.md).
+//
+// Exit 0 = PASS, 1 = FAIL, 77 = SKIPPED (no OpenCL CPU device, or a non-OpenCL GPU build; printed loudly).
+#ifndef PTM_GPU_OPENCL
+#include <cstdio>
+int main() {
+    std::printf("SKIPPED (exit 77): this build has no OpenCL backend; the multi-device thermal pool equivalence "
+                "gate did NOT run.\n");
+    return 77;
+}
+#else
+#include "gpu/opencl_config.h"
+#include "gpu/thermal_gpu_pool.h"
+#include "gpu/thermal_opencl.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <future>
+#include <string>
+#include <vector>
+
+using gpu::opencl::OpenCLDeviceInfo;
+using gpu::opencl::ThermalOpenCLSolver;
+
+namespace {
+
+bool cpuDevice(OpenCLDeviceInfo& d) {
+    cl_uint np = 0;
+    if (clGetPlatformIDs(0, nullptr, &np) != CL_SUCCESS || np == 0) return false;
+    std::vector<cl_platform_id> ps(np);
+    clGetPlatformIDs(np, ps.data(), nullptr);
+    for (auto p : ps) {
+        cl_uint nd = 0;
+        if (clGetDeviceIDs(p, CL_DEVICE_TYPE_CPU, 0, nullptr, &nd) != CL_SUCCESS || nd == 0) continue;
+        std::vector<cl_device_id> ds(nd);
+        clGetDeviceIDs(p, CL_DEVICE_TYPE_CPU, nd, ds.data(), nullptr);
+        d.device_id = ds[0];
+        d.platform_id = p;
+        char buf[256] = {0};
+        clGetDeviceInfo(ds[0], CL_DEVICE_NAME, sizeof(buf) - 1, buf, nullptr);
+        d.name = buf;
+        clGetDeviceInfo(ds[0], CL_DEVICE_TYPE, sizeof(d.type), &d.type, nullptr);
+        clGetDeviceInfo(ds[0], CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(d.global_mem_size), &d.global_mem_size, nullptr);
+        d.available = true;
+        return (d.type & CL_DEVICE_TYPE_CPU) && !(d.type & CL_DEVICE_TYPE_GPU);
+    }
+    return false;
+}
+
+// A small lunar-like problem: graded regolith, a diurnal cycle with per-face amplitude and phase, every
+// seventh face permanently dark (the geothermal floor binds there), two-phase solve as in the driver.
+struct Problem {
+    size_t nf = 0, nl = 0;
+    int eq_steps = 24, out_steps = 60;
+    float eq_dt = 106310.1f, out_dt = 42524.0f;
+    std::vector<float> z, rho, kc, T0, flux;   // [l*nf+f], flux [t*nf+f]
+};
+
+Problem makeProblem(size_t nf) {
+    Problem P;
+    P.nf = nf;
+    P.z.push_back(0.0f);
+    double dz = 3.308e-3, zz = 0.0;
+    while (P.z.size() < 23) { zz += dz; P.z.push_back(static_cast<float>(zz)); dz *= 1.30; }
+    P.nl = P.z.size();
+    P.rho.resize(P.nl * nf); P.kc.resize(P.nl * nf); P.T0.resize(P.nl * nf);
+    const int nt = P.eq_steps + P.out_steps;
+    P.flux.resize(static_cast<size_t>(nt) * nf);
+    for (size_t f = 0; f < nf; ++f) {
+        const double amp = (f % 7 == 0) ? 0.0 : 120.0 + 200.0 * static_cast<double>((f * 2654435761u) % 1000) / 1000.0;
+        const double ph = 2.0 * M_PI * static_cast<double>((f * 40503u) % 997) / 997.0;
+        const double Tm = std::pow((0.5 * amp + 0.016) / (0.95 * 5.670374419e-8), 0.25);
+        for (size_t l = 0; l < P.nl; ++l) {
+            const double e = std::exp(-P.z[l] / 0.06);
+            P.rho[l * nf + f] = static_cast<float>(1800.0 + (1100.0 - 1800.0) * e);
+            P.kc[l * nf + f] = static_cast<float>(3.4e-3 + (7.4e-4 - 3.4e-3) * e);
+            P.T0[l * nf + f] = static_cast<float>(std::max(25.0, Tm * 0.75 + 5.0 * P.z[l]));
+        }
+        for (int t = 0; t < nt; ++t) {
+            const double tt = (t < P.eq_steps) ? t * P.eq_dt
+                                               : P.eq_steps * P.eq_dt + (t - P.eq_steps) * P.out_dt;
+            const double c = std::cos(2.0 * M_PI * tt / 2551442.8 + ph);
+            P.flux[static_cast<size_t>(t) * nf + f] = static_cast<float>(c > 0 ? amp * c : 0.0);
+        }
+    }
+    return P;
+}
+
+std::vector<float> slice(const std::vector<float>& a, size_t nf, size_t nl, size_t s, size_t n) {
+    std::vector<float> o(n * nl);
+    for (size_t l = 0; l < nl; ++l)
+        for (size_t f = 0; f < n; ++f) o[l * n + f] = a[l * nf + s + f];
+    return o;
+}
+
+struct Result {
+    std::vector<float> out, T, T_lo;
+    std::vector<int> writes;   // per face: how many batches wrote it
+};
+
+Result alloc(const Problem& P) {
+    Result R;
+    R.out.assign(static_cast<size_t>(P.out_steps) * P.nf, NAN);
+    R.T.assign(P.nl * P.nf, NAN);
+    R.T_lo.assign(P.nl * P.nf, NAN);
+    R.writes.assign(P.nf, 0);
+    return R;
+}
+
+// One batch, in the driver's order (run_batch_on_solver, two-phase branch).
+bool runBatch(ThermalOpenCLSolver& s, const Problem& P, size_t start, size_t n, Result& R, bool comp) {
+    const size_t nf = P.nf, nl = P.nl;
+    std::vector<float> em(n, 0.95f), Td(n, 250.0f), Qb(n, 0.016f);
+    s.uploadMeshData(P.z, slice(P.rho, nf, nl, start, n), slice(P.kc, nf, nl, start, n), em, Td, Qb);
+    s.setMaterialParams(-3.6125f, {2.7431f, 2.3616e-3f, -1.2340e-5f, 8.9093e-9f},
+                        2.7f / (350.0f * 350.0f * 350.0f), 5.670374419e-8f, 0);
+    s.uploadInitialTemperature(slice(P.T0, nf, nl, start, n));
+    std::vector<float> feq(static_cast<size_t>(P.eq_steps) * n), fout(static_cast<size_t>(P.out_steps) * n);
+    for (int t = 0; t < P.eq_steps; ++t)
+        for (size_t f = 0; f < n; ++f) feq[t * n + f] = P.flux[static_cast<size_t>(t) * nf + start + f];
+    for (int t = 0; t < P.out_steps; ++t)
+        for (size_t f = 0; f < n; ++f) fout[t * n + f] = P.flux[static_cast<size_t>(P.eq_steps + t) * nf + start + f];
+    const std::vector<float> fnext(fout.begin(), fout.begin() + static_cast<std::ptrdiff_t>(n));
+    std::vector<float> discard, out;
+    s.solvePersistentMultipleCycles(feq, discard, P.eq_steps, P.eq_dt, 0, nullptr, 0, -1, nullptr, nullptr,
+                                    nullptr, &fnext);
+    if (!s.lastSolveOk()) return false;
+    s.solvePersistentMultipleCycles(fout, out, P.out_steps, P.out_dt, 0);
+    if (!s.lastSolveOk()) return false;
+    std::vector<float> Tall, Tlo;
+    s.downloadAllTemps(Tall);
+    if (comp) s.downloadAllTempsLo(Tlo);
+    const size_t act = s.activeFaceCount();
+    if (act != n || Tall.size() != act * nl || (comp && Tlo.size() != act * nl)) {
+        std::fprintf(stderr, "  batch at %zu: active %zu != batch %zu or download size wrong\n", start, act, n);
+        return false;
+    }
+    for (int t = 0; t < P.out_steps; ++t)
+        for (size_t f = 0; f < n; ++f) R.out[static_cast<size_t>(t) * nf + start + f] = out[t * n + f];
+    for (size_t l = 0; l < nl; ++l)
+        for (size_t f = 0; f < n; ++f) {
+            R.T[l * nf + start + f] = Tall[l * act + f];
+            R.T_lo[l * nf + start + f] = comp ? Tlo[l * act + f] : 0.0f;
+        }
+    for (size_t f = 0; f < n; ++f) ++R.writes[start + f];   // batches never overlap, so no race on a face
+    return true;
+}
+
+bool sameBits(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+int g_fail = 0;
+void check(bool ok, const std::string& what) {
+    std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
+    if (!ok) ++g_fail;
+}
+
+Result serial(const OpenCLDeviceInfo& dev, const Problem& P, size_t batch, bool comp) {
+    gpu::opencl::ThermalOpenCLConfig sc;
+    sc.work_group_size = 1;   // the CPU device's per-kernel work-group limit; work items are independent
+    Result R = alloc(P);
+    for (size_t s = 0; s < P.nf; s += batch) {
+        const size_t n = std::min(batch, P.nf - s);
+        ThermalOpenCLSolver solver(n, P.nl, sc);
+        if (!solver.initialize(dev) || !runBatch(solver, P, s, n, R, comp)) {
+            check(false, "serial reference batch at face " + std::to_string(s));
+            break;
+        }
+    }
+    return R;
+}
+
+}  // namespace
+
+int main() {
+    OpenCLDeviceInfo dev;
+    if (!cpuDevice(dev)) {
+        std::printf("SKIPPED (exit 77): no OpenCL CPU device on this host; the multi-device pool equivalence gate "
+                    "did NOT run.\n");
+        return 77;
+    }
+    std::printf("test_gpu_pool_cpu_equivalence: OpenCL CPU device '%s' (type CPU; no GPU is selected)\n",
+                dev.name.c_str());
+    const size_t batch = 1000;
+    gpu::opencl::ThermalOpenCLConfig sc;
+    sc.work_group_size = 1;
+    for (const bool comp : {false, true}) {
+        gpu::opencl::setColumnCompensated(comp);   // read when a solver builds its program
+        for (const size_t nf : {size_t{3000}, size_t{3001}, size_t{4801}}) {
+            const Problem P = makeProblem(nf);
+            const size_t nb = (nf + batch - 1) / batch;
+            std::printf("%s column, %zu faces, batch %zu (%zu batches, last %zu):\n", comp ? "compensated" : "float32",
+                        nf, batch, nb, nf - (nb - 1) * batch);
+            const Result ref = serial(dev, P, batch, comp);
+            if (nf == 3001) {
+                // 3. Self-chunking is inert: the same serial run with every session cut into <= 7-step
+                // sub-dispatches (the default starts at 50 and grows with measured cost).
+                const char* pin = std::getenv("PTM_MAX_TIMESTEPS_PER_DISPATCH");
+                if (pin && *pin) {
+                    std::printf("  [SKIP] split-inertness check: PTM_MAX_TIMESTEPS_PER_DISPATCH=%s pins the ceiling, "
+                                "so the 7-step override cannot apply. Unset it to run this check.\n", pin);
+                    ++g_fail;   // a gate that cannot run is not a pass
+                } else {
+                    gpu::opencl::setDispatchCeilingOverride(7);
+                    const Result split = serial(dev, P, batch, comp);
+                    gpu::opencl::setDispatchCeilingOverride(0);   // back to the profile / default ceiling
+                    check(sameBits(split.out, ref.out) && sameBits(split.T, ref.T) && sameBits(split.T_lo, ref.T_lo),
+                          "7-step sub-dispatches byte-identical to the default split");
+                }
+            }
+            for (int nd = 1; nd <= 8; ++nd) {
+                gpu::opencl::ThermalGPUPoolConfig pc;
+                pc.devices.assign(static_cast<size_t>(nd), dev);
+                pc.max_n_faces = batch;
+                pc.n_layers = P.nl;
+                pc.solver_config = sc;
+                Result r = alloc(P);
+                bool ran = true;
+                {
+                    gpu::opencl::ThermalGPUDevicePool pool(pc);
+                    std::vector<std::future<bool>> fut;
+                    for (size_t s = 0; s < nf; s += batch) {
+                        const size_t n = std::min(batch, nf - s);
+                        fut.push_back(pool.submit(n, [&P, &r, s, n, comp](ThermalOpenCLSolver& so, size_t) {
+                            return runBatch(so, P, s, n, r, comp);
+                        }));
+                    }
+                    for (auto& f : fut) ran = f.get() && ran;
+                }
+                size_t not_once = 0;
+                for (int w : r.writes) not_once += (w != 1);
+                const std::string tag = "N=" + std::to_string(nd) + ": ";
+                check(ran, tag + "every batch ran");
+                check(not_once == 0, tag + "each face written exactly once (" + std::to_string(not_once) +
+                                         " faces written 0 or >1 times)");
+                check(sameBits(r.out, ref.out) && sameBits(r.T, ref.T) && sameBits(r.T_lo, ref.T_lo),
+                      tag + "frames, T and T_lo byte-identical to the serial path");
+            }
+        }
+    }
+    std::printf("%s (%d failed check(s))\n", g_fail ? "FAIL" : "PASS", g_fail);
+    return g_fail ? 1 : 0;
+}
+#endif  // PTM_GPU_OPENCL

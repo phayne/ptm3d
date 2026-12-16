@@ -729,6 +729,28 @@ set_target_properties(test_thermal_wave_depth
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
+# PTM-1058 gate: float32 stagnation of the GPU thermal column and the
+# compensated column. Compiles the GPU kernel's OWN source
+# (src/cpp/gpu/thermal_kernels.cl, held equal to the embedded string by
+# scripts/sync_cl_from_embedded.py --check) as C++ on the CPU, so it needs no
+# OpenCL and no GPU and runs in any build configuration. IEEE arithmetic, one
+# rounding per operation: the project-wide -ffast-math would let the host
+# compiler reassociate the very sums under test, so it is switched off here.
+add_executable(test_gpu_column_compensation test_gpu_column_compensation.cpp)
+target_link_libraries(test_gpu_column_compensation
+    PRIVATE
+    thermal
+    ice_table
+    ${OpenMP_CXX_LIBRARIES}
+)
+target_compile_options(test_gpu_column_compensation PRIVATE -fno-fast-math -ffp-contract=off)
+set_target_properties(test_gpu_column_compensation
+    PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
 # Depth-map PLAN gate. thermal/depth_map_plan.h is pure (no mesh, no solver, no
 # I/O), so its refusal surface and its interpolation arithmetic can be gated
 # without a run -- which is the point: every refusal gets its own arm, because a

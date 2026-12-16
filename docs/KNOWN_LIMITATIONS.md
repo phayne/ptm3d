@@ -49,6 +49,25 @@ recommend reading it before a long simulation. Problems that have been corrected
    solution to within 0.1 K on nearly every face, and to about 1 K on a few strongly heated
    faces. Use one solver for all runs in a comparison.
 
+   **Deep layers of the single-precision GPU column lose slow change (all releases with the GPU
+   thermal solver, through v1.2.0).** At depth the change of a node per substep is smaller than
+   half a float32 unit in the last place of its temperature, so the column's slow relaxation after
+   spin-up, or a seasonal trend, is rounded away or kept only in part. Affected: every GPU thermal
+   run with a deep column (below about 0.5 m) over a multi-year history, including chunked
+   histories, and every product that uses the deep column: deep temperatures, ice tables below about
+   0.3 m, and year-to-year drift. The surface and the top decimeters are not affected in a short
+   window. On the shipped 80° N synthetic crater with a 2.51 m column, a 6-hour step, one lunation
+   of spin-up and three years of history, the single-precision GPU column was too cold against the
+   double-precision CPU column by a median of 0.17 K at 0.49 m and 0.26 K at 1.0 m (at most
+   0.55 K), and ice tables between 1.0 and 1.75 m were 6.4 cm too shallow (median; up to 10.7 cm).
+   The year-to-year deep drift was underestimated: 61% of the true change at 1.0 m, none below
+   1.6 m. The bias grows with the length of the history and with how far the deep column is from
+   equilibrium. The compensated column, the default from this release, removes it (it agreed with the
+   CPU to 0.003 K at 1.0 m and to 0.12 cm in table depth); `float32` keeps it, or use the CPU solver
+   ([thermal-model.md §6.5](thermal-model.md#65-gpu-column-precision)). GPU runs with a
+   single-precision column reaching 0.5 m print a `PTM-1058 ADVISORY` line with the slowest rate
+   the column can follow.
+
 6. **No temperature below the geothermal floor.** Every layer is bounded below by
    T = (Q_b/εσ)^(1/4), which is 24.04 K on the Moon at the default Q_b = 0.018 W/m² (25.28 K at
    0.022 W/m²). A temperature at this value is the bound and not a solution of the heat
@@ -231,6 +250,12 @@ recommend reading it before a long simulation. Problems that have been corrected
 - Of the GPU versions, only OpenCL on macOS with AMD GPUs has been tested. The HIP and CUDA
   versions are untested. Long GPU runs on macOS with AMD hardware can hang the machine. The
   precautions are described in [dev/gpu-wedge-guardrails.md](dev/gpu-wedge-guardrails.md).
+- On the AMD Radeon PRO W6800X under Apple OpenCL 1.2, `clEnqueueFillBuffer` reports success and
+  leaves the buffer holding garbage. The engine never calls it (a CI check refuses any OpenCL fill
+  call), and at GPU initialization it checks on every device that its own way of zeroing a buffer
+  zeroes it, and stops with an error if not. No released version was affected. The other driver
+  behaviors the code works around are listed in
+  [dev/gpu-wedge-guardrails.md §2c](dev/gpu-wedge-guardrails.md).
 - On Windows, use WSL2 and the Linux instructions.
 
 ## Advisories for results from earlier versions

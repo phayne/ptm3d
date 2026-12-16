@@ -675,6 +675,31 @@ Without them, the flip's own intended change (measured at the time: 6 of 22
 files, 33 of 509,337 faces, at most 2.5e-5 K) is indistinguishable from a
 regression.
 
+### The compensated GPU column, a later default
+
+Every bank named in this document was cut with a single-precision (float32) GPU column. Since
+`thermal.gpu_column_precision` defaults to `compensated` (PTM-1058), the arms that run the GPU
+thermal solver run a different column state from their bank:
+
+| Arms | Against a bank cut before the change |
+|---|---|
+| `moon_crater80N_gputhermal_n{1,2,4}` (and the site-local `moon509k_gputhermal_n{2,4}`) | differ: 7 of 32 files, at most 1.2e-3 K (`temperature_min`) and 4.9e-4 K in the mean, measured on the crater arm |
+| `moon_crater80N_radgpu_n{1,2,4}`, `moon_crater80N_radgpu_gray_n{1,4}` | unchanged (CPU thermal; byte-identical with the option on) |
+| the seven CPU arms | unchanged (the CPU column is float64; byte-identical with the option on) |
+
+The kill switch is the command-line override `--gpu-column-precision float32`, which leaves the
+reference configs untouched. A float32 column was byte-identical to the parent on all eight GPU
+arms and all seven CPU arms (measured with float32 as the default, the same code path):
+
+```
+python3 scripts/ptm_validate_baseline.py verify --rerun ... \
+    --engine-arg=--gpu-column-precision --engine-arg=float32
+```
+
+With the compensated column the device-count standard holds as before: `gputhermal` N=1, N=2
+and N=4 are byte-identical (32/32), with the legacy and the midpoint step, and so is a deep
+three-year column on one, two and four GPUs (83/83). The next bank should be cut with the default in.
+
 ### Other things that invalidate a comparison
 
 - Rebuilding between arms. Build once and run both arms with that binary, or

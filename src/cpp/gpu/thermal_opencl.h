@@ -136,6 +136,16 @@ public:
      */
     void uploadAllTemps(const std::vector<float>& T_all);
 
+    // PTM-1058, compensated column only (columnCompensated()). The state is
+    // T + T_lo. uploadInitialTemperature() and uploadAllTemps() ZERO T_lo: a
+    // host-supplied float32 column is an exact state with no residual. To
+    // restore a compensated state (a warm start from a state file that carries
+    // one), call uploadAllTempsLo() AFTER uploadAllTemps(). Same layout and size
+    // rules as the T pair. Both throw if the column is not compensated, so a
+    // residual can never be dropped or invented silently.
+    void downloadAllTempsLo(std::vector<float>& T_lo_all);
+    void uploadAllTempsLo(const std::vector<float>& T_lo_all);
+
     /**
      * @brief Wait for all operations to complete
      */
@@ -322,6 +332,12 @@ public:
 private:
     // Create OpenCL buffers
     void createBuffers();
+    // PTM-1058: zero T_lo after a host upload of T (no-op on the float32 column).
+    void zeroTLo();
+    // PTM-1058: run compensationProbeKernel (the kernel's own comp_add, built
+    // with the production options) and return false, with a FATAL message, if
+    // the compensation did not survive the device compiler.
+    bool compensationSelfTest(cl_device_id device);
     // Reduce the per-face surface-BC certificate into max_surf_resid_K_.
     void reduceSurfaceBCResidual(cl_command_queue queue);
     // Read the per-face watchdog-cap flag and report the faces it shortened
@@ -356,6 +372,7 @@ private:
 
     // Device buffers
     cl_mem buf_T_ = nullptr;           // Temperature [n_faces * n_layers]
+    cl_mem buf_T_lo_ = nullptr;        // PTM-1058: low part of T (compensated column only)
     cl_mem buf_k_ = nullptr;           // Conductivity
     cl_mem buf_cp_ = nullptr;          // Heat capacity
     cl_mem buf_kappa_ = nullptr;       // Diffusivity
@@ -438,6 +455,18 @@ bool fluxInterpolation();
  */
 void setColumnStepMidpoint(int passes, double planet_day_s);
 int columnStepMidpointPasses();
+
+/**
+ * @brief PTM-1058 (thermal.gpu_column_precision: compensated): hold the
+ * persistent kernel's column state as two float32 (T + T_lo) and integrate it in
+ * increment form, so per-substep changes below half a float32 ulp of the
+ * temperature are kept instead of rounded away (deep-column stagnation). Applies
+ * to the legacy AND the midpoint program (-DPTM_COLUMN_COMPENSATED). false (the
+ * default) builds the programs exactly as before. Must be called before any
+ * ThermalOpenCLSolver is initialized.
+ */
+void setColumnCompensated(bool on);
+bool columnCompensated();
 
 /**
  * @brief PTM-846 GPU midpoint substep count for an output interval dt_out on a

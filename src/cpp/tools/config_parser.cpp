@@ -808,6 +808,8 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             config.thermal.seed_window            = getWithDefault(thermal, "seed_window",            config.thermal.seed_window);
             config.thermal.eq_indirect_subcycle   = getWithDefault(thermal, "eq_indirect_subcycle",   config.thermal.eq_indirect_subcycle);
             config.thermal.gpu_flux_forcing       = getWithDefault(thermal, "gpu_flux_forcing",       config.thermal.gpu_flux_forcing);
+            config.thermal.gpu_column_precision   = getWithDefault(thermal, "gpu_column_precision",   config.thermal.gpu_column_precision);
+            if (thermal["gpu_column_precision"]) config.thermal.gpu_column_precision_explicit = true;
             config.thermal.gpu_rethermal          = getWithDefault(thermal, "gpu_rethermal",          config.thermal.gpu_rethermal);
             if (thermal["seed_window"]) config.thermal.seed_window_source = "config";
             config.thermal.seed_seasonal          = getWithDefault(thermal, "seed_seasonal",          config.thermal.seed_seasonal);
@@ -1541,6 +1543,9 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
             out << YAML::Key << "seed_seasonal_window_days" << YAML::Value << config.thermal.seed_seasonal_window_days;
         out << YAML::Key << "eq_indirect_subcycle" << YAML::Value << config.thermal.eq_indirect_subcycle;
         out << YAML::Key << "gpu_flux_forcing" << YAML::Value << config.thermal.gpu_flux_forcing;
+        // Always written: the default changed (PTM-1058), so a saved config says which column
+        // it asks for. (A run's own record is the gpu_column_precision line of provenance.txt.)
+        out << YAML::Key << "gpu_column_precision" << YAML::Value << config.thermal.gpu_column_precision;
         out << YAML::Key << "gpu_rethermal" << YAML::Value << config.thermal.gpu_rethermal;
         // written only when enabled, so a default run's config_used.yaml is unchanged.
         if (config.thermal.rethermal_all_faces)
@@ -2177,6 +2182,12 @@ bool ConfigParser::validate(const SimulationConfig& config) {
         if (config.thermal.gpu_flux_forcing != "interpolate" && config.thermal.gpu_flux_forcing != "hold") {
             std::cerr << "Error: thermal.gpu_flux_forcing must be 'interpolate' or 'hold'; got '"
                       << config.thermal.gpu_flux_forcing << "'" << std::endl;
+            valid = false;
+        }
+        if (config.thermal.gpu_column_precision != "float32" &&
+            config.thermal.gpu_column_precision != "compensated") {
+            std::cerr << "Error: thermal.gpu_column_precision must be 'float32' or 'compensated'; got '"
+                      << config.thermal.gpu_column_precision << "'" << std::endl;
             valid = false;
         }
         if (config.thermal.seed_window != "auto" && config.thermal.seed_window != "eq_span"

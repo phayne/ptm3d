@@ -386,6 +386,51 @@ inline float midpoint_frame_surface(float Q, float T0_stored, float T1,
 }
 #endif
 
+#ifdef PTM_COLUMN_COMPENSATED
+// --------------------------------------------------------------------------
+// PTM-1058 (thermal.gpu_column_precision: compensated). FLOAT32 STAGNATION.
+// The column state is float32 and every substep adds an increment to it. Deep
+// in the column that increment is a few 1e-6 K, below half the float32 spacing
+// of a 100-250 K temperature (ulp/2 = 3.8e-6 K at 64-128 K, 7.6e-6 K at
+// 128-256 K), so the add rounds it away: the node freezes, or (increments of
+// about one ulp) keeps a biased fraction of the change. The compensated program
+// holds each interior node as T_local + T_lo (two float32, the pair carrying
+// about 48 bits), forms the Crank-Nicolson right-hand side from neighbor
+// DIFFERENCES of both parts, solves for the INCREMENT and adds it with
+// comp_add. The scheme is the legacy (or midpoint) scheme exactly; only the
+// rounding of the state changes. The surface node is re-solved every substep
+// and carries no compensation.
+//
+// comp_add: (*hi, *lo) <- (*hi, *lo) + inc, Fast2Sum (Dekker 1971): exact when
+// |*hi| >= |inc + *lo|, which holds for a temperature (> T_geo, ~24 K) and its
+// per-substep change. The program is built with -cl-fast-relaxed-math, which
+// PERMITS reassociation; a compiler that folded y - (t - hi) to 0 would turn
+// this back into a plain float32 sum without a sound. compensationProbeKernel
+// below runs the SAME function at program build, and the host refuses to run
+// if the compensation did not survive (thermal_opencl.cpp, buildKernels).
+inline void comp_add(float* hi, float* lo, float inc) {
+    const float y = inc + *lo;
+    const float t = *hi + y;
+    *lo = y - (t - *hi);
+    *hi = t;
+}
+
+// Build-time self-test of comp_add on this device, with this program's
+// options. out[0..1] = (hi, lo) after n adds of inc to 150 K; out[2] = the
+// plain float32 sum. The host checks hi + lo against the exact sum.
+__kernel void compensationProbeKernel(__global float* out, int n, float inc) {
+    if (get_global_id(0) != 0) return;
+    float hi = 150.0f, lo = 0.0f, plain = 150.0f;
+    for (int i = 0; i < n; ++i) {
+        comp_add(&hi, &lo, inc);
+        plain = plain + inc;
+    }
+    out[0] = hi;
+    out[1] = lo;
+    out[2] = plain;
+}
+#endif
+
 __kernel void persistentThermalKernel(
     __global float* T_global,
     __global float* k_global,
@@ -493,7 +538,15 @@ __kernel void persistentThermalKernel(
     // substep count per output interval, n_sub = max(8, ceil(dt_out/(P/1024))),
     // the CPU's rule, computed once on the host in double.
     int midpoint_passes,
-    int midpoint_n_sub)
+    int midpoint_n_sub
+#ifdef PTM_COLUMN_COMPENSATED
+    // PTM-1058 (compensated program only; arg 45): the low float32 part of the
+    // column state, same layout as T_global. Read at entry, written at exit, so
+    // it persists across sub-dispatches, cycles and calls exactly as T_global
+    // does. A zero T_lo is an exactly representable state (no compensation).
+    , __global float* T_lo_global
+#endif
+    )
 {
     int face = get_global_id(0);
     if (face >= n_faces) return;
@@ -512,6 +565,10 @@ __kernel void persistentThermalKernel(
 #ifdef PTM_COLUMN_MIDPOINT
     float Tn[MAX_LAYERS];   // PTM-846: start-of-step column (private, +MAX_LAYERS floats)
 #endif
+#ifdef PTM_COLUMN_COMPENSATED
+    float T_lo[MAX_LAYERS];  // PTM-1058: low part of the state (T = T_local + T_lo)
+    float dT[MAX_LAYERS];    // PTM-1058: the solved per-substep increment
+#endif
 
     // Load initial state
     for (int i = 0; i < n_layers; ++i) {
@@ -519,6 +576,9 @@ __kernel void persistentThermalKernel(
         T_local[i] = T_global[idx];
         kc_local[i] = kc[idx];
         rho_local[i] = rho[idx];
+#ifdef PTM_COLUMN_COMPENSATED
+        T_lo[i] = T_lo_global[idx];
+#endif
     }
 
     float eps = emissivity[face];
@@ -786,6 +846,82 @@ __kernel void persistentThermalKernel(
                     const float beta_s = (k0 / dz0) / (k0 / dz0 + 4.0f * eps * sigma * T03);
                     T_local[0] = T0L;
 
+#ifdef PTM_COLUMN_COMPENSATED
+                    // PTM-1058: the same rows in INCREMENT form. a, b, c are the
+                    // legacy coefficients; d is d - b T^n - a T^n_{i-1} - c T^n_{i+1}
+                    // (an exact rearrangement), built from neighbor differences
+                    // of the compensated T^n (Tn + T_lo), and the solve returns
+                    // the increment dT. Row 1 with the patch:
+                    //   d1 = ir alpha (T0L - T1) + ir beta (T2 - T1) - 2 a0 beta (T1 - T1L).
+                    // The bottom node is held at T^n_{N-1} through the solve
+                    // (zero increment), as the legacy fold holds it.
+                    {
+                        float dz_minus = z[1] - z[0];
+                        float dz_plus = z[2] - z[1];
+                        float dz_avg = 0.5f * (dz_minus + dz_plus);
+                        float g1 = 1.0f / (dz_minus * dz_avg);
+                        float g2 = 1.0f / (dz_plus * dz_avg);
+                        float alpha = g1 * k_local[0];
+                        float beta = g2 * k_local[1];
+                        float inv_rhocp = dt / (rho_local[1] * cp_local[1]);
+                        a[1] = 0.0f;
+                        b[1] = 1.0f + 0.5f * inv_rhocp * (alpha + beta);
+                        c_coef[1] = -0.5f * inv_rhocp * beta;
+                        const float a0 = -0.5f * inv_rhocp * alpha;
+                        b[1] += a0 * beta_s;
+                        const float d01 = (T0L - Tn[1]) - T_lo[1];
+                        const float d21 = (Tn[2] - Tn[1]) + (T_lo[2] - T_lo[1]);
+                        const float d1L = (Tn[1] - T1L) + T_lo[1];
+                        d[1] = inv_rhocp * (alpha * d01 + beta * d21) - 2.0f * a0 * beta_s * d1L;
+                    }
+                    for (int i = 2; i < n_layers - 1; ++i) {
+                        float dz_minus = z[i] - z[i - 1];
+                        float dz_plus = z[i + 1] - z[i];
+                        float dz_avg = 0.5f * (dz_minus + dz_plus);
+                        float g1 = 1.0f / (dz_minus * dz_avg);
+                        float g2 = 1.0f / (dz_plus * dz_avg);
+                        float alpha = g1 * k_local[i - 1];
+                        float beta = g2 * k_local[i];
+                        float inv_rhocp = dt / (rho_local[i] * cp_local[i]);
+                        a[i] = -0.5f * inv_rhocp * alpha;
+                        b[i] = 1.0f + 0.5f * inv_rhocp * (alpha + beta);
+                        c_coef[i] = -0.5f * inv_rhocp * beta;
+                        const float dm = (Tn[i - 1] - Tn[i]) + (T_lo[i - 1] - T_lo[i]);
+                        const float dp = (Tn[i + 1] - Tn[i]) + (T_lo[i + 1] - T_lo[i]);
+                        d[i] = inv_rhocp * (alpha * dm + beta * dp);
+                    }
+                    c_coef[n_layers - 2] = 0.0f;   // bottom held: nothing to fold
+                    for (int i = 2; i < n_layers - 1; ++i) {
+                        float m = a[i] / b[i - 1];
+                        b[i] = b[i] - m * c_coef[i - 1];
+                        d[i] = d[i] - m * d[i - 1];
+                    }
+                    {
+                        int last_int = n_layers - 2;
+                        dT[last_int] = d[last_int] / b[last_int];
+                        for (int i = last_int - 1; i >= 1; --i) {
+                            dT[i] = (d[i] - c_coef[i] * dT[i + 1]) / b[i];
+                        }
+                    }
+                    const float q_bottom = Q_bottom * dz_bottom / k_local[nb - 1];
+                    if (pass == midpoint_passes) {
+                        // The step's result: compensated T^n + dT, and the bottom
+                        // BC from the new T_{N-2} with its rounding kept in T_lo.
+                        for (int i = 1; i < n_layers - 1; ++i) {
+                            T_local[i] = Tn[i];
+                            comp_add(&T_local[i], &T_lo[i], dT[i]);
+                        }
+                        T_local[nb] = T_local[nb - 1];
+                        T_lo[nb] = T_lo[nb - 1];
+                        comp_add(&T_local[nb], &T_lo[nb], q_bottom);
+                    } else {
+                        // An intermediate pass only sets the next linearization
+                        // point; plain float32 is ample for that.
+                        for (int i = 1; i < n_layers - 1; ++i) T_local[i] = Tn[i] + dT[i];
+                        T_local[nb] = T_local[nb - 1] + q_bottom;
+                    }
+                    T_local[0] = T0L + beta_s * (0.5f * (Tn[1] + T_local[1]) - T1L);
+#else
                     // Rows on T^n, surface held at T0L in both halves (the legacy
                     // row expressions), then the row-1 patch that turns T0L into
                     // T0_eff: b1 += a0 beta, d1 += -a0 beta (T1^n - 2 T1L).
@@ -850,19 +986,34 @@ __kernel void persistentThermalKernel(
                     // Stored layer 0: the effective midpoint surface the column
                     // was coupled to.
                     T_local[0] = T0L + beta_s * (0.5f * (Tn[1] + T_local[1]) - T1L);
+#endif  // PTM_COLUMN_COMPENSATED (midpoint rows)
                 }
 
                 for (int i = 0; i < n_layers; ++i) {
                     if (!isfinite(T_local[i])) {
                         T_local[i] = 200.0f;  // last-resort recovery, should never fire
+#ifdef PTM_COLUMN_COMPENSATED
+                        T_lo[i] = 0.0f;
+#endif
                     }
                 }
                 // Geothermal-equilibrium floor, as in the legacy body and the CPU.
                 if (T_geo > 0.0f) {
                     for (int i = 0; i < n_layers; ++i) {
+#ifdef PTM_COLUMN_COMPENSATED
+                        // The floor applies to the compensated value hi + lo.
+                        if (T_local[i] < T_geo || (T_local[i] == T_geo && T_lo[i] < 0.0f)) {
+                            T_local[i] = T_geo;
+                            T_lo[i] = 0.0f;
+                        }
+#else
                         T_local[i] = fmax(T_local[i], T_geo);
+#endif
                     }
                 }
+#ifdef PTM_COLUMN_COMPENSATED
+                T_lo[0] = 0.0f;   // the stored surface is a float32 solve, not a sum
+#endif
             }
 #else
             // Material properties (updated each sub-step)
@@ -923,6 +1074,9 @@ __kernel void persistentThermalKernel(
                 }
 
                 T_local[0] = T_surf;
+#ifdef PTM_COLUMN_COMPENSATED
+                T_lo[0] = 0.0f;   // the surface is a float32 solve, not a sum
+#endif
 
                 // OUTPUT FRAME for index tg (fix/frame-forcing-epoch). Both
                 // epochs are right here and nowhere else in the interval: the
@@ -982,7 +1136,14 @@ __kernel void persistentThermalKernel(
                 float dz_bottom = z[n] - z[n - 1];
                 float k_bottom = k_local[n - 1];
                 // Flux BC: ensures heat flux at bottom equals Qb (interior heat flux)
+#ifdef PTM_COLUMN_COMPENSATED
+                // PTM-1058: from the compensated T[n-1], keeping the add's rounding.
+                T_local[n] = T_local[n - 1];
+                T_lo[n] = T_lo[n - 1];
+                comp_add(&T_local[n], &T_lo[n], Q_bottom * dz_bottom / k_bottom);
+#else
                 T_local[n] = T_local[n - 1] + Q_bottom * dz_bottom / k_bottom;
+#endif
             }
 
             // Step 3: Interior diffusion using Crank-Nicolson (excluding surface and bottom)
@@ -993,6 +1154,65 @@ __kernel void persistentThermalKernel(
             // We must use T_local[0] (new surface temp) for BOTH explicit and implicit parts
             int n_int = n_layers - 2;  // Interior node count (excluding surface and bottom)
 
+#ifdef PTM_COLUMN_COMPENSATED
+            // PTM-1058: the SAME rows in INCREMENT form. a, b, c are the legacy
+            // coefficients; the right-hand side is d - b T - a T_{i-1} - c T_{i+1}
+            // (an exact rearrangement of the legacy row), built from neighbor
+            // differences of the compensated state, so a sub-ulp change is not
+            // lost when it is formed. Row 1 (surface known in both halves):
+            //   d1 = ir alpha (T0 - T1) + ir beta (T2 - T1);
+            // rows i >= 2: d_i = ir (alpha (T_{i-1} - T_i) + beta (T_{i+1} - T_i)).
+            // The bottom node is already at its new BC value and is held through
+            // the solve (zero increment), exactly as the legacy fold holds it.
+            if (n_layers > 2) {
+                float dz_minus = z[1] - z[0];
+                float dz_plus = z[2] - z[1];
+                float dz_avg = 0.5f * (dz_minus + dz_plus);
+                float g1 = 1.0f / (dz_minus * dz_avg);
+                float g2 = 1.0f / (dz_plus * dz_avg);
+                float alpha = g1 * k_local[0];
+                float beta = g2 * k_local[1];
+                float inv_rhocp = dt / (rho_local[1] * cp_local[1]);
+                a[1] = 0.0f;
+                b[1] = 1.0f + 0.5f * inv_rhocp * (alpha + beta);
+                c_coef[1] = -0.5f * inv_rhocp * beta;
+                const float d01 = (T_local[0] - T_local[1]) - T_lo[1];
+                const float d21 = (T_local[2] - T_local[1]) + (T_lo[2] - T_lo[1]);
+                d[1] = inv_rhocp * (alpha * d01 + beta * d21);
+            }
+            for (int i = 2; i < n_layers - 1; ++i) {
+                float dz_minus = z[i] - z[i - 1];
+                float dz_plus = z[i + 1] - z[i];
+                float dz_avg = 0.5f * (dz_minus + dz_plus);
+                float g1 = 1.0f / (dz_minus * dz_avg);
+                float g2 = 1.0f / (dz_plus * dz_avg);
+                float alpha = g1 * k_local[i - 1];
+                float beta = g2 * k_local[i];
+                float inv_rhocp = dt / (rho_local[i] * cp_local[i]);
+                a[i] = -0.5f * inv_rhocp * alpha;
+                b[i] = 1.0f + 0.5f * inv_rhocp * (alpha + beta);
+                c_coef[i] = -0.5f * inv_rhocp * beta;
+                const float dm = (T_local[i - 1] - T_local[i]) + (T_lo[i - 1] - T_lo[i]);
+                const float dp = (T_local[i + 1] - T_local[i]) + (T_lo[i + 1] - T_lo[i]);
+                d[i] = inv_rhocp * (alpha * dm + beta * dp);
+            }
+            if (n_int > 0) c_coef[n_layers - 2] = 0.0f;   // bottom held: nothing to fold
+            for (int i = 2; i < n_layers - 1; ++i) {
+                float m = a[i] / b[i - 1];
+                b[i] = b[i] - m * c_coef[i - 1];
+                d[i] = d[i] - m * d[i - 1];
+            }
+            if (n_int > 0) {
+                int last_int = n_layers - 2;
+                dT[last_int] = d[last_int] / b[last_int];
+                for (int i = last_int - 1; i >= 1; --i) {
+                    dT[i] = (d[i] - c_coef[i] * dT[i + 1]) / b[i];
+                }
+                for (int i = 1; i <= last_int; ++i) {
+                    comp_add(&T_local[i], &T_lo[i], dT[i]);
+                }
+            }
+#else
             if (n_layers > 2) {
                 float dz_minus = z[1] - z[0];
                 float dz_plus = z[2] - z[1];
@@ -1073,6 +1293,7 @@ __kernel void persistentThermalKernel(
 
             // Note: Bottom layer T[n_layers-1] was already set by flux BC before solve
             // and remains unchanged during interior solve (not part of tridiagonal system)
+#endif  // PTM_COLUMN_COMPENSATED (legacy rows)
 
             // NaN/Inf guard only (NOT a temperature clamp): the implicit
             // Crank-Nicolson conduction update is unconditionally stable, so
@@ -1082,6 +1303,9 @@ __kernel void persistentThermalKernel(
             for (int i = 0; i < n_layers; ++i) {
                 if (!isfinite(T_local[i])) {
                     T_local[i] = 200.0f;  // last-resort recovery, should never fire
+#ifdef PTM_COLUMN_COMPENSATED
+                    T_lo[i] = 0.0f;
+#endif
                 }
             }
 
@@ -1103,7 +1327,15 @@ __kernel void persistentThermalKernel(
             // not bound results to a fixed range or perturb the bulk solution.
             if (T_geo > 0.0f) {
                 for (int i = 0; i < n_layers; ++i) {
+#ifdef PTM_COLUMN_COMPENSATED
+                    // The floor applies to the compensated value hi + lo.
+                    if (T_local[i] < T_geo || (T_local[i] == T_geo && T_lo[i] < 0.0f)) {
+                        T_local[i] = T_geo;
+                        T_lo[i] = 0.0f;
+                    }
+#else
                     T_local[i] = fmax(T_local[i], T_geo);
+#endif
                 }
             }
 #endif  // PTM_COLUMN_MIDPOINT
@@ -1163,5 +1395,8 @@ __kernel void persistentThermalKernel(
         k_global[idx] = k_local[i];
         cp_global[idx] = cp_local[i];
         kappa_global[idx] = kappa_local[i];
+#ifdef PTM_COLUMN_COMPENSATED
+        T_lo_global[idx] = T_lo[i];
+#endif
     }
 }
