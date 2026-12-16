@@ -756,6 +756,15 @@ struct SimulationConfig {
         // temporal > 0 (disk radii): start each column's edge search from a bracket around the edge
         // extrapolated from the face's two previous frames (results then depend on the frame sequence).
         double solar_disk_chord_temporal = 0.0;
+        // Resolve the primary's occultation of the Sun (eclipses) between frames: an ephemeris-only pass
+        // flags the intervals in which the primary covers part of the solar disk for any face, and inside
+        // them the thermal forcing uses each face's own analytic, limb-darkened light curve (oblate limb
+        // from the SPICE figure) times its eclipse-free direct flux, integrated exactly over each thermal
+        // substep. Acts in the spin-up and the output window. No effect on runs without a primary or
+        // without an eclipse. See docs/thermal-model.md section 6.4.
+        // DEFAULT: the single line below. Proposed ON (spec 2026-12-04); kept OFF until the GPU and
+        // streamed thermal paths implement it (with the key ON those paths refuse to run).
+        bool resolve_occultations = false;
     } illumination;
     
     // Output Configuration

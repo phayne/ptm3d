@@ -429,6 +429,35 @@ set_target_properties(test_solar_disk_chord
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
+# Occultation of the Sun by the primary, resolved between frames (illumination.resolve_occultations):
+# hidden-fraction closed form and limb-darkened table, oblate limb, per-face visible fraction, contacts,
+# substep integral, trigger completeness. Header-only under test; no SPICE, no mesh.
+add_executable(test_occultation test_occultation.cpp)
+target_include_directories(test_occultation PRIVATE ${CMAKE_SOURCE_DIR}/src/cpp)
+set_target_properties(test_occultation
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# float32 mirror of the occultation light curve (the GPU thermal kernel's arithmetic, occultation_f32.h)
+# against the double definition, on the CPU. Header-only under test; no GPU, no SPICE.
+add_executable(test_occultation_f32 test_occultation_f32.cpp)
+target_include_directories(test_occultation_f32 PRIVATE ${CMAKE_SOURCE_DIR}/src/cpp)
+set_target_properties(test_occultation_f32
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# Contact times of the occultation geometry vs SPICE gfoclt (ellipsoids) for real lunar and Europa
+# eclipses. Needs SPICE kernels at run time; prints SKIPPED and exits 77 without them.
+add_executable(test_occultation_spice test_occultation_spice.cpp)
+target_include_directories(test_occultation_spice PRIVATE ${CMAKE_SOURCE_DIR}/src/cpp ${CSPICE_INCLUDE_DIR})
+target_link_libraries(test_occultation_spice PRIVATE ${CSPICE_LIBRARIES})
+set_target_properties(test_occultation_spice
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
 # lateral-conduction advisor: D*(T) vs the Moon3D paper, agreement with the engine's own
 # conductionLength (hence the libthermal link), and verdicts on synthetic meshes.
 add_executable(test_lateral_advisor

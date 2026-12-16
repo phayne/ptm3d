@@ -50,6 +50,7 @@
 #include "../thermal/state_identity.h"
 #include "../thermal/batch_checkpoint.h"
 #include "../thermal/depth_map_plan.h"
+#include "../thermal/occultation_forcing.h"   // illumination.resolve_occultations
 #include <memory>
 #include "../thermal/planetary_properties.h"
 #include "../thermal/thermal_property_map.h"
@@ -7526,6 +7527,295 @@ struct ColumnStepConfig {
 };
 static ColumnStepConfig g_column_step;
 
+// ---- illumination.resolve_occultations (docs/thermal-model.md section 6.4) -------------------------------
+// The run's occultation plan: built once in main after the frames are illuminated, read-only during the
+// thermal solves except for the per-slot frame arrays the CPU SIMD-batch driver fills in its frame pass.
+// Inactive (the default, or no primary, or no eclipse in the run) = every solver path untouched.
+static ptm::occ::OccultationPlan g_occ;
+
+// Sum over the flagged intervals [t, t+1] with t + 1 < window of (Int of the correction dt) / Delta_t, for
+// face gf (the frame pass has filled the slot arrays).
+static double occSeedCorrection(size_t gf, int window, const std::vector<double>& times) {
+    double acc = 0.0;
+    for (int t = 0; t + 1 < window && static_cast<size_t>(t + 1) < times.size(); ++t) {
+        const ptm::occ::PositionTrack* tr = g_occ.trackOf(t);
+        if (!tr) continue;
+        const int s0 = g_occ.slotOf(t), s1 = g_occ.slotOf(t + 1);
+        if (s0 < 0 || s1 < 0 || g_occ.slot_D_abs[static_cast<size_t>(s0)].empty() ||
+            g_occ.slot_D_abs[static_cast<size_t>(s1)].empty()) continue;
+        const double I = ptm::occ::faceIntervalIntegral(
+            g_occ, *tr, gf, g_occ.slot_D_abs[s0][gf], g_occ.slot_D_abs[s1][gf], g_occ.slot_E[s0][gf],
+            g_occ.slot_E[s1][gf]);
+        acc += I / (times[t + 1] - times[t]);
+    }
+    return acc;
+}
+
+// Build g_occ. Ephemeris only, plus one eclipse-free retrace of the direct flux at each bracket frame
+// whose ray-traced value may carry the primary's occultation. Returns false only for a refusal (said
+// why); true otherwise, active or not.
+static bool buildOccultationPlan(ptm::IlluminationModel& illum, const Mesh& mesh,
+                                 const std::vector<double>& times, const ptm::SimulationConfig& cfg,
+                                 bool midpoint_step, ptm::occ::OccultationPlan& P) {
+    namespace oc = ptm::occ;
+    P = oc::OccultationPlan();
+    P.requested = cfg.illumination.resolve_occultations;
+    if (!P.requested) return true;
+    const auto wall0 = std::chrono::steady_clock::now();
+    const size_t T = times.size();
+    const size_t nf = mesh.faces.size();
+    std::ostringstream prov;
+    prov << "resolve_occultations=on\n";
+    if (!illum.hasPrimaryBody() || !(illum.primaryRadiusKm() > 0.0)) {
+        std::cout << "[occultation] no primary body: nothing to refine (results are identical to "
+                     "resolve_occultations: false)." << std::endl;
+        P.summary = prov.str() + "occultation_effect=none (no primary body)\n";
+        return true;
+    }
+    if (!illum.positionsFromSpice()) {
+        std::cerr << "[occultation] FATAL: illumination.resolve_occultations needs the ephemeris between the "
+                     "frames, but this run's positions come from a precomputed positions file or a Keplerian "
+                     "orbit. Refusing rather than resolving the eclipse from the frames alone. Set "
+                     "resolve_occultations: false, or run with SPICE ephemerides." << std::endl;
+        return false;
+    }
+    if (cfg.illumination.solar_disk_chord_temporal != 0.0) {
+        std::cerr << "[occultation] FATAL: illumination.solar_disk_chord_temporal makes each frame depend on "
+                     "the previous frames; the eclipse-free retrace at bracket frames would disturb that "
+                     "history. Refusing the combination." << std::endl;
+        return false;
+    }
+    const auto& normals = illum.illuminationNormals();
+    if (normals.size() != nf || mesh.face_centers.size() != nf) {
+        std::cerr << "[occultation] FATAL: the illumination normals of this run were not retained ("
+                  << normals.size() << " for " << nf << " faces; the non-batch illumination path does not "
+                     "keep them). Refusing: the eclipse-free retrace must use the frames' own normals."
+                  << std::endl;
+        return false;
+    }
+    if (T < 2) { P.summary = prov.str() + "occultation_effect=none (fewer than 2 epochs)\n"; return true; }
+
+    P.primary = illum.getPrimaryBodyName();
+    P.r_sun_km = ptm_thermal::constants::SUN_RADIUS;   // the frames' solar radius
+    const double R_mean = illum.primaryRadiusKm();      // the frames' (ray-traced) primary sphere
+    double rmax = 0.0;
+    P.face_km.resize(nf);
+    for (size_t f = 0; f < nf; ++f) {
+        const auto& fc = mesh.face_centers[f];
+        const double r = std::sqrt(fc[0]*fc[0] + fc[1]*fc[1] + fc[2]*fc[2]);
+        const double sc = (r > 10000.0) ? 1e-3 : 1.0;   // meters (DEM/site meshes) or km (icospheres)
+        P.face_km[f] = {{fc[0]*sc, fc[1]*sc, fc[2]*sc}};
+        rmax = std::max(rmax, r * sc);
+    }
+    // The primary's figure: SPICE radii + pole when available, else the engine's mean sphere (loudly).
+    {
+        double a = 0.0, c = 0.0; oc::Vec3 pole{{0.0, 0.0, 1.0}}; std::string why;
+        if (illum.primaryFigureFromSpice(0.5 * (times.front() + times.back()), a, c, pole, why)) {
+            P.figure_from_spice = true;
+            P.figure.a_km = a; P.figure.c_km = c; P.figure.pole = pole;
+        } else {
+            P.figure.a_km = P.figure.c_km = R_mean;
+            std::cerr << "[occultation] WARNING: the figure of " << P.primary << " is not available (" << why
+                      << "); the occultation uses the engine's sphere of mean radius " << R_mean
+                      << " km. For Jupiter this shortens each Europa eclipse by about 3.9 min (each contact "
+                         "about 2 min late or early; docs/KNOWN_LIMITATIONS.md)." << std::endl;
+        }
+    }
+    const double R_lo = std::min({R_mean, P.figure.a_km, P.figure.c_km});
+    const double R_hi = std::max({R_mean, P.figure.a_km, P.figure.c_km});
+    size_t n_figure_fail = 0;
+    auto reffAt = [&](double et, const oc::Vec3& sun, const oc::Vec3& occ) {
+        if (!P.figure_from_spice) return R_mean;
+        oc::OcculterFigure F; std::string w;
+        if (!illum.primaryFigureFromSpice(et, F.a_km, F.c_km, F.pole, w)) { ++n_figure_fail; return P.figure.a_km; }
+        return oc::effectiveLimbRadius(F, occ, sun);
+    };
+    auto toV = [](const std::array<double, 3>& a) { return oc::Vec3{{a[0], a[1], a[2]}}; };
+    const auto sunF = illum.getSunPositions();
+    const auto occF = illum.getPrimaryPositions();
+    if (sunF.size() != T || occF.size() != T) {
+        std::cerr << "[occultation] FATAL: the illumination model holds " << sunF.size() << " Sun positions for "
+                  << T << " epochs. Refusing." << std::endl;
+        return false;
+    }
+    // Band of body-center separations in which some face may see a partial phase, for radii in
+    // [Rl, Rh] (union of the ray-traced sphere and the figure's limb).
+    auto bandAt = [&](const oc::Vec3& sun, const oc::Vec3& occ, double Rl, double Rh) {
+        const double d_occ = oc::norm3(occ), d_sun = oc::norm3(sun);
+        const double alpha_s = std::asin(std::min(1.0, P.r_sun_km / d_sun));
+        const double margin = 1.05 * oc::parallaxMargin(rmax, d_occ, d_sun, Rh);
+        oc::TriggerBand b;
+        b.hi = std::asin(std::min(1.0, Rh / d_occ)) + alpha_s + margin;
+        const double aj_lo = std::asin(std::min(1.0, Rl / d_occ));
+        b.lo = (aj_lo >= alpha_s) ? aj_lo - alpha_s - margin : -1.0;
+        return b;
+    };
+
+    P.n_intervals = T - 1;
+    P.iv_track.assign(T - 1, -1);
+    P.iv_event.assign(T - 1, -1);
+    P.iv_settle.assign(T - 1, 0);
+    P.frame_slot.assign(T, -1);
+    constexpr int kCoarse = 8;
+    double rho_min = 1e300, rho_max = 0.0;
+    for (size_t k = 0; k + 1 < T; ++k) {
+        const double t0 = times[k], t1 = times[k + 1], dt = t1 - t0;
+        if (!(dt > 0.0)) continue;
+        double s[kCoarse + 1];
+        double lo = 1e300, hi = -1e300;
+        for (int j = 0; j <= kCoarse; ++j) {
+            oc::Vec3 su, oc_;
+            if (j == 0) { su = toV(sunF[k]); oc_ = toV(occF[k]); }
+            else if (j == kCoarse) { su = toV(sunF[k + 1]); oc_ = toV(occF[k + 1]); }
+            else { const double et = t0 + dt * j / kCoarse; su = toV(illum.getSunPosition(et)); oc_ = toV(illum.getPrimaryPosition(et)); }
+            s[j] = oc::bodyCenterSeparation(su, oc_);
+            const oc::TriggerBand b = bandAt(su, oc_, R_lo, R_hi);
+            lo = std::min(lo, b.lo); hi = std::max(hi, b.hi);
+        }
+        double smin = s[0], smax = s[0], step = 0.0;
+        for (int j = 1; j <= kCoarse; ++j) {
+            smin = std::min(smin, s[j]); smax = std::max(smax, s[j]);
+            step = std::max(step, std::fabs(s[j] - s[j - 1]));
+        }
+        // Between samples the separation can dip below the smaller neighbor by at most about half a
+        // sample step (motion on the sky is locally straight); 1.5 steps is the slack used here.
+        if (!(smin - 1.5 * step < hi && smax + 1.5 * step > lo)) continue;
+        // Candidate: the fine track (nodes <= 300 s apart, >= 17 nodes; the end nodes are the frames).
+        oc::PositionTrack tr; tr.t0 = t0; tr.t1 = t1;
+        const int K = std::max(16, static_cast<int>(std::ceil(dt / 300.0)));
+        bool inside = false;
+        double sprev = 0.0;
+        for (int j = 0; j <= K; ++j) {
+            const double et = (j == K) ? t1 : t0 + dt * j / K;
+            oc::Vec3 su, oc_;
+            if (j == 0) { su = toV(sunF[k]); oc_ = toV(occF[k]); }
+            else if (j == K) { su = toV(sunF[k + 1]); oc_ = toV(occF[k + 1]); }
+            else { su = toV(illum.getSunPosition(et)); oc_ = toV(illum.getPrimaryPosition(et)); }
+            tr.sun.push_back(su); tr.occ.push_back(oc_); tr.r_occ.push_back(reffAt(et, su, oc_));
+            const double sc = oc::bodyCenterSeparation(su, oc_);
+            const oc::TriggerBand b = bandAt(su, oc_, R_lo, R_hi);
+            const double slack = (j > 0) ? 0.5 * std::fabs(sc - sprev) : 0.0;
+            if (sc - slack < b.hi && sc + slack > b.lo) inside = true;
+            if (j > 0 && ((sprev >= b.hi && sc <= b.lo) || (sprev <= b.lo && sc >= b.hi))) inside = true;   // crossed it whole
+            sprev = sc;
+            const double d_occ = oc::norm3(oc_), d_sun = oc::norm3(su);
+            const double rho_a = std::asin(std::min(1.0, tr.r_occ.back() / (d_occ + rmax))) /
+                                 std::asin(std::min(1.0, P.r_sun_km / (d_sun - rmax)));
+            const double rho_b = std::asin(std::min(1.0, tr.r_occ.back() / std::max(1.0, d_occ - rmax))) /
+                                 std::asin(std::min(1.0, P.r_sun_km / (d_sun + rmax)));
+            rho_min = std::min(rho_min, rho_a); rho_max = std::max(rho_max, rho_b);
+        }
+        if (!inside) continue;
+        P.iv_track[k] = static_cast<int>(P.tracks.size());
+        P.tracks.push_back(std::move(tr));
+        ++P.n_flagged;
+    }
+    if (P.n_flagged == 0) {
+        std::cout << "[occultation] no occultation of the Sun by " << P.primary << " in this run; nothing "
+                     "refined (results are identical to resolve_occultations: false)." << std::endl;
+        P.summary = prov.str() + "occultation_effect=none (no eclipse in the run)\n";
+        return true;
+    }
+    // Events: runs of consecutive flagged intervals. Their span (for the legacy step's event substeps) is
+    // from the first to the last track node inside the band, widened by one node on each side.
+    std::vector<char> ev_set;
+    for (size_t k = 0; k + 1 < T; ++k) {
+        if (P.iv_track[k] < 0) continue;
+        if (k == 0 || P.iv_track[k - 1] < 0) {
+            P.events.push_back(oc::OccultationEvent());
+            P.events.back().first_iv = static_cast<int>(k);
+            ev_set.push_back(0);
+        }
+        oc::OccultationEvent& e = P.events.back();
+        char& set = ev_set.back();
+        e.last_iv = static_cast<int>(k);
+        P.iv_event[k] = static_cast<int>(P.events.size()) - 1;
+        const oc::PositionTrack& tr = P.tracks[static_cast<size_t>(P.iv_track[k])];
+        const int K = tr.nodes() - 1;
+        for (int j = 0; j <= K; ++j) {
+            const oc::TriggerBand b = bandAt(tr.sun[j], tr.occ[j], R_lo, R_hi);
+            const double sc = oc::bodyCenterSeparation(tr.sun[j], tr.occ[j]);
+            if (!(sc < b.hi && sc > b.lo)) continue;
+            const double tj = (j == K) ? tr.t1 : tr.t0 + (tr.t1 - tr.t0) * j / K;
+            const double h = (tr.t1 - tr.t0) / K;
+            if (!set) { e.t_in = tj - h; e.t_out = tj + h; set = 1; }
+            e.t_in = std::min(e.t_in, tj - h);
+            e.t_out = std::max(e.t_out, tj + h);
+        }
+        if (!set) { e.t_in = tr.t0; e.t_out = tr.t1; set = 1; }   // the band was crossed between two nodes
+    }
+    P.legacy_event_substeps = !midpoint_step;
+    if (P.legacy_event_substeps) {
+        for (size_t ei = 0; ei < P.events.size(); ++ei) {
+            const auto& e = P.events[ei];
+            for (size_t k = static_cast<size_t>(e.last_iv) + 1; k + 1 < T && times[k] < e.t_out + P.settle_s; ++k) {
+                if (P.iv_track[k] >= 0) break;
+                if (P.iv_event[k] < 0) { P.iv_event[k] = static_cast<int>(ei); P.iv_settle[k] = 1; ++P.n_settle; }
+            }
+        }
+    }
+    // Bracket frames and their eclipse-free direct flux.
+    for (size_t k = 0; k + 1 < T; ++k) {
+        if (P.iv_track[k] < 0) continue;
+        for (size_t fr : {k, k + 1}) {
+            if (P.frame_slot[fr] >= 0) continue;
+            const int slot = static_cast<int>(P.slot_sun.size());
+            P.frame_slot[fr] = slot;
+            const oc::Vec3 su = toV(sunF[fr]), oc_ = toV(occF[fr]);
+            P.slot_sun.push_back(su);
+            P.slot_occ.push_back(oc_);
+            P.slot_reff.push_back(reffAt(times[fr], su, oc_));
+            // The ray-traced frame can carry the occultation only inside the band of the frames' own sphere.
+            const oc::TriggerBand bm = bandAt(su, oc_, R_mean, R_mean);
+            const double sc = oc::bodyCenterSeparation(su, oc_);
+            P.slot_D_raw.emplace_back();
+            if (sc < bm.hi) {
+                illum.calculateDirectSolarUnocculted(mesh.face_centers, normals, sunF[fr], P.slot_D_raw.back());
+                ++P.n_retraced_frames;
+            }
+        }
+    }
+    P.slot_D_abs.assign(P.slot_sun.size(), std::vector<double>());
+    P.slot_E.assign(P.slot_sun.size(), std::vector<double>());
+    // The light-curve law: the run's solar limb darkening (the frames' eclipse sampler is uniform; see
+    // docs/thermal-model.md section 6.4).
+    const bool ld = (cfg.illumination.solar_limb_darkening == "neckel_labs");
+    P.table.build(ld ? &ptm::sdisk::neckelLabs1994Bolometric() : nullptr, rho_min * 0.998, rho_max * 1.002);
+    P.active = true;
+
+    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall0).count();
+    std::ostringstream m;
+    m << "[occultation] " << P.primary << " covers part of the Sun for some face in " << P.n_flagged << " of "
+      << P.n_intervals << " intervals (" << P.events.size() << " partial-phase spans: ingress and egress count "
+      << "separately). Light curves per face, limb darkening " << (ld ? "neckel_labs" : "none (uniform disk)")
+      << "; limb of " << P.primary << ": "
+      << (P.figure_from_spice ? "oblate figure from SPICE (" : "mean sphere (")
+      << P.figure.a_km << " / " << P.figure.c_km << " km); eclipse-free retraces at " << P.n_retraced_frames
+      << " frames; column step " << (midpoint_step ? "midpoint (no extra substeps)"
+                                                   : "legacy: substeps <= 60 s within 1 h of each partial phase")
+      << " (" << P.n_settle << " settling intervals); plan built in " << std::fixed << std::setprecision(2) << wall
+      << " s." << std::defaultfloat;
+    if (!midpoint_step)
+        m << "\n[occultation] NOTE: thermal.column_step: midpoint is the recommended step with this feature "
+             "(second order: no extra substeps; the legacy step needs 60 s substeps through each event).";
+    if (n_figure_fail)
+        m << "\n[occultation] WARNING: the SPICE figure failed at " << n_figure_fail
+          << " epochs; the equatorial radius was used there.";
+    std::cout << m.str() << std::endl;
+    prov << "occultation_primary=" << P.primary << "\n"
+         << "occultation_flagged_intervals=" << P.n_flagged << " of " << P.n_intervals << "\n"
+         << "occultation_spans=" << P.events.size() << "\n"
+         << "occultation_limb=" << (P.figure_from_spice ? "spice_oblate" : "mean_sphere") << " a_km="
+         << P.figure.a_km << " c_km=" << P.figure.c_km << "\n"
+         << "occultation_limb_darkening=" << (ld ? "neckel_labs" : "none") << "\n"
+         << "occultation_retraced_frames=" << P.n_retraced_frames << "\n"
+         << "occultation_column_step=" << (midpoint_step ? "midpoint" : "legacy_60s_event_substeps") << "\n"
+         << "occultation_settle_intervals=" << P.n_settle << "\n"
+         << "occultation_table_rho=" << rho_min << ".." << rho_max << "\n";
+    P.summary = prov.str();
+    return true;
+}
+
 static inline void advanceBatchColumn(thermal::ThermalBatchSoA& batch, double dt_sub) {
     if (g_column_step.midpoint) batch.advanceTimestepMidpoint(dt_sub, g_column_step.passes);
     else                        batch.advanceTimestep(dt_sub);
@@ -8054,6 +8344,14 @@ bool runThermalModelsForAllFacesBatchSoA(
                                                                "to the batch-outer driver, gate G0b)." : "")
                   << std::endl;
     }
+    if (g_occ.active && (time_outer || streamed)) {
+        std::cerr << "[occultation] FATAL: illumination.resolve_occultations is implemented on the CPU SIMD-batch "
+                     "solver with the whole forcing in memory; this pass uses the "
+                  << (time_outer ? "time-outer driver (lateral conduction or PTM_THERMAL_TIME_OUTER)" : "streamed forcing")
+                  << ". Refusing rather than running without the refinement. Set resolve_occultations: false."
+                  << std::endl;
+        return false;
+    }
     std::cerr << "\n=== Running SIMD Batch Thermal Models (SIMD-over-Pixels"
               << (streamed ? ", STREAMED flux" : "") << ") ===" << std::endl;
     std::cerr << "Processing " << n_faces << " faces in " << n_batches << " batches of " << BS << std::endl;
@@ -8255,6 +8553,59 @@ bool runThermalModelsForAllFacesBatchSoA(
             for (int gf : *subset->faces)
                 col[gf] += (*subset->extra_flux)[static_cast<size_t>(gf)][t];
         }
+    }
+    // resolve_occultations, frame pass: at every bracket frame of a flagged interval, replace the direct
+    // part of the composed forcing by the eclipse-free absorbed direct flux times the analytic visible
+    // fraction, Q' = Q - d (1 - A(d)) + D (1 - A(D)) E, and keep D (1 - A(D)) and E per face for the
+    // between-frame correction. Faces whose frame value is already the eclipse-free one with E = 1 are
+    // left bit-for-bit alone.
+    if (g_occ.active) {
+        if (direct_solar_values.size() != n_faces * static_cast<size_t>(total_time_steps)) {
+            std::cerr << "[occultation] FATAL: the frame pass needs the direct-solar array (" << direct_solar_values.size()
+                      << " values for " << n_faces << " x " << total_time_steps << "). Refusing." << std::endl;
+            return false;
+        }
+        AbsorbedFluxComposer occ_comp;
+        if (!occ_comp.build(batch_albedo_map, mesh, n_faces, default_visible_albedo, config, &planet, planet.S,
+                            "cpu_simd_batch_occultation")) {
+            std::cerr << "[occultation] FATAL: the albedo composition for the frame pass could not be built." << std::endl;
+            return false;
+        }
+        size_t n_replaced = 0;
+        for (int fr = 0; fr < total_time_steps; ++fr) {
+            const int slot = g_occ.slotOf(fr);
+            if (slot < 0) continue;
+            const std::vector<double>& Draw = g_occ.slot_D_raw[static_cast<size_t>(slot)];
+            if (!Draw.empty() && Draw.size() != n_faces) {
+                std::cerr << "[occultation] FATAL: eclipse-free retrace has " << Draw.size() << " faces for "
+                          << n_faces << "." << std::endl;
+                return false;
+            }
+            std::vector<double>& Dabs = g_occ.slot_D_abs[static_cast<size_t>(slot)];
+            std::vector<double>& Ef = g_occ.slot_E[static_cast<size_t>(slot)];
+            Dabs.assign(n_faces, 0.0);
+            Ef.assign(n_faces, 1.0);
+            double* col = &flux_column_major[static_cast<size_t>(fr) * n_faces];
+            size_t n_rep = 0;
+            #pragma omp parallel for schedule(static) reduction(+:n_rep)
+            for (long long ff = 0; ff < static_cast<long long>(n_faces); ++ff) {
+                const size_t f = static_cast<size_t>(ff);
+                const double d = direct_solar_values[f * static_cast<size_t>(total_time_steps) + fr];
+                const double D = Draw.empty() ? d : Draw[f];
+                const double E = g_occ.frameE(slot, f);
+                const double Da = (D > 0.0) ? D * (1.0 - occ_comp.visibleAlbedo(f, fr, D)) : 0.0;
+                Dabs[f] = Da;
+                Ef[f] = E;
+                if ((E < 1.0 || D != d) && (Da > 0.0 || d > 0.0)) {   // night faces: nothing to re-compose
+                    const double Pc = (d > 0.0) ? d * (1.0 - occ_comp.visibleAlbedo(f, fr, d)) : 0.0;
+                    col[f] += Da * E - Pc;
+                    ++n_rep;
+                }
+            }
+            n_replaced += n_rep;
+        }
+        std::cerr << "[occultation] frame pass: " << n_replaced << " face-frames of the forcing re-composed with the "
+                     "analytic occultation." << std::endl;
     }
     }   // end array mode
 
@@ -9105,6 +9456,10 @@ bool runThermalModelsForAllFacesBatchSoA(
                         ? std::sqrt(std::sqrt(q / (batch.emissivity[f] * batch.sigma_sb)))
                         : 0.0;
                 }
+                // resolve_occultations: the seed's mean forcing carries the between-frame correction too,
+                // so the seed and the integration see the same eclipse energy (spec section 3.5). Each
+                // frame stands for one interval in this mean, so each interval adds its integral / Delta.
+                if (g_occ.active) avg_flux += occSeedCorrection(global_f, flux_avg_window, times);
                 avg_flux /= std::max(1, flux_avg_window);
                 sum_inst_T /= std::max(1, flux_avg_window);
 
@@ -9941,52 +10296,141 @@ bool runThermalModelsForAllFacesBatchSoA(
                 led_t0 = times[t_begin];
                 led_cycle = ledgerCycleOf(t_begin);
             }
+            int occ_batch_event = -1;   // resolve_occultations: the last event in which this batch had an active face
             for (int t = t_begin; t < total_time_steps - 1; ++t) {
                 const double dt_output = times[t + 1] - times[t];
                 const double* flux_a = flux_base + static_cast<size_t>(t)     * flux_stride;
                 const double* flux_b = flux_base + static_cast<size_t>(t + 1) * flux_stride;
 
-                int n_sub = std::max(1,
-                    static_cast<int>(std::ceil(dt_output / main_target_dt)));
-                if (g_column_step.midpoint) n_sub = midpointSubsteps(n_sub);   // PTM-846 rule
-                const double dt_sub = dt_output / n_sub;
+                // resolve_occultations: a flagged interval (or, on the legacy step, a settling interval after
+                // one) takes the branch below; every other interval runs the original code, untouched.
+                const ptm::occ::PositionTrack* occ_tr = g_occ.trackOf(t);
+                const bool occ_settle = g_occ.active && !occ_tr && g_occ.legacy_event_substeps &&
+                                        g_occ.iv_settle[static_cast<size_t>(t)] != 0 &&
+                                        occ_batch_event == g_occ.iv_event[static_cast<size_t>(t)];
+                constexpr int OBS = thermal::THERMAL_BATCH_SIZE;
+                bool occ_act[OBS] = {};
+                bool occ_any = false;
+                std::vector<double> occ_con[OBS];
+                double occ_D0[OBS] = {}, occ_D1[OBS] = {}, occ_E0[OBS] = {}, occ_E1[OBS] = {};
+                double span_lo = 0.0, span_hi = 0.0;
+                bool span = false;
+                if (occ_tr) {
+                    // Which faces of this batch see a partial phase while lit (their own contacts).
+                    const size_t s0 = static_cast<size_t>(g_occ.slotOf(t));
+                    const size_t s1 = static_cast<size_t>(g_occ.slotOf(t + 1));
+                    for (int f = 0; f < faces_in_batch; ++f) {
+                        const size_t gf = start_face + f;
+                        occ_D0[f] = g_occ.slot_D_abs[s0][gf]; occ_D1[f] = g_occ.slot_D_abs[s1][gf];
+                        occ_E0[f] = g_occ.slot_E[s0][gf];     occ_E1[f] = g_occ.slot_E[s1][gf];
+                        if (!(occ_D0[f] > 0.0) && !(occ_D1[f] > 0.0)) continue;   // night at both frames
+                        occ_con[f] = ptm::occ::faceContacts(*occ_tr, g_occ.face_km[gf], g_occ.r_sun_km);
+                        occ_act[f] = !occ_con[f].empty() ||
+                            ptm::occ::phaseOf(ptm::occ::faceGeometryAt(*occ_tr, g_occ.face_km[gf], g_occ.r_sun_km,
+                                                                       0.5 * (times[t] + times[t + 1]))) ==
+                                ptm::occ::Phase::Partial;
+                        if (occ_act[f]) { occ_any = true; occ_batch_event = g_occ.iv_event[static_cast<size_t>(t)]; }
+                    }
+                }
+                if (occ_tr || occ_settle)
+                    span = (occ_batch_event == g_occ.iv_event[static_cast<size_t>(t)]) &&
+                           g_occ.eventSpan(t, times[t], times[t + 1], span_lo, span_hi);
+                // A batch with no eclipsed face and no event substeps runs the original code: its faces stay
+                // bit-identical to resolve_occultations: false wherever their frames are unchanged.
+                if (!occ_any && !span) {
 
-                for (int s = 0; s < n_sub; ++s) {
-                    const double alpha = (s + 0.5) / static_cast<double>(n_sub);
-                    const double one_m = 1.0 - alpha;
-                    if (g_diag_flux_left_const) {   // the CPU re-thermal start mode diagnostic: the GPU kernel's forcing
-                        for (int f = 0; f < faces_in_batch; ++f) flux_step[f] = flux_a[f];
-                    } else {
-                        for (int f = 0; f < faces_in_batch; ++f) {
-                            flux_step[f] = one_m * flux_a[f] + alpha * flux_b[f];
+                    int n_sub = std::max(1,
+                        static_cast<int>(std::ceil(dt_output / main_target_dt)));
+                    if (g_column_step.midpoint) n_sub = midpointSubsteps(n_sub);   // PTM-846 rule
+                    const double dt_sub = dt_output / n_sub;
+
+                    for (int s = 0; s < n_sub; ++s) {
+                        const double alpha = (s + 0.5) / static_cast<double>(n_sub);
+                        const double one_m = 1.0 - alpha;
+                        if (g_diag_flux_left_const) {   // the CPU re-thermal start mode diagnostic: the GPU kernel's forcing
+                            for (int f = 0; f < faces_in_batch; ++f) flux_step[f] = flux_a[f];
+                        } else {
+                            for (int f = 0; f < faces_in_batch; ++f) {
+                                flux_step[f] = one_m * flux_a[f] + alpha * flux_b[f];
+                            }
+                        }
+                        batch.setFluxContiguous(flux_step, faces_in_batch);
+                        if (ledger_on) {
+                            for (int f = 0; f < faces_in_batch; ++f) {
+                                led_pre[f]          = batch.T[BS + f];
+                                led_pre[BS + f]     = batch.T[(n_layers - 2) * BS + f];
+                                led_pre[2 * BS + f] = batch.T[(n_layers - 1) * BS + f];
+                            }
+                        }
+                        advanceBatchColumn(batch, dt_sub);
+                        if (ledger_on) {
+                            // E_top: what the CN top row actually conducted in, (k0/dz0)(T0 - (T1^n + T1^{n+1})/2) dt, with
+                            // the k0 and T0 of the step's final solve. E_bot: the same through the bottom link,
+                            // (k_{N-2}/dz_{N-2})(T_{N-1}^n - (T_{N-2}^n + T_{N-2}^{n+1})/2) dt.
+                            const int nb = n_layers - 2;
+                            for (int f = 0; f < faces_in_batch; ++f) {
+                                const double T0 = led_T0[f];   // pre-floor surface the column was coupled to
+                                led_abs[f]  += batch.flux[f] * dt_sub;
+                                led_emit[f] += batch.emissivity[f] * batch.sigma_sb * (T0 * T0) * (T0 * T0) * dt_sub;
+                                led_top[f]  += batch.k[f] / batch.dz[0] * (T0 - 0.5 * (led_pre[f] + led_T0[BS + f])) * dt_sub;
+                                led_bot[f]  += batch.k[nb * BS + f] / batch.dz[nb] *
+                                               (led_pre[2 * BS + f] - 0.5 * (led_pre[BS + f] + batch.T[nb * BS + f])) * dt_sub;
+                            }
+                        }
+                        // Fires only when the analytic pre-conditioner was off (the
+                        // default), in which case this is the run's first substep.
+                        if (!census_scored) score_spinup_census();
+                    }
+                } else {
+                    // ---- occultation-resolved interval (docs/thermal-model.md section 6.4) ----
+                    int n_def = std::max(1, static_cast<int>(std::ceil(dt_output / main_target_dt)));
+                    if (g_column_step.midpoint) n_def = midpointSubsteps(n_def);   // PTM-846 rule, unchanged
+                    std::vector<double> edges;
+                    ptm::occ::substepEdges(times[t], times[t + 1], n_def, span, span_lo, span_hi, main_target_dt,
+                                           g_occ.event_substep_s, edges);
+                    const int n_occ_sub = static_cast<int>(edges.size()) - 1;
+                    std::vector<double> occ_corr(static_cast<size_t>(n_occ_sub) * OBS, 0.0);
+                    for (int f = 0; f < faces_in_batch; ++f) {
+                        if (!occ_act[f]) continue;
+                        const size_t gf = start_face + f;
+                        for (int s = 0; s < n_occ_sub; ++s) {
+                            const double a = edges[s], b = edges[s + 1];
+                            occ_corr[static_cast<size_t>(s) * OBS + f] =
+                                ptm::occ::correctionIntegral(*occ_tr, g_occ.face_km[gf], g_occ.r_sun_km, g_occ.table,
+                                                             occ_con[f], occ_D0[f], occ_D1[f], occ_E0[f], occ_E1[f],
+                                                             a, b) / (b - a);
                         }
                     }
-                    batch.setFluxContiguous(flux_step, faces_in_batch);
-                    if (ledger_on) {
+                    for (int s = 0; s < n_occ_sub; ++s) {
+                        const double dt_sub = edges[s + 1] - edges[s];
+                        const double alpha = (0.5 * (edges[s] + edges[s + 1]) - times[t]) / dt_output;
+                        const double one_m = 1.0 - alpha;
                         for (int f = 0; f < faces_in_batch; ++f) {
-                            led_pre[f]          = batch.T[BS + f];
-                            led_pre[BS + f]     = batch.T[(n_layers - 2) * BS + f];
-                            led_pre[2 * BS + f] = batch.T[(n_layers - 1) * BS + f];
+                            flux_step[f] = g_diag_flux_left_const ? flux_a[f] : one_m * flux_a[f] + alpha * flux_b[f];
+                            if (occ_act[f]) flux_step[f] += occ_corr[static_cast<size_t>(s) * OBS + f];
                         }
-                    }
-                    advanceBatchColumn(batch, dt_sub);
-                    if (ledger_on) {
-                        // E_top: what the CN top row actually conducted in, (k0/dz0)(T0 - (T1^n + T1^{n+1})/2) dt, with
-                        // the k0 and T0 of the step's final solve. E_bot: the same through the bottom link,
-                        // (k_{N-2}/dz_{N-2})(T_{N-1}^n - (T_{N-2}^n + T_{N-2}^{n+1})/2) dt.
-                        const int nb = n_layers - 2;
-                        for (int f = 0; f < faces_in_batch; ++f) {
-                            const double T0 = led_T0[f];   // pre-floor surface the column was coupled to
-                            led_abs[f]  += batch.flux[f] * dt_sub;
-                            led_emit[f] += batch.emissivity[f] * batch.sigma_sb * (T0 * T0) * (T0 * T0) * dt_sub;
-                            led_top[f]  += batch.k[f] / batch.dz[0] * (T0 - 0.5 * (led_pre[f] + led_T0[BS + f])) * dt_sub;
-                            led_bot[f]  += batch.k[nb * BS + f] / batch.dz[nb] *
-                                           (led_pre[2 * BS + f] - 0.5 * (led_pre[BS + f] + batch.T[nb * BS + f])) * dt_sub;
+                        batch.setFluxContiguous(flux_step, faces_in_batch);
+                        if (ledger_on) {
+                            for (int f = 0; f < faces_in_batch; ++f) {
+                                led_pre[f]          = batch.T[BS + f];
+                                led_pre[BS + f]     = batch.T[(n_layers - 2) * BS + f];
+                                led_pre[2 * BS + f] = batch.T[(n_layers - 1) * BS + f];
+                            }
                         }
+                        advanceBatchColumn(batch, dt_sub);
+                        if (ledger_on) {
+                            const int nb = n_layers - 2;
+                            for (int f = 0; f < faces_in_batch; ++f) {
+                                const double T0 = led_T0[f];
+                                led_abs[f]  += batch.flux[f] * dt_sub;
+                                led_emit[f] += batch.emissivity[f] * batch.sigma_sb * (T0 * T0) * (T0 * T0) * dt_sub;
+                                led_top[f]  += batch.k[f] / batch.dz[0] * (T0 - 0.5 * (led_pre[f] + led_T0[BS + f])) * dt_sub;
+                                led_bot[f]  += batch.k[nb * BS + f] / batch.dz[nb] *
+                                               (led_pre[2 * BS + f] - 0.5 * (led_pre[BS + f] + batch.T[nb * BS + f])) * dt_sub;
+                            }
+                        }
+                        if (!census_scored) score_spinup_census();
                     }
-                    // Fires only when the analytic pre-conditioner was off (the
-                    // default), in which case this is the run's first substep.
-                    if (!census_scored) score_spinup_census();
                 }
                 if (ledger_on) {
                     const int cyc = ledgerCycleOf(t + 1);
@@ -10141,6 +10585,10 @@ bool runThermalModelsForAllFacesBatchSoA(
             // look-ahead interval's real (interpolated) forcing supplies that sample.
             if (ice_acc && ice_hi == total_time_steps && total_time_steps >= 2 &&
                 total_time_steps - 1 >= ice_lo) {
+                if (g_occ.active && g_occ.trackOf(total_time_steps - 2) && batch_idx == 0)
+                    std::cerr << "[occultation] NOTE: the ice-stability sample of the interval after the last frame "
+                                 "holds the last frame's forcing (no next frame); an eclipse in progress there is "
+                                 "not refined in that one sample." << std::endl;
                 std::vector<double> ice_scratch(timeOuterStateLen(n_layers));
                 timeOuterSave(batch, n_layers, ice_scratch.data());
                 const int tl = total_time_steps - 1;
@@ -23897,6 +24345,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    // resolve_occultations: the eclipse-free retrace at bracket frames must use the frames' normals.
+    if (sim_config.illumination.resolve_occultations)
+        illumination_model->setRetainIlluminationNormals(true);
     bool success;
     if (use_batch_processing) {
         // Use the mesh-based optimized method - avoids recalculating face properties
@@ -23944,6 +24395,12 @@ int main(int argc, char** argv) {
     const auto& time_strings = illumination_model->getTimeStrings();
     const auto& sun_positions = illumination_model->getSunPositions();
     const auto& primary_positions = illumination_model->getPrimaryPositions();
+
+    // illumination.resolve_occultations: flag the intervals in which the primary covers part of the Sun
+    // for any face (ephemeris only) and retrace the eclipse-free direct flux at their bracket frames.
+    // A no-op unless the key is set; refuses (exit 1) where it cannot act as asked.
+    if (!buildOccultationPlan(*illumination_model, *mesh, times, sim_config, g_column_step.midpoint, g_occ))
+        return 1;
 
     // ------------------------------------------------------------------------
     // Output-cadence advisor (illumination.cadence_advisor, default on). LOG AND
@@ -25409,6 +25866,15 @@ int main(int argc, char** argv) {
                         use_simd_batch_l);
                     break;
             }
+            if (g_occ.active && solver_path != ptm::ThermalSolverPath::CpuSimdBatch) {
+                std::cerr << "\n[occultation] FATAL: illumination.resolve_occultations is implemented on the CPU "
+                             "SIMD-batch thermal solver only in this engine version; this run selected "
+                          << ptm::thermalSolverPathName(solver_path)
+                          << ". Refusing rather than running without the refinement. Set resolve_occultations: "
+                             "false, or use the CPU SIMD-batch solver (thermal.use_gpu: false, use_simd_batch: "
+                             "true)." << std::endl;
+                return false;
+            }
             // Phase 2H: the per-location column recorder is labeled from the
             // SAME `solver_path` the banner above is derived from, so a CSV's
             // "# Integration:" line and the run's disclosed solver path cannot
@@ -25729,6 +26195,14 @@ int main(int argc, char** argv) {
                 // record the window as COMPLETE over an empty output
                 // directory. The two sibling refusals above sit inside the
                 // lambda and correctly return false. Found by code-review.
+                return 1;
+            }
+            if (g_occ.active) {
+                std::cerr << "\n[occultation] FATAL: illumination.resolve_occultations needs the forcing in memory "
+                             "(the frame pass re-composes the bracket frames); this run streams its illumination ("
+                          << std::fixed << std::setprecision(1) << memory_required_gb_est << " GB > "
+                          << STREAM_THRESHOLD_GB << " GB). Refusing. Raise PTM_RAM_ILLUM_MAX_GB if the memory "
+                             "allows, or set resolve_occultations: false." << std::endl;
                 return 1;
             }
             if (stream_path == ptm::ThermalSolverPath::CpuStreamedBatch) {
@@ -29745,6 +30219,7 @@ int main(int argc, char** argv) {
             prov_out << illumination_model->solarDiskProvenanceBlock();
             // Phase law of the primary's reflected light, as resolved for this primary.
             prov_out << illumination_model->primaryPhaseFunctionProvenanceBlock();
+            if (g_occ.requested) prov_out << g_occ.summary;   // illumination.resolve_occultations
             // The budget every GPU thermal dispatch was sized against
             // (dispatch boundaries only; results do not depend on it).
             prov_out << "gpu_dispatch_target_s=" << gpu::dispatchTargetSeconds() << "\n"

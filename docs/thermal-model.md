@@ -252,7 +252,43 @@ A second-order step, `thermal.column_step: midpoint`, re-evaluates the surface t
 
 ### 6.4 Eclipses
 
-The step is not refined at discontinuities in the flux. An eclipse is resolved only as finely as the output cadence, so ingress and egress should be sampled at one minute or less.
+A body with a primary passes through the primary's shadow: Europa at every orbit (Jupiter covers the Sun for about 2.8 h, ingress and egress last 1.5 to 1.8 min), the Moon in lunar eclipses (2 or 3 a year, ingress and egress about 1 h). The frames treat the primary as an opaque sphere of its mean radius in the ray-traced direct flux (the finite-disk model of [illumination-model.md](illumination-model.md#finite-solar-disk-model), with 64 disk samples when the primary overlaps the disk). Between the frames the solver interpolates the absorbed flux linearly (§6.3), so an ingress that lasts 1.5 minutes is smeared over a whole output interval.
+
+**Default (`illumination.resolve_occultations: false`).** Nothing is refined. Measured on the Europa tutorial mesh (5,120 faces) through the eclipse of 2025-01-01, against a reference with 7.5 s frames: the largest frame error is 4.3 K at a 26.25-minute cadence and 5.5 K at 1 h, and the time-mean error 0.14 and 0.24 K. Two further errors of the default are independent of the cadence. The incidence-angle albedo is inferred from the occulted direct flux, so a partly covered disk is treated as light at grazing incidence: during a lunar partial phase the absorbed flux is up to 15% (Hapke law) or 61% (Hayne law) too low, which puts frame temperatures up to 30 K or 51 K too cold on a lunar total eclipse. And the mean-radius sphere places each Europa contact 1 to 2 minutes late or early (7 to 23 s on the Moon) against the oblate figure.
+
+**`illumination.resolve_occultations: true`.** The primary's occultation is resolved between the frames:
+
+1. *Flagging.* From the ephemeris alone, before any thermal work, every interval of the time axis (spin-up and output window) in which the primary can cover part of the solar disk for any face is flagged. The test uses the separation $s_c$ of the Sun and the primary seen from the body center, widened by a bound on the parallax across the body. Intervals that are total for every face are not flagged (zero sunlight interpolates exactly). Runs without a primary or without an eclipse are unchanged, and the log says so.
+2. *Light curve per face.* For face $i$, with $\theta_i$ the angle between the Sun and the primary seen from the face center, $a_s$ and $a_j$ their angular radii, $x = \theta_i/a_s$ and $\rho = a_j/a_s$, the visible fraction of the solar disk is $E_i = 1 - B(x, \rho)$, where $B$ is the fraction of the disk's light hidden by a circle of radius $\rho$ at distance $x$: the lens area for a uniform disk, a tabulated ring integral for the run's limb-darkening law. The primary's limb is its oblate figure from the SPICE kernels (radii and pole), taken as the radius of the limb in the direction of the Sun. Body-center contact times agree with SPICE's own occultation search (`gfoclt`, triaxial ellipsoids) to 0.08 s for four lunar eclipses and two Europa eclipses (`test_occultation_spice`).
+3. *Frames.* At both frames of a flagged interval the direct part of the thermal forcing is rebuilt from the eclipse-free direct flux $D$ (the frame traced again with the primary removed) as $D\thinspace(1 - A(D))\thinspace E$, so the frames use the exact visible fraction and the albedo of the uncovered disk.
+4. *Between frames.* With $\hat D(t)$ and $\hat E(t)$ the linear interpolants of $D(1 - A)$ and $E$ between the frames, each thermal substep $[a, b]$ receives, in addition to the interpolated forcing at its midpoint, the substep average of the correction,
+
+```math
+\frac{1}{b - a}\int_a^b \hat D(t)\thinspace\left[E(t) - \hat E(t)\right]\thinspace dt ,
+```
+
+split at the face's own contact times and integrated with Gauss-Legendre quadrature on the partial pieces. The correction vanishes at the frames and the substep averages add up to the exact integral over the interval, so the absorbed energy does not depend on the number of substeps. The spin-up seed's mean forcing includes the same correction.
+
+5. *Column step.* With `thermal.column_step: midpoint` (recommended with this key) the substeps are unchanged. With the default first-order step the substeps are shortened to at most 60 s from each partial phase to 1 h after it, because that step's own lag after a flux step is otherwise of the order of 1 K.
+
+Accuracy with the key on (same tests as above; Moon: global mesh of 5,120 faces through the total lunar eclipse of 2025-09-07, reference with 15 s frames; maximum over all faces and frames):
+
+| Case | Cadence | Midpoint step: frame max | time mean | Default step: frame max | Default step, faces without an eclipse |
+|---|---|---|---|---|---|
+| Europa | 26.25 min | 0.08 K | 0.001 K | 0.39 K | 0.39 K |
+| Europa | 1 h | 0.15 K | 0.007 K | 0.41 K | 0.40 K |
+| Moon | 15 min | 0.10 K | 0.015 K | 0.45 K | 0.14 K |
+| Moon | 1 h | 0.59 K | 0.08 K | 0.60 K | 0.40 K |
+
+On the Moon at 1 h the largest error is on a face whose own sunrise falls inside the egress. Faces with a sunrise and no eclipse reach 0.40 K at that cadence. With the default step on Europa the error is that of the step itself (the same 0.39 to 0.41 K appears on faces that never see the eclipse).
+
+What is not refined:
+
+- Sunrise and sunset behind terrain or the body's own limb are interpolated between frames as before. Their error is of the same kind and is the subject of a later extension that uses the same machinery with a horizon profile per face.
+- Scattered and re-emitted light (radiation exchange) and the illumination outputs (`direct_solar` frames and statistics, flux cubes) use the ray-traced frames, with the mean-radius primary. Only the thermal forcing uses the analytic light curve. Output temperatures at the frames are instantaneous values of the refined solution. The scattered sunlight between frames therefore keeps the interpolation error of the default, scaled by the albedo $A$ and the view-factor row sum $F$ of the face (zero on a convex body). With the largest departure of the light curve from its linear interpolant (0.93 of the flux on Europa at 26.6 min; 0.27 on the Moon at 1 h and 0.04 at 15 min), this is at most about 1.2 W m<sup>-2</sup> on icy Europa terrain ($A \approx 0.5$, $F \approx 0.1$, for the 1.5 minutes of ingress) and 12 W m<sup>-2</sup> on a lunar crater floor near the subsolar point ($A = 0.12$, $F = 0.3$, at 1 h), which bounds the temperature error at about 0.2 K and 1 K respectively (estimates from the flux-to-temperature bound of the surface response, not engine runs).
+- Where terrain and the primary cover parts of the disk at the same time, the light curve multiplies the terrain-shadowed direct flux by $E$, which assumes that they cover independent parts of the disk. The error is limited to the minutes of a Europa ingress or the hour of a lunar partial phase, and only between the frames.
+- The Earth's atmosphere (refraction into the umbra, an umbra about 2% larger) and mutual events with other satellites are not modeled.
+- The key is implemented on the CPU SIMD-batch solver with the forcing in memory. The GPU, CPU scalar, streamed and lateral-conduction paths stop with an error when it is set. The design of the GPU path is in [dev/occultation-gpu-design.md](dev/occultation-gpu-design.md).
 
 ### 6.5 GPU column precision
 

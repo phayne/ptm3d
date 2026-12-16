@@ -789,6 +789,22 @@ jobs:
           grep -q '^test_eclipse_subset_face_ids: PASSED (0 failures)' eclipse_subset_face_ids.log \
             || { echo '::error::test_eclipse_subset_face_ids printed no PASSED verdict'; exit 1; }
 
+      - name: Build + run occultation geometry test
+        run: |
+          cmake --build build --target test_occultation -j2
+          ./build/bin/test_occultation | tee occultation.log
+          grep -q '^test_occultation: PASSED (0 failures)' occultation.log \
+            || { echo '::error::test_occultation printed no PASSED verdict'; exit 1; }
+          cmake --build build --target test_occultation_f32 -j2
+          ./build/bin/test_occultation_f32 | tee occultation_f32.log
+          grep -q '^test_occultation_f32: PASSED (0 failures)' occultation_f32.log \
+            || { echo '::error::test_occultation_f32 printed no PASSED verdict'; exit 1; }
+          # Needs SPICE kernels (absent on CI): must say SKIPPED and exit 77, or pass.
+          cmake --build build --target test_occultation_spice -j2
+          set +e; ./build/bin/test_occultation_spice | tee occultation_spice.log; rc=${PIPESTATUS[0]}; set -e
+          if [ "$rc" = 77 ]; then grep -q '^test_occultation_spice: SKIPPED' occultation_spice.log || exit 1;
+          else [ "$rc" = 0 ] && grep -q '^test_occultation_spice: PASSED (0 failures)' occultation_spice.log || exit 1; fi
+
       # The flux-cube post-solve pass on synthetic callbacks (closed forms and
       # refusals: moved named location, short ephemeris, foreign cache, gray
       # path) and the radiosity reconstruction it depends on. Each is under a

@@ -24,7 +24,7 @@
 simulation:
   start_time: '2025-01-01T00:00:00'
   duration_days: 3.55           # one Europa orbit = one Europa "day" (synchronous rotation)
-  timesteps: 192                # ~26.6 min output cadence (resolves the ~2.7 h eclipse in ~6 steps)
+  timesteps: 192                # ~26.6 min output cadence; the eclipse lasts ~2.7 h but its ingress ~1.5 min (docs/thermal-model.md 6.4)
   body: Europa
 mesh:
   resolution: 4                 # icosphere subdivision level (5120 faces)
