@@ -602,17 +602,15 @@ jobs:
       - name: Build + run bowl-crater radiation gate
         # The program's exit status is now a real gate: main() aggregates every
         # sub-test verdict (reciprocity at each of 4 latitudes, plus the
-        # GPU-vs-CPU comparison when a device exists) and returns nonzero if any
-        # of them failed. Grep the log as well, belt and suspenders, for two
+        # GPU-vs-CPU comparison on a GPU build with PTM_TEST_GPU=1) and returns
+        # nonzero if any of them failed. Grep the log as well, belt and suspenders, for two
         # reasons: the default shell here is `bash -e` WITHOUT pipefail, so a
         # nonzero rc on the left of a pipe would be swallowed; and a future edit
         # that drops the assertions would exit 0 again and this step would
         # silently stop testing anything.
         #
-        # The uppercase token FAILED is rejected anywhere in the log. A host
-        # with no OpenCL device prints "GPU vs CPU validation: SKIPPED (no
-        # OpenCL device)" and never that token, so an absent GPU cannot be
-        # mistaken for an Ingersoll regression.
+        # The uppercase token FAILED is rejected anywhere in the log. This is a
+        # CPU-only build, so the GPU arm is not compiled in at all.
         run: |
           set -uo pipefail
           cmake --build build --target test_bowl_crater -j2
@@ -805,6 +803,17 @@ jobs:
           grep -q 'STAGE 0 VERDICT: PASS' flux_cube_identity.log \
             || { echo '::error::test_flux_cube_identity printed no PASS verdict'; exit 1; }
 
+      # Primary-body flux geometry and photometry (primary_disk.h): the
+      # Lambert sphere, the finite disk, the ray budget, and the primary phase
+      # laws (earth_empirical against its fit table, Bond albedo, the Lambert
+      # limit bit for bit). Header-only: no mesh, no SPICE, no GPU.
+      - name: Build + run primary-disk geometry and phase-law test
+        run: |
+          cmake --build build --target test_primary_disk -j2
+          ./build/bin/test_primary_disk | tee primary_disk.log
+          grep -q '^ALL CHECKS PASS (0 failures)' primary_disk.log \
+            || { echo '::error::test_primary_disk printed no PASS verdict'; exit 1; }
+
       # The radiosity pool batch rule (radiation.gpu_batch_size auto): RAM tiers,
       # device rounding, sweep cap/split, floor, the explicit override and its
       # PTM-829 floor-raise warning. Pure function: no mesh, no SPICE, no GPU.
@@ -946,6 +955,19 @@ jobs:
           python3 scripts/test_flux_cube_analytic.py --threads 2 | tee flux_cube_analytic.log
           grep -q '^\[test_flux_cube_analytic\] PASS' flux_cube_analytic.log \
             || { echo '::error::test_flux_cube_analytic printed no PASS verdict'; exit 1; }
+
+      # illumination.primary_phase_function: config refusals, and the engine's
+      # Earth flux against an independent spiceypy evaluation over one synodic
+      # month on a Moon icosphere (both laws, 1e-6). ubuntu only: it needs numpy
+      # and spiceypy. The engine arms must RUN here, so a SKIP fails the step.
+      - name: Primary phase law, config and engine vs SPICE (Moon, CPU)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -uo pipefail
+          python -m pip install --quiet numpy spiceypy
+          python3 scripts/test_earth_phase_function.py --threads 2 | tee earth_phase.log
+          grep -q '^\[test_earth_phase_function\] PASS$' earth_phase.log \
+            || { echo '::error::test_earth_phase_function printed no unskipped PASS verdict'; exit 1; }
 
   # ==========================================================================
   # The OFFLINE view-factor pipeline. A different code path from everything
@@ -1190,17 +1212,21 @@ jobs:
         # Same gate as the CPU job above -- see the comment there for why both
         # the exit status and a log grep are checked.
         #
-        # This runner is GPU=ON but has NO OpenCL device, so the GPU-vs-CPU arm
-        # skips: the log carries "GPU vs CPU validation: SKIPPED (no OpenCL
-        # device)" and the summary reports 4 verdicts passed / 4 skipped. That
-        # is a fact about the runner, not a regression, and must stay green.
-        # The grep below only rejects the uppercase token FAILED, which the skip
-        # path deliberately never prints.
+        # The GPU-vs-CPU arm dispatches OpenCL work, so it is opt-in
+        # (PTM_TEST_GPU=1). Unset, it skips on every host: the log carries
+        # "GPU vs CPU validation: SKIPPED (opt-in; ...)" and the summary reports
+        # 12 verdicts passed / 4 skipped. The grep below only rejects the
+        # uppercase token FAILED, which the skip path deliberately never prints.
+        #
+        # Then the opt-in itself, on this runner, which has NO OpenCL device:
+        # PTM_TEST_GPU=1 asks for the arm, so the missing device must FAIL the
+        # program (a request for GPU coverage must never pass with none), and
+        # an unparseable value is a usage error (exit 2).
         run: |
           set -uo pipefail
           cmake --build build-gpu --target test_bowl_crater -j2
           rc=0
-          ./build-gpu/bin/test_bowl_crater | tee bowl_crater_gpu.log || rc=$?
+          env -u PTM_TEST_GPU ./build-gpu/bin/test_bowl_crater | tee bowl_crater_gpu.log || rc=$?
           [ "$rc" -eq 0 ] || { echo "::error::test_bowl_crater (GPU=ON) exited $rc"; exit 1; }
           grep -q '^\[test_bowl_crater\] PASS' bowl_crater_gpu.log \
             || { echo '::error::test_bowl_crater (GPU=ON) printed no PASS verdict'; exit 1; }
@@ -1208,6 +1234,17 @@ jobs:
             echo '::error::test_bowl_crater (GPU=ON) logged a FAILED verdict (lines above).'
             exit 1
           fi
+          grep -q 'GPU vs CPU validation: SKIPPED (opt-in' bowl_crater_gpu.log \
+            || { echo '::error::test_bowl_crater (GPU=ON) did not report the opt-in GPU skip'; exit 1; }
+          rc=0
+          PTM_TEST_GPU=1 ./build-gpu/bin/test_bowl_crater > bowl_crater_gpu_req.log 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ] || ! grep -q 'FAILED (PTM_TEST_GPU=1 but no usable OpenCL device)' bowl_crater_gpu_req.log; then
+            echo "::error::PTM_TEST_GPU=1 with no OpenCL device must fail test_bowl_crater (rc=$rc)"
+            tail -5 bowl_crater_gpu_req.log; exit 1
+          fi
+          rc=0
+          PTM_TEST_GPU=maybe ./build-gpu/bin/test_bowl_crater > bowl_crater_gpu_bad.log 2>&1 || rc=$?
+          [ "$rc" -eq 2 ] || { echo "::error::PTM_TEST_GPU=maybe must be a usage error (exit 2), got $rc"; exit 1; }
 
       # Same production view-factor gate as the CPU job, in the GPU=ON portable
       # configuration. It matters here for a different reason: the calculator's

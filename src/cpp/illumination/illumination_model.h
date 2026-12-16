@@ -15,6 +15,7 @@
 #include "../mesh/mesh_utils.h"
 #include "../radiation/horizon_field.h"
 #include "solar_disk_chord.h"
+#include "primary_disk.h"   // PrimaryPhotometry (member below)
 
 // Add these Embree headers
 #include <embree4/rtcore.h>
@@ -194,6 +195,7 @@ public:
                         << "', using Earth radius as default" << std::endl;
             }
         }
+        refreshPrimaryPhaseLaw();
         
         // // Debug output to confirm
         // std::cout << "setPrimaryBody: " << body_name 
@@ -356,6 +358,23 @@ public:
     // Add these to the public methods
     void setIncludePrimaryReflection(bool include) { include_primary_reflection_ = include; }
     bool getIncludePrimaryReflection() const { return include_primary_reflection_; }
+
+    // illumination.primary_phase_function: the phase law of the primary's
+    // reflected light (primary_disk.h). "auto" (default), "lambert" or
+    // "earth_empirical". Returns false for any other name (the caller makes
+    // that fatal). `force_any_primary` lets earth_empirical run on a primary
+    // other than Earth; without it primaryPhaseFunctionRefusal() refuses.
+    bool setPrimaryPhaseFunction(const std::string& name, bool force_any_primary);
+    // The law names setPrimaryPhaseFunction accepts (one list, used by main too).
+    static bool isKnownPrimaryPhaseFunction(const std::string& name);
+    // The law actually applied to the configured primary ("lambert" or
+    // "earth_empirical"): "auto" resolved, see the DEFAULT SWITCH in the .cpp.
+    std::string primaryPhaseFunctionResolved() const;
+    // Empty when the configured law fits the configured primary; otherwise the
+    // reason it does not. Call after setPlanetaryBody / setGenericBody.
+    std::string primaryPhaseFunctionRefusal() const;
+    // provenance.txt lines: requested and resolved law, A_B, p, q, coefficients.
+    std::string primaryPhaseFunctionProvenanceBlock() const;
 
     // Arm the per-face primary-disk ray budget (primary_disk.h). `emissivity`
     // and `floor_flux_w_m2` are the body's surface emissivity and deep-heat
@@ -884,6 +903,13 @@ private:
         const std::array<double, 3>& sun_position,
         const std::array<double, 3>& primary_position,
         double primary_distance);
+    // Same quantity under a non-Lambert primary phase law (out of line).
+    double calculatePrimaryReflectedLightPhaseLaw(
+        double mean_cos,
+        const std::array<double, 3>& primary_direction,
+        const std::array<double, 3>& sun_position,
+        const std::array<double, 3>& primary_position,
+        double primary_distance);
 
     double calculateSolarIlluminationWithFiniteDisk(
         const std::array<double, 3>& face_center,
@@ -1170,6 +1196,18 @@ private:
 
     // Add these to the private member variables
     bool include_primary_reflection_ = true;
+    std::string primary_phase_function_ = "auto";   // illumination.primary_phase_function
+    bool primary_phase_force_ = false;              // ... _force_any_primary
+    // primaryPhaseFunctionResolved() != "lambert", cached because it is read
+    // per face per step; refreshed whenever the law or the primary changes.
+    bool primary_phase_law_nonlambert_ = false;
+    void refreshPrimaryPhaseLaw();
+    // Photometry of the configured primary under the resolved law (law, Bond
+    // albedo, coefficients). Computed by primaryPhotometry() and cached by
+    // refreshPrimaryPhaseLaw(); read per face by the non-Lambert path and by
+    // the provenance block.
+    ptm::disk::PrimaryPhotometry primaryPhotometry() const;
+    ptm::disk::PrimaryPhotometry primary_phase_photometry_;
     std::vector<double> direct_solar_values_;      // Direct solar only
     std::vector<double> primary_reflected_values_;  // Primary reflection only
 

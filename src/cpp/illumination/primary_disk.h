@@ -480,6 +480,93 @@ inline double lambertSphereIrradiance(double solar_flux_at_primary,
          * mean_cos;
 }
 
+// ---------------------------------------------------------------------------
+// Primary phase laws (illumination.primary_phase_function)
+// ---------------------------------------------------------------------------
+//
+// A phase law is "a Lambert sphere times a quadratic in cos a": the primary is
+// given a phase-dependent, Lambert-equivalent apparent albedo
+//
+//     A*(a) = c0 + c1 cos a + c2 cos^2 a
+//     E     = F sin^2(alpha) (2/3) A*(a) Phi_L(a) <cos theta>
+//
+// (the definition of "apparent albedo" used by the earthshine literature:
+// Qiu et al. 2003, Palle et al. 2016). The two phase integrals that matter
+// are closed-form, Int_0^pi cos a Phi_L sin a da = 1/3 and
+// Int_0^pi cos^2 a Phi_L sin a da = 9/32, so
+//
+//     Bond albedo       A_B = c0 + (4/9) c1 + (3/8) c2
+//     geometric albedo  p   = (2/3) (c0 + c1 + c2)
+//
+// and c1 = c2 = 0 IS the Lambert sphere with A_B = c0 (bitwise: the quadratic
+// is evaluated through lambertSphereIrradiance itself, with A*(a) passed as
+// the Bond albedo). Derivation and sources: docs/primary-reflected-flux-derivation.md
+// section 8.
+
+enum class PrimaryPhaseLaw {
+    Lambert,          // Lambert sphere with the body's *_BOND_ALBEDO constant
+    EarthEmpirical,   // EARTH_EMPIRICAL_PHASE_COEFFS below (Earth only unless forced)
+};
+
+// Earth: least-squares fit to the 1998-2014 earthshine apparent-albedo curve
+// (Palle et al. 2016), DSCOVR/EPIC near full phase (Jiang et al. 2018) and
+// EPOXI (Cowan et al. 2009), then scaled to the bolometric Bond albedo 0.294
+// (CERES 0.291, EPIC 0.295, earthshine 0.297). Implied p = 0.2205, q = 1.333.
+// Constrained by data at phase 8-140 deg; 0-8 and 140-180 deg are
+// extrapolation and carry < 1 % of the reflected energy.
+constexpr double EARTH_EMPIRICAL_PHASE_COEFFS[3] = {
+    0.31023921659870246, -0.3445299470848181, 0.36502721154102225 };
+
+// Photometry of one primary: which law, and its numbers. For Lambert,
+// bond_albedo is the constant the engine has always used and c[] is unused;
+// for a quadratic law, c[] defines everything (A_B and p are implied).
+struct PrimaryPhotometry {
+    PrimaryPhaseLaw law = PrimaryPhaseLaw::Lambert;
+    double bond_albedo  = 0.0;
+    double c[3]         = {0.0, 0.0, 0.0};
+};
+
+inline double quadraticApparentAlbedo(const double c[3], double phase_angle_rad) {
+    const double a  = std::max(0.0, std::min(M_PI, phase_angle_rad));
+    const double ca = std::cos(a);
+    return c[0] + c[1] * ca + c[2] * ca * ca;
+}
+
+inline double quadraticBondAlbedo(const double c[3]) {
+    return c[0] + (4.0 / 9.0) * c[1] + (3.0 / 8.0) * c[2];
+}
+
+inline double quadraticGeometricAlbedo(const double c[3]) {
+    return (2.0 / 3.0) * (c[0] + c[1] + c[2]);
+}
+
+// Disk-integrated reflected irradiance under a quadratic apparent-albedo law.
+inline double quadraticPhaseIrradiance(const double c[3],
+                                       double solar_flux_at_primary,
+                                       double sin_angular_radius,
+                                       double phase_angle_rad,
+                                       double mean_cos) {
+    if (mean_cos <= 0.0) return 0.0;
+    return lambertSphereIrradiance(solar_flux_at_primary,
+                                   quadraticApparentAlbedo(c, phase_angle_rad),
+                                   sin_angular_radius, phase_angle_rad, mean_cos);
+}
+
+// The one entry point the engine calls. The Lambert branch is the pre-existing
+// call, unchanged, so `lambert` reproduces earlier engines bit for bit.
+inline double primaryReflectedIrradiance(const PrimaryPhotometry& ph,
+                                         double solar_flux_at_primary,
+                                         double sin_angular_radius,
+                                         double phase_angle_rad,
+                                         double mean_cos) {
+    if (ph.law == PrimaryPhaseLaw::Lambert) {
+        return lambertSphereIrradiance(solar_flux_at_primary, ph.bond_albedo,
+                                       sin_angular_radius, phase_angle_rad, mean_cos);
+    }
+    return quadraticPhaseIrradiance(ph.c, solar_flux_at_primary,
+                                    sin_angular_radius, phase_angle_rad, mean_cos);
+}
+
 } // namespace disk
 } // namespace ptm
 

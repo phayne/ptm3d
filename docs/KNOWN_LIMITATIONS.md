@@ -232,6 +232,21 @@ recommend reading it before a long simulation. Problems that have been corrected
 
     Runs in which the primary stays above the limb, and runs on closed meshes, are unaffected.
 
+15. **The sunlight reflected by Earth is a model of a mean Earth.** The default is Earth's
+    measured phase curve (`illumination.primary_phase_function: auto`, which gives
+    `earth_empirical` for Earth;
+    [primary-reflected-flux-derivation.md §8](primary-reflected-flux-derivation.md#8-earths-measured-phase-curve-earth_empirical)).
+    The earlier default, `lambert`, a Lambert sphere with a Bond albedo of 0.306, remains
+    selectable; compared with the measured curve it is about 8% low at full Earth, up to 25% high
+    for a gibbous Earth (near 60° phase), and low by a factor of 2-3 at crescent phases beyond
+    about 135°; averaged over a lunation it is within 2%. Neither law includes the variability of Earth's albedo, 5-10% from day to day, 15-20% over a
+    rotation and up to about 20% between seasons. The measured curve is uncertain by about ±12%
+    up to 100° phase, and at crescent phases beyond about 130° the earthshine data it is fit to
+    may be 20-35% high. Earth's thermal emission is a uniform 255 K sphere (good to about 3%).
+    The reflected light of Jupiter, Saturn and Mars is always the Lambert sphere, and the camera
+    simulator renders a resolved primary as a Lambertian sphere with the Lambert Bond albedo,
+    whichever law the thermal run used.
+
 ## Configuration
 
 - Very small generic-body properties are lost. A `generic_body.surface` value below 5e-7 is

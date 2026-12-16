@@ -692,6 +692,19 @@ struct SimulationConfig {
     // Illumination
     struct IlluminationParams {
         bool include_primary_reflection = true;
+        // Phase law of the primary's reflected light (primary_disk.h):
+        //   "auto" (default): the per-primary default; for Earth it is
+        //       "earth_empirical" (the DEFAULT SWITCH in illumination_model.cpp),
+        //       every other primary is "lambert". provenance.txt records what
+        //       it resolved to.
+        //   "lambert": Lambert sphere with the body's *_BOND_ALBEDO constant;
+        //       byte-identical to earlier engines (the Earth default before
+        //       earth_empirical).
+        //   "earth_empirical": Earth's measured phase curve, Bond albedo 0.294.
+        //       Refused for a primary other than Earth unless
+        //       primary_phase_function_force_any_primary is true.
+        std::string primary_phase_function = "auto";
+        bool primary_phase_function_force_any_primary = false;
         bool use_batch_processing = true;
         // Print the output-cadence advisory (thermal/cadence_advisor.h): the shortest direct-sun
         // events this mesh can produce vs the output step, and after the run the area lit in exactly

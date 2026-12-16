@@ -864,6 +864,11 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             const auto& n = root["illumination"];
             config.illumination.include_primary_reflection =
                 getWithDefault(n, "include_primary_reflection", config.illumination.include_primary_reflection);
+            config.illumination.primary_phase_function =
+                getWithDefault(n, "primary_phase_function", config.illumination.primary_phase_function);
+            config.illumination.primary_phase_function_force_any_primary =
+                getWithDefault(n, "primary_phase_function_force_any_primary",
+                               config.illumination.primary_phase_function_force_any_primary);
             config.illumination.use_batch_processing =
                 getWithDefault(n, "use_batch_processing", config.illumination.use_batch_processing);
             config.illumination.cadence_advisor =
@@ -1666,6 +1671,12 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
         // Illumination section
         out << YAML::Key << "illumination" << YAML::Value << YAML::BeginMap;
         out << YAML::Key << "include_primary_reflection" << YAML::Value << config.illumination.include_primary_reflection;
+        // Written only when not at the default, so a default run's config_used.yaml is unchanged.
+        if (config.illumination.primary_phase_function != "auto")
+            out << YAML::Key << "primary_phase_function" << YAML::Value
+                << config.illumination.primary_phase_function;
+        if (config.illumination.primary_phase_function_force_any_primary)
+            out << YAML::Key << "primary_phase_function_force_any_primary" << YAML::Value << true;
         out << YAML::Key << "use_batch_processing" << YAML::Value << config.illumination.use_batch_processing;
         // written only when silenced, so a default run's config_used.yaml is unchanged.
         if (!config.illumination.cadence_advisor)
@@ -2027,6 +2038,8 @@ bool ConfigParser::generateTemplate(const std::string& filename) {
     out << "# ========== Illumination ==========\n";
     out << "illumination:\n";
     out << "  include_primary_reflection: true    # Include reflected sunlight from primary\n";
+    out << "  primary_phase_function: auto        # auto | lambert | earth_empirical (primary's phase law;\n";
+    out << "                                      # auto = earth_empirical for Earth, lambert otherwise)\n";
     out << "  use_batch_processing: true          # Use SIMD batch processing\n";
     out << "  use_albedo_map: true                 # Auto-discover spatially-varying albedo maps\n";
     out << "  albedo_map: \"\"                      # Custom albedo map (FITS)\n";

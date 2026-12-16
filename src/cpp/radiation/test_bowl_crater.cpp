@@ -14,6 +14,15 @@
  * 2. View factor closure: sum_j F_ij + F_i,sky = 1
  * 3. Energy conservation in radiosity solver
  * 4. Comparison with analytical solutions for spherical cavities
+ *
+ * GPU arm (GPU builds only): the GPU-vs-CPU radiosity comparison dispatches
+ * OpenCL work, so it is OPT-IN through the environment variable PTM_TEST_GPU:
+ *   unset, or 0/false/off/no  the arm is SKIPPED, and every case says so;
+ *   1/true/on/yes             the arm runs, and a host with no usable OpenCL
+ *                             device is then a FAILURE (the GPU test was asked
+ *                             for and could not run);
+ *   anything else             usage error, exit 2.
+ * A CPU-only build has no GPU arm at all and ignores the variable.
  */
 
 #include <algorithm>
@@ -27,7 +36,9 @@
 #include <iomanip>
 #include <chrono>
 #include <atomic>
+#include <cstdlib>
 #include <exception>
+#include <string>
 
 #include "../mesh/mesh_utils.h"
 #include "radiation_config.h"
@@ -41,6 +52,11 @@
 
 namespace radiation {
 namespace test {
+
+#ifdef PTM_GPU_OPENCL
+// PTM_TEST_GPU, parsed once in main() (see the file comment).
+bool g_gpu_arm_requested = false;
+#endif
 
 // Physical constants
 constexpr double PI = 3.14159265358979323846;
@@ -977,6 +993,15 @@ void runBowlCraterTest(double diameter,
     // Test GPU radiosity solver
     std::cout << "\n--- GPU Radiosity Solver Test ---" << std::endl;
 
+    if (!g_gpu_arm_requested) {
+        // Deliberately NOT the token "FAILED" (see the no-device branch below).
+        std::cout << "  GPU vs CPU validation: SKIPPED (opt-in; set PTM_TEST_GPU=1 to run "
+                     "the GPU arm)" << std::endl;
+        tally.skip();
+        std::cout << "\n============================================================" << std::endl;
+        return;
+    }
+
     gpu::opencl::RadiosityOpenCLConfig gpu_config;
     gpu_config.max_iterations = 100;
     gpu_config.convergence_tolerance = 0.001;
@@ -987,15 +1012,15 @@ void runBowlCraterTest(double diameter,
 
     std::cout << "  Initializing GPU solver..." << std::flush;
     if (!gpu_solver.initialize()) {
-        // Deliberately NOT the token "FAILED". A host with no OpenCL device
-        // (the GPU=ON portable CI runner) lands here, and the CI log grep must
-        // be able to tell that apart from a GPU arm that ran and disagreed with
-        // the CPU. Print an unambiguous SKIPPED verdict instead.
+        // The GPU arm was asked for (PTM_TEST_GPU=1) and cannot run: that is a
+        // failure, not a skip, or a request for GPU coverage could pass with
+        // none. Without the request this branch is never reached.
         std::cout << " unavailable" << std::endl;
         std::cout << "  Note: no usable OpenCL device, or kernel compilation was rejected"
                   << " by the driver" << std::endl;
-        std::cout << "  GPU vs CPU validation: SKIPPED (no OpenCL device)" << std::endl;
-        tally.skip();
+        std::cout << "  GPU vs CPU validation: FAILED (PTM_TEST_GPU=1 but no usable OpenCL "
+                     "device)" << std::endl;
+        tally.record(false);
     } else {
         std::cout << " done" << std::endl;
 
@@ -1108,6 +1133,29 @@ int main(int argc, char** argv) {
     // Ingersoll and closure numbers. Latitude varies the illumination and
     // radiosity part of the case, not these gates.
     const int n_assertions_per_case = 3;
+
+#ifdef PTM_GPU_OPENCL
+    {
+        const char* v = std::getenv("PTM_TEST_GPU");
+        const std::string s = v ? v : "";
+        if (s.empty() || s == "0" || s == "false" || s == "off" || s == "no") {
+            radiation::test::g_gpu_arm_requested = false;
+        } else if (s == "1" || s == "true" || s == "on" || s == "yes") {
+            radiation::test::g_gpu_arm_requested = true;
+        } else {
+            std::cerr << "[test_bowl_crater] usage: PTM_TEST_GPU must be 1/true/on/yes or "
+                         "0/false/off/no; got '" << s << "'" << std::endl;
+            return 2;
+        }
+        std::cout << "GPU arm: " << (radiation::test::g_gpu_arm_requested
+                                         ? "ON (PTM_TEST_GPU=1): GPU-vs-CPU radiosity runs on "
+                                           "an OpenCL device"
+                                         : "SKIPPED (opt-in; set PTM_TEST_GPU=1)")
+                  << std::endl;
+    }
+#else
+    std::cout << "GPU arm: not built (CPU-only build)" << std::endl;
+#endif
 
     radiation::test::VerdictTally tally;
     for (int c = 0; c < n_cases; ++c) {
