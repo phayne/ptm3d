@@ -42,6 +42,16 @@ set_target_properties(test_primary_disk_body_cull PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
+# PTM-1053: faces in eclipse (the primary on the solar disk) keep their own face id on the legacy
+# disk sampler under the chord/reference schemes, and the sampler on any subset of face ids equals
+# the full call per face. Synthetic open patch, precomputed positions; no SPICE, no GPU.
+add_executable(test_eclipse_subset_face_ids test_eclipse_subset_face_ids.cpp)
+target_link_libraries(test_eclipse_subset_face_ids PRIVATE
+    illumination_model mesh_utils thermal constants)
+set_target_properties(test_eclipse_subset_face_ids PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
 # PTM-794: GPU shadow-ray tracer self-check against a float64 brute-force ground
 # truth on synthetic meshes (no data files). Built in every GPU build so a user
 # can check new GPU hardware before turning on illumination.use_gpu; run it

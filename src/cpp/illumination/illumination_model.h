@@ -900,15 +900,25 @@ private:
         const std::array<double, 3>& sun_position,
         std::vector<double>& ir_values);
 
+public:
     // The legacy center-ray rule (the body of calculateDirectSolarBatchWithFiniteDisk before the
-    // solar_disk_scheme dispatch) and the probe-then-chord schemes.
+    // solar_disk_scheme dispatch), evaluated for the faces `face_ids` only.
+    //
+    // face_centers / face_normals are ALWAYS the full mesh arrays, indexed by face id, and the value of
+    // face f is written to direct_solar_values[f] (resized to the mesh if smaller; entries of faces not
+    // in face_ids are left as they are). There is deliberately no way to pass a compacted subset: the
+    // face id is the self-skip / rise-epsilon source primitive and the sample-rotation seed, so a
+    // subset position used in its place makes a face's shadow ray hit its own triangle (PTM-1053).
+    // Public for the regression test; requires an initialized scene.
     void calculateDirectSolarBatchLegacy(
         const std::vector<std::array<double, 3>>& face_centers,
         const std::vector<std::array<double, 3>>& face_normals,
+        const std::vector<size_t>& face_ids,
         const std::array<double, 3>& sun_position,
         const std::array<double, 3>& primary_position,
         std::vector<double>& direct_solar_values,
         int num_samples = constants::N_SOLAR_SAMPLES);
+private:
     void calculateDirectSolarBatchDiskScheme(
         const std::vector<std::array<double, 3>>& face_centers,
         const std::vector<std::array<double, 3>>& face_normals,
@@ -1033,6 +1043,9 @@ private:
     // See docs/illumination-model.md and memory
     // ptm-mu-gate-open-mesh-selfocclusion-fail.
     bool mesh_is_open_ = false;
+    // Core faces of the scene built by initializeScene (0 = none yet). Per-face arrays passed to the
+    // direct-solar samplers must have exactly this many entries (PTM-1053).
+    size_t scene_core_faces_ = 0;
 
     // Body-level occluding-sphere radius (NATIVE mesh units, same units as the
     // runtime face-center radius |fc|). Used by the OPEN-mesh analytic body-
