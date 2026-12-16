@@ -140,6 +140,23 @@ set_target_properties(test_vf_production PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
+# The view-factor method is what the configuration says, at every mesh size:
+# a plain configuration builds the sparse matrix below and above 100,000 faces,
+# and only an explicit H-matrix is solved with the non-standard-method warning.
+add_executable(test_vf_method_default test_vf_method_default.cpp)
+target_link_libraries(test_vf_method_default PRIVATE
+    radiation
+    mesh_utils
+    ${EMBREE_LIBRARIES}
+)
+target_include_directories(test_vf_method_default PRIVATE ${EMBREE_INCLUDE_DIRS})
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(test_vf_method_default PRIVATE OpenMP::OpenMP_CXX)
+endif()
+set_target_properties(test_vf_method_default PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
 # Ingersoll bowl-crater validation driven by the PRODUCTION radiation module
 # (Embree-occluded ViewFactorCalculator + RadiositySolver). Writes .npy outputs.
 add_executable(bowl_crater_ptm bowl_crater_ptm.cpp)

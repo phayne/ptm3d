@@ -763,6 +763,18 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
         }
     }
 
+    // The H-matrix approximation is not the validated view-factor method. Say so,
+    // once, whenever it is the operator this run solves: an in-engine H-matrix
+    // build (radiation.use_hmatrix) or an H-matrix file. An H-matrix base that a
+    // PTM_HMATRIX_VF_REPLACE matrix replaced (the empty stub) is not solved.
+    if (use_hmatrix_ && !vf_replace_cpu_route_) {
+        std::cerr << "\n*** WARNING: NON-STANDARD RADIATIVE EXCHANGE. This run solves the H-matrix\n"
+                     "*** approximation of the view factors (radiation.use_hmatrix: true, or an\n"
+                     "*** H-matrix file in radiation.view_factor_file), not the sparse view-factor\n"
+                     "*** matrix that is the validated default. Its errors are not those of the\n"
+                     "*** sparse method; see docs/radiation-exchange.md section 5.\n" << std::endl;
+    }
+
     // View-factor row-sum overshoot row-sum correction (occlusion-aware referee). Install a symmetric
     // diagonal-congruence wrapper D F D over F_op_ so the effective row sums match a
     // reference (true occluded) row sum supplied via PTM_HMATRIX_ROWFIX (a raw file of
@@ -3043,23 +3055,34 @@ void vfReplaceOrientationGate(const ptm::Mesh& mesh, bool illum_batch_path) {
     std::exit(3);
 }
 
+// A PTM_HMATRIX_VF_REPLACE matrix replaces the solver's operator but not the
+// ViewFactorMatrix a sparse (or Monte Carlo) build hands the solver, and
+// Gauss-Seidel reads that matrix. Building one in the engine under a
+// replacement would therefore solve the uncorrected matrix (see the tripwire in
+// RadiositySolver::initCommon). The replacement's base is the empty H-matrix
+// stub in radiation.view_factor_file; without it, stop.
+static void refuseInEngineSparseBaseUnderVfReplace(const char* where) {
+    const char* vfr = std::getenv("PTM_HMATRIX_VF_REPLACE");
+    if (!vfr) return;
+    std::cerr << "\nFATAL (" << where << "): PTM_HMATRIX_VF_REPLACE='" << vfr
+              << "' is set, but no view-factor file was loaded, so the engine would\n"
+                 "  build a sparse matrix that the replacement does not reach (Gauss-Seidel would\n"
+                 "  solve it instead of the replacement). Point radiation.view_factor_file at the\n"
+                 "  empty H-matrix stub written by make_empty_vf for this mesh, or unset\n"
+                 "  PTM_HMATRIX_VF_REPLACE." << std::endl;
+    std::exit(3);
+}
+
 RadiationExchangeManager::RadiationExchangeManager(
     const std::shared_ptr<ptm::Mesh>& mesh,
     const RadiationConfig& config)
     : mesh_(mesh), config_(config) {
 
-    // Automatic H-matrix selection for large meshes
-    // Dense view factors require O(n^2) memory which is impractical for large meshes
-    // Threshold: 100K faces -> 10B entries -> 80GB for dense matrix (infeasible)
-    const size_t HMATRIX_AUTO_THRESHOLD = 100000;
-    size_t n_faces = mesh_->faces.size();
-
-    if (n_faces > HMATRIX_AUTO_THRESHOLD && !config_.use_hmatrix) {
-        std::cout << "Large mesh detected (" << n_faces << " faces)" << std::endl;
-        std::cout << "  Automatically enabling H-matrix compression (dense would require ~"
-                  << (n_faces * n_faces * 8ULL) / (1024ULL * 1024 * 1024) << " GB)" << std::endl;
-        config_.use_hmatrix = true;
-    }
+    // The view-factor method is what the configuration says, at every mesh size.
+    // The sparse matrix is the default; the H-matrix is used only when
+    // radiation.use_hmatrix is set or an H-matrix file is loaded. (A switch to the
+    // H-matrix above 100,000 faces used to live here. It changed the method of a
+    // run without being asked; it was removed.)
 
     if (config_.verbose) {
         std::cout << "[RadiationExchangeManager] Config received:" << std::endl;
@@ -3285,6 +3308,7 @@ bool RadiationExchangeManager::computeViewFactorsOnly() {
     if (use_hmatrix && !use_mc && n_faces > 1000000) {
         std::cout << "  Large mesh (>1M faces): H-matrix will use out-of-core storage." << std::endl;
     }
+    if (use_mc || !use_hmatrix) refuseInEngineSparseBaseUnderVfReplace("view-factor build");
 
     if (use_mc) {
         std::cout << "Using Monte Carlo ray-gather for view factors..." << std::endl;
@@ -3406,8 +3430,6 @@ bool RadiationExchangeManager::prepare(
         is_active_ = false;
         return false;
     }
-
-    // Note: Auto H-matrix selection is done in constructor
 
     size_t n_faces = mesh_->faces.size();
     if (n_faces > 1000000) {
@@ -3531,6 +3553,7 @@ bool RadiationExchangeManager::prepare(
     if (use_hmatrix && !use_mc && n_faces > 1000000) {
         std::cout << "  Large mesh (>1M faces): H-matrix will use out-of-core storage." << std::endl;
     }
+    if (use_mc || !use_hmatrix) refuseInEngineSparseBaseUnderVfReplace("view-factor build");
 
     if (use_mc) {
         std::cout << "Using Monte Carlo ray-gather for view factors..." << std::endl;
