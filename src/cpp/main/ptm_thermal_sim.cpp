@@ -22081,8 +22081,8 @@ int main(int argc, char** argv) {
                     std::filesystem::path(rad_view_factor_file).parent_path(), mkdir_ec);
 
                 // Save view factors to disk immediately and honor the return value.
-                // Note: Check getHMatrixViewFactors() directly since H-matrix may have been
-                // auto-enabled by the manager for large meshes, even if --rad-hmatrix wasn't passed
+                // Note: Check getHMatrixViewFactors() directly: the operator that was built
+                // decides the file format, whatever the flags said.
                 bool wrote = false;
                 if (early_rad_manager.getHMatrixViewFactors()) {
                     wrote = early_rad_manager.getHMatrixViewFactors()->writeBinary(rad_view_factor_file);
@@ -26108,8 +26108,8 @@ int main(int argc, char** argv) {
                 g_radiosity_eps_snapshot = rad_manager.operativeEmissivity();
 
                 // Save view factors if computed (not loaded)
-                // Note: Check getHMatrixViewFactors() directly since H-matrix may have been
-                // auto-enabled by the manager for large meshes, even if --rad-hmatrix wasn't passed
+                // Note: Check getHMatrixViewFactors() directly: the operator that was built
+                // decides the file format, whatever the flags said.
                 if (!rad_view_factor_file.empty() && !rad_manager.hasLoadedViewFactors()) {
                     std::error_code mkdir_ec;
                     std::filesystem::create_directories(

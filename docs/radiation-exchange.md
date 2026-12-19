@@ -269,9 +269,14 @@ the faces reached the limit. The never-lit faces then received half of their the
 and their maximum temperature was on average 12 K too low. To avoid this, set `max_neighbors`
 larger than the number of faces. The selection then stops at `captured_energy_target`, and the
 run prints `Faces at maximum (...): 0`. The matrix is larger and the radiosity solution slower
-(about three times on that mesh). Meshes of more than 100,000 faces use the H-matrix of §5,
-which has no such limit. A matrix that the run loads from `view_factor_file` keeps every entry
-of the file, so a file made with the limit keeps its truncation.
+(about three times on that mesh). A matrix that the run loads from `view_factor_file` keeps
+every entry of the file, so a file made with the limit keeps its truncation.
+
+**Mesh size.** The sparse matrix is the default at every mesh size; the engine never changes the
+method on its own. The memory the build may use is capped at half of the memory available when
+it starts. A build that reaches the cap stops with an error instead of returning a truncated
+matrix; load a precomputed matrix through `view_factor_file` instead (for large meshes, the
+offline pipeline of §4.7).
 
 A conservative cluster-level cull (`use_cluster_cull`, default on) removes candidate clusters
 whose average normal is strongly back-facing before the per-face ranking.
@@ -379,6 +384,12 @@ Potter et al. (2023), the module offers hierarchical-matrix compression
 (`radiation.use_hmatrix: true`), in which the storage and the cost of a product grow
 asymptotically as $O(N \log N)$ under the usual admissibility conditions. This scaling has not
 been benchmarked in PTM3D.
+
+The H-matrix is an approximation outside the validated default. It is used only when a
+configuration sets `radiation.use_hmatrix: true` or loads an H-matrix file, and the run log then
+prints a warning that a non-standard radiative-exchange method is in use. The empty H-matrix
+stub that carries a `PTM_HMATRIX_VF_REPLACE` matrix (§4.7) does not trigger it, because that run
+solves the replacement.
 
 ### 5.1 Spatial partitioning
 
