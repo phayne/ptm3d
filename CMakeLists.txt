@@ -514,57 +514,12 @@ include_directories(${EIGEN3_INCLUDE_DIR})
 message(STATUS "Found Eigen3: ${EIGEN3_INCLUDE_DIR}")
 
 # SPICE Configuration
-# Portability (Phase 1): resolve CSPICE from -DCSPICE_ROOT, then $CSPICE_ROOT /
-# $CSPICE_DIR, then a small set of common install prefixes. The old hardcoded
-# user path is kept ONLY as the last-resort fallback so this workstation still
-# configures, but it is no longer the primary default (it broke every other
-# host). find_library below FATAL_ERRORs with an actionable message if unfound.
-if(NOT DEFINED CSPICE_ROOT OR CSPICE_ROOT STREQUAL "")
-    if(DEFINED ENV{CSPICE_ROOT} AND NOT "$ENV{CSPICE_ROOT}" STREQUAL "")
-        set(_PTM_CSPICE_DEFAULT "$ENV{CSPICE_ROOT}")
-    elseif(DEFINED ENV{CSPICE_DIR} AND NOT "$ENV{CSPICE_DIR}" STREQUAL "")
-        set(_PTM_CSPICE_DEFAULT "$ENV{CSPICE_DIR}")
-    else()
-        set(_PTM_CSPICE_DEFAULT "")
-        # Homebrew's `cspice` formula prefixes are LAST so an existing NAIF
-        # toolkit install keeps precedence (the Mac Pro resolves ~/software/cspice
-        # exactly as before); on a fresh Apple Silicon machine `brew install
-        # cspice` is then found with no flags (/opt/homebrew on arm64,
-        # /usr/local on Intel).
-        foreach(_cand "/usr/local/cspice" "/opt/cspice" "$ENV{HOME}/cspice"
-                      "$ENV{HOME}/software/cspice"
-                      "/opt/homebrew/opt/cspice" "/usr/local/opt/cspice")
-            if(EXISTS "${_cand}/lib" AND _PTM_CSPICE_DEFAULT STREQUAL "")
-                set(_PTM_CSPICE_DEFAULT "${_cand}")
-            endif()
-        endforeach()
-    endif()
-else()
-    set(_PTM_CSPICE_DEFAULT "${CSPICE_ROOT}")
-endif()
-set(CSPICE_ROOT "${_PTM_CSPICE_DEFAULT}" CACHE PATH
-    "Path to CSPICE installation (or set env CSPICE_ROOT / -DCSPICE_ROOT=)")
-set(CSPICE_INCLUDE_DIR "${CSPICE_ROOT}/include" CACHE PATH "Path to CSPICE headers")
-set(CSPICE_LIBRARY_DIR "${CSPICE_ROOT}/lib" CACHE PATH "Path to CSPICE libraries")
-
-# Check if the CSPICE library exists
-# NAMES order matters: `cspice` (-> libcspice.a, the NAIF-renamed layout used on
-# the Mac Pro) is tried first in every directory; `cspice.a` is the file name
-# NAIF and Homebrew's formula actually ship (no "lib" prefix), which a bare
-# `cspice` never matches.
-find_library(CSPICE_LIBRARY
-    NAMES cspice cspice.a
-    PATHS ${CSPICE_LIBRARY_DIR}
-    NO_DEFAULT_PATH
-)
-
-if(NOT CSPICE_LIBRARY)
-    message(FATAL_ERROR "CSPICE library not found. Please set CSPICE_ROOT to your CSPICE installation directory.")
-endif()
-message(STATUS "Found CSPICE: ${CSPICE_LIBRARY}")
-
-# Set CSPICE_LIBRARIES for compatibility
-set(CSPICE_LIBRARIES ${CSPICE_LIBRARY})
+# CSPICE_ROOT comes from -DCSPICE_ROOT, then $CSPICE_ROOT / $CSPICE_DIR, then
+# the toolkit found by an earlier configure of this build folder, then a few
+# common prefixes. The derived include/lib paths are recomputed on every
+# configure, and a failure names the directory searched and the likely fix.
+# See cmake/PTMCspice.cmake.
+include(PTMCspice)
 
 # Kernels directory
 set(SPICE_KERNELS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/data/kernels" CACHE PATH "Path to SPICE kernel files")
