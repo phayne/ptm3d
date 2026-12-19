@@ -134,6 +134,8 @@ def test_C(args, work: Path) -> bool:
     if not args.bowl_bin:
         print("  C: SKIP (no --bowl-bin)"); return True
     env = dict(os.environ); env["PTM_MAX_TIMESTEPS_PER_DISPATCH"] = "7"
+    # The GPU arm of test_bowl_crater is opt-in; this test exists to exercise it.
+    env.setdefault("PTM_TEST_GPU", "1")
     r = subprocess.run([str(args.bowl_bin)], capture_output=True, text=True, env=env)
     # test_bowl_crater now aggregates its sub-test verdicts and returns nonzero
     # if any failed, so the exit code is the primary gate. Keep a log check too,

@@ -9,7 +9,7 @@ every run and fails if the two disagree, so an engine-side change to a default
 shows up as a test failure and a diff to this file rather than as a Python
 layer that quietly believes the old value.
 
-241 keys across 12 sections.
+245 keys across 12 sections.
 """
 
 #: Sections the parser reads at the top level of the YAML.
@@ -106,6 +106,9 @@ ENGINE_DEFAULTS = {
     'illumination.include_primary_reflection': True,
     'illumination.positions_file': '',
     'illumination.primary_disk_body_cull': True,
+    'illumination.primary_phase_function': 'auto',
+    'illumination.primary_phase_function_force_any_primary': False,
+    'illumination.resolve_occultations': False,
     'illumination.solar_disk_chord_check_adaptive_n': 0,
     'illumination.solar_disk_chord_fallback_n': 1024,
     'illumination.solar_disk_chord_temporal': 0.0,
@@ -226,6 +229,7 @@ ENGINE_DEFAULTS = {
     'thermal.final_state_file': '',
     'thermal.geothermal_heat_flow': -1.0,
     'thermal.gpu_batch_size': None,
+    'thermal.gpu_column_precision': 'compensated',
     'thermal.gpu_device_ids': None,
     'thermal.gpu_devices': 1,
     'thermal.gpu_flux_forcing': 'interpolate',

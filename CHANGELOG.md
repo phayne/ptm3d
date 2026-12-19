@@ -20,6 +20,123 @@
   partners, and a run that sets `PTM_HMATRIX_VF_REPLACE` without loading a view-factor file
   stops instead of building a sparse matrix that Gauss-Seidel would solve in place of the
   replacement. New test: `test_vf_method_default`.
+- **New: eclipses by the primary resolved between output times (`illumination.resolve_occultations`,
+  default off; CPU SIMD-batch solver).** An ephemeris-only pass flags the intervals, in the
+  spin-up and the output window, in which the primary covers part of the Sun for any face. Inside
+  them each face's direct sunlight follows its own limb-darkened light curve, with the primary's
+  oblate limb from the SPICE figure, times its eclipse-free direct flux, integrated exactly over
+  every thermal substep; at the bracketing frames the forcing is rebuilt the same way, with the
+  albedo of the uncovered disk. With `thermal.column_step: midpoint` no substeps are added; with
+  the default step the substeps are shortened to at most 60 s from each partial phase to 1 h after
+  it. Measured against 7.5 s (Europa) and 15 s (Moon) references: Europa 0.08 K (26 min) and
+  0.15 K (1 h) frame error with the midpoint step, against 4.3 and 5.5 K without the key; Moon
+  total eclipse 0.10 K (15 min) and 0.59 K (1 h, a face whose sunrise falls in the egress).
+  Contact times agree with SPICE `gfoclt` to 0.08 s. With the key off, every output is
+  byte-identical to the previous version (7 CPU validation arms, 4,458 files). With the key on,
+  runs with no primary or no eclipse are unchanged; the Europa quickstart and the 80°N crater
+  tutorial (through the eclipses in its spin-up) change, by up to 0.09 K and 0.22 K in the
+  statistics. GPU, CPU scalar, streamed and lateral-conduction runs stop with an error when the
+  key is set. See [thermal-model.md §6.4](docs/thermal-model.md#64-eclipses).
+- **Found: during eclipse partial phases the default composition infers the incidence-angle albedo
+  from the occulted flux** (PTM-1067). A partly covered disk is treated as light at grazing
+  incidence, so the absorbed direct flux is too low by up to 15% (Hapke law) or 61% (Hayne law),
+  and lunar frame temperatures during a total eclipse run up to 30 K (Hapke) or 51 K (Hayne) too
+  cold, at any cadence. Unchanged with the key off; corrected inside eclipses with
+  `resolve_occultations: true`. Terrain sunrise frames have the same inference and are not
+  corrected. See [KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md).
+
+- **Fixed: faces in eclipse lost their direct sunlight under the chord and reference solar-disk
+  schemes (PTM-1053).** With `illumination.solar_disk_scheme: chord` or `reference`, a face whose
+  solar disk the primary overlaps (an eclipse; the Earth for the Moon) is computed by the legacy
+  disk sampler. The faces in eclipse were passed to it as a compacted list, and the sampler used
+  the position in that list where it needed the face id: as the source triangle that a shadow ray
+  must ignore, and as the seed of the sample rotation. When the shadow ray starts at the face
+  (`PTM_ILLUM_RISE_EPS=1` with `PTM_ILLUM_RISE_HABS=0`, or `PTM_ILLUM_TOPO_SELFSKIP=1`), about
+  half of the faces in eclipse then hit their own triangle and received zero direct flux, at
+  random, on every eclipse frame. With the edge-proportional rise-epsilon floor or the default
+  offset origin the lit fraction was right, but the floor and the sample pattern were those of
+  another face. The sampler now takes the face ids explicitly and reads every per-face quantity by
+  face id, so it cannot be given a compacted list. Each face in eclipse now gets exactly the value
+  of a `legacy`-scheme run. Frames without an eclipse, and runs with the `legacy` scheme, are
+  unchanged byte for byte. Affected releases and how to tell whether a run was affected:
+  [KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md#advisories-for-results-from-earlier-versions).
+  New test: `test_eclipse_subset_face_ids` (an eclipse on a synthetic open patch: the chord run
+  must equal the legacy run on every face for four shadow-ray configurations; the sampler on any
+  subset of face ids must equal the full call), run in CI.
+
+- **Behavior change: the GPU thermal column is compensated by default**
+  (`thermal.gpu_column_precision: compensated | float32`). **`float32` restores the previous
+  behavior exactly**, bit for bit. GPU thermal runs change by about 1e-3 K on short cases (at most
+  1.2e-3 K on the crater validation arm) and by tenths of a kelvin at depth over multi-year
+  histories (below). `provenance.txt` records the column a run used (`gpu_column_precision`).
+  The GPU thermal solver stored each node of the subsurface column as one single-precision number
+  and added each substep's change to it. Below about 0.5 m that change is smaller than half a
+  float32 unit in the last place, so the slow relaxation of the deep column after spin-up, or a
+  seasonal trend, was rounded away or kept only in part. Over multi-year GPU histories the deep
+  column came out too cold, and deep ice tables too shallow. On the shipped 80° N synthetic crater
+  (2.51 m column, 6-hour step, three years) the single-precision GPU column was too cold against
+  the double-precision CPU column by a median of 0.17 K at 0.49 m and 0.26 K at 1.0 m (at most
+  0.55 K), and ice tables between 1.0 and 1.75 m were 6.4 cm too shallow (median). `compensated`
+  holds each node as two float32 numbers, solves the Crank-Nicolson step for the change, and adds
+  the change with an error-free sum. Legacy and midpoint steps both have this form. On the same
+  case it agreed with the CPU to 0.003 K at 1.0 m and to 0.12 cm in table depth. It costs 4 bytes of
+  device memory per face and node, and on these cases 13-19% more GPU kernel time and 2-3% more run
+  time.
+  The compensated state is written to the checkpoint (PTMT version 3); older checkpoints load with
+  the low part zero, which is exact. `float32` reproduces earlier GPU runs bit for bit, and the CPU
+  solvers ignore the key. GPU runs with a single-precision column reaching 0.5 m print a
+  `PTM-1058 ADVISORY` with the slowest rate the column can follow. Criterion and measurements:
+  `docs/thermal-model.md` §6.5. New tests: `test_gpu_column_compensation` (the kernel source on
+  the CPU in three precisions, in CI) and `test_gpu_pool_cpu_equivalence` (the multi-device
+  thermal pool on the OpenCL CPU device).
+- **GPU: the engine never zeroes an OpenCL buffer with a fill call, and checks its zeroing at
+  initialization.** On the AMD Radeon PRO W6800X under Apple OpenCL 1.2, `clEnqueueFillBuffer`
+  reports success and leaves garbage in the buffer. A development version of the compensated
+  column used it, and its two-GPU results were wrong by up to 18.9 K while every CPU test passed.
+  No released version called it. `scripts/check_no_fill_buffer.py` (in CI) now refuses any OpenCL
+  fill call in the repository, and at context creation the engine checks once per device that a
+  blocking write of zeros zeroes a buffer, and stops with an error if it does not
+  (`docs/dev/gpu-wedge-guardrails.md` §2c).
+- **Behavior change: Earth's reflected light now follows Earth's measured phase curve by
+  default** (`illumination.primary_phase_function: auto | lambert | earth_empirical`; `auto`, the
+  default, is `earth_empirical` when the primary is Earth and `lambert` for every other primary).
+  **`primary_phase_function: lambert` restores the previous behavior exactly**, bit for bit (the
+  seven CPU validation cases, including the double-precision sums, and the eight GPU cases).
+  Until now the sunlight a primary body reflects onto the surface was always that of a Lambert
+  sphere with the body's Bond albedo (Earth 0.306). `earth_empirical` treats Earth as a Lambert
+  sphere with a phase-dependent apparent albedo A\*(a) = 0.31024 − 0.34453 cos a +
+  0.36503 cos² a, fit to the 1998-2014 earthshine measurements, DSCOVR/EPIC near full phase and
+  EPOXI, and normalized to the bolometric Bond albedo 0.294 (geometric albedo 0.2205, phase
+  integral 1.333). Size of the change: Earth's reflected flux is 8% higher at full Earth, 25%
+  lower near 60° phase, about the same at quarter phase, and 2.4 to 2.9 times higher at crescent
+  phases from 135° to 150°; the mean over a lunation is within 2% (−1.8%). Temperatures change
+  only on faces that see Earth: on the shipped synthetic craters by at most 0.11 K at any time
+  and 0.023 K in the mean, and on permanently shadowed faces near 50 K that see Earth (an
+  idealized 89°N bowl) by at most 0.11 K at any time and 0.0095 K in the mean; direct sunlight, Earth's thermal
+  emission and every non-Earth primary (Europa, generic bodies) are unchanged. Validation cases
+  and comparisons that span this release need `lambert` on the new side
+  (`docs/dev/validation-baselines.md`). The run log and `provenance.txt` say which law a run
+  used. `earth_empirical` is refused for a
+  primary other than Earth unless `primary_phase_function_force_any_primary: true`, and an
+  unknown name is an error. Every path that computes Earth's reflected flux uses the selected
+  law: the per-face fluxes, the per-face ray budget of the primary disk, and the flux cubes.
+  Derivation, data and uncertainty: `docs/primary-reflected-flux-derivation.md` §8.
+  New tests: section 6 of `test_primary_disk` (the law against its fit table, its Bond albedo by
+  quadrature and in closed form, the Lambert limit bit for bit, limits and scaling) and
+  `scripts/test_earth_phase_function.py` (configuration refusals, and the engine's Earth flux
+  against an independent SPICE evaluation over one synodic month, within 6 × 10⁻⁸ for both
+  laws); both run in CI. `scripts/ptm_primary_flux_check.py phase` checks a run against the law
+  its `provenance.txt` records. `scripts/earth_phase_figure.py` draws the comparison with the
+  measurements (`docs/figures/earth_phase_function.png`).
+
+- **`test_bowl_crater`: the GPU-against-CPU radiosity checks are opt-in.** On a GPU build they
+  dispatch OpenCL work, and they ran whenever a device existed, including in checks meant to use
+  the CPU only. They now run only with `PTM_TEST_GPU=1`; then a host with no usable OpenCL device
+  fails the test instead of skipping, so a request for GPU coverage cannot pass without it.
+  Without the variable the checks are reported as skipped on every case (`12 of 12 verdicts
+  passed (4 skipped)`), and the first line of the output says whether the GPU arm is on,
+  skipped or not built. An unparseable value is a usage error (exit 2). CI checks all three.
+
 - **Ice stability from the retention of ice over an age (new default):** with
   `thermal.compute_ice_stability`, `statistics/ice_depth.bin` is now the depth of the ice table
   after an age (default one billion years). Each layer of the column starts with ice; ice is lost

@@ -808,6 +808,8 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             config.thermal.seed_window            = getWithDefault(thermal, "seed_window",            config.thermal.seed_window);
             config.thermal.eq_indirect_subcycle   = getWithDefault(thermal, "eq_indirect_subcycle",   config.thermal.eq_indirect_subcycle);
             config.thermal.gpu_flux_forcing       = getWithDefault(thermal, "gpu_flux_forcing",       config.thermal.gpu_flux_forcing);
+            config.thermal.gpu_column_precision   = getWithDefault(thermal, "gpu_column_precision",   config.thermal.gpu_column_precision);
+            if (thermal["gpu_column_precision"]) config.thermal.gpu_column_precision_explicit = true;
             config.thermal.gpu_rethermal          = getWithDefault(thermal, "gpu_rethermal",          config.thermal.gpu_rethermal);
             if (thermal["seed_window"]) config.thermal.seed_window_source = "config";
             config.thermal.seed_seasonal          = getWithDefault(thermal, "seed_seasonal",          config.thermal.seed_seasonal);
@@ -862,6 +864,11 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             const auto& n = root["illumination"];
             config.illumination.include_primary_reflection =
                 getWithDefault(n, "include_primary_reflection", config.illumination.include_primary_reflection);
+            config.illumination.primary_phase_function =
+                getWithDefault(n, "primary_phase_function", config.illumination.primary_phase_function);
+            config.illumination.primary_phase_function_force_any_primary =
+                getWithDefault(n, "primary_phase_function_force_any_primary",
+                               config.illumination.primary_phase_function_force_any_primary);
             config.illumination.use_batch_processing =
                 getWithDefault(n, "use_batch_processing", config.illumination.use_batch_processing);
             config.illumination.cadence_advisor =
@@ -905,6 +912,8 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                 "solar_disk_chord_fallback_n", config.illumination.solar_disk_chord_fallback_n);
             config.illumination.solar_disk_chord_temporal = getWithDefault(n,
                 "solar_disk_chord_temporal", config.illumination.solar_disk_chord_temporal);
+            config.illumination.resolve_occultations = getWithDefault(n,
+                "resolve_occultations", config.illumination.resolve_occultations);
         }
         
         // Parse Output section
@@ -1541,6 +1550,9 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
             out << YAML::Key << "seed_seasonal_window_days" << YAML::Value << config.thermal.seed_seasonal_window_days;
         out << YAML::Key << "eq_indirect_subcycle" << YAML::Value << config.thermal.eq_indirect_subcycle;
         out << YAML::Key << "gpu_flux_forcing" << YAML::Value << config.thermal.gpu_flux_forcing;
+        // Always written: the default changed (PTM-1058), so a saved config says which column
+        // it asks for. (A run's own record is the gpu_column_precision line of provenance.txt.)
+        out << YAML::Key << "gpu_column_precision" << YAML::Value << config.thermal.gpu_column_precision;
         out << YAML::Key << "gpu_rethermal" << YAML::Value << config.thermal.gpu_rethermal;
         // written only when enabled, so a default run's config_used.yaml is unchanged.
         if (config.thermal.rethermal_all_faces)
@@ -1661,6 +1673,12 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
         // Illumination section
         out << YAML::Key << "illumination" << YAML::Value << YAML::BeginMap;
         out << YAML::Key << "include_primary_reflection" << YAML::Value << config.illumination.include_primary_reflection;
+        // Written only when not at the default, so a default run's config_used.yaml is unchanged.
+        if (config.illumination.primary_phase_function != "auto")
+            out << YAML::Key << "primary_phase_function" << YAML::Value
+                << config.illumination.primary_phase_function;
+        if (config.illumination.primary_phase_function_force_any_primary)
+            out << YAML::Key << "primary_phase_function_force_any_primary" << YAML::Value << true;
         out << YAML::Key << "use_batch_processing" << YAML::Value << config.illumination.use_batch_processing;
         // written only when silenced, so a default run's config_used.yaml is unchanged.
         if (!config.illumination.cadence_advisor)
@@ -1705,6 +1723,8 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
         if (config.illumination.solar_disk_chord_temporal != 0.0)
             out << YAML::Key << "solar_disk_chord_temporal" << YAML::Value
                 << config.illumination.solar_disk_chord_temporal;
+        if (config.illumination.resolve_occultations)
+            out << YAML::Key << "resolve_occultations" << YAML::Value << true;
         out << YAML::EndMap;
         
         // Output section
@@ -2022,6 +2042,8 @@ bool ConfigParser::generateTemplate(const std::string& filename) {
     out << "# ========== Illumination ==========\n";
     out << "illumination:\n";
     out << "  include_primary_reflection: true    # Include reflected sunlight from primary\n";
+    out << "  primary_phase_function: auto        # auto | lambert | earth_empirical (primary's phase law;\n";
+    out << "                                      # auto = earth_empirical for Earth, lambert otherwise)\n";
     out << "  use_batch_processing: true          # Use SIMD batch processing\n";
     out << "  use_albedo_map: true                 # Auto-discover spatially-varying albedo maps\n";
     out << "  albedo_map: \"\"                      # Custom albedo map (FITS)\n";
@@ -2177,6 +2199,12 @@ bool ConfigParser::validate(const SimulationConfig& config) {
         if (config.thermal.gpu_flux_forcing != "interpolate" && config.thermal.gpu_flux_forcing != "hold") {
             std::cerr << "Error: thermal.gpu_flux_forcing must be 'interpolate' or 'hold'; got '"
                       << config.thermal.gpu_flux_forcing << "'" << std::endl;
+            valid = false;
+        }
+        if (config.thermal.gpu_column_precision != "float32" &&
+            config.thermal.gpu_column_precision != "compensated") {
+            std::cerr << "Error: thermal.gpu_column_precision must be 'float32' or 'compensated'; got '"
+                      << config.thermal.gpu_column_precision << "'" << std::endl;
             valid = false;
         }
         if (config.thermal.seed_window != "auto" && config.thermal.seed_window != "eq_span"

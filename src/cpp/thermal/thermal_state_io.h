@@ -44,6 +44,22 @@
 //     uint32   flags                     see `flag::` below
 //     uint32   crc32                     over EVERY byte of the file before it
 //
+// ---------------------------------------------------------------------------
+// FORMAT (v3 -- the v2 trailer plus the COMPENSATED COLUMN's low part)
+// ---------------------------------------------------------------------------
+// Written ONLY by a run whose GPU column is compensated
+// (thermal.gpu_column_precision: compensated, PTM-1058); every other writer
+// still writes v2 (or v1), byte for byte as before. Appended after `flags`,
+// before `crc32`, as the FORMAT CONTRACT below requires:
+//     uint32   lo_count                  == n_faces * n_layers
+//     float32  T_lo[lo_count]            LAYER-MAJOR, like the body
+// The state is T + T_lo (two float32; |T_lo| <= ulp(T)/2), the column a
+// compensated GPU run actually carries. A reader that ignores T_lo restores T,
+// which is that state rounded to float32 once: the v1/v2 precision, no worse.
+// A v2 reader takes a v3 file as "written by a NEWER version" and reads its
+// prefix. Loading a v1/v2 file into a compensated run starts from T_lo = 0,
+// which is exact: a float32 state carries no residual.
+//
 // Every float64 field may be NaN and every integer field may be its sentinel
 // (-1 for the grid ints, 0 for the hash, "" for the strings). That is the
 // format's way of saying NOT RECORDED, and it is deliberately not zero for the
@@ -162,7 +178,11 @@ constexpr std::uint32_t kMagic = 0x50544D54u;
 // is what tells a reader that the extra bytes probe() reports are a trailer and
 // not somebody's appended notes.
 constexpr std::uint32_t kTrailerMagic   = 0x50544D58u;
-constexpr std::uint32_t kTrailerVersion = 2u;
+// The newest trailer version this build READS. A writer writes 2, or 3 when
+// it carries a compensated column's T_lo (kTrailerVersionLo).
+constexpr std::uint32_t kTrailerVersion   = 3u;
+constexpr std::uint32_t kTrailerVersionV2 = 2u;
+constexpr std::uint32_t kTrailerVersionLo = 3u;
 
 // Bytes of trailer that do NOT depend on n_layers. Serialized field by field
 // below -- never as a struct memcpy, so no compiler's padding can change the
@@ -258,6 +278,10 @@ struct Trailer {
     std::string body_name;
     std::string engine_git_sha;
     std::uint32_t flags = 0;
+    // v3 (PTM-1058): the compensated column's low part, n_faces * n_layers,
+    // layer-major. EMPTY = no residual: the file is written as v2. Filled by
+    // readTrailer() for a v3 file.
+    std::vector<float> T_lo;
 
     // Read-back only. Set by readTrailer(); ignored by write(), which always
     // computes the checksum from the bytes it is about to lay down.
@@ -267,7 +291,12 @@ struct Trailer {
 
     std::uint32_t sizeBytes() const {
         return kTrailerFixedBytes +
-               static_cast<std::uint32_t>(z.size() * sizeof(double));
+               static_cast<std::uint32_t>(z.size() * sizeof(double)) +
+               (T_lo.empty() ? 0u
+                             : static_cast<std::uint32_t>(4 + T_lo.size() * sizeof(float)));
+    }
+    std::uint32_t versionToWrite() const {
+        return T_lo.empty() ? kTrailerVersionV2 : kTrailerVersionLo;
     }
 };
 
@@ -424,7 +453,7 @@ inline std::vector<unsigned char> serializeTrailerPrefix(const Trailer& t) {
     std::vector<unsigned char> b;
     b.reserve(t.sizeBytes());
     putU32(b, kTrailerMagic);
-    putU32(b, kTrailerVersion);
+    putU32(b, t.versionToWrite());
     putU32(b, t.sizeBytes());
     putU32(b, static_cast<std::uint32_t>(t.z.size()));
     for (double z : t.z) putF64(b, z);
@@ -443,6 +472,12 @@ inline std::vector<unsigned char> serializeTrailerPrefix(const Trailer& t) {
     putStr(b, t.body_name,      kBodyNameBytes);
     putStr(b, t.engine_git_sha, kGitShaBytes);
     putU32(b, t.flags);
+    if (!t.T_lo.empty()) {               // v3 (PTM-1058)
+        putU32(b, static_cast<std::uint32_t>(t.T_lo.size()));
+        const std::size_t at = b.size();
+        b.resize(at + t.T_lo.size() * sizeof(float));
+        std::memcpy(b.data() + at, t.T_lo.data(), t.T_lo.size() * sizeof(float));
+    }
     return b;                            // crc32 not yet appended
 }
 
@@ -481,6 +516,20 @@ inline bool write(const std::string& path,
               " layers. A trailer that disagrees with its own header is worse "
               "than no trailer.";
         return false;
+    }
+    if (trailer && !trailer->T_lo.empty()) {
+        if (trailer->T_lo.size() != n_faces * n_layers) {
+            err = "refusing to write '" + path + "': the v3 trailer carries " +
+                  std::to_string(trailer->T_lo.size()) + " T_lo values but the header would claim " +
+                  std::to_string(n_faces * n_layers) + " (n_faces x n_layers).";
+            return false;
+        }
+        const double bytes = kTrailerFixedBytes + 8.0 * n_layers + 4.0 + 4.0 * trailer->T_lo.size();
+        if (bytes > 4294967295.0) {
+            err = "refusing to write '" + path + "': a v3 trailer of " + std::to_string(bytes) +
+                  " bytes does not fit the format's uint32 trailer_bytes field.";
+            return false;
+        }
     }
 
     // Same directory as the destination, so rename(2) stays within one
@@ -732,11 +781,11 @@ inline TrailerStatus readTrailer(const std::string& path, Trailer& out,
     out.bytes_read   = c.u32();
     const std::uint32_t t_layers = c.u32();
 
-    if (out.version_read < kTrailerVersion) {
+    if (out.version_read < kTrailerVersionV2) {
         err = "'" + path + "' carries a PTMT trailer version " +
-              std::to_string(out.version_read) + "; this build reads version " +
-              std::to_string(kTrailerVersion) + " and will not guess at an "
-              "older layout.";
+              std::to_string(out.version_read) + "; this build reads versions " +
+              std::to_string(kTrailerVersionV2) + ".." + std::to_string(kTrailerVersion) +
+              " and will not guess at an older layout.";
         return TrailerStatus::Malformed;
     }
     if (out.bytes_read != info.bytes_extra) {
@@ -768,15 +817,20 @@ inline TrailerStatus readTrailer(const std::string& path, Trailer& out,
               std::to_string(kTrailerVersion) + " prefix only. Fields this "
               "build knows may have been redefined.";
         // not fatal -- but the caller must print this
-    } else if (out.bytes_read !=
-               kTrailerFixedBytes +
-                   t_layers * static_cast<std::uint32_t>(sizeof(double))) {
-        err = "'" + path + "' trailer is " + std::to_string(out.bytes_read) +
-              " bytes; version " + std::to_string(kTrailerVersion) +
-              " with " + std::to_string(t_layers) + " layers must be " +
-              std::to_string(kTrailerFixedBytes +
-                             t_layers * sizeof(double)) + ".";
-        return TrailerStatus::Malformed;
+    } else {
+        const std::uint64_t v2_bytes =
+            kTrailerFixedBytes + static_cast<std::uint64_t>(t_layers) * sizeof(double);
+        const std::uint64_t want = (out.version_read == kTrailerVersionLo)
+            ? v2_bytes + 4 + info.values * sizeof(float) : v2_bytes;
+        if (out.bytes_read != want) {
+            err = "'" + path + "' trailer is " + std::to_string(out.bytes_read) +
+                  " bytes; version " + std::to_string(out.version_read) +
+                  " with " + std::to_string(t_layers) + " layers" +
+                  (out.version_read == kTrailerVersionLo
+                       ? " and " + std::to_string(info.values) + " T_lo values" : std::string()) +
+                  " must be " + std::to_string(want) + ".";
+            return TrailerStatus::Malformed;
+        }
     }
 
     out.z.resize(t_layers);
@@ -796,6 +850,16 @@ inline TrailerStatus readTrailer(const std::string& path, Trailer& out,
     out.body_name        = c.str(kBodyNameBytes);
     out.engine_git_sha   = c.str(kGitShaBytes);
     out.flags            = c.u32();
+    if (out.version_read == kTrailerVersionLo) {   // PTM-1058: T_lo
+        const std::uint32_t lo_count = c.u32();
+        if (lo_count != info.values) {
+            err = "'" + path + "' v3 trailer carries " + std::to_string(lo_count) +
+                  " T_lo values but the header describes " + std::to_string(info.values);
+            return TrailerStatus::Malformed;
+        }
+        out.T_lo.resize(lo_count);
+        c.take(out.T_lo.data(), static_cast<std::size_t>(lo_count) * sizeof(float));
+    }
     if (!c.ok) {
         err = "'" + path + "' trailer ended mid-field";
         return TrailerStatus::Malformed;

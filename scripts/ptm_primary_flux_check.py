@@ -12,6 +12,11 @@ Lambert-sphere law
     E = p * F * sin^2(alpha) * Phi_L(a) * <cos theta>,
     p = (2/3) A_bond,   Phi_L(a) = [sin a + (pi - a) cos a] / pi
 
+or, with ``--phase-law earth_empirical`` (a run made with
+``illumination.primary_phase_function: earth_empirical``), the same law with
+A_bond replaced by the apparent albedo A*(a) = c0 + c1 cos a + c2 cos^2 a
+(``EARTH_EMPIRICAL_PHASE_COEFFS``, src/cpp/illumination/primary_disk.h).
+
 *through the ratio to* ``primary_ir``:
 
     primary_reflected     p * F * Phi_L(a) * sin^2(alpha)
@@ -39,6 +44,7 @@ The count of intermediate values IS the defect's footprint.
 Usage
 -----
     python scripts/ptm_primary_flux_check.py phase  RUN_DIR [--primary JUPITER]
+                                                    [--phase-law auto|lambert|earth_empirical]
     python scripts/ptm_primary_flux_check.py compare BEFORE_DIR AFTER_DIR
 
 Exit codes: 0 pass, 1 fail, 3 refused (not enough usable samples).
@@ -75,6 +81,36 @@ PRIMARY = {
     "SATURN":  (58232.0, 0.342, 4.62),
     "MARS":    (3389.5,  0.250, 110.3),
 }
+
+# primary_disk.h EARTH_EMPIRICAL_PHASE_COEFFS (illumination.primary_phase_function:
+# earth_empirical). A*(a) = c0 + c1 cos a + c2 cos^2 a; Bond 0.294.
+EARTH_EMPIRICAL_PHASE_COEFFS = (0.31023921659870246, -0.3445299470848181, 0.36502721154102225)
+
+
+def run_phase_law(run_dir):
+    """The law a run used, from its provenance.txt (``primary_phase_function_effect``).
+
+    Returns (law, note). A run without the record predates the option and is
+    a Lambert-sphere run.
+    """
+    path = os.path.join(run_dir, "provenance.txt")
+    if not os.path.exists(path):
+        return "lambert", "no provenance.txt; assuming lambert"
+    for line in open(path):
+        if line.startswith("primary_phase_function_effect="):
+            if "earth_empirical" in line:
+                return "earth_empirical", "from provenance.txt"
+            return "lambert", "from provenance.txt"
+    return "lambert", "provenance.txt has no primary_phase_function record (an earlier engine): lambert"
+
+
+def apparent_albedo(phase_law, bond, a):
+    """Lambert-equivalent albedo the law applies at phase angle ``a`` (rad)."""
+    if phase_law == "lambert":
+        return np.full_like(a, bond)
+    c0, c1, c2 = EARTH_EMPIRICAL_PHASE_COEFFS
+    ca = np.cos(np.clip(a, 0.0, np.pi))
+    return c0 + c1 * ca + c2 * ca * ca
 
 
 def read_bin(path):
@@ -197,6 +233,16 @@ def n_steps(run_dir, component):
 def cmd_phase(args):
     run = args.run_dir
     radius, bond, ir_flux = PRIMARY[args.primary]
+    law_note = "given on the command line"
+    if args.phase_law == "auto":
+        args.phase_law, law_note = run_phase_law(run)
+    if args.phase_law == "earth_empirical":
+        if args.primary != "EARTH":
+            print("  REFUSED: --phase-law earth_empirical is Earth's law; this check was given "
+                  "--primary %s. Pass --primary EARTH." % args.primary)
+            return 3
+        c0, c1, c2 = EARTH_EMPIRICAL_PHASE_COEFFS
+        bond = c0 + 4.0 * c1 / 9.0 + 3.0 * c2 / 8.0
 
     utc, sun, pri = read_body_positions(os.path.join(run, "body_positions.csv"))
     cent = read_centroids(os.path.join(run, "mesh.ply"))
@@ -226,7 +272,8 @@ def cmd_phase(args):
         omega_over_pi = 2.0 * (1.0 - np.cos(alpha))
         F = SOLAR_CONSTANT / (np.linalg.norm(sun_rel) / KM_PER_AU) ** 2
 
-        expect = ((2.0 / 3.0) * bond * F * lambert_phase(a) * sin_alpha ** 2
+        expect = ((2.0 / 3.0) * apparent_albedo(args.phase_law, bond, a) * F
+                  * lambert_phase(a) * sin_alpha ** 2
                   / (ir_flux * omega_over_pi))
 
         # Only faces that actually receive both terms carry information.
@@ -249,6 +296,7 @@ def cmd_phase(args):
 
     print("\n  primary                 : %s (R=%.1f km, A_bond=%.3f, J=%.2f W/m^2)"
           % (args.primary, radius, bond, ir_flux))
+    print("  phase law               : %s (%s)" % (args.phase_law, law_note))
     print("  steps with usable faces : %d of %d" % (used, nt))
     print("  phase range covered     : %.1f to %.1f deg"
           % (min(r[2] for r in rows), max(r[2] for r in rows)))
@@ -356,6 +404,9 @@ def main(argv=None):
     p = sub.add_parser("phase", help="Lambert-sphere phase-law check")
     p.add_argument("run_dir")
     p.add_argument("--primary", default="JUPITER", choices=sorted(PRIMARY))
+    p.add_argument("--phase-law", default="auto", choices=("auto", "lambert", "earth_empirical"),
+                   help="the law to check against; auto (default) reads the law the run used "
+                        "from its provenance.txt")
     p.add_argument("--tol", type=float, default=2e-3,
                    help="worst allowed relative error (default 2e-3; the engine "
                         "and this script use the same closed form, so the "

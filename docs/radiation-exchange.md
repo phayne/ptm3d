@@ -40,7 +40,8 @@ $$Q_{s,i}(t) = \bigl[Q_{\text{solar},i}(t) + Q_{\text{refl},i}(t)\bigr](1 - A_i)
 - $Q_{\text{solar},i}(t)$: direct solar flux (W m<sup>-2</sup>), from SPICE ephemerides with
   finite solar-disk integration, Embree shadow ray tracing and eclipse geometry.
 - $Q_{\text{refl},i}(t)$: solar flux reflected from the primary body (Earthshine, Jupiter-shine),
-  from phase angle and a Lambertian sphere model.
+  from phase angle and a Lambertian sphere model (for Earth, by default, with Earth's measured
+  phase-dependent albedo; `illumination.primary_phase_function`).
 - $Q_{\text{IR},i}(t)$: thermal IR from the primary body, scaled by the solid-angle factor
   $(R_p/d)^2$ and the primary's effective temperature.
 - $A_i$: visible-wavelength (Bond) albedo. Optionally incidence-angle dependent, by either the

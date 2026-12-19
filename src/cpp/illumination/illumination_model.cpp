@@ -34,6 +34,7 @@
 #include <array>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 
@@ -122,6 +123,18 @@ inline void warnUnknownPrimaryOnce(const std::string& body,
               << "' is not one of EARTH / JUPITER / SATURN / MARS. " << context
               << ": " << consequence
               << " (warned once; see docs/KNOWN_LIMITATIONS.md)." << std::endl;
+}
+
+// The per-body Bond albedo of the Lambert sphere. The Lambert branch of
+// calculatePrimaryReflectedLight keeps its own inline copy of this table (for
+// the bytes, see there); scripts/test_earth_phase_function.py (E1) checks that
+// copy against 0.306 for Earth.
+bool knownPrimaryBondAlbedo(const std::string& body, double* out) {
+    if (body == "JUPITER") { *out = constants::JUPITER_BOND_ALBEDO; return true; }
+    if (body == "EARTH")   { *out = constants::EARTH_BOND_ALBEDO;   return true; }
+    if (body == "SATURN")  { *out = constants::SATURN_BOND_ALBEDO;  return true; }
+    if (body == "MARS")    { *out = constants::MARS_BOND_ALBEDO;    return true; }
+    return false;
 }
 
 // The horizon-oriented 5-point probe found nothing above the
@@ -452,6 +465,7 @@ bool IlluminationModel::initializeScene(
             std::cerr << "[IlluminationModel] initializeScene: empty mesh" << std::endl;
             return false;
         }
+        scene_core_faces_ = faces.size();
 
         // Occluder-only geometry: append the ring/annulus triangles to the
         // ray-tracing BVH so distant topography shadows the core. They are
@@ -4661,6 +4675,9 @@ bool IlluminationModel::calculateIlluminationFromMesh(
     // progress_prefix << "Computing " << time_steps_ << " time steps: ";
     // thermal::ProgressBar progress_bar(time_steps_, progress_prefix.str(), 50, show_progress_);
     
+    // resolve_occultations: the eclipse-free retrace must use these exact normals.
+    if (retain_illum_normals_) illum_normals_ = corrected_normals;
+
     // Generate time steps and get positions
     for (int t = 0; t < time_steps_; t++) {
         // Calculate ephemeris time
@@ -4965,21 +4982,100 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDisk(
                                             direct_solar_values, num_samples);
         return;
     }
-    calculateDirectSolarBatchLegacy(face_centers, face_normals, sun_position, primary_position,
+    const size_t n = face_centers.size();
+    std::vector<size_t> all_faces(n);
+    for (size_t f = 0; f < n; ++f) all_faces[f] = f;
+    direct_solar_values.assign(n, 0.0);
+    calculateDirectSolarBatchLegacy(face_centers, face_normals, all_faces, sun_position, primary_position,
                                     direct_solar_values, num_samples);
+}
+
+void IlluminationModel::calculateDirectSolarUnocculted(
+    const std::vector<std::array<double, 3>>& face_centers,
+    const std::vector<std::array<double, 3>>& face_normals,
+    const std::array<double, 3>& sun_position,
+    std::vector<double>& direct_solar_values)
+{
+    // Every primary-occultation test in the direct-solar paths (center-ray veto, heavy sampling,
+    // per-sample sphere clip, the chord scheme's eclipse routing) is gated by !primary_is_sun_.
+    // Setting it for the duration of the call disables them and nothing else; the primary position
+    // passed below is then never read. Restored on every exit path.
+    struct Restore {
+        bool& flag; bool saved;
+        ~Restore() { flag = saved; }
+    } restore{primary_is_sun_, primary_is_sun_};
+    primary_is_sun_ = true;
+    const std::array<double, 3> no_primary = {{0.0, 0.0, 0.0}};
+    calculateDirectSolarBatchWithFiniteDisk(face_centers, face_normals, sun_position, no_primary,
+                                            direct_solar_values);
+}
+
+bool IlluminationModel::primaryFigureFromSpice(double et, double& a_km, double& c_km,
+                                               std::array<double, 3>& pole, std::string& why) {
+    if (!has_primary_body_ || primary_is_sun_) { why = "this body has no primary"; return false; }
+    if (!positionsFromSpice()) { why = "positions do not come from SPICE"; return false; }
+    SpiceInt n = 0;
+    SpiceDouble radii[3] = {0.0, 0.0, 0.0};
+    SpiceInt code = 0;
+    SpiceBoolean found = SPICEFALSE;
+    bodn2c_c(primary_body_name_.c_str(), &code, &found);
+    if (failed_c()) { reset_c(); found = SPICEFALSE; }
+    if (!found || !bodfnd_c(code, "RADII")) {
+        why = "no RADII for " + primary_body_name_ + " in the loaded kernels";
+        return false;
+    }
+    bodvrd_c(primary_body_name_.c_str(), "RADII", 3, &n, radii);
+    if (failed_c() || n != 3) {
+        reset_c();
+        why = "bodvrd(" + primary_body_name_ + ", RADII) failed";
+        return false;
+    }
+    SpiceDouble R[3][3];
+    const std::string from = "IAU_" + primary_body_name_;
+    pxform_c(from.c_str(), target_body_frame_.c_str(), et, R);
+    if (failed_c()) {
+        reset_c();
+        why = "pxform(" + from + " -> " + target_body_frame_ + ") failed";
+        return false;
+    }
+    // Spheroid: equatorial radius = mean of the two equatorial axes (Jupiter 71492/71492, Earth
+    // 6378.1366/6378.1366 in pck00010/11), polar radius = the third.
+    a_km = 0.5 * (radii[0] + radii[1]);
+    c_km = radii[2];
+    pole = {{R[0][2], R[1][2], R[2][2]}};   // the primary's +z axis in the target frame
+    const double np = std::sqrt(pole[0]*pole[0] + pole[1]*pole[1] + pole[2]*pole[2]);
+    if (!(np > 0.5)) { why = "degenerate pole from pxform"; return false; }
+    pole = {{pole[0]/np, pole[1]/np, pole[2]/np}};
+    return true;
 }
 
 void IlluminationModel::calculateDirectSolarBatchLegacy(
     const std::vector<std::array<double, 3>>& face_centers,
     const std::vector<std::array<double, 3>>& face_normals,
+    const std::vector<size_t>& face_ids,
     const std::array<double, 3>& sun_position,
     const std::array<double, 3>& primary_position,
     std::vector<double>& direct_solar_values,
     int num_samples)
 {
+    // Every array here is indexed by the real face id (see the header): the id is the self-skip /
+    // rise-epsilon source primitive and the sample-rotation seed (PTM-1053).
     const size_t n = face_centers.size();
-    direct_solar_values.assign(n, 0.0);
-    if (n == 0) return;
+    if (face_normals.size() != n)
+        throw std::invalid_argument("calculateDirectSolarBatchLegacy: face_normals size " +
+                                    std::to_string(face_normals.size()) + " != face_centers size " +
+                                    std::to_string(n));
+    if (scene_core_faces_ != 0 && n != scene_core_faces_)
+        throw std::invalid_argument("calculateDirectSolarBatchLegacy: " + std::to_string(n) +
+                                    " face centers, but the scene has " + std::to_string(scene_core_faces_) +
+                                    " core faces; pass the full mesh arrays and select faces by id");
+    for (size_t f : face_ids)
+        if (f >= n)
+            throw std::out_of_range("calculateDirectSolarBatchLegacy: face id " + std::to_string(f) +
+                                    " outside the mesh (" + std::to_string(n) + " faces)");
+    if (direct_solar_values.size() < n) direct_solar_values.resize(n, 0.0);
+    if (n == 0 || face_ids.empty()) return;
+    const size_t n_ids = face_ids.size();
 
     // Convert SPICE positions from km to meters for direction computation
     // (SPICE returns km; the Sun is far enough that the mesh-unit mismatch on
@@ -5015,7 +5111,8 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
     }
 
     #pragma omp parallel for schedule(dynamic, 256)
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t k = 0; k < n_ids; ++k) {
+        const size_t i = face_ids[k];   // the real face id, never a position in a subset
         const auto& fc = face_centers[i];
         const auto& fn = face_normals[i];
 
@@ -6088,8 +6185,12 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
         }
     }
 
-    // Eclipse faces: the legacy heavy path, on the subset (its per-face sample rotation is keyed by the
-    // subset index, so the pattern differs from a legacy run; the physics path is the same).
+    // Eclipse faces: the legacy heavy path for those face ids only. It reads the full arrays by real
+    // face id (self-skip / rise-epsilon source primitive, sample-rotation seed), so each eclipse face
+    // gets exactly the value a legacy-scheme run gives it. Before PTM-1053 this passed a compacted
+    // copy, and the subset position stood in for the face id: under rise-epsilon with
+    // PTM_ILLUM_RISE_HABS=0 or topological self-skip, about half of the eclipse faces hit their own
+    // triangle and read 0.
     std::vector<size_t> ecl;
     for (size_t i = 0; i < n; ++i) if (eclipse_face[i]) ecl.push_back(i);
     if (!ecl.empty()) {
@@ -6102,11 +6203,8 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
                           << solar_limb_darkening_ << " is not applied to them (count in provenance.txt)."
                           << std::endl;
         }
-        std::vector<std::array<double,3>> sc(ecl.size()), sn(ecl.size());
-        for (size_t k = 0; k < ecl.size(); ++k) { sc[k] = face_centers[ecl[k]]; sn[k] = face_normals[ecl[k]]; }
-        std::vector<double> sv;
-        calculateDirectSolarBatchLegacy(sc, sn, sun_position, primary_position, sv, num_samples);
-        for (size_t k = 0; k < ecl.size(); ++k) direct_solar_values[ecl[k]] = sv[k];
+        calculateDirectSolarBatchLegacy(face_centers, face_normals, ecl, sun_position, primary_position,
+                                        direct_solar_values, num_samples);
     }
 }
 
@@ -7158,22 +7256,16 @@ void IlluminationModel::calculatePrimaryReflectedBatch(
         return;
     }
     
-    // Get primary bond albedo based on body
-    double primary_albedo = 0.3;  // Default
-    if (primary_body_name_ == "EARTH") {
-        primary_albedo = constants::EARTH_BOND_ALBEDO;
-    } else if (primary_body_name_ == "JUPITER") {
-        primary_albedo = constants::JUPITER_BOND_ALBEDO;
-    } else if (primary_body_name_ == "SATURN") {
-        primary_albedo = constants::SATURN_BOND_ALBEDO;
-    } else if (primary_body_name_ == "MARS") {
-        primary_albedo = constants::MARS_BOND_ALBEDO;
-    } else {
-        // Same class as the primary/eclipse fallbacks: a substituted Bond albedo. Value UNCHANGED
-        // (both reflected paths already agree on 0.3); it just no longer
-        // happens silently.
-        warnUnknownPrimaryOnce(primary_body_name_, "primary reflected light (batch)",
-                               "substituting a Bond albedo of 0.3");
+    // The photometry is applied per face by calculatePrimaryReflectedLight.
+    // Same class as the primary/eclipse fallbacks: an unknown primary gets a
+    // substituted Bond albedo (UNCHANGED at 0.3), announced rather than silent.
+    {
+        double unused_albedo = 0.0;
+        if (!knownPrimaryBondAlbedo(primary_body_name_, &unused_albedo) &&
+            !primary_phase_law_nonlambert_) {
+            warnUnknownPrimaryOnce(primary_body_name_, "primary reflected light (batch)",
+                                   "substituting a Bond albedo of 0.3");
+        }
     }
 
     // shared finite-disk visibility (memoized -- the IR batch that runs
@@ -7354,6 +7446,18 @@ double IlluminationModel::calculatePrimaryReflectedLight(
     const std::array<double, 3>& primary_position,
     double primary_distance) {
 
+    // illumination.primary_phase_function: any law other than the Lambert
+    // sphere is evaluated out of line, and the Lambert body below is the
+    // pre-existing code, unchanged. That split is load-bearing. Measured on
+    // the crater80N vfbuild arms (statistics/_raw/primary_reflected_sum.bin,
+    // which keeps doubles): routing the Lambert case through a shared photometry
+    // lookup and dispatcher, even with the other law out of line, moved 9,400
+    // of 12,800 faces by ~1 ulp under -ffast-math.
+    if (primary_phase_law_nonlambert_) {
+        return calculatePrimaryReflectedLightPhaseLaw(mean_cos, primary_direction, sun_position,
+                                                      primary_position, primary_distance);
+    }
+
     // If Primary is below the horizon or fully hidden, no reflection.
     // mean_cos is <cos theta> over the disk; it equals the old
     // dot(normal, primary_dir) for a fully visible disk.
@@ -7387,7 +7491,8 @@ double IlluminationModel::calculatePrimaryReflectedLight(
     cos_phase = std::max(-1.0, std::min(1.0, cos_phase));
     const double phase_angle = std::acos(cos_phase);
 
-    // Get Primary's albedo based on the current primary body
+    // Get Primary's albedo based on the current primary body. The same table
+    // is primaryPhotometry() below; this copy stays inline for the bytes.
     double primary_albedo = 0.0;
 
     if (primary_body_name_ == "JUPITER") {
@@ -7426,6 +7531,142 @@ double IlluminationModel::calculatePrimaryReflectedLight(
                                               sin_angular_radius,
                                               phase_angle,
                                               mean_cos);
+}
+
+// The same geometry as calculatePrimaryReflectedLight, for a primary phase law
+// other than the Lambert sphere (primary_disk.h primaryReflectedIrradiance).
+// The geometry is deliberately a second copy (the Lambert body must stay
+// verbatim, see there); a fix to one copy must go into both.
+// scripts/test_earth_phase_function.py (E1) holds BOTH copies to an
+// independent SPICE evaluation, so a drift between them fails a test.
+__attribute__((noinline))
+double IlluminationModel::calculatePrimaryReflectedLightPhaseLaw(
+    double mean_cos,
+    const std::array<double, 3>& primary_direction,
+    const std::array<double, 3>& sun_position,
+    const std::array<double, 3>& primary_position,
+    double primary_distance) {
+    if (mean_cos <= 0.0) return 0.0;
+    const std::array<double, 3> primary_to_sun = {
+        sun_position[0] - primary_position[0],
+        sun_position[1] - primary_position[1],
+        sun_position[2] - primary_position[2]
+    };
+    const double sun_dist = vectorLength(primary_to_sun);
+    if (sun_dist <= constants::EPSILON || primary_distance <= constants::EPSILON) return 0.0;
+    const std::array<double, 3> sun_direction = {
+        primary_to_sun[0] / sun_dist, primary_to_sun[1] / sun_dist, primary_to_sun[2] / sun_dist
+    };
+    const double cos_phase = std::max(-1.0, std::min(1.0, -dotProduct(sun_direction, primary_direction)));
+    const double phase_angle = std::acos(cos_phase);
+    const double sin_angular_radius = std::min(1.0, primary_radius_ / primary_distance);
+    const double sun_dist_au = sun_dist / constants::KM_PER_AU;
+    const double solar_flux_at_primary = constants::SOLAR_CONSTANT / (sun_dist_au * sun_dist_au);
+    return ptm::disk::primaryReflectedIrradiance(primary_phase_photometry_,
+                                                 solar_flux_at_primary, sin_angular_radius,
+                                                 phase_angle, mean_cos);
+}
+
+// ---------------------------------------------------------------------------
+// illumination.primary_phase_function
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// >>> DEFAULT SWITCH <<<
+// The law `primary_phase_function: auto` (the default) gives EARTH: Earth's
+// measured phase curve. Every other primary is Lambert. Explicit "lambert"
+// reproduces engines before this default bit for bit, and is the kill switch
+// for any comparison across the change (docs/dev/validation-baselines.md).
+// Code follows this value automatically (provenance.txt records the resolved
+// law, and scripts/ptm_primary_flux_check.py reads it from there). Prose that
+// states the default and must change with it: docs/configuration.md and
+// docs/USER_GUIDE.md (the primary_phase_function rows),
+// docs/primary-reflected-flux-derivation.md section 8, docs/KNOWN_LIMITATIONS.md
+// item 15, docs/dev/validation-baselines.md, CHANGELOG.md.
+constexpr const char* kAutoPhaseFunctionForEarth = "earth_empirical";
+
+}  // namespace
+
+bool IlluminationModel::isKnownPrimaryPhaseFunction(const std::string& name) {
+    return name == "auto" || name == "lambert" || name == "earth_empirical";
+}
+
+bool IlluminationModel::setPrimaryPhaseFunction(const std::string& name, bool force_any_primary) {
+    if (!isKnownPrimaryPhaseFunction(name)) return false;
+    primary_phase_function_ = name;
+    primary_phase_force_ = force_any_primary;
+    refreshPrimaryPhaseLaw();
+    return true;
+}
+
+void IlluminationModel::refreshPrimaryPhaseLaw() {
+    primary_phase_law_nonlambert_ = (primaryPhaseFunctionResolved() != "lambert");
+    primary_phase_photometry_ = primaryPhotometry();
+}
+
+std::string IlluminationModel::primaryPhaseFunctionResolved() const {
+    if (primary_phase_function_ != "auto") return primary_phase_function_;
+    return (!primary_is_sun_ && primary_body_name_ == "EARTH")
+        ? std::string(kAutoPhaseFunctionForEarth) : std::string("lambert");
+}
+
+std::string IlluminationModel::primaryPhaseFunctionRefusal() const {
+    if (primary_phase_function_ != "earth_empirical") return "";
+    if (!primary_is_sun_ && primary_body_name_ == "EARTH") return "";
+    if (primary_phase_force_) return "";
+    const std::string primary = primary_is_sun_ ? std::string("none (heliocentric body)")
+                                                : primary_body_name_;
+    return "illumination.primary_phase_function = 'earth_empirical' is Earth's measured phase "
+           "curve (with Earth's own Bond albedo 0.294), but this body's primary is " + primary +
+           ". Use 'lambert' or 'auto', or set illumination.primary_phase_function_force_any_primary: "
+           "true to apply Earth's curve to this primary deliberately.";
+}
+
+ptm::disk::PrimaryPhotometry IlluminationModel::primaryPhotometry() const {
+    ptm::disk::PrimaryPhotometry ph;
+    if (primaryPhaseFunctionResolved() == "earth_empirical") {
+        // The law carries its own normalization; no per-body albedo is used.
+        ph.law = ptm::disk::PrimaryPhaseLaw::EarthEmpirical;
+        for (int k = 0; k < 3; ++k) ph.c[k] = ptm::disk::EARTH_EMPIRICAL_PHASE_COEFFS[k];
+        ph.bond_albedo = ptm::disk::quadraticBondAlbedo(ph.c);   // 0.294, reported only
+        return ph;
+    }
+    if (!knownPrimaryBondAlbedo(primary_body_name_, &ph.bond_albedo)) {
+        ph.bond_albedo = 0.3;   // the substitution warned by both reflected paths
+    }
+    return ph;
+}
+
+std::string IlluminationModel::primaryPhaseFunctionProvenanceBlock() const {
+    std::ostringstream o;
+    o << std::setprecision(10);
+    const std::string resolved = primaryPhaseFunctionResolved();
+    o << "primary_phase_function=" << primary_phase_function_;
+    if (primary_phase_function_ == "auto") o << " (resolves to " << resolved << ")";
+    if (primary_phase_force_) o << " [force_any_primary]";
+    o << "\nprimary_phase_function_effect=";
+    if (primary_is_sun_ || !has_primary_body_) {
+        o << "not used: no primary body\n";
+        return o.str();
+    }
+    if (!include_primary_reflection_) {
+        o << "not used: primary reflection is off\n";
+        return o.str();
+    }
+    const ptm::disk::PrimaryPhotometry& ph = primary_phase_photometry_;
+    if (ph.law == ptm::disk::PrimaryPhaseLaw::Lambert) {
+        o << "lambert sphere, A_B = " << ph.bond_albedo << ", p = "
+          << ptm::disk::lambertSphereGeometricAlbedo(ph.bond_albedo)
+          << ", q = 1.5 (primary " << primary_body_name_ << ")\n";
+    } else {
+        const double p = ptm::disk::quadraticGeometricAlbedo(ph.c);
+        o << resolved << ": apparent albedo A*(a) = c0 + c1 cos a + c2 cos^2 a times the "
+          << "Lambert-sphere phase, c = [" << ph.c[0] << ", " << ph.c[1] << ", " << ph.c[2]
+          << "], A_B = " << ph.bond_albedo << ", p = " << p << ", q = " << ph.bond_albedo / p
+          << " (primary " << primary_body_name_ << ")\n";
+    }
+    return o.str();
 }
 
 // Helper function to map body names to SPICE IDs
@@ -7530,6 +7771,8 @@ void IlluminationModel::setPlanetaryBody(thermal::PlanetaryBody body) {
             break;
     }
     
+    refreshPrimaryPhaseLaw();   // primary_is_sun_ may have changed after setPrimaryBody
+
     // Use standard cout since debugPrint is non-static
     // std::cout << "Set planetary body to " << target_body_name_ 
     //           << " with primary " << primary_body_name_
@@ -7586,6 +7829,7 @@ void IlluminationModel::setGenericBody(const orbital::GenericBody& body) {
                   << ", NAIF ID: " << target_body_name_
                   << ", Keplerian fallback: enabled)" << std::endl;
     }
+    refreshPrimaryPhaseLaw();
 }
 
 void IlluminationModel::initializeChunkedStorage(size_t total_faces, int time_steps) {

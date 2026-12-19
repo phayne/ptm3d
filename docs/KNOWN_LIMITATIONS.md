@@ -49,6 +49,25 @@ recommend reading it before a long simulation. Problems that have been corrected
    solution to within 0.1 K on nearly every face, and to about 1 K on a few strongly heated
    faces. Use one solver for all runs in a comparison.
 
+   **Deep layers of the single-precision GPU column lose slow change (all releases with the GPU
+   thermal solver, through v1.2.0).** At depth the change of a node per substep is smaller than
+   half a float32 unit in the last place of its temperature, so the column's slow relaxation after
+   spin-up, or a seasonal trend, is rounded away or kept only in part. Affected: every GPU thermal
+   run with a deep column (below about 0.5 m) over a multi-year history, including chunked
+   histories, and every product that uses the deep column: deep temperatures, ice tables below about
+   0.3 m, and year-to-year drift. The surface and the top decimeters are not affected in a short
+   window. On the shipped 80° N synthetic crater with a 2.51 m column, a 6-hour step, one lunation
+   of spin-up and three years of history, the single-precision GPU column was too cold against the
+   double-precision CPU column by a median of 0.17 K at 0.49 m and 0.26 K at 1.0 m (at most
+   0.55 K), and ice tables between 1.0 and 1.75 m were 6.4 cm too shallow (median; up to 10.7 cm).
+   The year-to-year deep drift was underestimated: 61% of the true change at 1.0 m, none below
+   1.6 m. The bias grows with the length of the history and with how far the deep column is from
+   equilibrium. The compensated column, the default from this release, removes it (it agreed with the
+   CPU to 0.003 K at 1.0 m and to 0.12 cm in table depth); `float32` keeps it, or use the CPU solver
+   ([thermal-model.md §6.5](thermal-model.md#65-gpu-column-precision)). GPU runs with a
+   single-precision column reaching 0.5 m print a `PTM-1058 ADVISORY` line with the slowest rate
+   the column can follow.
+
 6. **No temperature below the geothermal floor.** Every layer is bounded below by
    T = (Q_b/εσ)^(1/4), which is 24.04 K on the Moon at the default Q_b = 0.018 W/m² (25.28 K at
    0.022 W/m²). A temperature at this value is the bound and not a solution of the heat
@@ -213,6 +232,37 @@ recommend reading it before a long simulation. Problems that have been corrected
 
     Runs in which the primary stays above the limb, and runs on closed meshes, are unaffected.
 
+15. **The sunlight reflected by Earth is a model of a mean Earth.** The default is Earth's
+    measured phase curve (`illumination.primary_phase_function: auto`, which gives
+    `earth_empirical` for Earth;
+    [primary-reflected-flux-derivation.md §8](primary-reflected-flux-derivation.md#8-earths-measured-phase-curve-earth_empirical)).
+    The earlier default, `lambert`, a Lambert sphere with a Bond albedo of 0.306, remains
+    selectable; compared with the measured curve it is about 8% low at full Earth, up to 25% high
+    for a gibbous Earth (near 60° phase), and low by a factor of 2-3 at crescent phases beyond
+    about 135°; averaged over a lunation it is within 2%. Neither law includes the variability of Earth's albedo, 5-10% from day to day, 15-20% over a
+    rotation and up to about 20% between seasons. The measured curve is uncertain by about ±12%
+    up to 100° phase, and at crescent phases beyond about 130° the earthshine data it is fit to
+    may be 20-35% high. Earth's thermal emission is a uniform 255 K sphere (good to about 3%).
+    The reflected light of Jupiter, Saturn and Mars is always the Lambert sphere, and the camera
+    simulator renders a resolved primary as a Lambertian sphere with the Lambert Bond albedo,
+    whichever law the thermal run used.
+16. **Eclipses by the primary are not resolved between output times by default.** With
+    `illumination.resolve_occultations: false` (the default in this version) the absorbed flux is
+    interpolated linearly between frames, so a Europa ingress of 1.5 minutes is spread over a
+    whole output interval: 4.3 K of frame error at 26 minutes and 5.5 K at 1 h on the Europa
+    tutorial mesh, 0.14 to 0.24 K in the time mean. Independently of the cadence, the default also
+    (a) infers the incidence-angle albedo from the occulted flux, which treats a partly covered
+    disk as light at grazing incidence, so lunar partial phases absorb up to 15% (Hapke law) or
+    61% (Hayne law) too little and frame temperatures run up to 30 K or 51 K too cold during a
+    lunar total eclipse; and (b) occults the Sun with a sphere of the primary's mean radius, which
+    shifts each contact by 1 to 2 minutes on Europa and 7 to 23 s on the Moon against the oblate
+    figure. Setting `resolve_occultations: true` removes all three from the thermal forcing
+    ([thermal-model.md §6.4](thermal-model.md#64-eclipses)); it acts in the spin-up and the output
+    window, and runs on the CPU SIMD-batch solver only in this version (the other solvers stop
+    with an error). The illumination outputs (`direct_solar`, flux cubes) and scattered light keep
+    the ray-traced frames with the mean-radius sphere either way. Sunrise and sunset behind
+    terrain are still interpolated between frames.
+
 ## Configuration
 
 - Very small generic-body properties are lost. A `generic_body.surface` value below 5e-7 is
@@ -231,4 +281,39 @@ recommend reading it before a long simulation. Problems that have been corrected
 - Of the GPU versions, only OpenCL on macOS with AMD GPUs has been tested. The HIP and CUDA
   versions are untested. Long GPU runs on macOS with AMD hardware can hang the machine. The
   precautions are described in [dev/gpu-wedge-guardrails.md](dev/gpu-wedge-guardrails.md).
+- On the AMD Radeon PRO W6800X under Apple OpenCL 1.2, `clEnqueueFillBuffer` reports success and
+  leaves the buffer holding garbage. The engine never calls it (a CI check refuses any OpenCL fill
+  call), and at GPU initialization it checks on every device that its own way of zeroing a buffer
+  zeroes it, and stops with an error if not. No released version was affected. The other driver
+  behaviors the code works around are listed in
+  [dev/gpu-wedge-guardrails.md §2c](dev/gpu-wedge-guardrails.md).
 - On Windows, use WSL2 and the Linux instructions.
+
+## Advisories for results from earlier versions
+
+These are corrected problems that can affect results already computed with an earlier version.
+Each entry states the versions, the conditions and how to check a finished run.
+
+- **Faces in eclipse with the chord or reference solar-disk scheme (PTM-1053; corrected after
+  v1.2.0).**
+  - *Versions:* v1.2.0, and every development build from the introduction of
+    `illumination.solar_disk_scheme` (2026-11-05) to the correction. v1.1.1 and earlier have no
+    such scheme and are not affected.
+  - *Conditions, all required:* `solar_disk_scheme: chord` or `reference` (the default `legacy`
+    is not affected); a frame in which the primary overlaps the solar disk as seen from a face
+    (a solar eclipse seen from the surface; on the Moon, a lunar eclipse seen from Earth); and a
+    shadow ray that starts at the face: `PTM_ILLUM_RISE_EPS=1` with `PTM_ILLUM_RISE_HABS=0`, or
+    `PTM_ILLUM_TOPO_SELFSKIP=1`. GPU illumination does not run these schemes and is not involved.
+  - *Symptom:* on each such frame about half of the faces in eclipse, chosen at random, received
+    zero direct flux instead of the light of the uneclipsed part of the disk. Everything computed
+    from the direct flux on those frames follows: scattered and thermal radiation between faces,
+    temperatures (a lit face cools by tens of kelvin during the frame and recovers over the next
+    hours), statistics and ice-stability products. With the edge-proportional rise-epsilon floor
+    or the default offset origin, the fraction of lit faces was correct and only the sample
+    pattern differed from a `legacy` run.
+  - *How to check a run:* `provenance.txt` counts the face-frames that went to the eclipse path
+    (`eclipse-legacy N` in the `solar_disk_scheme_effect` line). If N is 0, the run is not
+    affected. If N > 0, the run log shows whether the shadow ray started at the face
+    (`OVERRIDE h_eps = 0.00 mm` or `topological self-skip ENABLED`). The count includes spin-up
+    frames, which are not written as output; an eclipse in the spin-up affects the output only
+    through the thermal memory of the column.

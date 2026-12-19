@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
+#include <cstdint>
 #include <atomic>
 #include <stdexcept>
 #include <string>
@@ -89,6 +90,15 @@ void setColumnStepMidpoint(int passes, double planet_day_s) {
     g_midpoint_planet_day_s.store(planet_day_s);
 }
 int columnStepMidpointPasses() { return g_midpoint_passes.load(); }
+
+// PTM-1058: thermal.gpu_column_precision: compensated. false = the float32
+// column, built and run exactly as before (no extra arg, buffer or code).
+static std::atomic<bool> g_column_compensated{false};
+void setColumnCompensated(bool on) { g_column_compensated.store(on); }
+bool columnCompensated() { return g_column_compensated.load(); }
+// Arg 45 exists only in the compensated program (appended last, after the
+// midpoint pair, so every index above is unmoved).
+static constexpr int kArgTLo = 45;  // __global float* T_lo_global
 
 // Watchdog-cap bookkeeping for ONE summary line per run (Fermi nit (a)): the
 // first binding is announced at once (a run that dies still said it), every
@@ -878,6 +888,51 @@ inline float midpoint_frame_surface(float Q, float T0_stored, float T1,
 }
 #endif
 
+#ifdef PTM_COLUMN_COMPENSATED
+// --------------------------------------------------------------------------
+// PTM-1058 (thermal.gpu_column_precision: compensated). FLOAT32 STAGNATION.
+// The column state is float32 and every substep adds an increment to it. Deep
+// in the column that increment is a few 1e-6 K, below half the float32 spacing
+// of a 100-250 K temperature (ulp/2 = 3.8e-6 K at 64-128 K, 7.6e-6 K at
+// 128-256 K), so the add rounds it away: the node freezes, or (increments of
+// about one ulp) keeps a biased fraction of the change. The compensated program
+// holds each interior node as T_local + T_lo (two float32, the pair carrying
+// about 48 bits), forms the Crank-Nicolson right-hand side from neighbor
+// DIFFERENCES of both parts, solves for the INCREMENT and adds it with
+// comp_add. The scheme is the legacy (or midpoint) scheme exactly; only the
+// rounding of the state changes. The surface node is re-solved every substep
+// and carries no compensation.
+//
+// comp_add: (*hi, *lo) <- (*hi, *lo) + inc, Fast2Sum (Dekker 1971): exact when
+// |*hi| >= |inc + *lo|, which holds for a temperature (> T_geo, ~24 K) and its
+// per-substep change. The program is built with -cl-fast-relaxed-math, which
+// PERMITS reassociation; a compiler that folded y - (t - hi) to 0 would turn
+// this back into a plain float32 sum without a sound. compensationProbeKernel
+// below runs the SAME function at program build, and the host refuses to run
+// if the compensation did not survive (thermal_opencl.cpp, buildKernels).
+inline void comp_add(float* hi, float* lo, float inc) {
+    const float y = inc + *lo;
+    const float t = *hi + y;
+    *lo = y - (t - *hi);
+    *hi = t;
+}
+
+// Build-time self-test of comp_add on this device, with this program's
+// options. out[0..1] = (hi, lo) after n adds of inc to 150 K; out[2] = the
+// plain float32 sum. The host checks hi + lo against the exact sum.
+__kernel void compensationProbeKernel(__global float* out, int n, float inc) {
+    if (get_global_id(0) != 0) return;
+    float hi = 150.0f, lo = 0.0f, plain = 150.0f;
+    for (int i = 0; i < n; ++i) {
+        comp_add(&hi, &lo, inc);
+        plain = plain + inc;
+    }
+    out[0] = hi;
+    out[1] = lo;
+    out[2] = plain;
+}
+#endif
+
 __kernel void persistentThermalKernel(
     __global float* T_global,
     __global float* k_global,
@@ -985,7 +1040,15 @@ __kernel void persistentThermalKernel(
     // substep count per output interval, n_sub = max(8, ceil(dt_out/(P/1024))),
     // the CPU's rule, computed once on the host in double.
     int midpoint_passes,
-    int midpoint_n_sub)
+    int midpoint_n_sub
+#ifdef PTM_COLUMN_COMPENSATED
+    // PTM-1058 (compensated program only; arg 45): the low float32 part of the
+    // column state, same layout as T_global. Read at entry, written at exit, so
+    // it persists across sub-dispatches, cycles and calls exactly as T_global
+    // does. A zero T_lo is an exactly representable state (no compensation).
+    , __global float* T_lo_global
+#endif
+    )
 {
     int face = get_global_id(0);
     if (face >= n_faces) return;
@@ -1004,6 +1067,10 @@ __kernel void persistentThermalKernel(
 #ifdef PTM_COLUMN_MIDPOINT
     float Tn[MAX_LAYERS];   // PTM-846: start-of-step column (private, +MAX_LAYERS floats)
 #endif
+#ifdef PTM_COLUMN_COMPENSATED
+    float T_lo[MAX_LAYERS];  // PTM-1058: low part of the state (T = T_local + T_lo)
+    float dT[MAX_LAYERS];    // PTM-1058: the solved per-substep increment
+#endif
 
     // Load initial state
     for (int i = 0; i < n_layers; ++i) {
@@ -1011,6 +1078,9 @@ __kernel void persistentThermalKernel(
         T_local[i] = T_global[idx];
         kc_local[i] = kc[idx];
         rho_local[i] = rho[idx];
+#ifdef PTM_COLUMN_COMPENSATED
+        T_lo[i] = T_lo_global[idx];
+#endif
     }
 
     float eps = emissivity[face];
@@ -1278,6 +1348,82 @@ __kernel void persistentThermalKernel(
                     const float beta_s = (k0 / dz0) / (k0 / dz0 + 4.0f * eps * sigma * T03);
                     T_local[0] = T0L;
 
+#ifdef PTM_COLUMN_COMPENSATED
+                    // PTM-1058: the same rows in INCREMENT form. a, b, c are the
+                    // legacy coefficients; d is d - b T^n - a T^n_{i-1} - c T^n_{i+1}
+                    // (an exact rearrangement), built from neighbor differences
+                    // of the compensated T^n (Tn + T_lo), and the solve returns
+                    // the increment dT. Row 1 with the patch:
+                    //   d1 = ir alpha (T0L - T1) + ir beta (T2 - T1) - 2 a0 beta (T1 - T1L).
+                    // The bottom node is held at T^n_{N-1} through the solve
+                    // (zero increment), as the legacy fold holds it.
+                    {
+                        float dz_minus = z[1] - z[0];
+                        float dz_plus = z[2] - z[1];
+                        float dz_avg = 0.5f * (dz_minus + dz_plus);
+                        float g1 = 1.0f / (dz_minus * dz_avg);
+                        float g2 = 1.0f / (dz_plus * dz_avg);
+                        float alpha = g1 * k_local[0];
+                        float beta = g2 * k_local[1];
+                        float inv_rhocp = dt / (rho_local[1] * cp_local[1]);
+                        a[1] = 0.0f;
+                        b[1] = 1.0f + 0.5f * inv_rhocp * (alpha + beta);
+                        c_coef[1] = -0.5f * inv_rhocp * beta;
+                        const float a0 = -0.5f * inv_rhocp * alpha;
+                        b[1] += a0 * beta_s;
+                        const float d01 = (T0L - Tn[1]) - T_lo[1];
+                        const float d21 = (Tn[2] - Tn[1]) + (T_lo[2] - T_lo[1]);
+                        const float d1L = (Tn[1] - T1L) + T_lo[1];
+                        d[1] = inv_rhocp * (alpha * d01 + beta * d21) - 2.0f * a0 * beta_s * d1L;
+                    }
+                    for (int i = 2; i < n_layers - 1; ++i) {
+                        float dz_minus = z[i] - z[i - 1];
+                        float dz_plus = z[i + 1] - z[i];
+                        float dz_avg = 0.5f * (dz_minus + dz_plus);
+                        float g1 = 1.0f / (dz_minus * dz_avg);
+                        float g2 = 1.0f / (dz_plus * dz_avg);
+                        float alpha = g1 * k_local[i - 1];
+                        float beta = g2 * k_local[i];
+                        float inv_rhocp = dt / (rho_local[i] * cp_local[i]);
+                        a[i] = -0.5f * inv_rhocp * alpha;
+                        b[i] = 1.0f + 0.5f * inv_rhocp * (alpha + beta);
+                        c_coef[i] = -0.5f * inv_rhocp * beta;
+                        const float dm = (Tn[i - 1] - Tn[i]) + (T_lo[i - 1] - T_lo[i]);
+                        const float dp = (Tn[i + 1] - Tn[i]) + (T_lo[i + 1] - T_lo[i]);
+                        d[i] = inv_rhocp * (alpha * dm + beta * dp);
+                    }
+                    c_coef[n_layers - 2] = 0.0f;   // bottom held: nothing to fold
+                    for (int i = 2; i < n_layers - 1; ++i) {
+                        float m = a[i] / b[i - 1];
+                        b[i] = b[i] - m * c_coef[i - 1];
+                        d[i] = d[i] - m * d[i - 1];
+                    }
+                    {
+                        int last_int = n_layers - 2;
+                        dT[last_int] = d[last_int] / b[last_int];
+                        for (int i = last_int - 1; i >= 1; --i) {
+                            dT[i] = (d[i] - c_coef[i] * dT[i + 1]) / b[i];
+                        }
+                    }
+                    const float q_bottom = Q_bottom * dz_bottom / k_local[nb - 1];
+                    if (pass == midpoint_passes) {
+                        // The step's result: compensated T^n + dT, and the bottom
+                        // BC from the new T_{N-2} with its rounding kept in T_lo.
+                        for (int i = 1; i < n_layers - 1; ++i) {
+                            T_local[i] = Tn[i];
+                            comp_add(&T_local[i], &T_lo[i], dT[i]);
+                        }
+                        T_local[nb] = T_local[nb - 1];
+                        T_lo[nb] = T_lo[nb - 1];
+                        comp_add(&T_local[nb], &T_lo[nb], q_bottom);
+                    } else {
+                        // An intermediate pass only sets the next linearization
+                        // point; plain float32 is ample for that.
+                        for (int i = 1; i < n_layers - 1; ++i) T_local[i] = Tn[i] + dT[i];
+                        T_local[nb] = T_local[nb - 1] + q_bottom;
+                    }
+                    T_local[0] = T0L + beta_s * (0.5f * (Tn[1] + T_local[1]) - T1L);
+#else
                     // Rows on T^n, surface held at T0L in both halves (the legacy
                     // row expressions), then the row-1 patch that turns T0L into
                     // T0_eff: b1 += a0 beta, d1 += -a0 beta (T1^n - 2 T1L).
@@ -1342,19 +1488,34 @@ __kernel void persistentThermalKernel(
                     // Stored layer 0: the effective midpoint surface the column
                     // was coupled to.
                     T_local[0] = T0L + beta_s * (0.5f * (Tn[1] + T_local[1]) - T1L);
+#endif  // PTM_COLUMN_COMPENSATED (midpoint rows)
                 }
 
                 for (int i = 0; i < n_layers; ++i) {
                     if (!isfinite(T_local[i])) {
                         T_local[i] = 200.0f;  // last-resort recovery, should never fire
+#ifdef PTM_COLUMN_COMPENSATED
+                        T_lo[i] = 0.0f;
+#endif
                     }
                 }
                 // Geothermal-equilibrium floor, as in the legacy body and the CPU.
                 if (T_geo > 0.0f) {
                     for (int i = 0; i < n_layers; ++i) {
+#ifdef PTM_COLUMN_COMPENSATED
+                        // The floor applies to the compensated value hi + lo.
+                        if (T_local[i] < T_geo || (T_local[i] == T_geo && T_lo[i] < 0.0f)) {
+                            T_local[i] = T_geo;
+                            T_lo[i] = 0.0f;
+                        }
+#else
                         T_local[i] = fmax(T_local[i], T_geo);
+#endif
                     }
                 }
+#ifdef PTM_COLUMN_COMPENSATED
+                T_lo[0] = 0.0f;   // the stored surface is a float32 solve, not a sum
+#endif
             }
 #else
             // Material properties (updated each sub-step)
@@ -1415,6 +1576,9 @@ __kernel void persistentThermalKernel(
                 }
 
                 T_local[0] = T_surf;
+#ifdef PTM_COLUMN_COMPENSATED
+                T_lo[0] = 0.0f;   // the surface is a float32 solve, not a sum
+#endif
 
                 // OUTPUT FRAME for index tg (fix/frame-forcing-epoch). Both
                 // epochs are right here and nowhere else in the interval: the
@@ -1474,7 +1638,14 @@ __kernel void persistentThermalKernel(
                 float dz_bottom = z[n] - z[n - 1];
                 float k_bottom = k_local[n - 1];
                 // Flux BC: ensures heat flux at bottom equals Qb (interior heat flux)
+#ifdef PTM_COLUMN_COMPENSATED
+                // PTM-1058: from the compensated T[n-1], keeping the add's rounding.
+                T_local[n] = T_local[n - 1];
+                T_lo[n] = T_lo[n - 1];
+                comp_add(&T_local[n], &T_lo[n], Q_bottom * dz_bottom / k_bottom);
+#else
                 T_local[n] = T_local[n - 1] + Q_bottom * dz_bottom / k_bottom;
+#endif
             }
 
             // Step 3: Interior diffusion using Crank-Nicolson (excluding surface and bottom)
@@ -1485,6 +1656,65 @@ __kernel void persistentThermalKernel(
             // We must use T_local[0] (new surface temp) for BOTH explicit and implicit parts
             int n_int = n_layers - 2;  // Interior node count (excluding surface and bottom)
 
+#ifdef PTM_COLUMN_COMPENSATED
+            // PTM-1058: the SAME rows in INCREMENT form. a, b, c are the legacy
+            // coefficients; the right-hand side is d - b T - a T_{i-1} - c T_{i+1}
+            // (an exact rearrangement of the legacy row), built from neighbor
+            // differences of the compensated state, so a sub-ulp change is not
+            // lost when it is formed. Row 1 (surface known in both halves):
+            //   d1 = ir alpha (T0 - T1) + ir beta (T2 - T1);
+            // rows i >= 2: d_i = ir (alpha (T_{i-1} - T_i) + beta (T_{i+1} - T_i)).
+            // The bottom node is already at its new BC value and is held through
+            // the solve (zero increment), exactly as the legacy fold holds it.
+            if (n_layers > 2) {
+                float dz_minus = z[1] - z[0];
+                float dz_plus = z[2] - z[1];
+                float dz_avg = 0.5f * (dz_minus + dz_plus);
+                float g1 = 1.0f / (dz_minus * dz_avg);
+                float g2 = 1.0f / (dz_plus * dz_avg);
+                float alpha = g1 * k_local[0];
+                float beta = g2 * k_local[1];
+                float inv_rhocp = dt / (rho_local[1] * cp_local[1]);
+                a[1] = 0.0f;
+                b[1] = 1.0f + 0.5f * inv_rhocp * (alpha + beta);
+                c_coef[1] = -0.5f * inv_rhocp * beta;
+                const float d01 = (T_local[0] - T_local[1]) - T_lo[1];
+                const float d21 = (T_local[2] - T_local[1]) + (T_lo[2] - T_lo[1]);
+                d[1] = inv_rhocp * (alpha * d01 + beta * d21);
+            }
+            for (int i = 2; i < n_layers - 1; ++i) {
+                float dz_minus = z[i] - z[i - 1];
+                float dz_plus = z[i + 1] - z[i];
+                float dz_avg = 0.5f * (dz_minus + dz_plus);
+                float g1 = 1.0f / (dz_minus * dz_avg);
+                float g2 = 1.0f / (dz_plus * dz_avg);
+                float alpha = g1 * k_local[i - 1];
+                float beta = g2 * k_local[i];
+                float inv_rhocp = dt / (rho_local[i] * cp_local[i]);
+                a[i] = -0.5f * inv_rhocp * alpha;
+                b[i] = 1.0f + 0.5f * inv_rhocp * (alpha + beta);
+                c_coef[i] = -0.5f * inv_rhocp * beta;
+                const float dm = (T_local[i - 1] - T_local[i]) + (T_lo[i - 1] - T_lo[i]);
+                const float dp = (T_local[i + 1] - T_local[i]) + (T_lo[i + 1] - T_lo[i]);
+                d[i] = inv_rhocp * (alpha * dm + beta * dp);
+            }
+            if (n_int > 0) c_coef[n_layers - 2] = 0.0f;   // bottom held: nothing to fold
+            for (int i = 2; i < n_layers - 1; ++i) {
+                float m = a[i] / b[i - 1];
+                b[i] = b[i] - m * c_coef[i - 1];
+                d[i] = d[i] - m * d[i - 1];
+            }
+            if (n_int > 0) {
+                int last_int = n_layers - 2;
+                dT[last_int] = d[last_int] / b[last_int];
+                for (int i = last_int - 1; i >= 1; --i) {
+                    dT[i] = (d[i] - c_coef[i] * dT[i + 1]) / b[i];
+                }
+                for (int i = 1; i <= last_int; ++i) {
+                    comp_add(&T_local[i], &T_lo[i], dT[i]);
+                }
+            }
+#else
             if (n_layers > 2) {
                 float dz_minus = z[1] - z[0];
                 float dz_plus = z[2] - z[1];
@@ -1565,6 +1795,7 @@ __kernel void persistentThermalKernel(
 
             // Note: Bottom layer T[n_layers-1] was already set by flux BC before solve
             // and remains unchanged during interior solve (not part of tridiagonal system)
+#endif  // PTM_COLUMN_COMPENSATED (legacy rows)
 
             // NaN/Inf guard only (NOT a temperature clamp): the implicit
             // Crank-Nicolson conduction update is unconditionally stable, so
@@ -1574,6 +1805,9 @@ __kernel void persistentThermalKernel(
             for (int i = 0; i < n_layers; ++i) {
                 if (!isfinite(T_local[i])) {
                     T_local[i] = 200.0f;  // last-resort recovery, should never fire
+#ifdef PTM_COLUMN_COMPENSATED
+                    T_lo[i] = 0.0f;
+#endif
                 }
             }
 
@@ -1595,7 +1829,15 @@ __kernel void persistentThermalKernel(
             // not bound results to a fixed range or perturb the bulk solution.
             if (T_geo > 0.0f) {
                 for (int i = 0; i < n_layers; ++i) {
+#ifdef PTM_COLUMN_COMPENSATED
+                    // The floor applies to the compensated value hi + lo.
+                    if (T_local[i] < T_geo || (T_local[i] == T_geo && T_lo[i] < 0.0f)) {
+                        T_local[i] = T_geo;
+                        T_lo[i] = 0.0f;
+                    }
+#else
                     T_local[i] = fmax(T_local[i], T_geo);
+#endif
                 }
             }
 #endif  // PTM_COLUMN_MIDPOINT
@@ -1655,6 +1897,9 @@ __kernel void persistentThermalKernel(
         k_global[idx] = k_local[i];
         cp_global[idx] = cp_local[i];
         kappa_global[idx] = kappa_local[i];
+#ifdef PTM_COLUMN_COMPENSATED
+        T_lo_global[idx] = T_lo[i];
+#endif
     }
 }
 )CL_SOURCE";
@@ -1976,6 +2221,10 @@ void ThermalOpenCLSolver::buildKernels() {
     // runtime branch, so the legacy program's code is exactly the legacy body.
     const bool midpoint_program = columnStepMidpointPasses() >= 0;
     if (midpoint_program) options += " -DPTM_COLUMN_MIDPOINT=1";
+    // PTM-1058 (OPT-IN): the compensated column is a program variant too; the
+    // float32 programs are untouched by it.
+    const bool compensated_program = columnCompensated();
+    if (compensated_program) options += " -DPTM_COLUMN_COMPENSATED=1";
     cl_device_id device = context_->device();
     err = clBuildProgram(program_, 1, &device, options.c_str(), nullptr, nullptr);
     if (err != CL_SUCCESS) {
@@ -2018,6 +2267,9 @@ void ThermalOpenCLSolver::buildKernels() {
         std::cerr << "[GPU Thermal] Failed to create persistentThermalKernel\n";
         return;
     }
+    if (compensated_program && !compensationSelfTest(device)) {
+        std::exit(1);   // compensationSelfTest printed the FATAL reason
+    }
     // Private (scratch) memory per work item: the column arrays are dynamically
     // indexed, so they live in scratch, not registers. Printed for the midpoint
     // program (PTM-846 adds the private T^n copy) and on request for legacy.
@@ -2035,6 +2287,64 @@ void ThermalOpenCLSolver::buildKernels() {
                   << "): private " << priv << " B/work-item, local " << local_mem
                   << " B, max work-group " << wg_max << "\n";
     }
+}
+
+// PTM-1058. -cl-fast-relaxed-math permits reassociation, under which a compiler
+// may legally fold Fast2Sum's lo = y - (t - hi) to zero and run the compensated
+// program as a plain float32 column under a "compensated" label. Measured
+// 2026-12-04 on the W6800X (all four dies) and the host CPU device: intact. That
+// is one compiler version; this check repeats it on every program build.
+bool ThermalOpenCLSolver::compensationSelfTest(cl_device_id device) {
+    constexpr int   kN   = 100000;
+    constexpr float kInc = 3.0e-6f;   // below ulp(150 K)/2 = 7.6e-6 K: a plain sum never moves
+    cl_int err = CL_SUCCESS;
+    cl_kernel k = clCreateKernel(program_, "compensationProbeKernel", &err);
+    cl_mem buf = nullptr;
+    float out[3] = {0.0f, 0.0f, 0.0f};
+    if (err == CL_SUCCESS)
+        buf = clCreateBuffer(context_->context(), CL_MEM_READ_WRITE, sizeof(out), nullptr, &err);
+    const int n = kN;
+    const float inc = kInc;
+    if (err == CL_SUCCESS) err = clSetKernelArg(k, 0, sizeof(cl_mem), &buf);
+    if (err == CL_SUCCESS) err = clSetKernelArg(k, 1, sizeof(int), &n);
+    if (err == CL_SUCCESS) err = clSetKernelArg(k, 2, sizeof(float), &inc);
+    const size_t gsz = 1;
+    if (err == CL_SUCCESS)
+        err = clEnqueueNDRangeKernel(context_->queue(), k, 1, nullptr, &gsz, nullptr, 0, nullptr, nullptr);
+    if (err == CL_SUCCESS)
+        err = clEnqueueReadBuffer(context_->queue(), buf, CL_TRUE, 0, sizeof(out), out, 0, nullptr, nullptr);
+    if (buf) clReleaseMemObject(buf);
+    if (k) clReleaseKernel(k);
+    if (err != CL_SUCCESS) {
+        std::cerr << "[GPU Thermal] FATAL (PTM-1058): thermal.gpu_column_precision: compensated, but the "
+                     "compensation self-test could not run (" << clErrorString(err) << "). Refusing to run "
+                     "a column whose compensation is unverified.\n";
+        return false;
+    }
+    const double exact = 150.0 + static_cast<double>(kN) * static_cast<double>(kInc);
+    const double got = static_cast<double>(out[0]) + static_cast<double>(out[1]);
+    const double tol = 1.0e-5;   // ~0.7 ulp(150 K); a folded compensation misses by 0.3 K
+    const bool ok = std::isfinite(got) && std::fabs(got - exact) <= tol;
+    char name[256] = {0};
+    clGetDeviceInfo(device, CL_DEVICE_NAME, sizeof(name) - 1, name, nullptr);
+    static std::mutex mu;
+    static std::set<std::string> announced;
+    std::lock_guard<std::mutex> lk(mu);
+    const std::string key = std::string(name) + "#" + std::to_string(reinterpret_cast<std::uintptr_t>(device));
+    if (!ok || announced.insert(key).second) {
+        std::ostringstream o;
+        o << std::setprecision(9) << "[GPU Thermal] PTM-1058 compensated column self-test on '" << name << "': "
+          << kN << " adds of " << kInc << " K to 150 K -> hi + lo = " << got << " (exact " << exact
+          << ", plain float32 " << out[2] << "): " << (ok ? "PASS" : "FAIL");
+        (ok ? std::cout : std::cerr) << o.str() << std::endl;
+    }
+    if (!ok) {
+        std::cerr << "[GPU Thermal] FATAL (PTM-1058): the device compiler did not keep the Fast2Sum "
+                     "compensation (it reassociated it away under -cl-fast-relaxed-math). The compensated "
+                     "column would run as plain float32. Refusing. Use thermal.gpu_column_precision: float32 "
+                     "(and expect PTM-1058's deep-column stagnation) or the CPU path.\n";
+    }
+    return ok;
 }
 
 // Reduce the per-face surface-BC certificate to a per-run maximum.
@@ -2161,6 +2471,22 @@ bool ThermalOpenCLSolver::setColumnStepArgs(float dt_output) {
                      "(indices " << kArgSubstepCapHit << ".." << kArgMidpointNSub << "): "
                   << clErrorString(e) << "\n";
         return false;
+    }
+    // PTM-1058: the compensated program's T_lo buffer (arg 45). Both persistent
+    // entry points come through here, so neither can run the compensated
+    // program with the arg unset.
+    if (columnCompensated()) {
+        if (!buf_T_lo_) {
+            std::cerr << "[GPU Thermal] FATAL (PTM-1058): compensated column requested but the T_lo "
+                         "buffer was not allocated.\n";
+            return false;
+        }
+        e = clSetKernelArg(persistent_kernel_, kArgTLo, sizeof(cl_mem), &buf_T_lo_);
+        if (e != CL_SUCCESS) {
+            std::cerr << "[GPU Thermal] FATAL (PTM-1058): could not set the T_lo kernel arg (index "
+                      << kArgTLo << "): " << clErrorString(e) << "\n";
+            return false;
+        }
     }
     return true;
 }
@@ -2294,6 +2620,58 @@ void ThermalOpenCLSolver::createBuffers() {
     buf_cp_coeffs_ = clCreateBuffer(ctx, CL_MEM_READ_ONLY,
                                    sizeof(float), nullptr, &err);
     CL_CHECK(err);
+
+    // PTM-1058: T_lo, compensated column only (+4 B per face-layer), zeroed at
+    // allocation like the certificate buffers above.
+    if (columnCompensated()) {
+        std::vector<float> zeros(total, 0.0f);
+        buf_T_lo_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+                                   total * sizeof(float), zeros.data(), &err);
+        CL_CHECK(err);
+    }
+}
+
+void ThermalOpenCLSolver::zeroTLo() {
+    if (!buf_T_lo_) return;
+    // PTM-1060: a BLOCKING WRITE of host zeros, NOT clEnqueueFillBuffer. On this
+    // machine's Radeon PRO W6800X (Apple OpenCL 1.2) clEnqueueFillBuffer returns
+    // CL_SUCCESS and leaves the buffer holding a garbage pattern (the landmine
+    // documented in radiosity_opencl.h since 2026-08-16). A development version of
+    // this function used it: T_lo came back a uniform -7e-16 on one die and ~6e+31
+    // on a two-die pool, so the compensated column started every equilibration from
+    // garbage, up to 18.9 K wrong on all faces at N = 2, while every CPU-side check
+    // passed (the OpenCL CPU device fills correctly). scripts/check_no_fill_buffer.py
+    // keeps the call out of the repository, and OpenCLContext::verifyBufferZeroing
+    // checks this zeroing method on every device at initialization.
+    const size_t n = n_faces_ * n_layers_;
+    const std::vector<float> zeros(n, 0.0f);
+    CL_CHECK(clEnqueueWriteBuffer(context_->queue(), buf_T_lo_, CL_TRUE, 0, n * sizeof(float),
+                                  zeros.data(), 0, nullptr, nullptr));
+}
+
+void ThermalOpenCLSolver::downloadAllTempsLo(std::vector<float>& T_lo_all) {
+    if (!initialized_) throw std::runtime_error("ThermalOpenCLSolver not initialized");
+    if (!buf_T_lo_)
+        throw std::runtime_error("ThermalOpenCLSolver::downloadAllTempsLo: the column is not compensated "
+                                 "(thermal.gpu_column_precision: float32); there is no T_lo");
+    T_lo_all.resize(n_faces_active_ * n_layers_);
+    CL_CHECK(clEnqueueReadBuffer(context_->queue(), buf_T_lo_, CL_TRUE, 0,
+                                 T_lo_all.size() * sizeof(float), T_lo_all.data(), 0, nullptr, nullptr));
+}
+
+void ThermalOpenCLSolver::uploadAllTempsLo(const std::vector<float>& T_lo_all) {
+    if (!initialized_) throw std::runtime_error("ThermalOpenCLSolver not initialized");
+    if (!buf_T_lo_)
+        throw std::runtime_error("ThermalOpenCLSolver::uploadAllTempsLo: the column is not compensated "
+                                 "(thermal.gpu_column_precision: float32); a T_lo cannot be restored");
+    const size_t expected = n_faces_active_ * n_layers_;
+    if (T_lo_all.size() != expected) {
+        throw std::runtime_error(
+            "ThermalOpenCLSolver::uploadAllTempsLo: size mismatch (got "
+            + std::to_string(T_lo_all.size()) + ", expected " + std::to_string(expected) + ")");
+    }
+    CL_CHECK(clEnqueueWriteBuffer(context_->queue(), buf_T_lo_, CL_TRUE, 0,
+                                  T_lo_all.size() * sizeof(float), T_lo_all.data(), 0, nullptr, nullptr));
 }
 
 void ThermalOpenCLSolver::uploadMeshData(
@@ -2374,6 +2752,7 @@ void ThermalOpenCLSolver::uploadInitialTemperature(const std::vector<float>& T_i
     CL_CHECK(clEnqueueWriteBuffer(context_->queue(), buf_T_, CL_TRUE, 0,
                                  T_initial.size() * sizeof(float),
                                  T_initial.data(), 0, nullptr, nullptr));
+    zeroTLo();   // PTM-1058: a host column is exact; no residual
 }
 
 void ThermalOpenCLSolver::uploadFlux(const std::vector<float>& flux) {
@@ -2389,6 +2768,14 @@ void ThermalOpenCLSolver::uploadFlux(const std::vector<float>& flux) {
 void ThermalOpenCLSolver::advanceTimestep(float dt) {
     if (!initialized_) {
         throw std::runtime_error("ThermalOpenCLSolver not initialized");
+    }
+    if (columnCompensated()) {
+        // PTM-1058: combinedThermalKernel (this single-step path) has no
+        // compensated form. Refuse rather than run a float32 step under a
+        // compensated label.
+        throw std::runtime_error("ThermalOpenCLSolver::advanceTimestep: the single-step kernel has no "
+                                 "compensated form (thermal.gpu_column_precision: compensated); use the "
+                                 "persistent solver");
     }
 
     auto start = std::chrono::high_resolution_clock::now();
@@ -2481,6 +2868,7 @@ void ThermalOpenCLSolver::uploadAllTemps(const std::vector<float>& T_all) {
     CL_CHECK(clEnqueueWriteBuffer(context_->queue(), buf_T_, CL_TRUE, 0,
                                   T_all.size() * sizeof(float),
                                   T_all.data(), 0, nullptr, nullptr));
+    zeroTLo();   // PTM-1058: restore a residual with uploadAllTempsLo() after this
 }
 
 void ThermalOpenCLSolver::synchronize() {
@@ -3438,6 +3826,7 @@ void ThermalOpenCLSolver::release() {
 
     // Release buffers
     if (buf_T_) { clReleaseMemObject(buf_T_); buf_T_ = nullptr; }
+    if (buf_T_lo_) { clReleaseMemObject(buf_T_lo_); buf_T_lo_ = nullptr; }
     if (buf_k_) { clReleaseMemObject(buf_k_); buf_k_ = nullptr; }
     if (buf_cp_) { clReleaseMemObject(buf_cp_); buf_cp_ = nullptr; }
     if (buf_kappa_) { clReleaseMemObject(buf_kappa_); buf_kappa_ = nullptr; }

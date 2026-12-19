@@ -128,8 +128,11 @@ meshes do not need the test, because the ray tracer holds the whole body.
 Sunlight reflected by the primary toward the surface is computed as the irradiance from a
 Lambertian sphere of Bond albedo $A_\mathrm{p}$ (e.g., 0.343 for Jupiter) illuminated by the Sun,
 integrated over the sunlit part of the disk visible from the face, as a function of the phase
-angle at the primary and the face orientation. The derivation and the validation against direct
-numerical integration are in [primary-reflected-flux-derivation.md](primary-reflected-flux-derivation.md).
+angle at the primary and the face orientation. For Earth the default is Earth's measured phase
+curve, a Lambert sphere whose albedo depends on phase (`illumination.primary_phase_function`;
+`lambert` selects the constant-albedo sphere with $A_\mathrm{p} = 0.306$). The derivation and the
+validation against direct numerical integration are in
+[primary-reflected-flux-derivation.md](primary-reflected-flux-derivation.md).
 Terrain visibility is checked by ray tracing.
 
 ## Total Absorbed Flux

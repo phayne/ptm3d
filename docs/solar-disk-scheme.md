@@ -58,7 +58,9 @@ area analytically. It is available in the CPU calculation only. For each face an
 A ray is counted as blocked if it intersects the body sphere, if it lies at or below the plane of
 the face, or if the terrain blocks it. The terrain test is the same as in the legacy scheme
 (rise-epsilon, self-skip or offset). Frames in which the primary overlaps the solar disk
-(eclipses) use the dense sampling of the legacy scheme, and are counted in `provenance.txt`.
+(eclipses) use the dense sampling of the legacy scheme, and are counted in `provenance.txt`. Each
+face in eclipse gets exactly the value a `legacy` run gives it (before PTM-1053 it did not; see
+[KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md#advisories-for-results-from-earlier-versions)).
 
 **`reference`** is intended for validation only. It tests visibility with 57 rays (9 interior
 points, a 32-point ring on the limb and a 16-point ring at r = 0.7). If all are clear, it returns

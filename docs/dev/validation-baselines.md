@@ -675,6 +675,59 @@ Without them, the flip's own intended change (measured at the time: 6 of 22
 files, 33 of 509,337 faces, at most 2.5e-5 K) is indistinguishable from a
 regression.
 
+### The compensated GPU column, a later default
+
+Every bank named in this document was cut with a single-precision (float32) GPU column. Since
+`thermal.gpu_column_precision` defaults to `compensated` (PTM-1058), the arms that run the GPU
+thermal solver run a different column state from their bank:
+
+| Arms | Against a bank cut before the change |
+|---|---|
+| `moon_crater80N_gputhermal_n{1,2,4}` (and the site-local `moon509k_gputhermal_n{2,4}`) | differ: 7 of 32 files, at most 1.2e-3 K (`temperature_min`) and 4.9e-4 K in the mean, measured on the crater arm |
+| `moon_crater80N_radgpu_n{1,2,4}`, `moon_crater80N_radgpu_gray_n{1,4}` | unchanged (CPU thermal; byte-identical with the option on) |
+| the seven CPU arms | unchanged (the CPU column is float64; byte-identical with the option on) |
+
+The kill switch is the command-line override `--gpu-column-precision float32`, which leaves the
+reference configs untouched. A float32 column was byte-identical to the parent on all eight GPU
+arms and all seven CPU arms (measured with float32 as the default, the same code path):
+
+```
+python3 scripts/ptm_validate_baseline.py verify --rerun ... \
+    --engine-arg=--gpu-column-precision --engine-arg=float32
+```
+
+With the compensated column the device-count standard holds as before: `gputhermal` N=1, N=2
+and N=4 are byte-identical (32/32), with the legacy and the midpoint step, and so is a deep
+three-year column on one, two and four GPUs (83/83). The next bank should be cut with the default in.
+
+### Earth's phase law, a later default
+
+Every bank named in this document was cut while the sunlight reflected by Earth was
+a Lambert sphere with a Bond albedo of 0.306. Since `illumination.primary_phase_function:
+auto` became Earth's measured phase curve (`earth_empirical`), every arm with Earth in view
+runs a different law from its bank:
+
+| Arms | Earth's reflected light | Against a bank cut before the change |
+|---|---|---|
+| `moon_crater80N_coupled_cpu`, `moon_crater80N_radoff_cpu`, `moon_crater80N_vfbuild_sparse`, `moon_crater80N_vfbuild_hmatrix` | in view | differ (faces that see Earth, and their neighbors through radiation exchange) |
+| `moon_crater80N_gputhermal_n{1,2,4}`, `moon_crater80N_radgpu_n{1,2,4}`, `moon_crater80N_radgpu_gray_n{1,4}` | in view | differ |
+| `asteroid_bennu_spice_cpu`, `asteroid_keplerian_cpu` | no primary | unchanged |
+| `europa_diurnal_cpu` | Jupiter, which stays `lambert` | unchanged |
+
+The kill switch is the command-line override `--primary-phase-function lambert`, which
+leaves the reference configs, and so their banked md5s, untouched. Putting
+`primary_phase_function: lambert` into a reference config instead would make `verify` report
+the config as changed, correctly: the arm would no longer run the default physics the suite
+is meant to cover. Compare across the change with the override on the new side:
+
+```
+python3 scripts/ptm_validate_baseline.py verify --rerun ... \
+    --engine-arg=--primary-phase-function --engine-arg=lambert
+```
+
+With it, the change was byte-identical to its parent on all seven CPU arms and all eight GPU
+arms. The next bank should be cut with the default in, as the 2026-08-15 defaults are.
+
 ### Other things that invalidate a comparison
 
 - Rebuilding between arms. Build once and run both arms with that binary, or
@@ -758,12 +811,13 @@ The value of a regression test is bounded by what it touches. The suite does not
   view factors are unaudited by this work. Production scale (509,337 faces, and
   a view-factor spectral radius of 0.776 against the crater's 0.134) is
   therefore not covered by any current baseline on `main`.
-- `test_bowl_crater` is a smaller test on a CPU build than on a GPU build, and
-  it does not say so. It reports `PASS: 12 of 12 verdicts (0 skipped)` when
-  built with `PTM_ENABLE_GPU=OFF` and `PASS: 16 of 16 verdicts (0 skipped)` with
-  `ON`; the four missing verdicts are the GPU-against-CPU radiosity comparison,
-  which is compiled out rather than skipped. `0 skipped` reads as full coverage
-  in both cases. Quote the build configuration alongside the verdict.
+- `test_bowl_crater` is a smaller test on a CPU build than on a GPU build. It
+  reports `PASS: 12 of 12 verdicts (0 skipped)` when built with
+  `PTM_ENABLE_GPU=OFF`; the four GPU-against-CPU radiosity verdicts are compiled
+  out. A GPU build runs them only with `PTM_TEST_GPU=1` (`16 of 16`), because
+  they dispatch OpenCL work; without it they are skipped (`12 of 12 ... 4
+  skipped`), and its first line says `GPU arm: SKIPPED`, `ON` or `not built`.
+  Quote that line alongside the verdict.
 - The exosphere, camera, and merge-chunks binaries. Only `ptm_thermal_sim`
   is exercised here.
 - Illumination on the GPU. Every arm traces shadow rays on the CPU with

@@ -545,6 +545,26 @@ struct SimulationConfig {
         //     only to reproduce archived GPU products. Env PTM_GPU_FLUX_FORCING overrides.
         // The CPU solvers ignore it.
         std::string gpu_flux_forcing = "interpolate";
+        // Precision of the GPU persistent kernel's subsurface column state (PTM-1058).
+        //   "float32" -- the state is one float32 per node and each substep's
+        //     increment is added to it. Deep in a column the increment is below half a
+        //     float32 ulp of the temperature (3.8e-6 K at 64-128 K, 7.6e-6 K at
+        //     128-256 K), so slow secular change is rounded away (nodes freeze) or kept
+        //     with a bias. Matters for multi-year histories of deep columns (below
+        //     ~0.5 m): measured cold bias of tenths of a kelvin at 0.5-2.5 m and ice
+        //     tables too shallow. Byte-identical to every GPU run before this option.
+        //   "compensated" -- the state is two float32 (T + T_lo), the Crank-Nicolson
+        //     step is solved for the increment from neighbor differences, and the
+        //     increment is added with Fast2Sum. Agrees with a float64 column to ~1e-5 K
+        //     (the kernel alone); 0.003 K at 1 m against the CPU solver on a 3-year run.
+        //     Legacy and midpoint steps; T_lo rides in the checkpoint (PTMT v3).
+        // CLI --gpu-column-precision overrides. The CPU solvers (float64) ignore it.
+        // >>> PTM-1058 DEFAULT: the one line that chooses it. "compensated" (recommended,
+        // >>> docs/thermal-model.md 6.5) or "float32" (every earlier GPU run, bit for bit).
+        std::string gpu_column_precision = "compensated";
+        // True when the config or the command line set gpu_column_precision; the default
+        // is then announced and refused like an explicit request (ptm_thermal_sim main).
+        bool gpu_column_precision_explicit = false;
 
         // How a GPU radiation-coupling re-thermal pass starts its columns (PTM-808/PTM-812).
         //   "seed_series" (DEFAULT) -- the CPU's method (PTM_CPU_RETHERMAL=seed-series): every
@@ -672,6 +692,19 @@ struct SimulationConfig {
     // Illumination
     struct IlluminationParams {
         bool include_primary_reflection = true;
+        // Phase law of the primary's reflected light (primary_disk.h):
+        //   "auto" (default): the per-primary default; for Earth it is
+        //       "earth_empirical" (the DEFAULT SWITCH in illumination_model.cpp),
+        //       every other primary is "lambert". provenance.txt records what
+        //       it resolved to.
+        //   "lambert": Lambert sphere with the body's *_BOND_ALBEDO constant;
+        //       byte-identical to earlier engines (the Earth default before
+        //       earth_empirical).
+        //   "earth_empirical": Earth's measured phase curve, Bond albedo 0.294.
+        //       Refused for a primary other than Earth unless
+        //       primary_phase_function_force_any_primary is true.
+        std::string primary_phase_function = "auto";
+        bool primary_phase_function_force_any_primary = false;
         bool use_batch_processing = true;
         // Print the output-cadence advisory (thermal/cadence_advisor.h): the shortest direct-sun
         // events this mesh can produce vs the output step, and after the run the area lit in exactly
@@ -723,6 +756,15 @@ struct SimulationConfig {
         // temporal > 0 (disk radii): start each column's edge search from a bracket around the edge
         // extrapolated from the face's two previous frames (results then depend on the frame sequence).
         double solar_disk_chord_temporal = 0.0;
+        // Resolve the primary's occultation of the Sun (eclipses) between frames: an ephemeris-only pass
+        // flags the intervals in which the primary covers part of the solar disk for any face, and inside
+        // them the thermal forcing uses each face's own analytic, limb-darkened light curve (oblate limb
+        // from the SPICE figure) times its eclipse-free direct flux, integrated exactly over each thermal
+        // substep. Acts in the spin-up and the output window. No effect on runs without a primary or
+        // without an eclipse. See docs/thermal-model.md section 6.4.
+        // DEFAULT: the single line below. Proposed ON (spec 2026-12-04); kept OFF until the GPU and
+        // streamed thermal paths implement it (with the key ON those paths refuse to run).
+        bool resolve_occultations = false;
     } illumination;
     
     // Output Configuration

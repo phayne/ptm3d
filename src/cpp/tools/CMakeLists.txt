@@ -429,6 +429,35 @@ set_target_properties(test_solar_disk_chord
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
+# Occultation of the Sun by the primary, resolved between frames (illumination.resolve_occultations):
+# hidden-fraction closed form and limb-darkened table, oblate limb, per-face visible fraction, contacts,
+# substep integral, trigger completeness. Header-only under test; no SPICE, no mesh.
+add_executable(test_occultation test_occultation.cpp)
+target_include_directories(test_occultation PRIVATE ${CMAKE_SOURCE_DIR}/src/cpp)
+set_target_properties(test_occultation
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# float32 mirror of the occultation light curve (the GPU thermal kernel's arithmetic, occultation_f32.h)
+# against the double definition, on the CPU. Header-only under test; no GPU, no SPICE.
+add_executable(test_occultation_f32 test_occultation_f32.cpp)
+target_include_directories(test_occultation_f32 PRIVATE ${CMAKE_SOURCE_DIR}/src/cpp)
+set_target_properties(test_occultation_f32
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# Contact times of the occultation geometry vs SPICE gfoclt (ellipsoids) for real lunar and Europa
+# eclipses. Needs SPICE kernels at run time; prints SKIPPED and exits 77 without them.
+add_executable(test_occultation_spice test_occultation_spice.cpp)
+target_include_directories(test_occultation_spice PRIVATE ${CMAKE_SOURCE_DIR}/src/cpp ${CSPICE_INCLUDE_DIR})
+target_link_libraries(test_occultation_spice PRIVATE ${CSPICE_LIBRARIES})
+set_target_properties(test_occultation_spice
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
 # lateral-conduction advisor: D*(T) vs the Moon3D paper, agreement with the engine's own
 # conductionLength (hence the libthermal link), and verdicts on synthetic meshes.
 add_executable(test_lateral_advisor
@@ -723,6 +752,28 @@ target_link_libraries(test_thermal_wave_depth
     ${OpenMP_CXX_LIBRARIES}
 )
 set_target_properties(test_thermal_wave_depth
+    PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# PTM-1058 gate: float32 stagnation of the GPU thermal column and the
+# compensated column. Compiles the GPU kernel's OWN source
+# (src/cpp/gpu/thermal_kernels.cl, held equal to the embedded string by
+# scripts/sync_cl_from_embedded.py --check) as C++ on the CPU, so it needs no
+# OpenCL and no GPU and runs in any build configuration. IEEE arithmetic, one
+# rounding per operation: the project-wide -ffast-math would let the host
+# compiler reassociate the very sums under test, so it is switched off here.
+add_executable(test_gpu_column_compensation test_gpu_column_compensation.cpp)
+target_link_libraries(test_gpu_column_compensation
+    PRIVATE
+    thermal
+    ice_table
+    ${OpenMP_CXX_LIBRARIES}
+)
+target_compile_options(test_gpu_column_compensation PRIVATE -fno-fast-math -ffp-contract=off)
+set_target_properties(test_gpu_column_compensation
     PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON

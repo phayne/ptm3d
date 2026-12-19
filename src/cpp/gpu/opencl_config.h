@@ -18,6 +18,9 @@
 
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -300,6 +303,7 @@ public:
             return false;
         }
 
+        verifyBufferZeroing();   // PTM-1060: exits with a FATAL message if zeroing does not zero
         initialized_ = true;
         return true;
     }
@@ -413,6 +417,7 @@ public:
             return false;
         }
 
+        verifyBufferZeroing();   // PTM-1060: exits with a FATAL message if zeroing does not zero
         initialized_ = true;
         return true;
     }
@@ -485,6 +490,73 @@ public:
     }
 
 private:
+    /**
+     * @brief Check, once per device and process, that a buffer can be set and zeroed (PTM-1060).
+     *
+     * On the AMD Radeon PRO W6800X under Apple OpenCL 1.2, clEnqueueFillBuffer returns
+     * CL_SUCCESS and leaves the buffer holding garbage (measured 2026-08-16 and again on
+     * 2026-12-04, when it corrupted the compensated thermal column's T_lo). The engine never
+     * calls it (scripts/check_no_fill_buffer.py); it zeroes buffers by creating them from host
+     * data (CL_MEM_COPY_HOST_PTR) or by a blocking clEnqueueWriteBuffer of host zeros. This
+     * check exercises both on a 16 KiB buffer: create it from a nonzero pattern, read the
+     * pattern back, overwrite it with zeros, and require every bit of the read-back to be zero.
+     * A driver that also mishandles these calls stops the run here, with a FATAL message,
+     * instead of returning wrong temperatures. Cost: three small transfers per device.
+     */
+    void verifyBufferZeroing() {
+        static std::mutex mu;
+        static std::set<cl_device_id> verified;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (verified.count(device_)) return;
+        }
+        constexpr size_t kN = 4096;
+        constexpr float kSeed = 12345.0f;   // the 2026-08-16 probe's seed value
+        const size_t bytes = kN * sizeof(float);
+        std::vector<float> host(kN, kSeed);
+        std::vector<float> back(kN, 0.0f);
+        std::string why;
+        cl_int err = CL_SUCCESS;
+        cl_mem buf = clCreateBuffer(context_, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, bytes,
+                                    host.data(), &err);
+        if (err != CL_SUCCESS) {
+            why = std::string("clCreateBuffer failed (") + clErrorString(err) + ")";
+        } else {
+            err = clEnqueueReadBuffer(queue_, buf, CL_TRUE, 0, bytes, back.data(), 0, nullptr, nullptr);
+            if (err != CL_SUCCESS) {
+                why = std::string("clEnqueueReadBuffer failed (") + clErrorString(err) + ")";
+            } else if (std::memcmp(back.data(), host.data(), bytes) != 0) {
+                why = "a buffer created from host data (CL_MEM_COPY_HOST_PTR) did not read back that data";
+            } else {
+                const std::vector<float> zeros(kN, 0.0f);
+                err = clEnqueueWriteBuffer(queue_, buf, CL_TRUE, 0, bytes, zeros.data(), 0, nullptr, nullptr);
+                if (err == CL_SUCCESS)
+                    err = clEnqueueReadBuffer(queue_, buf, CL_TRUE, 0, bytes, back.data(), 0, nullptr, nullptr);
+                if (err != CL_SUCCESS) {
+                    why = std::string("zero write or read-back failed (") + clErrorString(err) + ")";
+                } else if (std::memcmp(back.data(), zeros.data(), bytes) != 0) {
+                    size_t i = 0;
+                    while (i < kN && std::memcmp(&back[i], &zeros[i], sizeof(float)) == 0) ++i;
+                    std::ostringstream o;
+                    o << "a blocking clEnqueueWriteBuffer of zeros left element " << i << " = " << back[i];
+                    why = o.str();
+                }
+            }
+            clReleaseMemObject(buf);
+        }
+        if (!why.empty()) {
+            char name[256] = {0};
+            clGetDeviceInfo(device_, CL_DEVICE_NAME, sizeof(name) - 1, name, nullptr);
+            std::cerr << "[OpenCL] FATAL (PTM-1060): buffer zeroing self-test failed on '" << name << "': "
+                      << why << ". Buffers on this device cannot be trusted to start from zero, and GPU "
+                         "results would be wrong without an error. Refusing. Run on the CPU solvers, or "
+                         "on another device.\n";
+            std::exit(1);
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        verified.insert(device_);
+    }
+
     void queryDeviceInfo() {
         if (!device_) return;
 
