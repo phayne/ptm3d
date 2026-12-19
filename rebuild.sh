@@ -31,7 +31,7 @@
 #                                identity and with shared ones it is not, so
 #                                this must not drift silently between builds.
 #   CSPICE_ROOT        auto-detected: $CSPICE_ROOT, $CSPICE_DIR, then the same
-#                                prefix list CMakeLists.txt:529 searches.
+#                                prefix list cmake/PTMCspice.cmake searches.
 #   EMBREE_ROOT        auto-detected and RANKED BY MEASURED ISA -- see below.
 #                                --embree <prefix> for an explicit one.
 # =======================================================================
@@ -144,7 +144,7 @@ GPU_BACKEND_ARG=OPENCL
 echo "1. Resolving the canonical configuration..."
 
 # -- CSPICE ----------------------------------------------------------------
-# The same order CMakeLists.txt:522-536 uses, deliberately: if the two ever
+# The same order cmake/PTMCspice.cmake uses, deliberately: if the two ever
 # disagreed, the script would print one prefix and the build would use
 # another. When nothing is found here, NO -DCSPICE_ROOT is passed and CMake's
 # own identical search runs, ending in its actionable FATAL_ERROR.
