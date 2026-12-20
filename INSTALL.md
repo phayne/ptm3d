@@ -54,7 +54,7 @@ from an archive reports its source revision as `unknown` in the run log.
 | C++ compiler | C++17 (GCC 10+, Clang 12+, AppleClang) | native Windows (MSVC) is not supported; use WSL2 |
 | Eigen3 | 3.3+ | header-only |
 | Embree | 4.x | ray tracing for illumination/view factors; stock packages are SSE2-only (see §4 "Embree ISA") |
-| CSPICE | N0067+ | NASA NAIF SPICE toolkit (C); not in apt/brew, see below |
+| CSPICE | N0067+ | NASA NAIF SPICE toolkit (C); NAIF package, or `brew install cspice` on macOS, see below |
 | CFITSIO | any | camera/exosphere I/O (can be made optional) |
 | yaml-cpp | any | config parsing |
 | OpenMP | any | threaded CPU core (`libomp` on macOS) |
@@ -135,9 +135,9 @@ functions that are not available, is described in
 
 ### CSPICE (both platforms, manual install)
 
-CSPICE is distributed by NASA NAIF and not by a package manager. It is provided as a prebuilt
-static library, with one package for each CPU architecture, so the package must match the
-machine on which you build.
+CSPICE is distributed by NASA NAIF as a prebuilt static library, with one package for each CPU
+architecture, so the package must match the machine on which you build. (On macOS, `brew install
+cspice` is an alternative that CMake finds with no further settings.)
 
 | Build host | NAIF package directory | Download |
 |---|---|---|
@@ -145,11 +145,12 @@ machine on which you build.
 | macOS, Apple Silicon (`uname -m` reports `arm64`) | `MacM1_OSX_clang_64bit` | ~40 MB compressed |
 | macOS, Intel (`uname -m` reports `x86_64`) | `MacIntel_OSX_AppleC_64bit` | ~40 MB compressed |
 
-The following commands select and unpack the matching package. Run them in a directory outside
-the PTM3D repository, for example `~/software`. They take a few seconds on a fast connection
-and leave about 120 MB in `cspice/`.
+The following commands select and unpack the matching package in `~/software`, outside the
+PTM3D repository. They take a few seconds on a fast connection and leave about 120 MB in
+`~/software/cspice`.
 
 ```bash
+mkdir -p ~/software && cd ~/software
 case "$(uname -s)/$(uname -m)" in
   Linux/*)       NAIF_PKG=PC_Linux_GCC_64bit        ;;
   Darwin/arm64)  NAIF_PKG=MacM1_OSX_clang_64bit     ;;   # Apple Silicon (M1/M2/M3/M4)
@@ -157,24 +158,30 @@ case "$(uname -s)/$(uname -m)" in
   *) echo "No NAIF package mapping for $(uname -s)/$(uname -m)" ;;
 esac
 URL="https://naif.jpl.nasa.gov/pub/naif/toolkit//C/${NAIF_PKG}/packages/cspice.tar.Z"
-curl -sSL "$URL" -o cspice.tar.Z && gzip -d cspice.tar.Z && tar xf cspice.tar && rm cspice.tar
-# CMake's find_library wants libcspice.a; NAIF ships lib/cspice.a:
-cp cspice/lib/cspice.a cspice/lib/libcspice.a
+curl -fsSL "$URL" -o cspice.tar.Z && gzip -d cspice.tar.Z && tar xf cspice.tar && rm cspice.tar \
+  || echo "ERROR: the CSPICE download or unpack failed (see the message above)"
 export CSPICE_ROOT="$PWD/cspice"
+ls "$CSPICE_ROOT/lib/cspice.a" "$CSPICE_ROOT/include/SpiceUsr.h"   # both files must be listed
 ```
 
-The configure commands below pass `$CSPICE_ROOT` to CMake. In a new shell, set it again before
-running CMake, or add the `export` line with the full path to your shell profile.
+If `ls` reports `No such file or directory`, the download did not work. Delete `cspice.tar.Z`
+and run the commands again. Then return to the repository root for section 4.
 
-On Apple Silicon, verify the architecture of the library before building. CMake's
-`find_library` checks only that `libcspice.a` exists, and not the architecture for which it was
-compiled. With the Intel package (`MacIntel_OSX_AppleC_64bit`) an arm64 build therefore
-configures without error and then fails at the link step. The linker ignores an archive built
-for another architecture, and every SPICE symbol (`_furnsh_c`, `_spkezr_c`, …) is reported as
-undefined for `arm64`. The following command checks the archive.
+The configure commands below pass `$CSPICE_ROOT` to CMake, so it must hold the absolute path of
+the `cspice` directory, the one that contains `include/` and `lib/`. A new terminal does not
+keep the variable. Set it again with `export CSPICE_ROOT="$HOME/software/cspice"` (in csh or
+tcsh, `setenv CSPICE_ROOT "$HOME/software/cspice"`), or add that line to your shell profile.
+CMake also finds `~/software/cspice` by itself when the variable is empty.
+
+On Apple Silicon, verify the architecture of the library before building. CMake checks only
+that `cspice.a` exists, and not the architecture for which it was compiled. With the Intel
+package (`MacIntel_OSX_AppleC_64bit`) an arm64 build therefore configures without error and then
+fails at the link step. The linker ignores an archive built for another architecture, and every
+SPICE symbol (`_furnsh_c`, `_spkezr_c`, …) is reported as undefined for `arm64`. The following
+command checks the archive.
 
 ```bash
-lipo -info "$CSPICE_ROOT/lib/libcspice.a"
+lipo -info "$CSPICE_ROOT/lib/cspice.a"
 # -> ... is architecture: arm64     correct on an Apple Silicon Mac
 # -> ... is architecture: x86_64    wrong package — re-download MacM1_OSX_clang_64bit
 ```
@@ -183,8 +190,16 @@ On an Intel Mac the correct architecture is `x86_64`. Running an arm64 build und
 not supported, so build for the native architecture.
 
 CMake looks for CSPICE in `-DCSPICE_ROOT=`, then in `$CSPICE_ROOT`/`$CSPICE_DIR`, then in
-common installation prefixes. If `libcspice.a` is not found, the configuration stops with an
-error message that names the variable to set.
+common installation prefixes, including `~/software/cspice` and Homebrew's.
+
+**If CMake stops with `CSPICE library not found`.** The message shows the `CSPICE_ROOT` that
+was used, where the value came from, and the directory that was searched. Check three things.
+(1) `echo $CSPICE_ROOT` prints the absolute path of the `cspice` directory, in the shell where
+you run CMake. (2) `ls "$CSPICE_ROOT/lib/cspice.a"` lists the file; if not, download and unpack
+the toolkit again as above. (3) A value given once with `-DCSPICE_ROOT=` is remembered in
+`build/CMakeCache.txt`, so give the corrected value with `-DCSPICE_ROOT=` again. A build
+folder that was configured by an older version of PTM3D could keep a wrong CSPICE directory
+even then. In that case delete the folder (`rm -rf build`) and configure again.
 
 ## 4. Configure and build
 
