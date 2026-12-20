@@ -24,6 +24,9 @@
 #                        ICD loader, but NO GPU device. Added 2026-08-22 after
 #                        an Eigen-ABI split in exactly this configuration made
 #                        a shipped example SIGABRT for a month.
+#   * ci-gate          — ubuntu, seconds. Always runs, needs every job above,
+#                        and is the ONE check main's branch rule requires
+#                        (the matrix legs are names a PR may not create).
 # Nothing merges that breaks a platform -- EXCEPT, temporarily, macOS: see
 # "macOS legs are NON-BLOCKING" below.
 #
@@ -37,6 +40,8 @@
 # job-summary line on every run that plans a macOS leg.
 # TODO(ci): make macOS blocking again once runner capacity recovers -- delete
 # both `continue-on-error` lines and the MACOS_NONBLOCKING notice in `changes`.
+# The ci-gate job reads those two lines from this file, so deleting them makes
+# macOS blocking in the gate as well; nothing to edit there.
 #
 # Known fragile bits, flagged for the first-push shakeout:
 #   * CSPICE has no apt/brew package -> fetched from NAIF in install-deps.
@@ -1327,3 +1332,63 @@ jobs:
             echo "::error::tutorial 04 exited 0 but wrote only $n statistics files."
             exit 1
           }
+
+  # ==========================================================================
+  # The ONE status check main's branch rule should require.
+  # ==========================================================================
+  # Branch protection requires checks by NAME. The matrix legs above are names
+  # this workflow may legitimately not create: `changes` drops the macOS leg
+  # of python-layer for a C++/docs-only PR and the macOS leg of build-and-test
+  # for a Python/docs-only PR, so a rule that requires "macos-latest Python
+  # layer" waits forever on such a PR ("Expected -- Waiting for status to be
+  # reported"). This job always runs (if: always()), needs every job in the
+  # file, and is the single required check instead.
+  #
+  # Verdict (scripts/ci_gate.py; self-tested first, like the docs checkers):
+  #   * every needed job must be `success`. `skipped` FAILS: no job here has a
+  #     job-level `if:`, so a skip means a dependency failed -- in particular a
+  #     failed `changes` job skips both matrix jobs, and the gate fails closed
+  #     on it, while `changes` itself still fails OPEN for the matrix plan.
+  #   * the one exception is a matrix leg the workflow itself marks
+  #     non-blocking: the macos-latest leg of a job carrying
+  #     `continue-on-error: ${{ matrix.os == 'macos-latest' }}` (the TODO in
+  #     the header). The script reads that line from this file, so the gate's
+  #     blocking rule cannot drift from the jobs' own. A failed or canceled
+  #     non-blocking leg is a ::warning:: on this job, never silent.
+  #   * the aggregate `needs.<job>.result` of a matrix job cannot say WHICH
+  #     leg failed, so per-leg conclusions are read from the Actions API
+  #     (permissions: actions: read). If they cannot be read, a non-success
+  #     aggregate FAILS (fail closed) and a success aggregate passes with a
+  #     warning that a non-blocking leg may have failed unseen.
+  #   * self-check: a job defined in this file but missing from `needs` below,
+  #     a job-level `if:`, or a continue-on-error form the script does not know
+  #     fails the gate. Add a new job to `needs` here when you add it above.
+  # Linux legs and the non-matrix jobs therefore stay blocking exactly as
+  # before; macOS legs stay non-blocking exactly as long as the TODO stands.
+  ci-gate:
+    name: ci gate
+    if: always()
+    needs: [changes, commit-messages, python-layer, build-and-test, vf-assembler-gate, gpu-portable-isa]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            .github/workflows/ci.yml
+            scripts/ci_gate.py
+            scripts/test_ci_gate.py
+          sparse-checkout-cone-mode: false
+
+      - name: Gate self-test
+        run: python3 scripts/test_ci_gate.py
+
+      - name: Every needed job passed (macOS legs non-blocking while the TODO stands)
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_gate.py
