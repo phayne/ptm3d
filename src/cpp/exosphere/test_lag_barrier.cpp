@@ -61,6 +61,15 @@ static double betaOf(double xn, double phi) { return xn / ((1.0 - xn) * kRhoIce 
  *
  * Integrates dd/dt = beta (Js f/(1 + d/l) + Jp f - B) and the sublimated mass
  * ds/dt = Js f/(1 + d/l) over time T in K equal steps.
+ * @param Js      Sublimation rate of exposed ice [kg m^-2 s^-1]
+ * @param Jp      Sputter rate [kg m^-2 s^-1]
+ * @param B       Deposition rate [kg m^-2 s^-1]
+ * @param f       Exposed ice fraction
+ * @param beta    Lag growth per unit ice lost [m^3 kg^-1]
+ * @param ell     Barrier length l [m]
+ * @param d0      Initial lag thickness [m]
+ * @param T       Duration [s]
+ * @param K       Number of RK4 steps
  * @param d_out   Lag thickness at T [m]
  * @param sub_out Sublimated mass over T [kg m^-2]
  */
@@ -275,6 +284,7 @@ struct Sys {
  * (transport 0.765, escape 0.2208).
  * @param lag Enable the lag barrier
  * @param ell Barrier length l [m]
+ * @return The system, ready to evolve.
  */
 static Sys makeSys(bool lag, double ell) {
     Sys s;

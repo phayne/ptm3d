@@ -1,13 +1,13 @@
 /**
  * @file test_sputter_operator.cpp
- * @brief Unit tests for FixedKernelTransportOperator against the direct kernel of
- *        BallisticTransport::computeTransportProduct.
+ * @brief Unit tests for FixedKernelTransportOperator against the direct transport kernel.
  *
- * The operator is built once for a fixed launch temperature and reused. Two cases
- * run on an icosphere of Europa's radius: the sputter launch temperature 677.3 K
- * (U = 0.054 eV) without Jeans escape, where every pair is in range, and 150 K with
- * Jeans escape, where the kernel is cut off below an angular distance of pi. The
- * program exits with 0 when every check passes and with 1 otherwise.
+ * The reference is BallisticTransport::computeTransportProduct. The operator is built
+ * once for a fixed launch temperature and reused. Two cases run on an icosphere of
+ * Europa's radius: the sputter launch temperature 677.3 K (U = 0.054 eV) without Jeans
+ * escape, where every pair is in range, and 150 K with Jeans escape, where the kernel
+ * is truncated at an angular distance smaller than pi.
+ * The program exits with 0 when every check passes and with 1 otherwise.
  *  (1) The kernel table interpolates with a maximum relative error below 1e-6.
  *  (2) Raw deposition and calibration match the direct kernel facet by facet, within
  *      max(1e-6, twice the direct kernel's own round-off spread).
@@ -53,6 +53,7 @@ static void check(bool ok, const std::string& name, double value = 0.0, double l
  * Same construction as in test_sputter_mass_accounting.cpp.
  * @param levels Subdivision levels
  * @param radius Sphere radius [m]
+ * @return Icosphere mesh with its vertices on the sphere.
  */
 static ptm::Mesh make_icosphere(int levels, double radius) {
     const double t = (1.0 + std::sqrt(5.0)) / 2.0;

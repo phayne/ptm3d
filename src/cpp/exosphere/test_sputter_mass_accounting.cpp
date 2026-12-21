@@ -65,6 +65,7 @@ static void check(bool ok, const std::string& name, double value = 0.0, double l
  * Same construction as in test_multiscale_snapshot_time.cpp.
  * @param levels Subdivision levels
  * @param radius Sphere radius, in the caller's length unit
+ * @return Icosphere mesh with its vertices on the sphere.
  */
 static ptm::Mesh make_icosphere(int levels, double radius) {
     const double t = (1.0 + std::sqrt(5.0)) / 2.0;
@@ -365,6 +366,8 @@ static const int kNt = 8;  // output times per diurnal cycle in the synthetic th
  *
  * Each file holds a uint32 facet count and float32 temperatures
  * T = 150 - 70 |sin(lat)| + 8 cos(2 pi t/kNt + 0.37 f) [K] for facet f.
+ * @param dir   Directory of the synthetic thermal run
+ * @param mesh  Mesh, for the facet count and latitudes
  */
 static void writeThermal(const fs::path& dir, const ptm::Mesh& mesh) {
     fs::create_directories(dir / "temperature");

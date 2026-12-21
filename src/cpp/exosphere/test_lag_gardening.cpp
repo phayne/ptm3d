@@ -7,8 +7,9 @@
  * like sublimation while the radiolytic part does not. Self-contained. The program
  * exits with 0 when every check passes and with 1 otherwise.
  *  (1) Box depth: Lambda_99(t)^2 = K99 t (Costello et al., 2021, Eq. 1, Cases A and
- *      B) matches reference values from an independent Python implementation to
- *      1e-12, and K99 = 3.84e-9 (B) and 1.10e-9 (A) m^2 yr^-1.
+ *      B) matches to 1e-12 the values printed by the Python implementation the C++
+ *      code was ported from (a check of the port, not of the law), and
+ *      K99 = 3.84e-9 (B) and 1.10e-9 (A) m^2 yr^-1.
  *  (2) Spencer criterion: at d = 0 the state is absorbing (no lag forms, the box
  *      loses ice) when beta (a + p_w + p_r - B) <= v_m, and a lag forms slightly
  *      above it. A lag on a sub-critical facet is gardened away and the facet stays at d = 0.
@@ -55,8 +56,9 @@ static double betaOf(double c, double phi = 0.6) { return c / ((1.0 - c) * RHO *
 /// (1) Gardening depth against the Python reference values, and the K99 constants.
 static void test_box_depth_vs_python() {
     std::printf("\n(1) box depth vs the Python reference values (Lambda at lambda = 4.605)\n");
-    // Lambda_99(t) [m] at lambda = 4.605 for t [yr], printed to full precision by an
-    // independent Python implementation of Costello et al. (2021) Eq. 1.
+    // Lambda_99(t) [m] at lambda = 4.605 for t [yr], printed to full precision by the
+    // Python implementation of Costello et al. (2021) Eq. 1 from which gardening_constants
+    // was ported.
     struct Ref { char c; double t_yr, lambda_m; };
     const Ref refs[] = {
         {'A', 1e2, 0.00033203265436657504}, {'A', 1e3, 0.001049979445349829}, {'A', 1e4, 0.0033203265436657498},
@@ -118,6 +120,17 @@ static void test_spencer() {
  *
  * Integrates dd/dt = beta (ap/(1 + d/l) + pr - B) - v_m and the barriered emission
  * dI/dt = ap/(1 + d/l) over time T in K equal steps, with ap = (Js + Jw) f and pr = Jr f.
+ * @param ap    Barriered source (Js + Jw) f [kg m^-2 s^-1]
+ * @param pr    Unbarriered radiolytic source Jr f [kg m^-2 s^-1]
+ * @param B     Deposition rate [kg m^-2 s^-1]
+ * @param beta  Lag growth per unit ice lost [m^3 kg^-1]
+ * @param ell   Barrier length l [m]
+ * @param vm    Gardening rate v_m [m s^-1]
+ * @param d0    Initial lag thickness [m]
+ * @param T     Duration [s]
+ * @param K     Number of RK4 steps
+ * @param d_out Lag thickness at T [m]
+ * @param I_out Barriered emission over T [kg m^-2]
  */
 static void rk4(double ap, double pr, double B, double beta, double ell, double vm, double d0, double T, int K,
                 double& d_out, double& I_out) {
@@ -235,6 +248,7 @@ struct Sys {
  * Facets 0-15 are hot, the rest cold. Sublimation is redeposited with 0.1% lost,
  * and the transported sputter share with it, 5% on the hot group and 95% on the cold.
  * @param garden Gardening (1.2 um yr^-1) and the sputter shield on
+ * @return The system, ready to evolve.
  */
 static Sys makeSys(bool garden) {
     Sys s;

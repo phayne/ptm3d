@@ -1,8 +1,9 @@
 /**
  * @file test_diurnal_albedo_response.cpp
- * @brief Unit tests for --albedo-response diurnal (diurnal_albedo_response.h), the
- *        AlbedoRefreshTracker::updateWith() hook, and the garden-step subcycling.
+ * @brief Unit tests for the diurnal albedo response, its refresh hook, and garden-step subcycling.
  *
+ * The code under test is diurnal_albedo_response.h (--albedo-response diurnal) and
+ * AlbedoRefreshTracker::updateWith().
  * An albedo change multiplies the absorbed solar flux by r = (1 - A_new)/(1 - A_ref).
  * The law under test is ln T = ln T0 + xi g1 + (xi^2/2) g2 with xi = ln r, g1 = S1/T0
  * and g2 = (S1 + S2)/T0 - g1^2, where S1 and S2 are the first and second derivatives
@@ -62,6 +63,7 @@ static void check(bool ok, const std::string& name, double value = 0.0, double l
  * [kg m^-3], cp = 7.49 T [J kg^-1 K^-1], k = kc (1 + R350 T^3) with R350 = 2.7/350^3
  * (Hayne et al., 2017, Eq. A4), emissivity 0.9, Qb = 0.03 W m^-2, period 306,720 s.
  * @param kc_scale Factor on kc at every depth
+ * @return The column, ready for validate().
  */
 static exo::ThermalColumn europaLikeColumn(double kc_scale = 1.0) {
     exo::ThermalColumn c;
@@ -90,6 +92,7 @@ static exo::ThermalColumn europaLikeColumn(double kc_scale = 1.0) {
 // ---------------------------------------------------------------------------
 /**
  * @brief Surface temperature of the reference column over its last cycle.
+ * @param c      Column: grid, properties and boundary conditions
  * @param Fs     Absorbed solar flux at nt output times [W m^-2], multiplied by r
  * @param Qir    Absorbed infrared flux [W m^-2], not multiplied
  * @param r      Absorbed-solar ratio

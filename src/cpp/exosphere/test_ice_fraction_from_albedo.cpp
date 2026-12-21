@@ -1,8 +1,9 @@
 /**
  * @file test_ice_fraction_from_albedo.cpp
- * @brief Unit tests for --ice-fraction-from-albedo=hapke-intimate: the Hapke mixture
- *        (hapke_mixing.h), the exposed-area ice layer and its ODE, and the forward model.
+ * @brief Unit tests for --ice-fraction-from-albedo=hapke-intimate.
  *
+ * They cover the Hapke mixture (hapke_mixing.h), the exposed-area ice layer and its ODE,
+ * and the forward model.
  * The scattering model is the engine's closed form for isotropic scatterers,
  * A_h(mu0) = 1 - gamma H(mu0) with gamma = sqrt(1 - w) and H(mu) = (1 + 2 mu)/(1 + 2 mu gamma)
  * (Hapke, 2012), and the Bond albedo A_B(w) = 2 int_0^1 mu A_h(mu) dmu. Self-contained.
@@ -61,6 +62,12 @@ static double legacyConc(double c0, double A, double B, double dt) {
 
 /**
  * @brief RK4 reference for dphi/dt = B - A f(phi), f = phi/(phi + r (1 - phi)), clamped at phi = 1.
+ * @param phi0    Initial ice volume fraction
+ * @param A       Loss coefficient [s^-1]
+ * @param B       Deposition coefficient [s^-1]
+ * @param r       Grain-size ratio D_ice/D_nonice
+ * @param dt      Step [s]
+ * @param nsteps  RK4 substeps
  * @param phi_end Ice volume fraction at dt
  * @param mean_f  Time-mean exposed fraction over dt
  */
@@ -289,7 +296,7 @@ int main(int argc, char** argv) {
         check(err_rk_f < 1e-7, "exposed-area ODE r in {0.3, 0.5, 10}: time-mean f vs RK4", err_rk_f, 1e-7);
         // Conditioning: a relative change of 1e-14 in deposition, the size of round-off in
         // the transport sums, must move the time-mean f by less than 1e-10. The balance form
-        // (B t - dphi)/A alone does not meet this on this grid.
+        // (B t - dphi)/(A t) alone does not meet this on this grid.
         double worst = 0.0;
         for (double A : {1e-16, 1e-14, 1e-12, 3e-11, 1e-9})
         for (double bf : {0.01, 0.2, 0.9, 1.0, 1.5, 1e2, 1e4}) for (double phi0 : phis) for (double dt : dts)

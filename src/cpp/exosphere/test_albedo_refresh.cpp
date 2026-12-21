@@ -1,8 +1,8 @@
 /**
  * @file test_albedo_refresh.cpp
- * @brief Unit tests for the --albedo-coupling temperature refresh (AlbedoRefreshTracker)
- *        and the thermal-run albedo reference in PTMExosphereIntegration.
+ * @brief Unit tests for the albedo-coupling temperature refresh and thermal-run albedo reference.
  *
+ * The code under test is AlbedoRefreshTracker (--albedo-coupling) and PTMExosphereIntegration.
  * Temperatures follow an albedo change by the radiative-equilibrium factor
  * T_new = T_ref ((1 - A_new)/(1 - A_ref))^(1/4), with A_ref the albedo the current
  * temperatures correspond to. Self-contained. The program exits with 0 when every
@@ -202,6 +202,7 @@ static void test_tracker() {
  * @brief Icosphere with the given number of subdivision levels (20 x 4^levels facets).
  * @param levels Subdivision levels
  * @param radius Sphere radius, in the caller's length unit
+ * @return Icosphere mesh with its vertices on the sphere.
  */
 static ptm::Mesh make_icosphere(int levels, double radius) {
     const double t = (1.0 + std::sqrt(5.0)) / 2.0;
@@ -412,6 +413,7 @@ static void test_integration(const std::filesystem::path& root) {
 
 /**
  * @brief (e) On a real map, fill facets follow the albedo the thermal run used.
+ * @param root      Scratch directory, one subdirectory per run
  * @param mesh_path Mesh of the thermal run
  * @param map_path  Per-facet Bond albedo map (.bin) of the thermal run
  */
