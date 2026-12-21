@@ -73,8 +73,12 @@ inline void squareToConcentricDisk(double u, double v, double& dx, double& dy) {
  *     g(t) = [t pi/2 + t^2 sqrt(1 - t^2) + t asin(t) + (2/3)(1 - t^2)^(3/2)] / pi
  *
  * g(-1) = 0, g(0) = 2/(3 pi), g(1) = 1. g'(t) = [pi/2 + asin(t) + t sqrt(1 - t^2)]/pi is the
- * fraction of the disk with x > -t, so g is monotone with g'(-1) = 0 and g'(1) = 1, and it joins
- * the constant branches outside [-1, 1] without a kink.
+ * fraction of the disk with x > -t, so g is monotone with g'(-1) = 0 and g'(1) = 1. It joins the
+ * zero branch at t = -1 without a kink. At t = 1 its slope of 1 matches the cos_theta0 branch of
+ * diskMeanCosAboveHorizon, not the constant 1 returned here for t >= 1.
+ *
+ * @param t  Altitude of the disk center over the angular radius, h/alpha
+ * @return g(t), 0 for t <= -1 and 1 for t >= 1.
  */
 inline double horizonMeanG(double t) {
     if (t >= 1.0)  return 1.0;
@@ -126,8 +130,7 @@ constexpr uint32_t PRIMARY_DISK_SAMPLES = 128;
 constexpr double PRIMARY_DISK_WORST_VISIBILITY_ERROR = 0.021;
 
 /**
- * Per-face ray budget: the largest error in a face's temperature [K] that the sampled visible
- * fraction of the primary's disk may cause.
+ * @brief Largest temperature error [K] that the sampled visible fraction of the primary's disk may cause on a face.
  *
  * A visibility error dV moves dV F_full of absorbed flux, where F_full is the flux the face would
  * receive from the fully visible disk after the horizon clip. The face radiates
@@ -152,7 +155,7 @@ constexpr double PRIMARY_DISK_WORST_VISIBILITY_ERROR = 0.021;
 constexpr double PRIMARY_DISK_TEMPERATURE_BUDGET_K = 0.163;
 
 /**
- * One rung of the per-face sample ladder.
+ * @brief One rung of the per-face sample ladder.
  *
  * worst_visibility_error is the worst error of the visible fraction for a half-plane occluder swept
  * across the disk in steps of 1/500 of its radius at every orientation (tools/test_primary_disk.cpp,
@@ -261,6 +264,7 @@ inline void probeOffset(uint32_t k, double& dx, double& dy) {
  * sphere is p = A_bond/q = (2/3) A_bond.
  *
  * @param phase_angle_rad  Sun-primary-observer phase angle [rad], clamped to [0, pi]
+ * @return Phi(a), in [0, 1].
  */
 inline double lambertSpherePhase(double phase_angle_rad) {
     const double a = std::max(0.0, std::min(M_PI, phase_angle_rad));
@@ -285,6 +289,7 @@ inline double lambertSphereGeometricAlbedo(double bond_albedo) {
  * @param sin_angular_radius     sin(alpha), with alpha the angular radius of the primary seen from the face
  * @param phase_angle_rad        Phase angle at the primary [rad]
  * @param mean_cos               Mean cosine over the disk. Values <= 0 return 0.
+ * @return Irradiance on the face [W m^-2].
  */
 inline double lambertSphereIrradiance(double solar_flux_at_primary,
                                       double bond_albedo,
@@ -328,7 +333,9 @@ enum class PrimaryPhaseLaw {
 // apparent-albedo curve (Palle et al., 2016), DSCOVR/EPIC near full phase (Jiang et al., 2018) and
 // EPOXI (Cowan et al., 2009), scaled to a bolometric Bond albedo of 0.294 (CERES 0.291, EPIC 0.295,
 // earthshine 0.297). Implied p = 0.2205 and q = 1.333. Data constrain the fit at phase 8-140 deg.
-// 0-8 and 140-180 deg are extrapolation and carry less than 1% of the reflected energy.
+// Phases of 0-8 and 140-180 deg are extrapolation. They carry about 3% of the energy Earth reflects,
+// and about 13% of the earthshine a lunar face receives over a lunation, nearly all of it near full
+// Earth (0-8 deg).
 constexpr double EARTH_EMPIRICAL_PHASE_COEFFS[3] = {
     0.31023921659870246, -0.3445299470848181, 0.36502721154102225 };
 
@@ -372,9 +379,13 @@ inline double quadraticPhaseIrradiance(const double c[3],
 /**
  * @brief Reflected irradiance [W m^-2] from a primary with the given photometry.
  *
- * Arguments as lambertSphereIrradiance. The engine calls this function only for a law other than
- * Lambert (IlluminationModel::calculatePrimaryReflectedLightPhaseLaw). Its Lambert path calls
+ * The engine calls this function only for a law other than Lambert
+ * (IlluminationModel::calculatePrimaryReflectedLightPhaseLaw). Its Lambert path calls
  * lambertSphereIrradiance directly.
+ *
+ * @param ph  Photometry of the primary (law, Bond albedo, coefficients)
+ * @param solar_flux_at_primary, sin_angular_radius, phase_angle_rad, mean_cos  As lambertSphereIrradiance()
+ * @return Irradiance on the face [W m^-2].
  */
 inline double primaryReflectedIrradiance(const PrimaryPhotometry& ph,
                                          double solar_flux_at_primary,

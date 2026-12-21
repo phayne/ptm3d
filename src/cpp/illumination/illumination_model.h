@@ -66,7 +66,8 @@ class IlluminationModel {
 public:
     /// @param debug_output  Print debug messages (see setDebugOutput()).
     IlluminationModel(bool debug_output = false);
-    /// Prints the rise-epsilon filter audit if it was enabled, and releases Embree and SPICE.
+    /// Prints the rise-epsilon filter audit if it was enabled and releases Embree. SPICE kernels
+    /// stay loaded for the rest of the process (see initialize_spice()).
     ~IlluminationModel();
 
     /// Test the center ray of the single-facet direct-solar path against a sphere of the facet's own
@@ -79,7 +80,10 @@ public:
      * A terrain-elevation grid built in initializeScene() blocks a grazing Sun that a single shadow
      * ray can pass between facets. Also enabled by PTM_ILLUM_HORIZON_CULL=1, with
      * PTM_ILLUM_HORIZON_SLACK_DEG and PTM_ILLUM_HORIZON_CELL_SCALE. Call before the scene is built.
-     * @note CPU illumination path only. A warning is printed if GPU ray tracing is active.
+     * @param enable  true enables the cull
+     * @note Applied on the CPU and GPU direct-solar paths. It is turned off, with a message, when
+     *       the mesh spans more than 0.25 deg of arc, since the grid uses one vertical for the
+     *       whole patch.
      */
     void setHorizonCull(bool enable) { use_horizon_cull_ = enable; }
     /// Skyline slack [deg] for setHorizonCull() (default 0.25).
@@ -94,7 +98,9 @@ public:
      * and its neighbors within setSelfSkipRings() edge rings are skipped. A millimeter-scale rim
      * next to the facet then blocks the ray instead of being passed by the 1 cm origin offset. Also
      * enabled by PTM_ILLUM_TOPO_SELFSKIP=1 (and PTM_ILLUM_SELFSKIP_RINGS=<n>). Call before the scene is built.
-     * @note CPU illumination path only. A warning is printed if GPU ray tracing is active.
+     * @param enable  true enables the self-skip
+     * @note There is no GPU version. With GPU ray tracing on, direct solar runs on the CPU path
+     *       for the whole run, with a warning.
      */
     void setTopoSelfSkip(bool enable) { use_topo_selfskip_ = enable; }
     /// Edge rings skipped by setTopoSelfSkip() (default 2). Values below 1 are ignored.
@@ -110,7 +116,10 @@ public:
      * facet, so the test does not depend on mesh resolution. Independent of setTopoSelfSkip(), and
      * takes precedence when both are set. Also enabled by PTM_ILLUM_RISE_EPS=1 (and
      * PTM_ILLUM_RISE_KEPS=<k>). Call before the scene is built.
-     * @note CPU illumination path only. A warning is printed if GPU ray tracing is active.
+     * @param enable  true enables the rise-epsilon test
+     * @note The GPU direct-solar path applies the same test. The multi-hit variant
+     *       (PTM_ILLUM_RISE_EPS2) has no GPU version, and with it direct solar runs on the CPU
+     *       path, with a warning.
      */
     void setRiseEps(bool enable) { use_rise_eps_ = enable; }
     /// Integration of the direct solar flux over the solar disk (illumination.solar_disk_scheme,
@@ -124,6 +133,7 @@ public:
      * analytically (solar_disk_chord.h). reference samples a dense grid. The diagnostic variables
      * PTM_SOLAR_CHORD_SCREEN, PTM_SOLAR_CHORD_VERIFY and PTM_SOLAR_CHORD_FALLBACK_N are read here
      * for a non-legacy scheme.
+     * @param name  "legacy", "chord" or "reference"
      * @return false for an unknown name.
      * @note chord and reference run on the CPU batch path only. With either, direct solar does not
      *       use the GPU tracer, and the single-face path still applies the legacy rule (with a warning).
@@ -142,6 +152,7 @@ public:
      * neckel_labs is the bolometric law of solar_disk_chord.h (after Neckel and Labs, 1994). Fluxes are
      * normalized by the disk-mean intensity, so the flux of the full disk is unchanged. Only the chord
      * and reference schemes apply it.
+     * @param name  "none" or "neckel_labs"
      * @return false for an unknown name.
      */
     bool setSolarLimbDarkening(const std::string& name);
@@ -150,6 +161,7 @@ public:
      *
      * illumination.solar_disk_chord_check_adaptive_n. 0 is off (the default). Changes results, and
      * prints a notice when set. Used by the chord scheme only.
+     * @param n  Check points when every screen probe agrees, 0 (off) to 4096
      * @return false unless 0 <= n <= 4096.
      */
     bool setSolarDiskChordCheckAdaptiveN(int n);
@@ -158,6 +170,7 @@ public:
      *
      * Changes results, and prints a notice when changed. PTM_SOLAR_CHORD_FALLBACK_N, if set, takes
      * precedence, with a warning if the two differ.
+     * @param n  Sample count, 8 to 4096
      * @return false unless 8 <= n <= 4096.
      */
     bool setSolarDiskChordFallbackN(int n);
@@ -167,6 +180,7 @@ public:
      * illumination.solar_disk_chord_temporal: the half-width of the starting bracket in disk radii,
      * 0 for off (the default). Changes results and makes them depend on the frame sequence, so a
      * chunked or restarted run differs from a single run in the first two frames after each start.
+     * @param delta  Half-width of the starting bracket [disk radii], 0 (off) to 1
      * @return false unless 0 <= delta <= 1.
      */
     bool setSolarDiskChordTemporal(double delta);
@@ -182,6 +196,7 @@ public:
      * patch) let a grazing Sun reach shadowed facets. initializeScene() triangulates each small
      * closed interior loop and adds the triangles to the shadow BVH as occluders only, like the
      * ring. Also enabled by PTM_ILLUM_SEAL_HOLES=1. Call before the scene is built.
+     * @param enable  true fills the holes
      */
     void setSealInteriorHoles(bool enable) { seal_interior_holes_ = enable; }
 
@@ -246,6 +261,7 @@ public:
      *
      * Sets the primary's radius [km] from the constants. An unknown name gets Earth's radius with a
      * warning. Re-resolves the primary phase law.
+     * @param body_name  SPICE name of the primary
      */
     void setPrimaryBody(const std::string& body_name) {
         primary_body_name_ = body_name;
@@ -277,6 +293,7 @@ public:
      * @brief Configure a built-in body: target, primary, metakernel and albedo from thermal::PlanetaryData.
      *
      * Positions come from SPICE. Call before initialize_spice(), so that the body's own metakernel is loaded.
+     * @param body  Built-in body
      */
     void setPlanetaryBody(thermal::PlanetaryBody body);
 
@@ -287,6 +304,7 @@ public:
      * With a SPICE source (an SPK from HORIZONS) it comes from SPICE. In both cases the body-fixed
      * frame comes from the spin state, since such SPK files carry no body-fixed frame. Call before
      * initialize_spice().
+     * @param body  Orbit, spin state and ephemeris source of the body
      */
     void setGenericBody(const orbital::GenericBody& body);
 
@@ -319,8 +337,9 @@ public:
      *
      * Facet normals are the mesh normals, each flipped to point away from the body center, or,
      * with PTM_ILLUM_TRUE_NORMALS=1, oriented consistently across the mesh so that overhangs keep
-     * their downward normals. The flip is not applied to a mesh whose normals were already replaced by
-     * radial ones. These normals are used for illumination only.
+     * their downward normals. PTM_ILLUM_TRUE_NORMALS is ignored, with a message, for a mesh whose
+     * normals were already replaced by analytic radial ones. These normals are used for illumination
+     * only.
      *
      * @param mesh           Mesh with face_centers and face_normals computed, in mesh units
      * @param start_time     UTC start time, any format str2et_c accepts (not used with an external grid)
@@ -338,8 +357,12 @@ public:
      * @brief Older single-facet path: illumination of every facet from vertices and faces, one facet at a time.
      *
      * Normals come from the triangle winding. Direct solar only, by the legacy rule of
-     * calculateSolarIlluminationWithFiniteDisk(). Prints a warning once. Arguments as
-     * calculateIlluminationOptimized().
+     * calculateSolarIlluminationWithFiniteDisk(). Prints a warning once.
+     *
+     * @param mesh_vertices, mesh_faces  Vertices in mesh units and the vertex indices of each triangle
+     * @param start_time     UTC start time (str2et_c format)
+     * @param duration_days  Length of the uniform grid [days]
+     * @return false on a failure of SPICE, the scene, or the size of the external grid.
      */
     bool calculateIllumination(
         const std::vector<std::array<double, 3>>& mesh_vertices,
@@ -353,7 +376,9 @@ public:
      *
      * As calculateIlluminationFromMesh(), with normals computed from the triangle winding and turned
      * to point away from the body center, and chunked storage above 5e8 facet-epochs. Positions from
-     * loadPositionsFromFile() are used if loaded.
+     * loadPositionsFromFile() are used if loaded. A component (direct, reflected or primary IR) that
+     * throws at an epoch is reported on stderr and set to zero for that epoch, and the calculation
+     * continues.
      *
      * @param mesh_vertices  Vertex coordinates in mesh units
      * @param mesh_faces     Vertex indices of each triangle
@@ -368,10 +393,13 @@ public:
         double duration_days);
     
     /**
-     * @brief Direct solar irradiance [W m^-2] at points on a sphere of radius constants::BODY_RADIUS.
+     * @brief Direct solar irradiance [W m^-2] at points on a sphere of radius constants::BODY_RADIUS
+     *        (Europa's radius [km], whatever the body).
      *
-     * Each point has the radial normal. The single-facet legacy rule is used, with terrain shadowing
-     * only if a scene has already been built. Positions already computed are reused.
+     * Each point has the radial normal. The single-facet legacy rule is used, with terrain
+     * shadowing only if a scene has already been built. If Sun and primary positions are already
+     * present (from an earlier calculation or loadPositionsFromFile()), they and their time grid
+     * are reused, and start_time and duration_days are ignored.
      *
      * @param locations      (latitude, longitude) pairs [deg]
      * @param start_time     UTC start time (str2et_c format)
@@ -407,6 +435,8 @@ public:
      * target body-fixed frame [km]. A count other than setTimeSteps() is warned about, not refused.
      * Used by calculateIllumination(), calculateIlluminationOptimized() and
      * calculateLocationIllumination(), not by calculateIlluminationFromMesh().
+     * @param filename  Path of the positions file
+     * @return false if the file cannot be opened.
      */
     bool loadPositionsFromFile(const std::string& filename);
     /**
@@ -415,7 +445,9 @@ public:
      * The directory is, in order: setKernelsPath(), PTM_SPICE_KERNELS, PTM_DATA_ROOT/kernels, and the
      * compiled-in SPICE_KERNELS_DIR. The first two are used as given. The last two are skipped if
      * they contain no lsk/naif0012.tls. For a Keplerian body only the leapseconds kernel is loaded.
-     * Otherwise the metakernel is loaded, and a failure returns false.
+     * Otherwise the metakernel is loaded.
+     * @param verbose  Print the kernel loads and run the SPICE diagnostic checks
+     * @return false if the kernels cannot be loaded.
      * @note The loaded state is process-wide: after the first successful call, later calls (from any
      *       object) do not load another metakernel. Set the body before the first call.
      */
@@ -429,6 +461,8 @@ public:
      * body the inertial position rotated by the spin state. If SPICE fails at et (for example outside
      * the SPK coverage), Keplerian propagation is used where an orbit is configured and a zero vector
      * otherwise. Such epochs are counted for reportEphemerisFallback().
+     * @param et  Ephemeris time [s past J2000]
+     * @return Sun position [km], or a zero vector as described above.
      * @note Not thread-safe: it updates the fallback counters, and CSPICE is not reentrant.
      */
     std::array<double, 3> getSunPosition(double et);
@@ -554,11 +588,13 @@ public:
      * Over the given Sun positions at which the Sun is above the facet's plane, a ray from the facet
      * centroid toward the Sun passes the source triangle and the facet's own relief (rise below 0.2
      * times the source's mean edge), and the first remaining hit is the occluder. Its angular size is
-     * delta = l_b/d_b [rad], with l_b its mean edge and d_b the hit distance. The result is pi when
-     * the only blocks are by other geometry (ring, seam), whose size is not computed, and +inf when
-     * no sample is blocked. Reads the scene only and changes no result.
+     * delta = l_b/d_b [rad], with l_b its mean edge and d_b the hit distance. Ring, filled-hole and
+     * seam-curtain triangles are in the same Embree geometry as the core and are sized the same way.
+     * The result is +inf when no sample is blocked, and pi only for a block at zero distance. Reads
+     * the scene only and changes no result.
      *
-     * @param face_centers, face_normals  Per-facet arrays, mesh units
+     * @param face_centers, face_normals  Per-facet arrays in core-facet order (facet i is Embree
+     *                                    primitive i, which is skipped as the source), mesh units
      * @param sun_positions_km            Sun positions, target body-fixed frame [km]
      * @return Per-facet delta, or an empty vector without a CPU Embree scene.
      */
@@ -595,7 +631,8 @@ public:
      * @brief Use the GPU BVH ray tracer for the direct-solar shadow rays.
      *
      * Initializes the tracer on the devices set by configureGPURayTracingDevices(). Passes the GPU
-     * cannot run fall back to the CPU and are recorded in gpuIlluminationProvenanceBlock().
+     * cannot run fall back to the CPU and are recorded in gpuIlluminationProvenanceBlock(). Call
+     * before the scene is built (calculateIllumination*), which uploads the BVH and mesh.
      * @param enable  false turns the GPU tracer off
      * @return true if the tracer is ready (or enable is false).
      */
@@ -604,7 +641,8 @@ public:
     /**
      * @brief Select the GPUs for ray tracing.
      *
-     * Call before the scene is built, since the BVH and mesh are uploaded then. The defaults use one GPU.
+     * Call before enableGPURayTracing(), which creates the device pool from these settings. The
+     * defaults use one GPU.
      *
      * @param gpu_devices           Number of GPUs (>= 1), or 0 for all available
      * @param gpu_device_ids        If not empty, these device indices (from
@@ -622,6 +660,7 @@ public:
      * If the file exists when the scene is built, the BVH is read from it instead of being built
      * (the SAH build dominates the start-up time on meshes of millions of facets). Otherwise it is
      * written there after the build.
+     * @param path  Cache file, empty for none
      */
     void setBVHCacheFile(const std::string& path) { bvh_cache_file_ = path; }
     /// BVH cache file, empty if none.
@@ -653,8 +692,10 @@ public:
     /**
      * @brief Replace zero direct flux in shadow by the bowl-crater estimate of calculateShadowFlux() (default off).
      *
+     * @param enable                true enables the estimate
      * @param diameter_depth_ratio  Crater diameter/depth D. A value below 1 is inverted, with a warning.
-     * @note No caller in the engine enables it.
+     * @note The engine enables it while it parses --body on the command line, if
+     *       thermal.enable_shadow_flux or an earlier --shadow-flux is set.
      */
     void enableShadowFlux(bool enable, double diameter_depth_ratio = 8.0) {
         enable_shadow_flux_ = enable;
@@ -683,6 +724,7 @@ public:
      * @param face_center    Facet center, body-centered, same units as sun_position
      * @param face_normal    Not used
      * @param sun_position   Sun position, target body-fixed frame
+     * @return Flux [W m^-2], 0 when the Sun is below the horizon.
      * @note F is computed as SOLAR_CONSTANT/(|sun - face|/KM_PER_AU)^2, which needs positions in km.
      *       The single-facet and batch direct-solar paths pass them in meters.
      */
@@ -828,6 +870,9 @@ public:
      * concatenated (a single chunk is moved). illumination receives the storage of the illumination
      * chunks, which the caller must overwrite.
      *
+     * @param num_faces          Facet count of the mesh
+     * @param total_time_steps   Epoch count, must equal setTimeSteps()
+     * @param illumination, direct_solar, primary_reflected, primary_ir  Receive the four series [W m^-2]
      * @return false, with nothing changed, unless the storage is chunked, total_time_steps equals the
      *         model's step count, and each series holds num_faces * total_time_steps values.
      */
@@ -872,6 +917,10 @@ public:
      * True if the forward ray from origin along the unit direction hits the sphere of radius R_occ
      * (bodyOcclusionRadius()) about the body center at t > 0. False on a closed mesh or with no R_occ.
      * On an open patch the Embree scene has no geometry below the terrain, so a probe needs both tests.
+     *
+     * @param origin     Ray origin, mesh frame and units
+     * @param direction  Unit direction
+     * @return true if the ray hits the R_occ sphere at t > 0.
      */
     bool probeBodySphereBlocks(const std::array<double, 3>& origin,
                                const std::array<double, 3>& direction) const;
@@ -919,6 +968,11 @@ public:
      * a_km is the mean of the two equatorial radii and c_km the polar radius (bodvrd RADII) [km].
      * pole is the primary's +z axis, IAU_<primary>, as a unit vector in the target's body-fixed frame
      * at et (pxform).
+     * @param et    Ephemeris time [s past J2000]
+     * @param a_km  Receives the mean equatorial radius [km]
+     * @param c_km  Receives the polar radius [km]
+     * @param pole  Receives the unit pole vector, target body-fixed frame
+     * @param why   Receives the reason on failure
      * @return false, with the reason in why, if the kernels do not supply them or positions do not
      *         come from SPICE.
      */
@@ -941,6 +995,7 @@ public:
      * The test is the one applied to the direct Sun. Off lets a facet tilted toward a primary below
      * the body's limb receive its IR and reflected light through the body, with a warning.
      * Config key illumination.primary_disk_body_cull, recorded in provenance.txt.
+     * @param on  false disables the cull
      */
     void setPrimaryDiskBodyCull(bool on) { primary_disk_body_cull_ = on; }
     /// True if the primary-disk body cull is on.
@@ -971,6 +1026,9 @@ public:
      * origin. With the scene origin offset applied this is 0.01 (1 cm on a meter mesh). Without it,
      * r is the body radius and tnear is 1.74 m on the Moon, so rays would skip the first 1.74 m of
      * terrain. Computed by the same function the rays use.
+     *
+     * @param origin_world  Ray origin, mesh frame and units
+     * @return tnear [mesh units].
      */
     double shadowRayTnear(const std::array<double, 3>& origin_world) const;
     /// True if the scene coordinates are shifted to an origin near the mesh (see shadowRayTnear()).
@@ -1123,14 +1181,18 @@ private:
         const std::array<double, 3>& primary_position,
         double primary_distance);
 
+    // num_samples is the number of disk samples when the full-disk shortcut does not apply (at
+    // least 8, more during an eclipse).
     double calculateSolarIlluminationWithFiniteDisk(
         const std::array<double, 3>& face_center,
         const std::array<double, 3>& face_normal,
         const std::array<double, 3>& sun_position,
         const std::array<double, 3>& primary_position,
-        int num_samples = 9,     // disk samples when the center ray is blocked
+        int num_samples = 9,     // disk samples (see above)
         int src_face = -1);      // source core facet for self-skip and rise epsilon (-1 = off)
 
+    // Primary thermal IR irradiance per facet [W m^-2]. Takes (primary, sun), the reverse of
+    // calculatePrimaryReflectedBatch, which takes (sun, primary).
     void calculatePrimaryIRBatch(
         const std::vector<std::array<double, 3>>& face_centers,
         const std::vector<std::array<double, 3>>& face_normals,
@@ -1149,8 +1211,13 @@ public:
      * place would let a facet's shadow ray hit its own triangle. Public for the regression test.
      * Requires a built scene, and throws if the arrays do not match its core facet count.
      *
+     * @param face_centers, face_normals      Full mesh arrays, mesh units
+     * @param face_ids                        Facets to compute
      * @param sun_position, primary_position  Target body-fixed frame [km]
-     * @param num_samples                     Disk samples when the center ray is blocked
+     * @param num_samples                     Disk samples when the center ray is blocked or the Sun's
+     *                                        center is below the facet plane (at least 8),
+     *                                        max(64, 4 num_samples) while the primary overlaps the Sun
+     * @param direct_solar_values             Output, indexed by facet id [W m^-2]
      */
     void calculateDirectSolarBatchLegacy(
         const std::vector<std::array<double, 3>>& face_centers,
@@ -1207,6 +1274,8 @@ private:
         std::vector<double>& direct_solar_values,
         int num_samples = 9);
 
+    // Primary-reflected irradiance per facet [W m^-2]. Takes (sun, primary), the reverse of
+    // calculatePrimaryIRBatch.
     void calculatePrimaryReflectedBatch(
         const std::vector<std::array<double, 3>>& face_centers,
         const std::vector<std::array<double, 3>>& face_normals,
@@ -1313,7 +1382,7 @@ private:
     // Depends on azimuth.
     radiation::HorizonField horizon_direct_;
     bool   use_horizon_cull_ = false;
-    double horizon_slack_deg_ = 0.25;   // skyline slack (tunable; acne<->leak borderline)
+    double horizon_slack_deg_ = 0.25;   // skyline slack [deg], trades false shadows against light leaks
     double horizon_cell_scale_ = 1.0;   // height-grid cell = scale * median face pitch
 
     // Self-skip lists (CSR): face_skip_nbr_[face_skip_off_[c] .. face_skip_off_[c + 1]) are the sorted
@@ -1449,7 +1518,7 @@ private:
     bool gpu_illum_requested_ = false;
     long long gpu_direct_passes_seen_ = 0;    // direct-solar passes since the request
     long long gpu_direct_passes_on_gpu_ = 0;  // ...of which traced on the GPU
-    long long gpu_fallback_pass_ = -1;        // first pass on the CPU after a failure; -1 none
+    long long gpu_fallback_pass_ = -1;        // first pass on the CPU after a failure, -1 if none
     std::string gpu_fallback_reason_;
     long long gpu_call_fallbacks_ = 0;        // single traceOccluded calls retried on the CPU
     void recordGpuFallback(const std::string& reason) {

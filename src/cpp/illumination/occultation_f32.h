@@ -11,10 +11,11 @@
  * body-fixed [km]) and the limb radius [km]. Times are seconds from the interval's first frame, so a
  * one-day interval is resolved to about 4 ms in float.
  *
- * @note Change together with occultation.h. It differs in three ways. The table lookup clamps rho to
- *       the table range instead of falling back to the ring integral, so the host must size the range.
- *       trackAt() needs n >= 4 nodes. faceContacts() keeps at most kMaxContacts contacts and does not
- *       merge near-duplicates.
+ * @note Change together with occultation.h. It differs in these ways. The table lookup clamps
+ *       rho to the table range instead of falling back to the ring integral, so the host must
+ *       size the range. trackAt() needs n >= 4 nodes. faceContacts() needs n <= kMaxNodes nodes,
+ *       does not test the two end nodes for an extremum, keeps at most kMaxContacts contacts and
+ *       does not merge near-duplicates.
  */
 #ifndef PTM_OCCULTATION_F32_H
 #define PTM_OCCULTATION_F32_H

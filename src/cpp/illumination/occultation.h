@@ -279,6 +279,7 @@ struct OcculterFigure {
  * @param fig      Occulter figure
  * @param occ_rel  Position of the occulter center relative to the observer
  * @param sun_rel  Position of the Sun relative to the observer, in the same unit and frame
+ * @return R_eff [km], or a for a sphere.
  */
 inline double effectiveLimbRadiusOrtho(const OcculterFigure& fig, const Vec3& occ_rel, const Vec3& sun_rel) {
     if (!fig.oblate()) return fig.a_km;
@@ -309,7 +310,12 @@ inline double effectiveLimbRadiusOrtho(const OcculterFigure& fig, const Vec3& oc
  *
  * The angle g of the limb in the plane of the line of sight and the Sun direction is found by 80
  * bisections on whether the ray at angle g meets the spheroid, and R_eff = d sin(g). The engine
- * evaluates it once per ephemeris node, at the body center. Arguments as effectiveLimbRadiusOrtho().
+ * evaluates it once per ephemeris node, at the body center.
+ *
+ * @param fig      Occulter figure
+ * @param occ_rel  Position of the occulter center relative to the observer [km]
+ * @param sun_rel  Position of the Sun relative to the observer, same frame [km]
+ * @return R_eff [km], or a for a sphere.
  */
 inline double effectiveLimbRadius(const OcculterFigure& fig, const Vec3& occ_rel, const Vec3& sun_rel) {
     if (!fig.oblate()) return fig.a_km;
@@ -329,8 +335,9 @@ inline double effectiveLimbRadius(const OcculterFigure& fig, const Vec3& occ_rel
     w = scale3(w, 1.0 / nw);
     // Scale space: x' = diag(1/a, 1/a, 1/c) x in the basis (e1, e2, pole) turns the spheroid into the
     // unit sphere, and a line meets it if its distance from the origin, |o' x d'|/|d'|, is <= 1. This
-    // cross-product form stays well conditioned at any distance. The quadratic discriminant loses all
-    // digits beyond about 1e3 radii.
+    // cross-product form stays well conditioned at any distance. The quadratic discriminant loses
+    // precision as the square of the distance and has no correct digit beyond about 1e3 radii in
+    // float32 (about 1e7 in double).
     Vec3 e1 = (std::fabs(fig.pole[0]) < 0.9) ? Vec3{{1.0, 0.0, 0.0}} : Vec3{{0.0, 1.0, 0.0}};
     e1 = sub3(e1, scale3(fig.pole, dot3(e1, fig.pole)));
     e1 = scale3(e1, 1.0 / norm3(e1));
@@ -373,6 +380,7 @@ struct FaceGeom {
  * @param face_km, sun_km, occ_km  Face center, Sun and occulter positions, one body-fixed frame [km]
  * @param r_sun_km                 Solar radius used by the engine's frames [km]
  * @param r_occ_km                 Effective limb radius of the occulter [km]
+ * @return The geometry. valid is false when no occultation is possible.
  */
 inline FaceGeom faceGeometry(const Vec3& face_km, const Vec3& sun_km, const Vec3& occ_km,
                              double r_sun_km, double r_occ_km) {
@@ -529,6 +537,11 @@ inline double bandResidual(const FaceGeom& g, double level) {
  * refined by golden-section search, and if the extremum crosses the level although its neighbors do
  * not (a grazing contact that starts and ends between nodes), both crossings are bisected. Times
  * closer than 1e-6 of the node spacing are merged.
+ *
+ * @param tr        Positions over the interval
+ * @param face_km   Face center, target body-fixed [km]
+ * @param r_sun_km  Solar radius [km]
+ * @return Contact times [s past J2000], sorted.
  */
 inline std::vector<double> faceContacts(const PositionTrack& tr, const Vec3& face_km, double r_sun_km) {
     std::vector<double> out;
@@ -607,10 +620,13 @@ inline std::vector<double> faceContacts(const PositionTrack& tr, const Vec3& fac
  * for the product of two linear functions. A partial piece is integrated with n_panels
  * smoothstep-mapped 8-point Gauss-Legendre panels, since its ends carry 3/2-power singularities.
  *
+ * @param tr, face_km, r_sun_km  As faceContacts()
+ * @param tab       Hidden-fraction table of the limb-darkening law
  * @param contacts  faceContacts() of this face, sorted
  * @param D0, D1    Absorbed direct flux without the eclipse at the two frames [W m^-2]
  * @param E0, E1    Visible fraction at the two frames
  * @param a, b      Substep limits, ephemeris time [s]
+ * @param n_panels  Panels per partial piece
  * @return Integral [J m^-2]. Divide by (b - a) for the mean correction flux.
  */
 inline double correctionIntegral(const PositionTrack& tr, const Vec3& face_km, double r_sun_km,
