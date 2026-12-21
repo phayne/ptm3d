@@ -61,7 +61,8 @@ std::string getRadiosityKernelSource() {
  * @param values      View factors F_ij of the nonzeros [nnz]
  * @param col_indices Column j of each nonzero, in [0, n_rows) [nnz]
  * @param row_ptrs    Row pointers, row i holds entries [row_ptrs[i], row_ptrs[i+1]) [n_rows + 1]
- * @param x           Input vector, the radiosity [W m^-2] in the solver [n_rows]
+ * @param x           Input vector [n_rows], the radiosity [W m^-2] when called
+ *                     from the solver
  * @param y           Output y_i = sum_j F_ij x_j [n_rows]
  * @param n_rows      Number of rows (facets)
  */
@@ -90,15 +91,16 @@ __kernel void spmv_kernel(
  * @brief Scalar CSR product y = F x over one row chunk of a split matrix.
  *
  * A matrix too large for one buffer is split on row boundaries, so that the values
- * and col_indices buffers of each chunk stay within the per-buffer budget (below
- * 2^31 bytes on a device with 32-bit addressing). Same per-row summation order as
- * spmv_kernel. The host builds this kernel but does not launch it.
+ * and col_indices buffers of each chunk stay within the per-buffer budget (at most
+ * 2.0e9 bytes, below the 2^31-byte limit of a device with 32-bit addressing). Same
+ * per-row summation order as spmv_kernel. The host builds this kernel but does not launch it.
  *
  * @param values       View factors of the chunk's nonzeros [chunk nnz]
  * @param col_indices  Global column indices into x, in [0, n_faces) [chunk nnz]
  * @param row_ptrs     Chunk-local row pointers, starting at 0 [n_rows_chunk + 1]
  * @param x            Full input vector [n_faces]
- * @param y            Full output vector, rows [row_offset, row_offset + n_rows_chunk) written [n_faces]
+ * @param y            Full output vector, rows [row_offset, row_offset + n_rows_chunk)
+ *                     written [n_faces]
  * @param row_offset   Global index of the chunk's first row
  * @param n_rows_chunk Number of rows in the chunk
  */
@@ -183,7 +185,8 @@ __kernel void spmv_vector_chunk_kernel(
  * @param values      View factors F_ij of the nonzeros [nnz]
  * @param col_indices Column j of each nonzero, in [0, n_rows) [nnz]
  * @param row_ptrs    Row pointers [n_rows + 1]
- * @param x           Input vector, the radiosity [W m^-2] in the solver [n_rows]
+ * @param x           Input vector [n_rows], the radiosity [W m^-2] when called
+ *                     from the solver
  * @param y           Output y_i = sum_j F_ij x_j [n_rows]
  * @param n_rows      Number of rows (facets)
  * @param shared_sum  Local memory, one float per work item
@@ -293,11 +296,11 @@ __kernel void spmv_vector2_kernel(
 }
 
 /**
- * @brief Two-vector form of spmv_vector_chunk_kernel, y1 = F x1 and y2 = F x2 over
- *        one row chunk.
+ * @brief CSR-vector products y1 = F x1 and y2 = F x2 over one row chunk.
  *
- * Chunk layout as in spmv_chunk_kernel, arithmetic per vector as in
- * spmv_vector2_kernel. Each chunk writes its own rows of y1 and y2.
+ * The two-vector form of spmv_vector_chunk_kernel. The chunk layout is that of
+ * spmv_chunk_kernel, and the arithmetic per vector is that of spmv_vector2_kernel.
+ * Each chunk writes its own rows of y1 and y2.
  *
  * @param values       View factors of the chunk's nonzeros [chunk nnz]
  * @param col_indices  Global column indices, in [0, n_faces) [chunk nnz]
@@ -358,15 +361,17 @@ __kernel void spmv_vector2_chunk_kernel(
  * Work group g writes the maximum of its entries to partial_max[g], and the host
  * takes the maximum over the partials of each segment (computeScratchMaxima()).
  * A segment of the residual scratch spans whole work groups, so no group mixes
- * two segments. Entries past n load 0, which leaves the maximum unchanged because
- * every input is an absolute value. The halving loop needs a power-of-two local size.
+ * two segments. Every input is an absolute value, so a padding 0 leaves the maximum
+ * unchanged. The host launches exactly n work items, and the [n_faces, seg) tail of
+ * each segment holds zeros it wrote when it allocated the scratch, since the Jacobi
+ * kernels never write there. The halving loop needs a power-of-two local size.
  *
  * @param input       Residual scratch, absolute values [n]
  * @param partial_max One maximum per work group [number of groups]
- * @param n           Number of valid entries
+ * @param n           Number of entries, the segments reduced times seg
  * @param shared      Local memory, one float per work item
  * @note fmax returns the other operand when one is NaN, and the program is built
- *       with -cl-fast-relaxed-math, so a NaN entry need not reach the maximum.
+ *       with -cl-fast-relaxed-math, so a NaN entry can be lost from the maximum.
  */
 __kernel void max_reduction_kernel(
     __global const float* input,
@@ -455,12 +460,13 @@ __kernel void solar_source_kernel(
  * estimated rows sum to more than 1, and without N the iteration gain can exceed 1.
  * Rows that sum to 1 or less carry 1.0f, which leaves F B unchanged. The kernel
  * writes |B_new - B_old| to resid_scratch[i] and |B_new| to resid_scratch[seg + i],
- * so one max_reduction_kernel launch gives max|dB| and max|B| for the relative
- * stopping test max|dB| / max|B| < tolerance.
+ * so one max_reduction_kernel launch gives max|dB| and max|B| for the host's
+ * stopping test (radiosityStopTest(), relative by default).
  *
  * @param emission      Thermal emission E [W m^-2] [n_faces]
  * @param solar_source  Scattered solar source S [W m^-2] [n_faces]
- * @param reflectivity  Reflectance rho: 1 - eps (gray), A (unfused visible solve) [n_faces]
+ * @param reflectivity  Reflectance rho: 1 - eps (gray and IR solves), A (unfused
+ *                      visible solve) [n_faces]
  * @param F_B           Product F B_old [W m^-2] [n_faces]
  * @param row_norm      Row normalization N [n_faces]
  * @param radiosity_old Previous iterate B_old [W m^-2] [n_faces]
@@ -503,9 +509,7 @@ __kernel void jacobi_kernel(
  * visible band. The host clears a band's bit once its stopping test passes, as
  * RadiositySolver::solveTwoBandJacobiFused() stops updating a converged band.
  * The kernel then writes neither that band's radiosity nor its scratch segments,
- * and the band keeps its last iterate. The scratch holds |dB_ir|, |B_ir|,
- * |dB_vis| and |B_vis| in four segments of seg floats, reduced by one
- * max_reduction_kernel launch.
+ * and the band keeps its last iterate.
  *
  * @param ir_source    IR source E [W m^-2] [n_faces]
  * @param ir_refl      IR reflectance 1 - eps [n_faces]
@@ -518,7 +522,9 @@ __kernel void jacobi_kernel(
  * @param B_ir_new     Output IR iterate [W m^-2] [n_faces]
  * @param B_vis_old    Previous visible iterate [W m^-2] [n_faces]
  * @param B_vis_new    Output visible iterate [W m^-2] [n_faces]
- * @param band_scratch Residual scratch, four segments of seg floats [4 seg]
+ * @param band_scratch Residual scratch, |dB_ir|, |B_ir|, |dB_vis| and |B_vis| in four
+ *                     segments of seg floats, reduced by one max_reduction_kernel
+ *                     launch [4 seg]
  * @param seg          Segment length, as in jacobi_kernel
  * @param active_mask  Bands to update, bit 0 IR and bit 1 visible
  * @param n_faces      Number of facets
@@ -563,11 +569,11 @@ __kernel void jacobi2_kernel(
 }
 
 /**
- * @brief Absorbed indirect flux of both bands, Q_ir = eps N (F B_ir) and
- *        Q_vis = (1 - A) N (F B_vis) [W m^-2].
+ * @brief Absorbed indirect flux of both bands [W m^-2].
  *
- * The indirect_flux_kernel product for each band, from one final two-vector SpMV.
- * The caller adds the two bands.
+ * Q_ir = eps N (F B_ir) and Q_vis = (1 - A) N (F B_vis), the indirect_flux_kernel
+ * product for each band, from one final two-vector SpMV. The caller adds the two
+ * bands.
  *
  * @param ir_absorb  IR absorptivity eps [n_faces]
  * @param ir_F_B     Product F B_ir of the final IR radiosity [W m^-2] [n_faces]
@@ -609,7 +615,8 @@ __kernel void indirect_flux2_kernel(
  * @param row_norm      Row normalization N [n_faces]
  * @param indirect_flux Output Q_ind [W m^-2] [n_faces]
  * @param n_faces       Number of facets
- * @note The CPU twin is the absorbed-flux loop of RadiositySolver::solve().
+ * @note Change together with indirect_flux2_kernel and the absorbed-flux loop of
+ *       RadiositySolver::solve().
  */
 __kernel void indirect_flux_kernel(
     __global const float* emissivity,
