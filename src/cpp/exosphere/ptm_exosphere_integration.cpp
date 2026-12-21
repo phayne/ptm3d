@@ -2598,9 +2598,11 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             // Step 2: Evolve one epoch to establish concentration_change_rate_
             evolveEpoch(epoch, epoch_duration);
 
-            // Step 3: super-step length. computeSafeEpochCount() uses the rates of the
-            // epoch evolved in step 2 to count the epochs, at most max_step, before the
-            // faces with predicted composition events carry more than 10% of the emission.
+            // Step 3: super-step length. computeSafeEpochCountLag() (lag barrier, the
+            // default) or computeSafeEpochCount() (--no-lag-barrier) uses the rates of
+            // the epoch evolved in step 2 to count the epochs, at most max_step, before
+            // the faces with predicted events (listed in those functions) carry more
+            // than 10% of the emission.
             int safe_extra = 0;
             {
                 int remaining = num_epochs - epoch - 1;
