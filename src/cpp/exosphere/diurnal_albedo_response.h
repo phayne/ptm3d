@@ -79,7 +79,7 @@ struct ThermalColumn {
         for (double c : cpCoeff) { r += c * p; p *= T; }
         return cp0 + r;
     }
-    /** d cp/dT = d^2 h/dT^2, h the specific enthalpy [J kg^-1 K^-2]. */
+    /** d cp/dT = d^2 h/dT^2 [J kg^-1 K^-2], with h the specific enthalpy. */
     double dcp(double T) const {
         double r = 0.0, p = 1.0;
         for (size_t j = 0; j < cpCoeff.size(); ++j) { r += cpCoeff[j] * static_cast<double>(j + 1) * p; p *= T; }

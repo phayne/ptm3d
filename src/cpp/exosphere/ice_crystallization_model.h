@@ -59,8 +59,9 @@ namespace crystallization_constants {
     // (Nordheim et al., 2022)
     constexpr double DEFAULT_POLAR_DOSE_ENHANCEMENT = 2.5;
 
-    // Porosity at the equator and the poles. Cartwright et al. (2025) give 40-70% at low
-    // latitudes from millimeter observations.
+    // Porosity at the equator and the poles. Cartwright et al. (2025) cite 40-70% for the
+    // leading hemisphere from ALMA 3 mm observations. The polar value and the linear
+    // latitude dependence have no source.
     constexpr double DEFAULT_EQUATORIAL_POROSITY = 0.50;
     constexpr double DEFAULT_POLAR_POROSITY = 0.20;
 
@@ -106,7 +107,7 @@ struct CrystallizationConfig {
 
     // --- Porosity parameters ---
 
-    // Porosity at the equator (Cartwright et al., 2025)
+    // Porosity at the equator (within the 40-70% cited by Cartwright et al., 2025)
     double equatorial_porosity = crystallization_constants::DEFAULT_EQUATORIAL_POROSITY;
 
     // Porosity at the poles
@@ -123,11 +124,11 @@ struct CrystallizationConfig {
 
 
 /**
- * @brief Crystalline fraction of surface ice per facet, from thermal crystallization and
- *        radiation amorphization.
+ * @brief Crystalline fraction of surface ice per facet.
  *
- * Porosity and dose rate are fixed per facet by initializePorosity() and
- * initializeRadiationDoseRate(). The crystalline fraction itself is held by the caller.
+ * Thermal crystallization raises it and radiation amorphization lowers it. Porosity and
+ * dose rate are fixed per facet by initializePorosity() and initializeRadiationDoseRate().
+ * The crystalline fraction itself is held by the caller.
  */
 class IceCrystallizationModel {
 private:
@@ -140,6 +141,8 @@ private:
 
 public:
     /**
+     * @brief Model for num_faces facets.
+     *
      * Porosity starts at the equatorial value and the dose rate at zero on every facet.
      *
      * @param num_faces  Number of mesh facets
@@ -217,8 +220,10 @@ public:
      *     k_cryst = n K_0^(1/n) exp(-E_a/(R T))
      *
      * with K_0^(1/n) = pre_exponential and E_a = activation_energy (Mitchell et al., 2017).
-     * The factor n converts the Avrami rate constant into a first-order rate for the
-     * linear equation dphi/dt = k_cryst (1 - phi). Zero below min_crystallization_temp.
+     * The Avrami law X = 1 - exp(-(k t)^n), with k = K_0^(1/n) exp(-E_a/(R T)), gives
+     * dX/dt = n k (k t)^(n-1) (1 - X). The model keeps its coefficient at k t = 1, n k, as
+     * a constant first-order rate in dphi/dt = k_cryst (1 - phi). This is an approximation:
+     * the Avrami rate is slower early and faster late. Zero below min_crystallization_temp.
      *
      * @param temperature_K  Surface temperature [K]
      * @param porosity       Pore volume fraction, 0-1
@@ -232,7 +237,7 @@ public:
                        * std::exp(-config_.activation_energy
                                 / (crystallization_constants::R_GAS * temperature_K));
 
-        // First-order rate for dphi/dt = k_eff (1 - phi), k_eff = n k^(1/n)
+        // First-order rate for dphi/dt = k_eff (1 - phi), k_eff = n k (k_inv_n is k)
         return n * k_inv_n;
     }
 

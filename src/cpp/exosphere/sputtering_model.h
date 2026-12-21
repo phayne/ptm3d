@@ -448,6 +448,8 @@ private:
 
 public:
     /**
+     * @brief Model for num_faces facets with the given parameters.
+     *
      * @param num_faces  Number of mesh facets
      * @param config     Sputtering parameters
      */

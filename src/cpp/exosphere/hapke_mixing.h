@@ -1,10 +1,10 @@
 /**
  * @file hapke_mixing.h
- * @brief Hapke intimate-mixture Bond albedo of ice and a non-ice endmember
- *        (--ice-fraction-from-albedo=hapke-intimate).
+ * @brief Hapke intimate-mixture Bond albedo of ice and a non-ice endmember.
  *
- * Isotropic scatterers with the Hapke approximation to the H-function, no opposition
- * effect and no macroscopic roughness (Hapke, 2012):
+ * Used by --ice-fraction-from-albedo=hapke-intimate. Isotropic scatterers with the Hapke
+ * approximation to the H-function, no opposition effect and no macroscopic roughness
+ * (Hapke, 2012):
  *
  *     gamma    = sqrt(1 - w)
  *     H(mu)    = (1 + 2 mu) / (1 + 2 mu gamma)
