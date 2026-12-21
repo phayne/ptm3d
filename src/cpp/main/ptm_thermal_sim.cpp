@@ -11654,9 +11654,10 @@ bool addThermalDataToVTK(
 
 // ---- Equilibration cycling (thermal.equilibration_cycles) ------------------
 //
-// These helpers stay outside the `#ifdef PTM_GPU_OPENCL` below. main() calls
-// them to reject the setting on the non-GPU paths, and that check must compile
-// in CPU-only builds.
+// These helpers stay outside the `#ifdef PTM_GPU_OPENCL` below, since
+// main() calls them in every build: it validates the pass count (a CPU run
+// integrates the same length as one block) and rejects pass-stride
+// extrapolation on the non-GPU paths.
 //
 // thermal.equilibration_orbits is the integrated number of diurnal cycles of
 // ephemeris-driven spin-up. thermal.equilibration_cycles is the number of
@@ -11674,9 +11675,10 @@ bool addThermalDataToVTK(
 // kept. Cycling a single diurnal cycle would lose it.
 //
 // The CPU paths can also run an analytic clear-sky pre-conditioner before the
-// real forcing (thermal.spinup_seed: legacy, or thermal.analytic_seed_cycles
-// >= 0). It is off by default, is not counted by equilibration_orbits, and its
-// length is printed by the pre-flight banner.
+// real forcing, when thermal.analytic_seed_cycles > 0, or with
+// thermal.spinup_seed: legacy when analytic_seed_cycles is unset. It is off by
+// default, is not counted by equilibration_orbits, and its length is printed
+// at startup ("Equilibration (analytic seed, CPU paths only)").
 static constexpr int kDefaultEquilibrationPasses = 1;
 // Pass count that equilibration_orbits was multiplied by in earlier releases,
 // named in messages only
@@ -12939,8 +12941,11 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
 
     // Whole-mesh T(z) after equilibration, if post_eq_T_out is given. Filled
     // per batch after the equilibration solve (two-phase) or at the end of
-    // the single-phase cycle. The radiation coupling loop uploads it, so each
-    // re-thermal starts from the state the first iteration's output began with.
+    // the single-phase cycle. The coupling re-thermal starts from it under
+    // thermal.gpu_rethermal: resume, on a warm-started chunk, and when
+    // seed_series cannot act (spinup_seed not physical). Under seed_series
+    // (the default) with an equilibration span and the physical seed it
+    // re-seeds and re-equilibrates instead.
     std::vector<float> assembled_post_eq_T;
     if (post_eq_T_out) {
         assembled_post_eq_T.assign(n_layers * n_faces, 0.0f);
@@ -13351,11 +13356,12 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     const int depth_local_two_phase_start = g_depth_map.win_start - equilibration_steps;
     const int depth_local_two_phase_end   = g_depth_map.win_end   - equilibration_steps;
 
-    // ----- Per-batch worker, shared by the serial and multi-GPU paths -----
+    // ----- Per-batch worker of the multi-GPU pool -----
     // Everything after a ThermalOpenCLSolver is initialized for one batch:
     // host preparation, uploads, the persistent kernel, download and
-    // write-back. One GPU calls it from the serial loop below, several GPUs
-    // through ThermalGPUDevicePool::submit(). Returns false on failure.
+    // write-back. ThermalGPUDevicePool::submit() calls it once per batch.
+    // The single-device loop below repeats the same body inline, so a change
+    // here must be made there too. Returns false on failure.
     auto run_batch_on_solver = [&](ThermalOpenCLSolver& solver,
                                     size_t batch_idx,
                                     size_t batch_start,
@@ -13441,9 +13447,10 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             static_cast<int>(config.conductivity_model)
         );
 
-        // Absorbed flux of the batch, used by both the spin-up seed and
-        // prepare_flux, so the seed is built from the forcing the kernel
-        // integrates, including the incidence-dependent albedo
+        // Absorbed flux of the batch, used by prepare_flux and by the physical
+        // spin-up seed, so that seed is built from the forcing the kernel
+        // integrates, including the incidence-dependent albedo. The legacy
+        // built-in-body seed below uses each facet's A0 unchanged.
         const double a_coef = (planet.albedoCoef.size() >= 2) ? planet.albedoCoef[0] : 0.0;
         const double b_coef = (planet.albedoCoef.size() >= 2) ? planet.albedoCoef[1] : 0.0;
         const double S_solar = planet.S;
@@ -13482,10 +13489,11 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
         // default) every facet gets the shared conductive steady profile
         // (gpuFillSharedSeed), as on the CPU paths. With legacy, a generic body
         // starts every facet from the reference profile (Profile::init_T), as
-        // the CPU path does, and a built-in body uses the per-facet profile of
-        // the last branch. That profile follows the absorbed flux of the first
-        // steps only, so on a rotating body it imprints the day-night boundary
-        // of the start time into the subsurface.
+        // the CPU path does, and a built-in body uses the last branch: a column
+        // from the mean absorbed flux of the first 10 steps, which on a rotating
+        // body imprints the day-night boundary of the start time into the
+        // subsurface, or with PTM_EQ_PERFACE_FLUX=1 an isothermal column at the
+        // facet's mean flux over the seed window.
         std::vector<float> T_initial(batch_n * n_layers);
         if (config.spinup_seed == thermal::EqSeedMode::Physical) {
             GpuSharedSeedContext sc;
@@ -13750,9 +13758,8 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             }
 
             // Snapshot T(z) after equilibration, the state the output cycle
-            // starts from. The coupling loop's re-thermal starts from it
-            // instead of a cold start, which could converge to a different
-            // fixed point.
+            // starts from. A coupling re-thermal that does not re-seed starts
+            // from it (see assembled_post_eq_T), instead of from a cold start.
             if (post_eq_T_out) {
                 std::vector<float> batch_T_post_eq;
                 try {
@@ -14237,9 +14244,10 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             static_cast<int>(config.conductivity_model)  // conductivity law
         );
 
-        // Absorbed flux of the batch, used by both the spin-up seed and
-        // prepare_flux, so the seed is built from the forcing the kernel
-        // integrates, including the incidence-dependent albedo
+        // Absorbed flux of the batch, used by prepare_flux and by the physical
+        // spin-up seed, so that seed is built from the forcing the kernel
+        // integrates, including the incidence-dependent albedo. The legacy
+        // built-in-body seed below uses each facet's A0 unchanged.
         const double a_coef2 = (planet.albedoCoef.size() >= 2) ? planet.albedoCoef[0] : 0.0;
         const double b_coef2 = (planet.albedoCoef.size() >= 2) ? planet.albedoCoef[1] : 0.0;
         const double S_solar2 = planet.S;
@@ -14955,8 +14963,9 @@ post_batch_loop:
     }
 
     // Hand T(z) after equilibration to the coupling loop. A facet whose column
-    // is all zero was never captured, and its re-thermal would start from
-    // 0 K and diverge, so such facets are counted and warned about on both
+    // is all zero was never captured. A re-thermal that starts from this state
+    // (any pass that does not re-seed, see assembled_post_eq_T) would start it
+    // from 0 K and diverge, so such facets are counted and warned about on both
     // the two-phase and single-phase paths.
     if (post_eq_T_out) {
         size_t n_zero = 0;
