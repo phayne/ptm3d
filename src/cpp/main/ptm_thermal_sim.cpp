@@ -17677,7 +17677,15 @@ MeshUnitReport inspectMeshLengthUnit(const std::shared_ptr<ptm::Mesh>& mesh,
 
 }  // namespace
 
-// Display usage information
+/**
+ * @brief Print the command-line help to stdout.
+ *
+ * Command-line options override the values loaded from the configuration file.
+ * The defaults printed here are text only and are not read from the
+ * configuration structures.
+ *
+ * @param programName  Name of the executable, as given in argv[0]
+ */
 void showUsage(const char* programName) {
     std::cout << "Usage: " << programName << " [options]\n\n";
     
@@ -17894,8 +17902,17 @@ void showUsage(const char* programName) {
     std::cout << "  " << programName << " --generate-template\n\n";
 }
 
+/**
+ * @brief Write a default locations file with eight Europa reference points.
+ *
+ * Four equatorial points at 0, 90, 180 and 270 deg east (sub-Jupiter,
+ * trailing, anti-Jupiter, leading), 45 deg north and south, and 85 deg north
+ * and south. Each line holds latitude, longitude and name.
+ *
+ * @param output_dir  Directory for default_locations.txt, created if missing
+ * @return Path of the file written, or an empty string on failure.
+ */
 std::string createDefaultLocationsFile(const std::string& output_dir) {
-    // Ensure output directory exists
     try {
         if (!std::filesystem::exists(output_dir)) {
             std::filesystem::create_directories(output_dir);
@@ -17927,13 +17944,24 @@ std::string createDefaultLocationsFile(const std::string& output_dir) {
     }
 }
 
+/**
+ * @brief Build a VTK file name from the body name and the start date.
+ *
+ * The start time has ':', ' ' and 'T' replaced and is cut to its first ten
+ * characters, so only the date part is kept.
+ *
+ * @param output_dir  Output directory
+ * @param body_name   Body name
+ * @param start_time  Start time string (ISO format)
+ * @param suffix      Text placed before the .vtk extension
+ * @return output_dir/ptm_<body>_<date>_<suffix>.vtk
+ */
 std::string generateSimulationFilename(
     const std::string& output_dir,
     const std::string& body_name,
     const std::string& start_time,
     const std::string& suffix) {
     
-    // Clean the start time to be filesystem-friendly
     std::string clean_time = start_time;
     std::replace(clean_time.begin(), clean_time.end(), ':', '-');
     std::replace(clean_time.begin(), clean_time.end(), ' ', '_');
@@ -17948,7 +17976,18 @@ std::string generateSimulationFilename(
     return output_dir + "/ptm_" + body_name + "_" + clean_time + "_" + suffix + ".vtk";
 }
 
-// Helper function to write binary data for a single time step
+/**
+ * @brief Write one float32 frame to a file through a temporary file and rename.
+ *
+ * The data go to <filename>.tmp, whose size is checked before it is renamed
+ * onto the final name. A failed attempt is repeated, up to six attempts in
+ * all, with a pause of 40 ms times the attempt number.
+ *
+ * @param filename      Destination path. Parent directories are created.
+ * @param data          Values to write
+ * @param write_header  Write the uint32 value count before the data
+ * @return true if the final file has the expected size.
+ */
 bool writeBinaryTimeStepFile(
     const std::string& filename,
     const std::vector<float>& data,
@@ -17959,7 +17998,6 @@ bool writeBinaryTimeStepFile(
         const size_t payload_bytes = data.size() * sizeof(float);
         const size_t expected_size = (write_header ? sizeof(uint32_t) : 0) + payload_bytes;
 
-        // Ensure directory exists
         std::filesystem::create_directories(std::filesystem::path(filename).parent_path());
 
         const int max_retries = 6;
@@ -18026,7 +18064,18 @@ bool writeBinaryTimeStepFile(
     }
 }
 
-// Function to write time steps metadata file
+/**
+ * @brief Write time_steps.txt, the list of output epochs.
+ *
+ * One line per step: ephemeris time in seconds past J2000 (TDB), a tab, and the
+ * UTC string. Three header lines start with '#'.
+ *
+ * @param filename      Destination path
+ * @param times         Ephemeris times [s]
+ * @param time_strings  UTC strings, same length as times
+ * @return false if the file cannot be opened, the lengths differ, or the
+ *         stream fails.
+ */
 bool writeTimeStepsFile(
     const std::string& filename,
     const std::vector<double>& times,
@@ -18054,7 +18103,18 @@ bool writeTimeStepsFile(
     return file.good();
 }
 
-// Function to export mesh to binary PLY format
+/**
+ * @brief Write the mesh as a binary little-endian PLY file (mesh.ply).
+ *
+ * Vertices carry x, y, z and zero normals in float64. Each face carries its
+ * three vertex indices and the geocentric latitude and longitude of its
+ * centroid in float32 [deg], the layout the Python readers expect. Missing
+ * face centers are computed and stored in the mesh.
+ *
+ * @param filename  Destination path
+ * @param mesh      Mesh to write, non-empty
+ * @return false on an empty mesh, an open failure or an exception.
+ */
 bool exportMeshToPLY(
     const std::string& filename,
     const std::shared_ptr<Mesh>& mesh) 
@@ -18065,7 +18125,7 @@ bool exportMeshToPLY(
             return false;
         }
 
-        // Ensure face centers exist for per-face lat/lon
+        // Centroids, for the per-face latitude and longitude
         if (mesh->face_centers.size() != mesh->faces.size()) {
             auto& centers = const_cast<std::vector<std::array<double,3>>&>(mesh->face_centers);
             centers.resize(mesh->faces.size());
@@ -18092,7 +18152,7 @@ bool exportMeshToPLY(
         const size_t V = mesh->vertices.size();
         const size_t F = mesh->faces.size();
 
-        // Header: binary_little_endian, vertices in double precision; faces keep float lat/lon for compatibility
+        // Header: float64 vertices, float32 latitude and longitude on faces
         file << "ply\n";
         file << "format binary_little_endian 1.0\n";
         file << "element vertex " << V << "\n";
@@ -18108,7 +18168,7 @@ bool exportMeshToPLY(
         file << "property float longitude\n";
         file << "end_header\n";
 
-        // Vertices: write xyz and zero normals as float64 (double)
+        // Vertices: xyz and zero normals, float64
         const double zero_normals_d[3] = {0.0, 0.0, 0.0};
         for (size_t i = 0; i < V; ++i) {
             const double xyz[3] = {
@@ -18120,7 +18180,8 @@ bool exportMeshToPLY(
             file.write(reinterpret_cast<const char*>(zero_normals_d), sizeof(zero_normals_d));
         }
 
-        // Faces: 3 indices + latitude/longitude as float (unchanged layout for the Python reader)
+        // Faces: count byte, three uint32 indices, latitude and longitude of the
+        // centroid in float32 [deg]
         for (size_t i = 0; i < F; ++i) {
             unsigned char count = 3;
             uint32_t tri[3] = {
@@ -18148,7 +18209,15 @@ bool exportMeshToPLY(
     }
 }
 
-// Helper function to export mesh in binary PLY format
+/**
+ * @brief Write the mesh as a binary PLY file in the layout of exportMeshToPLY().
+ *
+ * Same file format, without the empty-mesh check and the exception handler.
+ * Missing face centers are computed and stored in the mesh.
+ *
+ * @param filename  Destination path
+ * @param mesh      Mesh to write
+ */
 void export_binary_mesh(const std::string& filename, const std::shared_ptr<Mesh>& mesh) {
     std::ofstream file(filename, std::ios::binary);
     if (!file.is_open()) {
@@ -18159,7 +18228,7 @@ void export_binary_mesh(const std::string& filename, const std::shared_ptr<Mesh>
     const size_t V = mesh->vertices.size();
     const size_t F = mesh->faces.size();
 
-    // Header (double precision vertices/normals; float lat/lon on faces)
+    // Header: float64 vertices and normals, float32 latitude and longitude on faces
     file << "ply\n";
     file << "format binary_little_endian 1.0\n";
     file << "element vertex " << V << "\n";
@@ -18175,7 +18244,7 @@ void export_binary_mesh(const std::string& filename, const std::shared_ptr<Mesh>
     file << "property float longitude\n";
     file << "end_header\n";
 
-    // Vertices (double)
+    // Vertices: xyz and zero normals, float64
     const double zero_normals_d[3] = {0.0, 0.0, 0.0};
     for (size_t i = 0; i < V; ++i) {
         const double xyz[3] = {
@@ -18187,7 +18256,7 @@ void export_binary_mesh(const std::string& filename, const std::shared_ptr<Mesh>
         file.write(reinterpret_cast<const char*>(zero_normals_d), sizeof(zero_normals_d));
     }
 
-    // Ensure face_centers exist
+    // Centroids, for the per-face latitude and longitude
     if (mesh->face_centers.size() != F) {
         auto& centers = const_cast<std::vector<std::array<double,3>>&>(mesh->face_centers);
         centers.resize(F);
@@ -18201,7 +18270,7 @@ void export_binary_mesh(const std::string& filename, const std::shared_ptr<Mesh>
         }
     }
 
-    // Faces (lat/lon float)
+    // Faces: three indices, then centroid latitude and longitude [deg]
     for (size_t i = 0; i < F; ++i) {
         unsigned char count = 3;
         uint32_t tri[3] = {
@@ -18225,24 +18294,34 @@ void export_binary_mesh(const std::string& filename, const std::shared_ptr<Mesh>
     file.close();
 }
 
-// Helper function to write binary data file for a specific time step
+/**
+ * @brief Write one time step of a face-major array as a float32 frame.
+ *
+ * The file holds a uint32 face count and then one float32 value per face,
+ * data_array[f * total_time_steps + time_step]. Values past the end of the
+ * array are written as 0.
+ *
+ * @param filename          Destination path. Parent directories are created.
+ * @param data_array        Face-major values, num_faces x total_time_steps
+ * @param num_faces         Number of faces
+ * @param time_step         Step to write
+ * @param total_time_steps  Number of steps per face in data_array
+ * @throws std::runtime_error if the file cannot be opened.
+ */
 void write_binary_data_file(const std::string& filename, 
                            const std::vector<double>& data_array,
                            size_t num_faces,
                            int time_step,
                            int total_time_steps) {
-    // Always write a header with face count, then num_faces float32 values
     std::filesystem::create_directories(std::filesystem::path(filename).parent_path());
     std::ofstream file(filename, std::ios::binary | std::ios::trunc);
     if (!file.is_open()) {
         throw std::runtime_error("Could not open file for writing: " + filename);
     }
 
-    // Header: uint32 count = num_faces
     const uint32_t nfaces = static_cast<uint32_t>(num_faces);
     file.write(reinterpret_cast<const char*>(&nfaces), sizeof(nfaces));
 
-    // Payload: one float32 per face for this time_step (face-major source layout)
     for (size_t f = 0; f < num_faces; ++f) {
         const size_t idx = f * static_cast<size_t>(total_time_steps) + static_cast<size_t>(time_step);
         float value = 0.0f;
@@ -18256,12 +18335,22 @@ void write_binary_data_file(const std::string& filename,
     file.close();
 }
 
-// Helper function for safe array indexing
+/**
+ * @brief Index face * stride + t into a face-major array, with a bound check.
+ *
+ * @param face        Face index
+ * @param t           Step index
+ * @param stride      Steps per face
+ * @param total_size  Length of the array
+ * @return The index, or total_size if it lies past the end.
+ */
 static inline size_t safeIndex(size_t face, int t, int stride, size_t total_size) {
     size_t idx = face * static_cast<size_t>(stride) + static_cast<size_t>(t);
     return (idx < total_size) ? idx : total_size; // returns total_size as sentinel
 }
 
+/// Output-window slice of the flux components, temperatures and epochs.
+/// Flux arrays are face-major, temps is [face][step].
 struct FilteredData {
     std::vector<double> illumination;
     std::vector<double> direct;
@@ -18274,6 +18363,32 @@ struct FilteredData {
     std::vector<std::array<double,3>> primary_pos;
 };
 
+/**
+ * @brief Cut the equilibration steps off the full-run arrays.
+ *
+ * Copies steps [skip_equil_steps, skip_equil_steps + output_time_steps),
+ * clipped to total_time_steps, into new face-major arrays. A component array
+ * may be empty (freed to save memory), and then reads as 0. Illumination is
+ * rebuilt as direct + reflected where its array is empty, or where it is 0 and
+ * a component is positive. Temperatures missing from temps_full are filled
+ * with 50 K.
+ *
+ * @param illum_full        Illumination (direct + reflected), face-major [W m^-2]
+ * @param direct_full       Direct solar flux, face-major [W m^-2]
+ * @param refl_full         Reflected flux from the primary, face-major [W m^-2]
+ * @param ir_full           Thermal IR from the primary, face-major [W m^-2]
+ * @param temps_full        Surface temperature [face][step] [K]
+ * @param times_full        Ephemeris times [s]
+ * @param time_str_full     UTC strings
+ * @param sun_pos_full      Sun position per step
+ * @param primary_pos_full  Primary position per step
+ * @param face_count        Number of faces
+ * @param total_time_steps  Steps per face in the full arrays
+ * @param skip_equil_steps  Equilibration steps to drop
+ * @param output_time_steps Steps to keep
+ * @param verbose           Not used
+ * @return The output-window arrays.
+ */
 static FilteredData filterFaceMajorStable(
     const std::vector<double>& illum_full,
     const std::vector<double>& direct_full,
@@ -18365,6 +18480,20 @@ static FilteredData filterFaceMajorStable(
     return fd;
 }
 
+/**
+ * @brief Print, per step, how many faces are lit and receive direct sunlight.
+ *
+ * Prints every tenth step and the last, then the number of steps with no
+ * direct sunlight on any face. Both arrays must hold face_count x time_steps
+ * values (face-major).
+ *
+ * @param illum       Illumination, face-major [W m^-2]
+ * @param direct      Direct solar flux, face-major [W m^-2]
+ * @param face_count  Number of faces
+ * @param time_steps  Steps per face
+ * @param label       Text naming the arrays in the output
+ * @param verbose     Print nothing unless true
+ */
 static void diagnosticsIlluminationCoverage(
     const std::vector<double>& illum,
     const std::vector<double>& direct,
@@ -18373,7 +18502,7 @@ static void diagnosticsIlluminationCoverage(
     const std::string& label,
     bool verbose = false)
 {
-    if (!verbose) return;  // Skip diagnostics unless verbose mode is enabled
+    if (!verbose) return;
 
     std::cout << "\n[Diagnostics] " << label << " timestep illumination coverage:\n";
     size_t all_zero_direct = 0;
@@ -18406,7 +18535,22 @@ static void diagnosticsIlluminationCoverage(
     std::cout.flush();
 }
 
-// Corrected function to write time step data with proper stride handling
+/**
+ * @brief Write one step of a face-major array as a float32 frame, in chunks.
+ *
+ * The file holds a uint32 face count and then one float32 per face. Values
+ * past the end of the array are written as 0 with a warning for the first five
+ * faces and the last. A warning is printed if every value is 0, and a summary
+ * line on every tenth step.
+ *
+ * @param filename     Destination path
+ * @param data_array   Face-major values
+ * @param num_faces    Number of faces
+ * @param time_step    Step to write
+ * @param time_stride  Steps per face in data_array
+ * @param CHUNK_SIZE   Faces converted per chunk
+ * @return false on an open or write failure.
+ */
 bool writeTimeStepDataChunked(
     const std::string& filename,
     const std::vector<double>& data_array,
@@ -18458,7 +18602,6 @@ bool writeTimeStepDataChunked(
                     }
                 } else {
                     zero_count++;
-                    // Debug message for out-of-bounds access
                     if (f < 5 || f == num_faces - 1) {  // Log first few and last
                         std::cerr << "[writeTimeStepDataChunked] WARNING: Out of bounds access for face " 
                                   << f << " at timestep " << time_step 
@@ -18505,7 +18648,21 @@ bool writeTimeStepDataChunked(
     }
 }
 
-// Corrected temperature writer with proper bounds checking
+/**
+ * @brief Write one step of the surface temperatures as a float32 frame.
+ *
+ * The frame (uint32 face count, then one float32 per face) goes to a
+ * temporary file whose size is checked before it is renamed onto filename.
+ * A face with no value at this step, or a value that is not finite or lies
+ * outside [0, 10000] K, is written as 50 K. Only a frame with no valid value
+ * at all is reported.
+ *
+ * @param filename       Destination path. Parent directories are created.
+ * @param surface_temps  Surface temperature [face][step] [K]
+ * @param time_step      Step to write, >= 0
+ * @param CHUNK_SIZE     Faces converted per chunk
+ * @return false on empty input, a negative step, or an I/O failure.
+ */
 bool writeTemperatureTimeStepChunked(
     const std::string& filename,
     const std::vector<std::vector<double>>& surface_temps,
@@ -18561,13 +18718,12 @@ bool writeTemperatureTimeStepChunked(
             
             for (size_t i = 0; i < (end - start); ++i) {
                 const size_t f = start + i;
-                float val = 50.0f;  // Default temperature
+                float val = 50.0f;  // Fill value [K] for a missing or invalid temperature
                 
                 if (f < surface_temps.size() &&
                     time_step < static_cast<int>(surface_temps[f].size())) {
                     val = static_cast<float>(surface_temps[f][static_cast<size_t>(time_step)]);
                     
-                    // Validate temperature value
                     if (!std::isfinite(val) || val < 0.0f || val > 10000.0f) {
                         val = 50.0f;
                         zero_count++;
@@ -18653,21 +18809,31 @@ bool writeTemperatureTimeStepChunked(
     }
 }
 
-// Statistics computation structure
+/// Per-face time statistics of one output field.
 struct Statistics {
     std::vector<double> avg;    // Average across time
     std::vector<double> max;    // Maximum across time
     std::vector<double> min;    // Minimum across time
-    // Optional pre-reduction state used by the chunked-run merge path
-    // (output.write_raw_stats=true). When populated, sum[f] is the
-    // running sum of valid samples and count[f] is the number of valid
-    // samples — allowing N independent chunks to be combined exactly
-    // via sum-of-sums and sum-of-counts for the global avg.
+    // Sum and number of samples per face, for the chunked-run merge
+    // (output.write_raw_stats). Chunks combine without loss: the merged average is
+    // the sum of the sums over the sum of the counts. Empty when the writer
+    // did not fill them.
     std::vector<double>   sum;
     std::vector<uint32_t> count;
 };
 
-// Function to compute statistics for a data array
+/**
+ * @brief Time average, maximum and minimum per face of a face-major array.
+ *
+ * Samples past the end of the array are skipped. A face with no sample gets
+ * 0 for all three statistics, and an empty array gives 0 everywhere. sum and
+ * count are filled for the chunked-run merge.
+ *
+ * @param data_array  Face-major values, num_faces x time_steps
+ * @param num_faces   Number of faces
+ * @param time_steps  Steps per face
+ * @return The per-face statistics.
+ */
 Statistics computeStatistics(
     const std::vector<double>& data_array,
     size_t num_faces,
@@ -18680,17 +18846,14 @@ Statistics computeStatistics(
     stats.sum.assign(num_faces, 0.0);
     stats.count.assign(num_faces, 0u);
 
-    // If data array is empty, return zeros
     if (data_array.empty()) {
         std::fill(stats.max.begin(), stats.max.end(), 0.0);
         std::fill(stats.min.begin(), stats.min.end(), 0.0);
         return stats;
     }
 
-    // Compute statistics for each face. Faces are independent and each
-    // face's sum runs in time order inside its own iteration, as before; only
-    // the faces are spread over threads (serial, these loops were most of the
-    // 30 s export of a 1.8M-face window, 2026-11-04 profile).
+    // Faces are spread over threads. Each face's sum runs in time order inside
+    // one iteration, so the result does not depend on the thread count.
     #pragma omp parallel for schedule(static)
     for (size_t f = 0; f < num_faces; f++) {
         double sum = 0.0;
@@ -18714,7 +18877,7 @@ Statistics computeStatistics(
         stats.sum[f]   = sum;
         stats.count[f] = static_cast<uint32_t>(valid_count);
 
-        // Handle case where no valid data found
+        // No sample for this face
         if (stats.max[f] == std::numeric_limits<double>::lowest()) {
             stats.max[f] = 0.0;
         }
@@ -18726,7 +18889,18 @@ Statistics computeStatistics(
     return stats;
 }
 
-// Function to compute statistics for temperature data (different structure)
+/**
+ * @brief Time average, maximum and minimum per face of the surface temperatures.
+ *
+ * Uses the first time_steps values of each face's series. If surface_temps
+ * is empty or its length differs from num_faces, every statistic is 0, with
+ * no message. sum and count are filled for the chunked-run merge.
+ *
+ * @param surface_temps  Surface temperature [face][step] [K]
+ * @param num_faces      Number of faces
+ * @param time_steps     Maximum number of steps per face to use
+ * @return The per-face statistics [K].
+ */
 Statistics computeTemperatureStatistics(
     const std::vector<std::vector<double>>& surface_temps,
     size_t num_faces,
@@ -18739,7 +18913,6 @@ Statistics computeTemperatureStatistics(
     stats.sum.assign(num_faces, 0.0);
     stats.count.assign(num_faces, 0u);
 
-    // If temperature data is empty, return zeros
     if (surface_temps.empty() || surface_temps.size() != num_faces) {
         std::fill(stats.max.begin(), stats.max.end(), 0.0);
         std::fill(stats.min.begin(), stats.min.end(), 0.0);
@@ -18771,7 +18944,7 @@ Statistics computeTemperatureStatistics(
         stats.sum[f]   = sum;
         stats.count[f] = static_cast<uint32_t>(valid_count);
 
-        // Handle case where no valid data found
+        // No sample for this face
         if (stats.max[f] == std::numeric_limits<double>::lowest()) {
             stats.max[f] = 0.0;
         }
@@ -18783,13 +18956,23 @@ Statistics computeTemperatureStatistics(
     return stats;
 }
 
-// Function to write statistics binary files.
-//
-// `want_avg/max/min` exist for the depth-map product, which can be asked for a
-// SUBSET of the three (output.map_depth_stats). Every pre-existing caller uses
-// the three-argument overload below and is unchanged: one writer, one format,
-// so the surface products and the depth products cannot drift apart -- which
-// they would the moment the depth maps got a writer of their own.
+/**
+ * @brief Write the avg, max and min maps of one field to output_dir/statistics/.
+ *
+ * Each file, <data_type>_<avg|max|min>.bin, holds a uint32 face count and then
+ * one float32 per face. The depth maps can ask for a subset of the three
+ * (output.map_depth_stats). Surface and depth products share this writer, so
+ * their format cannot diverge.
+ *
+ * @param output_dir  Run output directory
+ * @param data_type   Field name used in the file names
+ * @param stats       Statistics to write, at least num_faces long
+ * @param num_faces   Number of faces
+ * @param want_avg    Write the average map
+ * @param want_max    Write the maximum map
+ * @param want_min    Write the minimum map
+ * @return false if a file cannot be opened or an exception is thrown.
+ */
 bool writeStatisticsBinary(
     const std::string& output_dir,
     const std::string& data_type,
@@ -18833,6 +19016,15 @@ bool writeStatisticsBinary(
     }
 }
 
+/**
+ * @brief Write all three statistics maps (avg, max, min) of one field.
+ *
+ * @param output_dir  Run output directory
+ * @param data_type   Field name used in the file names
+ * @param stats       Statistics to write
+ * @param num_faces   Number of faces
+ * @return false on any failure.
+ */
 bool writeStatisticsBinary(
     const std::string& output_dir,
     const std::string& data_type,
@@ -18842,19 +19034,19 @@ bool writeStatisticsBinary(
                                  true, true, true);
 }
 
-// ---------------------------------------------------------------------------
-// BEAM-05 tripwire: do the two exported bands still add up to the exported total?
-//
-// indirect_solar + indirect_ir is supposed to equal indirect_flux_series -- the
-// value actually coupled into the thermal BC and dumped by PTM_DUMP_QIND_SERIES.
-// That identity is the whole reason the bands are exported in ABSORBED units, and
-// nothing checked it. The Smith beamed correction broke it silently: the beamed
-// delta landed in the total and in neither band, so a beaming run shipped bands
-// that summed to LESS than the flux the solver used, with no complaint anywhere.
-//
-// Measured, not assumed, on every two-band run. Returns the max |vis+ir-total|
-// over the whole series; warns loudly past a relative tolerance.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Check that the two exported indirect bands add up to the coupled total.
+ *
+ * indirect_solar + indirect_ir must equal indirect_flux_series, the absorbed
+ * indirect flux coupled into the surface boundary condition. Prints the
+ * largest residual over all faces and steps, and warns when it exceeds 1e-6
+ * of the largest total.
+ *
+ * @param indirect_flux_series   Absorbed indirect flux [face][step] [W m^-2]
+ * @param indirect_solar_series  Absorbed scattered sunlight [face][step] [W m^-2]
+ * @param indirect_ir_series     Absorbed indirect thermal IR [face][step] [W m^-2]
+ * @return max |vis + ir - total| [W m^-2], or -1 if the series lengths disagree.
+ */
 static double reportIndirectBandClosure(
     const std::vector<std::vector<double>>& indirect_flux_series,
     const std::vector<std::vector<double>>& indirect_solar_series,
@@ -18891,8 +19083,8 @@ static double reportIndirectBandClosure(
        << "max |residual| = " << max_abs << " W/m^2 over " << n_cmp
        << " face-steps, max |total| = " << max_tot << " W/m^2, relative = " << rel;
     std::cout << os.str() << std::endl;
-    // 1e-6 relative is far above float32/summation noise and far below any real
-    // missing term; the beamed-delta defect showed up here at ~3e-1 relative.
+    // 1e-6 relative is well above float32 and summation round-off and well
+    // below any missing physical term
     if (rel > 1e-6) {
         std::cerr << "[indirect-bands] WARNING: the exported bands do NOT sum to the "
                      "exported total (relative residual " << rel << " > 1e-6). A term in "
@@ -18902,30 +19094,32 @@ static double reportIndirectBandClosure(
     return max_abs;
 }
 
-// ---------------------------------------------------------------------------
-// Band-separated INDIRECT flux outputs (2026-07-17).
-//
-// Writes the two indirect radiosity bands as per-timestep frames + statistics,
-// mirroring the direct_solar / primary_ir components exactly (uint32 face-count
-// header + float32 payload; corrected statistics window):
-//   indirect_solar/ : absorbed multiply-scattered SOLAR indirect  (1-A)·Σ_j F_ij B^vis_j
-//   indirect_ir/    : absorbed thermal-IR indirect                   ε·Σ_j F_ij B^ir_j
-//
-// CONVENTION — ABSORBED flux at the face (W/m^2), NOT incident. This DIFFERS
-// from direct_solar/primary_reflected/primary_ir (which are stored incident,
-// with absorption applied at the surface BC). Rationale: the two-band radiosity
-// solve produces exactly these absorbed band fluxes; their SUM equals
-// indirect_flux_series — the value coupled into the thermal BC and dumped by
-// PTM_DUMP_QIND_SERIES ('QIDT'). Converting to incident would require a fragile
-// per-face division by (1-A_i) and ε_i that also breaks that sum-equality
-// cross-check. The sum-equality holds with Smith beaming on too (BEAM-05, fixed
-// 2026-08-25): the beamed IR correction is booked into indirect_ir alongside the
-// total. reportIndirectBandClosure() below measures it on every run.
-//
-//   *_series : [face][ABSOLUTE step] absorbed band flux (exactly as coupled).
-//   frames   : output window [eq_steps, eq_steps+out_steps) -> _0000.._{out-1}.bin
-//   stats    : [stats_start, stats_start+stats_steps) (same window as the others)
-// Returns true on full success; warns and returns false on any failure.
+/**
+ * @brief Write the two indirect radiosity bands as frames and statistics.
+ *
+ * indirect_solar/ holds the absorbed scattered sunlight,
+ * (1 - A_i) sum_j F_ij B_vis,j, and indirect_ir/ the absorbed indirect thermal
+ * IR, eps_i sum_j F_ij B_ir,j (docs/radiation-exchange.md, section 3). Frames
+ * use the format of the other components (uint32 face count, then float32 per
+ * face). These are absorbed fluxes, unlike direct_solar, primary_reflected and
+ * primary_ir, which are stored as incident fluxes. The two bands then add up
+ * to the indirect flux coupled into the surface boundary condition, with the
+ * Smith beaming correction included in indirect_ir. Frame t is absolute step
+ * eq_steps + t. Also adds the bands to components= in metadata.txt.
+ *
+ * @param output_dir             Run output directory
+ * @param mesh                   Mesh, for the face count
+ * @param indirect_solar_series  Absorbed scattered sunlight [face][absolute step] [W m^-2]
+ * @param indirect_ir_series     Absorbed indirect thermal IR [face][absolute step] [W m^-2]
+ * @param eq_steps               Absolute step of the first output frame
+ * @param out_steps              Number of output frames
+ * @param stats_start            First absolute step of the statistics window
+ * @param stats_steps            Length of the statistics window
+ * @param write_frames           Write the per-step frames
+ * @param write_stats            Write the statistics maps
+ * @return false if the series do not match the mesh or a frame, statistics
+ *         map or metadata rewrite fails. A missing metadata.txt only warns.
+ */
 bool writeIndirectBandOutputs(
     const std::string& output_dir,
     const std::shared_ptr<Mesh>& mesh,
@@ -18962,8 +19156,8 @@ bool writeIndirectBandOutputs(
             return false;
         }
 
-        // Atomic tmp+rename writer (OneDrive-safe). Same on-disk format as the
-        // other component frames: uint32 face-count, then F float32 values.
+        // Written to a temporary file and renamed, so a reader never sees a
+        // partial frame. Format: uint32 face count, then F float32 values.
         auto write_frame = [&](const std::string& path,
                                const std::vector<float>& buf) -> bool {
             const uint32_t cnt = static_cast<uint32_t>(F);
@@ -18998,7 +19192,7 @@ bool writeIndirectBandOutputs(
                 buf_ir[f]  = (at >= 0 && at < static_cast<int>(ri.size()))
                     ? static_cast<float>(ri[at]) : 0.0f;
             }
-            // width from the run's frame count, minimum 6.
+            // Frame number width from the run's frame count, at least 6 digits
             const std::string ts = ptm::frameIndexString(t, out_steps);
             if (!write_frame(output_dir + "/indirect_solar/indirect_solar_" + ts + ".bin", buf_vis)) ++fail;
             if (!write_frame(output_dir + "/indirect_ir/indirect_ir_" + ts + ".bin", buf_ir)) ++fail;
@@ -19012,7 +19206,7 @@ bool writeIndirectBandOutputs(
         }
     }
 
-    // --- Statistics over the (corrected) integration window -----------------
+    // --- Statistics over the integration window, as for the other fields ----
     if (write_stats && stats_steps > 0) {
         auto window_stats = [&](const std::vector<std::vector<double>>& series) {
             Statistics s;
@@ -19047,7 +19241,8 @@ bool writeIndirectBandOutputs(
         if (ok) std::cout << "[indirect-bands] Wrote indirect_solar/indirect_ir statistics.\n";
     }
 
-    // --- Patch metadata.txt components= (advisory; readers also glob dirs) ---
+    // --- Add the bands to components= in metadata.txt. Readers also find the
+    // --- band directories by listing them, so this line is advisory.
     if (write_frames) {
         const std::string meta_path = output_dir + "/metadata.txt";
         std::ifstream mi(meta_path);
@@ -19078,12 +19273,20 @@ bool writeIndirectBandOutputs(
     return ok;
 }
 
-// Write merge-friendly raw statistics into <output_dir>/statistics/_raw/.
-// Produces:
-//   <data_type>_sum.bin    : uint32 N + N float64 (per-face sum)
-//   <data_type>_count.bin  : uint32 N + N uint32  (per-face sample count)
-// Used by the chunked-run orchestrator + ptm_merge_chunks tool to combine
-// N independent chunks losslessly.
+/**
+ * @brief Write the per-face sum and sample count of one field to statistics/_raw/.
+ *
+ * <data_type>_sum.bin holds a uint32 face count and the float64 sums, and
+ * <data_type>_count.bin a uint32 face count and the uint32 counts.
+ * ptm_merge_chunks combines chunked runs from these files without loss.
+ *
+ * @param output_dir  Run output directory
+ * @param data_type   Field name used in the file names
+ * @param stats       Statistics with sum and count filled
+ * @param num_faces   Number of faces
+ * @return false if sum or count is not filled (the streamed statistics path
+ *         does not fill them) or a write fails.
+ */
 bool writeRawStatsBinary(
     const std::string& output_dir,
     const std::string& data_type,
@@ -19129,26 +19332,23 @@ bool writeRawStatsBinary(
     }
 }
 
-// Write the Schorghofer ⟨E(z)⟩ accumulator (raw form) so a chunked-run
-// merge step can sum sum_E and n_samples across chunks before solving
-// for stability depth on the merged accumulator.
-//   ice_depth_sum_E.bin     : uint32 n_layers,n_faces + n_layers*n_faces float32 (layer-major)
-//   ice_depth_n_samples.txt : single integer line
-//   depth_grid.bin          : uint32 n_layers + n_layers float64 (z values)
-// The retention criterion's parameters for this run: the configured age,
-// inventory and transport length, and the regolith density profile the thermal
-// solver used (the resolved main-scope Planet, after body defaults and
-// thermophysical overrides). The per-face H map, when there is one, is
-// planet.face_H_overrides and is passed separately.
-// The body and its regolith material, for the retention criterion. Read from
-// the configuration, never from `planet`: a generic body's Planet is seeded
-// from a placeholder body before its generic_body: block overwrites the
-// densities, so its material would be that placeholder's.
+/// Body name and regolith material, for the ice retention criterion.
 struct RetentionBody {
     std::string name;
     std::string material;          // "silicate" | "water_ice" | "" (not known)
     double grain_density = 0.0;    // kg m^-3, 0 = not known
 };
+/**
+ * @brief Body and regolith material for the ice retention criterion.
+ *
+ * Read from the configuration, not from the Planet object: a generic body's
+ * Planet starts from a placeholder body before the generic_body: block sets
+ * its densities, so its material would be the placeholder's. For a generic
+ * body the material and grain density are left unknown.
+ *
+ * @param sc  Run configuration
+ * @return The body name, its regolith material and grain density [kg m^-3].
+ */
 static RetentionBody retentionBodyOf(const ptm::SimulationConfig& sc) {
     RetentionBody b;
     if (sc.generic_body.isConfigured()) {
@@ -19165,6 +19365,21 @@ static RetentionBody retentionBodyOf(const ptm::SimulationConfig& sc) {
     return b;
 }
 
+/**
+ * @brief Parameters of the ice retention criterion for this run.
+ *
+ * The configured age, ice inventory, grain density and hop length, and the
+ * regolith density profile the thermal solver used (surface and deep density
+ * and scale height H of the resolved Planet, after body defaults and
+ * thermophysical overrides). A per-face H map is passed separately.
+ *
+ * @param isp     thermal.ice_stability settings
+ * @param planet  Resolved Planet of the run
+ * @param body    Body and regolith material from retentionBodyOf()
+ * @param err     If not null, receives the first error (unknown inventory, or
+ *                no usable grain density). Left unchanged when there is none.
+ * @return The parameters. hop_length_m = grain_hop_length_um x 1e-6 [m].
+ */
 static ice::IceRetentionParams iceRetentionParamsFor(
     const ptm::SimulationConfig::ThermalParams::IceStabilityParams& isp,
     const thermal::Planet& planet, const RetentionBody& body, std::string* err) {
@@ -19189,6 +19404,23 @@ static ice::IceRetentionParams iceRetentionParamsFor(
     return p;
 }
 
+/**
+ * @brief Write the ice-stability accumulator to statistics/_raw/ for a chunked-run merge.
+ *
+ * The merge adds sum_E and n_samples over chunks and then solves for the
+ * stability depth on the merged mean <E(z)> (Schorghofer and Taylor, 2007).
+ * Files: ice_depth_sum_E.bin (uint32 n_layers and n_faces, then float32
+ * values in layer-major order), ice_depth_n_samples.txt (one integer),
+ * ice_depth_params.txt (the criterion settings of the run), ice_column_H.bin
+ * (the per-face H map, if any) and depth_grid.bin (uint32 n_layers, then the
+ * float64 layer depths [m]).
+ *
+ * @param output_dir  Run output directory
+ * @param acc         Accumulator, ready()
+ * @param rec         Criterion settings of the run
+ * @param face_H      Per-face density scale height [m], or null
+ * @return false if the accumulator is not ready or a write fails.
+ */
 bool writeIceStabilityRaw(
     const std::string& output_dir,
     const ice::IceStabilityAccumulator& acc,
@@ -19241,26 +19473,20 @@ bool writeIceStabilityRaw(
     }
 }
 
-// Implement streamed illumination statistics export (no large allocations)
-// ---------------------------------------------------------------------------
-// Write the subsurface temperature maps.
-//
-// One file set per resolved depth, in the SAME format as the surface products
-// (uint32 face count + float32 per face), so every existing reader --
-// src/python/ptm/results.py, scripts/ptm3d_stats_to_cog.py, the GUI -- can open
-// them without a new code path. Plus statistics/depth_map_z.json, which is what
-// makes a snapped depth impossible to mistake for the requested one.
-//
-// COVERAGE IS CHECKED. A face that no solver folded in would otherwise ship as
-// the -inf/+inf sentinel or a 0/0 average, both of which render as a plausible
-// map. Refuse instead.
-// ---------------------------------------------------------------------------
-// output.map_depths_per_step: one directory per planned depth, named by the
-// same field as its statistics (temperature_z0p053m), holding one file per
-// output step in the format and numbering of temperature/: a uint32 face count
-// then float32 per face, <field>_<frame>.bin, frame = absolute step minus the
-// equilibration prefix. Refuses unless every (step, face) in the window was
-// stored by a solver path.
+/**
+ * @brief Write the per-step subsurface temperature frames (output.map_depths_per_step).
+ *
+ * One directory per planned depth, named like its statistics field (for
+ * example temperature_z0p053m), with one file per output step in the format
+ * and numbering of temperature/: <field>_<frame>.bin, a uint32 face count and
+ * then float32 per face. Frame = absolute step minus the equilibration
+ * prefix. Nothing is written unless a solver path stored every (step, face)
+ * of the window, since a hole would otherwise appear as a plausible value.
+ *
+ * @param output_dir       Run output directory
+ * @param n_output_frames  Number of output frames, for the index width and the range check
+ * @return true when written or not requested, false on a hole or an I/O error.
+ */
 static bool depthMapWriteSteps(const std::string& output_dir, int n_output_frames) {
     if (!depthMapOn() || !g_depth_map.per_step) return true;
     const std::size_t F = g_depth_map.n_faces;
@@ -19333,6 +19559,23 @@ static bool depthMapWriteSteps(const std::string& output_dir, int n_output_frame
     return true;
 }
 
+/**
+ * @brief Write the subsurface temperature statistics maps and depth_map_z.json.
+ *
+ * One file set per planned depth, in the format of the surface products
+ * (uint32 face count, then float32 per face), so the existing readers open
+ * them unchanged. statistics/depth_map_z.json records the depth each map was
+ * taken at, which can differ from the requested one, and is written last.
+ * Nothing is written unless every face was integrated once, with the
+ * expected number of samples. An uncovered face would show a sentinel or a
+ * 0/0 average, and a face counted twice blends two integrations, and both
+ * look like plausible maps.
+ *
+ * @param output_dir  Run output directory
+ * @param write_raw   Also write sum and count to statistics/_raw/, for depths
+ *                    with an average map
+ * @return true when written or not requested, false on a coverage or I/O error.
+ */
 static bool depthMapWrite(const std::string& output_dir, bool write_raw) {
     if (!depthMapOn()) return true;
     auto& acc = g_depth_map.acc;
@@ -19401,18 +19644,17 @@ static bool depthMapWrite(const std::string& output_dir, bool write_raw) {
             ok = false;
             continue;
         }
-        // The merge-friendly raw side files carry the per-face SUM and COUNT,
-        // which reconstruct the average and nothing else -- so they are only
-        // written when the average was asked for. max/min merge directly from
-        // the maps themselves (ptm_merge_chunks takes the max of the maxima).
+        // The raw files hold the per-face sum and count, which rebuild only the
+        // average, so they are written only when the average was asked for.
+        // ptm_merge_chunks merges max and min from the maps themselves.
         if (write_raw && want_avg && !writeRawStatsBinary(output_dir, e.field, st, F)) {
             std::cerr << "[depth-map] failed to write raw stats for " << e.field << "\n";
             ok = false;
         }
     }
 
-    // The z-manifest. Written last, so its presence means the maps beside it
-    // were written too.
+    // The depth manifest. Written last, so its presence means the maps beside
+    // it were written too.
     try {
         std::filesystem::create_directories(output_dir + "/statistics");
         std::ostringstream win;
@@ -19448,6 +19690,22 @@ static bool depthMapWrite(const std::string& output_dir, bool write_raw) {
     return ok;
 }
 
+/**
+ * @brief Illumination statistics read step by step from the illumination model.
+ *
+ * Computes the average, maximum and minimum over steps
+ * [start_step, start_step + steps) of direct solar, primary-reflected and
+ * primary-IR flux and of illumination = direct + reflected, without holding
+ * the full face x step arrays. sum and count are not filled, so no raw
+ * statistics can be written from this path.
+ *
+ * @param output_dir  Run output directory
+ * @param mesh        Mesh, for the face count
+ * @param model       Illumination model holding the per-step fluxes
+ * @param start_step  First step of the window
+ * @param steps       Number of steps, > 0
+ * @return false on invalid input or a write failure.
+ */
 bool exportIlluminationStatisticsStreamed(
     const std::string& output_dir,
     const std::shared_ptr<Mesh>& mesh,
@@ -19486,7 +19744,7 @@ bool exportIlluminationStatisticsStreamed(
             const double ds = model.getDirectSolarValue(f, t);
             const double rf = model.getPrimaryReflectedValue(f, t);
             const double ir = model.getPrimaryIRValue(f, t);
-            const double il = ds + rf; // definition of illumination used elsewhere
+            const double il = ds + rf; // direct + reflected, as in the other exports
 
             sum_ds += ds; sum_rf += rf; sum_ir += ir; sum_il += il;
 
@@ -19521,7 +19779,24 @@ bool exportIlluminationStatisticsStreamed(
     return ok;
 }
 
-// Function to export statistics for all data types
+/**
+ * @brief Compute and write the statistics maps of every non-empty field.
+ *
+ * Fields: illumination, direct_solar, primary_reflected, primary_ir
+ * (face-major arrays) and temperature ([face][step]). Ice-depth products are
+ * written separately by main() from the ice-stability accumulator.
+ *
+ * @param output_dir                Run output directory
+ * @param mesh                      Mesh, for the face count
+ * @param illumination_values       Illumination, face-major [W m^-2], or empty
+ * @param direct_solar_values       Direct solar flux, face-major [W m^-2], or empty
+ * @param primary_reflected_values  Reflected flux from the primary, face-major [W m^-2], or empty
+ * @param primary_ir_values         Thermal IR from the primary, face-major [W m^-2], or empty
+ * @param surface_temps             Surface temperature [face][step] [K], or empty
+ * @param time_steps                Steps per face
+ * @param write_raw                 Also write sum and count to statistics/_raw/
+ * @return false if any map or raw file failed.
+ */
 bool exportStatisticsBinary(
     const std::string& output_dir,
     const std::shared_ptr<Mesh>& mesh,
@@ -19544,7 +19819,7 @@ bool exportStatisticsBinary(
 
     bool all_success = true;
 
-    // Local helper to write per-datatype stats + optional raw side files.
+    // Statistics maps of one field, and its raw files if requested
     auto write_one = [&](const std::string& name, const Statistics& s) {
         bool ok = writeStatisticsBinary(output_dir, name, s, face_count);
         if (!ok) {
@@ -19592,11 +19867,8 @@ bool exportStatisticsBinary(
         std::cout << "  Computing temperature statistics..." << std::endl;
         write_one("temperature",
                   computeTemperatureStatistics(surface_temps, face_count, time_steps));
-        // Note: ice-depth statistics are computed separately by the main
-        // driver from the Schorghofer & Taylor (2007) IceStabilityAccumulator
-        // (only when thermal.compute_ice_stability is enabled). The legacy
-        // surface-T-only Newton solver was removed in favor of the
-        // depth-resolved time-averaged formulation.
+        // Ice-depth products come from the Schorghofer and Taylor (2007)
+        // accumulator in main(), when thermal.compute_ice_stability is on
     }
 
     if (all_success) {
@@ -19608,7 +19880,32 @@ bool exportStatisticsBinary(
     return all_success;
 }
 
-// Main export function with improved temperature handling
+/**
+ * @brief Write the binary output set: mesh, epochs, per-step frames, metadata and statistics.
+ *
+ * Writes mesh.ply, time_steps.txt, one frame per step and non-empty field in
+ * <field>/<field>_<frame>.bin (uint32 face count, then float32 per face) and
+ * metadata.txt, then the statistics maps if requested. Each frame goes to a
+ * temporary file whose size is checked before the rename, with up to six
+ * attempts. A temperature that is missing, not finite, or outside (0, 10000) K
+ * is written as 50 K without a message. Flux arrays of the wrong length only
+ * warn, and missing values are written as 0.
+ *
+ * @param output_dir                Run output directory
+ * @param mesh                      Mesh, non-empty
+ * @param illumination_values       Illumination, face-major [W m^-2], or empty
+ * @param direct_solar_values       Direct solar flux, face-major [W m^-2], or empty
+ * @param primary_reflected_values  Reflected flux from the primary, face-major [W m^-2], or empty
+ * @param primary_ir_values         Thermal IR from the primary, face-major [W m^-2], or empty
+ * @param surface_temps             Surface temperature [face][step] [K], or empty
+ * @param times                     Ephemeris times [s], at least time_steps long
+ * @param time_strings              UTC strings, at least time_steps long
+ * @param time_steps                Number of output steps, > 0
+ * @param is_custom_mesh            Recorded in metadata.txt
+ * @param compute_statistics        Also write the statistics maps (no raw files)
+ * @param skip_mesh                 Do not write mesh.ply (chunks after the first of a chunked run)
+ * @return true if every frame was written. Statistics errors only warn.
+ */
 bool exportDataAsBinary(
     const std::string& output_dir,
     const std::shared_ptr<Mesh>& mesh,
@@ -19675,9 +19972,9 @@ bool exportDataAsBinary(
          << (primary_ir_values.empty()?"":" primary_ir")
          << (surface_temps.empty()?"":" temperature") << "\n";
 
-    // Mesh PLY (binary with per-face lat/lon to satisfy downstream python).
-    // Skipped on chunked-run chunks 1+ (the orchestrator propagates the
-    // mesh from chunk 0 to the parent dir, so per-chunk copies are wasteful).
+    // Mesh with per-face latitude and longitude, for the Python readers.
+    // Chunks after the first of a chunked run skip it, since the orchestrator
+    // copies chunk 0's mesh to the parent directory.
     if (!skip_mesh) {
         if (!exportMeshToPLY(output_dir + "/mesh.ply", mesh)) {
             cerr << "[exportDataAsBinary] ERROR exporting mesh\n";
@@ -19689,6 +19986,8 @@ bool exportDataAsBinary(
         return false;
     }
 
+    // One frame, written to a temporary file, size-checked and renamed. Up to
+    // `retries` attempts, with a pause of 40 ms times the attempt number.
     struct AWriter {
         static bool write(const std::string& fn,
                           uint32_t count,
@@ -19761,7 +20060,7 @@ bool exportDataAsBinary(
             cout << "\r  Progress " << (t+1) << "/" << time_steps << std::flush;
         }
         size_t baseOffset = static_cast<size_t>(t);
-        // Fill component buffers
+        // Step t of each face-major field. Values past the end of an array are 0.
         if (!illumination_values.empty()) {
             #pragma omp parallel for schedule(static)
             for (size_t f=0; f<F; ++f) {
@@ -19794,6 +20093,7 @@ bool exportDataAsBinary(
                     static_cast<float>(primary_ir_values[idx]) : 0.0f;
             }
         }
+        // Temperatures: 50 K where the value is missing or outside (0, 10000) K
         if (!surface_temps.empty()) {
             #pragma omp parallel for schedule(static)
             for (size_t f=0; f<F; ++f) {
@@ -19806,7 +20106,7 @@ bool exportDataAsBinary(
             }
         }
 
-        // width from the run's frame count, minimum 6.
+        // Frame number width from the run's frame count, at least 6 digits
         std::string ts = ptm::frameIndexString(t, time_steps);
         bool ok=true;
         auto writeComp=[&](const char* name, const std::vector<float>& buf){
@@ -19851,9 +20151,7 @@ bool exportDataAsBinary(
         }
     }
 
-    // Only claim success when there was some. This printed unconditionally, so a run
-    // with failed timesteps announced "completed successfully" and then contradicted
-    // itself with the caller's error. Unchanged when fail_steps == 0.
+    // Report success only when every step was written
     if (fail_steps == 0) {
         std::cout << "\nBinary export completed successfully!\n";
     } else {
@@ -19877,6 +20175,7 @@ bool exportDataAsBinary(
     return fail_steps==0;
 }
 
+/// Print the program banner to stdout.
 void printBanner() {
     std::cout << "\n";
     std::cout << "    ╔═══════════════════════════════════════════════════════════════╗\n";
@@ -19892,45 +20191,49 @@ void printBanner() {
     std::cout << "\n";
 }
 
-// ============================================================================
-// Phase R (R1): `--calibrate-gpu` — measure this host's safe GPU dispatch
-// limits and write ~/.ptm3d/machine_profile.json (or $PTM_MACHINE_PROFILE).
-//
-// The measurement runs the SAME validated persistent-kernel path a production
-// solve uses (solvePersistentAllTimesteps) on a synthetic uniform workload, so
-// the timing reflects the real dispatch cost. The cost model is the FIXED one
-// ported from scripts/run_yearlong_wedge_safe.py mode calibrate:
-//   per-timestep kernel wall = kernel_ms / probe_steps   (one batch)
-//   dispatch of N timesteps   ~ N * per-timestep kernel wall
-//   max_timesteps_per_dispatch = floor(ceiling_s * 1000 / per_timestep_ms)
-// Host-side per-dispatch overhead (buffer create/upload/read) is measured as
-// (wall - kernel) around the solve call and recorded for the runner's
-// launch-time consistency check.
-//
-// Returns a process exit code (0 = profile written).
-// ============================================================================
 #ifdef PTM_GPU_OPENCL
+/**
+ * @brief Run --calibrate-gpu: measure the GPU dispatch limit and save a machine profile.
+ *
+ * Runs the production persistent kernel (solvePersistentAllTimesteps) on a
+ * synthetic uniform workload at two step counts and fits the wall time as
+ * overhead + P x per_step. The slope per_step includes host transfers, and
+ * the intercept, the host overhead per dispatch, is recorded for the runner's
+ * launch-time consistency check. The largest dispatch is
+ * max_timesteps_per_dispatch = floor(ceiling_s / per_step), clamped to
+ * safety_factor times the conservative default. The profile goes to
+ * --profile-out if given, otherwise to $PTM_MACHINE_PROFILE or
+ * ~/.ptm3d/machine_profile.json.
+ *
+ * @param argc  Argument count
+ * @param argv  Arguments. Probe settings: --batch-size, --n-layers,
+ *              --safe-ceiling-s, --dz0, --grid-ratio, --dt-output-s, --kc,
+ *              --rho, --cp0, --probe-steps-1, --probe-steps-2,
+ *              --safety-factor, --profile-out
+ * @return Process exit code: 0 when the profile is written, 2 for invalid
+ *         parameters, 5 if the profile cannot be saved, or the code of the
+ *         failed probe.
+ */
 static int runGpuCalibration(int argc, char** argv) {
-    // the probe MUST be production-representative or the ceiling is
-    // unsafe. The kernel's von-Neumann substep count (Fo<0.49) is set by the
-    // MINIMUM near-surface dz and kappa at the OUTPUT dt: a uniform 1 cm grid
-    // @250 K yields ~2 substeps/step, but production cold-PSR fine grids hit
-    // 29-200x -- so a ceiling calibrated on a coarse grid could run ~100x
-    // longer in production and WEDGE. Defaults below are lunar-cold-PSR-ish
-    // (0.5 mm first layer, geometric grid, low TI props, hourly dt). For a
-    // guaranteed-representative ceiling, prefer the automatic in-run calibration
-    // (default ON) which probes the LOADED run's own grid instead of these.
+    // The probe must resemble production or the ceiling is unsafe. The
+    // kernel's substep count (Fourier number < 0.49 for stability) is set by
+    // the smallest near-surface dz and the largest diffusivity at the output
+    // dt, so a coarse probe grid underestimates the production cost per step.
+    // The defaults describe a cold, fine-gridded lunar column (0.5 mm first
+    // layer, geometric grid, low thermal inertia, hourly dt). The automatic
+    // in-run calibration (thermal.auto_calibrate_gpu, on by default) probes
+    // the run's own grid and is the better estimate.
     int    batch_size    = 8000;
     int    n_layers      = 50;
     double ceiling_s     = gpu::dispatchTargetSeconds();  // --safe-ceiling-s overrides
     double dz0           = 5.0e-4;   // first-layer thickness [m] (fine near-surface)
     double grid_ratio    = 1.2;      // geometric growth of dz with depth
-    double dt_output_s   = 3600.0;   // OUTPUT timestep [s]
+    double dt_output_s   = 3600.0;   // Output time step [s]
     double kc_probe      = 2.0e-3;   // near-surface conductivity [W/m/K]
     double rho_probe     = 1100.0;   // density [kg/m^3]
     double cp0_probe     = 600.0;    // heat capacity [J/kg/K]
-    int    probe_steps_1 = 30;       // two-point regression (F4): small point
-    int    probe_steps_2 = 120;      //                            large point
+    int    probe_steps_1 = 30;       // two-point fit of wall time: short probe
+    int    probe_steps_2 = 120;      //                              long probe
     double safety_factor = 4.0;      // clamp: max_ts <= factor x conservative default
     std::string profile_out;         // empty => resolved default path
 
@@ -19965,16 +20268,19 @@ static int runGpuCalibration(int argc, char** argv) {
               << grid_ratio << " dt=" << dt_output_s << " s (kc=" << kc_probe
               << " rho=" << rho_probe << " cp0=" << cp0_probe << ")\n";
 
-    // Build the manual probe: synthesized geometric grid, is_run_grid=false (keeps
-    // the conservative 4x F3 clamp). No wedge budget guard on the manual path —
-    // the operator explicitly asked to probe — so keep prior behavior.
+    // Manual probe on a synthetic geometric grid. is_run_grid = false keeps the
+    // clamp of the result to safety_factor times the conservative default.
+    // The probe has no time budget, since the user asked for it.
     CalibrationProbe pr;
     pr.n_layers    = n_layers;
     pr.batch       = batch_size;
     pr.dt_output_s = dt_output_s;
     pr.kc = kc_probe; pr.rho = rho_probe; pr.cp0 = cp0_probe;
     pr.cp_eff = cp0_probe;           // constant cp (no polynomial) on the manual path
-    pr.R350 = 2.7;                   // cp_coeffs left empty
+    // The kernel reads R350 [K^-3] in k = kc (1 + R350 T^3). 2.7 is the value of
+    // chi, not R350 = chi/350^3 = 6.3e-8 K^-3, so the probe column is far more
+    // conductive than the defaults above describe.
+    pr.R350 = 2.7;                   // No cp polynomial
     pr.emissivity  = 0.95;
     pr.ceiling_s   = ceiling_s;
     pr.safety_factor = safety_factor;
@@ -20007,14 +20313,14 @@ static int runGpuCalibration(int argc, char** argv) {
 }
 #endif  // PTM_GPU_OPENCL
 
-// ---------------------------------------------------------------------------
-// Equilibration-phase indirect flux: the run record.
-// ---------------------------------------------------------------------------
-// A default that changes the deep column of every radiation-coupled run has to
-// say in the log whether it fired, where the numbers came from, and how big
-// they were. These travel together, so they are one object rather than six
-// loose locals that can drift apart. `provenance == "none"` with an empty
-// `reason` is the state before anything has decided, and is never printed.
+/**
+ * @brief Run record of the indirect flux applied during equilibration.
+ *
+ * The equilibration indirect flux changes the deep column of a
+ * radiation-coupled run, so the log states whether it was applied, where the
+ * values came from and their size. provenance "none" with an empty reason is
+ * the state before anything has been decided, and is not printed.
+ */
 struct EqIndirectRecord {
     std::string provenance = "none";  // "internal pass" | "file: <path>" | "none"
     std::string reason;               // why nothing was applied, when nothing was
@@ -20023,10 +20329,10 @@ struct EqIndirectRecord {
     double max_Wm2    = 0.0;
     size_t n_nonzero  = 0;
 
-    // Census of a per-face <q_ind> vector. Median as well as mean because the
-    // distribution is strongly skewed -- a handful of crater floors carry most
-    // of the flux, so the mean alone reads as "negligible" for a correction
-    // that is tens of kelvin on the faces that matter.
+    // Mean, median, maximum and nonzero count of a per-face <q_ind> [W m^-2].
+    // The median is reported with the mean because the distribution is skewed:
+    // a few crater floors carry most of the flux, and the mean alone hides a
+    // correction that matters on those faces.
     void census(const std::vector<double>& q) {
         std::vector<double> sorted = q;
         std::sort(sorted.begin(), sorted.end());
@@ -20044,27 +20350,24 @@ struct EqIndirectRecord {
 };
 
 int main(int argc, char** argv) {
-    // Line-buffer stdout so progress prints reach disk before a kernel hang
-    // can swallow them. The macOS+AMD OpenCL driver has wedged the box hard
-    // enough during multi-hour rad-coupling runs that the unified log
-    // captures nothing pre-reboot — line-buffering at least keeps the
-    // user-visible run log fresh up to the moment of the hang.
+    // Line-buffer stdout, so the run log is current up to the moment of a GPU
+    // driver hang that takes the machine down
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
 
     printBanner();
 
     // ========================================================================
-    // PHASE 1: Check for config file and template generation BEFORE anything else
+    // PHASE 1: Mode flags, read before anything else
     // ========================================================================
     std::string config_file = "";
     bool has_config_file = false;
-    // --validate-config: parse and check, then exit before any simulation work.
-    // Exists so a caller (the GUI's "Check configuration") can report the
-    // ENGINE's own refusal text instead of maintaining a second, weaker copy of
-    // the rules that then disagrees with it.
+    // --validate-config: parse and check, then exit before any simulation
+    // work. The GUI's configuration check uses it, so it reports the engine's
+    // own messages rather than a second copy of the rules.
     bool validate_only = false;
 
-    // Quick scan for --config and --generate-template flags
+    // --config, --validate-config, and the flags that act and exit at once
+    // (--generate-template, --help, --list-gpu-devices, --calibrate-gpu)
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
         if (arg == "--config" && i + 1 < argc) {
@@ -20073,7 +20376,6 @@ int main(int argc, char** argv) {
         } else if (arg == "--validate-config") {
             validate_only = true;
         } else if (arg == "--generate-template") {
-            // Handle template generation and exit
             std::string template_file = "ptm_config_template.yaml";
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 template_file = argv[i + 1];
@@ -20104,8 +20406,8 @@ int main(int argc, char** argv) {
 #endif
             return 0;
         } else if (arg == "--calibrate-gpu") {
-            // Phase R (R1): measure this host's safe GPU dispatch limits and
-            // write ~/.ptm3d/machine_profile.json (or $PTM_MACHINE_PROFILE).
+            // Measure the GPU dispatch limit of this machine and write
+            // ~/.ptm3d/machine_profile.json (or $PTM_MACHINE_PROFILE)
 #ifdef PTM_GPU_OPENCL
             return runGpuCalibration(argc, argv);
 #else
@@ -20117,8 +20419,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    // --validate-config with nothing to validate would otherwise "pass" the
-    // built-in defaults and report success about a file it never opened.
+    // --validate-config needs a file. Without one it would accept the built-in
+    // defaults and report success about a file it never read.
     if (validate_only && !has_config_file) {
         std::cerr << "FATAL: --validate-config needs --config FILE. There is "
                      "nothing to validate otherwise, and reporting the built-in "
@@ -20132,12 +20434,11 @@ int main(int argc, char** argv) {
     // ========================================================================
     ptm::SimulationConfig sim_config;  // Starts with default values
 
-    // apply the config's `engine_env:` block BEFORE anything reads the
-    // environment. This must precede loadFromYAML (which reads PTM_DATA_ROOT)
-    // and every solver/illumination construction (which latch their gates on
-    // first call). The process environment wins on a conflict, and every
-    // variable is echoed with its disposition -- see
-    // ConfigParser::applyEngineEnv.
+    // Apply the config's engine_env: block before anything reads the
+    // environment: loadFromYAML reads PTM_DATA_ROOT, and solver and
+    // illumination settings read from the environment are fixed at first use.
+    // The process environment wins on a conflict, and each variable is printed
+    // with what was done with it (ConfigParser::applyEngineEnv).
     if (has_config_file) {
         ptm::ConfigParser::applyEngineEnv(config_file);
     }
@@ -20149,16 +20450,10 @@ int main(int argc, char** argv) {
             sim_config = parser.loadFromYAML(config_file);
             std::cout << "✓ Configuration loaded from: " << config_file << std::endl;
         } catch (const std::exception& e) {
-            // this used to warn and CONTINUE. `sim_config` is still at
-            // its constructor defaults here, so continuing ran the whole
-            // simulation on built-in defaults -- default body, mesh, timesteps,
-            // thermophysical properties and output directory -- and exited 0.
-            // Demonstrated 2026-08-04: a config whose only defect was one
-            // rejected enum value produced a complete 12-step Moon icosphere
-            // run, wrote statistics to the DEFAULT output/ directory rather
-            // than the config's, and returned 0, so no wrapper or orchestrator
-            // could detect it. Defaults exist for the NO-CONFIG case; an
-            // operator who passed --config asked for that file specifically.
+            // Fatal. sim_config still holds the built-in defaults here, and a
+            // run on them would replace the body, mesh, time steps, properties
+            // and output directory the user configured. Defaults are for runs
+            // with no configuration file.
             std::cerr << "FATAL: failed to load config file '" << config_file
                       << "': " << e.what() << "\n"
                       << "  Refusing to run. Continuing on built-in defaults would "
@@ -20169,16 +20464,10 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Validate the conductivity-law selector HERE, before anything else runs.
-    // An unrecognized law must never be silently substituted with Hayne -- that
-    // would attribute an entire campaign to the wrong physics.
-    //
-    // Historically this could not be done by throwing from the parser: the catch
-    // above downgraded any parse exception to a warning and then ran the whole
-    // simulation on built-in defaults with exit code 0. That malformed-config defect
-    // is fixed in this same release, so a throw would now be fatal -- but this
-    // check stays, because it names the offending value and the valid set
-    // instead of emitting a generic "failed to load config file".
+    // An unknown thermophysical.conductivity_model is fatal, so a run cannot
+    // fall back to the Hayne et al. (2017) law without the user knowing. The
+    // check is here rather than in the parser so the message names the value
+    // and the valid set.
     {
         thermal::ConductivityModel cm_probe;
         if (!thermal::parseConductivityModel(
@@ -20190,28 +20479,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    // simulation.body must name a body this engine implements, unless the
-    // config also carries a `generic_body:` block that supplies the properties
-    // itself (the unknown-body fallback).
-    //
-    // WHAT THIS REPLACES. `PlanetaryData::getPropertiesByName` resolves any
-    // unrecognized name to EUROPA. So `body: Mars` used to run to COMPLETION
-    // with exit 0 -- Europa's 1560.8 km radius, Europa's europa.tm metakernel,
-    // a "Synodic day 3.55 Earth days" banner, `Default albedo 0.5`, and
-    // average AND maximum total flux of 0.000000000 W/m^2 on every face,
-    // writing sixteen statistics binaries and an all-NaN effective_albedo.bin.
-    // Measured 2026-08-26 on four arms (Mars, Ceres, Titan, Enceladus). The
-    // only warning was one `Note:` line on stderr, which no wrapper reads and
-    // which a scrolling log buries. A body name is not a knob with a
-    // forgiving default: it selects the ephemeris, the radius, the rotation
-    // period and the whole thermophysical parameter set at once.
-    //
-    // The generic-body exemption is not a loophole, it is the supported route:
-    // `examples/quickstart_asteroid_bennu.yaml` names
-    // `101955 Bennu (1999 RQ36)` and supplies every property under
-    // `generic_body:`. isConfigured() is the same predicate the generic-body
-    // construction below uses, so the two cannot disagree about which runs
-    // take that path.
+    // simulation.body must name a body this engine implements, unless a
+    // generic_body: block supplies the properties (as in
+    // examples/quickstart_asteroid_bennu.yaml). PlanetaryData::getPropertiesByName
+    // maps an unknown name to Europa, and the body selects the ephemeris,
+    // radius, rotation period and thermophysical properties together, so an
+    // unknown name is fatal. isConfigured() is the test the generic-body
+    // construction below uses, so the two agree on which runs take that path.
     if (!sim_config.generic_body.isConfigured()) {
         std::string canonical_body;
         if (!thermal::isImplementedBody(sim_config.time.body, &canonical_body)) {
@@ -20244,10 +20518,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Ice retention needs a regolith of rock grains and their density. Decided
-    // from the body here, before any kernel or mesh is loaded: refused for an
-    // ice regolith (Europa), and for a generic body until the grain density is
-    // stated. The legacy flux criterion is not affected.
+    // The ice retention criterion needs a regolith of rock grains and their
+    // density. Checked from the body before any kernel or mesh is loaded: it
+    // is fatal for an ice regolith (Europa), and for a generic body unless
+    // thermal.ice_stability.grain_density_kgm3 is given. The flux criterion
+    // is not affected.
     if (sim_config.thermal.compute_ice_stability &&
         sim_config.thermal.ice_stability.criterion == "retention") {
         const RetentionBody rb = retentionBodyOf(sim_config);
@@ -20265,11 +20540,10 @@ int main(int argc, char** argv) {
                   << rho_g << " kg m^-3 (" << src << ")" << std::endl;
     }
 
-    // Phase R (R4): mid-run checkpoint cadence. The config key exists so the
-    // knob is first-class, but true per-output-step full-mesh checkpointing is
-    // architecturally incompatible with the batch-outer/time-inner GPU
-    // persistent solver (see config_parser.h + the July 2026 portability audit (docs/PORTABILITY-AUDIT.md in the archived repository)).
-    // Fail loud rather than silently no-op if a user sets it.
+    // thermal.checkpoint_every_output_steps is accepted but not implemented.
+    // The GPU persistent solver loops over face batches outside and time
+    // inside, so no moment holds every face at the same output step. A
+    // nonzero value prints a warning and is otherwise ignored.
     if (sim_config.thermal.checkpoint_every_output_steps > 0) {
         std::cerr << "[Phase R/R4] WARNING: thermal.checkpoint_every_output_steps="
                   << sim_config.thermal.checkpoint_every_output_steps
@@ -20283,9 +20557,9 @@ int main(int argc, char** argv) {
     }
 
     // ========================================================================
-    // PHASE 3: Map config to local variables (PRESERVED: All original variables)
+    // PHASE 3: Copy the configuration into local variables
     // ========================================================================
-    // These maintain the exact same variable names and types as the original code
+    // The command-line options in PHASE 4 override these locals.
 
     // Simulation parameters (from config or defaults)
     std::string start_time = sim_config.time.start_time;
@@ -20294,10 +20568,10 @@ int main(int argc, char** argv) {
     int mesh_resolution = sim_config.mesh.resolution;
     int time_steps = sim_config.time.timesteps;
     std::string output_dir = sim_config.output.directory;
-    // Wire heartbeat to the output dir so post-mortem readers can see the
-    // last in-flight phase after a kernel hang / forced reboot.
-    // Skipped under --validate-config: checking a config must not overwrite the
-    // heartbeat of a completed run whose output directory this config names.
+    // The heartbeat file in the output directory records the last phase
+    // reached, for diagnosis after a hang or forced reboot. Not written under
+    // --validate-config, which must not overwrite the heartbeat of a finished
+    // run in the same directory.
     if (!validate_only) {
         setHeartbeatDir(output_dir);
         writeHeartbeat("startup output_dir=" + output_dir);
@@ -20327,46 +20601,37 @@ int main(int argc, char** argv) {
     bool enable_shadow_flux = sim_config.thermal.enable_shadow_flux;
     double crater_diameter_depth_ratio = sim_config.thermal.crater_dd_ratio;
     
-    // Create the thermal config instance (used for non-mesh thermal runs)
-    // Note: thermal_debug settings are applied later after CLI parsing
+    // Property bag for run options (GPU and SIMD switches, albedo maps, body
+    // name). It is not the thermal configuration of the mesh solvers, which is
+    // thermal_config below.
     thermal::Config config;
 
-    // The run's REAL thermal configuration -- the one built from the YAML /
-    // CLI (thermal_m/n/b, chi, conductivity_model, spin-up seed, ...) and
-    // handed to every mesh solver. Declared HERE, at main() scope, rather than
-    // inside `if (run_thermal_mesh)` where it is populated, because the
-    // per-location depth export runs after that block closes and used to be
-    // handed `config` above instead -- a default-constructed thermal::Config.
-    // Every depth CSV therefore ignored thermal_m/n/b, chi, conductivity_model,
-    // NYEARSEQ and the seed settings while the mesh-wide field honored them:
-    // measured 2026-08-13/17, the CSVs are byte-identical across thermal_b =
-    // 9..40 and across Hayne2017 vs Martinez2021 while statistics/
-    // temperature_min.bin from the same runs differs every time. The bottom
-    // node sat at the default b = 15 (~50 cm on the Moon) no matter what the
-    // config asked for.
-    //
-    // `thermal_config_populated` is the honest half of the fix: with
-    // run_thermal_mesh false nothing fills this object, and a depth column
-    // solved against an empty one would be the same silent substitution in a
-    // new place. The export refuses instead.
+    // The run's thermal configuration (grid m, n, b, chi, conductivity law,
+    // spin-up seed and the rest) handed to every mesh solver. It is filled
+    // inside the run_thermal_mesh block but declared here, because the
+    // per-location depth export after that block must use the same settings
+    // as the mesh-wide field. thermal_config_populated stays false when
+    // nothing filled it, and the depth export then stops with an error rather
+    // than solve against default settings.
     thermal::Config thermal_config;
     bool thermal_config_populated = false;
 
     bool compute_statistics = sim_config.thermal.compute_statistics;
 
-    // Schorghofer & Taylor (2007) ice-stability accumulator. Persists from
-    // the thermal solve through the statistics-export phase. Empty / unused
-    // unless sim_config.thermal.compute_ice_stability is true.
+    // Schorghofer and Taylor (2007) ice-stability accumulator. Kept from the
+    // thermal solve to the statistics export. Unused unless
+    // thermal.compute_ice_stability is true.
     ice::IceStabilityAccumulator ice_stability_accum;
-    // Faces whose ice-stability sums were last REPLACED by a radiation-coupling
-    // re-thermal (PTM-629), for the run's provenance. Empty when none was.
+    // Faces whose ice-stability sums were last replaced by a re-run of the
+    // thermal solve in the radiation coupling, recorded in the run's
+    // provenance. Empty when there was none.
     std::vector<uint8_t> ice_rethermal_faces;
-    // Set when ice stability was requested and no ice_depth.bin was written;
-    // main() then exits NON-ZERO after the rest of the export (PTM-405), so a
-    // campaign cannot bank the missing product as a success.
+    // Set when ice stability was requested and no ice_depth.bin was written.
+    // main() then exits with a nonzero code after the rest of the export, so
+    // the missing product is not taken for a success.
     bool ice_product_unmet = false;
-    // Set when the per-site series (output.series_output / --series-output) was
-    // requested and could not be written; main() then exits 1 (PTM-896).
+    // Set when the per-location series (output.series_output, --series-output)
+    // was requested and could not be written. main() then exits with code 1.
     bool location_series_unmet = false;
 
     // Mesh input options
@@ -20384,14 +20649,15 @@ int main(int argc, char** argv) {
     // Thermal multiprocessing parameters
     int thermal_threads = sim_config.thermal.threads;
 
-    // Command-line parameter for equilibration orbits (fractional allowed)
+    // Spin-up length in diurnal cycles. The configuration accepts a fraction,
+    // but --equilibration-orbits is read as an integer (std::stoi).
     double equilibration_orbits = sim_config.thermal.equilibration_orbits;
 
-    // Optional: separate (coarser) cadence for the equilibration period.
-    // Priority order:
-    //   1. equilibration_steps_per_day > 0  => explicit override
-    //   2. equilibration_samples_per_diurnal_cycle > 0 => auto-compute from body's synodic day
-    //   3. otherwise => legacy (match output cadence)
+    // Cadence of the equilibration period, which may be coarser than the
+    // output cadence. equilibration_steps_per_day > 0 sets it directly.
+    // Otherwise equilibration_samples_per_diurnal_cycle > 0 sets the samples
+    // per synodic day of the body, and if neither is set the output cadence
+    // is used.
     double eq_steps_per_day_cli = sim_config.thermal.equilibration_steps_per_day;
     double eq_samples_per_diurnal_cli = sim_config.thermal.equilibration_samples_per_diurnal_cycle;
 
@@ -20415,21 +20681,20 @@ int main(int argc, char** argv) {
     std::string albedo_maps_directory = sim_config.illumination.albedo_maps_directory;
     bool use_albedo_map = sim_config.illumination.use_albedo_map;
 
-    // Scalar physical-property overrides taken straight from argv. `--albedo`
-    // and `--constant-thermal-inertia` land directly on their config keys in
-    // the argv loop; `--thermal-inertia` cannot, because resolving it needs the
-    // finished Planet's rhos / cp / ks / kd. It is parked here and resolved in
-    // PHASE 4b' below, before anything reads the override keys.
+    // --albedo and --constant-thermal-inertia set their configuration keys in
+    // the argument loop. --thermal-inertia needs the resolved Planet's rhos,
+    // cp, ks and kd, so it is kept here and applied in PHASE 4b', before
+    // anything reads the override keys. -1 = not given.
     double cli_thermal_inertia = -1.0;
 
     // VTK files
     std::string thermal_vtk_file = sim_config.output.thermal_vtk_file;
     std::string complete_vtk_file = sim_config.output.complete_vtk_file;
 
-    // New command line option
     bool export_basic_mesh = sim_config.mesh.export_basic;
 
-    // Planet (default to Europa, but can be overridden)
+    // Planet of the configured body (simulation.body, Europa by default).
+    // --body replaces it in the argument loop below.
     thermal::Planet planet(sim_config.time.body);
 
     // Geothermal heat flow override (from config or command line)
@@ -20440,18 +20705,17 @@ int main(int argc, char** argv) {
     // Location data file argument
     std::string location_data_arg = sim_config.output.location_data;
 
-    // Radiation exchange configuration (defaults, overridden by YAML then CLI)
+    // Radiation exchange settings. Every value initialized here is overwritten
+    // from sim_config.radiation below (the defaults are in config_parser.h),
+    // except rad_max_neighbors_override and rad_force_hmatrix, which only the
+    // command line sets. The command line overrides the configuration.
     bool enable_radiation_exchange = false;
     bool rad_use_hmatrix = false;
     bool rad_use_gpu = false;
     bool rad_verbose = false;
     std::string rad_view_factor_file = "";
-    // Dead initializer: overwritten unconditionally from
-    // sim_config.radiation.max_coupling_iterations below, whose own default is
-    // config_parser.h's 16. Kept in step with it so a reader is not told two
-    // different numbers.
     int rad_max_coupling_iter = 16;
-    double rad_coupling_temp_tol = 2.0;     // Temperature convergence threshold [K]
+    double rad_coupling_temp_tol = 2.0;     // Coupling threshold [K], configured default 0.5
     double rad_coupling_flux_tol = 0.1;     // Flux change threshold [W/m2] (legacy mode only)
     double rad_coupling_face_frac = 0.01;   // Face fraction still changing to stop
     std::string rad_coupling_select_mode = "physics";  // "physics" (default) or "legacy"
@@ -20461,12 +20725,12 @@ int main(int argc, char** argv) {
     double rad_coupling_select_dt = 0.0;    // Absolute predicted-ΔT selection threshold [K]
     // "all" (default) | "shadow". Radiation-exchange face set. See config_parser.h.
     std::string rad_exchange_selection = "all";
-    double rad_min_shadow_fraction = 0.3;   // "shadow" mode only (now plumbed)
+    double rad_min_shadow_fraction = 0.3;   // "shadow" mode only
 
-    // ACA (Adaptive Cross Approximation) configuration for H-matrix
-    bool rad_use_aca = true;                // Use ACA by default (much faster than SVD)
+    // Low-rank compression of H-matrix blocks (Adaptive Cross Approximation)
+    bool rad_use_aca = true;                // ACA rather than SVD for the low-rank blocks
     double rad_aca_tolerance = 1e-3;        // ACA relative tolerance
-    int rad_aca_max_rank = 50;              // Maximum rank before falling back to sparse
+    int rad_aca_max_rank = 50;              // Largest rank of an ACA block
     int rad_hmatrix_threads = 0;            // 0 = auto, >0 = manual thread limit
 
     // Adaptive neighbor selection for sparse view factors
@@ -20476,28 +20740,30 @@ int main(int argc, char** argv) {
     int rad_min_neighbors = 20;                  // Minimum neighbors per face
     int rad_max_neighbors_override = -1;         // -1 = use adaptive, >0 = fixed override
     bool rad_use_cluster_cull = true;            // Conservative octree cluster-pair cull before ranking
-    int rad_nearfield_quadrature_order = 3;      // M2 symmetric double-area quadrature order (sparse builder)
+    int rad_nearfield_quadrature_order = 3;      // Near-pair double-area quadrature order (sparse builder)
     double rad_nearfield_window_factor = 4.0;    // near/far switch, both in-engine builders
-    bool rad_force_hmatrix = false;              // Bypass historical H-matrix auto-disable (vestigial)
+    // --rad-force-hmatrix sets this and rad_use_hmatrix. The value is passed on
+    // as force_hmatrix, which the radiation code does not read.
+    bool rad_force_hmatrix = false;              // Set by --rad-force-hmatrix
     bool rad_use_monte_carlo_vf = false;         // Monte Carlo ray-gather view factors
     int  rad_mc_rays_per_face = 100000;          // Rays per source face for MC method
 
-    // Anisotropic (roughness-beamed) thermal emission (Smith 1967).
-    // rad_beaming is the switch, rad_rms_slope_deg the knob; when the switch is
-    // off the knob is forced to 0 below, so every downstream `> 0` test is a test
-    // of BOTH and no code path can honor one without the other.
+    // Anisotropic thermal emission from a rough surface (Smith, 1967).
+    // rad_beaming turns it on and rad_rms_slope_deg sets the roughness. With
+    // beaming off the slope is set to 0 below, so a downstream test of
+    // slope > 0 also tests the switch.
     bool rad_beaming = false;                    // radiation.beaming
     double rad_rms_slope_deg = 0.0;              // RMS micro-slope [deg]
     double rad_beam_vf_threshold = 1e-7;         // Min renormalized VF to keep a beam pair
-    double rad_radiance_prune_eps = 0.0;         // Radiance-prune eps [W/m^2] (assembly-time; 0 = off)
+    double rad_radiance_prune_eps = 0.0;         // Radiance-prune eps [W m^-2] at assembly, 0 = off
 
-    // Multi-GPU radiosity dispatch (mirrors thermal pool semantics).
-    int rad_gpu_devices = 1;                     // 1 = legacy single-GPU; >1 = pool
+    // Multi-GPU radiosity dispatch, with the device options of the thermal pool
+    int rad_gpu_devices = 1;                     // 1 = single GPU, >1 = pool, 0 = all
     std::vector<int> rad_gpu_device_ids;         // Explicit indices (overrides rad_gpu_devices)
-    int rad_gpu_batch_size = 0;                  // 0 = auto (host-RAM sized; radiation::planPoolBatchSize)
-    int rad_gpu_inter_batch_pause_ms = 0;        // Watchdog mitigation
+    int rad_gpu_batch_size = 0;                  // Steps per dispatch, 0 = auto (planPoolBatchSize)
+    int rad_gpu_inter_batch_pause_ms = 0;        // Pause between batches [ms] (driver watchdog)
 
-    // Apply radiation settings from YAML config (before CLI override)
+    // Radiation settings from the configuration file
     enable_radiation_exchange = sim_config.radiation.enabled;
     rad_use_hmatrix = sim_config.radiation.use_hmatrix;
     rad_use_gpu = sim_config.radiation.use_gpu;
@@ -20561,9 +20827,8 @@ int main(int argc, char** argv) {
     rad_mc_rays_per_face = sim_config.radiation.mc_rays_per_face;
     rad_beaming = sim_config.radiation.beaming;
     rad_rms_slope_deg = sim_config.radiation.rms_slope_deg;
-    // The switch needs the knob. Refusing here is the point: a config that asks
-    // for beaming and supplies no roughness would otherwise run Lambertian and
-    // report nothing, and its author would read the output as a beaming result.
+    // Beaming without a slope is fatal. The run would otherwise be Lambertian
+    // and could be read as a beaming result.
     if (rad_beaming && !(rad_rms_slope_deg > 0.0)) {
         std::cerr << "[config] FATAL: radiation.beaming = true requires "
                      "radiation.rms_slope_deg > 0 (got " << rad_rms_slope_deg << ").\n"
@@ -20577,8 +20842,8 @@ int main(int argc, char** argv) {
                   << std::endl;
         return 1;
     }
-    // Switch off => knob forced inert, so nothing downstream can act on a
-    // leftover slope. Announced, never silent.
+    // Beaming off: a configured slope is set to 0, with a message, so nothing
+    // downstream acts on it
     if (!rad_beaming && rad_rms_slope_deg > 0.0) {
         std::cout << "[config] radiation.beaming = false: radiation.rms_slope_deg = "
                   << rad_rms_slope_deg << " deg is INERT this run (Lambertian emission)."
@@ -20587,7 +20852,7 @@ int main(int argc, char** argv) {
     }
     rad_beam_vf_threshold = sim_config.radiation.beam_vf_threshold;
     rad_radiance_prune_eps = sim_config.radiation.radiance_prune_eps;
-    // Multi-GPU radiosity (only consulted if rad_use_gpu == true).
+    // Multi-GPU radiosity, read only when rad_use_gpu is true
     rad_gpu_devices = sim_config.radiation.gpu_devices;
     rad_gpu_device_ids = sim_config.radiation.gpu_device_ids;
     rad_gpu_batch_size = sim_config.radiation.gpu_batch_size;
@@ -20598,10 +20863,10 @@ int main(int argc, char** argv) {
         if (rad_use_hmatrix) {
             std::cout << "  H-matrix compression: enabled" << std::endl;
         }
-        // Radiance-weighted VF pruning is applied at VF ASSEMBLY, not in the sim;
-        // we only surface the effective epsilon for provenance. An env override
-        // (PTM_RADIANCE_PRUNE_EPS) wins over the config at assembly time, so if it
-        // is set AND differs, report that it overrides -- never silently.
+        // Radiance-weighted view-factor pruning acts when the view factors are
+        // assembled, not here. The effective epsilon is printed for the record.
+        // PTM_RADIANCE_PRUNE_EPS wins over the configuration at assembly, and
+        // a message is printed when the two differ.
         {
             const char* eps_env = std::getenv("PTM_RADIANCE_PRUNE_EPS");
             double eps_cfg = rad_radiance_prune_eps;
@@ -20622,8 +20887,7 @@ int main(int argc, char** argv) {
     }
 
     // ========================================================================
-    // PHASE 4: Command-line argument parsing (PRESERVED: Exact original logic)
-    // Command-line arguments OVERRIDE config file values
+    // PHASE 4: Command-line arguments, which override the configuration file
     // ========================================================================
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -20634,8 +20898,7 @@ int main(int argc, char** argv) {
             continue;
         }
         
-        // Skip --validate-config (a mode flag, consumed in PHASE 1; it takes no
-        // argument and must not be mistaken for a parameter override).
+        // --validate-config is a mode flag, read in PHASE 1. It takes no value.
         if (arg == "--validate-config") {
             continue;
         }
@@ -20649,7 +20912,7 @@ int main(int argc, char** argv) {
             continue;
         }
         
-        // ===== ALL ORIGINAL COMMAND-LINE ARGUMENTS BELOW THIS LINE =====
+        // ===== Parameter overrides =====
         
         if (arg == "--start" && i + 1 < argc) {
             start_time = argv[++i];
@@ -20668,7 +20931,6 @@ int main(int argc, char** argv) {
             std::cout << "Including primary IR data in VTK files" << std::endl;
         } else if (arg == "--vtk-mode" && i + 1 < argc) {
             vtk_output_mode = argv[++i];
-            // Validate the mode
             if (vtk_output_mode != "both" && vtk_output_mode != "thermal" && vtk_output_mode != "complete") {
                 std::cerr << "Error: vtk-mode must be 'both', 'thermal', or 'complete'" << std::endl;
                 showUsage(argv[0]);
@@ -20708,10 +20970,9 @@ int main(int argc, char** argv) {
         } else if (arg == "--no-primary-reflection") {
             include_primary_reflection = false;
         } else if (arg == "--primary-phase-function" && i + 1 < argc) {
-            // Overrides illumination.primary_phase_function without editing the config.
-            // `--primary-phase-function lambert` reproduces every run made before Earth's
-            // measured phase curve became the Earth default, byte-for-byte (the validation
-            // cases use it to compare across that change with their configs untouched).
+            // Overrides illumination.primary_phase_function. lambert gives the
+            // Lambertian primary that runs used before the empirical Earth phase
+            // curve became the default for Earth.
             const std::string v = argv[++i];
             if (!ptm::IlluminationModel::isKnownPrimaryPhaseFunction(v)) {
                 std::cerr << "FATAL: --primary-phase-function must be auto | lambert | "
@@ -20738,16 +20999,15 @@ int main(int argc, char** argv) {
         } else if (arg == "--thermal-threads" && i + 1 < argc) {
             thermal_threads = std::stoi(argv[++i]);
         } else if (arg == "--use-simd-batch") {
-            // The SIMD batch solver is now on by default; this flag is kept
-            // as a no-op for backwards-compatible scripts. Use --no-simd-batch
-            // to force the legacy scalar Model::run path.
+            // The SIMD batch solver is the default, so this flag changes
+            // nothing. --no-simd-batch selects the scalar Model::run path.
             config.setProperty("use_simd_batch", true);
         } else if (arg == "--no-simd-batch") {
             config.setProperty("use_simd_batch", false);
             std::cout << "SIMD batch solver disabled; using legacy Model::run scalar path" << std::endl;
         } else if (arg == "--seed-indirect" && i + 1 < argc) {
-            // Indirect-aware spin-up seed. `--seed-indirect off` reproduces every run made before the
-            // default changed, byte-for-byte (the validation legacy arm uses it).
+            // Indirect flux in the spin-up seed (thermal.seed_indirect).
+            // off reproduces runs made before indirect flux entered the seed.
             const std::string v = argv[++i];
             if (v != "off" && v != "series" && v != "mean") {
                 std::cerr << "FATAL: --seed-indirect must be off | series | mean; got '"
@@ -20758,9 +21018,10 @@ int main(int argc, char** argv) {
             sim_config.thermal.seed_indirect_source = "cli";
             std::cout << "[eq-seed] --seed-indirect " << v << std::endl;
         } else if (arg == "--seed-window" && i + 1 < argc) {
-            // Spin-up seed forcing window. `--seed-window legacy` reproduces every run made
-            // before 2026-11-03 byte-for-byte; auto (default) is legacy except where the
-            // legacy seed is inert; eq_span seeds from the eq forcing on every solve.
+            // Forcing window of the spin-up seed (thermal.seed_window). legacy
+            // keeps the earlier window. auto (default) uses it except on runs
+            // where the series seed is inert, which use eq_span. eq_span seeds
+            // from the equilibration forcing on every solve.
             const std::string v = argv[++i];
             if (v != "auto" && v != "eq_span" && v != "legacy") {
                 std::cerr << "FATAL: --seed-window must be auto | eq_span | legacy; got '" << v << "'"
@@ -20884,7 +21145,7 @@ int main(int argc, char** argv) {
             thermal_inertia_map_file = argv[++i];
             continue;
         } else if (arg == "--thermal-inertia" && i + 1 < argc) {
-            // Resolved in PHASE 4b' -- it needs the finished Planet.
+            // Applied in PHASE 4b', which needs the resolved Planet
             if (!parseCliDouble(arg, argv[++i], cli_thermal_inertia)) return 1;
             if (!(cli_thermal_inertia > 0.0)) {
                 std::cerr << "FATAL: --thermal-inertia must be > 0 (got "
@@ -20913,10 +21174,9 @@ int main(int argc, char** argv) {
                           << std::endl;
                 return 1;
             }
-            // Same key the YAML `thermophysical.albedo_override` sets, so the
-            // flag inherits the built-in-body property override solver forwarding, the albedo-map
-            // out-ranking warning and the rule-7 tripwire unchanged. CLI beats
-            // config, per the documented precedence -- say so when it does.
+            // Sets thermophysical.albedo_override, so the flag behaves as the
+            // configuration key, including the warning when an albedo map takes
+            // precedence. A message is printed when it replaces a configured value.
             double prior = sim_config.thermophysical.albedo_override;
             if (prior >= 0.0 && prior != v) {
                 std::cout << "[cli] --albedo " << v
@@ -20938,10 +21198,10 @@ int main(int argc, char** argv) {
                 std::string body_name = argv[++i];
                 std::transform(body_name.begin(), body_name.end(), body_name.begin(), ::toupper);
                 
-                // Set the planetary body in config for thermal properties
+                // An unknown name falls back to Europa with a warning only. The
+                // implemented-body check above tests simulation.body, not this flag.
                 thermal::PlanetaryBody body_enum = thermal::PlanetaryBody::EUROPA; // Default
                 
-                // Map string to enum
                 if (body_name == "MOON") body_enum = thermal::PlanetaryBody::MOON;
                 else if (body_name == "MERCURY") body_enum = thermal::PlanetaryBody::MERCURY;
                 else if (body_name == "EUROPA") body_enum = thermal::PlanetaryBody::EUROPA;
@@ -20954,10 +21214,10 @@ int main(int argc, char** argv) {
                             << "'. Using Europa as default." << std::endl;
                 }
                 
-                // Update both thermal model planet and illumination model settings
+                // Replaces the Planet and sets the body of the illumination model.
+                // sim_config.time.body is not changed.
                 planet = thermal::Planet(body_enum);
                 
-                // Create illumination model instance if not created yet
                 if (!illumination_model) {
                     illumination_model = std::make_shared<ptm::IlluminationModel>();
                 }
@@ -21171,9 +21431,9 @@ int main(int argc, char** argv) {
             showUsage(argv[0]);
             return 0;
         } else {
-            // An argument no branch above recognizes. It used to be dropped in
-            // silence (rc 0, no message), so a mistyped flag ran the default
-            // model and looked successful. Warn, name the token, and keep going.
+            // Unrecognized argument: warn, name it, count it for
+            // --validate-config, and continue. A mistyped flag would otherwise
+            // run the default model unnoticed.
             ++g_unknown_cli_args;
             std::cerr << "[cli] WARNING: unrecognized command-line argument '" << arg
                       << "' was IGNORED"
@@ -21185,12 +21445,11 @@ int main(int argc, char** argv) {
     }
 
     // ----------------------------------------------------------------------
-    // Chunk-independent coupling-mode resolution, AT CONFIG TIME.
+    // Radiation coupling mode (docs/radiation-exchange.md, section 7.3).
     //
-    // Resolved and validated here — before the illumination pass — so a typo in
-    // the mode costs nothing instead of surfacing after minutes to hours of ray
-    // tracing (the failure shape of the *other* early GPU refusal). The env override lets a
-    // published run be reproduced without editing its config.
+    // Checked here, before the illumination pass, so an invalid value stops
+    // the run at once rather than after hours of ray tracing.
+    // PTM_COUPLING_MODE overrides the configured mode.
     // ----------------------------------------------------------------------
     {
         if (const char* e = std::getenv("PTM_COUPLING_MODE")) {
@@ -21217,20 +21476,18 @@ int main(int argc, char** argv) {
                       << rad_coupling_select_dt << " K must be >= 0." << std::endl;
             return 1;
         }
-        // Same reasoning, same place: parse the three radiation gate variables
-        // NOW so an unrecognized spelling costs nothing, instead of aborting
-        // after minutes to hours of ray tracing. envTristateFlag() exits on a
-        // value it cannot classify; calling it here just moves that to t=0.
-        // (Each is a function-local static in its accessor, so this also fixes
-        // the value before any later read can see a different environment.)
+        // Read three radiation environment switches now for the same reason.
+        // envTristateFlag() exits on a value it cannot classify, so a bad
+        // value stops the run at the start.
         (void)envTristateFlag("PTM_RAD_SKIP_EQ_STEPS");
         (void)envTristateFlag("PTM_RAD_SELECT_OUTPUT_WINDOW");
         (void)envTristateFlag("PTM_RHO_ADVISORY");
     }
 
     // ----------------------------------------------------------------------
-    // Window-independent exchange-selection resolution, AT CONFIG TIME (same rationale as
-    // the coupling-mode block above: a typo must cost nothing).
+    // Radiation-exchange face set (docs/radiation-exchange.md, section 7.4),
+    // checked before the illumination pass for the same reason.
+    // PTM_EXCHANGE_SELECTION overrides the configured value.
     // ----------------------------------------------------------------------
     {
         if (const char* e = std::getenv("PTM_EXCHANGE_SELECTION")) {
@@ -21276,33 +21533,22 @@ int main(int argc, char** argv) {
     }
 
     // ----------------------------------------------------------------------
-    // GPU-availability gate, AT CONFIG TIME.
+    // GPU support in this build, checked before the illumination pass.
     //
-    // The compiled-in check already existed, but only inside the GPU thermal
-    // entry point -- i.e. AFTER the whole illumination pass. A CPU-only build
-    // handed a `use_gpu: true` config therefore ray-traced the entire run
-    // (minutes to hours on a production mesh) and only then printed
-    // "[GPU Thermal] Error: OpenCL support not compiled in" and gave up, having
-    // written nothing. Measured on the clean-room CPU-only build: full
-    // illumination for a 1280-face ico3, then the error. 47 of the 55 configs
-    // under configs/ set use_gpu: true, so this is the default way a new user
-    // meets a CPU-only build.
-    //
-    // The downstream check in the GPU entry point is deliberately LEFT IN PLACE
-    // (it guards paths that can enable the GPU after this point); this one only
-    // moves the common failure forward to where it costs nothing.
+    // A CPU-only build asked for the GPU thermal solver stops here rather than
+    // after the illumination pass, where the GPU thermal entry point would
+    // fail. That later check stays, since the GPU can be turned on after this
+    // point. GPU illumination and radiosity fall back to the CPU with a warning.
+    // ----------------------------------------------------------------------
     {
         const bool want_gpu_thermal = config.getPropertyBool("use_gpu_thermal", false);
         const bool want_gpu_illum   = sim_config.illumination.use_gpu;
         const bool want_gpu_rad     = rad_use_gpu;
 
-        // GPU illumination (PTM-794). The GPU BVH shadow-ray path repeats the
-        // CPU path's decisions and was measured CPU-equivalent on one GPU model
-        // (AMD Radeon Pro W6800X, macOS, lunar meshes, 2026-11-03). Other GPU
-        // hardware can still mis-execute the kernel (the macOS OpenCL CPU device
-        // does, PTM-797), so a run that asks for it says what was validated and how to
-        // check the device it is about to use. Printed in every build, so a
-        // config means the same thing on a CPU-only host as on a GPU host.
+        // GPU illumination has been checked against the CPU path on one GPU
+        // model only, and other devices can mis-execute the kernel. The notice
+        // names the self-check to run first. It is printed in every build, so a
+        // configuration reads the same on hosts with and without a GPU.
         if (want_gpu_illum) {
             std::cout << "[illumination] NOTICE: GPU illumination requested "
                          "(illumination.use_gpu: true; the default is CPU Embree).\n"
@@ -21327,8 +21573,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (want_gpu_illum || want_gpu_rad) {
-            // Not fatal: both of these already fall back to CPU. Say so instead
-            // of falling back in silence.
+            // Not fatal: both fall back to the CPU, with this warning
             std::cerr << "[gpu] WARNING: this binary was built WITHOUT GPU support; "
                       << (want_gpu_illum ? "illumination.use_gpu " : "")
                       << (want_gpu_illum && want_gpu_rad ? "and " : "")
@@ -21343,18 +21588,19 @@ int main(int argc, char** argv) {
     }
 
     // ----------------------------------------------------------------------
-    // GPU safety policy, AT CONFIG TIME (same rationale as the blocks above: a
-    // typo must cost nothing, and a policy that will change a solver rung has
-    // to be on the record before the run starts, not inferred from a log).
+    // GPU safety policy (the gpu: section), checked before the illumination
+    // pass and printed, so a policy that changes a solver's GPU use is on
+    // record before the run starts.
     //
-    // The `gpu:` config section is cross-cutting policy -- whether a GPU rung
-    // is ALLOWED and which dies each pool may use -- as distinct from the
-    // per-solver gpu_devices / gpu_batch_size tuning keys. It is published into
-    // the process-global policy record read by the radiosity solver's VRAM fit
-    // check. See src/cpp/gpu/gpu_guardrails.h and docs/dev/gpu-wedge-guardrails.md.
+    // The gpu: section decides whether a GPU solver path is allowed and which
+    // devices each pool may use. The per-solver gpu_devices and gpu_batch_size
+    // keys tune each pool. The policy is stored in the process-wide record
+    // read by the radiosity solver's GPU memory check (gpu/gpu_guardrails.h,
+    // docs/dev/gpu-wedge-guardrails.md).
     // ----------------------------------------------------------------------
     {
-        // GPU thermal dispatch budget (gpu.dispatch_target_s; env overrides).
+        // GPU thermal dispatch target (gpu.dispatch_target_s).
+        // PTM_GPU_DISPATCH_TARGET_S overrides it.
         if (sim_config.gpu.dispatch_target_explicit)
             gpu::setDispatchTargetSeconds(sim_config.gpu.dispatch_target_s);
         std::cout << "[gpu] Thermal dispatch target: " << gpu::dispatchTargetSeconds()
@@ -21420,9 +21666,8 @@ int main(int argc, char** argv) {
         const bool any_gpu = config.getPropertyBool("use_gpu_thermal", false)
                              || sim_config.illumination.use_gpu || rad_use_gpu;
         if (any_gpu) {
-            // Resolve the floor NOW (this is also where an environment override
-            // announces itself) so the number in the banner is the number the
-            // fit check will use.
+            // Resolve the margin floor now, which also prints any environment
+            // override, so the value shown is the one the memory check uses
             const double floor_gib = gpu::guardrails::minVramMarginGib();
             std::cout << "[gpu-guardrails] policy: min_vram_margin_gib="
                       << floor_gib
@@ -21439,20 +21684,18 @@ int main(int argc, char** argv) {
                               : std::string())
                       << std::endl;
 
-            // Publish what the thermal solver intends to do, so the radiosity
-            // solver -- the only place that knows the replica's per-device
-            // footprint -- can decide whether the two may share dies.
+            // Record the GPU devices the thermal solver will use. The radiosity
+            // solver compares this with its own memory per device to choose
+            // whether the two may share a device.
             auto& intent = gpu::guardrails::thermalIntent();
             intent.published  = true;
             intent.use_gpu    = config.getPropertyBool("use_gpu_thermal", false);
             intent.devices    = sim_config.thermal.gpu_devices;
             intent.device_ids = sim_config.thermal.gpu_device_ids;
 
-            // Host power settings (macOS). Read-only, unprivileged, and a
-            // no-op elsewhere. Wedge #1's last logged system event of any kind
-            // was a display modeset -- the documented trigger of the 2026-06-23
-            // SMC -128 wedge on this hardware -- and the mitigation had never
-            // been applied. Nothing else in the run would have told anyone.
+            // Warn when macOS display or system sleep is enabled, since a sleep
+            // transition can hang the GPU. Changes no setting, and does nothing
+            // on other systems.
             (void)gpu::guardrails::powerSettingsAdvisory(any_gpu);
         }
     }
@@ -21463,20 +21706,8 @@ int main(int argc, char** argv) {
         std::cout << "Overriding planet geothermal heat flow: " << planet.Qb << " W/m^2" << std::endl;
     }
 
-    // ------------------------------------------------------------------
-    // --validate-config exits HERE: after every check that is knowable from
-    // the configuration alone, and before the first thing that costs anything
-    // (generic-body construction, mesh load, SPICE, view factors).
-    //
-    // Anything above that refuses has already printed its own FATAL and
-    // returned 1, so reaching this line IS the pass. What it covers and what it
-    // does not is printed rather than assumed: a caller that treats rc=0 as
-    // "this run will start" would be wrong, and silence about the boundary is
-    // how that mistake gets made.
-    // ------------------------------------------------------------------
-    // illumination.primary_phase_function: an unknown law is fatal (a typo must
-    // not silently run the default). Whether the law fits the body's primary
-    // needs the body, so that half is checked at launch, below.
+    // An unknown illumination.primary_phase_function is fatal. Whether the law
+    // fits the body's primary needs the body, so that check is made at launch.
     {
         const std::string& law = sim_config.illumination.primary_phase_function;
         if (!ptm::IlluminationModel::isKnownPrimaryPhaseFunction(law)) {
@@ -21486,10 +21717,16 @@ int main(int argc, char** argv) {
         }
     }
 
+    // --validate-config ends here, after every check that needs only the
+    // configuration and before the first costly step (generic body, mesh,
+    // SPICE, view factors). Every failed check above has already printed a
+    // FATAL message and exited with code 1, so reaching this point means the file is
+    // accepted. The message lists what was and was not checked, since exit
+    // code 0 does not mean the run will complete.
     if (validate_only) {
-        // Unknown keys and arguments do not refuse the file (rc stays 0, as the
-        // GUI expects), but they are the most common mistake a check exists to
-        // catch, so they are summarized here as well as listed where found.
+        // Unknown keys and arguments do not fail the check (exit code 0, as
+        // the GUI expects), but they are counted here as well as listed where
+        // found
         const int n_unknown_keys = ptm::lastUnknownConfigKeyCount();
         if (n_unknown_keys > 0 || g_unknown_cli_args > 0) {
             std::cout << "\n[validate-config] WARNING: " << n_unknown_keys
