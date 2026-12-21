@@ -43,7 +43,8 @@ bool ThermalGPUSolver::initialize(const GPUConfig& gpu_config) {
     bool use_gpu = gpu_config.isAvailable();
 
     if (use_gpu) {
-        // Fall back to host buffers when the estimate exceeds the free device memory
+        // Fall back to host buffers when the estimate exceeds available_memory,
+        // which is 0.85 times the total device memory
         size_t required = estimateThermalMemory(n_faces_, n_layers_);
         if (required > gpu_config.available_memory) {
             if (config_.verbose) {

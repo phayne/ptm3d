@@ -29,7 +29,7 @@ struct ThermalGPUConfig {
     bool use_shared_memory = false;  // Not read
     bool async_transfers = true;     // Not read (all copies are synchronous)
     int streams = 2;                 // HIP or CUDA streams created. Kernels use only the first
-    float convergence_tol = 0.1f;    // Not read [K]
+    float convergence_tol = 0.1f;    // Not read
     // Print setup messages and the host fallback warning
     bool verbose = false;
 };
@@ -45,10 +45,11 @@ struct ThermalGPUConfig {
  * or downloadAllTemps() to read the state.
  *
  * @note The boundary conditions and the upper-link conductance differ from the CPU
- *       solver (thermal_model.h) and the OpenCL kernel. See launchCombinedThermalKernel.
- * @note With no usable device (none found, or the memory estimate exceeds the free
- *       device memory), the buffers live on the host and advanceTimestep() leaves the
- *       temperatures unchanged without an error.
+ *       solver (thermal_model.h) and from persistentThermalKernel, the OpenCL kernel the
+ *       simulator runs. See launchCombinedThermalKernel.
+ * @note With no usable device (none found, or the memory estimate exceeds 0.85 times the
+ *       device's total memory), the buffers live on the host and advanceTimestep() leaves
+ *       the temperatures unchanged without an error.
  */
 class ThermalGPUSolver {
 public:
@@ -73,7 +74,8 @@ public:
      * @brief Allocate the buffers and create the streams.
      *
      * The buffers go on the device when gpu_config reports one and the estimate of
-     * estimateThermalMemory() fits in its free memory. Otherwise they go on the host
+     * estimateThermalMemory() fits in gpu_config.available_memory, which is 0.85 times
+     * the device's total memory, not its free memory. Otherwise they go on the host
      * (see the class note). A second call does nothing.
      *
      * @param gpu_config Device description from initializeGPU()

@@ -8,7 +8,7 @@
  * it for every batch. Batches are assigned to devices in round-robin order and run on
  * std::async threads. A per-device mutex serializes the batches on one device, and
  * batches on different devices run in parallel. Each device's OpenCL context is
- * created once because repeated context creation and release has hung the macOS
+ * created once because repeated context creation and release can hang the macOS
  * OpenCL driver for AMD GPUs.
  *
  * ptm_thermal_sim uses the pool when the device count is not 1, when device ids are
@@ -120,7 +120,7 @@ private:
     };
 
     /// Next slot in round-robin order, skipping slots marked unhealthy. Takes mtx_.
-    /// No code in this file clears DeviceSlot::healthy, so every slot stays eligible.
+    /// No code clears DeviceSlot::healthy, so every slot stays eligible.
     size_t pickNextDeviceIdx();
 
     ThermalGPUPoolConfig            cfg_;

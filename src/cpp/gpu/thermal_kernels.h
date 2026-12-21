@@ -177,11 +177,15 @@ void launchThermalSolverKernel(
  * Bottom node: where |Qb| > 1e-10, a cell of thickness dz_last with conduction from
  * the node above and the source dt Qb/(rho cp dz_last). Otherwise T is fixed at T_deep.
  *
- * @note This discretization differs from the CPU solver (thermal_model.h) and the
- *       OpenCL kernel in three places. Both use k_{i-1} for the upper link of node i
- *       (this kernel uses k_i for both links), solve the surface energy balance for a
- *       node without heat capacity by Newton iteration, and set the bottom node from
- *       T[n-1] = T[n-2] + Qb dz/k for every Qb, including 0.
+ * @note This discretization differs in three places from the CPU solver (thermal_model.h)
+ *       and from persistentThermalKernel, the OpenCL kernel the simulator runs. Those two
+ *       use k_{i-1} for the upper link of node i (this kernel uses k_i for both links),
+ *       solve the surface energy balance for a node without heat capacity by Newton
+ *       iteration, and set the bottom node from T[n-1] = T[n-2] + Qb dz/k_{n-2} for every
+ *       Qb, including 0 (Hayne et al., 2017, Eqs. A16-A18, A21-A23 and A30). The OpenCL
+ *       combinedThermalKernel, which no simulator path launches, also uses k_{i-1} on the
+ *       upper link but, like this kernel, gives the surface node a heat capacity and uses
+ *       T_deep at the bottom.
  *
  * @param T           Temperature [K], length n_faces * n_layers, updated in place
  * @param k           Output conductivity at the start-of-step T [W m^-1 K^-1], same length

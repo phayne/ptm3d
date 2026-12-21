@@ -292,8 +292,8 @@ void thermalSolverKernel(
     }
 
     // 4. Bottom node. Where |Qb| > 1e-10, a cell of thickness dz_last heated by Qb.
-    // Otherwise T is fixed at T_deep. The CPU and OpenCL solvers use
-    // T[n-1] = T[n-2] + Qb dz/k for every Qb.
+    // Otherwise T is fixed at T_deep. The CPU solver and the OpenCL persistentThermalKernel
+    // use T[n-1] = T[n-2] + Qb dz/k_{n-2} for every Qb.
     {
         int i = n_layers - 1;
         float dz_last = z[i] - z[i-1];
