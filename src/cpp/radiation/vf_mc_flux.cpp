@@ -22,10 +22,10 @@
  * The geometry is that of a single crater on a body-centered mesh: up is the
  * direction of the bounding-box center from the origin, the crater center is
  * the median of the face centroids in the plane normal to up, floor faces are
- * the lowest quarter (along up) of the faces within 2500 m of the center, and
- * "far" means more than 6000 m from it. Distances are in mesh units, taken as
- * meters. Facet normals, used only for the back-face test, are the mean of the
- * PLY vertex normals (nx, ny, nz), which the mesh must carry. The scene is recentered on the bounding-box
+ * the lowest quarter (along up) of the faces within 2500 m of the center.
+ * Distances are in mesh units, taken as meters. Facet normals, used only for
+ * the back-face test, are the mean of the PLY vertex normals (nx, ny, nz),
+ * which the mesh must carry. The scene is recentered on the bounding-box
  * center, as in the engine.
  *
  * Inputs: a binary little-endian PLY with int32 face indices, and tmax.bin, N

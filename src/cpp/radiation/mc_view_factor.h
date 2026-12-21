@@ -10,8 +10,9 @@
  * fraction that first hits face j estimates F_ij. The result is a sparse CSR
  * ViewFactorMatrix used by the radiosity solver in the same way as the other
  * builders. The builder runs only when radiation.use_monte_carlo_vf is true
- * (default false). The standard method is the sparse view-factor matrix of
- * view_factor.cpp.
+ * (default false). The standard method is the sparse view-factor matrix,
+ * built in the engine (view_factor.cpp) or read from an offline sparse
+ * assembly through PTM_HMATRIX_VF_REPLACE. This builder is not that method.
  */
 
 #include <memory>

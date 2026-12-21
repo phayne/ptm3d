@@ -21,8 +21,8 @@
 #include "hmatrix_view_factor.h"
 
 namespace {
-template <typename T>
 /// Write a C-order .npy file (version 1.0) of the given shape and dtype string.
+template <typename T>
 void write_npy(const std::string& path, const std::vector<T>& data,
                const std::vector<size_t>& shape, const char* dtype) {
     std::ofstream f(path, std::ios::binary);

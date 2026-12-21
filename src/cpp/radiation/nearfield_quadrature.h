@@ -34,10 +34,12 @@ namespace radiation {
  * near if r < w (sqrt(A_i) + sqrt(A_j)), with r the centroid separation and
  * w = nearfield_window_factor (default 4). The length scale is the sum of the
  * two face sizes, so the larger of the two faces decides, and a pair with a
- * large area contrast is still caught. The centroid formula overestimates
- * near pairs, and its error at the edge of the window is about 1.4% for an
- * equal-area pair at w = 4. A wider window costs time but not accuracy,
- * since the quadrature tends to the centroid value far away.
+ * large area contrast is still caught. For touching pairs the centroid
+ * formula is far off (+59% for two perpendicular unit squares sharing an
+ * edge). At the edge of the window, w = 4, its error for an equal-area pair
+ * is about 1%, of either sign depending on orientation. A wider window costs
+ * time but not accuracy, since the quadrature tends to the centroid value far
+ * away.
  *
  * @param r              Centroid separation [m]
  * @param A_i, A_j       Face areas [m^2]
@@ -52,11 +54,13 @@ inline bool isNearFieldPair(double r, double A_i, double A_j, double window_fact
 // occluded by its own two faces. Each end is trimmed by a margin set by the
 // facet size L = sqrt(2 A), not by an absolute length, so the rule holds on
 // meshes with facets from millimeters to tens of meters. The margin is
-// max(0.02 L, floor), capped at min(0.25 L, 0.4 r). The cap of 0.25 L is below
-// the distance from the centroid to the edges of a well-shaped triangle (about
-// 0.3 L), so the trimmed part of the segment lies over the source facet. The
-// floor of 8 float32 ulps of the largest endpoint coordinate is the smallest
-// step that survives the cast of the ray origin to float32 in Embree. If the
+// max(0.02 L, floor), capped at min(0.25 L, 0.4 r). The cap of 0.25 L is close
+// to the distance from the centroid to the nearest edge (0.31 L for an
+// equilateral triangle, 0.24 L to the hypotenuse of a right isosceles one), so
+// the trimmed part of the segment stays over, or just past, the source facet.
+// The 0.25 L cap acts only when the float32 floor exceeds 0.25 L. The floor
+// of 8 float32 ulps of the largest endpoint coordinate is the smallest step
+// that survives the cast of the ray origin to float32 in Embree. If the
 // trimmed segment is not longer than the floor, float32 cannot resolve the gap
 // and the pair is taken as visible. If the floor exceeds the cap, the scene
 // coordinates are too large for the facets and the pair is flagged
@@ -99,6 +103,10 @@ bool visibilityRayLegacyRequested();
 /// On a mesh with sub-meter facets this skips the occlusion test for close
 /// pairs. Kept for comparison with visibilityRay() and selected only by
 /// PTM_VF_RAY_LEGACY=1.
+///
+/// @param pa, pb       Centroids of faces a and b in mesh coordinates [m]
+/// @param scene_shift  Translation subtracted from the mesh to build the scene [m]
+/// @return The segment to trace, or auto_visible with tfar < 0.
 inline VisibilitySegment visibilityRayLegacy(const std::array<double, 3>& pa,
                                              const std::array<double, 3>& pb,
                                              const std::array<double, 3>& scene_shift) {
@@ -187,8 +195,9 @@ bool directedStorageFloorRequested();
  *
  * With g = A_i F_ij = A_j F_ji, the pair is kept if max(F_ij, F_ji) > tau,
  * that is g / min(A_i, A_j) > tau. The decision is the same for both
- * directions, so an area-asymmetric pair is never stored one-sided. A floor on
- * the directed F_ij would keep the larger direction and drop the smaller.
+ * directions, so this floor never stores an area-asymmetric pair one-sided.
+ * A per-row neighbor cap can still keep only one direction. A floor on the
+ * directed F_ij would keep the larger direction and drop the smaller.
  *
  * @param g               A_i F_ij [m^2]
  * @param area_i, area_j  Face areas [m^2]

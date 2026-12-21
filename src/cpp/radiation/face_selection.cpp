@@ -163,10 +163,10 @@ std::vector<double> computeHorizonAngles(
                 rtcIntersect1(scene, &rayhit);
 
                 if (rayhit.hit.geomID != RTC_INVALID_GEOMETRY_ID) {
-                    // Hit terrain - horizon is higher
+                    // Hit terrain: the horizon is higher
                     low = mid;
                 } else {
-                    // No hit - horizon is lower
+                    // No hit: the horizon is lower
                     high = mid;
                 }
             }

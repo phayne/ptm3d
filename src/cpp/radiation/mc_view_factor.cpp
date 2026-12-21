@@ -323,7 +323,10 @@ ViewFactorMatrix computeMonteCarlo(
         //
         //     F_ij <- (A_i F_ij + A_j F_ji) / (2 A_i)
         //
-        // satisfies A_i F_ij = A_j F_ji and has lower variance than either.
+        // satisfies A_i F_ij = A_j F_ji. Its variance is below that of either
+        // estimate when the two areas differ by less than a factor of about 3.
+        // For larger area contrasts it is noisier than the estimate from the
+        // smaller face.
         // The divisor is always 2: a direction with no hits is an estimate of
         // zero, not a missing value, and dividing by the number of directions
         // with hits would bias the pair high.
