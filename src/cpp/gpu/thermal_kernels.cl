@@ -778,9 +778,9 @@ __kernel void persistentThermalKernel(
     // Frame 0 is the initial condition, surface node included, stored before
     // any solve and not re-solved at times[0]. Output-alignment tests assert
     // this. On a warm start the CPU solvers re-solve it, so a chunked GPU series
-    // differs from the unchunked run at each seam frame (the host warns). Under
-    // the midpoint step the stored node is the midpoint surface. Later frames are
-    // stored in substep 0 of their step (below).
+    // differs from the unchunked run at each seam frame (the host prints a
+    // warning). Under the midpoint step the stored node is the midpoint surface.
+    // Later frames are stored in substep 0 of their step (below).
     if (t_offset == 0 && n_timesteps > 0) {
         output_temps[face] = T_local[0];
         // Depth maps sample the same column, with the stored surface node
@@ -1370,8 +1370,8 @@ __kernel void persistentThermalKernel(
         // the end of step tg, a right-rectangle rule over
         // [accum_start, accum_end). Each work item writes only its own face.
         // @note Same constants and sampling as the CPU iceAccumulateBatchColumn
-        //       (ptm_thermal_sim.cpp), including the flush of a subnormal p_v
-        //       term to zero. Change both together.
+        //       (ptm_thermal_sim.cpp), including the flush to zero of a subnormal
+        //       exp() factor of p_v (below about 56 K). Change both together.
         if (do_accumulate != 0 && tg >= accum_start && tg < accum_end) {
 #ifdef PTM_COLUMN_MIDPOINT
             // Under the midpoint step the stored layer 0 is the midpoint surface
