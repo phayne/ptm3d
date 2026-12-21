@@ -143,8 +143,10 @@ std::vector<Tri> cylindricalPit(double R, double D, double half, int nseg = 256)
 /// The barycentric tests carry a small epsilon. With strict bounds, two triangles that share
 /// an edge can both reject a ray that passes exactly through the edge or a vertex, and the
 /// ray escapes through a gap the geometry does not have (seen on the vertices of the pit
-/// wall). Embree's intersector is watertight (Woop et al., 2013), so the engine has no such
-/// gap. With the epsilon such a ray hits both triangles, which gives the same occlusion answer.
+/// wall). Embree's default intersector is watertight along shared edges, though not
+/// guaranteed to be at shared vertices (Woop et al., 2013), so the engine's ray path is less
+/// exposed to such gaps than a strict caster. With the epsilon such a ray hits both triangles,
+/// which gives the same occlusion answer.
 struct Caster {
     static constexpr double kEdgeEps = 1e-9;
 
@@ -263,7 +265,7 @@ void checkTrue(const char* what, bool ok) {
     if (!ok) ++g_fails;
 }
 
-/// Check that the pass refused to run and print its reason.
+/// Check that the pass returned without running, and print its error message.
 void checkRefused(const char* what, bool ran, const std::string& err) {
     std::printf("  %-52s %s\n", what, ran ? "FAIL (accepted!)" : "PASS (refused)");
     if (ran) ++g_fails; else std::printf("      reason: %.150s\n", err.c_str());

@@ -2,8 +2,8 @@
  * @file test_gpu_guardrails.cpp
  * @brief Logic test of the GPU guardrail policy in gpu/gpu_guardrails.h.
  *
- * Checks vendor detection, when the VRAM-margin floor is enforced and when it only
- * advises, the verdict for a thin margin under gpu.thin_margin_policy "separate"
+ * Checks vendor detection, when the VRAM-margin floor is enforced and when it is
+ * only advisory, the verdict for a thin margin under gpu.thin_margin_policy "separate"
  * and "refuse", device placement of the radiation and thermal pools (shared,
  * disjoint, auto), the revert of a placement the caller cannot honor, and the
  * macOS power-settings advisory read from a test file. Both the enforcing branches
@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
     // Thin-margin policy, "separate" (default) and "refuse". The margin is
     // 0.64 GiB against a 2.0 GiB floor and a 0.25 GiB hard floor. "separate"
     // keeps the GPU radiosity rung when the radiation and thermal pools are on
-    // disjoint devices, "refuse" gives it up, so radiosity runs on the CPU.
+    // disjoint devices. Under "refuse" the rung is dropped and radiosity runs on the CPU.
     using V = gg::MarginVerdict;
     const double site_b_margin_gib = 0.64;
 
