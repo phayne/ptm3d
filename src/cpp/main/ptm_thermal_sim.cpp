@@ -28234,8 +28234,8 @@ int main(int argc, char** argv) {
                         std::fill(row.begin(), row.end(), 0.0);
                     // The post-coupling checkpoint accumulates end-of-window columns
                     // across coupling iterations. On a "converged" restart it holds
-                    // the discarded pass's columns, which faces the new loop does not
-                    // re-run would otherwise keep.
+                    // the discarded pass's columns. Faces the new loop does not re-run
+                    // would otherwise keep them.
                     if (!rad_final_T.empty()) {
                         std::fill(rad_final_T.begin(), rad_final_T.end(), 0.0f);
                         std::fill(rad_final_touched.begin(),
@@ -28314,8 +28314,8 @@ int main(int argc, char** argv) {
                         // window, so the announced batch and the host memory reserved
                         // for it match the steps actually solved.
                         // The device count is the active pool's. The configured
-                        // radiation.gpu_devices ignores radiation.gpu_device_ids, the
-                        // degrade ladder and gpu.placement_policy, and the count also
+                        // radiation.gpu_devices does not account for radiation.gpu_device_ids,
+                        // the degrade ladder or gpu.placement_policy, and the count also
                         // enters the batch size.
                         const int rad_pool_devices =
                             std::max(1, rad_manager.gpuPoolDeviceCount());
@@ -28901,10 +28901,11 @@ int main(int argc, char** argv) {
                         double mi = 0.0, mT = 0.0, odT = 0.0, mi_eq = 0.0;
                         for (int t = 0; t < total_time_steps; t++) {
                             const double v = indirect_flux_series[f][t];
-                            // rad_sel_t_lo is equilibration_steps where the
-                            // equilibration span's indirect flux is an artifact
-                            // (two-phase GPU re-run, PTM_RAD_SELECT_OUTPUT_WINDOW),
-                            // and 0 otherwise.
+                            // rad_sel_t_lo is equilibration_steps when the equilibration
+                            // span's indirect flux is an artifact (two-phase GPU run under
+                            // thermal.gpu_rethermal: resume) or PTM_RAD_SELECT_OUTPUT_WINDOW=1,
+                            // and 0 otherwise, including the default seed_series runs.
+                            // PTM_RAD_SELECT_OUTPUT_WINDOW=0 forces 0.
                             if (t >= rad_sel_t_lo && v > mi) mi = v;
                             if (t < rad_eq_audit_hi && v > mi_eq) mi_eq = v;
                             const double T = surface_temps[f][t];
@@ -29044,15 +29045,17 @@ int main(int argc, char** argv) {
                     (void)total_indirect_per_face_sum;
                     (void)n_frozen_by_dT;
                     (void)n_frozen_by_freeze;
-                    (void)max_temp_change;  // not read here, the convergence test
-                                            // uses the change after the re-run
+                    (void)max_temp_change;  // not read here. The convergence test
+                                            // uses the change after the re-run.
 
                     // Step 3: re-run the thermal model on the selected faces with the
                     // iteration-0 absorbed flux plus the indirect flux. The GPU path
-                    // builds the flux from the raw arrays and starts from the
-                    // post-equilibration T(z) hand-off. The CPU SIMD-batch path
-                    // re-integrates from the same inputs. The CPU scalar path takes a
-                    // combined_flux per face built below with the iteration-0
+                    // builds the flux from the raw arrays. Under thermal.gpu_rethermal:
+                    // seed_series (default) it re-seeds and re-equilibrates the selected
+                    // faces on this pass's flux, equilibration span included, and under
+                    // resume it starts from the post-equilibration T(z) hand-off. The CPU
+                    // SIMD-batch path re-integrates from the same inputs. The CPU scalar
+                    // path takes a combined_flux per face built below with the iteration-0
                     // composition, Q = (1 - A(theta)) (Q_direct + Q_reflected)
                     // + eps Q_IR + Q_indirect.
                     std::cout << "  Re-running thermal model for " << faces_to_rerun.size() << " faces..." << std::endl;
@@ -29254,8 +29257,9 @@ int main(int argc, char** argv) {
                     if (!use_gpu_thermal_rerun && !simd_rethermal_done &&
                         sim_config.thermal.compute_ice_stability) {
                         // The scalar re-run keeps no column, so it cannot replace the
-                        // selected faces' ice-stability sums. Reached when the re-run
-                        // falls to the scalar integrator (--no-simd-batch).
+                        // selected faces' ice-stability sums. Reached only when a GPU re-run
+                        // fails under --no-simd-batch. A CPU scalar run with ice stability is
+                        // refused at startup.
                         std::cerr << "\n[Ice stability] FATAL: coupling iteration " << (iter + 1)
                                   << " fell to the CPU scalar re-thermal, which carries no"
                                      " ice-stability accumulator; ice_depth.bin would keep the"
@@ -29319,7 +29323,7 @@ int main(int argc, char** argv) {
                         ptm::discloseRethermalPath(
                             ptm::RethermalPath::CpuScalarFaces,
                             "no GPU thermal, or the GPU re-thermal failed and fell back");
-                        // Reached only under --no-simd-batch, where this scalar
+                        // Reached only under --no-simd-batch. On a CPU run this scalar
                         // integrator is also the whole-mesh solver. Faces run in parallel.
                         thermal::ProgressBar rerun_progress(faces_to_rerun.size(), "Thermal re-run", 50, true);
                         std::atomic<int> rerun_completed{0};
@@ -29634,9 +29638,9 @@ int main(int argc, char** argv) {
                         }
                         // In a compensated (v3) checkpoint, T_lo is the low-order part
                         // of the iteration-0 column. A patched face carries the coupled
-                        // column, whose re-run started from the post-equilibration state
-                        // in float32 (T_lo = 0), so its T_lo is set to zero rather than
-                        // paired with a different column.
+                        // column from the float32 GPU re-run, which has no low-order part,
+                        // so its T_lo is set to zero rather than paired with a different
+                        // column.
                         if (have_tr && keep_tr.T_lo.size() == merged.size()) {
                             for (size_t f = 0; f < num_faces; ++f) {
                                 if (!rad_final_touched[f]) continue;
@@ -29704,8 +29708,9 @@ int main(int argc, char** argv) {
                 // In cycle-mean steady state a column radiates what it absorbs,
                 // eps sigma T_rad^4 = <F_abs> + <q_ind> + Qb, so a shortfall dq
                 // changes its temperature by about dq / (4 eps sigma T_rad^3).
-                // T_rad = <T^4>^(1/4) over the output window, not <T>, which would
-                // overstate the stiffness of a strongly modulated sunlit face.
+                // T_rad = <T^4>^(1/4) over the output window. On a strongly modulated
+                // sunlit face <T> is much lower and would give a smaller stiffness and
+                // a larger estimate.
                 //
                 // Reported separately for never-lit and sunlit faces, since a
                 // never-lit face is heated only by this term.
@@ -29921,7 +29926,7 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                // PTM_DUMP_REFLIR=<path>: reflected-IR diagnostic (Lucey and Hayne,
+                // PTM_DUMP_REFLIR=<path>: reflected-IR diagnostic (Lucey et al.,
                 // 2021). For each face, the peak surface temperature over the output
                 // window and the indirect flux at that step. A script forms the
                 // apparent bolometric temperature
