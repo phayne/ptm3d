@@ -207,7 +207,7 @@ struct SurfaceBCSolution {
  * Returns kSurfaceBCTolK unless the environment variable PTM_SURFACE_BC_TOLK
  * sets another positive value. The override is for tests that vary the
  * tolerance to separate surface-solver error from interior discretization
- * error; the Crank-Nicolson steady state does not depend on dt, so dt cannot
+ * error. The Crank-Nicolson steady state does not depend on dt, so dt cannot
  * make that separation.
  */
 double surfaceBCTolK();
@@ -289,7 +289,7 @@ inline SurfaceBCSolution solveSurfaceBC(double Qs, double T1, double k0, double 
 
         // Limit the step size. The cooling limit keeps every iterate positive
         // when df -> 0 on a cold, poorly conducting surface. The warming limit
-        // cannot be reached from the seed above; it is wide (4 T0) so that it
+        // cannot be reached from the seed above. It is wide (4 T0) so that it
         // would not stall the iteration if it were, and growth_capped reports
         // any case where it acts.
         const double cool_cap   = kSurfaceBCCoolCap * T0;
@@ -453,7 +453,7 @@ public:
     // Legacy). Any non-zero value is reported in the run log.
     double analytic_seed_cycles = -1.0;
 
-    // Regolith conductivity law; Hayne2017 is the default. It is held here
+    // Regolith conductivity law, Hayne2017 by default. It is held here
     // rather than on Planet because each solver entry point constructs its own
     // Planet from the body name, discarding settings made on the caller's copy,
     // while the same Config reaches every solver.
@@ -562,7 +562,7 @@ double topCellFourierNumber(const Profile& profile, double dt);
  *
  * The CPU solvers use a fixed number of steps per day, so refining the grid
  * raises Fo0 as m^2. The GPU solver chooses its own substeps to keep Fo0 below
- * 0.49. This check only reports; it changes neither the grid nor the step.
+ * 0.49. This check only reports. It changes neither the grid nor the step.
  */
 void warnIfTopCellFourierHigh(const Profile& profile, double dt,
                               const char* context, double fo_warn = 1.0);
@@ -578,7 +578,7 @@ void autoTuneTimeStepping(const Planet& planet,
 /**
  * @brief Bulk and thermophysical properties of a planetary body.
  *
- * Property values follow Hayne et al. (2017, Table A1) for the Moon; other
+ * Property values for the Moon follow Hayne et al. (2017, Table A1). Other
  * bodies are defined in planetary_properties.h. Density and contact
  * conductivity vary with depth z as f(z) = f_d - (f_d - f_s) exp(-z/H).
  */
@@ -600,7 +600,7 @@ public:
     double cp0;       // Constant term c0 of the heat capacity polynomial [J kg^-1 K^-1]
     std::vector<double> cpCoeff; // c1, c2, ... with cp(T) = c0 + c1 T + c2 T^2 + ... (empty: cp = c0)
     std::vector<double> albedoCoef; // a, b of the incidence-angle albedo law
-    double body_radius_km = 0.0; // Mean body radius [km]; 0 = use the mesh as given
+    double body_radius_km = 0.0; // Mean body radius [km], 0 = use the mesh as given
 
     /// Properties of a built-in body, looked up by name.
     Planet(const std::string& name = "Europa");
@@ -639,7 +639,7 @@ public:
         return H;
     }
     
-    // Load a map of albedo or thermal inertia; false if the file cannot be read
+    // Load a map of albedo or thermal inertia, false if the file cannot be read
     bool loadAlbedoMap(const std::string& filename, bool verbose = true);
     bool loadThermalInertiaMap(const std::string& filename, bool verbose = true);
 
@@ -673,7 +673,7 @@ public:
 /**
  * @brief Temperature and properties of one subsurface column.
  *
- * Node 0 is the surface and has no heat capacity; its temperature follows
+ * Node 0 is the surface and has no heat capacity. Its temperature follows
  * from the surface energy balance. The last node carries the interior heat
  * flow. Nodes in between are advanced by update_T().
  */
@@ -795,10 +795,10 @@ public:
      * @brief Build the depth grid and initial properties of a column.
      *
      * @param planet      Body properties
-     * @param lat         Latitude [rad] (not used by the initial temperature; see init_T)
-     * @param config      Solver settings; must outlive the Profile
+     * @param lat         Latitude [rad] (not used by the initial temperature, see init_T)
+     * @param config      Solver settings, which must outlive the Profile
      * @param verbose     Print the grid summary
-     * @param H_override  H-parameter for this facet [m]; negative uses planet.H
+     * @param H_override  H-parameter for this facet [m], or negative for planet.H
      */
     Profile(const Planet& planet = Planet(), double lat = 0.0,
             const Config& config = Config(), bool verbose = false,
@@ -944,7 +944,7 @@ public:
      * @brief Replace the column with a saved temperature profile.
      *
      * The profile is float32 on disk (thermal/thermal_state_io.h) and is widened
-     * to float64; k, cp and kappa are then recomputed.
+     * to float64, and k, cp and kappa are then recomputed.
      *
      * @return false, with nothing changed, if n differs from the number of
      *         layers. The caller must then stop rather than start cold.
@@ -953,7 +953,7 @@ public:
      */
     bool restoreState(const float* T_column, int n);
 
-    /// Copy the column temperatures to T_column as float32; false if n differs
+    /// Copy the column temperatures to T_column as float32, or return false if n differs
     /// from the number of layers.
     bool captureState(float* T_column, int n) const;
 
@@ -1001,7 +1001,7 @@ void calculateOptimalGridParameters(const Planet& planet, Config& config);
 // Facets per batch: eight doubles fill one 512-bit vector register
 constexpr int THERMAL_BATCH_SIZE = 8;
 // Largest number of layers the CPU batch solver accepts. Arrays in
-// ThermalBatchSoA have this fixed size; a grid with more layers (for example
+// ThermalBatchSoA have this fixed size, and a grid with more layers (for example
 // a finely resolved buried ice layer) is rejected with an error. The GPU
 // solver has its own limit, which need not match.
 constexpr int MAX_THERMAL_LAYERS = 512;
@@ -1109,7 +1109,7 @@ struct ThermalBatchSoA {
      */
     void advanceTimestepMidpoint(double dt, int passes);
 
-    // Optional energy accounting (PTM_ENERGY_LEDGER); nullptr disables it.
+    // Optional energy accounting (PTM_ENERGY_LEDGER), disabled by nullptr.
     // ledger_floor_J[f] accumulates the energy the geothermal floor adds to
     // facet f [J m^-2]. ledger_T0_used holds the surface and layer 1
     // temperatures before the floor is applied (2 x THERMAL_BATCH_SIZE values).
@@ -1155,7 +1155,7 @@ void applyBottomBCBatch(ThermalBatchSoA& batch);
  * expression in place of T0*. Steady states are unchanged. Call after
  * applySurfaceBCBatch() and buildTridiagonalSystemBatch().
  *
- * @note Used only by a test (test_lateral_g15); advanceTimestepMidpoint()
+ * @note Used only by a test (test_lateral_g15). advanceTimestepMidpoint()
  *       applies the same coupling in its own form.
  */
 void applyImplicitSurfaceCouplingBatch(ThermalBatchSoA& batch, double dt);

@@ -172,9 +172,9 @@ def frame_path(directory, field, index, n_frames=0):
 
 # --- time_steps.txt ---------------------------------------------------------
 
-#: ``et``: ephemeris time, seconds past J2000 (as stored in the file);
-#: ``elapsed_s``: seconds since the first output step; ``utc``: the file's
-#: UTC labels.
+#: Output times: ``et`` is ephemeris time in seconds past J2000, as stored in
+#: the file, ``elapsed_s`` is seconds since the first output step, and ``utc``
+#: holds the file's UTC labels.
 TimeAxis = namedtuple("TimeAxis", "et elapsed_s utc")
 
 
@@ -182,8 +182,8 @@ def read_time_steps(path):
     """Read the output times from ``time_steps.txt``.
 
     The first column is ephemeris time in seconds past J2000. Some older files
-    label it "Time elapsed from start (seconds)"; the values are ephemeris
-    time regardless.
+    label it "Time elapsed from start (seconds)", but the values are
+    ephemeris time regardless.
 
     Parameters
     ----------
@@ -217,11 +217,11 @@ def read_time_steps(path):
 
 # --- locations/<name>_depths.csv ---------------------------------------------
 
-#: ``location``: name from the file's header comment; ``utc``: time labels;
-#: ``depths_m``: depth of each column [m]; ``temperature``: array of shape
-#: ``(n_times, n_depths)`` [K]; ``n_equilibration``: number of leading rows
-#: removed as equilibration (always 0 here, set by
-#: :meth:`ptm.results.Results.depth_series`); ``integration``: the file's
+#: Subsurface temperature series of one location. ``temperature`` has shape
+#: ``(n_times, n_depths)`` [K] and ``depths_m`` gives the depth of each column
+#: [m]. ``n_equilibration`` counts leading rows removed as equilibration, which
+#: is always 0 from :func:`read_depth_series` and is set by
+#: :meth:`ptm.results.Results.depth_series`. ``integration`` is the file's
 #: ``# Integration:`` line, or None if it has none.
 DepthSeries = namedtuple(
     "DepthSeries",
@@ -257,12 +257,12 @@ def read_depth_series(path):
     The ``# Integration:`` line states whether the temperatures are the mesh
     solver's own column at that facet or a separate one-dimensional solution
     for the site. Files without the line are separate solutions and need not
-    agree with ``statistics/temperature_*.bin`` at the same facet; for them
+    agree with ``statistics/temperature_*.bin`` at the same facet. For them
     ``integration`` is None.
 
     Unlike the other products, this file includes the equilibration period
     as well as the output window. :meth:`ptm.results.Results.depth_series`
-    trims it to the output window; this function returns every row.
+    trims it to the output window, while this function returns every row.
 
     Depths are printed to three decimals, so requested depths closer than
     1 mm share one heading. A warning is issued when headings do not increase.
@@ -401,7 +401,7 @@ def read_albedo_map(path, expected_count=None):
     path : str or pathlib.Path
         Albedo map file.
     expected_count : int, optional
-        Number of facets in the mesh; checked if given.
+        Number of facets in the mesh, checked if given.
 
     Returns
     -------
@@ -482,10 +482,11 @@ class MeshUnitError(ValueError):
     """
 
 
-#: ``unit``: 'm' or 'km'; ``median``, ``lo``, ``hi``: median, minimum and
-#: maximum distance of facet centers from the origin; ``corroborated``: True if
-#: a body radius agrees with the unit; ``body``: the best-fitting known body
-#: under that unit (it confirms the unit, not the identity of the body).
+#: Result of :func:`infer_mesh_length_unit`. ``unit`` is 'm' or 'km'.
+#: ``median``, ``lo`` and ``hi`` are the median, minimum and maximum distance of
+#: facet centers from the origin. ``corroborated`` is True if a body radius
+#: agrees with the unit, and ``body`` names the best-fitting known body, which
+#: confirms the unit but does not identify the body.
 MeshUnitReport = namedtuple("MeshUnitReport", "unit median lo hi corroborated body")
 
 #: Equatorial radii [km], used only to confirm the unit
@@ -621,8 +622,8 @@ def infer_mesh_length_unit(face_centers, vertices=None, body_radius_km=None):
 
     unit = "m" if meters else "km"
     if not (says_km or says_m):
-        # Expected for every small body, since none is in the table of radii;
-        # the message says how to confirm the unit
+        # Expected for every small body, since none is in the table of radii.
+        # The message says how to confirm the unit.
         warnings.warn(
             f"mesh length unit inferred as {unit.upper()} from magnitude alone "
             f"(median |face_center| = {median:g}); no known body radius "
@@ -660,7 +661,7 @@ def local_solar_time_bins(values, noon_reference, n_bins=48):
     centers : numpy.ndarray
         Bin centers [h].
     mean, p25, p75 : numpy.ndarray
-        Mean and 25th and 75th percentiles in each bin; NaN for empty bins.
+        Mean and 25th and 75th percentiles in each bin, NaN for empty bins.
 
     Raises
     ------

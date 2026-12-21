@@ -194,9 +194,9 @@ void Profile::update_k() {
     const size_t n = T().size();
 
     // Martinez and Siegler (2021), Eq. 10:
-    // k = (A1 rho - A2) k_am(T) + (B1 rho - B2) T^3. Evaluated in scalar code;
-    // columns have tens of layers, and a single expression is easier to keep
-    // consistent with the OpenCL version.
+    // k = (A1 rho - A2) k_am(T) + (B1 rho - B2) T^3. Evaluated in scalar code,
+    // since columns have tens of layers and a single expression is easier to
+    // keep consistent with the OpenCL version.
     if (cond_model == ConductivityModel::Martinez2021) {
         const auto& rho_v = rho();
         #pragma omp parallel for schedule(static) if(n > 1000 && !omp_in_parallel())
@@ -284,13 +284,13 @@ void Profile::update_k() {
 /**
  * @brief Solve a tridiagonal system by the Thomas algorithm.
  *
- * No pivoting is done; the Crank-Nicolson matrix is diagonally dominant, for
+ * No pivoting is done. The Crank-Nicolson matrix is diagonally dominant, for
  * which this is stable.
  *
  * @param a  Sub-diagonal (a[0] unused)
- * @param b  Main diagonal; overwritten
+ * @param b  Main diagonal, overwritten
  * @param c  Super-diagonal (c[n-1] unused)
- * @param d  Right-hand side; overwritten with the solution
+ * @param d  Right-hand side, overwritten with the solution
  * @param n  Number of unknowns
  */
 void solveTridiagonal(double* a, double* b, double* c, double* d, int n) {
@@ -308,7 +308,7 @@ void solveTridiagonal(double* a, double* b, double* c, double* d, int n) {
     }
 }
 
-// Calls solveTridiagonal(); kept as a separate name for existing callers
+// Same as solveTridiagonal(), kept as a separate name for existing callers
 void solveTridiagonalOptimized(double* a, double* b, double* c, double* d, int n) {
     solveTridiagonal(a, b, c, d, n);
 }
@@ -563,7 +563,7 @@ double Planet::getThermalInertia(double lon, double lat) const {
 }
 
 double Planet::getAlbedoWithIncidence(double lon, double lat, double incidence_angle) const {
-    // A0 from the map where one is loaded; the angular law applies in both cases
+    // A0 from the map where one is loaded. The angular law applies in both cases.
     double A0 = albedo;
     if (using_albedo_map && albedo_map) {
         double map_value = albedo_map->getValue(lon, lat);
@@ -585,8 +585,7 @@ double Planet::albedoWithIncidenceFromA0(double A0, double incidence_angle) cons
     // Hapke directional-hemispheric albedo. The closed form lies in [0, 1] for
     // all A0 and mu0, so it conserves energy at grazing incidence.
     if (use_hapke_albedo && hapke_albedo_w >= 0.0) {
-        // gamma such that A_h(mu0 = 1) = A0 for this facet; the GPU flux path
-        // uses the same relation
+        // gamma such that A_h(mu0 = 1) = A0 for this facet, as in the GPU flux path
         double a0c = std::max(1e-6, std::min(1.0 - 1e-6, A0));
         double gamma = (1.0 - a0c) / (1.0 + 2.0 * a0c);
         double mu0 = std::cos(theta);            // theta already clamped to [0, pi/2]
@@ -664,7 +663,7 @@ Profile::Profile(const Planet& planet, double lat, const Config& config, bool ve
     this->day = planet.day;
 
     // Surface skin depth for the non-adaptive grid. cp is evaluated at 200 K,
-    // since c0 alone can be negative (c0 = -3.6125 J kg^-1 K^-1 for the Moon);
+    // since c0 alone can be negative (c0 = -3.6125 J kg^-1 K^-1 for the Moon).
     // 600 J kg^-1 K^-1 is used if the polynomial gives less than 100.
     double cp_representative = planet.cp0;
     double T_representative = 200.0;
@@ -875,8 +874,8 @@ void Profile::update_T(double dt, double Qs, double Qb) {
     // Boundary nodes. The interior solve treats both as known values.
     surfTemp(*this, Qs);
     // The bottom condition is applied for every Qb. At Qb = 0 it gives an
-    // insulated bottom (last node equal to the one above); skipping it would hold the
-    // deepest node fixed at its initial value. The GPU solver applies it the
+    // insulated bottom, with the last node equal to the one above. Skipping it
+    // would hold the deepest node fixed at its initial value. The GPU solver applies it the
     // same way.
     botTemp(*this, Qb);
 
@@ -911,7 +910,7 @@ void Profile::update_T(double dt, double Qs, double Qb) {
     const size_t n_int = n_tot - 2;   // number of interior nodes
 
     // Refresh k, cp and kappa at the current temperatures (every step unless
-    // MATERIAL_UPDATE_INTERVAL > 1; the counter is shared by all columns on a thread)
+    // MATERIAL_UPDATE_INTERVAL > 1, with one counter for all columns on a thread)
     const int mat_interval = (config ? config->MATERIAL_UPDATE_INTERVAL : 1);
     static thread_local size_t s_material_step_counter = 0;
     const bool do_material_refresh = (mat_interval <= 1) || ((s_material_step_counter % mat_interval) == 0);
@@ -1160,7 +1159,7 @@ void Profile::update_T(double dt, double Qs, double Qb) {
             Tptr[j + 1] = d[j];
         }
 
-        // A non-finite node keeps its old value; every node is held at or
+        // A non-finite node keeps its old value, and every node is held at or
         // above T_lo. There is no upper bound.
         #pragma omp parallel for schedule(static) if(n_tot > 1024)
         for (size_t i = 0; i < n_tot; ++i) {
@@ -1380,7 +1379,7 @@ void Profile::update_T(double dt, double Qs, double Qb) {
     countTgeoRelease(Tptr, n_tot, T_geo_watch);
 }
 
-// Read once; a message in the run log records that the option is set
+// Read once. A message in the run log records that the option is set.
 bool solverEqFixEnabled() {
     static const bool on = [] {
         const char* e = std::getenv("PTM_SOLVER_EQFIX");
@@ -1536,8 +1535,8 @@ void surfTemp(Profile& p, double Qs) {
 // The surface node has no heat capacity, so its temperature is a function of
 // the absorbed flux and the column at a given instant rather than a carried
 // state. The value left in T[0] by the last substep belongs to that substep's
-// flux, which can lag the output time by up to a full output interval; the
-// error is largest at sunrise. The output value is therefore re-solved at the
+// flux, which can lag the output time by up to a full output interval, and
+// the error is largest at sunrise. The output value is therefore re-solved at the
 // output time.
 // It is not written back: on the batch and GPU paths k(T[0]) enters the next
 // step, so writing it would change the integration.
@@ -1561,8 +1560,8 @@ double outputSurfaceTempBatch(const ThermalBatchSoA& batch, int face_idx, double
     const double T1 = batch.T[1 * THERMAL_BATCH_SIZE + f];
     const double rho0 = batch.rho[0 * THERMAL_BATCH_SIZE + f];
 
-    // k0 at the current T[0], as the next substep would compute it; batch.k
-    // holds the value from one substep earlier
+    // k0 at the current T[0], as the next substep would compute it. batch.k
+    // holds the value from one substep earlier.
     const double k0 = conductivityK(batch.cond_model, T0,
                                     batch.kc[0 * THERMAL_BATCH_SIZE + f],
                                     rho0, batch.R350_val);
