@@ -2,23 +2,18 @@
 
 /**
  * @file thermal_gpu_pool.h
- * @brief Pool of long-lived ThermalOpenCLSolver instances spread across multiple GPUs.
+ * @brief Pool of long-lived ThermalOpenCLSolver instances, one per OpenCL device.
  *
- * Owns N solvers (one per device), eagerly initialized at pool construction
- * and reused across every batch submitted to the pool. Submitted batches are
- * routed to the next idle device and run concurrently via std::async. Each
- * device serializes its own batches with a per-device mutex; cross-device
- * batches run in parallel.
+ * The pool creates and initializes one solver per device at construction and reuses
+ * it for every batch. Batches are assigned to devices in round-robin order and run on
+ * std::async threads. A per-device mutex serializes the batches on one device, and
+ * batches on different devices run in parallel. Each device's OpenCL context is
+ * created once because repeated context creation and release has hung the macOS
+ * OpenCL driver for AMD GPUs.
  *
- * Why long-lived solvers: re-creating an OpenCL context per batch is the
- * failure mode that wedged the macOS+AMD driver during the radiation-coupling
- * re-thermal phase (see memory/gpu_hang_amd_macos.md and
- * memory/multi_gpu_thermal.md). The pool now creates each device's context
- * once and reuses it for every batch on that device.
- *
- * Single-device behavior (N=1) is unchanged: callers continue to bypass the
- * pool entirely on the legacy single-GPU path, so byte-identical results are
- * preserved when the user does not opt in.
+ * ptm_thermal_sim uses the pool when the device count is not 1, when device ids are
+ * given, or (on the selected-faces path) when the caller passes a pool in. Otherwise
+ * it runs a single solver without the pool.
  */
 
 #ifdef PTM_GPU_OPENCL
@@ -38,45 +33,44 @@ namespace gpu {
 namespace opencl {
 
 /**
- * @brief Configuration for ThermalGPUDevicePool
+ * @brief Settings for ThermalGPUDevicePool.
  */
 struct ThermalGPUPoolConfig {
-    // Selected device handles (one entry = one device the pool will own).
+    /// Devices the pool owns, one solver each. Must not be empty.
     std::vector<OpenCLDeviceInfo> devices;
 
-    // Maximum batch size the pool needs to support. Each device's solver is
-    // allocated once with this capacity; submitted batches must be <= this.
+    /// Face capacity of every solver. Buffers are allocated once at this size and
+    /// submit() rejects larger batches. Must be > 0.
     size_t max_n_faces = 0;
 
-    // Depth layers per face (kernel + buffer dimension).
+    /// Depth nodes per face, a buffer dimension of every solver. Must be > 0.
     size_t n_layers = 0;
 
-    // Per-solver OpenCL configuration (work-group size, kernel path).
+    /// OpenCL settings passed to every solver (work-group size, kernel path).
     ThermalOpenCLConfig solver_config;
 
-    // Optional pause inserted after each kernel completes on a given device,
-    // before the next batch is enqueued on that same device. Useful as a
-    // mitigation for the macOS+AMD `gpusKillClientExt` watchdog hang at long
-    // sustained kernel cadence.
+    /// Minimum time [ms] from the end of one batch to the start of the next on the
+    /// same device. 0 disables it. A pause between batches reduces the rate of
+    /// macOS GPU watchdog resets (gpusKillClientExt) under long sustained kernel load.
     int inter_batch_pause_ms = 0;
 
+    /// Print the device list at construction and a message for each failed batch.
     bool verbose = false;
 };
 
 /**
  * @brief Multi-device pool of long-lived ThermalOpenCLSolver instances.
  *
- * Each call to submit() returns a future that resolves when the worker has
- * finished the batch on its assigned device. The user-supplied callable
- * receives a reference to the persistent ThermalOpenCLSolver pinned to one
- * device. The solver's active face count is set to `n_faces_in_batch` before
- * the callable is invoked; the callable must size its uploaded data to match.
+ * submit() returns a future that resolves when the batch has finished on its device.
+ * The callable receives the solver pinned to that device, with its active face count
+ * set to the batch size, and must size its uploads to match.
  */
 class ThermalGPUDevicePool {
 public:
-    /// Constructs and eagerly initializes one solver per entry in
-    /// cfg.devices. Throws std::runtime_error if any solver fails to
-    /// initialize on its device. Must outlive every future submit() returns.
+    /// Create and initialize one solver per entry of cfg.devices. Throws
+    /// std::runtime_error if cfg.devices is empty, max_n_faces or n_layers is 0, or
+    /// a solver fails to initialize. The worker threads hold raw pointers into the
+    /// pool, so the pool must outlive every future that submit() returns.
     explicit ThermalGPUDevicePool(ThermalGPUPoolConfig cfg);
     ~ThermalGPUDevicePool();
 
@@ -86,36 +80,31 @@ public:
     /// Number of devices the pool dispatches across.
     size_t numDevices() const noexcept { return slots_.size(); }
 
-    /// Per-device max face count (cfg.max_n_faces). submit() rejects
-    /// larger batches; callers should size their BATCH_SIZE accordingly.
+    /// Face capacity of each solver (cfg.max_n_faces). submit() rejects larger batches.
     size_t capacity() const noexcept { return cfg_.max_n_faces; }
 
-    /// Layer count the pool was sized for (cfg.n_layers). Callers can
-    /// verify this matches their solver's expected n_layers before
-    /// reusing a shared pool across different code paths.
+    /// Depth nodes per face the pool was sized for (cfg.n_layers). A caller reusing
+    /// a pool must check that it matches its own layer count.
     size_t nLayers() const noexcept { return cfg_.n_layers; }
 
-    /// Returns the device handle assigned to a given pool slot.
+    /// Device of slot i. Throws std::out_of_range if i >= numDevices().
     const OpenCLDeviceInfo& deviceAt(size_t i) const { return slots_.at(i)->handle; }
 
     /**
-     * @brief Submit a batch of work to be executed on the next-idle device.
+     * @brief Run a batch on the next device in round-robin order.
      *
-     * The work callable is `bool(ThermalOpenCLSolver& solver, size_t device_idx)`.
-     * Before the callable runs the pool calls `solver.setActiveFaceCount(n_faces_in_batch)`
-     * so kernel launches operate on the correct prefix of the device buffers.
+     * The device is chosen when submit() is called, not when a device becomes idle.
+     * A batch assigned to a busy device waits for that device's mutex. The worker
+     * then waits out inter_batch_pause_ms, calls
+     * solver.setActiveFaceCount(n_faces_in_batch) so kernels act on the first
+     * n_faces_in_batch faces of the buffers, and calls work(solver, device_idx).
+     * Exceptions thrown by work are caught, printed and reported as false.
      *
-     * The pool guarantees:
-     *   - `solver` is the persistent solver pinned to one device.
-     *   - No two batches run on the *same* device concurrently
-     *     (per-device mutex).
-     *   - Batches on *different* devices run in parallel.
-     *   - Optional inter_batch_pause_ms sleep is honored between
-     *     consecutive batches on the same device.
-     *
-     * @param n_faces_in_batch Number of faces in this batch (<= max_n_faces).
-     * @param work             Callback that does the per-batch work.
-     * @return future<bool> — true if the batch ran cleanly.
+     * @param n_faces_in_batch Faces in the batch, <= capacity(). 0 makes
+     *                         setActiveFaceCount select the full capacity.
+     * @param work             Callable bool(ThermalOpenCLSolver&, size_t device_idx)
+     * @return A future holding true if work returned true, false if it returned false
+     *         or threw, or if the batch was rejected (batch larger than capacity).
      */
     std::future<bool> submit(
         size_t n_faces_in_batch,
@@ -130,7 +119,8 @@ private:
         bool             healthy = true;
     };
 
-    /// Round-robin index of the next device to assign. Wrap with mtx_.
+    /// Next slot in round-robin order, skipping slots marked unhealthy. Takes mtx_.
+    /// No code in this file clears DeviceSlot::healthy, so every slot stays eligible.
     size_t pickNextDeviceIdx();
 
     ThermalGPUPoolConfig            cfg_;

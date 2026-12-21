@@ -2,10 +2,13 @@
 
 /**
  * @file thermal_gpu.h
- * @brief GPU-accelerated thermal solver interface
+ * @brief Batched 1-D thermal solver for the HIP and CUDA backends.
  *
- * Provides batched thermal computation across all mesh faces.
- * Uses Structure of Arrays layout for coalesced memory access.
+ * One device thread advances the depth column of one face. Per-node arrays are
+ * layer-major (structure of arrays): node (face, layer) is at layer * n_faces + face,
+ * so adjacent threads read adjacent addresses. All device data are float32. Only the
+ * HIP and CUDA builds compile this backend, and no simulator code calls it. The
+ * simulator uses the OpenCL solver (thermal_opencl.h).
  */
 
 #include "gpu_config.h"
@@ -14,45 +17,48 @@
 #include <cstddef>
 #include <vector>
 #include <memory>
-#include "../constants/stefan_boltzmann.h"  // ptm::kStefanBoltzmann (the single definition)
+#include "../constants/stefan_boltzmann.h"  // ptm::kStefanBoltzmann
 
 namespace gpu {
 
 /**
- * @brief Configuration for GPU thermal solver
+ * @brief Settings for ThermalGPUSolver.
  */
 struct ThermalGPUConfig {
     int block_size = 256;            // Threads per block
-    bool use_shared_memory = false;  // Use shared memory for grid arrays
-    bool async_transfers = true;     // Use async memory transfers
-    int streams = 2;                 // Number of CUDA/HIP streams for overlap
-    float convergence_tol = 0.1f;    // Temperature convergence tolerance [K]
+    bool use_shared_memory = false;  // Not read
+    bool async_transfers = true;     // Not read (all copies are synchronous)
+    int streams = 2;                 // HIP or CUDA streams created. Kernels use only the first
+    float convergence_tol = 0.1f;    // Not read [K]
+    // Print setup messages and the host fallback warning
     bool verbose = false;
 };
 
 /**
- * @brief GPU-accelerated batched thermal solver
+ * @brief Batched Crank-Nicolson solver for the face columns on one HIP or CUDA device.
  *
- * Processes all mesh faces in parallel on GPU. Each GPU thread handles
- * one face's entire depth column using register-based Thomas algorithm.
+ * Each step evaluates k(T), cp(T) and kappa = k/(rho cp) at the start-of-step
+ * temperatures, then solves one tridiagonal Crank-Nicolson system per column with the
+ * Thomas algorithm (launchCombinedThermalKernel in thermal_kernels.h). Call order:
+ * initialize(), uploadMeshData(), setMaterialParams(), uploadInitialTemperature(),
+ * then uploadFlux() and advanceTimestep() for each step, and downloadSurfaceTemps()
+ * or downloadAllTemps() to read the state.
  *
- * Usage:
- *   1. Create ThermalGPUSolver with mesh parameters
- *   2. Call initialize() to allocate GPU buffers
- *   3. Call uploadMeshData() to transfer grid, properties
- *   4. For each timestep:
- *      a. uploadFlux() with current surface flux
- *      b. advanceTimestep() to run GPU kernel
- *   5. Call downloadResults() to get final temperatures
+ * @note The boundary conditions and the upper-link conductance differ from the CPU
+ *       solver (thermal_model.h) and the OpenCL kernel. See launchCombinedThermalKernel.
+ * @note With no usable device (none found, or the memory estimate exceeds the free
+ *       device memory), the buffers live on the host and advanceTimestep() leaves the
+ *       temperatures unchanged without an error.
  */
 class ThermalGPUSolver {
 public:
     /**
-     * @brief Constructor
+     * @brief Construct a solver. No device memory is allocated until initialize().
      *
-     * @param n_faces Number of mesh faces
-     * @param n_layers Number of depth layers per face (typically 20-30)
-     * @param config Solver configuration
+     * @param n_faces  Number of mesh faces
+     * @param n_layers Number of depth nodes per face. The kernels return without
+     *                 updating any column when n_layers > MAX_REGISTER_LAYERS (64).
+     * @param config   Solver settings
      */
     ThermalGPUSolver(size_t n_faces, size_t n_layers,
                      const ThermalGPUConfig& config = ThermalGPUConfig());
@@ -64,30 +70,38 @@ public:
     ThermalGPUSolver& operator=(const ThermalGPUSolver&) = delete;
 
     /**
-     * @brief Initialize GPU resources
+     * @brief Allocate the buffers and create the streams.
      *
-     * Allocates device memory, creates streams. Call once before use.
+     * The buffers go on the device when gpu_config reports one and the estimate of
+     * estimateThermalMemory() fits in its free memory. Otherwise they go on the host
+     * (see the class note). A second call does nothing.
      *
-     * @param gpu_config GPU device configuration from initializeGPU()
-     * @return true if initialization succeeded
+     * @param gpu_config Device description from initializeGPU()
+     * @return true in every case, including the host fallback.
      */
     bool initialize(const GPUConfig& gpu_config);
 
     /**
-     * @brief Upload mesh geometry and material properties
+     * @brief Copy the grid and the material and boundary properties to the buffers.
      *
-     * Call once after initialize(), before time stepping.
+     * Call after initialize() and before the first step. Per-node arrays are
+     * layer-major, index layer * n_faces + face.
      *
-     * @param z_grid Depth grid [n_layers] (shared across faces)
-     * @param dz Layer spacing [n_layers-1]
-     * @param g1 Coupling coefficient 1 [n_layers]
-     * @param g2 Coupling coefficient 2 [n_layers]
-     * @param rho Density [n_faces * n_layers] in SoA layout
-     * @param kc Base conductivity [n_faces * n_layers] in SoA layout
-     * @param emissivity Surface emissivity [n_faces]
-     * @param albedo Surface albedo [n_faces]
-     * @param T_deep Deep boundary temperature [n_faces]
-     * @param Qb Bottom heat flux [n_faces]
+     * @param z_grid     Node depths [m], length n_layers, shared by all faces.
+     *                   The kernels take every spacing from these values.
+     * @param dz         Spacing z[i+1] - z[i] [m], length n_layers - 1. Not read by the kernels.
+     * @param g1         Stencil coefficient 1/(dz_minus dz_avg) [m^-2], length n_layers.
+     *                   Not read by the kernels.
+     * @param g2         Stencil coefficient 1/(dz_plus dz_avg) [m^-2], length n_layers.
+     *                   Not read by the kernels.
+     * @param rho        Density [kg m^-3], length n_faces * n_layers
+     * @param kc         Contact (solid) conductivity kc in k = kc (1 + R350 T^3)
+     *                   [W m^-1 K^-1], length n_faces * n_layers
+     * @param emissivity Surface emissivity, length n_faces
+     * @param albedo     Surface albedo, length n_faces. Not read by the kernels.
+     * @param T_deep     Bottom temperature [K], length n_faces, used where |Qb| <= 1e-10
+     * @param Qb         Heat flux into the column through the bottom [W m^-2], length n_faces
+     * @throws std::runtime_error if initialize() has not run.
      */
     void uploadMeshData(
         const std::vector<float>& z_grid,
@@ -102,12 +116,17 @@ public:
         const std::vector<float>& Qb);
 
     /**
-     * @brief Set material property parameters
+     * @brief Set the temperature laws for k and cp and the Stefan-Boltzmann constant.
      *
-     * @param cp0 Base heat capacity [J/kg/K]
-     * @param cp_coeffs Polynomial coefficients for cp(T)
-     * @param R350 Radiative conductivity coefficient for k(T)
-     * @param sigma Stefan-Boltzmann constant
+     * k = kc (1 + R350 T^3) (Hayne et al., 2017, Eq. A4) and
+     * cp = cp0 + cp_coeffs[0] T + cp_coeffs[1] T^2 + ..., evaluated by Horner's rule.
+     *
+     * @param cp0       Constant term of cp(T) [J kg^-1 K^-1]
+     * @param cp_coeffs Coefficients of T, T^2, ... Empty gives cp = cp0.
+     * @param R350      chi/350^3 [K^-3], 0 for a temperature-independent k
+     * @param sigma     Stefan-Boltzmann constant [W m^-2 K^-4]
+     * @note Call after initialize(). The coefficient buffer is placed on the device
+     *       only if the state buffers already are.
      */
     void setMaterialParams(
         float cp0,
@@ -116,73 +135,64 @@ public:
         float sigma = static_cast<float>(ptm::kStefanBoltzmann));
 
     /**
-     * @brief Upload initial temperature profile
+     * @brief Copy the starting temperatures to the state buffer.
      *
-     * @param T_initial Initial temperatures [n_faces * n_layers] in SoA layout
+     * @param T_initial Temperatures [K], length n_faces * n_layers, layer-major
+     * @throws std::runtime_error if initialize() has not run.
      */
     void uploadInitialTemperature(const std::vector<float>& T_initial);
 
     /**
-     * @brief Upload surface flux for current timestep
+     * @brief Copy the absorbed surface flux for the next step.
      *
-     * @param flux Absorbed surface flux [n_faces] in W/m^2
+     * @param flux Absorbed flux [W m^-2], length n_faces. Used as is (no albedo applied).
+     * @throws std::runtime_error if initialize() has not run.
      */
     void uploadFlux(const std::vector<float>& flux);
 
     /**
-     * @brief Advance thermal solution by one timestep
+     * @brief Advance every column by one step.
      *
-     * Runs GPU kernel to:
-     * 1. Update material properties k(T), cp(T), kappa(T)
-     * 2. Apply surface boundary condition (linearized radiation)
-     * 3. Solve Crank-Nicolson system using Thomas algorithm
-     * 4. Apply bottom boundary condition
+     * Launches the material update kernel and then the combined kernel, which
+     * evaluates the properties again and solves the Crank-Nicolson system. Both
+     * launches go to the first stream.
      *
-     * @param dt Timestep [seconds]
+     * @param dt Step length [s]
+     * @throws std::runtime_error if initialize() has not run.
      */
     void advanceTimestep(float dt);
 
     /**
-     * @brief Download current surface temperatures
+     * @brief Copy the surface temperatures (layer 0) to the host.
      *
-     * @param T_surface Output vector [n_faces]
+     * The whole state buffer is copied and the first n_faces values are kept.
+     *
+     * @param T_surface Output, resized to n_faces [K]
      */
     void downloadSurfaceTemps(std::vector<float>& T_surface);
 
     /**
-     * @brief Download full temperature profiles
+     * @brief Copy all temperatures to the host.
      *
-     * @param T_all Output temperatures [n_faces * n_layers] in SoA layout
+     * @param T_all Output [K], length n_faces * n_layers, layer-major
      */
     void downloadAllTemps(std::vector<float>& T_all);
 
     /**
-     * @brief Synchronize all GPU operations
-     *
-     * Blocks until all queued kernels and transfers complete.
+     * @brief Block until all work queued on the solver's streams has finished.
      */
     void synchronize();
 
-    /**
-     * @brief Get timing statistics from last timestep
-     *
-     * @return Kernel execution time in milliseconds
-     */
+    /// Elapsed time of the last advanceTimestep() [ms], from events on the first stream.
     float getLastKernelTimeMs() const { return last_kernel_time_ms_; }
 
-    /**
-     * @brief Check if solver is initialized and ready
-     */
+    /// True after initialize().
     bool isReady() const { return initialized_; }
 
-    /**
-     * @brief Get number of faces
-     */
+    /// Number of faces.
     size_t numFaces() const { return n_faces_; }
 
-    /**
-     * @brief Get number of layers
-     */
+    /// Number of depth nodes per face.
     size_t numLayers() const { return n_layers_; }
 
 private:
@@ -193,45 +203,48 @@ private:
     bool initialized_ = false;
     float last_kernel_time_ms_ = 0.0f;
 
-    // GPU buffers (SoA layout)
+    // Device (or host fallback) buffers, layer-major
     ThermalSoABuffers buffers_;
 
-    // Streams for async operations
 #if PTM_GPU_ENABLED
     std::vector<gpuStream_t> streams_;
 #endif
 
-    // Timing
     std::unique_ptr<GPUTimer> timer_;
 
-    // Launch thermal kernel
+    // Launch the combined property update and column solve, one thread per face
     void launchThermalKernel(float dt);
 
-    // Launch material update kernel
+    // Launch the property update, one thread per node
     void launchMaterialUpdateKernel();
 };
 
 /**
- * @brief Run batched thermal simulation on GPU
+ * @brief Run ThermalGPUSolver over a sequence of absorbed fluxes.
  *
- * High-level function that handles the entire thermal simulation
- * for all mesh faces over multiple timesteps.
+ * Builds the solver on the device from initializeGPU(), steps from times[t] to
+ * times[t+1] under flux_per_timestep[t], and records the surface temperatures after
+ * each step. Every face gets Qb = 0, so the bottom node is held at a fixed
+ * temperature, and that temperature is T_initial at the bottom node of face 0 for
+ * every face.
  *
- * @param n_faces Number of mesh faces
- * @param n_layers Depth layers per face
- * @param flux_per_timestep Surface flux [n_timesteps][n_faces]
- * @param times Time points [n_timesteps]
- * @param z_grid Depth grid [n_layers]
- * @param rho Density [n_faces * n_layers] SoA
- * @param kc Base conductivity [n_faces * n_layers] SoA
- * @param emissivity Surface emissivity [n_faces]
- * @param T_initial Initial temperature [n_faces * n_layers] SoA
- * @param cp0 Base heat capacity
- * @param cp_coeffs cp(T) polynomial coefficients
- * @param R350 Radiative conductivity coefficient
- * @param surface_temps_out Output surface temps [n_timesteps][n_faces]
- * @param config Solver configuration
- * @return true on success
+ * @param n_faces           Number of mesh faces
+ * @param n_layers          Depth nodes per face, >= 2
+ * @param flux_per_timestep Absorbed flux [W m^-2], one vector of length n_faces per time
+ * @param times             Times [s], at least one
+ * @param z_grid            Node depths [m], length n_layers
+ * @param rho               Density [kg m^-3], length n_faces * n_layers, layer-major
+ * @param kc                Contact conductivity [W m^-1 K^-1], length n_faces * n_layers
+ * @param emissivity        Surface emissivity, length n_faces
+ * @param T_initial         Starting temperatures [K], length n_faces * n_layers
+ * @param cp0               Constant term of cp(T) [J kg^-1 K^-1]
+ * @param cp_coeffs         Coefficients of T, T^2, ... in cp(T)
+ * @param R350              chi/350^3 [K^-3]
+ * @param surface_temps_out Output [K]. Entry t (t < n_timesteps - 1) is the surface
+ *                          state at times[t+1]. The last entry repeats the final state.
+ * @param config            Solver settings
+ * @return true. initialize() does not fail, so the host fallback of the
+ *         ThermalGPUSolver class note also returns true with the temperatures unchanged.
  */
 bool runBatchedThermalGPU(
     size_t n_faces,

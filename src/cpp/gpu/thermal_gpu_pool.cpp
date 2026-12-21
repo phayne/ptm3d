@@ -1,11 +1,15 @@
+/**
+ * @file thermal_gpu_pool.cpp
+ * @brief ThermalGPUDevicePool: per-device solvers, round-robin assignment, std::async workers.
+ */
+
 #ifdef PTM_GPU_OPENCL
 
 #include "thermal_gpu_pool.h"
 #include "gpu_dispatch_log.h"
 
-// Include what this file uses, not what thermal_gpu_pool.h happens to drag in:
-// libc++ supplies <thread> transitively here, libstdc++ does not, and the first
-// Linux compile of this TU failed on std::this_thread::sleep_for below.
+// Include what this file uses. libstdc++ does not supply <thread> through the
+// other headers, so std::this_thread::sleep_for needs it here.
 #include <chrono>
 #include <cstddef>
 #include <functional>
@@ -62,7 +66,7 @@ ThermalGPUDevicePool::~ThermalGPUDevicePool() = default;
 
 size_t ThermalGPUDevicePool::pickNextDeviceIdx() {
     std::lock_guard<std::mutex> lk(mtx_);
-    // Skip devices marked unhealthy. Caller already knows slots_ is non-empty.
+    // Skip slots marked unhealthy. submit() has checked that slots_ is not empty.
     for (size_t tried = 0; tried < slots_.size(); ++tried) {
         size_t idx = (next_idx_ + tried) % slots_.size();
         if (slots_[idx]->healthy) {
@@ -70,7 +74,7 @@ size_t ThermalGPUDevicePool::pickNextDeviceIdx() {
             return idx;
         }
     }
-    // All unhealthy — caller will get a failed future from submit()'s work.
+    // Every slot is unhealthy. The worker for the returned slot reports false.
     next_idx_ = (next_idx_ + 1) % slots_.size();
     return next_idx_;
 }
@@ -103,7 +107,8 @@ std::future<bool> ThermalGPUDevicePool::submit(
          pause_ms, verbose]() -> bool {
             std::lock_guard<std::mutex> lk(slot->mtx);
 
-            // Honor inter-batch pause on the *same* device.
+            // Wait until inter_batch_pause_ms has passed since the last batch on this
+            // device ended. The first batch on a device does not wait.
             long long slept_ms = 0;
             if (pause_ms > 0
                 && slot->last_finish_.time_since_epoch().count() != 0) {
@@ -125,9 +130,9 @@ std::future<bool> ThermalGPUDevicePool::submit(
                 return false;
             }
 
-            // The pool's persistent solver is sized for cfg.max_n_faces;
-            // narrow it for this batch so kernel launches use the right
-            // n_faces (stride and global work size).
+            // The solver is sized for cfg.max_n_faces. Narrow it to this batch so
+            // kernel launches use the batch face count (layer stride and global
+            // work size).
             slot->solver->setActiveFaceCount(n_faces_in_batch);
 
             bool ok = false;
