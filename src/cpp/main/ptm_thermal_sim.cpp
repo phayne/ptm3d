@@ -17860,8 +17860,8 @@ std::string generateSimulationFilename(
  * @brief Write one float32 frame to a file through a temporary file and rename.
  *
  * The data go to <filename>.tmp, whose size is checked before it is renamed
- * onto the final name. Any failure is retried up to six times, with a pause of
- * 40 ms times the attempt number.
+ * onto the final name. A failed attempt is repeated, up to six attempts in
+ * all, with a pause of 40 ms times the attempt number.
  *
  * @param filename      Destination path. Parent directories are created.
  * @param data          Values to write
@@ -20076,12 +20076,14 @@ void printBanner() {
  * @brief Run --calibrate-gpu: measure the GPU dispatch limit and save a machine profile.
  *
  * Runs the production persistent kernel (solvePersistentAllTimesteps) on a
- * synthetic uniform workload. The cost per output step is the kernel time
- * divided by the number of probe steps, and the largest dispatch is
- * max_timesteps_per_dispatch = floor(ceiling_s x 1000 / per_step_ms). Host
- * overhead per dispatch (wall time minus kernel time) is recorded for the
- * runner's launch-time consistency check. The profile goes to
- * ~/.ptm3d/machine_profile.json, or $PTM_MACHINE_PROFILE, or --profile-out.
+ * synthetic uniform workload at two step counts and fits the wall time as
+ * overhead + P x per_step. The slope per_step includes host transfers, and
+ * the intercept, the host overhead per dispatch, is recorded for the runner's
+ * launch-time consistency check. The largest dispatch is
+ * max_timesteps_per_dispatch = floor(ceiling_s / per_step), clamped to
+ * safety_factor times the conservative default. The profile goes to
+ * --profile-out if given, otherwise to $PTM_MACHINE_PROFILE or
+ * ~/.ptm3d/machine_profile.json.
  *
  * @param argc  Argument count
  * @param argv  Arguments. Probe settings: --batch-size, --n-layers,
@@ -20155,7 +20157,10 @@ static int runGpuCalibration(int argc, char** argv) {
     pr.dt_output_s = dt_output_s;
     pr.kc = kc_probe; pr.rho = rho_probe; pr.cp0 = cp0_probe;
     pr.cp_eff = cp0_probe;           // constant cp (no polynomial) on the manual path
-    pr.R350 = 2.7;                   // R350 in k = kc (1 + R350 T^3) [K^-3]. No cp polynomial
+    // The kernel reads R350 [K^-3] in k = kc (1 + R350 T^3). 2.7 is the value of
+    // chi, not R350 = chi/350^3 = 6.3e-8 K^-3, so the probe column is far more
+    // conductive than the defaults above describe.
+    pr.R350 = 2.7;                   // No cp polynomial
     pr.emissivity  = 0.95;
     pr.ceiling_s   = ceiling_s;
     pr.safety_factor = safety_factor;
@@ -20617,7 +20622,9 @@ int main(int argc, char** argv) {
     bool rad_use_cluster_cull = true;            // Conservative octree cluster-pair cull before ranking
     int rad_nearfield_quadrature_order = 3;      // Near-pair double-area quadrature order (sparse builder)
     double rad_nearfield_window_factor = 4.0;    // near/far switch, both in-engine builders
-    bool rad_force_hmatrix = false;              // Sets rad_use_hmatrix. force_hmatrix is not read
+    // --rad-force-hmatrix sets this and rad_use_hmatrix. The value is passed on
+    // as force_hmatrix, which the radiation code does not read.
+    bool rad_force_hmatrix = false;              // Set by --rad-force-hmatrix
     bool rad_use_monte_carlo_vf = false;         // Monte Carlo ray-gather view factors
     int  rad_mc_rays_per_face = 100000;          // Rays per source face for MC method
 
@@ -20628,7 +20635,7 @@ int main(int argc, char** argv) {
     bool rad_beaming = false;                    // radiation.beaming
     double rad_rms_slope_deg = 0.0;              // RMS micro-slope [deg]
     double rad_beam_vf_threshold = 1e-7;         // Min renormalized VF to keep a beam pair
-    double rad_radiance_prune_eps = 0.0;         // Radiance-prune eps [W/m^2] (assembly-time; 0 = off)
+    double rad_radiance_prune_eps = 0.0;         // Radiance-prune eps [W m^-2] at assembly, 0 = off
 
     // Multi-GPU radiosity dispatch, with the device options of the thermal pool
     int rad_gpu_devices = 1;                     // 1 = single GPU, >1 = pool, 0 = all
@@ -21558,7 +21565,7 @@ int main(int argc, char** argv) {
                       << std::endl;
 
             // Record the GPU devices the thermal solver will use. The radiosity
-            // solver, which knows its own memory per device, decides from this
+            // solver compares this with its own memory per device to choose
             // whether the two may share a device.
             auto& intent = gpu::guardrails::thermalIntent();
             intent.published  = true;
