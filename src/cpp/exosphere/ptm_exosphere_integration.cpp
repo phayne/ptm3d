@@ -1,3 +1,8 @@
+/**
+ * @file ptm_exosphere_integration.cpp
+ * @brief Coupling of the exosphere and ice model to PTM3D output: input, the
+ *        per-timestep and multi-timescale drivers, mass bookkeeping and output.
+ */
 #include "ptm_exosphere_integration.h"
 #include "../fileio/frame_naming.h"
 #include "exosphere_physics.h"
@@ -31,33 +36,21 @@ namespace exosphere {
 PTMExosphereIntegration::PTMExosphereIntegration(const std::string& output_dir)
     : output_dir_(output_dir) {
     std::filesystem::create_directories(output_dir_);
-    // Ensure unbuffered immediate output for progress heartbeats
+    // Unbuffered, so progress lines appear at once
     std::cout.setf(std::ios::unitbuf);
     std::cerr.setf(std::ios::unitbuf);
 }
 
 PTMExosphereIntegration::~PTMExosphereIntegration() {
-    // Destructor defined here where ExosphereModel is complete
+    // Defined here, where the types held by unique_ptr are complete
 }
 
-// Compute exosphere face geometry in SI units (m, m^2) from a mesh in any
-// length unit (EXO-02). The production ico6 mesh stores vertices in km; face
-// centers were already projected to meters but areas were taken from the raw
-// vertices, so every absolute mass/rate was 1e6 too small and every
-// area-derived angle (smoothing radius, self-cap, shell width) 1000x too
-// small. Both mesh-loading paths now go through this one routine.
-//
-// Units: a single uniform scale s = R_Europa / <|v|> converts the native
-// length unit to meters (s = 1000 for a km mesh); areas scale by s^2. Face
-// centers are projected onto the sphere of radius R_Europa.
-//
-// Hard gate: |sum(A) - 4 pi R^2| / (4 pi R^2) must be < 1e-2. The gate exists
-// to catch unit errors, which are off by factors like 1e6 (km vs m) and are
-// caught by any modest tolerance, and meshes that are not a closed global
-// sphere (a hemisphere is off by 0.5). It is deliberately NOT tighter:
-// flat-faceted icospheres cover less area than their sphere (ico3 -4.8e-3,
-// ico4 -1.2e-3, ico6 -7.5e-5), and 1e-3 rejected valid ico<=4 meshes,
-// including the loadMesh("") default icosphere.
+// Both mesh paths (setMesh, loadMesh) use this function, so masses, rates and
+// area-derived angles are in SI units whatever the mesh unit. The area check
+// |sum(A) - 4 pi R^2| / (4 pi R^2) < 1e-2 catches unit errors (factors such as
+// 1e6 for km against m) and a hemisphere (0.5). It is not tighter because
+// flat-faceted icospheres fall short of the sphere: level 3 by 4.8e-3, level 4
+// (the loadMesh("") default) by 1.2e-3, level 6 by 7.5e-5.
 bool computeExosphereFaceGeometry(const Mesh& mesh,
                                   std::vector<std::array<double,3>>& centers,
                                   std::vector<double>& areas,
@@ -88,7 +81,7 @@ bool computeExosphereFaceGeometry(const Mesh& mesh,
             error = "mean vertex radius is not positive and finite";
             return false;
         }
-        const double s = R / r_mean;   // native length unit -> m
+        const double s = R / r_mean;   // mesh length unit -> m
         std::cout << "[exosphere] mesh units: mean vertex radius " << std::setprecision(8)
                   << r_mean << " (native) -> scale " << s << " to meters" << std::endl;
 
@@ -174,19 +167,17 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         MeshUtils mesh_utils;
 
         if (mesh_file.empty()) {
-            // Use default icosphere mesh
-            mesh_utils.setMeshResolution(4); // Same as PTM default
+            // Default icosphere
+            mesh_utils.setMeshResolution(4); // level 4
             mesh_utils.setupMesh();
         } else {
-            // Load custom mesh - check if file exists first
+            // A named mesh must exist and load. There is no fallback to the
+            // icosphere, which would run on the wrong geometry.
             if (!std::filesystem::exists(mesh_file)) {
                 std::cerr << "Mesh file does not exist: " << mesh_file << std::endl;
                 return false;
             }
 
-            // a REQUESTED mesh that fails to load is FATAL. Never silently fall
-            // back to a default icosphere for a specified mesh_file (that would run on the
-            // wrong geometry). The empty-mesh_file procedural path above is unaffected.
             if (!mesh_utils.loadMeshFromFile(mesh_file)) {
                 std::cerr << "FATAL: Failed to load mesh from file: " << mesh_file
                           << " (refusing to substitute a default icosphere)." << std::endl;
@@ -203,9 +194,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         
         std::cout << "Loaded mesh with " << mesh_->faces.size() << " faces" << std::endl;
         
-        // Face geometry in SI units, shared with setMesh() (EXO-02). The model
-        // always receives the meter-scaled centers: the raw mesh_->face_centers
-        // are in the mesh's native unit (km for the production meshes).
+        // Face geometry in SI units, as in setMesh(). The model gets the centers
+        // in meters, since mesh_->face_centers are in the mesh's own unit.
         std::string geometry_error;
         if (!computeExosphereFaceGeometry(*mesh_, face_centers_, face_areas_, &face_normals_,
                                           geometry_error)) {
@@ -217,15 +207,14 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         exosphere_model_ = std::make_unique<ExosphereModel>(num_faces);
         exosphere_model_->setMeshGeometry(face_centers_, face_areas_);
 
-        // IMPORTANT: Set num_faces_ so sputtering and other methods work correctly
+        // num_faces_ sizes the sputtering, ice layer and albedo state
         num_faces_ = static_cast<int>(num_faces);
-        num_timesteps_ = 0;  // Will be set when temperature data is loaded
+        num_timesteps_ = 0;  // not used elsewhere
         matrix_built_ = false;
 
         return true;
     }
     
-    // Load temperature data from PTM binary output
     bool PTMExosphereIntegration::loadTemperatureData(const std::string& temperature_dir, int num_timesteps) {
         surface_temperatures_.clear();
         surface_temperatures_.resize(mesh_->faces.size());
@@ -238,8 +227,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         int progress_interval = std::max(1, num_timesteps / 4);
 
         for (int t = 0; t < num_timesteps; ++t) {
-            // Either naming generation: >= 6-digit indices
-            // from current engines, 4-digit from runs written before.
+            // Index of six or more digits, or four in older runs
             const std::string frame_path = ptm::resolveFrameFile(
                 temperature_dir + "/temperature", "temperature", t);
             std::ifstream file(frame_path, std::ios::binary);
@@ -251,7 +239,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 return false;
             }
 
-            // Read header (number of faces)
+            // uint32 face count, then float32 temperatures [K]
             uint32_t num_faces;
             file.read(reinterpret_cast<char*>(&num_faces), sizeof(uint32_t));
 
@@ -260,11 +248,9 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 return false;
             }
 
-            // Read temperature data
             std::vector<float> temp_data(num_faces);
             file.read(reinterpret_cast<char*>(temp_data.data()), num_faces * sizeof(float));
 
-            // Store in our array
             for (size_t f = 0; f < num_faces; ++f) {
                 surface_temperatures_[f].push_back(static_cast<double>(temp_data[f]));
             }
@@ -281,7 +267,6 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         return true;
     }
     
-    // Run exosphere simulation for one timestep
     void PTMExosphereIntegration::simulateTimestep(int timestep_idx, double dt_seconds) {
         // Extract temperatures for this timestep
         if (show_progress_) {
@@ -292,8 +277,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             current_temps[f] = surface_temperatures_[f][timestep_idx];
         }
 
-        // Update exosphere model with surface temperatures directly
-        // (new model uses surface temps without thermal insulation correction)
+        // Vapor pressure, emission and transport at the surface temperatures
         if (show_progress_) {
             std::cerr << "\r[t=" << timestep_idx << "] updating physics (vapor/transport)... " << std::flush;
         }
@@ -305,7 +289,6 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         }
         exosphere_model_->evolveTimeStep(dt_seconds);
 
-        // Get state for further processing
         auto& exo_state = exosphere_model_->getMutableState();
 
         // Apply ice layer physics if enabled (concentration-based model)
@@ -314,17 +297,18 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 std::cerr << "\r[t=" << timestep_idx << "] applying ice layer physics...           " << std::flush;
             }
 
-            // Get ice fraction (continuous 0 to 1, scales sublimation rate)
+            // Ice availability per face (not used below)
             std::vector<double> ice_availability(mesh_->faces.size());
             for (size_t i = 0; i < mesh_->faces.size(); ++i) {
                 ice_availability[i] = ice_layer_model_->getIceAvailabilityFactor(*ice_layer_state_, i);
             }
 
-            // Apply sublimation (increases non-ice concentration)
-            // Actual sublimation is scaled by ice availability
+            // Sublimation removes emission_flux dt, at most the ice present, and
+            // raises the non-ice concentration. The flux is the pure-ice emission,
+            // not scaled by the availability.
             ice_layer_model_->applySublimation(*ice_layer_state_, exo_state.emission_flux, dt_seconds);
 
-            // Apply deposition (fills void space, decreases non-ice concentration)
+            // Deposition fills void space and lowers the non-ice concentration
             ice_layer_model_->applyDeposition(*ice_layer_state_, exo_state.deposition_flux, dt_seconds);
 
             // Update ice mass for all faces after sublimation and deposition
@@ -332,7 +316,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 ice_layer_model_->updateIceMass(*ice_layer_state_, i);
             }
 
-            // Sync ice mass back to exosphere state for consistency
+            // The exosphere state takes the ice masses of the layer
             for (size_t i = 0; i < mesh_->faces.size(); ++i) {
                 exo_state.accumulated_mass[i] = ice_layer_state_->ice_mass[i];
             }
@@ -350,7 +334,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
 
             // Apply sputtering with ice layer model if enabled
             if (ice_layer_enabled_ && ice_layer_model_ && ice_layer_state_) {
-                // Apply sputtering through ice layer model (uses same thermally active layer)
+                // The escaping share of the sputtered flux leaves the same layer
                 ice_layer_model_->applySputtering(
                     *ice_layer_state_,
                     sputtering_state_->total_mass_loss,
@@ -368,7 +352,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                     exo_state.accumulated_mass[i] = ice_layer_state_->ice_mass[i];
                 }
             } else {
-                // Apply sputtering mass loss directly to accumulated ice
+                // Without the ice layer, the loss comes off the exosphere ice mass
                 sputtering_model_->applySputteringMassLoss(
                     *sputtering_state_,
                     exo_state.accumulated_mass,
@@ -413,7 +397,6 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         }
     }
     
-    // Run complete simulation
     void PTMExosphereIntegration::runSimulation(double dt_seconds, bool export_all_steps) {
         size_t num_timesteps = surface_temperatures_.empty() ? 0 : surface_temperatures_[0].size();
         if (num_timesteps == 0) {
@@ -423,7 +406,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
 
         std::cout << "Running exosphere simulation for " << num_timesteps << " timesteps..." << std::endl;
 
-        // Build time values vector for PVD file
+        // Frame t is at t dt_seconds
         std::vector<double> time_values(num_timesteps);
         for (size_t t = 0; t < num_timesteps; ++t) {
             time_values[t] = t * dt_seconds;
@@ -446,9 +429,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 if (show_progress_) {
                     std::cerr << "\rStep " << (t + 1) << "/" << num_timesteps << " exporting...                   " << std::flush;
                 }
-                // Export VTU file (for ParaView)
+                // Binary fields for the VTK converter, and the CSV state
                 exportTimestepVTU(static_cast<int>(t), time_values[t]);
-                // Also export CSV (for backward compatibility)
                 exportTimestep(static_cast<int>(t));
             }
             if (t % 10 == 0) {
@@ -483,7 +465,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
 
         std::cout << "Simulation complete!" << std::endl;
 
-        // Create PVD file to tie together all VTU timesteps
+        // time_steps.txt and metadata.txt for the converter
         if (export_all_steps) {
             createPVDFile(static_cast<int>(num_timesteps), time_values);
         }
@@ -491,7 +473,6 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         exportFinalAnalysis();
     }
     
-    // Analyze mass balance
     void PTMExosphereIntegration::analyzeMassBalance(int timestep_idx) {
         const auto& state = exosphere_model_->getState();
 
@@ -502,10 +483,9 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         double total_escape_rate = 0.0;
 
         for (size_t i = 0; i < mesh_->faces.size(); ++i) {
-            double area = face_areas_[i];  // Use our calculated face areas
+            double area = face_areas_[i];  // [m^2]
 
-            // Total emission (sublimation) and deposition rates
-            // These should be nearly equal since the transport matrix conserves mass
+            // Emission equals deposition plus escape when the transport conserves mass
             mass_balance_.total_sublimation_rate += state.emission_flux[i] * area;
             mass_balance_.total_deposition_rate += state.deposition_flux[i] * area;
             total_escape_rate += state.escape_flux[i] * area;
@@ -515,8 +495,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             if (!mesh_->latitudes.empty() && i < mesh_->latitudes.size()) {
                 lat = mesh_->latitudes[i];
             } else {
-                // Calculate latitude from face center if not available
-                double z = face_centers_[i][2];  // assuming z is up
+                // Latitude from the face center if the mesh has none
+                double z = face_centers_[i][2];  // z along the polar axis
                 double r = std::sqrt(face_centers_[i][0] * face_centers_[i][0] +
                                    face_centers_[i][1] * face_centers_[i][1] +
                                    face_centers_[i][2] * face_centers_[i][2]);
@@ -525,7 +505,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 }
             }
 
-            // Net flux = deposition - emission (positive = net gain, negative = net loss)
+            // Net flux = deposition - emission (positive = net gain) [kg m^-2 s^-1]
             double net_flux = state.net_flux[i];
 
             if (std::abs(lat) > 70.0) {  // Polar regions
@@ -539,12 +519,11 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             }
         }
 
-        // Net loss = escape only (since transport conserves mass internally)
-        // The difference between sublimation and deposition should be ~escape
+        // The global net loss is the escape, since transport conserves mass
+        // between faces
         mass_balance_.net_loss_rate = total_escape_rate;
     }
     
-    // Export timestep data
     void PTMExosphereIntegration::exportTimestep(int timestep_idx) {
         std::stringstream filename;
         filename << output_dir_ << "/exosphere_t" 
@@ -553,7 +532,6 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         exosphere_model_->exportState(filename.str());
     }
     
-    // Export final analysis
     void PTMExosphereIntegration::exportFinalAnalysis() {
         std::string filename = output_dir_ + "/mass_balance_analysis.txt";
         std::ofstream file(filename);
@@ -585,10 +563,10 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
              << mass_balance_.polar_deposition_rate << " kg/s\n";
         file << "  Equatorial (|lat|<30°) net loss:  " << mass_balance_.equatorial_loss_rate << " kg/s\n";
 
-        // Calculate global water loss timescale based on escape only
+        // Time for the escape rate to remove a 1 m global ice layer
         double europa_surface_area = 4.0 * M_PI * constants::EUROPA_RADIUS * constants::EUROPA_RADIUS;
-        double ice_thickness = 1.0; // 1 meter of ice
-        double ice_density = 917.0; // kg/m^3
+        double ice_thickness = 1.0; // [m]
+        double ice_density = 917.0; // [kg m^-3]
         double total_ice_mass = europa_surface_area * ice_thickness * ice_density;
 
         file << "\nIce Loss Timescale (escape only):\n";
@@ -604,10 +582,9 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         std::cout << "Analysis exported to: " << filename << std::endl;
     }
     
-    // Export transport matrix for visualization
     void PTMExosphereIntegration::exportTransportMatrix(const std::string& filename) {
-        // Get transport matrix from model (would need to expose this in ExosphereModel)
-        // For now, create a simple connectivity matrix
+        // Not the model's transport: exp(-d / (0.1 R_Europa)) on a sample of
+        // face pairs, for illustration
         
         std::ofstream file(filename);
         if (!file.is_open()) {
@@ -618,15 +595,11 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         file << "# Transport matrix (fraction of mass from face i to face j)\n";
         file << "# Format: i, j, transport_fraction\n";
         
-        // This would output the actual transport matrix
-        // For demonstration, showing structure
         size_t num_faces = mesh_->faces.size();
         for (size_t i = 0; i < num_faces; i += 100) {  // Sample every 100th face
             for (size_t j = 0; j < num_faces; j += 100) {
-                // Calculate approximate transport
                 double distance = exosphere_model_->getState().thermal_velocity[i] > 0 ? 
-                    // face_centers_ (meters), not mesh_->face_centers (native
-                    // mesh unit, km for production meshes): EXO-02 unit class.
+                    // face_centers_ is in meters, mesh_->face_centers in mesh units
                     std::sqrt(std::pow(face_centers_[i][0] - face_centers_[j][0], 2) +
                              std::pow(face_centers_[i][1] - face_centers_[j][1], 2) +
                              std::pow(face_centers_[i][2] - face_centers_[j][2], 2)) : 0.0;
@@ -644,14 +617,11 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         std::cout << "Transport matrix exported to: " << filename << std::endl;
     }
 
-    // Export timestep data as binary files (matching ptm_thermal_sim format)
-    // Use Python vtk_converter_exosphere.py to convert to VTU
-    // Field names include units for clarity in ParaView
     void PTMExosphereIntegration::exportTimestepVTU(int timestep_idx, double time_value) {
         const auto& state = exosphere_model_->getState();
         size_t num_faces = mesh_->faces.size();
 
-        // Helper lambda to write binary data file (same format as ptm_thermal_sim)
+        // <name>/<name>_<NNNN>.bin in the ptm_thermal_sim frame format
         auto writeBinaryArray = [&](const std::string& name, const std::vector<double>& data) {
             std::string dir = output_dir_ + "/" + name;
             std::filesystem::create_directories(dir);
@@ -724,10 +694,9 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 writeBinaryArray("sputtering_spatial_weight", spatial_weights);
             }
 
-            // the diurnal-averaged, availability-scaled fields the
-            // multiscale evolution actually uses. (The three sputtering_* fields
-            // above are the instantaneous state of the last diurnal timestep,
-            // not averages.)
+            // The diurnal-mean, availability-scaled fields the multiscale
+            // evolution uses. The three sputtering_* fields above are the state
+            // of the last frame computed, not averages.
             if (multiscale_export_mode_ && multiscale_evolution_ && sputterTransportActive()) {
                 const auto& da = multiscale_evolution_->getDiurnalAverages();
                 writeBinaryArray("sputter_removal_flux_kg_m2_s", da.avg_sputtering_flux);
@@ -737,16 +706,16 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
 
         // Write ice layer data if enabled (concentration-based model)
         if (ice_layer_enabled_ && ice_layer_state_) {
-            // Primary output: non-ice concentration [dimensionless, 0-1 where 1 = no ice]
+            // Non-ice volume fraction, 0 = pure ice, 1 = no ice
             writeBinaryArray("nonice_concentration", ice_layer_state_->nonice_concentration);
-            // Ice mass per unit area [kg/m²]
+            // Ice mass per unit area [kg m^-2]
             writeBinaryArray("ice_mass_kg_m2", ice_layer_state_->ice_mass);
-            // Cumulative fluxes [kg/m²]
+            // Cumulative mass per unit area [kg m^-2]
             writeBinaryArray("cumulative_sublimated_kg_m2", ice_layer_state_->cumulative_sublimated);
             writeBinaryArray("cumulative_sputtered_kg_m2", ice_layer_state_->cumulative_sputtered);
             writeBinaryArray("cumulative_deposited_kg_m2", ice_layer_state_->cumulative_deposited);
             if (exposed_area_mode_ && ice_layer_model_) {
-                // Exposed ice AREA fraction (the availability factor in this mode)
+                // Exposed ice area fraction (the availability factor in this mode)
                 std::vector<double> exposed(num_faces);
                 for (size_t i = 0; i < num_faces; ++i) {
                     exposed[i] = ice_layer_model_->getIceAvailabilityFactor(*ice_layer_state_, i);
@@ -784,7 +753,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             }
             writeBinaryArray("lag_nonice_mass_kg_m2", nonice_mass);
             writeBinaryArray("lag_class", cls);            // 0 mixed, 1 frost veneer, 2 sealed (d > 10 l)
-            writeBinaryArray("lag_regime", regime);        // last step: 0 substrate, 1 recycling, 2 veneer, 3 none; -1 before
+            writeBinaryArray("lag_regime", regime);        // last step: 0 substrate, 1 recycling, 2 veneer, 3 none, -1 before any step
             writeBinaryArray("sublimation_availability", avail);
             if (ice_layer_model_->usesGardenMode()) {
                 // regime 4 = Spencer-absorbing d = 0 (the box loses ice, no lag holds).
@@ -807,8 +776,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             writeBinaryArray("radiation_dose_rate_eV_mol_s", ice_layer_state_->radiation_dose_rate);
             writeBinaryArray("cumulative_dose_eV_mol", ice_layer_state_->cumulative_dose);
 
-            // Compute and export crystallization timescale [years] for visualization
-            // Uses diurnal-averaged temperature if available, otherwise instantaneous
+            // Crystallization timescale [yr] at the diurnal-mean temperature in the
+            // multiscale driver, else at the frame temperature
             std::vector<double> cryst_timescale_yr(num_faces);
             const double* temps = nullptr;
             std::vector<double> temp_buf;
@@ -834,13 +803,12 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         // Export atmospheric mass summary
         exportAtmosphericMass(timestep_idx, time_value);
 
-        // On first timestep, also export the mesh as PLY (for Python converter)
+        // The mesh, once, for the converter
         if (timestep_idx == 0) {
             exportMeshPLY();
         }
     }
 
-    // Export mesh in binary PLY format (matching ptm_thermal_sim format)
     void PTMExosphereIntegration::exportMeshPLY() {
         std::string filename = output_dir_ + "/mesh.ply";
         std::ofstream file(filename, std::ios::binary);
@@ -873,7 +841,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             file.write(reinterpret_cast<const char*>(&z), sizeof(double));
         }
 
-        // Write faces with lat/lon
+        // Faces with the latitude and longitude of the center [deg]
         for (size_t i = 0; i < num_faces; ++i) {
             const auto& f = mesh_->faces[i];
             unsigned char count = 3;
@@ -886,7 +854,6 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             file.write(reinterpret_cast<const char*>(&idx1), sizeof(int));
             file.write(reinterpret_cast<const char*>(&idx2), sizeof(int));
 
-            // Calculate lat/lon from face center
             float lat = 0.0f, lon = 0.0f;
             if (i < face_centers_.size()) {
                 double x = face_centers_[i][0];
@@ -906,7 +873,6 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         std::cout << "Exported mesh to: " << filename << std::endl;
     }
 
-    // Create time_steps.txt and metadata.txt for Python VTK converter
     void PTMExosphereIntegration::createPVDFile(int num_timesteps, const std::vector<double>& time_values) {
         // Write time_steps.txt (matching ptm_thermal_sim format)
         std::string time_steps_file = output_dir_ + "/time_steps.txt";
@@ -937,7 +903,6 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         std::cout << "  python src/python/vtk_converter_exosphere.py --input-dir " << output_dir_ << " --output-dir " << output_dir_ << "\n";
     }
 
-    // Export atmospheric mass summary (column densities, vapor pressures for H2O, O2, H2)
     void PTMExosphereIntegration::exportAtmosphericMass(int timestep_idx, double time_value) {
         const auto& state = exosphere_model_->getState();
         size_t num_faces = mesh_->faces.size();
@@ -951,7 +916,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             double area = face_areas_[i];
             total_area += area;
 
-            // Get temperature for this face (diurnal-averaged in multiscale mode)
+            // Diurnal-mean temperature (at least 50 K) in the multiscale driver, else
+            // 100 K. The column mass p / g below does not depend on it.
             double T = 100.0;
             if (multiscale_export_mode_ && multiscale_evolution_) {
                 const auto& diurnal_avg = multiscale_evolution_->getDiurnalAverages();
@@ -962,15 +928,16 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
 
             // Gate vapor pressure by ice availability (no ice = no local vapor source)
             double vp = state.vapor_pressure[i];
-            // (Lag barrier: the multiscale export already scaled vapor_pressure by the
-            // face's availability; do not apply it twice. The legacy path does, and double-counts it.)
+            // A multiscale snapshot already holds the availability in vapor_pressure.
+            // With the lag barrier it is not applied again. Without it the factor
+            // is applied a second time here.
             if (ice_layer_enabled_ && ice_layer_model_ && ice_layer_state_ &&
                 !(multiscale_export_mode_ && ice_layer_model_->usesLagBarrier())) {
                 vp *= ice_layer_model_->getIceAvailabilityFactor(*ice_layer_state_, i);
             }
 
-            // Column mass = vapor_density * scale_height
-            // Scale height H = kT / (m*g) for a Maxwellian atmosphere
+            // Column mass of an isothermal hydrostatic column [kg m^-2]:
+            // rho_v H with rho_v = p M / (R T) and H = k T / (m g), which is p / g
             double scale_height = constants::BOLTZMANN_K * T /
                                   (constants::WATER_MOLECULAR_MASS * constants::EUROPA_GRAVITY);
             double vapor_density = vp * constants::WATER_MOLAR_MASS /
@@ -984,7 +951,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         double mean_h2o_column_mass = (total_area > 0) ? weighted_h2o_column_mass / total_area : 0.0;
         double mean_h2o_vapor_pressure = (total_area > 0) ? weighted_h2o_vapor_pressure / total_area : 0.0;
 
-        // O2 and H2 approximate ratios (from photodissociation/radiolysis)
+        // Fixed multiples of the H2O pressure, not a radiolysis model:
+        // p_O2 = 0.5 (M_H2O / M_O2) p_H2O and p_H2 = 1.0 (M_H2O / M_H2) p_H2O
         double o2_production_ratio = 0.5;
         double h2_production_ratio = 1.0;
         double mean_o2_vapor_pressure = mean_h2o_vapor_pressure * o2_production_ratio *
@@ -992,7 +960,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         double mean_h2_vapor_pressure = mean_h2o_vapor_pressure * h2_production_ratio *
                                         (constants::WATER_MOLAR_MASS / 0.002);
 
-        // Compute mass balance rates from diurnal-averaged fluxes
+        // Global rates [kg s^-1] from the diurnal averages, or from the state of
+        // the per-timestep driver (no sputtering term there)
         double total_sublimation_rate = 0.0;
         double total_deposition_rate = 0.0;
         double total_sputtering_rate = 0.0;
@@ -1013,7 +982,6 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         }
         double net_mass_loss_rate = total_sublimation_rate + total_sputtering_rate - total_deposition_rate;
 
-        // Create output directory
         std::string atm_dir = output_dir_ + "/atmosphere";
         std::filesystem::create_directories(atm_dir);
 
@@ -1071,29 +1039,25 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             return;
         }
 
-        // Check that face_centers_ is populated
         if (face_centers_.empty() || face_centers_.size() != num_faces_) {
             std::cerr << "PTMExosphereIntegration::enableSputtering: face_centers_ not initialized!" << std::endl;
             std::cerr << "  face_centers_.size() = " << face_centers_.size() << ", num_faces_ = " << num_faces_ << std::endl;
             return;
         }
 
-        // Check that face_areas_ is populated
         if (face_areas_.empty() || face_areas_.size() != num_faces_) {
             std::cerr << "PTMExosphereIntegration::enableSputtering: face_areas_ not initialized!" << std::endl;
             std::cerr << "  face_areas_.size() = " << face_areas_.size() << ", num_faces_ = " << num_faces_ << std::endl;
             return;
         }
 
-        // Create configuration
         SputteringConfig config = config_in;
         config.enabled = true;
 
-        // Create sputtering model
         sputtering_model_ = std::make_unique<SputteringModel>(num_faces_, config);
         sputtering_state_ = std::make_unique<SputteringState>(num_faces_);
 
-        // Compute latitudes and longitudes from face centers
+        // Latitude and longitude of the face centers [deg], longitude in [-180, 180]
         std::vector<double> latitudes(num_faces_);
         std::vector<double> longitudes(num_faces_);
 
@@ -1114,6 +1078,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         std::cout << "  latitudes.size() = " << latitudes.size() << std::endl;
         std::cout << "  longitudes.size() = " << longitudes.size() << std::endl;
 
+        // Optional per-face ion and O2 maps: uint64 count, then float64 values
         if (!config.ion_map_path.empty()) {
             std::ifstream in(config.ion_map_path, std::ios::binary);
             uint64_t count = 0;
@@ -1184,7 +1149,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
     void PTMExosphereIntegration::reportSputterAudit(const char* when) const {
         if (!multiscale_evolution_ || !sputtering_enabled_ || !sputtering_model_) return;
         if (!sputterTransportActive()) {
-            // Legacy escape-only accounting: log the old terms (no output change).
+            // Escape-only accounting: the escaping share leaves the surface, and the
+            // rest is neither removed nor transported
             const auto& da = multiscale_evolution_->getDiurnalAverages();
             double removed = 0.0, sub = 0.0, dep = 0.0;
             for (size_t i = 0; i < num_faces_; ++i) {
@@ -1214,7 +1180,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                   << " kg/s; deposition - (sublimation + sputter source) = "
                   << std::setprecision(2) << a.dep_excess_rel << " rel" << std::fixed << std::endl;
         if (!sputtering_model_->getConfig().legacyParams()) {
-            // realized vs target gross, and the O2 production (all O2 is atmospheric loss).
+            // Realized against target gross rate, and the O2 production. All O2
+            // counts as atmospheric loss.
             const auto& sc = sputtering_model_->getConfig();
             const double target = sputtering_model_->ionTotalRate() * sc.rate_scale *
                                   sputtering_constants::H2O_MASS;
@@ -1261,23 +1228,19 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             return;
         }
 
-        // Create configuration for concentration-based thermally active layer model
         IceLayerConfig config;
         config.initial_nonice_concentration = std::clamp(initial_nonice_concentration, 0.0, 1.0);
-        // Use default thermal skin depth from PTM thermophysical properties
+        // Layer depth: the default thermal skin depth, 5 cm
         config.thermal_skin_depth = layer_constants::DEFAULT_THERMAL_SKIN_DEPTH;
 
-        // Create model and state
         ice_layer_model_ = std::make_unique<IceLayerModel>(num_faces_, config);
         ice_layer_state_ = std::make_unique<IceLayerState>(num_faces_);
 
-        // Initialize with uniform concentration as specified by user
-        // The thermal layer model assumes ice fills the thermal skin depth (5cm by default).
-        // Using the exosphere model's thin surface ice (0.1-1mm) would give incorrect
-        // initial concentrations since it's much thinner than the thermal layer.
+        // Uniform concentration over the whole layer. The exosphere model's own
+        // surface ice is much thinner than the layer and does not set it.
         ice_layer_model_->initializeUniform(*ice_layer_state_, config.initial_nonice_concentration);
 
-        // Sync ice mass back to exosphere state for consistency
+        // The exosphere state takes the ice masses of the layer
         if (exosphere_model_) {
             auto& exo_state = exosphere_model_->getMutableState();
             for (size_t i = 0; i < num_faces_; ++i) {
@@ -1304,10 +1267,9 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             return;
         }
 
-        // Create crystallization model
         crystallization_model_ = std::make_unique<IceCrystallizationModel>(num_faces_, config);
 
-        // Compute latitudes and longitudes from face centers
+        // Latitude and east longitude of the face centers [deg]
         std::vector<double> latitudes(num_faces_);
         std::vector<double> longitudes(num_faces_);
 
@@ -1318,7 +1280,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             if (r > 0) {
                 latitudes[i] = std::asin(pos[2] / r) * 180.0 / M_PI;
                 longitudes[i] = std::atan2(pos[1], pos[0]) * 180.0 / M_PI;
-                if (longitudes[i] < 0) longitudes[i] += 360.0;  // Convert to 0-360 east
+                if (longitudes[i] < 0) longitudes[i] += 360.0;  // [0, 360)
             }
         }
 
@@ -1394,7 +1356,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
     // Albedo-Composition Coupling Implementation
     // =========================================================================
 
-    // Mean over finite values (a hapke-intimate fill face may hold a non-finite value).
+    /// Mean of the finite values of v, NaN if there are none. A hapke-intimate
+    /// fill face may hold a non-finite albedo.
     static double finiteMean(const std::vector<double>& v) {
         double sum = 0.0;
         size_t k = 0;
@@ -1442,8 +1405,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             std::cerr << "Error: short read on the thermal-run albedo map " << path << std::endl;
             return false;
         }
-        // Values outside [0, 1) are checked in enableAlbedoCoupling: they are allowed
-        // only on hapke-intimate fill faces, which are anchored and never use them.
+        // Values outside [0, 1) are checked in enableAlbedoCoupling(). They are
+        // allowed only on anchored hapke-intimate faces, which never use them.
         thermal_face_albedos_ = std::move(a);
         thermal_albedo_source_ = "per-face map " + path;
         return true;
@@ -1481,15 +1444,15 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                                        current_face_albedos_);
         previous_face_albedos_ = current_face_albedos_;
 
-        // The temperature reference is the THERMAL run's albedo, not the t = 0
-        // composition albedo. Exception: hapke-intimate faces whose map albedo the
-        // forward model cannot reproduce (fill, clamped at f = 0 or 1) are anchored at
-        // (an in-range fill face seeded from its map value, the map-fill default, has
-        // composition albedo == thermal albedo, so its anchor is the thermal albedo)
-        // their t = 0 composition albedo, so their thermal temperatures are kept at
-        // t = 0 and only later composition changes rescale them. Rescaling them to the
-        // endmember albedo would move a face clamped at f = 1 (map 0.98, model 0.80)
-        // by ((1 - 0.80) / (1 - 0.98))^(1/4) = 1.78x.
+        // The temperature reference is the thermal-run albedo, not the t = 0
+        // composition albedo. Hapke-intimate faces whose map albedo the forward
+        // model cannot reproduce (fill, clamped at f = 0 or 1) are anchored at their
+        // t = 0 composition albedo instead. Their thermal temperatures stand at t = 0
+        // and only later composition changes rescale them. Rescaling to the endmember
+        // albedo would multiply the temperatures of a face clamped at f = 1 (map 0.98,
+        // model 0.80) by ((1 - 0.80) / (1 - 0.98))^(1/4) = 1.78. A fill face seeded
+        // from an in-range map value has composition albedo equal to its thermal
+        // albedo, so its anchor is the thermal albedo.
         std::vector<char> anchored(static_cast<size_t>(num_faces_), 0);
         albedo_anchored_faces_ = 0;
         if (exposed_area_mode_ && ice_fraction_init_class_.size() == static_cast<size_t>(num_faces_)) {
@@ -1596,7 +1559,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         }
 
         ptm::AlbedoManager mgr;
-        // Initialize first (sets initialized_=true, needed for getAlbedosForMesh)
+        // initialize() must run before getAlbedosForMesh()
         mgr.initialize("Europa", "");
         bool loaded = false;
         if (!map_path.empty()) {
@@ -1641,19 +1604,17 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             return;
         }
 
-        // Compute per-face concentrations from the observed albedo map
+        // Per-face concentrations from the map albedos, by percentile
         std::vector<double> concentrations;
         CompositionAlbedoMapper::computeConcentrationsFromAlbedoMap(
             nonice_albedo_map_, percentile_low, percentile_high, concentrations);
 
-        // Set concentrations on the ice layer model
         ice_layer_model_->initializeFromConcentrations(*ice_layer_state_, concentrations);
 
-        // Set per-face initial albedos = observed map albedos
-        // (these are the albedos the PTM3D temperatures correspond to)
+        // The map albedos, also getFaceAlbedo()'s values without the coupling
         initial_face_albedos_ = nonice_albedo_map_;
 
-        // Sync ice mass to exosphere state
+        // The exosphere state takes the ice masses of the layer
         if (exosphere_model_) {
             auto& exo_state = exosphere_model_->getMutableState();
             for (size_t i = 0; i < static_cast<size_t>(num_faces_); ++i) {
@@ -1679,7 +1640,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         }
         const size_t n = static_cast<size_t>(num_faces_);
 
-        // --- 2. Per-face Bond albedo map (exactly what the thermal run used) --
+        // --- 1. Per-face Bond albedo map, the one the thermal run used -------
         std::vector<double> A_map;
         {
             std::ifstream in(cfg.albedo_map_path, std::ios::binary);
@@ -1702,7 +1663,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             }
         }
 
-        // Face lat/lon (degrees, lon in [0, 360)), the generator's sampling points.
+        // Face latitude and east longitude [deg], the sampling points of the map baker
         std::vector<double> lat(n), lon(n);
         const bool has_latlon = mesh_->latitudes.size() == n && mesh_->longitudes.size() == n;
         for (size_t i = 0; i < n; ++i) {
@@ -1719,12 +1680,13 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             if (lon[i] < 0.0) lon[i] += 360.0;
         }
 
-        // --- 3. Fill flagging -----------------------------------------------
-        // A face is "fill" if its value is not a finite albedo in [0, 1], or if the
+        // --- 2. Fill flagging -----------------------------------------------
+        // A face is fill if its value is not a finite albedo in [0, 1], if the
         // bilinear sample at its center puts nonzero weight on a FITS pixel that is
-        // not a valid albedo (the -1 south-cap / seam fill is not the header's
-        // MISSING value, so the generator mixed it in), or if the baked value does
-        // not reproduce the FITS sample (registration check).
+        // not a valid albedo (the -1 fill of the south cap and seam is not the
+        // header's missing value, so the baker mixed it in), or if the baked value
+        // differs from the FITS sample by more than 1e-6 (registration check).
+        // Registration failures on more than 1% of the faces fail the initialization.
         std::vector<char> fill(n, 0);
         size_t n_invalid_value = 0, n_fill_mixed = 0, n_registration = 0;
         for (size_t i = 0; i < n; ++i) {
@@ -1798,9 +1760,9 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             }
         }
 
-        // --- 4a. Endmembers ------------------------------------------------
+        // --- 3. Endmembers -------------------------------------------------
         // Non-ice endmember: explicit --nonice-albedo, or the area-weighted
-        // nonice_percentile of the map over NON-FILL faces.
+        // nonice_percentile of the map over non-fill faces
         double A_non = cfg.nonice_albedo;
         size_t n_pct_faces = 0;
         const bool derived_nonice = !(A_non >= 0.0);
@@ -1848,6 +1810,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         }
 
         // --- 4. Invert, convert to volume, seed the ice layer ----------------
+        // c = 1 - phi with phi = f r / (f r + 1 - f), r = D_ice / D_nonice
         const double r = cfg.grain_ratio;
         const double f_fill = std::clamp(cfg.fill_exposed_ice_fraction, 0.0, 1.0);
         std::vector<double> f(n), conc(n);
@@ -1857,7 +1820,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         std::vector<char> fill_inverted(n, 0);
         for (size_t i = 0; i < n; ++i) {
             if (fill[i]) {
-                // Class 1 (fill) is kept for reporting either way.
+                // Class 1 (fill) is kept for reporting either way
                 ice_fraction_init_class_[i] = 1.0;
                 ++n_fill;
                 const bool usable = std::isfinite(A_map[i]) && A_map[i] >= 0.0 && A_map[i] <= 1.0;
@@ -1893,7 +1856,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             exo_state.updateIceThickness();
         }
 
-        // --- 5. Matching forward model + consistency gate ---------------------
+        // --- 5. Matching forward model, which must reproduce the map ----------
+        // to 1e-6 on inverted faces and on in-range fill faces
         albedo_config.hapke_intimate = true;
         albedo_config.hapke_mixture = mix;
         albedo_config.grain_ratio = r;
@@ -2007,15 +1971,14 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
     double PTMExosphereIntegration::updateAlbedoFromComposition() {
         if (!albedo_mapper_ || !ice_layer_state_) return 0.0;
 
-        // Save previous albedos for change detection
+        // Previous pass, for the change reported per pass
         previous_face_albedos_ = current_face_albedos_;
 
-        // Compute new albedos from current composition (and lag, if on)
+        // New albedos from the current composition (and lag, if on)
         computeCompositionAlbedos(ice_layer_state_->nonice_concentration,
                                   ice_layer_state_->hasLag() ? &ice_layer_state_->lag_thickness : nullptr,
                                   current_face_albedos_);
 
-        // Compute maximum change
         return CompositionAlbedoMapper::maxAlbedoChange(previous_face_albedos_,
                                                         current_face_albedos_);
     }
@@ -2023,14 +1986,15 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
     bool PTMExosphereIntegration::updateTemperaturesForAlbedoChange() {
         if (surface_temperatures_.empty()) return false;
 
-        // Compare against the albedo the temperatures correspond to (the last refresh,
-        // or the thermal run before the first one), not the previous pass. When the
-        // threshold is exceeded, EVERY face is rescaled from its own baseline:
-        // T_new = T_ref * ((1 - A_new) / (1 - A_ref))^(1/4)
+        // The reference of each face is the albedo its temperatures correspond to
+        // (its last refresh, or the thermal run before the first), not the previous
+        // pass, so drift accumulates until a refresh. When the largest deviation
+        // exceeds the threshold, faces are rescaled from their own reference,
+        // T_new = T_ref ((1 - A_new) / (1 - A_ref))^(1/4).
         const double threshold = albedo_mapper_->getConfig().albedo_update_threshold;
-        // in the face-local mode only faces whose deviation exceeds
-        // local_refresh_fraction_ x threshold are rescaled (and re-based); the rest
-        // keep their temperatures, which stay within the threshold by construction.
+        // In the face-local mode only faces whose deviation exceeds
+        // local_refresh_fraction_ x threshold are rescaled and re-based. The rest
+        // keep their temperatures and stay within that bound, at most the threshold.
         const double rescale_min = localRefreshEnabled() ? local_refresh_fraction_ * threshold : 0.0;
         AlbedoRefreshResult r;
         if (diurnal_albedo_response_) {
@@ -2046,11 +2010,13 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 const float* T0 = &diurnal_T0_[f * nt];
                 std::vector<double>& T = surface_temperatures_[f];
                 if (diurnal_fallback_[f]) {
+                    // No diurnal response for this face: the 1/4-power law from T0
                     const double s = std::pow(ratio, 0.25);
                     for (size_t t = 0; t < nt; ++t) T[t] = static_cast<double>(T0[t]) * s;
                 } else {
-                    // outside the trust region of the current anchor, re-anchor by an
-                    // exact periodic solve at this ratio (the law is an expansion about the anchor).
+                    // Outside the trust region of the anchor, re-anchor by a periodic
+                    // solve at this ratio, unless the last failed re-anchor lies within
+                    // one trust radius of it
                     if (diurnal_trust_ > 0.0 && std::abs(std::log(ratio / diurnal_ra_[f])) > diurnal_trust_ &&
                         (diurnal_fail_ratio_[f] == 0.0 ||
                          std::abs(std::log(ratio / diurnal_fail_ratio_[f])) > diurnal_trust_))
@@ -2058,6 +2024,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                     const float* Ta = &diurnal_Ta_[f * nt];
                     const float* g1 = &diurnal_g1_[f * nt];
                     const float* g2 = &diurnal_g2_[f * nt];
+                    // T = T_a exp(x (g1 + x g2 / 2)), x = ln(r / r_a)
                     const double rel = ratio / diurnal_ra_[f];
                     for (size_t t = 0; t < nt; ++t)
                         T[t] = diurnalResponseTemperature(static_cast<double>(Ta[t]), g1[t], g2[t], rel);
@@ -2127,8 +2094,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         ice_layer_model_->enableLagBarrier(*ice_layer_state_, lag_cfg_);
         const double ell = ice_layer_model_->getLagBarrierLength();
 
-        // t = 0 invariance: at d = 0 every availability and albedo is the legacy value
-        // bit for bit, so the initialization gates and the t = 0 fields are unchanged.
+        // At d = 0 every availability and albedo must equal its value without the
+        // lag bit for bit, so the initialization checks and the t = 0 fields do not change.
         size_t bad_avail = 0, bad_albedo = 0;
         for (size_t i = 0; i < n; ++i) {
             if (ice_layer_model_->getSublimationAvailability(*ice_layer_state_, i) != avail0[i] ||
@@ -2223,7 +2190,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         const auto& st = *ice_layer_state_;
         const double ell = ice_layer_model_->getLagBarrierLength();
         if (lag_top_decile_.size() != n) {
-            // Top decile (by area) of the t = 0 diurnal-mean temperature.
+            // Top 10% of the area by diurnal-mean temperature, fixed at the first call
             std::vector<size_t> idx(n);
             for (size_t i = 0; i < n; ++i) idx[i] = i;
             std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
@@ -2276,6 +2243,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             if (regime.size() == n && regime[i] == 1) { a_rec += a; s_rec += q; }
             if (lag_top_decile_[i]) {
                 top += q;
+                // Large-d limit of J = J0 f / (1 + d/l) with dd/dt = beta J and no
+                // deposition: d = sqrt(2 beta l J0 f t), so J = sqrt(l J0 f / (2 beta t))
                 const double beta = st.lag_beta[i];
                 if (t_seconds > 0.0 && beta > 0.0) {
                     pred += a * std::sqrt(ell * da.base_sublimation_flux[i] * st.lag_exposed_fraction[i]
@@ -2330,7 +2299,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         // Set export mode flag for temperature output format
         multiscale_export_mode_ = true;
 
-        // Clear any existing atmospheric mass CSV (will be recreated fresh)
+        // Start a new atmospheric mass CSV
         std::string atm_csv = output_dir_ + "/atmosphere/atmospheric_mass.csv";
         if (std::filesystem::exists(atm_csv)) {
             std::filesystem::remove(atm_csv);
@@ -2341,15 +2310,12 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         config.num_epochs = num_epochs;
         config.cycles_per_epoch = cycles_per_epoch;
 
-        // Adaptive export interval: if user specified 0 or default 100, compute adaptive interval
-        // to produce ~10-20 output files regardless of epoch count
+        // Export interval: 0 or less = final state only. The default 100 with at
+        // most 200 epochs becomes max(1, num_epochs / 10), about ten snapshots.
         int effective_export_interval = export_interval;
         if (export_interval <= 0) {
-            // User specified 0 = final only
             effective_export_interval = 0;
         } else if (export_interval == 100 && num_epochs <= 200) {
-            // Default interval with small epoch count - make adaptive
-            // Target: ~10-20 output files
             const int target_exports = 10;
             effective_export_interval = std::max(1, num_epochs / target_exports);
         } else {
@@ -2358,7 +2324,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         config.export_interval = effective_export_interval;
         config.show_progress = show_progress_;
 
-        // Apply user-specified convergence thresholds (if set)
+        // Command-line convergence thresholds, if set
         if (convergence_threshold_ >= 0.0) {
             config.convergence_threshold = convergence_threshold_;
         }
@@ -2371,10 +2337,10 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         config.superstep_consistent_deposition = superstep_consistent_deposition_;
         if (sputtering_enabled_ && sputtering_model_ && !sputterTransportActive() &&
             config.superstep_consistent_deposition) {
-            // --sputter-legacy-escape-only reproduces pre-fix products byte for byte,
-            // which requires the pre-fix step as well; its deposition (from
-            // sublimation, rescaled by sublimation + escaping sputter) has no
-            // conserving counterpart to enforce.
+            // --sputter-legacy-escape-only runs with the start-of-step super-step
+            // deposition of its older products. Its deposition (from sublimation,
+            // rescaled by sublimation plus escaping sputter) has no mass-conserving
+            // counterpart to enforce.
             config.superstep_consistent_deposition = false;
             std::cerr << "WARNING: --sputter-legacy-escape-only implies the legacy super-step "
                       << "deposition (held at its start-of-step value; not mass-conserving). The step "
@@ -2387,11 +2353,10 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                       << "products only. The step conservation audit is reported, not enforced." << std::endl;
         }
 
-        // analytical_acceleration and cache_refresh_interval are kept in the
-        // signature for API compatibility only (M3). Nothing implements them:
-        // super-stepping is always closed-form, and the diurnal cycle is
-        // recomputed only when the cache is empty (epoch 0) or albedo coupling
-        // forces it. Refuse non-default values instead of ignoring them.
+        // analytical_acceleration and cache_refresh_interval have no implementation.
+        // Super-stepping is always closed-form, and the diurnal cycle is recomputed
+        // only when the cache is empty (epoch 0) or a refresh forces it. Values
+        // other than the defaults throw rather than being ignored.
         if (!analytical_acceleration || cache_refresh_interval != 0) {
             throw std::invalid_argument(
                 "runMultiTimescaleSimulation: analytical_acceleration=false and "
@@ -2440,7 +2405,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                       << "legacy products only." << std::endl;
         }
 
-        // Spatial smoothing banner (validates EXO_DEP_SMOOTH_DEG up front).
+        // Spatial smoothing banner (also validates EXO_DEP_SMOOTH_DEG)
         {
             const double r = spatialSmoothingRadiusRad();
             if (r > 0.0) {
@@ -2454,7 +2419,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             }
         }
 
-        // Calculate epoch duration
+        // The loaded frames span one diurnal period, so the frame step is the
+        // period over the frame count
         double diurnal_period = timescale_constants::EUROPA_DIURNAL_PERIOD;
         double epoch_duration = cycles_per_epoch * diurnal_period;
         double dt_seconds = diurnal_period / num_timesteps;
@@ -2476,38 +2442,33 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         // Track albedo coupling statistics
         int albedo_temp_refresh_count = 0;
 
-        // Main epoch loop with flux caching and super-stepping optimization.
+        // Epoch loop with flux caching and super-steps.
         //
-        // Export timing: a snapshot labeled L is the state after exactly L
-        // epochs, t = L * epoch_duration. It is written at the TOP of the iteration
-        // that starts at epoch L, after the albedo/temperature update (step 0) and the
-        // fluxes for that state (step 1), and BEFORE the state is evolved. Earlier
-        // builds exported after steps 2-3, so every state field (concentration, ice
-        // mass, cumulative fluxes, vapor pressure) had already been super-stepped up to
-        // a whole export interval past the label, while the fluxes, temperatures and
-        // bond_albedo were from the label; one file mixed two times. The last snapshot
-        // is labeled num_epochs, the final state (the only one for an interval of 0).
-        // Super-steps are clamped so every
-        // iteration boundary lands on each export label and on num_epochs.
+        // A snapshot labeled L is the state after L epochs, t = L epoch_duration.
+        // It is written at the top of the iteration that starts at epoch L, after the
+        // albedo and temperature update (step 0) and the fluxes of that state
+        // (step 1), and before the state evolves, so all fields of one snapshot
+        // belong to the same time. The last snapshot is labeled num_epochs, the
+        // final state (the only one for an export interval of 0). Super-steps are
+        // bounded so that iteration boundaries land on every label and on num_epochs.
         std::vector<int> export_labels;
         std::vector<double> export_times_s;
-        // Work done at the final state only for its snapshot (no epoch evolved);
-        // reported separately so the cost and refresh counts stay honest.
+        // Work done at the final state only for its snapshot (no epoch evolved),
+        // reported separately so the cost and refresh counts cover evolved epochs.
         bool final_pass_refresh = false, final_pass_full_diurnal = false;
         for (int epoch = 0; ; ) {
-            // The loop only ever lands on epochs the super-step clamp allows.
+            // The statistics must follow the loop epoch
             if (multiscale_evolution_->getStatistics().current_epoch != epoch) {
                 throw std::logic_error("runMultiTimescaleSimulation: statistics epoch " +
                     std::to_string(multiscale_evolution_->getStatistics().current_epoch) +
                     " != loop epoch " + std::to_string(epoch));
             }
             const bool final_state = (epoch >= num_epochs);
-            // --export-interval 0 = the final state only (as documented; earlier builds
-            // wrote no snapshot at all).
+            // --export-interval 0 writes the final state only
             const bool export_now = final_state ||
                 (effective_export_interval > 0 && epoch % effective_export_interval == 0);
 
-            // Step 0 (optional): Update albedo from current composition
+            // Step 0 (optional): albedo from the current composition
             bool force_cache_refresh = false;
             if (albedo_coupling_enabled_ && albedo_mapper_) {
                 double max_albedo_change = updateAlbedoFromComposition();
@@ -2536,9 +2497,9 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 multiscale_evolution_->needsCacheRefresh(
                     *ice_layer_model_, *ice_layer_state_, face_areas_, epoch);
             if (!need_full_diurnal && ice_layer_model_->usesLagBarrier()) {
-                // Lag barrier: the emission pattern moves without any albedo change
-                // (the barrier grows); refresh the transport once it has moved by more
-                // than the tolerance, so the deposition pattern follows its sources.
+                // Lag barrier: the emission pattern moves without any albedo change as
+                // the barrier grows. The transport is refreshed once the pattern has
+                // moved by more than the tolerance, so the deposition follows its sources.
                 const double drift = multiscale_evolution_->lagSourcePatternDrift(
                     *ice_layer_model_, *ice_layer_state_, face_areas_);
                 if (drift > lag_cfg_.source_refresh_tol) {
@@ -2571,7 +2532,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 if (final_state) final_pass_full_diurnal = true;
                 else full_diurnal_count++;
             } else {
-                // Use cached fluxes with ice availability scaling (fast, milliseconds)
+                // Cached fluxes scaled by the current ice availability
                 multiscale_evolution_->applyScaledFluxes(*ice_layer_model_, *ice_layer_state_, face_areas_);
                 if (!final_state) cached_epoch_count++;
             }
@@ -2585,7 +2546,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 if (!need_full_diurnal) {
                     reportSputterAudit(("snapshot, epoch " + std::to_string(epoch)).c_str());
                 }
-                // Sync ice layer state and averaged fluxes to exosphere model before export
+                // The exosphere state takes the ice masses and averaged fluxes for the export
                 if (exosphere_model_ && multiscale_evolution_) {
                     auto& exo_state = exosphere_model_->getMutableState();
                     const auto& diurnal_avg = multiscale_evolution_->getDiurnalAverages();
@@ -2610,7 +2571,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                         exo_state.net_flux[i] = diurnal_avg.avg_net_flux[i];
                         exo_state.escape_flux[i] = diurnal_avg.avg_escape_flux[i];
 
-                        // Recompute atmospheric properties from diurnal-averaged temperature
+                        // Vapor properties at the diurnal-mean temperature (at least 50 K),
+                        // scaled by the availability
                         double T = std::max(50.0, diurnal_avg.avg_temperature[i]);
                         double ice_avail = !lag_as.empty() ? lag_as[i]
                             : (ice_layer_enabled_ && ice_layer_model_ && ice_layer_state_)
@@ -2634,14 +2596,14 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             // Step 2: Evolve one epoch to establish concentration_change_rate_
             evolveEpoch(epoch, epoch_duration);
 
-            // Step 3: Compute safe super-step size.
-            // After evolving one epoch, concentration_change_rate_ is set.
-            // Predict how many MORE epochs can elapse before the next face depletes.
+            // Step 3: super-step length. The rates of the epoch evolved in step 2 predict how
+            // many more epochs can pass before depletion events carry more than the
+            // cache tolerance of the emission (computeSafeEpochCount).
             int safe_extra = 0;
             {
                 int remaining = num_epochs - epoch - 1;
                 if (remaining > 0) {
-                    // Limit super-step to not overshoot export intervals
+                    // Do not step past the next snapshot
                     int max_step = remaining;
                     if (effective_export_interval > 0) {
                         int next_export = ((epoch / effective_export_interval) + 1) * effective_export_interval;
@@ -2654,20 +2616,20 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                                   *ice_layer_model_, *ice_layer_state_, face_areas_, epoch_duration, max_step)
                             : multiscale_evolution_->computeSafeEpochCount(
                                   *ice_layer_state_, face_areas_, epoch_duration, max_step)) - 1;
-                        // -1 because computeSafeEpochCount returns total including the one we already did
+                        // The count includes the epoch already evolved
                         safe_extra = std::max(0, safe_extra);
                     }
                     // --max-superstep-epochs: the whole step (1 + safe_extra) stays within the cap.
                     if (max_superstep_epochs_ > 0) {
                         safe_extra = std::min(safe_extra, max_superstep_epochs_ - 1);
                     }
-                    // the temperatures are refreshed only at iteration
-                    // boundaries, so a super-step may not carry any face's albedo past the
-                    // refresh threshold (measured from the albedo the temperatures
-                    // correspond to). End the step at the first epoch count whose predicted
-                    // albedo deviation exceeds the threshold, so the refresh fires at the
-                    // next boundary; the temperatures are then never stale by more than
-                    // the threshold plus one epoch's drift.
+                    // Temperatures are refreshed only at iteration boundaries, so a
+                    // super-step must not carry any face's albedo past the refresh
+                    // threshold, taken from the albedo the temperatures correspond to.
+                    // The step ends at the first epoch count whose predicted deviation
+                    // exceeds the threshold, and the refresh fires at the next boundary.
+                    // The temperatures then lag by at most the threshold plus one
+                    // epoch's drift.
                     if (safe_extra > 0 && albedo_coupling_enabled_ && albedo_mapper_ &&
                         albedo_refresh_.seeded() && albedo_step_limit_) {
                         const auto t_lim0 = std::chrono::steady_clock::now();
@@ -2687,17 +2649,18 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                                                   lag_on ? &ice_layer_state_->lag_thickness : nullptr, a_pred);
                         const double dev0 = albedo_refresh_.maxDeviation(a_pred);  // at n = 0 (current)
                         if (dev0 > thr) {
-                            // The one-epoch step already passed the threshold: refresh next.
+                            // The one-epoch step already passed the threshold, so the refresh comes next
                             safe_extra = 0;
                             auto& st = const_cast<EvolutionStatistics&>(multiscale_evolution_->getStatistics());
                             ++st.steps_albedo_limited;
                         } else if (exceeds(safe_extra)) {
-                            // Smallest n in [1, safe_extra] with exceeds(n); the deviation
-                            // grows with n over one step. Bracket [lo, hi] with exceeds(hi),
-                            // !exceeds(lo); the next trial interpolates the deviation linearly
-                            // to the threshold, with a bisection step whenever the bracket did
-                            // not halve. Same n as pure bisection for a monotone
-                            // deviation (checked with PTM657_CHECK_SEARCH=1).
+                            // Smallest n in [1, safe_extra] with exceeds(n), the deviation
+                            // growing with n within one step. The bracket [lo, hi] keeps
+                            // exceeds(hi) and !exceeds(lo). Each trial interpolates the
+                            // deviation linearly to the threshold, with a bisection step
+                            // whenever the bracket did not halve. For a monotone deviation
+                            // this gives the n of pure bisection (the environment variable
+                            // PTM657_CHECK_SEARCH=1 checks it).
                             int lo = 0, hi = safe_extra;
                             double dlo = dev0, dhi = last_dev;
                             int width_before = hi - lo;
@@ -2743,14 +2706,13 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                         double saved_max_change = multiscale_evolution_->getStatistics().max_concentration_change;
                         double saved_flux_imbalance = multiscale_evolution_->getStatistics().flux_imbalance_fraction;
 
-                        // Super-step: evolve concentration forward by safe_extra more epochs
-                        // using the same cached/computed fluxes
+                        // Super-step: safe_extra more epochs with the same fluxes
                         evolveEpoch(epoch + 1, epoch_duration * safe_extra);
                         total_super_stepped += safe_extra;
                         max_super_step = std::max(max_super_step, safe_extra + 1);
                         cached_epoch_count += safe_extra;
 
-                        // Restore per-epoch stats for meaningful progress reporting
+                        // Restore the per-epoch statistics for the progress line
                         auto& stats = const_cast<EvolutionStatistics&>(multiscale_evolution_->getStatistics());
                         stats.max_concentration_change = saved_max_change;
                         stats.flux_imbalance_fraction = saved_flux_imbalance;
@@ -2760,7 +2722,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
 
             int step_size = 1 + safe_extra;
 
-            // Step 4: Update statistics (accounts for all epochs in this super-step)
+            // Step 4: statistics over all epochs of this step
             multiscale_evolution_->updateStatistics(*ice_layer_model_, *ice_layer_state_,
                                                      epoch_duration, step_size);
             if (ice_layer_model_->usesLagBarrier() && !lag_warned_thickness_ &&
@@ -2839,8 +2801,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             std::cout << "    Final mean albedo: " << std::fixed << std::setprecision(4) << mean_a << std::endl;
         }
 
-        // Fill faces carry no valid map albedo, so their share of the rate is not a
-        // measurement: report it separately with N and area.
+        // Fill faces carry no valid map albedo, so their share of the rate is
+        // reported separately, with their count and area
         fill_contribution_report_.clear();
         if (exposed_area_mode_ && ice_fraction_init_class_.size() == static_cast<size_t>(num_faces_)) {
             size_t n_fill = 0;
@@ -2877,7 +2839,6 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             }
         }
 
-        // Print final statistics
         multiscale_evolution_->getStatistics().print();
         if (sputterTransportActive()) {
             std::cout << "  Sputtered-H2O transport: " << std::fixed << std::setprecision(1)
@@ -2887,12 +2848,10 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                       << ")" << std::endl;
         }
 
-        // Export summary
         exportEvolutionSummary();
 
-        // time_steps.txt / metadata.txt: one entry per snapshot actually written, in
-        // label order, holding its state time (label * epoch_duration). Earlier builds
-        // wrote (label + 1) * epoch_duration and omitted the final snapshot.
+        // time_steps.txt and metadata.txt: one entry per snapshot written, in label
+        // order, at its state time label x epoch_duration
         if (!export_labels.empty()) {
             createPVDFile(static_cast<int>(export_labels.size()), export_times_s);
             std::cout << "  Snapshots: " << export_labels.size() << " (labels " << export_labels.front()
@@ -2901,7 +2860,6 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                       << " yr)" << std::endl;
         }
 
-        // Reset export mode flag
         multiscale_export_mode_ = false;
     }
 
@@ -2920,10 +2878,10 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                                                        std::vector<double>& deposition,
                                                        long long& sources_updated,
                                                        const FixedKernelTransportOperator* op) {
-        // Face-local albedo refresh. The cache holds the raw (uncorrected) transport sums R and the
-        // calibration sums C of a source field (cache.src, cache.temp): exactly what
-        // a full computeTransportProduct call accumulates before its row-bias
-        // correction and mass fix. Both are sums over sources of per-source terms,
+        // Face-local albedo refresh. The cache holds the raw (uncorrected) transport
+        // sums R and the calibration sums C of a source field (cache.src, cache.temp),
+        // the sums a full computeTransportProduct call accumulates before its
+        // row-bias correction and mass fix. Both are sums over sources of per-source terms,
         // so updating the sources in U changes them by
         //   R += K(T_new) e_new - K(T_old) e_old,  C += K(T_new) a - K(T_old) a   (i in U),
         // and finalizeTransport(R, C) then equals a full call on the updated source
@@ -2967,8 +2925,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         for (size_t i = 0; i < n; ++i) count += mask[i] ? 1 : 0;
         sources_updated += static_cast<long long>(count);
         if (count > 0 && op) {
-            // fixed kernel, so R changes by K (e_new - e_old) over U, in
-            // one operator application; C is the operator's constant calibration.
+            // Fixed kernel: R changes by K (e_new - e_old) over U in one operator
+            // application, and C is the operator's constant calibration
             std::vector<double> delta(n, 0.0), r_delta;
             for (size_t i = 0; i < n; ++i) {
                 if (mask[i]) delta[i] = e_new[i] - cache.src[i];
@@ -2979,6 +2937,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 if (mask[i]) { cache.src[i] = e_new[i]; cache.temp[i] = T_new[i]; }
             }
         } else if (count > 0) {
+            // Kernel recomputed: add the new terms of the sources in U, subtract the old
             std::vector<double> r_new, r_old, c_new, c_old;
             TransportCallOptions opt;
             opt.apply_jeans_escape = apply_jeans;
@@ -3006,10 +2965,10 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
     }
 
     void PTMExosphereIntegration::applyRepresentedSourceTotals() {
-        // after a local refresh the cached deposition is the transport of
-        // the represented source field (sub_cache_.src, sput_cache_.src), which
-        // differs from the current one by at most the tolerance. The super-step deposition
-        // deposition scales must be relative to the represented totals.
+        // After a local refresh the cached deposition is the transport of the
+        // represented source field (sub_cache_.src, sput_cache_.src), which differs
+        // from the current one by at most the tolerance. The super-step deposition
+        // scales are taken relative to the represented totals.
         auto& da = multiscale_evolution_->getMutableDiurnalAverages();
         double s_sub = 0.0, s_sput = 0.0;
         for (double v : sub_cache_.src) s_sub += v;
@@ -3031,9 +2990,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
 
         size_t num_timesteps = surface_temperatures_[0].size();
 
-        // Subsample timesteps for faster accumulation.
-        // Stride > 1 uses every Nth timestep with equal weight.
-        // Error is small for smooth diurnal curves: <2% for stride=4.
+        // Stride N uses every Nth frame with equal weight
         int stride = diurnal_accumulation_stride_;
         size_t effective_timesteps = (num_timesteps + stride - 1) / stride;
 
@@ -3043,12 +3000,10 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         std::cout << ")..." << std::flush;
         auto t_diurnal_start = std::chrono::steady_clock::now();
 
-        // Reset accumulator
         multiscale_evolution_->resetDiurnalAccumulator();
 
-        // Skip matrix rebuilds during the per-timestep diurnal loop.
-        // The full transport matrix will be built ONCE after averaging, using
-        // the diurnal-averaged temperatures.
+        // No transport matrix is built in the per-frame loop. The deposition is
+        // computed once after the averaging, matrix-free (computeTransportProduct).
         exosphere_model_->setSkipMatrixRebuild(true);
         exosphere_model_->setVerbose(false);
 
@@ -3058,7 +3013,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         std::vector<double> zero_deposition(num_faces_, 0.0);
         std::vector<double> sputtering_flux;
         // Per-timestep crystallization rate buffer (only populated when the
-        // crystallization model is active; left untouched otherwise).
+        // crystallization model is active, untouched otherwise).
         std::vector<double> k_cryst_step;
         const std::vector<double>* porosity_per_face = nullptr;
         if (crystallization_enabled_ && crystallization_model_) {
@@ -3066,11 +3021,11 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             porosity_per_face = &crystallization_model_->getPorosity();
         }
 
-        // The emission model gates emission on ice mass > 0. For the cache we need
-        // the PURE-ICE POTENTIAL of every face (the ice availability is applied as a
-        // factor below and dynamically in later epochs), so a face that holds no ice
-        // now can still sublimate once deposition brings it ice. Lift the mass gate
-        // for the accumulation and restore the true masses afterwards.
+        // The emission model sets emission to zero where the ice mass is 0. The cache
+        // needs the pure-ice potential of every face (the ice availability is applied
+        // as a factor below and in later epochs), so a face that holds no ice now can
+        // sublimate again once deposition brings it ice. The mass gate is lifted for
+        // the accumulation and the true masses are restored afterwards.
         std::vector<double> saved_mass;
         if (ice_layer_enabled_ && ice_layer_model_ && ice_layer_state_) {
             auto& st = exosphere_model_->getMutableState();
@@ -3078,9 +3033,10 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             std::fill(st.accumulated_mass.begin(), st.accumulated_mass.end(), 1.0);
         }
 
-        // in the current sputter parameter set the composition (and so the
-        // fate split) varies with temperature; accumulate the per-face fates over the
-        // cycle so the multiscale step can use diurnal-mean per-face shares.
+        // With the current sputter parameters the composition of the sputtered flux,
+        // and so its fate split, varies with temperature. The per-face fates are
+        // accumulated over the cycle, so the multiscale step can use diurnal-mean
+        // shares per face.
         const bool per_face_sputter = sputterTransportActive() &&
                                       !sputtering_model_->getConfig().legacyParams();
         std::vector<double> sp_gross, sp_transport, sp_escape, sp_reservoir, sp_h2o;
@@ -3094,8 +3050,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             sp_reservoir.assign(nf, 0.0);
         }
 
-        // Run through one diurnal cycle, accumulating fluxes.
-        // Deposition will be computed after finalization from the escape fraction.
+        // Accumulate fluxes over one diurnal cycle. Deposition is computed after the
+        // averaging, by transport of the mean emission.
         int accumulated_count = 0;
         for (size_t t = 0; t < num_timesteps; t += stride) {
             // Extract temperatures for this timestep
@@ -3124,8 +3080,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 }
             }
 
-            // Accumulate emission, sputtering, escape, and temperature.
-            // Deposition passed as zeros — computed from escape fraction below.
+            // Accumulate emission, sputtering, escape and temperature. Deposition
+            // enters as zeros and comes from the transport below.
             multiscale_evolution_->accumulateDiurnalStep(
                 state.emission_flux,
                 zero_deposition,
@@ -3134,10 +3090,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 current_temps
             );
 
-            // Accumulate <k_cryst(T(t))> per face for the multi-timescale
-            // crystallization step (Eq. D34 with the time-averaged Avrami rate).
-            // Lock-step with accumulateDiurnalStep so the averaging denominator
-            // matches.
+            // Accumulate <k_cryst(T(t))> per face for the multiscale crystallization
+            // step, in step with accumulateDiurnalStep so the averaging count matches
             if (crystallization_enabled_ && crystallization_model_ && porosity_per_face) {
                 #pragma omp parallel for
                 for (size_t f = 0; f < nf; ++f) {
@@ -3172,8 +3126,9 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             }
         }
         if (garden_split) {
-            // Per-face composition of the gross potential: H2O share w, and the fates of each
-            // part (radiolytic ice is 36/32 of the O2 mass; the engine already books it so).
+            // Per-face composition of the gross potential: the H2O share w and the fates
+            // of each part. Radiolytic ice loss is 36/32 of the O2 mass, as the
+            // sputtering model books it.
             auto& da = multiscale_evolution_->getMutableDiurnalAverages();
             const auto& sc = sputtering_model_->getConfig();
             const double ew = sc.h2oEscapeFraction();
@@ -3195,16 +3150,15 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         double diurnal_sec = std::chrono::duration<double>(t_diurnal_end - t_diurnal_start).count();
         std::cout << " done (" << std::fixed << std::setprecision(1) << diurnal_sec << " s)" << std::endl;
 
-        // Compute diurnal-averaged deposition using matrix-free transport.
-        // This evaluates dep = M * emission on-the-fly without forming the
-        // full sparse matrix (~17 GB for 1.3M faces). Uses ~90 MB instead.
+        // Deposition of the diurnal-mean emission, dep = M e, evaluated without
+        // storing the transport matrix M
         auto& diurnal_avg = multiscale_evolution_->getMutableDiurnalAverages();
 
-        // The per-timestep emission above is the pure-ice POTENTIAL. Scale it by the
-        // ice availability (1 - c, or the exposed ice area fraction f in
-        // hapke-intimate mode) BEFORE transport, so deposition comes from the
-        // emission that actually leaves the surface, and keep the unscaled fluxes as
-        // the cache base (cacheBaseFluxesUnscaled).
+        // The emission above is the pure-ice potential. It is scaled by the ice
+        // availability (1 - c, or the exposed ice area fraction f in hapke-intimate
+        // mode) before the transport, so deposition comes from the emission that
+        // leaves the surface. The unscaled fluxes are kept as the cache base
+        // (cacheBaseFluxesUnscaled).
         if (ice_layer_enabled_ && ice_layer_model_ && ice_layer_state_) {
             if (exposed_area_mode_ && spatialSmoothingRadiusRad() > 0.0) {
                 throw std::invalid_argument(
@@ -3216,13 +3170,13 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             unscaled_sputtering_ = diurnal_avg.avg_sputtering_flux;
             double pure_total = 0.0, exposed_total = 0.0;
             if (ice_layer_model_->usesLagBarrier()) {
-                // Lag barrier: sublimation (and its Jeans escape) sees the barrier,
-                // sputtering does not; recycling faces emit what lands on them.
+                // Lag barrier: sublimation and its Jeans escape see the barrier,
+                // sputtering does not. Recycling faces emit what lands on them.
                 std::vector<double> as, ap;
                 multiscale_evolution_->lagAvailabilities(*ice_layer_model_, *ice_layer_state_,
                     diurnal_avg.avg_sublimation_flux, diurnal_avg.avg_sputtering_flux, as, ap);
                 if (ice_layer_model_->usesGardenMode()) {
-                    // The fate shares of the CURRENT gross (the shielded H2O part shrinks).
+                    // Fate shares of the current gross flux (the shielded H2O part shrinks)
                     multiscale_evolution_->setGardenSputterFractions(*ice_layer_model_, *ice_layer_state_,
                         diurnal_avg.avg_sublimation_flux, diurnal_avg.avg_sputtering_flux);
                 }
@@ -3253,15 +3207,15 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         std::cout << "  Computing transport product (matrix-free)..." << std::flush;
         auto t_transport_start = std::chrono::steady_clock::now();
 
-        // Prepare area-weighted emission vector
+        // Emission per face [kg s^-1]
         std::vector<double> avg_emission(num_faces_);
         for (size_t i = 0; i < static_cast<size_t>(num_faces_); ++i) {
             avg_emission[i] = diurnal_avg.avg_sublimation_flux[i] * face_areas_[i];
         }
 
-        // Matrix-free: two-pass source-based scatter. The kernel is evaluated
-        // at each source's EMISSION-WEIGHTED temperature, not its diurnal mean
-        // (M1): hops are launched when the face is warm.
+        // Matrix-free, two-pass scatter over sources. The kernel of each source is
+        // evaluated at its emission-weighted temperature, not its diurnal mean,
+        // since hops are launched when the face is warm.
         {
             double w_sum = 0.0, tw_sum = 0.0, tm_sum = 0.0;
             for (size_t i = 0; i < static_cast<size_t>(num_faces_); ++i) {
@@ -3278,9 +3232,9 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             }
         }
         std::vector<double> avg_dep;
-        // a refresh after the first reuses the raw transport sums and
-        // updates only the sources whose (emission, temperature) moved (see
-        // localTransportUpdate); the first computation fills the caches.
+        // A refresh after the first reuses the raw transport sums and updates only
+        // the sources whose emission or temperature moved (localTransportUpdate).
+        // The first computation fills the caches.
         const bool local_now = localRefreshEnabled() && sub_cache_.valid &&
                                (!sputterTransportActive() || sput_cache_.valid);
         last_refresh_local_ = local_now;
@@ -3306,9 +3260,9 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             diurnal_avg.avg_deposition_flux[i] = avg_dep[i] / face_areas_[i];
         }
 
-        // the non-escaping sputtered H2O is launched through the same
-        // ballistic kernel, at the documented sputter launch temperature, with no
-        // Jeans escape (its escaping share was already removed), and redeposits.
+        // The non-escaping sputtered H2O is launched through the same ballistic
+        // kernel at the sputter launch temperature, with no Jeans escape (its
+        // escaping share was already removed), and redeposits.
         if (sputterTransportActive()) {
             const auto& sc = sputtering_model_->getConfig();
             std::vector<double> sput_source(num_faces_);
@@ -3335,8 +3289,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 sputter_operator_cache_ = false;
             }
             if (sputter_operator_cache_) {
-                // one operator for the run (uniform launch temperature,
-                // fixed geometry); only the source vector changes.
+                // One operator for the run (uniform launch temperature, fixed
+                // geometry). Only the source vector changes.
                 const FixedKernelTransportOperator& op =
                     exosphere_model_->fixedKernelOperator(sc.launchTemperatureK(), false);
                 const auto t_apply = std::chrono::steady_clock::now();
@@ -3361,8 +3315,9 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 std::cout << "  [sputter-operator] applied in " << std::fixed << std::setprecision(3) << s_apply
                           << " s" << std::endl;
             } else if (local_now) {
-                // The 683 K kernel does not depend on the thermal state, so only
-                // the emission changes; the calibration is constant.
+                // The kernel at the uniform launch temperature does not depend on the
+                // thermal state, so only the emission changes and the calibration is
+                // constant.
                 localTransportUpdate(sput_cache_, launch_T, sput_source, false, true, false, dep_sput,
                                      local_sources_sput_);
             } else {
@@ -3395,12 +3350,11 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         std::cout << "  Transport complete (" << std::fixed << std::setprecision(1)
                   << transport_sec << " s)" << std::endl;
 
-        // Optional spatial smoothing of sublimation and sputtering, at the same
-        // radius as the deposition smoothing inside computeTransportProduct()
-        // (spatialSmoothingRadiusRad(): OFF unless EXO_DEP_SMOOTH_DEG opts in).
-        // Area-weighted smoothing does not conserve sum(flux * area) on its own,
-        // so each smoothed field is rescaled to its pre-smoothing total (EXO-08:
-        // the sputtering field used to be smoothed without this rescale).
+        // Optional spatial smoothing of sublimation and sputtering, at the radius of
+        // the deposition smoothing inside computeTransportProduct() (off unless
+        // EXO_DEP_SMOOTH_DEG is set). Area-weighted smoothing does not conserve
+        // sum(flux area) by itself, so each smoothed field is rescaled to its total
+        // before smoothing.
         const double smooth_radius = spatialSmoothingRadiusRad();
         auto smoothPreservingTotal = [&](std::vector<double>& field) {
             double total_before = 0.0;
@@ -3430,7 +3384,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             }
         }
 
-        // Update net flux consistently
+        // Net flux = deposition - sublimation - sputtering [kg m^-2 s^-1]
         #pragma omp parallel for
         for (size_t i = 0; i < static_cast<size_t>(num_faces_); ++i) {
             diurnal_avg.avg_net_flux[i] = diurnal_avg.avg_deposition_flux[i]
@@ -3444,15 +3398,14 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
     void PTMExosphereIntegration::evolveEpoch(int epoch_idx, double epoch_duration) {
         if (!multiscale_evolution_ || !ice_layer_model_ || !ice_layer_state_) return;
 
-        // Use the multi-timescale evolution controller to advance concentration
+        // Concentration (and lag) over the step
         multiscale_evolution_->evolveEpoch(*ice_layer_model_, *ice_layer_state_,
                                             face_areas_, epoch_duration);
 
-        // Evolve ice crystallinity over the epoch using the time-averaged
-        // crystallization rate <k_cryst(T(t))>, NOT k_cryst(<T>). The latter
-        // is biased by Jensen's inequality near the crystallization knife-edge
-        // (k_cryst is exponential in T) and underpredicts steady-state phi_C
-        // by orders of magnitude on warm-equator faces.
+        // Crystallinity with the time-averaged rate <k_cryst(T(t))>, not
+        // k_cryst(<T>). k_cryst is convex in T (Arrhenius), so k_cryst(<T>) is
+        // smaller by Jensen's inequality, by orders of magnitude near the
+        // crystallization threshold, and would underpredict phi_C on warm faces.
         if (crystallization_enabled_ && crystallization_model_) {
             const auto& diurnal_avg = multiscale_evolution_->getDiurnalAverages();
 
@@ -3460,8 +3413,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 epoch_duration, diurnal_avg.avg_crystallization_rate,
                 ice_layer_state_->crystalline_fraction);
 
-            // Apply depositional amorphization from the deposition the step used
-            // (the step-consistent value; the start-of-step value in legacy mode).
+            // Depositional amorphization from the deposition the step used (the
+            // step-consistent value, or the start-of-step value in the older mode)
             const auto& step_dep = multiscale_evolution_->getStepDepositionFlux();
             for (size_t i = 0; i < num_faces_; ++i) {
                 double deposited = step_dep[i] * epoch_duration;
@@ -3472,14 +3425,14 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 }
             }
 
-            // Accumulate radiation dose over epoch
+            // Radiation dose over the step
             for (size_t i = 0; i < num_faces_; ++i) {
                 ice_layer_state_->cumulative_dose[i] +=
                     ice_layer_state_->radiation_dose_rate[i] * epoch_duration;
             }
         }
 
-        // Update ice mass for all faces based on updated concentrations
+        // Ice masses from the new concentrations
         for (size_t i = 0; i < num_faces_; ++i) {
             ice_layer_model_->updateIceMass(*ice_layer_state_, i);
         }
@@ -3546,8 +3499,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                 file << "  Non-ice endmember: " << acfg.albedo_nonice << "\n";
             }
             file << "  Temperature refreshes: " << stats.albedo_temp_refreshes << "\n";
-            // Written only in the diurnal mode, so a --albedo-response rescale summary
-            // stays identical to the legacy one (the run log names the law either way).
+            // Written only in the diurnal mode, so the summary of a rescale run keeps
+            // its format. The run log names the law in both modes.
             if (diurnal_albedo_response_) {
                 std::ostringstream o;
                 o << std::fixed << std::setprecision(1) << diurnal_apply_seconds_;
@@ -3574,7 +3527,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         file << "  Total deposited: " << stats.total_deposited_mass << " kg\n";
         file << "  Total sputtered: " << stats.total_sputtered_mass << " kg\n";
         if (stats.sputter_partition_active) {
-            // "Total sputtered" is the GROSS removal; its fates:
+            // "Total sputtered" is the gross removal, followed by its fates
             file << "    sputter redeposited (ballistic transport): " << stats.total_sputter_redeposited_mass << " kg\n";
             file << "    sputter escaped (all products): " << stats.total_sputter_escaped_mass << " kg\n";
             const bool legacy_params = sputtering_model_ && sputtering_model_->getConfig().legacyParams();
@@ -3588,7 +3541,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         }
         file << "  Total escaped: " << stats.total_escaped_mass << " kg\n";
         if (stats.step_audit_count > 0) {
-            // Super-step deposition: step conservation audit (every evolved step).
+            // Step conservation audit of the super-step deposition (every evolved step)
             file << "  Step conservation: "
                  << (stats.superstep_consistent ? "deposition consistent with each step's emission"
                                                 : "LEGACY start-of-step deposition (reported, not enforced)")
@@ -3618,8 +3571,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                      << max_refresh_deviation_ << " (threshold " << albedo_mapper_->getConfig().albedo_update_threshold
                      << ")\n" << std::setprecision(3);
             }
-            // written only when the cache is on, so a --no-sputter-operator-cache
-            // summary stays identical to 683f1cc (the run log says which path ran).
+            // Written only when the cache is on, so the summary of a run without the
+            // cache keeps its format. The run log names the path.
             if (sputter_operator_cache_ && sputterTransportActive()) {
                 const FixedKernelTransportOperator* op = exosphere_model_->builtFixedKernelOperator();
                 if (op) {
@@ -3644,8 +3597,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             file << "    Steps: " << stats.steps_evolved << "; solver evaluations "
                  << stats.step_solver_evaluations << ", max Newton iterations "
                  << stats.step_solver_max_iterations << "\n";
-            // written only when a face was subcycled, so a summary with no
-            // subcycled face is unchanged.
+            // Written only when a face was subcycled, so a summary without
+            // subcycling keeps its format
             if (stats.garden_subcycled_face_steps > 0) {
                 std::ostringstream o;
                 o << "    Garden-step subcycling: " << stats.garden_subcycled_face_steps
@@ -3674,7 +3627,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             }
             const double net = stats.total_sublimated_mass + stats.total_sputtered_mass - stats.total_deposited_mass;
             double resid = (stats.lag_inventory_mass - stats.lag_inventory_initial_mass) + net;
-            if (ice_layer_model_->usesGardenMode()) {   // out of line: see gardenAuditResidual
+            if (ice_layer_model_->usesGardenMode()) {   // out of line, see gardenAuditResidual
                 resid = gardenAuditResidual(stats.lag_inventory_mass, stats.lag_inventory_initial_mass, net,
                                             stats.garden_entrained_mass);
             }
@@ -3719,7 +3672,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                  << " (tolerance " << lc.source_refresh_tol << ")\n\n";
         }
 
-        // Latitude-dependent analysis of non-ice concentration
+        // Mean non-ice concentration in 10-degree latitude bands, over faces (not area-weighted)
         file << "Latitude Distribution (final non-ice concentration):\n";
         std::vector<double> lat_bins(18, 0.0);  // 10-degree bins
         std::vector<int> lat_counts(18, 0);
