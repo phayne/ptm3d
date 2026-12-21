@@ -1,6 +1,12 @@
-// --albedo-response diurnal: build the per-face diurnal-shape temperature response
-// (diurnal_albedo_response.h) from the thermal run. Kept in its own translation
-// unit so the legacy code in ptm_exosphere_integration.cpp is compiled unchanged.
+/**
+ * @file ptm_exosphere_albedo_response.cpp
+ * @brief Per-facet diurnal temperature response to an albedo change (--albedo-response diurnal).
+ *
+ * The response is computed by diurnal_albedo_response.h. This file reads the thermal
+ * run's output, checks it against the declared thermal-run albedo and the thermal
+ * column, stores the per-facet coefficients, and re-anchors a facet when its albedo
+ * ratio leaves the trust region.
+ */
 
 #include "ptm_exosphere_integration.h"
 #include "../fileio/frame_naming.h"
@@ -21,7 +27,20 @@ namespace exosphere {
 
 namespace {
 
-// One per-step thermal output frame (uint32 count + float32[count]).
+/**
+ * @brief Read one per-step thermal output frame (uint32 count, then float32[count]).
+ *
+ * Both file-name widths of frame indices are tried (resolveFrameFile).
+ *
+ * @param dir            Thermal output directory
+ * @param component      Subdirectory and file prefix, for example "illumination"
+ * @param t              Step index
+ * @param num_timesteps  Number of steps, used for the file name in the error message
+ * @param n_faces        Expected number of values
+ * @param out            Frame values
+ * @param err            Reason on failure
+ * @return false if the file is missing, holds another count or is short.
+ */
 bool readFrame(const std::string& dir, const std::string& component, int t, int num_timesteps,
                size_t n_faces, std::vector<float>& out, std::string& err) {
     const std::string path = ptm::resolveFrameFile(dir + "/" + component, component, t);
@@ -47,8 +66,19 @@ bool readFrame(const std::string& dir, const std::string& component, int t, int 
     return true;
 }
 
-// The thermal run's output epochs (time_steps.txt: elapsed seconds per row). The
-// response assumes nt samples uniformly spaced over exactly one forcing period.
+/**
+ * @brief Check that the thermal run's nt outputs are spaced period_s / nt apart.
+ *
+ * The response treats the nt outputs as one forcing period sampled uniformly. The
+ * first column of time_steps.txt is ephemeris time [s]. Only differences are used,
+ * with a relative tolerance of 1e-6.
+ *
+ * @param dir       Thermal output directory
+ * @param nt        Number of outputs loaded
+ * @param period_s  Forcing period [s]
+ * @param err       Reason on failure
+ * @return false if the file is missing, lists another number of rows or is not uniform.
+ */
 bool checkOneUniformPeriod(const std::string& dir, int nt, double period_s, std::string& err) {
     std::ifstream in(dir + "/time_steps.txt");
     if (!in) {
@@ -113,10 +143,11 @@ bool PTMExosphereIntegration::prepareDiurnalAlbedoResponse(const ThermalColumn& 
         return false;
     }
 
-    // The absorbed solar flux is rebuilt as (1 - A_thermal) x illumination, so the
-    // declared thermal-run albedo must be the albedo the run's surface balance used:
-    // statistics/effective_albedo.bin (flux-weighted operative albedo, NaN where never
-    // lit). A wrong --thermal-albedo(-map) or an incidence-dependent albedo law differs.
+    // The absorbed solar flux is rebuilt as (1 - A_thermal) times the illumination
+    // frame, so the declared thermal-run albedo must equal the albedo the run's
+    // surface balance used. That is statistics/effective_albedo.bin, the flux-weighted
+    // albedo of each facet (NaN where never lit). A wrong --thermal-albedo or
+    // --thermal-albedo-map, or an incidence-dependent albedo law, fails the 1e-4 test.
     {
         const std::string path = thermal_dir + "/statistics/effective_albedo.bin";
         std::ifstream in(path, std::ios::binary);
@@ -155,7 +186,7 @@ bool PTMExosphereIntegration::prepareDiurnalAlbedoResponse(const ThermalColumn& 
         }
     }
 
-    // Absorbed solar (albedo-weighted) and absorbed infrared, face-major.
+    // Illumination [W m^-2] and absorbed infrared eps Q_ir [W m^-2], facet-major (f * nt + t)
     const size_t ntu = static_cast<size_t>(nt);
     std::vector<float> Fs(nf * ntu), Qir(nf * ntu), frame;
     for (int t = 0; t < nt; ++t) {
@@ -200,10 +231,11 @@ bool PTMExosphereIntegration::prepareDiurnalAlbedoResponse(const ThermalColumn& 
                 diurnal_T0_[f * ntu + t] = static_cast<float>(T0[t]);
                 tmax = std::max(tmax, T0[t]);
             }
+            // Facets with T_max > 110 K are reported separately in the balance check
             warm[f] = tmax > 110.0 ? 1 : 0;
             const double a_th = thermal_face_albedos_[f];
             if (!std::isfinite(a_th) || a_th < 0.0 || a_th >= 1.0) {
-                // What the thermal run absorbed is unknown here: no response.
+                // What the thermal run absorbed is unknown, so this facet keeps the 1/4-power law
                 diurnal_fallback_[f] = 1;
                 ++n_bad_albedo;
                 continue;
@@ -228,9 +260,10 @@ bool PTMExosphereIntegration::prepareDiurnalAlbedoResponse(const ThermalColumn& 
         }
     }
 
-    diurnal_Ta_ = diurnal_T0_;   // the first anchor is the thermal run itself (r_a = 1)
+    diurnal_Ta_ = diurnal_T0_;   // the first anchor is the thermal run (r_a = 1)
 
-    // Energy-balance check: does this column reproduce the thermal run?
+    // Energy-balance check: the residual of the thermal run's temperatures on this column,
+    // as rms over the period divided by the flux scale. The median must be <= 0.015.
     std::vector<float> b_all, b_warm;
     b_all.reserve(nf);
     for (size_t f = 0; f < nf; ++f) {
@@ -238,6 +271,7 @@ bool PTMExosphereIntegration::prepareDiurnalAlbedoResponse(const ThermalColumn& 
         b_all.push_back(balance[f]);
         if (warm[f]) b_warm.push_back(balance[f]);
     }
+    // Element of rank floor(q (n - 1)), no interpolation
     auto quant = [](std::vector<float> v, double q) -> double {
         if (v.empty()) return 0.0;
         const size_t k = std::min(v.size() - 1, static_cast<size_t>(q * static_cast<double>(v.size() - 1)));
@@ -303,7 +337,7 @@ void PTMExosphereIntegration::reanchorDiurnalFace(size_t f, double ratio) {
         T0[t] = diurnal_T0_[f * nt + t];
         Fs[t] = diurnal_Fs_[f * nt + t];
         Qi[t] = diurnal_Qir_[f * nt + t];
-        // Newton start: the current anchor's own law at this ratio.
+        // Newton start: the current anchor's law at the ratio relative to the anchor, r / r_a
         guess[t] = diurnalResponseTemperature(static_cast<double>(diurnal_Ta_[f * nt + t]),
                                               diurnal_g1_[f * nt + t], diurnal_g2_[f * nt + t], rel);
     }
@@ -321,7 +355,7 @@ void PTMExosphereIntegration::reanchorDiurnalFace(size_t f, double ratio) {
         #pragma omp atomic
         ++diurnal_reanchors_;
     } else {
-        diurnal_fail_ratio_[f] = ratio;   // do not retry until r moves by another trust radius
+        diurnal_fail_ratio_[f] = ratio;   // no retry until r moves by another trust radius
         #pragma omp atomic
         ++diurnal_reanchor_failures_;
     }
