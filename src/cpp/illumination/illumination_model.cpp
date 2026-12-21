@@ -2371,7 +2371,7 @@ bool IlluminationModel::calculateIllumination(
     }
     
     // SPICE is not needed when positions come from a precomputed file
-    if (!precomputed_positions_loaded_ && !initialize_spice()) {
+    if (!precomputed_positions_loaded_ && !initialize_spice()) { 
         std::cerr << "Failed to initialize SPICE" << std::endl;
         return false;
     }
@@ -2862,7 +2862,7 @@ std::map<int, std::vector<double>> IlluminationModel::calculateLocationIlluminat
     const std::string& start_time,
     double duration_days) {
     
-    if (!precomputed_positions_loaded_ && !initialize_spice()) {
+    if (!precomputed_positions_loaded_ && !initialize_spice()) { 
         std::cerr << "Failed to initialize SPICE" << std::endl;
         return {};
     }
