@@ -1,3 +1,7 @@
+/**
+ * @file camera_simulator.cpp
+ * @brief Ray-traced camera frames of a PTM3D body: setup, radiance per pixel and FITS output.
+ */
 #include "camera_simulator.h"
 #include "../illumination/embree_isa_report.h"  // one-time Embree ISA banner
 
@@ -32,9 +36,7 @@ CameraSimulator::~CameraSimulator() {
     cleanupEmbree();
 }
 
-// ============================================================================
 // Initialization
-// ============================================================================
 
 bool CameraSimulator::initialize(const CameraSimConfig& config) {
     config_ = config;
@@ -45,7 +47,7 @@ bool CameraSimulator::initialize(const CameraSimConfig& config) {
         return false;
     }
 
-    // Resolve primary body (planet for moons) from SPICE
+    // Primary body (the planet of a moon) from SPICE
     resolvePrimaryBody();
 
     // Load PTM3D output
@@ -71,7 +73,8 @@ bool CameraSimulator::initialize(const CameraSimConfig& config) {
     std::cout << "[CameraSimulator] Photometric model: "
               << PhotometricModel::reflectanceTypeName(config_.reflectance_type) << std::endl;
 
-    // Load trajectory if specified
+    // Trajectory. An unrecognized trajectory_format loads nothing, and the
+    // camera stays at camera.position.
     if (!config_.trajectory_file.empty()) {
         if (config_.trajectory_format == "spk") {
             if (!trajectory_.loadSPK(config_.trajectory_file,
@@ -104,8 +107,8 @@ bool CameraSimulator::initialize(const CameraSimConfig& config) {
         }
     }
 
-    // If smooth shading requested, compute per-vertex normals and albedos.
-    // (Requires mesh loaded by initializeEmbree + albedo map loaded above.)
+    // Vertex normals and albedos for smooth shading. Needs the mesh and the
+    // albedo map loaded above.
     if (config_.smooth_shading) {
         computeSmoothShadingAttributes();
     }
@@ -138,7 +141,7 @@ bool CameraSimulator::loadAlbedoMap(const std::string& filepath) {
         return false;
     }
 
-    // Compute stats
+    // Summary for the log
     double min_a = *std::min_element(face_albedos_.begin(), face_albedos_.end());
     double max_a = *std::max_element(face_albedos_.begin(), face_albedos_.end());
     double sum_a = 0.0;
@@ -163,28 +166,21 @@ void CameraSimulator::computeSmoothShadingAttributes() {
 
     const bool has_albedo = (!face_albedos_.empty() && face_albedos_.size() == nf);
 
-    // Resolve the uniform scalar albedo used when no per-face map is present.
-    // This value is what the reflected path threads into the per-face
-    // reflectedRadiance() overload, which rescales the reflectance by
-    // face_albedo / reference_albedo (reference = the ACTIVE model's own albedo
-    // param). For Hapke this reference is hapke_w. A calibrated Hapke model
-    // (hapke_w tuned so the disk integral matches the body geometric albedo)
-    // must be rendered as-calibrated, i.e. with that scale factor at unity — so
-    // seed the uniform albedo from hapke_w rather than the generic scalar. Any
-    // separate geometric-albedo scalar would otherwise silently rescale (and
-    // darken) the calibrated reflectance. Other models keep the scalar albedo
-    // (unchanged behavior). If the resolved value is a negative "unset"
-    // sentinel, fall back to a dark-asteroid default so the reflected channel is
-    // never a black image.
+    // Uniform albedo for the vertices when there is no albedo map. The render
+    // passes it to reflectedRadiance(..., face_albedo), which scales by
+    // face_albedo / A_ref. For the Hapke law A_ref = hapke_w, so hapke_w is used
+    // and the scale is 1. The other laws use params.albedo, which for
+    // Lommel-Seeliger gives the scale albedo / ls_w (0.48 with the defaults), a
+    // factor that the flat-shaded path does not apply. A negative value is
+    // replaced by 0.051.
     double uniform_albedo = config_.photometric_params.albedo;
     if (config_.reflectance_type == PhotometricModel::ReflectanceType::HAPKE) {
         uniform_albedo = config_.photometric_params.hapke_w;
     }
     if (uniform_albedo < 0.0) uniform_albedo = 0.051;
 
-    // Allocate vertex albedos in both cases. With a per-face map we area-weight
-    // the map onto vertices below; with no map we seed every vertex with the
-    // uniform scalar so the reflected channel is never zero by construction.
+    // With a map, vertex albedos are area-weighted means of the map below.
+    // Without one, every vertex gets the uniform albedo.
     std::vector<double> w_albedo;
     if (has_albedo) {
         vertex_albedos_.assign(nv, 0.0);
@@ -193,16 +189,14 @@ void CameraSimulator::computeSmoothShadingAttributes() {
         vertex_albedos_.assign(nv, uniform_albedo);
     }
 
-    // Accumulate area-weighted face attributes onto each of the face's three vertices.
-    // Single-threaded to avoid contention on shared vertex accumulators (0.5 s for
-    // 5.2M faces).
+    // Add each facet's normal and albedo, weighted by its area, to its three
+    // vertices. Serial, since facets share vertex accumulators.
     for (size_t f = 0; f < nf; ++f) {
         const auto& tri = mesh->faces[f];
         const int v0 = tri[0], v1 = tri[1], v2 = tri[2];
         const auto& p0 = mesh->vertices[v0];
         const auto& p1 = mesh->vertices[v1];
         const auto& p2 = mesh->vertices[v2];
-        // Area from cross product magnitude / 2
         const std::array<double, 3> e1 = {p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]};
         const std::array<double, 3> e2 = {p2[0]-p0[0], p2[1]-p0[1], p2[2]-p0[2]};
         const std::array<double, 3> cr = vec::cross(e1, e2);
@@ -224,7 +218,7 @@ void CameraSimulator::computeSmoothShadingAttributes() {
         }
     }
 
-    // Normalize
+    // Normalize the sums
     size_t n_normal = 0, n_albedo = 0;
     for (size_t v = 0; v < nv; ++v) {
         if (w_normal[v] > 0.0) {
@@ -237,7 +231,7 @@ void CameraSimulator::computeSmoothShadingAttributes() {
                 ++n_albedo;
             }
         } else {
-            // Uniform-albedo path: every vertex was seeded with the scalar.
+            // Every vertex holds the uniform albedo
             ++n_albedo;
         }
     }
@@ -251,11 +245,11 @@ void CameraSimulator::computeSmoothShadingAttributes() {
 bool CameraSimulator::initializeSPICE() {
     if (spice_initialized_) return true;
 
-    // Set SPICE error handling to RETURN mode (don't abort on errors)
+    // SPICE errors return to the caller, which checks failed_c(), instead of aborting
     erract_c("SET", 0, const_cast<char*>("RETURN"));
     errprt_c("SET", 0, const_cast<char*>("NONE"));
 
-    // Helper: load a single kernel file with error check
+    // Load one kernel. A missing file or a SPICE error prints a message and returns false.
     auto loadKernel = [](const std::string& path, const char* label) -> bool {
         if (!fs::exists(path)) {
             std::cerr << "[CameraSimulator] " << label << " not found: " << path << std::endl;
@@ -272,7 +266,7 @@ bool CameraSimulator::initializeSPICE() {
         return true;
     };
 
-    // Load meta-kernel if specified
+    // Meta-kernel. An error is reported and the kernels below are still tried.
     if (!config_.meta_kernel.empty()) {
         furnsh_c(config_.meta_kernel.c_str());
         if (failed_c()) {
@@ -283,9 +277,8 @@ bool CameraSimulator::initializeSPICE() {
         }
     }
 
-    // Load Instrument Kernel (IK) and C-Kernel (CK) if supplied. These provide
-    // FOV / boresight / frame (IK) and per-time attitude (CK) for SPICE-driven
-    // pointing. Failures are logged but not fatal — manual pointing still works.
+    // Instrument kernel (field of view, boresight, frame) and C-kernel
+    // (attitude) for SPICE_CK pointing. A failure is reported, not fatal.
     if (!config_.ik_kernel.empty()) {
         loadKernel(config_.ik_kernel, "Instrument Kernel (IK)");
     }
@@ -293,12 +286,12 @@ bool CameraSimulator::initializeSPICE() {
         loadKernel(config_.ck_kernel, "C-Kernel (CK)");
     }
 
-    // Always try to load essential kernels from kernels_path
+    // Standard kernels from kernels_path, each only if present: leapseconds,
+    // PCK, the first of de440s/de440/de442, GM constants and Jupiter system SPKs
     if (!config_.kernels_path.empty()) {
         loadKernel(config_.kernels_path + "/lsk/naif0012.tls", "Leapseconds");
         loadKernel(config_.kernels_path + "/pck/pck00011.tpc", "PCK");
 
-        // Try loading planetary ephemerides
         for (const auto& spk_name : {"de440s.bsp", "de440.bsp", "de442.bsp"}) {
             std::string spk_path = config_.kernels_path + "/spk/" + spk_name;
             if (fs::exists(spk_path)) {
@@ -307,13 +300,11 @@ bool CameraSimulator::initializeSPICE() {
             }
         }
 
-        // Load GM constants if available
         std::string gm = config_.kernels_path + "/pck/gm_de431.tpc";
         if (fs::exists(gm)) {
             loadKernel(gm, "GM constants");
         }
 
-        // Load Jupiter SPKs if available (for Europa/Galilean moons)
         for (const auto& jup_spk : {"jup365.bsp", "jup363.bsp", "jup346.bsp", "jup344.bsp"}) {
             std::string path = config_.kernels_path + "/spk/" + jup_spk;
             if (fs::exists(path)) {
@@ -338,12 +329,13 @@ double CameraSimulator::lookupBondAlbedo(const std::string& body) {
 }
 
 void CameraSimulator::resolvePrimaryBody() {
-    // If the user explicitly set a primary body, use it.
+    // A configured primary body takes precedence
     if (!config_.primary_body.empty()) {
         primary_body_name_ = config_.primary_body;
     } else {
-        // Auto-detect: for a moon with NAIF ID NXX (N=1-9, XX=01-98),
-        // the parent planet is N*100 + 99 (e.g., 301 → 399 = EARTH).
+        // A satellite with NAIF ID N01-N98 orbits the planet N99
+        // (301 Moon -> 399 Earth). For an asteroid or comet the derived ID
+        // normally has no name, so no primary is set.
         SpiceInt target_id = 0;
         SpiceBoolean found = SPICEFALSE;
         bodn2c_c(config_.target_body.c_str(), &target_id, &found);
@@ -357,7 +349,7 @@ void CameraSimulator::resolvePrimaryBody() {
             if (failed_c()) { reset_c(); found2 = SPICEFALSE; }
             if (found2) primary_body_name_ = name;
         }
-        // Planets (ID % 100 == 99) and small bodies: no primary
+        // Planets (ID ending in 99) and IDs below 100 have no primary
     }
 
     if (primary_body_name_.empty()) {
@@ -366,7 +358,7 @@ void CameraSimulator::resolvePrimaryBody() {
         return;
     }
 
-    // Resolve radius from SPICE (bodvrd_c)
+    // Equatorial radius from SPICE unless primary_radius_km is set
     if (config_.primary_radius_km > 0) {
         primary_radius_km_ = config_.primary_radius_km;
     } else {
@@ -374,16 +366,16 @@ void CameraSimulator::resolvePrimaryBody() {
         SpiceDouble radii[3];
         bodvrd_c(primary_body_name_.c_str(), "RADII", 3, &n, radii);
         if (!failed_c() && n >= 1) {
-            primary_radius_km_ = radii[0];  // equatorial radius
+            primary_radius_km_ = radii[0];
         } else {
             reset_c();
-            primary_radius_km_ = 6371.0;  // fallback
+            primary_radius_km_ = 6371.0;  // Earth's mean radius [km], with a warning
             std::cerr << "[CameraSimulator] Could not query radius for "
                       << primary_body_name_ << "; using fallback" << std::endl;
         }
     }
 
-    // Resolve albedo
+    // Bond albedo, from the configuration or the table
     if (config_.primary_bond_albedo >= 0) {
         primary_bond_albedo_ = config_.primary_bond_albedo;
     } else {
@@ -398,15 +390,13 @@ void CameraSimulator::resolvePrimaryBody() {
 }
 
 bool CameraSimulator::updateOrientation(double et) {
-    // Static pointing (LOOK_AT / QUATERNION / ROTATION_MATRIX) is handled inside
-    // camera_.configure() each frame — nothing to do here.
+    // LOOK_AT, QUATERNION and ROTATION_MATRIX are set by camera_.configure()
     if (config_.camera.pointing != CameraConfig::Pointing::SPICE_CK) {
         return true;
     }
 
-    // SPICE_CK: query instrument-frame → target-frame rotation at ET and set
-    // the camera axes. camera_.configure() has already set position / intrinsics;
-    // here we overwrite forward_/right_/up_ with the IK+CK-driven values.
+    // Axes and field of view from the IK and CK at et. Position, principal
+    // point and distortion stay as camera_.configure() set them.
     return camera_.configureFromSPICE(config_.camera, et,
                                        config_.target_body, config_.target_frame);
 }
@@ -428,7 +418,9 @@ bool CameraSimulator::initializeEmbree() {
     embree_scene_ = rtcNewScene(embree_device_);
     RTCGeometry geom = rtcNewGeometry(embree_device_, RTC_GEOMETRY_TYPE_TRIANGLE);
 
-    // Compute scene origin offset (bounding box center) for float precision
+    // Vertices are shifted by the bounding-box center before conversion to
+    // float, so their precision is set by the mesh size, not its distance from
+    // the body center
     {
         double min_x = std::numeric_limits<double>::max(), max_x = std::numeric_limits<double>::lowest();
         double min_y = min_x, max_y = max_x;
@@ -441,7 +433,6 @@ bool CameraSimulator::initializeEmbree() {
         scene_origin_offset_ = { 0.5*(min_x+max_x), 0.5*(min_y+max_y), 0.5*(min_z+max_z) };
     }
 
-    // Set vertices (shifted by offset)
     float* vertices = (float*)rtcSetNewGeometryBuffer(
         geom, RTC_BUFFER_TYPE_VERTEX, 0, RTC_FORMAT_FLOAT3,
         3 * sizeof(float), mesh->vertices.size());
@@ -452,7 +443,6 @@ bool CameraSimulator::initializeEmbree() {
         vertices[3*i + 2] = static_cast<float>(mesh->vertices[i][2] - scene_origin_offset_[2]);
     }
 
-    // Set triangle indices
     unsigned* triangles = (unsigned*)rtcSetNewGeometryBuffer(
         geom, RTC_BUFFER_TYPE_INDEX, 0, RTC_FORMAT_UINT3,
         3 * sizeof(unsigned), mesh->faces.size());
@@ -468,8 +458,9 @@ bool CameraSimulator::initializeEmbree() {
     rtcReleaseGeometry(geom);
     rtcCommitScene(embree_scene_);
 
-    // Auto-detect mesh scale: compute average vertex distance from origin
-    // If > 10000, assume meters; if < 10000, assume km
+    // Mesh units from the mean vertex distance to the origin: meters above
+    // 10,000, km otherwise. A body under 10 km in radius meshed in meters is
+    // therefore taken as km.
     {
         double sum_r = 0.0;
         for (const auto& v : mesh->vertices) {
@@ -551,68 +542,51 @@ double CameraSimulator::renderCelestialBody(
     const std::array<double, 3>& sun_dir_from_body,
     double solar_flux_at_body)
 {
-    // Vector from camera to body center
     auto to_body = vec::sub(body.pos_km, cam_pos_km);
     double dist = vec::length(to_body);
     if (dist <= body.radius_km) return 0.0;  // inside the body
 
     auto to_body_dir = vec::normalize(to_body);
 
-    // Check if ray direction is within the angular radius of the body
+    // Miss if the angle between the ray and the body center exceeds the
+    // angular radius asin(R/d)
     double cos_ang = vec::dot(ray_dir, to_body_dir);
     double sin_ang_body = body.radius_km / dist;
     double cos_ang_body = std::sqrt(1.0 - sin_ang_body * sin_ang_body);
 
     if (cos_ang < cos_ang_body) return 0.0;  // ray misses the body
 
-    // Ray hits the body disk — compute where on the disk
-    // Project ray onto the body: find intersection with sphere
-    // Parametric: P = cam + t * ray_dir
-    // |P - body_center|^2 = R^2
-    // Solve quadratic: t^2 + 2*b*t + c = 0
-    // where b = dot(cam - center, dir), c = |cam - center|^2 - R^2
+    // Near intersection of the ray cam + t dir with the sphere:
+    // t^2 + 2 b t + c = 0, b = (cam - center) . dir, c = |cam - center|^2 - R^2
     auto oc = vec::sub(cam_pos_km, body.pos_km);
     double b = vec::dot(oc, ray_dir);
     double c = vec::dot(oc, oc) - body.radius_km * body.radius_km;
     double discriminant = b * b - c;
     if (discriminant < 0.0) return 0.0;
 
-    double t = -b - std::sqrt(discriminant);  // nearest intersection
+    double t = -b - std::sqrt(discriminant);
     if (t < 0.0) return 0.0;
 
-    // Hit point on the body surface
     auto hit = vec::add(cam_pos_km, vec::scale(ray_dir, t));
-    // Normal at hit point (outward from body center)
+    // Outward normal at the hit point
     auto normal = vec::normalize(vec::sub(hit, body.pos_km));
 
     if (body.is_emitter) {
-        // Sun: uniform emitter
-        // Solar spectral radiance approximation: L = F_sun / pi (at 1 AU, the Sun
-        // subtends a solid angle, and F = L * pi * (R/d)^2)
-        // More precisely: the Sun's surface radiance is L = SOLAR_CONSTANT / (pi * sin^2(angular_radius))
-        // At 1 AU: sin(angular_rad) = R_sun/1AU, L = 1361 / (pi * (R_sun/1AU)^2)
-        // But since we're rendering it as seen from the camera, we want a fixed
-        // brightness that looks like the Sun. Use the solar disk radiance:
-        // L_sun = F_sun_at_1AU / (pi * Omega_sun) where Omega_sun = pi*(R_sun/1AU)^2
-        // L_sun = 1361 / (pi^2 * (6.96e5/1.496e8)^2) ≈ 2.01e7 W/m^2/sr
-        // But for display purposes, just use a high constant.
-        constexpr double SUN_SURFACE_RADIANCE = 2.01e7;  // W/m^2/sr
+        // Uniform disk of bolometric radiance L = S / Omega, with S = 1361 W m^-2
+        // at 1 AU and Omega = pi (R_sun / 1 AU)^2 the solid angle of the Sun:
+        // L = 1361 / (pi (6.96e5 / 1.496e8)^2) = 2.01e7 W m^-2 sr^-1
+        constexpr double SUN_SURFACE_RADIANCE = 2.01e7;  // [W m^-2 sr^-1]
         return SUN_SURFACE_RADIANCE;
     } else {
-        // Reflected light body (Earth, etc.)
-        // Lambertian sphere: L = albedo/pi * cos(incidence) * F_sun
-        // where incidence = angle between surface normal and sun direction
+        // Lambert sphere, L = (A/pi) cos(i) F, dark on the night side
         double cos_i = vec::dot(normal, sun_dir_from_body);
-        if (cos_i <= 0.0) return 0.0;  // nightside — no reflected light
+        if (cos_i <= 0.0) return 0.0;
 
-        // Lambertian disk radiance
         return (body.albedo / M_PI) * cos_i * solar_flux_at_body;
     }
 }
 
-// ============================================================================
 // Rendering
-// ============================================================================
 
 std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time) {
     double et = utcToET(utc_time);
@@ -621,7 +595,7 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
     auto mesh = output_reader_.getMesh();
     if (!mesh) return {};
 
-    // Determine camera position (in km from SPICE/trajectory, convert to mesh units)
+    // Camera position [km], from the trajectory if one is loaded
     std::array<double, 3> cam_pos_km;
     if (trajectory_.isLoaded() || trajectory_.usesSPICE()) {
         cam_pos_km = trajectory_.getPosition(et);
@@ -629,7 +603,9 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
         cam_pos_km = config_.camera.position;
     }
 
-    // Convert camera position to mesh units for ray casting
+    // The camera model works in mesh units. With use_latlon, configure()
+    // ignores this position and places the camera at latlonaltToXYZ(lat, lon,
+    // altitude_km, 0), since no body radius is passed below.
     CameraConfig cam_config = config_.camera;
     cam_config.position = {
         cam_pos_km[0] * km_to_mesh_,
@@ -637,9 +613,8 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
         cam_pos_km[2] * km_to_mesh_
     };
 
-    // Compute dynamic look-at (km, body-fixed) before scaling to mesh units.
-    // For FIXED mode, config_.camera.look_at is used as-is. For dynamic modes,
-    // the look-at is recomputed each frame from the current geometry.
+    // Look-at point [km] for this frame. The body radius is the distance of
+    // the first mesh vertex from the origin.
     std::array<double, 3> look_at_km = config_.camera.look_at;
     const double body_r_km = (km_to_mesh_ > 1.0)
         ? vec::length(mesh->vertices[0]) / km_to_mesh_   // mesh in meters
@@ -655,8 +630,7 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
         }
         case CameraConfig::LookAtMode::LIMB_SUN:
         case CameraConfig::LookAtMode::LIMB_PRIMARY: {
-            // Compute the point on the visible limb closest to the Sun or
-            // the primary body (e.g., Earth for Moon, Jupiter for Europa).
+            // Point on the visible limb nearest the Sun or the primary body
             std::array<double, 3> target_pos_km;
             if (config_.camera.look_at_mode == CameraConfig::LookAtMode::LIMB_SUN) {
                 target_pos_km = getSunPosition(et);
@@ -665,71 +639,66 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
             }
             const double dist_km = vec::length(cam_pos_km);
             if (dist_km > body_r_km) {
-                // Direction from SC to the target body (Sun or primary)
+                // Direction from the spacecraft to the Sun or primary
                 auto target_from_sc = vec::sub(target_pos_km, cam_pos_km);
                 auto target_dir = vec::normalize(target_from_sc);
-                // Direction from SC to body center
+                // Direction from the spacecraft to the body center
                 auto moon_dir = vec::normalize(vec::scale(cam_pos_km, -1.0));
-                // Perpendicular component of target direction (in the plane of
-                // the SC–body-center line and the target)
+                // Component of the target direction perpendicular to the line
+                // of sight to the body center
                 double proj = vec::dot(target_dir, moon_dir);
                 auto perp = vec::sub(target_dir, vec::scale(moon_dir, proj));
                 double perp_len = vec::length(perp);
                 if (perp_len > 1e-10) {
                     perp = vec::scale(perp, 1.0 / perp_len);
                 } else {
-                    // Target is directly behind/in-front of the body — pick
-                    // an arbitrary perpendicular direction.
+                    // Target on the line of sight: any perpendicular will do
                     perp = {0.0, 0.0, 1.0};
                     if (std::abs(vec::dot(perp, moon_dir)) > 0.99)
                         perp = {0.0, 1.0, 0.0};
                     auto tmp = vec::cross(moon_dir, perp);
                     perp = vec::normalize(tmp);
                 }
-                // Limb half-angle: angle from SC-to-body-center to any tangent
+                // Angle at the body center between the spacecraft and a limb
+                // point, cos(theta) = R/d
                 double limb_angle = std::acos(body_r_km / dist_km);
-                // Limb point direction from body center
+                // Limb point on the side of the target
                 auto sc_from_body = vec::normalize(cam_pos_km);
                 auto limb_dir = vec::add(
                     vec::scale(sc_from_body, std::cos(limb_angle)),
                     vec::scale(perp, std::sin(limb_angle)));
                 look_at_km = vec::scale(vec::normalize(limb_dir), body_r_km);
             }
-            // else: camera inside body (shouldn't happen) — fall back to origin
+            // With the camera inside the body, look_at stays as configured
             break;
         }
         default:  // FIXED
             break;
     }
 
-    // Scale look-at to mesh units
+    // Look-at to mesh units
     cam_config.look_at = {
         look_at_km[0] * km_to_mesh_,
         look_at_km[1] * km_to_mesh_,
         look_at_km[2] * km_to_mesh_
     };
 
-    // Per-frame "up" convention. By IAU/SPICE convention the body-fixed +Z axis
-    // is the positive spin axis (north pole). Two dynamic modes project that pole
-    // onto the image plane; both apply only in LOOK_AT pointing (SPICE_CK carries
-    // its own attitude).
-    //
-    // VELOCITY_POLE: project the pole off the spacecraft velocity,
-    //     up = normalize(pole - (pole.v_hat) v_hat).
-    //   Perpendicular-to-velocity, closest to the pole.
-    //
-    // BORESIGHT_POLE: project the pole off the camera boresight,
-    //     up = normalize(pole - (pole.b_hat) b_hat),  b_hat = look dir.
-    //   This puts north exactly in the image plane regardless of velocity. Sign
-    //   forced north-up (up.pole > 0); fallback to a fixed body axis when the
-    //   pole is within 5 deg of the boresight (|pole.b_hat| > cos(5 deg)).
+    // Up direction for this frame, LOOK_AT pointing only. The north pole is
+    // body-fixed +Z (IAU and SPICE convention).
+    // VELOCITY_POLE: up = normalize(pole - (pole . v_hat) v_hat), the direction
+    // perpendicular to the velocity that is closest to the pole.
+    // BORESIGHT_POLE: up = normalize(pole - (pole . b_hat) b_hat), b_hat the
+    // look direction, so north lies in the image plane and points up. With the
+    // boresight within 5 deg of the pole axis (|pole . b_hat| > cos 5 deg),
+    // body +X (or +Y) projected off the boresight is used instead.
     if (cam_config.pointing == CameraConfig::Pointing::LOOK_AT &&
         (config_.camera.up_mode == CameraConfig::UpMode::VELOCITY_POLE ||
          config_.camera.up_mode == CameraConfig::UpMode::BORESIGHT_POLE)) {
         const std::array<double, 3> pole = {0.0, 0.0, 1.0};  // body-fixed +Z = north
 
         if (config_.camera.up_mode == CameraConfig::UpMode::VELOCITY_POLE) {
-            // Velocity in the body-fixed target frame (same frame as look_at/up).
+            // Velocity in target_frame. For PROP_MAN files it is the inertial
+            // velocity rotated into that frame (see TrajectoryReader::loadPropMan).
             std::array<double, 3> vel_km_s = trajectory_.getVelocity(et);
             double vlen = vec::length(vel_km_s);
             if (vlen > 1e-12) {
@@ -740,8 +709,7 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
                 if (ulen > 1e-6) {
                     cam_config.up_vector = vec::scale(up, 1.0 / ulen);
                 } else {
-                    // Degenerate: velocity nearly parallel to the pole. Fall back
-                    // to the body-fixed +X projected off velocity.
+                    // Velocity along the pole: use +X (or +Y) projected off the velocity
                     const std::array<double, 3> alt = {1.0, 0.0, 0.0};
                     auto up_alt = vec::sub(alt, vec::scale(v_hat, vec::dot(alt, v_hat)));
                     if (vec::length(up_alt) < 1e-6) {
@@ -752,14 +720,13 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
                     cam_config.up_vector = vec::normalize(up_alt);
                 }
             }
-            // If velocity is unavailable (vlen == 0) keep the configured up_vector.
+            // With zero velocity (no trajectory) up_vector stays as configured
         } else {  // BORESIGHT_POLE
-            // Boresight (look direction), body-fixed frame, in km units.
+            // Look direction, from km positions
             auto b_hat = vec::normalize(vec::sub(look_at_km, cam_pos_km));
             double proj = vec::dot(pole, b_hat);
-            // cos(5 deg) ~ 0.9961947. When the pole is nearly along the boresight
-            // its projection is ill-conditioned; fall back to a fixed body axis
-            // (+X, itself projected off the boresight) so up stays well-defined.
+            // Near the pole the projection is ill-conditioned, so +X (or +Y)
+            // projected off the boresight is used
             constexpr double COS_5_DEG = 0.99619469809174553;
             std::array<double, 3> up;
             if (std::abs(proj) > COS_5_DEG) {
@@ -772,45 +739,41 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
                 }
             } else {
                 up = vec::sub(pole, vec::scale(b_hat, proj));
-                // Force north-up: the projected axis should point toward, not
-                // away from, the pole. (Guaranteed here since up.pole = 1 - proj^2
-                // >= 0, but keep the explicit sign flip as a contract.)
+                // up . pole = 1 - proj^2 >= 0, so this flip does not occur
                 if (vec::dot(up, pole) < 0.0) up = vec::scale(up, -1.0);
             }
             double ulen = vec::length(up);
             if (ulen > 1e-6) {
                 cam_config.up_vector = vec::scale(up, 1.0 / ulen);
             }
-            // Handedness: CameraModel::configure() builds right = up x forward
-            // (or forward x up) with a fixed convention; supplying a north-up,
-            // boresight-perpendicular up keeps (right, up, forward) right-handed
-            // so the rendered image is not mirrored. No sign flip needed here.
+            // configure() builds right = forward x up, so north is up and the
+            // image is not mirrored
         }
     }
 
     camera_.configure(cam_config);
-    // If pointing is SPICE-driven, override the axes with the IK+CK lookup for
-    // this ET. Position / intrinsics are kept from the configure() above.
+    // SPICE_CK: axes and field of view from the IK and CK for this frame. On
+    // failure the axes from configure() are kept (rotation_matrix or the identity).
     if (cam_config.pointing == CameraConfig::Pointing::SPICE_CK) {
         if (!updateOrientation(et)) {
             std::cerr << "[CameraSimulator] SPICE-CK orientation lookup failed at "
                       << utc_time << " — falling back to look-at" << std::endl;
         }
     }
-    auto cam_pos = camera_.position();  // Now in mesh units
+    auto cam_pos = camera_.position();  // Mesh units
 
-    // Get sun position (from SPICE, in km) — we only need direction, not absolute position
+    // Sun position relative to the body center [km]
     auto sun_pos_km = getSunPosition(et);
     double sun_dist_km = vec::length(sun_pos_km);
     auto sun_dir = vec::normalize(sun_pos_km);
 
-    // Solar flux at this distance (inverse square law)
-    constexpr double SOLAR_CONSTANT = 1361.0;  // W/m^2 at 1 AU
+    // Solar flux at the body, 1361 W m^-2 at 1 AU (Kopp and Lean, 2011) scaled by 1/r^2
+    constexpr double SOLAR_CONSTANT = 1361.0;  // [W m^-2]
     constexpr double KM_PER_AU = 1.495978707e8;
     double sun_dist_au = sun_dist_km / KM_PER_AU;
     double solar_flux = SOLAR_CONSTANT / (sun_dist_au * sun_dist_au);
 
-    // Set up celestial body rendering (Sun, primary body) for sky pixels
+    // Sun and primary body for sky pixels
     constexpr double SUN_RADIUS_KM = 696000.0;
 
     CelestialBodyParams sun_body{}, primary_body{};
@@ -840,16 +803,15 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
             primary_body.is_emitter = false;
             have_primary_body = true;
 
-            // Sun direction as seen from the primary (for phase computation)
+            // Sun direction from the primary, for its lit hemisphere
             auto sun_from_prim = vec::sub(sun_pos_km, prim_pos_km);
             double sun_prim_dist = vec::length(sun_from_prim);
             sun_dir_from_primary = vec::normalize(sun_from_prim);
 
-            // Solar flux at the primary's distance from Sun
             double sun_prim_au = sun_prim_dist / KM_PER_AU;
             solar_flux_at_primary = SOLAR_CONSTANT / (sun_prim_au * sun_prim_au);
 
-            // Phase angle of the primary as seen from the camera
+            // Phase angle of the primary seen from the camera, for the log
             auto cam_to_prim = vec::normalize(vec::sub(prim_pos_km, cam_pos_km));
             double prim_phase_cos = vec::dot(sun_dir_from_primary, vec::scale(cam_to_prim, -1.0));
             double prim_phase_deg = std::acos(std::max(-1.0, std::min(1.0, prim_phase_cos))) * 180.0 / M_PI;
@@ -863,8 +825,8 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
         }
     }
 
-    // Load primary-body reflected light (e.g., Earthshine for Moon, Jupitershine
-    // for Europa). PTM3D stores this in the "primary_reflected" output field.
+    // Sunlight reflected by the primary onto each facet [W m^-2] (earthshine on
+    // the Moon), from the PTM3D field primary_reflected
     std::vector<float> primary_reflected;
     if (output_reader_.hasPrimaryReflected()) {
         primary_reflected = output_reader_.getPrimaryReflectedAtET(et);
@@ -878,10 +840,9 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
         }
     }
 
-    // Load PTM3D direct solar irradiance for reflected-light coupling.
-    // When available, this replaces independent shadow computation — the
-    // camera sim uses PTM3D's validated illumination (finite-disk sun model,
-    // terrain occlusion, body self-shadowing) instead of re-deriving it.
+    // Direct solar flux on each facet from PTM3D [W m^-2]. Where it is saved,
+    // the shadows come from it (finite solar disk, terrain and body shadowing)
+    // and the camera traces no shadow rays.
     std::vector<float> direct_solar;
     if (output_reader_.hasDirectSolar()) {
         direct_solar = output_reader_.getDirectSolarAtET(et);
@@ -894,7 +855,7 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
         }
     }
 
-    // Load temperature data if needed
+    // Surface temperature for the thermal image
     std::vector<float> temperatures;
     if (config_.render_mode == CameraSimConfig::RenderMode::THERMAL ||
         config_.render_mode == CameraSimConfig::RenderMode::BOTH) {
@@ -903,7 +864,7 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
         }
     }
 
-    // Supersampling factor (N×N rays per pixel). 1 = legacy point sampling.
+    // N x N rays per pixel
     const int N = std::max(1, config_.supersample);
     const double inv_N = 1.0 / static_cast<double>(N);
     const double n_total_samples = static_cast<double>(N) * static_cast<double>(N);
@@ -912,7 +873,6 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
     int ny = camera_.height();
     size_t n_pixels = static_cast<size_t>(nx) * ny;
 
-    // Allocate output
     std::vector<PixelData> pixels(n_pixels);
 
     std::cout << "[CameraSimulator] Rendering " << nx << "x" << ny << " at " << utc_time
@@ -923,7 +883,8 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
     }
     std::cout << std::endl;
 
-    // Camera position in mesh frame (for ray origin — same for all sub-rays).
+    // Ray origin in the shifted scene frame, the same for every ray. Hits
+    // nearer than max(1e-6 |origin|, 0.01) mesh units are skipped.
     const std::array<double, 3> cam_origin = camera_.position();
     const double cam_ox = cam_origin[0] - scene_origin_offset_[0];
     const double cam_oy = cam_origin[1] - scene_origin_offset_[1];
@@ -931,32 +892,32 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
     const double cam_r_local = std::sqrt(cam_ox*cam_ox + cam_oy*cam_oy + cam_oz*cam_oz);
     const float  ray_tnear = static_cast<float>(std::max(1e-6 * cam_r_local, 0.01));
 
-    // Parallelize over output pixels; each pixel sequentially casts N*N sub-rays.
+    // Pixels in parallel, the N x N rays of a pixel in sequence
     #pragma omp parallel for schedule(dynamic, 64)
     for (size_t i = 0; i < n_pixels; ++i) {
         const int py = static_cast<int>(i / nx);
         const int px_idx = static_cast<int>(i % nx);
 
-        // Per-pixel accumulators
-        double sum_rad = 0.0;          // reflected + primary-body shine (visible)
-        double sum_therm = 0.0;        // thermal spectral radiance
-        double sum_inc = 0.0;          // incidence angle (deg)
-        double sum_emi = 0.0;          // emission angle (deg)
-        double sum_pha = 0.0;          // phase angle (deg)
-        double sum_temp = 0.0;         // surface temperature (K)
-        double sum_dist_km = 0.0;      // camera-to-surface distance (km)
+        // Sums over the rays of this pixel
+        double sum_rad = 0.0;          // Reflected sunlight and light from the primary
+        double sum_therm = 0.0;        // Thermal spectral radiance
+        double sum_inc = 0.0;          // Incidence angle [deg]
+        double sum_emi = 0.0;          // Emission angle [deg]
+        double sum_pha = 0.0;          // Phase angle [deg]
+        double sum_temp = 0.0;         // Surface temperature [K]
+        double sum_dist_km = 0.0;      // Camera to surface distance [km]
         double sum_lat = 0.0;
         double sum_lon = 0.0;
-        int n_surface_hits = 0;        // number of sub-rays that hit the surface
+        int n_surface_hits = 0;        // Rays that hit the surface
         int n_sun_hits = 0;
         int n_primary_hits = 0;
-        double sum_sun_rad = 0.0;      // accumulated sun-disk radiance (across sun-hit samples)
-        double sum_primary_rad = 0.0;    // accumulated earth-disk radiance
-        int first_face_id = -1;        // for traceability in FACE_IDX output
+        double sum_sun_rad = 0.0;      // Radiance of the rays that hit the Sun
+        double sum_primary_rad = 0.0;    // Radiance of the rays that hit the primary
+        int first_face_id = -1;        // Written to FACE_IDX
 
         for (int sy = 0; sy < N; ++sy) {
             for (int sx = 0; sx < N; ++sx) {
-                const double dx = (sx + 0.5) * inv_N - 0.5;  // (-0.5, +0.5) sub-pixel offset
+                const double dx = (sx + 0.5) * inv_N - 0.5;  // Offset in (-0.5, 0.5) pixels
                 const double dy = (sy + 0.5) * inv_N - 0.5;
                 auto ray = camera_.generateRaySubpixel(px_idx, py, dx, dy);
                 const auto& dir = ray.direction;
@@ -978,16 +939,15 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
                 rtcInitIntersectArguments(&args);
                 rtcIntersect1(embree_scene_, &rayhit, &args);
 
-                // Classify hit. A "sky" sub-ray is a true miss, a back-face hit (far-side
-                // punch-through due to Embree float precision at the limb), or an
-                // out-of-range face ID. The back-face check MUST use the flat (geometric)
-                // face normal — that's what Embree actually intersected. The smooth
-                // (shading) normal can differ at the terminator and must not be used for
-                // culling.
+                // A ray counts as sky if it misses, has an invalid facet ID, or hits
+                // a facet from behind (cos e <= 1e-4), which happens when float
+                // round-off lets a ray through at the limb. The test uses the facet
+                // normal, the surface Embree intersected. The smooth normal is for
+                // shading only and can face away near the limb.
                 bool treat_as_sky = (rayhit.hit.geomID == RTC_INVALID_GEOMETRY_ID);
                 int face_id = -1;
-                std::array<double, 3> flat_normal{};    // geometric — used for culling
-                std::array<double, 3> normal{};         // shading — used for photometry (smooth if enabled)
+                std::array<double, 3> flat_normal{};    // Facet normal, for the back-face test
+                std::array<double, 3> normal{};         // Shading normal, smooth if enabled
                 std::array<double, 3> view_dir{};
                 double cos_e_raw = 0.0;
                 double face_albedo_smooth = 0.0;
@@ -1000,13 +960,14 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
                         flat_normal = mesh->face_normals[face_id];
                         view_dir = vec::normalize(vec::sub(ray.origin, mesh->face_centers[face_id]));
 
-                        // Back-face / limb-punch-through cull using flat normal.
+                        // Back-face test with the facet normal. The view direction is
+                        // taken to the facet center.
                         const double cos_e_flat = vec::dot(flat_normal, view_dir);
                         if (cos_e_flat <= 1e-4) {
                             treat_as_sky = true;
                         } else {
-                            // Keep this hit. Set the shading normal: smooth if enabled,
-                            // else flat.
+                            // Shading normal and albedo, interpolated from the vertices
+                            // with the barycentric coordinates (u, v) of the hit
                             if (config_.smooth_shading && smooth_attrs_ready_ &&
                                 face_id < static_cast<int>(mesh->faces.size())) {
                                 const auto& tri = mesh->faces[face_id];
@@ -1031,16 +992,16 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
                                 normal = flat_normal;
                             }
                             cos_e_raw = vec::dot(normal, view_dir);
-                            // If smooth normal grazes below horizon, clamp to near-zero
-                            // so photometric model still returns ~0 radiance, but DON'T
-                            // reclassify as sky (the face IS visible geometrically).
+                            // A smooth normal facing away gives cos e = 0 and no
+                            // radiance, but the facet stays a surface hit
                             if (cos_e_raw < 0.0) cos_e_raw = 0.0;
                         }
                     }
                 }
 
                 if (treat_as_sky) {
-                    // Sky sub-ray: check Sun and Earth background.
+                    // Sky ray: the Sun, then the primary body. The mesh body is
+                    // not tested as an occluder here, since the ray missed it.
                     if (have_sun_body) {
                         double L = renderCelestialBody(cam_pos_km, dir, sun_body,
                                                         {0,0,0}, 0.0);
@@ -1060,11 +1021,12 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
                             continue;
                         }
                     }
-                    // Empty sky: contributes 0 radiance to the pixel integral.
+                    // Empty sky adds 0 to the pixel
                     continue;
                 }
 
-                // Valid front-facing surface hit.
+                // Surface hit. cos i uses the shading normal. The phase angle uses
+                // the view direction to the facet center.
                 double cos_e = std::min(1.0, cos_e_raw);
                 double cos_i = std::max(0.0, vec::dot(normal, sun_dir));
 
@@ -1072,9 +1034,8 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
                 cos_alpha = std::max(-1.0, std::min(1.0, cos_alpha));
                 double alpha_rad = std::acos(cos_alpha);
 
-                // Effective albedo for this sub-ray. Prefer smooth (barycentric-
-                // interpolated vertex albedo) if available; fall back to the per-face
-                // albedo map; fall back to the default config albedo.
+                // Albedo of the hit: the interpolated vertex albedo, else the map
+                // value of the facet, else params.albedo
                 double effective_albedo;
                 bool have_albedo = true;
                 if (have_smooth_albedo) {
@@ -1086,17 +1047,15 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
                     have_albedo = false;
                 }
 
-                // Reflected radiance — coupled to PTM3D illumination.
-                // When PTM3D direct_solar is available, use it for shadow/
-                // occlusion determination instead of independent ray tracing.
-                // PTM3D's direct_solar = S × cos(i_flat) × shadow_occlusion,
-                // already encoding the finite-disk sun model, terrain shadows,
-                // and body self-occlusion validated in the illumination model.
+                // Reflected sunlight. PTM3D's direct_solar is S cos(i) times the
+                // visible fraction of the solar disk, with i at the facet normal.
+                // Its ratio to solar_flux cos(i) gives the lit fraction applied
+                // here, at most 1. That ratio mixes the facet and shading normals
+                // when smooth shading is on.
                 double rad_sample = 0.0;
                 if (config_.render_mode == CameraSimConfig::RenderMode::REFLECTED ||
                     config_.render_mode == CameraSimConfig::RenderMode::BOTH) {
                     if (!direct_solar.empty() && face_id < static_cast<int>(direct_solar.size())) {
-                        // PTM3D-coupled path: use precomputed illumination
                         const float ptm_flux = direct_solar[face_id];
                         if (ptm_flux > 0.0f && cos_i > 1e-6) {
                             double shadow_frac = std::min(1.0,
@@ -1110,10 +1069,9 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
                                     cos_i, cos_e, alpha_rad, solar_flux);
                             }
                         }
-                        // else: face is in shadow per PTM3D → rad_sample stays 0
+                        // Otherwise the facet is in shadow and rad_sample stays 0
                     } else {
-                        // Fallback when PTM3D direct_solar is not available:
-                        // geometric cos_i without shadow test.
+                        // Without direct_solar there is no shadowing, only cos(i)
                         if (have_albedo || have_smooth_albedo) {
                             rad_sample = photometry_.reflectedRadiance(
                                 cos_i, cos_e, alpha_rad,
@@ -1125,7 +1083,8 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
                     }
                 }
 
-                // Primary-body reflected light (Lambertian) for this face.
+                // Light from the primary body, reflected by a Lambert surface
+                // with this albedo, (A/pi) E
                 if (!primary_reflected.empty() && face_id < static_cast<int>(primary_reflected.size())) {
                     float es_flux = primary_reflected[face_id];
                     if (es_flux > 0.0f) {
@@ -1133,7 +1092,7 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
                     }
                 }
 
-                // Thermal radiance
+                // Thermal spectral radiance at thermal_wavelength_um
                 double therm_sample = 0.0;
                 float  T_sample = 0.0f;
                 if (!temperatures.empty() && face_id < static_cast<int>(temperatures.size())) {
@@ -1146,7 +1105,6 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
                     }
                 }
 
-                // Accumulate this sub-ray's contribution.
                 sum_rad += rad_sample;
                 sum_therm += therm_sample;
                 sum_emi  += std::acos(cos_e) * 180.0 / M_PI;
@@ -1163,10 +1121,10 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
             }  // sx
         }  // sy
 
-        // Write averaged pixel values. Radiances are integrals over the pixel IFOV,
-        // so they divide by n_total_samples (sky sub-samples contribute 0).
-        // Per-face geometric quantities (angles, temperature, distance, lat/lon) are
-        // meaningful only where the ray hit surface — average over n_surface_hits.
+        // Radiances are means over all N^2 rays, with sky rays counting 0.
+        // Angles, temperature, distance and latitude and longitude are means over
+        // the surface rays only. In a pixel with any surface ray, rays that hit the
+        // Sun or the primary are not counted.
         PixelData& px = pixels[i];
 
         if (n_surface_hits > 0) {
@@ -1182,20 +1140,17 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
             px.latitude         = static_cast<float>(sum_lat  * ih);
             px.longitude        = static_cast<float>(sum_lon  * ih);
         } else if (n_sun_hits > 0) {
-            // Fully-sky pixel dominated by Sun sub-samples.
+            // No surface ray. The Sun takes precedence over the primary.
             px.face_index = -2;
             px.radiance   = static_cast<float>(sum_sun_rad / n_total_samples);
         } else if (n_primary_hits > 0) {
-            // Fully-sky pixel dominated by Earth sub-samples.
             px.face_index = -3;
             px.radiance   = static_cast<float>(sum_primary_rad / n_total_samples);
         } else {
-            // Empty sky.
             px.face_index = -1;
         }
     }
 
-    // Count hits
     int hits = 0;
     for (const auto& px : pixels) {
         if (px.face_index >= 0) hits++;
@@ -1221,7 +1176,6 @@ void CameraSimulator::renderAllFrames() {
 
         double et = utcToET(utc);
 
-        // Build output filename
         std::ostringstream oss;
         oss << config_.output_dir << "/frame_" << std::setw(4) << std::setfill('0') << i;
 
@@ -1231,15 +1185,13 @@ void CameraSimulator::renderAllFrames() {
         }
 
         if (config_.output_png) {
-            std::string png_path = oss.str() + ".pgm";  // PGM for now (no PNG library)
+            std::string png_path = oss.str() + ".pgm";  // PGM, which needs no image library
             writePNG(png_path, pixels, camera_.width(), camera_.height());
         }
     }
 }
 
-// ============================================================================
 // FITS output
-// ============================================================================
 
 bool CameraSimulator::writeFITS(const std::string& filename,
                                  const std::vector<PixelData>& pixels,
@@ -1248,7 +1200,7 @@ bool CameraSimulator::writeFITS(const std::string& filename,
     fitsfile* fptr = nullptr;
     int status = 0;
 
-    // Remove existing file
+    // The "!" prefix makes CFITSIO overwrite an existing file
     std::string bang_path = "!" + filename;
     fits_create_file(&fptr, bang_path.c_str(), &status);
     if (status) {
@@ -1259,7 +1211,7 @@ bool CameraSimulator::writeFITS(const std::string& filename,
     long naxes[2] = {nx, ny};
     size_t n = static_cast<size_t>(nx) * ny;
 
-    // Helper lambda: write a float image extension
+    // Append a float image HDU named extname
     auto writeFloatImage = [&](const char* extname, const std::vector<float>& data) {
         fits_create_img(fptr, FLOAT_IMG, 2, naxes, &status);
         fits_write_img(fptr, TFLOAT, 1, static_cast<long>(n),
@@ -1267,7 +1219,7 @@ bool CameraSimulator::writeFITS(const std::string& filename,
         fits_write_key(fptr, TSTRING, "EXTNAME", const_cast<char*>(extname), nullptr, &status);
     };
 
-    // Helper: write an int32 image extension
+    // Append an int32 image HDU named extname
     auto writeIntImage = [&](const char* extname, const std::vector<int32_t>& data) {
         fits_create_img(fptr, LONG_IMG, 2, naxes, &status);
         fits_write_img(fptr, TINT, 1, static_cast<long>(n),
@@ -1275,7 +1227,6 @@ bool CameraSimulator::writeFITS(const std::string& filename,
         fits_write_key(fptr, TSTRING, "EXTNAME", const_cast<char*>(extname), nullptr, &status);
     };
 
-    // Extract per-field arrays
     std::vector<float> radiance(n), thermal_rad(n), incidence(n), emission(n);
     std::vector<float> phase(n), temperature(n), distance(n), lat(n), lon(n);
     std::vector<int32_t> face_idx(n);
@@ -1294,10 +1245,11 @@ bool CameraSimulator::writeFITS(const std::string& filename,
         lon[i] = px.longitude;
     }
 
-    // HDU 0: Primary — radiance
+    // Primary HDU: radiance
     writeFloatImage("RADIANCE", radiance);
 
-    // Add header keywords to primary
+    // Keywords of the primary HDU. CAM_X/Y/Z are in mesh units (meters for a
+    // mesh in meters), although their keyword comments give km.
     {
         char utc_buf[64];
         strncpy(utc_buf, utc_time.c_str(), sizeof(utc_buf)-1);
@@ -1326,7 +1278,7 @@ bool CameraSimulator::writeFITS(const std::string& filename,
         mod_buf[sizeof(mod_buf)-1] = '\0';
         fits_update_key(fptr, TSTRING, "PHOTMOD", mod_buf, "Photometric model", &status);
 
-        // ----- Camera intrinsics -----
+        // Camera intrinsics
         double focal_mm = camera_.focalLengthMm();
         double pitch_x  = camera_.pixelPitchXMm();
         double pitch_y  = camera_.pixelPitchYMm();
@@ -1334,7 +1286,7 @@ bool CameraSimulator::writeFITS(const std::string& filename,
         fits_update_key(fptr, TDOUBLE, "PIXPITX", &pitch_x,  "Pixel pitch X (mm/px)",   &status);
         fits_update_key(fptr, TDOUBLE, "PIXPITY", &pitch_y,  "Pixel pitch Y (mm/px)",   &status);
 
-        // Brown-Conrady distortion coefficients (always written; zero = pinhole).
+        // Brown-Conrady coefficients, all zero for a pinhole camera
         char dist_buf[] = "BROWN-CONRADY";
         fits_update_key(fptr, TSTRING, "DISTMODL", dist_buf,
                         "Distortion model", &status);
@@ -1346,7 +1298,7 @@ bool CameraSimulator::writeFITS(const std::string& filename,
         fits_update_key(fptr, TDOUBLE, "DISTP1", &p1, "Tangential distortion p1", &status);
         fits_update_key(fptr, TDOUBLE, "DISTP2", &p2, "Tangential distortion p2", &status);
 
-        // SPICE-IK metadata (when SPICE_CK pointing is active).
+        // SPICE instrument, after configureFromSPICE()
         if (!camera_.instrumentFrame().empty()) {
             char frm_buf[64];
             strncpy(frm_buf, camera_.instrumentFrame().c_str(), sizeof(frm_buf)-1);
@@ -1358,20 +1310,19 @@ bool CameraSimulator::writeFITS(const std::string& filename,
                             "SPICE NAIF instrument ID", &status);
         }
 
-        // ----- Body-fixed tangent WCS (LON--TAN / LAT--TAN) -----
-        // Derive CRVAL/CRPIX/CD from the per-pixel (lat, lon) data. Use a wider
-        // central-difference stencil so the CD matrix averages across discrete
-        // mesh-face boundaries (coarse meshes have 4–10 px per face, which makes
-        // 1-px forward differences unreliable). The stencil spans a fraction of
-        // the image size but is clamped so it stays away from the limb.
+        // Longitude-latitude WCS (LON--TAN, LAT--TAN) at the principal point.
+        // CD is a central difference of the facet-center longitudes and
+        // latitudes over +-stencil pixels, min(nx, ny)/32 and at least 1, so it
+        // spans several facets of a coarse mesh. It is a local linear fit, valid
+        // near the reference pixel. All five pixels must hit the surface.
         const int ix0 = static_cast<int>(std::lround(camera_.principalPointX() - 0.5));
         const int iy0 = static_cast<int>(std::lround(camera_.principalPointY() - 0.5));
-        const int stencil = std::max(1, std::min(nx, ny) / 32);  // ~3-32 px
+        const int stencil = std::max(1, std::min(nx, ny) / 32);
 
         auto pixelAt = [&](int px, int py) -> const PixelData* {
             if (px < 0 || px >= nx || py < 0 || py >= ny) return nullptr;
             const PixelData& p = pixels[static_cast<size_t>(py) * nx + px];
-            if (p.face_index < 0) return nullptr;  // sky miss
+            if (p.face_index < 0) return nullptr;  // Sky
             return &p;
         };
         const PixelData* pC = pixelAt(ix0, iy0);
@@ -1395,18 +1346,20 @@ bool CameraSimulator::writeFITS(const std::string& filename,
 
             double crval1 = lonC;
             double crval2 = pC->latitude;
-            // CRPIX in 1-indexed FITS convention; principalPointX/Y is 0-indexed
-            // with pixel-center convention 0.5, so the conversion is +0.5.
+            // In the camera the center of pixel px is at px + 0.5, in FITS at
+            // px + 1, so CRPIX is the principal point + 0.5
             double crpix1 = camera_.principalPointX() + 0.5;
             double crpix2 = camera_.principalPointY() + 0.5;
             char ctype1[] = "LON--TAN";
             char ctype2[] = "LAT--TAN";
             char cunit[]  = "deg";
 
-            // Central differences averaged over 2*stencil pixels.
+            // CD_ij = d(lon, lat)_i / d(pixel axis j). The FITS row is py + 1, so
+            // d/d(row) = (down - up) / (2 stencil). cd1_2 and cd2_2 below use
+            // (up - down), the opposite sign.
             const double inv_stencil2 = 0.5 / static_cast<double>(stencil);
             double cd1_1 = (lonR - lonL) * inv_stencil2;
-            double cd1_2 = (lonU - lonD) * inv_stencil2;  // image +y = down; up - down
+            double cd1_2 = (lonU - lonD) * inv_stencil2;
             double cd2_1 = (pR->latitude - pL->latitude) * inv_stencil2;
             double cd2_2 = (pU->latitude - pD->latitude) * inv_stencil2;
 
@@ -1453,14 +1406,14 @@ bool CameraSimulator::writeFITS(const std::string& filename,
 bool CameraSimulator::writePNG(const std::string& filename,
                                 const std::vector<PixelData>& pixels,
                                 int nx, int ny) const {
-    // Write a simple PGM (Portable GrayMap) — no external PNG library needed
+    // Binary PGM (P5), rows from the top of the image
     std::ofstream file(filename, std::ios::binary);
     if (!file.is_open()) {
         std::cerr << "[CameraSimulator] Cannot open " << filename << std::endl;
         return false;
     }
 
-    // Find radiance range for normalization
+    // Scale to the brightest pixel, which is the Sun's when the Sun is in view
     float max_rad = 0.0f;
     for (const auto& px : pixels) {
         if (px.radiance > max_rad) max_rad = px.radiance;
@@ -1470,10 +1423,10 @@ bool CameraSimulator::writePNG(const std::string& filename,
     // PGM header
     file << "P5\n" << nx << " " << ny << "\n255\n";
 
-    // Pixel data: gamma-corrected 8-bit
+    // 8 bits per pixel with gamma 2.2
     for (size_t i = 0; i < pixels.size(); ++i) {
         float val = pixels[i].radiance / max_rad;
-        val = std::pow(std::max(0.0f, val), 1.0f / 2.2f);  // gamma correction
+        val = std::pow(std::max(0.0f, val), 1.0f / 2.2f);
         uint8_t byte = static_cast<uint8_t>(std::min(255.0f, val * 255.0f));
         file.write(reinterpret_cast<const char*>(&byte), 1);
     }

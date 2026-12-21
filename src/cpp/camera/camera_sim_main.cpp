@@ -1,3 +1,14 @@
+/**
+ * @file camera_sim_main.cpp
+ * @brief Command-line program ptm_camera_sim: synthetic camera frames from PTM3D output.
+ *
+ * Usage: ptm_camera_sim --ptm-output DIR --time UTC [--time UTC ...] [options].
+ * printUsage() lists the options. A --camera-yaml file is applied first and the
+ * other options override it. Frames are written to --output-dir as FITS files
+ * and, with --pgm, as PGM images. SPICE kernels are taken from --kernels-path,
+ * else $PTM_SPICE_KERNELS, else the SPICE_KERNELS_DIR set at build time.
+ * SPICE_CK pointing is selected only in the YAML file (pointing: mode: spice_ck).
+ */
 #include "camera_simulator.h"
 #include "camera_yaml.h"
 #include "config.h"    // For SPICE_KERNELS_DIR
@@ -9,6 +20,7 @@
 
 namespace fs = std::filesystem;
 
+/// Print the command-line options and their defaults
 void printUsage(const char* prog) {
     std::cout << "PTM3D Camera Simulator\n\n"
               << "Usage: " << prog << " [options]\n\n"
@@ -106,9 +118,8 @@ void printUsage(const char* prog) {
 int main(int argc, char* argv[]) {
     ptm::CameraSimConfig config;
 
-    // First pass: locate --camera-yaml and apply it before any CLI overrides.
-    // This lets the user point to a reusable instrument definition and then
-    // tweak individual fields on the command line.
+    // First pass: apply --camera-yaml, so that the options parsed below
+    // override the values from the file
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--camera-yaml" && i+1 < argc) {
@@ -131,7 +142,7 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         else if (arg == "--camera-yaml" && i+1 < argc) {
-            // Already handled in the first pass; skip its value.
+            // Applied in the first pass
             ++i;
         }
         else if (arg == "--ptm-output" && i+1 < argc) {
@@ -140,7 +151,6 @@ int main(int argc, char* argv[]) {
         else if (arg == "--time" && i+1 < argc) {
             config.render_times.push_back(argv[++i]);
         }
-        // Camera position
         else if (arg == "--cam-pos" && i+3 < argc) {
             config.camera.position[0] = std::stod(argv[++i]);
             config.camera.position[1] = std::stod(argv[++i]);
@@ -347,7 +357,8 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // Validate
+    // Required options. Unknown options were skipped with a message, unknown
+    // values of --render-mode and --emission-phase without one.
     if (config.ptm_output_dir.empty()) {
         std::cerr << "Error: --ptm-output is required" << std::endl;
         printUsage(argv[0]);
@@ -359,10 +370,9 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Resolve the SPICE kernel directory: --kernels-path, then $PTM_SPICE_KERNELS,
-    // then the compiled-in SPICE_KERNELS_DIR (CMake cache variable; default
-    // <repo>/data/kernels). Fail loud rather than fall back to a developer-machine
-    // path (portability audit P0, PORT-03).
+    // SPICE kernel directory: --kernels-path, then $PTM_SPICE_KERNELS, then
+    // SPICE_KERNELS_DIR from CMake (default <repo>/data/kernels). A missing
+    // directory stops the program with instructions.
     if (config.kernels_path.empty()) {
         const char* env_kernels = std::getenv("PTM_SPICE_KERNELS");
         if (env_kernels && *env_kernels) {
@@ -380,7 +390,6 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Run
     ptm::CameraSimulator simulator;
     if (!simulator.initialize(config)) {
         std::cerr << "Initialization failed" << std::endl;

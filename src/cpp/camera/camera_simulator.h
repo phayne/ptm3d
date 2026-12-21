@@ -1,3 +1,12 @@
+/**
+ * @file camera_simulator.h
+ * @brief Synthetic camera images of a body from PTM3D output.
+ *
+ * Rays from a pinhole camera are traced against the PTM3D mesh with Embree.
+ * Each surface hit gets reflected sunlight from a photometric law, shadowed
+ * by the PTM3D direct solar flux where that is saved, light reflected from the
+ * primary body, and thermal radiance from the PTM3D surface temperature.
+ */
 #pragma once
 
 #include "camera_model.h"
@@ -12,29 +21,30 @@
 
 namespace ptm {
 
+/// Settings of one camera simulation, from the command line and an optional YAML file
 struct CameraSimConfig {
-    // Camera
+    // Camera geometry and optics
     CameraConfig camera;
 
     // Photometry
     PhotometricModel::ReflectanceType reflectance_type = PhotometricModel::ReflectanceType::LOMMEL_SEELIGER;
     PhotometricModel::Params photometric_params;
 
-    // Render mode
+    // Which radiance images are computed
     enum class RenderMode { REFLECTED, THERMAL, BOTH };
     RenderMode render_mode = RenderMode::REFLECTED;
 
-    // PTM3D output
+    // PTM3D output directory (mesh.ply, time_steps.txt and per-frame fields)
     std::string ptm_output_dir;
 
-    // Render times (UTC strings)
+    // Times of the frames to render, as UTC strings readable by str2et_c
     std::vector<std::string> render_times;
 
-    // Trajectory (optional — overrides static camera position)
+    // Spacecraft trajectory. When set, it replaces camera.position.
     std::string trajectory_file;
     std::string trajectory_format = "spk";  // "spk", "horizons", "propman"
-    std::string trajectory_spacecraft = "-1024";
-    std::string trajectory_epoch_utc;  // For PROP_MAN
+    std::string trajectory_spacecraft = "-1024";  // NAIF ID or name, for "spk"
+    std::string trajectory_epoch_utc;  // Epoch of the PROP_MAN elapsed times
 
     // SPICE
     std::string kernels_path;
@@ -42,81 +52,102 @@ struct CameraSimConfig {
     std::string target_body = "MOON";
     std::string target_frame = "IAU_MOON";
 
-    // Albedo map (per-face, binary: uint64 count + double[count])
+    // Albedo per facet, binary: uint64 count then count doubles
     std::string albedo_map_file;
 
-    // Background celestial bodies (rendered for sky pixels)
+    // Bodies drawn in pixels that miss the mesh
     bool render_sun = false;
-    bool render_primary = false;   // Render the primary body (planet for moons)
+    bool render_primary = false;   // The planet a moon orbits
 
-    // Primary body configuration. For moons, the primary is the parent planet
-    // (Moon→Earth, Europa→Jupiter). Auto-detected from target_body NAIF ID
-    // when primary_body is empty. For planets/asteroids, no primary exists.
-    std::string primary_body;       // Empty = auto-detect; explicit overrides
-    double primary_radius_km = 0;   // 0 = query SPICE bodvrd_c at runtime
-    double primary_bond_albedo = -1; // <0 = lookup from built-in table
+    // Primary body. Empty primary_body selects the planet of the target's NAIF
+    // system (Earth for the Moon, Jupiter for Europa). Planets and small bodies
+    // have none.
+    std::string primary_body;
+    double primary_radius_km = 0;   // 0: equatorial radius from SPICE (bodvrd_c)
+    double primary_bond_albedo = -1; // < 0: from the table in lookupBondAlbedo()
 
-    // Sub-pixel supersampling (anti-aliasing). 1 = no AA (legacy, one ray at pixel
-    // center). N>1 = cast N*N rays per pixel on a uniform sub-pixel grid and average.
-    // This approximates a real camera integrating scene radiance over its pixel IFOV,
-    // removing per-face aliasing (sparkling) when small triangles subtend <~1 pixel.
-    // Default N=2 matches a real camera's pixel integration and is recommended for
-    // animations on dense meshes (ico7+). Set to 1 for bit-identical legacy output.
+    // Rays per pixel are supersample^2, on a uniform grid inside the pixel, and
+    // averaged. This integrates the radiance over the pixel and removes the
+    // flicker of facets smaller than a pixel in animations. 1 casts one ray
+    // through the pixel center.
     int supersample = 2;
 
-    // Smooth shading. When true, the surface normal and albedo are interpolated
-    // linearly across each triangle using Embree barycentric hit coordinates
-    // (Phong-style, rather than flat-shaded). This removes the step discontinuity
-    // at face boundaries that causes the bulk of the remaining sparkle when a
-    // moving camera samples different faces frame-to-frame. Enabled by default.
-    // Pass --no-smooth-shading on the CLI to disable.
+    // Interpolate the normal and albedo across each triangle from vertex values,
+    // with the barycentric coordinates of the hit (Phong shading), instead of
+    // using the facet values. This removes the brightness steps at facet edges.
     bool smooth_shading = true;
 
-    // Camera YAML definition file (optional). If provided, its contents populate
-    // the camera, photometric, and SPICE IK fields below; CLI flags still override.
+    // Camera YAML file. Its values are applied before the command-line options,
+    // which override them.
     std::string camera_yaml_file;
 
-    // SPICE Instrument Kernel (IK) and C-Kernel (CK). When CameraConfig::pointing
-    // == SPICE_CK, these are loaded via furnsh_c and the camera orientation is
-    // driven per-frame by pxform_c(instrument_frame, target_frame, et).
+    // SPICE instrument kernel (IK) and C-kernel (CK), loaded with furnsh_c. With
+    // SPICE_CK pointing they give the field of view and the orientation at each frame.
     std::string ik_kernel;
     std::string ck_kernel;
 
     // Output
     std::string output_dir = "camera_output";
     bool output_fits = true;
-    bool output_png = false;
+    bool output_png = false;  // Writes a PGM file
 };
 
+/// Values of one image pixel, averaged over its sub-pixel rays
 struct PixelData {
+    // Reflected radiance including light from the primary body, or in a pixel
+    // with no surface sample the radiance of the Sun or primary [W m^-2 sr^-1]
     float radiance = 0.0f;
-    float thermal_radiance = 0.0f;
-    int32_t face_index = -1;
-    float incidence_angle = 0.0f;  // degrees
-    float emission_angle = 0.0f;   // degrees
-    float phase_angle = 0.0f;      // degrees
-    float temperature = 0.0f;      // K
-    float distance_km = 0.0f;
-    float latitude = 0.0f;         // degrees
-    float longitude = 0.0f;        // degrees
+    float thermal_radiance = 0.0f;  // Thermal spectral radiance [W m^-2 sr^-1 um^-1]
+    int32_t face_index = -1;        // First facet hit, or -1 sky, -2 Sun, -3 primary body
+    float incidence_angle = 0.0f;  // [deg]
+    float emission_angle = 0.0f;   // [deg]
+    float phase_angle = 0.0f;      // [deg]
+    float temperature = 0.0f;      // [K]
+    float distance_km = 0.0f;      // Camera to surface [km]
+    float latitude = 0.0f;         // Facet center [deg]
+    float longitude = 0.0f;        // Facet center [deg]
 };
 
+/// Renders frames of a body from PTM3D output with an Embree ray caster
 class CameraSimulator {
 public:
     CameraSimulator();
     ~CameraSimulator();
 
+    /**
+     * @brief Load kernels, PTM3D output, the mesh scene, trajectory and albedo map.
+     * @return False if SPICE, the PTM3D output, the Embree scene or the trajectory fails.
+     *         A missing albedo map gives a warning and a uniform albedo.
+     */
     bool initialize(const CameraSimConfig& config);
 
-    // Render a single frame at the given UTC time
+    /**
+     * @brief Render one frame.
+     *
+     * PTM3D fields are interpolated linearly in time to the frame. Pixels are in
+     * row-major order (index py nx + px), with row 0 at the top of the image.
+     *
+     * @param utc_time  Frame time as a UTC string
+     * @return One PixelData per pixel, or empty if the time cannot be converted.
+     */
     std::vector<PixelData> renderFrame(const std::string& utc_time);
 
-    // Render all configured frames
+    /// Render every time in render_times to output_dir/frame_NNNN.fits (and .pgm)
     void renderAllFrames();
 
-    // Output writers
+    /**
+     * @brief Write a FITS file with one image per PixelData field.
+     *
+     * The primary HDU holds RADIANCE and the camera keywords. Extensions hold
+     * THERMAL, FACE_IDX, INC_ANG, EMI_ANG, PHA_ANG, TEMP_K, DIST_KM, LATITUDE and
+     * LONGITUDE. Rows are written in pixel order, so FITS row 1 is the top image row.
+     * A longitude-latitude WCS is added when the principal point and four
+     * neighbors at the stencil distance all hit the surface.
+     */
     bool writeFITS(const std::string& filename, const std::vector<PixelData>& pixels,
                    int nx, int ny, const std::string& utc_time, double et) const;
+
+    /// Write the radiance as an 8-bit PGM image, scaled to its maximum, gamma 2.2
     bool writePNG(const std::string& filename, const std::vector<PixelData>& pixels,
                   int nx, int ny) const;
 
@@ -127,73 +158,91 @@ private:
     PTMOutputReader output_reader_;
     TrajectoryReader trajectory_;
 
-    // Embree
+    // Embree. Vertices are stored in float relative to scene_origin_offset_,
+    // the center of the mesh bounding box, to keep precision.
     RTCDevice embree_device_ = nullptr;
     RTCScene embree_scene_ = nullptr;
     std::array<double, 3> scene_origin_offset_{0.0, 0.0, 0.0};
 
     bool spice_initialized_ = false;
 
-    // Resolved primary body (populated by resolvePrimaryBody after SPICE init)
+    // Primary body, set by resolvePrimaryBody()
     std::string primary_body_name_;
     double primary_radius_km_ = 0;
     double primary_bond_albedo_ = 0;
 
+    /// Build the Embree scene from the PTM3D mesh and set km_to_mesh_
     bool initializeEmbree();
     void cleanupEmbree();
+    /// Load the meta-kernel, IK, CK and the standard kernels under kernels_path
     bool initializeSPICE();
+    /// Set the primary body's name, radius and Bond albedo (none for a planet)
     void resolvePrimaryBody();
+    /// Bond albedo of a planet (NASA planetary fact sheet values), 0.12 for other bodies
     static double lookupBondAlbedo(const std::string& body);
 
-    // Per-frame orientation update. Calls configureFromSPICE when the camera's
-    // pointing mode is SPICE_CK, otherwise a no-op (static pointing is handled
-    // by camera_.configure() once per frame). Must be called with the frame's ET
-    // before camera_.configure(). Returns false on SPICE lookup failure.
+    /**
+     * @brief Orientation from SPICE for SPICE_CK pointing, nothing otherwise.
+     *
+     * Call after camera_.configure() for the frame, since it overwrites the
+     * orientation and field of view that configure() set.
+     *
+     * @param et  Ephemeris time [s past J2000 TDB]
+     * @return False if the SPICE lookup fails.
+     */
     bool updateOrientation(double et);
 
-    // Get body position in target body-fixed frame at given ET (km)
+    // Position relative to the target body center in target_frame [km],
+    // corrected for light time and stellar aberration (LT+S). (0, 0, 0) on error.
     std::array<double, 3> getSunPosition(double et) const;
     std::array<double, 3> getBodyPosition(const std::string& body, double et) const;
 
-    // Convert UTC to ET
+    // Ephemeris time [s past J2000 TDB] of a UTC string, or 0 on error
     double utcToET(const std::string& utc) const;
 
-    // Celestial body rendering for sky pixels
-    // Returns radiance for a ray that intersects a distant sphere (Sun or primary)
+    /// A sphere drawn in sky pixels: the Sun or the primary body
     struct CelestialBodyParams {
-        std::array<double, 3> pos_km;  // Position in body-fixed frame (km)
-        double radius_km;              // Body radius (km)
-        double albedo;                 // Bond albedo (for reflected-light bodies)
-        bool is_emitter;               // true = Sun (self-luminous), false = reflected
+        std::array<double, 3> pos_km;  // Center, body-fixed [km]
+        double radius_km;              // [km]
+        double albedo;                 // Bond albedo, used as a Lambert albedo
+        bool is_emitter;               // True for the Sun, false for a reflecting body
     };
 
-    // Test if ray hits a distant sphere; if so, compute radiance
-    // cam_pos_km: camera position in km
-    // ray_dir: unit ray direction
-    // sun_dir: unit direction to Sun from the body center (for phase computation)
-    // solar_flux: solar irradiance at the body's distance (W/m^2)
-    // Returns radiance (W/m^2/sr), or 0 if miss
+    /**
+     * @brief Radiance of a sphere along a ray, or 0 if the ray misses it.
+     *
+     * The Sun has the uniform radiance 2.01e7 W m^-2 sr^-1. A reflecting body is
+     * a Lambert sphere, L = (A/pi) cos(i) F.
+     *
+     * @param cam_pos_km         Camera position [km]
+     * @param ray_dir            Unit ray direction
+     * @param body               The sphere
+     * @param sun_dir_from_body  Unit vector from the sphere's center to the Sun
+     * @param solar_flux_at_body Solar irradiance at the sphere, F [W m^-2]
+     * @return Radiance [W m^-2 sr^-1].
+     */
     static double renderCelestialBody(const std::array<double, 3>& cam_pos_km,
                                        const std::array<double, 3>& ray_dir,
                                        const CelestialBodyParams& body,
                                        const std::array<double, 3>& sun_dir_from_body,
                                        double solar_flux_at_body);
 
-    // Unit scale: km_to_mesh_ converts km to mesh units
-    // If mesh is in meters, km_to_mesh_ = 1000.0
-    // If mesh is in km, km_to_mesh_ = 1.0
+    // Mesh units per km: 1000 for a mesh in meters, 1 for a mesh in km. Set by
+    // initializeEmbree() from the mean vertex distance to the origin (meters
+    // above 10,000).
     double km_to_mesh_ = 1000.0;
 
-    // Per-face albedo map (empty = use uniform albedo from config)
+    // Albedo per facet, empty for a uniform albedo
     std::vector<double> face_albedos_;
+    /// Read face_albedos_ from a file of a uint64 count and count doubles
     bool loadAlbedoMap(const std::string& filepath);
 
-    // Per-vertex smooth-shading attributes (populated lazily when
-    // config_.smooth_shading is true). Area-weighted averages of adjacent
-    // face quantities. Sized to mesh->vertices.size() once populated.
-    std::vector<std::array<double, 3>> vertex_normals_;   // unit vectors
-    std::vector<double>                vertex_albedos_;   // per-vertex albedo
+    // Vertex normals and albedos for smooth shading, the area-weighted means of
+    // the facets around each vertex. Set at initialization when smooth_shading is on.
+    std::vector<std::array<double, 3>> vertex_normals_;   // Unit vectors
+    std::vector<double>                vertex_albedos_;
     bool smooth_attrs_ready_ = false;
+    /// Fill vertex_normals_ and vertex_albedos_
     void computeSmoothShadingAttributes();
 };
 

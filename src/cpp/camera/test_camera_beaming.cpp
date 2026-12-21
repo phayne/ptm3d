@@ -1,20 +1,24 @@
-// Standalone validator for the CAMERA-STAGE Smith (1967) directional thermal
-// emission + band brightness temperature (BT_K). Exercises the EXACT production
-// code paths -- PhotometricModel::bandPlanckRadiance / bandBrightnessTemperature
-// and radiation::smith::{buildChiTable,evalChi} -- with no mesh / Embree / SPICE.
-//
-// Checks:
-//   (1) chi == 1 round-trip identity: band BT == kinetic T (the rms_slope=0 gate
-//       for the BT_K observable).
-//   (2) Monotonic beaming: at fixed facet T, toward-Sun (small phase) BT exceeds
-//       away-Sun BT, and the toward-minus-away contrast grows with RMS slope and
-//       with solar incidence.
-//   (3) T_ss ceiling / clamp behavior: a warm grazing facet at large RMS slope
-//       beams a band BT above its own kinetic T (isothermal-tier artifact) and can
-//       exceed the subsolar-equilibrium ceiling -- demonstrated + quantified.
-//
-// Build: linked as the test_camera_beaming target (camera/CMakeLists.txt).
-// Run:   ./bin/test_camera_beaming
+/**
+ * @file test_camera_beaming.cpp
+ * @brief Test of thermal beaming (Smith, 1967) and band brightness temperature in the camera.
+ *
+ * Runs without mesh, Embree or SPICE. Check 0: multiplying the spectral
+ * radiance by chi = 1 changes no bit. Check 1: at chi = 1 the band brightness
+ * temperature equals the kinetic temperature. Check 2: at fixed temperature the
+ * band brightness temperature is higher toward the Sun than away from it, and
+ * the contrast grows with RMS slope and with solar incidence. Check 3: a warm
+ * facet under a grazing Sun at large RMS slope has a band brightness
+ * temperature above its kinetic temperature. Check 4: the anisothermal
+ * sub-facet contrast factor E is 1 when inactive, raises the brightness
+ * temperature when active, and its effect falls toward 0 as the damping
+ * parameter Theta grows.
+ *
+ * @note No CMake target builds this file, and it does not compile against this
+ *       tree. It includes radiation/anisothermal_beaming.h, which is not in the
+ *       repository, and calls PhotometricModel::bandPlanckRadiance(),
+ *       bandBrightnessTemperature() and Params::thermal_band_lo_um and
+ *       thermal_band_hi_um, which photometric_model.h does not declare.
+ */
 
 #include "photometric_model.h"
 #include "radiation/smith_beaming.h"
@@ -28,20 +32,23 @@
 using namespace ptm;
 
 static int g_fail = 0;
+/// Print PASS or FAIL for one check and count failures
 static void check(bool ok, const char* msg) {
     std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", msg);
     if (!ok) ++g_fail;
 }
 
 int main() {
-    const int ns = 24, ne = 24, np = 33;   // same table dims as the camera/radiosity
+    // Size of the chi tables on (cos_sun, cos_e, azimuth). The radiation
+    // exchange uses 48 x 48 x 65.
+    const int ns = 24, ne = 24, np = 33;
 
-    // Default instrument = MSSS ECAM-IR3S LWIR top-hat 8-14 um, emissivity 0.95.
+    // Default parameters: an 8-14 um top-hat band and emissivity 0.95
     PhotometricModel::Params params;
     PhotometricModel model(PhotometricModel::ReflectanceType::LAMBERTIAN, params);
 
-    // Band brightness temperature of an isothermal facet at kinetic T beaming by
-    // the energy-normalized directional factor chi -- exactly the camera path.
+    // Band brightness temperature of an isothermal facet at kinetic temperature
+    // T whose band radiance is scaled by the directional factor chi
     auto bandBT = [&](double T, double chi) {
         return model.bandBrightnessTemperature(chi * model.bandPlanckRadiance(T));
     };
@@ -52,22 +59,18 @@ int main() {
                 params.thermal_band_lo_um, params.thermal_band_hi_um,
                 params.emissivity);
 
-    // (0) Byte-identity of the ONLY pre-existing-HDU change at rms_slope=0. When
-    // beaming is off the render loop computes therm_sample = chi * thermalSpectral-
-    // Radiance(...) with chi == 1.0 (vs the original therm_sample = thermalSpectral-
-    // Radiance(...)). This proves that multiply is BIT-EXACT over a T/cos_e/lambda
-    // grid, so the THERMAL HDU (and thus every pre-existing HDU) is byte-identical
-    // to the Lambertian path at rms_slope=0. Everything else Smith-emission adds
-    // feeds only the NEW BT_K HDU or diagnostics.
+    // (0) With beaming off, chi = 1 and chi L must equal L bit for bit over a
+    // grid of temperature, emission angle and wavelength, so that a THERMAL
+    // image at zero RMS slope equals the Lambertian one.
     std::printf("(0) rms_slope=0 THERMAL byte-identity (chi*L == L bit-exact):\n");
     {
-        const double chi_off = 1.0;   // exactly what buildEmissionChiTable leaves off
+        const double chi_off = 1.0;   // chi with beaming off
         size_t nchk = 0, nbad = 0;
         for (double T : {5.0, 60.0, 123.4, 200.0, 275.0, 400.0}) {
             for (double ce : {0.02, 0.13, 0.5, 0.71, 1.0}) {
                 for (double lam : {8.0, 10.0, 10.5, 14.0}) {
                     double L   = model.thermalSpectralRadiance(T, ce, lam);
-                    double Lc  = chi_off * L;   // the exact expression the render uses
+                    double Lc  = chi_off * L;
                     ++nchk;
                     if (std::memcmp(&L, &Lc, sizeof(double)) != 0) ++nbad;
                 }
@@ -77,7 +80,7 @@ int main() {
         check(nbad == 0, "chi*thermalSpectralRadiance is bit-identical at chi=1 (rms=0 gate)");
     }
 
-    // (1) chi == 1 round-trip identity: BT == kinetic T.
+    // (1) At chi = 1 the band brightness temperature is the kinetic temperature
     std::printf("(1) chi=1 round-trip identity (BT == kinetic T; rms_slope=0 gate):\n");
     {
         double worst = 0.0;
@@ -89,11 +92,10 @@ int main() {
         check(worst < 1e-2, "band BT == kinetic T at chi=1 within 0.01 K");
     }
 
-    // Geometry helper (principal plane): normal = +z; Sun at polar angle theta_sun;
-    // emission direction at signed polar angle theta_e (positive => same side as the
-    // Sun => toward-Sun / small phase). Then
-    //   cos_sun = cos(theta_sun), cos_e = cos(theta_e),
-    //   cos_psi = cos(theta_e - theta_sun).
+    // chi in the principal plane. The normal is +z, the Sun is at polar angle
+    // theta_sun and the emission direction at signed polar angle theta_e,
+    // positive on the Sun's side (small phase). Then cos_sun = cos(theta_sun),
+    // cos_e = cos(theta_e) and cos_psi = cos(theta_e - theta_sun).
     auto chiAt = [&](const std::vector<float>& tbl, double theta_sun_deg,
                      double theta_e_deg) {
         double ts = theta_sun_deg * M_PI / 180.0;
@@ -105,7 +107,7 @@ int main() {
                                                  cos_sun, cos_e, cos_psi);
     };
 
-    // (2a) BT vs emission angle for a fixed facet, one geometry, several RMS slopes.
+    // (2a) Brightness temperature against emission angle for several RMS slopes
     std::printf("\n(2a) BT vs emission angle, T=200 K, solar incidence 60 deg:\n");
     std::printf("     theta_e<0 = away from Sun, theta_e>0 = toward Sun.\n");
     {
@@ -126,7 +128,7 @@ int main() {
         }
     }
 
-    // (2b) Toward-minus-away BT contrast grows monotonically with RMS slope.
+    // (2b) The toward-Sun minus away-from-Sun contrast grows with RMS slope
     std::printf("\n(2b) toward-minus-away BT contrast vs RMS slope "
                 "(T=200 K, incidence 60 deg, |theta_e|=50 deg):\n");
     {
@@ -148,7 +150,7 @@ int main() {
         check(grows, "toward-minus-away BT contrast grows with RMS slope");
     }
 
-    // (2c) Contrast grows as the Sun approaches grazing (larger incidence).
+    // (2c) The contrast grows with solar incidence
     std::printf("\n(2c) toward-minus-away BT contrast vs solar incidence "
                 "(T=200 K, w=25 deg, |theta_e|=45 deg):\n");
     {
@@ -167,16 +169,17 @@ int main() {
         check(grows, "toward-minus-away BT contrast grows with solar incidence");
     }
 
-    // (3) T_ss ceiling / clamp behavior. A warm grazing facet at high RMS slope
-    // beams a band BT above its own kinetic T (isothermal-tier artifact) and can
-    // pierce the subsolar-equilibrium ceiling -- the case the camera runtime guard
-    // flags. T_ss @2.7 AU, A=0.05, eps=0.95 ~ 240 K.
+    // (3) Under a grazing Sun at large RMS slope, an isothermal facet has a band
+    // brightness temperature above its kinetic temperature toward the Sun, since
+    // the directional emissivity eps chi exceeds eps. The result is printed
+    // against the subsolar equilibrium temperature T_ss = (S (1 - A)/(eps sigma))^(1/4),
+    // about 240 K at 2.7 AU for A = 0.05 and eps = 0.95.
     std::printf("\n(3) Warm grazing facet, high roughness (T_ss ceiling demo):\n");
     {
-        const double T_ss = 240.0;   // subsolar-equilibrium ceiling @2.7 AU
-        const double T = 235.0;      // warm facet, just below the ceiling
+        const double T_ss = 240.0;   // [K]
+        const double T = 235.0;      // [K], 5 K below T_ss
         auto tbl = radiation::smith::buildChiTable(35.0 * M_PI / 180.0, ns, ne, np);
-        // Sun grazing at 82 deg; observer near the Sun (toward, small phase).
+        // Sun at 82 deg incidence, observer on the Sun's side at small phase
         double theta_sun = 82.0, te = 70.0;
         double chi = chiAt(tbl, theta_sun, te);
         double bt = bandBT(T, chi);
@@ -192,13 +195,12 @@ int main() {
                     "           camera runtime guard flags any pixel with BT>T_ss+2K.\n");
     }
 
-    // (4) Anisothermal sub-facet layer (T0.1b) through the EXACT camera Planck path.
+    // (4) Anisothermal sub-facet contrast factor E with the band Planck functions
     namespace aniso = radiation::smith::aniso;
     std::printf("\n(4) Anisothermal sub-facet contrast E through the camera band path:\n");
     {
-        // (4a) OFF byte-identity: with the anisothermal model inactive (empty
-        // kernel) E == 1.0 exactly, so the band radiance chi*E*B is bit-identical
-        // to the isothermal chi*B the camera writes when the model is not aniso.
+        // (4a) With an empty kernel the model is inactive, E = 1 and chi E B
+        // equals chi B bit for bit
         aniso::ContrastKernel off;
         size_t nchk = 0, nbad = 0;
         for (double T : {60.0, 137.0, 235.0})
@@ -213,14 +215,14 @@ int main() {
         std::printf("    empty kernel: %zu samples, %zu bitwise chi*E*B != chi*B\n", nchk, nbad);
         check(nbad == 0, "aniso E*L == L bit-identical when model inactive (do-no-harm)");
 
-        // (4b) Anisothermal BT_K > isothermal BT_K at a Wien-regime backscatter
-        // geometry: the sub-facet hot spot raises the band brightness temperature
-        // ABOVE the isothermal Smith chi alone (the +5-20 deg bias origin).
-        const double T = 137.0;               // Justitia-class temperature
+        // (4b) On the Wien side of the Planck peak and toward the Sun, the warm
+        // sub-facet spots raise the band brightness temperature above that of
+        // the isothermal factor chi alone
+        const double T = 137.0;               // [K]
         double w = 25.0 * M_PI / 180.0;
         auto chiT = radiation::smith::buildChiTable(w, ns, ne, np);
         auto k = aniso::buildContrastKernel(w, 0.2, ns, ne, np);
-        double theta_sun = 72.0, te = 55.0;   // grazing Sun, toward-Sun backscatter
+        double theta_sun = 72.0, te = 55.0;   // Grazing Sun, observer on the Sun's side
         double chi = chiAt(chiT, theta_sun, te);
         double cos_sun = std::cos(theta_sun*M_PI/180), cos_e = std::cos(te*M_PI/180);
         double cos_psi = std::cos((te - theta_sun)*M_PI/180);
@@ -232,8 +234,8 @@ int main() {
                     T, chi, E, bt_iso, bt_aniso, bt_aniso - bt_iso);
         check(bt_aniso > bt_iso + 0.5, "anisothermal BT_K exceeds isothermal BT_K (sub-facet hot spot)");
 
-        // (4c) Damping monotonicity through the camera path: higher Theta -> less
-        // excess -> BT_aniso decreases toward BT_iso.
+        // (4c) A larger damping parameter Theta lowers the excess, which tends to
+        // 0 as Theta grows
         double prev = 1e9; bool shrinks = true;
         std::printf("    BT_aniso - BT_iso vs Theta:");
         for (double th : {0.0, 1.0, 3.0, 10.0, 1e4}) {

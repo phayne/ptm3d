@@ -1,3 +1,7 @@
+/**
+ * @file ptm_output_reader.cpp
+ * @brief Reading and time interpolation of PTM3D per-facet output.
+ */
 #include "ptm_output_reader.h"
 #include "../fileio/frame_naming.h"
 #include <fstream>
@@ -20,21 +24,19 @@ bool PTMOutputReader::loadFromDirectory(const std::string& output_dir) {
         return false;
     }
 
-    // Load mesh
     std::string mesh_path = output_dir + "/mesh.ply";
     if (!loadMesh(mesh_path)) {
         std::cerr << "[PTMOutputReader] Failed to load mesh from " << mesh_path << std::endl;
         return false;
     }
 
-    // Load time steps
     std::string time_path = output_dir + "/time_steps.txt";
     if (!loadTimeSteps(time_path)) {
         std::cerr << "[PTMOutputReader] Failed to load time steps from " << time_path << std::endl;
         return false;
     }
 
-    // Check which data fields are available
+    // A field is available if its subdirectory exists
     has_temperature_ = fs::exists(output_dir + "/temperature");
     has_illumination_ = fs::exists(output_dir + "/illumination");
     has_direct_solar_ = fs::exists(output_dir + "/direct_solar");
@@ -60,7 +62,7 @@ bool PTMOutputReader::loadMesh(const std::string& mesh_file) {
     mesh_ = mesh_utils.getMesh();
     if (!mesh_) return false;
 
-    // Ensure face properties are computed
+    // Facet normals and centers, if the file did not provide them
     if (mesh_->face_normals.empty() || mesh_->face_centers.empty()) {
         mesh_utils.calculateFaceProperties(true);
         mesh_ = mesh_utils.getMesh();
@@ -129,10 +131,9 @@ std::vector<float> PTMOutputReader::readBinaryFile(const std::string& filepath) 
 }
 
 std::string PTMOutputReader::buildFilename(const std::string& field, int step_index) const {
-    // Either naming generation: >= 6-digit indices from
-    // current engines, 4-digit from runs written before. When neither exists
-    // the current-rule name is returned so the caller's "cannot open" message
-    // names a real candidate.
+    // Frame indices are written with 6 or more digits, or with 4 in older
+    // output, and resolveFrameFile() finds either. When no file exists the
+    // name with at least 6 digits is returned, so the error names a real candidate.
     const std::string dir = output_dir_ + "/" + field;
     const std::string found = ptm::resolveFrameFile(dir, field, step_index);
     if (!found.empty()) return found;
@@ -143,13 +144,11 @@ std::vector<float> PTMOutputReader::loadTimestepData(const std::string& field,
                                                       int step_index) const {
     std::string key = field + "_" + std::to_string(step_index);
 
-    // Check cache
     auto it = cache_.find(key);
     if (it != cache_.end()) {
         return it->second;
     }
 
-    // Load from disk
     std::string filepath = buildFilename(field, step_index);
     auto data = readBinaryFile(filepath);
 
@@ -170,15 +169,14 @@ void PTMOutputReader::evictCache() const {
 std::pair<int, int> PTMOutputReader::findBracketingSteps(double et) const {
     if (times_et_.empty()) return {-1, -1};
 
-    // Before first timestep
+    // Clamp to the first or last output time
     if (et <= times_et_.front()) return {0, 0};
-    // After last timestep
     if (et >= times_et_.back()) {
         int last = static_cast<int>(times_et_.size()) - 1;
         return {last, last};
     }
 
-    // Binary search for bracketing indices
+    // First time >= et and the one before it
     auto it = std::lower_bound(times_et_.begin(), times_et_.end(), et);
     int upper = static_cast<int>(std::distance(times_et_.begin(), it));
     int lower = upper - 1;
@@ -194,7 +192,7 @@ std::vector<float> PTMOutputReader::getFieldAtET(const std::string& field, doubl
     if (data_lo.empty()) return {};
 
     if (mode == Interpolation::NEAREST || lo == hi) {
-        // Snap to nearest
+        // The closer of the two output times
         if (lo != hi) {
             double dt_lo = std::abs(et - times_et_[lo]);
             double dt_hi = std::abs(et - times_et_[hi]);
@@ -205,7 +203,7 @@ std::vector<float> PTMOutputReader::getFieldAtET(const std::string& field, doubl
         return data_lo;
     }
 
-    // Linear interpolation
+    // Linear in time. Frames of different length give the earlier frame.
     auto data_hi = loadTimestepData(field, hi);
     if (data_hi.empty() || data_hi.size() != data_lo.size()) return data_lo;
 

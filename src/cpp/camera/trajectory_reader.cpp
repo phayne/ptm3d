@@ -1,3 +1,7 @@
+/**
+ * @file trajectory_reader.cpp
+ * @brief SPK, HORIZONS-style and PROP_MAN trajectory loading and interpolation.
+ */
 #include "trajectory_reader.h"
 #include <fstream>
 #include <sstream>
@@ -5,25 +9,21 @@
 #include <algorithm>
 #include <cmath>
 
-// SPICE headers
+// SPICE
 extern "C" {
 #include "SpiceUsr.h"
 }
 
 namespace ptm {
 
-// ============================================================================
-// SPICE SPK loading
-// ============================================================================
+// SPICE SPK
 
 bool TrajectoryReader::loadSPK(const std::string& spk_file,
                                 const std::string& spacecraft_id,
                                 const std::string& target_body,
                                 const std::string& target_frame) {
-    // Load the SPK kernel
     furnsh_c(spk_file.c_str());
 
-    // Check for SPICE errors
     if (failed_c()) {
         char msg[1024];
         getmsg_c("LONG", sizeof(msg), msg);
@@ -61,9 +61,7 @@ std::array<double, 3> TrajectoryReader::getPositionSPICE(double et) const {
     return {state[0], state[1], state[2]};
 }
 
-// ============================================================================
-// HORIZONS vector table loading
-// ============================================================================
+// HORIZONS-style vector table
 
 bool TrajectoryReader::loadHORIZONS(const std::string& filename,
                                      const std::string& /*target_body*/,
@@ -79,7 +77,7 @@ bool TrajectoryReader::loadHORIZONS(const std::string& filename,
     std::string line;
 
     while (std::getline(file, line)) {
-        // HORIZONS uses $$SOE and $$EOE markers
+        // Data lie between the $$SOE and $$EOE markers
         if (line.find("$$SOE") != std::string::npos) {
             in_data = true;
             continue;
@@ -91,11 +89,9 @@ bool TrajectoryReader::loadHORIZONS(const std::string& filename,
         if (!in_data) continue;
         if (line.empty()) continue;
 
-        // Parse HORIZONS vector table format:
-        // JDTDB, Calendar_Date, X, Y, Z, VX, VY, VZ, LT, RG, RR
-        // We need to handle the multi-line format where each record spans 2-4 lines
-
-        // Simple format: ET X Y Z VX VY VZ (one line per record, already in body-fixed km)
+        // One record per line, ET X Y Z VX VY VZ, body-fixed [km, km s^-1].
+        // Other lines, including the standard HORIZONS records, do not parse
+        // and are skipped.
         std::istringstream iss(line);
         double et, x, y, z, vx, vy, vz;
         if (iss >> et >> x >> y >> z >> vx >> vy >> vz) {
@@ -112,7 +108,7 @@ bool TrajectoryReader::loadHORIZONS(const std::string& filename,
         return false;
     }
 
-    // Sort by ET
+    // Time order, for the bracketing search
     std::sort(points_.begin(), points_.end(),
               [](const TrajectoryPoint& a, const TrajectoryPoint& b) { return a.et < b.et; });
 
@@ -121,9 +117,7 @@ bool TrajectoryReader::loadHORIZONS(const std::string& filename,
     return true;
 }
 
-// ============================================================================
-// PROP_MAN format loading
-// ============================================================================
+// PROP_MAN
 
 bool TrajectoryReader::loadPropMan(const std::string& filename,
                                     const std::string& target_body,
@@ -137,11 +131,12 @@ bool TrajectoryReader::loadPropMan(const std::string& filename,
 
     points_.clear();
 
-    // Parse header line
+    // First line: format name and version, e.g. "PROP_MAN 11.0"
     std::string header;
-    std::getline(file, header);  // "PROP_MAN 11.0"
+    std::getline(file, header);
 
-    // Parse epoch line: year, epoch_sec, ?, duration, frame, units...
+    // Second line starts with the year and a second value, epoch_sec. Only the
+    // year is used.
     std::string epoch_line;
     std::getline(file, epoch_line);
     std::istringstream epoch_iss(epoch_line);
@@ -149,8 +144,8 @@ bool TrajectoryReader::loadPropMan(const std::string& filename,
     double epoch_sec;
     epoch_iss >> year >> epoch_sec;
 
-    // Convert epoch: seconds from start of year to ET
-    // Build epoch string: "YYYY-01-01T00:00:00"
+    // Epoch of MET = 0: epoch_utc, else the start of the year (UTC). epoch_sec
+    // is not added.
     std::string epoch_str;
     if (!epoch_utc.empty()) {
         epoch_str = epoch_utc;
@@ -170,10 +165,10 @@ bool TrajectoryReader::loadPropMan(const std::string& filename,
         return false;
     }
 
-    // Build target body frame string for rotation
+    // Body-fixed frame the vectors are rotated into
     std::string frame = target_frame.empty() ? ("IAU_" + target_body) : target_frame;
 
-    // Parse data lines: MET(sec), X(ft), Y(ft), Z(ft), VX(fps), VY(fps), VZ(fps), mass(lbm)
+    // Data lines: MET [s], X, Y, Z [ft], VX, VY, VZ [ft s^-1], mass [lbm]
     std::string line;
     while (std::getline(file, line)) {
         if (line.empty()) continue;
@@ -184,7 +179,7 @@ bool TrajectoryReader::loadPropMan(const std::string& filename,
 
         double et = epoch_et + met;
 
-        // Convert from feet to km (M50/J2000 inertial frame)
+        // Feet to km
         double x_km = x_ft * FEET_TO_KM;
         double y_km = y_ft * FEET_TO_KM;
         double z_km = z_ft * FEET_TO_KM;
@@ -192,7 +187,8 @@ bool TrajectoryReader::loadPropMan(const std::string& filename,
         double vy_kms = vy_fps * FPS_TO_KMS;
         double vz_kms = vz_fps * FPS_TO_KMS;
 
-        // Rotate from J2000 to body-fixed frame using SPICE
+        // J2000 to the body-fixed frame at this time. A point whose rotation
+        // fails is skipped without a message.
         SpiceDouble rot[3][3];
         pxform_c("J2000", frame.c_str(), et, rot);
 
@@ -201,7 +197,7 @@ bool TrajectoryReader::loadPropMan(const std::string& filename,
             continue;
         }
 
-        // Apply rotation
+        // Both vectors are rotated, with no omega x r term for the velocity
         TrajectoryPoint pt;
         pt.et = et;
         pt.position = {
@@ -230,9 +226,7 @@ bool TrajectoryReader::loadPropMan(const std::string& filename,
     return true;
 }
 
-// ============================================================================
-// Interpolation
-// ============================================================================
+// Time span and interpolation
 
 double TrajectoryReader::startET() const {
     if (use_spice_ || points_.empty()) return 0.0;
@@ -267,7 +261,7 @@ std::array<double, 3> TrajectoryReader::getPosition(double et) const {
     if (lo < 0) return {0, 0, 0};
     if (lo == hi) return points_[lo].position;
 
-    // Linear interpolation (sufficient for 1-second spacing)
+    // Linear interpolation, which needs closely spaced samples
     double t_lo = points_[lo].et;
     double t_hi = points_[hi].et;
     double dt = t_hi - t_lo;
@@ -286,8 +280,8 @@ std::array<double, 3> TrajectoryReader::getPosition(double et) const {
 
 std::array<double, 3> TrajectoryReader::getVelocity(double et) const {
     if (use_spice_) {
-        // For SPICE mode, compute velocity from finite differences
-        double h = 1.0;  // 1 second
+        // Central difference of SPICE positions
+        double h = 1.0;  // [s]
         auto p1 = getPositionSPICE(et + h);
         auto p0 = getPositionSPICE(et - h);
         return {(p1[0]-p0[0])/(2*h), (p1[1]-p0[1])/(2*h), (p1[2]-p0[2])/(2*h)};

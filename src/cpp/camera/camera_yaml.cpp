@@ -1,3 +1,7 @@
+/**
+ * @file camera_yaml.cpp
+ * @brief Reader for camera definition files in YAML (needs yaml-cpp).
+ */
 #include "camera_yaml.h"
 
 #include <iostream>
@@ -12,12 +16,14 @@ namespace ptm {
 
 namespace {
 
+/// node[key] as T, or defaultVal if the node or the key is absent
 template <typename T>
 T getOr(const YAML::Node& node, const std::string& key, const T& defaultVal) {
     if (node && node[key]) return node[key].as<T>();
     return defaultVal;
 }
 
+/// Read node[key] into out if it is a sequence of N values. Returns false otherwise.
 template <typename T, size_t N>
 bool readArray(const YAML::Node& node, const std::string& key,
                std::array<T, N>& out) {
@@ -40,7 +46,7 @@ bool loadCameraYaml(const std::string& filepath, CameraSimConfig& config) {
         }
         const auto& cam = root["camera"];
 
-        // ----- Intrinsics -----
+        // Intrinsics
         config.camera.focal_length_mm = getOr(cam, "focal_length_mm",
                                               config.camera.focal_length_mm);
 
@@ -65,7 +71,8 @@ bool loadCameraYaml(const std::string& filepath, CameraSimConfig& config) {
             config.camera.cy = cam["principal_point"][1].as<double>();
         }
 
-        // ----- Distortion -----
+        // Distortion. pinhole is accepted as a model name, and the coefficients
+        // are read the same way.
         if (cam["distortion"]) {
             const auto& dist = cam["distortion"];
             const std::string model = getOr<std::string>(dist, "model", "brown_conrady");
@@ -82,7 +89,7 @@ bool loadCameraYaml(const std::string& filepath, CameraSimConfig& config) {
             config.camera.p2 = getOr(dist, "p2", config.camera.p2);
         }
 
-        // ----- Pointing -----
+        // Pointing
         if (cam["pointing"]) {
             const auto& pt = cam["pointing"];
             const std::string mode = getOr<std::string>(pt, "mode", "look_at");
@@ -92,7 +99,7 @@ bool loadCameraYaml(const std::string& filepath, CameraSimConfig& config) {
                 readArray<double, 3>(pt, "up",      config.camera.up_vector);
                 config.camera.use_direction =
                     getOr(pt, "use_direction", config.camera.use_direction);
-                // Optional dynamic up convention (CLI flags still override).
+                // Up convention, which command-line options can still override
                 const std::string up_mode =
                     getOr<std::string>(pt, "up_mode", std::string{});
                 if (up_mode == "explicit") {
@@ -150,7 +157,7 @@ bool loadCameraYaml(const std::string& filepath, CameraSimConfig& config) {
             }
         }
 
-        // ----- Camera position (optional — trajectory usually sets this) -----
+        // Camera position, replaced by the trajectory when one is loaded
         if (cam["position_km"] && cam["position_km"].IsSequence()
                                 && cam["position_km"].size() == 3) {
             config.camera.position = {
@@ -167,7 +174,7 @@ bool loadCameraYaml(const std::string& filepath, CameraSimConfig& config) {
             config.camera.altitude_km    = cam["latlon_alt"][2].as<double>();
         }
 
-        // ----- SPICE (IK/CK) -----
+        // SPICE instrument, kernels, target and primary body
         if (cam["spice"]) {
             const auto& sp = cam["spice"];
             config.camera.instrument_name =
@@ -187,7 +194,7 @@ bool loadCameraYaml(const std::string& filepath, CameraSimConfig& config) {
                 getOr(sp, "primary_bond_albedo", config.primary_bond_albedo);
         }
 
-        // ----- Photometry (optional) -----
+        // Photometry
         if (cam["photometry"]) {
             const auto& ph = cam["photometry"];
             const std::string refl =
@@ -212,10 +219,8 @@ bool loadCameraYaml(const std::string& filepath, CameraSimConfig& config) {
             config.photometric_params.minnaert_k =
                 getOr(ph, "minnaert_k", config.photometric_params.minnaert_k);
 
-            // Hapke parameters. w is the single-scattering albedo (calibrated to
-            // the body's geometric albedo via the opposition-excluded disk
-            // integral); B0/h/g/theta_bar are the phase-dependence structural
-            // params (the physics review's class-based provisional defaults — override here).
+            // Hapke single-scattering albedo w, opposition surge B0 and h,
+            // asymmetry g and mean slope theta_bar [deg] (theta_bar is not used)
             config.photometric_params.hapke_w =
                 getOr(ph, "hapke_w", config.photometric_params.hapke_w);
             config.photometric_params.hapke_B0 =
