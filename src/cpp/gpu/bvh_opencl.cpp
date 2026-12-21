@@ -1,6 +1,10 @@
 /**
  * @file bvh_opencl.cpp
- * @brief Implementation of OpenCL-accelerated BVH ray tracer
+ * @brief BVH construction, the BVH cache file and the OpenCL shadow-ray dispatch.
+ *
+ * This file also compiles the kernel text as host C++, so it is built with
+ * -fno-fast-math and -ffp-contract=off (src/cpp/gpu/CMakeLists.txt). The
+ * watertight triangle test needs its products rounded separately.
  */
 
 #ifdef PTM_GPU_OPENCL
@@ -33,6 +37,9 @@ namespace opencl {
 // Embedded OpenCL kernel source
 //=============================================================================
 
+// The kernel text is in bvh_shadow_kernel.inc, as the argument of
+// PTM_BVH_KERNEL. Defined as #__VA_ARGS__, the macro makes it a string
+// literal (comments are removed before stringizing).
 #define PTM_BVH_KERNEL(...) #__VA_ARGS__
 static const char* kBVHKernelText =
 #include "bvh_shadow_kernel.inc"
@@ -45,7 +52,9 @@ std::string getBVHKernelSource() {
     return std::string("#pragma OPENCL FP_CONTRACT OFF\n") + kBVHKernelText;
 }
 
-// Host execution of the SAME kernel text (test-only reference path).
+// The same kernel text compiled as host C++, run when PTM_BVH_HOST_KERNEL=1
+// (test use). The shims supply the OpenCL built-ins the kernel uses, with one
+// global id per host thread.
 namespace host_kernel {
 typedef unsigned int uint;
 typedef unsigned char uchar;
@@ -108,7 +117,7 @@ void BVHBuilder::build(const std::vector<std::array<float, 3>>& vertices,
         }};
     }
 
-    // Reserve space for nodes (roughly 2N-1 for N triangles)
+    // Every leaf holds at least one triangle, so the tree has at most 2N - 1 nodes
     nodes_.reserve(2 * num_triangles_);
     tri_indices_.reserve(num_triangles_);
 
@@ -199,7 +208,7 @@ uint32_t BVHBuilder::buildRecursive(std::vector<BuildPrimitive>& primitives,
             }
         }
 
-        // Try each axis
+        // Binned SAH on each axis whose centroid extent is at least 1e-6
         for (int axis = 0; axis < 3; ++axis) {
             float extent = centroid_max[axis] - centroid_min[axis];
             if (extent < 1e-6f) continue;
@@ -221,7 +230,7 @@ uint32_t BVHBuilder::buildRecursive(std::vector<BuildPrimitive>& primitives,
                 }
             }
 
-            // Evaluate each split position
+            // Candidate planes are the sah_bins - 1 inner bin boundaries
             for (int split = 1; split < config.sah_bins; ++split) {
                 // Left side
                 int left_count = 0;
@@ -251,7 +260,7 @@ uint32_t BVHBuilder::buildRecursive(std::vector<BuildPrimitive>& primitives,
 
                 if (left_count == 0 || right_count == 0) continue;
 
-                // Compute SAH cost
+                // SAH cost C_t + C_i (N_L A_L + N_R A_R) / A_P
                 float parent_area = surfaceArea(node.min_bound, node.max_bound);
                 float left_area = surfaceArea(left_min, left_max);
                 float right_area = surfaceArea(right_min, right_max);
@@ -271,7 +280,8 @@ uint32_t BVHBuilder::buildRecursive(std::vector<BuildPrimitive>& primitives,
         }
     }
 
-    // Fall back to median split if SAH didn't find good split
+    // Median split along the longest axis of the node box when SAH is off or
+    // no SAH split costs less than a leaf (count * intersection_cost)
     if (best_cost >= static_cast<float>(count) * config.intersection_cost) {
         // Find longest axis
         float max_extent = 0;
@@ -300,7 +310,8 @@ uint32_t BVHBuilder::buildRecursive(std::vector<BuildPrimitive>& primitives,
                               });
     size_t mid_idx = mid - primitives.begin();
 
-    // Handle degenerate cases
+    // All centroids on one side of the plane (for example, equal centroids):
+    // split the range in half
     if (mid_idx == start || mid_idx == end) {
         mid_idx = start + count / 2;
     }
@@ -309,7 +320,8 @@ uint32_t BVHBuilder::buildRecursive(std::vector<BuildPrimitive>& primitives,
     node.tri_count = 0;
     node.tri_start = 0;
 
-    // Build children (update node reference after recursive calls since vector may reallocate)
+    // nodes_ can reallocate during the recursion, so the child links are
+    // stored through nodes_[node_idx], not through the reference node
     uint32_t left_idx = buildRecursive(primitives, start, mid_idx, depth + 1, config);
     uint32_t right_idx = buildRecursive(primitives, mid_idx, end, depth + 1, config);
 
@@ -328,9 +340,8 @@ float BVHBuilder::surfaceArea(const std::array<float, 3>& min_b,
 }
 
 namespace {
-// FNV-1a 64, byte-wise. Not cryptographic: the cache is the user's own file
-// and the threat is an accidental reuse, which any 64-bit hash of the full
-// content rules out.
+/// 64-bit FNV-1a hash over raw bytes. Not cryptographic: it guards against
+/// reuse of a cache file built from other content, not against tampering.
 struct Fnv64 {
     uint64_t h = 1469598103934665603ULL;
     void bytes(const void* p, size_t n) {
@@ -434,16 +445,20 @@ bool BVHBuilder::read(const std::string& filename, uint64_t expected_key,
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// TEST-ONLY ray dump (PTM-794 forensics). PTM_BVH_DUMP_DIR=<dir> with
-// PTM_BVH_DUMP_PRIMS=<i,j,...> writes, from every tracer in the process:
-//   <dir>/mesh_f32.bin   uint64 nv, uint64 nf, float32 xyz[nv], uint32 idx[nf][3]
-//                        (the exact geometry uploaded, in the tracer's frame)
-//   <dir>/rays.bin       per ray whose skip_prim is listed: uint64 call,
-//                        uint64 ray, float32 org[3], dir[3], tmin, tmax, int32 skip,
-//                        float32 dn, heps, uint8 occluded, uint8 host_kernel
-// Never on by default; announces itself once.
 namespace {
+/**
+ * @brief Ray dump for tests, on only when PTM_BVH_DUMP_DIR is set.
+ *
+ * With PTM_BVH_DUMP_DIR=<dir> and PTM_BVH_DUMP_PRIMS=<i,j,...>, every tracer
+ * in the process writes <dir>/mesh_f32.bin at each uploadMesh (the last
+ * upload wins): uint64 nv, uint64 nf, float32 xyz[nv][3], uint32 idx[nf][3],
+ * the geometry as uploaded, in the frame of the tracer. Each trace call
+ * appends to <dir>/rays.bin one packed 62-byte record per ray whose
+ * skip_prim is listed: uint64 call, uint64 ray (index within the call),
+ * float32 org[3], dir[3], tmin, tmax, int32 skip, float32 dn, heps,
+ * uint8 occluded, uint8 host_kernel. The constructor prints a warning on
+ * stderr when the dump is on.
+ */
 struct RayDump {
     std::string dir;
     std::vector<int32_t> prims;
@@ -472,6 +487,7 @@ struct RayDump {
     }
     bool wants(int32_t prim) const { return std::binary_search(prims.begin(), prims.end(), prim); }
 };
+/// Process-wide RayDump, configured from the environment at first use.
 RayDump& rayDump() { static RayDump d; return d; }
 }  // namespace
 
@@ -497,7 +513,7 @@ bool BVHRayTracer::initialize() {
 
         buildKernels();
 
-        // Get optimal work group size
+        // Work-group size for every launch (see kernelWorkGroupSize)
         work_group_size_ = kernelWorkGroupSize();
         if (const char* hk = std::getenv("PTM_BVH_HOST_KERNEL")) {
             if (hk[0] == '1') {
@@ -551,8 +567,8 @@ bool BVHRayTracer::initialize(const OpenCLDeviceInfo& device_handle) {
 void BVHRayTracer::buildKernels() {
     std::string source = getBVHKernelSource();
 
-    // Build program manually (not using context_->buildProgram to avoid exception issues
-    // with CL_CHECK macro across shared library boundaries on macOS)
+    // Built here rather than through OpenCLContext::buildProgram, whose
+    // CL_CHECK exceptions cause problems across shared-library boundaries on macOS
     const char* src = source.c_str();
     size_t len = source.size();
 
@@ -563,11 +579,10 @@ void BVHRayTracer::buildKernels() {
                                  clErrorString(err));
     }
 
-    // Use simpler build options to avoid driver issues on some platforms
-    // NO -cl-fast-relaxed-math. It was here (PTM-794) and licensed approximate
-    // reciprocals and finite-math assumptions in the slab and Moller-Trumbore
-    // tests, which is incompatible with matching the CPU (Embree) shadow
-    // answer. PTM_BVH_CL_OPTIONS overrides, for experiments only.
+    // Empty build options. -cl-fast-relaxed-math would allow approximate
+    // reciprocals and finite-math assumptions in the slab and watertight
+    // triangle tests, so results could differ from the CPU (Embree) shadow
+    // test. PTM_BVH_CL_OPTIONS replaces the options, for experiments.
     std::string options = "";
     if (const char* e = std::getenv("PTM_BVH_CL_OPTIONS")) {
         options = e;
@@ -622,7 +637,7 @@ void BVHRayTracer::uploadMesh(const std::vector<std::array<float, 3>>& vertices,
     std::cerr << "[BVHRayTracer] Uploading mesh: " << num_triangles_ << " triangles, "
               << vertices.size() << " vertices" << std::endl;
 
-    // Convert to SoA format
+    // Nine float32 arrays: vertex k of triangle i is (vk_x[i], vk_y[i], vk_z[i])
     std::vector<float> v0_x(num_triangles_), v0_y(num_triangles_), v0_z(num_triangles_);
     std::vector<float> v1_x(num_triangles_), v1_y(num_triangles_), v1_z(num_triangles_);
     std::vector<float> v2_x(num_triangles_), v2_y(num_triangles_), v2_z(num_triangles_);
@@ -667,7 +682,9 @@ void BVHRayTracer::uploadMesh(const std::vector<std::array<float, 3>>& vertices,
     if (buf_tri_v2_y_) clReleaseMemObject(buf_tri_v2_y_);
     if (buf_tri_v2_z_) clReleaseMemObject(buf_tri_v2_z_);
 
-    // Use non-throwing error checks (macOS shared library exception issue)
+    // Non-throwing error checks (see buildKernels for the macOS exception
+    // problem). An OpenCL error prints a message and returns without setting
+    // mesh_uploaded_.
     #define CL_CHECK_RETURN(call, msg) \
         do { \
             cl_int _err = (call); \
@@ -810,7 +827,7 @@ void BVHRayTracer::uploadBVH(const BVHBuilder& bvh) {
     std::cerr << "[BVHRayTracer] BVH buffer sizes: nodes=" << (node_size_float / (1024.0)) << " KB, "
               << "indices=" << (tri_idx_size / (1024.0)) << " KB" << std::endl;
 
-    // Use non-throwing error checks (macOS shared library exception issue)
+    // Non-throwing error checks, as in uploadMesh
     #define CL_CHECK_RETURN(call, msg) \
         do { \
             cl_int _err = (call); \
@@ -895,13 +912,13 @@ bool BVHRayTracer::ensureRayBuffers(size_t num_rays) {
     if (buf_ray_heps_) clReleaseMemObject(buf_ray_heps_);
     if (buf_occluded_) clReleaseMemObject(buf_occluded_);
 
-    // Allocate with some headroom
+    // 25% headroom, so slowly growing batches do not reallocate on every call
     max_rays_ = num_rays + num_rays / 4;
 
     size_t buf_size_float = max_rays_ * sizeof(float);
     size_t buf_size_uchar = max_rays_ * sizeof(uint8_t);
 
-    // Use non-throwing error check macro
+    // Non-throwing error check: an OpenCL error prints a message and returns false
     #define CL_CHECK_FALSE(call, msg) \
         do { \
             cl_int _err = (call); \
@@ -953,7 +970,7 @@ void BVHRayTracer::traceShadowRays(const std::vector<float>& ray_org_x,
                                    const std::vector<float>& ray_dir_y,
                                    const std::vector<float>& ray_dir_z,
                                    std::vector<uint8_t>& occluded_out) {
-    // Backward-compatible: infinite tmax (original shadow-to-sun semantics).
+    // No far limit in practice (tmax = 1e10), for rays to the Sun
     std::vector<float> inf_tmax(ray_org_x.size(), 1e10f);
     traceShadowRays(ray_org_x, ray_org_y, ray_org_z,
                     ray_dir_x, ray_dir_y, ray_dir_z,
@@ -976,9 +993,9 @@ void BVHRayTracer::traceShadowRays(const std::vector<float>& ray_org_x,
 }
 
 size_t BVHRayTracer::kernelWorkGroupSize() const {
-    // The kernel's own limit can be far below the device's (the OpenCL CPU
-    // device reports 1 for this kernel); launching above it fails with
-    // CL_INVALID_WORK_GROUP_SIZE on every batch.
+    // At most 256, the device limit and the kernel limit. The kernel limit can
+    // be far below the device limit (an OpenCL CPU device reports 1 for this
+    // kernel), and a launch above it fails with CL_INVALID_WORK_GROUP_SIZE.
     size_t wg = std::min(context_->deviceInfo().max_work_group_size, size_t(256));
     size_t kwg = 0;
     if (shadow_kernel_ &&
@@ -990,6 +1007,7 @@ size_t BVHRayTracer::kernelWorkGroupSize() const {
 }
 
 namespace {
+/// Append the listed rays of one trace call to <dir>/rays.bin (see RayDump).
 void dumpRays(const std::vector<float>& ox, const std::vector<float>& oy, const std::vector<float>& oz,
               const std::vector<float>& dx, const std::vector<float>& dy, const std::vector<float>& dz,
               const std::vector<float>& tmin, const std::vector<float>& tmax,
@@ -1016,11 +1034,10 @@ void dumpRays(const std::vector<float>& ox, const std::vector<float>& oy, const 
 }  // namespace
 
 namespace {
-// Run f(begin, end) over [0, n) in contiguous chunks on up to
-// hardware_concurrency() threads. Each element is computed by the same
-// expression as the former serial loop, in this translation unit's pinned
-// floating-point mode (-fno-fast-math -ffp-contract=off), so the results are
-// bit-identical to the serial loop; only the wall time changes.
+/// Run f(begin, end) over [0, n) in contiguous chunks, one thread per 65,536
+/// elements (rounded up) and at most hardware_concurrency() threads. Each
+/// element is computed independently, and this file is compiled without
+/// fast-math or contraction, so results do not depend on the thread count.
 template <class F>
 void parallelChunks(size_t n, F&& f) {
     constexpr size_t kMinChunk = size_t(1) << 16;
@@ -1036,8 +1053,8 @@ void parallelChunks(size_t n, F&& f) {
     for (auto& th : pool) th.join();
 }
 
-// First index in [0, n) whose traversal reported a stack overflow (value > 1),
-// or n if none. Same answer as the former serial scan.
+/// Smallest index i in [0, n) with occ[i] > 1 (a traversal stack overflow),
+/// or n if there is none.
 size_t firstOverflow(const uint8_t* occ, size_t n) {
     size_t first = n;
     std::mutex mu;
@@ -1084,14 +1101,14 @@ void BVHRayTracer::traceShadowRaysEx(size_t num_rays,
                                      const int32_t* ray_skip_prim, const float* ray_dir_dot_n,
                                      const float* ray_h_eps, uint8_t* occluded_out) {
     if (!initialized_ || !mesh_uploaded_ || !bvh_uploaded_) {
-        // Formerly returned every ray OCCLUDED and let the run finish with a
-        // dark Sun. Fail instead; the caller decides (and says) what to do.
+        // Fail rather than return a made-up answer. The caller chooses the
+        // fallback and reports it.
         throw std::runtime_error("BVHRayTracer not ready (init=" + std::to_string(initialized_) +
                                  ", mesh=" + std::to_string(mesh_uploaded_) +
                                  ", bvh=" + std::to_string(bvh_uploaded_) + ")");
     }
     if (num_rays == 0) return;
-    // Test-only ray dump wants vectors; build them only when it is on.
+    // The test ray dump takes vectors, so they are built only when it is on
     auto dump = [&](bool host) {
         if (!rayDump().on) return;
         auto v = [num_rays](const auto* p) { return std::vector<std::decay_t<decltype(*p)>>(p, p + num_rays); };
@@ -1099,6 +1116,8 @@ void BVHRayTracer::traceShadowRaysEx(size_t num_rays,
                  v(ray_tmin), v(ray_tmax), v(ray_skip_prim), v(ray_dir_dot_n), v(ray_h_eps),
                  v(occluded_out), host);
     };
+    // Host reference path: the kernel text runs on hardware_concurrency()
+    // threads, ray r on thread r mod nth, with the device path's inverse directions
     if (host_kernel_) {
         const size_t nr = num_rays;
         std::fill(occluded_out, occluded_out + nr, uint8_t(0));
@@ -1144,15 +1163,15 @@ void BVHRayTracer::traceShadowRaysEx(size_t num_rays,
     }
     const auto ensure_end = std::chrono::high_resolution_clock::now();
 
-    // Compute inverse directions for slab intersection (same expression as
-    // the former serial loop, now chunked across threads; see parallelChunks).
+    // Inverse directions for the slab test, by the same expression as the
+    // host-kernel path above
     for (auto& v : inv_dir_scratch_) if (v.size() < num_rays) v.resize(num_rays);
     float* inv_dir_x = inv_dir_scratch_[0].data();
     float* inv_dir_y = inv_dir_scratch_[1].data();
     float* inv_dir_z = inv_dir_scratch_[2].data();
     parallelChunks(num_rays, [&](size_t b, size_t e) {
         for (size_t i = b; i < e; ++i) {
-            // Add small epsilon to avoid division by zero
+            // A component with |d| < 1e-8 is replaced by +-1e-8 (+1e-8 for zero)
             inv_dir_x[i] = 1.0f / (std::abs(ray_dir_x[i]) < 1e-8f ?
                                    (ray_dir_x[i] >= 0 ? 1e-8f : -1e-8f) : ray_dir_x[i]);
             inv_dir_y[i] = 1.0f / (std::abs(ray_dir_y[i]) < 1e-8f ?
@@ -1165,7 +1184,7 @@ void BVHRayTracer::traceShadowRaysEx(size_t num_rays,
     cl_command_queue queue = context_->queue();
     size_t buf_size_float = num_rays * sizeof(float);
 
-    // Use non-throwing error check macro
+    // Throwing error check: an OpenCL error ends the trace with std::runtime_error
     #define CL_CHECK_RETURN(call, msg) \
         do { \
             cl_int _err = (call); \
@@ -1197,7 +1216,7 @@ void BVHRayTracer::traceShadowRaysEx(size_t num_rays,
     CL_CHECK_RETURN(err, "clFinish after ray upload");
     auto upload_end = std::chrono::high_resolution_clock::now();
 
-    // Set kernel arguments
+    // Kernel arguments in the order of the shadow_ray_kernel signature
     int arg_idx = 0;
     CL_CHECK_RETURN(clSetKernelArg(shadow_kernel_, arg_idx++, sizeof(cl_mem), &buf_node_min_x_), "setarg node_min_x");
     CL_CHECK_RETURN(clSetKernelArg(shadow_kernel_, arg_idx++, sizeof(cl_mem), &buf_node_min_y_), "setarg node_min_y");
@@ -1237,7 +1256,8 @@ void BVHRayTracer::traceShadowRaysEx(size_t num_rays,
     int num_rays_int = static_cast<int>(num_rays);
     CL_CHECK_RETURN(clSetKernelArg(shadow_kernel_, arg_idx++, sizeof(int), &num_rays_int), "setarg num_rays");
 
-    // Launch kernel
+    // The global size is num_rays rounded up to a multiple of the work-group
+    // size. Work items with id >= num_rays return at once.
     auto kernel_start = std::chrono::high_resolution_clock::now();
 
     size_t global_size = ((num_rays + work_group_size_ - 1) / work_group_size_) * work_group_size_;
@@ -1248,7 +1268,7 @@ void BVHRayTracer::traceShadowRaysEx(size_t num_rays,
 
     auto kernel_end = std::chrono::high_resolution_clock::now();
 
-    // Read results
+    // Blocking read of the per-ray results
     CL_CHECK_RETURN(clEnqueueReadBuffer(queue, buf_occluded_, CL_TRUE, 0,
                                  num_rays * sizeof(uint8_t), occluded_out,
                                  0, nullptr, nullptr), "read occluded");

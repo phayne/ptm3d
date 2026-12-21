@@ -1,8 +1,13 @@
+/**
+ * @file cwbvh_builder.cpp
+ * @brief CWBVHBuilder on top of tinybvh::BVH8_CWBVH.
+ */
+
 #ifdef PTM_GPU_OPENCL
 
 #include "cwbvh_builder.h"
 
-// Single TU defining tinybvh implementations.
+// The one translation unit that compiles the tinybvh implementation
 #define TINYBVH_IMPLEMENTATION
 #include "tiny_bvh.h"
 
@@ -18,6 +23,7 @@
 namespace gpu {
 namespace opencl {
 
+/// tinybvh state and the packed input it builds from.
 class CWBVHBuilderImpl {
 public:
     tinybvh::BVH8_CWBVH bvh;
@@ -95,7 +101,7 @@ size_t CWBVHBuilder::nodesBytes() const noexcept {
 }
 
 size_t CWBVHBuilder::numNodes() const noexcept {
-    // 5 bvhvec4 blocks per node = 80 bytes.
+    // Five 16-byte blocks per node
     return static_cast<size_t>(impl_->bvh.usedBlocks) / 5;
 }
 
@@ -104,7 +110,8 @@ const float* CWBVHBuilder::trisData() const noexcept {
 }
 
 size_t CWBVHBuilder::trisBytes() const noexcept {
-    // Default tinybvh layout (no CWBVH_COMPRESSED_TRIS): 3 bvhvec4 = 48 B/tri.
+    // Default tinybvh layout (CWBVH_COMPRESSED_TRIS not defined): three
+    // 16-byte blocks per triangle
     return impl_->num_triangles * 48;
 }
 

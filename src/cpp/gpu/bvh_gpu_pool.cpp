@@ -1,3 +1,8 @@
+/**
+ * @file bvh_gpu_pool.cpp
+ * @brief BVHGPUPool: device setup, ray slicing and concurrent dispatch.
+ */
+
 #ifdef PTM_GPU_OPENCL
 
 #include "bvh_gpu_pool.h"
@@ -193,8 +198,8 @@ std::vector<size_t> BVHGPUPool::healthyIndices() const {
 
 namespace {
 
-// Static partitioning: split [0, n_rays) into k contiguous slices
-// of size floor(n/k) or ceil(n/k). Returns slice_starts of length k+1.
+/// Split [0, n_rays) into k contiguous slices, the first n_rays mod k of size
+/// ceil(n_rays/k) and the rest floor(n_rays/k). Returns the k + 1 boundaries.
 inline std::vector<size_t> sliceStarts(size_t n_rays, size_t k) {
     std::vector<size_t> starts(k + 1, 0);
     if (k == 0 || n_rays == 0) {
@@ -212,6 +217,9 @@ inline std::vector<size_t> sliceStarts(size_t n_rays, size_t k) {
     return starts;
 }
 
+/// Sleep until pause_ms [ms] have passed since last_finish, the end of the
+/// previous dispatch on this device. No wait before the first dispatch or
+/// when pause_ms <= 0.
 inline void honourPause(BVHGPUPool*, // unused, kept for symmetry
                         std::chrono::steady_clock::time_point& last_finish,
                         int pause_ms) {
@@ -285,24 +293,23 @@ void BVHGPUPool::traceShadowRaysEx(const std::vector<float>& ray_org_x,
 
     auto active = healthyIndices();
     if (active.empty()) {
-        // Formerly logged and returned every ray LIT. Fail instead.
+        // Fail rather than report every ray lit
         throw std::runtime_error("[BVH Pool] traceShadowRays: no healthy devices");
     }
 
     const auto starts = sliceStarts(n_rays, active.size());
 
-    // Each healthy device traces its own contiguous slice. A failed slice
-    // used to stay at 0 (lit) because the worker's result was discarded;
-    // now any failure is collected and rethrown after all slices finish.
+    // Each healthy device traces one contiguous slice. A slice failure is
+    // collected and rethrown after all slices finish, so no failed slice is
+    // reported lit.
     auto worker = [&, this](size_t slot_idx, size_t s, size_t e) -> std::string {
         auto& slot = *slots_[slot_idx];
         std::lock_guard<std::mutex> lk(slot.mtx);
         honourPause(this, slot.last_finish_, inter_batch_pause_ms_);
 
         // The device reads its sub-range of the caller's arrays in place and
-        // writes its results straight into occluded_out[s, e) (slices are
-        // disjoint). Formerly each of the 11 input arrays and the result were
-        // copied per slice: ~0.4 GB of memcpy per 10M-ray pass.
+        // writes occluded_out[s, e) directly. Slices are disjoint, so the
+        // output needs no lock.
         try {
             slot.tracer->traceShadowRaysEx(e - s,
                 ray_org_x.data() + s, ray_org_y.data() + s, ray_org_z.data() + s,
@@ -327,7 +334,7 @@ void BVHGPUPool::traceShadowRaysEx(const std::vector<float>& ray_org_x,
         for (size_t k = 0; k < active.size(); ++k) {
             const size_t s = starts[k];
             const size_t e = starts[k + 1];
-            if (s == e) continue;  // empty slice (rare; e.g. n_rays < k)
+            if (s == e) continue;  // empty slice when n_rays < number of devices
             futures.emplace_back(std::async(std::launch::async, worker, active[k], s, e));
         }
         for (auto& f : futures) {
@@ -352,8 +359,7 @@ void BVHGPUPool::traceShadowRays(const std::vector<std::array<double, 3>>& origi
         return;
     }
 
-    // Convert AoS double → SoA float once for the whole batch; the per-device
-    // sub-slices reuse the converted floats inside the SoA traceShadowRays path.
+    // Round to structure-of-arrays float32 once for the whole batch
     std::vector<float> ox(n), oy(n), oz(n), dx(n), dy(n), dz(n);
     for (size_t i = 0; i < n; ++i) {
         ox[i] = static_cast<float>(origins[i][0]);

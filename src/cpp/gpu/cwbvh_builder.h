@@ -2,24 +2,27 @@
 
 /**
  * @file cwbvh_builder.h
- * @brief Thin wrapper around tinybvh::BVH8_CWBVH for the PTM3D BVH ray tracer.
+ * @brief Wrapper around the tinybvh builder of the compressed wide BVH8 (CWBVH).
  *
- * Produces a Ylitie 2017 compressed wide BVH8 (80-byte nodes + 48-byte
- * triangles) ready to upload to GPU. We use only the CPU-side builder;
- * the OpenCL traversal kernel is custom (see cwbvh_kernels.cl).
+ * Builds the compressed 8-wide BVH of Ylitie, Karras and Laine (2017) on the
+ * CPU with tinybvh: 80-byte nodes and 48-byte triangles. No source in the
+ * repository calls this class and no CWBVH traversal kernel exists.
+ * BVHRayTracer traverses the binary BVH of BVHBuilder. The CMake option
+ * PTM_BVH_LAYOUT defines PTM_BVH_CWBVH, PTM_BVH_GPU or PTM_BVH_LEGACY, but no
+ * source reads these macros.
  *
- * Layout of `nodesData()` (per node, 80 bytes = 5×16):
- *   node[0]: parent AABB origin (3× fp32) + (ex, ey, ez, imask) packed in .w
- *   node[1]: child_base_idx (uint32 in .x) + tri_base_idx (uint32 in .y)
- *            + 8 child meta bytes packed across .z and .w
- *   node[2..4]: 48 bytes = 6 × 8-byte slots, one per (qlox, qloy, qloz,
- *               qhix, qhiy, qhiz). Slot i holds child i's quantized
- *               byte for that axis-min/max.
+ * Layout of nodesData(), five 16-byte blocks per node:
+ * block 0 holds the node box origin (three float32) and, in .w, the bytes
+ * ex, ey, ez (power-of-two quantization exponents) and imask (bit i set if
+ * child i is an internal node). Block 1 holds the child base index (uint32
+ * in .x, in nodes), the triangle base index (uint32 in .y, in 16-byte
+ * blocks) and one meta byte per child in .z and .w. Blocks 2 to 4 hold six
+ * 8-byte rows (qlox, qloy, qloz, qhix, qhiy, qhiz), byte i of each row being
+ * the quantized bound of child i.
  *
- * Layout of `trisData()` (default tinybvh layout, 48 bytes = 3×16 per tri):
- *   tri[0] = v2 - v0  (Möller-Trumbore e2)
- *   tri[1] = v1 - v0  (Möller-Trumbore e1)
- *   tri[2] = v0 in .xyz, original triangle index in .w (uint32 as float bits)
+ * Layout of trisData(), the default tinybvh layout of three 16-byte blocks per
+ * triangle: v2 - v0, then v1 - v0, then v0 with the original triangle index
+ * in .w (uint32 bits stored in a float).
  */
 
 #ifdef PTM_GPU_OPENCL
@@ -35,6 +38,7 @@ namespace opencl {
 
 class CWBVHBuilderImpl;  // pimpl: keeps tinybvh out of the public header
 
+/// Builds, holds and caches one CWBVH (see the file description for layouts).
 class CWBVHBuilder {
 public:
     CWBVHBuilder();
@@ -43,30 +47,31 @@ public:
     CWBVHBuilder(const CWBVHBuilder&) = delete;
     CWBVHBuilder& operator=(const CWBVHBuilder&) = delete;
 
-    /// Build from float vertices + uint32 triangle indices.
-    /// The caller's arrays remain unchanged; tinybvh copies what it needs.
-    /// Returns true on success.
+    /// Build from float32 vertices and uint32 triangle indices. The input is
+    /// copied. Returns false for empty input or a failed or empty build.
     bool build(const std::vector<std::array<float, 3>>& vertices,
                const std::vector<std::array<uint32_t, 3>>& indices);
 
-    /// Build from double vertices + signed-int indices (convenience overload
-    /// matching the legacy BVHBuilder API).
+    /// Build from float64 vertices and int indices, rounded to float32 and
+    /// uint32 (the input types of BVHBuilder::build).
     bool build(const std::vector<std::array<double, 3>>& vertices,
                const std::vector<std::array<int, 3>>& indices);
 
-    /// Pointer to the packed CWBVH nodes (80 B/node, layout above).
+    /// Packed nodes, 80 bytes per node (layout above).
     const float* nodesData() const noexcept;
     size_t       nodesBytes() const noexcept;
     size_t       numNodes() const noexcept;  // = nodesBytes() / 80
 
-    /// Pointer to the packed triangle data (48 B/tri, layout above).
+    /// Packed triangles, 48 bytes per triangle (layout above).
     const float* trisData() const noexcept;
     size_t       trisBytes() const noexcept;
     size_t       numTriangles() const noexcept;
 
-    /// Disk cache via tinybvh's BVH8_CWBVH::Save/Load. The cache file is
-    /// versioned by tinybvh; mismatched versions or expectedTris cause
-    /// load() to return false (rebuild from scratch).
+    /// Cache file through tinybvh BVH8_CWBVH::Save and Load. load() returns
+    /// false if the file is missing, comes from another tinybvh version or
+    /// layout, or holds another triangle count.
+    /// @note The file is checked against the triangle count only, not the
+    /// geometry, so a different mesh with the same count is accepted.
     bool save(const std::string& filename) const;
     bool load(const std::string& filename, size_t expected_triangles);
 
