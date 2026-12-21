@@ -1,24 +1,13 @@
-"""The run-directory readers that had no shared implementation anywhere.
+"""Readers for the files in a PTM3D run directory.
 
-``ptm.results`` already carries the two readers that were forked most widely --
-``read_binary_data`` (the per-face ``.bin``) and ``read_ply_mesh_minimal``
-(``mesh.ply``). The functions here are the rest of what a run directory
-contains, each of which was being re-derived at every call site:
+The per-facet statistics files and ``mesh.ply`` are read by
+:mod:`ptm.results`. This module reads the remaining products: the output
+times, body positions, per-step frames, subsurface temperature profiles and
+albedo maps. It also selects facets by location, determines the length unit
+of a mesh, and bins per-step fields by local solar time.
 
-============================  =========================================
-:func:`read_time_steps`       ``time_steps.txt``, with the J2000-ET rebase
-:func:`read_body_positions`   ``body_positions.csv``
-:func:`subsolar_latlon`       body-fixed sub-solar point from the sun vector
-:func:`read_albedo_map`       the *other* binary format (size_t + float64)
-:func:`find_nearest_face`     nearest face to a lat/lon
-:func:`infer_mesh_length_unit`  meters or kilometers, by the engine's own rule
-:func:`local_solar_time_bins`   noon-referenced binning of a per-step field
-:func:`sorted_frame_files`    per-step frames in NUMERIC index order
-:func:`frame_path`            the file holding frame k, either naming
-============================  =========================================
-
-Nothing here computes physics. These read files, convert units and select
-indices; the temperatures and fluxes were computed by ``ptm_thermal_sim``.
+These functions read files, convert units and select indices. All
+temperatures and fluxes are computed by ``ptm_thermal_sim``.
 """
 
 from __future__ import annotations
@@ -55,40 +44,75 @@ __all__ = [
 
 # --- per-step frame names ----------------------------------------------------
 #
-# A per-step product is <run>/<field>/<field>_<index>.bin. Engines before
-# the frame-name fix zero-padded <index> to FOUR digits -- a minimum, so frame
-# 10000 was "10000" -- and an alphabetical sort of a run with more than 10,000
-# frames came out 0000 ... 1000, 10000, 10001, ..., 1001. That scrambled a
-# Justitia TWG Case 4 reduction. Current engines pad to
-# max(6, digits(n_frames - 1)). Readers must not rely on either width: sort by
-# the parsed integer, always. These helpers are the one implementation.
+# A per-step product is <run>/<field>/<field>_<index>.bin. The index is
+# zero-padded to max(6, digits(n_frames - 1)). Older versions padded to at
+# least four digits, which does not sort as text beyond 10,000 frames, so
+# frames are always ordered by the parsed integer.
 
-#: Minimum index width current engines write (fileio/frame_naming.h).
+#: Minimum index width written by the engine (fileio/frame_naming.h).
 FRAME_INDEX_MIN_WIDTH = 6
 
 _FRAME_TAIL = re.compile(r"_(\d+)\.bin$")
 
 
 def frame_index_width(n_frames):
-    """Digits a current engine pads to for a run exporting ``n_frames``."""
+    """Number of digits in the frame index for a run with ``n_frames`` frames.
+
+    Parameters
+    ----------
+    n_frames : int
+        Number of per-step frames in the run.
+
+    Returns
+    -------
+    int
+        ``max(6, digits(n_frames - 1))``.
+    """
     last = max(int(n_frames) - 1, 0)
     return max(FRAME_INDEX_MIN_WIDTH, len(str(last)))
 
 
 def frame_index(path):
-    """Integer frame index of ``.../<field>_<index>.bin``, or None."""
+    """Frame index parsed from a file name of the form ``<field>_<index>.bin``.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        Frame file.
+
+    Returns
+    -------
+    int or None
+        The index, or None if the name does not match.
+    """
     m = _FRAME_TAIL.search(str(path))
     return int(m.group(1)) if m else None
 
 
 def sorted_frame_files(directory, field=None):
-    """Per-step frame files in ``directory``, sorted by NUMERIC index.
+    """Per-step frame files in a directory, in order of frame index.
 
-    ``field`` defaults to the directory's own name (``temperature/`` holds
-    ``temperature_*.bin``). Only names of the exact form
-    ``<field>_<digits>.bin`` are returned, so ``temperature_z0p05m_max.bin``
-    style companions are never mistaken for frames. Works on both naming
-    generations and on a directory that mixes them.
+    Only names of the exact form ``<field>_<digits>.bin`` are returned, so
+    summary files such as ``temperature_z0p05m_max.bin`` are excluded. Either
+    index width is accepted, including a mixture of both.
+
+    Parameters
+    ----------
+    directory : str or pathlib.Path
+        Directory of frames, e.g. ``<run>/temperature``.
+    field : str, optional
+        Field name in the file names. Defaults to the directory name.
+
+    Returns
+    -------
+    list of pathlib.Path
+        Frame files sorted by index.
+
+    Raises
+    ------
+    ValueError
+        If one index appears under two widths, which means the directory
+        holds frames from two runs.
     """
     directory = Path(directory)
     field = directory.name if field is None else field
@@ -109,12 +133,28 @@ def sorted_frame_files(directory, field=None):
 
 
 def frame_path(directory, field, index, n_frames=0):
-    """The existing file holding frame ``index``, under either naming.
+    """Path of the file holding one frame.
 
-    Tries the current rule's widths first, then the legacy four-digit name.
-    When no file exists, returns the path a current engine WOULD write
-    (width from ``n_frames``), so a caller's "not found" message names a real
-    candidate.
+    Widths of six digits and more are tried first, then the older four-digit
+    width.
+
+    Parameters
+    ----------
+    directory : str or pathlib.Path
+        Directory of frames.
+    field : str
+        Field name in the file names.
+    index : int
+        Frame index.
+    n_frames : int, optional
+        Number of frames in the run, used only to name the expected file when
+        none exists.
+
+    Returns
+    -------
+    pathlib.Path
+        The existing file, or, if there is none, the name the engine would
+        write.
     """
     directory = Path(directory)
     index = int(index)
@@ -132,19 +172,33 @@ def frame_path(directory, field, index, n_frames=0):
 
 # --- time_steps.txt ---------------------------------------------------------
 
-#: ``et`` seconds past J2000 (SPICE ET, what the file stores); ``elapsed_s``
-#: seconds since the first output step; ``utc`` the file's own UTC labels.
+#: Output times: ``et`` is ephemeris time in seconds past J2000, as stored in
+#: the file, ``elapsed_s`` is seconds since the first output step, and ``utc``
+#: holds the file's UTC labels.
 TimeAxis = namedtuple("TimeAxis", "et elapsed_s utc")
 
 
 def read_time_steps(path):
-    """Read ``time_steps.txt`` into a :class:`TimeAxis`.
+    """Read the output times from ``time_steps.txt``.
 
-    Column 1 is **seconds past the J2000 epoch** (SPICE ET). Files written
-    before release/r1-engine carry a header comment calling it "Time elapsed
-    from start (seconds)"; that label was wrong, the numbers were always ET.
-    ``elapsed_s`` is the rebased column, so a caller that wants elapsed time
-    never has to know.
+    The first column is ephemeris time in seconds past J2000. Some older files
+    label it "Time elapsed from start (seconds)", but the values are
+    ephemeris time regardless.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        The ``time_steps.txt`` file of a run.
+
+    Returns
+    -------
+    TimeAxis
+        Ephemeris time [s], time since the first output [s] and UTC labels.
+
+    Raises
+    ------
+    ValueError
+        If the file has no data rows.
     """
     path = Path(path)
     et, utc = [], []
@@ -163,53 +217,55 @@ def read_time_steps(path):
 
 # --- locations/<name>_depths.csv ---------------------------------------------
 
-#: ``location`` the name in the file's header comment; ``utc`` the time labels;
-#: ``depths_m`` the depth of each column in meters; ``temperature`` the
-#: ``(n_times, n_depths)`` block in kelvin; ``n_equilibration`` how many leading
-#: rows were dropped as equilibration (0 from the raw reader --
-#: :meth:`ptm.results.Results.depth_series` is what fills it in);
-#: ``integration`` the engine's ``# Integration:`` provenance line, or ``None``
-#: for a file written before 2026-09-07 that carries no such line. ``None``
-#: means UNKNOWN, not "mesh column" -- a pre-2026-09-07 file is a standalone
-#: 1-D re-integration of the site and may disagree with
-#: ``statistics/temperature_*.bin`` at the same face.
+#: Subsurface temperature series of one location. ``temperature`` has shape
+#: ``(n_times, n_depths)`` [K] and ``depths_m`` gives the depth of each column
+#: [m]. ``n_equilibration`` counts leading rows removed as equilibration, which
+#: is always 0 from :func:`read_depth_series` and is set by
+#: :meth:`ptm.results.Results.depth_series`. ``integration`` is the file's
+#: ``# Integration:`` line, or None if it has none.
 DepthSeries = namedtuple(
     "DepthSeries",
     "location utc depths_m temperature n_equilibration integration")
 
 
 def read_depth_series(path):
-    """Read a subsurface temperature profile written by ``output.depths_file``.
+    """Read a subsurface temperature series from ``locations/<name>_depths.csv``.
 
-    A run configured with ``output.locations_file`` and ``output.depths_file``
-    writes ``locations/<name>_depths.csv``: a ``# Location: <name>`` comment,
-    then a header ``time,T(z=0.000 m),T(z=0.025 m),...``, then one row per
-    step. The depths are recoverable only by parsing the *column headings*,
-    which is why the thermal-inertia fitting example -- the one consumer of
-    this product in the tree -- reads it through here rather than parsing the
-    file for itself.
+    The file is written when a run sets ``output.locations_file`` and
+    ``output.depths_file``. It has a ``# Location: <name>`` comment, a header
+    ``time,T(z=0.000 m),T(z=0.025 m),...`` and one row per time step. The
+    depths are read from the column headings.
 
-    Since 2026-09-07 the file also carries a ``# Integration:`` line naming
-    which integration produced it -- the mesh solver's own recorded column, or
-    a standalone 1-D re-solve of the site -- returned as ``integration``. It is
-    ``None`` for an older file, and ``None`` means *unknown*: every
-    pre-2026-09-07 depth CSV is a standalone re-integration and need not agree
-    with ``statistics/temperature_*.bin`` at the same mesh face.
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        The depth-series CSV file.
 
-    Two further properties of this file are not shared by any other output
-    product, and both are silent:
+    Returns
+    -------
+    DepthSeries
+        Location name, time labels, depths [m] and temperatures [K].
 
-    * **It covers the equilibration period as well as the output window**,
-      where ``statistics/`` and the per-step binaries cover the output window
-      only. Measured on ``quickstart_europa_diurnal`` with
-      ``equilibration_orbits: 20``: 4,032 rows against 192 in
-      ``time_steps.txt``, the last 192 of which match it exactly.
-      :meth:`ptm.results.Results.depth_series` trims to the output window by
-      matching those labels; this function returns the file as written.
-    * **The depths are printed to three decimals**, so two requested depths
-      closer than a millimeter become the same heading. That is data loss in
-      the file, not in the parse, and it is reported here rather than passed
-      on quietly.
+    Raises
+    ------
+    ValueError
+        If the file has no data rows, or a heading has no readable depth, or
+        the number of columns does not match the headings.
+
+    Notes
+    -----
+    The ``# Integration:`` line states whether the temperatures are the mesh
+    solver's own column at that facet or a separate one-dimensional solution
+    for the site. Files without the line are separate solutions and need not
+    agree with ``statistics/temperature_*.bin`` at the same facet. For them
+    ``integration`` is None.
+
+    Unlike the other products, this file includes the equilibration period
+    as well as the output window. :meth:`ptm.results.Results.depth_series`
+    trims it to the output window, while this function returns every row.
+
+    Depths are printed to three decimals, so requested depths closer than
+    1 mm share one heading. A warning is issued when headings do not increase.
     """
     path = Path(path)
     location = path.stem
@@ -271,13 +327,26 @@ def read_depth_series(path):
 # --- body_positions.csv -----------------------------------------------------
 
 def read_body_positions(path):
-    """Read ``body_positions.csv`` into a structured array.
+    """Read the Sun and primary positions from ``body_positions.csv``.
 
-    The engine writes one row per output step: a UTC ``time`` label, then the
-    Sun and primary position vectors in kilometers, **in the body-fixed frame**
-    -- which is why :func:`subsolar_latlon` is a coordinate conversion rather
-    than an inference. Columns are taken from the header, so a run that gains a
-    column keeps working.
+    The file has one row per output step: a UTC ``time`` label, then the
+    position vectors of the Sun and of the primary (for a satellite) in the
+    body-fixed frame [km]. Column names are taken from the header.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        The ``body_positions.csv`` file of a run.
+
+    Returns
+    -------
+    numpy.ndarray
+        Structured array with a ``time`` field and one float field per column.
+
+    Raises
+    ------
+    ValueError
+        If the file has no data rows.
     """
     path = Path(path)
     with open(path, newline="") as handle:
@@ -295,20 +364,28 @@ def read_body_positions(path):
 
 
 def subsolar_latlon(positions, step=0):
-    """Body-fixed sub-solar latitude and longitude (degrees) at ``step``.
+    """Sub-solar latitude and longitude at one output step.
 
-    ``positions`` is what :func:`read_body_positions` returned. The Sun vector
-    is already in the body-fixed frame, so this is ``asin``/``atan2`` on a
-    recorded vector and nothing more -- no illumination is examined and no
-    physical direction is inferred.
+    The Sun vector in ``body_positions.csv`` is already in the body-fixed
+    frame, so the sub-solar point is its direction in latitude and longitude.
 
-    Cross-checked against the flux-weighted estimate the tutorial notebooks
-    use (the ``direct_solar``-weighted mean of the face directions) on
-    ``quickstart_moon_diurnal``: the two agree to better than 0.01 degrees at
-    steps 0, 60, 120 and 180, against a 5.7-degree mesh face pitch.
+    Parameters
+    ----------
+    positions : numpy.ndarray
+        Array returned by :func:`read_body_positions`.
+    step : int, optional
+        Output step.
 
-    Longitude is returned on [-180, 180], the same convention ``mesh.ply``
-    uses for its per-face longitudes.
+    Returns
+    -------
+    lat, lon : float
+        Sub-solar latitude and longitude [deg], longitude in [-180, 180] as in
+        ``mesh.ply``.
+
+    Raises
+    ------
+    ValueError
+        If the Sun vector at this step has zero length or contains NaN.
     """
     row = positions[int(step)]
     vec = np.array([row["sun_x"], row["sun_y"], row["sun_z"]], dtype=np.float64)
@@ -320,20 +397,32 @@ def subsolar_latlon(positions, step=0):
             float(np.degrees(np.arctan2(vec[1], vec[0]))))
 
 
-# --- the other binary format ------------------------------------------------
+# --- albedo maps ------------------------------------------------------------
 
 def read_albedo_map(path, expected_count=None):
-    """Read a per-face albedo map: ``size_t`` count (8 bytes) + ``n`` float64.
+    """Read a per-facet albedo map.
 
-    This is **not** the ``statistics/*.bin`` layout. Those are an ``int32``
-    count and float32 values; the albedo maps that
-    ``src/cpp/tools/albedo_map_generator.cpp`` writes (:826, :835) use an
-    8-byte count and float64. The difference is documented in no file under
-    ``docs/``, which is why a reader that assumes the statistics layout reads
-    an albedo map as garbage rather than failing.
+    The format is an 8-byte unsigned facet count followed by one float64 per
+    facet, as written by ``albedo_map_generator``. It differs from the
+    ``statistics/*.bin`` files, which hold an int32 count and float32 values.
 
-    Raises on a truncated file, and on a face-count mismatch when
-    ``expected_count`` is given, instead of returning a short array.
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        Albedo map file.
+    expected_count : int, optional
+        Number of facets in the mesh, checked if given.
+
+    Returns
+    -------
+    numpy.ndarray
+        Albedo of each facet.
+
+    Raises
+    ------
+    ValueError
+        If the file length does not match its count, or the count does not
+        match ``expected_count``.
     """
     path = Path(path)
     raw = path.read_bytes()
@@ -356,16 +445,25 @@ def read_albedo_map(path, expected_count=None):
 # --- face selection ---------------------------------------------------------
 
 def find_nearest_face(target_lat, target_lon, latitudes, longitudes):
-    """Index of the face nearest ``(target_lat, target_lon)``, and how far.
+    """Facet nearest to a given latitude and longitude.
 
-    Lifted from ``src/python/extract_timeseries.py:196``, which is the one
-    implementation of this in the tree and was reached by three importers (in
-    ``scripts/jwst/``, since removed), because it sits under a 170-line argparse ``main``.
+    Distances are great-circle angles from the haversine formula, which is
+    unchanged by a 360-degree shift in longitude, so either longitude
+    convention may be used for the target and the facets.
 
-    Returns ``(index, separation_degrees)``. The great-circle form is
-    insensitive to the longitude convention -- ``sin^2(dlon/2)`` is unchanged
-    by a 360-degree shift -- so a mesh on [-180, 180] and a target on
-    [0, 360) compare correctly.
+    Parameters
+    ----------
+    target_lat, target_lon : float
+        Location [deg].
+    latitudes, longitudes : array_like
+        Facet center latitudes and longitudes [deg].
+
+    Returns
+    -------
+    index : int
+        Index of the nearest facet.
+    separation : float
+        Angular distance to it [deg].
     """
     target_lon = target_lon % 360.0
 
@@ -387,57 +485,73 @@ def find_nearest_face(target_lat, target_lon, latitudes, longitudes):
 # --- mesh length unit -------------------------------------------------------
 
 class MeshUnitError(ValueError):
-    """The mesh's length unit cannot be determined safely.
+    """The length unit of a mesh cannot be determined.
 
-    Raised in exactly the cases where ``ptm_thermal_sim`` prints
-    ``FATAL [mesh-units]`` and refuses to run.
+    Raised in the same cases in which ``ptm_thermal_sim`` stops with
+    ``FATAL [mesh-units]``.
     """
 
 
-#: ``unit`` is 'm' or 'km'; ``corroborated`` is True when a body radius agrees
-#: with the magnitude heuristic, False when the magnitude alone decided it.
-#: ``body`` is the closest-fitting known radius under the chosen unit -- it
-#: corroborates the UNIT and is not an identification of the body.
+#: Result of :func:`infer_mesh_length_unit`. ``unit`` is 'm' or 'km'.
+#: ``median``, ``lo`` and ``hi`` are the median, minimum and maximum distance of
+#: facet centers from the origin. ``corroborated`` is True if a body radius
+#: agrees with the unit, and ``body`` names the best-fitting known body, which
+#: confirms the unit but does not identify the body.
 MeshUnitReport = namedtuple("MeshUnitReport", "unit median lo hi corroborated body")
 
-#: Equatorial radii in kilometers, used only to corroborate the unit.
+#: Equatorial radii [km], used only to confirm the unit
 _BODY_RADII_KM = {
     "Europa": 1560.8, "Moon": 1737.4, "Mercury": 2439.7, "Mars": 3389.5,
     "Enceladus": 252.1, "Titan": 2574.73, "Ceres": 473.0,
 }
 
-# The constants below are the engine's, from inspectMeshLengthUnit()
-# (src/cpp/main/ptm_thermal_sim.cpp:8195-8215). They are copied deliberately:
-# the point of this function is to reach the SAME verdict the run reached, not
-# a better one. A cleverer rule here would make Results disagree with the
-# engine about the mesh it is reading.
+# Thresholds of inspectMeshLengthUnit() in ptm_thermal_sim.cpp. They must stay
+# equal to the engine's so that this function reaches the same decision the
+# run did.
 _DISCRIMINATOR = 10000.0
 _AMBIGUOUS_FACTOR = 50.0
 _RADIUS_TOL_LO, _RADIUS_TOL_HI = 0.5, 2.0
 
 
 def infer_mesh_length_unit(face_centers, vertices=None, body_radius_km=None):
-    """Decide whether a mesh is in meters or kilometers, as the engine does.
+    """Determine whether a mesh is in meters or kilometers, as the engine does.
 
-    ``mesh.ply`` records no length unit. The same file is meters for a
-    topographic run and kilometers for a plain icosphere -- on the same body,
-    with the same header. Every consumer in the tree re-derives the unit from
-    ``|face_center| > 10000``, and getting it backwards is a 1000x error in
-    every length (that was Jupiter's shadow shrank 1000x and every
-    Europa eclipse vanished).
+    ``mesh.ply`` does not record its length unit: topographic meshes are in
+    meters and global icosphere meshes in kilometers. A mesh is taken to be in
+    meters if the median distance of its facet centers from the origin
+    exceeds 10,000. The unit is confirmed when a body radius matches that
+    distance to within a factor of two under one unit and not the other.
+    The rules and thresholds are those of ``inspectMeshLengthUnit`` in
+    ``ptm_thermal_sim``.
 
-    This is a port of ``inspectMeshLengthUnit`` in
-    ``src/cpp/main/ptm_thermal_sim.cpp:8206``, including its four refusals:
-    face centers inconsistent with the vertices, a mesh straddling the
-    discriminator, a body radius that contradicts the heuristic, and a median
-    inside the ambiguous band with nothing to corroborate it. Those raise
-    :class:`MeshUnitError`; a verdict reached on magnitude alone warns.
+    Parameters
+    ----------
+    face_centers : array_like, shape (n, 3)
+        Facet center coordinates.
+    vertices : array_like, shape (m, 3), optional
+        Vertex coordinates, checked for consistency with the facet centers.
+    body_radius_km : float, optional
+        Radius of the body [km]. If omitted, the radii of the built-in bodies
+        are tried.
 
-    ``body_radius_km`` is the run's body radius when the caller knows it. The
-    run directory does not record the body, so when it is omitted the known
-    radii above are tried instead: a unit is corroborated when some known body
-    is within a factor of two of the median under that interpretation, and
-    only that interpretation.
+    Returns
+    -------
+    MeshUnitReport
+        The unit and the evidence for it.
+
+    Raises
+    ------
+    MeshUnitError
+        If facet centers and vertices differ in scale, if the facet centers
+        lie on both sides of 10,000, if a body radius contradicts the
+        magnitude test, or if the median lies within a factor of 50 of 10,000
+        and no radius confirms either unit.
+
+    Warns
+    -----
+    UserWarning
+        If no body radius confirms the unit, as for small bodies. Pass
+        ``body_radius_km`` to confirm it.
     """
     centers = np.asarray(face_centers, dtype=np.float64)
     if centers.size == 0:
@@ -448,9 +562,8 @@ def infer_mesh_length_unit(face_centers, vertices=None, body_radius_km=None):
     lo, hi = float(mag.min()), float(mag.max())
     meters = median > _DISCRIMINATOR
 
-    # 0. Face centers are vertex averages, so their magnitudes cannot
-    #    legitimately differ by a unit scale. When they do, something rescaled
-    #    one array and not the other (mesh.scale_factor).
+    # Facet centers are vertex averages, so the two cannot differ in scale
+    # unless one array was rescaled without the other
     if vertices is not None and len(vertices) and median > 0:
         vmedian = float(np.median(np.linalg.norm(
             np.asarray(vertices, dtype=np.float64), axis=1)))
@@ -463,27 +576,24 @@ def infer_mesh_length_unit(face_centers, vertices=None, body_radius_km=None):
                     f"{ratio:g}). Face centers are vertex averages, so these "
                     f"cannot legitimately differ.")
 
-    # 1. Straddling the discriminator: different call sites would classify the
-    #    same mesh differently.
+    # Facet centers on both sides of the threshold give no single answer
     if lo <= _DISCRIMINATOR < hi:
         raise MeshUnitError(
             f"mesh face centers straddle the {_DISCRIMINATOR:g} unit "
             f"discriminator (min {lo:g}, max {hi:g}); consumers classify the "
             f"whole mesh from one face and would disagree about this one")
 
-    # 2/3. Corroborate against a body radius.
+    # Confirm the unit against a body radius
     if body_radius_km is not None and body_radius_km > 0:
         candidates = {"body": float(body_radius_km)}
     else:
         candidates = dict(_BODY_RADII_KM)
 
     def _match(scale):
-        """The best-fitting candidate radius under this interpretation, if any.
+        """Name of the body whose radius best matches the median at this scale.
 
-        Best-fitting, not first-fitting: the tolerance is a factor of two, so
-        several bodies accept the same mesh and dict order would otherwise
-        decide which one gets named. A Moon mesh reported as 'consistent with
-        Europa' is technically true and reads as a mistake.
+        Several bodies can lie within the factor-of-two tolerance, so the
+        closest in log ratio is chosen. Returns None if none matches.
         """
         best, best_error = None, None
         for name, radius in candidates.items():
@@ -497,7 +607,7 @@ def infer_mesh_length_unit(face_centers, vertices=None, body_radius_km=None):
     km_body = _match(1.0)
     m_body = _match(1000.0)
     if km_body is not None and m_body is not None:
-        km_body = m_body = None          # both fit: corroborates nothing
+        km_body = m_body = None          # a match under both units confirms neither
     says_km, says_m = km_body is not None, m_body is not None
 
     if (says_km or says_m) and (says_m != meters):
@@ -522,10 +632,8 @@ def infer_mesh_length_unit(face_centers, vertices=None, body_radius_km=None):
 
     unit = "m" if meters else "km"
     if not (says_km or says_m):
-        # This fires on every small body -- no asteroid is in the known-radii
-        # table, and cannot be -- so the message has to say what silences it,
-        # or a Bennu or Chimaera user sees a warning with no stated action on
-        # every single call.
+        # Expected for every small body, since none is in the table of radii.
+        # The message says how to confirm the unit.
         warnings.warn(
             f"mesh length unit inferred as {unit.upper()} from magnitude alone "
             f"(median |face_center| = {median:g}); no known body radius "
@@ -542,21 +650,33 @@ def infer_mesh_length_unit(face_centers, vertices=None, body_radius_km=None):
 # --- local solar time -------------------------------------------------------
 
 def local_solar_time_bins(values, noon_reference, n_bins=48):
-    """Bin a per-step, per-face field by local solar time.
+    """Bin a per-step, per-facet field by local solar time.
 
-    ``values`` and ``noon_reference`` are both ``(n_steps, n_faces)``. Each
-    face's local noon is the step at which ``noon_reference`` peaks for that
-    face -- in practice ``direct_solar`` -- and every sample is placed on a
-    24-hour local-solar-time axis relative to it. One rotation of output is
-    assumed to span the ``n_steps`` given, so the caller selects the steps.
+    Local noon for each facet is the step at which ``noon_reference`` (in
+    practice ``direct_solar``) is largest. Each sample is then placed on a
+    24-hour local time axis, assuming the steps given span exactly one solar
+    day.
 
-    Returns ``(centers, mean, p25, p75)``, each of length ``n_bins``. Bins with
-    no samples are NaN rather than an error, so a partial rotation still plots.
+    Parameters
+    ----------
+    values : array_like, shape (n_steps, n_faces)
+        Field to bin, e.g. surface temperature.
+    noon_reference : array_like, shape (n_steps, n_faces)
+        Field whose maximum marks local noon.
+    n_bins : int, optional
+        Number of local time bins.
 
-    This is the reduction the asteroid notebooks carry verbatim in two copies.
-    Those notebooks pass the *second* of two output rotations, on the grounds
-    that it is the settled one; that choice is the caller's, not this
-    function's, so nothing here slices the array.
+    Returns
+    -------
+    centers : numpy.ndarray
+        Bin centers [h].
+    mean, p25, p75 : numpy.ndarray
+        Mean and 25th and 75th percentiles in each bin, NaN for empty bins.
+
+    Raises
+    ------
+    ValueError
+        If the arrays differ in shape or have fewer than two steps.
     """
     values = np.asarray(values, dtype=np.float64)
     noon_reference = np.asarray(noon_reference, dtype=np.float64)
@@ -576,9 +696,7 @@ def local_solar_time_bins(values, noon_reference, n_bins=48):
     idx = np.clip(np.digitize(lst_flat, edges) - 1, 0, n_bins - 1)
     centers = 0.5 * (edges[:-1] + edges[1:])
 
-    # Group by sorting once, rather than testing `idx == b` for every bin: on a
-    # 140k-face patch over 240 steps that is 34M samples, and the masked form
-    # walks all of them once per bin.
+    # Sort once by bin rather than masking the full array for every bin
     order = np.argsort(idx, kind="stable")
     bounds = np.searchsorted(idx[order], np.arange(n_bins + 1))
     sorted_values = val_flat[order]

@@ -1,23 +1,36 @@
+/**
+ * @file thermal_model.h
+ * @brief One-dimensional subsurface heat conduction for each mesh facet.
+ *
+ * Each facet carries a column of layers that obeys the heat equation
+ * rho cp dT/dt = d/dz (k dT/dz), with temperature-dependent conductivity
+ * and heat capacity (Hayne et al., 2017, Appendix A). The column is advanced
+ * by Crank-Nicolson on a nonuniform grid. The surface temperature follows from
+ * the radiative balance at z = 0 and the bottom boundary carries the interior
+ * heat flow. This header defines the scalar column (Profile, Model), the
+ * eight-facet SIMD batch (ThermalBatchSoA) and the surface-balance solver
+ * shared by both.
+ */
 #ifndef THERMAL_MODEL_H
 #define THERMAL_MODEL_H
 
 #include <vector>
 #include <cmath>
 #include <cstdint>
-#include <limits>    // std::numeric_limits, for the surface-BC ulp floor
-#include "../constants/stefan_boltzmann.h"  // ptm::kStefanBoltzmann
+#include <limits>
+#include "../constants/stefan_boltzmann.h"
 #include <string>
 #include <memory>
-#include <iostream>  // Add this for std::cout
-#include <chrono>    // for ProgressBar elapsed/ETA
-#include <sstream>   // for ProgressBar duration formatting
-#include <iomanip>   // for ProgressBar duration formatting
+#include <iostream>
+#include <chrono>
+#include <sstream>
+#include <iomanip>
 #include "eigen_config.h"
-#include <map>       // Add this for std::map
-#include "planetary_properties.h"  // Add this include
-#include "conductivity_model.h"    // Selectable k(T,rho) laws (Hayne 2017 / Martinez 2021)
-#include "eq_seed.h"               // ONE spin-up seed, shared by every solver path
-#include "../maps/spatial_map.h"  // Add this include for SpatialMap class
+#include <map>
+#include "planetary_properties.h"
+#include "conductivity_model.h"    // k(T, rho) laws: Hayne et al. (2017), Martinez and Siegler (2021)
+#include "eq_seed.h"               // initial temperature profile shared by all solver paths
+#include "../maps/spatial_map.h"
 
 namespace thermal {
 
@@ -100,7 +113,7 @@ public:
         if (!enabled) return;
         this->current = current;
 
-        // Skip if we've already completed the progress bar
+        // Nothing more to print once the bar is complete
         if (completed) return;
 
         // Lazily start the wall-clock timer on first real update.
@@ -129,9 +142,8 @@ public:
             else std::cerr << " ";
         }
 
-        // Percentage + elapsed/ETA. ETA only meaningful once we have
-        // a few percent of progress; suppress it earlier to avoid
-        // garbage estimates.
+        // Percentage, elapsed time and ETA. The ETA is shown only after the
+        // first few percent, when it becomes meaningful.
         std::cerr << "] " << percentage << "%";
         if (started) {
             auto now = std::chrono::steady_clock::now();
@@ -159,129 +171,91 @@ public:
     }
 };
 
-// Constants
-// Stefan-Boltzmann constant. Single definition in constants/stefan_boltzmann.h;
-// this alias exists only because SIGMA_SB is used unqualified in ~40 places.
+// Stefan-Boltzmann constant [W m^-2 K^-4] (defined in constants/stefan_boltzmann.h)
 const double SIGMA_SB = ptm::kStefanBoltzmann;
-const double ABSOLUTE_ZERO_K = 2.7;      // Cosmic microwave background temperature (K) - physical minimum
+// Lower bound on any node temperature [K]: the cosmic microwave background
+const double ABSOLUTE_ZERO_K = 2.7;
 
-// ---------------------------------------------------------------------------
-// THERE IS NO UPPER TEMPERATURE CLAMP. Removed 2026-08-26 on Paul's ruling
-// ("remove the temperature ceiling for all bodies -- no clamps, only physics"),
-// which is the same rule as feedback-physics-not-clamps: accurate physics, not
-// arbitrary bounds.
-//
-// What was here: `MAX_PHYSICAL_TEMP_K = 500.0`, commented "maximum physically
-// reasonable temperature for icy bodies". Mercury's subsolar point is ~700 K,
-// so on the one built-in body that reaches it the constant truncated the
-// solution -- and it did so on ONE path out of three, which is the part that
-// made it dangerous rather than merely wrong:
-//
-//   CPU scalar (Profile::update_T, outputSurfaceTemp)  clamped at 500 K
-//   CPU SIMD batch (runThermalModelsForAllFacesBatchSoA) NO ceiling
-//   GPU persistent kernel (thermal_kernels.cl)           NO ceiling
-//
-// That is why a Mercury probe measured T_max = 577.05 K -- 77 K ABOVE the
-// clamp -- while the engine printed a warning saying the clamp would truncate
-// it: the run took the SIMD batch path, which never had the ceiling.
-// Diagnosed as a one-path temperature clamp; removing the ceiling is
-// what makes the three paths agree, in the direction of no clamp at all.
-//
-// The T_geo FLOOR is a different object and STAYS. It is physics
-// (T_geo = (Qb/(eps*sigma))^0.25 is the temperature at which a surface in
-// steady darkness radiates exactly the interior heat flux), it is per-face, and
-// it corrects a numerical undershoot rather than bounding a result. So is the
-// ABSOLUTE_ZERO_K floor. NaN/Inf guards also stay, because they recover from a
-// value that is not a temperature at all -- but they must remain LOUD or
-// self-evidently unreachable, never a quiet substitution.
-// ---------------------------------------------------------------------------
+// Temperatures have no upper bound on any solver path. The only lower bounds
+// are ABSOLUTE_ZERO_K and, where Qb > 0, the geothermal floor
+// T_geo = (Qb/(eps*sigma))^(1/4): the temperature at which a surface in
+// steady darkness radiates exactly the interior heat flow. The floor removes
+// numerical undershoot after a sharp sunlit-to-shadow transition. A converged
+// dark column approaches T_geo from above, so there the floor has no effect.
 
-// ---------------------------------------------------------------------------
-// THE SURFACE ENERGY BALANCE -- one solver, every path.
-//
-//     f(T) = Qs + k0*(T1 - T)/dz0 - eps*sigma*T^4 = 0
-//
-// Before this function existed the engine carried four independent
-// implementations of this scalar root find (CPU scalar, CPU SIMD batch, GPU
-// persistent kernel, GPU combined kernel) that disagreed with each other by up
-// to 28.7 K on a single call. Maintaining a fourth implementation is what
-// created that; every CPU path now calls THIS function, and the OpenCL kernel
-// implements the identical algorithm in float32 with the same constants.
-//
-// SEED: max(T_eq, T1) with T_eq = (Qs/(eps*sigma))^0.25, UNCONDITIONALLY.
-// f(T_eq)*f(T1) <= 0, so the unique root is always bracketed by
-// [min(T_eq,T1), max(T_eq,T1)]; the seed is the upper end. Seeding from the
-// PREVIOUS surface temperature (what the SIMD batch used to do) lands
-// off-bracket at any transition and overshoots the concave root -- measured
-// +22.958 K on a 0 -> 127 W/m^2 sunrise, +28.686 K on a 1197 -> 0 sunset.
-//
-// RELAXATION omega = 1.0. f is strictly decreasing (f' < 0) and concave
-// (f'' = -12*eps*sigma*T^2 < 0) and the seed is at or above the root, so
-// undamped Newton converges monotonically from above. omega = 0.8 is not
-// globalization on such a problem -- it is a 0.2-per-iteration linear
-// contraction imposed on a quadratically convergent iteration, and it costs
-// both accuracy and iterations. Globalization is the step limiter below.
-//
-// EXIT CRITERION: the residual normalized by the RADIATIVE stiffness alone,
-//
-//     |f| <= max( tol_K * 4*eps*sigma*T0^3 ,  c_ulp * |df| * eps_mach * T0 )
-//
-//   * |f| / (4*eps*sigma*T0^3) IS the fixed-point displacement in kelvin on a
-//     steady column (there the conduction term is pinned by the interior, so
-//     only radiation can absorb the leftover imbalance), which makes the
-//     criterion read directly in the units the answer is reported in.
-//   * A STEP criterion (|dT| <= tol) is wrong: dT = f/df and
-//     |df| = k0/dz0 + 4*eps*sigma*T0^3 spans 1.08 to 75.8 across a single
-//     lunar mesh, i.e. 74x different physical accuracy from face to face.
-//   * A RAW W/m^2 residual is worse: its kelvin meaning spans 4300x between a
-//     24 K and a 390 K surface.
-//
-// tol_K = 1e-4 K is DERIVED, not tuned. Over 252 cases spanning 5 decades of
-// stiffness (k0/dz0 = 1e-3 .. 100 W/m^2/K) and 4 of forcing (Qs = 0 .. 5444
-// W/m^2, T1 = 5 .. 400 K) the worst position error |T - root| is 1.790e-4 K,
-// against 3.4839 K for the |dT| <= 1e-3 K / omega = 0.8 rule it replaces.
-// src/cpp/tools/test_surface_newton.cpp runs that sweep against this function.
-//
-// THE ULP FLOOR IS NOT OPTIONAL. In float32 the residual test's own round-off
-// noise is 1.08e-4 K at 24 K on the moon3d grid -- i.e. AT tol_K -- so a fully
-// converged iterate cannot certify convergence and spins to the iteration cap.
-// The floor is the residual change that one representable step of T0 produces;
-// c_ulp = 2 because eps_mach*T0 is between 1x and 2x ulp(T0) and the evaluation
-// of f can itself round by a step. In float64 the floor is ~1e-16 relative and
-// never binds. When it DOES bind the solution says so (`ulp_limited`) and the
-// per-run report prints the count -- it is never silent.
-// ---------------------------------------------------------------------------
-constexpr double kSurfaceBCTolK    = 1e-4;   // K, the derived position tolerance
-constexpr int    kSurfaceBCMaxIter = 10;
-constexpr double kSurfaceBCUlpC    = 2.0;
-constexpr double kSurfaceBCCoolCap   = 0.5;  // step limiter, cooling side  (0.5*T0)
-constexpr double kSurfaceBCGrowthCap = 4.0;  // step limiter, growth side   (4.0*T0)
+// Surface energy balance solver constants (see solveSurfaceBC)
+constexpr double kSurfaceBCTolK    = 1e-4;   // convergence tolerance on surface temperature [K]
+constexpr int    kSurfaceBCMaxIter = 10;     // maximum Newton iterations
+constexpr double kSurfaceBCUlpC    = 2.0;    // round-off floor, in units of eps_mach*T0*|df|
+constexpr double kSurfaceBCCoolCap   = 0.5;  // largest cooling step, as a fraction of T0
+constexpr double kSurfaceBCGrowthCap = 4.0;  // largest warming step, as a multiple of T0
 
+/// Surface temperature and convergence diagnostics returned by solveSurfaceBC().
 struct SurfaceBCSolution {
     double T            = 0.0;   // root of the surface energy balance [K]
     double residual_K   = 0.0;   // achieved |f| / (4*eps*sigma*T^3)   [K]
-    int    iterations   = 0;     // Newton steps actually taken
+    int    iterations   = 0;     // Newton steps taken
     bool   hit_iter_cap = false; // gave up at kSurfaceBCMaxIter
     bool   ulp_limited  = false; // exited on the round-off floor, not on tol_K
-    bool   growth_capped = false;// the growth-side limiter fired (see below)
+    bool   growth_capped = false;// the warming-step limiter fired
 };
 
-// Diagnostic override of tol_K (PTM_SURFACE_BC_TOLK). It exists so a test can
-// SWEEP the tolerance and thereby attribute a converged-column bias to the
-// Newton's exit criterion (bias shrinks with tol_K) rather than to the interior
-// stencil (bias does not). dt cannot separate the two -- the Crank-Nicolson
-// steady state is dt-flat -- so tol_K is the only discriminator.
+/**
+ * @brief Convergence tolerance of the surface balance [K].
+ *
+ * Returns kSurfaceBCTolK unless the environment variable PTM_SURFACE_BC_TOLK
+ * sets another positive value. The override is for tests that vary the
+ * tolerance to separate surface-solver error from interior discretization
+ * error. The Crank-Nicolson steady state does not depend on dt, so dt cannot
+ * make that separation.
+ *
+ * @return Tolerance [K].
+ */
 double surfaceBCTolK();
 
-// Fold one solve into the per-run surface-BC certificate (max achieved
-// residual, iteration-cap count, ulp-floor count, growth-cap count), reported
-// by reportSurfaceNewtonStats(). A solver that gives up must say so.
+/// Add one solve to the per-run convergence summary printed by
+/// reportSurfaceNewtonStats().
 void noteSurfaceBCSolution(const SurfaceBCSolution& s);
 
+/**
+ * @brief Solve the surface energy balance for the surface temperature.
+ *
+ * The surface node has no heat capacity, so at every step its temperature T
+ * satisfies
+ *
+ *     f(T) = Qs + k0 (T1 - T)/dz0 - eps sigma T^4 = 0
+ *
+ * (Hayne et al., 2017, Eq. A7), with the conductive flux written as a
+ * two-point difference between the surface and the first interior node.
+ * f is decreasing and concave, and the seed max(T_eq, T1), with
+ * T_eq = (Qs/(eps sigma))^(1/4), lies at or above the root. Undamped Newton
+ * iteration therefore converges monotonically from above. A seed at the
+ * previous surface temperature lies below the root after a sharp rise in
+ * Qs, at sunrise, and the iteration then overshoots.
+ *
+ * Iteration stops when |f| / (4 eps sigma T^3) <= tol_K, which is the
+ * temperature error in kelvin on a steady column. In the float32 OpenCL kernel
+ * the round-off in f is comparable to tol_K at about 24 K, so the test also
+ * accepts a residual at the round-off floor and reports it through
+ * ulp_limited. A sweep over five decades of k0/dz0 and Qs = 0-5444 W m^-2
+ * (tools/test_surface_newton.cpp) gives a worst-case error of 1.8e-4 K.
+ *
+ * @param Qs     Absorbed flux at the surface [W m^-2], >= 0
+ * @param T1     Temperature of the first interior node [K]
+ * @param k0     Thermal conductivity at the surface node [W m^-1 K^-1]
+ * @param dz0    Thickness of the top layer [m], > 0
+ * @param eps    Infrared emissivity, 0-1
+ * @param sigma  Stefan-Boltzmann constant [W m^-2 K^-4]
+ * @param tol_K  Convergence tolerance [K], normally surfaceBCTolK()
+ * @return Surface temperature and convergence diagnostics.
+ * @note The OpenCL kernel (gpu/thermal_kernels.cl) implements the same
+ *       algorithm in float32 with the same constants. Change both together.
+ */
 inline SurfaceBCSolution solveSurfaceBC(double Qs, double T1, double k0, double dz0,
                                         double eps, double sigma, double tol_K) {
     SurfaceBCSolution out;
 
+    // Seed at the upper end of the bracket [min(T_eq, T1), max(T_eq, T1)]
     double Tn = T1;
     if (Qs > 0.0) {
         // sqrt(sqrt(x)) is both faster and more accurate than pow(x, 0.25)
@@ -301,13 +275,10 @@ inline SurfaceBCSolution solveSurfaceBC(double Qs, double T1, double k0, double 
         if (std::abs(df) < 1e-10) df = -1e-10;
         h_rad = 4.0 * eps * sigma * T03;
 
-        // MIN_ITER = 1: the test is skipped on iteration 0 so at least one step
-        // is always taken. Testing before the first step turns any Qb = 0 column
-        // into a CONTINUUM of accepted states of width tol_K -- every T whose
-        // residual already sits inside the band is declared converged, so the
-        // column stops wherever it happens to be. Measured on a Qb = 0 /
-        // Qs = 1e-3 drift column: testing first lands +9.99953e-05 K off
-        // (exactly the band edge), taking a step first lands +7.1937e-10 K.
+        // Always take at least one Newton step. Testing before the first step
+        // would accept any starting value already within tol_K of the root, and
+        // a slowly drifting column with Qb = 0 would then stop short by up to
+        // tol_K instead of converging.
         if (iter > 0) {
             const double tol_res = tol_K * h_rad;
             const double tol_ulp = kSurfaceBCUlpC * std::abs(df) * eps_mach * T0;
@@ -317,17 +288,13 @@ inline SurfaceBCSolution solveSurfaceBC(double Qs, double T1, double k0, double 
             }
         }
 
-        double dTi = f / df;   // omega = 1.0
+        double dTi = f / df;   // full Newton step (no relaxation)
 
-        // Step limiter -- globalization, NOT an output clamp. The COOLING side
-        // (dT > 0 lowers T) is what keeps every iterate strictly positive when
-        // df -> 0 on a cold, low-conductivity face. The GROWTH side is 4*T0
-        // rather than 0.5*T0: at 0.5*T0 growth is capped at 1.5x per iteration,
-        // a factor-57.7 ceiling over 10 iterations that produced measured
-        // errors of -68.5 / -130.5 / -392.3 K from a below-root start. That
-        // start is unreachable from the max(T_eq, T1) seed, but the code must
-        // not silently depend on that premise: widening makes the ceiling
-        // unreachable too, and any firing is counted and reported.
+        // Limit the step size. The cooling limit keeps every iterate positive
+        // when df -> 0 on a cold, poorly conducting surface. The warming limit
+        // cannot be reached from the seed above. It is wide (4 T0) so that it
+        // would not stall the iteration if it were, and growth_capped reports
+        // any case where it acts.
         const double cool_cap   = kSurfaceBCCoolCap * T0;
         const double growth_cap = kSurfaceBCGrowthCap * T0;
         if (dTi >  cool_cap) dTi = cool_cap;
@@ -335,211 +302,186 @@ inline SurfaceBCSolution solveSurfaceBC(double Qs, double T1, double k0, double 
         Tn = T0 - dTi;
     }
 
-    // Achieved residual at the ACCEPTED iterate. When the loop exited on the
-    // criterion, f/h_rad were evaluated at T0 == Tn, so this is exact; when it
-    // ran to the cap it is the residual one step before, which is the
-    // conservative (larger) of the two.
-    out.T           = Tn;
+    // Residual of the accepted iterate. If the iteration cap was reached, this
+    // is the residual one step earlier, which is the larger of the two.
+    out.T          = Tn;
     out.residual_K  = (h_rad > 0.0) ? std::abs(f) / h_rad : std::abs(f);
     out.iterations  = iter;
     out.hit_iter_cap = (iter >= kSurfaceBCMaxIter);
     return out;
 }
 
-// ---------------------------------------------------------------------------
-// PTM_SOLVER_EQFIX -- NARROWED 2026-08-11 to ONE remaining change: release of
-// the T_geo floor.
-//
-// The gate used to bundle three changes. Two of them are no longer gated:
-//
-//   * the surface-Newton exit criterion is now UNCONDITIONAL on all three
-//     solver paths (see solveSurfaceBC above and gpu/thermal_kernels.cl);
-//   * the R1 deviation form is a proven no-op in float64 (absolute and
-//     deviation forms agree to 6.2e-14 K, the algebraic-identity noise floor),
-//     so it belongs in the GPU float32 kernel, not behind a CPU gate.
-//
-// What remains is the T_geo floor, which is NOT a correction but a Dirichlet
-// pin: it holds layer 0 at the analytically exact (Qb/(eps*sigma))^0.25 on
-// every steady cold column. It masked the old Newton's +9.686548e-03 K bias;
-// with the criterion fixed, releasing it is a separate physics decision with
-// its own re-bless, and it is still default OFF pending that decision.
-//
-// It is implemented on the CPU SCALAR path only. The CPU SIMD batch path and
-// the GPU persistent kernel apply the floor unconditionally, so they REFUSE to
-// run under the gate rather than accept it and quietly not honor it.
-//
-// Default OFF. With the gate off, the T_geo floor behaves exactly as before.
-// Read once; the value is process-wide and must not vary between faces.
-// ---------------------------------------------------------------------------
+/**
+ * @brief True if the experimental option PTM_SOLVER_EQFIX is set.
+ *
+ * The option removes the geothermal floor T_geo, leaving only ABSOLUTE_ZERO_K
+ * as a lower bound. It is off by default. The value is read once per process
+ * and must be the same for every facet.
+ *
+ * @note Implemented on the CPU scalar path only. The CPU SIMD batch and GPU
+ *       paths always apply the floor and stop with an error if the option is set.
+ */
 bool solverEqFixEnabled();
 
-// Emit a warning if the surface-Newton step limiter's growth branch or the
-// iteration cap ever fired. Both are supposed to be unreachable; silence about
-// them is exactly the failure mode of the GPU radiation-off frame collapse and the surface-Newton under-convergence.
+/// Print the surface-balance convergence summary for the run, with a warning
+/// if the warming-step limiter or the iteration cap was ever reached.
 void reportSurfaceNewtonStats();
 
-// Record nodes the removed T_geo floor would have raised (PTM_SOLVER_EQFIX).
+/// Count nodes that the geothermal floor would have raised when
+/// PTM_SOLVER_EQFIX removes it.
 void noteTgeoRelease(long long would_clamp, long long tested);
 
-// Helper functions
+/// Radiative conductivity coefficient chi/350^3 [K^-3] (Hayne et al., 2017, Eq. A4).
 double R350(double chi);
+/// Thermal skin depth sqrt(kappa P / pi) [m] for period P [s] and diffusivity kappa [m^2 s^-1].
 double skinDepth(double P, double kappa);
+/// Depth grid [m] with top layer thickness zs/m, each layer (1 + 1/n) thicker
+/// than the one above, to a depth of b skin depths zs.
 std::vector<double> spatialGrid(double zs, int m, int n, int b);
+/// Like spatialGrid(), but with no layer thinner than max(1 mm, skin_depth/100),
+/// and a top layer one growth step thicker, (skin_depth/m)(1 + 1/n).
 std::vector<double> generateStableGrid(double skin_depth, int m, int n, int b, bool verbose = false);
 double albedoVar(double A0, double a, double b, double i);
+/// Noon radiative equilibrium temperature [K] at latitude lat [rad] for zero
+/// solar declination: ((1 - A) S cos(lat) / (eps sigma))^(1/4).
 double T_radeq(const Planet& planet, double lat);
+/// T_radeq/sqrt(2) [K], a rough mean surface temperature at latitude lat [rad].
+/// At lat = 0 it is the temperature of an isothermal body (Hayne et al., 2017,
+/// Eq. A35). Not used by the current solvers.
 double T_eq(const Planet& planet, double lat);
 std::vector<double> heatCapacity(const Planet& planet, const std::vector<double>& T);
 std::vector<double> thermCond(const std::vector<double>& kc, const std::vector<double>& T, double R350);
+/// Set the surface node of p from the energy balance with absorbed flux Qs [W m^-2].
 void surfTemp(Profile& p, double Qs);
+/// Set the bottom node of p so the bottom layer conducts the interior heat flow Qb [W m^-2].
 void botTemp(Profile& p, double Qb);
 
-// OUTPUT-EPOCH SURFACE TEMPERATURE. The value a per-step frame must report at
-// output index t, given the column as it stands AT times[t] and the absorbed
-// flux Qs AT times[t]. Non-mutating by construction -- see the block comment
-// over the definition in thermal_model.cpp for why writing the answer back
-// into the column would move the trajectory on two of the three solver paths.
+/**
+ * @brief Surface temperature to report at an output time [K].
+ *
+ * Solves the surface balance with the absorbed flux Qs at the output time and
+ * the column as it stands at that time, and applies the same lower bound as
+ * Profile::update_T(). The column is not modified.
+ *
+ * @param p   Column at the output time
+ * @param Qs  Absorbed flux at the output time [W m^-2]
+ * @param Qb  Interior heat flow [W m^-2]
+ * @return Surface temperature [K].
+ */
 double outputSurfaceTemp(const Profile& p, double Qs, double Qb);
+
+/**
+ * @brief Largest stable explicit time step for the column [s].
+ *
+ * Returns the smallest 0.49 dz^2/kappa over the nodes below the surface, with
+ * dz the spacing below each node (above it for the bottom node), and at most
+ * day/NPERDAY.
+ *
+ * @param p        Column
+ * @param planet   Body properties (not used)
+ * @param day      Solar day [s]
+ * @param config   Solver settings, of which only NPERDAY is used
+ * @param verbose  Print the critical layer
+ * @return Time step [s].
+ */
 double getTimeStep(const Profile& p, const Planet& planet, double day,
                    const Config& config, bool verbose = false);
 
-// Configuration class
+/// Numerical and physical settings shared by every column solver.
 class Config {
 public:
     // Physical constants
-    double sigma = SIGMA_SB;  // Stefan-Boltzmann Constant
-    double S0 = 1361.0;       // Solar constant at 1 AU [W.m-2]
-    double chi = 2.7;         // Radiative conductivity parameter [Mitchell and de Pater, 1994]
-    
+    double sigma = SIGMA_SB;  // Stefan-Boltzmann constant [W m^-2 K^-4]
+    double S0 = 1361.0;       // Solar constant at 1 AU [W m^-2]
+    double chi = 2.7;         // Radiative conductivity parameter (form of Mitchell and de Pater, 1994, value from Hayne et al., 2017)
+
     // Numerical parameters
-    double F = 0.5;           // Fourier Mesh Number, must be <= 0.5 for stability
+    double F = 0.5;           // Fourier mesh number, must be <= 0.5 for stability
     int m = 10;               // Number of layers in upper skin depth
-    int n = 15;               // Layer growth factor (only used by legacy non-adaptive grid path)
-    // b = skin depths to bottom layer. With the radiative-conductivity term
-    // χ(T/350)³ ~doubling K at deep regolith temperatures, the effective deep
-    // skin depth is ~1.5–2× the surface lattice value. b=15 places the bottom
-    // at ~9 effective e-folds of damping (~45 cm on the Moon), giving a
-    // residual diurnal amplitude < 0.1 K at the bottom Neumann BC — well
-    // attenuated, with ~1.7× lower thermal-kernel cost than b=20. The legacy
-    // default b=5 left tens of K of residual diurnal amplitude at the bottom
-    // layer, which contaminated extrapolated location-export depths.
+    int n = 15;               // Layer growth factor (non-adaptive grid only)
+    // Depth of the bottom boundary, in diurnal skin depths of the surface
+    // layer (about 47 cm on the Moon for b = 15). The denser, more conductive
+    // deep regolith and the radiative term, which roughly doubles k at depth,
+    // lengthen the local skin depth, so the bottom lies about seven local
+    // e-folding depths down. There the diurnal amplitude is about 0.1 K at the
+    // lunar equator.
     int b = 15;
 
     // Adaptive grid controls
     bool   ADAPTIVE_GRID = true;     // Use per-profile adaptive grid instead of fixed geometric
     double R_MAX         = 2.0;     // Max per-step growth factor for dz (geometric stretching cap)
-    // Deep resolution floor, in layers per LOCAL skin depth. This is the only
-    // thing that sets deep layer thickness once the near-surface resolution
-    // ramp (m, RES_DECAY_SKINS) has decayed away. Until 2026-08 it was a dead
-    // int(1) shadowed by an explicit-FTCS stability proxy that silently pinned
-    // 1.935 layers/skin at every depth -- see generateAdaptiveGrid.
+    // Minimum number of layers per local skin depth at depth, where the
+    // near-surface refinement (m, RES_DECAY_SKINS) has decayed away. This sets
+    // the deep layer thickness (see generateAdaptiveGrid).
     double MIN_LAYERS_DEEP_PER_SKIN = 0.5;
-    // If the LEGACY (pre-2026-08) grid is shorter than this, the deep
-    // coarsening is not applied at all: such a column is all near-surface, has
-    // no deep region to save, and its error budget is near-surface too, so
-    // cutting it is a pure loss. Small asteroids are this class (623 Chimaera
-    // builds 18 layers on its shipped TI-200 configuration and is unchanged).
-    // The test is deliberately on the legacy height, not the coarsened one --
-    // see the reasoning in generateAdaptiveGrid.
+    // Columns whose uncoarsened grid has fewer layers than this are not
+    // coarsened at depth. They lie entirely within a few skin depths of the
+    // surface, as on small asteroids, and coarsening would only lose accuracy.
     int    MIN_TOTAL_LAYERS_FOR_DEEP_COARSENING = 20;
     double RES_DECAY_SKINS = 3.0;    // e-folding depth (in skin depths) for resolution decay
     
-    // Accuracy of temperature calculations
-    double DTSURF = 0.1;      // Surface temperature accuracy [K]
+    // Accuracy and duration of the calculation
+    double DTSURF = 0.1;      // Surface temperature accuracy [K] (not read by the current solvers)
     int NYEARSEQ = 1;         // Equilibration time [orbits]
     int NPERDAY = 24;         // Minimum number of time steps per diurnal cycle
-    // Crank-Nicolson is unconditionally stable; the Fourier-stable config dt
-    // is wildly conservative for the implicit scheme. These substep targets
-    // are set so the per-layer Fourier number stays below ~1 at the finest
-    // depth layer, which keeps CN's low-order oscillatory error under ~1 K
-    // per src/cpp/tools/test_equilibration_dt.cpp. 0 = disable override and
-    // fall back to the Fourier-stable config dt.
+    // Substeps per diurnal cycle for the Crank-Nicolson solver. The scheme is
+    // unconditionally stable, so these are set by accuracy. Against a
+    // fine-step reference the worst error is slightly under 1 K at 192 steps
+    // per day and about 0.2 K at 768 (tools/test_equilibration_dt.cpp). With
+    // m = 10 the top-layer Fourier number pi m^2 / N is about 1.6 and 0.4 at
+    // the grid's reference diffusivity. The actual value is 1.5 to 8 times
+    // larger, because the surface diffusivity exceeds that reference (see
+    // topCellFourierNumber).
+    // 0 falls back to the explicit stability limit from getTimeStep().
     int EQUILIBRATION_STEPS_PER_DAY = 192;  // target steps-per-day in fastEquilibrate
     int MAIN_LOOP_STEPS_PER_DAY     = 768;  // target steps-per-day in Model::run main loop
-    double DTBOT = 0.1;       // Bottom layer temperature accuracy [K]
-    
-    // Method to get R350
+    double DTBOT = 0.1;       // Bottom layer temperature accuracy [K] (not read by the current solvers)
+
+    // Radiative conductivity coefficient chi/350^3 [K^-3]
     double getR350() const { return R350(chi); }
 
-    // ---- Spin-up seed (see thermal/eq_seed.h) ------------------------------
-    // Which initial condition every solver path uses. `Physical` is the shared
-    // per-face conductive steady profile; `Legacy` restores each path's
-    // pre-2026-08-11 seed AND its analytic clear-sky pre-conditioner, so one
-    // word reproduces any older baseline.
+    // Initial temperature profile (thermal/eq_seed.h). Physical: the steady
+    // conductive profile for each facet's mean absorbed flux. Legacy: the
+    // initial condition and analytic pre-conditioning of earlier versions,
+    // kept to reproduce older results.
     EqSeedMode spinup_seed = EqSeedMode::Physical;
-    // Which SURFACE ANCHOR that seed hangs from. `Lumped` is the derived
-    // lumped-substrate anchor (the cycle mean); `Warm` restores the
-    // pre-2026-08-12 fourth-moment anchor T_w bit-for-bit. Only consulted
-    // where the caller can supply the face's own forcing series.
+    // Surface temperature from which the initial profile is built. Lumped: the
+    // cycle mean for a lumped substrate. Warm: the fourth-moment temperature
+    // T_w of earlier versions. Used only when the facet's flux series is given.
     EqSeedAnchor seed_anchor = EqSeedAnchor::Lumped;
-    // TRUE when radiation exchange is on, i.e. when a face's absorbed flux
-    // depends on its neighbors' temperatures. The lumped anchor's closure
-    // assumes F(t) is an EXTERNAL forcing; under coupling it would have to be
-    // re-evaluated inside the Picard loop, so the anchor stands down and says
-    // so. Set from radiation.enabled in main().
+    // True when radiation exchange is on, so a facet's absorbed flux depends
+    // on its neighbors' temperatures. The lumped anchor assumes an external
+    // flux and is then not used. Set from radiation.enabled.
     bool seed_forcing_radiation_coupled = false;
-    // Whether a two-timescale face REFUSES the anchor (and takes T_w) or runs
-    // it and says so. See thermal.seed_anchor_refuse_two_timescale.
+    // If true, a facet whose forcing has both diurnal and seasonal cycles uses T_w
+    // instead of the lumped anchor (thermal.seed_anchor_refuse_two_timescale).
     bool seed_anchor_refuse_two_timescale = false;
-    // REPAIR WINDOW for a forcing series that is not evenly spaced. 0 (the
-    // default, and what every mesh-wide path passes) disables it entirely.
-    //
-    // A caller whose series is the CONCATENATION of the equilibration window
-    // and the output window sets this to the equilibration step count. It is
-    // consulted ONLY when the full series fails the uniformity test, and it is
-    // honored only if the leading `seed_forcing_steps` samples pass it. So:
-    //   * full series uniform  -> ignored, byte-identical to before;
-    //   * full series non-uniform, prefix uniform -> anchor on the prefix;
-    //   * both non-uniform     -> FallbackNonUniformSamples, as before.
-    // It can never make a run that HAD an anchor lose one, which matters
-    // because the two windows only differ when the equilibration cadence is
-    // decoupled (thermal.equilibration_samples_per_diurnal_cycle); on the
-    // default cadence the equilibration block is generated at the OUTPUT
-    // cadence and the concatenated series is already uniform.
-    //
-    // What it repairs, when it does fire: on a decoupled-cadence run (a Fig-5
-    // lunar run samples equilibration at 21262 s and output at 7087 s) the
-    // concatenated series set `nonuniform_samples`, took the
-    // FallbackNonUniformSamples branch in eq_seed.cpp, and returned the warm
-    // bracket T_w with NO Kirchhoff depth profile. Measured cost on the
-    // per-location depth CSVs: +71 K at the surface and +29.3 K at 0.83 m, and
-    // `thermal.seed_anchor: lumped` vs `warm` was BIT-IDENTICAL there while
-    // every mesh face moved -- the discriminator for the feature could not see
-    // the path that had lost it.
+    // Number of equilibration samples at the start of the flux series, or 0.
+    // When the equilibration and output windows are sampled at different
+    // intervals, the combined series is unevenly spaced and the lumped anchor
+    // cannot use it. The anchor is then computed from the first
+    // seed_forcing_steps samples alone, provided they are evenly spaced.
     int seed_forcing_steps = 0;
-    // thermal.seed_window: eq_span (set by main; false = legacy, the library
-    // default, so a caller that never sets it keeps the old behavior). When
-    // TRUE and seed_forcing_steps > 0, the seed reads EXACTLY the leading
-    // seed_forcing_steps samples -- the equilibration forcing this column
-    // integrates -- whether or not the full series is uniform, and the anchor
-    // does NOT stand down for radiation coupling: the indirect flux the eq
-    // steps carry is in those samples, so F(t) is the forcing the column sees.
+    // thermal.seed_window: eq_span. If true and seed_forcing_steps > 0, the
+    // anchor is always computed from the equilibration samples, and it is also
+    // used under radiation coupling, since those samples already contain the
+    // scattered and thermal flux the column receives.
     bool seed_window_eq_span = false;
-    // Length of the CPU analytic clear-sky pre-conditioner, in diurnal cycles.
-    // < 0 = unset, follow spinup_seed (Physical -> 0, Legacy -> the historic
-    // NYEARSEQ*round(year/day)). >= 0 = use exactly this many, whatever the
-    // mode. It is a FORCING, not a seed, so a non-zero value is always
-    // reported by the caller.
+    // Length of the analytic clear-sky pre-conditioning on the CPU, in diurnal
+    // cycles. Negative: follow spinup_seed (0 for Physical, NYEARSEQ years for
+    // Legacy). Any non-zero value is reported in the run log.
     double analytic_seed_cycles = -1.0;
 
-    // Regolith conductivity law. DEFAULT MUST REMAIN Hayne2017: every result in
-    // this repository was produced with it, and the byte-identity regression
-    // depends on the default path being untouched.
-    //
-    // This lives on Config, NOT on Planet, and that is deliberate. Config is
-    // built once in main and PASSED to every solver entry point, whereas every
-    // solver entry point REBUILDS its own `thermal::Planet(body_name)` and so
-    // discards anything the config put on the main-scope Planet. That is the
-    // exact mechanism of the built-in-body property override, which made `ks_override`/`kd_override`
-    // silent no-ops on the Moon/Europa mesh+GPU path while still printing an
-    // override banner. Putting the selector on Config sidesteps it by
-    // construction; engagement is still proven by byte-difference, not assumed.
+    // Regolith conductivity law, Hayne2017 by default. It is held here
+    // rather than on Planet because each solver entry point constructs its own
+    // Planet from the body name, discarding settings made on the caller's copy,
+    // while the same Config reaches every solver.
     ConductivityModel conductivity_model = ConductivityModel::Hayne2017;
 
     // Material property update interval
     int MATERIAL_UPDATE_INTERVAL = 1;
 
-    // Configurable solver parameters
+    // Not read by the current solvers (the surface balance uses solveSurfaceBC)
     double RELAXATION_FACTOR = 0.7;
     int MAX_ITERATIONS = 10;
     double TEMP_TOLERANCE = 0.1;
@@ -614,41 +556,44 @@ public:
     double DEBUG_LAT_THRESHOLD = 10.0;       // Maximum latitude (degrees) for debug face selection
 };
 
-// Build per-profile adaptive grid using local κ(z) and diurnal frequency
-// Ensures: (1) dz never violates stability proxy sqrt(kappa*dt/F), (2) dz/δ grows with depth,
-// (3) total depth ≈ b·δ_surface, (4) smooth geometric stretching limited by R_MAX.
+/**
+ * @brief Depth grid [m] for one column, adapted to its local skin depth.
+ *
+ * The top layer is delta/max(m, 4) thick, with delta = sqrt(2 kappa/omega)
+ * the diurnal skin depth at the surface. Layers thicken downward by at most
+ * R_MAX per layer while keeping at least MIN_LAYERS_DEEP_PER_SKIN layers per
+ * local skin depth, to a total depth of b surface skin depths.
+ */
 std::vector<double> generateAdaptiveGrid(const Planet& planet, const Config& config, bool verbose = false);
 
-// Top-cell Crank-Nicolson Fourier number, Fo0 = kappa[0]*dt/dz[0]^2.
-//
-// This is the quantity that actually limits how fine the depth grid may be,
-// and it is why Profile's constructor carries no minimum layer thickness (see
-// the derivation there). CN is A-stable, so Fo0 never causes divergence, but
-// the per-step amplification of the stiffest mode is ~(1-Fo0)/(1+Fo0): it goes
-// negative above Fo0 = 1 and approaches -1 as Fo0 grows, i.e. a sharp forcing
-// transition rings for ~1/|ln|g|| steps instead of decaying monotonically.
-// Substituting the adaptive grid's own dz0 = delta/m gives the closed form
-// Fo0 = pi*m^2/(steps per rotation), independent of kappa and of the body.
+/**
+ * @brief Fourier number of the top layer, Fo0 = kappa_0 dt / dz_0^2.
+ *
+ * Crank-Nicolson is stable for any Fo0, but the amplification factor of the
+ * shortest mode, (1 - 2 Fo0)/(1 + 2 Fo0) on a uniform grid, is negative for
+ * Fo0 > 1/2, so a sharp change in forcing then decays with oscillation. On the
+ * stretched default lunar grids it turns negative near Fo0 = 0.6. The default
+ * warning threshold fo_warn = 1 is therefore above the onset of ringing. On
+ * the adaptive grid, dz_0 = delta/m (m >= 4 there), with delta computed from
+ * kappa_ref, the diffusivity for the contact conductivity and cp at 200 K. So
+ * Fo0 = (kappa_0/kappa_ref) pi m^2 / (steps per solar day). The ratio
+ * kappa_0/kappa_ref depends on the surface temperature, not on m or the
+ * body's skin depth. On the Moon it is at least 1.5 (near 200 K), about 2
+ * at 100 K and 3 at 390 K, and about 8 at 25 K, where cp is small.
+ */
 double topCellFourierNumber(const Profile& profile, double dt);
 
-// Warn ONCE per process if `dt` leaves the top cell above `fo_warn`.
-//
-// The CPU mesh path sizes its substep from a fixed steps-per-day
-// (Config::MAIN_LOOP_STEPS_PER_DAY, and the equilibration target), so refining
-// the depth grid raises Fo0 as m^2 with NO automatic response. The GPU
-// persistent kernel does respond -- it derives its own substep count from
-// Fo<0.49 (gpu/thermal_kernels.cl:352-368) -- so this check is specifically
-// the CPU path's missing half. Diagnostic only: it never alters the grid or
-// the step, because clamping either one silently is what the old 1 mm
-// thickness floor did.
+/**
+ * @brief Warn once per process if the top-layer Fourier number exceeds fo_warn.
+ *
+ * The CPU solvers use a fixed number of steps per day, so refining the grid
+ * raises Fo0 as m^2. The GPU solver chooses its own substeps to keep Fo0 below
+ * 0.49, subject to a cap on substeps per output step. This check only reports.
+ * It changes neither the grid nor the step.
+ */
 void warnIfTopCellFourierHigh(const Profile& profile, double dt,
                               const char* context, double fo_warn = 1.0);
 
-// Auto-tune adaptive stepping and event-aware dt using physics + flux series
-// Optional configuration via custom properties:
-//   "AUTO_TUNE_STEPPING" (bool, default true)
-//   "SURF_STEP_FRAC"     (double, default 0.01)  // fraction of diurnal ΔT for per-step ΔT
-//   "MIN_DT_FRAC_TAU"    (double, default 0.2)   // min event dt as fraction of τ_eff
 void autoTuneTimeStepping(const Planet& planet,
                           double lat,
                           const Profile& profile,
@@ -657,61 +602,61 @@ void autoTuneTimeStepping(const Planet& planet,
                           const std::vector<double>& flux_values = {},
                           bool verbose = false);
 
-// Planet class (simplified from Python's planets module)
+/**
+ * @brief Bulk and thermophysical properties of a planetary body.
+ *
+ * Property values for the Moon follow Hayne et al. (2017, Table A1). Other
+ * bodies are defined in planetary_properties.h. Density and contact
+ * conductivity vary with depth z as f(z) = f_d - (f_d - f_s) exp(-z/H).
+ */
 class Planet {
 public:
-    // Basic properties
     std::string name;
-    double albedo;
-    double emissivity;
-    double day;       // Day length in seconds
-    double year;      // Year length in seconds
-    double rAU;       // Distance from Sun in AU
-    double S;         // Solar constant at planet's orbit
-    double Qb;        // Internal heat flux
-    double ks;        // Surface thermal conductivity
-    double kd;        // Deep thermal conductivity
-    double rhos;      // Surface density
-    double rhod;      // Deep density
-    double H;         // Scale height for density/conductivity change
-    double cp0;       // Reference heat capacity
-    std::vector<double> cpCoeff; // Heat capacity polynomial coefficients
-    std::vector<double> albedoCoef; // Albedo coefficients
-    double body_radius_km = 0.0; // Mean body radius (km), 0 = use mesh as-is
+    double albedo;    // Bond albedo at normal incidence A0
+    double emissivity;// Infrared emissivity
+    double day;       // Solar day [s]
+    double year;      // Orbital period [s]
+    double rAU;       // Distance from Sun [AU]
+    double S;         // Solar flux at the body's distance [W m^-2]
+    double Qb;        // Interior heat flow [W m^-2]
+    double ks;        // Contact conductivity at the surface [W m^-1 K^-1]
+    double kd;        // Contact conductivity at depth [W m^-1 K^-1]
+    double rhos;      // Density at the surface [kg m^-3]
+    double rhod;      // Density at depth [kg m^-3]
+    double H;         // e-folding depth of density and conductivity [m]
+    double cp0;       // Constant term c0 of the heat capacity polynomial [J kg^-1 K^-1]
+    std::vector<double> cpCoeff; // c1, c2, ... with cp(T) = c0 + c1 T + c2 T^2 + ... (empty: cp = c0)
+    std::vector<double> albedoCoef; // a, b of the incidence-angle albedo law
+    double body_radius_km = 0.0; // Mean body radius [km], 0 = use the mesh as given
 
-    // Constructor with name or explicit properties
+    /// Properties of a built-in body, looked up by name.
     Planet(const std::string& name = "Europa");
-
-    // Constructor that takes PlanetaryBody enum
+    /// Properties of a built-in body.
     Planet(PlanetaryBody body);
-
-    // Constructor from ThermophysicalProperties directly
+    /// Properties supplied directly.
     Planet(const std::string& name, const ThermophysicalProperties& props);
 
-    // Set custom properties
+    /// Set one scalar property by name (case-insensitive).
     void setProperty(const std::string& property_name, double value);
-    
-    // New method to set vector properties
+    /// Set one vector property by name (cpCoeff or albedoCoef).
     void setVectorProperty(const std::string& property_name, const std::vector<double>& values);
-    
-    // Add albedo map support
+
+    // Optional maps of normal albedo and thermal inertia in longitude and latitude
     std::shared_ptr<ptm::SpatialMap> albedo_map;
     std::shared_ptr<ptm::SpatialMap> thermal_inertia_map;
     bool using_albedo_map = false;
     bool using_thermal_inertia_map = false;
 
-    // Directional-hemispheric (Hapke) albedo model, OFF by default. When on,
-    // getAlbedoWithIncidence() returns the analytic closed form
-    //   A_h(mu0) = 1 - gamma * H(mu0, w),  gamma = sqrt(1 - w),
-    //   H(mu0, w) = (1 + 2*mu0) / (1 + 2*mu0*gamma),  mu0 = cos(incidence),
-    // instead of the Hayne (2017) polynomial. Gated so baseline runs are
-    // byte-identical when off. use_hapke_albedo defaults false; hapke_albedo_w
-    // is the single-scattering albedo (set from config, or derived from A0).
+    // Hapke directional-hemispheric albedo, used in place of the Hayne et al.
+    // (2017) polynomial when use_hapke_albedo is true and hapke_albedo_w >= 0:
+    //   A_h(mu0) = 1 - gamma H(mu0),  H(mu0) = (1 + 2 mu0) / (1 + 2 mu0 gamma),
+    // with mu0 the cosine of the incidence angle (Hapke, 2012). gamma is set
+    // from each facet's A0 as (1 - A0)/(1 + 2 A0), so that A_h(1) = A0.
     bool use_hapke_albedo = false;
     double hapke_albedo_w = -1.0;
 
-    // Per-face H-parameter override (Diviner-derived map or user custom).
-    // Empty when no map is loaded. Indexed by face index in mesh order.
+    // H-parameter for each facet [m], in mesh order, from a map or user input.
+    // Empty when no map is loaded.
     std::vector<double> face_H_overrides;
     std::vector<std::uint8_t> face_H_valid;
     inline double H_for_face(int face_idx) const {
@@ -721,61 +666,71 @@ public:
         return H;
     }
     
-    // Methods to load maps
+    // Load a map of albedo or thermal inertia, false if the file cannot be read
     bool loadAlbedoMap(const std::string& filename, bool verbose = true);
     bool loadThermalInertiaMap(const std::string& filename, bool verbose = true);
-    
-    // Methods to get mapped values at a location
+
+    // Map values at longitude and latitude
     double getAlbedo(double lon, double lat) const;
     double getThermalInertia(double lon, double lat) const;
 
-    // Compute incidence-angle-dependent albedo using Hayne et al. (2017) formula:
-    // A(theta) = A0 + a*(theta/(pi/4))^3 + b*(theta/(pi/2))^8
-    // where theta is solar incidence angle (radians), A0 is base albedo,
-    // and a, b are coefficients from albedoCoef[0], albedoCoef[1]
-    // If using_albedo_map is true, returns the map value unchanged (no angle correction)
+    /**
+     * @brief Bond albedo at solar incidence angle theta.
+     *
+     * A(theta) = A0 + a (theta/(pi/4))^3 + b (theta/(pi/2))^8
+     * (Hayne et al., 2017, Eq. A8), with a, b from albedoCoef and the result
+     * limited to [0, 1]. A0 is the map value at (lon, lat) if a map is loaded,
+     * otherwise the body albedo.
+     *
+     * @param lon, lat          Location [deg]
+     * @param incidence_angle   Solar incidence angle [rad]
+     * @return Bond albedo, 0-1.
+     */
     double getAlbedoWithIncidence(double lon, double lat, double incidence_angle) const;
 
-    // Per-face variant: A0 supplied directly (bypasses the internal spatial-map
-    // lookup), same angular model. Lets the CPU mesh flux path compose the
-    // incidence albedo on each face's own Bond albedo A0.
+    /// As above, with the normal albedo A0 of one facet given directly.
     double getAlbedoWithIncidence(double A0, double incidence_angle) const;
 
 private:
-    // Shared angular model used by both getAlbedoWithIncidence overloads.
+    // Angular albedo law shared by both getAlbedoWithIncidence overloads
     double albedoWithIncidenceFromA0(double A0, double incidence_angle) const;
 
 public:
 };
 
-// Profile class
+/**
+ * @brief Temperature and properties of one subsurface column.
+ *
+ * Node 0 is the surface and has no heat capacity. Its temperature follows
+ * from the surface energy balance. The last node carries the interior heat
+ * flow. Nodes in between are advanced by update_T().
+ */
 class Profile {
 public:
     Planet planet;
     double emissivity;
     double chi;
-    double R350_val;
-    // Conductivity law in force for this profile (copied from Config at
-    // construction so the hot loops need no Config lookup).
+    double R350_val;        // chi/350^3 [K^-3]
+    // Conductivity law, copied from Config so the inner loops need not read it
     ConductivityModel cond_model = ConductivityModel::Hayne2017;
     int nlayers;
-    double day;
+    double day;             // Solar day [s]
     const Config* config;
 
 private:
-    // Structure for aligned thermal grid data with cache-friendly layout
+    // Column arrays, 64-byte aligned for vector loads
     struct ThermalGrid {
-        aligned_vector<double> z;     // Depths
-        aligned_vector<double> dz;    // Depth increments
-        aligned_vector<double> d3z;   // dz[i+1]*dz[i]*(dz[i+1]+dz[i])
-        aligned_vector<double> g1;    // First grid coefficient
-        aligned_vector<double> g2;    // Second grid coefficient
-        aligned_vector<double> kc;    // Lattice/base conductivity
-        aligned_vector<double> rho;   // Density
-        aligned_vector<double> T;     // Temperature
-        aligned_vector<double> cp;    // Heat capacity
-        aligned_vector<double> k;     // Thermal conductivity
-        aligned_vector<double> kappa; // Thermal diffusivity
+        aligned_vector<double> z;     // Node depth [m]
+        aligned_vector<double> dz;    // Spacing z[i+1] - z[i] [m]
+        aligned_vector<double> d3z;   // dz[i+1]*dz[i]*(dz[i+1]+dz[i]) [m^3]
+        aligned_vector<double> g1;    // g1[j] = 2 dz[j+1]/d3z[j] = p_i for interior node i = j + 1 (Hayne et al., 2017, Eq. A18) [m^-2]
+        aligned_vector<double> g2;    // g2[j] = 2 dz[j]/d3z[j] = q_i [m^-2]
+        aligned_vector<double> kc;    // Contact (phonon) conductivity [W m^-1 K^-1]
+        aligned_vector<double> rho;   // Density [kg m^-3]
+        aligned_vector<double> T;     // Temperature [K]
+        aligned_vector<double> cp;    // Heat capacity [J kg^-1 K^-1]
+        aligned_vector<double> k;     // Thermal conductivity [W m^-1 K^-1]
+        aligned_vector<double> kappa; // Thermal diffusivity k/(rho cp) [m^2 s^-1]
 
         void resize(size_t size) {
             z.resize(size);
@@ -864,36 +819,74 @@ public:
     const aligned_vector<double>& k() const     { return grid.k; }
     const aligned_vector<double>& kappa() const { return grid.kappa; }
 
-    // Constructor.
-    // H_override < 0 means "use planet.H"; otherwise it overrides the
-    // body-default H-parameter for both the depth-grid skin-depth estimate
-    // and the rho(z)/k(z) exp(-z/H) initialization. Per-face H maps go through
-    // this path (driver looks up planet.H_for_face(face_idx)).
+    /**
+     * @brief Build the depth grid and initial properties of a column.
+     *
+     * @param planet      Body properties
+     * @param lat         Latitude [rad] (not used by the initial temperature, see init_T)
+     * @param config      Solver settings, which must outlive the Profile
+     * @param verbose     Print the grid summary
+     * @param H_override  H-parameter for this facet [m], or negative for planet.H
+     */
     Profile(const Planet& planet = Planet(), double lat = 0.0,
             const Config& config = Config(), bool verbose = false,
             double H_override = -1.0);
 
-    // Methods
+    /**
+     * @brief Initial temperature profile used with thermal.spinup_seed: legacy.
+     *
+     * The surface starts at T_avg = T_max/sqrt(2), with T_max the subsolar
+     * radiative equilibrium temperature of the body. With depth the profile
+     * approaches T_avg plus the geothermal rise Qb z_max/k over the grid depth
+     * (at most 50 K), with an e-folding depth of one surface skin depth. The
+     * result does not depend on latitude, so that legacy runs reproduce
+     * earlier results. With the default spinup_seed: physical this profile is
+     * replaced before the first step whenever the column has a flux series.
+     * Without one it is used as is, and a warning is printed.
+     *
+     * @param planet   Body properties
+     * @param lat      Latitude [rad] (not used)
+     * @param verbose  Print the profile summary
+     */
     void init_T(const Planet& planet, double lat, bool verbose = false);
 
-    // Re-seed the whole column from THIS face's own cycle-mean absorbed flux,
-    // using the shared eqSeedColumn() (thermal/eq_seed.h) -- the same code the
-    // SIMD batch and the GPU host call. Recomputes k, cp and kappa, so it
-    // leaves the profile in the same state the constructor does.
-    //
-    // `mean_absorbed_flux` [W/m^2] is the caller's own absorbed-flux
-    // composition averaged over the available forcing span; `Qb` is this
-    // face's basal flux. Returns the seed summary (surface/deep temperature
-    // and the degenerate-input flags) so the caller can count and report.
+    /**
+     * @brief Replace the column with the steady profile for a given mean flux.
+     *
+     * Uses eqSeedColumn() (thermal/eq_seed.h), as the SIMD batch and GPU paths
+     * do, then recomputes k, cp and kappa.
+     *
+     * @param mean_absorbed_flux  Absorbed flux averaged over the forcing series [W m^-2]
+     * @param Qb                  Interior heat flow [W m^-2]
+     * @param forcing             Flux series for the lumped anchor, or nullptr
+     * @param anchor              Surface anchor (see Config::seed_anchor)
+     * @return Surface and deep temperatures of the seed and flags for degenerate input.
+     */
     EqSeedResult seedFromMeanFlux(double mean_absorbed_flux, double Qb,
                                   const EqSeedForcing* forcing = nullptr,
                                   EqSeedAnchor anchor = EqSeedAnchor::Warm);
 
+    /// Heat capacity cp(T) = c0 + c1 T + c2 T^2 + ... at every node (Hayne et al., 2017, Eq. A6).
     void update_cp();
+    /// Thermal conductivity k(T) at every node under the selected conductivity law.
     void update_k();
+    /**
+     * @brief Advance the column by one time step.
+     *
+     * The surface and bottom nodes are set first from the boundary conditions
+     * at the start of the step. Properties k, cp and kappa are then refreshed
+     * at the current temperatures, and the interior nodes are advanced by
+     * Crank-Nicolson applied to rho cp dT/dt = d/dz (k dT/dz) (Hayne et al.,
+     * 2017, Eqs. A13-A17). Finally every node is held at or above
+     * max(ABSOLUTE_ZERO_K, T_geo).
+     *
+     * @param dt  Time step [s]
+     * @param Qs  Absorbed flux at the surface [W m^-2]
+     * @param Qb  Interior heat flow at the bottom [W m^-2]
+     */
     void update_T(double dt, double Qs = 0, double Qb = 0);
 
-    // Utility updaters
+    // Thermal diffusivity k/(rho cp) at every node
     void recomputeKappa() {
         const size_t n = k().size();
         auto& kk = kappa();
@@ -919,17 +912,24 @@ public:
     }
 };
 
-// Model class
+/**
+ * @brief One column driven through time by a prescribed or analytic surface flux.
+ *
+ * Used for single locations and for the per-facet CPU scalar path. The
+ * absorbed flux is interpolated from a time series when one is given,
+ * otherwise computed for a flat surface at zero solar declination,
+ * cos(zenith) = cos(lat) cos(h).
+ */
 class Model {
 public:
     Planet planet;
-    double lat;
-    double Sabs;
-    double r;
-    double nu;
-    double nudot;
-    double dec;
-    double Qs;
+    double lat;       // Latitude [rad]
+    double Sabs;      // Absorbed solar flux on a flat surface at time t, from updateOrbit() [W m^-2]
+    double r;         // Not used
+    double nu;        // Not used
+    double nudot;     // Not used
+    double dec;       // Not used
+    double Qs;        // Absorbed flux at the surface [W m^-2]
     
     // Time tracking
     double t;
@@ -965,11 +965,9 @@ public:
     int equilibration_steps;
     int main_simulation_steps;
 
-    // Shared spin-up seed, as applied by the constructor. `seed_applied` is
-    // false under spinup_seed: legacy (or when this Model was handed no
-    // forcing), in which case the other two are meaningless. Exposed so the
-    // mesh drivers can record and report the seed per face without recomputing
-    // it -- the cross-path comparison in gate G1 reads exactly this.
+    // Initial profile applied by the constructor, kept for reporting. With
+    // spinup_seed: legacy, or with no flux series, seed_applied is false and
+    // the other two are undefined.
     bool         seed_applied   = false;
     double       seed_mean_flux = 0.0;
     EqSeedResult seed_result;
@@ -981,47 +979,45 @@ public:
           const Config& config = Config(),
           bool show_progress = true);
     
-    // True once restoreState() has replaced the constructor's spin-up seed with
-    // a checkpointed column. run() reads it to skip the analytic clear-sky
-    // pre-conditioner: a restored column is a CONTINUATION of an already-spun-up
-    // trajectory, and the pre-conditioner would overwrite it with an idealized
-    // cos(lat)*cos(h) spin-up that has no topography, no shadowing and no IR.
+    // True after restoreState(). run() then skips the analytic clear-sky
+    // pre-conditioning, which would replace the restored column with a
+    // flat-surface solution lacking shadowing and scattered or thermal flux.
     bool warm_started = false;
 
-    // Methods
-    void run();
-    void advance();
-    void updateOrbit();
-    void surfFlux();
+    void run();                 // equilibrate, then integrate over the output times
+    void advance();             // one step toward the next output time
+    void updateOrbit();         // flat-surface absorbed flux Sabs at time t
+    void surfFlux();            // set Qs from the flux series or from updateOrbit()
     void fastEquilibrate(int days, double target_time);
 
-    // Warm start. Replace this face's whole T(z) column with a
-    // restored checkpoint column (thermal/thermal_state_io.h; float32 on disk,
-    // widened exactly to the float64 the CPU solvers carry), then recompute k,
-    // cp and kappa so the profile is left in the same self-consistent state the
-    // constructor leaves it in.
-    //
-    // Returns FALSE and changes nothing if `n` does not match this profile's
-    // depth grid -- the caller must treat that as a refusal, not fall through
-    // to a cold start. The grid itself is not verifiable from the checkpoint;
-    // see the note at the top of thermal_state_io.h.
+    /**
+     * @brief Replace the column with a saved temperature profile.
+     *
+     * The profile is float32 on disk (thermal/thermal_state_io.h) and is widened
+     * to float64, and k, cp and kappa are then recomputed.
+     *
+     * @return false, with nothing changed, if n differs from the number of
+     *         layers. The caller must then stop rather than start cold.
+     * @note The checkpoint does not record the depth grid, so only the layer
+     *       count can be checked.
+     */
     bool restoreState(const float* T_column, int n);
 
-    // Copy this face's current T(z) column out for checkpointing, narrowing to
-    // the format's float32. Returns false (writing nothing) on a shape mismatch.
+    /// Copy the column temperatures to T_column as float32, or return false if n differs
+    /// from the number of layers.
     bool captureState(float* T_column, int n) const;
 
-    // Add this new method
+    // Number of leading flux samples used for equilibration
     void setEquilibrationSteps(int steps) {
         equilibration_steps = steps;
         if (equilibration_steps > 0) {
             use_full_time_series = true;
         }
     }
-    
-    // Add this new method
+
+    // Model time at which the integration starts [s]
     void setStartTime(double startTime) {
-        t = startTime;  // Explicitly set the starting time
+        t = startTime;
     }
     
     // Progress bar flag
@@ -1034,7 +1030,7 @@ protected:
     std::vector<double> flux_values;
     size_t flux_idx = 1;  // rolling index for monotonic time
 
-    // Store original flux epoch for diagnostics (after we shift times to start at 0)
+    // Not used by the current solvers (never set from 0)
     double flux_time_offset = 0.0;
 
     // Adaptive time step control
@@ -1052,58 +1048,35 @@ void calculateOptimalGridParameters(const Planet& planet, Config& config);
 // SIMD Batch Thermal Solver (SIMD-over-Pixels)
 // =============================================================================
 
-// SIMD width constants - always use 8 for array sizing, runtime check for actual width
-constexpr int THERMAL_BATCH_SIZE = 8;     // 8 doubles = 512 bits (AVX-512)
-// Maximum supported depth layers for the CPU SIMD batch path (ThermalBatchSoA
-// below stack-allocates every per-layer array at this fixed size, same
-// contract as the GPU kernel's MAX_LAYERS -- see thermal_opencl.cpp/
-// thermal_kernels.cl -- but independent and NOT required to match it; the two
-// solvers are allowed different ceilings).
-//
-// Raised 128 -> 512 (2026-08-15): a discrete
-// buried-ice-layer config (generic_body.surface.ice_depth + thermal_m: 150,
-// to resolve the regolith/ice interface) builds a 450-layer reference grid.
-// ThermalBatchSoA::copyGridFromProfile() copied the grid using the profile's
-// own (unclamped) layer count -- 128 was silently insufficient by more than
-// 3x, and unlike ThermalBatchSoA::initialize() (which does clamp), that copy
-// had no bound check at all, so it walked the z/dz/g1/g2 and per-face
-// kc/rho/T arrays 3.5x past their declared extent: a stack-buffer overflow
-// smashing the rest of the (thread-local, OpenMP-per-batch) ThermalBatchSoA
-// object and beyond, confirmed via AddressSanitizer (stack-buffer-overflow,
-// thermal_model.cpp: ThermalBatchSoA::copyGridFromProfile) and reproduced as
-// a bare SIGSEGV on the non-sanitized build. 512 gives ~14% headroom over the
-// known 450-layer case; ThermalBatchSoA::initialize() and
-// copyGridFromProfile() both now refuse loudly (never silently truncate or
-// overflow) if a future config's grid exceeds even this raised ceiling.
+// Facets per batch: eight doubles fill one 512-bit vector register
+constexpr int THERMAL_BATCH_SIZE = 8;
+// Largest number of layers the CPU batch solver accepts. Arrays in
+// ThermalBatchSoA have this fixed size, and a grid with more layers (for example
+// a finely resolved buried ice layer) is rejected with an error. The GPU
+// solver has its own limit, which need not match.
 constexpr int MAX_THERMAL_LAYERS = 512;
 
 /**
- * Structure of Arrays (SoA) for batch thermal solving.
+ * @brief Columns of eight facets solved together, stored layer by layer.
  *
- * Memory layout: data[layer * THERMAL_BATCH_SIZE + face_in_batch]
- *
- * This enables SIMD operations across 8 faces at each depth layer:
- *   Layer 0: [face0, face1, face2, face3, face4, face5, face6, face7]  <- One AVX-512 load
- *   Layer 1: [face0, face1, face2, face3, face4, face5, face6, face7]  <- One AVX-512 load
- *   ...
- *
- * The Thomas algorithm is sequential in depth (layer i depends on layer i-1),
- * but 8 independent faces can be solved in parallel at each depth.
+ * Element (layer, facet) is at index layer * THERMAL_BATCH_SIZE + facet, so
+ * one vector load reads a layer for all eight facets. The tridiagonal solve
+ * is sequential in depth but proceeds for the eight facets in parallel. All
+ * facets in a batch share one depth grid.
  */
 struct ThermalBatchSoA {
     int n_layers;            // Number of depth layers (same for all faces in batch)
     int n_faces;             // Actual faces in batch (may be < THERMAL_BATCH_SIZE)
 
-    // Temperature profile [n_layers * THERMAL_BATCH_SIZE]
-    // Layout: T[layer * 8 + face_in_batch]
+    // Temperature [K], indexed [layer * THERMAL_BATCH_SIZE + facet]
     alignas(64) double T[MAX_THERMAL_LAYERS * THERMAL_BATCH_SIZE];
 
-    // Material properties [n_layers * THERMAL_BATCH_SIZE]
+    // Material properties, same indexing (SI units as in Profile)
     alignas(64) double cp[MAX_THERMAL_LAYERS * THERMAL_BATCH_SIZE];
     alignas(64) double k[MAX_THERMAL_LAYERS * THERMAL_BATCH_SIZE];
     alignas(64) double kappa[MAX_THERMAL_LAYERS * THERMAL_BATCH_SIZE];
     alignas(64) double rho[MAX_THERMAL_LAYERS * THERMAL_BATCH_SIZE];
-    alignas(64) double kc[MAX_THERMAL_LAYERS * THERMAL_BATCH_SIZE];   // Base conductivity
+    alignas(64) double kc[MAX_THERMAL_LAYERS * THERMAL_BATCH_SIZE];   // Contact conductivity
 
     // Thomas algorithm buffers [n_layers * THERMAL_BATCH_SIZE]
     alignas(64) double a_coef[MAX_THERMAL_LAYERS * THERMAL_BATCH_SIZE];   // Sub-diagonal
@@ -1111,38 +1084,35 @@ struct ThermalBatchSoA {
     alignas(64) double c_coef[MAX_THERMAL_LAYERS * THERMAL_BATCH_SIZE];   // Super-diagonal
     alignas(64) double d_coef[MAX_THERMAL_LAYERS * THERMAL_BATCH_SIZE];   // RHS / solution
 
-    // Grid coefficients [n_layers] - SHARED across all faces in batch
-    alignas(64) double z[MAX_THERMAL_LAYERS];       // Depth positions
-    alignas(64) double dz[MAX_THERMAL_LAYERS];      // Layer spacing (n_layers-1 used)
-    alignas(64) double g1[MAX_THERMAL_LAYERS];      // Grid coefficient 1
-    alignas(64) double g2[MAX_THERMAL_LAYERS];      // Grid coefficient 2
+    // Depth grid, shared by all facets in the batch (as in Profile)
+    alignas(64) double z[MAX_THERMAL_LAYERS];       // Node depth [m]
+    alignas(64) double dz[MAX_THERMAL_LAYERS];      // Spacing z[i+1] - z[i] [m] (n_layers - 1 used)
+    alignas(64) double g1[MAX_THERMAL_LAYERS];      // p_i (Hayne et al., 2017, Eq. A18) [m^-2]
+    alignas(64) double g2[MAX_THERMAL_LAYERS];      // q_i [m^-2]
 
-    // Surface properties [THERMAL_BATCH_SIZE]
+    // Surface and bottom boundary values, one per facet
     alignas(64) double emissivity[THERMAL_BATCH_SIZE];
-    alignas(64) double flux[THERMAL_BATCH_SIZE];    // Surface absorbed flux
-    alignas(64) double Qb[THERMAL_BATCH_SIZE];      // Bottom heat flux
+    alignas(64) double flux[THERMAL_BATCH_SIZE];    // Absorbed flux at the surface [W m^-2]
+    alignas(64) double Qb[THERMAL_BATCH_SIZE];      // Interior heat flow [W m^-2]
 
-    // Initial temperature for equilibrium [THERMAL_BATCH_SIZE]
+    // Uniform initial column temperature [K], before the initial profile is applied
     alignas(64) double T_eq_init[THERMAL_BATCH_SIZE];
 
-    // Material parameters (shared across all faces in batch)
-    double cp0;              // Base heat capacity
-    double R350_val;         // Radiative conductivity coefficient (Hayne 2017)
-    // Conductivity law for this batch. Default Hayne2017 so a batch that is
-    // zero-initialized or built by older code keeps the historical behavior.
+    // Material parameters, shared by all facets in the batch
+    double cp0;              // c0 of the heat capacity polynomial [J kg^-1 K^-1]
+    double R350_val;         // chi/350^3 [K^-3]
     ConductivityModel cond_model = ConductivityModel::Hayne2017;
-    double rho_s;            // Surface density
-    double rho_d;            // Deep density
-    double k_s;              // Surface conductivity
-    double k_d;              // Deep conductivity
-    double H_val;            // e-folding depth for density/conductivity
-    int n_cp_coeffs;         // Number of cp polynomial coefficients
-    alignas(64) double cp_coeffs[8];  // cp(T) polynomial coefficients
+    double rho_s;            // Density at the surface [kg m^-3]
+    double rho_d;            // Density at depth [kg m^-3]
+    double k_s;              // Contact conductivity at the surface [W m^-1 K^-1]
+    double k_d;              // Contact conductivity at depth [W m^-1 K^-1]
+    double H_val;            // e-folding depth of density and conductivity [m]
+    int n_cp_coeffs;         // Number of heat capacity coefficients c1, c2, ...
+    alignas(64) double cp_coeffs[8];  // c1, c2, ... as in Planet::cpCoeff
 
-    // Physical constants
-    double sigma_sb;         // Stefan-Boltzmann constant
+    double sigma_sb;         // Stefan-Boltzmann constant [W m^-2 K^-4]
 
-    // Accessors for layer-indexed SIMD loads
+    // Pointer to one layer of a batch array
     inline double* layer_ptr(double* arr, int layer_idx) {
         return &arr[layer_idx * THERMAL_BATCH_SIZE];
     }
@@ -1150,73 +1120,74 @@ struct ThermalBatchSoA {
         return &arr[layer_idx * THERMAL_BATCH_SIZE];
     }
 
-    // Initialize batch with grid and material parameters
+    /// Set the layer count, facet count and material parameters of the batch.
     void initialize(int layers, int faces, const Planet& planet, const Config& config);
 
-    // Copy grid from existing Profile.
-    // If H_per_face is non-null, it must point to `n_faces` doubles; rho/kc
-    // are then initialized per-face with each face's own H. Otherwise the
-    // batch's shared H_val is used (legacy behavior).
+    /**
+     * @brief Copy the depth grid of a reference column and set rho and kc.
+     *
+     * @param ref_profile  Column whose grid all facets share
+     * @param H_per_face   H-parameter of each facet [m] (n_faces values), or
+     *                     nullptr to use H_val for all
+     * @note Stops with an error if the grid has more than MAX_THERMAL_LAYERS layers.
+     */
     void copyGridFromProfile(const Profile& ref_profile,
                              const double* H_per_face = nullptr);
 
-    // Set surface flux values for all faces in batch (scattered input)
+    /// Set the absorbed flux of each facet [W m^-2].
     void setFlux(const double* flux_values, int num_faces);
-
-    // Set surface flux values from contiguous memory (SIMD optimized)
-    // Use this when flux_values points to 8 contiguous doubles (column-major layout)
+    /// As setFlux(), for eight values contiguous in memory.
     void setFluxContiguous(const double* flux_values, int num_faces);
 
-    // Advance one timestep for all faces in batch
+    /// Advance all facets by one Crank-Nicolson step of dt [s].
     void advanceTimestep(double dt);
-    // lateral conduction (balanced split): advanceTimestep with an explicit per-node
-    // temperature increment src[(i-1)*THERMAL_BATCH_SIZE + f] (K) added to the CN right-hand side
-    // of every interior node i = 1..n-2. Same sequence as advanceTimestep otherwise; unused by
-    // every default path (advanceTimestep itself is unchanged).
+    /// As advanceTimestep(), with a temperature increment src[(i-1)*THERMAL_BATCH_SIZE + f] [K]
+    /// added to interior node i of facet f. Used for lateral conduction.
     void advanceTimestepWithSource(double dt, const double* src);
 
-    // PTM-846 (OPT-IN, thermal.column_step: midpoint; CPU SIMD batch-outer driver only). One
-    // implicit-midpoint step of the column, the massless surface included:
-    //   pass 0  -- properties at T^n; surface linearized about T0* = S(F, T1^n) and coupled into the
-    //              implicit half of the top CN row (the applyImplicitSurfaceCouplingBatch form);
-    //   pass p  -- properties at the midpoint (T^n + T*)/2 of the previous pass, the surface re-solved
-    //              at the midpoint T1 and linearized there (one Newton step of the coupled
-    //              surface/column system per pass), the rows rebuilt on T^n and solved again.
-    // passes = 2 is the scheme: second order in dt (surface lag and lagged k, cp both removed; measured
-    // x3.4-4.4 per halving). passes = 1 is ~O(dt^1.3) and passes = 0 keeps the lagged properties (first
-    // order); both are diagnostics. The driver refuses passes > 2 (worse at flash faces than 2). Stored layer 0 = the effective midpoint surface the
-    // column was coupled to. advanceTimestep (the default) is untouched.
+    /**
+     * @brief Advance by one implicit-midpoint step (thermal.column_step: midpoint).
+     *
+     * The first pass evaluates k and cp at the start of the step, and each
+     * later pass at the midpoint of the previous pass. Every pass solves the
+     * surface balance with those properties, linearizes it and couples it
+     * implicitly to the top interior row, then solves the column. With
+     * passes = 2 the step is second order in dt. passes = 0 and 1 are for
+     * testing only. On return, layer 0 holds the midpoint surface temperature.
+     *
+     * @param dt      Time step [s]
+     * @param passes  0, 1 or 2
+     */
     void advanceTimestepMidpoint(double dt, int passes);
 
-    // PTM-846 energy ledger (OPT-IN, PTM_ENERGY_LEDGER; nullptr = off, the default). When set,
-    // advanceTimestep / advanceTimestepMidpoint add, per face, the column enthalpy the T_geo floor
-    // injects (J m^-2, exact cp(T) integral over the scheme's control volumes) to ledger_floor_J[f].
+    // Optional energy accounting (PTM_ENERGY_LEDGER), disabled by nullptr.
+    // ledger_floor_J[f] accumulates the energy the geothermal floor adds to
+    // facet f [J m^-2]. ledger_T0_used holds the surface and layer 1
+    // temperatures before the floor is applied (2 x THERMAL_BATCH_SIZE values).
     double* ledger_floor_J = nullptr;
-    // ... and the PRE-floor surface node (the T0 the column was coupled to) to ledger_T0_used[f], the
-    // pre-floor layer 1 to ledger_T0_used[THERMAL_BATCH_SIZE + f] (2 x THERMAL_BATCH_SIZE doubles). The
-    // floor also pins layer 0, so the post-step node can read T_geo while the column radiated at T0* < T_geo.
     double* ledger_T0_used = nullptr;
-    // PTM-846 (set with thermal.column_step: midpoint; false = legacy, the default): the frame surface
-    // re-solve (outputSurfaceTempBatch) iterates k0 = k(T0) to self-consistency instead of taking k0 from
-    // the stored layer 0, which on the midpoint step is half a substep stale.
+    // If true, outputSurfaceTempBatch() iterates k0 = k(T0) to convergence
+    // instead of using k at the stored layer 0, which on the midpoint step
+    // lags by half a step. Set with thermal.column_step: midpoint.
     bool output_surface_self_consistent_k0 = false;
 
-    // Column enthalpy of face f: sum over the capacitive nodes 1..n-2 of rho_i w_i H(T_i), with
-    // w_i = (dz_{i-1} + dz_i)/2 (the control volume the CN rows conserve) and H(T) the exact
-    // integral of cp(T) from 0 K. J m^-2. Diagnostic only.
+    /// Enthalpy of the column of facet f [J m^-2]: the sum over interior nodes
+    /// of rho_i w_i H(T_i), with w_i = (dz_{i-1} + dz_i)/2.
     double columnEnthalpy(int f) const;
-    double nodeEnthalpyPerMass(double Tval) const;   // H(T) = integral_0^T cp, J kg^-1
+    /// H(T), the integral of cp from 0 to T [J kg^-1].
+    double nodeEnthalpyPerMass(double Tval) const;
 
-    // Get surface temperature for a specific face
+    // Surface temperature of one facet [K]
     double getSurfaceTemp(int face_idx) const { return T[face_idx]; }
 
-    // Get temperature at specific layer and face
+    // Temperature of one facet at one layer [K]
     double getTemp(int layer, int face_idx) const {
         return T[layer * THERMAL_BATCH_SIZE + face_idx];
     }
 };
 
-// Batch solver helper functions
+// Steps of the batch solver. advanceTimestep() calls, in order: material
+// properties, surface balance, tridiagonal assembly, solve, bottom boundary.
 void initializeBatchGrid(ThermalBatchSoA& batch, const std::vector<double>& z_grid,
                          const Planet& planet);
 void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch);
@@ -1224,23 +1195,27 @@ void buildTridiagonalSystemBatch(ThermalBatchSoA& batch, double dt);
 void solveThomasBatchSIMD(ThermalBatchSoA& batch);
 void applySurfaceBCBatch(ThermalBatchSoA& batch, double dt);
 void applyBottomBCBatch(ThermalBatchSoA& batch);
-// (2026-10-21): make the surface-node coupling of the TOP interior row implicit and linearized.
-// Call after applySurfaceBCBatch + buildTridiagonalSystemBatch. The surface balance
-// F + k0 (T1 - T0)/dz0 = eps sigma T0^4, linearized about the lagged T0* (the value applySurfaceBCBatch just
-// solved from T1^n), gives T0 = alpha + beta T1 with D = k0/dz0 + 4 eps sigma T0*^3,
-// alpha = (F + 3 eps sigma T0*^4) / D, beta = (k0/dz0) / D. The implicit half of the top row then uses
-// alpha + beta T1^{n+1} instead of the held T0*: b += a beta, d += a (T0* - alpha), a the row's original
-// coupling to the surface. The explicit half keeps T0*. Steady states are unchanged (T0* = alpha + beta T1
-// at a fixed point). Diagnostic: called only by test_lateral_g15 (G15_IMPSURF); no engine path uses it.
-// (PTM-846: ThermalBatchSoA::advanceTimestepMidpoint pass 0 is this coupling, written in the general
-// linearization-point form; this function is left as it is for G15.)
+
+/**
+ * @brief Couple the surface node implicitly to the top interior row.
+ *
+ * The surface balance F + k0 (T1 - T0)/dz0 = eps sigma T0^4, linearized about
+ * the current surface temperature T0*, gives T0 = alpha + beta T1 with
+ * D = k0/dz0 + 4 eps sigma T0*^3, alpha = (F + 3 eps sigma T0*^4)/D and
+ * beta = (k0/dz0)/D. The implicit half of the top row then uses this
+ * expression in place of T0*. Steady states are unchanged. Call after
+ * applySurfaceBCBatch() and buildTridiagonalSystemBatch().
+ *
+ * @note Used only by a test (test_lateral_g15). advanceTimestepMidpoint()
+ *       applies the same coupling in its own form.
+ */
 void applyImplicitSurfaceCouplingBatch(ThermalBatchSoA& batch, double dt);
-// PTM-846 ledger: add the enthalpy the T_geo floor is about to inject to batch.ledger_floor_J.
+/// Add to ledger_floor_J the energy the geothermal floor is about to add.
 void ledgerFloorInjection(ThermalBatchSoA& batch, const double* floor_T);
 
-// Batch flavor of outputSurfaceTemp(): the surface a frame must report for
-// face `face_idx` at an output epoch whose absorbed flux is Qs. Reads the
-// column, writes nothing.
+/// Batch form of outputSurfaceTemp(): surface temperature [K] of facet
+/// face_idx at an output time, for absorbed flux Qs [W m^-2]. The column is
+/// not modified.
 double outputSurfaceTempBatch(const ThermalBatchSoA& batch, int face_idx, double Qs);
 
 } // namespace thermal
