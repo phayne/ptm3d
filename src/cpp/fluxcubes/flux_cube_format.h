@@ -106,8 +106,10 @@ struct FcgHeader {
     /// mesh-identity hash also used by PTM_HMATRIX_VF_REPLACE
     double   geomhash_core;
     uint64_t n_faces_core;
-    /// FNV-1a 64-bit hash of the occluder PLY file bytes, 0 if there is no
-    /// ring. An identity check, not a cryptographic signature.
+    /// FNV-1a 64-bit hash of the occluder PLY file bytes, with prime
+    /// 1099511628211 and offset basis 1469598103934665603 (not the standard
+    /// 14695981039346656037), 0 if there is no ring. An identity check, not a
+    /// cryptographic signature.
     uint64_t ring_hash;
     double   center_lat_deg;      // Site center latitude [deg]
     double   center_lon_deg;      // Site center longitude [deg]

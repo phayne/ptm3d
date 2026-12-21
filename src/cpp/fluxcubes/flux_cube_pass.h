@@ -100,7 +100,8 @@ struct PassInputs {
     /// bond_fallback.
     std::function<double(double, double, double)> source_albedo;
     /// The engine's primary-body thermal flux (mean_cos, distance [km]) [W m^-2].
-    /// It takes the mean of max(0, n.d) over the visible disk samples, not a normal.
+    /// It takes mean_cos, the sum of max(0, n.d) over the unoccluded disk samples
+    /// divided by the number of all samples, not a normal.
     std::function<double(double, double)> primary_heating;
     /// The engine's primary-body reflected flux (mean_cos, unit direction to
     /// the primary, Sun position [km], primary position [km], distance [km]) [W m^-2].
@@ -120,9 +121,10 @@ struct PassInputs {
     int  write_csv_max_cubes = 0;      // 0 = every cube. Ignored if the cache has named locations.
     int  shadow_probe_rays = 5;        // 1 = center only, >= 5 = center and four points at +-edge/2
     /// Solar radius [km] for the finite solar disk, 0 for a point Sun (recorded
-    /// in the JSON). The disk, about 0.27 deg in angular radius at 1 AU, blurs a
-    /// shadow edge over d tan(alpha) at distance d from the occluder (about
-    /// 5 cm at 10 m), so a point Sun gives 0 or 1 where the disk is partly
+    /// in the JSON). The disk, about 0.27 deg in angular radius at 1 AU, spreads
+    /// a shadow edge over a penumbra 2 d tan(alpha) wide at distance d from the
+    /// occluder (about 9 cm at 10 m, perpendicular to the rays, and wider on the
+    /// ground at low Sun), so a point Sun gives 0 or 1 where the disk is partly
     /// visible.
     double solar_radius_km = 0.0;
     int    solar_disk_samples = 128;   // Disk directions traced when the probe is split

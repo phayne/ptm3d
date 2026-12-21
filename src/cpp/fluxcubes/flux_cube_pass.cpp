@@ -240,8 +240,9 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
                       << "; all configured names are present, the extras come from the cache.\n";
     }
 
-    // and at its configured position. A location moved in the configuration
-    // without rebuilding the cache keeps its name, so the offset is recomputed
+    // Every configured location must also be at its configured position. A
+    // location moved in the configuration without rebuilding the cache keeps
+    // its name, so the offset is recomputed
     // from the configured latitude and longitude with the geometry tool's
     // formula: d = unit vector of (lat, lon), rel = (d - U) |frame_origin|,
     // x = rel.E, y = rel.N.

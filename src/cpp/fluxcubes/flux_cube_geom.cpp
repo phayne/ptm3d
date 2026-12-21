@@ -12,7 +12,7 @@
  * which sum to 1. For Lambertian facets of radiosity B_j the irradiance on the
  * patch is E = sum_j F_j B_j. Ring hits have their own channel and are not
  * counted as sky: the ring has no thermal solution, so its radiation is
- * missing from the product, and f_ring says how much is missing.
+ * missing from the product, and f_ring is the fraction missing.
  *
  * The tool runs on the CPU (Embree and OpenMP). The engine reads the cache and
  * stops with an error if the cache does not match the run. It never builds one.
@@ -92,7 +92,9 @@ inline double equivalentEdge(double area) {
     return std::sqrt(4.0 * area / std::sqrt(3.0));
 }
 
-// FNV-1a 64-bit hash of a file's bytes, 0 if the file cannot be opened.
+// FNV-1a 64-bit hash of a file's bytes with the offset basis
+// 1469598103934665603, which the engine also uses (FcgHeader::ring_hash).
+// 0 if the file cannot be opened.
 uint64_t fnv1a64File(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return 0;
