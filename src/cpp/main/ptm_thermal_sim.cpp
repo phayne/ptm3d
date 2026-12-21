@@ -29258,8 +29258,8 @@ int main(int argc, char** argv) {
                         sim_config.thermal.compute_ice_stability) {
                         // The scalar re-run keeps no column, so it cannot replace the
                         // selected faces' ice-stability sums. Reached only when a GPU re-run
-                        // fails under --no-simd-batch. A CPU scalar run with ice stability is
-                        // refused at startup.
+                        // fails under --no-simd-batch. A CPU scalar run with ice stability stops
+                        // with a fatal error at startup.
                         std::cerr << "\n[Ice stability] FATAL: coupling iteration " << (iter + 1)
                                   << " fell to the CPU scalar re-thermal, which carries no"
                                      " ice-stability accumulator; ice_depth.bin would keep the"
