@@ -1,105 +1,99 @@
 /**
  * @file test_vf_production.cpp
- * @brief Closed-form gate on the PRODUCTION in-engine view-factor path.
+ * @brief Closed-form checks on the in-engine view-factor builders.
  *
- * WHY THIS EXISTS
- * ---------------
- * `test_bowl_crater` is described project-wide as "the Ingersoll gate", but it
- * builds its view factors from its own inline analytic centroid kernel and never
- * calls `radiation::ViewFactorCalculator`. Its reciprocity arm is a tautology
- * (the harness fills F from a symmetric formula), and a factor-of-two
- * far-field inflation in the OFFLINE assembler lived for months underneath a
- * green run of it. This file closes the in-engine half of that hole: it drives
- * the real Embree-occluded `ViewFactorCalculator` over geometry whose view
- * factors are known in closed form, and turns a scale error or a closure
- * failure red.
+ * Small meshes whose view factors are known in closed form are passed through
+ * radiation::ViewFactorCalculator, the sparse view-factor builder that
+ * ptm_thermal_sim uses unless radiation.use_hmatrix or
+ * radiation.use_monte_carlo_vf selects another, with Embree occlusion.
+ * test_bowl_crater does not call this builder: it fills its matrix from its own
+ * centroid kernel. The offline sweep and assembler (tools/vf_referee/mc_ref_pp.cpp
+ * and assemble_vf.py) are checked separately by
+ * tools/vf_referee/test_vf_assembler_gate.py. The program prints what it does
+ * not cover.
  *
- * The offline sweep+assembler half (`tools/vf_referee/mc_ref_pp.cpp` +
- * `assemble_vf.py`) is gated separately by
- * `tools/vf_referee/test_vf_assembler_gate.py`. Neither gate covers the other;
- * see the NOT COVERED banner this program prints.
+ * In the output, M1 is the centroid kernel F_ij = A_j cos_i cos_j / (pi r^2)
+ * and M2 the near-field quadrature (radiation::nearFieldPairIntegral). The
+ * arm-M verdict tags [M0] to [M3] are unrelated labels.
  *
- * THE ARMS
- * --------
- *   [I] INGERSOLL SPHERICAL CAP. For a spherical-cap bowl of depth d and rim
- *       radius r the terrain view factor is UNIFORM over the whole cap,
- *           f = d^2 / (d^2 + r^2),      F_sky = 1 - f,
- *       because a Lambertian sphere sees itself with a position-independent
- *       kernel. Every face must reproduce the same number. Gated at 1%
- *       (Paul's ruling, 2026-08-22) on the terrain view factor, which is the
- *       tighter of the two normalizations -- referenced to F_sky the same
- *       absolute error is smaller by f/(1-f).
+ * Arms on the sparse builder:
  *
- *   [D] COAXIAL PARALLEL DISKS. Two coaxial disks of radii r1, r2 separated by
- *       L have the exact configuration factor
- *           R1 = r1/L, R2 = r2/L, S = 1 + (1 + R2^2)/R1^2,
- *           F_12 = 0.5 * ( S - sqrt(S^2 - 4 (r2/r1)^2) ).
- *       This is the arm that catches a PURE SCALE ERROR. F_12 is not tied to
- *       closure (the disks see mostly sky), so neither the row-sum cap nor any
- *       reciprocity symmetrization can hide a factor on it. The area-weighted
- *       mean of the production row sums over disk 1 IS F_12 by definition, so
- *       the comparison is exact, not a limit.
+ *   [I] Spherical cap of depth d and rim radius r. The terrain view factor is
+ *       the same at every point of the cap, f = d^2/(d^2 + r^2), and
+ *       F_sky = 1 - f (Ingersoll et al., 1992), so every face must reproduce
+ *       f. The 1% tolerance applies to the terrain view factor. Referenced to
+ *       F_sky the same absolute error is smaller by f/(1 - f).
  *
- *   [T] TOUCHING PAIR. Two perpendicular unit squares sharing an edge, built as
- *       2 + 2 triangles and pushed through the same production calculator. The
- *       aggregate is a closed form (Howell C-14),
- *           A_1 F_12 = 0.20004378   for l = w = h = 1,
- *       and it is the WORST case for any quadrature on this kernel: the
- *       integrand has an integrable 1/r^2 singularity on the shared edge. Arms
- *       I and D cannot see this -- the cap's near pairs are shallow and the
- *       disks have no near pairs at all -- and edge/vertex-touching pairs carry
- *       17.6% of the near-field coupling mass on a real crater mesh.
- *       Gated as a two-sided BAND on the ratio, not as an accuracy tolerance:
- *       no production-order area quadrature is within a few percent of this
- *       closed form (the error falls only like 1/m), so the arm bounds the
- *       magnitude and pins the SIGN. It prints its own refinement table.
+ *   [D] Coaxial parallel disks of radii r1 and r2 at separation L, with the
+ *       exact configuration factor
+ *           X = r1/L, Y = r2/L, S = 1 + (1 + Y^2)/X^2,
+ *           F_12 = (S - sqrt(S^2 - 4 (r2/r1)^2))/2.
+ *       Most of each disk's view is sky, so F_12 is not constrained by closure
+ *       and a scale error on the view factors cannot be hidden by a row-sum cap
+ *       or a symmetrization. The area-weighted mean row sum over disk 1 is
+ *       F_12 by definition.
  *
- *   [R] RECIPROCITY on the PRODUCTION matrix. Here this is NOT a tautology:
- *       `ViewFactorCalculator::computeSubset` computes every (i,j) independently
- *       from the M1/M2 kernel and never symmetrizes. A_i F_ij == A_j F_ji only
- *       if the kernel, the areas and the occlusion agree in both directions.
+ *   [T] Two perpendicular unit squares sharing an edge, as 2 + 2 triangles,
+ *       with A_1 F_12 = 0.20004378 (Howell, configuration factor C-14). The
+ *       kernel is singular on the shared edge, and the error of a fixed-order
+ *       area quadrature falls only as 1/m, so the arm checks a band on the
+ *       ratio to the closed form, not an accuracy tolerance. It prints the
+ *       refinement table. In arms I and D the faces that share an edge are
+ *       coplanar (disks) or nearly so (cap), so they do not test this
+ *       singularity.
  *
- *   [S] CLOSURE, sum_j F_ij <= 1. Necessary, never sufficient -- the view-factor divisor defect passed
- *       it with entries 2x too large. Kept because it is free and because a
- *       row sum above 1 is an energy-fabricating defect in its own right.
+ *   [W] Two triangles sharing an edge at a closing dihedral angle: the bound
+ *       F_ij <= 1.
  *
+ *   [R] Reciprocity A_i F_ij = A_j F_ji. ViewFactorCalculator::computeSubset
+ *       computes each (i, j) on its own and never symmetrizes, so the identity
+ *       holds only if the kernel, the areas and the occlusion agree in both
+ *       directions.
  *
- * CONFIGURATIONS
- * --------------
- * Two, and the difference between them is the point.
+ *   [S] Row sums sum_j F_ij <= 1. Necessary but not sufficient: a matrix with
+ *       every entry twice too large can pass it. A row sum above 1 creates
+ *       energy.
  *
- *   "no-truncation" -- `adaptive_neighbors=false`, `max_neighbors=n_faces`.
- *       Production-reachable, not test-only: `--max-neighbors N` on
- *       ptm_thermal_sim sets exactly this pair (ptm_thermal_sim.cpp:15274-15276
- *       and :17605-17607). It isolates the VF ESTIMATOR + occlusion + storage
- *       threshold, which is where a scale error lives. Gated tightly.
+ * Arms on the two other in-engine builders, which run only when selected:
  *
- *   "defaults" -- `RadiationConfig{}` untouched: adaptive_neighbors=true,
- *       captured_energy_target=0.95, max_neighbors=500. The greedy selector
- *       stops once 95% of the ranked radiative potential is captured, so this
- *       configuration is EXPECTED to read a few percent LOW, by design. It is
- *       still gated -- with a two-sided band whose upper edge is tight enough
- *       that a 2x inflation is red -- because "expected to be approximate" is
- *       not the same as "ungated".
+ *   [H] The H-matrix builder (radiation.use_hmatrix), hierarchical blocks with
+ *       low-rank compression: closed form, reciprocity, row sums, the wedge
+ *       bound and agreement with the sparse builder, with compression on and off.
+ *   [U] The H-matrix builder's dependence on its block decomposition: a near
+ *       pair must get the same view factor in whichever block it lands.
+ *   [M] The Monte Carlo ray-gather builder (radiation.use_monte_carlo_vf):
+ *       closed form, reciprocity and near-field agreement with the sparse builder.
  *
- * NEGATIVE CONTROLS (a gate that has never been seen to fail is not a gate)
- * ------------------------------------------------------------------------
- * All three are self-tests of the DETECTOR, not statements about production;
- * each perturbs the assembled matrix (or the thresholds) after the production
- * calculator has returned, and each prints a loud banner so a perturbed run can
- * never be quoted as a pass.
+ * These arms detect regressions in those builders. They do not make either one
+ * a substitute for the sparse view-factor matrix, which is the standard method.
  *
- *   PTM_VFGATE_INJECT_SCALE=<x>     multiply every entry with Ns > the adaptive
- *                                   threshold (the FAR FIELD, the view-factor divisor defect's home) by x.
- *   PTM_VFGATE_INJECT_RECIP=<x>     multiply ONE entry by x, breaking A_iF_ij =
- *                                   A_jF_ji for that pair only.
- *   --tol-ingersoll / --tol-disk    tighten a tolerance below the measured
- *                                   residual.
+ * The sparse builder runs in two configurations. No truncation
+ * (adaptive_neighbors = false, max_neighbors = n_faces, as ptm_thermal_sim sets
+ * with --rad-max-neighbors N) isolates the estimator, the occlusion and the
+ * storage threshold, and has tight tolerances. The defaults (RadiationConfig{}:
+ * adaptive_neighbors = true, captured_energy_target = 0.95, max_neighbors = 500)
+ * stop the neighbor selection at 95% of the ranked radiative potential, so the
+ * disk arm reads a few percent low there. It is checked against a band whose
+ * upper edge rejects a factor-of-two error.
  *
- * Usage: test_vf_production [--refine] [--tol-ingersoll PCT]
- *                           [--tol-disk PCT] [--tol-recip PCT]
- *                           [--tol-touch-lo R] [--tol-touch-hi R]
- *                           [--quad-order M]
+ * Negative controls show that the checks can fail. They perturb the assembled
+ * matrix after the calculator returns, print a banner, and their verdicts
+ * describe the checks, not the builder. Arms H, U and M are skipped under them.
+ *
+ *   PTM_VFGATE_INJECT_SCALE=x    multiply every far-field entry (pairs outside
+ *                                radiation::isNearFieldPair) by x
+ *   PTM_VFGATE_INJECT_RECIP=x    multiply one entry by x, breaking reciprocity
+ *                                for that pair
+ *   --tol-ingersoll, --tol-disk  set a tolerance below the residual
+ *
+ * Usage: test_vf_production [--refine] [--quad-order M]
+ *            [--tol-ingersoll PCT] [--tol-disk PCT] [--tol-perface PCT]
+ *            [--tol-recip X] [--tol-recip-mass X] [--tol-recip-near X]
+ *            [--tol-touch-lo X] [--tol-touch-hi X] [--band-lo X] [--band-hi X]
+ *            [--tol-hmat-ingersoll PCT] [--tol-hmat-agree X]
+ *            [--tol-hmat-recip-mass X] [--tol-hmat-mass X]
+ *            [--tol-unify-near X] [--tol-unify-mass X] [--min-cross-near N]
+ * PCT is a percentage and X a fraction or ratio.
  */
 #include <algorithm>
 #include <array>
@@ -131,15 +125,15 @@ constexpr double PI = 3.14159265358979323846;
 // closed forms
 // ---------------------------------------------------------------------------
 
-// Ingersoll & Svitek (1992): terrain view factor of a spherical-cap bowl of
-// depth d and rim radius r_rim, uniform over the whole cap.
+/// Terrain view factor f = d^2/(d^2 + r_rim^2) of a spherical-cap crater of depth d
+/// and rim radius r_rim, the same at every point of the cap (Ingersoll et al., 1992).
 double ingersollTerrainVF(double d, double r_rim) {
     return (d * d) / (d * d + r_rim * r_rim);
 }
 
-// Two perpendicular rectangles with a COMMON EDGE of length l; rectangle 1 is
-// l x w, rectangle 2 is l x h. Howell, "A Catalog of Radiation Heat Transfer
-// Configuration Factors", C-14. Exact.
+/// Configuration factor F_12 from rectangle 1 (l x w) to rectangle 2 (l x h),
+/// perpendicular with a common edge of length l. Exact (Howell, "A Catalog of
+/// Radiation Heat Transfer Configuration Factors", C-14).
 double perpendicularRectF12(double l, double w, double h) {
     const double W = w / l;
     const double H = h / l;
@@ -152,8 +146,8 @@ double perpendicularRectF12(double l, double w, double h) {
     return (t + 0.25 * std::log(A * B * C)) / (PI * W);
 }
 
-// Configuration factor between two coaxial parallel disks (radius r1 -> r2,
-// separation L). Standard closed form; exact, no series truncation.
+/// Configuration factor F_12 from a disk of radius r1 to a coaxial parallel disk of
+/// radius r2 at separation L. Exact.
 double coaxialDiskF12(double r1, double r2, double L) {
     const double R1 = r1 / L;
     const double R2 = r2 / L;
@@ -163,16 +157,19 @@ double coaxialDiskF12(double r1, double r2, double L) {
 }
 
 // ---------------------------------------------------------------------------
-// geometry -- built as a production ptm::Mesh, consumed by the production
-// ViewFactorCalculator through a production-style committed Embree scene.
+// Test geometry, built as ptm::Mesh and traced through a committed Embree scene
 // ---------------------------------------------------------------------------
 
+/// A test mesh with its face areas and a group label per face.
 struct BuiltMesh {
     std::shared_ptr<ptm::Mesh> mesh;
     std::vector<double> areas;
-    std::vector<int> group;   // arm D: 0 = lower disk, 1 = upper disk
+    std::vector<int> group;   // 0 or 1: the two disks, squares or wedge triangles (0 on a cap)
 };
 
+/// Fill the face centroids, unit normals and areas. With radial_from_ref each
+/// normal is turned toward inward_ref (the sphere center of a cap), otherwise
+/// the winding normal is kept.
 void finalizeMesh(BuiltMesh& b, const std::array<double, 3>& inward_ref, bool radial_from_ref) {
     auto& m = *b.mesh;
     const size_t nf = m.faces.size();
@@ -207,14 +204,16 @@ void finalizeMesh(BuiltMesh& b, const std::array<double, 3>& inward_ref, bool ra
     }
 }
 
-// A pure spherical cap -- no apron. The apron in bowl_crater_ptm.cpp is needed
-// for the thermal sweep, but it destroys the uniform-F_sky property near the rim
-// and this arm scores every face, not only the floor.
+/// Spherical cap of depth d = dd * diameter, with the rim in the plane z = 0, the
+/// floor center at z = -d and normals toward the sphere center, valid for
+/// dd <= 0.5. Rings are spaced evenly in polar angle, n_az vertices each. There
+/// is no flat apron outside the rim: an apron (as in bowl_crater_ptm.cpp) breaks
+/// the uniform sky view factor near the rim, and arm I scores every face.
 BuiltMesh buildSphericalCap(double dd, double diameter, int n_rings, int n_az) {
     const double d = dd * diameter;
     const double r_rim = 0.5 * diameter;
     const double R = (r_rim * r_rim + d * d) / (2.0 * d);
-    const double z_c = R - d;                       // sphere center on +z
+    const double z_c = R - d;                       // sphere center, above the rim plane
     const double theta_max = std::asin(r_rim / R);
 
     BuiltMesh b;
@@ -247,7 +246,8 @@ BuiltMesh buildSphericalCap(double dd, double diameter, int n_rings, int n_az) {
     return b;
 }
 
-// Two coaxial disks: lower at z = 0 facing +z, upper at z = L facing -z.
+/// Two coaxial disks with equal-area rings: radius r1 at z = 0 facing +z
+/// (group 0) and radius r2 at z = L facing -z (group 1).
 BuiltMesh buildCoaxialDisks(double r1, double r2, double L, int n_rings, int n_az) {
     BuiltMesh b;
     b.mesh = std::make_shared<ptm::Mesh>();
@@ -284,9 +284,8 @@ BuiltMesh buildCoaxialDisks(double r1, double r2, double L, int n_rings, int n_a
     }
 
     finalizeMesh(b, {{0.0, 0.0, 0.0}}, false);
-    // Orient by construction: lower disk +z, upper disk -z. finalizeMesh leaves
-    // the winding normal alone here, so fix the sign explicitly rather than
-    // relying on the vertex order.
+    // finalizeMesh kept the winding normals, so set the sign explicitly: lower
+    // disk +z, upper disk -z
     for (size_t i = 0; i < b.mesh->faces.size(); ++i) {
         const double want = (b.group[i] == 0) ? 1.0 : -1.0;
         if (b.mesh->face_normals[i][2] * want < 0.0)
@@ -295,13 +294,13 @@ BuiltMesh buildCoaxialDisks(double r1, double r2, double L, int n_rings, int n_a
     return b;
 }
 
-// A CONCAVE WEDGE: two unit right triangles sharing the edge (0,0,0)-(1,0,0) at
-// an arbitrary dihedral angle. As the angle closes the exact A_i F_ij rises
-// toward A_i and never past it, while a finite-order area quadrature diverges:
-// the sample pairs nearest the shared edge have r -> 0 with cos_a cos_b -> 1.
-// Order 3 reads F_ij = 1.07 at 45 degrees and 19.2 at 10 degrees against
-// references 0.49 and 0.84. This geometry exists so the physical-bound tripwire
-// in computeSubdivision is exercised by the gate rather than trusted.
+/// Concave wedge: two right triangles with unit legs sharing the edge from
+/// (0,0,0) to (1,0,0) at dihedral angle dihedral_deg [deg], normals into the
+/// wedge. As the angle closes the exact A_i F_ij rises toward A_i and never
+/// past it, while a fixed-order area quadrature diverges, because the sample
+/// pairs nearest the shared edge have r -> 0 with cos_a cos_b -> 1. Unclamped,
+/// order 3 exceeds F_ij = 1 at 45 degrees. The wedge exercises the bound
+/// A_i F_ij <= min(A_i, A_j) in radiation::nearFieldPairIntegral.
 BuiltMesh buildConcaveWedge(double dihedral_deg) {
     const double th = dihedral_deg * PI / 180.0;
     BuiltMesh b;
@@ -320,7 +319,7 @@ BuiltMesh buildConcaveWedge(double dihedral_deg) {
     b.group.push_back(1);
 
     finalizeMesh(b, {{0.0, 0.0, 0.0}}, false);
-    // Both normals must point INTO the wedge or the pair never couples.
+    // Both normals point into the wedge, or the pair does not couple
     const auto& C = b.mesh->face_centers;
     for (size_t i = 0; i < 2; ++i) {
         const size_t o = 1 - i;
@@ -333,11 +332,10 @@ BuiltMesh buildConcaveWedge(double dihedral_deg) {
     return b;
 }
 
-// Two perpendicular UNIT SQUARES sharing the edge from (0,0,0) to (1,0,0):
-// square 1 in the z = 0 plane facing +z (group 0), square 2 in the y = 0 plane
-// facing +y (group 1). Two triangles each -- the calculator only ever sees
-// triangles, so the closed form has to be reassembled from four directed pairs,
-// which is precisely the situation a real mesh presents.
+/// Two perpendicular unit squares sharing the edge from (0,0,0) to (1,0,0):
+/// square 1 in the plane z = 0 facing +z (group 0), square 2 in the plane y = 0
+/// facing +y (group 1), two triangles each. The closed form is recovered from
+/// the triangle pairs between the squares, as on a real mesh.
 BuiltMesh buildTouchingSquares() {
     BuiltMesh b;
     b.mesh = std::make_shared<ptm::Mesh>();
@@ -362,8 +360,8 @@ BuiltMesh buildTouchingSquares() {
     b.group.push_back(1);
 
     finalizeMesh(b, {{0.0, 0.0, 0.0}}, false);
-    // Pin the orientation rather than trusting the winding: square 1 must look
-    // +z and square 2 must look +y, or the two never see each other at all.
+    // Set the orientation explicitly: square 1 faces +z and square 2 faces +y,
+    // or the two do not see each other
     for (size_t i = 0; i < F.size(); ++i) {
         const int axis = (b.group[i] == 0) ? 2 : 1;
         if (b.mesh->face_normals[i][axis] < 0.0)
@@ -372,6 +370,7 @@ BuiltMesh buildTouchingSquares() {
     return b;
 }
 
+/// Committed Embree scene of the mesh, with float32 vertices at mesh coordinates.
 RTCScene makeScene(RTCDevice dev, const ptm::Mesh& m) {
     RTCScene scene = rtcNewScene(dev);
     RTCGeometry g = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_TRIANGLE);
@@ -398,16 +397,18 @@ RTCScene makeScene(RTCDevice dev, const ptm::Mesh& m) {
 }
 
 // ---------------------------------------------------------------------------
-// fault injection -- the negative controls. Applied to the assembled matrix,
-// AFTER the production calculator has returned; production code is untouched.
+// Negative controls, applied to the assembled matrix after the calculator
+// returns. The builders themselves are not changed.
 // ---------------------------------------------------------------------------
 
+/// Scale factors of the negative controls. 1 means off.
 struct Injection {
     double far_field_scale = 1.0;   // PTM_VFGATE_INJECT_SCALE
     double reciprocity_scale = 1.0; // PTM_VFGATE_INJECT_RECIP
     bool active() const { return far_field_scale != 1.0 || reciprocity_scale != 1.0; }
 };
 
+/// Read the negative controls from PTM_VFGATE_INJECT_SCALE and PTM_VFGATE_INJECT_RECIP.
 Injection readInjection() {
     Injection inj;
     if (const char* s = std::getenv("PTM_VFGATE_INJECT_SCALE")) inj.far_field_scale = std::atof(s);
@@ -415,9 +416,8 @@ Injection readInjection() {
     return inj;
 }
 
-// A dense working copy of one CSR row set. The meshes here are small by design
-// (never rebuild a production .vf), so the extra memory is trivial and
-// it makes the reciprocity and injection passes trivial to read.
+/// Dense row-major copy of a view-factor matrix. The test meshes are small, so
+/// the n^2 storage is acceptable. Not for production-size meshes.
 struct DenseVF {
     size_t n = 0;
     std::vector<double> f;  // row-major n x n
@@ -425,6 +425,7 @@ struct DenseVF {
     double at(size_t i, size_t j) const { return f[i * n + j]; }
 };
 
+/// Expand a CSR ViewFactorMatrix into a DenseVF.
 DenseVF densify(const radiation::ViewFactorMatrix& F) {
     DenseVF d;
     d.n = F.numRows();
@@ -438,10 +439,9 @@ DenseVF densify(const radiation::ViewFactorMatrix& F) {
     return d;
 }
 
-// Far field == the regime the ADAPTIVE method sends to the M1 centroid kernel,
-// i.e. OUTSIDE radiation::isNearFieldPair at nearfield_window_factor. That is
-// exactly where the view-factor divisor defect's factor of two lived, so the control perturbs the same
-// population.
+/// Multiply every nonzero far-field entry by scale and return the number changed.
+/// Far field means outside radiation::isNearFieldPair at window_factor, the pairs
+/// the sparse builder computes with the centroid kernel M1.
 size_t injectFarFieldScale(DenseVF& d, const BuiltMesh& b, double window_factor, double scale) {
     size_t touched = 0;
     const auto& C = b.mesh->face_centers;
@@ -460,15 +460,12 @@ size_t injectFarFieldScale(DenseVF& d, const BuiltMesh& b, double window_factor,
     return touched;
 }
 
-// Perturb exactly ONE entry, chosen deterministically: the two-sided pair
-// carrying the most A_i F_ij mass. FAR FIELD is preferred -- that is the view-factor divisor defect's
-// regime -- but a geometry with no far-field pair at all (arm T: every pair is
-// near field) falls back to the near field rather than injecting nothing.
-// That fallback is the only control the NEAR-field reciprocity arms have, and
-// those are the ones whose tolerance dropped from 0.60 to 1e-6 on 2026-08-23.
-// Which pair was hit, and in which regime, is printed; the caller treats
-// "found nothing" as a hard error, because a control that silently did not
-// perturb anything would report a green run as proof of detection.
+/// Multiply one entry by scale: the two-sided pair with the largest A_i F_ij,
+/// taken from the far field if there is one and otherwise from the near field
+/// (every pair of arm T is near field). The near-field case is the only negative
+/// control for the near-field reciprocity checks. The entry and its regime are
+/// printed. Returns false if there is no two-sided entry, which the caller
+/// treats as an error, since a control that changed nothing proves nothing.
 bool injectReciprocityBreak(DenseVF& d, const BuiltMesh& b, double window_factor,
                             double scale) {
     const auto& C = b.mesh->face_centers;
@@ -505,15 +502,16 @@ bool injectReciprocityBreak(DenseVF& d, const BuiltMesh& b, double window_factor
 }
 
 // ---------------------------------------------------------------------------
-// measurement
+// Measurements
 // ---------------------------------------------------------------------------
 
-// Verdict printers (defined below with the rest of the reporting helpers).
+// Verdict printers, defined below with the other reporting helpers
 void verdictBelow(const char* tag, const char* what, double measured, double limit,
                   bool& all_ok);
 void verdictAbove(const char* tag, const char* what, double measured, double floor_v,
                   bool& all_ok);
 
+/// Mean, minimum and maximum row sum over a set of faces.
 struct RowStats {
     double mean = 0.0;
     double min = 0.0;
@@ -521,6 +519,7 @@ struct RowStats {
     size_t n = 0;
 };
 
+/// Row-sum statistics over the faces of group want, or over all faces if want < 0.
 RowStats rowSumStats(const DenseVF& d, const std::vector<int>& group, int want) {
     RowStats s;
     s.min = 1e300;
@@ -539,8 +538,8 @@ RowStats rowSumStats(const DenseVF& d, const std::vector<int>& group, int want) 
     return s;
 }
 
-// The area-weighted mean of the row sums over group `want` IS the finite-area
-// configuration factor F_12 = (1/A_1) * integral over A_1 of F_dA1->2.
+/// Area-weighted mean row sum over group want. For a disk this is the configuration
+/// factor F_12 = (1/A_1) integral over A_1 of F_dA1->2.
 double areaWeightedRowSum(const DenseVF& d, const BuiltMesh& b, int want) {
     double num = 0.0, den = 0.0;
     for (size_t i = 0; i < d.n; ++i) {
@@ -553,9 +552,8 @@ double areaWeightedRowSum(const DenseVF& d, const BuiltMesh& b, int want) {
     return (den > 0.0) ? num / den : 0.0;
 }
 
-// The UNNORMALIZED coupling out of group `want`: sum over its faces of
-// A_i * sum_j F_ij. For the touching-square pair that quantity IS A_1 F_12, the
-// closed form, with no area normalization to argue about.
+/// Sum over the faces of group want of A_i sum_j F_ij. For the touching squares
+/// this is A_1 F_12, the closed form itself.
 double areaWeightedCoupling(const DenseVF& d, const BuiltMesh& b, int want) {
     double acc = 0.0;
     for (size_t i = 0; i < d.n; ++i) {
@@ -567,22 +565,17 @@ double areaWeightedCoupling(const DenseVF& d, const BuiltMesh& b, int want) {
     return acc;
 }
 
-// Reciprocity is split by the SAME criterion the calculator itself uses to pick
-// an estimator: radiation::isNearFieldPair at nearfield_window_factor. Outside it the
-// pair goes through M1, the centroid kernel A_j cos_i cos_j / (pi r^2), which is
-// ANALYTICALLY reciprocal -- A_i F_ij and A_j F_ji are the same expression -- so
-// any residual there is an occlusion or storage-threshold asymmetry.
-//
-// Below the threshold the pair goes through M2 (`computeSubdivision`). Until
-// 2026-08-23 that was a ONE-SIDED rule: it placed a point emitter at the
-// centroid of one face and integrated over the other, i.e. each direction was a
-// midpoint rule in a DIFFERENT variable of the same symmetric double integral.
-// (An earlier revision of this comment had the two faces the wrong way round --
-// the code integrated over the RECEIVER and treated the EMITTER as a point.
-// Corrected 2026-08-23 by the physics review.) Its worst near-field pair read 0.4618
-// on the cap. M2 is now a symmetric double-area sub-centroid quadrature
-// accumulated in canonical min(i,j) order, so BOTH regimes are reciprocal as
-// algebraic identities and both are gated at machine precision.
+// Reciprocity is split into far and near pairs by radiation::isNearFieldPair at
+// nearfield_window_factor, the test the calculator uses to choose its estimator.
+// A far pair goes through M1, the centroid kernel A_j cos_i cos_j / (pi r^2),
+// for which A_i F_ij and A_j F_ji are the same expression. A near pair goes
+// through M2 (computeSubdivision), a quadrature over the sub-triangle centroids
+// of both faces, evaluated in canonical order (lower face index first), so
+// A_i F_ij = A_j F_ji holds to rounding there too. A residual in either regime
+// therefore points to the occlusion or the storage threshold, and both regimes
+// are held to machine precision.
+
+/// Reciprocity statistics over the pairs i < j.
 struct RecipResult {
     double worst_far = 0.0;
     double worst_near = 0.0;
@@ -594,16 +587,12 @@ struct RecipResult {
     size_t pairs_below_floor = 0;    // skipped by the significance cut, if any
 };
 
-// `floor_F` is a SIGNIFICANCE cut on the view factor itself, defaulting to 0
-// (score everything) so the sparse arms are unchanged. It exists for the
-// H-matrix arm: dense and low-rank blocks store every entry they reconstruct,
-// including round-off-scale values on exactly coplanar adjacent facets, whereas
-// the sparse builder drops anything below visibility_threshold and never
-// carries them at all. Scoring the ratio of two 1e-20 numbers produced a
-// "worst near-field pair" of 38 that was entirely noise -- measured pair
-// (296,297) on the cap, cos_i = cos_j = 0.00000, F = 8.8e-21 against 1.9e-20,
-// sparse builder exactly 0. Pairs cut by the floor are COUNTED and printed, so
-// the cut cannot quietly remove a real one.
+/// Reciprocity statistics of d over all pairs i < j, split into far and near
+/// pairs at window_factor. floor_F is a cut on the view factor itself (default 0,
+/// every pair scored). The H-matrix and Monte Carlo arms pass visibility_threshold:
+/// those builders keep round-off values on coplanar neighbors that the sparse
+/// builder drops, and the ratio of two such values is noise. Pairs below the cut
+/// are counted in pairs_below_floor.
 RecipResult reciprocity(const DenseVF& d, const BuiltMesh& b, double window_factor,
                         double floor_F = 0.0) {
     RecipResult r;
@@ -641,6 +630,9 @@ RecipResult reciprocity(const DenseVF& d, const BuiltMesh& b, double window_fact
     return r;
 }
 
+/// Print the reciprocity statistics and record three verdicts: the worst far-field
+/// pair (tag_far), the mass-weighted defect (tag_mass) and the worst near-field
+/// pair (tag_near).
 void reportReciprocity(const char* label, const RecipResult& rr, double tol_far,
                        double tol_near_mass, double tol_near_worst, bool& all_ok,
                        const char* tag_far, const char* tag_mass, const char* tag_near) {
@@ -664,40 +656,43 @@ void reportReciprocity(const char* label, const RecipResult& rr, double tol_far,
 }
 
 // ---------------------------------------------------------------------------
-// the run
+// Builders
 // ---------------------------------------------------------------------------
 
-// 0 = leave the production default (radiation_config.h) alone.
+// Near-field quadrature order from --quad-order. 0 keeps the RadiationConfig default.
 int g_quad_order_override = 0;
 
 // Set when a requested fault injection could not be applied. Fatal at exit.
 bool g_injection_failed = false;
 
+/// Apply --quad-order to cfg, if it was given.
 void applyQuadOrder(radiation::RadiationConfig& cfg) {
     if (g_quad_order_override > 0) cfg.nearfield_quadrature_order = g_quad_order_override;
 }
 
+/// Sparse-builder configuration with every face a candidate neighbor of every other.
 radiation::RadiationConfig noTruncationConfig(size_t n_faces) {
-    radiation::RadiationConfig cfg;              // production defaults, then:
-    cfg.adaptive_neighbors = false;              // == --max-neighbors N on the CLI
+    radiation::RadiationConfig cfg;              // defaults, then:
+    cfg.adaptive_neighbors = false;              // as ptm_thermal_sim --rad-max-neighbors N
     cfg.max_neighbors = static_cast<int>(n_faces);
-    cfg.search_radius_factor = 1000.0;           // the extent-based radius already
-                                                 // covers the mesh; belt and braces
+    cfg.search_radius_factor = 1000.0;           // in units of sqrt(face area), beyond any test mesh
     cfg.verbose = false;
     applyQuadOrder(cfg);
     return cfg;
 }
 
+/// Build the view factors of b with ViewFactorCalculator::computeAll, densify
+/// them, and apply any requested negative control. injected_entries, if not
+/// null, receives the number of entries the far-field scale changed.
 DenseVF runProductionVF(const BuiltMesh& b, const radiation::RadiationConfig& cfg,
                         const Injection& inj, size_t* injected_entries) {
     RTCDevice dev = rtcNewDevice(nullptr);
     RTCScene scene = makeScene(dev, *b.mesh);
     radiation::ViewFactorMatrix F;
     {
-        // The calculator prints a progress bar and a memory-budget block on
-        // std::cout. Capture them so the gate's verdict lines stay greppable in
-        // a CI log; the captured text is discarded, not suppressed at the
-        // source, so nothing in production changes.
+        // The calculator prints a progress bar and a memory summary on
+        // std::cout. They are captured and discarded so the verdict lines stay
+        // easy to find in a CI log.
         std::ostringstream sink;
         std::streambuf* saved = std::cout.rdbuf(sink.rdbuf());
         radiation::ViewFactorCalculator calc(b.mesh, dev, scene, cfg);
@@ -715,8 +710,8 @@ DenseVF runProductionVF(const BuiltMesh& b, const radiation::RadiationConfig& cf
     }
     if (inj.reciprocity_scale != 1.0) {
         if (!injectReciprocityBreak(d, b, cfg.nearfield_window_factor, inj.reciprocity_scale)) {
-            // A control that could not perturb anything proves nothing, and a
-            // green exit after it would be read as "the detector works".
+            // A control that perturbed nothing proves nothing, so the run must
+            // not exit as if it had worked
             std::cout << "  INJECTION ERROR: no two-sided entry to perturb on this "
                          "geometry. The reciprocity control did NOT run here.\n";
             g_injection_failed = true;
@@ -725,33 +720,10 @@ DenseVF runProductionVF(const BuiltMesh& b, const radiation::RadiationConfig& cf
     return d;
 }
 
-// The OTHER in-engine builder. Selected in production by radiation.use_hmatrix
-// (ptm_thermal_sim also switches to it automatically once the sparse matrix
-// would not fit), and until 2026-08-23 gated by nothing at all -- which is how
-// its near-field kernel came to be an UNBOUNDED copy of the sparse builder's.
-//
-// HMatrixViewFactor exposes no row accessor, only matvec, so the dense matrix
-// is recovered one COLUMN at a time: y = F e_j gives y_i = F_ij. That is n
-// matvecs, which is only affordable because these meshes are deliberately small
-// (never rebuild a production .vf). It is also the honest thing to
-// score -- matvec is exactly how the radiosity solver consumes this matrix, so
-// the arm sees the same numbers the solver would.
-// `stress_blocks` shrinks the octree leaf and the ACA floor so that ACA runs on
-// SMALL, closely spaced clusters. It exists because at library defaults the ACA
-// cross generators never meet a near pair at all -- measured on
-// lunar_crater_80N (12,800 faces) the closest pair they evaluate sits at
-// r / 4d = 2.04, and on the cap below they see none. An arm that asserts the
-// cross generators handle a near pair correctly, run at defaults, would be
-// green because it measured NOTHING. See arm [U].
-// The Monte-Carlo ray-gather builder (mc_view_factor.cpp), through the same
-// production-style committed Embree scene the other two use.
-//
-// NOTE the frame: this scene is at MESH coordinates, and computeMonteCarlo
-// recenters its ray origins on the mesh bounding box. On a gate mesh built
-// around the origin that shift is nothing, and the two agree. On a lunar
-// selenocentric patch they would not, which is exactly the class of defect the
-// scene-shift plumbing in ViewFactorCalculator now exists to prevent -- and
-// this gate cannot see it, by construction.
+/// Build the view factors of b with the Monte Carlo ray-gather builder
+/// (radiation::computeMonteCarlo), rays_per_face rays from each face. The scene
+/// is at mesh coordinates, so the builder's scene origin shift is left at its
+/// default of zero.
 DenseVF runMonteCarloVF(const BuiltMesh& b, const radiation::RadiationConfig& cfg,
                         int rays_per_face) {
     RTCDevice dev = rtcNewDevice(nullptr);
@@ -769,6 +741,31 @@ DenseVF runMonteCarloVF(const BuiltMesh& b, const radiation::RadiationConfig& cf
     return d;
 }
 
+/**
+ * @brief Build the view factors of b with the H-matrix builder and densify them.
+ *
+ * HMatrixViewFactor has no row accessor, so the matrix is recovered one column
+ * at a time from matvec, y = F e_j, which is also how the radiosity solver
+ * reads it. That takes n matvecs, acceptable only on small meshes.
+ *
+ * @param b                The mesh
+ * @param cfg              Radiation configuration passed to the builder
+ * @param no_truncation    Set aca_tolerance and compression_tolerance to 1e-14,
+ *                         so the low-rank blocks keep every mode. The blocks and
+ *                         the kernel calls are unchanged, so a difference from
+ *                         the default run comes from compression alone.
+ * @param force_dense      Set min_block_size above n_faces, which puts the whole
+ *                         matrix in one block. That block still passes through
+ *                         low-rank compression, so the result is not an exact
+ *                         reference (see exactHMatrixReference()). No caller
+ *                         sets it.
+ * @param cross_near_pairs If not null, receives
+ *                         HMatrixViewFactor::crossGeneratorNearPairs() after the build
+ * @param stress_blocks    Set min_block_size and aca_min_block_size to 16, so ACA
+ *                         runs on small, close clusters. At the default sizes the
+ *                         ACA cross generators meet no near pair on these meshes.
+ * @return The dense matrix.
+ */
 DenseVF runHMatrixVF(const BuiltMesh& b, const radiation::RadiationConfig& cfg,
                      bool no_truncation = false, bool force_dense = false,
                      size_t* cross_near_pairs = nullptr, bool stress_blocks = false) {
@@ -778,19 +775,15 @@ DenseVF runHMatrixVF(const BuiltMesh& b, const radiation::RadiationConfig& cfg,
     d.n = b.mesh->faces.size();
     d.f.assign(d.n * d.n, 0.0);
     {
-        // The builder prints its block statistics on std::cout even with
-        // verbose off; capture so the verdict lines stay greppable.
+        // The builder prints block statistics on std::cout even with verbose
+        // off. They are captured and discarded.
         std::ostringstream sink;
         std::streambuf* saved = std::cout.rdbuf(sink.rdbuf());
         radiation::HMatrixViewFactor H;
         radiation::HMatrixConfig hc;             // library defaults
         hc.verbose = false;
         if (no_truncation) {
-            // The kernel-isolation control: drive the low-rank tolerances to
-            // round-off so ACA and SVD keep every mode. The BLOCK STRUCTURE and
-            // every kernel call are unchanged; only the compression is
-            // effectively removed, so a difference between this and the
-            // production configuration is attributable to compression alone.
+            // Low-rank tolerances at round-off, so ACA and SVD keep every mode
             hc.aca_tolerance = 1.0e-14;
             hc.compression_tolerance = 1.0e-14;
         }
@@ -799,15 +792,9 @@ DenseVF runHMatrixVF(const BuiltMesh& b, const radiation::RadiationConfig& cfg,
             hc.aca_min_block_size = 16;
         }
         if (force_dense) {
-            // The BLOCK-STRUCTURE-isolation control. min_block_size also sizes
-            // the octree leaf, so making it >= n_faces collapses the whole
-            // matrix onto ONE block, which buildBlock() then computes through
-            // computeViewFactorBlock -- the exact, direct, near-field-refined
-            // generator. Same builder, same kernel, same order rule, same
-            // grazing cull, same occlusion rays; the only thing removed is the
-            // hierarchical decomposition and with it the ACA cross generators.
-            // A difference against this reference is therefore attributable to
-            // the DECOMPOSITION and to nothing else.
+            // min_block_size also sizes the octree leaf, so this puts the whole
+            // matrix in one block. The block is still compressed (see the
+            // function comment).
             hc.min_block_size = static_cast<int>(d.n) + 1;
         }
         H.build(b.mesh, dev, scene, cfg, hc);
@@ -828,10 +815,10 @@ DenseVF runHMatrixVF(const BuiltMesh& b, const radiation::RadiationConfig& cfg,
     return d;
 }
 
-// The H-matrix builder's EXACT matrix: every entry from its dense-block
-// generator, no hierarchical decomposition, no low-rank approximation. This is
-// the reference arm [U] scores the assembled matrix against, so that the only
-// variable between them is the block structure.
+/// The H-matrix builder's matrix with no block decomposition and no low-rank
+/// approximation: every entry from its dense-block generator
+/// (HMatrixViewFactor::computeDenseReference). Arm U compares the assembled
+/// matrix with it, so the block structure is the only difference.
 DenseVF exactHMatrixReference(const BuiltMesh& b, const radiation::RadiationConfig& cfg) {
     RTCDevice dev = rtcNewDevice(nullptr);
     RTCScene scene = makeScene(dev, *b.mesh);
@@ -852,22 +839,21 @@ DenseVF exactHMatrixReference(const BuiltMesh& b, const radiation::RadiationConf
     return d;
 }
 
-// Largest relative disagreement between the two in-engine builders, over the
-// entries that carry the coupling. `floor_frac` of the largest entry is the
-// significance cut: an entry at 1e-12 can disagree by 100% and mean nothing,
-// and including it would make the statistic a report on the culling thresholds
-// rather than on the kernel.
+/// Entry-by-entry comparison of two builders' matrices s and h, over the entries
+/// above floor_frac of the largest entry. Smaller entries are skipped, since
+/// their relative difference reflects the storage thresholds, not the kernel.
 struct AgreeResult {
     double worst_rel = 0.0;
-    double worst_near = 0.0;  // worst among pairs the SPARSE builder treats as M2
+    double worst_near = 0.0;  // worst over pairs inside radiation::isNearFieldPair (M2)
     double worst_far = 0.0;
     size_t compared = 0;
-    size_t only_sparse = 0;   // significant in sparse, absent from H-matrix
-    size_t only_hmat = 0;
+    size_t only_sparse = 0;   // significant entries nonzero in s only
+    size_t only_hmat = 0;     // significant entries nonzero in h only
     double mass_rel = 0.0;    // sum|a-h| / sum max(a,h), area-weighted
-    double worst_ns = 0.0;    // Ns of the worst entry, so the regime is visible
+    double worst_ns = 0.0;    // Ns = r/(A_i A_j)^(1/4) of the worst entry
 };
 
+/// Compare s and h (see AgreeResult). window_factor sets the near/far split.
 AgreeResult agreement(const DenseVF& s, const DenseVF& h, const BuiltMesh& b,
                       double floor_frac, double window_factor) {
     AgreeResult r;
@@ -900,6 +886,8 @@ AgreeResult agreement(const DenseVF& s, const DenseVF& h, const BuiltMesh& b,
     return r;
 }
 
+/// Print a verdict on the relative error of a quantity against its closed form
+/// closed, in percent, with tolerance tol_pct [%]. Clears all_ok if it fails.
 void verdict(const char* tag, const char* what, double measured, double closed,
              double tol_pct, bool& all_ok) {
     const double err = (closed != 0.0) ? 100.0 * (measured / closed - 1.0) : 0.0;
@@ -913,6 +901,7 @@ void verdict(const char* tag, const char* what, double measured, double closed,
     all_ok = all_ok && ok;
 }
 
+/// Verdict: lo <= ratio <= hi.
 void verdictBand(const char* tag, const char* what, double ratio,
                  double lo, double hi, bool& all_ok) {
     const bool ok = (ratio >= lo && ratio <= hi);
@@ -923,6 +912,7 @@ void verdictBand(const char* tag, const char* what, double ratio,
     all_ok = all_ok && ok;
 }
 
+/// Verdict: the quantity is at most limit.
 void verdictBelow(const char* tag, const char* what, double measured, double limit,
                   bool& all_ok) {
     const bool ok = (measured <= limit);
@@ -933,7 +923,8 @@ void verdictBelow(const char* tag, const char* what, double measured, double lim
     all_ok = all_ok && ok;
 }
 
-// A FLOOR, for the arms whose failure mode is "this measured nothing".
+/// Verdict: the quantity is at least floor_v, for counts that show an arm tested
+/// something.
 void verdictAbove(const char* tag, const char* what, double measured, double floor_v,
                   bool& all_ok) {
     const bool ok = (measured >= floor_v);
@@ -948,118 +939,78 @@ void verdictAbove(const char* tag, const char* what, double measured, double flo
 
 int main(int argc, char** argv) {
     bool refine = false;
-    double tol_ingersoll = 1.0;      // Paul's ruling, 2026-08-22
-    double tol_disk = 1.0;           // measured -0.084% at 1344 faces; the refinement
-                                     // curve is -1.01/-0.28/-0.15/-0.08% at
-                                     // 168/396/720/1344 faces, i.e. monotone and
-                                     // convergent, so 1.0% is ~12x the residual and
-                                     // still far below a 2x scale error.
-    // Tolerances. Every one is pinned from a measured refinement curve, printed
-    // above the verdict it gates; see SESSION-NOTES-2026-08-22-vf-production-gate.md.
-    double tol_perface = 2.0;        // faceting residual of a flat-triangle cap;
-                                     // SHRINKS with resolution (4.08/2.69/1.73/1.19%
-                                     // at 342/648/1404/2750 faces under the old
-                                     // one-sided M2). The symmetric M2 reads 1.45%
-                                     // at the 2,750-face cap -- WORSE, and expected
-                                     // to be: the old rule's near-field deficit
-                                     // partly canceled the faceting error. 1.38x
-                                     // headroom, NOT re-tuned.
-    // ARM T band. NOT an accuracy tolerance -- see the banner the arm prints.
-    // Measured ratios to the closed form, production calculator, 2026-08-23:
-    //   symmetric double-area   m = 1  1.5166   (degenerate: pure centroid)
-    //                           m = 2  1.2738
-    //                           m = 3  1.1853   <- production default
-    //                           m = 4  1.1400
-    //   old one-sided rule      level 3  0.8192   level 6  0.9487
-    // The edges are chosen by an explicit rule: pass the two production-
-    // sanctioned orders (2 and 3), reject order 1 (no near-field treatment at
-    // all), reject the old one-sided rule at ANY of its levels, and reject a 2x
-    // inflation (2.37). The rule OVER-counts here for a structural reason -- an
-    // open rule samples a positively singular kernel at finite r -- so the lower
-    // edge sits just below the closed form rather than symmetric about it.
-    // A REVIEW NOTE, because the spec for this arm said otherwise: the review
-    // that commissioned it predicted "+1.3% after". That number is the
-    // EDGE/VERTEX-TOUCHING population on lunar_crater_80N.ply (+1.258%), not
-    // this geometry. The review's own reference script (q4_edge.py) prints
-    // +18.530% for the double-area rule at m = 3 on perpendicular unit squares,
-    // and the production calculator reproduces it to six digits.
+    // Tolerances. Each is set from the refinement curve or residual its arm prints.
+    //
+    // [I1], [I2] Terrain and sky view factor of the cap [%]
+    double tol_ingersoll = 1.0;
+    // [D1] Disk-pair F_12 [%]. The error converges monotonically, -1.96, -0.55,
+    // -0.18 and -0.08% at 168, 396, 720 and 1,344 faces, and 1% is far below a
+    // factor-of-two scale error.
+    double tol_disk = 1.0;
+    // [I3] Worst per-face deviation from f [%]. This is the faceting error of
+    // flat triangles on a curved cap, and it falls with resolution: 5.8, 3.8,
+    // 2.2 and 1.5% at 342, 648, 1,404 and 2,750 faces.
+    double tol_perface = 2.0;
+    // [T1] Band on A_1 F_12 / closed form, not an accuracy tolerance. The
+    // symmetric double-area rule reads 1.517, 1.274, 1.185 and 1.140 at orders
+    // m = 1 to 4 (m = 3 is the default). The band accepts orders 2 and 3 and
+    // rejects order 1 (no near-field treatment), a one-sided point-to-area rule
+    // (0.82-0.95 here) and a factor-of-two error (2.37). The double-area rule
+    // overestimates here. For sub-cells at the same position along the shared
+    // edge, the distance between their centroids is shorter than the typical
+    // distance between their points, so the kernel is sampled above its cell
+    // average. The lower edge therefore sits slightly below the closed form.
     double tol_touch_lo = 0.98, tol_touch_hi = 1.40;
-    double tol_recip = 1.0e-6;       // far field: M1 is reciprocal as an identity;
-                                     // measured 1.3e-15, nine orders of headroom.
-    double tol_recip_mass = 1.0e-6;  // was 1e-2 while M2 was one-sided. The
-                                     // symmetric double-area M2 makes A_iF_ij =
-                                     // A_jF_ji an algebraic identity in BOTH
-                                     // regimes; measured 1.6e-16.
-    double tol_recip_near = 1.0e-6;  // was 0.60, a regression bound on a known
-                                     // non-reciprocal quadrature (worst pair
-                                     // 0.4618). Now measured 6.6e-16: the near
-                                     // field is held to the same machine-precision
-                                     // standard as the far field, so any future
-                                     // one-sided kernel is red on sight.
+    // [R1a] to [R3c] Reciprocity residuals, relative. M1 and the symmetric
+    // M2 both make A_i F_ij = A_j F_ji an algebraic identity, so all three are
+    // held at 1e-6, far above the rounding level of about 1e-15.
+    double tol_recip = 1.0e-6;       // worst far-field pair
+    double tol_recip_mass = 1.0e-6;  // mass-weighted defect
+    double tol_recip_near = 1.0e-6;  // worst near-field pair
+    // [D2] Band on F_12 / closed form at the default configuration, which reads
+    // a few percent low (0.949 on the 720-face disks)
     double band_lo = 0.90, band_hi = 1.02;
-    // ARM H tolerances. Every one is pinned from a measurement printed by the
-    // arm itself, on the 1,404-face cap, 2026-08-23. They are DRIFT DETECTORS
-    // on the H-matrix builder, not accuracy claims about it.
+    // Arm H tolerances, set from the arm's printout on the 1,404-face cap. They
+    // detect drift in the H-matrix builder and are not accuracy claims for it.
     //
-    // Same 1% ruling as [I1]. The H-matrix reads +0.617% here and the sparse
-    // builder reads +0.628% on the SAME mesh, so almost all of it is the cap's
-    // faceting residual, common to both; 1.6x headroom.
+    // [H1] Same 1% as [I1]. The H-matrix and the sparse builder both read about
+    // +0.63% on this mesh, so the error is the faceting error common to both.
     double tol_hmat_ingersoll = 1.0;
-    // [H4] worst per-entry near-field disagreement with the sparse builder, in
-    // the NO-TRUNCATION control. Not zero, and not a defect: the two builders
-    // run the same kernel at a different ORDER on close pairs (sparse fixed at
-    // nearfield_quadrature_order, H-matrix at max(that, ceil(w d / r))). The
-    // measurement is the proof of that attribution -- raise the configured
-    // floor toward the adaptive order and the disagreement collapses:
-    //     m = 2  0.5614   m = 3  0.4554   m = 4  0.3737   m = 6  0.2548
-    //     m = 8  0.1724
-    //
-    // RE-DERIVED 2026-08-23 when the grazing cut was unified (0.01 on the
-    // H-matrix, 1e-6 on the sparse builder -> 1e-6 on both). The table above
-    // used to read 0.2811 / 0.1643 / 0.01373 at m = 2/3/8, and this bound was
-    // 0.40. It is NOT a widened tolerance hiding a regression: the POPULATION
-    // changed. The H-matrix's 0.01 cut had been deleting 1,584 significant
-    // entries the sparse builder kept, so the old statistic was taken over the
-    // pairs the two builders happened to share. With the cut unified the shared
-    // set is complete (sparse-only 1,584 -> 0) and the AGGREGATE agreement
-    // improves 2.5x (area-weighted mass difference 0.1557% -> 0.0627%); what
-    // rose is the worst SINGLE entry, because the newly shared entries are
-    // extreme-grazing pairs at Ns ~ 0.4 where the order policy bites hardest.
-    // The monotone collapse with m is the proof that it is the order policy and
-    // not a second copy of the kernel.
-    //
-    // 0.80 clears the worst production-sanctioned order (m = 2) by 1.4x, the
-    // same headroom the previous bound had.
+    // [H4] Worst near-field entry difference from the sparse builder, with
+    // compression off. The builders share the kernel, but on close pairs the
+    // H-matrix raises the quadrature order to max(m, ceil(w d / r)), with
+    // w = nearfield_window_factor and d = sqrt(A_i) + sqrt(A_j), while the
+    // sparse builder uses m. The difference falls as m rises (0.56, 0.46, 0.37,
+    // 0.25 and 0.17 at m = 2, 3, 4, 6 and 8), which ties it to the order. 0.80
+    // clears m = 2 by a factor of 1.4.
     double tol_hmat_agree = 0.80;
-    // [H2b] mass-weighted reciprocity defect in the PRODUCTION configuration.
-    // This one is compression, not the kernel: it reads 1.48e-3 with
-    // aca_tolerance = 1e-3 and 1.16e-15 with the tolerance driven to 1e-14.
-    // 1e-2 is ~7x the measurement and catches a 10x compression degradation.
+    // [H2b] Mass-weighted reciprocity defect with default compression. It comes
+    // from compression, not the kernel: about 1.5e-3 at aca_tolerance = 1e-3 and
+    // 1e-15 with compression off. 1e-2 catches a tenfold loss of compression accuracy.
     double tol_hmat_recip_mass = 1.0e-2;
-    // [H4b] area-weighted mass difference against the sparse builder in the
-    // production configuration: 0.617% measured (0.156% with compression off).
-    // 2% is 3.2x.
+    // [H4b] Area-weighted mass difference from the sparse builder with default
+    // compression (about 0.6%)
     double tol_hmat_mass = 2.0e-2;
-    // ARM M tolerances -- the Monte-Carlo builder.
+    // Arm M tolerances.
     //
-    // M1 is wider than the sparse arm's closed-form tolerance by the gather's
-    // own sampling error and by the cap's faceting residual, which at 348 faces
-    // is the larger of the two; the arm prints the sparse builder's reading on
-    // the same mesh so the two are separable by eye.
+    // [M1] Wider than [I1] by the sampling error of the gather and by the
+    // faceting error of the coarse 460-face cap, which is the larger of the two.
+    // The arm prints the sparse builder's value on the same mesh (about +2%) so
+    // the two can be told apart.
     double tol_mc_ingersoll = 4.0;
-    // M2 is a ROUND-OFF bound, not a tolerance: after the reciprocity
-    // combination A_i F_ij == A_j F_ji is an algebraic identity of the stored
-    // entries, so anything above accumulated float error is a defect. The
-    // pre-fix builder reads O(1) here.
+    // [M2] A round-off bound. The builder replaces each pair by
+    // F_ij = (A_i F_ij + A_j F_ji)/(2 A_i), so reciprocity is an identity of the
+    // stored entries.
     double tol_mc_recip = 1.0e-9;
-    // M3 is the WORST near-field entry against the sparse builder. Both now
-    // call radiation::nearFieldPairIntegral() on the same pair set, so what is
-    // left is the occlusion convention and float error, not estimator drift --
-    // this is a relative residual, and the pre-fix builder reads O(1) on it.
+    // [M3] Worst near-field entry difference from the sparse builder. Both call
+    // radiation::nearFieldPairIntegral() on the same pairs, so only the
+    // occlusion convention and rounding remain.
     double tol_mc_agree_near = 1.0e-6;
 
-    // ARM U tolerances -- the stage-1 unification invariants. Pinned from the
-    // arm's own printout on the same 1,404-face cap, 2026-08-23; see the arm.
+    // Arm U: at least 100 near pairs must reach the ACA cross generators [U0],
+    // the dependence of a near pair on the block layout with compression off
+    // stays at rounding [U1], and the near-field mass difference with default
+    // compression stays below 2% [U2].
     double min_cross_near_pairs = 100.0;
     double tol_unify_near = 1.0e-9;
     double tol_unify_mass = 2.0e-2;
@@ -1090,9 +1041,8 @@ int main(int argc, char** argv) {
         else if (a == "--min-cross-near" && i + 1 < argc)
             min_cross_near_pairs = std::atof(argv[++i]);
         else if (a == "--quad-order" && i + 1 < argc) {
-            // strtol, not atoi: atoi maps both "0" and a typo to 0, which is the
-            // "no override" sentinel, so a mistyped order would run at the
-            // default and REPORT itself as the default.
+            // strtol, not atoi: atoi returns 0 for a typo, and 0 means no
+            // override, so a mistyped order would run at the default
             char* end = nullptr;
             const long v = std::strtol(argv[++i], &end, 10);
             if (end == argv[i] || *end != '\0' || v < 1 ||
@@ -1146,6 +1096,8 @@ int main(int argc, char** argv) {
     bool all_ok = true;
 
     // ------------------------------------------------------------------ ARM I
+    // Spherical cap, d/D = 0.2. Only the finest level is scored. --refine also
+    // prints three coarser levels.
     {
         const double dd = 0.2, diameter = 1.0;
         const double d_depth = dd * diameter, r_rim = 0.5 * diameter;
@@ -1201,6 +1153,7 @@ int main(int argc, char** argv) {
     }
 
     // ------------------------------------------------------------------ ARM D
+    // Coaxial unit disks at unit separation, F_12 = 0.381966
     {
         const double r1 = 1.0, r2 = 1.0, L = 1.0;
         const double f12 = coaxialDiskF12(r1, r2, L);
@@ -1246,7 +1199,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        // ---- the same geometry at PRODUCTION DEFAULTS -----------------------
+        // The same disks (8 x 24, 720 faces) at the default configuration
         {
             BuiltMesh b = buildCoaxialDisks(r1, r2, L, 8, 24);
             radiation::RadiationConfig cfg;   // untouched production defaults
@@ -1276,6 +1229,8 @@ int main(int argc, char** argv) {
     }
 
     // ------------------------------------------------------------------------ ARM T
+    // Touching squares at orders 1 to 4 (and the configured order). The
+    // configured order is scored.
     {
         const double f12 = perpendicularRectF12(1.0, 1.0, 1.0);
         std::cout << "\n=== ARM T: perpendicular unit squares sharing an edge ===\n";
@@ -1346,6 +1301,7 @@ int main(int argc, char** argv) {
     }
 
     // ------------------------------------------------------------------------ ARM W
+    // Concave wedge at 90, 45, 30 and 10 degrees: largest F_ij <= 1
     {
         std::cout << "\n=== ARM W: concave wedge, the physical bound F_ij <= 1 ===\n";
         std::cout << "  Two unit triangles sharing an edge at a closing dihedral. The\n"
@@ -1375,9 +1331,9 @@ int main(int argc, char** argv) {
     }
 
     // ------------------------------------------------------------------------ ARM H
-    // The H-matrix builder. Skipped under fault injection: the Injection hooks
-    // perturb a DenseVF produced by runProductionVF, and this arm does not go
-    // through it, so a "control" here would silently be a clean run.
+    // The H-matrix builder. Skipped under negative controls, which act only on
+    // the output of runProductionVF, so a control run of this arm would be an
+    // unperturbed run.
     if (!inj.active()) {
         std::cout << "\n=== ARM H: the H-MATRIX builder, same geometry, same closed forms ===\n";
         std::cout << "  radiation.use_hmatrix selects a SECOND in-engine view-factor\n"
@@ -1391,9 +1347,9 @@ int main(int argc, char** argv) {
                   << "  1e-6. It now calls the same radiation::nearFieldPairIntegral() the\n"
                   << "  sparse builder calls. These arms are what holds that.\n";
 
-        // Same cap as arm [I], one refinement level down (1,404 faces): the
-        // H-matrix is densified with one matvec per column, so the cost is
-        // O(n * nnz) and the finest level would dominate the gate's runtime.
+        // The cap at 20 x 36 (1,404 faces), one level below the finest of arm I.
+        // Densifying the H-matrix takes one matvec per column, O(n nnz), so the
+        // finest level would dominate the run time.
         BuiltMesh b = buildSphericalCap(0.2, 100.0, 20, 36);
         auto cfg = noTruncationConfig(b.mesh->faces.size());
         const double f_closed = ingersollTerrainVF(0.2 * 100.0, 50.0);
@@ -1422,33 +1378,18 @@ int main(int argc, char** argv) {
         verdict("H1", "H-matrix terrain VF, mean over cap faces", mean_h, f_closed,
                 tol_hmat_ingersoll, all_ok);
 
-        // ------------------------------------------------------------------
-        // The kernel and the COMPRESSION are two different questions, and
-        // scoring them together produced a number that looked alarming and
-        // meant nothing. Measured on this cap, production configuration
-        // (aca_tolerance 1e-3): worst near-field reciprocity residual 13.08,
-        // worst significant per-entry disagreement with the sparse builder
-        // 1.62. The offending pair is two ADJACENT, near-coplanar cap facets
-        // with F_ij = 2.2e-5 -- the sparse builder gives both directions
-        // 2.222003e-05 exactly, and the H-matrix reconstructs 5.07e-08 and
-        // 5.05e-09. Those are not M1 (2.81e-05), not M2, and not zero: they are
-        // the low-rank residual left where a rank-truncated block had nothing
-        // to say. So the arm runs the builder TWICE and gates the two questions
-        // apart:
-        //
-        //   NO-TRUNCATION control  (aca/svd tolerance 1e-14) -> the kernel.
-        //       Gated at machine precision. This is what "the two builders now
-        //       share one estimator" has to mean to be worth asserting.
-        //   PRODUCTION config      (library defaults)        -> compression.
-        //       Gated on the AREA-WEIGHTED quantities, which is what the
-        //       radiosity solve actually integrates, and reported per-entry
-        //       without a verdict.
-        // ------------------------------------------------------------------
+        // The kernel and the compression are scored separately. With default
+        // compression (aca_tolerance 1e-3) the worst per-entry residuals are on
+        // adjacent, nearly coplanar facets with small view factors, where a
+        // rank-truncated block leaves a low-rank residual in place of the kernel
+        // value. So the builder runs twice. With compression off (tolerances
+        // 1e-14) the kernel is checked at machine precision. With the defaults
+        // the area-weighted quantities, which the radiosity solve integrates,
+        // are checked, and the per-entry values are printed only.
         DenseVF dn = runHMatrixVF(b, cfg, /*no_truncation=*/true);
 
-        // visibility_threshold is the sparse builder's own storage floor, so it
-        // is the non-arbitrary significance cut here: an entry below it does
-        // not exist in a production sparse .vf at all.
+        // The significance cut is visibility_threshold, the sparse builder's
+        // storage floor: the sparse matrix does not hold entries below it.
         const double floor_F = cfg.visibility_threshold;
         const RecipResult rp = reciprocity(dh, b, cfg.nearfield_window_factor, floor_F);
         const RecipResult rn = reciprocity(dn, b, cfg.nearfield_window_factor, floor_F);
@@ -1467,12 +1408,12 @@ int main(int argc, char** argv) {
         verdictBelow("H2", "H-matrix near-field reciprocity, no truncation",
                      rn.worst_near, tol_recip_near, all_ok);
 
-        // Name the offending pair in the NO-TRUNCATION matrix. A_i F_ij and
-        // A_j F_ji leave the shared kernel as ONE number, so a near-field
-        // asymmetry that survives with compression switched off means one of
-        // the two directions never reached that kernel. The M1 column is the
-        // discriminator: a direction that equals its own centroid estimate was
-        // produced by a code path that does not refine.
+        // Print the worst near pair of the no-truncation matrix. With
+        // compression off both directions are the same canonical-order
+        // evaluation of the shared kernel, so they are the same number, and a
+        // remaining asymmetry means one direction did not reach it. The M1
+        // column shows which: a direction equal to its centroid estimate was
+        // not refined.
         {
             size_t wi = 0, wj = 0;
             double worst = -1.0;
@@ -1523,14 +1464,12 @@ int main(int argc, char** argv) {
         verdictBelow("H3", "H-matrix max row sum (closure, must be <= 1)", rsh.max, 1.0,
                      all_ok);
 
-        // Cross-agreement with the sparse builder. The two are NOT expected to
-        // agree exactly even without compression: different near/far switches
-        // (Ns <= 5 against r < 4(sqrt(A_i) + sqrt(A_j))), different quadrature
-        // ORDER on close pairs (the H-matrix raises it adaptively above the
-        // configured floor), a different caller-level grazing cull (0.01 on the
-        // centroid cosines against 1e-6), and a different neighbor-selection
-        // rule. What the shared kernel buys is that those are all DECLARED
-        // differences in the callers, not a second copy of the integral.
+        // Agreement with the sparse builder. The two share the near/far switch
+        // (radiation::isNearFieldPair), the grazing cut (kGrazingCosCut) and the
+        // near-field kernel, but not the quadrature order on close pairs, which
+        // the H-matrix raises above the configured order, nor the way pairs are
+        // selected and stored. They are not expected to agree entry by entry
+        // even with compression off.
         const AgreeResult ap = agreement(ds, dh, b, 1.0e-3, cfg.nearfield_window_factor);
         const AgreeResult an = agreement(ds, dn, b, 1.0e-3, cfg.nearfield_window_factor);
         std::cout << "  sparse vs H-matrix, entries above 1e-3 of the peak:\n"
@@ -1554,10 +1493,9 @@ int main(int argc, char** argv) {
         verdictBelow("H4b", "sparse vs H-matrix area-weighted mass, production",
                      ap.mass_rel, tol_hmat_mass, all_ok);
 
-        // The dihedral probe, on the H-matrix path. Before the port this read
-        // 4.59 at 10 degrees on its own adaptive order; the shared kernel's
-        // min(A_i, A_j) clamp is what bounds it, and the tripwire on stderr is
-        // what makes the clamp audible.
+        // The concave wedge on the H-matrix path. The bound
+        // A_i F_ij <= min(A_i, A_j) in the shared kernel holds F_ij at or below
+        // 1, and each clamp is reported on stderr.
         double worst_h = 0.0;
         for (double deg : {90.0, 45.0, 30.0, 10.0}) {
             BuiltMesh w = buildConcaveWedge(deg);
@@ -1575,12 +1513,9 @@ int main(int argc, char** argv) {
                      1.0, all_ok);
     }
 
-    // ------------------------------------------------------------------------
-    // ARM U -- one physics per PAIR, whichever block it lands in.
-    //
-    // Skipped under fault injection for the same reason arm H is: the hooks
-    // perturb the dense matrix runProductionVF returns and never reach this
-    // builder, so a "control" here would silently be a clean run.
+    // ------------------------------------------------------------------------ ARM U
+    // A near pair must get the same view factor in whichever H-matrix block it
+    // lands. Skipped under negative controls, as arm H is.
     if (!inj.active()) {
         std::cout << "\n=== ARM U: same pair, same view factor, whichever BLOCK it lands in ===\n";
         std::cout << "  The H-matrix has THREE matrix-entry generators, not one:\n"
@@ -1602,13 +1537,12 @@ int main(int argc, char** argv) {
         BuiltMesh b = buildSphericalCap(0.2, 100.0, 20, 36);
         auto cfg = noTruncationConfig(b.mesh->faces.size());
 
-        // The reference: the same builder, same kernel, same occlusion rays, no
-        // hierarchical decomposition and no low-rank approximation anywhere.
-        // NOT "build with min_block_size >= n_faces" -- that route still runs
-        // the single block through tryCompressToLowRank(), which caps the rank
-        // at max_svd_rank (50) and reports success even when the requested
-        // tolerance was not met. On crater80N that reference came back with
-        // NEGATIVE view factors and a fabricated 17% mass difference.
+        // Reference: the same builder, kernel and occlusion rays with no block
+        // decomposition and no low-rank approximation. Building with
+        // min_block_size >= n_faces is not equivalent: the single block still
+        // passes through tryCompressToLowRank(), which caps the rank at
+        // max_svd_rank (50) and reports success even when the tolerance was not
+        // met.
         DenseVF dref = exactHMatrixReference(b, cfg);
 
         size_t near_exposed = 0, near_exposed_prod = 0;
@@ -1616,19 +1550,17 @@ int main(int argc, char** argv) {
                                     &near_exposed, /*stress_blocks=*/true);
         DenseVF dprod = runHMatrixVF(b, cfg, /*no_truncation=*/false, /*force_dense=*/false,
                                      &near_exposed_prod, /*stress_blocks=*/true);
-        // What the DEFAULT block layout exposes, reported so the stressed
-        // numbers above are never mistaken for production's.
+        // Near pairs the default block layout exposes, printed so the stressed
+        // counts above are not mistaken for the default's
         size_t near_default = 0;
         (void)runHMatrixVF(b, cfg, /*no_truncation=*/true, /*force_dense=*/false,
                            &near_default, /*stress_blocks=*/false);
         const size_t cross_default = radiation::HMatrixViewFactor::crossGeneratorPairs();
         const double margin_default = radiation::HMatrixViewFactor::crossGeneratorMinROver4d();
 
-        // The comparison window is the H-MATRIX's own near-field window,
-        // r < 4 (sqrt(A_i) + sqrt(A_j)) -- the one its generators branch on --
-        // not the sparse builder's Ns <= 5. Scoring a builder against a rule it
-        // does not use would put the near/far-window question (a separate,
-        // deliberate difference) inside this verdict.
+        // Near pairs here are r < 4 (sqrt(A_i) + sqrt(A_j)), the near-field
+        // window of both builders at the default nearfield_window_factor of 4.
+        // The literal 4 does not follow a changed window factor.
         struct BlockAgree {
             double worst_near = 0.0;
             double mass_near = 0.0;     // area-weighted sum|a-b| / sum max(a,b)
@@ -1695,9 +1627,8 @@ int main(int argc, char** argv) {
                   << ", area-weighted mass " << std::fixed << std::setprecision(4)
                   << 100.0 * gp.mass_near << "%\n" << std::defaultfloat;
 
-        // [U0] is what stops [U1] from being green because it measured nothing.
-        // The per-entry arm of the cross-agreement gate shipped VACUOUS once
-        // already (no entry reached its resolution threshold, "0 <= 0 PASS").
+        // [U0] requires that the cross generators met near pairs, so that [U1]
+        // cannot pass by measuring nothing
         verdictAbove("U0", "near pairs reaching the ACA cross generators",
                      static_cast<double>(near_exposed), min_cross_near_pairs, all_ok);
         verdictBelow("U1", "block-decomposition dependence of a near pair, no truncation",
@@ -1707,10 +1638,8 @@ int main(int argc, char** argv) {
     }
 
     // ------------------------------------------------------------------------ ARM M
-    // The Monte-Carlo ray-gather builder. Skipped under fault injection for the
-    // same reason arm H is: the hooks perturb a DenseVF from runProductionVF,
-    // which this arm does not go through, so a "control" here would be a clean
-    // run wearing a control's label.
+    // The Monte Carlo ray-gather builder. Skipped under negative controls, as
+    // arm H is.
     if (!inj.active()) {
         std::cout << "\n=== ARM M: the MONTE-CARLO ray-gather builder ===\n";
         std::cout << "  radiation.use_monte_carlo_vf selects a THIRD in-engine builder,\n"
@@ -1723,9 +1652,9 @@ int main(int argc, char** argv) {
                   << "  directions of each pair and takes in-window pairs from the shared\n"
                   << "  quadrature. This arm holds that.\n";
 
-        // A cap small enough that a 200k-ray-per-face gather is seconds, not
-        // minutes, and coarse enough that a real fraction of its coupling mass
-        // is in the near field -- which is the part the fix is about.
+        // A 12 x 20 cap (460 faces): small enough for 200,000 rays per face to
+        // take seconds, and coarse enough that much of its coupling is near
+        // field, where the builder uses the shared quadrature
         BuiltMesh b = buildSphericalCap(0.2, 100.0, 12, 20);
         auto cfg = noTruncationConfig(b.mesh->faces.size());
         const double f_closed = ingersollTerrainVF(0.2 * 100.0, 50.0);
@@ -1753,15 +1682,14 @@ int main(int argc, char** argv) {
                   << 100.0 * (mean_s / f_closed - 1.0) << "%" << std::noshowpos
                   << "), so the cap's faceting residual is common to both\n";
 
-        // [M1] the closed form. Tolerance is wider than the sparse arm's by the
-        // gather's own sampling error, which at this budget is ~1/sqrt(N) per
-        // entry and much smaller on a row sum.
+        // [M1] The closed form. The tolerance is wider than [I1] by the sampling
+        // error, which falls as 1/sqrt(rays) and is smaller on a row sum than on
+        // a single entry.
         verdict("M1", "MC terrain VF, mean over cap faces", mean_m, f_closed,
                 tol_mc_ingersoll, all_ok);
 
-        // [M2] reciprocity. An identity of the OTHER two builders' kernels and,
-        // before this change, false for this one at every budget. Now exact by
-        // construction, so it is gated at round-off and not at a tolerance.
+        // [M2] Reciprocity. The builder combines both directions of each pair,
+        // so this is held at round-off.
         const double floor_F = cfg.visibility_threshold;
         const RecipResult rm = reciprocity(dm, b, cfg.nearfield_window_factor, floor_F);
         std::cout << "  MC reciprocity, entries >= " << std::scientific
@@ -1771,9 +1699,9 @@ int main(int argc, char** argv) {
         verdictBelow("M2", "MC reciprocity, worst |A_i F_ij / A_j F_ji - 1|",
                      std::max(rm.worst_near, rm.worst_far), tol_mc_recip, all_ok);
 
-        // [M3] cross-builder agreement on the NEAR field specifically. This is
-        // the arm the near-field replacement exists for; the far field is
-        // sampling noise and is reported, not gated.
+        // [M3] Agreement with the sparse builder in the near field, where both
+        // use the shared quadrature. The far field is a sampling estimate and is
+        // printed, not scored.
         const AgreeResult am = agreement(ds, dm, b, 1.0e-3, cfg.nearfield_window_factor);
         std::cout << "  MC vs SPARSE, entries above 1e-3 of peak: " << am.compared
                   << " compared, " << am.only_sparse << " sparse-only, " << am.only_hmat
@@ -1784,8 +1712,8 @@ int main(int argc, char** argv) {
         verdictBelow("M3", "MC vs sparse, worst NEAR-field entry disagreement",
                      am.worst_near, tol_mc_agree_near, all_ok);
 
-        // [M0] the exposure counter. M3 is VACUOUS on a mesh with no near pairs,
-        // and this project has already shipped one silently vacuous arm.
+        // [M0] The mesh must present near pairs, or [M3] would pass by measuring
+        // nothing.
         verdictAbove("M0", "near-field pairs this mesh actually presents",
                      static_cast<double>(rm.pairs_near), 100.0, all_ok);
     }
