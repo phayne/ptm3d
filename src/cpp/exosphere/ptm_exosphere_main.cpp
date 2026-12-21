@@ -1,7 +1,6 @@
 /**
  * @file ptm_exosphere_main.cpp
- * @brief The ptm_exosphere_main program: Europa's water exosphere and surface ice
- *        driven by the surface temperatures of a PTM3D thermal run.
+ * @brief Europa water exosphere and surface ice program driven by PTM3D surface temperatures.
  *
  * The program reads the mesh and the per-step surface temperatures of a thermal run
  * (--ptm-output) and hands the work to PTMExosphereIntegration, which writes the

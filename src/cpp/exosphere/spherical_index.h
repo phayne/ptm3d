@@ -27,7 +27,7 @@ namespace exosphere {
 /// One cell of the grid and the facets whose centers fall in it.
 struct SphericalCell {
     int cell_id;            // band * (n_phi_base + 1) + index within the band
-    double theta_center;    // Colatitude of the cell center [rad], in [0, pi]
+    double theta_center;    // Colatitude of the cell center [rad], (band + 0.5) s, may exceed pi
     double phi_center;      // Longitude of the cell center [rad], in [0, 2 pi)
     double angular_radius;  // Assumed angular radius of the cell [rad]
     std::vector<size_t> face_indices;  // Facets in this cell
@@ -190,7 +190,8 @@ public:
             cell.cell_id = cell_id;
             cell.face_indices = faces;
             // Half the diagonal of a square cell is 0.71 s. This is not an upper bound:
-            // the cells of the two polar bands reach about 0.87 s from their centers.
+            // cells near the poles reach about 0.87 s from their centers, and up to
+            // about 1.1 s when 180 deg is not a multiple of s.
             cell.angular_radius = cell_angular_size_ * 0.75;
 
             // Cell center from the id, as in getCellId()

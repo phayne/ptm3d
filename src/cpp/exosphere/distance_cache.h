@@ -1,7 +1,6 @@
 /**
  * @file distance_cache.h
- * @brief Angular distances between all pairs of facets, and the rule for rebuilding
- *        the transport matrix when temperatures change.
+ * @brief Pairwise angular distances between facets and the transport-matrix rebuild rule.
  */
 
 #ifndef DISTANCE_CACHE_H
