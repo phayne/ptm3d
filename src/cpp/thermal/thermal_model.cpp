@@ -870,10 +870,10 @@ void Profile::update_T(double dt, double Qs, double Qb) {
     // In float32, a column approaching equilibrium can stall short of it,
     // because per-step changes below about 1e-6 K (at 25 K) round to zero.
     // This path stores T in float64, where the same rounding occurs only below
-    // a few times 1e-15 K, so the floor can be released here. The GPU path is
-    // float32 and stops with an error under PTM_SOLVER_EQFIX. The CPU SIMD
-    // batch path is float64 but also stops, because it does not implement the
-    // release. The assertion keeps this path float64.
+    // a few times 1e-15 K, so the floor can be released here. The GPU path
+    // (float32) and the CPU SIMD batch path (float64) both stop with an error
+    // under PTM_SOLVER_EQFIX, because each applies the floor unconditionally.
+    // The assertion keeps this path float64.
     static_assert(std::is_same<
                       std::remove_reference<decltype(grid.T[0])>::type,
                       double>::value,

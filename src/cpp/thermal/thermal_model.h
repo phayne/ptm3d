@@ -230,8 +230,8 @@ void noteSurfaceBCSolution(const SurfaceBCSolution& s);
  * f is decreasing and concave, and the seed max(T_eq, T1), with
  * T_eq = (Qs/(eps sigma))^(1/4), lies at or above the root. Undamped Newton
  * iteration therefore converges monotonically from above. A seed at the
- * previous surface temperature can lie below the root after a sharp change in
- * Qs, at sunrise or sunset, and the iteration then overshoots.
+ * previous surface temperature lies below the root after a sharp rise in
+ * Qs, at sunrise, and the iteration then overshoots.
  *
  * Iteration stops when |f| / (4 eps sigma T^3) <= tol_K, which is the
  * temperature error in kelvin on a steady column. In the float32 OpenCL kernel
@@ -429,7 +429,9 @@ public:
     // fine-step reference the worst error is slightly under 1 K at 192 steps
     // per day and about 0.2 K at 768 (tools/test_equilibration_dt.cpp). With
     // m = 10 the top-layer Fourier number pi m^2 / N is about 1.6 and 0.4 at
-    // the grid's reference diffusivity, and larger where k(T) is larger.
+    // the grid's reference diffusivity. The actual value is 1.5 to 8 times
+    // larger, because the surface diffusivity exceeds that reference (see
+    // topCellFourierNumber).
     // 0 falls back to the explicit stability limit from getTimeStep().
     int EQUILIBRATION_STEPS_PER_DAY = 192;  // target steps-per-day in fastEquilibrate
     int MAIN_LOOP_STEPS_PER_DAY     = 768;  // target steps-per-day in Model::run main loop
@@ -573,8 +575,9 @@ std::vector<double> generateAdaptiveGrid(const Planet& planet, const Config& con
  * dz_0 = delta/m (m >= 4 there), with delta computed from kappa_ref, the
  * diffusivity for the contact conductivity and cp at 200 K. So
  * Fo0 = (kappa_0/kappa_ref) pi m^2 / (steps per solar day). The ratio
- * kappa_0/kappa_ref depends on the surface temperature (about 1.6-2.9 on the
- * Moon), not on m or the body's skin depth.
+ * kappa_0/kappa_ref depends on the surface temperature, not on m or the
+ * body's skin depth. On the Moon it is at least 1.5 (near 200 K), about 2
+ * at 100 K and 3 at 390 K, and about 8 at 25 K, where cp is small.
  */
 double topCellFourierNumber(const Profile& profile, double dt);
 
@@ -583,7 +586,8 @@ double topCellFourierNumber(const Profile& profile, double dt);
  *
  * The CPU solvers use a fixed number of steps per day, so refining the grid
  * raises Fo0 as m^2. The GPU solver chooses its own substeps to keep Fo0 below
- * 0.49, subject to a cap on substeps per output step. This check only reports. It changes neither the grid nor the step.
+ * 0.49, subject to a cap on substeps per output step. This check only reports.
+ * It changes neither the grid nor the step.
  */
 void warnIfTopCellFourierHigh(const Profile& profile, double dt,
                               const char* context, double fo_warn = 1.0);
