@@ -1,16 +1,16 @@
 /**
  * @file bowl_crater_ptm.cpp
- * @brief Ingersoll bowl-crater validation driven by the PRODUCTION PTM3D
- *        radiation module (Embree ray-traced view factors + RadiositySolver),
- *        not a simplified concave-only reimplementation.
+ * @brief Bowl-crater test of the PTM3D radiation module against the
+ *        spherical-bowl solution of Ingersoll et al. (1992).
  *
- * For each depth/diameter ratio it builds a spherical-cap bowl embedded in a
- * square flat apron, computes occluded view factors with ViewFactorCalculator
- * (so the shadowed floor exchanges IR only with walls it can actually see),
- * ray-traces the Sun shadow at each solar elevation, iterates the per-face
- * radiative-equilibrium temperature using the production RadiositySolver, and
- * writes per-face temperatures + the floor T / Q_ind sweep as .npy files for the
- * comparison figure.
+ * For each depth-to-diameter ratio d/D it builds a spherical-cap bowl in a
+ * square flat apron, computes view factors with ViewFactorCalculator and
+ * Embree occlusion, and compares the sky view factor of the central floor with
+ * the analytic value. By default it then ray-traces the Sun shadow over a range
+ * of solar elevations, iterates the radiative-equilibrium temperature of every
+ * face, and writes the face temperatures and the floor temperature and
+ * indirect-flux sweep as .npy files. Environment variables select other modes
+ * (listed above env_c() and in main()).
  *
  * Usage: bowl_crater_ptm <out_dir> [dd1 dd2 ...]
  */
@@ -36,19 +36,20 @@
 #include "radiation_config.h"
 #include "view_factor.h"
 #include "radiation_exchange.h"
-#include "../constants/stefan_boltzmann.h"  // ptm::kStefanBoltzmann (the single definition)
+#include "../constants/stefan_boltzmann.h"  // ptm::kStefanBoltzmann
 
 namespace {
 
 constexpr double PI = 3.14159265358979323846;
-// The Ingersoll validation gate must score the engine with the engine's own
-// constant; it used to carry a sixth value that no solver ever used.
+// The Stefan-Boltzmann constant of the solver, so the comparison uses its value
 constexpr double SIGMA = ptm::kStefanBoltzmann;
+// Solar constant [W m^-2], Bond albedo and emissivity (lunar values)
 constexpr double SOLAR = 1361.0;
 constexpr double ALBEDO = 0.12;
 constexpr double EMISS = 0.95;
 
-// ---- minimal .npy writer (little-endian, C order) ------------------------
+/// Write data as a NumPy .npy file (format 1.0, C order, header padded to a
+/// multiple of 64 bytes). dtype is the NumPy descriptor, for example "<f8".
 template <typename T>
 void write_npy(const std::string& path, const std::vector<T>& data,
                const std::vector<size_t>& shape, const char* dtype) {
@@ -59,7 +60,7 @@ void write_npy(const std::string& path, const std::vector<T>& data,
     sh += ")";
     std::string hdr = "{'descr': '" + std::string(dtype) +
                       "', 'fortran_order': False, 'shape': " + sh + ", }";
-    size_t base = 10 + hdr.size() + 1;          // magic(8)+ver? -> 6+2 len +hdr+\n
+    size_t base = 10 + hdr.size() + 1;          // magic 6 B, version 2 B, length 2 B, header, newline
     size_t total = 10 + hdr.size() + 1;
     size_t pad = (64 - (total % 64)) % 64;
     hdr.append(pad, ' ');
@@ -74,14 +75,23 @@ void write_npy(const std::string& path, const std::vector<T>& data,
     (void)base;
 }
 
-// ---- bowl + square flat apron mesh ---------------------------------------
+/// Bowl mesh with face areas and face classes. d is the depth, r_rim the rim
+/// radius, R the sphere radius and z_c the height of the sphere center, all in
+/// the units of the diameter.
 struct Built {
     std::shared_ptr<ptm::Mesh> mesh;
     std::vector<double> areas;
-    std::vector<int> mask;       // 0 wall, 1 floor, 2 flat
+    std::vector<int> mask;       // 0 wall, 1 central floor, 2 apron
     double d, r_rim, R, z_c;
 };
 
+/// Spherical-cap bowl of depth d = dd x diameter in a square flat apron.
+/// The sphere radius is R = (r^2 + d^2)/(2 d), with r the rim radius, and its
+/// center is at z = R - d, so the floor is at z = -d and the rim at z = 0. The
+/// bowl has n_rings rings of n_az vertices. The apron has n_flat_rings rings
+/// that blend from the rim circle to a square of half-width flat_extent r.
+/// Bowl normals point toward the sphere center, apron normals are +z. Bowl
+/// faces whose centroid lies within 0.18 r of the axis are the central floor.
 Built build_mesh(double dd, double diameter, int n_rings, int n_az,
                  double flat_extent, int n_flat_rings) {
     double d = dd * diameter, r_rim = diameter / 2.0;
@@ -162,7 +172,7 @@ Built build_mesh(double dd, double diameter, int n_rings, int n_az,
             if (nrm[2] < 0) for (int k = 0; k < 3; ++k) nrm[k] = -nrm[k];   // +z up
             mask[i] = 2;
         } else {
-            // inward (toward open bowl == toward sphere center above)
+            // Bowl normals point toward the sphere center, into the bowl
             std::array<double, 3> tc = {{ctr_sphere[0] - c[0], ctr_sphere[1] - c[1], ctr_sphere[2] - c[2]}};
             if (nrm[0] * tc[0] + nrm[1] * tc[1] + nrm[2] * tc[2] < 0)
                 for (int k = 0; k < 3; ++k) nrm[k] = -nrm[k];
@@ -174,12 +184,13 @@ Built build_mesh(double dd, double diameter, int n_rings, int n_az,
     return {mesh, areas, mask, d, r_rim, R, z_c};
 }
 
-// ---- Embree scene --------------------------------------------------------
+/// Embree scene of the mesh, or an empty scene when with_occluders is false.
 RTCScene make_scene(RTCDevice dev, const ptm::Mesh& m, bool with_occluders = true) {
     RTCScene scene = rtcNewScene(dev);
     if (!with_occluders) {
-        // Empty scene: every occlusion ray misses -> assume-all-visible. For a
-        // fully-concave bowl this is the geometrically ideal (no self-occlusion).
+        // Empty scene: every occlusion ray misses, so every pair is visible. A
+        // spherical bowl does not occlude itself, so this tests the view factors
+        // without the occlusion rays.
         rtcCommitScene(scene);
         return scene;
     }
@@ -206,7 +217,8 @@ RTCScene make_scene(RTCDevice dev, const ptm::Mesh& m, bool with_occluders = tru
     return scene;
 }
 
-// shadow ray: true if the Sun is blocked from this face
+/// True if the Sun, in direction s, is blocked from point c. The ray starts
+/// at c offset by eps along the normal n.
 bool shadowed(RTCScene scene, const std::array<double, 3>& c,
               const std::array<double, 3>& n, const std::array<double, 3>& s, double eps) {
     RTCRay ray;
@@ -221,68 +233,72 @@ bool shadowed(RTCScene scene, const std::array<double, 3>& c,
     return ray.tfar < 0.0f;
 }
 
-// ---- measurement-harness helpers (env-gated; production untouched) -------
-// Environment knobs (all optional; defaults reproduce prior behavior):
-//   PTM_BOWL_NRINGS / PTM_BOWL_NAZ / PTM_BOWL_NFLAT  : mesh resolution
-//   PTM_BOWL_VISTHRESH                               : visibility_threshold
-//   PTM_BOWL_WINDOW                                  : nearfield_window_factor
-//                     (0 => force pure M1/centroid; huge => force pure M2/subdivision)
-//                     Replaced PTM_BOWL_NSTHRESH, which set the RETIRED
-//                     adaptive_ns_threshold. The two are different quantities;
-//                     setting the old name is now a hard error, not a silent
-//                     no-op, because a benchmark that quietly ran the default
-//                     window would be reported as one that ran the requested one.
-//   PTM_BOWL_NOOCCLUSION=1                           : build an EMPTY Embree scene
-//                     (assume-all-visible; ideal for a fully-concave bowl)
-//   PTM_BOWL_RECIP=1                                 : symmetrize A_i F_ij = A_j F_ji
-//   PTM_BOWL_VFONLY=1                                : F_sky stats only, skip beta sweep + npy
-//   PTM_BOWL_KPROBE=m1|m2_legacy|refined             : compute floor F_sky directly from
-//                     geometry with a chosen kernel + identical occlusion (bypasses
-//                     ViewFactorCalculator) so the KERNEL is isolated cleanly.
-//                     ⚠ "m2_legacy" is the RETIRED one-sided (receiver-only)
-//                     subdivision rule. Production's near-field M2 has been the
-//                     symmetric double-area quadrature since 2026-08-23, which
-//                     here is "refined". The spelling "m2" is still accepted and
-//                     still means the legacy kernel, but it warns, and the CSV
-//                     always records "m2_onesided_legacy" so a probe row can
-//                     never be confused with a production "m2" row.
-//   PTM_BOWL_QUADORDER=<m>                           : radiation.nearfield_quadrature_order
-//                     for the production path (default = the shipped value). With
-//                     PTM_BOWL_WINDOW=1e12 every pair goes to M2, so vf_seconds
-//                     then measures the near-field kernel alone.
-//   PTM_BOWL_RESULTS=<path.csv>                       : append one result row (default
-//                     output/bowl_conv/results.csv)
-// Moon3D R1 benchmark (C3) knobs -- unset = prior behavior, byte for byte:
-//   PTM_BOWL_WRITE_PLY=<prefix>  : write the mesh as <prefix>_dd<dd>.ply (binary, double
-//                     xyz, winding = the harness's inward/up normals so mc_ref_pp's
-//                     back-face cull sees front faces) + <prefix>_dd<dd>_mask.npy, then
-//                     SKIP the view factors and the solve for that d/D. The PLY is the
-//                     input for an offline mc_ref_pp sweep + assemble_vf.py.
-//   PTM_BOWL_VF_CSR=<path.csr>   : LOAD the view factors from an assembled CSR (the
-//                     production estimator) instead of building the exact dense
-//                     matrix. Exactly one d/D per run; the CSR must carry this mesh's
-//                     area hash (same check as PTM_HMATRIX_VF_REPLACE) and pass its
-//                     invariants (no row > 1, no negative entry), else FATAL.
-//   PTM_BOWL_ESTIMATOR=exact|sparse_production : `exact` (default) is the gate's dense
-//                     matrix (max_neighbors = nf). `sparse_production` builds with the
-//                     SHIPPED RadiationConfig defaults (20 / 500 / 95%, adaptive), i.e.
-//                     what a run with radiation enabled and no VF file would build.
-//                     PTM_BOWL_VISTHRESH / PTM_BOWL_WINDOW are not applied there.
-//   PTM_BOWL_WRITE_CSR=<path.csr>: after BUILDING F (exact or sparse_production), write it
-//                     in the assembler's CSR format (float32 values, area hash), so the
-//                     PTM_BOWL_VF_CSR load path can be round-trip tested against the gate.
-//   PTM_BOWL_DUMP=<prefix>       : with PTM_BOWL_RADIOSITY=1, write per-face <prefix>_T.npy,
-//                     _qind.npy (+ _qvis.npy/_qir.npy when two-band), _mask.npy and
-//                     _areas.npy at the converged state, for per-face accuracy metrics.
+// Environment variables of the measurement modes. All are optional, and with
+// none set the program runs the default mode.
+//   PTM_BOWL_NRINGS, PTM_BOWL_NAZ, PTM_BOWL_NFLAT
+//                        mesh resolution (defaults 72, 192, 14)
+//   PTM_BOWL_VISTHRESH   radiation.visibility_threshold (default 5e-10)
+//   PTM_BOWL_WINDOW      radiation.nearfield_window_factor (default 4). 0 gives
+//                        the centroid rule M1 for every pair, 1e12 the
+//                        near-field quadrature M2 for every pair.
+//   PTM_BOWL_NSTHRESH    stops the program with an error. The near-field
+//                        window is set with PTM_BOWL_WINDOW.
+//   PTM_BOWL_NOOCCLUSION=1  empty Embree scene, every pair visible
+//   PTM_BOWL_RECIP=1     floor row sums averaged with the reciprocal estimate,
+//                        (sum_j F_ij + sum_j A_j F_ji / A_i)/2
+//   PTM_BOWL_VFONLY=1    sky view factor statistics only, no solar sweep
+//   PTM_BOWL_KPROBE=m1|m2_legacy|refined
+//                        floor sky view factors from a kernel in this file
+//                        instead of ViewFactorCalculator (see vf_m1). "m2" is
+//                        accepted for m2_legacy with a warning, and the CSV
+//                        records both as m2_onesided_legacy, since the default
+//                        mode writes "m2" for the symmetric rule.
+//   PTM_BOWL_QUADORDER=m radiation.nearfield_quadrature_order (default: the
+//                        RadiationConfig value). With PTM_BOWL_WINDOW=1e12 every
+//                        pair uses it, and vf_seconds is its cost alone.
+//   PTM_BOWL_RESULTS=path  CSV to which one result row is appended (default
+//                        <out_dir>/results.csv)
+//   PTM_BOWL_WRITE_PLY=prefix
+//                        write the mesh as <prefix>_dd<dd>.ply (binary, double
+//                        coordinates, wound to match the normals used here) and
+//                        <prefix>_dd<dd>_mask.npy, and skip the view factors and
+//                        the solve for that d/D. The PLY is the input of
+//                        tools/vf_referee/mc_ref_pp and assemble_vf.py.
+//   PTM_BOWL_VF_CSR=path load the view factors from an assembled CSR instead of
+//                        building them. One d/D per run. The CSR must carry this
+//                        mesh's area hash (the check PTM_HMATRIX_VF_REPLACE
+//                        uses) and have no row sum above 1 and no negative
+//                        entry, or the program stops.
+//   PTM_BOWL_ESTIMATOR=exact|sparse_production
+//                        exact (default) takes every face as a candidate partner
+//                        of every other. sparse_production builds with the
+//                        RadiationConfig defaults (20 to 500 neighbors, 95%
+//                        captured energy, adaptive), as a run with radiation
+//                        enabled and no view-factor file does. PTM_BOWL_VISTHRESH
+//                        and PTM_BOWL_WINDOW do not apply to it.
+//   PTM_BOWL_WRITE_CSR=path
+//                        after building F (exact or sparse_production), write it
+//                        in the assembler's CSR format (float32 values, area
+//                        hash) to test the PTM_BOWL_VF_CSR path against it.
+//   PTM_BOWL_DUMP=prefix with PTM_BOWL_RADIOSITY=1, write <prefix>_T.npy,
+//                        _qind.npy, _mask.npy, _areas.npy and, with two-band,
+//                        _qvis.npy and _qir.npy at the converged state.
+// PTM_BOWL_FIG7 and PTM_BOWL_RADIOSITY select the two solver modes in main().
+// The readers return the value, or d when the variable is unset. env_flag is
+// true when the variable is set, not empty and does not start with 0.
 const char* env_c(const char* k) { return std::getenv(k); }
 int    env_int(const char* k, int d)    { const char* v = env_c(k); return v ? std::atoi(v) : d; }
 double env_dbl(const char* k, double d) { const char* v = env_c(k); return v ? std::atof(v) : d; }
 bool   env_flag(const char* k)          { const char* v = env_c(k); return v && v[0] && v[0] != '0'; }
 std::string env_s(const char* k, const std::string& d) { const char* v = env_c(k); return v ? std::string(v) : d; }
 
-// Centroid-to-centroid visibility, mirroring ViewFactorCalculator::isVisible
-// offset logic (relative+absolute offsets, clamped to 10% of distance), but
-// specialized to the harness Embree scene. Returns true if p1 sees p2.
+/// Centroid-to-centroid visibility for the kernel probe. Each end of the ray is
+/// offset by min(max(0.001 L, 0.5), 0.1 L), with L the centroid distance, and a
+/// segment shorter than 0.1 after both offsets counts as visible (lengths in
+/// mesh units). This is not the rule of ViewFactorCalculator::isVisible(),
+/// which uses radiation::visibilityRay() (nearfield_quadrature.h). On the
+/// unit-diameter bowl every pair closer than 0.125 is taken as visible.
+/// Returns true if p1 sees p2.
 bool ray_visible(RTCScene scene, const std::array<double, 3>& p1,
                  const std::array<double, 3>& p2) {
     std::array<double, 3> d = {{p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]}};
@@ -293,7 +309,7 @@ bool ray_visible(RTCScene scene, const std::array<double, 3>& p1,
     double offset = std::min(std::max(relative_offset, absolute_offset), dist * 0.1);
     double end_margin = std::min(std::max(dist * 0.001, absolute_offset), dist * 0.1);
     double tfar = dist - offset - end_margin;
-    if (tfar < 0.1) return true;   // matches production isVisible (view_factor.cpp:1460)
+    if (tfar < 0.1) return true;   // short segment, taken as visible
     RTCRay ray;
     ray.org_x = float(p1[0] + offset * d[0]);
     ray.org_y = float(p1[1] + offset * d[1]);
@@ -306,8 +322,9 @@ bool ray_visible(RTCScene scene, const std::array<double, 3>& p1,
     return !(ray.tfar < 0.0f);
 }
 
-// Sub-triangle centroids of triangle (p0,p1,p2), m^2 congruent sub-triangles.
-// Same barycentric scheme as HMatrixViewFactor::computeViewFactorRefined.
+/// Centroids of the m^2 congruent sub-triangles of triangle (p0, p1, p2), the
+/// same points as radiation::subCentroidPoints() (nearfield_quadrature.h) in a
+/// different order.
 void tri_subcentroids(const std::array<double, 3>& p0, const std::array<double, 3>& p1,
                       const std::array<double, 3>& p2, int m,
                       std::vector<std::array<double, 3>>& out) {
@@ -329,17 +346,11 @@ void tri_subcentroids(const std::array<double, 3>& p0, const std::array<double, 
         }
 }
 
-// Harness-local view-factor kernels (double precision), used by the KPROBE mode
-// so the KERNEL can be isolated with identical occlusion/pair-set.
-//   vf_m1        mirrors production M1 (centroid) exactly.
-//   vf_refined   mirrors production near-field M2 as of 2026-08-23 (symmetric
-//                double-area sub-centroid quadrature) up to the sub-centroid
-//                COUNT: production takes m from radiation.nearfield_quadrature_
-//                order (default 3), this harness picks m adaptively from
-//                proximity, as HMatrixViewFactor::computeViewFactorRefined does.
-//   vf_m2_legacy_onesided  is the RETIRED receiver-only rule. It no longer
-//                exists anywhere in production; it is kept so the pre-fix
-//                near field can still be reproduced for attribution.
+// View-factor kernels of the probe mode (PTM_BOWL_KPROBE), in double
+// precision, all with the same occlusion test and the same pairs.
+
+/// Centroid rule M1, the expression of ViewFactorCalculator::computeCentroid():
+/// F_ij = A_j cos_i cos_j / (pi r^2), zero if either cosine is below 1e-6.
 double vf_m1(const std::array<double, 3>& ci, const std::array<double, 3>& ni,
              const std::array<double, 3>& cj, const std::array<double, 3>& nj, double Aj) {
     std::array<double, 3> rv = {{cj[0] - ci[0], cj[1] - ci[1], cj[2] - ci[2]}};
@@ -351,10 +362,10 @@ double vf_m1(const std::array<double, 3>& ci, const std::array<double, 3>& ni,
     if (cos_i < 1e-6 || cos_j < 1e-6) return 0.0;
     return (Aj / M_PI) * cos_i * cos_j / r2;
 }
-// RETIRED M2: source = point at the centroid of i, integrate over subdivided
-// receiver j. Removed from production 2026-08-23 (view_factor.cpp) -- it read
-// -21.7% mass-weighted on edge/vertex-touching pairs. Kept here for attribution
-// only; do not reintroduce it as "M2".
+/// One-sided rule: a point source at the centroid of i and the mean of the
+/// kernel over the sub-centroids of j. The engine does not use it. It
+/// underestimates pairs that share an edge or a vertex (see
+/// nearFieldPairIntegral() in nearfield_quadrature.h).
 double vf_m2_legacy_onesided(const std::array<double, 3>& ci, const std::array<double, 3>& ni,
              const std::array<double, 3>& nj, double Aj,
              const std::vector<std::array<double, 3>>& sub_j) {
@@ -372,7 +383,10 @@ double vf_m2_legacy_onesided(const std::array<double, 3>& ci, const std::array<d
     if (n == 0) return 0.0;
     return (Aj / M_PI) * s / double(sub_j.size());
 }
-// Refined: area-to-area double quadrature (both faces subdivided).
+/// Symmetric double-area quadrature over the sub-centroids of both faces, the
+/// rule of radiation::nearFieldPairIntegral(), without its 1e-6 grazing cut and
+/// its bound A_i F_ij <= min(A_i, A_j). The engine takes m from
+/// radiation.nearfield_quadrature_order, the probe from proximity (main()).
 double vf_refined(const std::array<double, 3>& ni, const std::array<double, 3>& nj,
                   double Ai, double Aj,
                   const std::vector<std::array<double, 3>>& sub_i,
@@ -393,9 +407,9 @@ double vf_refined(const std::array<double, 3>& ni, const std::array<double, 3>& 
     return sum / Ai;
 }
 
-// ---- R1 benchmark helpers --------------------------------------------------
-// Same mesh-identity hash as PTM_HMATRIX_VF_REPLACE (radiation_exchange.cpp) and
-// assemble_vf.py's GEOMHASH.
+/// Mesh identity hash sum_i A_i (1 + 1e-9 (i + 1)), the same as the one checked
+/// for PTM_HMATRIX_VF_REPLACE (radiation_exchange.cpp) and GEOMHASH in
+/// assemble_vf.py.
 double area_hash(const std::vector<double>& areas) {
     double h = 0.0;
     for (size_t i = 0; i < areas.size(); ++i)
@@ -403,9 +417,11 @@ double area_hash(const std::vector<double>& areas) {
     return h;
 }
 
-// Load an assembled CSR (int32 n, float64 geomhash, int64 indptr[n+1], int64 nnz,
-// int32 cols[nnz], float32 data[nnz]) into F. FATAL on any mismatch: a bowl
-// accuracy number computed on a foreign or corrupt matrix must never be printed.
+/// Load an assembled CSR (int32 n, float64 area hash, int64 indptr[n + 1],
+/// int64 nnz, int32 cols[nnz], float32 values[nnz]) into F. Exits with status 3
+/// on a face-count mismatch, a hash differing by more than 1e-3 relative, a short
+/// file, a row sum above 1 + 1e-6 or an entry below -1e-9, so that no result is
+/// printed for a wrong matrix.
 void load_csr_or_die(const std::string& path, const std::vector<double>& areas,
                      radiation::ViewFactorMatrix& F) {
     std::ifstream f(path, std::ios::binary);
@@ -453,6 +469,8 @@ void load_csr_or_die(const std::string& path, const std::vector<double>& areas,
               << ", mesh hash OK" << std::endl;
 }
 
+/// Write F in the CSR format of load_csr_or_die(), with float32 values. Exits
+/// with status 3 if the write fails.
 void write_csr_or_die(const std::string& path, const std::vector<double>& areas,
                       const radiation::ViewFactorMatrix& F) {
     std::ofstream f(path, std::ios::binary);
@@ -473,9 +491,10 @@ void write_csr_or_die(const std::string& path, const std::vector<double>& areas,
               << ", float32 values)" << std::endl;
 }
 
-// Binary PLY (double xyz, uchar+int32 faces). Each face is wound so that its
-// geometric normal agrees with the harness normal (inward on the bowl, +z on the
-// apron): mc_ref_pp uses the RAW winding normal and culls back-face hits.
+/// Write the mesh as a binary PLY (double coordinates, a uchar count and int32
+/// indices per face). Each face is wound so that its geometric normal agrees
+/// with the normal used here (into the bowl, +z on the apron), since mc_ref_pp
+/// takes the normal from the winding and ignores hits on back faces.
 void write_bowl_ply(const std::string& path, const ptm::Mesh& m) {
     std::ofstream f(path, std::ios::binary);
     f << "ply\nformat binary_little_endian 1.0\nelement vertex " << m.vertices.size()
@@ -511,17 +530,15 @@ int main(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) dds.push_back(std::atof(argv[i]));
     if (dds.empty()) dds = {0.01, 0.1, 0.2};
 
-    // ~4x finer (n_rings*n_az). The exact dense view factors for a fully-concave
-    // bowl have ~0.5*nf^2 non-zeros: the CSR uses int32 indices (overflow >65k
-    // faces) and assembly cost balloons, so exact-dense VF caps near here. The
-    // 4-sample shadow anti-aliasing (in solve_T) is what sharpens the terminator.
-    // Resolution is env-overridable for the convergence study (defaults unchanged).
+    // Mesh resolution. In a concave bowl the exact build stores a view factor
+    // for nearly every pair of bowl faces, so memory and build time limit the
+    // resolution. Shadows are sampled at four points per face (lit_mu).
     const int n_rings = env_int("PTM_BOWL_NRINGS", 72);
     const int n_az = env_int("PTM_BOWL_NAZ", 192);
     const int n_flat_rings = env_int("PTM_BOWL_NFLAT", 14);
     const double diameter = 1.0, flat_extent = 1.7;
 
-    // Measurement-harness knobs (env). Default reproduces prior behavior.
+    // Measurement settings from the environment (listed above env_c())
     const double vis_thresh = env_dbl("PTM_BOWL_VISTHRESH", 5e-10);
     if (env_c("PTM_BOWL_NSTHRESH")) {
         std::fprintf(stderr,
@@ -537,8 +554,9 @@ int main(int argc, char** argv) {
     const bool vf_only = env_flag("PTM_BOWL_VFONLY");
     const std::string kprobe = env_s("PTM_BOWL_KPROBE", "");   // "", m1, m2_legacy, refined
     const std::string results_path = env_s("PTM_BOWL_RESULTS", out_dir + "/results.csv");
-    // Near-field quadrature order for the production path. Default = whatever
-    // RadiationConfig ships, so an unset variable reproduces prior behavior.
+    // Near-field quadrature order for ViewFactorCalculator, by default the
+    // RadiationConfig value. A value outside 1..kMaxConfigNearFieldQuadOrder
+    // stops the program.
     const int quad_order = env_int("PTM_BOWL_QUADORDER",
                                    radiation::RadiationConfig{}.nearfield_quadrature_order);
     if (quad_order < 1 || quad_order > radiation::kMaxConfigNearFieldQuadOrder) {
@@ -547,8 +565,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // R1 benchmark knobs (see the header). Validated up front so a typo FATALs
-    // before any work instead of silently running the default estimator.
+    // CSR, PLY, estimator and dump settings, checked before any work so that an
+    // invalid value or combination stops the program
     const std::string write_ply = env_s("PTM_BOWL_WRITE_PLY", "");
     const std::string vf_csr = env_s("PTM_BOWL_VF_CSR", "");
     const std::string estimator = env_s("PTM_BOWL_ESTIMATOR", "exact");
@@ -611,26 +629,30 @@ int main(int argc, char** argv) {
         }
 
         RTCDevice dev = rtcNewDevice(nullptr);
-        // The Ingersoll gate is exactly where someone checks a correctness or
-        // performance claim, so it must say which Embree it used too.
+        // Report the Embree build and instruction set once, since results and
+        // timings depend on it
         ptm::reportEmbreeIsaOnce(dev);
         RTCScene scene = make_scene(dev, *b.mesh, !no_occ);
 
+        // Spherical bowl (Ingersoll et al., 1992): every face sees the opening
+        // with F_sky = sin^2(alpha) = r^2/(r^2 + d^2), alpha = atan(D/(2 d)).
+        // The floor center is shadowed for solar elevations below
+        // beta_c = atan(2 d/D).
         double alpha = std::atan(0.5 / dd);
         double fsky_an = std::sin(alpha) * std::sin(alpha);
         double bcrit = std::atan(2.0 * dd) * 180.0 / PI;
 
-        // Per-floor-face sky view factor (1 - terrain row sum). Pure geometry.
+        // Sky view factor of each floor face, 1 - sum_j F_ij
         std::vector<double> fsky_face;   // per floor face
         std::vector<double> fsky_area;   // matching floor-face areas
         std::string kernel_label;
         double vf_seconds = 0.0;
-        radiation::ViewFactorMatrix F;   // production matrix (empty in kprobe mode)
+        radiation::ViewFactorMatrix F;   // view factors (empty in probe mode)
         std::vector<double> rsums;
         auto t0 = std::chrono::high_resolution_clock::now();
 
         if (kprobe.empty() && !vf_csr.empty()) {
-            // ---- R1: externally assembled CSR (the production MC estimator) ----
+            // View factors loaded from an assembled CSR (PTM_BOWL_VF_CSR)
             load_csr_or_die(vf_csr, b.areas, F);
             rsums = F.rowSums();
             std::vector<double> col_wsum;
@@ -644,8 +666,8 @@ int main(int argc, char** argv) {
             }
             kernel_label = "csr";
         } else if (kprobe.empty() && estimator == "sparse_production") {
-            // ---- R1: the sparse point-kernel builder at SHIPPED defaults ----
-            radiation::RadiationConfig cfg;   // 20 / 500 / 95%, adaptive, as shipped
+            // Sparse builder with the RadiationConfig defaults
+            radiation::RadiationConfig cfg;   // 20 to 500 neighbors, 95% captured energy, adaptive
             cfg.enabled = true;
             cfg.verbose = false;
             radiation::ViewFactorCalculator calc(b.mesh, dev, scene, cfg);
@@ -663,20 +685,22 @@ int main(int argc, char** argv) {
             kernel_label = "sparse_production";
             if (!write_csr.empty()) write_csr_or_die(write_csr, b.areas, F);
         } else if (kprobe.empty()) {
-            // ---- production path: ViewFactorCalculator.computeAll() ----
+            // Default: ViewFactorCalculator::computeAll() with every face a
+            // candidate partner of every other
             radiation::RadiationConfig cfg;
             cfg.enabled = true;
             cfg.verbose = false;
             cfg.visibility_threshold = vis_thresh;
-            cfg.max_neighbors = int(nf);             // EXACT: floor must see ALL walls
+            cfg.max_neighbors = int(nf);             // every face a candidate partner
             cfg.search_radius_factor = 1000.0;
+            // The builder does not read cfg.method. The near-field window
+            // below selects M1 or M2 for each pair.
             cfg.method = radiation::RadiationConfig::ViewFactorMethod::CENTROID;
             cfg.adaptive_neighbors = false;
-            cfg.nearfield_window_factor = window_factor;  // 0 => pure M1; huge => pure M2
-            // Near-field quadrature order. Paired with PTM_BOWL_WINDOW=1e12
-            // (every pair goes to M2) this makes vf_seconds a clean measurement
-            // of the near-field kernel alone, which is what the order actually
-            // costs: m^4 evaluations per directed pair.
+            cfg.nearfield_window_factor = window_factor;  // 0: M1 for all pairs, 1e12: M2 for all
+            // Near-field quadrature order m, m^4 kernel evaluations per pair.
+            // With PTM_BOWL_WINDOW=1e12 every pair uses it, and vf_seconds is
+            // the cost of the quadrature alone.
             cfg.nearfield_quadrature_order = quad_order;
             cfg.captured_energy_target = 1.0;
 
@@ -698,12 +722,10 @@ int main(int argc, char** argv) {
             kernel_label = (window_factor <= 0.0) ? "m1"
                          : (window_factor >= 1e12 ? "m2" : "adaptive");
         } else {
-            // ---- kernel-probe path: floor F_sky directly from geometry, with a
-            //      chosen kernel + identical occlusion (isolates the kernel). ----
-            // The CSV `kernel` column must never carry a name that also means
-            // something else in the production path. Production writes "m2" for
-            // the SYMMETRIC double-area rule; the probe's "m2" is the retired
-            // one-sided kernel, so it is recorded under its own name.
+            // Kernel probe: floor sky view factors from a kernel in this file,
+            // with the occlusion test of ray_visible(). The default mode writes
+            // "m2" in the kernel column for the symmetric rule, so the probe's
+            // one-sided kernel is recorded as m2_onesided_legacy.
             if (kprobe == "m2" || kprobe == "m2_legacy") {
                 if (kprobe == "m2") {
                     std::cerr << "[bowl] WARNING: PTM_BOWL_KPROBE=m2 selects the RETIRED "
@@ -729,7 +751,8 @@ int main(int argc, char** argv) {
             auto kernel_ij = [&](int i, int j) -> double {
                 if (kprobe == "m1")
                     return vf_m1(C[i], N[i], C[j], N[j], b.areas[j]);
-                // proximity-adaptive subdivision count (mirrors refined kernel)
+                // Sub-triangles per edge m = ceil(4 (sqrt(A_i) + sqrt(A_j))/r),
+                // clamped to 1-16
                 std::array<double, 3> rv = {{C[j][0] - C[i][0], C[j][1] - C[i][1], C[j][2] - C[i][2]}};
                 double r0 = std::sqrt(rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2]);
                 double dchar = std::sqrt(b.areas[i]) + std::sqrt(b.areas[j]);
@@ -766,7 +789,8 @@ int main(int argc, char** argv) {
         vf_seconds = std::chrono::duration<double>(
             std::chrono::high_resolution_clock::now() - t0).count();
 
-        // ---- floor F_sky statistics ----
+        // Floor sky view factor: area-weighted and plain means, range, standard
+        // deviation, and deviations from the analytic value [%]
         size_t n_floor = fsky_face.size();
         double Afl = 0.0, mean_aw = 0.0, mean_p = 0.0;
         double fmin = 1e300, fmax = -1e300;
@@ -814,18 +838,17 @@ int main(int argc, char** argv) {
             rtcReleaseScene(scene);
             rtcReleaseDevice(dev);
             ++idx;
-            continue;   // VF-only / kernel-probe: skip the beta sweep + npy render
+            continue;   // view factors only: no solar sweep or .npy output
         }
 
-        // The render/equilibrium path reuses the production VF matrix F (and its
-        // row sums) computed above -- identical to the original driver behavior.
+        // The solver modes below use F and its row sums from above
         double Fsky_floor = mean_aw;   // area-weighted floor F_sky, computed above
 
-        // Equilibrium uses a fast SpMV on the PTM3D ray-traced view factors --
-        // the single-bounce gray-body limit of the production RadiositySolver
-        // (q_ind = ε² σ Σ_j F_ij T_j⁴). At ε=0.95 the omitted multiple-scatter of
-        // reflected IR is <0.3%; the full solver agreed at lower resolution. This
-        // makes the 10x-finer render mesh tractable.
+        // The default mode solves the equilibrium with this matrix-vector
+        // product, thermal IR only: eps sigma T_i^4 = (1 - A) S mu_i +
+        // eps^2 sigma sum_j F_ij T_j^4. Reflected IR and scattered sunlight are
+        // not included. The reflected IR is of order (1 - eps)(1 - F_sky) of the
+        // indirect flux, under 1% for eps = 0.95 and d/D <= 0.2.
         const auto& F_val = F.values();
         const auto& F_col = F.colIndices();
         const auto& F_rp = F.rowPointers();
@@ -837,8 +860,8 @@ int main(int argc, char** argv) {
                 out[i] = s;
             }
         };
-        // 4-sample lit fraction (centroid + 3 edge midpoints) -> anti-aliased
-        // shadow terminator. Returns mu * (lit samples / 4), or 0 if back-facing.
+        // mu = n . s times the lit fraction of four points (centroid and the three
+        // edge midpoints), or 0 if the face points away from the Sun
         auto lit_mu = [&](size_t i, const std::array<double, 3>& s) {
             const auto& nrm = b.mesh->face_normals[i];
             double mu = nrm[0] * s[0] + nrm[1] * s[1] + nrm[2] * s[2];
@@ -858,27 +881,26 @@ int main(int argc, char** argv) {
             return mu * (lit / 4.0);
         };
 
-        // ---- Two-band β-sweep + render fields for the Moon3D Fig-7 composite --
-        // Env-gated (PTM_BOWL_FIG7=1). Reuses the PRODUCTION two-band
-        // RadiositySolver (PTM_RAD_TWO_BAND=1 + PTM_SOLAR_ALBEDO=A) on the exact
-        // ray-traced VF F: for ONE mesh build it sweeps solar elevation over the
-        // shadowed range, recording per β/β_c the shadow (PSR) area-weighted mean
-        // T, the numerical shadow (indirect) flux εσ<T⁴>_PSR (= the absorbed
-        // indirect flux at equilibrium), and the Ingersoll & Svitek (1992) Eq-8
-        // analytic shadow flux; and writes the full per-face equilibrium
-        // temperature field at the render β/β_c values to .npy for the 3D renders.
-        //   PTM_BOWL_FIG7_NB    : sweep β points over [fmin, ftail] (default 18)
-        //   PTM_BOWL_FIG7_FMIN  : min β/β_c (default 0.10)
-        //   PTM_BOWL_FIG7_FMAX  : max β/β_c (default 0.92)
-        //   PTM_BOWL_FIG7_FTAIL : split point for the dense tail (default = fmax)
-        //   PTM_BOWL_FIG7_NBTAIL: extra points in the dense tail (ftail, fmax]
-        //                         (default 0 => a single uniform [fmin, fmax] grid).
-        //                         The tail densifies the near-critical onset where
-        //                         the PSR sunward edge starts catching direct sun.
-        //   PTM_BOWL_FIG7_RB    : comma-separated render β/β_c (default "0.30,0.85")
-        //   PTM_BOWL_ALBEDO / PTM_SOLAR_ALBEDO : Bond albedo A (Moon 0.12)
-        //   PTM_BOWL_FIG7_SWEEP : sweep CSV path (default out_dir+"/fig7_sweep.csv")
-        //   PTM_BOWL_GS         : Gauss-Seidel (default Jacobi; two-band GS≈Jacobi)
+        // Solar-elevation sweep with RadiositySolver (PTM_BOWL_FIG7=1), on one
+        // mesh build. The solver is two-band when PTM_RAD_TWO_BAND=1 and
+        // PTM_SOLAR_ALBEDO=A are set (two_band column), gray otherwise. For each
+        // beta/beta_c it records the area-weighted mean temperature of the central
+        // floor and its emitted flux eps sigma <T^4>, which equals the absorbed
+        // indirect flux at equilibrium while the floor is unlit, with the
+        // Ingersoll et al. (1992) Eq. 8 values. It writes the face temperatures
+        // at the render fractions as .npy.
+        //   PTM_BOWL_FIG7_NB     sweep points over [fmin, ftail] (default 18)
+        //   PTM_BOWL_FIG7_FMIN   smallest beta/beta_c (default 0.10)
+        //   PTM_BOWL_FIG7_FMAX   largest beta/beta_c (default 0.92)
+        //   PTM_BOWL_FIG7_FTAIL  start of a denser tail (default fmax)
+        //   PTM_BOWL_FIG7_NBTAIL points in the tail (ftail, fmax] (default 0), to
+        //                        resolve the onset of direct sunlight on the floor
+        //   PTM_BOWL_FIG7_RB     render fractions of beta_c (default "0.30,0.85")
+        //   PTM_BOWL_ALBEDO      Bond albedo A of the direct absorption and of
+        //                        Eq. 8 (default 0.12). Set PTM_SOLAR_ALBEDO to the
+        //                        same value for the solver.
+        //   PTM_BOWL_FIG7_SWEEP  sweep CSV (default <out_dir>/fig7_sweep.csv)
+        //   PTM_BOWL_GS=1        Gauss-Seidel instead of Jacobi
         if (env_flag("PTM_BOWL_FIG7")) {
             const double A_dir = env_dbl("PTM_BOWL_ALBEDO", ALBEDO);
             const int    NBs   = env_int("PTM_BOWL_FIG7_NB", 18);
@@ -911,11 +933,12 @@ int main(int argc, char** argv) {
             solver.setConfig(scfg);
             const bool tb_on = solver.isTwoBand();
 
-            // One two-band radiative-equilibrium Picard solve at a given beta.
-            // Returns the full per-face T; fills Tf_num (area-wt PSR mean T),
-            // flux_num (area-wt PSR mean εσT⁴ = numerical absorbed indirect flux
-            // at equilibrium) and floor_lit_max (max direct solar on any PSR face;
-            // > 0 near β_c when the finite PSR's sunward edge starts catching sun).
+            // Radiative equilibrium at solar elevation beta_deg: fixed-point
+            // iteration with half steps, warm-started from T, at most 800
+            // iterations, stopping at max|dT| < 5e-4 K. Fills Tf_num (area-weighted
+            // floor mean T), flux_num (area-weighted floor mean eps sigma T^4),
+            // floor_lit_max (largest direct flux on a floor face, > 0 once the
+            // sunward edge of the floor is lit near beta_c) and fp_it.
             auto solve_beta = [&](double beta_deg, std::vector<double>& T,
                                   double& Tf_num, double& flux_num,
                                   double& floor_lit_max, int& fp_it) {
@@ -956,8 +979,9 @@ int main(int argc, char** argv) {
                 flux_num = sQ / std::max(sA, 1e-30);
             };
 
-            // β/β_c grid (ascending, warm-started) merged with the render fracs.
-            // Main uniform grid over [fmin, ftail] + optional dense tail (ftail, fmax].
+            // Ascending beta/beta_c grid, uniform over [fmin, ftail] with an
+            // optional denser tail over (ftail, fmax], merged with the render
+            // fractions
             std::vector<double> fracs;
             const double main_hi = (NBtail > 0) ? ftail : fmax;
             for (int i = 0; i < NBs; ++i)
@@ -979,7 +1003,7 @@ int main(int argc, char** argv) {
                          "floor_lit_max,Tf_num,flux_num,Tf_eq8,flux_eq8,dT_pct,dflux_pct\n";
             }
 
-            // Mesh geometry (shared by both render betas): write once per d/D.
+            // Mesh geometry, written once per d/D
             const std::string pre = out_dir + "/fig7_dd" + std::to_string(idx);
             {
                 std::vector<double> vflat(b.mesh->vertices.size() * 3);
@@ -1009,6 +1033,7 @@ int main(int argc, char** argv) {
                 int fp_it = 0;
                 solve_beta(beta_deg, T, Tf_num, flux_num, floor_lit_max, fp_it);
 
+                // Ingersoll et al. (1992) Eq. 8, with f = 1 - F_sky
                 const double beta = beta_deg * PI / 180.0;
                 const double f = 1.0 - fsky_an, A = A_dir;
                 const double sigT4_eq8 = SOLAR * std::sin(beta)
@@ -1059,25 +1084,25 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        // ---- Full production-RadiositySolver shadow-flux vs Ingersoll Eq 8 ----
-        // Env-gated (PTM_BOWL_RADIOSITY=1). Drives the bowl through the PRODUCTION
-        // radiation::RadiositySolver (thermal IR + reflected-solar radiosity, all
-        // bounces) at a fixed solar elevation and compares the shadowed central-
-        // floor temperature/flux to Ingersoll (1992) Eq 8 (the exact spherical-
-        // Lambert shadow-floor sigma T^4). NOT the driver's IR-only single-bounce
-        // render path. Isolation toggles:
-        //   PTM_BOWL_ALBEDO   : visible Bond albedo A for DIRECT absorption (1-A);
-        //                       also the A used in the Eq-8 reference. Default 0.12.
-        //   PTM_BOWL_SCATTER  : 1 = scatter solar through the solver; 0 = no visible
-        //                       scattering (A=0 limit: solver solar source zeroed).
-        //   PTM_SOLAR_ALBEDO  : (read INSIDE RadiositySolver::initCommon) unset =>
-        //                       gray reflected-solar source rho=1-eps; set => Bond
-        //                       albedo A. The inter-face F*B multiple-scatter term
-        //                       is ALWAYS 1-eps regardless.
-        //   PTM_BOWL_BOUNCES  : 1 = single bounce (Jacobi, 1 iter); else converged.
-        //   PTM_BOWL_BETA     : solar elevation [deg] (absolute); overrides BETAFRAC.
-        //   PTM_BOWL_BETAFRAC : solar elevation as a fraction of bcrit. Default 0.6.
-        //   PTM_BOWL_RAD_RESULTS : CSV path (default out_dir + "/radiosity_eq8.csv").
+        // Shadowed-floor test with RadiositySolver (PTM_BOWL_RADIOSITY=1): thermal
+        // IR and reflected sunlight, all bounces, at one solar elevation. The
+        // area-weighted temperature and flux of the central floor are compared
+        // with Ingersoll et al. (1992) Eq. 8 for a Lambertian spherical bowl.
+        //   PTM_BOWL_ALBEDO      Bond albedo A of the direct absorption (1 - A) and
+        //                        of Eq. 8 (default 0.12)
+        //   PTM_BOWL_SCATTER=0   no reflected sunlight (solver solar source set
+        //                        to 0, the A = 0 limit)
+        //   PTM_SOLAR_ALBEDO     read by RadiositySolver at construction. If it is
+        //                        unset, the gray solver reflects sunlight with 1 - eps.
+        //                        If it is set to A with 0 < A < 1, the solver reflects
+        //                        sunlight with A. Reflection of radiosity between
+        //                        faces in the gray solver uses 1 - eps.
+        //   PTM_BOWL_BOUNCES=1   one Jacobi iteration (single bounce), otherwise
+        //                        up to 200
+        //   PTM_BOWL_BETA        solar elevation [deg], overrides PTM_BOWL_BETAFRAC
+        //   PTM_BOWL_BETAFRAC    solar elevation as a fraction of beta_c (default 0.6)
+        //   PTM_BOWL_RAD_RESULTS CSV (default <out_dir>/radiosity_eq8.csv)
+        //   PTM_BOWL_ENERGY_RESULTS  energy CSV (default <out_dir>/radiosity_energy.csv)
         if (env_flag("PTM_BOWL_RADIOSITY")) {
             const double A_dir  = env_dbl("PTM_BOWL_ALBEDO", ALBEDO);
             const bool   do_scat = !(env_c("PTM_BOWL_SCATTER") &&
@@ -1092,23 +1117,23 @@ int main(int argc, char** argv) {
             const std::string rad_csv =
                 env_s("PTM_BOWL_RAD_RESULTS", out_dir + "/radiosity_eq8.csv");
 
-            // Production radiosity solver on the exact ray-traced VF matrix F.
-            // Jacobi (matvec is OMP-parallel); the radiosity gain rho*Sigma_F ~
-            // (1-eps)(1-Fsky) ~ 0.007 so a handful of iterations fully converges.
+            // RadiositySolver on F. The gain of the IR iteration,
+            // (1 - eps)(1 - F_sky), is below 0.01 for d/D <= 0.2, so it converges
+            // in a few iterations.
             std::vector<double> emiss(nf, EMISS);
             radiation::RadiositySolver solver(F, emiss, b.areas);
             radiation::RadiationConfig scfg;
             scfg.max_iterations = (bounces <= 1) ? 1 : 200;
             scfg.convergence_tolerance = 1e-7;
-            // Default Jacobi (clean bounce counting); PTM_BOWL_GS=1 switches to
-            // Gauss-Seidel, which is the PRODUCTION sparse path (use_acceleration
-            // defaults true there) -- lets the two-band GS kernel be exercised too.
+            // Jacobi by default, so iterations count bounces. PTM_BOWL_GS=1
+            // selects Gauss-Seidel, the RadiationConfig default
+            // (use_acceleration = true).
             scfg.use_acceleration = env_flag("PTM_BOWL_GS");
             scfg.use_gpu = false;
             solver.setConfig(scfg);
 
-            // Incident direct solar per face (S * mu, 4-sample shadow AA). The
-            // solver reflects rho_solar * this; direct absorbed = (1-A) * this.
+            // Direct solar flux on each face, S mu times the lit fraction. The
+            // solver reflects part of it, and (1 - A) of it is absorbed directly.
             std::vector<double> solar_inc(nf, 0.0), direct_abs(nf, 0.0);
             #pragma omp parallel for schedule(dynamic, 64)
             for (long i = 0; i < (long)nf; ++i) {
@@ -1116,14 +1141,14 @@ int main(int argc, char** argv) {
                 solar_inc[i]  = SOLAR * lm;
                 direct_abs[i] = (1.0 - A_dir) * SOLAR * lm;
             }
-            // A=0 limit / scatter toggle: zero the solver's solar source so no
-            // visible light is scattered into shadow (walls still emit IR).
+            // PTM_BOWL_SCATTER=0 sets the solver's solar source to 0, so no
+            // sunlight is scattered into the shadow (walls still emit IR)
             std::vector<double> solver_solar =
                 do_scat ? solar_inc : std::vector<double>(nf, 0.0);
 
-            // Guard: the central floor (mask==1) must be fully shadowed at this
-            // beta, else the comparison to the Eq-8 shadow temperature is
-            // contaminated by direct sun on floor faces.
+            // The central floor must be fully shadowed, or direct sunlight on
+            // floor faces enters the comparison with Eq. 8. A warning is printed
+            // if it is not.
             double floor_lit_max = 0.0;
             for (size_t i = 0; i < nf; ++i)
                 if (b.mask[i] == 1) floor_lit_max = std::max(floor_lit_max, solar_inc[i]);
@@ -1131,9 +1156,8 @@ int main(int argc, char** argv) {
                 std::cout << "  [RADIOSITY] WARNING: central floor not fully shadowed"
                           << " (max incident " << floor_lit_max << " W/m^2)" << std::endl;
 
-            // Picard fixed point: eps sigma T_i^4 = direct_abs_i + indirect_i(T).
-            // Timed (cost check, test D): this loop is where the radiosity solve
-            // dominates, so the gray-vs-two-band wall-cost delta shows up here.
+            // Fixed point eps sigma T_i^4 = direct_abs_i + indirect_i(T) with half
+            // steps. The loop is timed, since the radiosity solve dominates it.
             std::vector<double> T(nf, 200.0);
             int fp_it = 0; double fp_maxd = 0.0;
             auto picard_t0 = std::chrono::high_resolution_clock::now();
@@ -1152,15 +1176,17 @@ int main(int argc, char** argv) {
             const double picard_seconds = std::chrono::duration<double>(
                 std::chrono::high_resolution_clock::now() - picard_t0).count();
 
-            // Shadowed central-floor area-weighted mean T + emitted flux.
+            // Area-weighted mean T of the central floor, and eps sigma T^4 of
+            // that mean
             double sT = 0.0, sA = 0.0;
             for (size_t i = 0; i < nf; ++i)
                 if (b.mask[i] == 1) { sT += b.areas[i] * T[i]; sA += b.areas[i]; }
             const double Tf_ptm   = sT / std::max(sA, 1e-30);
             const double flux_ptm = EMISS * SIGMA * std::pow(Tf_ptm, 4);
 
-            // Ingersoll (1992) Eq 8 reference: sigma T^4 = F0 sin(e0) *
-            //   f(1-A)/(1-Af) * [1 + A(1-f)/eps].  f = 1 - F_sky (geometry).
+            // Ingersoll et al. (1992) Eq. 8:
+            // sigma T^4 = S sin(beta) f (1 - A)/(1 - A f) [1 + A (1 - f)/eps],
+            // with f = 1 - F_sky
             const double f = 1.0 - fsky_an;
             const double A = A_dir;
             const double sigT4_eq8 = SOLAR * std::sin(beta)
@@ -1208,11 +1234,10 @@ int main(int argc, char** argv) {
                   << picard_seconds << "\n";
             }
 
-            // ---- Energy-closure + band-separated indirect-flux report ----------
-            // (C) Reflected + absorbed = incident? First-bounce accounting of the
-            // incident solar. The gray band reflects (1-eps) into the enclosure and
-            // the surface BC absorbs (1-A): sum (1-A)+(1-eps) < 1 leaks A-(1-eps).
-            // Two-band reflects the Bond A: (1-A)+A = 1 exactly (leak gone).
+            // First-bounce energy accounting of the incident sunlight. The
+            // surface absorbs (1 - A) directly. The gray solver reflects (1 - eps),
+            // so the two parts differ from the incident power by A - (1 - eps) of
+            // it. The two-band solver reflects A, and the two parts sum to 1.
             const bool tb_on = solver.isTwoBand();
             double P_inc = 0.0, P_dir_abs = 0.0;
             for (size_t i = 0; i < nf; ++i) {
@@ -1222,10 +1247,11 @@ int main(int argc, char** argv) {
             const double P_refl_2band = A_dir * P_inc;                         // Bond A reflected
             const double P_refl_gray  = (1.0 - EMISS) * P_inc;                 // (1-eps)*P_inc
             const double leak_gray    = P_inc - (P_dir_abs + P_refl_gray);     // (A-(1-eps))*P_inc
-            const double leak_2band   = P_inc - (P_dir_abs + A_dir * P_inc);   // == 0 by construction
-            // Multi-bounce closure of the reflected visible: launched A*Q_solar =
-            // (absorbed as Q_ind^vis over all faces) + (escaped to sky). Uses the
-            // band-separated output when two-band is active.
+            const double leak_2band   = P_inc - (P_dir_abs + A_dir * P_inc);   // 0 up to round-off
+            // With two-band, the reflected visible power A P_inc is split into the
+            // part absorbed by the faces (Q_ind^vis) and the part that escapes to
+            // the sky. P_escaped is that difference, so the printed residual is 0
+            // by definition.
             double P_ind_vis = 0.0, P_ind_ir = 0.0;
             double q_vis_floor = 0.0, q_ir_floor = 0.0, a_floor = 0.0;
             if (tb_on) {
@@ -1286,9 +1312,9 @@ int main(int argc, char** argv) {
             }
 
             if (!dump_prefix.empty()) {
-                // Per-face state at the converged T, for per-face accuracy metrics
-                // (Q_ind RMS vs a high-ray-budget reference at the same N). One
-                // extra solve AFTER every printed number, so nothing above moves.
+                // Face values at the converged T, for comparison with a reference
+                // solution on the same mesh. The extra solve comes after every
+                // printed value, so it changes none of them.
                 std::vector<double> qind = solver.solve(T, solver_solar);
                 write_npy(dump_prefix + "_T.npy", T, {nf}, "<f8");
                 write_npy(dump_prefix + "_qind.npy", qind, {nf}, "<f8");
@@ -1304,9 +1330,12 @@ int main(int argc, char** argv) {
             rtcReleaseScene(scene);
             rtcReleaseDevice(dev);
             ++idx;
-            continue;   // radiosity-vs-Eq8 mode: skip the IR-only render/sweep
+            continue;   // Eq. 8 mode done: skip the default sweep
         }
 
+        // Default mode: IR-only equilibrium (see matvec above) at solar elevation
+        // beta_deg, half steps, at most 400 iterations, stopping at
+        // max|dT| < 5e-4 K
         auto solve_T = [&](double beta_deg, std::vector<double>& T) {
             double beta = beta_deg * PI / 180.0;
             std::array<double, 3> s = {{std::cos(beta), 0.0, std::sin(beta)}};
@@ -1329,6 +1358,9 @@ int main(int argc, char** argv) {
             }
         };
 
+        // Area-weighted floor mean T, wall effective temperature
+        // (area-weighted mean T^4)^(1/4), floor mean row sum, and floor mean
+        // absorbed IR eps^2 sigma sum_j F_ij T_j^4
         auto floor_mean = [&](const std::vector<double>& T) {
             double s = 0, a = 0;
             for (size_t i = 0; i < nf; ++i) if (b.mask[i] == 1) { s += b.areas[i] * T[i]; a += b.areas[i]; }
@@ -1356,12 +1388,18 @@ int main(int argc, char** argv) {
         };
         double Ff = floor_F_terrain();
 
-        // render solves at two fixed solar elevations (one render row each)
+        // Face temperatures at solar elevations of 1 and 10 deg
         std::vector<double> T_r1, T_r10;
         solve_T(1.0, T_r1);
         solve_T(10.0, T_r10);
 
-        // sweep (floor T + Q_ind + wall T_eff for the smooth analytic curve)
+        // Sweep of 14 solar elevations from 0.05 deg to 0.92 beta_c. The
+        // analytic curves use the wall effective temperature T_w: floor
+        // temperature Tfi = T_w (1 - F_sky)^(1/4) and absorbed flux
+        // Qa = eps sigma T_w^4 sum_j F_ij. Each has one factor of eps fewer than
+        // the mesh values, for which Tfm^4 is about eps (1 - F_sky) T_w^4 and
+        // Qm = eps^2 sigma sum_j F_ij T_j^4. Tfi is about 1.3% above Tfm and Qa
+        // about 5% above Qm.
         const int NB = 14;
         std::vector<double> bsweep(NB), Tfm(NB), Tfi(NB), Qm(NB), Qa(NB), Twa(NB);
         std::vector<double> T;                       // warm-started across β
@@ -1377,7 +1415,7 @@ int main(int argc, char** argv) {
             Qa[i] = EMISS * SIGMA * std::pow(Tw, 4) * Ff;
         }
 
-        // write outputs
+        // Output: mesh, face classes, the two temperature fields and the sweep
         std::string pre = out_dir + "/dd" + std::to_string(idx);
         std::vector<double> vflat(b.mesh->vertices.size() * 3);
         for (size_t i = 0; i < b.mesh->vertices.size(); ++i)

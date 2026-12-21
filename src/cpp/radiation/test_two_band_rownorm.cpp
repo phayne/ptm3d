@@ -1,35 +1,29 @@
-// test_two_band_rownorm.cpp
-// ---------------------------------------------------------------------------
-// Decisive severity test for the Gauss-Seidel row-norm omission (vf_row_norm_ applied in the Jacobi
-// radiosity iteration but NOT in Gauss-Seidel), in the two-band VISIBLE regime
-// where it bites (Bond albedo A up to ~0.5 Europa / ~0.9 frost).
-//
-// A synthetic, fully-coupled concave enclosure is built with a controlled
-// row sum s = Σ_j F_ij > 1 (equal areas, symmetric F, so it is reciprocal).
-// The M1 centroid view-factor estimator produces exactly this non-physical
-// Σ > 1 overshoot on fine/concave meshes, which is why vf_row_norm_ (=1/max(1,s))
-// exists. RadiositySolver::initCommon reports "N/N rows > 1 renormalized".
-//
-// The two-band visible band solves (I - A F) B_vis = A Q_solar. Its contraction
-// rate is bounded by ρ(A F) ≤ A·s:
-//   * Jacobi applies vf_row_norm_ inside the iteration → effective A·F̂ with
-//     row sums ≤ 1 → gain ≤ A < 1 → contraction guaranteed (derivation Eq 7).
-//   * Gauss-Seidel (production default use_acceleration=true, sparse path) sums
-//     Σ_j F_ij B_j RAW → gain A·s. For A·s ≥ 1 it DIVERGES; for A·s < 1 it
-//     converges but OVER-COUPLES to a different (wrong) radiosity field.
-//
-// This test drives the PUBLIC RadiositySolver::solve() (two-band via env) with
-// use_acceleration true (GS) and false (Jacobi) and compares the absorbed
-// visible indirect flux on the shadowed floor face.
-//
-//   BEFORE the A1 fix : GS diverges (A·s≥1) or over-couples (A·s<1) → mismatch.
-//   AFTER  the A1 fix : GS converges AND matches Jacobi to machine precision.
-//
-// Exit code = number of "should-converge" configs where GS failed to converge
-// or disagreed with Jacobi beyond tolerance. 0 == fixed.
-//
-// Artifact: output/two_band_prod/a0_gs_vs_jacobi.csv
-// ---------------------------------------------------------------------------
+/**
+ * @file test_two_band_rownorm.cpp
+ * @brief Tests of the two-band (visible and thermal-IR) radiosity solver on
+ *        synthetic enclosures: the view-factor row normalization in
+ *        Gauss-Seidel and Jacobi, energy closure with per-face albedos, and
+ *        GPU-CPU agreement.
+ *
+ * Each enclosure is fully coupled with F_ij = s/(N - 1) and equal areas, so it
+ * is reciprocal and every row sums to s. A view-factor estimator can give row
+ * sums above 1 on fine or concave meshes, and the solver then scales row i by
+ * vf_row_norm_[i] = 1/max(1, s_i). The visible band solves
+ * (I - A F) B_vis = A Q_solar, with A the Bond albedo, and its iteration
+ * contracts at a rate bounded by A s. With the row norm applied the bound is
+ * A < 1. Without it, the iteration diverges for A s >= 1 and converges to a
+ * different field for A s < 1.
+ *
+ * Section A0 (main) solves four cases (s, A) by Gauss-Seidel and by Jacobi
+ * through RadiositySolver::solve(). Jacobi must converge, and the absorbed
+ * visible flux on the shadowed floor face must agree to 1e-6 relative in every
+ * case. Section A2 checks energy closure with per-face albedos. Sections B1 and
+ * B1b-B1g compare the GPU two-band solver with the CPU, and each states whether
+ * it skips or fails when the GPU path does not engage.
+ *
+ * Exit status is the sum of the failures of all sections. Results are written
+ * to output/two_band_prod/ when that directory exists.
+ */
 
 #include "radiation_exchange.h"
 #include "view_factor.h"
@@ -56,8 +50,8 @@ using radiation::RadiationConfig;
 
 namespace {
 
-// Build a symmetric, fully-coupled N-face enclosure with F_ij = c (i != j),
-// so every row sums to s = (N-1)*c. Equal areas => A_i F_ij = A_j F_ji (reciprocal).
+/// Symmetric, fully coupled N-face enclosure with F_ij = c = s/(N - 1) for
+/// i != j, so every row sums to s. With equal areas, A_i F_ij = A_j F_ji.
 ViewFactorMatrix buildUniformEnclosure(int N, double s) {
     const double c = s / static_cast<double>(N - 1);
     std::vector<int> rows, cols;
@@ -70,16 +64,18 @@ ViewFactorMatrix buildUniformEnclosure(int N, double s) {
     return F;
 }
 
+/// Outcome of one solve in section A0.
 struct Result {
     bool converged;
     int  iters;
-    double q_vis_floor;   // absorbed indirect VISIBLE flux on the shadowed floor face 0
+    double q_vis_floor;   // absorbed indirect visible flux on the shadowed floor face 0
     double q_ir_floor;    // absorbed indirect IR flux on face 0 (diagnostic)
-    double b_vis_max;     // max |visible radiosity absorbed| across faces (blowup detector)
+    double b_vis_max;     // max absorbed indirect visible flux over faces (detects divergence)
 };
 
-// Run one config with a FRESH solver (the visible cache is per-instance and keyed
-// on solar_flux; a fresh instance guarantees an independent GS vs Jacobi solve).
+/// Solve one case with a new solver, by Gauss-Seidel or by Jacobi. The visible
+/// band cache belongs to the solver instance and is keyed on the solar flux, so
+/// a new instance keeps the two solves independent.
 Result runOne(const ViewFactorMatrix& F, const std::vector<double>& areas,
               const std::vector<double>& emiss, const std::vector<double>& solar,
               const std::vector<double>& T, bool gauss_seidel) {
@@ -107,28 +103,28 @@ Result runOne(const ViewFactorMatrix& F, const std::vector<double>& areas,
     return r;
 }
 
-// Build a symmetric enclosure with a chosen row sum (F_sky = 1 - s > 0 when s < 1
-// so some scattered visible escapes to the sky — a physical open scene).
+/// Open enclosure: the same construction with s < 1, so a fraction 1 - s of the
+/// scattered light escapes to the sky.
 ViewFactorMatrix buildOpenEnclosure(int N, double s) { return buildUniformEnclosure(N, s); }
 
 // ---------------------------------------------------------------------------
-// A2: per-face incidence-consistent albedo energy closure. The surface BC absorbs
-// (1 - A_BC[i]) Q_i directly; the radiosity reflects A_solver[i] Q_i into the
-// enclosure. The SYSTEM closes iff A_solver[i] == A_BC[i] per face:
-//   residual = P_incident - P_direct_abs(A_BC) - P_launched(A_solver)
-//            = Σ (A_BC[i] - A_solver[i]) Q_i area_i.
-// With the per-face API (setSolarAlbedo(A_BC)) this is 0; with a UNIFORM env scalar
-// A_bar it leaks Σ (A_BC[i] - A_bar) Q_i area_i on a non-uniform-albedo case. The
-// bowl closed to 1e-14 ONLY because it used one uniform A for both sides.
-// Returns number of A2 failures.
+/// A2: energy closure with per-face albedos. The surface boundary condition
+/// absorbs (1 - A_BC[i]) Q_i directly, and the radiosity solver reflects
+/// A_solver[i] Q_i into the enclosure. The residual
+/// P_incident - P_direct_abs - P_launched = sum_i (A_BC[i] - A_solver[i]) Q_i area_i
+/// is zero when the solver uses the same per-face albedo (setSolarAlbedo(A_BC)).
+/// A uniform albedo A_bar, the plain mean over the sunlit faces, does not close
+/// here, because flux and albedo vary together across the faces. Passes when the
+/// per-face case closes to 1e-9 percent of the incident power and the uniform case
+/// misses by at least 0.5 percent. Returns the number of failures.
 int runA2() {
     const int    N   = 6;
     const double EPS = 0.96;
     const double s   = 0.7;                 // F_sky = 0.30 (open scene)
 
-    // Face 0 = shadowed floor (Q=0). Sunlit walls carry DECREASING flux while their
-    // incidence albedo INCREASES (grazing walls: less flux, brighter) so the
-    // flux-weighted mean albedo != the plain mean => a uniform scalar leaks net.
+    // Face 0 is the shadowed floor (Q = 0). On the sunlit walls the flux falls as
+    // the albedo rises, as on walls lit at grazing incidence, so the flux-weighted
+    // mean albedo differs from the plain mean.
     std::vector<double> areas(N, 1.0), emiss(N, EPS), T(N, 100.0);
     std::vector<double> Q      = {   0.0, 1000.0, 900.0, 800.0, 700.0, 600.0};
     std::vector<double> A_BC   = {   0.5,    0.2,  0.35,   0.5,  0.65,   0.8}; // per-face incidence albedo
@@ -139,7 +135,7 @@ int runA2() {
 
     ViewFactorMatrix F = buildOpenEnclosure(N, s);
 
-    // Activate two-band (env), then override the albedo per-face via the A2 API.
+    // Two-band from the environment, then a per-face albedo through setSolarAlbedo()
     setenv("PTM_SOLAR_ALBEDO", "0.5", 1);
     setenv("PTM_RAD_TWO_BAND", "1", 1);
 
@@ -149,7 +145,7 @@ int runA2() {
         cfg.max_iterations = 2000; cfg.convergence_tolerance = 1e-12;
         cfg.use_acceleration = true; cfg.use_gpu = false; cfg.verbose = false;
         solver.setConfig(cfg);
-        solver.setSolarAlbedo(A_solver);          // A2: per-face (time-updatable) albedo
+        solver.setSolarAlbedo(A_solver);          // per-face albedo, can change every step
         solver.solve(T, Q);
         const auto& qvis = solver.lastIndirectVisible();
         double P_inc = 0, P_dir_abs = 0, P_launched = 0, P_absorbed = 0;
@@ -164,8 +160,8 @@ int runA2() {
         return std::array<double,5>{{P_inc, P_dir_abs, P_absorbed, P_escaped, sys_resid}};
     };
 
-    auto per   = measure(A_BC);       // A2 fix: A_solver == A_BC per face
-    auto unif  = measure(A_uniform);  // legacy: uniform env scalar A_bar
+    auto per   = measure(A_BC);       // A_solver == A_BC per face
+    auto unif  = measure(A_uniform);  // uniform scalar A_bar
 
     const double leak_per_pct  = 100.0 * per[4]  / per[0];
     const double leak_unif_pct = 100.0 * unif[4] / unif[0];
@@ -191,8 +187,8 @@ int runA2() {
     out.close();
 
     int fail = 0;
-    // A2 passes iff per-face closes (~0) AND the uniform scalar demonstrably leaks
-    // (so the test proves the fix does something on a non-uniform case).
+    // The per-face case must close and the uniform case must not, which shows
+    // that the case is sensitive to the albedo the solver uses
     if (std::abs(leak_per_pct) > 1e-9) { std::printf("  A2 FAIL: per-face did not close.\n"); ++fail; }
     if (std::abs(leak_unif_pct) < 0.5) { std::printf("  A2 FAIL: uniform case did not leak (test not exercising A2).\n"); ++fail; }
     std::printf("  A2 verdict: per-face closes to %.2e %%; uniform leaks %.3f %%.  %s\n\n",
@@ -202,10 +198,10 @@ int runA2() {
 }
 
 // ---------------------------------------------------------------------------
-// B1: GPU-vs-CPU two-band equivalence on a SMALL mesh (Σ_j F_ij < 1 so the GPU
-// two-band gate is satisfied). The GPU path (solveGPUTwoBand) reuses the verified
-// gray kernels twice; float32 => match to GPU precision, not bit-identical.
-// Returns 0 on PASS or SKIP (GPU unavailable), 1 on a real GPU!=CPU mismatch.
+/// B1: GPU and CPU two-band results on a 64-face open enclosure (row sums 0.7).
+/// The GPU solves in float32, so the total absorbed indirect flux must agree to
+/// 1e-3 relative, not bit for bit. Returns 0 on pass or skip (no GPU), 1 on a
+/// mismatch.
 int runB1() {
     const int    N   = 64;
     const double EPS = 0.96, S = 1361.0, s = 0.7, A = 0.5;
@@ -263,7 +259,7 @@ int runB1() {
         out << "ir," << cpu_ir[0] << "," << gpu_ir[0] << "," << max_rel_ir << "\n";
         out.close();
 
-        // float32 SpMV: 1e-3 relative is the same tolerance band as the gray GPU-vs-CPU path.
+        // float32 matrix-vector products: 1e-3 relative, as for the gray GPU path
         const bool ok = (max_rel_tot < 1e-3);
         std::printf("  B1 verdict: %s (tol 1e-3, float32)   artifact: output/two_band_prod/b1_gpu_vs_cpu.csv\n\n",
                     ok ? "PASS" : "FAIL");
@@ -279,26 +275,16 @@ int runB1() {
 }
 
 // ---------------------------------------------------------------------------
-// B1c: GPU-vs-CPU two-band equivalence on a mesh that DOES carry Σ_j F_ij > 1.
-//
-// This is the case the old gate refused outright: initGPU() used to scan
-// vf_row_norm_ and force the CPU two-band solve if ANY row had been normalized,
-// because the GPU Jacobi kernel omitted the row norm. The GPU kernel now applies
-// vf_row_norm_ inside the iteration (uploadRowNorm), so the two paths run the
-// same operator ρ·(norm⊙F) and must agree.
-//
-// DISCRIMINATING in three independent ways:
-//   * If the GPU path does not engage (old gate, or a gate that still keys on
-//     Σ F > 1), isGPUTwoBand() is false and this FAILS -- it does not SKIP the
-//     way B1 does, because a silent CPU fallback is precisely the defect.
-//   * If the row norm were applied on the device AND again on the host, the GPU
-//     flux would be low by 1/s ~ 33% here -- far outside the 1e-3 float32 band.
-//   * If the row norm were NOT applied on the device at all, the GPU visible
-//     band would iterate gain A·s = 0.75 instead of A·min(s,1) = 0.5 and
-//     over-couple to a different fixed point (the Gauss-Seidel row-norm omission error, ~2x on the floor).
-// Only "applied exactly once, inside the iteration" passes.
-//
-// Returns 0 on PASS or on a genuine no-GPU SKIP, 1 on mismatch or non-engagement.
+/// B1c: GPU and CPU two-band results on an enclosure with row sums 1.5, where
+/// every row is normalized. The GPU Jacobi kernel applies vf_row_norm_ inside
+/// the iteration (uploadRowNorm), so both paths iterate the same operator.
+/// The test fails, and does not skip, if the GPU two-band path does not engage
+/// on such a mesh. A norm applied on the device and again on the host would make
+/// the GPU flux low by the factor 1/s (33% here). A norm missing on the device
+/// would make the visible band iterate with gain A s = 0.75 instead of 0.5 and
+/// converge to a different field. Only a norm applied once, inside the
+/// iteration, meets the 1e-3 tolerance. Returns 0 on pass, when the GPU throws,
+/// or without OpenCL, and 1 on a mismatch or when the GPU path does not engage.
 int runB1c() {
 #ifdef PTM_GPU_OPENCL
     const int    N   = 64;
@@ -315,7 +301,7 @@ int runB1c() {
     std::printf("=== B1c: GPU-vs-CPU two-band on Σ_j F_ij = %.2f > 1 (N=%d, A=%.2f) ===\n",
                 s, N, A);
 
-    // CPU two-band reference (Jacobi; row norm applied inside the iteration).
+    // CPU two-band reference (Jacobi, row norm applied inside the iteration)
     std::vector<double> cpu_ind, cpu_vis, cpu_ir;
     {
         RadiositySolver solver(F, emiss, areas);
@@ -334,9 +320,8 @@ int runB1c() {
         solver.setConfig(cfg);
         solver.initGPU();
         if (!solver.isGPUTwoBand()) {
-            // Distinguish "no GPU on this host" (a legitimate skip, which B1
-            // above would already have reported) from "a gate refused a Σ F > 1
-            // mesh" (the defect this test exists to catch).
+            // With no GPU, B1 above has already reported a skip. Here the
+            // failure message names both possible causes.
             std::printf("  B1c FAIL: GPU two-band did NOT engage on a Σ_j F_ij > 1 mesh. "
                         "Either no GPU is present (B1 would have skipped too) or a gate is "
                         "still vetoing normalized rows.\n\n");
@@ -388,22 +373,12 @@ int runB1c() {
 }
 
 // ---------------------------------------------------------------------------
-// B1d: with a multi-GPU pool active, the state flags and the per-timestep
-// solve() must agree with the pool being up.
-//
-// initGPU()'s pool rung used to return without ever setting use_gpu_ or
-// two_band_gpu_ok_ (both are set inside the single-GPU lambda). Two consequences,
-// both silent: isGPUTwoBand() reported false on an ACTIVE GPU pool, and the
-// per-timestep solve() -- whose guard is `use_gpu_ && gpu_solver_`, and
-// gpu_solver_ is null on the pool rung -- fell through to the float64 CPU
-// solver. So `radiation.gpu_devices: 2` quietly changed the solver path for
-// every caller that is not the coupled batch sweep.
-//
-// DISCRIMINATING: the pool worker is arithmetically the same code as
-// solveGPUTwoBand, so a pooled single solve must be BIT-IDENTICAL to the
-// single-GPU one. A CPU fallback is float64 and is not (it differs in the
-// float32 ulps this test prints). Requires >= 2 GPUs; SKIPs otherwise, and
-// SKIPs if the pool declines to build (that is a capability fact, not a defect).
+/// B1d: with a pool of two GPUs (radiation.gpu_devices: 2), isGPUTwoBand() must
+/// report true and the per-timestep solve() must run on the GPU. The pool worker
+/// does the same arithmetic as solveGPUTwoBand, so a pooled single solve must
+/// equal the single-GPU result bit for bit. A CPU fallback runs in float64 and
+/// would differ in the float32 last digits. Skips with fewer than two GPUs or
+/// when the pool does not build.
 int runB1d() {
 #ifdef PTM_GPU_OPENCL
     const int    N   = 64;
@@ -485,37 +460,25 @@ int runB1d() {
 }
 
 // ---------------------------------------------------------------------------
-// B1e: the convergence-check interval the CALLER configures must be the interval
-// the GPU Jacobi uses -- and the auto rule must land on the side each scale's
-// measurement demands.
-//
-// RadiationConfig::convergence_check_interval was never copied into
-// RadiosityOpenCLConfig, so the GPU solver's own hard-coded 10 was the only
-// value that ever existed. On the 509,337-face flagship that ran 10 Jacobi
-// iterations where the solve had already stagnated at 2, and GPU radiosity
-// measured 1.74x SLOWER than the CPU (2026-08-15).
-//
-// DISCRIMINATING, in two independent ways:
-//  1. Pure: resolveConvergenceCheckInterval() must return 1 for the flagship's
-//     nnz and 10 for the crater's. A threshold moved to either side of either
-//     measured arm fails here, without a GPU.
-//  2. Wired: with the interval pinned to k, a Jacobi that first satisfies the
-//     tolerance at iteration m can only stop at ceil(m/k)*k. Measure m with
-//     k = 1, then require exactly that count for k = 3 and k = 7. If the
-//     configured value never reaches the solver, both arms report the
-//     hard-coded 10's multiple instead and this fails. It FAILS rather than
-//     SKIPs when the GPU declines to engage: a silent CPU fallback is the
-//     failure mode under test.
-//     The two-band GPU path reports the VISIBLE band (the second of its two
-//     solves) through getLastIterations(); that is the count used here.
+/// B1e: the convergence-check interval set in RadiationConfig must reach the
+/// GPU Jacobi, and the automatic interval must follow its cost rule.
+/// Part 1 needs no GPU: resolveConvergenceCheckInterval() returns a configured
+/// value > 0 as given. Otherwise it returns 1 when one traversal
+/// (nnz / 2.05e10 s) costs at least one convergence read (3.7e-3 s), that is
+/// for nnz >= 7.585e7, and 10 below that.
+/// Part 2: with the interval pinned to k, a Jacobi that first meets the
+/// tolerance at iteration m stops at ceil(m/k) k. m is taken from k = 1, and
+/// k = 3 and k = 7 must stop at exactly that count. A fixed interval would stop
+/// at a multiple of itself instead. The test fails, and does not skip, when the
+/// GPU does not engage. The two-band GPU path reports the visible band (its
+/// second solve) through getLastIterations(), and that is the count used.
 int runB1e() {
 #ifdef PTM_GPU_OPENCL
     std::printf("=== B1e: convergence_check_interval is forwarded, and auto is sized ===\n");
     int fail = 0;
 
-    // --- 1. The auto rule, on the two measured arms and across its threshold.
-    // Threshold = kConvergenceReadSeconds * kSpmvThroughputNnzPerSec
-    //           = 3.7e-3 s * 2.05e10 nnz/s = 7.585e7 nnz.
+    // 1. The automatic rule on both sides of its threshold,
+    // 3.7e-3 s x 2.05e10 nnz s^-1 = 7.585e7 nnz
     struct RCase { int configured; size_t nnz; int want; const char* why; };
     const RCase rcases[] = {
         {0, 495163704u, 1,  "509,337-face moon3d CSR: 24.2 ms/traversal >> a check"},
@@ -534,7 +497,7 @@ int runB1e() {
         if (!ok) ++fail;
     }
 
-    // --- 2. The forwarding, measured through the public solver.
+    // 2. The configured interval, observed through the public solver
     const int    N   = 64;
     const double EPS = 0.96, S = 1361.0, s = 0.7, A = 0.5;
     std::vector<double> areas(N, 1.0), emiss(N, EPS), T(N, 250.0);
@@ -543,13 +506,13 @@ int runB1e() {
 
     setenv("PTM_SOLAR_ALBEDO", "0.5", 1);
     setenv("PTM_RAD_TWO_BAND", "1", 1);
-    // A pinned diagnostic override would defeat the very thing under test.
+    // PTM_RAD_GPU_CHECK_INTERVAL would override the configured interval
     unsetenv("PTM_RAD_GPU_CHECK_INTERVAL");
 
     auto run_with = [&](int interval, int& iters, std::vector<double>& ind) -> bool {
         RadiationConfig cfg;
         cfg.max_iterations = 2000;
-        cfg.convergence_tolerance = 1e-6;   // GPU floors this at 1e-6 RELATIVE
+        cfg.convergence_tolerance = 1e-6;   // the GPU floor on the relative tolerance
         cfg.use_acceleration = false;
         cfg.use_gpu = true;
         cfg.verbose = false;
@@ -609,16 +572,11 @@ int runB1e() {
                         "(a hard-coded interval would stop at a multiple of itself).\n");
             ++fail;
         }
-        // Stopping later cannot change a converged answer by more than the
-        // tolerance allows; if it does, the tolerance is the thing that is wrong.
-        // The bound is RELATIVE because the criterion is: the solve stops when
-        // max|dB| / max|B| < tol, so one further iteration can move B by up to
-        // tol * max|B| and the derived flux by the same fraction of its own
-        // magnitude. (This bound used to be a bare 1e-4 W/m^2, which was the
-        // right shape only while the GPU criterion was absolute -- an absolute
-        // bar on a relative criterion is scale-dependent and would fail on any
-        // brighter scene for no physical reason.) 10x slack for the F-weighting
-        // between B and Q_ind.
+        // Stopping later must not change the answer by more than the tolerance
+        // allows. The criterion is relative, max|dB| / max|B| < tol, so one more
+        // iteration moves B by up to tol max|B| and the absorbed flux by about
+        // the same fraction. The bound is 10 tol, with the factor 10 allowing
+        // for the F-weighting between B and Q_ind.
         double maxabs = 0.0, maxq = 0.0;
         for (int i = 0; i < N; ++i) {
             maxabs = std::max(maxabs, std::abs(indk[i] - ind1[i]));
@@ -646,45 +604,28 @@ int runB1e() {
 }
 
 // ---------------------------------------------------------------------------
-// B1f: FUSING the two GPU bands into one CSR traversal must not change either
-// band's answer, and must actually cut the traversals.
-//
-// The GPU used to run the band-separated solve as two independent solves over
-// the same matrix, each ending in its own final matvec: (it_ir + 1) + (it_vis + 1)
-// traversals per timestep, against the CPU fused solver's max(it_ir, it_vis).
-// The fused GPU route reads each row once and accumulates both bands while both
-// iterate, freezes a band the instant it converges, and takes ONE final width-2
-// traversal for both absorbed fluxes.
-//
-// DISCRIMINATING, in two independent ways -- one for correctness, one for cost:
-//  1. EQUIVALENCE. Per band the fused route runs the same cold start, the same
-//     update expression, the same row-norm placement, the same per-row stride and
-//     tree reduction and the same stopping rule as the unfused route, so the two
-//     must agree BIT FOR BIT on both bands. Anything else means the width-2
-//     kernel is not reproducing the single-band arithmetic -- e.g. a different
-//     reduction order, a mis-shared local buffer, or the visible band picking up
-//     the IR albedo. A tolerance-only check would pass all three of those; this
-//     compares the doubles exactly and only falls back to reporting a magnitude
-//     if they differ. Both bands are compared separately: summing them first
-//     would let a +d in one band cancel a -d in the other.
-//  2. COST. The fused route must dispatch strictly fewer traversals for the same
-//     answer. The traversal counter is the DISPATCH count, not the iteration
-//     count -- deriving cost from iterations hides the per-solve final matvec,
-//     which is where a third of the unfused route's excess lives.
-//
-// It FAILS rather than SKIPs when the GPU declines to engage: a silent CPU
-// fallback is the failure mode under test.
+/// B1f: the fused GPU two-band solve must give the same answer as two separate
+/// band solves, at fewer CSR traversals. The fused route reads each row once
+/// for both bands while both iterate, stops iterating a band once it converges,
+/// and ends with one width-2 traversal for both absorbed fluxes. Two separate
+/// solves take (it_ir + 1) + (it_vis + 1) traversals.
+/// Per band the fused route has the same cold start, update, row-norm
+/// placement, per-row stride, reduction and stopping rule as a separate solve,
+/// so both bands must agree bit for bit, with the same iteration counts. A
+/// tolerance would hide a changed reduction order, a shared local buffer, or a
+/// band that picks up the other band's properties. The bands are compared
+/// separately, so differences of opposite sign cannot cancel. The traversal
+/// count is the dispatch count, which includes the final traversal of each
+/// solve. The test fails, and does not skip, when the GPU does not engage.
 int runB1f() {
 #ifdef PTM_GPU_OPENCL
     std::printf("=== B1f: fused two-band GPU solve == unfused, at fewer traversals ===\n");
     int fail = 0;
 
     const int    N   = 64;
-    // A = 0.35 deliberately, NOT 0.5: at A = 0.5 the visible band's reflectivity
-    // A and its absorptivity 1-A are the same number, so a kernel that swapped
-    // the visible property pair -- or that fed the visible band the IR pair --
-    // would still produce the right answer and this test would not notice.
-    // 0.35 makes all four of (eps, 1-eps, A, 1-A) distinct.
+    // A = 0.35 makes eps, 1 - eps, A and 1 - A all distinct, so a kernel that
+    // swaps the visible reflectivity and absorptivity, or gives the visible band
+    // the IR pair, changes the answer. At A = 0.5, A and 1 - A are equal.
     const double EPS = 0.96, S = 1361.0, s = 0.7, A = 0.35;
     std::vector<double> areas(N, 1.0), emiss(N, EPS), T(N, 250.0);
     std::vector<double> solar(N, S); solar[0] = 0.0;
@@ -694,10 +635,9 @@ int runB1f() {
     setenv("PTM_RAD_TWO_BAND", "1", 1);
     unsetenv("PTM_RAD_GPU_CHECK_INTERVAL");
 
-    // --- Part 1: through the PRODUCTION dispatch (RadiositySolver::solve), which
-    // is what a real run takes. Confirms the fused route actually engages there
-    // and that the traversal accounting the cost report publishes is the
-    // dispatched count, not an iteration count.
+    // Part 1: through RadiositySolver::solve(), the route a run takes. The fused
+    // route must engage there, and the reported traversal count must be the
+    // dispatch count.
     struct Arm {
         bool engaged = false;
         int it_ir = 0, it_vis = 0, traversals = 0;
@@ -734,10 +674,10 @@ int runB1f() {
     std::printf("  production dispatch: it_ir=%d it_vis=%d traversals=%d\n",
                 fused_arm.it_ir, fused_arm.it_vis, fused_arm.traversals);
 
-    // Arithmetic check on the traversal accounting itself: the fused route must
-    // dispatch exactly max(it_ir, it_vis) + 1 traversals (one shared matvec per
-    // outer iteration while both iterate, one single-band matvec per iteration
-    // after a band freezes, plus one final width-2 matvec).
+    // The fused route must dispatch max(it_ir, it_vis) + 1 traversals: one
+    // shared matvec per outer iteration while both bands iterate, one
+    // single-band matvec per iteration after a band stops, and one final width-2
+    // matvec.
     const int want_fused = std::max(fused_arm.it_ir, fused_arm.it_vis) + 1;
     if (fused_arm.traversals != want_fused) {
         std::printf("  B1f FAIL: fused traversals = %d, expected max(%d,%d)+1 = %d.\n",
@@ -747,8 +687,8 @@ int runB1f() {
         std::printf("  fused traversals = max(it_ir,it_vis)+1 = %d  PASS\n", want_fused);
     }
 
-    // The unfused route would cost (it_ir + 1) + (it_vis + 1); the fused route
-    // must be strictly cheaper whenever either band takes at least one iteration.
+    // Separate solves cost (it_ir + 1) + (it_vis + 1) traversals, which is more
+    // than max(it_ir, it_vis) + 1 for any iteration counts
     const int unfused_cost = (fused_arm.it_ir + 1) + (fused_arm.it_vis + 1);
     std::printf("  unfused would cost (it_ir+1)+(it_vis+1) = %d traversals "
                 "=> fused/unfused = %.3f\n",
@@ -758,10 +698,9 @@ int runB1f() {
         ++fail;
     }
 
-    // --- Part 2: equivalence, driven straight at the GPU solver so BOTH routes
-    // run in one process against the SAME uploaded matrix, same device, same
-    // properties -- the only way the comparison isolates the fusion and nothing
-    // else (a second process would also change the driver's allocation history).
+    // Part 2: both routes on one GPU solver in one process, with one uploaded
+    // matrix, one device and the same properties, so the comparison isolates
+    // the fusion
     {
         gpu::opencl::RadiosityOpenCLConfig gcfg;
         gcfg.max_iterations = 2000;
@@ -784,7 +723,8 @@ int runB1f() {
         gsolver.uploadViewFactors(F.values(), F.colIndices(), F.rowPointers());
         gsolver.uploadFaceProperties(em, rf);
 
-        // Unfused: two solves with a property swap, exactly the legacy sequence.
+        // Separate solves: IR, then visible after uploading the visible
+        // absorptivity and reflectivity
         std::vector<float> u_ir, u_vis;
         gsolver.solve(tf, zf, u_ir);
         const int u_it_ir = gsolver.getLastIterations();
@@ -851,26 +791,15 @@ int runB1f() {
 }
 
 // ---------------------------------------------------------------------------
-// B1g: the GPU and CPU radiosity solvers must stop on the SAME criterion.
-//
-// The CPU tests a RELATIVE residual, max|dB| / max|B| < convergence_tolerance
-// (radiation_exchange.cpp solveJacobi / solveTwoBandJacobiFused, and
-// radiation_config.h even documents the key as "Relative convergence criterion").
-// The GPU tested an ABSOLUTE one, max|dB| < max(tol, 1e-5) W/m^2. Same configured
-// number, two different questions: at B ~ 900 W/m^2 the GPU's bar was ~900x
-// stricter, so it ran strictly more Jacobi iterations than the CPU for the same
-// tolerance and produced a slightly-more-converged answer at a cost nobody asked
-// for. One solver, one definition of "converged".
-//
-// DISCRIMINATING: with the check interval pinned to 1 so both solvers may stop on
-// any iteration, and the SAME enclosure, tolerance, albedo and temperatures, the
-// GPU's per-band iteration counts must EQUAL the CPU's. Under the absolute
-// criterion the visible band needs ~4x as many iterations here (it starts at
-// A*Q ~ 4.8e2 W/m^2 and contracts by A*s = 0.245 per sweep, so reaching 1e-5
-// W/m^2 absolute takes ~12 sweeps where 1e-2 relative takes ~3). An off-by-one
-// from float32-vs-float64 would show as a 1-iteration difference and is reported
-// rather than tolerated -- it would mean the two solvers agree on the definition
-// but disagree on the arithmetic, which is a different finding.
+/// B1g: the GPU and CPU solvers must stop on the same criterion, the relative
+/// residual max|dB| / max|B| < convergence_tolerance of the CPU Jacobi
+/// (solveJacobi, solveTwoBandJacobiFused). With the check interval pinned to 1
+/// and the same enclosure, tolerance, albedo and temperatures, the IR iteration
+/// counts must be equal and the visible count must be the CPU's plus one (see
+/// below). The absolute criterion max|dB| < max(tol, 1e-5) W m^-2, selected by
+/// PTM_RAD_GPU_ABS_CRITERION, would need about 8 visible sweeps here (from
+/// A Q of about 480 W m^-2, contracting by A s = 0.245 per sweep, down to
+/// 1e-2 W m^-2) against about 3 for 1e-2 relative.
 int runB1g() {
 #ifdef PTM_GPU_OPENCL
     std::printf("=== B1g: GPU and CPU stop on the SAME (relative) criterion ===\n");
@@ -890,13 +819,12 @@ int runB1g() {
     auto run = [&](bool gpu, int& it_ir, int& it_vis, std::vector<double>& ind) -> bool {
         RadiationConfig cfg;
         cfg.max_iterations = 2000;
-        cfg.convergence_tolerance = 1e-2;   // the shipped production default
+        cfg.convergence_tolerance = 1e-2;   // the RadiationConfig default
         cfg.use_acceleration = false;       // CPU: fused two-band Jacobi
         cfg.use_gpu = gpu;
         cfg.verbose = false;
-        // Pin the interval so the GPU may stop on ANY iteration; otherwise it can
-        // only stop at a multiple of the auto interval and the comparison would
-        // measure the interval, not the criterion.
+        // Interval 1 lets the GPU stop on any iteration, so the comparison tests
+        // the criterion and not the interval
         cfg.convergence_check_interval = 1;
         RadiositySolver solver(F, emiss, areas);
         solver.setConfig(cfg);
@@ -931,10 +859,8 @@ int runB1g() {
     std::printf("  CPU (float64, fused two-band Jacobi): IR=%d visible=%d sweeps\n", c_ir, c_vis);
     std::printf("  GPU (float32, fused two-band Jacobi): IR=%d visible=%d sweeps\n", g_ir, g_vis);
 
-    // The IR band is the CRITERION's control arm: both solvers cold-start it at
-    // the same value (B_ir = E), so its sweep count depends on nothing but the
-    // stopping rule. It must match EXACTLY. Under the old absolute criterion it
-    // did not -- and a criterion mismatch inflates BOTH bands, multiplicatively.
+    // Both solvers start the IR band at B_ir = E, so its sweep count depends
+    // only on the stopping rule and must be equal
     if (g_ir != c_ir) {
         std::printf("  B1g FAIL: IR sweeps differ (%d vs %d). The IR band has an identical "
                     "cold start on both solvers, so this is the stopping rule -- if the GPU "
@@ -945,17 +871,12 @@ int runB1g() {
         std::printf("  IR band: same stopping sweep (%d)  PASS -- the criterion matches\n", c_ir);
     }
 
-    // The VISIBLE band is expected to run EXACTLY ONE MORE sweep on the GPU, and
-    // that residue is a COLD START difference, not a criterion difference:
-    //   CPU (solveTwoBandJacobiFused): r_vis[i] = vis_source[i]  = A_i Q_i
-    //   GPU (solve/solveTwoBandFused): B_vis    = the emission buffer, which for
-    //                                  the visible band is eps_vis * sigma * 0^4 = 0
-    // so the GPU spends its first sweep reproducing the CPU's initial vector
-    // (B_vis <- A Q + A*norm*F*0 = A Q) and is one sweep behind from then on.
-    // Both converge to the same fixed point; the GPU just pays one extra
-    // traversal per visible-band solve, on every timestep. Asserted exactly
-    // (not as a tolerance) so that fixing the cold start is a deliberate,
-    // visible change to this expectation rather than a silent drift.
+    // The visible band takes one more sweep on the GPU, from its starting
+    // vector. The CPU (solveTwoBandJacobiFused) starts at B_vis = A Q. The GPU
+    // (solve, solveTwoBandFused) starts at its emission buffer, which is 0 for
+    // the visible band, so its first sweep gives A Q + A norm F 0 = A Q and it
+    // stays one sweep behind. Both reach the same fixed point. The count is
+    // checked exactly, so a change to either starting vector shows here.
     if (g_vis != c_vis + 1) {
         std::printf("  B1g FAIL: visible sweeps are %d vs the CPU's %d; expected exactly "
                     "%d (CPU + 1) from the cold-start difference. A LARGER gap means the "
@@ -969,9 +890,8 @@ int runB1g() {
                     g_vis, c_vis);
     }
 
-    // The answers must also agree, to the tolerance they both stopped on. This is
-    // a float32-vs-float64 comparison, so it is a tolerance check by nature --
-    // unlike B1f's fused-vs-unfused, which is same-precision and therefore exact.
+    // The answers must agree to the tolerance both stopped on. This compares
+    // float32 with float64, so it is a tolerance check, unlike B1f.
     double maxabs = 0.0, maxq = 0.0;
     for (int i = 0; i < N; ++i) {
         maxabs = std::max(maxabs, std::abs(gpu_ind[i] - cpu_ind[i]));
@@ -996,22 +916,16 @@ int runB1g() {
 }
 
 // ---------------------------------------------------------------------------
-// B1b: the single-GPU two-band gate is ORDERING-SENSITIVE.
-// two_band_gpu_ok_ is set inside initGPU() ONLY if two_band_ is already true at that
-// moment (radiation_exchange.cpp:359-360). So the per-face Bond albedo + enableTwoBand()
-// MUST be sourced BEFORE initGPU() — which is exactly what RadiationExchangeManager::
-// prepare() sequences (setSolarAlbedo -> enableTwoBand -> initGPU), and what the
-// ptm_thermal_sim caller now does by sourcing the albedo BEFORE prepare(). If they are
-// sourced AFTER initGPU() (the two-band GPU init ordering bug), the gate never engages and solve() falls to
-// the CPU two-band path (isGPUTwoBand() == false; enableTwoBand() warns).
-//
-// DISCRIMINATING test for the fix's mechanism: the SAME solver, SAME small Σ_j F_ij ≤ 1
-// mesh, run in BOTH orderings. isGPUTwoBand() must be TRUE for the correct order and
-// FALSE for the buggy order. Two-band is driven ONLY by the explicit API here (the env
-// vars are unset), so the constructor does not set two_band_ before initGPU and the buggy
-// ordering is faithfully reproduced. If GPU two-band cannot engage at all (no GPU / init
-// fell back), we SKIP (as B1 does). Returns 0 on PASS or SKIP, 1 if the ordering did NOT
-// discriminate (mechanism broken).
+/// B1b: the single-GPU two-band path engages only if two-band is enabled before
+/// initGPU(). initGPU() sets two_band_gpu_ok_ only when two_band_ is already
+/// true, so setSolarAlbedo() and enableTwoBand() must come first, the order
+/// RadiationExchangeManager::prepare() uses. In the other order solve() takes
+/// the CPU two-band path, isGPUTwoBand() is false, and enableTwoBand() warns.
+/// Both orders run on the same open enclosure, with two-band set only through
+/// the API (environment variables cleared, so the constructor does not set
+/// two_band_). isGPUTwoBand() must be true in the first order and false in the
+/// second. Skips when the GPU two-band path does not engage in the first order.
+/// Returns 1 if the order makes no difference.
 int runB1b() {
 #ifdef PTM_GPU_OPENCL
     unsetenv("PTM_RAD_TWO_BAND");
@@ -1035,7 +949,7 @@ int runB1b() {
     bool correct_engaged = false, buggy_engaged = false;
 
     try {
-        // CORRECT order (the fix): setSolarAlbedo -> enableTwoBand -> initGPU.
+        // Required order: setSolarAlbedo, enableTwoBand, initGPU
         RadiositySolver solver(F, emiss, areas);
         RadiationConfig cfg = make_cfg();
         solver.setConfig(cfg);
@@ -1055,13 +969,13 @@ int runB1b() {
     }
 
     try {
-        // BUGGY order: initGPU -> setSolarAlbedo -> enableTwoBand.
+        // Wrong order: initGPU, setSolarAlbedo, enableTwoBand
         RadiositySolver solver(F, emiss, areas);
         RadiationConfig cfg = make_cfg();
         solver.setConfig(cfg);
-        solver.initGPU();          // two_band_ still false here -> gray GPU init
+        solver.initGPU();          // two_band_ still false here, so a gray GPU init
         solver.setSolarAlbedo(A_vec);
-        solver.enableTwoBand();    // sets two_band_ AFTER init -> gate missed (warns)
+        solver.enableTwoBand();    // two_band_ set after init, GPU two-band stays off (warns)
         buggy_engaged = solver.isGPUTwoBand();
     } catch (const std::exception& e) {
         std::printf("  SKIP: GPU threw in buggy-order init (%s).\n\n", e.what());
@@ -1088,19 +1002,20 @@ int runB1b() {
 int main() {
     const int    N   = 6;
     const double EPS = 0.96;   // Europa emissivity
-    const double S   = 1361.0; // solar constant [W/m^2]
+    const double S   = 1361.0; // solar constant [W m^-2]
 
-    // (s = Σ_j F_ij, A = Bond albedo, label)
+    // Row sum s, Bond albedo A, label. Every case must agree, and
+    // expect_converge is not read.
     struct Cfg { double s; double A; const char* tag; bool expect_converge; };
     const std::vector<Cfg> cfgs = {
-        {1.5, 0.05, "gray-like_A0.05_s1.5",  true},   // dormant: A*s=0.075 << 1
-        {1.5, 0.50, "europa_A0.50_s1.5",     true},   // over-couple: A*s=0.75 < 1
-        {2.5, 0.50, "europa_A0.50_s2.5",     false},  // DIVERGE: A*s=1.25 >= 1 (GS)
-        {2.5, 0.90, "frost_A0.90_s2.5",      false},  // DIVERGE hard: A*s=2.25 (GS)
+        {1.5, 0.05, "gray-like_A0.05_s1.5",  true},   // A s = 0.075
+        {1.5, 0.50, "europa_A0.50_s1.5",     true},   // A s = 0.75, another field without the norm
+        {2.5, 0.50, "europa_A0.50_s2.5",     false},  // A s = 1.25, diverges without the norm
+        {2.5, 0.90, "frost_A0.90_s2.5",      false},  // A s = 2.25, diverges without the norm
     };
 
     std::vector<double> areas(N, 1.0), emiss(N, EPS), T(N, 100.0);
-    // Face 0 = shadowed floor (no direct sun); faces 1..N-1 = sunlit walls.
+    // Face 0 is the shadowed floor (no direct sunlight), faces 1 to N-1 are sunlit walls
     std::vector<double> solar(N, S);
     solar[0] = 0.0;
 
@@ -1115,15 +1030,12 @@ int main() {
     std::printf("  N=%d  eps=%.3f  S=%.1f  (face 0 = shadowed floor, Q_solar=0)\n\n", N, EPS, S);
 
     int n_fail = 0;
-    // jac_ok was computed, printed as "JACOBI FAILED (unexpected)"
-    // and then dropped on the floor -- the exit code was n_fail + a2 + b1 + b1b and
-    // never saw it, so a run in which the protected Jacobi reference failed on all
-    // 4 configs still exited 0. Count it separately (so the GS!=JAC summary keeps
-    // meaning what it says) and add it to the exit code.
+    // Jacobi failures are counted apart from Gauss-Seidel disagreements, and
+    // both go into the exit status
     int n_jac_fail = 0;
     for (const auto& c : cfgs) {
-        // Two-band requires PTM_SOLAR_ALBEDO (Bond albedo) + PTM_RAD_TWO_BAND, read
-        // once in initCommon at construction. Set per-config before constructing.
+        // Two-band from PTM_SOLAR_ALBEDO (Bond albedo) and PTM_RAD_TWO_BAND, which
+        // the solver reads once at construction, so they are set before each case
         char abuf[32];
         std::snprintf(abuf, sizeof(abuf), "%.10g", c.A);
         setenv("PTM_SOLAR_ALBEDO", abuf, 1);
@@ -1144,9 +1056,9 @@ int main() {
             rel = std::abs(gs.q_vis_floor - jac.q_vis_floor) / std::abs(jac.q_vis_floor);
         }
 
-        // Jacobi is the protected reference; it must always converge.
+        // Jacobi is the reference and must converge
         const bool jac_ok = jac.converged;
-        // Pass iff GS converged AND matches Jacobi (this is the post-A1 contract).
+        // Pass when Gauss-Seidel converges and matches Jacobi to 1e-6 relative
         const bool agree = gs.converged && std::isfinite(rel) && rel < 1e-6;
         const char* verdict = agree ? "GS==JAC(fixed)"
                               : (!gs.converged ? "GS_DIVERGED(bug)" : "GS_OVERCOUPLED(bug)");
