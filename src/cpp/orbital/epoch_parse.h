@@ -131,7 +131,8 @@ inline bool parseEpochJdTdb(const std::string& text, double& jd, std::string& er
         }
     }
 
-    // Calendar form YYYY-MM-DD[(T| )HH:MM[:SS[.fff]]]. A leap second (SS = 60) is accepted.
+    // Calendar form YYYY-MM-DD[(T| )HH:MM[:SS[.fff]]]. SS = 60 is accepted and read
+    // as 60 s past the minute. TDB has no leap seconds.
     std::string date = s, tod;
     const size_t sep = s.find_first_of("T ");
     if (sep != std::string::npos) { date = s.substr(0, sep); tod = trim(s.substr(sep + 1)); }

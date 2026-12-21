@@ -84,7 +84,7 @@ double solve_const(double T, double m, double ell, double age, const std::vector
 
 int main() {
     std::printf("[test_ice_retention] ice retention criterion, analytic gates\n");
-    // The engine's grid shape: 23 nodes to 0.4706 m, z_1 = 3.308 mm
+    // Geometric grid of 23 nodes to 0.4706 m, growth factor 1.14201 (z_1 = 3.80 mm)
     const std::vector<double> zprod = geometric(22, 0.4706301768531821, 1.14201);
 
     // ---- A: isothermal ------------------------------------------------------
@@ -216,8 +216,8 @@ int main() {
 
     // ---- E: layer bookkeeping ------------------------------------------------
     {
-        // Constant inputs; choose ages whose ice table lands just above and
-        // just below the layer-0/1 boundary (z_1/2) and the layer-1/2 boundary.
+        // Constant inputs. The ages put the ice table slightly above and slightly
+        // below the layer-0/1 boundary (z_1/2) and the layer-1/2 boundary.
         const double m = 400, ell = 75e-6, T = 112;
         const double muE = rate(T) * MU;
         auto age_for = [&](double z) { return m * (z + z * z / ell) / muE / GYR; };

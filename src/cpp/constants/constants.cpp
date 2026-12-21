@@ -39,8 +39,8 @@ constexpr double KM_PER_AU = 149597870.7;         // [km]
 // by checkPrimaryBodyConstants below.
 const double JUPITER_RADIUS = 69911.0;            // Mean radius [km]
 const double JUPITER_MASS = 1.8982e27;            // [kg]
-// T_eff is 124.4 +/- 0.3 K (Hanel et al., 1981). 124.90 K is within that
-// range and makes the pair agree with the flux (sigma (124.90 K)^4 = 13.799 W m^-2).
+// T_eff is 124.4 +/- 0.3 K (Hanel et al., 1981). 124.90 K is 0.5 K above it
+// and makes the pair agree with the flux (sigma (124.90 K)^4 = 13.799 W m^-2).
 // No code reads this value outside the consistency check.
 const double JUPITER_TEMPERATURE = 124.90;        // Effective temperature [K]
 const double JUPITER_BOND_ALBEDO = 0.343;         // Bond albedo (Hanel et al., 1981)

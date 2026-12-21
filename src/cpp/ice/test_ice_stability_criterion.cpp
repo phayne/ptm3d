@@ -43,7 +43,7 @@ void check(bool ok, const char* name, const char* fmt, double a, double b) {
     if (!ok) ++g_fail;
 }
 
-// Geometric grid like the engine's: z_0 = 0, z_1 = 3.3 mm, 23 nodes to about 0.47 m
+// Geometric grid: z_0 = 0, z_1 = 3.3 mm, growth factor 1.17, 23 nodes to 0.595 m
 std::vector<double> grid() {
     std::vector<double> z(23, 0.0);
     double dz = 3.3e-3;

@@ -25,7 +25,7 @@ namespace {
 
     /// Saturation vapor pressure of water ice [Pa] at T [K]
     inline double water_psat(double T) {
-        // Clausius-Clapeyron at constant L, L mu / k_B = 6140.3 K [Pa]
+        // Clausius-Clapeyron at constant L, with L mu / k_B = 6140.3 K
         return PT * std::exp(-L * MU / KB * (1.0 / T - 1.0 / TT));
     }
 }

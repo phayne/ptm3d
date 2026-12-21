@@ -13,15 +13,18 @@ namespace orbital {
  * @brief Rotation state of a body.
  *
  * The pole is given as right ascension and declination in the J2000 equatorial
- * frame, as in the IAU rotation models. BodyFixedFrame rotates it to the
+ * frame, as in the IAU rotation models. It is the positive pole, about which
+ * the body rotates right-handed at 2 pi / spin_period_s. For a retrograde
+ * rotator (Venus, Uranus) this is the IAU south pole, since the IAU north pole
+ * of a planet comes with a negative W rate. BodyFixedFrame rotates it to the
  * ecliptic. The prime meridian angle W is counted from a reference axis of
  * BodyFixedFrame's own, not from the IAU node, so an IAU W0 cannot be used
  * here unchanged (see BodyFixedFrame).
  */
 struct SpinState {
     double spin_period_s = 86400.0;           // Sidereal rotation period [s], > 0
-    double pole_ra_deg = 0.0;                 // Pole right ascension, J2000 equatorial [deg]
-    double pole_dec_deg = 90.0;               // Pole declination, J2000 equatorial [deg]
+    double pole_ra_deg = 0.0;                 // Positive (right-hand) pole RA, J2000 [deg]
+    double pole_dec_deg = 90.0;               // Positive (right-hand) pole Dec, J2000 [deg]
     double prime_meridian_deg = 0.0;          // Prime meridian angle W0 at epoch_jd [deg]
     double prime_meridian_rate_deg_per_day = 0.0; // dW/dt [deg day^-1]. Read only by rotationRateDegPerDay()
     double epoch_jd = 2451545.0;              // Epoch of W0, Julian date (TDB), default J2000.0

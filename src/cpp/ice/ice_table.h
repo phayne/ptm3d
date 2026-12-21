@@ -154,8 +154,17 @@ std::vector<double> computeIceDepths(const std::vector<double>& Tavg,
                                      std::vector<int>* iterations = nullptr,
                                      bool   use_openmp = true);
 
-/// computeIceDepths() on raw arrays of length N, writing depths_out.
-/// Returns 1 for a null pointer, else 0.
+/**
+ * @brief computeIceDepths() on raw arrays of length N, writing the depths to depths_out.
+ *
+ * @param Tavg, Tmax      Mean and maximum surface temperature per element [K], N values each
+ * @param N               Number of elements
+ * @param J0              Loss threshold [kg m^-2 s^-1]
+ * @param depths_out      Receives N depths [m], NaN where computeIceDepths() gives NaN
+ * @param iterations_out  If not null, receives N iteration counts
+ * @param delta, z0, l, zs, Q, k, max_iter, z_min, z_max, use_openmp  As for computeIceDepths()
+ * @return 1 if Tavg, Tmax or depths_out is null, otherwise 0.
+ */
 int computeIceDepthsRaw(const double* Tavg,
                         const double* Tmax,
                         std::size_t N,
