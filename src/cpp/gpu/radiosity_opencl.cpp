@@ -1,6 +1,6 @@
 /**
  * @file radiosity_opencl.cpp
- * @brief OpenCL radiosity solver implementation
+ * @brief RadiosityOpenCLSolver and its embedded OpenCL kernels.
  */
 
 #ifdef PTM_GPU_OPENCL
@@ -477,21 +477,17 @@ static_assert(ptm::kStefanBoltzmann == 5.670374419e-8,
               "ptm::kStefanBoltzmann changed. Update the `#define SIGMA_SB` in "
               "getRadiosityKernelSource(), then update this assert.");
 
-// Convergence-check interval, auto-resolved from the cost of a traversal
-// against the cost of a check. The two constants below are measurements, not
-// tuning: see the derivation and provenance in the header's doc comment for
-// resolveConvergenceCheckInterval(). Changing either changes results at scale,
-// so change them only with a new measurement.
+// Constants of resolveConvergenceCheckInterval() (see its header). They set the
+// iteration count, and therefore the result, of every auto-interval solve, so a
+// change to either changes results on matrices near the threshold.
 namespace {
-// Jacobi SpMV throughput on the Radeon Pro W6800X, from the 495,163,704-nnz
-// moon3d CSR at 24.2 ms per traversal (2026-08-15).
+// SpMV throughput of the Jacobi traversal [nnz s^-1], from a timing of a
+// 4.95e8-nnz CSR at 24.2 ms per traversal.
 constexpr double kSpmvThroughputNnzPerSec = 2.05e10;
-// Upper bound on one device->host convergence read: the whole fixed per-solve
-// cost of the same arm, which already includes one read (2026-08-15).
+// Upper bound on one device-to-host convergence read [s]: the whole fixed
+// per-solve cost of the same timing, which includes one read.
 constexpr double kConvergenceReadSeconds = 3.7e-3;
-// Interval used when a traversal is cheaper than a check. This is the shipped
-// historical value, kept so that small meshes stay bit-for-bit on the behavior
-// they were validated against.
+// Interval used when a traversal costs less than a check.
 constexpr int kCheapTraversalInterval = 10;
 }  // namespace
 
@@ -502,21 +498,18 @@ int resolveConvergenceCheckInterval(int configured, size_t nnz) {
 }
 
 namespace {
-// Float32 floor on the RELATIVE residual. The reduction that produces
-// max|B_new - B_old| is a float32 sum: at B ~ 1e3 W/m^2 one ulp is 6.1e-5, so
-// max|dB| / max|B| cannot resolve below ~6e-8 no matter how converged the solve
-// is. 1e-6 sits an order of magnitude above that floor. This replaces the old
-// absolute floor of 1e-5 W/m^2, which was the same guard expressed in the wrong
-// units: on a bright surface it demanded a residual ~900x tighter than the
-// configured relative tolerance, and on a dark one it let the solve stop early.
+// Lower bound on the relative tolerance. B_new and |B_new - B_old| are float32:
+// near B = 1e3 W m^-2 one ulp is 6.1e-5 W m^-2, so max|dB| / max|B| cannot
+// resolve below about 6e-8. The floor sits more than an order of magnitude above that.
 constexpr double kFloat32RelResidualFloor = 1e-6;
 
-// Restore the legacy ABSOLUTE stopping test (max|dB| < tol, floored at 1e-5
-// W/m^2). Exists so the criterion change can be measured against the route it
-// replaces on one binary, and so a future divergence can be bisected without a
-// rebuild -- not because the absolute test is still a supported physics option.
-// Announced once, because a quietly different convergence rule is exactly the
-// kind of silent substitution that produced this defect.
+/**
+ * @brief True when PTM_RAD_GPU_ABS_CRITERION is set (read once, announced once).
+ *
+ * The variable selects the absolute stopping test max|dB| < max(tol, 1e-5)
+ * [W m^-2] in place of the relative one. It is a diagnostic for comparing the two
+ * tests on one binary, not a physics option.
+ */
 bool useLegacyAbsoluteCriterion() {
     static const bool on = []() {
         if (!std::getenv("PTM_RAD_GPU_ABS_CRITERION")) return false;
@@ -530,17 +523,27 @@ bool useLegacyAbsoluteCriterion() {
     return on;
 }
 
-// The one definition of "this band has converged", shared by the gray and the
-// fused two-band GPU paths and matching RadiositySolver::solveJacobi() /
-// solveTwoBandJacobiFused() line for line:
-//     rel = (max|B| > 1e-10) ? max|dB| / max|B| : max|dB|;  converged iff rel < tol
-// The 1e-10 guard is the CPU's, verbatim: it keeps an all-zero band (a fully
-// shadowed visible band, say) from dividing by zero and instead scores it on the
-// absolute change, which for an all-zero band is also zero.
+/// Result of radiosityStopTest().
 struct StopTest {
     double residual;   // the quantity compared against the tolerance
     bool   converged;
 };
+
+/**
+ * @brief Stopping test for one band, shared by solve() and solveTwoBandFused().
+ *
+ * rel = max|dB| / max|B| when max|B| > 1e-10, else max|dB|. The band has
+ * converged when rel < max(tolerance, 1e-6). The quantity and the 1e-10 guard
+ * are those of RadiositySolver::solveJacobi() and solveTwoBandJacobiFused().
+ * The CPU compares against tolerance itself, without the 1e-6 floor. The
+ * guard scores an all-zero band (a fully shadowed visible band) on its
+ * absolute change instead of dividing by zero.
+ *
+ * @param max_change max|B_new - B_old| over faces [W m^-2]
+ * @param max_val    max|B_new| over faces [W m^-2]
+ * @param tolerance  Configured relative tolerance
+ * @return The residual compared and whether it passed.
+ */
 StopTest radiosityStopTest(double max_change, double max_val, double tolerance) {
     if (useLegacyAbsoluteCriterion()) {
         const double tol_abs = std::max(tolerance, 1e-5);
@@ -560,9 +563,8 @@ RadiosityOpenCLSolver::RadiosityOpenCLSolver(size_t n_faces,
     , nnz_(0)
     , config_(config)
 {
-    // Diagnostic override for the convergence-check interval. Exists so the
-    // auto rule above can be falsified at a new scale without a rebuild; it
-    // changes how many Jacobi iterations run, so it is never silent.
+    // Diagnostic override of the convergence-check interval. It changes how many
+    // Jacobi iterations run, so it is announced.
     if (const char* e = std::getenv("PTM_RAD_GPU_CHECK_INTERVAL")) {
         const long long v = std::atoll(e);
         if (v > 0 && v <= 1000000) {
@@ -758,15 +760,14 @@ void RadiosityOpenCLSolver::buildKernels() {
         throw std::runtime_error(std::string("Failed to create indirect_flux2_kernel: ") + clErrorString(err));
     }
 
-    // Query optimal work group size from CSR-Vector kernel
-    // Use preferred work group size multiple (wavefront/warp size)
+    // The preferred work-group size multiple of the CSR-vector kernel is printed
+    // in verbose mode only. The SpMV launches use 64 work items per row on every
+    // device, and the other kernels use config_.work_group_size.
     size_t preferred_wg = 0;
     err = clGetKernelWorkGroupInfo(spmv_vector_kernel_, device,
                                    CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE,
                                    sizeof(preferred_wg), &preferred_wg, nullptr);
     if (err == CL_SUCCESS && preferred_wg > 0) {
-        // Use wavefront/warp size for CSR-Vector kernel (64 on AMD, 32 on NVIDIA)
-        // For other kernels, keep the configured work_group_size
         if (config_.verbose) {
             std::cout << "  Preferred work group size multiple: " << preferred_wg << "\n";
         }
@@ -784,7 +785,7 @@ void RadiosityOpenCLSolver::createBuffers() {
         }
     };
 
-    // State buffers (will be used during solve)
+    // Per-face state buffers
     buf_radiosity_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE,
                                    n_faces_ * sizeof(float), nullptr, &err);
     check(err, "radiosity");
@@ -826,9 +827,8 @@ void RadiosityOpenCLSolver::createBuffers() {
     check(err, "reflectivity");
 
     // View-factor row normalization 1/max(1, sum_j F_ij), applied inside the
-    // Jacobi iteration and to the final flux. Seeded to 1.0 (identity) so a
-    // caller that never calls uploadRowNorm() gets exactly the legacy kernel
-    // arithmetic (`1.0f * x == x`).
+    // Jacobi iteration and to the final flux. Seeded to 1.0 so that without
+    // uploadRowNorm() F is used unscaled (1.0f * x == x).
     buf_row_norm_ = clCreateBuffer(ctx, CL_MEM_READ_ONLY,
                                    n_faces_ * sizeof(float), nullptr, &err);
     check(err, "row_norm");
@@ -840,28 +840,20 @@ void RadiosityOpenCLSolver::createBuffers() {
         check(err, "row_norm(seed=1)");
     }
 
-    // Partial max buffer for GPU reduction
-    // Number of work groups = ceil(n_faces / work_group_size)
+    // Work groups per residual segment = ceil(n_faces / work_group_size)
     n_reduction_groups_ = (n_faces_ + config_.work_group_size - 1) / config_.work_group_size;
-    // Residual scratch: up to FOUR work-group-aligned segments of `seg` floats.
-    //   gray / single band : [0] |dB|      [1] |B|
-    //   fused two-band     : [0] |dB_ir|   [1] |B_ir|   [2] |dB_vis|  [3] |B_vis|
-    // seg = n_reduction_groups_ * work_group_size >= n_faces, so every segment
-    // starts on a work-group boundary and ONE reduction launch over the segments
-    // in use yields all the maxima with a SINGLE device->host read. The
-    // [n_faces, seg) tail of each segment is zero-filled here and never written
-    // (the Jacobi kernels guard on i >= n_faces), so the per-group partial maxima
-    // are identical to reducing each quantity's own n_faces-long array -- which
-    // is what the pre-scratch code did for |dB| alone.
+    // Residual scratch: up to four work-group-aligned segments of `seg` floats
+    // (layout on buf_resid_scratch_ in the header). The [n_faces, seg) tail of
+    // each segment is zeroed here and never written, since the Jacobi kernels
+    // return for i >= n_faces.
     band_segment_ = n_reduction_groups_ * config_.work_group_size;
     const size_t scratch_len = 4 * band_segment_;
     buf_resid_scratch_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE,
                                         scratch_len * sizeof(float), nullptr, &err);
     check(err, "resid_scratch");
     {
-        // ⛔ clEnqueueWriteBuffer, NOT clEnqueueFillBuffer: on this machine's AMD
-        // Radeon PRO W6800X Duo (Apple OpenCL 1.2) clEnqueueFillBuffer returns
-        // CL_SUCCESS and leaves the buffer holding garbage (measured 2026-08-16).
+        // Zeroed with clEnqueueWriteBuffer. clEnqueueFillBuffer can leave the
+        // buffer unfilled under Apple's OpenCL 1.2 on AMD GPUs (see buf_zeros_).
         const std::vector<float> zeros(scratch_len, 0.0f);
         err = clEnqueueWriteBuffer(context_->queue(), buf_resid_scratch_, CL_TRUE, 0,
                                    scratch_len * sizeof(float), zeros.data(),
@@ -873,17 +865,11 @@ void RadiosityOpenCLSolver::createBuffers() {
                                        nullptr, &err);
     check(err, "partial_max4");
 
-    // CSR buffers will be created when uploadViewFactors is called
-    // (since we don't know nnz yet)
+    // The CSR buffers are created by uploadViewFactors(), once nnz is known.
 }
 
-// Both public overloads are thin: the value type is the ONLY thing that differs,
-// and it is resolved with `if constexpr` inside the one implementation so the two
-// entry points cannot drift apart. Narrowing, where it is needed at all, happens
-// at exactly the same granularity it always did -- whole-matrix on the
-// single-buffer path (which is capped at the ~2 GB per-buffer budget anyway) and
-// PER CHUNK on the chunked path, so a huge float64 matrix does not suddenly need
-// a whole extra float32 copy of itself resident.
+// Both overloads forward to uploadViewFactorsT(), which resolves the value type
+// with `if constexpr`.
 void RadiosityOpenCLSolver::uploadViewFactors(
     const std::vector<double>& values,
     const std::vector<int>& col_indices,
@@ -920,15 +906,13 @@ void RadiosityOpenCLSolver::uploadViewFactorsT(
         return;
     }
 
-    // choose the single-buffer path or the chunked path. The SpMV kernel
-    // addresses the CSR values/col_indices buffers with a signed-int32 byte
-    // offset; on a 32-bit-addressing device (W6800X/macOS reports
-    // CL_DEVICE_ADDRESS_BITS=32) a single indexed buffer >= 2^31 bytes overflows
-    // that offset and the driver aborts the PROCESS (uncatchable SIGABRT) once
-    // the kernel runs. Below the per-chunk budget we use the single-buffer path
-    // unchanged (byte-identical); above it we split the matrix on row boundaries
-    // into sub-buffers each below the wall (buildChunkedCsr, which fails loud if
-    // a single row cannot fit a chunk).
+    // Choose the single-buffer or the chunked path. On a device that reports
+    // CL_DEVICE_ADDRESS_BITS = 32 (Apple's OpenCL on AMD GPUs), a kernel that
+    // indexes a buffer of 2^31 bytes or more makes the driver abort the process
+    // (SIGABRT, not catchable) when the kernel runs. A matrix within the
+    // per-buffer budget uses one buffer each for values and column indices.
+    // A larger one is split on row boundaries into sub-buffers within the budget
+    // (buildChunkedCsrT, which throws if one row alone exceeds it).
     {
         // Release any chunk buffers from a previous upload.
         releaseChunkBuffers();
@@ -948,10 +932,10 @@ void RadiosityOpenCLSolver::uploadViewFactorsT(
         if (max_alloc != 0 && static_cast<unsigned long long>(max_alloc) < wall)
             wall = static_cast<unsigned long long>(max_alloc);
 
-        // Per-chunk budget: stay under the measured-safe point (530M nnz =
-        // 2.120 GB completed; 540M = 2.160 GB aborted; hard wall 2^31 =
-        // 2.147 GB). Default 2.0 GB/buffer leaves ~120 MB margin.
-        // PTM_RADIOSITY_CHUNK_NNZ lowers the per-chunk nnz cap (oracle/testing).
+        // Per-buffer budget 2.0e9 bytes (5e8 nnz of 4-byte values or indices),
+        // about 1.5e8 bytes below 2^31, or less if the device's maximum allocation is
+        // smaller. PTM_RADIOSITY_CHUNK_NNZ can lower the per-chunk nnz cap, to
+        // exercise the chunked path on a small matrix.
         unsigned long long budget_bytes = 2000000000ull;
         if (budget_bytes > wall) budget_bytes = wall;
         size_t max_chunk_nnz = static_cast<size_t>(budget_bytes / elem);
@@ -973,12 +957,9 @@ void RadiosityOpenCLSolver::uploadViewFactorsT(
     cl_command_queue queue = context_->queue();
     cl_int err;
 
-    // The device's CSR value format is float32. When the caller already holds
-    // float32 there is nothing to convert and nothing to stage -- the write
-    // below reads straight out of `values`. A float64 caller (ViewFactorMatrix)
-    // is narrowed into `staged` here; this path is only reached below the
-    // per-buffer budget (~500 M nnz, ~2 GB of float32), so the transient is
-    // bounded and unchanged from before the overload split.
+    // The device value format is float32. float32 values are written from the
+    // caller's array. float64 values are narrowed into `staged`, which this path
+    // bounds at the per-buffer budget (5e8 nnz, 2.0e9 bytes).
     std::vector<float> staged;
     const float* values_f = nullptr;
     if constexpr (std::is_same_v<ValueT, float>) {
@@ -1009,10 +990,8 @@ void RadiosityOpenCLSolver::uploadViewFactorsT(
                                       row_ptrs.size() * sizeof(int), nullptr, &err);
     checkErr(err, "clCreateBuffer(csr_row_ptrs)");
 
-    // The GPU SpMV kernel indexes row_ptrs as int32. This single-buffer path is
-    // only taken when nnz_ <= the per-chunk budget (< 2^31), so every row
-    // pointer fits int32; convert the int64 host array down. (Values above the
-    // budget go through buildChunkedCsr instead.)
+    // The kernels read row_ptrs as int32. This path is taken only when
+    // nnz_ <= the per-buffer budget (< 2^31), so every row pointer fits.
     std::vector<int> row_ptrs32(row_ptrs.size());
     for (size_t i = 0; i < row_ptrs.size(); ++i) {
         row_ptrs32[i] = static_cast<int>(row_ptrs[i]);
@@ -1061,9 +1040,9 @@ void RadiosityOpenCLSolver::buildChunkedCsrT(
     };
 
     const size_t n = n_faces_;
-    // Partition rows greedily so each chunk's nnz <= max_chunk_nnz. Row-boundary
-    // chunks keep the chunk-local row_ptrs (and thus the SpMV byte offset) below
-    // the wall. col_indices stay GLOBAL (index the full radiosity vector).
+    // Partition rows greedily so each chunk's nnz <= max_chunk_nnz. Chunk-local
+    // row_ptrs then fit int32 and each chunk buffer stays within the budget.
+    // col_indices stay global (they index the full radiosity vector).
     size_t row = 0;
     while (row < n) {
         const size_t chunk_row_begin = row;
@@ -1075,8 +1054,8 @@ void RadiosityOpenCLSolver::buildChunkedCsrT(
                 static_cast<size_t>(row_ptrs[next + 1]) - base;
             if (nnz_if_add > max_chunk_nnz) {
                 if (next == chunk_row_begin) {
-                    // A single row exceeds the budget: it cannot be split on a row
-                    // boundary. Fail loud (2^31-wall backstop) rather than abort.
+                    // One row alone exceeds the budget and cannot be split on a
+                    // row boundary. Throw rather than let the driver abort.
                     const size_t row_nnz =
                         static_cast<size_t>(row_ptrs[next + 1]) -
                         static_cast<size_t>(row_ptrs[next]);
@@ -1105,8 +1084,8 @@ void RadiosityOpenCLSolver::buildChunkedCsrT(
         chunk.nnz = chunk_nnz;
 
         // Chunk-local row_ptrs (subtract base so the first entry is 0). base can
-        // exceed int32 for a large matrix, so subtract in int64 first; each
-        // resulting value is <= chunk_nnz <= max_chunk_nnz < 2^31, so int is safe.
+        // exceed int32 for a large matrix, so subtract in int64 first. Each
+        // resulting value is <= chunk_nnz <= max_chunk_nnz < 2^31 and fits int.
         std::vector<int> local_rowptr(static_cast<size_t>(chunk_rows) + 1);
         for (int r = 0; r <= chunk_rows; ++r) {
             const int64_t local =
@@ -1115,13 +1094,10 @@ void RadiosityOpenCLSolver::buildChunkedCsrT(
             local_rowptr[static_cast<size_t>(r)] = static_cast<int>(local);
         }
 
-        // float32 caller: write this chunk straight out of the caller's array,
-        // exactly as the column-index slice below has always been written -- no
-        // staging copy at all. float64 caller: narrow THIS CHUNK only (<=
-        // max_chunk_nnz floats, ~2 GB), which is what this function has always
-        // done; converting the whole matrix up front instead would add a second
-        // full copy of a matrix that is in the chunked path precisely because it
-        // is enormous.
+        // float32 values are written from the caller's array, like the column
+        // indices. float64 values are narrowed one chunk at a time (at most
+        // max_chunk_nnz floats), so the host never holds a float32 copy of the
+        // whole matrix.
         std::vector<float> chunk_staged;
         const float* chunk_vals = nullptr;
         if constexpr (std::is_same_v<ValueT, float>) {
@@ -1195,14 +1171,9 @@ double RadiosityOpenCLSolver::benchmarkSpMV(int n_reps, int mode)
                    .count() / 1000.0;
     };
 
-    // This benchmark drives the SINGLE-BUFFER kernels directly, so it needs the
-    // single-buffer CSR to exist. On a matrix above the per-chunk budget the CSR
-    // lives in csr_chunks_ and buf_csr_values_/_col_indices_/_row_ptrs_ are all
-    // still nullptr -- and OpenCL PERMITS a NULL cl_mem kernel argument, so the
-    // kernels would run against null pointers and this function would return a
-    // plausible millisecond number measured on nothing. That is exactly the trap
-    // for anyone benchmarking SpMV at campaign scale (>500M nnz), which is the
-    // only regime where it matters. Refuse loudly instead.
+    // The single-buffer CSR must exist. After a chunked upload the single
+    // buffers are null, and OpenCL accepts a null cl_mem kernel argument, so the
+    // kernels would run against null buffers and return a timing without error.
     if (use_chunked_csr_) {
         throw std::runtime_error(
             "benchmarkSpMV: this matrix (" + std::to_string(nnz_) +
@@ -1222,8 +1193,8 @@ double RadiosityOpenCLSolver::benchmarkSpMV(int n_reps, int mode)
     if (mode == 0) {
         const size_t local_size = config_.work_group_size;
         const size_t gs = ((n_faces_ + local_size - 1) / local_size) * local_size;
-        // Every argument is checked: an unchecked clSetKernelArg turns a wrong
-        // buffer or a stale kernel into a silently wrong timing, not an error.
+        // Every clSetKernelArg is checked, so a wrong argument raises an error
+        // instead of producing a timing.
         ck(clSetKernelArg(spmv_kernel_, 0, sizeof(cl_mem), &buf_csr_values_), "arg0");
         ck(clSetKernelArg(spmv_kernel_, 1, sizeof(cl_mem), &buf_csr_col_indices_), "arg1");
         ck(clSetKernelArg(spmv_kernel_, 2, sizeof(cl_mem), &buf_csr_row_ptrs_), "arg2");
@@ -1240,7 +1211,7 @@ double RadiosityOpenCLSolver::benchmarkSpMV(int n_reps, int mode)
         clFinish(queue);
         return tick() - t0;
     } else {
-        const size_t warp = 64;  // AMD wavefront: coalesced cooperative row reads
+        const size_t warp = 64;  // Work items per row (one AMD wavefront)
         const size_t gs = n_faces_ * warp;
         ck(clSetKernelArg(spmv_vector_kernel_, 0, sizeof(cl_mem), &buf_csr_values_), "arg0");
         ck(clSetKernelArg(spmv_vector_kernel_, 1, sizeof(cl_mem), &buf_csr_col_indices_), "arg1");
@@ -1273,13 +1244,11 @@ void RadiosityOpenCLSolver::enqueueSpMV(cl_mem x, cl_mem y,
     };
     const int n_faces = static_cast<int>(n_faces_);
 
-    // CSR-Vector SpMV: one wavefront (64) per row, cooperative coalesced reads +
-    // local tree reduction -- ~5x the scalar kernel's bandwidth (measured). The
-    // vector reduction sums each row in a different float order than the scalar
-    // spmv_kernel, so production GPU results differ from the old scalar path at
-    // ~float epsilon (both are valid float32 SpMV; the scalar kernel is retained
-    // for benchmarkSpMV). single-buffer and chunked vector paths are bit-
-    // identical to each other for a given row (same stride + reduction).
+    // CSR-vector SpMV: a work group of 64 per row reads the row with coalesced
+    // loads and sums it with a local tree reduction. Its summation order differs
+    // from the scalar spmv_kernel's, so the two kernels agree to float32
+    // round-off, not exactly. The single-buffer and chunked vector kernels use
+    // the same stride and reduction, so they give identical values for a row.
     (void)global_size; (void)local_size;
     const size_t warp = 64;
     const size_t local_bytes = warp * sizeof(float);
@@ -1309,7 +1278,7 @@ void RadiosityOpenCLSolver::enqueueSpMV(cl_mem x, cl_mem y,
         return;
     }
 
-    // Chunked path + vector coalescing: one wavefront per chunk-local row.
+    // Chunked path: one work group of 64 per chunk-local row, one launch per chunk.
     for (const CsrChunk& ch : csr_chunks_) {
         err = clSetKernelArg(spmv_vector_chunk_kernel_, 0, sizeof(cl_mem), &ch.values);
         checkErr(err, "clSetKernelArg(spmv_vchunk,values)");
@@ -1347,8 +1316,7 @@ void RadiosityOpenCLSolver::enqueueSpMV2(cl_mem x1, cl_mem x2, cl_mem y1, cl_mem
     const size_t warp = 64;
     const size_t local_bytes = 2 * warp * sizeof(float);  // two band accumulators
 
-    // ONE traversal serving both bands -- that is the whole point of the fusion,
-    // and it must be counted as one so the before/after traversal ratio is real.
+    // One traversal serves both bands and counts once.
     ++last_traversals_;
 
     if (!use_chunked_csr_) {
@@ -1440,9 +1408,8 @@ void RadiosityOpenCLSolver::uploadRowNorm(const std::vector<float>& row_norm)
     if (!initialized_) {
         throw std::runtime_error("RadiosityOpenCLSolver not initialized");
     }
-    // A wrong-length row norm would silently renormalize the wrong faces (or
-    // leave the tail at the 1.0 seed), which is exactly the class of silent
-    // substitution this project refuses. Fail loud.
+    // A wrong-length row norm would scale the wrong faces or leave a tail at the
+    // 1.0 seed, so a size mismatch throws.
     if (row_norm.size() != n_faces_) {
         throw std::runtime_error("uploadRowNorm: row_norm has " +
                                  std::to_string(row_norm.size()) + " entries but the solver "
@@ -1484,8 +1451,8 @@ void RadiosityOpenCLSolver::createTwoBandBuffers()
     buf_F_B_vis_ = make("F_B_vis");
     buf_indirect_flux_vis_ = make("indirect_flux_vis");
 
-    // All-zero cold-start source, written ONCE with clEnqueueWriteBuffer.
-    // See the header note: clEnqueueFillBuffer is a silent no-op on this stack.
+    // All-zero cold-start buffer, written once with clEnqueueWriteBuffer (see
+    // buf_zeros_ in the header for why not clEnqueueFillBuffer).
     buf_zeros_ = clCreateBuffer(ctx, CL_MEM_READ_ONLY,
                                 n_faces_ * sizeof(float), nullptr, &err);
     check(err, "zeros");
@@ -1504,7 +1471,7 @@ void RadiosityOpenCLSolver::createTwoBandBuffers()
                                            n_faces_ * sizeof(float), nullptr, &err);
     check(err, "reflectivity_vis");
     // The residual scratch and its partial-max buffer are allocated in
-    // createBuffers() for every solver -- the gray path uses segments 0-1, the
+    // createBuffers() for every solver. The gray path uses segments 0-1, the
     // fused two-band path 0-3.
 }
 
@@ -1515,9 +1482,8 @@ void RadiosityOpenCLSolver::uploadVisibleProperties(
     if (!initialized_) {
         throw std::runtime_error("RadiosityOpenCLSolver not initialized");
     }
-    // Same refusal as uploadRowNorm: a wrong-length property vector would leave
-    // part of the mesh on whatever the buffer happened to hold, i.e. a different
-    // albedo on some faces with no signal at all.
+    // As in uploadRowNorm(), a wrong-length vector would leave some faces with
+    // uninitialized properties, so a size mismatch throws.
     if (emissivity_vis.size() != n_faces_ || reflectivity_vis.size() != n_faces_) {
         throw std::runtime_error(
             "uploadVisibleProperties: got " + std::to_string(emissivity_vis.size()) +
@@ -1575,8 +1541,8 @@ void RadiosityOpenCLSolver::computeScratchMaxima(int n_segments, double* out)
                                  &total, &local_size, 0, nullptr, nullptr);
     checkErr(err, "clEnqueueNDRangeKernel(max_reduction)");
 
-    // ONE blocking read for every maximum this check needs -- the same single
-    // round trip per check the single-quantity reduction used to pay.
+    // One blocking read returns every partial maximum this check needs. The
+    // final maximum of each segment is taken on the host.
     const size_t n_partials = static_cast<size_t>(n_segments) * n_reduction_groups_;
     std::vector<float> partials(n_partials);
     err = clEnqueueReadBuffer(queue, buf_partial_max4_, CL_TRUE, 0,
@@ -1595,9 +1561,13 @@ void RadiosityOpenCLSolver::computeScratchMaxima(int n_segments, double* out)
 }
 
 namespace {
-// PTM_LOG_GPU_DISPATCH: wall time of one radiosity solve. A solve is many
-// SpMV/Jacobi kernels with host syncs between them, so this is an UPPER bound
-// on any single radiosity dispatch, not the dispatch length itself.
+/**
+ * @brief Scoped timer that logs the wall time of one solve when
+ *        PTM_LOG_GPU_DISPATCH is on.
+ *
+ * A solve is many SpMV and Jacobi kernels with host synchronization between
+ * them, so the logged time is an upper bound on any single dispatch.
+ */
 struct RadiositySolveTimer {
     const char* what;
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -1695,21 +1665,20 @@ void RadiosityOpenCLSolver::solve(
         checkErr(err, "clEnqueueNDRangeKernel(solar_source_kernel)");
     }
 
-    // Initialize radiosity: B = E + rho * Q_solar (or warm start from previous)
+    // Starting radiosity: the previous solution when warm starting, else B = E.
+    // The CPU solveJacobi() starts from E + rho Q. Here the reflected solar
+    // term enters at the first Jacobi update.
     if (!config_.warm_start || !has_previous_solution_) {
-        // Cold start: Initialize radiosity buffer to emission
-        // Note: Solar source will be added through first Jacobi iteration
         err = clEnqueueCopyBuffer(queue, buf_emission_, buf_radiosity_,
                                   0, 0, n_faces_ * sizeof(float),
                                   0, nullptr, nullptr);
         checkErr(err, "clEnqueueCopyBuffer(emission->radiosity)");
         has_previous_solution_ = true;
     }
-    // else: warm start - buf_radiosity_ already contains previous solution
+    // Warm start: buf_radiosity_ already holds the previous solution.
 
-    // If no view factors (empty matrix), just return thermal emission
+    // Empty matrix: no exchange, so the indirect flux is zero.
     if (nnz_ == 0) {
-        // indirect_flux = 0 (no radiation exchange)
         indirect_flux_out.assign(n_faces_, 0.0f);
         last_iterations_ = 0;
         last_residual_ = 0.0;
@@ -1721,35 +1690,26 @@ void RadiosityOpenCLSolver::solve(
         return;
     }
 
-    // SpMV kernel args are set inside enqueueSpMV (which also dispatches to the
-    // chunked path when the matrix exceeds the single-buffer wall).
-
-    // Jacobi iteration with periodic convergence checking. A check costs one
-    // device->host round trip; not checking costs iterations the solve did not
-    // need. resolveConvergenceCheckInterval() weighs the two for THIS matrix
-    // (see its doc comment for the measurements behind the threshold).
+    // Jacobi iteration with a convergence check every resolved interval and at
+    // the last iteration (resolveConvergenceCheckInterval()).
     converged_ = false;
     last_residual_ = std::numeric_limits<double>::max();
-    // The interval the shipped rule asks for on THIS matrix. PTM_RAD_GPU_CHECK_INTERVAL
-    // (handled in the constructor) has already pinned config_.convergence_check_interval
-    // if it was set, so it arrives here through the "pinned" branch of the resolver.
+    // PTM_RAD_GPU_CHECK_INTERVAL, if set, was copied into
+    // config_.convergence_check_interval by the constructor and is returned as pinned.
     const int resolved_interval =
         resolveConvergenceCheckInterval(config_.convergence_check_interval, nnz_);
 
-    // Diagnostic per-iteration trace (PTM_RAD_ITER_TRACE=1). Forces a check every
-    // iteration and reports max|dB| (the GPU criterion), max|B| and their ratio
-    // (the CPU criterion) so the two stopping rules can be scored on one solve.
-    // PTM_RAD_ITER_TRACE_FULL=1 additionally ignores the stopping rule and runs
-    // all max_iterations, exposing the full decay curve past the shipped stop.
+    // Diagnostic per-iteration trace (PTM_RAD_ITER_TRACE set). Forces a check
+    // every iteration and prints max|dB|, max|B| and their ratio to stderr.
+    // PTM_RAD_ITER_TRACE_FULL=1 also ignores the stopping rule and runs all
+    // max_iterations, to show the decay past the normal stop.
     static const bool iter_trace      = (std::getenv("PTM_RAD_ITER_TRACE") != nullptr);
     static const bool iter_trace_full = (std::getenv("PTM_RAD_ITER_TRACE_FULL") != nullptr);
     // Atomic: the multi-GPU pool submits solves on several device threads at once.
     static std::atomic<long> trace_solve_id{0};
     const long this_solve = iter_trace ? trace_solve_id.fetch_add(1) + 1 : 0;
-    // The trace needs every sweep, so it overrides the resolved interval. That also
-    // moves the STOPPING point (the solve now exits the iteration it converges on
-    // rather than the next multiple of resolved_interval), which is why it is
-    // announced below rather than applied quietly.
+    // The trace checks every iteration, which also moves the stopping point to
+    // the iteration that converges, so the override is announced below.
     const int check_interval = iter_trace ? 1 : resolved_interval;
 
     if (!logged_check_interval_) {
@@ -1775,7 +1735,7 @@ void RadiosityOpenCLSolver::solve(
         // SpMV: F_B = F * radiosity (single-buffer or chunked)
         enqueueSpMV(buf_radiosity_, buf_F_B_, global_size, local_size);
 
-        // Jacobi update: B_new = E + rho*Q_solar + rho*F*B
+        // Jacobi update: B_new = E + rho Q + rho N (F B), N = row normalization
         {
             int arg = 0;
             err = clSetKernelArg(jacobi_kernel_, arg++, sizeof(cl_mem), &buf_emission_);
@@ -1807,10 +1767,9 @@ void RadiosityOpenCLSolver::solve(
         // Swap radiosity buffers
         std::swap(buf_radiosity_, buf_radiosity_new_);
 
-        // Check convergence periodically (reduces PCIe sync overhead)
-        // Also check on last iteration to get final residual
+        // Convergence check every check_interval iterations and at the last one
         if ((iter + 1) % check_interval == 0 || iter == config_.max_iterations - 1) {
-            // ONE reduction launch, ONE read: max|dB| and max|B| together.
+            // One reduction launch and one read give max|dB| and max|B|.
             double m[2] = {0.0, 0.0};
             computeScratchMaxima(2, m);
             const double max_change = m[0];
@@ -1835,10 +1794,10 @@ void RadiosityOpenCLSolver::solve(
         }
     }
 
-    // Compute final SpMV to get F * B_final (single-buffer or chunked)
+    // One more traversal gives F B for the final radiosity.
     enqueueSpMV(buf_radiosity_, buf_F_B_, global_size, local_size);
 
-    // Compute indirect flux: Q_indirect = eps * (F * B)
+    // Absorbed indirect flux: Q_ind = eps N (F B)
     {
         int arg = 0;
         err = clSetKernelArg(indirect_flux_kernel_, arg++, sizeof(cl_mem), &buf_emissivity_);
@@ -1909,11 +1868,9 @@ void RadiosityOpenCLSolver::solveTwoBandFused(
                                 config_.work_group_size) * config_.work_group_size;
     const size_t local_size = config_.work_group_size;
 
-    // ---- Sources -------------------------------------------------------------
-    // IR band source: E = eps sigma T^4 (emission_kernel, IR emissivity).
-    // Visible band source: A Q (solar_source_kernel driven by the VISIBLE
-    // reflectivity A, not the IR one). Both are exactly the buffers the unfused
-    // route builds for its two separate solves.
+    // Sources. IR band: E = eps sigma T^4 (emission_kernel with the IR
+    // emissivity). Visible band: A Q (solar_source_kernel with the visible
+    // reflectivity A). The unfused route builds the same two buffers.
     err = clEnqueueWriteBuffer(queue, buf_temperatures_, CL_FALSE, 0,
                                temperatures.size() * sizeof(float),
                                temperatures.data(), 0, nullptr, nullptr);
@@ -1952,14 +1909,10 @@ void RadiosityOpenCLSolver::solveTwoBandFused(
         checkErr(err, "clEnqueueNDRangeKernel(solar_source_kernel)");
     }
 
-    // ---- Cold start ----------------------------------------------------------
-    // Matches the unfused route exactly: the IR band starts at its emission
-    // buffer, the visible band at ITS emission buffer -- which the unfused route
-    // fills by running emission_kernel on temps = 0, i.e. all zeros. Two-band
-    // callers force warm_start off (a shared radiosity buffer made warm starting
-    // meaningless across bands), so this always runs; with per-band buffers a
-    // warm start would now be well defined, but changing that would change
-    // results and is deliberately not done here.
+    // Cold start on every call, as in the unfused route with warm_start off
+    // (RadiositySolver sets it off for two-band runs). The IR band starts at E.
+    // The visible band starts at 0, which is the emission of the unfused
+    // visible solve (temperatures 0). A warm start would change results.
     err = clEnqueueCopyBuffer(queue, buf_emission_, buf_radiosity_,
                               0, 0, n_faces_ * sizeof(float), 0, nullptr, nullptr);
     checkErr(err, "clEnqueueCopyBuffer(emission->radiosity_ir)");
@@ -1979,7 +1932,7 @@ void RadiosityOpenCLSolver::solveTwoBandFused(
         return;
     }
 
-    // ---- Fused Jacobi --------------------------------------------------------
+    // Fused Jacobi iteration
     converged_ = false;
     last_residual_ = std::numeric_limits<double>::max();
     const int resolved_interval =
@@ -2088,13 +2041,11 @@ void RadiosityOpenCLSolver::solveTwoBandFused(
                              conv_vis ? " (frozen)" : "");
             }
 
-            // Stopping criterion, per band, evaluated only for bands still
-            // iterating -- the GPU counterpart of the CPU fused solver's
-            // `if (!conv_ir)` / `if (!conv_vis)` blocks. Each band is scored on
-            // ITS OWN max|dB| and max|B|; scoring both against a shared maximum
-            // would tie the dim band's stopping point to the bright one's scale.
-            // A frozen band keeps the residual it stopped on; it is never
-            // re-scored against a scratch segment nothing writes any more.
+            // Stopping test for each band still iterating, as in the CPU fused
+            // solver. Each band is scored on its own max|dB| and max|B|, so the
+            // dim band's stop does not depend on the bright band's scale. A
+            // frozen band is not scored again, because nothing writes its scratch
+            // segments after it freezes. It keeps the residual it stopped on.
             const double tol = config_.convergence_tolerance;
             if (!conv_ir) {
                 const StopTest st = radiosityStopTest(dB_ir, B_ir, tol);
@@ -2111,17 +2062,15 @@ void RadiosityOpenCLSolver::solveTwoBandFused(
 
     last_iterations_ir_  = it_ir;
     last_iterations_vis_ = it_vis;
-    // Aggregate getter keeps the unfused route's meaning: the visible band is the
-    // one the legacy code path reported last, and test_two_band_rownorm B1e reads
-    // exactly that.
+    // getLastIterations() reports the visible band, the band the unfused route
+    // solves last.
     last_iterations_ = it_vis;
-    // A two-band solve has converged only when BOTH bands have, and its residual
-    // is the worse of the two -- the same rule solveTwoBandJacobiFused() adopted
-    // under the coupling-mode control, rather than silently reporting the second band alone.
+    // A two-band solve has converged only when both bands have, and its residual
+    // is the larger of the two, as in solveTwoBandJacobiFused().
     converged_ = conv_ir && conv_vis;
     last_residual_ = std::max(res_ir, res_vis);
 
-    // ---- Final traversal + absorbed flux, both bands in one pass -------------
+    // Final width-2 traversal and absorbed flux for both bands
     enqueueSpMV2(buf_radiosity_, buf_radiosity_vis_, buf_F_B_, buf_F_B_vis_);
     {
         int arg = 0;

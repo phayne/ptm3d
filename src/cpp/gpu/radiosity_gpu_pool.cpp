@@ -1,3 +1,8 @@
+/**
+ * @file radiosity_gpu_pool.cpp
+ * @brief RadiosityGPUDevicePool: one RadiosityOpenCLSolver per GPU, round-robin batches.
+ */
+
 #ifdef PTM_GPU_OPENCL
 
 #include "radiosity_gpu_pool.h"
@@ -121,23 +126,17 @@ bool RadiosityGPUDevicePool::uploadStaticDataCommon(
         DeviceSlot* slot = slots_[i].get();
         if (!slot->healthy || !slot->solver) continue;
 
-        // uploadViewFactors can throw (chunk/VRAM fail-loud). Every
-        // device holds the full CSR replica, so a failure on any device means
-        // the pool cannot serve this matrix -- fail loud rather than run a
-        // partially-loaded pool.
+        // Every device holds the full CSR, so an upload failure on any device
+        // (uploadViewFactors() throws on a chunking or allocation failure)
+        // fails the whole pool.
         try {
             upload_csr(*slot->solver);
             slot->solver->uploadFaceProperties(emissivity, reflectivity);
-            // Row norm is part of the operator, not of the per-batch state: a
-            // device that missed it would run rho*F while its peers run
-            // rho*(norm.F), i.e. a different physics per GPU. Same fail-loud
-            // treatment as the CSR.
+            // The row norm is part of the operator. A device without it would
+            // iterate with rho F while the others use rho N F.
             if (!row_norm.empty()) slot->solver->uploadRowNorm(row_norm);
-            // Same reasoning as the row norm: the visible-band property pair
-            // decides whether this device runs the fused or the unfused two-band
-            // route. A device that missed it would silently take the slow route
-            // while its peers took the fast one -- same answer, but a per-device
-            // difference that nothing would report.
+            // The visible-band pair decides whether this device can run the
+            // fused two-band solve, so every device gets it.
             if (!emissivity_vis.empty() || !reflectivity_vis.empty()) {
                 slot->solver->uploadVisibleProperties(emissivity_vis, reflectivity_vis);
             }
@@ -160,7 +159,7 @@ bool RadiosityGPUDevicePool::uploadStaticDataCommon(
 
 size_t RadiosityGPUDevicePool::pickNextDeviceIdx() {
     std::lock_guard<std::mutex> lk(mtx_);
-    // Skip devices marked unhealthy. Caller already knows slots_ is non-empty.
+    // Skip devices marked unhealthy. The caller has checked that slots_ is not empty.
     for (size_t tried = 0; tried < slots_.size(); ++tried) {
         size_t idx = (next_idx_ + tried) % slots_.size();
         if (slots_[idx]->healthy) {
@@ -168,7 +167,8 @@ size_t RadiosityGPUDevicePool::pickNextDeviceIdx() {
             return idx;
         }
     }
-    // All unhealthy — caller will get a failed future from submit()'s work.
+    // All unhealthy: advance and return the next slot anyway. submit() runs the
+    // batch there only if that slot still has a solver.
     next_idx_ = (next_idx_ + 1) % slots_.size();
     return next_idx_;
 }
@@ -197,7 +197,8 @@ std::future<bool> RadiosityGPUDevicePool::submit(BatchCallback work) {
                 return false;
             }
 
-            // Honor inter-batch pause on the *same* device.
+            // Pause until inter_batch_pause_ms has passed since this device's
+            // last batch finished.
             long long slept_ms = 0;
             if (pause_ms > 0) {
                 auto now = std::chrono::steady_clock::now();
@@ -207,7 +208,7 @@ std::future<bool> RadiosityGPUDevicePool::submit(BatchCallback work) {
                     && since < pause_ms) {
                     std::this_thread::sleep_for(
                         std::chrono::milliseconds(pause_ms - since));
-                    // Measured, not requested: sleep_for may overshoot under load.
+                    // Actual time slept, which can exceed the request under load
                     slept_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - now).count();
                 }
@@ -228,9 +229,8 @@ std::future<bool> RadiosityGPUDevicePool::submit(BatchCallback work) {
             }
 
             slot->last_finish_ = std::chrono::steady_clock::now();
-            // The pause was invisible on this pool (the thermal pool has logged its
-            // pause since the dispatch log existed). Same line shape, so one parser
-            // prices both.
+            // Dispatch log line in the same form as the thermal pool's, so one
+            // parser reads both.
             if (gpu::gpuDispatchLogOn()) {
                 gpu::gpuDispatchLog(
                     "path=radiosity-pool device=" + std::to_string(idx) + " work_ms=" +
