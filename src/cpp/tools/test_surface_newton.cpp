@@ -470,12 +470,14 @@ int main(int argc, char** argv)
     // Three lunar columns with Qb = 0.018 W m^-2 are stepped at dt = 3600 s
     // until T[0] changes by less than 1e-13 K over 512 steps (at most 4e6
     // steps). For each, |f|/|df| at the surface node is the error of the
-    // surface solve alone. Its bound tol_K does not depend on the grid, but its
-    // value scales as 1/A, which does. At Qs = 0 the steady surface temperature
-    // is (Qb/(eps sigma))^(1/4), and the offset of T[0] from it is the error of
-    // the interior discretization, printed only. Without PTM_SOLVER_EQFIX the
-    // geothermal floor raises T[0] to that value whenever the solve lands below
-    // it, so |f|/|df| is a criterion only under PTM_SOLVER_EQFIX.
+    // surface solve alone. The stopping test holds it below the larger of
+    // tol_K/A and the round-off floor 2 eps_mach T0, so its value depends on
+    // the grid and only the ceiling tol_K does not. At Qs = 0 the steady surface
+    // temperature is (Qb/(eps sigma))^(1/4), and the offset of T[0] from it is
+    // the error of the interior discretization, printed only. Without
+    // PTM_SOLVER_EQFIX the geothermal floor raises T[0] to that value whenever
+    // the solve lands below it, so |f|/|df| is a criterion only under
+    // PTM_SOLVER_EQFIX.
     double newton_worst = -1.0;
     {
         const double Qb  = 0.018;
