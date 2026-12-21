@@ -1,3 +1,12 @@
+/**
+ * @file config_parser.cpp
+ * @brief Reads, writes and checks the YAML run configuration (ConfigParser).
+ *
+ * loadFromYAML reads each section into SimulationConfig, keeping the
+ * config_parser.h default for every key the file omits. Keys that nothing
+ * reads are reported, a list-valued key written as a scalar is an error, and
+ * data paths resolve against PTM_DATA_ROOT or the repository data/ directory.
+ */
 #include "config_parser.h"
 #include "../thermal/conductivity_model.h"
 #include "../thermal/eq_seed.h"
@@ -12,12 +21,10 @@
 #include <yaml-cpp/yaml.h>
 #endif
 
-// std::sort, for the unread-key report (deterministic key order).
 #include <algorithm>
 #include <set>
 #include <tuple>
-// Added for the flux-cube code below: libstdc++ does not pull these in
-// transitively the way libc++ does, which cost a Linux-only CI failure.
+// Included directly because libstdc++ does not include them transitively
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -26,18 +33,28 @@ namespace ptm {
 
 #ifdef HAVE_YAML_CPP
 
-// Helper template for safe YAML node access with defaults
+/**
+ * @brief Value of node[key], or defaultVal if the node or the key is absent.
+ *
+ * Every call records (node, key) as read, for the unread-key report.
+ *
+ * @param node        YAML map holding the key
+ * @param key         Key name
+ * @param defaultVal  Value returned when the key is absent
+ * @return The converted value or defaultVal. Throws YAML::Exception if the value
+ *         cannot be converted to T.
+ */
 template<typename T>
 T getWithDefault(const YAML::Node& node, const std::string& key, const T& defaultVal);
 
 namespace {
-// Every (map, key) the parser looks up, keyed by the map node's source position.
-// After parsing, any key present in the file but never looked up is unknown to
-// the engine: a typo, a key from another tool, or a key this version does not
-// read. Those are reported instead of being dropped in silence.
+// Every (map, key) the parser looks up, keyed by the map node's line and
+// column in the file. A key in the file that is not in this set is reported
+// as unknown (a typo, a key of another tool, or a key this version does not read).
 std::set<std::tuple<int, int, std::string>> g_read_keys;
-int g_unknown_key_count = 0;
+int g_unknown_key_count = 0;  ///< Unknown keys found by the last loadFromYAML
 
+/// Record that key was looked up in map (no-op if map is not a YAML map).
 void noteRead(const YAML::Node& map, const std::string& key) {
     if (!map || !map.IsMap()) return;
     const YAML::Mark m = map.Mark();
@@ -53,22 +70,20 @@ T getWithDefault(const YAML::Node& node, const std::string& key, const T& defaul
 }
 
 namespace {
-// ---------------- Data-path resolution (PTM_DATA_ROOT contract) ----------------
-// One contract for every data-path config key (see docs/ENVIRONMENT.md and
-// data/README.md):
-//   1. An ABSOLUTE path in the config always wins (back-compat with campaign
-//      YAMLs).
-//   2. If $PTM_DATA_ROOT is set, a relative "data/..." reference resolves
-//      under it (PTM_DATA_ROOT points AT the data directory).
-//   3. Otherwise the repository's data/ directory; the repository root is
-//      found by walking up from the YAML file's directory (then from the
-//      current working directory) to the directory containing
-//      data/data_manifest.json.
-//   4. If a REQUIRED input still cannot be found, stop with a clear error
-//      that names the dataset and the exact fetch command, rather than
-//      failing later with a bare file-open error.
+// ---------------- Data-path resolution ----------------
+// Rules for every path-valued key (docs/ENVIRONMENT.md, data/README.md):
+//   1. An absolute path is used as given.
+//   2. With PTM_DATA_ROOT set, a "data/..." path resolves under it
+//      (PTM_DATA_ROOT names the data directory itself).
+//   3. A relative path that exists from the working directory is used as given.
+//   4. Otherwise a "data/..." path resolves under the repository's data/
+//      directory. The repository root is the first directory, going up from
+//      the YAML file's directory (then from the working directory), that
+//      contains data/data_manifest.json.
+//   5. A required input that is still missing stops the run with an error
+//      naming the dataset and the command that fetches it.
 
-// Map a "data/..." path prefix to the dataset name in data/data_manifest.json.
+/// Dataset name in data/data_manifest.json for a "data/..." path prefix, or "".
 std::string datasetForPath(const std::string& p) {
     static const struct { const char* prefix; const char* dataset; } kMap[] = {
         {"data/topo/",            "moon-topo"},
@@ -83,6 +98,15 @@ std::string datasetForPath(const std::string& p) {
     return "";
 }
 
+/**
+ * @brief Repository root holding data/data_manifest.json.
+ *
+ * Searches at most 10 directories up from the YAML file's directory, then
+ * from the working directory.
+ *
+ * @param yaml_file  Configuration file path
+ * @return The root, or an empty path if none is found.
+ */
 std::filesystem::path findRepoRootForData(const std::string& yaml_file) {
     std::error_code ec;
     auto probe = [&ec](std::filesystem::path dir) -> std::filesystem::path {
@@ -105,8 +129,16 @@ std::filesystem::path findRepoRootForData(const std::string& yaml_file) {
     return {};
 }
 
-// Resolve one path-valued config entry. `must_exist` = the key is a required
-// input in this configuration (its feature is enabled and the value non-empty).
+/**
+ * @brief Resolve one path-valued key by the data-path rules above.
+ *
+ * @param value       Path as written in the configuration ("" is returned as is)
+ * @param repo_root   Repository root from findRepoRootForData(), may be empty
+ * @param must_exist  True if the key is a required input of this run. A missing
+ *                    file then prints the error and exits with status 1.
+ * @param key_name    Dotted key name for the error message
+ * @return The resolved path, or the unresolved one when it is not required.
+ */
 std::string resolveDataPath(const std::string& value,
                             const std::filesystem::path& repo_root,
                             bool must_exist,
@@ -121,15 +153,15 @@ std::string resolveDataPath(const std::string& value,
     if (is_data_rel && env_root && *env_root) {             // rule 2
         resolved = std::filesystem::path(env_root) / value.substr(5);
     } else if (std::filesystem::exists(p, ec)) {
-        return value;                                       // resolves from cwd as before
-    } else if (is_data_rel && !repo_root.empty()) {         // rule 3
+        return value;                                       // rule 3
+    } else if (is_data_rel && !repo_root.empty()) {         // rule 4
         resolved = repo_root / value;
     } else {
         resolved = p;
     }
     if (std::filesystem::exists(resolved, ec))
         return resolved.lexically_normal().string();
-    if (must_exist) {                                       // rule 4
+    if (must_exist) {                                       // rule 5
         const std::string ds = datasetForPath(value);
         std::cerr << "ERROR: " << key_name << " = '" << value << "' not found";
         if (is_data_rel && env_root && *env_root)
@@ -155,39 +187,22 @@ std::string resolveDataPath(const std::string& value,
     return resolved.lexically_normal().string();
 }
 
-// ---------------------------------------------------------------------------
-// report, ONCE and in ONE line, every key under `thermophysical:` that
-// this parser does not read.
-//
-// Most of the block is decorative. `ks`, `kd`, `H`, `rhos`, `rhod`, `cp0`,
-// `Qb`, `chi`, `albedo` and `emissivity` are read only under
-// `generic_body.surface` -- under `thermophysical:` they are dropped here, at
-// the parser, with nothing printed. Every `use_default_<key>` flag except
-// `use_default_albedo` is likewise unread, which is worse than merely inert:
-// the flag implies an implemented "false" branch that does not exist.
-// Measured 2026-08-04: 19 distinct dead keys across the 132 shipped configs;
-// `use_default_rhos: false` + `rhos: 900.0` ran at rhos = 1100 (the Moon
-// default) and the run's own banner said so.
-//
-// This WARNS; it does not fail, and it does NOT alias the dead keys to the
-// live ones. Making them live would change results for every config in the
-// repository and needs its own gate. Naming them costs nothing and ends the
-// silence, which is the actual defect.
+/**
+ * @brief Warn, in one line, about every key under thermophysical: that the parser does not read.
+ *
+ * Material properties (ks, kd, H, rhos, rhod, cp0, Qb, chi, albedo,
+ * emissivity) are read only under generic_body.surface. On a built-in body
+ * the *_override keys change them. Of the use_default_<key> flags only
+ * use_default_albedo is read. Unread keys are named, not mapped to the read
+ * ones, since that would change the results of existing configurations.
+ *
+ * @param thermo  The thermophysical: node
+ */
 void warnUnreadThermophysicalKeys(const YAML::Node& thermo) {
     if (!thermo || !thermo.IsMap()) return;
 
-    // The keys loadFromYAML actually consumes from root["thermophysical"].
-    // INVARIANT: every `getWithDefault(thermo, "K", ...)` in the
-    // `root["thermophysical"]` block must appear here. There is no way to
-    // derive this list -- the reads are individual statements -- so it is
-    // maintained by hand and this comment is the contract.
-    //
-    // NOTE `conductivity_model` is listed although THIS branch does not yet
-    // read it: `feat/martinez-conductivity` adds its reader to the same block,
-    // and the released binary is the merged tree. On a hygiene-only build the
-    // key is therefore accepted without comment -- the one deliberate
-    // false-negative in this list, recorded here rather than left to be
-    // rediscovered.
+    // Every key loadFromYAML reads from root["thermophysical"]. The list is
+    // kept by hand and must change with the reads in that block.
     static const char* const kRead[] = {
         "H_override",          // ASCII sort: uppercase sorts before lowercase
         "albedo_hapke_w",
@@ -224,20 +239,17 @@ void warnUnreadThermophysicalKeys(const YAML::Node& thermo) {
     std::cerr << line.str() << std::endl;
 }
 
-// Same contract as warnUnreadThermophysicalKeys, for `generic_body:` and its
-// four subsections. Until 2026-09-24 two keys here --
-// spin.prime_meridian_deg and orbit.epoch -- were parsed and then dropped, and
-// a DAMIT rotational phase had to be imposed by rotating the mesh. They are
-// wired now; this warner exists so the next dead key, or a typo such as
-// `pole_ra` for `pole_ra_deg`, is named instead of silently doing nothing.
-//
-// INVARIANT: every getWithDefault(...) in the root["generic_body"] branch, and
-// every subsection it opens, must appear in kRead below. The reads are
-// individual statements, so the list is maintained by hand and this comment
-// is the contract.
-//
-// ACCEPTED-BUT-INERT keys are provenance the HORIZONS body-config writer puts
-// in the file for a human reader: they are echoed as a NOTE, not scolded.
+/**
+ * @brief Warn about keys under generic_body: and its shape, orbit, spin and
+ *        surface subsections that the parser does not read.
+ *
+ * The read lists are kept by hand and must change with the reads in the
+ * root["generic_body"] branch of loadFromYAML. Keys used only outside the
+ * engine (spk_file, read by the GUI, and the albedo provenance keys of the
+ * body-config writer) are listed as a note, not as a warning.
+ *
+ * @param gb  The generic_body: node
+ */
 void warnUnreadGenericBodyKeys(const YAML::Node& gb) {
     if (!gb || !gb.IsMap()) return;
     struct Section { const char* name; std::vector<const char*> read; std::vector<const char*> inert; };
@@ -296,23 +308,16 @@ void warnUnreadGenericBodyKeys(const YAML::Node& gb) {
     std::cerr << line.str() << std::endl;
 }
 
-// Same contract as warnUnreadThermophysicalKeys, for `flux_cubes:`. The unread-config-key defect
-// is the trap where a block's keys are read by nothing and the run prints one
-// warning rather than honoring them; the flux-cube block is top-level to stay
-// out of that machinery, and this warner is the second guard.
-//
-// INVARIANT: every key the `root["flux_cubes"]` branch consumes must appear
-// here. The reads are individual statements, so the list cannot be derived --
-// it is maintained by hand and this comment is the contract.
-//
-// The geometry keys (spacing_m, radius_m, height_factor, height_m, edge_factor,
-// edge_m, center_lat_deg, center_lon_deg, n_rays, sampler, seed, truncate_rel)
-// are deliberately NOT read here: they are inputs to ptm_flux_cube_geom and are
-// baked into the cache. The engine reads them back OUT of the cache header and
-// refuses on a mismatch, so honoring a YAML copy would create two sources of
-// truth for one number. They are listed as ACCEPTED-BUT-INERT below so a config
-// that carries them (for provenance, which is reasonable) is not scolded, while
-// a genuine typo still is.
+/**
+ * @brief Warn about keys under flux_cubes: that the parser does not read.
+ *
+ * The read list is kept by hand and must change with the reads in the
+ * root["flux_cubes"] branch. The cube geometry keys are inputs to
+ * ptm_flux_cube_geom and are stored in the cache header, which the engine
+ * reads instead. They are listed as a note, not as a warning.
+ *
+ * @param fc  The flux_cubes: node
+ */
 void warnUnreadFluxCubeKeys(const YAML::Node& fc) {
     if (!fc || !fc.IsMap()) return;
 
@@ -326,7 +331,7 @@ void warnUnreadFluxCubeKeys(const YAML::Node& fc) {
         "write_csv",
         "write_csv_max_cubes",
     };
-    // Accepted, echoed, and deliberately inert: these live in the cache header.
+    // Accepted and listed, not read: these values come from the cache header
     static const char* const kInertGeometry[] = {
         "center_lat_deg", "center_lon_deg", "edge_factor", "edge_m",
         "height_factor", "height_m", "n_rays", "radius_m", "sampler",
@@ -367,11 +372,14 @@ void warnUnreadFluxCubeKeys(const YAML::Node& fc) {
     std::cerr << line.str() << std::endl;
 }
 
-// Same contract as warnUnreadFluxCubeKeys, for `shadow_depth:`. Every key the
-// `root["shadow_depth"]` branch consumes must appear here; the reads are
-// individual statements, so the list cannot be derived and this comment is the
-// contract. A typo in this block would otherwise be a silently ignored setting
-// on a product whose whole cost is set by these numbers.
+/**
+ * @brief Warn about keys under shadow_depth: that the parser does not read.
+ *
+ * The read list is kept by hand and must change with the reads in the
+ * root["shadow_depth"] branch.
+ *
+ * @param sd  The shadow_depth: node
+ */
 void warnUnreadShadowDepthKeys(const YAML::Node& sd) {
     if (!sd || !sd.IsMap()) return;
     static const char* const kRead[] = {
@@ -402,42 +410,29 @@ void warnUnreadShadowDepthKeys(const YAML::Node& sd) {
     std::cerr << line.str() << std::endl;
 }
 
-// ---------------- Shape guard for the keys read as YAML SEQUENCES -------------
-// yaml-cpp iterates a SCALAR node as an EMPTY range: `for (const auto& item :
-// node)` over `map_depths_m: 0.05` clears the destination vector and then never
-// fills it. Measured on the shipped depth-map binary (2026-09-06) the run
-// COMPLETED, exited 0, wrote no subsurface maps and said nothing at all; the
-// quoted form `map_depths_m: "0.05, 0.25"` is the same scalar and the same
-// silence. That is a forgotten pair of brackets producing a surface-only run
-// nobody is told about, so it is refused here instead -- a fatal config error
-// (ptm_thermal_sim.cpp), not a warning, because a warning on a run that
-// otherwise succeeds is what the operator will not see.
-//
-// A NULL node -- `map_depths_m:` with nothing after it, or an explicit `~` --
-// is deliberately NOT refused. yaml-cpp's operator bool() is IsDefined(), so it
-// arrives here truthy while being neither sequence nor scalar; it is the
-// natural spelling of "none", it leaves the vector empty, and an empty list is
-// exactly how this product is switched off. Same reasoning, and the same
-// treatment, as thermal.state_restore_allow_mismatch.
-//
-// NEVER coerce a scalar into a one-element list. Splitting "0.05, 0.25" would
-// accept on the user's behalf something the run will not do, and wrapping a
-// bare scalar would silently make a two-depth request a one-depth one.
-//
-// ⛔ EVERY key the parser reads with `for (const auto& item : node)` or gates on
-// `.IsSequence()` needs this. Eight do, and all eight are guarded:
-// output.map_depths_m, output.map_depth_stats,
-// thermal/illumination/radiation.gpu_device_ids and
-// generic_body.shape.semi_axes_km (2026-09-06), flux_cubes.cache_files, and
-// flux_cubes.locations (PTM-599). If you add a ninth, guard it in the same
-// breath -- the failure is invisible by construction, so it will not be found
-// by running the thing.
-// `consequence` is what the empty list would have MEANT for this key, and it is
-// a parameter rather than one shared sentence because the two call sites do not
-// share an outcome: an empty depth list is a silent surface-only run, an empty
-// statistic list stops the run a few seconds later with a different message.
-// Writing one of those for both would be the same class of defect this guard
-// exists to remove -- a message that is confidently wrong about what happened.
+/**
+ * @brief Throw if the value of a list-valued key is not a YAML list.
+ *
+ * yaml-cpp iterates a scalar node as an empty range, so a list written without
+ * brackets (map_depths_m: 0.05, or the quoted "0.05, 0.25") would otherwise
+ * parse as an empty list and the run would continue without saying so. A null
+ * node (the key with nothing after it, or ~) is accepted and leaves the list
+ * empty, which is how these keys are switched off. A scalar is never turned
+ * into a one-element list. The offending value is quoted back, cut to 60
+ * characters, with control characters replaced by '?'.
+ *
+ * Every key read by iteration or gated on IsSequence() needs this guard:
+ * output.map_depths_m, output.map_depth_stats, the three gpu_device_ids,
+ * generic_body.shape.semi_axes_km, flux_cubes.cache_files and
+ * flux_cubes.locations. A new list key must call it too.
+ *
+ * @param node         Value node of the key
+ * @param dotted_key   Dotted key name for the message
+ * @param what         What the list holds, for the message
+ * @param consequence  What an empty list would mean for this key, for the message
+ * @param example      A correct YAML example
+ * @throws std::runtime_error if the node is neither a sequence nor null.
+ */
 void requireYamlSequence(const YAML::Node& node,
                          const char* dotted_key,
                          const char* what,
@@ -449,12 +444,9 @@ void requireYamlSequence(const YAML::Node& node,
     os << dotted_key << " must be a YAML LIST of " << what << ", and this "
           "config gives ";
     if (node.IsScalar()) {
-        // Quote the value back, because "it is not a list" without saying WHICH
-        // value sends the reader hunting. Bounded and de-fanged first: this is
-        // file content going to a terminal, and a scalar carrying ESC or a
-        // newline would otherwise write control sequences into the operator's
-        // console (or a log a later reader trusts). Bytes >= 0x80 are left
-        // alone -- a non-ASCII value is a legitimate thing to be told about.
+        // Quote the value back, cut to 60 characters, with control characters
+        // (below 0x20, and 0x7f) replaced so file content cannot write terminal
+        // escape sequences. Bytes >= 0x80 are kept, so non-ASCII text shows.
         std::string got = node.Scalar();
         if (got.size() > 60) got = got.substr(0, 57) + "...";
         for (char& c : got) {
@@ -475,17 +467,12 @@ void requireYamlSequence(const YAML::Node& node,
     throw std::runtime_error(os.str());
 }
 
-// The consequence sentence shared by the three `gpu_device_ids` keys, which is
-// the same on all three and is the reason this key class is a SAFETY matter and
-// not a tidiness one.
-//
-// Semantics, from config_parser.h:173-179: `gpu_device_ids` overrides
-// `gpu_devices` ONLY while it is non-empty; empty means "no explicit pin", and
-// the run then follows `gpu_devices` -- 1 (the default) = the first enumerated
-// GPU, 0 / "auto" = EVERY enumerated GPU. So a scalar written to pin one device
-// does not pin a different device; it drops the pin entirely, and next to
-// `gpu_devices: 0` that silently turns "use this one card" into "use all of
-// them". On this machine that is the load pattern that hard-wedges the W6800X.
+// Consequence text for the three gpu_device_ids keys. gpu_device_ids overrides
+// gpu_devices only when it is non-empty. An empty list means no explicit
+// selection, and the run follows gpu_devices (1, the default, is the first
+// enumerated GPU, 0 is every enumerated GPU). A scalar meant to select one
+// device would therefore select every GPU next to gpu_devices: 0, a load that
+// can hang some GPU drivers.
 const char* const kDeviceIdsConsequence =
     "the device list would be EMPTY, and an empty list is not 'no devices' -- "
     "it means NO EXPLICIT PIN, so the run falls back to `gpu_devices` (1 = the "
@@ -495,35 +482,24 @@ const char* const kDeviceIdsConsequence =
 
 } // namespace
 
-// ---------------------------------------------------------------------------
-// apply the config's `engine_env:` block to the process environment.
-//
-// Static-initialization audit (2026-08-04, before writing this): every
-// std::getenv() call under src/cpp/ (105 of them) sits inside a function body.
-// The only cached read is a function-local static,
-// gpu/thermal_opencl.cpp:114 `static const bool log_sub = ...`, which is
-// latched on FIRST CALL inside the GPU dispatch loop, not at load time. There
-// is no namespace-scope object whose constructor reads the environment, so no
-// variable is consumed before main(). Applying here -- ahead of loadFromYAML,
-// which itself reads PTM_DATA_ROOT -- is therefore early enough for all of
-// them. If that audit ever stops holding, the correct response is to move the
-// call earlier, not to widen a tolerance.
-// ---------------------------------------------------------------------------
+// The engine calls applyEngineEnv before loadFromYAML (which reads
+// PTM_DATA_ROOT). That is early enough only while no environment variable is
+// read during static initialization. A variable read before main() would need
+// the call moved earlier.
 int ConfigParser::applyEngineEnv(const std::string& filename) {
     YAML::Node root;
     try {
         root = YAML::LoadFile(filename);
     } catch (const std::exception& e) {
-        // Do not fail here: loadFromYAML reports the parse error a moment
-        // later with its own message. But do not stay silent either -- a
-        // config we cannot read is a config whose engine_env we did not apply.
+        // Not fatal here: loadFromYAML reports the parse error. The warning
+        // states that no engine_env variable was applied.
         std::cerr << "[engine_env] WARNING: cannot read '" << filename
                   << "' (" << e.what() << "); NO engine_env variables applied."
                   << std::endl;
         return 0;
     }
 
-    if (!root["engine_env"]) return 0;   // no block: nothing declared, nothing to say
+    if (!root["engine_env"]) return 0;   // no engine_env block
     const YAML::Node& block = root["engine_env"];
     if (!block.IsMap()) {
         std::cerr << "[engine_env] WARNING: 'engine_env' in " << filename
@@ -555,9 +531,8 @@ int ConfigParser::applyEngineEnv(const std::string& filename) {
 
         const char* prior = std::getenv(key.c_str());
         if (prior != nullptr && val != prior) {
-            // The process environment wins. Say so loudly: this is exactly the
-            // situation where a run silently gets an environment its config
-            // does not describe.
+            // The process environment takes precedence over the configuration,
+            // and the conflict is reported
             std::cerr << "[engine_env]   CONFLICT: " << key << " = '" << prior
                       << "' in the process environment overrides the config's '"
                       << val << "'. The PROCESS value is used." << std::endl;
@@ -584,9 +559,13 @@ int ConfigParser::applyEngineEnv(const std::string& filename) {
 
 
 namespace {
-// Keys the parser reads by direct subscript rather than through
-// getWithDefault (sequences, sub-maps, presence tests). Listed per section;
-// see the reads in loadFromYAML below.
+/**
+ * @brief True for a (section, key) that loadFromYAML reads by subscript, not
+ *        through getWithDefault (lists, sub-maps, presence tests).
+ *
+ * Such keys are not recorded by noteRead, so the unread-key report needs this
+ * list. It must change with those reads.
+ */
 bool readDirectly(const std::string& section, const std::string& key) {
     static const std::set<std::pair<std::string, std::string>> k = {
         {"thermal", "eq_extrapolation"}, {"thermal", "gpu_device_ids"},
@@ -599,6 +578,14 @@ bool readDirectly(const std::string& section, const std::string& key) {
     return k.count({section, key}) > 0;
 }
 
+/**
+ * @brief Append the dotted names of keys in map that were not read, recursing into read sub-maps.
+ *
+ * @param map      YAML map to scan
+ * @param section  Top-level section name
+ * @param path     Dotted path of map
+ * @param out      Receives the unread dotted names
+ */
 void collectUnread(const YAML::Node& map, const std::string& section,
                    const std::string& path, std::vector<std::string>& out) {
     if (!map || !map.IsMap()) return;
@@ -614,9 +601,17 @@ void collectUnread(const YAML::Node& map, const std::string& section,
     }
 }
 
-// Report every key in the file the parser never read. The thermophysical,
-// generic_body, flux_cubes and shadow_depth sections have their own, more
-// specific warners; engine_env is a free-form map of environment variables.
+/**
+ * @brief Warn about every key in the file that the parser did not read.
+ *
+ * Sections other than simulation, mesh, thermal, illumination, radiation,
+ * output, gpu and advanced are reported whole. The thermophysical,
+ * generic_body, flux_cubes and shadow_depth sections have their own warners,
+ * and engine_env holds free-form environment variables, so these are skipped.
+ * Sets the count returned by lastUnknownConfigKeyCount().
+ *
+ * @param root  Root node of the file
+ */
 void warnUnknownConfigKeys(const YAML::Node& root) {
     g_unknown_key_count = 0;
     if (!root || !root.IsMap()) return;
@@ -651,7 +646,7 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
         YAML::Node root = YAML::LoadFile(filename);
         g_read_keys.clear();
 
-        // Parse Time section
+        // simulation: start time, duration, output steps, body
         if (root["simulation"]) {
             const auto& sim = root["simulation"];
             config.time.start_time = getWithDefault(sim, "start_time", config.time.start_time);
@@ -662,7 +657,7 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             config.time.spice_coverage_strict = getWithDefault(sim, "spice_coverage_strict", config.time.spice_coverage_strict);
         }
         
-        // Parse Mesh section
+        // mesh: icosphere resolution or imported mesh, occluder, scale, topography
         if (root["mesh"]) {
             const auto& mesh = root["mesh"];
             config.mesh.resolution = getWithDefault(mesh, "resolution", config.mesh.resolution);
@@ -676,15 +671,15 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             config.mesh.longitude_override = getWithDefault(mesh, "longitude_override", config.mesh.longitude_override);
         }
         
-        // Parse Thermal section
+        // thermal: column grid, spin-up, GPU dispatch, property maps, state files,
+        // seeds, lateral conduction, ice stability
         if (root["thermal"]) {
             const auto& thermal = root["thermal"];
             config.thermal.run_thermal_mesh = getWithDefault(thermal, "run_thermal_mesh", config.thermal.run_thermal_mesh);
             config.thermal.threads = getWithDefault(thermal, "threads", config.thermal.threads);
-            // Depth-grid resolution. m = layers per upper skin depth; n = layer
-            // growth factor; b = skin depths to bottom layer. These were
-            // previously read only from --thermal-{m,n,b} CLI flags, with the
-            // YAML keys silently ignored — fixed here.
+            // Depth grid: thermal_m layers in the upper skin depth, thermal_n
+            // the layer growth factor, thermal_b skin depths to the bottom
+            // (also set by --thermal-m, --thermal-n, --thermal-b)
             config.thermal.grid_m = getWithDefault(thermal, "thermal_m", config.thermal.grid_m);
             config.thermal.grid_n = getWithDefault(thermal, "thermal_n", config.thermal.grid_n);
             config.thermal.grid_b = getWithDefault(thermal, "thermal_b", config.thermal.grid_b);
@@ -702,8 +697,8 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                     getWithDefault(ex, "order_p", config.thermal.eq_extrapolation.order_p);
                 config.thermal.eq_extrapolation.tol_K =
                     getWithDefault(ex, "tol_K",   config.thermal.eq_extrapolation.tol_K);
-                // safety and r_cap were retired as user knobs; their values are
-                // now internal constants. Warn rather than ignore silently.
+                // safety and r_cap are internal constants, not keys. A value in
+                // the file is reported as ignored.
                 for (const char* k : {"safety", "r_cap"}) {
                     if (ex[k]) {
                         std::cerr << "Warning: thermal.eq_extrapolation." << k
@@ -728,7 +723,7 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                     config.thermal.gpu_device_ids.push_back(v.as<int>());
                 }
             }
-            // gpu_batch_size is a size_t in config but YAML deserializes as int — accept both.
+            // Read as a signed integer and cast to size_t (a negative value wraps)
             if (thermal["gpu_batch_size"]) {
                 config.thermal.gpu_batch_size =
                     static_cast<size_t>(thermal["gpu_batch_size"].as<long long>());
@@ -757,11 +752,6 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             // same thing; anything that is neither is a REFUSAL, not a silent
             // empty list, because an ignored safety opt-out reads exactly like
             // an honored one.
-            // Read WITHOUT a `const auto& alias = thermal["..."]` binding.
-            // src/python/ptm/engine_config.py's extractor treats that exact
-            // shape as a SECTION declaration and drops the key from the parity
-            // table -- silently, still reporting "engine_defaults.py is
-            // current".
             if (thermal["state_restore_allow_mismatch"]) {
                 config.thermal.state_restore_allow_mismatch.clear();
                 if (thermal["state_restore_allow_mismatch"].IsSequence()) {
@@ -771,12 +761,9 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                     config.thermal.state_restore_allow_mismatch.push_back(
                         thermal["state_restore_allow_mismatch"].as<std::string>());
                 } else if (thermal["state_restore_allow_mismatch"].IsNull()) {
-                    // `state_restore_allow_mismatch:` with nothing after it, or
-                    // an explicit `~`/`null`. yaml-cpp's operator bool() is
-                    // IsDefined(), so a Null node reaches here TRUTHY while
-                    // being neither a sequence nor a scalar. It is the most
-                    // natural spelling of "no opt-outs" and must mean the
-                    // default, not a fatal parse error.
+                    // The key with nothing after it, or ~ or null: no opt-outs.
+                    // yaml-cpp's operator bool() is IsDefined(), so a null node
+                    // reaches this branch.
                 } else {
                     throw std::runtime_error(
                         "thermal.state_restore_allow_mismatch must be a list of "
@@ -787,12 +774,7 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             }
             config.thermal.checkpoint_lookahead_steps = getWithDefault(thermal, "checkpoint_lookahead_steps", config.thermal.checkpoint_lookahead_steps);
             config.thermal.checkpoint_every_output_steps = getWithDefault(thermal, "checkpoint_every_output_steps", config.thermal.checkpoint_every_output_steps);
-            // Batch-completion checkpointing (plan 1D'). Read with the repeated
-            // subscript, NOT as `const auto& x = thermal["batch_checkpoint"]`:
-            // an aliased read matches ptm.engine_config's section-declaration
-            // pattern, is classified as a section, is dropped from the parity
-            // table, and the tool still reports "engine_defaults.py is current"
-            // (still open).
+            // Checkpoints written as thermal batches complete
             config.thermal.batch_checkpoint         = getWithDefault(thermal, "batch_checkpoint",         config.thermal.batch_checkpoint);
             config.thermal.batch_checkpoint_dir     = getWithDefault(thermal, "batch_checkpoint_dir",     config.thermal.batch_checkpoint_dir);
             config.thermal.batch_checkpoint_max_gib = getWithDefault(thermal, "batch_checkpoint_max_gib", config.thermal.batch_checkpoint_max_gib);
@@ -845,7 +827,8 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                     getWithDefault(is_node, "grain_density_kgm3", config.thermal.ice_stability.grain_density_kgm3);
                 config.thermal.ice_stability.flux_threshold_kgm2s =
                     getWithDefault(is_node, "flux_threshold_kgm2s", config.thermal.ice_stability.flux_threshold_kgm2s);
-                // Set in the file (not defaulted): the legacy product is also written.
+                // True when the key is in the file. The flux-criterion product
+                // (ice_depth_flux.bin) is then written as well.
                 config.thermal.ice_stability.flux_threshold_set =
                     is_node["flux_threshold_kgm2s"].IsDefined();
                 config.thermal.ice_stability.grain_hop_length_um =
@@ -859,7 +842,7 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             }
         }
         
-        // Parse Illumination section
+        // illumination: primary reflection, albedo maps, GPU dispatch, solar disk, occultations
         if (root["illumination"]) {
             const auto& n = root["illumination"];
             config.illumination.include_primary_reflection =
@@ -916,7 +899,7 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                 "resolve_occultations", config.illumination.resolve_occultations);
         }
         
-        // Parse Output section
+        // output: directory and formats, locations, raw statistics, depth maps
         if (root["output"]) {
             const auto& output = root["output"];
             config.output.directory = getWithDefault(output, "directory", config.output.directory);
@@ -931,26 +914,10 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             config.output.depths_file = getWithDefault(output, "depths_file", config.output.depths_file);
             config.output.skip_time_series = getWithDefault(output, "skip_time_series", config.output.skip_time_series);
             config.output.write_raw_stats = getWithDefault(output, "write_raw_stats", config.output.write_raw_stats);
-            // Subsurface depth-map product. Two sequences, so they are read
-            // with direct node access rather than getWithDefault.
-            //
-            // NOTE, kept because the history explains the shape: binding a key
-            // as `const auto& d = output["key"];` used to make
-            // src/python/ptm/engine_config.py classify it as a SECTION
-            // declaration and drop it from the parity table -- while still
-            // reporting "engine_defaults.py is current". That false green cost
-            // a review cycle on 2026-09-05. The extractor now classifies an
-            // alias by USE (a section is a node it goes on to read keys out
-            // of), so that form is read correctly and its regression arm is
-            // test_config_parity.test_an_aliased_key_is_not_read_as_a_section.
-            // Writing the subscript out at every use is still the clearer
-            // style, and it is what the two reads below do.
-            //
-            // Both are shape-guarded by requireYamlSequence: a scalar here is
-            // a silent no-op on `map_depths_m` (complete run, exit 0, no maps)
-            // and a MISDIAGNOSIS on `map_depth_stats` (the plan reported
-            // "output.map_depth_stats is empty" for a file that named a
-            // statistic). See the helper for the measurements.
+            // Subsurface depth maps: two lists, read by subscript and checked
+            // by requireYamlSequence. A scalar map_depths_m would otherwise turn
+            // the maps off without a message, and a scalar map_depth_stats would
+            // be reported later as an empty list.
             if (output["map_depths_m"]) {
                 requireYamlSequence(output["map_depths_m"], "output.map_depths_m",
                                     "depths in meters below the surface",
@@ -982,21 +949,13 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             config.output.skip_mesh = getWithDefault(output, "skip_mesh", config.output.skip_mesh);
         }
 
-        // Parse Flux Cubes section (TOP LEVEL -- see FluxCubeParams and the unread-key report)
+        // flux_cubes: top-level section (see FluxCubeParams)
         if (root["flux_cubes"]) {
             const auto& fc = root["flux_cubes"];
             config.flux_cubes.enabled = getWithDefault(fc, "enabled", config.flux_cubes.enabled);
             config.flux_cubes.cache_file = getWithDefault(fc, "cache_file", config.flux_cubes.cache_file);
-            // MULTI-HEIGHT cache list. A cache carries ONE height (FcgHeader's
-            // height_m is a scalar and part of the cache key), so three heights
-            // is three caches consumed by one run.
-            //
-            // ⛔ Guarded, because this is the SEVENTH key in this parser read as
-            // a sequence and the failure is invisible by construction: yaml-cpp
-            // iterates a scalar as an EMPTY range, so `cache_files: layout.fcg`
-            // would leave the list empty and the run would produce no cubes,
-            // print nothing, and exit 0. Same guard, same reasons, as
-            // output.map_depths_m.
+            // One cache per cube height (the height is part of the cache key).
+            // A list, so checked by requireYamlSequence. Empty entries are skipped.
             if (fc["cache_files"]) {
                 requireYamlSequence(fc["cache_files"], "flux_cubes.cache_files",
                                     "geometry cache paths, one per cube height",
@@ -1011,9 +970,7 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                     if (!path.empty()) config.flux_cubes.cache_files.push_back(path);
                 }
             }
-            // Both spellings set is an ambiguity, not a merge. Which one wins is
-            // not a question a config file should be allowed to leave open, and
-            // silently preferring one would make the other look honored.
+            // cache_file and cache_files together are an error, since only one can be used
             if (!config.flux_cubes.cache_files.empty() &&
                 !config.flux_cubes.cache_file.empty()) {
                 throw std::runtime_error(
@@ -1027,29 +984,11 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             config.flux_cubes.write_csv = getWithDefault(fc, "write_csv", config.flux_cubes.write_csv);
             config.flux_cubes.write_csv_max_cubes = getWithDefault(fc, "write_csv_max_cubes", config.flux_cubes.write_csv_max_cubes);
             config.flux_cubes.shadow_probe_rays = getWithDefault(fc, "shadow_probe_rays", config.flux_cubes.shadow_probe_rays);
-            // `locations` is a SEQUENCE OF MAPS -- the only one in this parser.
-            // Its per-entry fields are read with direct node access rather than
-            // getWithDefault, deliberately: getWithDefault's first argument is
-            // how the engine-config extractor identifies which YAML SECTION a
-            // key belongs to, and a loop variable is not a section. Writing
-            // `getWithDefault(entry, "name", ...)` made the extractor emit a
-            // phantom key under an unresolvable node and fail the parity test.
-            //
-            // Reading them directly is also the CORRECT surface: there is no
-            // dotted key `flux_cubes.locations.name` for a user to write -- the
-            // name lives inside a list element -- so publishing one in the
-            // engine-config table would tell the GUI writer and the dead-key
-            // audit that a key exists which does not. The table documents
-            // `flux_cubes.locations` itself; the per-entry schema is in
-            // docs/flux-cubes.md section 12.
-            //
-            // Semantics are unchanged: getWithDefault is `node[key] ? as<T>() :
-            // default`, which is exactly what each line below does.
-            //
-            // Guarded like cache_files (PTM-599): a scalar, or a single mapping
-            // written without the `- ` marker, used to fail the IsSequence()
-            // test below and be dropped without a word, so the run checked no
-            // name and no position.
+            // A list of maps (fields in docs/flux-cubes.md section 12). Entry
+            // fields are read by subscript, not getWithDefault, because the
+            // parity extractor takes getWithDefault's first argument as a
+            // section and an entry is not one. A scalar or a single map without
+            // the "- " marker is an error (requireYamlSequence).
             if (fc["locations"]) {
                 requireYamlSequence(fc["locations"], "flux_cubes.locations",
                                     "named locations (maps with name, lat_deg, lon_deg)",
@@ -1086,8 +1025,7 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             warnUnreadFluxCubeKeys(fc);
         }
 
-        // Parse the shadow-depth section. Same top-level placement, same
-        // Unread-config-key reasoning, as flux_cubes.
+        // shadow_depth: top-level section, with its own unread-key warner
         if (root["shadow_depth"]) {
             const auto& sd = root["shadow_depth"];
             config.shadow_depth.enabled = getWithDefault(sd, "enabled", config.shadow_depth.enabled);
@@ -1101,7 +1039,8 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             warnUnreadShadowDepthKeys(sd);
         }
 
-        // Parse Radiation section
+        // radiation: exchange selection, coupling iterations, view-factor builders,
+        // beaming, band separation, GPU dispatch
         if (root["radiation"]) {
             const auto& rad = root["radiation"];
             config.radiation.enabled = getWithDefault(rad, "enabled", config.radiation.enabled);
@@ -1133,23 +1072,21 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             config.radiation.max_neighbors = getWithDefault(rad, "max_neighbors", config.radiation.max_neighbors);
             config.radiation.min_neighbors = getWithDefault(rad, "min_neighbors", config.radiation.min_neighbors);
             config.radiation.use_cluster_cull = getWithDefault(rad, "use_cluster_cull", config.radiation.use_cluster_cull);
-            // Near-field (M2) symmetric double-area quadrature order; sparse
-            // in-engine builder only. Range-checked in ptm_thermal_sim.cpp.
+            // Order of the symmetric near-field quadrature of the in-engine sparse
+            // builder. The engine stops on a value outside [1, 8].
             config.radiation.nearfield_quadrature_order = getWithDefault(rad, "nearfield_quadrature_order", config.radiation.nearfield_quadrature_order);
-            // Near/far switch, both in-engine builders. Range-checked in
-            // ptm_thermal_sim.cpp (negative is FATAL).
+            // Near-field distance factor of the in-engine builders. The engine
+            // stops on a negative value.
             config.radiation.nearfield_window_factor = getWithDefault(rad, "nearfield_window_factor", config.radiation.nearfield_window_factor);
             config.radiation.use_monte_carlo_vf = getWithDefault(rad, "use_monte_carlo_vf", config.radiation.use_monte_carlo_vf);
             config.radiation.mc_rays_per_face = getWithDefault(rad, "mc_rays_per_face", config.radiation.mc_rays_per_face);
-            // Anisotropic roughness-beamed emission (Smith 1967). The switch is
-            // radiation.beaming; radiation.rms_slope_deg is the knob it needs.
+            // Roughness-beamed thermal emission (Smith, 1967): beaming switches it
+            // on, rms_slope_deg [deg] sets the slope distribution
             config.radiation.beaming = getWithDefault(rad, "beaming", config.radiation.beaming);
             config.radiation.rms_slope_deg = getWithDefault(rad, "rms_slope_deg", config.radiation.rms_slope_deg);
             config.radiation.beam_vf_threshold = getWithDefault(rad, "beam_vf_threshold", config.radiation.beam_vf_threshold);
-            // LEGACY BRIDGE. Before 2026-08-25 the only switch was
-            // "rms_slope_deg > 0". A config written then has no beaming key, and
-            // silently demoting it to Lambertian would change that run's physics
-            // with nothing said. Honor the old switch, and say so.
+            // Without a beaming key, rms_slope_deg > 0 also switches beaming on,
+            // with a note, so older configurations keep their behavior
             if (!rad["beaming"] && config.radiation.rms_slope_deg > 0.0) {
                 config.radiation.beaming = true;
                 std::cerr << "[config] NOTE: radiation.rms_slope_deg = "
@@ -1158,16 +1095,15 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                              "ON for this run. Add 'beaming: true' to the config to state the "
                              "intent explicitly." << std::endl;
             }
-            // Radiance-weighted VF pruning epsilon [W/m^2] (assembly-time; 0 = off).
-            // Distinct from visibility_threshold. The runners propagate it to the
-            // assembler via PTM_RADIANCE_PRUNE_EPS; the sim only logs it.
+            // Radiance-weighted view-factor pruning threshold [W m^-2], 0 = off.
+            // Applied by the offline assembler (through PTM_RADIANCE_PRUNE_EPS),
+            // not by the engine, which only logs it.
             config.radiation.radiance_prune_eps = getWithDefault(rad, "radiance_prune_eps", config.radiation.radiance_prune_eps);
-            // Band-separated (visible + thermal-IR) radiosity (D1). Default ON
-            // since the D2 flip (config_parser.h: band_separated = true); set
-            // false to recover the gray solve. See two-band-radiosity-derivation.tex.
+            // Separate visible and thermal-IR radiosity bands, default true. false
+            // gives the single gray solve (docs/radiation-exchange.md, section 3).
             config.radiation.band_separated = getWithDefault(rad, "band_separated", config.radiation.band_separated);
 
-            // Multi-GPU radiosity dispatch (mirrors thermal pool YAML keys).
+            // GPU devices for the radiosity solves, the same keys as in the thermal section
             config.radiation.gpu_devices = getWithDefault(rad, "gpu_devices", config.radiation.gpu_devices);
             if (rad["gpu_device_ids"]) {
                 requireYamlSequence(rad["gpu_device_ids"],
@@ -1180,9 +1116,9 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                     config.radiation.gpu_device_ids.push_back(v.as<int>());
                 }
             }
-            // Timesteps per pool dispatch: a positive integer, or 0 / `auto` for the
-            // host-RAM-sized default (radiation::planPoolBatchSize). A negative
-            // value is not silently auto: it warns.
+            // Timesteps per GPU dispatch: a positive integer, or 0 or auto for a
+            // size set by host memory (radiation::planPoolBatchSize). A negative
+            // value is replaced by auto, with a warning.
             if (rad["gpu_batch_size"] && rad["gpu_batch_size"].IsScalar()
                     && rad["gpu_batch_size"].Scalar() == "auto") {
                 noteRead(rad, "gpu_batch_size");
@@ -1198,9 +1134,8 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             }
             config.radiation.gpu_inter_batch_pause_ms = getWithDefault(rad, "gpu_inter_batch_pause_ms", config.radiation.gpu_inter_batch_pause_ms);
 
-            // Resolve relative view_factor_file against the YAML file's directory so
-            // the cache path is cwd-independent (GUI subprocess cwd is not necessarily
-            // the repo root, which was silently breaking the VF cache).
+            // A relative view_factor_file is taken relative to the YAML file's
+            // directory, so the cache path does not depend on the working directory
             if (!config.radiation.view_factor_file.empty()) {
                 std::filesystem::path vf_path(config.radiation.view_factor_file);
                 if (vf_path.is_relative()) {
@@ -1215,11 +1150,10 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             }
         }
 
-        // Parse Generic Body section
+        // generic_body: name, ephemeris, shape, orbit, spin and surface of a
+        // body without built-in properties
         if (root["generic_body"]) {
             const auto& gb = root["generic_body"];
-            // name every key under generic_body that nothing
-            // reads, BEFORE reading the ones that are.
             warnUnreadGenericBodyKeys(gb);
             config.generic_body.name = getWithDefault(gb, "name", config.generic_body.name);
             config.generic_body.config_file = getWithDefault(gb, "config_file", config.generic_body.config_file);
@@ -1235,11 +1169,8 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                 config.generic_body.mesh_file = getWithDefault(shape, "mesh_file", config.generic_body.mesh_file);
                 config.generic_body.mesh_scale = getWithDefault(shape, "mesh_scale", config.generic_body.mesh_scale);
                 if (shape["semi_axes_km"]) {
-                    // TWO silent skips lived in the old `&&` chain, and the
-                    // second is the nastier one: a list of the RIGHT type and
-                    // the WRONG length (two axes, or four) also fell through,
-                    // leaving the body at its default triaxial shape with the
-                    // config plainly asking for another. Both are refused now.
+                    // A scalar, or a list that does not hold three values, is an
+                    // error rather than leaving the default shape in place
                     requireYamlSequence(shape["semi_axes_km"],
                                         "generic_body.shape.semi_axes_km",
                                         "three semi-axes a, b, c in kilometers",
@@ -1284,9 +1215,9 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                 config.generic_body.pole_ra_deg = getWithDefault(spin, "pole_ra_deg", config.generic_body.pole_ra_deg);
                 config.generic_body.pole_dec_deg = getWithDefault(spin, "pole_dec_deg", config.generic_body.pole_dec_deg);
                 config.generic_body.prime_meridian_deg = getWithDefault(spin, "prime_meridian_deg", config.generic_body.prime_meridian_deg);
-                // Presence, not value: 0.0 is both the default and a legal
-                // angle, so the generic_body.config_file merge needs to know
-                // whether THIS file set it.
+                // Presence, not value: 0.0 is both the default and a valid
+                // angle, and the generic_body.config_file merge needs to know
+                // whether this file set it
                 if (spin["prime_meridian_deg"]) config.generic_body.prime_meridian_set = true;
                 config.generic_body.spin_epoch = getWithDefault(spin, "epoch", config.generic_body.spin_epoch);
             }
@@ -1307,11 +1238,10 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             }
         }
 
-        // Parse Thermophysical section (GUI-written overrides)
+        // thermophysical: albedo flag, constant thermal inertia, property
+        // overrides, albedo law, conductivity law
         if (root["thermophysical"]) {
             const auto& thermo = root["thermophysical"];
-            // say which of these keys are decorative BEFORE reading the
-            // ones that are not. One line, whatever the count.
             warnUnreadThermophysicalKeys(thermo);
             bool use_default_albedo = getWithDefault(thermo, "use_default_albedo", true);
             config.thermophysical_albedo_explicit = !use_default_albedo;
@@ -1319,9 +1249,9 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             config.thermophysical.constant_thermal_inertia = getWithDefault(
                 thermo, "constant_thermal_inertia",
                 config.thermophysical.constant_thermal_inertia);
-            // Optional scalar property overrides (sensitivity sweeps). Distinct
-            // keys (suffixed _override) so existing configs that carry ignored
-            // GUI scalars are unaffected; sentinel <0 leaves the body default.
+            // Scalar overrides of the body's properties. A negative value (the
+            // default -1) leaves the body value. The _override suffix keeps them
+            // apart from the unread property keys some configurations carry.
             config.thermophysical.albedo_override = getWithDefault(
                 thermo, "albedo_override", config.thermophysical.albedo_override);
             config.thermophysical.emissivity_override = getWithDefault(
@@ -1333,10 +1263,8 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             config.thermophysical.H_override = getWithDefault(
                 thermo, "H_override", config.thermophysical.H_override);
 
-            // Directional-hemispheric (Hapke) albedo gate. Two equivalent opt-in
-            // spellings: the previously-dead `incidence_angle_albedo` bool, or
-            // `albedo_model: hapke`. Default OFF -> the Hayne-polynomial/constant
-            // path is untouched and baseline runs stay byte-identical.
+            // Directional-hemispheric (Hapke) albedo, off by default. Switched on
+            // by incidence_angle_albedo: true or albedo_model: hapke (case-insensitive).
             bool inc_alb = getWithDefault(thermo, "incidence_angle_albedo", false);
             std::string albedo_model =
                 getWithDefault<std::string>(thermo, "albedo_model", std::string{});
@@ -1345,27 +1273,10 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             config.thermophysical.albedo_hapke_w = getWithDefault(
                 thermo, "albedo_hapke_w", config.thermophysical.albedo_hapke_w);
 
-            // Regolith conductivity law. Default "hayne2017" = the historical
-            // path (byte-identical). An unrecognized value must be FATAL.
-            //
-            // Deliberately NOT a `throw`, and the reason CHANGED during this
-            // release -- read both halves before touching it.
-            //
-            // When this was written, ptm_thermal_sim.cpp caught every
-            // loadFromYAML exception, printed "Warning: Failed to load config
-            // file ... Continuing with default configuration", and ran the
-            // WHOLE simulation on built-in defaults with exit code 0.
-            // A throw here would have been downgraded to a
-            // warning and the run would have proceeded quietly on Hayne.
-            // Malformed-config handling is FIXED on fix/release-hygiene in this same release, so
-            // that is no longer true: a throw would now be fatal.
-            //
-            // The two-step is kept anyway, deliberately: the parser names the
-            // offending key and the valid values while it still has the file
-            // in hand, and `main` issues one FATAL and one exit code. Folding
-            // it into a throw would replace a specific diagnosis with a generic
-            // "failed to load config file". If you change this to a throw,
-            // check that the message survives.
+            // Conductivity law: hayne2017 (default) or martinez2021. An unknown
+            // value is printed here and stored as written. ptm_thermal_sim stops
+            // on it right after loading, with a message that names the valid
+            // values. A throw here would give only the generic load-failure message.
             {
                 std::string cm = getWithDefault<std::string>(
                     thermo, "conductivity_model",
@@ -1380,16 +1291,15 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             }
         }
 
-        // Parse Advanced section
+        // advanced: verbose output, default visible albedo
         if (root["advanced"]) {
             const auto& adv = root["advanced"];
             config.advanced.verbose = getWithDefault(adv, "verbose", config.advanced.verbose);
             config.advanced.default_visible_albedo = getWithDefault(adv, "default_visible_albedo", config.advanced.default_visible_albedo);
         }
 
-        // Parse GPU safety-policy section (see src/cpp/gpu/gpu_guardrails.h).
-        // The local alias is gpu_sec, not gpu, so it cannot shadow the gpu::
-        // namespace for a future reader of this file.
+        // gpu: memory margins and placement policy for every GPU stage
+        // (gpu/gpu_guardrails.h). Named gpu_sec so it does not shadow namespace gpu.
         if (root["gpu"]) {
             const auto& gpu_sec = root["gpu"];
             config.gpu.min_vram_margin_gib = getWithDefault(gpu_sec, "min_vram_margin_gib", config.gpu.min_vram_margin_gib);
@@ -1399,17 +1309,14 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             config.gpu.hard_min_vram_margin_gib = getWithDefault(gpu_sec, "hard_min_vram_margin_gib", config.gpu.hard_min_vram_margin_gib);
             config.gpu.dispatch_target_s = getWithDefault(gpu_sec, "dispatch_target_s", config.gpu.dispatch_target_s);
             config.gpu.dispatch_target_explicit = static_cast<bool>(gpu_sec["dispatch_target_s"]);
-            // Presence, not value: an explicitly requested margin floor is
-            // enforced on every platform, while the built-in default only
-            // enforces on the wedge-prone one (macOS + AMD).
+            // Presence, not value: a margin written in the file is enforced on
+            // every platform, the default only on macOS with AMD GPUs
             config.gpu.min_vram_margin_explicit =
                 static_cast<bool>(gpu_sec["min_vram_margin_gib"]);
         }
 
-        // ---- Apply the PTM_DATA_ROOT resolution contract to every data-path
-        // key (rules + actionable errors: see the helpers above). Required
-        // inputs are only enforced when their feature is actually in use, so
-        // configs that merely carry a default directory keep working.
+        // Resolve every path-valued key by the data-path rules (resolveDataPath).
+        // A missing input stops the run only when its feature is in use.
         {
             const auto repo_root = findRepoRootForData(filename);
             auto& C = config;
@@ -1429,10 +1336,9 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             C.thermal.heat_flow_mask_file = resolveDataPath(
                 C.thermal.heat_flow_mask_file, repo_root, true,
                 "thermal.heat_flow_mask_file");
-            // Property/albedo map DIRECTORIES: resolve, but never hard-fail on
-            // the directory alone — the runtime falls back to uniform defaults
-            // when maps are absent (existing behavior), except the albedo dir
-            // when the config explicitly turns the albedo map on.
+            // Map directories: the property-map directory is never required (the
+            // engine uses uniform properties without maps). The albedo-map
+            // directory and file are required when use_albedo_map is true.
             C.thermal.property_maps_directory = resolveDataPath(
                 C.thermal.property_maps_directory, repo_root, false,
                 "thermal.property_maps_directory");
@@ -1442,26 +1348,21 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             C.illumination.albedo_map = resolveDataPath(
                 C.illumination.albedo_map, repo_root,
                 C.illumination.use_albedo_map, "illumination.albedo_map");
-            // Caches / outputs (created on demand): resolve only.
+            // A cache created on demand: resolved, not required
             C.illumination.bvh_cache_file = resolveDataPath(
                 C.illumination.bvh_cache_file, repo_root, false,
                 "illumination.bvh_cache_file");
-            // view_factor_file already has config-dir-relative resolution above
-            // (it is created on first run, so no existence requirement).
+            // view_factor_file was resolved against the YAML directory above.
+            // It is written on the first run, so it is not required.
             C.output.locations_file = resolveDataPath(
                 C.output.locations_file, repo_root, true, "output.locations_file");
             C.output.depths_file = resolveDataPath(
                 C.output.depths_file, repo_root, true, "output.depths_file");
-            // Generic-body shape mesh: resolve without an existence requirement
-            // (the Horizons pipeline can populate it after config load).
+            // Not required: the Horizons pipeline can write the mesh after loading
             C.generic_body.mesh_file = resolveDataPath(
                 C.generic_body.mesh_file, repo_root, false, "generic_body.mesh_file");
-            // Generic-body metakernel: same contract as its sibling mesh_file, so
-            // the committed data/horizons_cache body configs resolve from any
-            // working directory and honor PTM_DATA_ROOT. NEVER must_exist here:
-            // the bare-filename form (bennu.tm) is resolved later, against the
-            // SPICE kernel directory, by illumination_model.cpp; a miss at this
-            // stage only means "not a data/-relative path", not "not found".
+            // Not required: a bare file name (bennu.tm) is resolved later against
+            // the SPICE kernel directory (illumination_model.cpp)
             C.generic_body.spice_metakernel = resolveDataPath(
                 C.generic_body.spice_metakernel, repo_root, false,
                 "generic_body.spice_metakernel");
@@ -1482,6 +1383,9 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
 }
 
 bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfig& config) {
+    // Writes the simulation, mesh, thermal, illumination, output and advanced
+    // sections. Many keys are written only when they differ from the default,
+    // so a saved file carries no key the configuration did not need.
     try {
         YAML::Emitter out;
         out << YAML::BeginMap;
@@ -1494,8 +1398,7 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
         out << YAML::Key << "duration_days" << YAML::Value << config.time.duration_days;
         out << YAML::Key << "timesteps" << YAML::Value << config.time.timesteps;
         out << YAML::Key << "body" << YAML::Value << config.time.body;
-        // Emitted only when set, so a save round-trip does not add a key to
-        // every config in the corpus just because a new default exists.
+        // Written only when true
         if (config.time.spice_coverage_strict)
             out << YAML::Key << "spice_coverage_strict" << YAML::Value << config.time.spice_coverage_strict;
         out << YAML::EndMap;
@@ -1528,19 +1431,15 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
         out << YAML::Key << "equilibration_orbits" << YAML::Value << config.thermal.equilibration_orbits;
         out << YAML::Key << "equilibration_steps_per_day" << YAML::Value << config.thermal.equilibration_steps_per_day;
         out << YAML::Key << "equilibration_samples_per_diurnal_cycle" << YAML::Value << config.thermal.equilibration_samples_per_diurnal_cycle;
-        // Only emit when explicitly set — an unset value means "solver legacy
-        // default", and writing -1 into every template would invite confusion
-        // with the real pass count (which is 2, not 1).
+        // Written only when set. The default -1 means one pass.
         if (config.thermal.equilibration_cycles > 0)
             out << YAML::Key << "equilibration_cycles" << YAML::Value << config.thermal.equilibration_cycles;
         out << YAML::Key << "equilibration_target_K" << YAML::Value << config.thermal.equilibration_target_K;
         out << YAML::Key << "equilibration_stop_on_certificate" << YAML::Value << config.thermal.equilibration_stop_on_certificate;
         out << YAML::Key << "spinup_seed" << YAML::Value << config.thermal.spinup_seed;
         out << YAML::Key << "seed_anchor" << YAML::Value << config.thermal.seed_anchor;
-        // ALWAYS written (the indirect-aware spin-up seed default change): an old run's config_used.yaml must
-        // say which seed produced it, and a re-run from it must pin the same one.
+        // The seed keys are always written, so a saved file fixes the seed it ran with
         out << YAML::Key << "seed_indirect" << YAML::Value << config.thermal.seed_indirect;
-        // ALWAYS written: a config_used.yaml must pin the seed window that produced it.
         out << YAML::Key << "seed_window" << YAML::Value << config.thermal.seed_window;
         out << YAML::Key << "seed_seasonal" << YAML::Value << config.thermal.seed_seasonal;
         out << YAML::Key << "seed_seasonal_phases" << YAML::Value << config.thermal.seed_seasonal_phases;
@@ -1550,11 +1449,10 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
             out << YAML::Key << "seed_seasonal_window_days" << YAML::Value << config.thermal.seed_seasonal_window_days;
         out << YAML::Key << "eq_indirect_subcycle" << YAML::Value << config.thermal.eq_indirect_subcycle;
         out << YAML::Key << "gpu_flux_forcing" << YAML::Value << config.thermal.gpu_flux_forcing;
-        // Always written: the default changed (PTM-1058), so a saved config says which column
-        // it asks for. (A run's own record is the gpu_column_precision line of provenance.txt.)
+        // Always written, so a saved file states the GPU column precision
         out << YAML::Key << "gpu_column_precision" << YAML::Value << config.thermal.gpu_column_precision;
         out << YAML::Key << "gpu_rethermal" << YAML::Value << config.thermal.gpu_rethermal;
-        // written only when enabled, so a default run's config_used.yaml is unchanged.
+        // Written only when true
         if (config.thermal.rethermal_all_faces)
             out << YAML::Key << "rethermal_all_faces" << YAML::Value << true;
         if (config.thermal.lateral_conduction) {
@@ -1566,22 +1464,19 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
             if (config.thermal.lateral_zero_coupling)
                 out << YAML::Key << "lateral_zero_coupling" << YAML::Value << true;
         }
-        // PTM-846: written only when non-default, so a default run's config_used.yaml is unchanged.
+        // Written only when not the default "legacy"
         if (config.thermal.column_step != "legacy") {
             out << YAML::Key << "column_step" << YAML::Value << config.thermal.column_step;
             out << YAML::Key << "column_step_passes" << YAML::Value << config.thermal.column_step_passes;
         }
-        // written only when silenced, so a default run's config_used.yaml is unchanged.
+        // Written only when false
         if (!config.thermal.lateral_advisor)
             out << YAML::Key << "lateral_advisor" << YAML::Value << false;
         out << YAML::Key << "seed_anchor_refuse_two_timescale" << YAML::Value << config.thermal.seed_anchor_refuse_two_timescale;
-        // Only round-trip the pre-conditioner when it was explicitly asked for
-        // (-1 = follow spinup_seed). Writing -1 into every template would make
-        // an off-by-default forcing look like a live knob.
+        // Written only when set (the default -1 follows spinup_seed)
         if (config.thermal.analytic_seed_cycles >= 0.0)
             out << YAML::Key << "analytic_seed_cycles" << YAML::Value << config.thermal.analytic_seed_cycles;
-        // Same rule: only round-trip the extrapolation block when it is armed,
-        // so an OFF run's re-serialized config stays free of the knob entirely.
+        // Written only when the method is not "off"
         if (config.thermal.eq_extrapolation.method != "off") {
             out << YAML::Key << "eq_extrapolation" << YAML::Value << YAML::BeginMap;
             out << YAML::Key << "method"  << YAML::Value << config.thermal.eq_extrapolation.method;
@@ -1591,7 +1486,7 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
             out << YAML::EndMap;
         }
         out << YAML::Key << "compute_statistics" << YAML::Value << config.thermal.compute_statistics;
-        // Multi-GPU knobs (only emit when not at defaults — keep templates clean).
+        // GPU dispatch keys, written only when not at their defaults
         if (config.thermal.gpu_devices != 1)
             out << YAML::Key << "gpu_devices" << YAML::Value << config.thermal.gpu_devices;
         if (!config.thermal.gpu_device_ids.empty()) {
@@ -1605,7 +1500,7 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
         if (config.thermal.gpu_inter_batch_pause_ms != 0)
             out << YAML::Key << "gpu_inter_batch_pause_ms" << YAML::Value
                 << config.thermal.gpu_inter_batch_pause_ms;
-        if (!config.thermal.auto_calibrate_gpu)   // default true → emit only when opted out
+        if (!config.thermal.auto_calibrate_gpu)   // default true, written only when false
             out << YAML::Key << "auto_calibrate_gpu" << YAML::Value
                 << config.thermal.auto_calibrate_gpu;
         if (!config.thermal.thermal_inertia_map.empty())
@@ -1658,8 +1553,8 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
             out << YAML::Key << "ice_inventory" << YAML::Value << isp.ice_inventory;
             out << YAML::Key << "ice_weight_fraction" << YAML::Value << isp.ice_weight_fraction;
             out << YAML::Key << "grain_density_kgm3" << YAML::Value << isp.grain_density_kgm3;
-            // Written only when it is in force, so that a saved config does not
-            // turn on the legacy product when it is run again.
+            // Written only when in force, since writing it would turn on the
+            // flux-criterion product when the file is run again
             if (isp.criterion == "flux" || isp.flux_threshold_set)
                 out << YAML::Key << "flux_threshold_kgm2s" << YAML::Value << isp.flux_threshold_kgm2s;
             out << YAML::Key << "grain_hop_length_um" << YAML::Value << config.thermal.ice_stability.grain_hop_length_um;
@@ -1673,17 +1568,17 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
         // Illumination section
         out << YAML::Key << "illumination" << YAML::Value << YAML::BeginMap;
         out << YAML::Key << "include_primary_reflection" << YAML::Value << config.illumination.include_primary_reflection;
-        // Written only when not at the default, so a default run's config_used.yaml is unchanged.
+        // Written only when not the default "auto"
         if (config.illumination.primary_phase_function != "auto")
             out << YAML::Key << "primary_phase_function" << YAML::Value
                 << config.illumination.primary_phase_function;
         if (config.illumination.primary_phase_function_force_any_primary)
             out << YAML::Key << "primary_phase_function_force_any_primary" << YAML::Value << true;
         out << YAML::Key << "use_batch_processing" << YAML::Value << config.illumination.use_batch_processing;
-        // written only when silenced, so a default run's config_used.yaml is unchanged.
+        // Written only when false
         if (!config.illumination.cadence_advisor)
             out << YAML::Key << "cadence_advisor" << YAML::Value << false;
-        // PTM-819: likewise only when switched off (pre-fix reproduction).
+        // Written only when false
         if (!config.illumination.primary_disk_body_cull)
             out << YAML::Key << "primary_disk_body_cull" << YAML::Value << false;
         out << YAML::Key << "use_albedo_map" << YAML::Value << config.illumination.use_albedo_map;
@@ -1692,7 +1587,7 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
         out << YAML::Key << "albedo_maps_directory" << YAML::Value << config.illumination.albedo_maps_directory;
         if (!config.illumination.positions_file.empty())
             out << YAML::Key << "positions_file" << YAML::Value << config.illumination.positions_file;
-        // Illumination GPU knobs (only emit when not at defaults).
+        // GPU keys, written only when not at their defaults
         if (config.illumination.use_gpu)
             out << YAML::Key << "use_gpu" << YAML::Value << config.illumination.use_gpu;
         if (config.illumination.gpu_devices != 1)
@@ -1749,9 +1644,7 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
             out << YAML::Key << "skip_time_series" << YAML::Value << config.output.skip_time_series;
         if (config.output.write_raw_stats)
             out << YAML::Key << "write_raw_stats" << YAML::Value << config.output.write_raw_stats;
-        // Depth-map product: emitted only when it is ON, so a saved config that
-        // never asked for it stays textually identical to one from before this
-        // feature existed.
+        // Depth-map keys, written only when depth maps are on
         if (!config.output.map_depths_m.empty()) {
             out << YAML::Key << "map_depths_m" << YAML::Value << YAML::Flow
                 << config.output.map_depths_m;
@@ -1787,15 +1680,15 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
 
 #else
 
-// Fallback implementation without YAML support
+// Builds without yaml-cpp: loading and saving fail, and engine_env is not applied
 int lastUnknownConfigKeyCount() { return 0; }
 SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
     last_error_ = "YAML support not available. Please install yaml-cpp library.";
     throw std::runtime_error(last_error_);
 }
 
-// engine_env fallback. Without yaml-cpp we cannot read the block at all -- but a
-// silently unapplied engine_env is the whole bug, so say so.
+// Without yaml-cpp the engine_env block cannot be read, and a warning states
+// that none of it is applied
 int ConfigParser::applyEngineEnv(const std::string& filename) {
     std::cerr << "[engine_env] WARNING: this build has no YAML support, so any "
                  "engine_env block in " << filename << " is NOT applied. "
@@ -1812,6 +1705,9 @@ bool ConfigParser::saveToYAML(const std::string& filename, const SimulationConfi
 #endif // HAVE_YAML_CPP
 
 void ConfigParser::overrideFromCommandLine(SimulationConfig& config, int argc, char** argv) {
+    // An option that needs a value and is the last argument is ignored, as is
+    // any unrecognized option. Numbers are converted with std::stod/std::stoi,
+    // which throw on text that is not a number.
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
         
@@ -1945,6 +1841,9 @@ void ConfigParser::overrideFromCommandLine(SimulationConfig& config, int argc, c
 }
 
 bool ConfigParser::generateTemplate(const std::string& filename) {
+    // The template text is written as literal lines. It is not generated from
+    // the struct defaults in config_parser.h, so it must be edited when a
+    // default changes.
     std::ofstream out(filename);
     if (!out) {
         std::cerr << "Cannot create file: " << filename << std::endl;
@@ -2080,6 +1979,8 @@ bool ConfigParser::generateTemplate(const std::string& filename) {
 }
 
 bool ConfigParser::validate(const SimulationConfig& config) {
+    // Every failed check prints an error and the checks continue, so all
+    // problems are listed in one pass
     bool valid = true;
     
     // Validate time parameters
@@ -2111,7 +2012,7 @@ bool ConfigParser::validate(const SimulationConfig& config) {
         std::cerr << "Error: equilibration_orbits cannot be negative" << std::endl;
         valid = false;
     }
-    // equilibration_cycles: -1 = unset (solver legacy default), otherwise >= 1.
+    // equilibration_cycles: -1 (unset, one pass) or >= 1
     if (config.thermal.equilibration_cycles != -1 &&
         config.thermal.equilibration_cycles < 1) {
         std::cerr << "Error: equilibration_cycles must be >= 1 "
@@ -2119,9 +2020,10 @@ bool ConfigParser::validate(const SimulationConfig& config) {
                   << config.thermal.equilibration_cycles << std::endl;
         valid = false;
     }
-    // spinup_seed: an unrecognized name is FATAL, never a silent fallback to
-    // the default -- the seed is worth 46.7 K on a permanently shadowed column,
-    // so a typo must not silently choose one for you.
+    // Spin-up seed and anchor, lateral conduction, coupling iterations,
+    // Anderson acceleration and the other enumerated thermal keys. An
+    // unrecognized name is an error, not a fallback to the default, since the
+    // seed can change temperatures of shadowed columns by tens of kelvin.
     {
         thermal::EqSeedMode dummy;
         if (!thermal::parseEqSeedMode(config.thermal.spinup_seed, dummy)) {
@@ -2227,9 +2129,9 @@ bool ConfigParser::validate(const SimulationConfig& config) {
                   << config.thermal.analytic_seed_cycles << std::endl;
         valid = false;
     }
-    // eq_extrapolation. Every rejection here is FATAL rather than a silent
-    // downgrade: an unrecognized method or an order the study showed to be
-    // HARMFUL must not be quietly replaced with something that runs.
+    // eq_extrapolation: method off or rre. With rre, order_p >= 3 (order 2
+    // makes the error larger than plain cycling), tol_K > 0 and hold_K > 0.
+    // A bad value is an error, never replaced by one that runs.
     {
         const auto& ex = config.thermal.eq_extrapolation;
         if (ex.method != "off" && ex.method != "rre") {
@@ -2259,8 +2161,8 @@ bool ConfigParser::validate(const SimulationConfig& config) {
             }
         }
     }
-    // equilibration_steps_per_day: allow -1 (sentinel = match output cadence) or strictly positive.
-    // Reject 0 and negative-but-not-minus-one values.
+    // equilibration_steps_per_day: -1 (unset, cadence from
+    // equilibration_samples_per_diurnal_cycle) or > 0
     if (config.thermal.equilibration_steps_per_day != -1.0 &&
         config.thermal.equilibration_steps_per_day <= 0.0) {
         std::cerr << "Error: equilibration_steps_per_day must be > 0 "
@@ -2269,8 +2171,8 @@ bool ConfigParser::validate(const SimulationConfig& config) {
         valid = false;
     }
 
-    // Per-face thermal property maps: H and TI are mutually exclusive (the
-    // model is parameterized on H, and we only want one input source of truth).
+    // Per-face property maps: an H map and a thermal-inertia map are mutually
+    // exclusive, since the model is parameterized on H and takes one source
     if (!config.thermal.h_parameter_map.empty() &&
         !config.thermal.thermal_inertia_map.empty()) {
         std::cerr << "Error: cannot set both h_parameter_map and "

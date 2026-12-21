@@ -1,4 +1,7 @@
-// solver_disclosure.cpp -- see solver_disclosure.h for the contract.
+/**
+ * @file solver_disclosure.cpp
+ * @brief Records and reports the thermal solver path (see solver_disclosure.h).
+ */
 
 #include "solver_disclosure.h"
 
@@ -8,6 +11,7 @@
 namespace ptm {
 namespace {
 
+/// The disclosed whole-mesh and re-thermal solver paths of this run.
 struct Record {
     ThermalSolverPath   path   = ThermalSolverPath::Unset;
     ThermalSolverReason reason = ThermalSolverReason::Unset;
@@ -20,14 +24,19 @@ struct Record {
     bool          rethermal_mixed  = false;
 };
 
-// Process-global, because the dispatch and the provenance writer sit ~1,700
-// lines apart in main() with no object between them to hang this on. Single
-// threaded: every call is from main()'s dispatch, outside any parallel region.
+/**
+ * @brief The process-wide record.
+ *
+ * Global because the dispatch and the provenance writer are far apart in
+ * main() with no shared object. Not thread-safe: every call is made from
+ * main() outside any parallel region.
+ */
 Record& record() {
     static Record r;
     return r;
 }
 
+/// Separator line of the banner
 const char* kRule =
     "=======================================================================";
 
@@ -60,16 +69,12 @@ const char* thermalSolverEntryPoint(ThermalSolverPath p) {
 
 const char* thermalSolverCoreId(ThermalSolverPath p) {
     switch (p) {
-        // The scalar streamed path is the scalar solver with an on-demand flux
-        // getter in front of it: it loops the same
-        // runThermalModelWithMatchedTimes. Reporting its core as "cpu_scalar" is
-        // the whole point of the field.
+        // The scalar streamed path reads flux on demand and loops the same
+        // runThermalModelWithMatchedTimes as the scalar path
         case ThermalSolverPath::CpuStreamed:
         case ThermalSolverPath::CpuScalar:     return "cpu_scalar";
-        // ... and the streamed SIMD-batch path is that same batch solver with an
-        // on-demand flux getter in front of it: it fills its own per-batch tile
-        // through the same AbsorbedFluxComposer and then runs the identical
-        // ThermalBatchSoA integrator. Same core id, because it IS the same core.
+        // The streamed SIMD batch path fills a flux tile per batch through the
+        // same AbsorbedFluxComposer and runs the same ThermalBatchSoA integrator
         case ThermalSolverPath::CpuStreamedBatch:
         case ThermalSolverPath::CpuSimdBatch:  return "cpu_simd_batch";
         case ThermalSolverPath::GpuPersistent: return "gpu_opencl_float32";
@@ -99,30 +104,18 @@ const char* rethermalPathId(RethermalPath p) {
 }
 
 const char* thermalSolverCaveats(ThermalSolverPath p, bool simd_batch_requested) {
-    // The one case this existed for -- a streamed run whose config asked for the
-    // SIMD batch solver and got the CPU scalar integrator instead -- is no
-    // longer reachable from the engine's own dispatch: perf/streamed-simd-batch
-    // routes exactly that request to CpuStreamedBatch, which IS the SIMD batch
-    // integrator. The branch stays because "unreachable today" is not
-    // "unreachable", and a future caller that streams while honoring
-    // use_simd_batch=true would otherwise substitute silently -- which is the
-    // failure this whole file exists to prevent.
-    //
-    // Everything else -- a streamed run that asked for the scalar solver (it
-    // gets exactly that, byte-identically), and CpuStreamedBatch (the requested
-    // integrator, fed differently) -- has nothing to disclose beyond its path.
+    // A scalar integrator in place of a requested SIMD batch solver. The engine
+    // sends that request to CpuStreamedBatch, so this pair is not produced
+    // today. The check stays so that a new caller cannot make the substitution
+    // without it being reported. Every other path runs the integrator asked for.
     if (p == ThermalSolverPath::CpuStreamed && simd_batch_requested) {
         return "cpu_scalar_integrator_substituted_for_requested_simd_batch";
     }
     return "none";
 }
 
-// Long-form label plus, where it matters, what the reader would otherwise get
-// wrong. Only one situation still carries a caveat: a streamed run that had
-// asked for the SIMD batch solver, because that -- and only that -- is a
-// substitution of one integrator for another that the caller did not request.
+/// Banner label of a path, from the table in solver_disclosure.h.
 static const char* pathLabel(ThermalSolverPath p) {
-    // One table, in the header, shared with every provenance consumer.
     return thermalSolverPathName(p);
 }
 
@@ -133,8 +126,8 @@ void discloseThermalSolverPath(ThermalSolverPath path,
     Record& r = record();
 
     if (r.path != ThermalSolverPath::Unset) {
-        if (r.path == path) return;   // the eq-indirect second solve; expected
-        // Not expected. Say so rather than let the last writer win.
+        if (r.path == path) return;   // repeat solve with the equilibration indirect flux
+        // A second, different path: warn and record both
         std::cerr << "\n[thermal-solver] WARNING: this run dispatched MORE THAN ONE "
                      "whole-mesh thermal solver:\n"
                   << "[thermal-solver]   first: " << pathLabel(r.path)
@@ -162,18 +155,9 @@ void discloseThermalSolverPath(ThermalSolverPath path,
               << "[thermal-solver] REASON: " << detail << "\n";
 
     if (path == ThermalSolverPath::CpuStreamed) {
-        // The equivalence, stated -- because it IS the answer the reader needs,
-        // and because saying nothing here is what left every production-mesh
-        // CPU comparison unattributable in the first place.
-        //
-        // This text used to name three defects: a constant albedo in place of
-        // the configured angular model, no effective_albedo statistic, and no
-        // equilibration indirect-flux term. All three were real, all three were
-        // fixed (66c6dd7, 2aa8f67), and all three were re-measured as absent
-        // on 0bb5218 on 2026-08-12. See solver_disclosure.h for the
-        // falsifiers. Do not reinstate them without re-measuring: a caveat
-        // that outlives its defect is a wrong label with an engine's
-        // authority behind it.
+        // The streamed path applies the configured angular albedo, writes the
+        // effective_albedo statistic and includes the equilibration indirect
+        // flux, as the scalar path does. The note states the equivalence.
         std::cout
             << "[thermal-solver] NOTE:   this is the CPU SCALAR path with an on-demand flux\n"
             << "[thermal-solver]         getter in front of it. It composes absorbed flux through\n"
@@ -181,9 +165,8 @@ void discloseThermalSolverPath(ThermalSolverPath path,
             << "[thermal-solver]         (runThermalModelWithMatchedTimes), and its output is\n"
             << "[thermal-solver]         BYTE-IDENTICAL to a --no-simd-batch run of the same config.\n";
         if (simd_batch_requested) {
-            // Not reachable from the engine's own dispatch since
-            // perf/streamed-simd-batch -- kept for the same reason the caveat
-            // token is. See thermalSolverCaveats().
+            // Not produced by the engine's dispatch. Kept for the reason given
+            // in thermalSolverCaveats().
             std::cout
                 << "[thermal-solver] WARNING: use_simd_batch is true for this run, but this\n"
                 << "[thermal-solver]         streamed entry point does not honor it. The SIMD\n"
@@ -193,8 +176,7 @@ void discloseThermalSolverPath(ThermalSolverPath path,
         }
     }
     if (path == ThermalSolverPath::CpuStreamedBatch) {
-        // The point of the whole change, stated where a reader will see it:
-        // crossing the memory threshold no longer changes the integrator.
+        // Crossing the memory threshold changes the source of the flux, not the integrator
         std::cout
             << "[thermal-solver] NOTE:   the illumination is streamed, the SOLVER is NOT\n"
             << "[thermal-solver]         substituted. This is runThermalModelsForAllFacesBatchSoA --\n"
@@ -209,8 +191,7 @@ void discloseThermalSolverPath(ThermalSolverPath path,
             << "[thermal-solver]         re-run with PTM_RAM_ILLUM_MAX_GB above the estimate above\n"
             << "[thermal-solver]         and diff the output directories.\n";
     }
-    // Printed for every path, from the same function the provenance key calls,
-    // so the log and provenance.txt cannot disagree about the caveat.
+    // Printed for every path, from the function the provenance key uses
     std::cout << "[thermal-solver] CAVEATS: "
               << thermalSolverCaveats(path, simd_batch_requested) << "\n";
     std::cout << kRule << "\n" << std::endl;
@@ -244,10 +225,8 @@ bool appendThermalSolverProvenance(const std::string& output_dir) {
     const Record& r = record();
 
     if (r.path == ThermalSolverPath::Unset) {
-        // A whole-mesh solve completed without disclosing itself. That is a
-        // missing call at a NEW solver entry point, not a user error -- but it
-        // is exactly the silence this module removes, so it must not pass
-        // unremarked.
+        // A solve ran without a disclosure: a solver entry point lacks the call.
+        // The keys are still written, as "none".
         std::cerr << "[thermal-solver] WARNING: no thermal solver disclosed its path; "
                      "provenance.txt will say 'none'.\n"
                      "  A solver entry point was probably added without a "
@@ -276,13 +255,7 @@ bool appendThermalSolverProvenance(const std::string& output_dir) {
        r.mixed ? "mixed" : thermalSolverReasonId(r.reason));
     kv("thermal_solver_reason", r.detail.empty() ? "none" : r.detail);
     kv("thermal_solver_simd_batch_requested", r.simd_batch_requested ? "true" : "false");
-    // `thermal_solver_core` names the time integrator, which for the streamed
-    // path is the scalar one -- and a streamed run IS byte-identical to a
-    // --no-simd-batch run, so for a reader who asked for the scalar solver
-    // there is nothing further to say. The one thing that still needs saying is
-    // the integrator SUBSTITUTION, when the config asked for the SIMD batch
-    // solver and the memory threshold overrode it. Same function as the banner,
-    // so the two cannot drift apart.
+    // Same function as the banner. See thermalSolverCaveats().
     kv("thermal_solver_caveats",
        r.mixed ? "mixed"
                : thermalSolverCaveats(r.path, r.simd_batch_requested));

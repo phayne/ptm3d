@@ -1,31 +1,16 @@
-// run_provenance.h -- what a finished run records about how it was produced.
-//
-// `metadata.txt` was, until this file existed, the ONLY thing the engine wrote
-// about a run: face count, step counts, which components were exported. It
-// records no engine version, no commit, no binary checksum, no body, no mesh
-// unit and no copy of the configuration, so run provenance was not
-// reconstructable from the outputs -- it lived in build logs, shell history
-// and hand-kept md5 notes.
-//
-// This writes two additional files into the run directory and changes no
-// existing format:
-//
-//   provenance.txt    key=value, one per line, same shape as metadata.txt
-//   config_used.yaml  a verbatim byte copy of the configuration file that was
-//                     loaded (absent when the run took no --config)
-//
-// `provenance.txt` records the command line as well, because the CLI can
-// override the file: the YAML copy alone would misreport a run launched with
-// --thermal-inertia or --albedo.
-//
-// Honest limits, stated in the file itself rather than left to be discovered:
-//   * the checksum is of the EXECUTABLE. If the project is ever built with
-//     shared libraries, a change confined to (say) libthermal would move the
-//     library and not the executable, and this checksum would not notice.
-//     `engine_shared_libraries` records whether that risk is live.
-//   * `config_used.yaml` is the file as read, not a dump of the resolved
-//     configuration after CLI and engine_env are applied. `command_line`
-//     carries the rest.
+/**
+ * @file run_provenance.h
+ * @brief Records how a run was produced: provenance.txt and config_used.yaml.
+ *
+ * Two files are written into the run directory. provenance.txt holds key=value
+ * lines (engine version, commit, executable checksum, body, mesh, threads,
+ * lateral-conduction settings, the command line). config_used.yaml is a copy of
+ * the configuration file as read, absent when the run had no --config. It is
+ * not the resolved configuration: command-line options and engine_env are
+ * applied after it, so the command line is recorded too. The checksum covers
+ * the executable only. With shared libraries (engine_shared_libraries=true) a
+ * change in a library does not move it.
+ */
 
 #ifndef PTM_RUN_PROVENANCE_H
 #define PTM_RUN_PROVENANCE_H
@@ -36,34 +21,43 @@
 
 namespace ptm {
 
-// MD5 of a file's contents, lowercase hex. Empty string if the file cannot be
-// read. Streaming, 64 KiB at a time, so hashing a 30 MB executable costs a few
-// tens of milliseconds and no meaningful memory.
+/**
+ * @brief MD5 checksum of a file's contents (RFC 1321), read in 64 KiB blocks.
+ * @param path  File to hash
+ * @return Lowercase hex digest, or "" if the file cannot be opened.
+ */
 std::string md5File(const std::string& path);
 
-// Absolute path of the running executable, or "" if the platform hook is
-// unavailable. argv0 is the fallback, resolved against the current directory.
+/**
+ * @brief Absolute path of the running executable.
+ *
+ * Uses _NSGetExecutablePath on macOS and /proc/self/exe on Linux. Otherwise
+ * argv0 is resolved against the current directory.
+ *
+ * @param argv0  argv[0] of the process, may be null
+ * @return The path, or "" if neither source gives one.
+ */
 std::string selfExecutablePath(const char* argv0);
 
+/// What the engine knows about a run at its start, written by writeRunProvenance().
 struct RunProvenance {
-    std::string output_dir;        // where to write
-    std::string config_file;       // as given on the command line ("" = none)
-    std::vector<std::string> argv; // the full command line, argv[0] included
-    std::string body;              // resolved body name
-    bool        generic_body = false;
-    std::string mesh_source;       // "icosphere resolution 5" or a file path
-    std::size_t mesh_faces = 0;
-    std::string mesh_length_unit;  // "meters" | "kilometers" | "unknown"
-    double      mesh_median_radius = 0.0;  // in the unit above
-    // omp_get_max_threads() as the ENGINE sees it. Filled by the caller, not
-    // read here: this translation unit is compiled into ptm_tools, which does
-    // not link OpenMP, so an omp_get_max_threads() call in this file would
-    // compile out to a confident "1" and put a lie in the provenance. 0 = the
-    // caller did not supply it, and the file says so.
+    std::string output_dir;        ///< Run directory to write into
+    std::string config_file;       ///< Configuration file as given on the command line ("" = none)
+    std::vector<std::string> argv; ///< Full command line, argv[0] included
+    std::string body;              ///< Resolved body name
+    bool        generic_body = false;  ///< True when a generic body definition replaces a built-in body
+    std::string mesh_source;       ///< "icosphere resolution N" or a mesh file path
+    std::size_t mesh_faces = 0;    ///< Number of facets
+    std::string mesh_length_unit;  ///< "meters", "kilometers" or "unknown"
+    double      mesh_median_radius = 0.0;  ///< Median facet-center distance from the origin, in mesh_length_unit
+    /// omp_get_max_threads() as the engine sees it, filled by the caller. ptm_tools
+    /// does not link OpenMP, so the call cannot be made in this library. 0 means
+    /// not supplied, and the file records it as unknown.
     int         omp_max_threads = 0;
-    // Effective lateral-conduction settings, recorded on EVERY run (lateral on or off), so a
-    // run directory says which scheme actually ran; and the pre-run lateral advisor's verdict
-    // ("RECOMMENDED" | "BORDERLINE" | "not needed" | "UNMEASURED" | "silenced" | "not run").
+    /// Lateral-conduction settings in effect, recorded whether lateral conduction is
+    /// on or off, and the verdict of the pre-run lateral advisor ("RECOMMENDED",
+    /// "BORDERLINE", "not needed", "UNMEASURED", "silenced", "not run" or
+    /// "not run (no thermal run)").
     bool        lateral_conduction = false;
     std::string lateral_scheme;
     int         lateral_picard = 0;
@@ -71,17 +65,29 @@ struct RunProvenance {
     double      lateral_activation_c = 0.0;
     bool        lateral_zero_coupling = false;
     std::string lateral_advisor_verdict = "not run";
-    double      lateral_advisor_dstar_50K_m = 0.0;     // 0 when the advisor did not measure
-    double      lateral_advisor_area_frac_50K = 0.0;
+    double      lateral_advisor_dstar_50K_m = 0.0;     ///< Advisor D* at 50 K [m], 0 when the advisor gave none
+    double      lateral_advisor_area_frac_50K = 0.0;   ///< Area fraction of facets smaller than that D*
 };
 
-// Write provenance.txt (and config_used.yaml, when a config was loaded).
-// Returns false and prints a WARNING on any failure -- provenance is not worth
-// aborting a run over, but a silent failure would defeat the purpose.
+/**
+ * @brief Write provenance.txt, and config_used.yaml when a configuration file was given.
+ *
+ * A failure does not stop the run. It prints a warning and returns false.
+ *
+ * @param p  Run description
+ * @return True if provenance.txt was written and closed without error.
+ */
 bool writeRunProvenance(const RunProvenance& p);
 
-// Append "key=value" lines to an existing provenance.txt (results known only later in the run:
-// the cadence advisor's pre-run and post-run numbers). Returns false and WARNs on failure.
+/**
+ * @brief Append key=value lines to provenance.txt for values known only later in the run.
+ *
+ * The cadence advisor's pre-run and post-run numbers are written this way.
+ *
+ * @param output_dir  Run directory holding provenance.txt
+ * @param kv          Key and value pairs, one line each
+ * @return False, with a warning, if the file cannot be appended to.
+ */
 bool appendRunProvenance(const std::string& output_dir,
                          const std::vector<std::pair<std::string, std::string>>& kv);
 
