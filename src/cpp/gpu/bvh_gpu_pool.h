@@ -2,17 +2,13 @@
 
 /**
  * @file bvh_gpu_pool.h
- * @brief Pool of BVHRayTracer instances spread across multiple GPUs.
+ * @brief Shadow-ray tracing spread over several OpenCL devices.
  *
- * Owns N BVHRayTracer instances (one per device). The same mesh + BVH is
- * replicated on every device. A traceShadowRays() call partitions the
- * input ray arrays into N approximately-equal contiguous slices and
- * dispatches them concurrently via std::async; each device serializes
- * its own work via a per-device mutex.
- *
- * Single-device use (N=1) routes through the same call path used by the
- * legacy code, so byte-identical results are preserved when the user
- * does not opt in to multi-GPU.
+ * BVHGPUPool owns one BVHRayTracer per device and replicates the mesh and
+ * the BVH on each. A trace call splits the rays into contiguous slices of
+ * near-equal size, one per healthy device, and runs the slices concurrently
+ * with std::async. With one device the whole batch runs on the calling
+ * thread. Each ray is traced independently of the others in its batch.
  */
 
 #ifdef PTM_GPU_OPENCL
@@ -31,10 +27,22 @@
 namespace gpu {
 namespace opencl {
 
+/**
+ * @brief Pool of BVHRayTracer instances, one per OpenCL device.
+ *
+ * A per-device mutex serializes the dispatches on one device.
+ */
 class BVHGPUPool {
 public:
-    /// Construct a pool over the given device handles. Tracers are NOT
-    /// initialized eagerly — call initialize() to build them.
+    /**
+     * @brief Pool over the given devices. Tracers are created by initialize().
+     *
+     * @param devices              Devices, in the order slices are assigned
+     * @param inter_batch_pause_ms Smallest time from the end of one dispatch on
+     *                             a device to the start of the next one there
+     *                             [ms], <= 0 for none
+     * @param verbose              Print the device list after initialize()
+     */
     explicit BVHGPUPool(std::vector<OpenCLDeviceInfo> devices,
                        int inter_batch_pause_ms = 0,
                        bool verbose = false);
@@ -47,36 +55,41 @@ public:
     /// initialize. Returns true if at least one device succeeded.
     bool initialize();
 
-    /// Upload mesh to every healthy device. Returns false on any device
-    /// failure (the device is dropped from the pool).
+    /// Upload the mesh to every healthy device. A device whose upload throws
+    /// is dropped and the call returns false. BVHRayTracer::uploadMesh reports
+    /// an OpenCL error without throwing, so that device stays in the pool and
+    /// its first trace throws.
     bool uploadMesh(const std::vector<std::array<double, 3>>& vertices,
                     const std::vector<std::array<int, 3>>& indices);
     bool uploadMesh(const std::vector<std::array<float, 3>>& vertices,
                     const std::vector<std::array<uint32_t, 3>>& indices);
 
-    /// Upload BVH to every healthy device. Same drop-on-failure semantics.
+    /// Upload the BVH to every healthy device, with the same drop rule.
+    /// BVHRayTracer::uploadBVH throws only for an uninitialized tracer or an
+    /// empty tree.
     bool uploadBVH(const BVHBuilder& bvh);
 
-    /// True iff at least one device is initialized AND has mesh+BVH uploaded.
+    /// True if at least one healthy device has an initialized tracer. Mesh and
+    /// BVH upload are not checked: a device without them throws on its first trace.
     bool isReady() const noexcept;
 
-    /// Number of currently-healthy devices.
+    /// Number of healthy devices.
     size_t numDevices() const noexcept;
 
-    /// Optional access to per-slot device metadata (for diagnostics).
+    /// Device of slot i in construction order, healthy or not. Throws
+    /// std::out_of_range if i is out of range.
     const OpenCLDeviceInfo& deviceAt(size_t i) const;
 
-    /// Aggregated stats summed across all healthy devices.
-    /// (Wall time is the *sum* across devices; for parallel wall time
-    /// use the model's own wall-clock timers.)
+    /// Stats summed over the devices that still have a tracer. Times are sums
+    /// over devices, not wall time.
     BVHRayTracer::Stats getAggregatedStats() const;
 
     /// Free every device tracer's host-side scratch (see BVHRayTracer).
     void releaseHostScratch();
 
-    /// Trace shadow rays across all healthy devices in parallel.
-    /// Output `occluded_out` is sized to match the input ray count.
-    /// Slice boundaries are static: each device gets a contiguous range.
+    /// Trace rays to infinity (tmax = 1e10) across the healthy devices.
+    /// occluded_out is resized to the ray count. Each device gets one
+    /// contiguous range of rays.
     void traceShadowRays(const std::vector<float>& ray_org_x,
                          const std::vector<float>& ray_org_y,
                          const std::vector<float>& ray_org_z,
@@ -85,7 +98,7 @@ public:
                          const std::vector<float>& ray_dir_z,
                          std::vector<uint8_t>& occluded_out);
 
-    /// Per-ray tmax variant (for view-factor visibility).
+    /// Per-ray far limit, as BVHRayTracer::traceShadowRays.
     void traceShadowRays(const std::vector<float>& ray_org_x,
                          const std::vector<float>& ray_org_y,
                          const std::vector<float>& ray_org_z,
@@ -95,8 +108,10 @@ public:
                          const std::vector<float>& ray_tmax,
                          std::vector<uint8_t>& occluded_out);
 
-    /// Full per-ray control (CPU-parity path); see BVHRayTracer::traceShadowRaysEx.
-    /// Throws std::runtime_error if no device is healthy or any slice fails.
+    /// Per-ray near limit, source facet and rise filter, as
+    /// BVHRayTracer::traceShadowRaysEx. Throws std::runtime_error if the arrays
+    /// differ in size, no device is healthy, or any slice fails. A failed slice
+    /// does not drop its device.
     void traceShadowRaysEx(const std::vector<float>& ray_org_x,
                            const std::vector<float>& ray_org_y,
                            const std::vector<float>& ray_org_z,
@@ -110,13 +125,16 @@ public:
                            const std::vector<float>& ray_h_eps,
                            std::vector<uint8_t>& occluded_out);
 
-    /// Convenience overload for AoS ray data (matches BVHRayTracer's
-    /// existing convenience signature). Internally splits, then partitions.
+    /// Array-of-structs float64 rays, rounded to float32 and traced to
+    /// infinity. A size mismatch prints a message and returns an empty
+    /// result without throwing.
     void traceShadowRays(const std::vector<std::array<double, 3>>& origins,
                          const std::vector<std::array<double, 3>>& directions,
                          std::vector<uint8_t>& occluded_out);
 
 private:
+    // One device: its tracer, the mutex for its dispatches and the end time of
+    // its last dispatch. healthy is false after a failed initialize or upload.
     struct DeviceSlot {
         OpenCLDeviceInfo            handle{};
         std::unique_ptr<BVHRayTracer> tracer;
@@ -129,7 +147,7 @@ private:
     bool verbose_;
     std::vector<std::unique_ptr<DeviceSlot>> slots_;
 
-    /// Returns indices of healthy slots in stable enumeration order.
+    /// Indices of the healthy slots that have a tracer, in construction order.
     std::vector<size_t> healthyIndices() const;
 };
 
