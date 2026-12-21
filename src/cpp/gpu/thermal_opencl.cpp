@@ -1,17 +1,24 @@
 /**
  * @file thermal_opencl.cpp
- * @brief OpenCL thermal solver implementation
+ * @brief OpenCL thermal solver: embedded kernel text, launch control and host
+ *        checks.
+ *
+ * The persistent kernel integrates one facet column per work item over many
+ * output steps. The host splits a session into launches short enough for the
+ * GPU watchdog, carries the state between launches in device buffers, and
+ * checks the build options, the column height and the kernel constants before
+ * any run.
  */
 
 #ifdef PTM_GPU_OPENCL
 
-// Define PTM_OPENCL_NO_THROW BEFORE including headers to use non-throwing
-// CL_CHECK macro. This avoids SIGILL on macOS when exceptions cross shared
-// library boundaries with aggressive optimization.
+// The non-throwing CL_CHECK, which only logs. Must precede the includes. An
+// exception that crosses a shared library boundary in an optimized macOS build
+// can end the process with SIGILL.
 #define PTM_OPENCL_NO_THROW
 
 #include "thermal_opencl.h"
-#include "machine_profile.h"   // Phase R (R2): per-host dispatch self-chunk ceiling
+#include "machine_profile.h"   // per-host launch ceiling
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -31,40 +38,27 @@
 #include <mutex>
 #include <set>
 #include <utility>
-#include <limits>   // eq-extrap: quiet_NaN sentinel for "face not extrapolated"
+#include <limits>
 
 namespace gpu {
 namespace opencl {
 
-// ---------------------------------------------------------------------------
-// Phase R (R2): in-solver dispatch self-chunking helpers.
-//
-// The persistent thermal kernel loops n_timesteps internally in ONE
-// clEnqueueNDRangeKernel. A single unbroken dispatch that runs too many
-// timesteps is exactly what tripped the macOS+AMD gpusKillClientExt
-// command-buffer watchdog on the year-long run (1560 steps in one dispatch vs
-// the proven-safe ~240). To stay under the host's watchdog ceiling WITHOUT an
-// external wrapper, a logical session of N output timesteps is split into
-// sub-dispatches of <= max_timesteps_per_dispatch, with a host clFinish
-// between them. State (the T(z) profile) is carried across sub-dispatches in
-// the persistent buf_T_; each sub-dispatch reads flux from / writes output to
-// the correct GLOBAL timestep slot via the kernel's t_offset arg. The split is
-// NUMERICALLY INERT: the exact same per-timestep Crank-Nicolson updates run in
-// the exact same order, and clFinish changes no computed value. When
-// n_timesteps <= max_timesteps_per_dispatch the split degenerates to a single
-// dispatch (t_offset==0), which is the pre-R2 code path bit-for-bit.
-// ---------------------------------------------------------------------------
+// Launch splitting. The persistent kernel loops over its output steps inside
+// one clEnqueueNDRangeKernel. On macOS with AMD GPUs a command buffer that runs
+// too long is killed by the driver watchdog (gpusKillClientExt). A session of
+// N output steps is therefore split into launches of at most
+// max_timesteps_per_dispatch steps with a clFinish between them. The column
+// state stays in buf_T_, and the t_offset argument makes each launch read flux
+// and write frames at the session's step index. The same steps run in the same
+// order, so the split changes no computed value.
 
-// Kernel-arg indices shared by both persistent-kernel callers (the arg list is
-// identical in solvePersistentAllTimesteps and solvePersistentMultipleCycles).
+// Argument indices of the persistent kernel, shared by both persistent entry
+// points. New arguments are appended at the end so that these stay valid.
 static constexpr int kArgNTimesteps = 20;  // int n_timesteps
-static constexpr int kArgTOffset    = 25;  // int t_offset (Phase R, R2 — last arg)
-// int do_depth_accum, the depth-map gate. Appended after surf_iters, so every
-// index above is unmoved -- which is the whole reason new args go on the END of
-// this kernel and nowhere else.
-static constexpr int kArgDoDepthAccum = 36;
-static constexpr int kArgDepthFirst   = 30;  // first depth arg (depth_sum)
-// PTM-808 within-interval forcing args, appended after the depth args.
+static constexpr int kArgTOffset    = 25;  // int t_offset
+static constexpr int kArgDoDepthAccum = 36;  // int do_depth_accum
+static constexpr int kArgDepthFirst   = 30;  // first depth-map arg (depth_sum)
+// Flux interpolation within an output step, after the depth-map args
 static constexpr int kArgNSession = 39;  // int n_session
 static constexpr int kArgFluxNext = 40;  // __global const float* flux_next
 static constexpr int kArgFluxMode = 41;  // int flux_mode
@@ -73,16 +67,14 @@ static std::atomic<bool> g_flux_interpolate{true};
 void setFluxInterpolation(bool interpolate) { g_flux_interpolate.store(interpolate); }
 bool fluxInterpolation() { return g_flux_interpolate.load(); }
 
-// Args appended after flux_mode: the watchdog-cap flag buffer and the PTM-846
-// midpoint-step pair (passes, n_sub). Both persistent entry points set all three.
+// Args after flux_mode: the substep-cap flag buffer and the midpoint step's
+// (passes, n_sub). Both persistent entry points set all three.
 static constexpr int kArgSubstepCapHit  = 42;  // __global int* substep_cap_hit
 static constexpr int kArgMidpointPasses = 43;  // int midpoint_passes
 static constexpr int kArgMidpointNSub   = 44;  // int midpoint_n_sub
 
-// PTM-846: thermal.column_step: midpoint on the GPU (OPT-IN). -1 = legacy (the
-// default; the legacy program is built and the two midpoint args are ignored).
-// Must be set before any solver builds its program (main does it right after
-// parsing, next to setFluxInterpolation).
+// thermal.column_step: midpoint. -1 (the default) builds the legacy program,
+// which ignores the two midpoint args. Set before any solver builds its program.
 static std::atomic<int> g_midpoint_passes{-1};
 static std::atomic<double> g_midpoint_planet_day_s{0.0};
 void setColumnStepMidpoint(int passes, double planet_day_s) {
@@ -91,19 +83,18 @@ void setColumnStepMidpoint(int passes, double planet_day_s) {
 }
 int columnStepMidpointPasses() { return g_midpoint_passes.load(); }
 
-// PTM-1058: thermal.gpu_column_precision: compensated. false = the float32
-// column, built and run exactly as before (no extra arg, buffer or code).
+// thermal.gpu_column_precision: compensated. false builds the float32 column,
+// with no T_lo argument or buffer.
 static std::atomic<bool> g_column_compensated{false};
 void setColumnCompensated(bool on) { g_column_compensated.store(on); }
 bool columnCompensated() { return g_column_compensated.load(); }
-// Arg 45 exists only in the compensated program (appended last, after the
-// midpoint pair, so every index above is unmoved).
+// Arg 45 exists only in the compensated program, after the midpoint pair.
 static constexpr int kArgTLo = 45;  // __global float* T_lo_global
 
-// Watchdog-cap bookkeeping for ONE summary line per run (Fermi nit (a)): the
-// first binding is announced at once (a run that dies still said it), every
-// later one only feeds the summary printed at exit.
 namespace {
+/// Run-wide count of solves in which the substep floor max(1 s, dt_out/200)
+/// bound on some face. The first binding is reported at once, so a run that
+/// fails later has still said it. Later ones feed one summary line at exit.
 struct SubstepCapLedger {
     std::mutex mu;
     long long solves = 0, solves_bound = 0, face_sessions_bound = 0;
@@ -122,31 +113,34 @@ struct SubstepCapLedger {
 SubstepCapLedger g_cap_ledger;
 }  // namespace
 
-// The GPU watchdog substep cap, shared with the kernel's N_SUBSTEPS_MAX (the
-// legacy Fo count's floor dt_out/200). The midpoint count is held to it too.
+// Substep cap per output step, equal to the kernel's N_SUBSTEPS_MAX: the legacy
+// step's substep is at least dt_out/200. The midpoint count is held to it too.
 static constexpr int kGpuSubstepsMax = 200;
-// The CPU rule's constants (ptm_thermal_sim.cpp kMidpointStepsPerDay,
-// kMidpointMinSubsteps). Duplicated, not shared, because the CPU's live in the
-// driver TU; drift is caught by the GPU-vs-CPU gate at a matched count, and the
-// count is printed on both paths.
+// The CPU midpoint rule's constants, kMidpointStepsPerDay and
+// kMidpointMinSubsteps in ptm_thermal_sim.cpp. Change both together. Both paths
+// print the substep count.
 static constexpr double kMidpointStepsPerDayGpu = 1024.0;
 static constexpr int    kMidpointMinSubstepsGpu = 8;
-// Longest midpoint substep the GPU accepts when the watchdog cap shortens the
-// rule's count (Fermi 2026-11-08, PTM-846). The measured W6h ladder is second
-// order (P/826 0.437 K, P/1062 0.267 K); extrapolated, the 0.5 K max-error bar
-// is crossed near P/777, and P/384 (the CPU's diagnostic-only guard) would be
-// ~2 K. So the cap may bind (dt_out > 200 P/1024 = 0.195 P) only up to
-// dt_out = 200 P/768 = 0.26 P; beyond that the run is REFUSED.
+// Longest midpoint substep accepted when the cap shortens the rule's count,
+// as P/768. The largest error of the midpoint step is second order in the
+// substep and, extrapolated, reaches 0.5 K near P/777. The cap binds above
+// dt_out = 200 P/1024 = 0.195 P, and the step is refused above
+// dt_out = 200 P/768 = 0.26 P.
 static constexpr double kMidpointCapMaxDtDivGpu = 768.0;
 
 namespace {
-// ceil(dt_out / (P/1024)) with the FP order pinned. The project builds with
-// -ffast-math (PTM-848): a reassociated or reciprocal-multiplied quotient can
-// move the last bit, and at an integer ratio that flips the ceil by one. The
-// CPU computes the same quotient in another TU under the same flags, so pinning
-// here cannot by itself guarantee agreement AT a knife edge; the caller warns
-// whenever the ratio is within 1e-9 of an integer, so a disagreement there can
-// never be silent.
+/**
+ * @brief dt_out / (P/1024) with the floating-point evaluation order fixed.
+ *
+ * The default build uses -ffast-math, under which a reassociated or
+ * reciprocal-multiplied quotient can change the last bit and move ceil() by one
+ * at an integer ratio. The CPU evaluates the same quotient in another file, so
+ * agreement at such a ratio is not guaranteed. setColumnStepArgs() warns when
+ * the ratio lies within a relative 1e-6 of an integer.
+ *
+ * @param dt_out     Output step [s]
+ * @param planet_day Solar day P [s]
+ */
 double midpointSubstepRatio(double dt_out, double planet_day) {
 #pragma clang fp contract(off) reassociate(off) reciprocal(off)
     volatile double target = planet_day / kMidpointStepsPerDayGpu;
@@ -188,19 +182,16 @@ bool midpointGpuSubsteps(double dt_out, double planet_day, int* n_rule_out, int*
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// Device-side state for the optional depth-map accumulator.
-//
-// ONE implementation, used by both persistent entry points on purpose. The nine
-// depth args are the tail of an arg list the two functions share, and
-// clSetKernelArg values PERSIST on the kernel object: if one entry point set
-// them and the other did not, the second call would run against the first
-// call's cl_mem handles, which by then are released. So both must set all nine,
-// every time, enabled or not -- and the cheapest way to guarantee that is for
-// neither of them to write the sequence out by hand.
-// ---------------------------------------------------------------------------
 namespace {
 
+/**
+ * @brief Device buffers and arguments of the optional depth-map accumulator.
+ *
+ * Both persistent entry points use it. Kernel arguments persist on the kernel
+ * object, so an entry point that left the nine depth args unset would run with
+ * the previous call's released buffers. Both therefore set all nine on every
+ * call, with 4-byte placeholder buffers when the accumulator is off.
+ */
 struct DepthKernelArgs {
     cl_mem buf_sum = nullptr, buf_max = nullptr, buf_min = nullptr;
     cl_mem buf_j   = nullptr, buf_w   = nullptr;
@@ -209,7 +200,7 @@ struct DepthKernelArgs {
     int start = 0, end = 0;
     const ThermalOpenCLSolver::DepthAccumIO* io = nullptr;
 
-    // Returns CL_SUCCESS, or the first failing error code.
+    // Create the buffers for this call. Returns CL_SUCCESS or the first error.
     cl_int create(cl_context ctx,
                   const ThermalOpenCLSolver::DepthAccumIO* depth,
                   std::size_t n_faces_active, int n_timesteps) {
@@ -221,8 +212,8 @@ struct DepthKernelArgs {
         start = 0;
         end   = 0;
 
-        // A 4-byte dummy when off, exactly as the Schorghofer accumulator does:
-        // an always-valid handle in every slot beats a conditional arg list.
+        // A 4-byte placeholder in every slot when off, as for the ice-stability
+        // accumulator, so the argument list is the same either way.
         float  fdummy = 0.0f;
         int    idummy = 0;
         if (!on) {
@@ -245,15 +236,13 @@ struct DepthKernelArgs {
 
         const std::size_t need =
             static_cast<std::size_t>(n_depths) * n_faces_active;
-        // The caller owns sizing AND the identity of the sentinels; re-seed
-        // rather than trust, because a wrongly-sized buffer here is a silent
-        // out-of-bounds write on the device.
+        // A buffer of the wrong size would be written out of bounds on the
+        // device, so it is resized and re-seeded here.
         if (depth->sum->size()  != need) depth->sum->assign(need, 0.0f);
-        // FINITE, not +/-infinity: this program is built
-        // `-cl-fast-relaxed-math`, which implies `-cl-finite-math-only`, so a
-        // device compiler is entitled to assume no operand of the kernel's
-        // fmax/fmin is infinite. There is no OpenCL `-fno-finite-math-only`.
-        // Matches thermal::depthmap::Accumulator::allocate on the host side.
+        // Finite seeds, not infinities: -cl-fast-relaxed-math implies
+        // -cl-finite-math-only, so the compiler may assume no operand of fmax or
+        // fmin is infinite, and OpenCL has no option to undo that. The same
+        // seeds as thermal::depthmap::Accumulator::allocate.
         if (depth->vmax->size() != need)
             depth->vmax->assign(need, -std::numeric_limits<float>::max());
         if (depth->vmin->size() != need)
@@ -282,7 +271,7 @@ struct DepthKernelArgs {
         return CL_SUCCESS;
     }
 
-    // Sets all nine args starting at `arg`; returns the next free index.
+    // Set all nine args from index arg. Writes the next free index to next_arg.
     cl_int setArgs(cl_kernel k, int arg, int* next_arg) {
         cl_int e;
         if ((e = clSetKernelArg(k, arg++, sizeof(cl_mem), &buf_sum))  != CL_SUCCESS) return e;
@@ -298,8 +287,8 @@ struct DepthKernelArgs {
         return CL_SUCCESS;
     }
 
-    // Read the three accumulators back. Loud on failure: a depth product that
-    // silently kept its host-side seed would ship -inf maxima.
+    // Read the three accumulators back. A failure is printed and flagged in
+    // readback_failed, since the host buffers would keep their seeds.
     bool readback(cl_command_queue q) {
         if (!io) return true;
         const std::size_t bytes = io->sum->size() * sizeof(float);
@@ -330,16 +319,13 @@ struct DepthKernelArgs {
 
 }  // namespace
 
-// In-process override of the self-chunk ceiling, set by the auto-calibrate path
-// (ptm_thermal_sim.cpp ensureGpuCalibrated) via setDispatchCeilingOverride().
-// Checked BEFORE the static cache so the probe's own dispatch — which latches a
-// conservative value into `cached` below — cannot defeat the calibrated ceiling.
-// -1 = unset. Atomic: the value is written from the (single-threaded) calibrate
-// helper and read from the solver worker threads.
+// Launch ceiling set by the in-run calibration (ensureGpuCalibrated in
+// ptm_thermal_sim.cpp), -1 when unset. Atomic: written by the calibration and
+// read by the solver threads.
 static std::atomic<int> g_dispatch_ceiling_override{-1};
 
 void setDispatchCeilingOverride(int max_timesteps_per_dispatch) {
-    // The operator's explicit ceiling always wins; never override it.
+    // A ceiling set in the environment takes precedence.
     if (const char* e = std::getenv("PTM_MAX_TIMESTEPS_PER_DISPATCH")) {
         if (e[0] != '\0') return;
     }
@@ -348,13 +334,16 @@ void setDispatchCeilingOverride(int max_timesteps_per_dispatch) {
         std::memory_order_relaxed);
 }
 
-// The self-chunking ceiling: an in-process override (auto-calibrate) wins first;
-// otherwise loaded once from the per-host machine profile (R1), or a
-// conservative default if none exists, with an env override for ops/testing.
-// Fail-loud: the source of the ceiling is announced once.
+/**
+ * @brief Largest number of output steps per launch of the persistent kernel.
+ *
+ * The in-run calibration's value if one is set, otherwise the first of
+ * PTM_MAX_TIMESTEPS_PER_DISPATCH (if a positive integer), the machine profile,
+ * and the conservative default. That choice is made once and printed. The
+ * calibration cannot set a value while the environment variable is set.
+ */
 static int gpuMaxTimestepsPerDispatch() {
-    // Auto-calibrate override (silent here — ensureGpuCalibrated does the INFO
-    // logging so the ceiling's provenance is announced exactly once, on stdout).
+    // ensureGpuCalibrated reports the calibrated value itself.
     int ov = g_dispatch_ceiling_override.load(std::memory_order_relaxed);
     if (ov > 0) return ov;
     static int cached = []() -> int {
@@ -379,53 +368,48 @@ static int gpuMaxTimestepsPerDispatch() {
     return cached;
 }
 
-// Enqueue the persistent kernel over global output timesteps [0, n_timesteps),
-// self-chunked into sub-dispatches of <= max_ts each with a clFinish between.
-// The caller must have set every kernel arg EXCEPT kArgNTimesteps and
-// kArgTOffset (this function sets those per sub-dispatch). do_accumulate /
-// accum_start / accum_end are in the GLOBAL frame and are honored unchanged.
-// Returns CL_SUCCESS, or the first failing clEnqueue/clFinish error.
-//
-// CLOSED LOOP (2026-08-16). max_ts is only an UPPER bound. The calibrated
-// ceiling is derived from a probe that integrates a cold, dark, near-equilibrium
-// column (uniform 5 W/m^2, T=120 K), while production integrates a warm,
-// illuminated one where the chi*T^3 radiative-conductivity term raises the
-// effective diffusivity and therefore the von-Neumann substep count. The probe
-// is thus biased OPTIMISTIC, one-directionally, and by a lot: on
-// examples/europa_high_res.yaml (ico7, 327,680 faces) the profile's 8.372
-// ms/step became a measured 26.1 ms/step in the real solve, 3.1x, so a ceiling
-// "derived to keep one dispatch under 2 s" produced 6.2 s dispatches.
-//
-// No fudge factor fixes that honestly — the bias depends on the illumination
-// state. Instead: start small, TIME every sub-dispatch, and size the next one
-// from what the GPU actually just did. Converges to the largest chunk that fits
-// the budget within a couple of iterations and reacts to a mid-run slowdown.
-// Still NUMERICALLY INERT: the split point is arbitrary by construction (the
-// kernel carries state in buf_T_ and indexes flux/output by the global
-// t_offset), so varying the chunk sizes cannot change a computed value.
-//
-// PTM_MAX_TIMESTEPS_PER_DISPATCH disables the loop entirely: the operator's
-// production mitigation is used verbatim, exactly as it was before this change.
+/**
+ * @brief Launch the persistent kernel over output steps [0, n_timesteps) of a
+ *        session, split into launches with a clFinish after each.
+ *
+ * The caller sets every kernel argument except n_timesteps and t_offset, which
+ * are set here for each launch. The accumulator windows are in session step
+ * indices and need no change. max_ts is an upper bound only. The ceiling comes
+ * from a probe on a cold uniform column, while a warm sunlit column has a larger
+ * diffusivity through the radiative term of k, hence more substeps and a longer
+ * launch. So the first launch uses at most the conservative default, every launch is
+ * timed, and the next one is sized to the time budget from the observed cost
+ * per step, growing by at most a factor of two. The kernel carries the state in
+ * buf_T_ and indexes flux and frames by t_offset, so the launch sizes change no
+ * computed value. A non-empty PTM_MAX_TIMESTEPS_PER_DISPATCH fixes every launch
+ * at max_ts.
+ *
+ * @param kernel      Persistent kernel with its other arguments set
+ * @param queue       Command queue of the solver
+ * @param n_timesteps Output steps in the session
+ * @param max_ts      Largest number of output steps per launch
+ * @param global_size Global work size, the active faces rounded up to a multiple
+ *                    of local_size
+ * @param local_size  Work-group size
+ * @return CL_SUCCESS or the first failing enqueue or finish error.
+ */
 static cl_int enqueuePersistentSelfChunked(cl_kernel kernel,
                                            cl_command_queue queue,
                                            int n_timesteps, int max_ts,
                                            size_t global_size, size_t local_size) {
     if (max_ts < 1) max_ts = 1;
-    // Wedge-efficacy instrumentation: when
-    // PTM_LOG_SUBDISPATCH is set, time each sub-dispatch's clFinish so a run
-    // can prove every command buffer stayed bounded. Logging only — inert.
+    // PTM_LOG_SUBDISPATCH prints the duration of every launch.
     static const bool log_sub = (std::getenv("PTM_LOG_SUBDISPATCH") != nullptr);
-    // Operator pin => no adaptation, verbatim fixed-size chunks (prior behavior).
+    // A ceiling set in the environment gives fixed-size launches.
     static const bool operator_pinned = []() -> bool {
         const char* e = std::getenv("PTM_MAX_TIMESTEPS_PER_DISPATCH");
         return e != nullptr && e[0] != '\0';
     }();
 
     const double budget_s = gpu::dispatchTargetSeconds();
-    // Slow start: the first dispatch of a session runs at the uncalibrated
-    // conservative step count, which is the largest number with a clean
-    // survival record on an unmeasured grid. Every later chunk is sized from
-    // measurement, so this only costs a few extra clFinish (~0.24 ms each).
+    // The first launch of a session uses at most the conservative default, since this
+    // grid's cost per step is not known yet. Later launches are sized from the
+    // timed ones.
     int cur = max_ts;
     if (!operator_pinned) {
         const int seed =
@@ -447,9 +431,8 @@ static cl_int enqueuePersistentSelfChunked(cl_kernel kernel,
         err = clEnqueueNDRangeKernel(queue, kernel, 1, nullptr,
                                      &global_size, &local_size, 0, nullptr, nullptr);
         if (err != CL_SUCCESS) return err;
-        // Bounded command buffer: host sync between sub-dispatches. Inert
-        // (no computed value changes); when the whole session fits in one chunk
-        // this is exactly the single enqueue + clFinish the pre-R2 code did.
+        // Finish each launch before the next, so that no command buffer
+        // exceeds the watchdog limit. No computed value depends on it.
         err = clFinish(queue);
         if (err != CL_SUCCESS) return err;
         auto t1 = std::chrono::high_resolution_clock::now();
@@ -463,7 +446,7 @@ static cl_int enqueuePersistentSelfChunked(cl_kernel kernel,
         g0 += sub_n;
 
         if (operator_pinned || g0 >= n_timesteps) continue;
-        // Size the next chunk from what this one actually cost.
+        // Size the next launch from the cost per step of this one.
         const double per_step_s = elapsed_s / static_cast<double>(sub_n);
         int target = max_ts;
         if (per_step_s > 0.0) {
@@ -473,11 +456,11 @@ static cl_int enqueuePersistentSelfChunked(cl_kernel kernel,
             target = static_cast<int>(t);
         }
         int next = target;
-        if (next > cur * 2) next = cur * 2;   // grow at most 2x per step
+        if (next > cur * 2) next = cur * 2;   // grow at most 2x per launch
         if (next < 1) next = 1;
         if (next < cur) {
-            // Never silent: a shrink means the calibrated ceiling was optimistic
-            // for this grid's real illumination state.
+            // Report the first shrink in the process: the calibrated ceiling was
+            // too large for this solve.
             static bool warned = false;
             if (!warned) {
                 warned = true;
@@ -497,8 +480,9 @@ static cl_int enqueuePersistentSelfChunked(cl_kernel kernel,
     return err;
 }
 
-// Embedded kernel source (generated from thermal_kernels.cl)
-// This avoids needing to distribute a separate .cl file
+// The authoritative kernel text. thermal_kernels.cl is regenerated from this
+// string by scripts/sync_cl_from_embedded.py, and its --check mode keeps the
+// two equal.
 std::string getEmbeddedKernelSource() {
     return R"CL_SOURCE(
 // Embedded OpenCL kernel source for PTM thermal solver
@@ -1905,25 +1889,25 @@ __kernel void persistentThermalKernel(
 )CL_SOURCE";
 }
 
-// The kernel text above carries its own `#define SIGMA` because OpenCL C cannot
-// include a C++ header. These two lines are the tripwire that keeps it honest:
-// change ptm::kStefanBoltzmann and the build stops here, change the kernel
-// literal and the runtime check below fires. Neither can drift silently.
+// The kernel text defines its own SIGMA because OpenCL C cannot include a C++
+// header. A change of ptm::kStefanBoltzmann stops the build here, and a change
+// of the kernel literal fails kernelSigmaMatchesHost() in buildKernels().
 static_assert(ptm::kStefanBoltzmann == 5.670374419e-8,
               "ptm::kStefanBoltzmann changed. Update the `#define SIGMA` in "
               "getEmbeddedKernelSource() (and re-run "
               "scripts/sync_cl_from_embedded.py), then update this assert.");
 
 namespace {
-// Verified once, at kernel build time, against the same literal.
+/// True if the kernel text defines SIGMA as the literal of ptm::kStefanBoltzmann.
 bool kernelSigmaMatchesHost(const std::string& src) {
     return src.find("#define SIGMA 5.670374419e-8f") != std::string::npos;
 }
 
-// Read MAX_LAYERS out of the kernel source instead of duplicating the number
-// on the host, for the same reason kernelSigmaMatchesHost parses SIGMA rather
-// than trusting a copy: a second literal is a second thing that can drift.
-// Returns -1 if the define is missing or unparseable.
+/**
+ * @brief MAX_LAYERS as defined in the kernel text, read rather than duplicated
+ *        on the host.
+ * @return The value, or -1 if the define is missing or cannot be parsed.
+ */
 int kernelMaxLayers(const std::string& src) {
     const std::string tag = "#define MAX_LAYERS ";
     const size_t p = src.find(tag);
@@ -1994,8 +1978,6 @@ void printOpenCLInfo(std::ostream& out) {
     }
 }
 
-// ThermalOpenCLSolver implementation
-
 ThermalOpenCLSolver::ThermalOpenCLSolver(size_t n_faces, size_t n_layers,
                                          const ThermalOpenCLConfig& config)
     : n_faces_(n_faces)
@@ -2027,7 +2009,6 @@ ThermalOpenCLSolver::~ThermalOpenCLSolver() {
 bool ThermalOpenCLSolver::initialize() {
     if (initialized_) return true;
 
-    // Create OpenCL context with default first-available GPU
     context_ = std::make_unique<OpenCLContext>();
     if (!context_->initialize(true)) {  // Prefer GPU
         if (config_.verbose) {
@@ -2040,11 +2021,10 @@ bool ThermalOpenCLSolver::initialize() {
         printDeviceInfo(context_->deviceInfo());
     }
 
-    // Build kernels and create buffers (non-throwing)
+    // Neither call throws. Failure shows as a null program, kernel or buffer.
     buildKernels();
     createBuffers();
 
-    // Check if critical resources were created successfully
     if (!program_ || !persistent_kernel_ || !buf_T_ || !buf_rho_) {
         std::cerr << "[GPU Thermal] Failed to initialize OpenCL resources\n";
         release();
@@ -2098,15 +2078,10 @@ bool ThermalOpenCLSolver::initialize(const OpenCLDeviceInfo& device_handle) {
 }
 
 void ThermalOpenCLSolver::buildKernels() {
-    // PTM_SOLVER_EQFIX refusal, NARROWED 2026-08-11.
-    //
-    // The surface-Newton exit criterion is no longer part of this gate: the
-    // kernel below implements the same specification as the CPU
-    // solveSurfaceBC, unconditionally. What the gate still asks for is release
-    // of the T_geo floor, and this kernel applies that floor every substep
-    // with no way to switch it off. Accepting the flag and keeping the floor
-    // would be a quiet substitution -- the class of failure the GPU radiation-off frame collapse and the surface-Newton under-convergence were.
-    // Refuse instead.
+    // PTM_SOLVER_EQFIX asks for the geothermal floor T_geo to be released. The
+    // kernel applies that floor on every substep and cannot release it, so the
+    // run ends here instead of running with the floor under a log that says
+    // otherwise.
     {
         const char* e = std::getenv("PTM_SOLVER_EQFIX");
         if (e && *e && std::strcmp(e, "0") != 0) {
@@ -2128,15 +2103,10 @@ void ThermalOpenCLSolver::buildKernels() {
     std::string source;
     const std::string embedded = getEmbeddedKernelSource();
 
-    // MAX_LAYERS is a hard ceiling, not a tuning knob: the persistent kernel
-    // stack-allocates every per-column scratch array as float[MAX_LAYERS], so a
-    // taller column cannot be represented. The kernels guard themselves with
-    //     if (n_layers > MAX_LAYERS) return;
-    // which is memory-safe and completely silent -- the work item retires
-    // without integrating anything, the run reports success, and the output is
-    // whatever the columns were seeded with. Nothing in the log says so. A
-    // lunar column at thermal_b = 48 built 68 layers on the pre-2026-08 depth
-    // grid and hit exactly this. Refuse at setup instead, naming both numbers.
+    // The kernels hold each column in private arrays of MAX_LAYERS floats. For a
+    // taller column they return without integrating and without any error,
+    // leaving the initial state as the result. So a taller grid ends the run
+    // here, with both numbers.
     {
         const int kernel_max_layers = kernelMaxLayers(embedded);
         if (kernel_max_layers <= 0) {
@@ -2166,12 +2136,10 @@ void ThermalOpenCLSolver::buildKernels() {
         std::exit(1);
     }
 
-    // Phase R / the kernel source is single-sourced from the embedded
-    // string (see scripts/sync_cl_from_embedded.py). buildKernels() must NEVER
-    // silently swap in a different kernel: it (a) announces which source it
-    // compiled, (b) warns loudly instead of silently falling back when a
-    // requested kernel_path fails to open, and (c) warns loudly if a loaded
-    // external kernel DIVERGES from the validated embedded physics.
+    // The embedded string is the kernel of record. The source compiled is
+    // printed. A kernel_path that cannot be opened falls back to the embedded
+    // text with a warning, and a file that differs from it is compiled with a
+    // warning.
     if (!config_.kernel_path.empty()) {
         std::ifstream file(config_.kernel_path);
         if (file.is_open()) {
@@ -2195,15 +2163,14 @@ void ThermalOpenCLSolver::buildKernels() {
         }
     }
 
-    // Fall back to embedded source
     if (source.empty()) {
         source = embedded;
         std::cout << "[GPU Thermal] compiling kernels from EMBEDDED source "
                      "(validated default)\n";
     }
 
-    // Build program directly (avoid context_->buildProgram() which throws exceptions
-    // that cause SIGILL on macOS when crossing shared library boundaries)
+    // Built here rather than with context_->buildProgram(), which throws (see
+    // PTM_OPENCL_NO_THROW above).
     const char* src = source.c_str();
     size_t len = source.size();
 
@@ -2217,18 +2184,16 @@ void ThermalOpenCLSolver::buildKernels() {
     }
 
     std::string options = "-cl-fast-relaxed-math -cl-mad-enable";
-    // PTM-846 (OPT-IN): the midpoint column step is a separate PROGRAM, not a
-    // runtime branch, so the legacy program's code is exactly the legacy body.
+    // The midpoint step and the compensated column are compile-time variants
+    // of the program, not run-time branches, so the default program contains
+    // neither.
     const bool midpoint_program = columnStepMidpointPasses() >= 0;
     if (midpoint_program) options += " -DPTM_COLUMN_MIDPOINT=1";
-    // PTM-1058 (OPT-IN): the compensated column is a program variant too; the
-    // float32 programs are untouched by it.
     const bool compensated_program = columnCompensated();
     if (compensated_program) options += " -DPTM_COLUMN_COMPENSATED=1";
     cl_device_id device = context_->device();
     err = clBuildProgram(program_, 1, &device, options.c_str(), nullptr, nullptr);
     if (err != CL_SUCCESS) {
-        // Get build log
         size_t log_size = 0;
         clGetProgramBuildInfo(program_, device, CL_PROGRAM_BUILD_LOG,
                              0, nullptr, &log_size);
@@ -2246,7 +2211,6 @@ void ThermalOpenCLSolver::buildKernels() {
         return;
     }
 
-    // Create kernels
     material_kernel_ = clCreateKernel(program_, "materialUpdateKernel", &err);
     CL_CHECK(err);
     if (err != CL_SUCCESS) {
@@ -2270,9 +2234,10 @@ void ThermalOpenCLSolver::buildKernels() {
     if (compensated_program && !compensationSelfTest(device)) {
         std::exit(1);   // compensationSelfTest printed the FATAL reason
     }
-    // Private (scratch) memory per work item: the column arrays are dynamically
-    // indexed, so they live in scratch, not registers. Printed for the midpoint
-    // program (PTM-846 adds the private T^n copy) and on request for legacy.
+    // Private memory per work item. The column arrays are indexed at run time,
+    // so they live in scratch memory, not registers. Printed for the midpoint
+    // program, which adds a private copy of the start-of-step column, and for
+    // the legacy program when PTM_LOG_GPU_KERNEL_MEM is set.
     if (midpoint_program || std::getenv("PTM_LOG_GPU_KERNEL_MEM")) {
         cl_ulong priv = 0, local_mem = 0;
         size_t wg_max = 0;
@@ -2289,14 +2254,13 @@ void ThermalOpenCLSolver::buildKernels() {
     }
 }
 
-// PTM-1058. -cl-fast-relaxed-math permits reassociation, under which a compiler
-// may legally fold Fast2Sum's lo = y - (t - hi) to zero and run the compensated
-// program as a plain float32 column under a "compensated" label. Measured
-// 2026-12-04 on the W6800X (all four dies) and the host CPU device: intact. That
-// is one compiler version; this check repeats it on every program build.
+// -cl-fast-relaxed-math permits reassociation, under which a compiler may fold
+// Fast2Sum's lo = y - (t - hi) to zero and run the compensated program as a
+// plain float32 column. This test runs on every build of the compensated
+// program, on every device.
 bool ThermalOpenCLSolver::compensationSelfTest(cl_device_id device) {
     constexpr int   kN   = 100000;
-    constexpr float kInc = 3.0e-6f;   // below ulp(150 K)/2 = 7.6e-6 K: a plain sum never moves
+    constexpr float kInc = 3.0e-6f;   // below ulp(150 K)/2 = 7.6e-6 K: a float32 sum stays at 150 K
     cl_int err = CL_SUCCESS;
     cl_kernel k = clCreateKernel(program_, "compensationProbeKernel", &err);
     cl_mem buf = nullptr;
@@ -2323,7 +2287,7 @@ bool ThermalOpenCLSolver::compensationSelfTest(cl_device_id device) {
     }
     const double exact = 150.0 + static_cast<double>(kN) * static_cast<double>(kInc);
     const double got = static_cast<double>(out[0]) + static_cast<double>(out[1]);
-    const double tol = 1.0e-5;   // ~0.7 ulp(150 K); a folded compensation misses by 0.3 K
+    const double tol = 1.0e-5;   // about 0.7 ulp(150 K). A folded compensation misses by 0.3 K.
     const bool ok = std::isfinite(got) && std::fabs(got - exact) <= tol;
     char name[256] = {0};
     clGetDeviceInfo(device, CL_DEVICE_NAME, sizeof(name) - 1, name, nullptr);
@@ -2347,13 +2311,11 @@ bool ThermalOpenCLSolver::compensationSelfTest(cl_device_id device) {
     return ok;
 }
 
-// Reduce the per-face surface-BC certificate to a per-run maximum.
-//
-// The kernel writes, per face, the largest achieved |f| / (4 eps sigma T^3) [K]
-// over every substep it took. That number is the surface Newton's own statement
-// of how far from the energy balance it stopped, in kelvin, and it is the only
-// way the float32 round-off floor in the exit test can be seen from outside the
-// kernel. Read after every dispatch; reported by reportSurfaceBCCertificate().
+// The kernel keeps, per face, the largest |f| / (4 eps sigma T^3) [K] at the
+// surface Newton exit over its substeps: the temperature error at which the
+// surface balance stopped. It is the only view of the float32 round-off floor
+// of the exit test from outside the kernel. The device buffer is never reset,
+// so both maxima run over the whole run.
 void ThermalOpenCLSolver::reduceSurfaceBCResidual(cl_command_queue queue) {
     if (!buf_surf_resid_ || n_faces_ == 0) return;
     std::vector<float> resid(n_faces_, 0.0f);
@@ -2393,10 +2355,8 @@ void ThermalOpenCLSolver::reportSurfaceBCCertificate() {
     if (max_surf_resid_K_ <= 0.0f) return;
     if (max_surf_resid_K_ <= reported_surf_resid_K_) return;   // nothing new
     reported_surf_resid_K_ = max_surf_resid_K_;
-    // Local stream: std::cout arrives here carrying std::fixed <<
-    // setprecision(1) from an earlier banner, which rendered this certificate
-    // as "0.0 K" -- the unwatched side-channel archetype, and on the one line whose
-    // whole job is to make a small number visible.
+    // A local stream, since std::cout may carry std::fixed with a low precision
+    // set elsewhere, which would print this small number as 0.0.
     std::ostringstream o;
     o << "[GPU Thermal] surface-BC certificate: max achieved "
          "|f|/(4 eps sigma T^3) = " << std::scientific << std::setprecision(4)
@@ -2435,8 +2395,8 @@ bool ThermalOpenCLSolver::setColumnStepArgs(float dt_output) {
         static std::set<std::pair<float, int>> announced;
         std::lock_guard<std::mutex> lk(mu);
         const bool first = announced.insert({dt_output, n_rule}).second;
-        // PTM-848 knife edge: a ratio this close to an integer can ceil to n or
-        // n+1 depending on the last bit (float dt here, double on the CPU).
+        // A ratio this close to an integer can round up to n or n + 1 depending
+        // on the last bit. dt_output is float here and double on the CPU.
         const double near = std::nearbyint(r);
         if (first && near >= kMidpointMinSubstepsGpu && std::fabs(r - near) <= 1e-6 * near) {
             std::cerr << "[column-step][GPU] WARNING (PTM-848): dt_out / (P/1024) = " << std::setprecision(17)
@@ -2472,9 +2432,8 @@ bool ThermalOpenCLSolver::setColumnStepArgs(float dt_output) {
                   << clErrorString(e) << "\n";
         return false;
     }
-    // PTM-1058: the compensated program's T_lo buffer (arg 45). Both persistent
-    // entry points come through here, so neither can run the compensated
-    // program with the arg unset.
+    // T_lo of the compensated program (arg 45), set here because both persistent
+    // entry points call this function.
     if (columnCompensated()) {
         if (!buf_T_lo_) {
             std::cerr << "[GPU Thermal] FATAL (PTM-1058): compensated column requested but the T_lo "
@@ -2492,8 +2451,8 @@ bool ThermalOpenCLSolver::setColumnStepArgs(float dt_output) {
 }
 
 void ThermalOpenCLSolver::reportSubstepCap(cl_command_queue queue, float dt_output) {
-    // The midpoint program never writes the flag (its count is the host's, and
-    // setColumnStepArgs reports a binding cap itself), so there is nothing to read.
+    // The midpoint program never writes the flag. Its count comes from the host,
+    // and setColumnStepArgs() reports a binding cap.
     if (columnStepMidpointPasses() >= 0) return;
     if (!buf_substep_cap_hit_ || n_faces_ == 0) return;
     std::vector<int> hit(n_faces_, 0);
@@ -2507,7 +2466,7 @@ void ThermalOpenCLSolver::reportSubstepCap(cl_command_queue queue, float dt_outp
     long long n = 0;
     for (int h : hit) n += (h != 0);
     if (n > 0) {
-        // Re-arm for the next solve, so each solve counts its own faces.
+        // Clear the flags so that each solve counts its own faces.
         std::vector<int> zeros(n_faces_, 0);
         clEnqueueWriteBuffer(queue, buf_substep_cap_hit_, CL_TRUE, 0, n_faces_ * sizeof(int),
                              zeros.data(), 0, nullptr, nullptr);
@@ -2537,7 +2496,6 @@ void ThermalOpenCLSolver::createBuffers() {
 
     size_t total = n_faces_ * n_layers_;
 
-    // Allocate device buffers
     buf_T_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE,
                            total * sizeof(float), nullptr, &err);
     CL_CHECK(err);
@@ -2582,26 +2540,19 @@ void ThermalOpenCLSolver::createBuffers() {
                             n_faces_ * sizeof(float), nullptr, &err);
     CL_CHECK(err);
 
-    // Phase R (R2 fix): per-face frozen von-Neumann substep
-    // count. The persistent kernel derives n_substeps from the session-ENTRY
-    // T; a self-chunked session must reuse the SAME count across its
-    // sub-dispatches or the integration drifts (the count depends on T, which
-    // warms across the session). The kernel writes this on the first
-    // sub-dispatch (t_offset==0) and reads it on the rest; the inter-
-    // sub-dispatch clFinish makes the write visible. Re-derived at each cycle
-    // entry (t_offset resets to 0 per cycle) => identical to pre-R2 behavior.
+    // Substep count per face for the current session. The legacy kernel derives
+    // it from the column at the start of the session (t_offset = 0) and stores
+    // it here, and later launches of the same session read it, so a split
+    // session integrates with one count as an unsplit one would. The clFinish
+    // between launches makes the write visible.
     buf_n_substeps_frozen_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE,
                                             n_faces_ * sizeof(int), nullptr, &err);
     CL_CHECK(err);
 
-    // Per-face surface-BC certificate: max achieved |f|/(4 eps sigma T^3) [K].
-    // Zeroed at allocation and accumulated as a running max by the kernel; the
-    // host reduces it after each dispatch so the float32 round-off floor in the
-    // surface Newton can never bind without the run saying so.
+    // Per-face largest surface balance residual [K] and Newton step count, and
+    // the substep-cap flags. The kernel keeps running maxima in them, so they
+    // are zeroed at creation through CL_MEM_COPY_HOST_PTR.
     {
-        // Zero-initialized at allocation via COPY_HOST_PTR: createBuffers() has
-        // no command queue in scope, and the kernel accumulates a running max
-        // into it, so a defined starting value is mandatory rather than nice.
         std::vector<float> zeros(n_faces_, 0.0f);
         buf_surf_resid_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
                                          n_faces_ * sizeof(float), zeros.data(), &err);
@@ -2610,19 +2561,19 @@ void ThermalOpenCLSolver::createBuffers() {
         buf_surf_iters_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
                                          n_faces_ * sizeof(int), izeros.data(), &err);
         CL_CHECK(err);
-        // Watchdog-cap flag (sticky 0/1 per face), zeroed the same way.
+        // Substep-cap flag, 0 or 1 per face
         buf_substep_cap_hit_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
                                               n_faces_ * sizeof(int), izeros.data(), &err);
         CL_CHECK(err);
     }
 
-    // Placeholder for cp_coeffs (will resize when setMaterialParams is called)
+    // One-float placeholder, replaced by setMaterialParams(). Not initialized,
+    // and not read while the coefficient count is 0.
     buf_cp_coeffs_ = clCreateBuffer(ctx, CL_MEM_READ_ONLY,
                                    sizeof(float), nullptr, &err);
     CL_CHECK(err);
 
-    // PTM-1058: T_lo, compensated column only (+4 B per face-layer), zeroed at
-    // allocation like the certificate buffers above.
+    // T_lo, compensated column only (4 bytes per node), zeroed at creation.
     if (columnCompensated()) {
         std::vector<float> zeros(total, 0.0f);
         buf_T_lo_ = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
@@ -2633,16 +2584,11 @@ void ThermalOpenCLSolver::createBuffers() {
 
 void ThermalOpenCLSolver::zeroTLo() {
     if (!buf_T_lo_) return;
-    // PTM-1060: a BLOCKING WRITE of host zeros, NOT clEnqueueFillBuffer. On this
-    // machine's Radeon PRO W6800X (Apple OpenCL 1.2) clEnqueueFillBuffer returns
-    // CL_SUCCESS and leaves the buffer holding a garbage pattern (the landmine
-    // documented in radiosity_opencl.h since 2026-08-16). A development version of
-    // this function used it: T_lo came back a uniform -7e-16 on one die and ~6e+31
-    // on a two-die pool, so the compensated column started every equilibration from
-    // garbage, up to 18.9 K wrong on all faces at N = 2, while every CPU-side check
-    // passed (the OpenCL CPU device fills correctly). scripts/check_no_fill_buffer.py
-    // keeps the call out of the repository, and OpenCLContext::verifyBufferZeroing
-    // checks this zeroing method on every device at initialization.
+    // A blocking write of host zeros, not clEnqueueFillBuffer. With AMD GPUs on
+    // the macOS OpenCL 1.2 runtime, clEnqueueFillBuffer can return CL_SUCCESS
+    // and leave other values in the buffer. scripts/check_no_fill_buffer.py
+    // keeps that call out of the repository, and
+    // OpenCLContext::verifyBufferZeroing checks this method on every device.
     const size_t n = n_faces_ * n_layers_;
     const std::vector<float> zeros(n, 0.0f);
     CL_CHECK(clEnqueueWriteBuffer(context_->queue(), buf_T_lo_, CL_TRUE, 0, n * sizeof(float),
@@ -2752,7 +2698,7 @@ void ThermalOpenCLSolver::uploadInitialTemperature(const std::vector<float>& T_i
     CL_CHECK(clEnqueueWriteBuffer(context_->queue(), buf_T_, CL_TRUE, 0,
                                  T_initial.size() * sizeof(float),
                                  T_initial.data(), 0, nullptr, nullptr));
-    zeroTLo();   // PTM-1058: a host column is exact; no residual
+    zeroTLo();   // a host float32 column has no residual
 }
 
 void ThermalOpenCLSolver::uploadFlux(const std::vector<float>& flux) {
@@ -2770,9 +2716,7 @@ void ThermalOpenCLSolver::advanceTimestep(float dt) {
         throw std::runtime_error("ThermalOpenCLSolver not initialized");
     }
     if (columnCompensated()) {
-        // PTM-1058: combinedThermalKernel (this single-step path) has no
-        // compensated form. Refuse rather than run a float32 step under a
-        // compensated label.
+        // combinedThermalKernel has no compensated form.
         throw std::runtime_error("ThermalOpenCLSolver::advanceTimestep: the single-step kernel has no "
                                  "compensated form (thermal.gpu_column_precision: compensated); use the "
                                  "persistent solver");
@@ -2784,7 +2728,6 @@ void ThermalOpenCLSolver::advanceTimestep(float dt) {
     int n_faces = static_cast<int>(n_faces_active_);
     int n_layers = static_cast<int>(n_layers_);
 
-    // Set kernel arguments
     int arg = 0;
     CL_CHECK(clSetKernelArg(combined_kernel_, arg++, sizeof(cl_mem), &buf_T_));
     CL_CHECK(clSetKernelArg(combined_kernel_, arg++, sizeof(cl_mem), &buf_k_));
@@ -2807,7 +2750,7 @@ void ThermalOpenCLSolver::advanceTimestep(float dt) {
     CL_CHECK(clSetKernelArg(combined_kernel_, arg++, sizeof(int), &n_layers));
     CL_CHECK(clSetKernelArg(combined_kernel_, arg++, sizeof(int), &cond_model_));
 
-    // Launch kernel
+    // One work item per face, the global size rounded up to whole work groups
     size_t global_size = ((n_faces_active_ + config_.work_group_size - 1) /
                           config_.work_group_size) * config_.work_group_size;
     size_t local_size = config_.work_group_size;
@@ -2815,7 +2758,6 @@ void ThermalOpenCLSolver::advanceTimestep(float dt) {
     CL_CHECK(clEnqueueNDRangeKernel(queue, combined_kernel_, 1, nullptr,
                                    &global_size, &local_size, 0, nullptr, nullptr));
 
-    // Wait for completion
     CL_CHECK(clFinish(queue));
 
     auto end = std::chrono::high_resolution_clock::now();
@@ -2830,10 +2772,7 @@ void ThermalOpenCLSolver::downloadSurfaceTemps(std::vector<float>& T_surface) {
 
     T_surface.resize(n_faces_active_);
 
-    // Surface temps are at layer 0, which is at indices [0, n_faces_active_).
-    // (The buffer itself is sized to capacity n_faces_; only the active
-    // prefix carries valid data after a kernel launch with the matching
-    // n_faces arg.)
+    // Layer 0 occupies indices [0, n_faces_active_) of the layer-major buffer.
     CL_CHECK(clEnqueueReadBuffer(context_->queue(), buf_T_, CL_TRUE, 0,
                                 n_faces_active_ * sizeof(float),
                                 T_surface.data(), 0, nullptr, nullptr));
@@ -2846,10 +2785,8 @@ void ThermalOpenCLSolver::downloadAllTemps(std::vector<float>& T_all) {
 
     T_all.resize(n_faces_active_ * n_layers_);
 
-    // SoA layout in the buffer is [layer * n_faces_active_ + face]. The
-    // kernel uses n_faces_active_ as the stride too, so the live data is
-    // packed in the first n_faces_active_ * n_layers_ floats of the buffer
-    // (capacity beyond that is unused junk).
+    // The buffer is laid out as [layer * n_faces_active_ + face], so the active
+    // columns fill its first n_faces_active_ * n_layers_ floats.
     CL_CHECK(clEnqueueReadBuffer(context_->queue(), buf_T_, CL_TRUE, 0,
                                 T_all.size() * sizeof(float),
                                 T_all.data(), 0, nullptr, nullptr));
@@ -2868,7 +2805,7 @@ void ThermalOpenCLSolver::uploadAllTemps(const std::vector<float>& T_all) {
     CL_CHECK(clEnqueueWriteBuffer(context_->queue(), buf_T_, CL_TRUE, 0,
                                   T_all.size() * sizeof(float),
                                   T_all.data(), 0, nullptr, nullptr));
-    zeroTLo();   // PTM-1058: restore a residual with uploadAllTempsLo() after this
+    zeroTLo();   // restore a residual with uploadAllTempsLo() after this
 }
 
 void ThermalOpenCLSolver::synchronize() {
@@ -2887,7 +2824,7 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
     int accum_end,
     const DepthAccumIO* depth)
 {
-    last_solve_ok_ = false;     // set true only at the successful end (PTM-975)
+    last_solve_ok_ = false;     // set true only at the successful end
     bool io_ok = true;
     if (!initialized_) {
         std::cerr << "[GPU Thermal] Solver not initialized\n";
@@ -2900,7 +2837,6 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
     cl_command_queue queue = context_->queue();
     cl_int err;
 
-    // Validate input size
     size_t expected_flux_size = static_cast<size_t>(n_timesteps) * n_faces_active_;
     if (all_flux.size() != expected_flux_size) {
         std::cerr << "[GPU Thermal] all_flux size mismatch: expected "
@@ -2908,10 +2844,9 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
         return;
     }
 
-    // Allocate output
     output_temps.resize(expected_flux_size);
 
-    // Create temporary buffers for all flux data and output temperatures
+    // Per-call buffers for the flux sequence and the surface frames
     cl_mem buf_flux_all = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                                          all_flux.size() * sizeof(float),
                                          const_cast<float*>(all_flux.data()), &err);
@@ -2922,22 +2857,18 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
                                              nullptr, &err);
     CL_CHECK(err);
 
-    // Set kernel arguments
     int n_faces = static_cast<int>(n_faces_active_);
     int n_layers = static_cast<int>(n_layers_);
 
-    // Verify kernel is valid
     if (!persistent_kernel_) {
         std::cerr << "[GPU Thermal] ERROR: persistent_kernel_ is null!\n";
         clReleaseMemObject(buf_flux_all);
         clReleaseMemObject(buf_output_temps);
-        // buf_avg_E is created later, after this point — no release needed here.
         return;
     }
 
-    // Optional Schorghofer accumulator buffer (size n_layers * n_faces_active_).
-    // Allocate a real buffer if requested; otherwise a 4-byte dummy so the
-    // kernel arg slot is always valid.
+    // Ice-stability accumulator, n_layers x n_active, or a 4-byte placeholder so
+    // that the argument always holds a valid buffer
     const bool enable_accum = (avg_E_inout != nullptr);
     cl_mem buf_avg_E = nullptr;
     if (enable_accum) {
@@ -2985,21 +2916,18 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(int), &do_accum_int));
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(int), &accum_start_eff));
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(int), &accum_end_eff));
-    // Phase R (R2): t_offset arg. Set once here; enqueuePersistentSelfChunked
-    // overwrites it per sub-dispatch (kArgTOffset == arg index 25).
+    // t_offset (arg 25), set again for each launch by enqueuePersistentSelfChunked
     int t_offset_init = 0;
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(int), &t_offset_init));
-    // Phase R (R2 fix): per-face frozen substep-count buffer (arg 26).
+    // Per-face substep count of the session (arg 26)
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(cl_mem), &buf_n_substeps_frozen_));
-    // Conductivity law (arg 27). Appended AFTER t_offset so kArgTOffset==25 holds.
+    // Conductivity law (arg 27)
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(int), &cond_model_));
-    // Per-face surface-BC residual certificate (arg 28) and its iteration
-    // companion (arg 29), appended last.
+    // Per-face surface balance residual (arg 28) and Newton step count (arg 29)
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(cl_mem), &buf_surf_resid_));
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(cl_mem), &buf_surf_iters_));
 
-    // Subsurface depth-map accumulator (args 30..38). Set unconditionally --
-    // see DepthKernelArgs.
+    // Depth-map accumulator (args 30 to 38), set on every call (see DepthKernelArgs)
     DepthKernelArgs depth_args;
     {
         cl_int derr = depth_args.create(ctx, depth, n_faces_active_, n_timesteps);
@@ -3025,9 +2953,9 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
         }
         CL_CHECK(depth_args.setArgs(persistent_kernel_, arg, &arg));
     }
-    // PTM-808 forcing args. This single-session solve has no next frame, so
-    // its last interval holds (mode 2); flux_next is never read then, and the
-    // flux buffer stands in for it.
+    // Flux interpolation args. This call has no next frame, so with interpolation
+    // on its last step holds its flux (mode 2). flux_next is then never read,
+    // and the flux buffer fills its slot.
     {
         if (arg != kArgNSession) {
             std::cerr << "[GPU Thermal] FATAL: the persistent kernel's PTM-808 args start at index "
@@ -3044,8 +2972,8 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
         CL_CHECK(clSetKernelArg(persistent_kernel_, kArgFluxNext, sizeof(cl_mem), &buf_flux_all));
         CL_CHECK(clSetKernelArg(persistent_kernel_, kArgFluxMode, sizeof(int), &flux_mode));
     }
-    // Watchdog-cap flag + PTM-846 column-step args (42..44), set every call:
-    // kernel args persist across entry points (see DepthKernelArgs).
+    // Substep-cap flag and midpoint args (42 to 44), set on every call since
+    // kernel args persist across entry points
     if (!setColumnStepArgs(dt)) {
         depth_args.release();
         clReleaseMemObject(buf_flux_all);
@@ -3054,13 +2982,12 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
         return;
     }
 
-    // Launch kernel - one work item per face
+    // One work item per face, the global size rounded up to whole work groups
     size_t global_size = ((n_faces_active_ + config_.work_group_size - 1) /
                           config_.work_group_size) * config_.work_group_size;
     size_t local_size = config_.work_group_size;
 
-    // Phase R (R2): self-chunk the dispatch to stay under the host watchdog
-    // ceiling. n_timesteps <= ceiling degenerates to the pre-R2 single dispatch.
+    // Split the session into launches below the watchdog limit
     err = enqueuePersistentSelfChunked(persistent_kernel_, queue, n_timesteps,
                                        gpuMaxTimestepsPerDispatch(),
                                        global_size, local_size);
@@ -3069,7 +2996,6 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
         io_ok = false;
     }
 
-    // Download results
     err = clEnqueueReadBuffer(queue, buf_output_temps, CL_TRUE, 0,
                               output_temps.size() * sizeof(float),
                               output_temps.data(), 0, nullptr, nullptr);
@@ -3082,7 +3008,9 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
     reportSurfaceBCCertificate();
     reportSubstepCap(queue, dt);
 
-    // Debug output (only when verbose mode is enabled)
+    // Diagnostics for config_.verbose. The sample covers the first
+    // n_timesteps * 100 values of the timestep-major output: every face over the
+    // first 100 n_timesteps / n_active steps, not the 100 faces the label names.
     if (config_.verbose) {
         float min_val = output_temps[0], max_val = output_temps[0];
         int nan_count = 0, zero_count = 0, valid_count = 0;
@@ -3101,14 +3029,12 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
                   << ", Valid count: " << valid_count << "\n"
                   << "  Valid range: " << min_val << " to " << max_val << " K\n";
 
-        // Show first few values for face 0
         std::cerr << "[GPU Thermal DEBUG] Face 0 temps (first 10 timesteps): ";
         for (int t = 0; t < std::min(10, n_timesteps); ++t) {
             std::cerr << output_temps[t * n_faces_active_ + 0] << " ";
         }
         std::cerr << "\n";
 
-        // Also show later timesteps to track equilibration
         std::cerr << "[GPU Thermal DEBUG] Face 0 temps at later steps: ";
         for (int t : {1000, 2000, 3000, 4000, 5000, 5500, 5800, 5989}) {
             if (t < n_timesteps) {
@@ -3117,7 +3043,6 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
         }
         std::cerr << "\n";
 
-        // Check flux values for face 0
         std::cerr << "[GPU Thermal DEBUG] Flux sample for face 0: ";
         for (int t : {0, 100, 200, 500, 1000, 2000, 3000}) {
             if (t < n_timesteps) {
@@ -3126,7 +3051,6 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
         }
         std::cerr << "\n";
 
-        // Count zero flux timesteps
         int zero_flux_count = 0;
         for (int t = 0; t < n_timesteps; ++t) {
             if (all_flux[t * n_faces + 0] == 0.0f) zero_flux_count++;
@@ -3134,7 +3058,6 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
         std::cerr << "[GPU Thermal DEBUG] Face 0: zero flux timesteps = " << zero_flux_count
                   << " / " << n_timesteps << "\n";
 
-        // Read back final T profile to check interior temperatures
         std::vector<float> T_final(n_faces_active_ * n_layers_);
         cl_int read_err = clEnqueueReadBuffer(queue, buf_T_, CL_TRUE, 0,
                                                T_final.size() * sizeof(float),
@@ -3147,13 +3070,12 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
             std::cerr << "\n";
         }
 
-        // Debug R350 and other params
         std::cerr << "[GPU Thermal DEBUG] Material params: R350=" << R350_
                   << ", cp0=" << cp0_ << ", sigma=" << sigma_
                   << ", n_cp_coeffs=" << n_cp_coeffs_ << "\n";
     }
 
-    // Read back the Schorghofer accumulator if requested.
+    // Ice-stability accumulator
     if (enable_accum) {
         cl_int rerr = clEnqueueReadBuffer(queue, buf_avg_E, CL_TRUE, 0,
                                           avg_E_inout->size() * sizeof(float),
@@ -3164,10 +3086,9 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
         }
     }
 
-    // Read back the depth-map accumulator if requested.
+    // The depth-map readback reports a failure through readback_failed, not io_ok
     depth_args.readback(queue);
 
-    // Clean up temporary buffers
     clReleaseMemObject(buf_flux_all);
     clReleaseMemObject(buf_output_temps);
     clReleaseMemObject(buf_avg_E);
@@ -3184,17 +3105,27 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// Pass-stride RRE helpers. Both operate on the SoA device layout
-// [layer * n_faces + face] and are pure host arithmetic -- no OpenCL, no
-// kernel, nothing that can change when the extrapolation is off.
-// ---------------------------------------------------------------------------
-
-// Build T* for every face from the p+1 most recent pass snapshots.
-// `ring` is indexed cycle % (p+1); `newest_cycle` says which slot is newest.
-// rhat_out[f] = the measured per-face contraction ratio, or NaN for a face
-// that was NOT extrapolated (box guard or a failed solve) -- the certificate
-// scorer skips those so they cannot pollute the ehat distribution.
+/**
+ * @brief Extrapolate the equilibrium column of every face from the last p + 1
+ *        pass snapshots by reduced rank extrapolation (RRE).
+ *
+ * Host arithmetic in float64 on the layer-major layout [layer * n_faces + face].
+ * Per face, the RRE solve gives the candidate T*. A layer whose change over the
+ * last pass is at most opt.hold_K keeps its newest value and is marked in
+ * held_out. A face whose solve fails keeps its newest state, which is what plain
+ * cycling would leave on the device.
+ *
+ * @param ring         p + 1 snapshots, slot cycle % (p + 1)
+ * @param newest_cycle Pass index of the newest snapshot
+ * @param T_star       Receives T* [K], n_layers x n_faces, layer-major
+ * @param rhat_out     Receives the contraction ratio per face and depth block,
+ *                     [face * kNBlocks + block], NaN for a face whose solve
+ *                     failed. The ratio is the norm of the last snapshot
+ *                     difference over the one before, within the block.
+ * @param held_out     Receives 1 for each held layer, layer-major
+ * @param stats        Counters, updated if not null
+ * @return false if the ring or the sizes are inconsistent.
+ */
 bool eqExtrapolateRing(const std::vector<std::vector<float>>& ring,
                        int newest_cycle, size_t n_faces, size_t n_layers,
                        const ptm::eqextrap::Options& opt,
@@ -3218,8 +3149,8 @@ bool eqExtrapolateRing(const std::vector<std::vector<float>>& ring,
     }
 
     T_star.assign(n_faces * n_layers, 0.0f);
-    // rhat is now per face PER BLOCK (N6.2b): a slow deep ACTIVE block must not
-    // be masked by a fast surface block in a column-wide norm.
+    // rhat per depth block, so that a fast surface block cannot hide a slowly
+    // converging deep block, as a column-wide norm would.
     rhat_out.assign(n_faces * ptm::eqextrap::kNBlocks,
                     std::numeric_limits<float>::quiet_NaN());
 
@@ -3251,7 +3182,8 @@ bool eqExtrapolateRing(const std::vector<std::vector<float>>& ring,
         if (!ok) ++solve_failed;
 
         if (use_extrap) {
-            // NEAR-DEGENERATE WINDOW: reported, never acted on.
+            // Counted for the report only: the fit's weight on the oldest
+            // snapshot could move a converged layer by more than tol_K.
             {
                 double seed_dist = 0.0;
                 const double* seed = X.data();      // X[0] = oldest = the seed
@@ -3260,9 +3192,8 @@ bool eqExtrapolateRing(const std::vector<std::vector<float>>& ring,
                 if (ptm::eqextrap::nearDegenerateWindow(gamma0, seed_dist, opt.tol_K))
                     ++near_degenerate;
             }
-            // ---- LEVEL 2 (N6.2): per-layer hold on a signal-vs-noise test.
-            // A no-op wherever the layer carries signal, so the 55-64x result on
-            // the active populations is untouched by construction.
+            // Hold a layer whose last-pass change is at most hold_K. A layer
+            // that is still changing is extrapolated as usual.
             size_t n_held = 0;
             for (size_t l = 0; l < n_layers; ++l) {
                 held[l] = ptm::eqextrap::level2Hold(s_layer[l], opt.hold_K) ? 1 : 0;
@@ -3275,15 +3206,15 @@ bool eqExtrapolateRing(const std::vector<std::vector<float>>& ring,
             layers_held += static_cast<long long>(n_held);
             if (n_held == n_layers)      ++converged_window;
             else if (n_held > 0)         ++faces_partly_held;
-            // ---- Displacement tripwire on held layers (N6.2a). Identically 0
-            // once Level 2 is in place; it exists to VERIFY the guard, because
-            // the residual certificate is irreducibly blind on frozen layers
-            // (vanishing one-pass residual AND rhat = 0/0 -> clamp floor).
+            // Largest displacement of a held layer from its newest value. Zero
+            // whenever the hold above ran. It confirms the hold, which the
+            // residual certificate cannot see on a layer that has stopped moving.
             for (size_t l = 0; l < n_layers; ++l) {
                 if (held[l]) d_held_max = std::max(d_held_max,
                                                    std::fabs(cand[l] - newest[l]));
             }
-            // ---- Block-local rhat (N6.2b).
+            // rhat per block: the norm of the last snapshot difference over the
+            // norm of the one before, clamped by clampRhat
             const double* s1 = X.data() + static_cast<size_t>(p)     * n_layers;
             const double* s2 = X.data() + static_cast<size_t>(p - 1) * n_layers;
             const double* s3 = X.data() + static_cast<size_t>(p - 2) * n_layers;
@@ -3303,9 +3234,8 @@ bool eqExtrapolateRing(const std::vector<std::vector<float>>& ring,
                 T_star[l * n_faces + f] = static_cast<float>(cand[l]);
             }
         } else {
-            // Fall back to the plain state for this face. Uploading S_{N-1}
-            // unchanged is exactly what plain cycling would have left on the
-            // device, so a refused face is bit-for-bit the plain result.
+            // The newest snapshot unchanged: the state plain cycling would have
+            // left on the device.
             for (size_t l = 0; l < n_layers; ++l) {
                 T_star[l * n_faces + f] = static_cast<float>(newest[l]);
             }
@@ -3323,7 +3253,21 @@ bool eqExtrapolateRing(const std::vector<std::vector<float>>& ring,
     return true;
 }
 
-// ehat = safety * ||Phi(T*) - T*||_inf * rhat/(1-rhat), per face.
+/**
+ * @brief Error estimate of the extrapolated state, per face.
+ *
+ * ehat = kSafety * max_B ( ||Phi(T*) - T*||_inf,B * rhat_B / (1 - rhat_B) ),
+ * over the depth blocks B, where Phi(T*) is the state after one pass from T*.
+ * A face is certified when ehat <= opt.tol_K. Faces with rhat NaN are skipped.
+ * For faces with held layers, the largest change of a held layer over that pass
+ * is recorded in stats->d_held_post.
+ *
+ * @param T_out  State after the pass from T* [K], layer-major
+ * @param T_star The extrapolated state [K], layer-major
+ * @param rhat   Contraction ratios from eqExtrapolateRing()
+ * @param held   Held-layer mask from eqExtrapolateRing()
+ * @param stats  Receives ehat and the counts. Nothing is done if null.
+ */
 void eqScoreCertificate(const std::vector<float>& T_out,
                         const std::vector<float>& T_star,
                         const std::vector<float>& rhat,
@@ -3331,9 +3275,8 @@ void eqScoreCertificate(const std::vector<float>& T_out,
                         size_t n_faces, size_t n_layers,
                         const ptm::eqextrap::Options& opt,
                         ptm::eqextrap::Stats* stats) {
-    // BLOCK-LOCAL (N6.2b): d_post and rhat are evaluated per depth block
-    // [0,15) [15,30) [30,n) and ehat = max_B ehat_B. A column-wide norm lets a
-    // fast surface block mask a slow deep ACTIVE block; this stops that.
+    // Depth blocks of layers [0,15), [15,30) and [30,n), as in
+    // ptm::eqextrap::blockOf
     if (!stats) return;
     long long certified = 0, refused = 0;
     const int NB = ptm::eqextrap::kNBlocks;
@@ -3347,16 +3290,11 @@ void eqScoreCertificate(const std::vector<float>& T_out,
             dmax[B] = std::max(dmax[B], std::fabs(static_cast<double>(T_out[i])
                                                 - static_cast<double>(T_star[i])));
         }
-        // POST-POLISH TRIPWIRE (N8.2), restricted to HELD layers. This is the
-        // one with detection power: the T*-based tripwire is structurally zero
-        // once the hold fires, so it can only assert that the guard EXECUTED.
-        // Restricted to held layers because the 3b population's deep layers move
-        // ~0.9 K per pass legitimately -- an all-layers-below-30 version would
-        // false-positive on exactly the faces that passed. On a HELD layer the
-        // pre-extrapolation state was quiet (<= hold_K), so one more pass may
-        // move it by that much plus the deep response to the correctly
-        // extrapolated upper column; 0.01 K is 10x that allowance and still
-        // catches the observed 0.465 K by 46x.
+        // Change of the held layers over the pass from T*. A held layer changed
+        // by at most hold_K over the last pass before extrapolation, so a large
+        // change here means the hold froze a layer that was still moving. Only
+        // held layers count, since deep layers that are still converging move
+        // by much more per pass. The threshold is kHeldPostTol.
         {
             double dpost = 0.0;
             bool any_held = false;
@@ -3399,7 +3337,7 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
     const std::vector<float>* flux_next,
     bool final_wraps)
 {
-    last_solve_ok_ = false;     // set true only at the successful end (PTM-975)
+    last_solve_ok_ = false;     // set true only at the successful end
     bool io_ok = true;
     if (!initialized_) {
         std::cerr << "[GPU Thermal] Solver not initialized\n";
@@ -3426,21 +3364,20 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
 
     output_temps.resize(expected_flux_size);
 
-    // Upload flux ONCE; reuse for all equilibration cycles plus the output cycle.
+    // The flux sequence, uploaded once for every pass
     cl_mem buf_flux_all = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                                          all_flux.size() * sizeof(float),
                                          const_cast<float*>(all_flux.data()), &err);
     CL_CHECK(err);
 
-    // Allocate output buffer ONCE; each cycle overwrites it, only read back the final cycle.
+    // Every pass overwrites the frames. Only the output pass is read back.
     cl_mem buf_output_temps = clCreateBuffer(ctx, CL_MEM_WRITE_ONLY,
                                              output_temps.size() * sizeof(float),
                                              nullptr, &err);
     CL_CHECK(err);
 
-    // Optional Schorghofer accumulator (size n_layers * n_faces_active_).
-    // Allocate a real buffer if requested; otherwise a 4-byte dummy so the
-    // kernel arg slot is always valid.
+    // Ice-stability accumulator, n_layers x n_active, or a 4-byte placeholder so
+    // that the argument always holds a valid buffer
     const bool enable_accum = (avg_E_inout != nullptr);
     cl_mem buf_avg_E = nullptr;
     if (enable_accum) {
@@ -3461,7 +3398,7 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
     int accum_start_eff = (accum_start < 0) ? 0 : accum_start;
     int accum_end_eff   = (accum_end   < 0) ? n_timesteps : accum_end;
 
-    // Set kernel arguments ONCE (same for every cycle).
+    // Arguments common to every pass
     int n_faces = static_cast<int>(n_faces_active_);
     int n_layers = static_cast<int>(n_layers_);
     int arg = 0;
@@ -3487,27 +3424,23 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(int), &n_layers));
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(int), &n_timesteps));
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(cl_mem), &buf_avg_E));
-    // do_accumulate slot — overridden each cycle below (only the final
-    // cycle accumulates).
+    // do_accumulate, set again for each pass below
     int do_accum_zero = 0;
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(int), &do_accum_zero));
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(int), &accum_start_eff));
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(int), &accum_end_eff));
-    // Phase R (R2): t_offset arg. Set once here; enqueuePersistentSelfChunked
-    // overwrites it per sub-dispatch (kArgTOffset == arg index 25).
+    // t_offset (arg 25), set again for each launch by enqueuePersistentSelfChunked
     int t_offset_init = 0;
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(int), &t_offset_init));
-    // Phase R (R2 fix): per-face frozen substep-count buffer (arg 26).
+    // Per-face substep count of the session (arg 26)
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(cl_mem), &buf_n_substeps_frozen_));
-    // Conductivity law (arg 27). Appended AFTER t_offset so kArgTOffset==25 holds.
+    // Conductivity law (arg 27)
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(int), &cond_model_));
-    // Per-face surface-BC residual certificate (arg 28) and its iteration
-    // companion (arg 29), appended last.
+    // Per-face surface balance residual (arg 28) and Newton step count (arg 29)
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(cl_mem), &buf_surf_resid_));
     CL_CHECK(clSetKernelArg(persistent_kernel_, arg++, sizeof(cl_mem), &buf_surf_iters_));
-    // Subsurface depth-map accumulator (args 30..38). Its do_depth_accum slot
-    // is seeded to 0 here and, like do_accumulate, raised only for the FINAL
-    // (output) cycle -- an equilibration pass must never enter the product.
+    // Depth-map accumulator (args 30 to 38). do_depth_accum starts at 0 and, like
+    // do_accumulate, is raised only for the output pass.
     DepthKernelArgs depth_args;
     {
         cl_int derr = depth_args.create(ctx, depth, n_faces_active_, n_timesteps);
@@ -3537,11 +3470,11 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
         depth_args.do_accum = want_do;
     }
 
-    // PTM-808 forcing args. Cycles before the final one replay all_flux, so
-    // their last interval interpolates toward all_flux frame 0 (wrap); the
-    // final cycle interpolates toward flux_next when the caller has the next
-    // epoch's flux, wraps when final_wraps, and otherwise holds that one
-    // interval (mode 2), which only ever feeds the end-of-session state.
+    // Flux interpolation args. Equilibration passes replay all_flux, so their
+    // last step interpolates toward frame 0 (mode 1). The output pass
+    // interpolates toward flux_next if given, toward frame 0 if final_wraps,
+    // and otherwise holds the flux over its last step (mode 2). That step sets
+    // only the end state and the ice-stability sample taken at its end.
     const bool interp = fluxInterpolation();
     cl_mem buf_next_wrap = nullptr, buf_next_final = nullptr;
     const size_t nf_act = n_faces_active_;
@@ -3561,8 +3494,8 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
         return;
     }
     {
-        // Frame 0 of the array, the wrap target. Copied device-side so the
-        // buffer always exists (it is also the placeholder for modes 0 and 2).
+        // Copy of frame 0, the wrap target. It always exists, and fills the
+        // flux_next slot in modes 0 and 2.
         buf_next_wrap = clCreateBuffer(ctx, CL_MEM_READ_ONLY, nf_act * sizeof(float), nullptr, &err);
         CL_CHECK(err);
         CL_CHECK(clEnqueueCopyBuffer(queue, buf_flux_all, buf_next_wrap, 0, 0,
@@ -3576,7 +3509,7 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
         int n_session = n_timesteps;
         CL_CHECK(clSetKernelArg(persistent_kernel_, kArgNSession, sizeof(int), &n_session));
     }
-    // Watchdog-cap flag + PTM-846 column-step args (42..44), set every call.
+    // Substep-cap flag and midpoint args (42 to 44), set on every call
     if (!setColumnStepArgs(dt)) {
         depth_args.release();
         clReleaseMemObject(buf_flux_all);
@@ -3604,30 +3537,21 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
                           config_.work_group_size) * config_.work_group_size;
     size_t local_size = config_.work_group_size;
 
-    // Phase R (R2): dispatch self-chunk ceiling for THIS session. Each cycle's
-    // n_timesteps is split into sub-dispatches of <= max_ts with a clFinish
-    // between them, keeping every command buffer under the host watchdog. The
-    // split is numerically inert (same CN steps, same order, host sync only);
-    // n_timesteps <= max_ts reproduces the pre-R2 single-dispatch-per-cycle
-    // path bit-for-bit.
+    // Launch ceiling of this call. Each pass is split into launches below the
+    // watchdog limit (see enqueuePersistentSelfChunked).
     const int max_ts = gpuMaxTimestepsPerDispatch();
 
     const int total_cycles = n_equil_cycles + 1;
 
-    // ---- Pass-stride RRE extrapolation (thermal.eq_extrapolation) ----------
-    // Snapshots are taken at the TOP of each pass, so at the top of the last
-    // pass we hold S_0..S_{N-1}. We extrapolate there and run pass N from T*:
-    // that pass is simultaneously the polish, the a-posteriori verification,
-    // and the delivered state, which is why the certificate costs zero
-    // wall-clock (we were running pass N regardless).
+    // RRE extrapolation across passes (thermal.eq_extrapolation). A snapshot is
+    // taken at the start of every pass, so at the start of the last pass the
+    // ring holds S_0 to S_{N-1}. T* is extrapolated and uploaded there, and the
+    // last pass runs from it: it refines T*, checks it, and gives the delivered
+    // state, at no extra cost.
     //
-    // COUPLING CONDITION (mandatory). On radiation-coupling iterations >= 2 the
-    // eq forcing gains eq_indirect_flux[f], so the fixed point MOVES and
-    // snapshots from the previous iteration's map must never be reused. The
-    // ring buffer below is a function LOCAL: it is constructed empty on every
-    // call and destroyed on return, so it is structurally impossible for a
-    // snapshot to survive into another coupling iteration. `ring.assign` below
-    // makes that explicit rather than merely true.
+    // On radiation-coupling iterations after the first, the forcing gains the
+    // indirect flux and the fixed point moves, so snapshots must not carry over
+    // between calls. The ring is local to this call.
     const bool extrap_on = (extrap != nullptr) && extrap->enabled;
     const int  ext_p     = extrap_on ? extrap->order_p : 0;
     const bool ext_ok    = extrap_on && ext_p >= ptm::eqextrap::kMinOrderP
@@ -3635,16 +3559,16 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
     const size_t ext_ncol = static_cast<size_t>(n_faces_active_) * n_layers_;
     std::vector<std::vector<float>> ring;        // depth ext_p+1, newest last
     std::vector<float> T_star_host;              // the uploaded extrapolant
-    std::vector<float> rhat_host;                // per-face contraction ratio
-    std::vector<unsigned char> held_host;        // per face x layer: Level-2 hold mask
+    std::vector<float> rhat_host;                // contraction ratio per face and depth block
+    std::vector<unsigned char> held_host;        // per face x layer: held-layer mask
     bool extrapolated = false;
     if (extrap_on && extrap_stats) {
         extrap_stats->passes_spent = total_cycles;
         extrap_stats->faces_seen  += static_cast<long long>(n_faces_active_);
         if (!ext_ok) {
-            // Not a silent downgrade: the caller has already warned once, and
-            // the banner reports the count so the run cannot look extrapolated
-            // when it was not.
+            // Extrapolation cannot run (order below kMinOrderP, fewer than p + 1
+            // passes, or fewer than 2 layers). These faces are counted as not
+            // extrapolated, so the summary shows it.
             extrap_stats->budget_exhausted += static_cast<long long>(n_faces_active_);
         }
     }
@@ -3655,8 +3579,8 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
 
     for (int cycle = 0; cycle < total_cycles; ++cycle) {
         if (ext_live) {
-            // Snapshot S_cycle from the persistent device state, then -- on the
-            // last pass only -- extrapolate and upload T*.
+            // Snapshot S_cycle from the device. On the last pass, extrapolate
+            // and upload T*.
             std::vector<float>& slot = ring[static_cast<size_t>(cycle) % ring.size()];
             bool slot_ok = true;
             try {
@@ -3680,8 +3604,8 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
                         static_cast<long long>(n_faces_active_);
                 }
             } else if (cycle == total_cycles - 1) {
-                // We hold S_0..S_{N-1}. Extrapolate, then upload T* so that the
-                // pass about to run starts from it.
+                // The ring holds S_0 to S_{N-1}. Upload T* so that the pass about
+                // to run starts from it.
                 extrapolated = eqExtrapolateRing(ring, cycle, n_faces_active_,
                                                  n_layers_, *extrap,
                                                  T_star_host, rhat_host, held_host,
@@ -3702,14 +3626,13 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
                 }
             }
         }
-        // Only accumulate on the FINAL cycle (the "output" cycle). The kernel
-        // gates accumulation on the GLOBAL timestep vs [accum_start, accum_end),
-        // so a self-chunked final cycle still accumulates each output step
-        // exactly once across its sub-dispatches.
+        // Accumulate only in the output pass. The kernel compares the session
+        // step index with [accum_start, accum_end), so a split pass still adds
+        // each output step once.
         int do_accum_this_cycle = (enable_accum && cycle == total_cycles - 1) ? 1 : 0;
         CL_CHECK(clSetKernelArg(persistent_kernel_, kArgIdxDoAccumulate,
                                  sizeof(int), &do_accum_this_cycle));
-        // Same rule, same reason, for the depth-map accumulator.
+        // The same for the depth-map accumulator
         int do_depth_this_cycle =
             (depth_args.do_accum && cycle == total_cycles - 1) ? 1 : 0;
         CL_CHECK(clSetKernelArg(persistent_kernel_, kArgDoDepthAccum,
@@ -3725,11 +3648,9 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
         }
     }
 
-    // Certificate. The final pass has just run FROM T*, so buf_T_ now holds
-    // Phi(T*) -- the state we are shipping. ehat is evaluated per face against
-    // the T* we uploaded, using the contraction ratio measured over the last
-    // three snapshots. Nothing here is re-integrated: the "verification pass"
-    // is the pass we were going to run anyway.
+    // Certificate. The last pass ran from T*, so buf_T_ holds Phi(T*), the
+    // delivered state. ehat compares it with T*, using the contraction ratios of
+    // the last three snapshots. Nothing is integrated again.
     if (extrapolated && extrap_stats) {
         std::vector<float> T_out;
         try {
@@ -3749,7 +3670,6 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
         }
     }
 
-    // Read output ONCE after the final cycle.
     err = clEnqueueReadBuffer(queue, buf_output_temps, CL_TRUE, 0,
                               output_temps.size() * sizeof(float),
                               output_temps.data(), 0, nullptr, nullptr);
@@ -3762,7 +3682,7 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
     reportSurfaceBCCertificate();
     reportSubstepCap(queue, dt);
 
-    // Read back the Schorghofer accumulator if requested.
+    // Ice-stability accumulator
     if (enable_accum) {
         cl_int rerr = clEnqueueReadBuffer(queue, buf_avg_E, CL_TRUE, 0,
                                           avg_E_inout->size() * sizeof(float),
@@ -3773,7 +3693,7 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
         }
     }
 
-    // Read back the depth-map accumulator if requested.
+    // The depth-map readback reports a failure through readback_failed, not io_ok
     depth_args.readback(queue);
 
     clReleaseMemObject(buf_flux_all);
@@ -3800,7 +3720,6 @@ const OpenCLDeviceInfo& ThermalOpenCLSolver::getDeviceInfo() const {
 }
 
 void ThermalOpenCLSolver::release() {
-    // Release kernels
     if (material_kernel_) {
         clReleaseKernel(material_kernel_);
         material_kernel_ = nullptr;
@@ -3818,13 +3737,11 @@ void ThermalOpenCLSolver::release() {
         persistent_kernel_ = nullptr;
     }
 
-    // Release program
     if (program_) {
         clReleaseProgram(program_);
         program_ = nullptr;
     }
 
-    // Release buffers
     if (buf_T_) { clReleaseMemObject(buf_T_); buf_T_ = nullptr; }
     if (buf_T_lo_) { clReleaseMemObject(buf_T_lo_); buf_T_lo_ = nullptr; }
     if (buf_k_) { clReleaseMemObject(buf_k_); buf_k_ = nullptr; }
@@ -3843,7 +3760,6 @@ void ThermalOpenCLSolver::release() {
     if (buf_substep_cap_hit_) { clReleaseMemObject(buf_substep_cap_hit_); buf_substep_cap_hit_ = nullptr; }
     if (buf_cp_coeffs_) { clReleaseMemObject(buf_cp_coeffs_); buf_cp_coeffs_ = nullptr; }
 
-    // Release context (via unique_ptr)
     context_.reset();
 
     initialized_ = false;
