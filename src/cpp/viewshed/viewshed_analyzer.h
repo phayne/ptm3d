@@ -68,7 +68,8 @@ struct ViewLocation {
  * @brief Viewshed parameters.
  */
 struct ViewshedParams {
-    // Faces farther than this are skipped, <= 0 for no limit [km]
+    // Faces farther than this are skipped, <= 0 for no limit [km]. The horizon profile
+    // traces its rays to this distance, so <= 0 there blocks nothing (-90 at every azimuth).
     double max_range_km = 100.0;
     double angular_resolution = 0.1;    // Azimuth step of the horizon profile [deg]
     double target_elevation = 0.0;      // Not used
@@ -89,8 +90,11 @@ struct ViewshedParams {
  * @brief Viewshed from one observer, with one value per mesh face.
  *
  * Elevation and azimuth are given in a frame whose up axis is the outward
- * normal of the observer's face, not the local vertical. Azimuth runs clockwise
- * from north toward east.
+ * normal of the observer's face, not the local vertical. In a body-centered
+ * mesh azimuth runs clockwise from north toward east. In a LOCAL_ENU mesh east
+ * is z x up (x x up when up is along z), so for the per-face angles it follows
+ * the tilt of the observer's face and for the horizon profile it is -y:
+ * azimuths there do not start at geographic north.
  */
 struct ViewshedResult {
     ViewLocation location;
@@ -99,10 +103,10 @@ struct ViewshedResult {
     std::vector<float> distance;
     std::vector<float> elevation_angle; // Elevation of the face center [deg], 0 if not reached
     std::vector<float> azimuth;        // Azimuth of the face center, 0 to 360 [deg]
-    // Angle between the outward face normal and the direction to the observer [deg],
-    // -1 if not visible
+    // Angle between the stored face normal (outward in a body-centered mesh) and the
+    // direction to the observer [deg], -1 if not visible and at the observer's face
     std::vector<float> emission_angle;
-    std::vector<float> incidence_cos;   // cos(emission_angle), 0 if not visible
+    std::vector<float> incidence_cos;   // cos(emission_angle), 0 where emission_angle is -1
     std::vector<float> face_area_m2;    // Face area for visible faces, 0 elsewhere [m^2]
 
     // Face under the observer, -1 if none
@@ -186,6 +190,8 @@ public:
      * Sets the OpenMP thread count to params.num_threads, or to the hardware
      * thread count when it is 0. The setting persists for later parallel regions
      * in the process.
+     *
+     * @return One result per location, in input order.
      */
     std::vector<ViewshedResult> computeMultipleViewsheds(
         const std::vector<ViewLocation>& locations,
@@ -194,6 +200,8 @@ public:
     /**
      * @brief Viewshed from one observer, with a printed summary of how much of a
      *        set of target faces is visible (count and area [km^2]).
+     *
+     * @return The viewshed from observer.
      */
     ViewshedResult analyzeRegionVisibility(
         const ViewLocation& observer,
@@ -202,7 +210,7 @@ public:
     
     /// Declared but not defined: a call does not link.
     std::vector<ViewLocation> findOptimalViewpoints(
-        const std::vector<int>& target_faces,  // Faces we want to observe
+        const std::vector<int>& target_faces,  // Faces to be observed
         int num_viewpoints = 10,
         const ViewshedParams& params = ViewshedParams());
     
@@ -213,6 +221,8 @@ public:
      * visibility, distance_km, elevation_deg, azimuth_deg, emission_angle_deg,
      * incidence_cos, face_area_m2, and viewpoint_face (1 at the observer's face)
      * when mark_viewpoint is true. An array of the wrong length is written as zeros.
+     *
+     * @return False for an empty mesh or a file that cannot be opened, true otherwise.
      */
     bool exportToVTK(
         const std::string& filename,
@@ -230,6 +240,9 @@ public:
      *        collection that lists them.
      *
      * The time value of step i is i, not the UTC time of the location.
+     *
+     * @return False for an empty mesh or result list or a file that cannot be
+     *         opened, true otherwise.
      */
     bool exportToPVD(
         const std::string& pvd_filename,
@@ -244,6 +257,8 @@ public:
      * longitudes, elevations and normals) and /viewsheds/viewshed_<i> with the
      * per-face arrays of ViewshedResult (distance in km), the observer location,
      * the statistics and the horizon profile.
+     *
+     * @return False on an HDF5 error, true otherwise.
      */
     bool exportToHDF5(
         const std::string& filename,
@@ -255,6 +270,10 @@ public:
      *
      * The point is on the reference sphere at (center_lat, center_lon) [deg]. The
      * distance is the straight-line distance in 3-D [km].
+     *
+     * @param center_lat, center_lon  Center of the region [deg]
+     * @param radius_km               Radius of the region [km]
+     * @return Indices of the faces in the region, empty without a mesh.
      */
     std::vector<int> getFacesInRegion(
         double center_lat, double center_lon, 
@@ -281,6 +300,9 @@ public:
      *
      * Lines that are empty, start with '#', or contain "label" or "lat" anywhere
      * are skipped. Height defaults to 2 m.
+     *
+     * @param filename  CSV file
+     * @return The locations read, empty if the file cannot be opened.
      */
     std::vector<ViewLocation> loadViewpointsFromFile(
         const std::string& filename) const;
@@ -297,6 +319,7 @@ public:
      * planetocentric latitude and longitude of each face center. The distance is
      * dlat^2 + (dlon cos(lat))^2 in degrees, with dlon wrapped to [-180, 180].
      *
+     * @param lat, lon  Target latitude and longitude [deg]
      * @return Face index, or -1 for an empty mesh.
      */
     int findClosestFace(double lat, double lon) const;

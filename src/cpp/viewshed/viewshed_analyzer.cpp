@@ -73,7 +73,9 @@ inline double vec_dot(const std::array<double,3>& a, const std::array<double,3>&
 // Recompute the center and unit normal of every face, with each normal flipped
 // to point away from the coordinate origin (n . center >= 0). A degenerate face
 // gets the normal +z before the flip. In a LOCAL_ENU mesh "away from the origin"
-// is not "up", so callers reorient normals by the sign of n_z in that frame.
+// is not "up". The LAT_LON observer and the back-face test reorient normals by the
+// sign of n_z in that frame. The observer up axis, the FACE_INDEX observer and the
+// emission angle use the stored normal.
 static void ensure_face_props_outward(std::shared_ptr<Mesh>& mesh) {
     const size_t nF = mesh->faces.size();
     if (mesh->face_centers.size() != nF) mesh->face_centers.assign(nF, {0,0,0});
