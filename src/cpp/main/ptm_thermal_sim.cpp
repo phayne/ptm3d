@@ -30318,7 +30318,7 @@ int main(int argc, char** argv) {
     // reports for it.
     bool stride_export_success = false;
 
-    // ===== INTEGRATION (statistics) interval =====
+    // ===== Integration (statistics) interval =====
     int stats_start_step = 0;
     int stats_steps = 0;
     FilteredData stats_fd;
@@ -31617,7 +31617,9 @@ int main(int argc, char** argv) {
         fcin.shadow_probe_rays = sim_config.flux_cubes.shadow_probe_rays;
         fcin.solar_radius_km = constants::SUN_RADIUS;   // finite solar disk
         // 64-bit FNV-1a hash of the run's occluder PLY, so the pass can verify
-        // that the cache was built against this occluder ring
+        // that the cache was built against this occluder ring. The offset basis
+        // 1469598103934665603 is the one flux_cube_geom uses. It is not the
+        // standard 14695981039346656037, so other FNV-1a tools give a different hash.
         if (!sim_config.mesh.occluder_file.empty()) {
             std::ifstream rf(sim_config.mesh.occluder_file, std::ios::binary);
             if (rf) {
@@ -32003,8 +32005,8 @@ int main(int argc, char** argv) {
     }
 
     // Optional per-location depth profiles. The thermal_config_populated
-    // refusal that guards these columns is checked above, next to the
-    // illumination-source binding, so it fires before anything is written.
+    // check for these columns is made above, next to the
+    // illumination-source binding, so the run stops before anything is written.
     if (export_locations && !locations_file.empty() && !depths_file.empty()) {
         try {
             auto locs = readLocationsCSV(locations_file);
@@ -32020,12 +32022,13 @@ int main(int argc, char** argv) {
                           << " depths -> " << loc_out_dir << std::endl;
 
                 // Each site's depth series comes either from the column the mesh
-                // solver recorded for that face during the whole-mesh solve, or
+                // solver recorded for that face (the coupling re-thermal's column
+                // on a face it re-solved, the whole-mesh solve's elsewhere), or
                 // from a standalone 1-D integration of the site. The recorded
                 // column is used when the recorder is complete. Otherwise the
                 // standalone path composes its own absorbed flux, seed and
-                // anchor census, and the log and each CSV header say that it is
-                // a separate integration. Series::complete() tells a recorded
+                // anchor census, and the log and each CSV header label it as
+                // a separate integration. Series::complete() distinguishes a recorded
                 // series from an allocated one that a solver path never filled
                 // (all zeros).
                 std::string loc_columns_why;
@@ -32240,8 +32243,10 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                     if (loc_mesh_backed) {
-                        // The column recorded for this face during the
-                        // whole-mesh solve, sampled at the requested depths. No
+                        // The column recorded for this face by the solve that
+                        // set its final temperature (the coupling re-thermal on a
+                        // re-solved face, the whole-mesh solve elsewhere),
+                        // sampled at the requested depths. No
                         // seed, anchor or flux composition is needed here. The H
                         // reported is the one the recorded grid was built with,
                         // which on the SIMD path is the run's shared reference H
@@ -32316,7 +32321,8 @@ int main(int argc, char** argv) {
                             // fallbacks. !eqSeedAnchorRan() is also true for
                             // ZeroSwing (constant F(t) or no resolved variance,
                             // where T_d equals T_w and the seed has no bias, as at
-                            // permanently shadowed sites) and for WarmRequested
+                            // a shadowed site that receives no primary-body flux)
+                            // and for WarmRequested
                             // (T_w was requested), which need no warning.
                             using thermal::EqSeedAnchorStatus;
                             const EqSeedAnchorStatus st = loc_seed.anchor_status;
