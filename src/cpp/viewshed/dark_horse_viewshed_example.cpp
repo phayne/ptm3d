@@ -1,17 +1,18 @@
 /**
- * PRISM Dark Horse Viewshed Analysis Example
+ * @file dark_horse_viewshed_example.cpp
+ * @brief Example program: viewsheds along a rover traverse, with optional
+ *        temperature histograms of the visible terrain.
  * 
- * Demonstrates using the ViewshedAnalyzer module for:
- * 1. Loading traverse waypoints from CSV file
- * 2. Computing viewsheds along traverse paths
- * 3. Integrating thermal model results for enhanced analysis
- * 4. Generating cumulative coverage maps
+ * Usage: dark_horse_viewshed <mesh_file> <waypoints_csv> [--thermal file]
+ * [--output-dir dir]. Waypoints are CSV rows label,lat,lon[,height[,utc]] in
+ * degrees and meters. Each waypoint gets a viewshed to 100 km and a horizon
+ * profile. With --thermal, each waypoint also gets a histogram of the
+ * temperatures of its visible faces for every series in the file. Output: a PVD
+ * series, a combined coverage VTU, horizon CSV files and, with HDF5, one HDF5 file.
  */
 
 #include "viewshed_analyzer.h"
 #include "../thermal/thermal_model.h"
-// Removed missing VTK include; example will skip VTK-based thermal loading
-// #include "../fileio/vtk_io.h"
 #include <iostream>
 #include <iomanip>
 #include <fstream>
@@ -42,7 +43,7 @@
 namespace fs = std::filesystem;
 using namespace ptm;
 
-// Structure to hold thermal data at each waypoint
+// Temperature summary of one face [K]. solar_flux_mean [W m^-2] is never set.
 struct ThermalData {
     double temperature_min;
     double temperature_max;
@@ -54,17 +55,19 @@ struct ThermalData {
                    temperature_mean(0), solar_flux_mean(0), has_data(false) {}
 };
 
-// Series of temperatures across timesteps or statistic types
+// Face temperatures from a thermal-model output file, one array per time step
+// or per statistic
 struct ThermalSeries {
-    // temperatures[time_index][face_index]
+    // temperatures[series_index][face_index] [K]
     std::vector<std::vector<double>> temperatures;
-    // labels per time index (e.g., "mean","max","min" or ISO timestamps)
+    // One label per series: a statistic name, a PVD time step or a dataset name
     std::vector<std::string> labels;
-    // true if represents statistics (mean/max/min) rather than time series
+    // True if the series are statistics rather than time steps
     bool is_statistics = false;
 };
 
-// Helper function to print results summary
+// Print the statistics of one viewshed and, if present, its thermal summary.
+// Not called in this program.
 void printViewshedSummary(const ViewshedResult& result, 
                           const std::string& location_name,
                           const ThermalData& thermal = ThermalData()) {
@@ -84,7 +87,6 @@ void printViewshedSummary(const ViewshedResult& result,
     std::cout << "  Max range: " << result.max_visible_range_km << " km" << std::endl;
     std::cout << "  Mean range: " << result.mean_visible_range_km << " km" << std::endl;
     
-    // Display thermal data if available
     if (thermal.has_data) {
         std::cout << "\nThermal Environment:" << std::endl;
         std::cout << "  Temperature range: " << std::setprecision(1) 
@@ -99,7 +101,9 @@ void printViewshedSummary(const ViewshedResult& result,
               << result.computation_time_ms << " ms" << std::endl;
 }
 
-// Load traverse waypoints from CSV file
+// Read waypoints from CSV rows label,lat,lon[,height[,utc]]. Height defaults to
+// 2 m. Lines that are empty, start with '#', or contain "label" or "lat" anywhere
+// are skipped, so a data row whose label contains "lat" is also skipped.
 std::vector<ViewLocation> loadTraverseWaypoints(const std::string& filename) {
     std::vector<ViewLocation> waypoints;
     std::ifstream file(filename);
@@ -117,10 +121,8 @@ std::vector<ViewLocation> loadTraverseWaypoints(const std::string& filename) {
     while (std::getline(file, line)) {
         line_num++;
         
-        // Skip comments and empty lines
         if (line.empty() || line[0] == '#') continue;
         
-        // Skip header if present
         if (line.find("label") != std::string::npos || 
             line.find("lat") != std::string::npos) {
             continue;
@@ -128,9 +130,8 @@ std::vector<ViewLocation> loadTraverseWaypoints(const std::string& filename) {
         
         std::istringstream iss(line);
         std::string label;
-        double lat, lon, height = 2.0;  // Default height for rover
+        double lat, lon, height = 2.0;  // Default observer height [m]
         
-        // Parse CSV: label,lat,lon[,height]
         if (std::getline(iss, label, ',')) {
             std::string lat_str, lon_str, height_str;
             
@@ -139,15 +140,13 @@ std::vector<ViewLocation> loadTraverseWaypoints(const std::string& filename) {
                     lat = std::stod(lat_str);
                     lon = std::stod(lon_str);
                     
-                    // Optional height
                     if (std::getline(iss, height_str, ',')) {
                         height = std::stod(height_str);
                     }
 
-                    // Optional UTC timestamp
+                    // Optional UTC time, stored as text with surrounding whitespace removed
                     std::string timestamp_str;
                     if (std::getline(iss, timestamp_str, ',')) {
-                        // Trim leading/trailing whitespace
                         size_t start = timestamp_str.find_first_not_of(" \t\r\n");
                         size_t end = timestamp_str.find_last_not_of(" \t\r\n");
                         if (start != std::string::npos)
@@ -156,7 +155,6 @@ std::vector<ViewLocation> loadTraverseWaypoints(const std::string& filename) {
                             timestamp_str.clear();
                     }
 
-                    // Remove quotes from label if present
                     if (!label.empty() && label.front() == '"') {
                         label = label.substr(1);
                     }
@@ -187,8 +185,11 @@ std::vector<ViewLocation> loadTraverseWaypoints(const std::string& filename) {
     return waypoints;
 }
 
-// Load thermal model results from VTU/PVD or HDF5
-// Load thermal model results; prefer HDF5 multi-dataset to support timesteps/statistics
+// Read face temperatures from a thermal-model output file. VTU and PVD need a
+// build with PTM_USE_VTK_READER. HDF5 needs HAS_HDF5. The mesh argument is not
+// used: values are matched to faces by index, so the file must come from the
+// same mesh as the viewsheds. Returns an empty series if the file is missing, of
+// an unknown type, or cannot be read.
 static ThermalSeries loadThermalSeries(const std::string& thermal_file,
                                        const std::shared_ptr<Mesh>& mesh) {
     ThermalSeries series;
@@ -200,7 +201,6 @@ static ThermalSeries loadThermalSeries(const std::string& thermal_file,
 
     std::cout << "Loading thermal model results from: " << thermal_file << std::endl;
 
-    // Determine file format
     std::string ext = fs::path(thermal_file).extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
 
@@ -225,7 +225,8 @@ static ThermalSeries loadThermalSeries(const std::string& thermal_file,
             if (!ug) return;
             vtkCellData* cd = ug->GetCellData();
             if (!cd) return;
-            // Prefer selecting exactly one array per VTU based on label_hint
+            // One cell array per VTU, chosen by the label hint, with "temperature"
+            // as the usual fallback
             vtkDataArray* chosen = nullptr;
             std::string out_label = label_hint;
 
@@ -246,7 +247,6 @@ static ThermalSeries loadThermalSeries(const std::string& thermal_file,
                 out_label = "min";
                 series.is_statistics = true;
             } else {
-                // No hint: fallback to a reasonable default order
                 chosen = cd->GetArray("temperature");
                 if (!chosen) chosen = cd->GetArray("temperature_avg");
                 if (!chosen) chosen = cd->GetArray("temperature_mean");
@@ -267,12 +267,12 @@ static ThermalSeries loadThermalSeries(const std::string& thermal_file,
         }
 
         if (ext == ".pvd") {
-            // Parse PVD XML manually to collect referenced VTU files
+            // The PVD is scanned as text for file="..." and the nearest preceding
+            // timestep="...", which becomes the label
             std::ifstream fin(thermal_file);
             if (!fin.is_open()) return series;
             std::string xml((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
             fin.close();
-            // Heuristic parse: look for file="...vtu" and timestep value
             std::vector<std::pair<std::string,std::string>> files; // (path,label)
             size_t pos = 0;
             while (true) {
@@ -282,7 +282,6 @@ static ThermalSeries loadThermalSeries(const std::string& thermal_file,
                 auto fend = xml.find("\"", fpos);
                 if (fend == std::string::npos) break;
                 std::string rel = xml.substr(fpos, fend - fpos);
-                // timestep attribute
                 std::string label;
                 auto tpos = xml.rfind("timestep=\"", fpos);
                 if (tpos != std::string::npos) {
@@ -293,12 +292,12 @@ static ThermalSeries loadThermalSeries(const std::string& thermal_file,
                 pos = fend + 1;
             }
 
-            // Determine type: statistics vs simulation
+            // A PVD whose name contains "statistics" holds avg, max and min files
             bool is_statistics = fs::path(thermal_file).stem().string().find("statistics") != std::string::npos;
             for (auto& pr : files) {
                 std::string label_hint = pr.second;
                 if (is_statistics && label_hint.empty()) {
-                    // Infer from filename: statistics_avg.vtu, statistics_max.vtu, statistics_min.vtu
+                    // From the file name, e.g. statistics_avg.vtu
                     std::string stem = fs::path(pr.first).stem().string();
                     if (stem.find("avg") != std::string::npos) label_hint = "avg";
                     else if (stem.find("max") != std::string::npos) label_hint = "max";
@@ -319,9 +318,8 @@ static ThermalSeries loadThermalSeries(const std::string& thermal_file,
     else if (ext == ".h5" || ext == ".hdf5") {
         try {
             H5::H5File file(thermal_file, H5F_ACC_RDONLY);
-            // Collect dataset names at root
+            // Names of the objects at the root
             std::vector<std::string> dataset_names;
-            // Iterate names (HDF5 API to list objects)
             hsize_t idx = 0;
             auto lister = [](hid_t /*grp*/, const char* name, const H5L_info_t* /*info*/, void* op_data) -> herr_t {
                 auto vec = static_cast<std::vector<std::string>*>(op_data);
@@ -332,7 +330,7 @@ static ThermalSeries loadThermalSeries(const std::string& thermal_file,
 
             auto has_ds = [&](const std::string& n){ return std::find(dataset_names.begin(), dataset_names.end(), n) != dataset_names.end(); };
 
-            // Case 1: statistics datasets mean/min/max
+            // Statistics: root datasets temperature_mean, temperature_max, temperature_min
             if (has_ds("temperature_mean") || has_ds("temperature_min") || has_ds("temperature_max")) {
                 series.is_statistics = true;
                 std::vector<std::pair<std::string,std::string>> stats = {
@@ -354,20 +352,18 @@ static ThermalSeries loadThermalSeries(const std::string& thermal_file,
                 std::cout << "  Loaded statistics datasets: " << series.labels.size() << std::endl;
             }
 
-            // Case 2: simulation timesteps in a group or datasets like temperature_tXXXX
-            // Heuristic: any dataset with prefix "temperature_t" or group "temperature"
+            // Time steps: root datasets named temperature_t* and the datasets in
+            // group /temperature. Both kinds can be loaded from one file.
             std::vector<std::string> timestep_ds;
             for (const auto& n : dataset_names) {
                 if (n.rfind("temperature_t", 0) == 0) timestep_ds.push_back(n);
             }
-            // Also check group "temperature"
             if (file.nameExists("temperature")) {
                 H5::Group g = file.openGroup("temperature");
                 hsize_t gi = 0;
                 std::vector<std::string> group_names;
                 H5Literate(g.getId(), H5_INDEX_NAME, H5_ITER_INC, &gi, lister, &group_names);
                 for (const auto& n : group_names) {
-                    // Expect datasets inside group
                     H5O_info_t info; H5Oget_info_by_name(g.getId(), n.c_str(), &info, H5P_DEFAULT);
                     if (info.type == H5O_TYPE_DATASET) {
                         timestep_ds.push_back("temperature/" + n);
@@ -376,7 +372,7 @@ static ThermalSeries loadThermalSeries(const std::string& thermal_file,
             }
 
             if (!timestep_ds.empty()) {
-                // Sort for consistent order
+                // Sorted by name, so step numbers order correctly only if zero-padded
                 std::sort(timestep_ds.begin(), timestep_ds.end());
                 for (const auto& name : timestep_ds) {
                     H5::DataSet ds = (name.find('/') != std::string::npos)
@@ -388,7 +384,7 @@ static ThermalSeries loadThermalSeries(const std::string& thermal_file,
                     std::vector<double> temps(n, 0.0);
                     ds.read(temps.data(), H5::PredType::NATIVE_DOUBLE);
                     series.temperatures.push_back(std::move(temps));
-                    // Derive label
+                    // Label is the dataset name without its group
                     std::string lbl = name;
                     auto pos = lbl.find_last_of('/'); if (pos != std::string::npos) lbl = lbl.substr(pos+1);
                     series.labels.push_back(lbl);
@@ -407,7 +403,11 @@ static ThermalSeries loadThermalSeries(const std::string& thermal_file,
     return series;
 }
 
-// Compute temperature histogram for a set of visible faces
+// Histogram of temperature_mean over the visible faces that have thermal data,
+// in bins [min_k + i bin_size_k, min_k + (i + 1) bin_size_k) [K]. Written to
+// <output_dir>/temperature_histogram_<label>.txt, with characters other than
+// letters, digits, '_' and '-' in the label replaced by '_'. The directory must
+// exist.
 static void computeAndWriteTemperatureHistogram(
         const ViewshedResult& result,
         const std::map<int, ThermalData>& thermal_map,
@@ -447,7 +447,6 @@ static void computeAndWriteTemperatureHistogram(
         }
     }
 
-    // Sanitize label for file name
     std::string label = result.location.label;
     for (char& c : label) {
         if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-')) {
@@ -489,7 +488,7 @@ static void computeAndWriteTemperatureHistogram(
     std::cout << "Temperature histogram written: " << filename << std::endl;
 }
 
-// Main traverse analysis function
+// Viewsheds, histograms, coverage and output files for all waypoints
 void analyzeTraverse(ViewshedAnalyzer& analyzer, 
                     const std::string& waypoints_file,
                     const std::string& thermal_file = "",
@@ -498,25 +497,21 @@ void analyzeTraverse(ViewshedAnalyzer& analyzer,
     std::cout << "# TRAVERSE ANALYSIS FOR DARK HORSE MISSION" << std::endl;
     std::cout << "################################################################" << std::endl;
     
-    // Load traverse waypoints from CSV
     auto waypoints = loadTraverseWaypoints(waypoints_file);
     if (waypoints.empty()) {
         std::cerr << "Error: No waypoints loaded" << std::endl;
         return;
     }
     
-    // Load thermal model results if available
     auto mesh = analyzer.getMesh();
     auto thermal_series = loadThermalSeries(thermal_file, mesh);
     
     
-    // Set up viewshed parameters
     ViewshedParams params;
-    params.max_range_km = 100.0;  // 100 km range
+    params.max_range_km = 100.0;
     params.compute_horizon = true;
-    params.num_threads = 0;  // Auto-detect
+    params.num_threads = 0;  // All hardware threads
     
-    // Compute viewsheds for all waypoints
     std::cout << "\nComputing viewsheds for " << waypoints.size() 
               << " traverse waypoints..." << std::endl;
     
@@ -528,7 +523,6 @@ void analyzeTraverse(ViewshedAnalyzer& analyzer,
     std::cout << "Viewshed computation completed in " << std::fixed 
               << std::setprecision(2) << compute_duration << " seconds" << std::endl;
     
-    // Analyze results with thermal context
     std::cout << "\n=== TRAVERSE ANALYSIS RESULTS ===" << std::endl;
     std::cout << std::left << std::setw(25) << "Waypoint" 
               << std::setw(15) << "Visible Area" 
@@ -542,14 +536,15 @@ void analyzeTraverse(ViewshedAnalyzer& analyzer,
     for (size_t i = 0; i < results.size(); ++i) {
         const auto& result = results[i];
         
-        // For each available series/timestep, compute and write histogram
+        // One histogram per thermal series, 0 to 400 K in 1 K bins. These files are
+        // written before output_dir is created below, so the directory must exist.
         const double HIST_MIN_K = 0.0;
         const double HIST_MAX_K = 400.0;
         const double HIST_BIN_K = 1.0;
         size_t histogram_samples_total = 0;
         if (!thermal_series.temperatures.empty()) {
             for (size_t t = 0; t < thermal_series.temperatures.size(); ++t) {
-                // Build a transient map view for reuse of histogram function
+                // Face index to temperature for this series
                 std::map<int, ThermalData> thermal_map;
                 const auto& temps = thermal_series.temperatures[t];
                 const size_t faces = std::min<size_t>(temps.size(), result.visibility.size());
@@ -558,7 +553,7 @@ void analyzeTraverse(ViewshedAnalyzer& analyzer,
                     thermal_map[static_cast<int>(f)] = td;
                 }
 
-                // Append timestep/label suffix to output directory filename by temporarily adjusting label
+                // The series label is appended to the waypoint label in the file name
                 ViewshedResult labeled_result = result;
                 std::string suffix = (t < thermal_series.labels.size()) ? ("_" + thermal_series.labels[t]) : ("_t" + std::to_string(t));
                 labeled_result.location.label = result.location.label + suffix;
@@ -566,7 +561,7 @@ void analyzeTraverse(ViewshedAnalyzer& analyzer,
                                                     HIST_MIN_K, HIST_MAX_K, HIST_BIN_K,
                                                     (t < thermal_series.labels.size() ? thermal_series.labels[t] : std::string("")));
 
-                // Count samples for summary row
+                // Samples for the summary row, summed over series
                 for (size_t face_idx = 0; face_idx < faces; ++face_idx) {
                     if (result.visibility[face_idx] > 0) {
                         const double tt = temps[face_idx];
@@ -581,35 +576,32 @@ void analyzeTraverse(ViewshedAnalyzer& analyzer,
                   << std::to_string(result.visible_area_km2) + " km²"
                   << std::setw(15) << std::to_string(result.max_visible_range_km) + " km";
         
-        // Print total samples across all series/timesteps for this waypoint
         std::cout << std::setw(20) << std::to_string(histogram_samples_total);
         std::cout << std::endl;
         
-        // Track cumulative coverage
         for (size_t j = 0; j < result.visibility.size(); ++j) {
             if (result.visibility[j] > 0) {
                 all_visible_faces.insert(j);
             }
         }
         
-        // Calculate distance to next waypoint
+        // Great-circle distance to the next waypoint (haversine formula) on a
+        // sphere of the lunar radius, 1737.4 km
         if (i < results.size() - 1) {
             const auto& loc1 = result.location;
             const auto& loc2 = results[i + 1].location;
             
-            // Approximate distance calculation (simplified)
             double dlat = (loc2.latitude - loc1.latitude) * M_PI / 180.0;
             double dlon = (loc2.longitude - loc1.longitude) * M_PI / 180.0;
             double a = sin(dlat/2) * sin(dlat/2) + 
                       cos(loc1.latitude * M_PI / 180.0) * cos(loc2.latitude * M_PI / 180.0) * 
                       sin(dlon/2) * sin(dlon/2);
             double c = 2 * atan2(sqrt(a), sqrt(1-a));
-            double distance = 1737.4 * c;  // Moon radius in km
+            double distance = 1737.4 * c;  // [km]
             total_distance += distance;
         }
     }
     
-    // Print cumulative statistics
     std::cout << std::string(70, '-') << std::endl;
     std::cout << "\nCUMULATIVE COVERAGE:" << std::endl;
     std::cout << "  Total traverse distance: " << std::fixed << std::setprecision(2) 
@@ -617,9 +609,6 @@ void analyzeTraverse(ViewshedAnalyzer& analyzer,
     std::cout << "  Total unique faces visible: " << all_visible_faces.size() 
               << " / " << mesh->faces.size() << std::endl;
     
-    // Note: Cold regions analysis removed in favor of per-waypoint histograms.
-    
-    // Export results - create output directory
     std::error_code ec;
     fs::create_directories(output_dir, ec);
     if (ec) {
@@ -629,13 +618,13 @@ void analyzeTraverse(ViewshedAnalyzer& analyzer,
         std::cout << "\nOutput directory: " << output_dir << std::endl;
     }
     
-    // Export traverse viewsheds as time series
     std::string pvd_filename = output_dir + "/traverse_viewsheds.pvd";
     if (analyzer.exportToPVD(pvd_filename, results, true)) {
         std::cout << "\nTraverse viewsheds exported to: " << pvd_filename << std::endl;
     }
     
-    // Generate combined coverage map
+    // Combined coverage: a face is covered if any waypoint sees it. exportToVTK
+    // writes it with a .vtu extension.
     ViewshedResult combined;
     combined.visibility.resize(results[0].visibility.size(), 0.0f);
     combined.location.label = "Combined_Traverse_Coverage";
@@ -652,7 +641,7 @@ void analyzeTraverse(ViewshedAnalyzer& analyzer,
     analyzer.exportToVTK(combined_file, combined);
     std::cout << "Combined coverage map exported to: " << combined_file << std::endl;
     
-    // Export horizon profiles
+    // horizon_<n>_<label>.csv, azimuth and elevation [deg]
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i].horizon_profile.empty()) {
             std::string horizon_file = output_dir + "/horizon_" + 
@@ -670,7 +659,6 @@ void analyzeTraverse(ViewshedAnalyzer& analyzer,
     }
     
 #ifdef HAS_HDF5
-    // Export to HDF5 for detailed analysis
     std::string hdf5_file = output_dir + "/traverse_analysis.h5";
     if (analyzer.exportToHDF5(hdf5_file, results)) {
         std::cout << "Detailed results exported to HDF5: " << hdf5_file << std::endl;
@@ -678,7 +666,6 @@ void analyzeTraverse(ViewshedAnalyzer& analyzer,
 #endif
 }
 
-// Main function
 int main(int argc, char* argv[]) {
     std::cout << "============================================================" << std::endl;
     std::cout << "    PRISM DARK HORSE - VIEWSHED ANALYSIS TOOL" << std::endl;
@@ -687,7 +674,6 @@ int main(int argc, char* argv[]) {
     std::cout << "Version: 2.0 (Simplified waypoint-based analysis)" << std::endl;
     std::cout << "============================================================\n" << std::endl;
     
-    // Check command line arguments
     if (argc < 3) {
         std::cerr << "Usage: " << argv[0] << " <dem_file> <waypoints_csv> [options]" << std::endl;
         std::cerr << "\nArguments:" << std::endl;
@@ -708,9 +694,8 @@ int main(int argc, char* argv[]) {
     std::string dem_file = argv[1];
     std::string waypoints_file = argv[2];
     std::string thermal_file = "";
-    std::string output_dir = "viewshed_output";  // Default output directory
+    std::string output_dir = "viewshed_output";
     
-    // Parse optional arguments
     for (int i = 3; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--thermal" && i + 1 < argc) {
@@ -731,7 +716,6 @@ int main(int argc, char* argv[]) {
         }
     }
     
-    // Validate input files
     if (!fs::exists(dem_file)) {
         std::cerr << "Error: DEM file not found: " << dem_file << std::endl;
         return 1;
@@ -742,7 +726,6 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     
-    // Initialize viewshed analyzer
     std::cout << "Loading DEM/mesh: " << dem_file << std::endl;
     auto start_time = std::chrono::high_resolution_clock::now();
     
@@ -755,7 +738,6 @@ int main(int argc, char* argv[]) {
     auto load_time = std::chrono::high_resolution_clock::now();
     double load_duration = std::chrono::duration<double>(load_time - start_time).count();
     
-    // Print mesh statistics
     auto mesh = analyzer.getMesh();
     std::cout << "DEM loaded in " << std::fixed << std::setprecision(2) 
               << load_duration << " seconds" << std::endl;
@@ -763,10 +745,8 @@ int main(int argc, char* argv[]) {
     std::cout << "  Vertices: " << mesh->vertices.size() << std::endl;
     std::cout << "  Faces: " << mesh->faces.size() << std::endl;
     
-    // Perform traverse analysis
     analyzeTraverse(analyzer, waypoints_file, thermal_file, output_dir);
     
-    // Final summary
     auto end_time = std::chrono::high_resolution_clock::now();
     double total_duration = std::chrono::duration<double>(end_time - start_time).count();
     
