@@ -1,13 +1,12 @@
 /**
  * @file crater_mesh_generator.cpp
- * @brief Generate bowl-shaped crater meshes for testing radiation exchange
+ * @brief PLY mesh of a spherical bowl crater in flat terrain, for radiation exchange tests.
  *
- * Creates PLY mesh files of spherical section craters that can be imported
- * into ptm_thermal_sim for radiation exchange testing.
- *
- * The mesh is generated on a uniform rectangular grid for better triangle
- * quality, then the crater bowl shape is applied as a height field.
- * Face normals point INTO the crater (concave surface).
+ * The crater is a spherical cap of diameter D and depth d = (d/D) D, the bowl
+ * of Ingersoll et al. (1992), set in a flat square of terrain. Heights are
+ * applied to a uniform square grid, two triangles per cell. Face normals point
+ * up, away from the body center, into the open bowl. The mesh is placed tangent
+ * to a sphere of the body radius at the given latitude and longitude 0.
  *
  * Usage:
  *   crater_mesh_generator [options]
@@ -16,10 +15,10 @@
  *   --diameter D        Crater diameter in meters (default: 1000)
  *   --depth-ratio R     Depth-to-diameter ratio (default: 0.2)
  *   --latitude LAT      Crater latitude in degrees (default: 85)
- *   --resolution N      Grid points per crater diameter (default: 40)
+ *   --resolution N      Grid intervals per crater diameter (default: 40)
  *   --output FILE       Output PLY filename (default: crater_mesh.ply)
  *   --body-radius R     Planetary body radius in meters (default: 1737400 for Moon)
- *   --surrounding F     Surrounding terrain factor (default: 2.0)
+ *   --surrounding F     Side of the square domain in crater diameters (default: 2.0)
  */
 
 #include <iostream>
@@ -33,16 +32,18 @@
 
 constexpr double PI = 3.14159265358979323846;
 
+/// Crater and grid settings, from the command line.
 struct CraterParams {
-    double diameter = 1000.0;           // meters
-    double depth_to_diameter = 0.2;     // d/D ratio
-    double latitude_deg = 85.0;         // degrees
-    int resolution = 40;                // grid points per crater diameter
-    double body_radius = 1737400.0;     // Moon radius in meters
-    double surrounding_factor = 2.0;    // Total domain = factor * diameter
-    std::string output_file = "crater_mesh.ply";
+    double diameter = 1000.0;           ///< Rim diameter D [m]
+    double depth_to_diameter = 0.2;     ///< Depth-to-diameter ratio d/D, in (0, 0.5]
+    double latitude_deg = 85.0;         ///< Latitude of the crater center [deg]
+    int resolution = 40;                ///< Grid intervals per crater diameter, before fitting to the domain
+    double body_radius = 1737400.0;     ///< Body radius [m], default the Moon
+    double surrounding_factor = 2.0;    ///< Side of the square domain in crater diameters
+    std::string output_file = "crater_mesh.ply";  ///< Output PLY path
 };
 
+/// Print the command-line options.
 void printUsage(const char* prog) {
     std::cout << "Usage: " << prog << " [options]\n\n";
     std::cout << "Generate bowl-shaped crater mesh for radiation exchange testing.\n\n";
@@ -58,27 +59,30 @@ void printUsage(const char* prog) {
 }
 
 /**
- * @brief Compute crater bowl height at given (x,y) position
+ * @brief Height of the bowl crater surface at a point of the local plane.
  *
- * Uses spherical section geometry. Returns 0 for points outside crater rim.
- * Returns negative values (depth) for points inside crater.
+ * Inside the rim the surface is the lower part of the sphere
+ * x^2 + y^2 + (z - z_center)^2 = R_sphere^2, so z = z_center - sqrt(R_sphere^2 - r^2).
+ * Outside the rim the terrain is flat at z = 0.
+ * @param x, y     Position relative to the crater center [m]
+ * @param r_rim    Rim radius D/2 [m]
+ * @param depth    Crater depth d [m]
+ * @param R_sphere Radius of the bowl's sphere [m]
+ * @param z_center Height of the sphere's center above the rim plane, R_sphere - d [m]
+ * @return Height [m], 0 outside the rim and down to -depth at the center.
  */
 double craterHeight(double x, double y, double r_rim, double depth, double R_sphere, double z_center) {
     double r = std::sqrt(x * x + y * y);
 
     if (r >= r_rim) {
-        // Outside crater - flat terrain at z = 0
         return 0.0;
     }
 
-    // Inside crater - spherical bowl
-    // Sphere equation: x² + y² + (z - z_center)² = R²
-    // Solving for z: z = z_center - sqrt(R² - r²)
     double r_sq = r * r;
     double R_sq = R_sphere * R_sphere;
 
     if (r_sq >= R_sq) {
-        // Shouldn't happen if geometry is correct, but clamp anyway
+        // Not reached: r < r_rim <= R_sphere
         return -depth;
     }
 
@@ -86,6 +90,17 @@ double craterHeight(double x, double y, double r_rim, double depth, double R_sph
     return z;
 }
 
+/**
+ * @brief Build the crater grid, its triangles, and place them on the body.
+ *
+ * The local frame has +z up along the surface normal at the crater center.
+ * It is rotated about the body y axis by 90 deg - latitude and translated to
+ * (R cos(lat), 0, R sin(lat)), so local +x points south and +y east.
+ * @param params   Crater and grid settings
+ * @param vertices Output vertex positions, body-fixed [m]
+ * @param faces    Output triangles as vertex index triples
+ * @return true. Statistics are printed.
+ */
 bool generateCraterMesh(const CraterParams& params,
                         std::vector<std::array<double, 3>>& vertices,
                         std::vector<std::array<int, 3>>& faces) {
@@ -93,10 +108,10 @@ bool generateCraterMesh(const CraterParams& params,
     double d = params.depth_to_diameter * params.diameter;
     double r_rim = params.diameter / 2.0;
 
-    // Sphere radius from geometry: R = (d² + r²) / (2d)
+    // Spherical cap through the rim (r = D/2, z = 0) and the floor (r = 0, z = -d):
+    // R = (d^2 + r^2) / (2 d), with the sphere center at z = R - d
     double R = (d * d + r_rim * r_rim) / (2.0 * d);
 
-    // Sphere center is above the floor at z = R - d
     double z_center = R - d;
 
     std::cout << "Crater geometry:\n";
@@ -109,20 +124,14 @@ bool generateCraterMesh(const CraterParams& params,
     vertices.clear();
     faces.clear();
 
-    // =========================================
-    // Generate rectangular grid
-    // =========================================
-
-    // Domain extends from -half_domain to +half_domain in x and y
+    // Square grid over [-half_domain, half_domain] in x and y. The spacing
+    // D/resolution is reduced, if needed, so that the grid ends on the domain edge.
     double half_domain = params.surrounding_factor * r_rim;
 
-    // Grid spacing based on resolution (points per crater diameter)
     double spacing = params.diameter / params.resolution;
 
-    // Number of grid points in each direction
     int n_points = static_cast<int>(std::ceil(2.0 * half_domain / spacing)) + 1;
 
-    // Adjust spacing to fit domain exactly
     spacing = 2.0 * half_domain / (n_points - 1);
 
     std::cout << "\nGrid parameters:\n";
@@ -130,7 +139,7 @@ bool generateCraterMesh(const CraterParams& params,
     std::cout << "  Grid: " << n_points << " x " << n_points << " points\n";
     std::cout << "  Spacing: " << spacing << " m\n";
 
-    // Generate vertices on rectangular grid
+    // Vertex index j * n_points + i, x along i and y along j
     for (int j = 0; j < n_points; ++j) {
         double y = -half_domain + j * spacing;
         for (int i = 0; i < n_points; ++i) {
@@ -140,27 +149,16 @@ bool generateCraterMesh(const CraterParams& params,
         }
     }
 
-    // =========================================
-    // Generate triangular faces
-    // =========================================
-    // Create two triangles per grid cell
-    // Face winding is set so normals point UPWARD (into the crater bowl)
-    // For a concave surface viewed from above, this means normals point
-    // toward the viewer (out of the page), which is correct for a crater
-    // that should receive illumination from above.
+    // Two triangles per cell, counterclockwise seen from +z, so that the
+    // normal (v1 - v0) x (v2 - v0) points up, into the open bowl
 
     for (int j = 0; j < n_points - 1; ++j) {
         for (int i = 0; i < n_points - 1; ++i) {
-            // Vertex indices for this grid cell
             int v00 = j * n_points + i;           // bottom-left
             int v10 = j * n_points + (i + 1);     // bottom-right
             int v01 = (j + 1) * n_points + i;     // top-left
             int v11 = (j + 1) * n_points + (i + 1); // top-right
 
-            // Two triangles per cell
-            // Winding order: counter-clockwise when viewed from above (+z)
-            // This makes normals point upward (toward +z in local frame)
-            // which is INTO the crater bowl (correct for concave surface)
             faces.push_back({{v00, v10, v11}});  // lower-right triangle
             faces.push_back({{v00, v11, v01}});  // upper-left triangle
         }
@@ -169,9 +167,8 @@ bool generateCraterMesh(const CraterParams& params,
     size_t n_crater_faces = 0;
     size_t n_flat_faces = 0;
 
-    // Count faces inside vs outside crater
+    // A face with any vertex inside the rim counts as a crater face
     for (const auto& f : faces) {
-        // Check if any vertex is inside crater
         bool in_crater = false;
         for (int vi = 0; vi < 3; ++vi) {
             const auto& v = vertices[f[vi]];
@@ -185,33 +182,17 @@ bool generateCraterMesh(const CraterParams& params,
         else n_flat_faces++;
     }
 
-    // =========================================
-    // Apply latitude rotation (SPICE coordinate system)
-    // =========================================
-    // SPICE body-fixed coordinates:
-    //   z-axis = rotation axis (pole)
-    //   x-axis = prime meridian at equator
-    //   y-axis = completes right-handed system
-    //
-    // Crater is generated in local frame with bowl axis along +z.
-    // The local +z direction is the surface normal (pointing away from body center).
-    //
-    // To place crater at latitude λ on the body surface:
-    // - At latitude 90° (north pole): local +z aligns with body +z, no rotation needed
-    // - At latitude 0° (equator): local +z aligns with body +x (prime meridian)
-    // - Rotation is around the y-axis by angle (90° - λ)
-
-    // Rotation angle: tilt from pole by (90 - latitude) degrees
+    // Body-fixed frame: +z along the spin axis, +x through latitude 0 on the
+    // prime meridian, +y completing a right-handed frame. Rotating about +y by
+    // theta = 90 deg - latitude takes local +z to the outward normal
+    // (cos(lat), 0, sin(lat)) at longitude 0. No rotation at latitude 90 deg.
     double lat_rad = params.latitude_deg * PI / 180.0;
     double tilt_angle = (90.0 - params.latitude_deg) * PI / 180.0;
     double cos_tilt = std::cos(tilt_angle);
     double sin_tilt = std::sin(tilt_angle);
 
     if (std::abs(params.latitude_deg - 90.0) > 1e-6) {
-        // Rotation around y-axis
-        // x' = x * cos(θ) + z * sin(θ)
-        // y' = y
-        // z' = -x * sin(θ) + z * cos(θ)
+        // x' = x cos(theta) + z sin(theta), y' = y, z' = -x sin(theta) + z cos(theta)
         for (auto& v : vertices) {
             double x_new = v[0] * cos_tilt + v[2] * sin_tilt;
             double z_new = -v[0] * sin_tilt + v[2] * cos_tilt;
@@ -220,12 +201,10 @@ bool generateCraterMesh(const CraterParams& params,
         }
     }
 
-    // =========================================
-    // Translate to body surface
-    // =========================================
-    // Place the crater center at the body surface at the specified latitude.
-    // Position on body: (R*cos(lat), 0, R*sin(lat)) for longitude = 0
-    // This ensures the mesh hemisphere detection works correctly.
+    // Move the crater center to the body surface, (R cos(lat), 0, R sin(lat)) at
+    // longitude 0. The rim plane is tangent to the sphere there and is not curved.
+    // The mean vertex latitude then has the sign of the crater latitude, which
+    // MeshUtils::determineMeshHemisphere uses.
 
     double center_x = params.body_radius * std::cos(lat_rad);
     double center_z = params.body_radius * std::sin(lat_rad);
@@ -245,14 +224,13 @@ bool generateCraterMesh(const CraterParams& params,
     std::cout << "  Crater faces: " << n_crater_faces << "\n";
     std::cout << "  Flat terrain faces: " << n_flat_faces << "\n";
 
-    // Compute triangle quality statistics
+    // Triangle quality, aspect ratio = longest edge / shortest edge
     double min_aspect = 1e10, max_aspect = 0.0, sum_aspect = 0.0;
     for (const auto& f : faces) {
         const auto& v0 = vertices[f[0]];
         const auto& v1 = vertices[f[1]];
         const auto& v2 = vertices[f[2]];
 
-        // Edge lengths
         double e0 = std::sqrt(std::pow(v1[0]-v0[0], 2) + std::pow(v1[1]-v0[1], 2) + std::pow(v1[2]-v0[2], 2));
         double e1 = std::sqrt(std::pow(v2[0]-v1[0], 2) + std::pow(v2[1]-v1[1], 2) + std::pow(v2[2]-v1[2], 2));
         double e2 = std::sqrt(std::pow(v0[0]-v2[0], 2) + std::pow(v0[1]-v2[1], 2) + std::pow(v0[2]-v2[2], 2));
@@ -274,6 +252,15 @@ bool generateCraterMesh(const CraterParams& params,
     return true;
 }
 
+/**
+ * @brief Write the mesh as an ASCII PLY file.
+ *
+ * Vertices are written with six decimals [m] and declared as float properties.
+ * @param filename Output path
+ * @param vertices Vertex positions [m]
+ * @param faces    Triangles as vertex index triples
+ * @return false if the file cannot be opened.
+ */
 bool writePLY(const std::string& filename,
               const std::vector<std::array<double, 3>>& vertices,
               const std::vector<std::array<int, 3>>& faces) {
@@ -284,7 +271,6 @@ bool writePLY(const std::string& filename,
         return false;
     }
 
-    // Write PLY header
     file << "ply\n";
     file << "format ascii 1.0\n";
     file << "comment Generated by crater_mesh_generator\n";
@@ -298,13 +284,11 @@ bool writePLY(const std::string& filename,
     file << "property list uchar int vertex_indices\n";
     file << "end_header\n";
 
-    // Write vertices
     file << std::fixed << std::setprecision(6);
     for (const auto& v : vertices) {
         file << v[0] << " " << v[1] << " " << v[2] << "\n";
     }
 
-    // Write faces
     for (const auto& f : faces) {
         file << "3 " << f[0] << " " << f[1] << " " << f[2] << "\n";
     }
@@ -314,10 +298,13 @@ bool writePLY(const std::string& filename,
     return true;
 }
 
+/**
+ * @brief Parse the options, build the crater mesh and write it.
+ * @return 0 on success or --help, 1 on an unknown option or a failure.
+ */
 int main(int argc, char** argv) {
     CraterParams params;
 
-    // Parse command line arguments
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
 
