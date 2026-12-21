@@ -1,46 +1,32 @@
-// test_ellipsoid_mesh -- geometry gate for MeshUtils::createEllipsoidMesh.
-//
-// Why this test exists
-// --------------------
-// createEllipsoidMesh() builds a UNIT icosphere and then displaces every vertex
-// onto the tri-axial ellipsoid. The face centers and face normals must be
-// recomputed from the DISPLACED vertices. calculateFaceProperties() carries a
-// skip-cache ("already calculated -> return") that keys only on array SIZE, and
-// the displacement does not change the face count -- so when the object already
-// carried face properties from an earlier setupMesh() (which is exactly what the
-// production call order in ptm_thermal_sim.cpp does), the recompute was skipped
-// and the run shipped the UNDISPLACED SPHERE's centers, normals and latitudes.
-//
-// Three independent checks, each of which fails loudly on its own:
-//
-//   A. ORDER INDEPENDENCE. The same createEllipsoidMesh() call on a FRESH
-//      MeshUtils (empty face arrays, so the skip-cache cannot fire) is the
-//      oracle. The production order must agree with it bit-for-bit. This is the
-//      check that discriminates the defect: it needs no tolerance and no
-//      analytic model, only the observation that a mesh generator's output may
-//      not depend on what the object was doing beforehand.
-//
-//   B. ANALYTIC SURFACE NORMAL. For the ellipsoid x^2/a^2 + y^2/b^2 + z^2/c^2 = 1
-//      the outward normal is parallel to grad = (x/a^2, y/b^2, z/c^2). That
-//      gradient direction is invariant under a radial rescale of the evaluation
-//      point -- grad(lambda*p) = lambda*grad(p) -- so evaluating it at the
-//      triangle CENTROID (which sits just inside the surface) gives exactly the
-//      analytic normal at the centroid's radial projection onto the surface, with
-//      no projection step and no approximation. Discretization error is therefore
-//      the only residual, and it must shrink under refinement.
-//
-//   C. VERTEX CONSISTENCY. Face centers must equal the mean of their own three
-//      vertices, and face areas must equal the triangle areas of those vertices.
-//      A stale array fails this by construction.
-//
-// The analytic check also answers the physics question the flag turns on: on a
-// SPHERE the radial direction IS the surface normal, which is why substituting
-// it is legitimate there. On an ELLIPSOID it is not, and this test prints the
-// radial-vs-analytic angle so the size of that error is on the record.
-//
-// Usage:  test_ellipsoid_mesh [--dump <prefix>] [--resolution N]
-//         --dump writes <prefix>_res<N>.csv with per-face geometry (for
-//         before/after differencing); the pass/fail gates run regardless.
+/**
+ * @file test_ellipsoid_mesh.cpp
+ * @brief Test of MeshUtils::createEllipsoidMesh: facet geometry must come from the
+ *        ellipsoid vertices, whatever the object held before.
+ *
+ * createEllipsoidMesh() maps a unit icosphere onto a triaxial ellipsoid and must
+ * recompute facet centroids, normals and latitudes from the moved vertices. The
+ * engine calls it after setupMesh() has filled those arrays for a sphere of the
+ * same facet count. The checks are:
+ *
+ * A. Order independence. The same call on a fresh MeshUtils is the reference, and
+ *    the engine's call order must agree with it with no tolerance.
+ * B. Analytic normal. The outward normal of x^2/a^2 + y^2/b^2 + z^2/c^2 = 1 is
+ *    parallel to (x/a^2, y/b^2, z/c^2). Its direction does not change along a
+ *    radial line, so evaluated at the facet centroid it is the normal at the
+ *    centroid's radial projection onto the surface. The stored normal must be at
+ *    least ten times closer to it than the radial direction is, and its deviation
+ *    must fall by a factor of at least 1.5 per refinement level.
+ * C. Consistency. Every facet centroid is the mean of its three vertices, and every
+ *    vertex satisfies the ellipsoid equation to 1e-12.
+ *
+ * The radial-versus-analytic angle is printed, since on an ellipsoid the radial
+ * direction is not the surface normal (on a sphere it is, which is why setupMesh
+ * uses it there). The analytic_radial_normals flag must be false.
+ *
+ * Usage: test_ellipsoid_mesh [--dump <prefix>] [--resolution N]
+ * --dump writes <prefix>_prod_res<N>.csv and <prefix>_fresh_res<N>.csv with the
+ * per-facet geometry of both meshes. The checks run in either case.
+ */
 
 #include "mesh_utils.h"
 
@@ -60,8 +46,8 @@ using ptm::MeshUtils;
 
 namespace {
 
-// The tri-axial test body. Deliberately strongly non-spherical: a near-sphere
-// would make the stale-sphere geometry look almost right and the test blind.
+// The triaxial test body. On a near-sphere the geometry of the sphere left by
+// setupMesh() would be almost right, and check A could not separate the two.
 constexpr double kA = 7.0;   // km, semi-axis along X
 constexpr double kB = 5.0;   // km, semi-axis along Y
 constexpr double kC = 3.0;   // km, semi-axis along Z
@@ -88,11 +74,12 @@ double angle_deg(const std::array<double, 3>& u, const std::array<double, 3>& v)
     return 2.0 * std::atan2(norm3(d), norm3(s)) * 180.0 / M_PI;
 }
 
-// Outward analytic normal of the ellipsoid at (or radially below/above) p.
+// Outward analytic normal at p, or at the surface point on the radial line through p
 std::array<double, 3> analytic_normal(const std::array<double, 3>& p) {
     return unit3({{p[0] / (kA * kA), p[1] / (kB * kB), p[2] / (kC * kC)}});
 }
 
+// Planetocentric latitude asin(z/r) [deg], despite the name. Not the geodetic latitude.
 double geodetic_lat_deg(const std::array<double, 3>& c) {
     const double r = norm3(c);
     return (r > 0.0) ? std::asin(c[2] / r) * 180.0 / M_PI : 0.0;
@@ -110,21 +97,19 @@ struct Stats {
     double avg() const { return n ? mean / static_cast<double>(n) : 0.0; }
 };
 
-// Build the ellipsoid the way PRODUCTION does: set the body radius, then
-// setMeshResolution() (which runs a full setupMesh() and populates the face
-// arrays for a SPHERE), then createEllipsoidMesh() at the same resolution.
-// Mirrors ptm_thermal_sim.cpp:12334-12460.
+// Build the ellipsoid in the engine's call order: set the body radius, then
+// setMeshResolution() (which runs setupMesh() and fills the facet arrays for a
+// sphere), then createEllipsoidMesh() at the same resolution.
 std::shared_ptr<Mesh> build_production_order(int resolution) {
     MeshUtils mu;
     mu.setBodyRadius(std::cbrt(kA * kB * kC));   // BodyShape::meanRadiusKm()
     mu.setMeshResolution(resolution);            // -> setupMesh(), fills face arrays
     mu.createEllipsoidMesh(resolution, kA, kB, kC);
     auto m = mu.getMesh();
-    // Areas are not stored on Mesh; capture them from the same object.
     return m;
 }
 
-// The oracle: identical call on a FRESH object, so the skip-cache cannot fire.
+// The reference: the same call on a fresh object, whose facet arrays are empty
 std::shared_ptr<Mesh> build_fresh_order(int resolution) {
     MeshUtils mu;
     mu.setBodyRadius(std::cbrt(kA * kB * kC));
@@ -196,8 +181,8 @@ int main(int argc, char** argv) {
     }
 
     // ---------------------------------------------------------------- A ----
-    // Order independence. No tolerance: the two call orders run the same code
-    // on the same inputs, so any difference at all is the skip-cache firing.
+    // Order independence. No tolerance: the two call orders run the same code on the
+    // same vertices, so any difference means stale arrays from setupMesh() were kept.
     std::cout << "[A] order independence (production order vs fresh object)\n";
     if (prod->faces.size() != fresh->faces.size()) {
         std::cerr << "FAIL: face counts differ (" << prod->faces.size()
@@ -233,10 +218,8 @@ int main(int argc, char** argv) {
         std::cout << "    -> PASS\n";
     }
 
-    // Face areas come from getFaceArea(), which reads the VERTICES directly and
-    // never consults the cached arrays, so they are expected to match in both
-    // orders even when the defect is present. Stated explicitly rather than
-    // assumed: this is the array the skip-cache does NOT corrupt.
+    // Areas come from the vertices, not from the stored arrays, so they agree in both
+    // orders even when the stored arrays are stale. Printed, not checked.
     size_t n_area_diff = 0;
     for (size_t i = 0; i < prod->faces.size(); ++i)
         if (tri_area(*prod, i) != tri_area(*fresh, i)) ++n_area_diff;
@@ -244,7 +227,7 @@ int main(int argc, char** argv) {
               << "   (areas are derived from vertices on demand, not cached)\n\n";
 
     // ---------------------------------------------------------------- B ----
-    // Analytic surface normal, evaluated on the PRODUCTION mesh.
+    // Analytic surface normal, on the mesh built in the engine's order
     std::cout << "[B] analytic ellipsoid normal, production-order mesh\n";
     Stats vs_analytic, radial_vs_analytic;
     for (size_t i = 0; i < prod->faces.size(); ++i) {
@@ -258,10 +241,9 @@ int main(int argc, char** argv) {
               << "    RADIAL       vs analytic : max " << radial_vs_analytic.max
               << " deg, mean " << radial_vs_analytic.avg() << " deg"
               << "   <- the error a radial-normal substitution would carry here\n";
-    // The gate: the stored normal must be an order of magnitude closer to the
-    // analytic normal than the radial direction is. On this 7/5/3 body the
-    // radial error is tens of degrees, so a factor of 10 is not a tight fit --
-    // it is a floor that only a genuinely surface-fitted normal can clear.
+    // The stored normal must be ten times closer to the analytic normal than the
+    // radial direction is. On this body the radial direction is off by tens of
+    // degrees, so the factor of 10 is a loose bound that a stale normal still fails.
     const double kMargin = 10.0;
     if (!(vs_analytic.max * kMargin < radial_vs_analytic.max)) {
         std::cout << "    -> FAIL: stored normals are not surface-fitted\n";
@@ -272,9 +254,9 @@ int main(int argc, char** argv) {
                   << "x closer to analytic than radial is)\n";
     }
 
-    // Convergence: a genuine discretization residual must fall under refinement.
-    // A stale or misassigned normal does not. Ratio is reported, not asserted at
-    // a fixed order, because the triangle shape distribution also changes.
+    // A discretization error falls under refinement, and a stale or misassigned normal
+    // does not. Only a ratio of at least 1.5 per level is required, not a fixed order
+    // of convergence, because the distribution of triangle shapes also changes.
     std::cout << "    refinement (production order), max deviation from analytic:\n";
     double prev = 0.0;
     bool monotone = true;
@@ -325,8 +307,8 @@ int main(int argc, char** argv) {
         std::cout << "    -> PASS\n";
     }
 
-    // Every vertex must satisfy the ellipsoid equation; this pins the geometry
-    // itself, independent of the cached arrays.
+    // Every vertex must satisfy the ellipsoid equation. This checks the geometry
+    // itself, independent of the stored arrays.
     Stats surf_err;
     for (const auto& v : prod->vertices)
         surf_err.add(std::fabs(v[0] * v[0] / (kA * kA) + v[1] * v[1] / (kB * kB) +
@@ -339,9 +321,8 @@ int main(int argc, char** argv) {
         std::cout << "    -> PASS\n";
     }
 
-    // The flag consumers read. On an ellipsoid the surface normal is
-    // NOT radial, so the analytic-radial-substitution record must be false and
-    // the PTM_ILLUM_TRUE_NORMALS override must be allowed to engage.
+    // On an ellipsoid the surface normal is not radial, so the flag must be false and
+    // consumers may recompute winding normals (PTM_ILLUM_TRUE_NORMALS)
     std::cout << "\n[flag] analytic_radial_normals = "
               << (prod->analytic_radial_normals ? "true" : "false")
               << "   (must be false: an ellipsoid's normal is not radial -- see the"

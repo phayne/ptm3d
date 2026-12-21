@@ -1,4 +1,7 @@
-// lateral_adjacency.cpp -- see lateral_adjacency.h.
+/**
+ * @file lateral_adjacency.cpp
+ * @brief Edge adjacency for lateral heat conduction (see lateral_adjacency.h).
+ */
 #include "lateral_adjacency.h"
 
 #include <algorithm>
@@ -15,6 +18,7 @@ struct V3 { double x, y, z; };
 inline V3 sub(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 inline double norm(V3 a) { return std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z); }
 inline V3 cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+// Undirected edge key: the smaller vertex index in the high 32 bits
 inline uint64_t edgeKey(int64_t a, int64_t b) {
     if (a > b) std::swap(a, b);
     return (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b);
@@ -53,6 +57,7 @@ Adjacency build(const std::vector<double>& vertices,
     A.area.assign(nf, 0.0);
     A.mean_edge.assign(nf, 0.0);
 
+    // Area, edge lengths, centroid-to-midpoint distances and mean edge of every facet
     std::vector<uint8_t> degenerate(nf, 0);
     for (int64_t f = 0; f < nf; ++f) {
         const V3 p0 = vtx(faces[3 * f]), p1 = vtx(faces[3 * f + 1]), p2 = vtx(faces[3 * f + 2]);
@@ -74,7 +79,7 @@ Adjacency build(const std::vector<double>& vertices,
         if (!(A.area[f] > 0.0) || zero_edge) degenerate[f] = 1;
     }
 
-    // edge -> list of (face, slot); collect over ALL faces so excluded neighbors are seen.
+    // Edge -> list of (facet, slot), over all facets so that excluded neighbors are seen
     std::unordered_map<uint64_t, std::vector<std::pair<int64_t, int>>> emap;
     emap.reserve(static_cast<size_t>(nf) * 3 / 2 + 16);
     for (int64_t f = 0; f < nf; ++f)
@@ -97,7 +102,7 @@ Adjacency build(const std::vector<double>& vertices,
         }
         const int64_t i = in[0].first, j = in[1].first;
         const int si = in[0].second, sj = in[1].second;
-        if (i == j || degenerate[i] || degenerate[j]) {  // a face meeting itself, or a degenerate face
+        if (i == j || degenerate[i] || degenerate[j]) {  // a facet meeting itself, or degenerate
             ++A.n_boundary_edges;
             continue;
         }
@@ -105,8 +110,9 @@ Adjacency build(const std::vector<double>& vertices,
         A.nbr[3 * j + sj] = static_cast<int32_t>(i);
         A.nbr_slot[3 * i + si] = static_cast<int8_t>(sj);
         A.nbr_slot[3 * j + sj] = static_cast<int8_t>(si);
-        // the shared edge has one length; take it from the lower face index on both sides so
-        // the pair's inputs are bit-identical (they are equal up to vertex order anyway)
+        // Both slots take the edge length computed for the lower facet index, so the pair
+        // has identical inputs. Reversing an edge only changes the sign of each coordinate
+        // difference, so the two values agree in any case.
         const double L = (i < j) ? A.edge_len[3 * i + si] : A.edge_len[3 * j + sj];
         A.edge_len[3 * i + si] = L;
         A.edge_len[3 * j + sj] = L;

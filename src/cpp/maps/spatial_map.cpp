@@ -1,3 +1,8 @@
+/**
+ * @file spatial_map.cpp
+ * @brief Longitude-latitude map: FITS input and output, sampling and statistics
+ *        (see spatial_map.h).
+ */
 #include "spatial_map.h"
 #include <cmath>
 #include <algorithm>
@@ -37,7 +42,6 @@ SpatialMap::SpatialMap(int width, int height,
     missing_value_(missing_val),
     projection_(proj) {
     
-    // Initialize data with missing values
     data_.resize(width * height, missing_val);
 }
 
@@ -57,7 +61,6 @@ SpatialMap::SpatialMap(int width, int height,
     projection_(proj),
     data_(data) {
     
-    // Check data size
     if (data.size() != static_cast<size_t>(width * height)) {
         last_error_ = "Data size does not match dimensions";
         throw std::invalid_argument(last_error_);
@@ -66,11 +69,10 @@ SpatialMap::SpatialMap(int width, int height,
 
 namespace {
 
-// Detect and mark uniform fill values in edge columns of cylindrical maps.
-// Some FITS files have sentinel/fill values (e.g. -1.0) in columns 0 and W-1
-// that are not flagged by the FITS MISSING keyword. This detects such columns
-// by checking if all values are identical and far outside the range of the
-// neighboring interior column.
+// Mark as missing an edge column (0 or W-1) of a periodic map that holds one value
+// in every row, when that value lies more than half the range of the adjacent
+// interior column outside that range. Some maps carry an unflagged fill value
+// such as -1 in these columns.
 inline void detect_edge_fill_values(std::vector<double>& data,
                                     int width, int height,
                                     double missing_value) {
@@ -119,10 +121,8 @@ inline void detect_edge_fill_values(std::vector<double>& data,
     check_and_fix_column(width - 1);
 }
 
-// Heal edge columns of a cylindrical (360-degree) map using linear interpolation.
-// When edge columns contain missing/invalid data, interpolates smoothly from
-// the nearest valid interior columns on each side of the seam. When edge
-// columns already contain valid data, they are left unchanged.
+// Fill missing or non-finite values in the edge columns of a periodic map, row by row,
+// from the columns across the longitude seam. Valid edge values are kept.
 inline void heal_cylindrical_seam(std::vector<double>& data,
                                   int width, int height,
                                   double missing_value) {
@@ -149,13 +149,13 @@ inline void heal_cylindrical_seam(std::vector<double>& data,
         bool vLm1_ok = !is_bad(vLm1);
         bool vL_bad  = is_bad(vL);
 
-        // Both edges bad, both interior neighbors OK: linear interpolation
-        // across the 2-pixel seam gap (3 equal intervals: vLm1 -> W-1 -> 0 -> v1)
+        // Both edges missing: linear interpolation from column W-2 to column 1 across
+        // the seam, three equal steps W-2 -> W-1 -> 0 -> 1
         if (v0_bad && vL_bad && v1_ok && vLm1_ok) {
             data[iL] = (2.0 / 3.0) * vLm1 + (1.0 / 3.0) * v1;
             data[i0] = (1.0 / 3.0) * vLm1 + (2.0 / 3.0) * v1;
         }
-        // Only col 0 is bad
+        // Only column 0 missing: mean of its neighbors W-1 and 1, or column W-1 alone
         else if (v0_bad && !vL_bad) {
             if (v1_ok) {
                 data[i0] = 0.5 * (vL + v1);
@@ -163,7 +163,7 @@ inline void heal_cylindrical_seam(std::vector<double>& data,
                 data[i0] = vL;
             }
         }
-        // Only col W-1 is bad
+        // Only column W-1 missing: mean of its neighbors W-2 and 0, or column 0 alone
         else if (vL_bad && !v0_bad) {
             if (vLm1_ok) {
                 data[iL] = 0.5 * (v0 + vLm1);
@@ -171,7 +171,7 @@ inline void heal_cylindrical_seam(std::vector<double>& data,
                 data[iL] = v0;
             }
         }
-        // Both edges valid: leave them unchanged
+        // Otherwise the row is left as it is
     }
 }
 
@@ -179,11 +179,9 @@ inline void heal_cylindrical_seam(std::vector<double>& data,
 
 bool SpatialMap::loadFromFITS(const std::string& filename) {
     try {
-        // Use the FITS reader to load data
         std::vector<double> fileData;
         FITSHeader header;
         
-        // Create FITS reader instance
         FITSReader reader;
         if (!reader.read(filename, fileData, header)) {
             last_error_ = "Failed to read FITS file: " + filename + 
@@ -191,24 +189,21 @@ bool SpatialMap::loadFromFITS(const std::string& filename) {
             return false;
         }
         
-        // Update map properties
         width_ = header.width;
         height_ = header.height;
         lon_min_ = header.lon_min;
         lon_max_ = header.lon_max;
         
-        // CORRECTED: Handle FITS latitude convention
-        // FITS files often have latitude stored with +90° at the top (y=0)
-        // If the header indicates this convention, we need to flip the data
-        bool fits_lat_flipped = (header.lat_min < header.lat_max); // Standard FITS convention
+        // FITS stores the first row first, and with CDELT2 > 0 that row is at lat_min.
+        // The rows are reversed so that row 0 is at lat_max, as getValue() expects.
+        // With CDELT2 < 0, header.lat_min (the first row) exceeds header.lat_max and
+        // the rows are not reversed, which leaves the map upside down in getValue().
+        bool fits_lat_flipped = (header.lat_min < header.lat_max); // CDELT2 > 0
         
         if (fits_lat_flipped) {
-            // Keep the latitude bounds as they are in the header
             lat_min_ = header.lat_min;
             lat_max_ = header.lat_max;
             
-            // Flip the data rows to match our internal coordinate system
-            // where lat_min is at the bottom and lat_max is at the top
             std::vector<double> flipped_data(fileData.size());
             for (int y = 0; y < height_; y++) {
                 int flipped_y = height_ - 1 - y;
@@ -220,7 +215,6 @@ bool SpatialMap::loadFromFITS(const std::string& filename) {
             }
             data_ = std::move(flipped_data);
         } else {
-            // Data is already in the correct orientation
             lat_min_ = header.lat_min;
             lat_max_ = header.lat_max;
             data_ = std::move(fileData);
@@ -228,10 +222,9 @@ bool SpatialMap::loadFromFITS(const std::string& filename) {
         
         missing_value_ = header.missing_value;
         
-        // Default to equirectangular projection unless specified otherwise
         projection_ = MapProjection::EQUIRECTANGULAR;
 
-        // Detect fill values in edge columns, then heal the seam
+        // Periodic map: mark fill values in the edge columns, then fill across the seam
         {
             const double period = std::abs(lon_max_ - lon_min_);
             const bool is_cyl = (std::abs(period - 360.0) < 2.0) || (period > 350.0);
@@ -261,7 +254,6 @@ bool SpatialMap::saveToFITS(const std::string& filename) const {
     }
     
     try {
-        // Prepare FITS header
         FITSHeader header;
         header.width = width_;
         header.height = height_;
@@ -271,7 +263,7 @@ bool SpatialMap::saveToFITS(const std::string& filename) const {
         header.lat_max = lat_max_;
         header.missing_value = missing_value_;
         
-        // Save using FITS writer
+        // data_ row 0 (lat_max) becomes the first FITS row (see the header)
         FITSReader writer;
         if (!writer.write(filename, data_, header)) {
             last_error_ = "Failed to write FITS file: " + filename + 
@@ -300,22 +292,17 @@ bool SpatialMap::saveToCSV(const std::string& filename) const {
             return false;
         }
         
-        // Write header
         file << "lon,lat,value" << std::endl;
         
-        // Write data
+        // Row y is labeled from lat_min upward, while row 0 holds lat_max (see the header)
         for (int y = 0; y < height_; ++y) {
-            // Calculate latitude for this row
             double lat = lat_min_ + (lat_max_ - lat_min_) * y / (height_ - 1);
             
             for (int x = 0; x < width_; ++x) {
-                // Calculate longitude for this column
                 double lon = lon_min_ + (lon_max_ - lon_min_) * x / (width_ - 1);
                 
-                // Get value at this position
                 double value = getValue(x, y);
                 
-                // Write to file
                 file << lon << "," << lat << "," << value << std::endl;
             }
         }
@@ -333,29 +320,30 @@ double SpatialMap::getValue(double lon, double lat) const {
         return missing_value_;
     }
 
-    // Normalize (handles cylindrical wrap)
     normalizeCoordinates(lon, lat);
 
-    // Cylindrical check
+    // Periodic in longitude if the range is close to 360 deg
     const double period = std::abs(lon_max_ - lon_min_);
     const bool is_cyl = (std::abs(period - 360.0) < 2.0) || (period > 350.0);
 
     // Map to pixel coordinates (x: column index in [0, width))
     double x;
     if (is_cyl) {
-        // Use center-based mapping with strict wrap into [0,width)
+        // Pixel i at lon_min + i period/W, wrapped into [0, W)
         const double W = static_cast<double>(width_);
         x = (lon - lon_min_) / period * W;
         x = std::fmod(x, W);
-        if (x < 0.0) x += W;  // ensure non-negative
+        if (x < 0.0) x += W;  // fmod keeps the sign of a negative x
     } else {
-        // x in [0, width-1] for non-cylindrical
+        // Not periodic: lon_min to lon_max spans columns 0 to W-1
         x = (lon - lon_min_) / (lon_max_ - lon_min_) * static_cast<double>(width_ - 1);
         if (x < 0.0) x = 0.0;
         if (x > static_cast<double>(width_ - 1)) x = static_cast<double>(width_ - 1);
     }
 
-    // y in [0, height-1] with standard latitude mapping
+    // lat_max to lat_min spans rows 0 to H-1. With bounds from FITSReader (first-row
+    // center to one step past the last center) this places rows up to one pixel
+    // north of their FITS coordinates, the full pixel at row 0.
     double y = (lat_max_ - lat) / (lat_max_ - lat_min_) * static_cast<double>(height_ - 1);
     if (y < 0.0) y = 0.0;
     if (y > height_ - 1.0) y = height_ - 1.0;
@@ -384,25 +372,20 @@ std::shared_ptr<SpatialMap> SpatialMap::resample(int new_width, int new_height) 
         throw std::invalid_argument("Invalid parameters for resampling");
     }
     
-    // Create new map
     auto result = std::make_shared<SpatialMap>(new_width, new_height, lon_min_, lon_max_, lat_min_, lat_max_, projection_, missing_value_);
     
-    // Resample using bilinear interpolation
+    // New row y at lat_max - y (lat_max - lat_min)/(new_height - 1), and likewise in
+    // longitude. A size of 1 divides by zero.
     for (int y = 0; y < new_height; ++y) {
-        // Calculate relative position in the new grid
         double v = static_cast<double>(y) / (new_height - 1);
         
-        // Map to the original grid space
         double lat = lat_max_ - v * (lat_max_ - lat_min_);
         
         for (int x = 0; x < new_width; ++x) {
-            // Calculate relative position in the new grid
             double u = static_cast<double>(x) / (new_width - 1);
             
-            // Map to the original grid space
             double lon = lon_min_ + u * (lon_max_ - lon_min_);
             
-            // Get interpolated value
             double value = getValue(lon, lat);
             result->setValue(x, y, value);
         }
@@ -535,7 +518,6 @@ bool isPointInSphericalTriangle(
     double lat2, double lon2, 
     double lat3, double lon3) {
     
-    // Convert lat/lon to radians for calculation
     lat *= M_PI / 180.0;
     lon *= M_PI / 180.0;
     lat1 *= M_PI / 180.0;
@@ -545,7 +527,7 @@ bool isPointInSphericalTriangle(
     lat3 *= M_PI / 180.0;
     lon3 *= M_PI / 180.0;
     
-    // Convert to 3D Cartesian coordinates (unit sphere)
+    // Unit vectors
     std::array<double, 3> p = {
         std::cos(lat) * std::cos(lon),
         std::cos(lat) * std::sin(lon),
@@ -570,7 +552,6 @@ bool isPointInSphericalTriangle(
         std::sin(lat3)
     };
     
-    // Calculate barycentric coordinates using spherical triangle method
     auto cross = [](const std::array<double, 3>& u, const std::array<double, 3>& v) {
         return std::array<double, 3>{
             u[1] * v[2] - u[2] * v[1],
@@ -586,17 +567,17 @@ bool isPointInSphericalTriangle(
     auto area = [&cross, &magnitude](const std::array<double, 3>& u, 
                                      const std::array<double, 3>& v,
                                      const std::array<double, 3>& w) {
-        // Area of spherical triangle using Girard's formula
+        // Sum of the side arc lengths minus pi. Girard's formula for the area uses the
+        // interior angles instead, so this is not the area (see the header).
         auto u_norm = magnitude(u);
         auto v_norm = magnitude(v);
         auto w_norm = magnitude(w);
         
-        // Normalize vectors
         std::array<double, 3> u_hat = {u[0]/u_norm, u[1]/u_norm, u[2]/u_norm};
         std::array<double, 3> v_hat = {v[0]/v_norm, v[1]/v_norm, v[2]/v_norm};
         std::array<double, 3> w_hat = {w[0]/w_norm, w[1]/w_norm, w[2]/w_norm};
         
-        // Calculate interior angles
+        // Arc lengths of the sides, not interior angles
         double cos_a = u_hat[0]*v_hat[0] + u_hat[1]*v_hat[1] + u_hat[2]*v_hat[2];
         double cos_b = v_hat[0]*w_hat[0] + v_hat[1]*w_hat[1] + v_hat[2]*w_hat[2];
         double cos_c = w_hat[0]*u_hat[0] + w_hat[1]*u_hat[1] + w_hat[2]*u_hat[2];
@@ -605,17 +586,14 @@ bool isPointInSphericalTriangle(
         double b = std::acos(std::clamp(cos_b, -1.0, 1.0));
         double c = std::acos(std::clamp(cos_c, -1.0, 1.0));
         
-        // Girard's formula: area = A + B + C - π
         return a + b + c - M_PI;
     };
     
-    // Calculate areas of subtriangles
     double areaABC = area(a, b, c);
     double areaPBC = area(p, b, c);
     double areaPCA = area(p, c, a);
     double areaPAB = area(p, a, b);
     
-    // Check if sum of subtriangle areas equals the full triangle area
     const double epsilon = 1e-10;
     double areaDiff = std::abs(areaABC - (areaPBC + areaPCA + areaPAB));
     
@@ -633,7 +611,6 @@ bool SpatialMap::initializeFromData(
     MapProjection proj,
     double missing_val) {
     
-    // Update member variables
     width_ = width;
     height_ = height;
     lon_min_ = lon_min;
@@ -643,14 +620,13 @@ bool SpatialMap::initializeFromData(
     projection_ = proj;
     missing_value_ = missing_val;
     
-    // Resize and copy the data, converting from float to double
     data_.resize(static_cast<size_t>(width) * static_cast<size_t>(height));
     for (int i = 0; i < width * height; ++i) {
         float v = data[i];
         data_[static_cast<size_t>(i)] = static_cast<double>(v);
     }
 
-    // Detect fill values in edge columns, then heal the seam
+    // Periodic map: mark fill values in the edge columns, then fill across the seam
     {
         const double period = std::abs(lon_max_ - lon_min_);
         const bool is_cyl = (std::abs(period - 360.0) < 2.0) || (period > 350.0);
@@ -668,7 +644,7 @@ double SpatialMap::getAverageValueInTriangle(
     double lat2, double lon2,
     double lat3, double lon3) const {
 
-    // Seam-aware unwrapping around lon1
+    // Longitudes within 180 deg of lon1, so the triangle does not span the seam
     auto unwrap = [](double base, double& l) {
         double d = l - base;
         while (d > 180.0) d -= 360.0;
@@ -679,8 +655,8 @@ double SpatialMap::getAverageValueInTriangle(
     unwrap(L1, L2);
     unwrap(L1, L3);
 
-    // Barycentric multi-sample (7-point) inside the spherical triangle
-    // We linearly interpolate lat/lon in the locally unwrapped space (small triangles -> good approx)
+    // Seven samples at fixed barycentric weights, interpolated linearly in latitude and
+    // unwrapped longitude, which approximates the spherical triangle when it is small
     struct Bary { double a,b,c; }; // weights sum to 1
     static const Bary samples[] = {
         {1.0/3.0, 1.0/3.0, 1.0/3.0},  // centroid
@@ -689,10 +665,8 @@ double SpatialMap::getAverageValueInTriangle(
     };
 
     auto interp = [&](const Bary& w, double& lat, double& lon) {
-        // Interpolate in unwrapped lon space (L1,L2,L3)
         lon = w.a*L1 + w.b*L2 + w.c*L3;
         lat = w.a*lat1 + w.b*lat2 + w.c*lat3;
-        // Wrap lon back into map domain (normalizeCoordinates handles cylindrical)
         double lon_norm = lon, lat_norm = lat;
         normalizeCoordinates(lon_norm, lat_norm);
         lon = lon_norm; lat = lat_norm;
@@ -711,11 +685,10 @@ double SpatialMap::getAverageValueInTriangle(
     }
 
     if (n == 0) {
-        // Fallback to (wrapped) centroid as before
+        // All samples missing: the value at the centroid
         double centroid_lat = (lat1 + lat2 + lat3) / 3.0;
         double centroid_lon = (L1 + L2 + L3) / 3.0;
 
-        // Wrap back into map domain
         double lon_c = centroid_lon, lat_c = centroid_lat;
         normalizeCoordinates(lon_c, lat_c);
         return getValue(lon_c, lat_c);
@@ -730,24 +703,21 @@ bool SpatialMap::isPointInTriangle3D(
     const std::array<double, 3>& b, 
     const std::array<double, 3>& c) const {
     
-    // Calculate vectors
+    // Barycentric coordinates (u, v) of p in the plane of the triangle
     std::array<double, 3> v0 = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
     std::array<double, 3> v1 = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
     std::array<double, 3> v2 = {p[0] - a[0], p[1] - a[1], p[2] - a[2]};
     
-    // Calculate dot products
     double dot00 = v0[0]*v0[0] + v0[1]*v0[1] + v0[2]*v0[2];
     double dot01 = v0[0]*v1[0] + v0[1]*v1[1] + v0[2]*v1[2];
     double dot02 = v0[0]*v2[0] + v0[1]*v2[1] + v0[2]*v2[2];
     double dot11 = v1[0]*v1[0] + v1[1]*v1[1] + v1[2]*v1[2];
     double dot12 = v1[0]*v2[0] + v1[1]*v2[1] + v1[2]*v2[2];
     
-    // Calculate barycentric coordinates
     double invDenom = 1.0 / (dot00 * dot11 - dot01 * dot01);
     double u = (dot11 * dot02 - dot01 * dot12) * invDenom;
     double v = (dot00 * dot12 - dot01 * dot02) * invDenom;
     
-    // Check if point is inside triangle
     return (u >= 0) && (v >= 0) && (u + v <= 1);
 }
 
@@ -756,35 +726,33 @@ bool SpatialMap::isValidIndex(int index) const {
 }
 
 bool SpatialMap::isValidCoordinate(double lon, double lat) const {
-    // First normalize coordinates to our map's range
     normalizeCoordinates(lon, lat);
     
-    // Then check if they're within bounds
     return lon >= lon_min_ && lon <= lon_max_ && 
            lat >= lat_min_ && lat <= lat_max_;
 }
 
 void SpatialMap::normalizeCoordinates(double& lon, double& lat) const {
-    // Treat near-360° longitude spans as cylindrical
+    // Periodic in longitude if the range is close to 360 deg
     const double period = std::abs(lon_max_ - lon_min_);
     const bool is_cyl = (std::abs(period - 360.0) < 2.0) || (period > 350.0);
 
     if (is_cyl) {
-        // Bring lon into [lon_min_, lon_min_ + period)
+        // Wrap lon into [lon_min_, lon_min_ + period)
         if (period > 0.0) {
             const double k = std::floor((lon - lon_min_) / period);
             lon = lon - k * period;
-            // Guard numerical edge hitting upper bound
+            // Round-off can land on the upper bound
             if (lon >= lon_min_ + period) lon = std::nextafter(lon_min_ + period, lon_min_);
             if (lon < lon_min_) lon += period;
         }
     } else {
-        // Clamp for non-cylindrical ranges
+        // Not periodic: clamp
         if (lon < lon_min_) lon = lon_min_;
         if (lon > lon_max_) lon = lon_max_;
     }
 
-    // Clamp latitude to physical range and map bounds
+    // Clamp latitude to [-90, 90] and to the map bounds
     lat = std::max(-90.0, std::min(90.0, lat));
     if (lat < lat_min_) lat = lat_min_;
     if (lat > lat_max_) lat = lat_max_;
@@ -795,21 +763,18 @@ int SpatialMap::getIndex(int x, int y) const {
         return -1; // Invalid index
     }
     
-    // Assuming row-major order storage
     return y * width_ + x;
 }
 
 double SpatialMap::bilinearInterpolate(double x, double y) const {
-    // Clamp y into [0, H-1]
     if (y < 0.0) y = 0.0;
     if (y > height_ - 1.0) y = height_ - 1.0;
 
-    // Periodicity in x
     const double period = std::abs(lon_max_ - lon_min_);
     const bool is_cylindrical = (std::abs(period - 360.0) < 2.0) || (period > 350.0);
 
     if (is_cylindrical) {
-        // Wrap x robustly into [0, width)
+        // Wrap x into [0, width)
         const double W = static_cast<double>(width_);
         x = std::fmod(x, W);
         if (x < 0.0) x += W;
@@ -818,23 +783,21 @@ double SpatialMap::bilinearInterpolate(double x, double y) const {
         if (x > width_ - 1.0) x = width_ - 1.0;
     }
 
-    // Integer/fractional parts
     int x0 = static_cast<int>(std::floor(x));
     int y0 = static_cast<int>(std::floor(y));
     double xd = x - static_cast<double>(x0);
     double yd = y - static_cast<double>(y0);
 
-    // Neighbor indices (wrap x1 in cylindrical case)
+    // Right neighbor wraps to column 0 on a periodic map
     int x1 = is_cylindrical ? ((x0 + 1) % width_) : std::min(x0 + 1, width_ - 1);
     int y1 = std::min(y0 + 1, height_ - 1);
 
-    // Sample four corners directly (integer overload)
     double v00 = getValue(x0, y0);
     double v10 = getValue(x1, y0);
     double v01 = getValue(x0, y1);
     double v11 = getValue(x1, y1);
 
-    // Standard bilinear if all valid
+    // All four corners valid: bilinear
     if (v00 != missing_value_ && v10 != missing_value_ &&
         v01 != missing_value_ && v11 != missing_value_) {
         double i1 = v00 * (1.0 - xd) + v10 * xd;
@@ -842,7 +805,8 @@ double SpatialMap::bilinearInterpolate(double x, double y) const {
         return i1 * (1.0 - yd) + i2 * yd;
     }
 
-    // Graceful fallback: weighted average of available neighbors
+    // Otherwise the sum of the valid corners times their bilinear weights. The weights
+    // are not renormalized, so the value is pulled toward zero next to missing pixels.
     int nvalid = 0;
     double acc = 0.0;
     auto add_if = [&](double v, double w) {
@@ -858,22 +822,20 @@ double SpatialMap::bilinearInterpolate(double x, double y) const {
 size_t SpatialMap::hashTriangle(double lat1, double lon1, 
                                  double lat2, double lon2, 
                                  double lat3, double lon3) const {
-    // Quantize and hash coordinates for cache lookup
-    const double precision = 0.1; // Quantization precision
+    const double precision = 0.1; // quantization step [deg]
     size_t hash = 0;
     
     auto quantize = [precision](double val) -> int {
         return static_cast<int>(std::round(val / precision));
     };
     
-    // Combine quantized coordinates
     std::vector<int> coords = {
         quantize(lat1), quantize(lon1), 
         quantize(lat2), quantize(lon2), 
         quantize(lat3), quantize(lon3)
     };
     
-    // Use boost hash_combine-like algorithm
+    // Combined as in boost::hash_combine
     for (int val : coords) {
         hash ^= std::hash<int>{}(val) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
     }

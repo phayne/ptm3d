@@ -1,18 +1,15 @@
-// Standalone gate for the lunar albedo-map registration tripwire.
-//
-// The tripwire's job is to catch a mis-registered albedo map at load time. Its
-// two failure modes are equally serious:
-//   - a MISS lets a rolled map through silently (the original defect: five months
-//     of lunar runs with the albedo on the wrong terrain, invisible to every
-//     scalar summary), and
-//   - a FALSE ALARM on a correct map, a regional mesh, or a non-lunar body would
-//     train everyone to ignore it.
-//
-// So this test drives both directions. It builds synthetic meshes rather than
-// reading data files, so it runs anywhere and pins the LOGIC, not the shipped bins.
-//
-// Build: cmake --build build --target test_albedo_registration_check
-// Run:   build/bin/test_albedo_registration_check
+/**
+ * @file test_albedo_registration_check.cpp
+ * @brief Test of checkAlbedoMapRegistration() in both directions: misregistered
+ *        maps are flagged, and correct maps, regional meshes and other bodies are not.
+ *
+ * A missed misregistration puts the albedo on the wrong terrain with no sign in
+ * any scalar summary, and false alarms would teach users to ignore the warning.
+ * The test uses synthetic facet coordinates and albedos, not data files.
+ *
+ * Build: cmake --build build --target test_albedo_registration_check
+ * Run:   build/bin/test_albedo_registration_check
+ */
 
 #include "albedo_registration_check.h"
 
@@ -32,9 +29,8 @@ void check(bool cond, const std::string& what) {
     if (!cond) ++g_failures;
 }
 
-// A roughly uniform global sphere of face centers (equirectangular lattice --
-// denser near the poles than an icosphere, which is irrelevant here: the check
-// only ever uses nearest-face lookups).
+// Facet centers on a global latitude-longitude lattice. It is denser near the poles
+// than an icosphere, which does not matter for nearest-facet lookups.
 void makeGlobalMesh(std::vector<double>& lat, std::vector<double>& lon, double step_deg) {
     lat.clear();
     lon.clear();
@@ -46,7 +42,7 @@ void makeGlobalMesh(std::vector<double>& lat, std::vector<double>& lon, double s
     }
 }
 
-// A small regional patch, the shape of a polar landing site or a moon3d crater mesh.
+// A square patch of facet centers 2 half_width_deg on a side, at 0.05 deg spacing
 void makeRegionalMesh(std::vector<double>& lat, std::vector<double>& lon,
                       double lat0, double lon0, double half_width_deg) {
     lat.clear();
@@ -59,9 +55,8 @@ void makeRegionalMesh(std::vector<double>& lat, std::vector<double>& lon,
     }
 }
 
-// Synthetic lunar Bond albedo: dark maria on the nearside, bright highlands
-// everywhere else. Crude, but it carries the one property the check tests --
-// the physical ordering of mare and highland brightness.
+// Synthetic lunar Bond albedo: 0.08 inside discs around the five mare sites, 0.16
+// elsewhere. It has the one property the check tests, maria darker than highlands.
 double synthAlbedo(double lat, double lon) {
     struct Mare { double lat, lon, radius; };
     static const Mare maria[] = {
@@ -94,10 +89,10 @@ std::vector<double> bakeAlbedo(const std::vector<double>& lat,
             case Transform::kCorrect:
                 a[i] = synthAlbedo(lat[i], lon[i]);
                 break;
-            case Transform::kLonRoll180:  // the albedo-map longitude-roll
+            case Transform::kLonRoll180:  // map rolled by 180 deg in longitude
                 a[i] = synthAlbedo(lat[i], lon[i] + 180.0);
                 break;
-            case Transform::kLatFlip:  // the albedo generator latitude flip
+            case Transform::kLatFlip:  // map flipped in latitude
                 a[i] = synthAlbedo(-lat[i], lon[i]);
                 break;
         }
@@ -131,8 +126,8 @@ int main() {
         check(r.applicable && r.suspect, "longitude roll: FLAGGED");
     }
 
-    // 3. A latitude flip must be caught. This is the one the bright-dark
-    //    contrast alone barely sees, which is why the north/south test exists.
+    // 3. A latitude flip must be caught. The bright - dark contrast alone barely
+    //    detects it, so this exercises the north/south test.
     {
         const auto a = bakeAlbedo(glat, glon, Transform::kLatFlip);
         const auto r = ptm::checkAlbedoMapRegistration("Moon", glat, glon, a, "synthetic -lat");
@@ -140,8 +135,7 @@ int main() {
         check(r.ns_contrast < 0.0, "latitude flip: north/south contrast goes negative");
     }
 
-    // 4. Non-lunar bodies must never be touched. Europa's FITS registers correctly
-    //    through the same loader, so a blanket correction there is a regression.
+    // 4. Other bodies are not checked, even with a rolled map
     {
         const auto a = bakeAlbedo(glat, glon, Transform::kLonRoll180);
         for (const char* body : {"Europa", "Mars", "Bennu", ""}) {
@@ -151,8 +145,7 @@ int main() {
         }
     }
 
-    // 4b. The body name is normalized inside the check, so a caller cannot
-    //     silently disable the guard by passing the config's raw casing.
+    // 4b. The body name is checked in any case
     {
         const auto a = bakeAlbedo(glat, glon, Transform::kLonRoll180);
         for (const char* body : {"moon", "MOON", "mOoN"}) {
@@ -162,9 +155,8 @@ int main() {
         }
     }
 
-    // 5. A regional mesh cannot resolve the reference sites, so the check must
-    //    DECLINE rather than judge off whatever face is nearest. Without this,
-    //    every polar landing site and every moon3d crater run would false-alarm.
+    // 5. A regional mesh does not resolve the reference sites, so the check gives no
+    //    verdict rather than one from the nearest facets, which would be a false alarm
     {
         struct Site { double lat, lon; const char* name; };
         const Site sites[] = {
@@ -188,10 +180,8 @@ int main() {
         const auto r = ptm::checkAlbedoMapRegistration("Moon", empty, empty, empty, "empty");
         check(!r.applicable && !r.suspect, "empty mesh: no verdict, no crash");
 
-        // A uniform field has zero contrast, so the check flags it. That is correct
-        // for a field that claims to be a map -- but a deliberate uniform-albedo run
-        // is not a map at all, so BOTH call sites gate this on a map having actually
-        // loaded. Without that gate, every use_albedo_map:false lunar run would warn.
+        // A uniform field has zero contrast and is flagged. Callers therefore run the
+        // check only when a map was loaded, or every uniform-albedo run would warn.
         std::vector<double> a(glat.size(), 0.12);
         const auto r2 = ptm::checkAlbedoMapRegistration("Moon", glat, glon, a, "uniform");
         check(r2.applicable && r2.suspect,

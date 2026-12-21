@@ -1,3 +1,7 @@
+/**
+ * @file fits_reader.cpp
+ * @brief CFITSIO reader and writer for 2-D map images (see fits_reader.h).
+ */
 #include "fits_reader.h"
 #include <fitsio.h>  // CFITSIO library
 #include <cmath>
@@ -43,9 +47,9 @@ bool FITSReader::read(const std::string& filename, std::vector<double>& data, FI
     header.width = static_cast<int>(naxes[0]);
     header.height = static_cast<int>(naxes[1]);
     
-    // Read WCS information for lat/lon bounds
+    // Bounds from the WCS keywords
     if (!readWCS(fptr, header)) {
-        // If WCS keys not found, use default 0-360, -90-90
+        // Global map: longitude 0-360, latitude -90-90
         header.lon_min = 0.0;
         header.lon_max = 360.0;
         header.lat_min = -90.0;
@@ -55,7 +59,8 @@ bool FITSReader::read(const std::string& filename, std::vector<double>& data, FI
         status = 0;
     }
     
-    // Check for BLANK or MISSING keyword
+    // Fill value. CFITSIO routines return at once when status is nonzero on entry, so
+    // after a missing BLANK the MISSING and NODATA reads do nothing and -9999 is used.
     double blank_val;
     char comment[FLEN_COMMENT];
     if (fits_read_key(fptr, TDOUBLE, "BLANK", &blank_val, comment, &status) == 0 ||
@@ -105,7 +110,7 @@ bool FITSReader::write(const std::string& filename, const std::vector<double>& d
         return false;
     }
     
-    // Write WCS keywords
+    // Linear WCS with the center of pixel 1 at (lon_min, lat_min)
     double cdelt1 = (header.lon_max - header.lon_min) / header.width;
     double cdelt2 = (header.lat_max - header.lat_min) / header.height;
     double crpix1 = 1.0;  // Reference pixel (1-based in FITS)
@@ -157,7 +162,7 @@ bool FITSReader::readWCS(void* fptr_void, FITSHeader& header) {
     // WCS parameters
     double crval1, crval2, cdelt1, cdelt2, crpix1, crpix2;
     
-    // Try to read WCS keywords
+    // Any missing keyword leaves status nonzero and the reads after it do nothing
     fits_read_key(fptr, TDOUBLE, "CRVAL1", &crval1, comment, &status);
     fits_read_key(fptr, TDOUBLE, "CRVAL2", &crval2, comment, &status);
     fits_read_key(fptr, TDOUBLE, "CDELT1", &cdelt1, comment, &status);
@@ -166,13 +171,10 @@ bool FITSReader::readWCS(void* fptr_void, FITSHeader& header) {
     fits_read_key(fptr, TDOUBLE, "CRPIX2", &crpix2, comment, &status);
     
     if (status) {
-        // WCS keywords not found or error reading them
-        // Reset status for further operations
         status = 0;
         
-        // Check file name to see if it's likely a planetary map
+        // Without WCS the image is taken as a global map
         if (header.width > 0 && header.height > 0) {
-            // For planetary maps, assume global coverage unless proven otherwise
             std::cout << "No standard WCS found. Assuming global planetary map covering:" << std::endl;
             std::cout << " - Longitude: 0° to 360° East" << std::endl;
             std::cout << " - Latitude: -90° to 90° North" << std::endl;
@@ -189,13 +191,14 @@ bool FITSReader::readWCS(void* fptr_void, FITSHeader& header) {
         return false;
     }
     
-    // Calculate bounds from WCS
+    // CRPIX is the pixel whose center has the coordinate CRVAL, so lon_min and lat_min
+    // are the centers of the first pixel, and the maxima one step past the last center
     header.lon_min = crval1 - (crpix1 - 1) * cdelt1;
     header.lon_max = header.lon_min + header.width * cdelt1;
     header.lat_min = crval2 - (crpix2 - 1) * cdelt2;
     header.lat_max = header.lat_min + header.height * cdelt2;
     
-    // Sanity check - if the coordinates seem too small for a global map
+    // Ranges under 1 deg on both axes are replaced by a global map, with a message
     if (std::abs(header.lon_max - header.lon_min) < 1.0 && 
         std::abs(header.lat_max - header.lat_min) < 1.0) {
         
@@ -217,10 +220,9 @@ bool FITSReader::readImageData(void* fptr_void, std::vector<double>& data, const
     fitsfile* fptr = static_cast<fitsfile*>(fptr_void);
     int status = 0;
     
-    // Allocate memory for data
     data.resize(header.width * header.height);
     
-    // Read image data (FITS uses 1-based indexing)
+    // Whole image from pixel (1, 1), FITS order, with BSCALE and BZERO applied
     long fpixel[2] = {1, 1};
     fits_read_pix(fptr, TDOUBLE, fpixel, header.width * header.height, 
                  const_cast<double*>(&header.missing_value), data.data(), nullptr, &status);
@@ -235,7 +237,6 @@ bool FITSReader::readImageData(void* fptr_void, std::vector<double>& data, const
     return true;
 }
 
-// Add this function to handle and report CFITSIO errors
 std::string FITSReader::formatFitsError(int status) {
     if (status == 0) return "";
     

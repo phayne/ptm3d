@@ -1,3 +1,7 @@
+/**
+ * @file albedo_manager.cpp
+ * @brief Per-facet albedo from a map or a body default (see albedo_manager.h).
+ */
 #include "albedo_manager.h"
 #include "spatial_map.h"
 #include "../mesh/mesh_utils.h"
@@ -28,26 +32,24 @@ AlbedoManager::AlbedoManager()
 AlbedoManager::~AlbedoManager() = default;
 
 double AlbedoManager::getCanonicalAlbedo(const std::string& body_name) {
-    // Use the canonical values from planetary_properties.h
     std::string lower_name = body_name;
     std::transform(lower_name.begin(), lower_name.end(), lower_name.begin(), ::tolower);
 
     if (lower_name == "moon") {
-        return 0.12;  // From planetary_properties.h getMoonProperties()
+        return 0.12;  // as in planetary_properties.h
     } else if (lower_name == "europa") {
-        return 0.5;   // From planetary_properties.h getEuropaProperties()
+        return 0.5;   // as in planetary_properties.h
     } else if (lower_name == "mercury") {
-        return 0.07;  // From planetary_properties.h getMercuryProperties()
+        return 0.07;  // as in planetary_properties.h
     } else if (lower_name == "mars") {
-        return 0.25;  // Mars Bond albedo
+        return 0.25;
     } else if (lower_name == "enceladus") {
-        return 0.81;  // Enceladus is very bright
+        return 0.81;
     } else if (lower_name == "titan") {
-        return 0.22;  // Titan Bond albedo
+        return 0.22;
     } else if (lower_name == "ceres") {
-        return 0.09;  // Ceres Bond albedo
+        return 0.09;
     } else {
-        // Default fallback
         return 0.1;
     }
 }
@@ -56,14 +58,12 @@ bool AlbedoManager::initialize(const std::string& body_name, const std::string& 
     body_name_ = body_name;
     maps_dir_ = albedo_maps_dir;
 
-    // Get canonical default albedo for this body
     default_albedo_ = getCanonicalAlbedo(body_name);
 
     std::cout << "[AlbedoManager] Initializing for body: " << body_name_ << std::endl;
     std::cout << "[AlbedoManager] Default albedo: " << default_albedo_ << std::endl;
     std::cout << "[AlbedoManager] Maps directory: " << maps_dir_ << std::endl;
 
-    // Try to load the best available map
     has_map_ = tryLoadBestMap(body_name, albedo_maps_dir);
 
     if (has_map_) {
@@ -76,30 +76,24 @@ bool AlbedoManager::initialize(const std::string& body_name, const std::string& 
     }
 
     initialized_ = true;
-    return true;  // Always succeed - we can fall back to default
+    return true;  // the body default serves where there is no map
 }
 
 bool AlbedoManager::tryLoadBestMap(const std::string& body_name, const std::string& maps_dir) {
-    // Normalize body name to proper case
+    // File names use the capitalized body name (e.g. Moon)
     std::string proper_name = body_name;
     if (!proper_name.empty()) {
         std::transform(proper_name.begin(), proper_name.end(), proper_name.begin(), ::tolower);
         proper_name[0] = std::toupper(proper_name[0]);
     }
 
-    // Ensure maps_dir has trailing separator
     std::string dir = maps_dir;
     if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') {
         dir += '/';
     }
 
-    // Priority order for FITS files (try multiple naming conventions):
-    // 1. {Body}-0.5deg-BondAlbedo.fits (standard high-res)
-    // 2. {Body}-albedo.fits (simple naming)
-    // 3. {Body}-1deg-BondAlbedo.fits (lower resolution)
-    // 4. Binary files for standard icosphere meshes
-
-    // FITS filename patterns to try (in priority order)
+    // FITS names in order of preference. A file that exists but fails to load is
+    // passed over for the next.
     std::vector<std::string> fits_patterns = {
         dir + proper_name + "-0.5deg-BondAlbedo.fits",
         dir + proper_name + "-BondAlbedo.fits",
@@ -116,8 +110,7 @@ bool AlbedoManager::tryLoadBestMap(const std::string& body_name, const std::stri
         }
     }
 
-    // Try binary maps at different resolutions (prefer higher resolution)
-    // Note: Binary maps only work for standard icosphere meshes
+    // Binary per-facet files, finest icosphere level first
     for (int res = 8; res >= 3; --res) {
         std::string bin_path = dir + proper_name + "_Albedo_res" + std::to_string(res) + ".bin";
         if (std::filesystem::exists(bin_path)) {
@@ -136,7 +129,7 @@ bool AlbedoManager::loadFromFile(const std::string& filepath) {
         return false;
     }
 
-    // Determine file type by extension
+    // A path without '.' makes substr throw std::out_of_range
     std::string ext = filepath.substr(filepath.find_last_of('.'));
     std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
 
@@ -157,9 +150,9 @@ bool AlbedoManager::loadBinaryMap(const std::string& filepath) {
         return false;
     }
 
-    // Binary format: size_t num_values, then double[num_values]
-    // These are per-face values for standard icosphere, not a lat/lon grid
-    // We need to convert them to a lat/lon grid for interpolation
+    // Layout: size_t count, then count doubles, one per facet of an icosphere. Without
+    // the icosphere geometry here the values cannot be placed, so only their mean is
+    // used, on a uniform 1 deg grid, with a warning.
 
     size_t num_values;
     file.read(reinterpret_cast<char*>(&num_values), sizeof(size_t));
@@ -169,10 +162,6 @@ bool AlbedoManager::loadBinaryMap(const std::string& filepath) {
         return false;
     }
 
-    // For now, we'll create a simple lat/lon grid by averaging values
-    // This is a temporary approach - ideally we'd use the icosphere directly
-
-    // Read the raw values
     std::vector<double> values(num_values);
     file.read(reinterpret_cast<char*>(values.data()), num_values * sizeof(double));
 
@@ -181,13 +170,8 @@ bool AlbedoManager::loadBinaryMap(const std::string& filepath) {
         return false;
     }
 
-    // Compute statistics
     map_min_ = *std::min_element(values.begin(), values.end());
     map_max_ = *std::max_element(values.begin(), values.end());
-
-    // For binary icosphere maps, we'll use a simplified approach:
-    // Create a 360x180 lat/lon grid and compute average albedo in each cell
-    // This loses some detail but works for any mesh
 
     map_width_ = 360;   // 1 degree resolution
     map_height_ = 180;
@@ -196,17 +180,12 @@ bool AlbedoManager::loadBinaryMap(const std::string& filepath) {
     lon_min_ = 0.0;
     lon_max_ = 360.0;
 
-    // Since we don't have the icosphere geometry here, we'll store the raw values
-    // and use nearest-neighbor for now. This should be improved later.
-    // For now, just use the mean value as a placeholder
     double mean_albedo = 0.0;
     for (double v : values) {
         mean_albedo += v;
     }
     mean_albedo /= values.size();
 
-    // Create a uniform grid with the mean value
-    // TODO: Properly project icosphere values to lat/lon grid
     map_data_.assign(map_width_ * map_height_, mean_albedo);
 
     std::cout << "[AlbedoManager] Binary map: " << num_values << " values, mean albedo = "
@@ -220,7 +199,6 @@ bool AlbedoManager::loadBinaryMap(const std::string& filepath) {
 
 bool AlbedoManager::loadFITSMap(const std::string& filepath) {
     try {
-        // Use SpatialMap to load FITS - keep it as a member for direct interpolation
         std::cout << "[AlbedoManager] Creating SpatialMap for FITS loading..." << std::endl;
         spatial_map_ = std::make_shared<SpatialMap>();
 
@@ -234,7 +212,6 @@ bool AlbedoManager::loadFITSMap(const std::string& filepath) {
 
         std::cout << "[AlbedoManager] FITS loaded, extracting metadata..." << std::endl;
 
-        // Store map metadata
         map_width_ = spatial_map_->getWidth();
         map_height_ = spatial_map_->getHeight();
         lat_min_ = spatial_map_->getLatMin();
@@ -265,12 +242,11 @@ double AlbedoManager::interpolate(double lat_deg, double lon_deg) const {
         return default_albedo_;
     }
 
-    // If we have a SpatialMap (from FITS), use its interpolation
+    // FITS map: bilinear sample. Missing, non-finite and out-of-range values give the default.
     if (spatial_map_ && spatial_map_->isValid()) {
-        // SpatialMap::getValue(lon, lat) - note the order!
+        // Argument order of SpatialMap::getValue() is (lon, lat)
         double albedo = spatial_map_->getValue(lon_deg, lat_deg);
 
-        // Check for missing value
         if (albedo == spatial_map_->getMissingValue() ||
             !std::isfinite(albedo) || albedo < 0.0 || albedo > 1.0) {
             return default_albedo_;
@@ -278,23 +254,19 @@ double AlbedoManager::interpolate(double lat_deg, double lon_deg) const {
         return albedo;
     }
 
-    // Fall back to map_data_ interpolation (for binary maps)
+    // Binary map: bilinear on map_data_, row 0 at lat_min, no wrap in longitude
     if (map_data_.empty()) {
         return default_albedo_;
     }
 
-    // Normalize longitude to [0, 360)
     while (lon_deg < 0.0) lon_deg += 360.0;
     while (lon_deg >= 360.0) lon_deg -= 360.0;
 
-    // Clamp latitude to [-90, 90]
     lat_deg = std::max(-90.0, std::min(90.0, lat_deg));
 
-    // Convert to grid coordinates
     double x = (lon_deg - lon_min_) / (lon_max_ - lon_min_) * (map_width_ - 1);
     double y = (lat_deg - lat_min_) / (lat_max_ - lat_min_) * (map_height_ - 1);
 
-    // Bilinear interpolation
     int x0 = static_cast<int>(std::floor(x));
     int y0 = static_cast<int>(std::floor(y));
     int x1 = std::min(x0 + 1, map_width_ - 1);
@@ -316,7 +288,6 @@ double AlbedoManager::interpolate(double lat_deg, double lon_deg) const {
                     v01 * (1 - fx) * fy +
                     v11 * fx * fy;
 
-    // Clamp to valid range
     return std::max(0.0, std::min(1.0, albedo));
 }
 
@@ -347,25 +318,21 @@ std::vector<double> AlbedoManager::getAlbedosForMesh(const std::shared_ptr<Mesh>
     }
 
     if (!has_map_) {
-        // No map, return constant default
         return albedos;
     }
 
-    // Check if mesh has lat/lon data
     bool has_latlon = (mesh->latitudes.size() == num_faces &&
                        mesh->longitudes.size() == num_faces);
 
-    // Check if mesh has face centers
     bool has_centers = (mesh->face_centers.size() == num_faces);
 
     if (has_latlon) {
-        // Use pre-computed lat/lon
         #pragma omp parallel for schedule(static)
         for (size_t i = 0; i < num_faces; ++i) {
             albedos[i] = interpolate(mesh->latitudes[i], mesh->longitudes[i]);
         }
     } else if (has_centers) {
-        // Compute lat/lon from Cartesian coordinates
+        // Planetocentric latitude and longitude in [0, 360) of the stored centroid
         #pragma omp parallel for schedule(static)
         for (size_t i = 0; i < num_faces; ++i) {
             const auto& center = mesh->face_centers[i];
@@ -373,7 +340,7 @@ std::vector<double> AlbedoManager::getAlbedosForMesh(const std::shared_ptr<Mesh>
             double y = center[1];
             double z = center[2];
 
-            // Assuming body-centered coordinates with z as polar axis
+            // Body-centered frame, z the spin axis
             double r = std::sqrt(x*x + y*y + z*z);
             if (r < 1e-10) {
                 albedos[i] = default_albedo_;
@@ -387,7 +354,7 @@ std::vector<double> AlbedoManager::getAlbedosForMesh(const std::shared_ptr<Mesh>
             albedos[i] = interpolate(lat_deg, lon_deg);
         }
     } else {
-        // Need to compute face centers from vertices
+        // Centroid from the vertices, then as above
         #pragma omp parallel for schedule(static)
         for (size_t i = 0; i < num_faces; ++i) {
             const auto& face = mesh->faces[i];
