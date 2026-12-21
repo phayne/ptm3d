@@ -1,59 +1,25 @@
-// depth_map_plan.h -- how a requested subsurface depth maps onto the solved
-// depth grid, and what that mapping costs in accuracy.
-//
-// This header is deliberately PURE: no mesh, no Planet, no solver, no I/O. It
-// takes a depth request and a z[] grid and returns either a plan or a refusal.
-// That is what makes it unit-testable without a run (tools/test_depth_map_plan)
-// and what lets `test_thermal_wave_depth` score the SAME arithmetic the engine
-// uses against an analytic reference.
-//
-// ---------------------------------------------------------------------------
-// WHY A PLAN AND NOT JUST AN INTERPOLATION
-// ---------------------------------------------------------------------------
-// Averaging commutes with linear interpolation in z exactly; max and min do
-// not:
-//     max_t[(1-w)T_j + w T_{j+1}]  <=  (1-w) max_t T_j + w max_t T_{j+1}
-// so interpolating an already-reduced max field is an UPPER BOUND whose gap is
-// set by the phase lag between adjacent layers. Measured on the real lunar
-// adaptive grid (test_thermal_wave_depth, 2026-09-04) that post-hoc route
-// ("architecture B") costs 1.229e-3 * A and is WORST AT LAYER 0, i.e. 0.197 K
-// at a lunar-equatorial amplitude A = 160 K -- over the project's 0.15 K floor
-// by itself. Accumulating max/min in the engine at the requested depth
-// ("architecture A") costs 4.8e-4 * A. Hence the shipped architecture is the
-// hybrid: avg is exact either way, max/min are accumulated in-engine.
-//
-// A separate number, and the one most easily mis-budgeted: the INSTANTANEOUS
-// interpolation error at an off-node depth is 1.217e-3 * A = 0.195 K at
-// A = 160 K, independent of architecture, because the profile is curved and
-// the interpolant is straight. It is LARGER than the error in the max (0.085 K)
-// -- pointwise errors partly cancel at the peak. So a time series at depth and
-// a max/min map at the same depth have DIFFERENT error budgets, differing by
-// ~2.3x and in opposite directions from the naive expectation. Never quote one
-// for the other. Both are reported per depth by this module, separately.
-//
-// Only a requested depth that lands ON a node avoids either. That is why
-// snap-to-node is the DEFAULT (D15) and why the residual is always reported.
-//
-// ---------------------------------------------------------------------------
-// WHAT THIS MODULE REFUSES
-// ---------------------------------------------------------------------------
-// Every one of these is a refusal, not a warning and not a silent fix-up,
-// because each of them would otherwise ship a map that is physics over part of
-// its area and something else over the rest, distinguishable only by a log
-// line:
-//   * a depth below the deepest solved node (naming thermal.thermal_b -- the
-//     YAML key. The C++ FIELD is `thermal.grid_b` and the two are NOT the same
-//     string: config_parser.cpp reads `getWithDefault(thermal, "thermal_b",
-//     config.thermal.grid_b)`. A refusal that names the field tells the reader
-//     to edit a key that does not exist);
-//   * a negative or non-finite depth;
-//   * duplicate requested depths (refuse, do NOT dedupe -- a dedupe hides a
-//     config error and changes the file set the caller expected);
-//   * two requests that resolve to the same output file name;
-//   * an empty or unrecognized statistic list;
-//   * a grid that is not strictly increasing, or shorter than two nodes;
-//   * a projected product size above the caller's ceiling.
-//
+/**
+ * @file depth_map_plan.h
+ * @brief Requested subsurface depths mapped onto the solved grid, with an error budget.
+ *
+ * Averaging commutes with linear interpolation in z, but max and min do not:
+ * max_t[(1-w) T_j + w T_{j+1}] <= (1-w) max_t T_j + w max_t T_{j+1}, with a
+ * gap set by the phase lag between adjacent nodes. The average may therefore
+ * be interpolated after reduction, but max and min are accumulated in the
+ * engine at the requested depth. At a depth between nodes, the error of the
+ * instantaneous temperature and the error of its max or min differ, and both
+ * are reported per depth. A depth on a node has neither, so snapping to the
+ * nearest node is the default.
+ *
+ * The header has no mesh, Planet, solver or I/O, so tools/test_depth_map_plan
+ * and tools/test_thermal_wave_depth test the same arithmetic the engine uses.
+ *
+ * buildPlan() refuses, rather than warns about: a depth below the deepest
+ * solved node or above the shallowest, a negative or non-finite depth, a
+ * repeated depth, two depths that resolve to the same file name, an empty or
+ * repeated statistic, a grid with fewer than two nodes or not strictly
+ * increasing, and a product larger than the size ceiling.
+ */
 #ifndef PTM_THERMAL_DEPTH_MAP_PLAN_H
 #define PTM_THERMAL_DEPTH_MAP_PLAN_H
 
@@ -70,11 +36,11 @@
 namespace thermal {
 namespace depthmap {
 
-// The statistics a depth map can carry. Deliberately a closed set: these are
-// the three the surface products already ship, so the depth files mirror
-// statistics/temperature_{avg,max,min}.bin exactly.
+/// Statistics a depth map can carry, the same three as the surface products
+/// statistics/temperature_{avg,max,min}.bin.
 enum class Stat { Avg, Max, Min };
 
+/// Name of a statistic as used in configuration and file names.
 inline const char* statName(Stat s) {
     switch (s) {
         case Stat::Avg: return "avg";
@@ -84,6 +50,7 @@ inline const char* statName(Stat s) {
     return "?";
 }
 
+/// Statistic for "avg", "max" or "min". False for any other name.
 inline bool statFromName(const std::string& name, Stat& out) {
     if (name == "avg") { out = Stat::Avg; return true; }
     if (name == "max") { out = Stat::Max; return true; }
@@ -91,79 +58,71 @@ inline bool statFromName(const std::string& name, Stat& out) {
     return false;
 }
 
-// What the user asked for.
+/// A depth-map request, as configured.
 struct Request {
-    std::vector<double> depths_m;
-    bool snap_to_node = true;                 // D15: default ON
+    std::vector<double> depths_m;             // requested depths [m], >= 0
+    bool snap_to_node = true;                 // sample the nearest node instead of interpolating
     std::vector<Stat> stats = { Stat::Avg, Stat::Max, Stat::Min };
-    // D10 size guard on the STATISTICS product. 0 disables the check. The
-    // default is generous for a statistics product (5 depths x 3 stats at
-    // F = 2.4M is 137 MiB) and still refuses the class of request that is a
-    // disk event rather than a product.
+    // Ceiling on the statistics product [bytes], 0 for none. For scale, 5
+    // depths x 3 statistics on 2.4 million faces is 137 MiB.
     std::uint64_t max_bytes = 8ull << 30;     // 8 GiB
 };
 
-// One resolved depth.
+/// One requested depth, resolved onto the grid.
 struct Entry {
-    double requested_m = 0.0;
-    double resolved_m  = 0.0;   // what is actually sampled
-    double residual_m  = 0.0;   // resolved - requested (0 when not snapping)
-    int    j           = 0;     // lower bracketing node index
-    double w           = 0.0;   // weight on node j+1; 0 => exactly on node j
+    double requested_m = 0.0;   // [m]
+    double resolved_m  = 0.0;   // depth sampled [m]
+    double residual_m  = 0.0;   // resolved - requested [m], 0 when not snapping
+    int    j           = 0;     // lower bracketing node, 0 <= j <= n_layers - 2
+    double w           = 0.0;   // weight on node j+1, 0 means node j itself
     bool   on_node     = false;
     std::string field; // e.g. "temperature_z0p050m"
 
-    // Error budget, PER HARMONIC, per unit amplitude of that harmonic at the
-    // surface. Index h-1 is harmonic h = 1..kBiasHarmonics.
+    // Error budget per harmonic h = 1..kBiasHarmonics (index h - 1), per kelvin
+    // of that harmonic's amplitude at the surface (see waveBias()). Empty when
+    // no skin depth was supplied.
     //
-    // Two different quantities, and they are not interchangeable:
-    //   bias_inst_per_A[]  the INSTANTANEOUS interpolation error. Summed over
-    //                      harmonics weighted by their surface amplitudes it is
-    //                      a RIGOROUS upper bound on the error in a time series
-    //                      at this depth AND on the error in its max or min,
-    //                      since |max f - max g| <= max|f - g|.
-    //   bias_max_per_A[]   the error in the MAX specifically, which is smaller
-    //                      because the pointwise errors partly cancel at the
-    //                      peak. A scale, not a bound.
+    // bias_inst_per_A is the error of the interpolated temperature at any
+    // instant. Summed over the tabulated harmonics with their surface
+    // amplitudes, it bounds the interpolation error carried by those harmonics
+    // in a time series at this depth and, since |max f - max g| <= max |f - g|,
+    // in its max and min, within the wave model. Harmonics above
+    // kBiasHarmonics are not included.
+    // bias_max_per_A is the error of the max alone, smaller because pointwise
+    // errors partly cancel at the peak. It is a scale, not a bound.
     //
-    // Empty when no skin depth was supplied: the budget is not computable from
-    // the grid alone, and a fabricated number is worse than none.
-    //
-    // ONE HARMONIC IS NOT ENOUGH, and this is the trap the arrays exist to
-    // close: harmonic h propagates with skin depth delta/sqrt(h), so it sees an
-    // effectively COARSER grid and its bias coefficient is larger. A
-    // radiatively forced surface series is far from a pure cosine, so a
-    // fundamental-only figure UNDER-predicts -- measured at ~20x on the
-    // engine's own series (test_thermal_wave_depth section 6).
+    // The fundamental alone is not enough. Harmonic h has skin depth
+    // delta/sqrt(h), so the grid is coarser relative to it. Within about one
+    // skin depth of the surface its coefficient is larger than the
+    // fundamental's. Deeper, its faster decay makes it smaller. A radiatively
+    // forced surface temperature is far from a pure cosine, so near the
+    // surface the fundamental alone underestimates the error.
     std::vector<double> bias_max_per_A;
     std::vector<double> bias_inst_per_A;
 };
 
-// How many harmonics the per-depth budget is tabulated for. Four covers the
-// harmonic content that carries essentially all of a lunar surface series'
-// energy; the coefficients grow with h, so a user with more can extrapolate
-// from the printed trend rather than be handed a silent truncation.
+// Harmonics in the per-depth error budget. Higher harmonics are not
+// tabulated. Their coefficients exceed the fundamental's only within about
+// one skin depth of the surface, so the omission matters most there.
 constexpr int kBiasHarmonics = 4;
 
+/// Resolved depth map: one Entry per requested depth, in request order.
 struct Plan {
     std::vector<Entry>  entries;
-    std::vector<double> z;              // the grid this plan was built against
+    std::vector<double> z;              // grid the plan was built on [m]
     std::vector<Stat>   stats;
     bool   snap_to_node  = true;
-    double skin_depth_m  = 0.0;         // 0 = not supplied, budget unavailable
+    double skin_depth_m  = 0.0;         // [m], 0 when not supplied (no error budget)
 
+    /// True when no depth is planned.
     bool   empty() const { return entries.empty(); }
+    /// Number of planned depths.
     size_t size()  const { return entries.size(); }
 };
 
-// ---------------------------------------------------------------------------
-// Naming. `z<meters with '.' -> 'p'>m`, three decimals: sortable, filesystem
-// safe, and reversible. Three decimals is a millimeter, which is finer than any
-// shipped grid's top cell, but two distinct RESOLVED depths CAN still collide
-// (adjacent deep nodes are far apart, adjacent shallow ones are not) -- and a
-// collision would silently overwrite one map with another. buildPlan refuses
-// on collision rather than trusting the resolution.
-// ---------------------------------------------------------------------------
+/// File tag for a depth: "z" + depth in meters to three decimals with '.'
+/// replaced by 'p' + "m", e.g. 0.05 m gives "z0p050m". Depths that round to the
+/// same millimeter share a tag, so buildPlan() refuses such pairs.
 inline std::string depthTag(double z_m) {
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%.3f", z_m);
@@ -172,26 +131,34 @@ inline std::string depthTag(double z_m) {
     return "z" + s + "m";
 }
 
+/// Output field name for a depth, e.g. "temperature_z0p050m".
 inline std::string fieldName(double z_m) {
     return "temperature_" + depthTag(z_m);
 }
 
-// ---------------------------------------------------------------------------
-// The error budget, from the damped thermal wave T(z,t) = A e^-zeta cos(wt-zeta)
-// with zeta = z/delta.
-//
-//   truth (amplitude at the probe depth)     : e^-zeta_q
-//   architecture A (max of the interpolant)  : |(1-w) E(zeta1) + w E(zeta2)|
-//   instantaneous interpolation error        : |(1-w)E(zeta1) + w E(zeta2) - E(zeta_q)|
-//   with E(zeta) = e^-(1+i)zeta
-//
-// delta is the SURFACE (lattice) diurnal skin depth, so zeta over-counts at
-// depth where the local skin depth is larger; the reported bias is therefore
-// conservative (an over-estimate) below the top cell, which is the safe
-// direction for an error budget. Stated rather than assumed.
-// ---------------------------------------------------------------------------
-// `harmonic` h enters only through the skin depth: d_h = delta/sqrt(h), so
-// every zeta is scaled by sqrt(h). h = 1 is the fundamental.
+/**
+ * @brief Interpolation error of one harmonic of a damped thermal wave, per unit surface amplitude.
+ *
+ * The wave is T(z, t) = A e^(-zeta) cos(omega t - zeta) with zeta = z/delta,
+ * or A Re[E(zeta) e^(i omega t)] with E(zeta) = e^(-(1+i) zeta) (Carslaw and
+ * Jaeger, 1959), and delta = sqrt(kappa P/pi) is the skin depth for period P
+ * (Hayne et al., 2017, Eq. A31). Linear interpolation between nodes 1 and 2 with
+ * weight w gives amplitude |(1-w) E(zeta1) + w E(zeta2)| against the true
+ * e^(-zeta_q). Harmonic h has skin depth delta/sqrt(h), so every zeta is
+ * multiplied by sqrt(h).
+ *
+ * delta is the surface skin depth for uniform properties. Where the local skin
+ * depth is larger, zeta and the node spacing in skin depths are both
+ * overstated. The first lowers the computed error and the second raises it,
+ * so the budget is an estimate whose sign of error depends on depth.
+ *
+ * @param zeta1, zeta2      Depths of the bracketing nodes in skin depths
+ * @param zeta_q            Depth of the sample in skin depths
+ * @param w                 Weight on node 2, 0-1
+ * @param harmonic          h >= 1, 1 for the fundamental
+ * @param bias_max_per_A    |(1-w) E1 + w E2| - e^(-zeta_q): signed error in the amplitude, so in the max
+ * @param bias_inst_per_A   |(1-w) E1 + w E2 - E(zeta_q)|: largest error at any instant
+ */
 inline void waveBias(double zeta1, double zeta2, double zeta_q, double w,
                      int harmonic,
                      double& bias_max_per_A, double& bias_inst_per_A) {
@@ -208,27 +175,21 @@ inline void waveBias(double zeta1, double zeta2, double zeta_q, double w,
     bias_inst_per_A = std::sqrt(dre * dre + dim * dim);
 }
 
-// ---------------------------------------------------------------------------
-// The "below the deepest solved node" refusal, in ONE place.
-//
-// Two products now share it -- the depth MAP (D9) and the per-location depth
-// series (locations/*_depths.csv). They used to disagree: the map refused while
-// the CSV silently extrapolated with Fourier's law and a warning. Paul's ruling
-// of 2026-09-07 -- "refuse depths greater than the bottom model grid layer" --
-// extends D9 to every depth product, so there is exactly one rule and exactly
-// one wording of it.
-//
-// ⛔ THE KEY NAMED HERE IS `thermal.thermal_b`, THE YAML KEY. The C++ field is
-// `Config::thermal.grid_b`, and the two are NOT the same string:
-// config_parser.cpp reads `getWithDefault(thermal, "thermal_b",
-// config.thermal.grid_b)`. A refusal that names the field tells the reader to
-// edit a key that does not exist -- the defect class that already shipped twice
-// (and the state-io refusal fixed
-// in `fix/sequence-scalar-guards`).
-//
-// `product` names the thing being refused, so the message reads correctly for
-// both callers; `where` is an optional site / file label appended when the
-// caller has one.
+/**
+ * @brief Refusal message for a depth below the deepest solved node.
+ *
+ * Shared by the depth map and the per-location depth series
+ * (locations/NAME_depths.csv), so both products apply one rule with one wording.
+ * Neither extrapolates below the grid. The message names the YAML key
+ * thermal.thermal_b, which config_parser.cpp reads into the C++ field
+ * thermal.grid_b. The field name is not a configuration key.
+ *
+ * @param requested_m  Requested depth [m]
+ * @param z_bottom_m   Depth of the deepest node [m]
+ * @param product      What is refused, e.g. "a map"
+ * @param where        Optional label for the location or file
+ * @return Message text.
+ */
 inline std::string tooDeepRefusal(double requested_m, double z_bottom_m,
                                   const char* product,
                                   const std::string& where = std::string()) {
@@ -243,12 +204,19 @@ inline std::string tooDeepRefusal(double requested_m, double z_bottom_m,
     return os.str();
 }
 
-// ---------------------------------------------------------------------------
-// Size of the statistics product this plan will write, in bytes: for each
-// depth and each statistic one uint32 face count plus one float32 per face,
-// plus (when raw side files are requested) a float64 sum and a uint32 count per
-// depth.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Size of the statistics product the plan will write.
+ *
+ * Each depth and statistic is one file of a uint32 face count followed by one
+ * float32 per face. With raw side files, each depth adds a sum file (uint32
+ * count, then float64 per face) and a count file (uint32 count, then uint32
+ * per face).
+ *
+ * @param plan      Resolved plan
+ * @param n_faces   Faces in the mesh
+ * @param with_raw  Include the raw sum and count files
+ * @return Size [bytes].
+ */
 inline std::uint64_t estimateBytes(const Plan& plan, std::size_t n_faces,
                                    bool with_raw) {
     const std::uint64_t F = static_cast<std::uint64_t>(n_faces);
@@ -262,24 +230,22 @@ inline std::uint64_t estimateBytes(const Plan& plan, std::size_t n_faces,
     return total;
 }
 
-// ---------------------------------------------------------------------------
-// buildPlan -- the whole refusal surface lives here.
-//
-//   z, n_layers    the SOLVED depth grid this plan will be evaluated on
-//   skin_depth_m   surface diurnal skin depth, or <= 0 for "not supplied"
-//   n_faces        for the size guard; 0 disables it
-//
-// Returns false and fills `refusal` with an actionable message. `warnings` is
-// appended to, never cleared, and is non-fatal by construction.
-// ---------------------------------------------------------------------------
-// The clauses that do NOT need the depth grid. Split out so the engine can run
-// them BEFORE the illumination phase -- a misspelled statistic or a duplicated
-// depth then costs seconds instead of hours -- while the grid-dependent clauses
-// wait until the solver's real grid exists. buildPlan calls this first, so
-// there is exactly one copy of each rule.
+/**
+ * @brief Checks on a request that do not need the depth grid.
+ *
+ * Refuses an empty or repeated statistic and a non-finite, negative or
+ * repeated depth. Repeated depths are refused, not merged, because merging
+ * would hide a configuration error and change the set of files written. The
+ * engine runs this before the illumination phase so such errors stop the run
+ * early. buildPlan() calls it first.
+ *
+ * @param req      Request
+ * @param refusal  Reason for a false return
+ * @return True, with `refusal` empty, if the request passes or has no depths.
+ */
 inline bool validateRequest(const Request& req, std::string& refusal) {
     refusal.clear();
-    if (req.depths_m.empty()) return true;   // off, and byte-neutral
+    if (req.depths_m.empty()) return true;   // depth map off
 
     if (req.stats.empty()) {
         refusal = "output.map_depth_stats is empty; a depth map with no statistic "
@@ -310,8 +276,7 @@ inline bool validateRequest(const Request& req, std::string& refusal) {
             return false;
         }
     }
-    // Duplicate REQUESTED depths: refuse, do not dedupe (a dedupe hides a
-    // config error and silently changes the file set the caller expects).
+    // Repeated requested depths
     for (std::size_t a = 0; a < req.depths_m.size(); ++a) {
         for (std::size_t b = a + 1; b < req.depths_m.size(); ++b) {
             if (req.depths_m[a] == req.depths_m[b]) {
@@ -328,6 +293,24 @@ inline bool validateRequest(const Request& req, std::string& refusal) {
     return true;
 }
 
+/**
+ * @brief Resolve a request onto the solved depth grid.
+ *
+ * Runs validateRequest(), then the grid checks, then places each depth. With
+ * snap_to_node the depth moves to the nearest node (ties go to the shallower
+ * node). Otherwise it is interpolated linearly between its bracketing nodes.
+ *
+ * @param req           Request
+ * @param z             Solved depth grid [m], strictly increasing
+ * @param n_layers      Nodes in z, >= 2
+ * @param skin_depth_m  Surface diurnal skin depth [m], or <= 0 if unknown (no error budget)
+ * @param n_faces       Faces, for the size ceiling. 0 skips the ceiling.
+ * @param with_raw      Include raw side files in the size
+ * @param out           Plan. Not to be used after a refusal, when it may be partly filled.
+ * @param refusal       Reason for a false return
+ * @param warnings      Appended to, never cleared. Warnings do not stop the run.
+ * @return True if the request is accepted or has no depths (check out.empty()).
+ */
 inline bool buildPlan(const Request& req,
                       const double* z, int n_layers,
                       double skin_depth_m,
@@ -338,8 +321,7 @@ inline bool buildPlan(const Request& req,
     if (!validateRequest(req, refusal)) return false;
 
     if (req.depths_m.empty()) {
-        // Not a refusal: "no depths requested" is the default and must remain
-        // byte-neutral. The caller checks plan.empty().
+        // No depths requested, the default. The caller checks plan.empty().
         return true;
     }
 
@@ -369,24 +351,16 @@ inline bool buildPlan(const Request& req,
 
     for (double d : req.depths_m) {
         if (d < z_top) {
-            // Only reachable if a grid ever starts below 0; kept so the branch
-            // cannot become a silent extrapolation later.
+            // Reachable only if z[0] > 0, since d >= 0
             std::ostringstream os;
             os << "requested depth " << d << " m is ABOVE the shallowest solved node ("
                << z_top << " m). Extrapolating above the grid is refused.";
             refusal = os.str();
             return false;
         }
-        // D9: below the deepest solved node is a REFUSAL, not a Fourier
-        // extrapolation, because a map that is physics over part of its area
-        // and extrapolation over the rest is indistinguishable to every
-        // downstream consumer.
-        //
-        // The per-location depth series (locations/*_depths.csv) used to
-        // extrapolate here with a warning. It no longer does: Paul's ruling of
-        // 2026-09-07 extends D9 to ALL depth products, and both callers now
-        // share tooDeepRefusal() so the rule and its wording cannot drift
-        // apart again.
+        // Below the deepest node is refused, not extrapolated. A map that is
+        // solved over part of its area and extrapolated over the rest cannot be
+        // told apart downstream.
         if (d > z_bot) {
             refusal = tooDeepRefusal(d, z_bot, "a map");
             return false;
@@ -395,7 +369,7 @@ inline bool buildPlan(const Request& req,
         Entry e;
         e.requested_m = d;
 
-        // Bracket: largest j with z[j] <= d, capped so j+1 is in range.
+        // Bracket: largest j with z[j] <= d, capped so that j + 1 is a node
         int j = static_cast<int>(std::upper_bound(z, z + n_layers, d) - z) - 1;
         if (j < 0) j = 0;
         if (j > n_layers - 2) j = n_layers - 2;
@@ -407,7 +381,7 @@ inline bool buildPlan(const Request& req,
         if (req.snap_to_node) {
             const int jn = (w <= 0.5) ? j : (j + 1);
             e.j = std::min(jn, n_layers - 2);
-            e.w = (jn == e.j) ? 0.0 : 1.0;      // jn == n_layers-1 -> j = n-2, w = 1
+            e.w = (jn == e.j) ? 0.0 : 1.0;      // the deepest node is j = n_layers - 2 with w = 1
             e.resolved_m = z[jn];
             e.on_node = true;
         } else {
@@ -432,9 +406,8 @@ inline bool buildPlan(const Request& req,
         out.entries.push_back(e);
     }
 
-    // Two requests resolving to the same output file would silently overwrite
-    // one another. This is reachable in normal use: snap-to-node maps a whole
-    // interval of requests onto one node.
+    // Two depths with the same file name would overwrite each other. With
+    // snapping this happens whenever two requests share a nearest node.
     for (std::size_t a = 0; a < out.entries.size(); ++a) {
         for (std::size_t b = a + 1; b < out.entries.size(); ++b) {
             if (out.entries[a].field == out.entries[b].field) {
@@ -491,43 +464,46 @@ inline bool buildPlan(const Request& req,
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// Sampling. THE one place the interpolation is written down; the OpenCL kernel
-// is a device mirror of it (like conductivity_model.h) and is held to it by the
-// CPU-vs-GPU agreement gate, not by inspection.
-//
-// `stride` is the distance in elements between consecutive layers of one
-// face's column: 1 for a contiguous column, THERMAL_BATCH_SIZE for the SIMD
-// batch's layer-major SoA.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Temperature at a planned depth from one face's column.
+ *
+ * (1 - w) T[j] + w T[j+1], with node values returned unrounded when w is 0 or 1.
+ *
+ * @param e       Planned depth
+ * @param column  Node temperatures [K] of one face
+ * @param stride  Elements between consecutive layers: 1 for a contiguous column,
+ *                THERMAL_BATCH_SIZE for the SIMD batch's layer-major arrays
+ * @return Temperature [K].
+ * @note The OpenCL thermal kernel (gpu/thermal_kernels.cl) implements the same
+ *       interpolation. Change both together.
+ */
 template <typename T>
 inline double sampleColumn(const Entry& e, const T* column, std::ptrdiff_t stride) {
     const double a = static_cast<double>(column[static_cast<std::ptrdiff_t>(e.j) * stride]);
-    if (e.on_node && e.w == 0.0) return a;   // exact: no rounding introduced
+    if (e.on_node && e.w == 0.0) return a;   // node value, unrounded
     const double b = static_cast<double>(column[static_cast<std::ptrdiff_t>(e.j + 1) * stride]);
-    if (e.w == 1.0) return b;                // exact
+    if (e.w == 1.0) return b;                // node value, unrounded
     return (1.0 - e.w) * a + e.w * b;
 }
 
-// ---------------------------------------------------------------------------
-// Accumulator -- per depth x per face avg/max/min over an output-step window.
-// Face-owned, so it needs no atomics; the CPU driver fills disjoint face ranges
-// from separate OpenMP threads exactly as the GPU kernel fills disjoint work
-// items.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Sum, max and min of the temperature at each planned depth and face over an output window.
+ *
+ * Each face's entries are written only by the thread or work item that owns
+ * the face, so no atomics are needed.
+ */
 struct Accumulator {
     std::size_t n_depths = 0;
     std::size_t n_faces  = 0;
-    std::vector<double> sum;          // n_depths * n_faces, depth-major
-    std::vector<double> vmax;
-    std::vector<double> vmin;
-    // PER FACE, not per run: this is what statistics/_raw/*_count.bin carries
-    // and what ptm_merge_chunks divides by, and a run-wide scalar could not
-    // express a face whose contribution came from a different number of frames.
-    // It is also the only thing that makes "this face was never folded in"
-    // distinguishable from "this face was folded in and its sum is 0".
+    std::vector<double> sum;          // [K], n_depths * n_faces, index d * n_faces + f
+    std::vector<double> vmax;         // [K], same layout
+    std::vector<double> vmin;         // [K], same layout
+    // Samples folded in, per face. This is what the raw count files carry and
+    // what ptm_merge_chunks divides by. A count of zero, not the sentinel,
+    // marks a face never folded in.
     std::vector<std::uint32_t> count;
 
+    /// True when allocated with matching array sizes.
     bool ready() const {
         return n_depths > 0 && n_faces > 0 &&
                sum.size() == n_depths * n_faces &&
@@ -535,26 +511,23 @@ struct Accumulator {
                count.size() == n_faces;
     }
 
+    /// Size for `depths` x `faces` and reset every entry.
     void allocate(std::size_t depths, std::size_t faces) {
         n_depths = depths;
         n_faces  = faces;
         sum.assign(depths * faces, 0.0);
-        // ⛔ FINITE sentinels, not +/-infinity. The OpenCL mirror of this
-        // accumulator is compiled `-cl-fast-relaxed-math`, which implies
-        // `-cl-finite-math-only` -- the compiler may assume no operand is
-        // infinite, and there is no OpenCL equivalent of the host build's
-        // `-fno-finite-math-only` to keep the sentinel alive. Every max map
-        // could then ship as -inf with nothing to catch it. Keeping the host
-        // and device sentinels finite AND identical in kind removes the class.
-        // "Never folded in" is answered by `count`, not by the sentinel.
+        // Max and min start at -/+ the largest finite double, not infinity.
+        // The OpenCL kernel is built with -cl-fast-relaxed-math, which lets the
+        // compiler assume operands are finite. Host and device use finite
+        // sentinels of the same kind.
         vmax.assign(depths * faces, -std::numeric_limits<double>::max());
         vmin.assign(depths * faces,  std::numeric_limits<double>::max());
         count.assign(faces, 0u);
     }
 
-    // Reset ONE face to the pristine state. Needed by the radiation-coupling
-    // re-thermal, which re-integrates a selected face and must REPLACE that
-    // face's contribution, not add a second one on top of iteration 0's.
+    /// Reset one face. Used when radiation coupling integrates a face again, so
+    /// the new pass replaces the first iteration's contribution instead of
+    /// adding to it.
     void resetFace(std::size_t face) {
         for (std::size_t d = 0; d < n_depths; ++d) {
             const std::size_t idx = d * n_faces + face;
@@ -565,24 +538,23 @@ struct Accumulator {
         count[face] = 0u;
     }
 
-    // Fold one face's column at one epoch. A non-null `surface_override`
-    // replaces node 0: the massless surface node is RE-EVALUATED for the output
-    // frame (thermal::outputSurfaceTempBatch) rather than read out of the
-    // solved column, so a depth product that read the column's node 0 would not
-    // reproduce statistics/temperature_*.bin and would be reporting a different
-    // quantity at z = 0 without saying so.
-    //
-    // ⛔ A POINTER, not a NaN sentinel. libthermal is compiled
-    // `-ffast-math -fno-finite-math-only` (thermal/CMakeLists.txt), and this
-    // header is deliberately usable from any target: under plain -ffast-math
-    // an `std::isnan(x)` sentinel folds to constant false, the override would
-    // be silently dropped, and z = 0 would quietly become a different quantity.
-    // A null pointer cannot be optimized away.
-    //
-    // A non-null `frame_out` also stores each depth's value, as float32 (the
-    // per-step frame format), at frame_out[d * frame_stride]: the per-step
-    // product (output.map_depths_per_step). Null leaves this function's
-    // arithmetic exactly as it was.
+    /**
+     * @brief Fold one face's column at one output time into the sums.
+     *
+     * @param plan              Planned depths
+     * @param face              Face index
+     * @param column            Node temperatures [K]
+     * @param stride            Elements between consecutive layers (see sampleColumn())
+     * @param surface_override  If not null, the surface temperature [K] to use in place of node 0.
+     *                          The engine re-solves the surface balance at each output time
+     *                          (outputSurfaceTempBatch), so passing that value keeps z = 0 equal
+     *                          to statistics/temperature_*.bin.
+     * @param frame_out         If not null, each depth's value is also stored as float32 at
+     *                          frame_out[d * frame_stride] (output.map_depths_per_step)
+     * @param frame_stride      Elements between depths in frame_out
+     * @note The override is a pointer and not a NaN sentinel because this header may be
+     *       built with -ffast-math, under which std::isnan() can fold to false.
+     */
     template <typename T>
     void addColumn(const Plan& plan, std::size_t face,
                    const T* column, std::ptrdiff_t stride,
@@ -613,63 +585,55 @@ struct Accumulator {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Series -- a per-face-SUBSET, per-FRAME recorder of the whole solved column.
-//
-// The Accumulator above reduces every face over a window. This does the
-// opposite: it keeps the full T(z, t) for a HANDFUL of faces, which is what
-// locations/*_depths.csv needs and what the mesh solvers otherwise throw away.
-// Phase 2H exists because that CSV used to be a SEPARATE 1-D integration of the
-// same site -- its own seed repair window, its own anchor census, its own
-// absorbed-flux composition -- so the CSV and the mesh-wide field at the same
-// face were two different numbers with nothing saying so.
-//
-// WHY THE NATIVE COLUMN AND NOT THE PLANNED DEPTHS. A max/min MAP has to be
-// accumulated at the requested depth (architecture A) because max does not
-// commute with interpolation. A TIME SERIES has no such asymmetry: interpolating
-// each recorded frame in post is arithmetically the same number as interpolating
-// before storing it. Recording the native column therefore costs nothing in
-// accuracy, keeps the CSV's own interpolation as the single implementation, and
-// leaves the recorder independent of the depth-map plan.
-//
-// SIZE. n_slots * n_frames * n_layers * 8 B. Five sites x 1440 frames x 30
-// layers is 1.6 MiB; the guard exists for the ice-layer grids that reach ~450
-// layers, not for the ordinary case.
-//
-// ⛔ EVERY (slot, frame) IS TRACKED. A recorder that is merely allocated proves
-// nothing: a solver path that never calls record() leaves it full of zeros, and
-// zeros are a plausible-looking temperature series to anything that does not
-// check. `complete()` is what the caller must consult before using a column;
-// there is no other way to tell "recorded" from "allocated".
+/**
+ * @brief Full solved column at every output frame for a few faces.
+ *
+ * Gives the per-location depth series (locations/NAME_depths.csv) the same
+ * column as the mesh-wide solution at that face. The native column is stored,
+ * not the planned depths. Interpolating a time series after storage gives the
+ * same values as before, unlike max and min. Memory is
+ * 8 n_slots n_frames n_layers bytes.
+ *
+ * @note Every (slot, frame) is marked when written. A solver path that never
+ *       calls record() leaves zeros that look like data, so callers must check
+ *       complete() before using any column.
+ */
 struct Series {
-    std::vector<int>          slot_of_face;   // n_faces; -1 = not recorded
-    std::vector<double>       T;              // n_slots x n_frames x n_layers
-    std::vector<std::uint8_t> covered;        // n_slots x n_frames
-    // Set when a face's column did not have the layer count this recorder was
-    // allocated for -- a per-face H map with ADAPTIVE_GRID gives each face its
-    // own grid. The slot is then unusable and says so, rather than recording a
-    // column whose z[] is not the one the export will interpolate on.
+    std::vector<int>          slot_of_face;   // n_faces, -1 = not recorded
+    std::vector<double>       T;              // [K], index (slot * n_frames + frame) * n_layers + l
+    std::vector<std::uint8_t> covered;        // n_slots * n_frames, 1 = written
+    // Nonzero (kBadLayerCount or kBadNodeZ) when the face was solved on a grid
+    // other than the one the recorder was sized for, as happens with a per-face
+    // H map and ADAPTIVE_GRID. The slot is then unusable.
     std::vector<std::uint8_t> slot_bad;       // n_slots
     std::vector<int>          face_of_slot;   // n_slots
     std::size_t n_slots  = 0;
     std::size_t n_frames = 0;
     std::size_t n_layers = 0;
 
+    /// True when allocated with matching array sizes.
     bool ready() const {
         return n_slots > 0 && n_frames > 0 && n_layers > 0 &&
                T.size() == n_slots * n_frames * n_layers &&
                covered.size() == n_slots * n_frames;
     }
 
-    // `faces` are GLOBAL face indices, one per site, in the caller's order.
-    //
-    // ⛔ DEDUPED, and that is load-bearing rather than tidy. Two named sites
-    // routinely resolve to ONE mesh face (any local-patch mesh: three latitudes
-    // requested on an 80 N crater all land on the same facet). A slot per SITE
-    // would leave the loser's slot never written, and complete() would then
-    // correctly report the whole recorder as unusable and fall the CSV back to
-    // the standalone integration -- for a run in which nothing was wrong.
-    // One slot per FACE; the caller maps site -> slot through slot(face).
+    /**
+     * @brief Size the recorder and assign one slot per distinct face.
+     *
+     * Several sites can resolve to one face, so faces are merged and the
+     * caller maps each site to its slot with slot(). A slot per site would
+     * leave the duplicate slots unwritten and complete() would fail.
+     *
+     * @param n_faces      Faces in the mesh
+     * @param faces_in     Global face index of each site. Indices outside [0, n_faces) are skipped.
+     * @param n_frames_in  Output frames
+     * @param n_layers_in  Layers per column, >= 2
+     * @param max_bytes    Memory ceiling [bytes], 0 for none
+     * @param refusal      Reason for a false return
+     * @return False with no site, no frame, fewer than two layers, no site on
+     *         a mesh face, or a size above max_bytes.
+     */
     bool allocate(std::size_t n_faces, const std::vector<int>& faces_in,
                   std::size_t n_frames_in, std::size_t n_layers_in,
                   std::uint64_t max_bytes, std::string& refusal) {
@@ -715,29 +679,24 @@ struct Series {
         return true;
     }
 
+    /// Slot of a face, or -1 if it is not recorded.
     int slot(std::size_t face) const {
         return (face < slot_of_face.size()) ? slot_of_face[face] : -1;
     }
 
-    // Retire one slot: this face was solved on a grid that is not the one the
-    // recorder was sized for. Used by the CPU scalar path, where a per-face H
-    // map gives each face its own grid and a matching LAYER COUNT does not mean
-    // a matching z[] -- the "24 nodes vs 24 nodes, differing only in dz[0]"
-    // hole the depth-map plan gate found on 2026-09-07.
-    //
-    // The REASON is recorded, not just the fact: kBadLayerCount and kBadNodeZ
-    // are caught by different checks, and a stand-down message that cannot tell
-    // them apart makes the elementwise check invisible to any test -- the
-    // "guard whose own inputs are never varied" class. Measured: with the
-    // elementwise comparison deleted, an H map whose layer counts also differ
-    // still stood the recorder down, so that arm proved nothing about it.
+    // Reasons a slot is unusable. record() sets kBadLayerCount. The CPU scalar
+    // path sets kBadNodeZ through markBad() when a face's grid has the right
+    // layer count but different node depths. They are kept apart so each check
+    // can be tested on its own.
     static constexpr std::uint8_t kBadLayerCount = 1u;
     static constexpr std::uint8_t kBadNodeZ      = 2u;
+    /// Mark a slot unusable for `reason`.
     void markBad(int slot_i, std::uint8_t reason = kBadNodeZ) {
         if (slot_i >= 0 && static_cast<std::size_t>(slot_i) < n_slots)
             slot_bad[static_cast<std::size_t>(slot_i)] = reason;
     }
 
+    /// Column [K] of a slot at a frame, n_layers values.
     double* columnAt(std::size_t slot_i, std::size_t frame) {
         return &T[(slot_i * n_frames + frame) * n_layers];
     }
@@ -745,18 +704,21 @@ struct Series {
         return &T[(slot_i * n_frames + frame) * n_layers];
     }
 
-    // Store one face's column at one frame. WRITES, it does not accumulate, so
-    // a radiation-coupling re-thermal that re-integrates a selected face simply
-    // overwrites iteration 0's column -- the same REPLACE semantics
-    // Accumulator::resetFace gives the map, without the two-step.
-    //
-    // `surface_override`, when non-null, replaces node 0, for the same reason
-    // Accumulator::addColumn takes one: the SIMD and GPU paths publish a
-    // RE-EVALUATED surface node (thermal::outputSurfaceTempBatch), not the
-    // solved column's node 0, and a CSV whose z = 0 row is not that number
-    // disagrees with statistics/temperature_*.bin at the same face. It is a
-    // POINTER and not a NaN sentinel for the reason spelled out on addColumn:
-    // under -ffast-math an isnan() sentinel folds to constant false.
+    /**
+     * @brief Store one face's column at one frame.
+     *
+     * Overwrites, so a face integrated again after radiation coupling replaces
+     * its first-iteration column. Out-of-range slots and frames are ignored. A
+     * column with a different layer count marks the slot kBadLayerCount.
+     *
+     * @param slot_i            Slot from slot()
+     * @param frame             Output frame
+     * @param column            Node temperatures [K]
+     * @param stride            Elements between consecutive layers
+     * @param column_layers     Layers in `column`
+     * @param surface_override  If not null, the surface temperature [K] for node 0,
+     *                          as in Accumulator::addColumn()
+     */
     template <typename T2>
     void record(int slot_i, std::size_t frame,
                 const T2* column, std::ptrdiff_t stride,
@@ -777,9 +739,8 @@ struct Series {
         covered[static_cast<std::size_t>(slot_i) * n_frames + frame] = 1u;
     }
 
-    // Every site, every frame, or a reason why not. The caller MUST use this;
-    // an allocated-but-unwritten recorder is indistinguishable from a recorded
-    // one by inspecting the numbers.
+    /// True if every slot is usable and every frame was written. Otherwise
+    /// false, with the first problem in `why`.
     bool complete(std::string& why) const {
         if (!ready()) { why = "the recorder was never allocated"; return false; }
         for (std::size_t s = 0; s < n_slots; ++s) {
@@ -809,12 +770,20 @@ struct Series {
     }
 };
 
-// ---------------------------------------------------------------------------
-// The z-manifest. Carries what was asked for, what was sampled, the weights
-// actually used, and the PREDICTED error budget per depth -- so a reviewer sees
-// the budget without re-deriving it, and so a snapped depth can never be
-// mistaken for the requested one.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Depth-map manifest (statistics/depth_map_z.json) as JSON text.
+ *
+ * Records, per depth, the requested and resolved depths, the bracketing node
+ * and weight, the output field and the predicted error budget per harmonic,
+ * together with the native grid and the run context.
+ *
+ * @param plan                 Resolved plan
+ * @param grid_fingerprint     state_io::gridFingerprint() of the solved grid
+ * @param n_faces              Faces in the mesh
+ * @param accumulation_window  Description of the window
+ * @param solver_path          Solver that produced the map
+ * @return JSON text.
+ */
 inline std::string toJson(const Plan& plan,
                           const std::string& grid_fingerprint,
                           std::size_t n_faces,

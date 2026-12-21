@@ -1,155 +1,11 @@
-// thermal_state_io.h -- the thermal-state checkpoint ("PTMT") format.
-//
-// ONE implementation, shared by every solver path. Before this file the reader
-// and the writer lived inline in the GPU persistent solver and were duplicated
-// a third time by the coupled checkpoint hand-off post-coupling rewrite; the CPU paths had no copy
-// at all, which the CPU checkpoint support fixed.
-//
-// ---------------------------------------------------------------------------
-// FORMAT (v1 -- unchanged; every banked state on disk is this layout)
-// ---------------------------------------------------------------------------
-//     uint32   magic     = 0x50544D54   ('PTMT')
-//     uint32   n_faces
-//     uint32   n_layers
-//     float32  T[n_layers * n_faces]    LAYER-MAJOR:  T[l * n_faces + f]
-//
-// The temperature block is float32 on every path, including the float64 CPU
-// solvers. That is the format's precision, not a solver's: a CPU column written
-// to a checkpoint and restored is quantized to float32 exactly once, at the
-// write. See the note on the round trip below.
-//
-// ---------------------------------------------------------------------------
-// FORMAT (v2 -- an OPTIONAL TRAILER appended after the v1 body)
-// ---------------------------------------------------------------------------
-//     [0 .. 12)                v1 header, byte-for-byte UNCHANGED
-//     [12 .. 12 + F*L*4)       v1 body,   byte-for-byte UNCHANGED
-//     [12 + F*L*4 .. EOF)      v2 trailer, present iff the file is LONGER than
-//                              the v1 length the header implies
-//
-//     uint32   trailer_magic = 0x50544D58 ('PTMX')
-//     uint32   version       = 2
-//     uint32   trailer_bytes             total, including magic and crc32
-//     uint32   n_layers                  must equal the v1 header's n_layers
-//     float64  z[n_layers]               THE DEPTH GRID (closes the unchecked checkpoint grid)
-//     float64  et_seconds                SPICE ET this column is valid at
-//                                        (closes the unrecorded checkpoint epoch)
-//     float64  output_cadence_s          the writing run's output cadence
-//     float64  refgrid_H
-//     int32    grid_m, grid_n, grid_b, reserved0
-//     float64  mesh_geomhash
-//     float64  w0_mean, w0_p05, w0_p95   see the W(0) note below
-//     uint64   config_identity_hash      thermal/state_identity.h
-//     char[32] body_name                 NUL-padded
-//     char[48] engine_git_sha            NUL-padded
-//     uint32   flags                     see `flag::` below
-//     uint32   crc32                     over EVERY byte of the file before it
-//
-// ---------------------------------------------------------------------------
-// FORMAT (v3 -- the v2 trailer plus the COMPENSATED COLUMN's low part)
-// ---------------------------------------------------------------------------
-// Written ONLY by a run whose GPU column is compensated
-// (thermal.gpu_column_precision: compensated, PTM-1058); every other writer
-// still writes v2 (or v1), byte for byte as before. Appended after `flags`,
-// before `crc32`, as the FORMAT CONTRACT below requires:
-//     uint32   lo_count                  == n_faces * n_layers
-//     float32  T_lo[lo_count]            LAYER-MAJOR, like the body
-// The state is T + T_lo (two float32; |T_lo| <= ulp(T)/2), the column a
-// compensated GPU run actually carries. A reader that ignores T_lo restores T,
-// which is that state rounded to float32 once: the v1/v2 precision, no worse.
-// A v2 reader takes a v3 file as "written by a NEWER version" and reads its
-// prefix. Loading a v1/v2 file into a compensated run starts from T_lo = 0,
-// which is exact: a float32 state carries no residual.
-//
-// Every float64 field may be NaN and every integer field may be its sentinel
-// (-1 for the grid ints, 0 for the hash, "" for the strings). That is the
-// format's way of saying NOT RECORDED, and it is deliberately not zero for the
-// floats: a NaN cannot be mistaken for a measurement, and every comparison
-// against it fails loudly instead of matching by accident.
-//
-// BACKWARD COMPATIBILITY IS THE POINT. Every state banked before this existed
-// is a v1 file, loads unchanged, and is reported as "v1 -- these quantities
-// were NOT verified", naming each one. Forward: `trailer_bytes` and `version`
-// let a later revision append fields; a reader that finds a LONGER trailer than
-// it knows reads the prefix it understands and says so.
-//
-// ---------------------------------------------------------------------------
-// WHAT THE v1 FORMAT DOES NOT CARRY -- and what v2 now does
-// ---------------------------------------------------------------------------
-// The v1 header records the SHAPE (n_faces x n_layers) and nothing else. It
-// does NOT record the depth grid the column was written on: not z[], not z_max,
-// not the (m, n, b) grid parameters, not the body, not the thermophysical
-// properties that set the skin depth, and not the EPOCH. Two runs whose grids
-// differ but whose LAYER COUNT happens to agree will load each other's
-// checkpoints without complaint, and the restored column is silently
-// reinterpreted onto the wrong depths. Those are the unchecked checkpoint grid
-// and the unrecorded checkpoint epoch.
-//
-// The v2 trailer closes both FOR FILES THAT CARRY IT. For a v1 file the gap is
-// unchanged and is made AUDIBLE instead: gridFingerprint() prints the live grid
-// at both write and restore, and checkRestore() emits one `unverified` line per
-// quantity the file could not answer.
-//
-// ---------------------------------------------------------------------------
-// W(0) IS RESERVED, NOT POPULATED, AND SAYS SO
-// ---------------------------------------------------------------------------
-// w0_* is the surface swing potential <T^4> - <T>^4, an input to the warm-start
-// admissibility rule. This engine version writes NaN into all three, always.
-// The reason is worth stating rather than hiding: computing it needs a
-// reduction over the output-window surface time series, which exists on some
-// solver paths at the moment of the write and not on others -- so populating it
-// where it is available would make a PRESENT field mean different things
-// depending on which solver ran. A field that is sometimes a measurement and
-// sometimes a coincidence is the silent-substitution class. NaN everywhere is
-// honest, and the epoch clause below already refuses every case W(0) would
-// have.
-//
-// ---------------------------------------------------------------------------
-// ROUND TRIP
-// ---------------------------------------------------------------------------
-// write(x) then read() returns bit-identical float32 for every value: no
-// byte-swapping, no text formatting, no lossy transform. A float64 CPU column
-// is rounded to float32 by the CAST at the write boundary, once. Restoring it
-// gives back exactly the float32 that was written, widened to float64 exactly
-// (every float32 is representable in float64). So a CPU->file->CPU round trip
-// reproduces the written FILE bit-for-bit, and reproduces the in-memory float64
-// column to float32 precision. State that boundary; do not hide it in a
-// tolerance.
-//
-// ---------------------------------------------------------------------------
-// THE WRITE IS ATOMIC
-// ---------------------------------------------------------------------------
-// write() never truncates the destination. It creates `<path>.tmp-<pid>` in the
-// SAME DIRECTORY (therefore the same filesystem), writes the whole file there,
-// fsync()s it, and only then rename()s it onto `<path>`. POSIX rename within a
-// filesystem is atomic, so at every instant `<path>` is either the previous
-// complete checkpoint or the new complete one -- never a prefix of either.
-//
-// Before this, write() opened the destination with ios::trunc: the destination
-// was destroyed the moment the write began, and a kill, a full disk or a crash
-// mid-stream left a truncated file. read() refuses such a file (good) -- but
-// the checkpoint it refuses is the one that was already there. The coupled checkpoint hand-off
-// post-coupling re-archive (ptm_thermal_sim.cpp) is the sharp case: it is a
-// read-modify-write IN PLACE, so it destroyed a VALID checkpoint in order to
-// write a better one. It reads the whole file into memory before calling
-// write(), so the temp-then-rename here makes that path a write-aside-and-swap
-// with no change at the call site.
-//
-// WHAT IS AND IS NOT GUARANTEED. The FILE is fsync'd before the rename, so the
-// new name can never resolve to unwritten blocks. The DIRECTORY is deliberately
-// NOT fsync'd: without it, a machine crash inside the writeback window resolves
-// `<path>` to either the old name or the new one -- both complete files -- which
-// is exactly the property this function exists to provide, at no cost. Adding
-// the directory fsync would only decide WHICH of two valid states survives.
-// On macOS, fsync() does not flush the drive's own write cache (F_FULLFSYNC
-// does, far more slowly); that distinction matters only for power loss, and
-// under power loss the old checkpoint still survives.
-//
-// KNOWN, DELIBERATE CONSEQUENCE: a process killed between the open and the
-// rename leaves `<path>.tmp-<pid>` behind. Nothing reads or globs that name
-// (the orchestrators glob `thermal_state_after_chunk_*.bin`, which the suffix
-// does not match), and the alternative -- deleting files this function did not
-// create -- is worse. write() cleans up its own temp on every failure it can
-// still observe.
+/**
+ * @file thermal_state_io.h
+ * @brief Thermal-state checkpoint (PTMT) reader, writer and restore checks.
+ *
+ * Version 1 is a 12-byte header and a float32 layer-major temperature block.
+ * Versions 2 and 3 append a CRC-checked trailer that records the depth grid,
+ * epoch and run identity. The byte layout is documented at kMagic.
+ */
 
 #ifndef PTM_THERMAL_STATE_IO_H
 #define PTM_THERMAL_STATE_IO_H
@@ -172,21 +28,74 @@
 namespace thermal {
 namespace state_io {
 
-// 'PTMT'
-constexpr std::uint32_t kMagic = 0x50544D54u;
-// 'PTMX' -- the v2 trailer. A DIFFERENT magic from the file's, on purpose: it
-// is what tells a reader that the extra bytes probe() reports are a trailer and
-// not somebody's appended notes.
-constexpr std::uint32_t kTrailerMagic   = 0x50544D58u;
-// The newest trailer version this build READS. A writer writes 2, or 3 when
-// it carries a compensated column's T_lo (kTrailerVersionLo).
+/**
+ * File layout, PTMT versions 1-3.
+ *
+ * Fields are written one at a time in native byte order (little-endian on
+ * x86-64 and arm64), with no padding.
+ *
+ * Version 1, the base file:
+ *
+ *     uint32   magic      0x50544D54 ('PTMT' as a constant, the bytes 'TMTP' on disk)
+ *     uint32   n_faces
+ *     uint32   n_layers
+ *     float32  T[n_layers * n_faces]   [K], layer-major, index l * n_faces + f
+ *
+ * Temperatures are float32 on every path. A float64 CPU column is rounded to
+ * float32 once, at the write, and a read returns the float32 values bit for bit as
+ * written.
+ *
+ * Version 2 appends a trailer after the version 1 body, which is unchanged. A
+ * file longer than 12 + 4 n_faces n_layers bytes has a trailer. The trailer is
+ * 184 + 8 n_layers bytes:
+ *
+ *     uint32   trailer_magic    0x50544D58 ('PTMX' as a constant)
+ *     uint32   version          2, or 3 with T_lo
+ *     uint32   trailer_bytes    whole trailer, magic through crc32
+ *     uint32   n_layers         equals the header's n_layers
+ *     float64  z[n_layers]      depth grid [m]
+ *     float64  et_seconds       ephemeris time at which the column is valid [s]
+ *     float64  output_cadence_s cadence of the writing run [s]
+ *     float64  refgrid_H        [m]
+ *     int32    grid_m, grid_n, grid_b, reserved0
+ *     float64  mesh_geomhash
+ *     float64  w0_mean, w0_p05, w0_p95   reserved, written as NaN
+ *     uint64   config_identity_hash      thermal/state_identity.h
+ *     char[32] body_name        NUL-padded
+ *     char[48] engine_git_sha   NUL-padded
+ *     uint32   flags            namespace flag
+ *     uint32   crc32            over every preceding byte of the file
+ *
+ * Version 3 is written only by a run with a compensated GPU column
+ * (thermal.gpu_column_precision: compensated). Before crc32 it adds
+ *
+ *     uint32   lo_count         n_faces * n_layers
+ *     float32  T_lo[lo_count]   [K], layer-major like T
+ *
+ * The state is T + T_lo with |T_lo| <= ulp(T)/2. A reader that ignores T_lo
+ * restores T, the state rounded once to float32. A version 1 or 2 file loaded
+ * into a compensated run starts from T_lo = 0, which is exact.
+ *
+ * Later versions keep the version 2 fields as a prefix, append new fields
+ * before crc32, and keep crc32 last. A reader given a newer version reads the
+ * prefix it knows and reports the version.
+ *
+ * A float64 field set to NaN, a grid integer set to -1, a zero hash or an
+ * empty string means "not recorded". The w0 fields are reserved for the
+ * surface swing <T^4> - <T>^4. The output-window surface series is not
+ * available at the write on every solver path, so they are NaN on all paths.
+ */
+constexpr std::uint32_t kMagic = 0x50544D54u;          // 'PTMT' as a constant
+// Trailer magic, distinct from the file's, so that bytes past the body are
+// recognized as a trailer and not as unrelated appended data
+constexpr std::uint32_t kTrailerMagic   = 0x50544D58u;  // 'PTMX' as a constant
+// Newest trailer version this build reads. Writers write 2, or 3 when the
+// trailer carries T_lo.
 constexpr std::uint32_t kTrailerVersion   = 3u;
 constexpr std::uint32_t kTrailerVersionV2 = 2u;
 constexpr std::uint32_t kTrailerVersionLo = 3u;
 
-// Bytes of trailer that do NOT depend on n_layers. Serialized field by field
-// below -- never as a struct memcpy, so no compiler's padding can change the
-// on-disk layout.
+// Trailer bytes that do not depend on n_layers or T_lo: 184
 constexpr std::uint32_t kTrailerFixedBytes =
     4 + 4 + 4 + 4        // magic, version, trailer_bytes, n_layers
   + 8 + 8 + 8            // et_seconds, output_cadence_s, refgrid_H
@@ -200,40 +109,35 @@ constexpr std::uint32_t kTrailerFixedBytes =
 constexpr std::size_t kBodyNameBytes = 32;
 constexpr std::size_t kGitShaBytes   = 48;
 
+/// Bits of the trailer's flags field.
 namespace flag {
-// bit0 -- the state is the POST-radiation-coupling column.
-//         Clear means it is iter-0's un-coupled column, which the next chunk
-//         would resume radiation-fed faces from.
+// The column is the one after radiation coupling. Clear means the uncoupled
+// column of the first iteration.
 constexpr std::uint32_t kPostCouplingComplete = 1u << 0;
-// bit1 -- EVERY face carries the coupled column, not just the re-thermal'd
-//         selection. Clear with bit0 set means a partial patch (which is the
-//         correct answer for untouched faces, but the reader should know).
+// Every face carries the coupled column. Clear with bit 0 set means only the
+// faces selected for re-integration after coupling carry it, and the rest keep
+// the first iteration's column.
 constexpr std::uint32_t kAllFacesPatched = 1u << 1;
-// bit2 -- the writing run had thermal coupling_select_dt > 0, so the
-//         re-thermal selector could freeze a face that had nonzero indirect
-//         flux. A warm start must refuse such a state.
+// The writing run had a positive radiation.coupling_select_dt, so the re-integration
+// selector could leave a face with nonzero indirect flux at its first-iteration
+// column. checkRestore() warns.
 constexpr std::uint32_t kCouplingSelectDtPositive = 1u << 2;
-// bit3 -- RESERVED for batch-completion partials (plan phase 1D'). Nothing
-//         writes it today; a reader REFUSES it, so the bit can never be
-//         introduced later and silently load as a whole-mesh state.
+// Reserved for batch-completion partials. Nothing writes it, and checkRestore()
+// refuses it with no override, so a partial can never load as a whole-mesh state.
 constexpr std::uint32_t kBatchCompletionPartial = 1u << 3;
 }  // namespace flag
 
+/// Value of a float64 trailer field that was not recorded
 constexpr double kNotRecorded = std::numeric_limits<double>::quiet_NaN();
 
-// ---------------------------------------------------------------------------
-// CRC32 (IEEE 802.3, reflected, poly 0xEDB88320) -- the same one zlib and PNG
-// use, so a value here can be checked by any other tool.
-//
-// It covers the WHOLE file, not just the trailer. The failure it exists for is
-// OneDrive's lazy-fetch placeholder: a file of exactly the right LENGTH whose
-// contents are zeros. Length checks pass on that; magic passes on that if the
-// first block is real; only a checksum over the body catches it.
-// ---------------------------------------------------------------------------
-// Built exactly once. A function-local static with its own `built` flag would
-// race if two threads ever checksummed at the same time; C++11 guarantees the
-// initialization of a function-local static is thread-safe, so the table is
-// built inside the initializer rather than beside it.
+/**
+ * @brief Lookup table for CRC32 (IEEE 802.3, reflected polynomial 0xEDB88320).
+ *
+ * This is the CRC32 of zlib and PNG, so other tools can check a value. It
+ * covers the whole file because a cloud-storage placeholder can have the right
+ * length and a valid first block with zeros after it. The table is built in
+ * the initializer of a function-local static, which C++11 makes thread-safe.
+ */
 inline const std::uint32_t* crc32Table() {
     static const std::vector<std::uint32_t> t = [] {
         std::vector<std::uint32_t> v(256);
@@ -248,10 +152,11 @@ inline const std::uint32_t* crc32Table() {
     return t.data();
 }
 
-// Running CRC. Seed with crc32Init(), feed any number of chunks, finish with
-// crc32Final(). Chunking must not change the answer, and does not.
+/// Running CRC32: start with crc32Init(), pass the data through crc32Update()
+/// in any number of pieces, and finish with crc32Final().
 constexpr std::uint32_t crc32Init() { return 0xFFFFFFFFu; }
 
+/// Fold `n` bytes at `buf` into the running CRC.
 inline std::uint32_t crc32Update(std::uint32_t crc, const void* buf,
                                  std::size_t n) {
     const std::uint32_t* t = crc32Table();
@@ -261,48 +166,49 @@ inline std::uint32_t crc32Update(std::uint32_t crc, const void* buf,
     return crc;
 }
 
+/// Final CRC32 value of a running CRC.
 inline std::uint32_t crc32Final(std::uint32_t crc) { return crc ^ 0xFFFFFFFFu; }
 
-// ---------------------------------------------------------------------------
-// The v2 trailer, in memory.
-// ---------------------------------------------------------------------------
+/// The trailer (versions 2 and 3), in memory.
 struct Trailer {
-    std::vector<double> z;                    // the depth grid, n_layers long
-    double et_seconds       = kNotRecorded;   // epoch this column is valid at
-    double output_cadence_s = kNotRecorded;   // the writing run's cadence
-    double refgrid_H        = kNotRecorded;
+    std::vector<double> z;                    // depth grid [m], n_layers long
+    double et_seconds       = kNotRecorded;   // ephemeris time at which the column is valid [s]
+    double output_cadence_s = kNotRecorded;   // cadence of the writing run [s]
+    double refgrid_H        = kNotRecorded;   // [m]
     int    grid_m = -1, grid_n = -1, grid_b = -1;
     double mesh_geomhash = kNotRecorded;
-    double w0_mean = kNotRecorded, w0_p05 = kNotRecorded, w0_p95 = kNotRecorded;
+    double w0_mean = kNotRecorded, w0_p05 = kNotRecorded, w0_p95 = kNotRecorded;  // reserved
     std::uint64_t config_identity_hash = 0;
     std::string body_name;
     std::string engine_git_sha;
-    std::uint32_t flags = 0;
-    // v3 (PTM-1058): the compensated column's low part, n_faces * n_layers,
-    // layer-major. EMPTY = no residual: the file is written as v2. Filled by
-    // readTrailer() for a v3 file.
+    std::uint32_t flags = 0;                  // bits from namespace flag
+    // Low part of a compensated column [K], n_faces * n_layers, layer-major.
+    // Empty means version 2 is written. readTrailer() fills it from a
+    // version 3 file.
     std::vector<float> T_lo;
 
-    // Read-back only. Set by readTrailer(); ignored by write(), which always
-    // computes the checksum from the bytes it is about to lay down.
+    // Set by readTrailer() and ignored by write(), which computes the CRC
+    // from the bytes it writes
     std::uint32_t crc32_stored = 0;
     std::uint32_t version_read = 0;
     std::uint32_t bytes_read   = 0;
 
+    /// Trailer size in bytes, magic through crc32.
     std::uint32_t sizeBytes() const {
         return kTrailerFixedBytes +
                static_cast<std::uint32_t>(z.size() * sizeof(double)) +
                (T_lo.empty() ? 0u
                              : static_cast<std::uint32_t>(4 + T_lo.size() * sizeof(float)));
     }
+    /// 3 if T_lo is present, otherwise 2.
     std::uint32_t versionToWrite() const {
         return T_lo.empty() ? kTrailerVersionV2 : kTrailerVersionLo;
     }
 };
 
-// A one-line description of the depth grid a checkpoint is being written on or
-// restored onto. The file cannot carry this (see the header note), so it is
-// logged at both ends and compared by eye or by diff.
+/// One-line summary of a depth grid: n_layers, z[0], dz[0] = z[1] - z[0] and
+/// z_max, all in meters. Logged at the write and the restore so the two can be
+/// compared when the file has no trailer.
 inline std::string gridFingerprint(const double* z, std::size_t n) {
     std::ostringstream os;
     if (!z || n == 0) { os << "n_layers=0"; return os.str(); }
@@ -314,9 +220,19 @@ inline std::string gridFingerprint(const double* z, std::size_t n) {
     return os.str();
 }
 
-// Read a checkpoint and verify it against the live shape.
-// Returns true and fills `out` (size n_layers*n_faces, layer-major) on success.
-// Returns false and fills `err` with a complete, actionable message otherwise.
+/**
+ * @brief Read the temperature block of a checkpoint and check its shape.
+ *
+ * Reads the 12-byte header and the float32 body. Bytes past the body are not
+ * read here and the CRC is not checked. readTrailer() does both.
+ *
+ * @param path      Checkpoint file
+ * @param n_faces   Faces in the live run, must equal the file's
+ * @param n_layers  Layers in the live run, must equal the file's
+ * @param out       Temperatures [K], n_layers * n_faces, layer-major
+ * @param err       Reason for a false return
+ * @return False on a missing file, wrong magic, shape mismatch or short body.
+ */
 inline bool read(const std::string& path,
                  std::size_t n_faces,
                  std::size_t n_layers,
@@ -369,9 +285,9 @@ inline bool read(const std::string& path,
 
 namespace detail {
 
-// Write the whole buffer or say why not. ::write() is allowed to return a short
-// count on a regular file (and does, at an RLIMIT_FSIZE or a full disk), so a
-// single unchecked call is a silent-truncation path.
+/// Write all `n` bytes to `fd`, retrying after short writes and EINTR.
+/// ::write() can return a short count on a regular file at a full disk or an
+/// RLIMIT_FSIZE limit.
 inline bool writeAll(int fd, const void* buf, std::size_t n, std::string& err) {
     const char* p = static_cast<const char*>(buf);
     while (n > 0) {
@@ -392,9 +308,8 @@ inline bool writeAll(int fd, const void* buf, std::size_t n, std::string& err) {
     return true;
 }
 
-// --- trailer serialization ------------------------------------------------
-// Field by field, little-endian on every platform this project builds for. A
-// struct memcpy would let a compiler's padding rules into the on-disk format.
+// Append one field in native byte order. Fields are written one at a time, not
+// as a struct, so compiler padding never reaches the file.
 inline void putU32(std::vector<unsigned char>& b, std::uint32_t v) {
     const unsigned char* p = reinterpret_cast<const unsigned char*>(&v);
     b.insert(b.end(), p, p + 4);
@@ -413,15 +328,17 @@ inline void putF64(std::vector<unsigned char>& b, double v) {
 }
 inline void putStr(std::vector<unsigned char>& b, const std::string& s,
                    std::size_t width) {
-    // Truncate rather than overflow, and never write the terminator past the
-    // field: a longer name is a labeling problem, not a corruption one.
+    // Fixed-width, NUL-padded field. A longer string is cut to width - 1
+    // characters so at least one NUL remains.
     const std::size_t n = (s.size() < width) ? s.size() : (width - 1);
     b.insert(b.end(), s.begin(), s.begin() + static_cast<long>(n));
     b.insert(b.end(), width - n, static_cast<unsigned char>(0));
 }
 
-// Reader side. `off` advances; `ok` latches false on any overrun so a
-// malformed trailer produces one refusal, not a cascade of garbage fields.
+/// Bounds-checked reader over a byte buffer. `off` advances with each read.
+/// `ok` becomes false at the first overrun and stays false. take() then copies
+/// nothing and the typed reads return zero, so the caller checks `ok` once
+/// after a group of reads.
 struct Cursor {
     const unsigned char* p = nullptr;
     std::size_t n = 0, off = 0;
@@ -439,16 +356,15 @@ struct Cursor {
     std::string   str(std::size_t width) {
         std::vector<char> tmp(width, '\0');
         if (!take(tmp.data(), width)) return std::string();
-        // NUL-terminated within the field; a field that is all non-NUL is
-        // still readable, just full.
+        // The string ends at the first NUL, or at the field width if there is none
         std::size_t len = 0;
         while (len < width && tmp[len] != '\0') ++len;
         return std::string(tmp.data(), len);
     }
 };
 
-// Serialize everything EXCEPT the trailing crc32, which the caller appends
-// once it has folded this buffer into the running checksum.
+/// Trailer bytes from trailer_magic through T_lo, without crc32. The caller
+/// folds them into the running CRC and then appends it.
 inline std::vector<unsigned char> serializeTrailerPrefix(const Trailer& t) {
     std::vector<unsigned char> b;
     b.reserve(t.sizeBytes());
@@ -472,7 +388,7 @@ inline std::vector<unsigned char> serializeTrailerPrefix(const Trailer& t) {
     putStr(b, t.body_name,      kBodyNameBytes);
     putStr(b, t.engine_git_sha, kGitShaBytes);
     putU32(b, t.flags);
-    if (!t.T_lo.empty()) {               // v3 (PTM-1058)
+    if (!t.T_lo.empty()) {               // version 3
         putU32(b, static_cast<std::uint32_t>(t.T_lo.size()));
         const std::size_t at = b.size();
         b.resize(at + t.T_lo.size() * sizeof(float));
@@ -483,18 +399,29 @@ inline std::vector<unsigned char> serializeTrailerPrefix(const Trailer& t) {
 
 }  // namespace detail
 
-// Write a checkpoint. `data` must be n_layers*n_faces, layer-major.
-//
-// ATOMIC: temp file in the same directory, fsync, rename. See the block at the
-// top of this file for the guarantee and its limits.
-//
-// `trailer` == nullptr writes a v1 file whose bytes are IDENTICAL to what this
-// function produced before v2 existed -- 12-byte header then the float32 body,
-// nothing added. The argument is mandatory rather than defaulted on purpose:
-// every call site has to decide whether the state it is banking can describe
-// itself, and a site that quietly downgraded a v2 file to v1 (the coupled checkpoint hand-off
-// re-archive is a read-modify-WRITE and would have) is exactly the silent loss
-// this signature makes impossible to write by accident.
+/**
+ * @brief Write a checkpoint atomically.
+ *
+ * write() is atomic. It writes `<path>.tmp-<pid>` in the same directory,
+ * fsyncs it and renames it onto `path`, so `path` never holds a partly
+ * written file. The directory is not fsync'd, so after a
+ * machine crash either complete file may remain. On macOS fsync() does not
+ * flush the drive's write cache (F_FULLFSYNC does). A process killed between
+ * the open and the rename leaves the temporary file behind. Its name does not
+ * end in .bin, so the chunk runner's file patterns do not match it.
+ *
+ * @param path      Destination file
+ * @param n_faces   Faces
+ * @param n_layers  Layers
+ * @param data      Temperatures [K], n_layers * n_faces, layer-major
+ * @param trailer   Trailer to append, or null for a version 1 file (header and body only).
+ *                  The argument has no default so that every caller decides,
+ *                  and a rewrite of an existing file does not drop its trailer by accident.
+ * @param err       Reason for a false return
+ * @return False if a size disagrees with the shape, the trailer would exceed
+ *         the uint32 trailer_bytes field, or any file operation fails. On
+ *         failure the file at `path` is unchanged.
+ */
 inline bool write(const std::string& path,
                   std::size_t n_faces,
                   std::size_t n_layers,
@@ -532,9 +459,9 @@ inline bool write(const std::string& path,
         }
     }
 
-    // Same directory as the destination, so rename(2) stays within one
-    // filesystem and is atomic. O_EXCL so a temp left behind by an earlier
-    // killed process is never silently reused or clobbered.
+    // The temporary file is in the destination's directory, so rename(2) stays
+    // within one filesystem and is atomic. O_EXCL never reuses a temporary
+    // file left by a killed process.
     std::string tmp;
     int fd = -1;
     const long pid = static_cast<long>(::getpid());
@@ -556,8 +483,8 @@ inline bool write(const std::string& path,
         return false;
     }
 
-    // Any failure from here on must leave the DESTINATION untouched and take
-    // the temp with it.
+    // From here on a failure removes the temporary file and leaves the
+    // destination untouched
     auto fail = [&](const std::string& what) -> bool {
         err = what + " (writing '" + path + "' via '" + tmp + "')";
         ::close(fd);
@@ -571,8 +498,7 @@ inline bool write(const std::string& path,
         static_cast<std::uint32_t>(n_layers)
     };
     std::string w_err;
-    // The checksum covers everything before it, in write order, so it is
-    // accumulated as the bytes go out rather than by re-reading the file.
+    // The CRC is accumulated as the bytes are written
     std::uint32_t crc = crc32Init();
     if (!detail::writeAll(fd, hdr, sizeof(hdr), w_err))
         return fail("header " + w_err);
@@ -596,13 +522,13 @@ inline bool write(const std::string& path,
             return fail("trailer " + w_err);
     }
 
-    // fsync BEFORE the rename: the new name must never resolve to blocks that
-    // were never written. ENOSPC and EIO commonly surface here, not at write().
+    // fsync before the rename, so the new name never points at unwritten
+    // blocks. ENOSPC and EIO often appear here rather than at write().
     while (::fsync(fd) != 0) {
         if (errno == EINTR) continue;
         return fail(std::string("fsync failed: ") + std::strerror(errno));
     }
-    // close() can also report a deferred write error; it is not a formality.
+    // close() can report a deferred write error
     if (::close(fd) != 0) {
         const std::string why = std::strerror(errno);
         fd = -1;
@@ -623,30 +549,30 @@ inline bool write(const std::string& path,
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// PROBE -- "what is this file", without being told the shape first
-// ---------------------------------------------------------------------------
-// read() verifies a file against a shape the caller already knows. An inspector
-// (tools/ptm_state_info.cpp) knows nothing, so it needs the header read and the
-// length rule to live HERE rather than as a second implementation of the
-// format somewhere else -- which is the duplication this file was created to
-// end.
+/// Shape and length of a checkpoint file, from probe().
 struct FileInfo {
     std::uint32_t magic    = 0;
     std::uint32_t n_faces  = 0;
     std::uint32_t n_layers = 0;
-    std::uint64_t values   = 0;   // n_faces * n_layers
-    std::uint64_t bytes_expected = 0;   // 12 + values*4, for the v1 format
+    std::uint64_t values   = 0;         // n_faces * n_layers
+    std::uint64_t bytes_expected = 0;   // 12 + 4 values, the version 1 length
     std::uint64_t bytes_actual   = 0;
-    std::uint64_t bytes_extra    = 0;   // actual - expected, when the file is longer
+    std::uint64_t bytes_extra    = 0;   // bytes past the version 1 length (the trailer)
 };
 
-// True if the file carries a well-formed PTMT header AND holds at least the
-// bytes that header promises. A LONGER file is accepted and reported through
-// `bytes_extra` -- it is not silently ignored, because a v2 identity trailer is
-// exactly what those extra bytes are. probe() deliberately does NOT interpret
-// them: it answers "what shape is this", and readTrailer() answers "and what
-// does it say about itself".
+/**
+ * @brief Read a checkpoint's header and length without knowing its shape.
+ *
+ * For callers that do not know the shape in advance, such as
+ * tools/ptm_state_info.cpp. Bytes past the version 1 length are reported in
+ * bytes_extra and not interpreted. readTrailer() interprets them.
+ *
+ * @param path  Checkpoint file
+ * @param out   Shape and length
+ * @param err   Reason for a false return
+ * @return False on a missing file, wrong magic, zero faces or layers, or a
+ *         file shorter than its header requires.
+ */
 inline bool probe(const std::string& path, FileInfo& out, std::string& err) {
     err.clear();
     out = FileInfo();
@@ -703,23 +629,29 @@ inline bool probe(const std::string& path, FileInfo& out, std::string& err) {
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// READ THE v2 TRAILER
-// ---------------------------------------------------------------------------
-// Three outcomes, and they are NOT collapsed into a bool, because "this file
-// has no trailer" and "this file has a trailer that is wrong" must lead to
-// different behavior: the first is a v1 file and loads with warnings, the
-// second is corruption and refuses.
+/// Result of readTrailer(). A version 1 file (Absent) loads with warnings. A
+/// malformed trailer is treated as corruption and refused.
 enum class TrailerStatus {
-    Absent,      // a v1 file: exactly the length its header implies
-    Ok,          // a well-formed v2 trailer whose CRC32 verifies
-    Malformed    // extra bytes that are not a trailer, or a trailer that fails
-                 // its own magic / size / layer count / checksum
+    Absent,      // version 1: the length its header implies
+    Ok,          // a well-formed trailer whose CRC32 matches
+    Malformed    // bytes past the body that are not a trailer, or a trailer that
+                 // fails its magic, version, size, layer count or CRC
 };
 
-// Streams the WHOLE file to verify the checksum, which is the point: a
-// length-correct, zero-filled OneDrive placeholder passes probe() and fails
-// here. Cost is one sequential read of the file.
+/**
+ * @brief Read and verify a checkpoint's trailer.
+ *
+ * Reads the whole file once to check the CRC, which catches a placeholder file
+ * of the right length that passes probe(). The CRC is taken from the last four
+ * bytes of the trailer, so a newer version that appends fields still verifies.
+ *
+ * @param path  Checkpoint file
+ * @param out   Trailer fields, valid when Ok is returned
+ * @param err   Reason for Malformed. Also set, with Ok returned, when the
+ *              trailer version is newer than this build reads. The caller must
+ *              print it in that case.
+ * @return Absent (version 1 file), Ok or Malformed.
+ */
 inline TrailerStatus readTrailer(const std::string& path, Trailer& out,
                                  std::string& err) {
     err.clear();
@@ -741,7 +673,7 @@ inline TrailerStatus readTrailer(const std::string& path, Trailer& out,
     std::ifstream is(path, std::ios::binary);
     if (!is) { err = "cannot re-open '" + path + "'"; return TrailerStatus::Malformed; }
 
-    // One pass: checksum the v1 part while streaming, then hold the trailer.
+    // Stream the header and body into the CRC, then read the trailer whole
     std::uint32_t crc = crc32Init();
     std::vector<char> buf(1u << 20);
     std::uint64_t left = info.bytes_expected;
@@ -800,15 +732,9 @@ inline TrailerStatus readTrailer(const std::string& path, Trailer& out,
               std::to_string(info.n_layers) + " layers";
         return TrailerStatus::Malformed;
     }
-    // A NEWER writer may append fields; say so plainly instead of failing on a
-    // format that is deliberately extensible. The prefix this build understands
-    // is still read and checked.
-    //
-    // This disclosure is INDEPENDENT of the size check on purpose. A future v3
-    // that keeps the byte layout but redefines a field -- populating w0_*, or
-    // changing the mesh-hash formula -- has the same length, and nesting the
-    // version notice inside the size test would let exactly that file be read
-    // silently as if it were understood.
+    // A newer version is read as its known prefix, with a message. The message
+    // depends on the version alone, not on the size, because a newer version
+    // could keep the layout and redefine a field.
     if (out.version_read > kTrailerVersion) {
         err = "'" + path + "' was written by a NEWER PTMT trailer version " +
               std::to_string(out.version_read) + " (" +
@@ -816,7 +742,7 @@ inline TrailerStatus readTrailer(const std::string& path, Trailer& out,
               " bytes); reading the version-" +
               std::to_string(kTrailerVersion) + " prefix only. Fields this "
               "build knows may have been redefined.";
-        // not fatal -- but the caller must print this
+        // Not fatal. The caller prints err.
     } else {
         const std::uint64_t v2_bytes =
             kTrailerFixedBytes + static_cast<std::uint64_t>(t_layers) * sizeof(double);
@@ -850,7 +776,7 @@ inline TrailerStatus readTrailer(const std::string& path, Trailer& out,
     out.body_name        = c.str(kBodyNameBytes);
     out.engine_git_sha   = c.str(kGitShaBytes);
     out.flags            = c.u32();
-    if (out.version_read == kTrailerVersionLo) {   // PTM-1058: T_lo
+    if (out.version_read == kTrailerVersionLo) {   // version 3: T_lo
         const std::uint32_t lo_count = c.u32();
         if (lo_count != info.values) {
             err = "'" + path + "' v3 trailer carries " + std::to_string(lo_count) +
@@ -865,13 +791,8 @@ inline TrailerStatus readTrailer(const std::string& path, Trailer& out,
         return TrailerStatus::Malformed;
     }
 
-    // The checksum is the LAST four bytes of the trailer, not the four after
-    // the fields this build happens to know. Taking it from `c.off` instead
-    // would make a NEWER writer's file -- which appends fields between the
-    // known prefix and the checksum -- fail with a CRC error rather than the
-    // honest "written by a newer version" message above. FORMAT CONTRACT: any
-    // later revision keeps the v2 field order as a prefix, appends after it,
-    // and leaves crc32 last.
+    // The CRC is the last four bytes of the trailer, not the four after the
+    // fields this build knows. A newer version appends fields before it.
     std::memcpy(&out.crc32_stored, tb.data() + (tb.size() - 4), 4);
     crc = crc32Update(crc, tb.data(), tb.size() - 4);
     const std::uint32_t crc_computed = crc32Final(crc);
@@ -889,36 +810,39 @@ inline TrailerStatus readTrailer(const std::string& path, Trailer& out,
     return TrailerStatus::Ok;
 }
 
-// ---------------------------------------------------------------------------
-// RESTORE ADMISSIBILITY
-// ---------------------------------------------------------------------------
-// What the RUN has, to be compared against what the FILE says. Fields left at
-// their sentinels are simply not compared, and every skipped comparison is
-// reported as `unverified` rather than passing quietly.
+/**
+ * @brief The live run's side of a restore, compared by checkRestore() with the trailer.
+ *
+ * A field left at its sentinel (NaN, -1, 0 or empty) on either side is not
+ * compared. Only some skipped comparisons are listed as unverified (see
+ * checkRestore()).
+ */
 struct Identity {
-    std::vector<double> z;                    // the live depth grid
-    double et_first         = kNotRecorded;   // epoch of this run's FIRST
-                                              //   integrated step
-    double output_cadence_s = kNotRecorded;   // this run's output cadence
-    double refgrid_H        = kNotRecorded;
+    std::vector<double> z;                    // depth grid [m]
+    double et_first         = kNotRecorded;   // ephemeris time of the run's first integrated step [s]
+    double output_cadence_s = kNotRecorded;   // [s]
+    double refgrid_H        = kNotRecorded;   // [m]
     int    grid_m = -1, grid_n = -1, grid_b = -1;
     double mesh_geomhash = kNotRecorded;
     std::uint64_t config_identity_hash = 0;
     std::string body_name;
-    // True when this run couples radiation, i.e. when a PRE-coupling
-    // checkpoint (flag bit0 clear) would cold-start its radiation-fed faces.
+    // True when the run couples radiation, so that a column from before
+    // coupling (flag bit 0 clear) starts the radiation-fed faces uncoupled
     bool coupled_run = false;
 };
 
+/// Outcome of checkRestore().
 struct RestoreVerdict {
-    std::vector<std::string> refusals;    // any entry => the run must stop
-    std::vector<std::string> warnings;    // loud, but the run continues
-    std::vector<std::string> unverified;  // the file could not answer these
+    std::vector<std::string> refusals;    // any entry stops the run
+    std::vector<std::string> warnings;    // printed, the run continues
+    std::vector<std::string> unverified;  // quantities the file could not confirm
     bool ok() const { return refusals.empty(); }
 };
 
 namespace detail {
 
+// |a - b| <= rel max(|a|, |b|), or <= rel when both are zero. False if either
+// value is not finite.
 inline bool relEqual(double a, double b, double rel) {
     if (!(std::isfinite(a) && std::isfinite(b))) return false;
     const double scale = (std::fabs(a) > std::fabs(b) ? std::fabs(a)
@@ -926,6 +850,7 @@ inline bool relEqual(double a, double b, double rel) {
     return std::fabs(a - b) <= rel * (scale > 0.0 ? scale : 1.0);
 }
 
+// True if `key` is in `allow`
 inline bool named(const std::vector<std::string>& allow, const char* key) {
     for (const std::string& s : allow) if (s == key) return true;
     return false;
@@ -933,18 +858,44 @@ inline bool named(const std::vector<std::string>& allow, const char* key) {
 
 }  // namespace detail
 
-// Compare a checkpoint's trailer against the live run.
-//
-// `allow_mismatch` downgrades a NAMED field from a refusal to a warning. It is
-// a list of field keys -- "depth_grid", "mesh", "config", "body", "grid_m",
-// "grid_n", "grid_b", "refgrid_H", "epoch" -- and deliberately NOT a blanket
-// force: a `--force` that turns off every guard at once is the "warn instead of
-// refuse" policy wearing a hat, and warning instead of refusing is what made
-// the missing CPU checkpoint possible.
-//
-// `flag::kBatchCompletionPartial` is the one refusal `allow_mismatch` cannot
-// reach. A partial state is not a whole-mesh state that happens to disagree
-// about something; it is a different object.
+/**
+ * @brief Decide whether a checkpoint may be restored into the live run.
+ *
+ * With no trailer, every identity quantity is listed as unverified and nothing
+ * is refused. With a trailer, the clauses are: depth grid (relative 1e-12 per
+ * node), mesh hash, body name, configuration hash, grid_m, grid_n, grid_b,
+ * refgrid_H and epoch. The depth grid, mesh, configuration and epoch are listed
+ * as unverified when either side lacks them, except that a depth grid missing
+ * only from the run is skipped without a note. Body name, the grid integers
+ * and refgrid_H are skipped without a note when either side lacks them.
+ *
+ * Epoch, with gap = et_first - et_seconds: |gap| <= 1e-3 s passes (the states
+ * tile). 0 < gap <= one output cadence warns (a hand-off written without
+ * thermal.checkpoint_lookahead_steps: 1, one step stale). A larger positive
+ * gap, or any positive gap when the run's cadence is unknown, is refused, since
+ * the restored column never existed at this epoch. A
+ * negative gap is refused as an overlap, since the run would integrate a span the
+ * column has already passed through.
+ *
+ * Flag bit 2 and a column from before coupling restored into a coupled run
+ * give warnings.
+ *
+ * A version 1 file records only its shape. Two grids with the same layer count
+ * load each other's columns, and the epoch is unknown. checkRestore() lists
+ * each quantity such a file cannot confirm, and gridFingerprint() logs the
+ * grid at the write and the restore.
+ *
+ * @param t               Trailer, or null when there is none
+ * @param status          readTrailer() result
+ * @param run             Live run identity
+ * @param allow_mismatch  Clause keys whose refusal becomes a warning: "depth_grid",
+ *                        "mesh", "config", "body", "grid_m", "grid_n", "grid_b",
+ *                        "refgrid_H", "epoch". There is no option that lifts all clauses at once.
+ * @param v               Verdict, reset on entry
+ * @note Flag bit 3 (kBatchCompletionPartial) is always refused, whatever allow_mismatch holds.
+ *       The engine passes null unless status is Ok, and refuses a Malformed
+ *       trailer itself, after this call.
+ */
 inline void checkRestore(const Trailer* t, TrailerStatus status,
                          const Identity& run,
                          const std::vector<std::string>& allow_mismatch,
@@ -982,7 +933,7 @@ inline void checkRestore(const Trailer* t, TrailerStatus status,
         return;
     }
 
-    // ---- structural: a partial is not a whole-mesh state ------------------
+    // A batch-completion partial is not a whole-mesh state
     if (t->flags & flag::kBatchCompletionPartial) {
         v.refusals.push_back(
             "this checkpoint is a BATCH-COMPLETION PARTIAL (trailer flag bit3): "
@@ -991,7 +942,8 @@ inline void checkRestore(const Trailer* t, TrailerStatus status,
             "to a whole-mesh checkpoint. This refusal is NOT overridable.");
     }
 
-    // ---- the silent-corruption pair ---------------------------------------
+    // Depth grid and mesh. A mismatch in either would put the restored values
+    // on the wrong depths or the wrong faces.
     if (!t->z.empty() && !run.z.empty()) {
         if (t->z.size() != run.z.size()) {
             fail("depth_grid",
@@ -1031,7 +983,7 @@ inline void checkRestore(const Trailer* t, TrailerStatus status,
         v.unverified.push_back("mesh identity       -- not recorded");
     }
 
-    // ---- physics identity --------------------------------------------------
+    // Body and thermophysical configuration
     if (!t->body_name.empty() && !run.body_name.empty() &&
         t->body_name != run.body_name) {
         fail("body", "body: the checkpoint was integrated on '" + t->body_name +
@@ -1054,22 +1006,12 @@ inline void checkRestore(const Trailer* t, TrailerStatus status,
             "thermophysics       -- config identity hash not recorded");
     }
 
-    // Named individually even though z[] already implies them: a report that
-    // says "thermal_b was 15, this run is 32" is actionable and "node 7
-    // differs" is not.
-    //
-    // ⛔ TWO DIFFERENT NAMES, and they must not be swapped. The CLAUSE name --
-    // the first argument to `fail`, and what a user writes in
-    // `thermal.state_restore_allow_mismatch` -- is `grid_m` / `grid_n` /
-    // `grid_b`, and `docs/configuration.md` documents exactly those. The YAML
-    // KEY that sets the value is `thermal.thermal_m` / `_n` / `_b`
-    // (config_parser.cpp: getWithDefault(thermal, "thermal_b",
-    // config.thermal.grid_b)); `thermal.grid_b` is the C++ FIELD and is not a
-    // config key at all. These messages named the field, so a user acting on
-    // one went looking for a key that does not exist -- and had they added it,
-    // the engine would have ignored it in silence
-    // (the same defect fixed in
-    // depth_map_plan.h). The clause name stays; the message names the key.
+    // Grid parameters, compared one by one although z[] covers them, so the
+    // message names the setting that differs. The clause keys for
+    // allow_mismatch are grid_m, grid_n and grid_b. The messages name the YAML
+    // keys thermal.thermal_m, thermal_n and thermal_b, which config_parser.cpp
+    // reads into the C++ fields thermal.grid_m, grid_n and grid_b. The C++
+    // field names are not configuration keys.
     if (t->grid_m >= 0 && run.grid_m >= 0 && t->grid_m != run.grid_m)
         fail("grid_m", "thermal.thermal_m: " + std::to_string(t->grid_m) +
                        " in the checkpoint, " + std::to_string(run.grid_m) +
@@ -1092,45 +1034,29 @@ inline void checkRestore(const Trailer* t, TrailerStatus status,
         fail("refgrid_H", b2);
     }
 
-    // ---- the epoch clause --------------------------------------------------
-    // This is the clause that separates a chunk HAND-OFF from a warm start.
-    // The gap is SIGNED, and the sign changes what happened:
-    //
-    //  * within a tolerance             -- the states TILE; this is the chunked
-    //                                      workflow and it passes silently.
-    //  * BEHIND by <= one output cadence -- a one-step-stale hand-off. That is
-    //                                      what a chunk chain looks like when
-    //                                      thermal.checkpoint_lookahead_steps
-    //                                      is 0. WARN with the number.
-    //  * BEHIND by more                 -- the state never existed at this
-    //                                      run's epoch. REFUSE.
-    //  * AHEAD                          -- an OVERLAP, not staleness. REFUSE,
-    //                                      with its own message: the advice for
-    //                                      a stale hand-off makes this worse.
-    //
-    // The measured cost of getting this wrong is not hypothetical. A
-    // cross-season warm start, measured on one lunar polar site, moved
-    // `temperature_min` by 5.75 K rms and 49.9 K at worst, and shifted the
-    // ice-stability depth product by 19.3 percentage points -- and NOTHING in
-    // the QA battery detected it.
+    // Epoch. This clause separates a chunk hand-off from a warm start. The gap
+    // d = et_first - et_seconds is signed. |d| within the tolerance: the
+    // states tile and the restore passes. 0 < d <= one output cadence: a
+    // hand-off written with thermal.checkpoint_lookahead_steps of 0, one step
+    // stale, which warns. Larger d: the state never existed at this epoch and
+    // is refused. d < 0: the windows overlap, and the restore is refused with
+    // its own message.
     if (std::isfinite(t->et_seconds) && std::isfinite(run.et_first)) {
         const double d = run.et_first - t->et_seconds;
         const double ad = std::fabs(d);
         const double cadence = std::isfinite(run.output_cadence_s)
                                    ? std::fabs(run.output_cadence_s)
                                    : 0.0;
-        // Well below any cadence this engine runs, well above the ~1e-7 s
-        // resolution of an ephemeris time near J2000 + 1e9 s.
+        // Tolerance [s]: far below any output cadence and far above the
+        // float64 resolution of ephemeris time near J2000 + 1e9 s (about 1e-7 s)
         const double tol = 1e-3;
         if (ad > tol) {
             char b2[512];
             if (d < 0.0) {
-                // The checkpoint is AHEAD of this run's first epoch. That is
-                // not a stale hand-off, it is an OVERLAP: the run would
-                // re-integrate time the banked column has already been through,
-                // double-counting that span in the merged statistics. The sign
-                // matters, so it gets its own message -- telling this operator
-                // to "set checkpoint_lookahead_steps" would make it worse.
+                // The checkpoint is later than the run's first epoch. The run
+                // would integrate again a span the column has passed through
+                // and count it twice in merged statistics. The look-ahead
+                // advice for a stale hand-off does not apply here.
                 std::snprintf(b2, sizeof(b2),
                               "epoch: the checkpoint is at ET %.6f, which is "
                               "%.6f s (%.4f days) AFTER this run's first epoch "
@@ -1172,7 +1098,7 @@ inline void checkRestore(const Trailer* t, TrailerStatus status,
             "restore cannot be detected");
     }
 
-    // ---- coupling provenance ----------------------------------------------
+    // Radiation-coupling state of the column
     if (t->flags & flag::kCouplingSelectDtPositive) {
         v.warnings.push_back(
             "the writing run had a positive radiation coupling_select_dt, so "

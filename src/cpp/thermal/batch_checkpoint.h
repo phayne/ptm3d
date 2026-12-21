@@ -1,137 +1,14 @@
-// batch_checkpoint.h -- BATCH-COMPLETION PARTIALS ("PTMB"), plan phase 1D'.
-//
-// ---------------------------------------------------------------------------
-// WHY THIS IS NOT "CHECKPOINT EVERY N OUTPUT STEPS"
-// ---------------------------------------------------------------------------
-// The thermal solvers are BATCH-OUTER / TIME-INNER: each face batch runs ALL
-// timesteps, then the next batch starts. There is therefore no wall-clock
-// moment at which all faces share the same output step, and a whole-mesh dump
-// taken mid-run banks un-solved faces. tools/config_parser.h says so at the key
-// `thermal.checkpoint_every_output_steps`, ptm_thermal_sim warns loudly if it is
-// set, and the July 2026 portability audit (docs/PORTABILITY-AUDIT.md in the archived repository) section 8 calls the partial dump "a resume
-// hazard". Per-output-step checkpointing belongs to the CPU-first, time-outer
-// solver on the portability roadmap and is deliberately NOT implemented here.
-//
-// What a batch-outer solver CAN offer is the inverse: at a batch boundary a
-// well-defined set of faces is FINISHED FOR THE WHOLE WINDOW. Bank that. On a
-// restart the finished batches are skipped and only the unfinished ones are
-// integrated.
-//
-// ---------------------------------------------------------------------------
-// A PARTIAL IS NOT A STATE, AND CANNOT BE MISTAKEN FOR ONE
-// ---------------------------------------------------------------------------
-// The plan (section 1.3.3) specified partials as PTMT files carrying `flags`
-// bit3. They are a SEPARATE FORMAT here, and the reason is a correctness one,
-// not a taste one:
-//
-//   * A PTMT body is DEFINED as T[n_layers * n_faces] for the whole mesh. A
-//     partial covering 8 faces of 2,397,890 could only be written by lying
-//     about `n_faces` (losing the global face range, so nothing could place the
-//     columns back) or by laying down a full-width body that is mostly zeros --
-//     which is EXACTLY the "banks un-solved faces at 0 K" footgun the audit
-//     names and the post-equilibration hand-off zero-column runaway already cost this project once.
-//   * A partial must carry far more than a column. A completed batch also owns
-//     its faces' whole SURFACE TIME SERIES (every statistic, every per-step
-//     product and every location export is a reduction of it) and its slice of
-//     the depth-map accumulator. PTMT has nowhere to put either.
-//
-// So a partial announces itself with a DIFFERENT MAGIC and therefore fails a
-// state reader at byte 0 -- a stronger guarantee than a flag bit, because it
-// holds even for a reader that never learned what bit3 means.
-// `state_io::flag::kBatchCompletionPartial` stays reserved and stays refused;
-// nothing here writes a PTMT.
-//
-// ---------------------------------------------------------------------------
-// ⭐ THE PARTIAL IS KEYED BY THE BYTES OF ITS BATCH'S INPUTS
-// ---------------------------------------------------------------------------
-// Identity by configuration alone would not be enough. `config_identity_hash`
-// explicitly does NOT cover per-face maps, view factors or the radiation
-// coupling (state_identity.h says so), so two runs that differ in any of those
-// hash EQUAL -- and a partial from one would silently load into the other.
-//
-// Every partial therefore records `input_digest`, a CRC32 over the exact bytes
-// the batch integrated: its absorbed-flux rows, its seeded initial column and
-// its per-face interior heat flux. A resume recomputes that digest from its own
-// live inputs and REFUSES any partial that disagrees. If the forcing moved --
-// different albedo map, different view factors, radiation on instead of off,
-// a different epoch -- the digest moves with it and the partial is rejected.
-// This is the one guard that does not depend on remembering to hash a new
-// input: the inputs ARE the hash.
-//
-// ---------------------------------------------------------------------------
-// FORMAT (PTMB v1) -- field by field, little-endian, no struct padding
-// ---------------------------------------------------------------------------
-//   uint32   magic         = 0x424D5450  ('PTMB' read MSB-first)
-//   uint32   version       = 1
-//   uint32   header_bytes  offset of the body = size of everything above it
-//   uint32   flags         which body sections are present (see `part::`)
-//
-//   uint64   run_identity  fold of every scalar below; a cheap first reject
-//   uint32   n_records     how many batches this file carries
-//   uint32   n_faces_total
-//   uint32   n_layers
-//   uint32   n_time_steps  length of one banked surface row
-//   uint32   n_depths      depth-map entries, 0 when the product is off
-//   uint32   batch_size    faces per batch, so face ranges are derivable
-//
-//   float64  z[n_layers]           the depth grid
-//   float64  et_seconds            epoch of the window's first output step
-//   float64  output_cadence_s
-//   float64  refgrid_H
-//   int32    grid_m, grid_n, grid_b, reserved0
-//   float64  mesh_geomhash
-//   uint64   config_identity_hash  thermal/state_identity.h
-//   char[32] body_name             NUL-padded
-//   char[48] engine_git_sha        NUL-padded
-//
-//   -- record table, n_records entries, ascending batch_idx --
-//   uint32   batch_idx
-//   uint32   batch_n               faces actually in it (the last one is short)
-//   uint32   input_digest          CRC32 of THIS batch's inputs
-//   uint32   reserved1
-//
-//   -- body, records in table order; each section present iff its flag is set --
-//   bit0 kSurfaceSeries : float64 [batch_n * n_time_steps]  ([f_local*T + t])
-//   bit1 kFinalColumn   : float32 [batch_n * n_layers]      ([f_local*L + l])
-//   bit2 kDepthAccum    : float64 sum, vmax, vmin, each [n_depths * batch_n]
-//                         (depth-major within the record), then
-//                         uint32 count[batch_n]
-//
-//   uint32   crc32       over EVERY byte of the file before it
-//
-// The CRC covers the whole file for the same reason the PTMT one does: a
-// OneDrive lazy-fetch placeholder has the right LENGTH and the right first
-// block, and only a checksum over the body catches it.
-//
-// ---------------------------------------------------------------------------
-// SIZING -- the plan's estimate was two orders of magnitude low, and here is why
-// ---------------------------------------------------------------------------
-// Plan section 1.3.3 sized a partial at "0.138 s / 210 MiB", which is the cost
-// of a PTMT COLUMN dump. A partial must also carry the surface time series,
-// and that is the dominant term by ~125x:
-//
-//   per face   = n_time_steps * 8 B  (series)
-//              + n_layers * 4 B      (column)
-//              + n_depths * 28 B     (sum/max/min as f64 + count amortized)
-//
-//   Lunar polar production shape, F = 2,397,890, L = 23, T = 1440, D = 0:
-//     series  11.52 kB/face -> 27.6 GB      column 92 B/face -> 0.22 GB
-//
-// 27.6 GB is the honest number for a full production window, and it is the
-// same order as the `surface_temps` array the run already holds in RAM. It is
-// NOT free, it is disclosed at startup by estimateBytes(), and the caller is
-// expected to refuse above a ceiling rather than fill a disk quietly.
-//
-// ---------------------------------------------------------------------------
-// WHAT THIS DOES **NOT** BOUND
-// ---------------------------------------------------------------------------
-// A run that dies inside a batch loses that batch's whole time integration --
-// that is the granularity, by construction. For finer blast-radius bounding the
-// answer remains the runner's process-level chunk split
-// (scripts/run_chunked_simulation.py), which is already built, already gated
-// and already mathematically equivalent to a single shot. A resilience feature
-// that quietly bounds less than a user assumes is worse than none, so this is
-// stated here, in the config-key documentation and in the startup banner.
+/**
+ * @file batch_checkpoint.h
+ * @brief Batch-completion partials (PTMB) that let a restarted run skip finished face batches.
+ *
+ * The thermal solvers integrate one face batch over the whole window before
+ * starting the next, so at a batch boundary a known set of faces is finished
+ * for the window. A partial banks those faces, and a restart integrates only
+ * the batches not yet banked. A run that dies inside a batch loses that
+ * batch's whole integration. The runner's process-level chunk split
+ * (scripts/run_chunked_simulation.py) bounds the loss more finely.
+ */
 
 #ifndef PTM_THERMAL_BATCH_CHECKPOINT_H
 #define PTM_THERMAL_BATCH_CHECKPOINT_H
@@ -164,35 +41,83 @@
 namespace thermal {
 namespace batchckpt {
 
-constexpr std::uint32_t kMagic   = 0x424D5450u;  // 'PTMB' printed MSB-first
+/**
+ * File layout, PTMB version 1. Fields are written one at a time in native
+ * byte order (little-endian on x86-64 and arm64), with no padding.
+ *
+ *     uint32   magic             0x424D5450, the bytes 'PTMB' on disk
+ *     uint32   version           1
+ *     uint32   header_bytes      offset of the record table, 200 + 8 n_layers
+ *     uint32   flags             sections present in the body (namespace part)
+ *     uint64   run_identity      Identity::hash() of the identity fields
+ *     uint32   n_records         batches in this file
+ *     uint32   n_faces_total
+ *     uint32   n_layers
+ *     uint32   n_time_steps      length of one surface series
+ *     uint32   n_depths          depth-map depths, 0 when that product is off
+ *     uint32   batch_size        faces per batch
+ *     float64  z[n_layers]       depth grid [m]
+ *     float64  et_seconds        ephemeris time of the window's first output step [s]
+ *     float64  output_cadence_s  [s]
+ *     float64  refgrid_H         [m]
+ *     int32    grid_m, grid_n, grid_b, reserved0
+ *     float64  mesh_geomhash
+ *     uint64   config_identity_hash
+ *     uint64   depth_plan_hash
+ *     int32    depth_win_start, depth_win_end
+ *     char[32] body_name         NUL-padded
+ *     char[48] engine_git_sha    NUL-padded
+ *
+ *     Record table: n_records entries of 16 bytes, in ascending batch_idx.
+ *     uint32   batch_idx, batch_n, input_digest, reserved1
+ *
+ *     Body: records in table order. A section is present only if its flag is set.
+ *     bit0 kSurfaceSeries  float64[batch_n * n_time_steps], index f * n_time_steps + t
+ *     bit1 kFinalColumn    float32[batch_n * n_layers], index f * n_layers + l
+ *     bit2 kDepthAccum     float64 sum, max and min, each [n_depths * batch_n],
+ *                          index d * batch_n + f, then uint32 count[batch_n]
+ *
+ *     uint32   crc32             over every preceding byte of the file
+ *
+ * The CRC covers the whole file because a cloud-storage placeholder can have
+ * the right length and a valid first block.
+ */
+constexpr std::uint32_t kMagic   = 0x424D5450u;  // the bytes 'PTMB' in little-endian order
 constexpr std::uint32_t kVersion = 1u;
 
 constexpr std::size_t kBodyNameBytes = state_io::kBodyNameBytes;  // 32
 constexpr std::size_t kGitShaBytes   = state_io::kGitShaBytes;    // 48
 
-// Which per-face products a partial carries. A resume REFUSES a partial whose
-// section set does not match what the live run needs -- a missing section is a
-// product that would silently come back zero.
+/// Body sections, as bits of the flags field. A resume refuses a partial
+/// whose section set differs from the run's, since a missing section would
+/// restore that product as zeros.
+///
+/// A partial is not a thermal state. It has its own magic, so a PTMT reader
+/// rejects it at the first four bytes, and it carries each banked face's
+/// surface time series and depth-map accumulator as well as its final column.
+/// state_io::flag::kBatchCompletionPartial stays reserved and refused. Nothing
+/// here writes a PTMT file.
 namespace part {
 constexpr std::uint32_t kSurfaceSeries = 1u << 0;
 constexpr std::uint32_t kFinalColumn   = 1u << 1;
 constexpr std::uint32_t kDepthAccum    = 1u << 2;
 }  // namespace part
 
-// ---------------------------------------------------------------------------
-// The identity every partial in one run shares. Two partials whose Identity
-// differs in ANY field belong to different computations and must never be
-// merged; the fold in `hash()` is the cheap first reject and the field-by-field
-// comparison in `describeMismatch()` is what a human is shown.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Identity shared by every partial of one run.
+ *
+ * Partials whose Identity differs in any field belong to different
+ * computations and are never combined. The engine build (engine_git_sha) is
+ * part of the identity, so a partial is reused only by the same build.
+ */
 struct Identity {
-    std::vector<double> z;
-    double et_seconds       = std::numeric_limits<double>::quiet_NaN();
-    double output_cadence_s = std::numeric_limits<double>::quiet_NaN();
-    double refgrid_H        = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> z;                       // depth grid [m]
+    double et_seconds       = std::numeric_limits<double>::quiet_NaN();  // ephemeris time of the first output step [s]
+    double output_cadence_s = std::numeric_limits<double>::quiet_NaN();  // [s]
+    double refgrid_H        = std::numeric_limits<double>::quiet_NaN();  // [m]
     int    grid_m = -1, grid_n = -1, grid_b = -1;
     double mesh_geomhash = std::numeric_limits<double>::quiet_NaN();
-    std::uint64_t config_identity_hash = 0;
+    std::uint64_t config_identity_hash = 0;      // thermal/state_identity.h
     std::string body_name;
     std::string engine_git_sha;
 
@@ -201,24 +126,19 @@ struct Identity {
     std::uint32_t n_time_steps  = 0;
     std::uint32_t n_depths      = 0;
     std::uint32_t batch_size    = 0;
-    std::uint32_t sections      = 0;   // the `part::` bit set
+    std::uint32_t sections      = 0;   // bits from namespace part
 
-    // ⭐ THE DEPTH PRODUCT'S OWN IDENTITY. n_depths alone is NOT enough, and
-    // nothing else covers this: `config_identity_hash` hashes the resolved
-    // Planet and the conduction grid (state_identity.h says so explicitly), and
-    // `input_digest` folds the batch's FORCING, which does not move when the
-    // requested depths do. Without these two fields a run killed halfway,
-    // re-pointed at a different depth list of the SAME LENGTH and resumed,
-    // would write the old depths' accumulator for the restored batches and the
-    // new depths' for the rest -- one product, two meanings, complete coverage,
-    // and nothing downstream able to tell. Found by code-review, not by a gate.
+    // Identity of the depth product. Neither config_identity_hash nor
+    // input_digest changes when the requested depths or the accumulation
+    // window change, and n_depths alone does not distinguish two depth lists
+    // of the same length. Without these fields a resume could combine
+    // restored batches for one depth list with new batches for another.
     std::uint64_t depth_plan_hash = 0;   // 0 when no depth product is requested
-    std::int32_t  depth_win_start = -1;  // the accumulation window, in output
-    std::int32_t  depth_win_end   = -1;  // steps -- it moves the product too
+    std::int32_t  depth_win_start = -1;  // accumulation window, in output steps
+    std::int32_t  depth_win_end   = -1;
 
-    // FNV-1a over the canonical text of every field above. NaN is folded by its
-    // printed form, so "not recorded" hashes consistently instead of comparing
-    // unequal to itself the way a raw double would.
+    /// 64-bit FNV-1a hash of the text form of every field above. NaN hashes by
+    /// its printed form, so an unrecorded value hashes the same way every time.
     std::uint64_t hash() const {
         std::ostringstream os;
         os.precision(17);
@@ -246,8 +166,8 @@ struct Identity {
         return h;
     }
 
-    // Empty when the two agree. Otherwise one line per differing field, so a
-    // refusal names WHICH clause failed rather than reporting "hash mismatch".
+    /// Empty when the two agree, otherwise one line per differing field.
+    /// `other` is the file's identity and `*this` is the run's.
     std::string describeMismatch(const Identity& other) const {
         std::ostringstream os;
         auto cmpD = [&](const char* name, double a, double b) {
@@ -313,37 +233,47 @@ struct Identity {
     }
 };
 
-// One completed batch's payload, in memory.
+/// One completed batch, in memory. Unselected sections are empty.
 struct Record {
     std::uint32_t batch_idx    = 0;
-    std::uint32_t batch_n      = 0;
-    std::uint32_t input_digest = 0;
+    std::uint32_t batch_n      = 0;  // faces in this batch, <= batch_size
+    std::uint32_t input_digest = 0;  // inputDigest() of the batch's inputs
 
-    std::vector<double>        surface;      // batch_n * n_time_steps
-    std::vector<float>         column;       // batch_n * n_layers
-    std::vector<double>        depth_sum;    // n_depths * batch_n
-    std::vector<double>        depth_max;
-    std::vector<double>        depth_min;
-    std::vector<std::uint32_t> depth_count;  // batch_n
+    std::vector<double>        surface;      // [K], batch_n * n_time_steps, index f * n_time_steps + t
+    std::vector<float>         column;       // [K], batch_n * n_layers, index f * n_layers + l
+    std::vector<double>        depth_sum;    // [K], n_depths * batch_n, index d * batch_n + f
+    std::vector<double>        depth_max;    // [K], same layout
+    std::vector<double>        depth_min;    // [K], same layout
+    std::vector<std::uint32_t> depth_count;  // samples folded in, per face
 };
 
-// ---------------------------------------------------------------------------
-// The input digest. CRC32 over the exact bytes a batch integrates, in a fixed
-// order. Callers feed it the same way on the write and on the resume; any
-// divergence in either operand is a refusal, which is the whole point.
-//
-// `flux` is read as flux[t * flux_stride + f_local], matching both the array
-// mode (stride = n_faces_total, base offset already applied) and the streamed
-// mode (stride = batch_size) the SIMD-batch solver uses.
-// ---------------------------------------------------------------------------
-// `seed_column` is float64 and laid out [layer * seed_stride + f_local] --
-// the SIMD-batch solver's own `batch.T`, read directly rather than through a
-// float32 copy, so the digest sees the bits the solver will integrate.
-//
-// ⛔ Only the first `batch_n` lanes of each row are folded. The lanes past
-// batch_n are SIMD padding holding whatever the previous batch left in them; a
-// digest that included them would differ between two identical runs and make
-// every resume fail at random.
+/**
+ * @brief CRC32 over the inputs one batch integrates.
+ *
+ * Folds, in order, the absorbed-flux rows, the seeded column and the interior
+ * heat flow. Only the first batch_n entries of each row are folded. Entries
+ * past batch_n belong to other faces or are SIMD padding lanes, which can hold
+ * values left by the previous batch. Folding them would make two identical
+ * runs disagree. The writer and the resume must call this with the same
+ * arguments.
+ *
+ * Each record carries this digest as input_digest. A resume recomputes it from
+ * its own inputs, and a record that disagrees is refused. The digest catches
+ * any change that alters the absorbed flux, the seeded column or the interior
+ * heat flow, such as a per-face map, which config_identity_hash does not cover
+ * (state_identity.h).
+ *
+ * @param flux          Absorbed flux [W m^-2], read as flux[t * flux_stride + f]
+ * @param flux_stride   n_faces_total in array mode (base offset applied), or batch_size in streamed mode
+ * @param n_time_steps  Rows of flux
+ * @param batch_n       Faces in the batch
+ * @param seed_column   Initial column [K] in float64, read as seed_column[l * seed_stride + f].
+ *                      This is the SIMD batch's own array, so the digest sees the values the solver integrates.
+ * @param seed_stride   Distance between layers in seed_column
+ * @param n_layers      Layers in the column
+ * @param face_qb       Interior heat flow per face [W m^-2], or null
+ * @return CRC32 (IEEE 802.3) of the folded bytes.
+ */
 inline std::uint32_t inputDigest(const double* flux,
                                  std::size_t flux_stride,
                                  std::size_t n_time_steps,
@@ -368,11 +298,9 @@ inline std::uint32_t inputDigest(const double* flux,
     return state_io::crc32Final(crc);
 }
 
-// ---------------------------------------------------------------------------
-// Bytes one partial set will occupy, for the startup disclosure and the
-// ceiling refusal. Exact, not an estimate: it is the same arithmetic write()
-// lays down.
-// ---------------------------------------------------------------------------
+/// Body bytes per face for the selected sections: 8 n_time_steps (surface
+/// series), 4 n_layers (column) and 24 n_depths + 4 (depth sum, max, min and
+/// count). File headers and record tables are not included.
 inline std::uint64_t bytesPerFace(const Identity& id) {
     std::uint64_t b = 0;
     if (id.sections & part::kSurfaceSeries)
@@ -384,10 +312,13 @@ inline std::uint64_t bytesPerFace(const Identity& id) {
     return b;
 }
 
+/// Body bytes of the complete partial set for the run. This is also the
+/// extra memory a resume holds while restoring.
 inline std::uint64_t estimateBytes(const Identity& id) {
     return bytesPerFace(id) * static_cast<std::uint64_t>(id.n_faces_total);
 }
 
+/// Byte count in binary units, e.g. "1.50 MiB".
 inline std::string humanBytes(std::uint64_t b) {
     const char* u[] = {"B", "kiB", "MiB", "GiB", "TiB"};
     double v = static_cast<double>(b);
@@ -398,11 +329,9 @@ inline std::string humanBytes(std::uint64_t b) {
     return buf;
 }
 
-// ---------------------------------------------------------------------------
-// SERIALIZE / WRITE
-// ---------------------------------------------------------------------------
 namespace detail {
 
+/// Append the file header (magic through engine_git_sha) to `b`.
 inline void putIdentity(std::vector<unsigned char>& b, const Identity& id,
                         std::uint32_t n_records, std::uint32_t header_bytes) {
     using namespace state_io::detail;
@@ -434,9 +363,8 @@ inline void putIdentity(std::vector<unsigned char>& b, const Identity& id,
     putStr(b, id.engine_git_sha, kGitShaBytes);
 }
 
-// Bytes from `magic` through `engine_git_sha`, i.e. everything before the
-// record table. Computed, never measured after the fact, so a serializer bug
-// shows up as a refusal rather than as a silently shifted body.
+/// Bytes from magic through engine_git_sha, the offset of the record table:
+/// 200 + 8 n_layers. serialize() and read() both check the header against it.
 inline std::uint32_t headerBytes(std::size_t n_layers) {
     return static_cast<std::uint32_t>(
         4 * 4                       // magic, version, header_bytes, flags
@@ -454,9 +382,18 @@ inline std::uint32_t headerBytes(std::size_t n_layers) {
 
 }  // namespace detail
 
-// Serialize a whole partial file into memory (the CRC is appended last).
-// Returns false with `err` set if a record's payload does not match the shapes
-// the identity promises -- a mis-sized buffer must never reach the disk.
+/**
+ * @brief Serialize a complete partial file into memory, CRC last.
+ *
+ * Every selected section of every record must have the shape the identity
+ * gives, and every unselected section must be empty.
+ *
+ * @param id    Run identity
+ * @param recs  Records, written in the given order
+ * @param out   File bytes
+ * @param err   Reason for a false return
+ * @return False if z, a batch_n or a section size disagrees with the identity.
+ */
 inline bool serialize(const Identity& id, const std::vector<Record>& recs,
                       std::vector<unsigned char>& out, std::string& err) {
     err.clear();
@@ -482,12 +419,9 @@ inline bool serialize(const Identity& id, const std::vector<Record>& recs,
                   std::to_string(want);
             return false;
         };
-        // A section that IS selected must be exactly the right shape, and a
-        // section that is NOT selected must be EMPTY. The second half matters
-        // as much as the first: a record carrying depth data while `sections`
-        // says there is none would have that data silently dropped at the
-        // write and come back as zeros at the resume, with the file's own
-        // length and checksum both agreeing.
+        // An unselected section must be empty. Otherwise its data would be
+        // dropped at the write and restored as zeros, and the file's length and
+        // CRC would still agree.
         if (id.sections & part::kSurfaceSeries) {
             if (!need("surface", r.surface.size(), bn * id.n_time_steps))
                 return false;
@@ -557,10 +491,19 @@ inline bool serialize(const Identity& id, const std::vector<Record>& recs,
     return true;
 }
 
-// Atomic write: temp + fsync + rename, the same discipline state_io::write got
-// in phase 1A. A killed writer therefore leaves either the previous file or
-// nothing at that path -- never a truncated partial that would restore a
-// half-integrated batch.
+/**
+ * @brief Write a partial file atomically.
+ *
+ * The file is written to `<path>.tmp-<pid>` in the same directory, fsync'd and
+ * renamed onto `path`, as in state_io::write(). A writer killed part way
+ * leaves either the previous file or no file at `path`, never a truncated one.
+ *
+ * @param path  Destination file
+ * @param id    Run identity
+ * @param recs  Records, in table order
+ * @param err   Reason for a false return
+ * @return False with `err` set on any failure. The temporary file is removed.
+ */
 inline bool write(const std::string& path, const Identity& id,
                   const std::vector<Record>& recs, std::string& err) {
     std::vector<unsigned char> buf;
@@ -612,13 +555,21 @@ inline bool write(const std::string& path, const Identity& id,
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// READ
-// ---------------------------------------------------------------------------
-// Every failure is a REFUSAL with a complete message. There is no "load what we
-// can" mode: a partial that cannot be fully verified is a partial that would
-// restore un-solved faces, and the whole feature exists to prevent that.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Read and verify a partial file.
+ *
+ * Checks, in order: magic, version, header_bytes against n_layers, the
+ * run_identity hash against the identity fields, the record table size
+ * against the file size, each batch_n against batch_size, the total length,
+ * and the CRC. Any failure rejects the whole file. On a false return `id` and
+ * `recs` may be partly filled and must not be used.
+ *
+ * @param path  File to read
+ * @param id    Identity read from the file
+ * @param recs  Records read from the file
+ * @param err   Reason for a false return
+ * @return False if any check fails.
+ */
 inline bool read(const std::string& path, Identity& id,
                  std::vector<Record>& recs, std::string& err) {
     err.clear();
@@ -702,13 +653,9 @@ inline bool read(const std::string& path, Identity& id,
         return false;
     }
 
-    // ⛔ BOUND BEFORE ALLOCATE. `n_records` is read off the disk and is not
-    // covered by the identity fold; the whole-file CRC that would catch a
-    // corrupt value is not verified until after the body is parsed. Without
-    // this check a single flipped byte makes read() default-construct up to
-    // 4.29e9 Records -- hundreds of gigabytes -- so the documented refusal
-    // ("REFUSING to resume ... CRC32") becomes an allocation storm instead.
-    // Measured, not reasoned about: code-review reproduced the hang.
+    // Bound n_records by the file size before allocating. n_records is not in
+    // the identity hash, and the CRC is checked only after the body is parsed,
+    // so a corrupt count would otherwise allocate up to 2^32 records.
     const std::uint64_t need_table =
         static_cast<std::uint64_t>(header_bytes) +
         static_cast<std::uint64_t>(n_records) * 16ull + 4ull;
@@ -786,26 +733,26 @@ inline bool read(const std::string& path, Identity& id,
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// COVERAGE -- the completeness manifest, judged from the files, never claimed
-// ---------------------------------------------------------------------------
-// The plan requires that a restore refuse unless every face is covered exactly
-// once, checked against n_faces rather than assumed from a file count. That is
-// what Coverage does. It is also the thing a lying manifest cannot fake,
-// because it is computed from the records that actually validated.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Batches and faces covered by the records that passed read().
+ *
+ * Completeness is the count of covered faces compared with n_faces_total,
+ * computed from validated records and never taken from the manifest.
+ */
 struct Coverage {
-    std::map<std::uint32_t, std::uint32_t> batch_to_digest;  // idx -> digest
+    std::map<std::uint32_t, std::uint32_t> batch_to_digest;  // batch_idx -> input_digest
     std::map<std::uint32_t, std::string>   batch_to_file;
     std::uint64_t faces_covered = 0;
     std::vector<std::string> duplicates;   // batches claimed by two files
 
+    /// True if a validated record covers batch_idx.
     bool has(std::uint32_t batch_idx) const {
         return batch_to_digest.find(batch_idx) != batch_to_digest.end();
     }
-    // Add one file's records. A batch claimed twice with DIFFERENT payload
-    // digests is a hard conflict; claimed twice with the same digest is a
-    // duplicate write (a crash tail) and is reported but tolerated.
+    /// Add one file's records. The first claim on a batch counts. A later
+    /// claim is listed in `duplicates`, marked when its digest differs.
+    /// Session::open() refuses a differing digest and tolerates a matching one
+    /// (a flush repeated across a crash).
     void add(const std::string& file, const Identity& id,
              const std::vector<Record>& recs) {
         for (const Record& r : recs) {
@@ -826,40 +773,56 @@ struct Coverage {
         }
         (void)id;
     }
+    /// True when the covered face count equals n_faces_total.
     bool complete(std::uint64_t n_faces_total) const {
         return faces_covered == n_faces_total;
     }
 };
 
-// ---------------------------------------------------------------------------
-// SESSION -- the run-time half: scan, validate, skip, stage, flush, manifest.
-//
-// Engine-free on purpose. It knows about files, records and coverage and
-// nothing about meshes, solvers or OpenCL, so the whole restart protocol is
-// gateable without a run.
-//
-// ⭐ THE MANIFEST IS AN INDEX, NOT THE AUTHORITY. Completeness is computed from
-// the partials that actually validated (Coverage), never from what the manifest
-// claims. A manifest that names a file which is missing, corrupt, or from
-// another run is itself the failure and REFUSES the resume; a manifest that is
-// merely BEHIND the scan is the normal crash tail (the last flush landed, the
-// manifest rewrite did not) and is reported, not fatal. Making the JSON
-// authoritative would put the one thing a crash can truncate in charge of
-// deciding which faces are solved.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Run-time side of batch checkpointing: scan, validate, skip, stage, flush.
+ *
+ * The session knows files, records and coverage only, with no mesh, solver or
+ * OpenCL, so the restart protocol can be tested without a run.
+ *
+ * manifest.json in the partial directory is an index. Completeness is taken
+ * from the partials that validate. A manifest that names a file that is
+ * missing, corrupt or from another run makes open() fail. A manifest that
+ * lists fewer files than validate is the normal result of a crash between a
+ * flush and the manifest rewrite, and is reported.
+ */
 class Session {
   public:
+    /// True once open() has been called, whether or not it succeeded.
     bool enabled() const { return enabled_; }
+    /// Partial directory given to open().
     const std::string& dir() const { return dir_; }
+    /// Faces covered by validated records, restored by open() or flushed since.
     std::uint64_t restoredFaces() const { return cov_.faces_covered; }
+    /// Batches covered by validated records, restored by open() or flushed since.
     std::size_t restoredBatches() const { return cov_.batch_to_digest.size(); }
+    /// Partial files known to the session, restored by open() or flushed since.
     std::size_t filesWritten() const { return files_.size(); }
 
-    // Open the partial directory for run `id`. Scans, validates every file it
-    // finds, cross-checks the manifest, and leaves the session ready to answer
-    // banked()/takeRecord(). Returns false with `err` set on any REFUSAL.
-    // `flush_mib` of 0 DERIVES the flush size from the projected set (see
-    // below); any positive value is used as given.
+    /**
+     * @brief Open the partial directory for run `id` and load what it holds.
+     *
+     * Creates the directory if needed, reads and validates every `*.ptmb`
+     * file, compares each file's identity with `id`, and cross-checks the
+     * manifest. Afterward banked() and takeRecord() answer for the restored
+     * batches.
+     *
+     * @param dir        Partial directory
+     * @param id         Identity of the live run
+     * @param max_gib    Ceiling on estimateBytes(id) [GiB], or <= 0 for none
+     * @param flush_mib  Staged bytes per flush [MiB], or 0 to derive it
+     * @param log        Progress and resume messages
+     * @param err        Reason for a false return
+     * @return False if the projected size exceeds max_gib, the directory
+     *         cannot be created or listed, any file fails to validate or
+     *         belongs to another run, the manifest names a file that did not
+     *         validate, or two files hold different digests for one batch.
+     */
     bool open(const std::string& dir, const Identity& id, double max_gib,
               double flush_mib, std::ostream& log, std::string& err) {
         err.clear();
@@ -868,14 +831,12 @@ class Session {
         enabled_ = true;
 
         const std::uint64_t projected = estimateBytes(id);
-        // ⛔ A FIXED flush threshold makes the feature silently useless on any
-        // run smaller than it: nothing reaches disk until the end, so a crash
-        // loses everything while the log says checkpointing is on. Measured on
-        // the shipped 12,800-face crater arm -- 23 MiB total against a 64 MiB
-        // threshold, exactly ONE flush, at the end. So the default is DERIVED:
-        // sixteen flushes, i.e. a crash costs at most ~1/16 of the window's
-        // completed work, clamped so a tiny run does not thrash and a
-        // production run does not hold gigabytes of staged records in RAM.
+        // The derived flush size is 1/16 of the projected set, clamped to
+        // 1-64 MiB. A crash loses the staged records, at most about one flush,
+        // plus the batches in flight. For a projected set between 16 MiB and
+        // 1 GiB that is about 1/16 of the run. Below 16 MiB the 1 MiB floor makes
+        // it a larger fraction. A fixed size larger than a small run's whole set
+        // would write nothing until the end.
         if (flush_mib > 0.0) {
             flush_bytes_ = static_cast<std::uint64_t>(flush_mib * 1024.0 *
                                                       1024.0);
@@ -961,8 +922,8 @@ class Session {
         }
         ++gen_;
 
-        // Manifest cross-check. Every file the manifest names must be one that
-        // validated; the reverse is allowed and reported.
+        // Every file the manifest names must have validated. Validated files
+        // missing from the manifest are allowed and reported.
         std::vector<std::string> claimed;
         if (readManifestFiles(manifestPath(), claimed)) {
             for (const std::string& c : claimed) {
@@ -1006,10 +967,7 @@ class Session {
                 << validated.size() << " partial(s); the rest will be "
                    "integrated.\n";
         } else {
-            // Said out loud, because the alternative is the silent-substitution
-            // class: a MISTYPED batch_checkpoint_dir would otherwise create an
-            // empty directory, integrate the whole mesh again, and report
-            // nothing to distinguish that from a resume that found its work.
+            // A mistyped directory also lands here, so the cold start is logged.
             log << "[batch-ckpt] COLD START: no partials found at " << dir_
                 << " -- integrating every batch. If you expected to resume, "
                    "this is the\n"
@@ -1019,16 +977,16 @@ class Session {
         return true;
     }
 
-    // Was this batch banked by an earlier process? `digest_out` receives the
-    // input digest that was recorded with it, which the caller MUST compare
-    // against the digest of its own live inputs before trusting the payload.
-    // ⛔ UNDER THE LOCK. These are called by every solver thread from inside
-    // `#pragma omp for`, while any thread that crosses the flush threshold is
-    // INSERTING into the same maps from flush(). A std::map find() racing an
-    // insert() is undefined behavior, and its benign-looking outcome -- a false
-    // "not banked" -- would re-integrate and re-bank a batch that was already
-    // done. Found by code-review; the window widens exactly as the flush size
-    // is lowered, which is the configuration the crash gate uses.
+    /**
+     * @brief True if the batch is covered, with its recorded input digest.
+     *
+     * @param batch_idx   Batch index
+     * @param digest_out  Receives the recorded input digest, or null
+     * @return True if the batch is covered.
+     * @note The caller must compare `*digest_out` with the digest of its own
+     *       inputs before using the payload. Solver threads call this while
+     *       flush() inserts into the same maps, so it takes the lock.
+     */
     bool banked(std::uint32_t batch_idx, std::uint32_t* digest_out) const {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = cov_.batch_to_digest.find(batch_idx);
@@ -1037,6 +995,7 @@ class Session {
         return true;
     }
 
+    /// Partial file holding the batch, or an empty string. Thread-safe.
     std::string fileFor(std::uint32_t batch_idx) const {
         std::lock_guard<std::mutex> lk(mu_);
         static const std::string none;
@@ -1044,8 +1003,9 @@ class Session {
         return (it == cov_.batch_to_file.end()) ? none : it->second;
     }
 
-    // Move a restored record out. Thread-safe; the payload is released from the
-    // session as it is consumed so a resume does not hold two copies.
+    /// Move a restored record out of the session, so a resume does not hold
+    /// two copies. Thread-safe. False if the batch was not restored or was
+    /// already taken.
     bool takeRecord(std::uint32_t batch_idx, Record& out) {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = loaded_.find(batch_idx);
@@ -1055,9 +1015,9 @@ class Session {
         return true;
     }
 
-    // Bank a completed batch. Thread-safe. Flushes to disk when the staged set
-    // crosses the flush threshold; the serialization and the write happen
-    // OUTSIDE the lock so the solver threads are not serialized behind I/O.
+    /// Bank a completed batch. Thread-safe. When the staged bytes reach the
+    /// flush size, the staged records are written as one partial file, outside
+    /// the lock so solver threads do not wait on I/O.
     bool stage(Record&& rec, std::string& err) {
         std::vector<Record> to_write;
         {
@@ -1071,11 +1031,9 @@ class Session {
         return flush(to_write, err);
     }
 
-    // Flush whatever is staged, rewrite the manifest, and verify that every
-    // face is covered exactly once -- against n_faces, never against a file
-    // count. This is the plan's completeness rule and it is checked here even
-    // on an uninterrupted run, because a coverage hole is exactly what a silent
-    // partial-restore defect would look like.
+    /// Flush what is staged and check that the covered face count, from
+    /// restored and newly written batches, equals n_faces_total. The check runs
+    /// on uninterrupted runs too. False with `err` set if coverage is incomplete.
     bool finish(std::ostream& log, std::string& err) {
         std::vector<Record> to_write;
         {
@@ -1102,13 +1060,14 @@ class Session {
         return true;
     }
 
-    // A RESTORED batch needs no bookkeeping here: open() already folded it into
-    // the coverage from its file, which is why finish() can check the whole
-    // mesh with one rule regardless of how many processes it took.
+    // Restored batches need no call here. open() already added them to the
+    // coverage.
 
+    /// Override the flush size [bytes].
     void setFlushBytes(std::uint64_t b) { flush_bytes_ = b; }
 
   private:
+    // Payload bytes of one record plus its 16-byte table entry
     static std::uint64_t recordBytes(const Record& r) {
         return r.surface.size() * 8 + r.column.size() * 4 +
                (r.depth_sum.size() + r.depth_max.size() + r.depth_min.size()) *
@@ -1118,6 +1077,9 @@ class Session {
 
     std::string manifestPath() const { return dir_ + "/manifest.json"; }
 
+    // Write `recs` as the next file of this generation, part_gGGGG_sSSSSSS.ptmb,
+    // add it to the coverage, and rewrite the manifest. The generation is one
+    // more than the highest found by open(), so a resumed run never reuses a name.
     bool flush(std::vector<Record>& recs, std::string& err) {
         std::sort(recs.begin(), recs.end(),
                   [](const Record& a, const Record& b) {
@@ -1135,8 +1097,8 @@ class Session {
         }
         std::string merr;
         if (!writeManifest(merr)) {
-            // The manifest is an index; failing to refresh it must not lose a
-            // partial that IS on disk. Say so rather than swallowing it.
+            // The partial is on disk and stays there. The error reports that
+            // only the manifest is stale.
             err = "the partial '" + path +
                   "' was written but the manifest could not be refreshed: " +
                   merr;
@@ -1145,6 +1107,7 @@ class Session {
         return true;
     }
 
+    // Rewrite manifest.json atomically from a snapshot of the coverage.
     bool writeManifest(std::string& err) {
         std::ostringstream os;
         std::vector<std::string> snapshot;
@@ -1180,13 +1143,9 @@ class Session {
         const std::string body = os.str();
 
         const std::string path = manifestPath();
-        // ⛔ O_EXCL AND A PER-CALL NAME. flush() deliberately runs OUTSIDE the
-        // mutex so solver threads are not serialized behind I/O, so two
-        // manifest refreshes can be in flight at once. With a per-PROCESS temp
-        // name and O_TRUNC the second writer truncated the first's bytes and
-        // the rename shipped a torn JSON -- whose "files" array the next resume
-        // would read as a partial that "did not validate", refusing a perfectly
-        // good partial set. The PTMB writer got this right; this one had not.
+        // flush() runs outside the lock, so two manifest rewrites can overlap.
+        // Each takes its own temporary name (pid and call number) and opens it
+        // with O_EXCL, so neither can truncate the other's file before the rename.
         std::string tmp;
         int fd = -1;
         const unsigned tag = manifest_seq_.fetch_add(1u);
@@ -1228,9 +1187,9 @@ class Session {
         return true;
     }
 
-    // Deliberately a hand-rolled scan of the "files" array: the manifest exists
-    // to be cross-checked, and pulling a JSON dependency into the thermal
-    // library to read eleven scalars would be a worse trade.
+    // File names in the manifest's "files" array. A plain scan for the array,
+    // which keeps a JSON library out of the thermal library. False if the
+    // manifest is missing or has no "files" array.
     static bool readManifestFiles(const std::string& path,
                                   std::vector<std::string>& out) {
         out.clear();
@@ -1255,17 +1214,16 @@ class Session {
         return true;
     }
 
+    // Generation number GGGG of a file named part_gGGGG_sSSSSSS.ptmb, or 0
     static unsigned generationOf(const std::string& name) {
-        // part_gNNNN_sMMMMMM.ptmb
         const std::size_t k = name.find("_g");
         if (k == std::string::npos) return 0u;
         return static_cast<unsigned>(std::strtoul(name.c_str() + k + 2,
                                                   nullptr, 10));
     }
 
+    // Create the directory and any missing parents. EEXIST counts as success.
     static bool ensureDir(const std::string& d, std::string& err) {
-        // One level at a time, so a missing parent is created too. mkdir(2)
-        // returning EEXIST is success here.
         std::string acc;
         for (std::size_t i = 0; i <= d.size(); ++i) {
             if (i == d.size() || d[i] == '/') {
@@ -1281,6 +1239,7 @@ class Session {
         return true;
     }
 
+    // Names of the *.ptmb files in the directory
     static bool listPartials(const std::string& d,
                              std::vector<std::string>& out, std::string& err) {
         out.clear();
