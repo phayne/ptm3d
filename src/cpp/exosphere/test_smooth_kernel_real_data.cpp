@@ -1,7 +1,19 @@
-/*
- * Test smooth kernel on real simulation data
- * Compares shell-based vs smooth kernel transport matrices
- * Uses actual mesh and temperature data from europa_high_res simulation
+/**
+ * @file test_smooth_kernel_real_data.cpp
+ * @brief Shell and smooth-kernel transport matrices compared on a mesh from a thermal-model run.
+ *
+ * Reads mesh.ply from a thermal-model output directory (PTM_TEST_EUROPA_RUN) and
+ * sets a synthetic subsolar temperature field of 50-140 K. Only the mesh comes
+ * from the run. For the shell build (xi = 15) and the smooth-kernel build
+ * (xi = 15 and 10) it prints build time, row and column sums, nonzeros per row
+ * and their mean per 20 deg latitude band, and the column of the facets nearest
+ * the equator and the pole. The columns of sources 0 and 1000 are written as CSV
+ * files to the output directory. There is no pass criterion and the exit code
+ * is 0 (1 if the mesh cannot be opened).
+ *
+ * Usage: test_smooth_kernel_real_data [mesh.ply [output_dir]].
+ * @note With one argument, that argument is used both as the mesh file and as
+ * the output directory, so the CSV files cannot be written.
  */
 
 #include <cstdlib>
@@ -19,7 +31,11 @@
 
 using namespace ptm::exosphere;
 
-// Simple PLY reader for binary little-endian format
+/// Read vertices, triangles and per-facet latitude and longitude from a binary
+/// little-endian PLY with x, y, z, nx, ny, nz as doubles and float latitude and
+/// longitude after each face's index list (the layout ptm_thermal_sim writes).
+/// The header is read for the counts only, so another layout is misread without
+/// an error. Returns false only if the file cannot be opened.
 bool readPLYMesh(const std::string& filename,
                  std::vector<std::array<double, 3>>& vertices,
                  std::vector<std::array<int, 3>>& faces,
@@ -32,7 +48,7 @@ bool readPLYMesh(const std::string& filename,
         return false;
     }
 
-    // Parse header
+    // Header: element counts only
     std::string line;
     int num_vertices = 0;
     int num_faces = 0;
@@ -78,7 +94,7 @@ bool readPLYMesh(const std::string& filename,
     return true;
 }
 
-// Calculate face centers and areas from vertex data
+/// Triangle centroids and flat triangle areas, in the mesh's length unit.
 void calculateFaceGeometry(const std::vector<std::array<double, 3>>& vertices,
                            const std::vector<std::array<int, 3>>& faces,
                            std::vector<std::array<double, 3>>& face_centers,
@@ -94,14 +110,13 @@ void calculateFaceGeometry(const std::vector<std::array<double, 3>>& vertices,
         const auto& v1 = vertices[f[1]];
         const auto& v2 = vertices[f[2]];
 
-        // Face center is centroid of triangle
         face_centers[i] = {
             (v0[0] + v1[0] + v2[0]) / 3.0,
             (v0[1] + v1[1] + v2[1]) / 3.0,
             (v0[2] + v1[2] + v2[2]) / 3.0
         };
 
-        // Calculate area using cross product
+        // Area = |e1 x e2| / 2
         double e1[3] = {v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]};
         double e2[3] = {v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]};
 
@@ -115,7 +130,9 @@ void calculateFaceGeometry(const std::vector<std::array<double, 3>>& vertices,
     }
 }
 
-// Generate synthetic temperature distribution (subsolar heating pattern)
+/// Synthetic subsolar temperature field T = T_min + (T_max - T_min) mu^(1/4) [K],
+/// with mu = max(0, x/R), the subsolar point on +x and R taken from the first
+/// facet center. The night side is at T_min.
 void generateTemperatureDistribution(const std::vector<std::array<double, 3>>& face_centers,
                                      std::vector<double>& temperatures,
                                      double T_min = 50.0, double T_max = 140.0) {
@@ -123,22 +140,23 @@ void generateTemperatureDistribution(const std::vector<std::array<double, 3>>& f
     size_t n = face_centers.size();
     temperatures.resize(n);
 
-    // Estimate radius from first face center
     double R = std::sqrt(face_centers[0][0]*face_centers[0][0] +
                          face_centers[0][1]*face_centers[0][1] +
                          face_centers[0][2]*face_centers[0][2]);
 
     for (size_t i = 0; i < n; ++i) {
-        // Subsolar point at +x direction
         double x = face_centers[i][0];
         double cosine_factor = std::max(0.0, x / R);
 
-        // T^4 ~ cos(solar_zenith_angle) for thermal equilibrium
+        // The day-side excess over T_min scales as mu^(1/4), the form of
+        // radiative equilibrium T^4 proportional to mu
         temperatures[i] = T_min + (T_max - T_min) * std::pow(cosine_factor, 0.25);
     }
 }
 
-// Analyze transport matrix for geometric artifacts
+/// Print size, density, row and column sums, nonzeros per row with their
+/// standard deviation, and the mean nonzeros per row in nine 20 deg latitude
+/// bands. Latitude is taken from the facet center direction.
 void analyzeMatrixForArtifacts(const Eigen::SparseMatrix<double>& matrix,
                                const std::vector<std::array<double, 3>>& face_centers,
                                const std::string& method_name) {
@@ -146,12 +164,11 @@ void analyzeMatrixForArtifacts(const Eigen::SparseMatrix<double>& matrix,
     size_t n = matrix.rows();
     double R = constants::EUROPA_RADIUS;
 
-    // Calculate statistics per face
     std::vector<double> row_sums(n, 0.0);
     std::vector<double> col_sums(n, 0.0);
     std::vector<int> nnz_per_row(n, 0);
 
-    // Analyze by latitude band
+    // Latitude bands
     const int num_bands = 9;  // 20-degree bands
     std::vector<double> band_avg_nnz(num_bands, 0.0);
     std::vector<int> band_count(num_bands, 0);
@@ -164,7 +181,7 @@ void analyzeMatrixForArtifacts(const Eigen::SparseMatrix<double>& matrix,
         }
     }
 
-    // Get latitude for each face (from z coordinate)
+    // Latitude = asin(z/r), band = floor((lat + 90)/20), lat = 90 in the last band
     for (size_t i = 0; i < n; ++i) {
         double z = face_centers[i][2];
         double r = std::sqrt(face_centers[i][0]*face_centers[i][0] +
@@ -179,7 +196,6 @@ void analyzeMatrixForArtifacts(const Eigen::SparseMatrix<double>& matrix,
         band_count[band]++;
     }
 
-    // Compute statistics
     double min_row_sum = *std::min_element(row_sums.begin(), row_sums.end());
     double max_row_sum = *std::max_element(row_sums.begin(), row_sums.end());
     double avg_row_sum = std::accumulate(row_sums.begin(), row_sums.end(), 0.0) / n;
@@ -192,7 +208,8 @@ void analyzeMatrixForArtifacts(const Eigen::SparseMatrix<double>& matrix,
     int max_nnz = *std::max_element(nnz_per_row.begin(), nnz_per_row.end());
     double avg_nnz = std::accumulate(nnz_per_row.begin(), nnz_per_row.end(), 0.0) / n;
 
-    // Calculate variance of nnz (indicator of artifacts)
+    // Spread of the nonzero count per row, a measure of how uniform the mesh
+    // neighborhoods are
     double var_nnz = 0.0;
     for (size_t i = 0; i < n; ++i) {
         var_nnz += (nnz_per_row[i] - avg_nnz) * (nnz_per_row[i] - avg_nnz);
@@ -227,7 +244,9 @@ void analyzeMatrixForArtifacts(const Eigen::SparseMatrix<double>& matrix,
     }
 }
 
-// Export matrix weights for visualization
+/// Write column source_face of the matrix as CSV (face_id, lat [deg],
+/// lon [deg], weight): the share of that source's emission deposited on each
+/// facet. source_face must be below the facet count.
 void exportMatrixWeightsForVisualization(const Eigen::SparseMatrix<double>& matrix,
                                          const std::vector<std::array<double, 3>>& face_centers,
                                          const std::string& output_file,
@@ -244,8 +263,8 @@ void exportMatrixWeightsForVisualization(const Eigen::SparseMatrix<double>& matr
 
     double R = constants::EUROPA_RADIUS;
 
-    // Get weights from column (what this face receives from others)
-    // or row (what this face sends to others)
+    // The matrix is column-major, so the inner iterator walks column
+    // source_face: what this source sends to each facet j
     for (Eigen::SparseMatrix<double>::InnerIterator it(matrix, source_face); it; ++it) {
         size_t j = it.row();
         double w = it.value();
@@ -267,7 +286,9 @@ int main(int argc, char* argv[]) {
     std::cout << " Smooth Kernel Test on Real Data" << std::endl;
     std::cout << "========================================" << std::endl;
 
-    // Default paths
+    // Run directory from argument 1, PTM_TEST_EUROPA_RUN or the default. An
+    // argument 1 then also replaces the mesh path, and argument 2 the output
+    // directory.
     const char* dir_env = std::getenv("PTM_TEST_EUROPA_RUN");
     std::string output_dir = (argc > 1) ? argv[1] : (dir_env ? dir_env : "output/europa_high_res/");
     if (!output_dir.empty() && output_dir.back() != '/') output_dir += '/';
@@ -308,10 +329,9 @@ int main(int argc, char* argv[]) {
     double T_max = *std::max_element(temperatures.begin(), temperatures.end());
     std::cout << "Temperature range: [" << T_min << ", " << T_max << "] K" << std::endl;
 
-    // Test different methods
     BallisticTransport transport;
 
-    // Test 1: Shell-based with cutoff (current method)
+    // Test 1: shell build (buildTransportMatrixCached), xi = 15
     std::cout << "\n--- Test 1: Shell-based with xi=15 cutoff ---" << std::endl;
     {
         setenv("EXO_XI_CUTOFF", "15", 1);
@@ -333,7 +353,7 @@ int main(int argc, char* argv[]) {
         unsetenv("EXO_XI_CUTOFF");
     }
 
-    // Test 2: Smooth kernel (new method)
+    // Test 2: smooth-kernel build (buildTransportMatrixSmooth), xi = 15
     std::cout << "\n--- Test 2: Smooth kernel with xi=15 cutoff ---" << std::endl;
     {
         setenv("EXO_XI_CUTOFF", "15", 1);
@@ -357,7 +377,8 @@ int main(int argc, char* argv[]) {
         unsetenv("EXO_XI_CUTOFF");
     }
 
-    // Test 3: Spatial index with smooth kernel
+    // Test 3: smooth-kernel build, xi = 10 (both smooth builds query the
+    // spatial index for neighbors)
     std::cout << "\n--- Test 3: Spatial index + smooth kernel (xi=10) ---" << std::endl;
     {
         setenv("EXO_XI_CUTOFF", "10", 1);
@@ -375,7 +396,9 @@ int main(int argc, char* argv[]) {
         unsetenv("EXO_XI_CUTOFF");
     }
 
-    // Test 4: Compare specific weight distributions
+    // Test 4: nonzero count (self included) and sum of the column of the facet
+    // nearest the equator and of the facet nearest a pole, in both builds. A
+    // column sums to 1 - escape fraction.
     std::cout << "\n--- Test 4: Weight distribution comparison ---" << std::endl;
     {
         setenv("EXO_XI_CUTOFF", "15", 1);
@@ -408,7 +431,7 @@ int main(int argc, char* argv[]) {
 
         std::cout << "\nEquator face " << equator_face << " comparison:" << std::endl;
 
-        // Count non-zeros and sum weights for each matrix
+        // Nonzeros and sum of the column in each matrix
         int nnz_shell = 0, nnz_smooth = 0;
         double sum_shell = 0.0, sum_smooth = 0.0;
 

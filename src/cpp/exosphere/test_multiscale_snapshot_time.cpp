@@ -1,25 +1,26 @@
-// Unit test for multiscale snapshot timing.
-// Self-contained; exit code 0 = all checks pass.
-//
-// A multiscale snapshot labeled L must be the state after exactly L epochs, with
-// every field taken from that one state, and time_steps.txt must list the true
-// time of every snapshot written. Before the fix the export ran after the epoch's
-// super-step: state fields (concentration, ice mass, cumulative fluxes) were up to
-// a whole export interval past the label while fluxes, temperatures and bond_albedo
-// were at the label; time_steps.txt held (L + 1) * dt_epoch and omitted the final
-// snapshot.
-//
-// Checks (on a synthetic ico3 body, CPU):
-//  (a) snapshot L of a long run is byte-identical to the final snapshot of a run
-//      that stops at exactly L epochs (the state after L epochs, by construction);
-//  (b) within one snapshot, emission_flux / exposed ice fraction(concentration) is
-//      the same per-face potential flux at every label (fluxes and composition are
-//      from the same state);
-//  (c) with albedo coupling, bond_albedo equals the forward albedo of the exported
-//      concentration;
-//  (d) time_steps.txt has one entry per snapshot file, equal to L * dt_epoch, and
-//      includes the final label (num_epochs); the atmospheric-mass CSV agrees;
-//      --export-interval 0 writes the final state only.
+/**
+ * @file test_multiscale_snapshot_time.cpp
+ * @brief Tests that each multiscale snapshot and its time describe the state at the labeled epoch.
+ *
+ * A snapshot labeled L must be the state after L epochs, with every field taken
+ * from that one state, and time_steps.txt must list the time L dt_epoch of every
+ * snapshot written, the final one included. The body is a synthetic km-unit ico3
+ * run on the CPU with dt_epoch = 100 Europa diurnal periods. Checks:
+ * (a) snapshots 10 and 20 of a 25-epoch run have the same bytes, in eight fields,
+ * as the final snapshots of runs stopped at 10 and 20 epochs, and snapshot 0 is
+ * the initial state of 5% non-ice everywhere (to 1e-7).
+ * (b) Within each snapshot, emission flux divided by the ice availability of the
+ * exported concentration gives the same per-facet flux at every label (to 1e-5),
+ * so fluxes and composition come from the same state.
+ * (c) With albedo coupling, bond_albedo equals the albedo computed from the
+ * exported concentration (to 1e-6).
+ * (d) The labels are 0, 10, 20 and the final 25, time_steps.txt holds L dt_epoch
+ * for each (to the 0.1 s print precision), metadata.txt has time_steps=4, the
+ * rows of atmospheric_mass.csv agree, and --export-interval 0 writes only the
+ * final state.
+ * A liveness check requires the composition to change by more than 1e-2 between
+ * the first and last snapshot. Exit code 0 when every check passes, 1 otherwise.
+ */
 
 #include "composition_albedo.h"
 #include "ptm_exosphere_integration.h"
@@ -46,6 +47,7 @@ namespace exo = ptm::exosphere;
 namespace fs = std::filesystem;
 
 static int g_fail = 0, g_total = 0;
+/// Print one PASS or FAIL line with the value and its limit, and count failures.
 static void check(bool ok, const std::string& name, double value = 0.0, double limit = 0.0) {
     ++g_total;
     if (!ok) ++g_fail;
@@ -53,7 +55,8 @@ static void check(bool ok, const std::string& name, double value = 0.0, double l
     std::fflush(stdout);
 }
 
-// Same construction as test_albedo_refresh.cpp.
+/// Icosphere of 20 4^levels facets on a sphere of the given radius, built as in
+/// test_albedo_refresh.cpp.
 static ptm::Mesh make_icosphere(int levels, double radius) {
     const double t = (1.0 + std::sqrt(5.0)) / 2.0;
     std::vector<std::array<double, 3>> v = {
@@ -93,11 +96,12 @@ static ptm::Mesh make_icosphere(int levels, double radius) {
     return m;
 }
 
-static const int kNt = 8;           // diurnal timesteps
+static const int kNt = 8;           // temperature frames per diurnal cycle
 static const int kCycles = 100;     // diurnal cycles per epoch
 
-// Synthetic thermal output: a warm equatorial belt (sublimating on these time
-// scales) over a cold body, with a diurnal swing.
+/// Synthetic thermal output, T = 150 - 70 |sin(lat)| + 8 cos(2 pi t/kNt + 0.37 f)
+/// [K] for frame t and facet f: 150 K at the equator and 80 K at the poles, so
+/// the warm belt sublimates on these time scales, with an 8 K diurnal swing.
 static void writeThermal(const fs::path& dir, const ptm::Mesh& mesh) {
     fs::create_directories(dir / "temperature");
     const size_t n = mesh.faces.size();
@@ -123,6 +127,8 @@ static void writeThermal(const fs::path& dir, const ptm::Mesh& mesh) {
     }
 }
 
+/// Read snapshot <name>/<name>_LLLL.bin (uint32 count, then float32 values).
+/// *ok is false if the file is missing or short.
 static std::vector<float> readField(const fs::path& out, const std::string& name, int label, bool* ok = nullptr) {
     std::ostringstream fn;
     fn << (out / name).string() << "/" << name << "_" << std::setfill('0') << std::setw(4) << label << ".bin";
@@ -137,6 +143,7 @@ static std::vector<float> readField(const fs::path& out, const std::string& name
     return v;
 }
 
+/// Whole file as a string.
 static std::string slurp(const fs::path& p) {
     std::ifstream in(p, std::ios::binary);
     std::ostringstream s;
@@ -144,6 +151,7 @@ static std::string slurp(const fs::path& p) {
     return s.str();
 }
 
+/// Sorted snapshot labels present for one field.
 static std::vector<int> labelsOf(const fs::path& out, const std::string& name) {
     std::vector<int> labels;
     if (!fs::exists(out / name)) return labels;
@@ -155,6 +163,7 @@ static std::vector<int> labelsOf(const fs::path& out, const std::string& name) {
     return labels;
 }
 
+/// Times in time_steps.txt [s], comment lines skipped.
 static std::vector<double> readTimeSteps(const fs::path& out) {
     std::ifstream in(out / "time_steps.txt");
     std::vector<double> t;
@@ -166,8 +175,13 @@ static std::vector<double> readTimeSteps(const fs::path& out) {
     return t;
 }
 
+/// Epochs to run, export interval in epochs (0 = final state only), albedo coupling.
 struct RunOpts { int epochs; int interval; bool coupling; };
 
+/// Multiscale run on the synthetic body into out, with the ice layer model at 5%
+/// non-ice and, if o.coupling, albedo coupling from a uniform thermal albedo of
+/// 0.6225, the albedo of 5% non-ice. Console output is discarded. Returns false
+/// if loading or the coupling setup fails.
 static bool run(const fs::path& out, const fs::path& thermal, const ptm::Mesh& mesh, const RunOpts& o) {
     fs::remove_all(out);
     auto integ = std::make_unique<exo::PTMExosphereIntegration>(out.string());
@@ -232,13 +246,13 @@ int main() {
               double(n_diff), 0.0);
     }
 
-    // The evolution must actually move the composition between labels, or (a)/(b)
-    // prove nothing.
+    // Liveness: (a) and (b) show nothing unless the composition changes between
+    // labels
     {
         const auto c0 = readField(L, "nonice_concentration", 0);
         const auto c25 = readField(L, "nonice_concentration", 25);
-        // Label 25 is written by the fixed engine only; fall back to the last
-        // snapshot present so liveness is measured either way.
+        // If label 25 is missing (reported by the label check above), the last
+        // snapshot present is used so the liveness check still runs
         const auto last = labels.empty() ? 0 : labels.back();
         const auto cl = c25.empty() ? readField(L, "nonice_concentration", last) : c25;
         double dmax = 0.0;
@@ -251,7 +265,8 @@ int main() {
         check(e0 < 1e-7, "(a) snapshot 0 is the initial state (5% non-ice everywhere)", e0, 1e-7);
     }
 
-    // (b) emission / exposed fraction(conc) is the same potential flux at every label.
+    // (b) emission / availability(conc) is the same potential flux at every label.
+    // A default IceLayerModel gives the linear availability 1 - c, as in the run.
     {
         exo::IceLayerModel model(n);
         exo::IceLayerState st(n);
@@ -259,8 +274,8 @@ int main() {
         std::vector<double> pot0;
         double worst = 0.0;
         size_t compared = 0;
-        // Over the snapshots actually written, so a missing file cannot stand in for
-        // a mixed-time one.
+        // Only snapshots that exist are compared. A missing or short one sets
+        // worst = 1 and fails the check.
         for (int lab : labels) {
             bool ok1 = true, ok2 = true;
             const auto c = readField(L, "nonice_concentration", lab, &ok1);

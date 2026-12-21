@@ -1,6 +1,12 @@
-/*
- * Test program for ballistic transport physics
- * Verifies the corrected implementation with analytical cases
+/**
+ * @file test_transport_physics.cpp
+ * @brief Printed checks of vapor pressure, hop kernel, matrix mass conservation and a short model run.
+ *
+ * Source of the program test_exosphere_physics, built only with BUILD_TESTS. It
+ * includes exosphere_physics.cpp directly, and CMake also links it against
+ * exosphere_core. The program prints values for inspection. A vapor pressure far outside its band
+ * and a column sum above 1 + 1e-6 print a message, but there is no pass
+ * criterion and the exit code is always 0.
  */
 
 #include <iostream>
@@ -13,6 +19,15 @@
 
 using namespace ptm::exosphere;
 
+/**
+ * @brief Vapor pressure of water ice at 50-200 K against order-of-magnitude bands.
+ *
+ * VaporPressure::calculateVaporPressure evaluates
+ * log10(P [Pa]) = -2663.5/T + 12.537 (Marti and Mauersberger, 1993, valid from
+ * 170 K to the triple point, so the temperatures below 170 K are an
+ * extrapolation). A value
+ * more than a factor of 100 outside its band prints a warning.
+ */
 void test_vapor_pressure() {
     std::cout << "\n=== Testing Vapor Pressure Calculation ===\n" << std::endl;
     
@@ -26,7 +41,9 @@ void test_vapor_pressure() {
     for (double T : test_temps) {
         double p = VaporPressure::calculateVaporPressure(T);
         
-        // Expected rough values for water ice
+        // Bands [Pa] by temperature range. They do not contain the law at 50,
+        // 70 and 100 K (1.8e-41, 3.1e-26 and 8.0e-15 Pa), so those three
+        // temperatures print the warning.
         double expected_min = 0.0, expected_max = 0.0;
         if (T < 100) {
             expected_min = 1e-20;
@@ -43,13 +60,22 @@ void test_vapor_pressure() {
                   << std::setw(20) << std::scientific << std::setprecision(3) << p
                   << "  [" << expected_min << ", " << expected_max << "]" << std::endl;
         
-        // Check if in reasonable range
+        // Warn outside [band minimum / 100, band maximum x 100]
         if (p < expected_min * 0.01 || p > expected_max * 100) {
             std::cerr << "WARNING: Vapor pressure out of expected range!" << std::endl;
         }
     }
 }
 
+/**
+ * @brief Hop-length density of the transport kernel at 100 K.
+ *
+ * transportProbabilityDensity returns p(d) = (g^2 d / (4 sigma^4)) K0(xi) [m^-1],
+ * xi = g d / (2 sigma^2), sigma^2 = k T / m, which integrates to 1 over hop
+ * length d because int_0^inf xi K0(xi) dxi = 1. It returns 0 beyond xi = 10,
+ * d > 702 km at 100 K. The printed cumulative is a right-endpoint sum over the
+ * six distances listed, about 0.56 at 1000 km, and is not the integral.
+ */
 void test_transport_probability() {
     std::cout << "\n=== Testing Transport Probability ===\n" << std::endl;
     
@@ -72,7 +98,7 @@ void test_transport_probability() {
         
         double p = transport.transportProbabilityDensity(d, T);
         
-        // Approximate integral (should use proper integration)
+        // Right-endpoint rectangle on the coarse distance grid
         double delta_d = d - prev_d;
         cumulative += p * delta_d;
         
@@ -84,10 +110,19 @@ void test_transport_probability() {
     }
 }
 
+/**
+ * @brief Column sums of buildTransportMatrix on eight sources at the octant centers.
+ *
+ * Column i of the matrix holds the shares of source i's emission deposited on
+ * each facet, normalized to 1 - escape fraction, so no column may exceed
+ * 1 + 1e-6. Run for a uniform 100 K, a subsolar field T = 70 + 60 mu [K] with
+ * mu = max(0, x/R), and T = 100 - 30 |sin(lat)| [K]. Also prints
+ * calculateEscapeFraction at the first source's temperature.
+ */
 void test_mass_conservation() {
     std::cout << "\n=== Testing Mass Conservation in Transport Matrix ===\n" << std::endl;
     
-    // Create a simple test mesh (octahedron)
+    // Octahedron vertices [m] (not used below, only the facet centers are)
     std::vector<std::array<double, 3>> vertices = {
         {1.5608e6, 0, 0},      // +x
         {-1.5608e6, 0, 0},     // -x
@@ -101,9 +136,8 @@ void test_mass_conservation() {
     std::vector<std::array<double, 3>> face_centers;
     std::vector<double> face_areas;
     
-    // Calculate face centers and areas for octahedron
     double R = constants::EUROPA_RADIUS;
-    double face_area = 4.0 * M_PI * R * R / 8.0;  // Approximate equal area division
+    double face_area = 4.0 * M_PI * R * R / 8.0;  // Spherical area of one octant [m^2]
     
     // 8 faces of regular octahedron
     face_centers.push_back({R/std::sqrt(3), R/std::sqrt(3), R/std::sqrt(3)});
@@ -115,7 +149,7 @@ void test_mass_conservation() {
     face_centers.push_back({-R/std::sqrt(3), -R/std::sqrt(3), R/std::sqrt(3)});
     face_centers.push_back({-R/std::sqrt(3), -R/std::sqrt(3), -R/std::sqrt(3)});
     
-    // Normalize face centers to sphere surface
+    // Project the facet centers onto the sphere
     for (auto& fc : face_centers) {
         double r = std::sqrt(fc[0]*fc[0] + fc[1]*fc[1] + fc[2]*fc[2]);
         fc[0] *= R/r;
@@ -124,7 +158,6 @@ void test_mass_conservation() {
         face_areas.push_back(face_area);
     }
     
-    // Test with different temperature distributions
     std::vector<std::string> test_cases = {
         "Uniform 100K",
         "Subsolar hot spot",
@@ -202,20 +235,26 @@ void test_mass_conservation() {
     }
 }
 
+/**
+ * @brief Five 1 h steps of ExosphereModel on 100 equal-area points.
+ *
+ * Day side T = 100 + 30 mu [K] with mu = x/R, night side 70 K. Each step prints
+ * the total emission, deposition and escape [kg s^-1] and the imbalance
+ * |emission - deposition - escape|.
+ */
 void test_exosphere_evolution() {
     std::cout << "\n=== Testing Exosphere Time Evolution ===\n" << std::endl;
     
-    // Create simple test mesh
     size_t n_faces = 100;
     std::vector<std::array<double, 3>> face_centers(n_faces);
     std::vector<double> face_areas(n_faces);
     
-    // Generate random points on sphere
+    // Deterministic points: cos(colatitude) uniform in (-1, 1) and longitude
+    // 2 pi i / n, a single-turn spiral from pole to pole
     double total_area = 4.0 * M_PI * constants::EUROPA_RADIUS * constants::EUROPA_RADIUS;
     double area_per_face = total_area / n_faces;
     
     for (size_t i = 0; i < n_faces; ++i) {
-        // Random spherical coordinates
         double theta = 2.0 * M_PI * i / n_faces;
         double phi = std::acos(1.0 - 2.0 * (i + 0.5) / n_faces);
         
@@ -226,7 +265,6 @@ void test_exosphere_evolution() {
         face_areas[i] = area_per_face;
     }
     
-    // Create model
     ExosphereModel model(n_faces);
     model.setMeshGeometry(face_centers, face_areas);
     

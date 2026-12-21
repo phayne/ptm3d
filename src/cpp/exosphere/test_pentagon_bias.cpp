@@ -1,12 +1,19 @@
-/*
- * Test program to analyze and fix pentagon vertex bias in transport matrix
+/**
+ * @file test_pentagon_bias.cpp
+ * @brief Diagnostic of pentagon-vertex bias in the smooth-kernel and shell transport matrices.
  *
- * Pentagon vertices in an icosahedral mesh have:
- * - 5 adjacent faces instead of 6
- * - Different local geometry affecting transport patterns
- * - Systematically different face areas in their vicinity
+ * On a subdivided icosphere the 12 vertices of the base icosahedron are shared
+ * by five facets instead of six, and the facets around them differ in shape and
+ * area. For both builds, under a subsolar temperature field of 50-140 K, facets
+ * touching such a vertex are compared with all others for area, row sum
+ * (deposition received per unit emission from every source), column sum
+ * (fraction of a source's emission that is deposited, 1 - escape fraction) and
+ * nonzeros per row. A bias summary is printed with the thresholds 1% and 5% on
+ * the row and column sum ratios. The program only reports, has no pass
+ * criterion, and exits 0 (1 if the mesh cannot be opened).
  *
- * This test analyzes the bias and implements a correction.
+ * Usage: test_pentagon_bias [mesh.ply], default PTM_TEST_EUROPA_MESH. The PLY
+ * must have the layout ptm_thermal_sim writes (see readPLYMesh).
  */
 
 #include <cstdlib>
@@ -24,7 +31,10 @@
 
 using namespace ptm::exosphere;
 
-// Simple PLY reader for binary little-endian format
+/// Read vertices and triangles from a binary little-endian PLY with x, y, z,
+/// nx, ny, nz as doubles and float latitude and longitude after each face's
+/// index list. The header is read for the counts only, so another layout is
+/// misread without an error. Returns false only if the file cannot be opened.
 bool readPLYMesh(const std::string& filename,
                  std::vector<std::array<double, 3>>& vertices,
                  std::vector<std::array<int, 3>>& faces) {
@@ -35,7 +45,7 @@ bool readPLYMesh(const std::string& filename,
         return false;
     }
 
-    // Parse header
+    // Header: element counts only
     std::string line;
     int num_vertices = 0;
     int num_faces = 0;
@@ -77,7 +87,7 @@ bool readPLYMesh(const std::string& filename,
     return true;
 }
 
-// Calculate face centers and areas
+/// Triangle centroids and flat triangle areas, in the mesh's length unit.
 void calculateFaceGeometry(const std::vector<std::array<double, 3>>& vertices,
                            const std::vector<std::array<int, 3>>& faces,
                            std::vector<std::array<double, 3>>& face_centers,
@@ -110,7 +120,8 @@ void calculateFaceGeometry(const std::vector<std::array<double, 3>>& vertices,
     }
 }
 
-// Identify pentagonal vertices and faces adjacent to them
+/// Mark facets with at least one vertex shared by exactly five facets, count
+/// such vertices per facet, and print the counts.
 void identifyPentagonalStructure(const std::vector<std::array<int, 3>>& faces,
                                   size_t num_vertices,
                                   std::set<int>& pentagon_vertices,
@@ -153,7 +164,7 @@ void identifyPentagonalStructure(const std::vector<std::array<int, 3>>& faces,
     std::cout << "  Total vertices: " << num_vertices << std::endl;
     std::cout << "  Pentagon vertices: " << pentagon_vertices.size() << std::endl;
 
-    // Count faces by pentagon proximity
+    // Facets by number of pentagon vertices
     int faces_0_pent = 0, faces_1_pent = 0, faces_2_pent = 0, faces_3_pent = 0;
     for (size_t i = 0; i < faces.size(); ++i) {
         if (face_pentagon_count[i] == 0) faces_0_pent++;
@@ -168,7 +179,9 @@ void identifyPentagonalStructure(const std::vector<std::array<int, 3>>& faces,
     std::cout << "  Faces with 3 pentagon vertices: " << faces_3_pent << std::endl;
 }
 
-// Analyze transport matrix for pentagon bias
+/// Print area, row sum, column sum and nonzeros per row of the transport
+/// matrix for pentagon facets and all others, with the relative differences.
+/// face_pentagon_count is not used.
 void analyzeTransportBias(const Eigen::SparseMatrix<double>& matrix,
                           const std::vector<bool>& is_pentagon_face,
                           const std::vector<int>& face_pentagon_count,
@@ -183,7 +196,8 @@ void analyzeTransportBias(const Eigen::SparseMatrix<double>& matrix,
     std::vector<int> nnz_pent, nnz_regular;
     std::vector<double> areas_pent, areas_regular;
 
-    // Compute row and column sums
+    // M[j,i] is the share of source i deposited on facet j, so row j sums what
+    // j receives and column i sums what i sends
     std::vector<double> row_sums(n, 0.0);
     std::vector<double> col_sums(n, 0.0);
     std::vector<int> nnz_per_row(n, 0);
@@ -211,7 +225,7 @@ void analyzeTransportBias(const Eigen::SparseMatrix<double>& matrix,
         }
     }
 
-    // Compute statistics
+    // Mean, standard deviation, minimum and maximum
     auto stats = [](const std::vector<double>& v) -> std::tuple<double, double, double, double> {
         if (v.empty()) return {0, 0, 0, 0};
         double sum = std::accumulate(v.begin(), v.end(), 0.0);
@@ -249,7 +263,7 @@ void analyzeTransportBias(const Eigen::SparseMatrix<double>& matrix,
     std::cout << "  Ratio (pent/reg): " << std::fixed << std::setprecision(4)
               << (area_p_mean / area_r_mean) << std::endl;
 
-    // Row sums (outgoing transport)
+    // Row sums (received per unit emission from every source)
     auto [row_p_mean, row_p_std, row_p_min, row_p_max] = stats(row_sums_pent);
     auto [row_r_mean, row_r_std, row_r_min, row_r_max] = stats(row_sums_regular);
     std::cout << "\nRow sums (outgoing transport):" << std::endl;
@@ -261,7 +275,8 @@ void analyzeTransportBias(const Eigen::SparseMatrix<double>& matrix,
               << ", range=[" << row_r_min << ", " << row_r_max << "]" << std::endl;
     std::cout << "  Ratio (pent/reg): " << (row_p_mean / row_r_mean) << std::endl;
 
-    // Column sums (incoming transport / mass conservation)
+    // Column sums (share of each source deposited, 1 - escape fraction by the
+    // column normalization)
     auto [col_p_mean, col_p_std, col_p_min, col_p_max] = stats(col_sums_pent);
     auto [col_r_mean, col_r_std, col_r_min, col_r_max] = stats(col_sums_regular);
     std::cout << "\nColumn sums (incoming transport):" << std::endl;
@@ -271,7 +286,7 @@ void analyzeTransportBias(const Eigen::SparseMatrix<double>& matrix,
               << ", std=" << col_r_std << std::endl;
     std::cout << "  Ratio (pent/reg): " << (col_p_mean / col_r_mean) << std::endl;
 
-    // Non-zeros per row (neighbor count)
+    // Nonzeros per row (number of sources reaching the facet)
     auto [nnz_p_mean, nnz_p_std, nnz_p_min, nnz_p_max] = stats_int(nnz_pent);
     auto [nnz_r_mean, nnz_r_std, nnz_r_min, nnz_r_max] = stats_int(nnz_regular);
     std::cout << "\nNon-zeros per row (neighbor count):" << std::endl;
@@ -283,7 +298,7 @@ void analyzeTransportBias(const Eigen::SparseMatrix<double>& matrix,
               << ", range=[" << nnz_r_min << ", " << nnz_r_max << "]" << std::endl;
     std::cout << "  Ratio (pent/reg): " << (nnz_p_mean / nnz_r_mean) << std::endl;
 
-    // Bias assessment
+    // Relative differences of the class means [%]
     double row_bias = std::abs(row_p_mean / row_r_mean - 1.0) * 100.0;
     double col_bias = std::abs(col_p_mean / col_r_mean - 1.0) * 100.0;
     double nnz_bias = std::abs(nnz_p_mean / nnz_r_mean - 1.0) * 100.0;
@@ -302,7 +317,8 @@ void analyzeTransportBias(const Eigen::SparseMatrix<double>& matrix,
     }
 }
 
-// Generate temperature distribution
+/// Subsolar temperature field T = 50 + 90 mu^(1/4) [K], with mu = max(0, x/R),
+/// the subsolar point on +x and R taken from the first facet center.
 void generateTemperatures(const std::vector<std::array<double, 3>>& face_centers,
                           std::vector<double>& temperatures) {
     size_t n = face_centers.size();
@@ -357,7 +373,7 @@ int main(int argc, char* argv[]) {
     std::vector<double> temperatures;
     generateTemperatures(face_centers, temperatures);
 
-    // Test smooth kernel
+    // Smooth-kernel build, Sinkhorn-corrected when its area bias range exceeds 2%
     std::cout << "\n--- Test: Smooth Kernel (xi=15) ---" << std::endl;
     {
         setenv("EXO_XI_CUTOFF", "15", 1);
@@ -367,7 +383,8 @@ int main(int argc, char* argv[]) {
         unsetenv("EXO_XI_CUTOFF");
     }
 
-    // Test shell-based kernel
+    // Shell build, with each angular shell's weights scaled by its continuous
+    // ring area over the facet area binned into it
     std::cout << "\n--- Test: Shell-based Kernel (xi=15) ---" << std::endl;
     {
         setenv("EXO_XI_CUTOFF", "15", 1);
