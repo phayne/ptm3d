@@ -1,596 +1,502 @@
+/**
+ * @file eq_seed.h
+ * @brief Initial temperature profile for spin-up, shared by all solver paths.
+ *
+ * Each column starts from the cycle-mean steady state of its own forcing:
+ * a surface temperature anchored to the facet's mean absorbed flux, and below
+ * it the conductive profile that carries the interior heat flow Qb. The
+ * diurnal wave is not included. It decays with the relaxation time of the top
+ * layers, about one period, so leaving it out costs about one cycle of
+ * spin-up, while the deep column needs far longer. In the default Physical
+ * mode every solver path (CPU scalar, CPU SIMD batch, GPU) seeds with
+ * eqSeedColumn(), so all paths start from the same state.
+ */
 #ifndef THERMAL_EQ_SEED_H
 #define THERMAL_EQ_SEED_H
-
-// ONE spin-up seed, used by every solver path.
-//
-// WHAT WENT WRONG. Before this file the engine shipped four different initial
-// conditions and a CPU-only pre-conditioner, and no test compared any two of
-// them. Measured on tutorial04_crater80N_radoff (1,402 permanently shadowed
-// faces, identical illumination on every arm, geothermal floor T_geo =
-// 24.043 K), the mean temperature of the dark population after the run was:
-//
-//     CPU scalar / streamed          69.150 K   Profile::init_T, one global
-//                                               T_avg = T_ss/sqrt(2): flux-blind
-//                                               AND latitude-blind
-//     CPU SIMD batch (the default)   66.246 K   per-face radiative balance
-//                                               -- correct -- then
-//                                               destroyed by the pre-conditioner
-//     GPU persistent (default)       71.028 K   10-step mean flux, then
-//                                               `if (T_eq < 40) T_eq = 100`
-//     GPU + PTM_EQ_PERFACE_FLUX=1    24.281 K   per-face mean flux + Qb
-//
-// 46.7 K of spread on a column whose physics fixes it at 24.043 K. Two of the
-// three shipped defaults sit 42-47 K above the floor; only the opt-in per-face
-// seed lands on it. That is the largest single divergence in the model, and it
-// lands on PSR / cold-trap / volatile-stability science.
-//
-// THE PHYSICS THIS FILE IMPLEMENTS. At the cycle mean the column is in steady
-// state, so the conducted flux is constant and equal to the basal flux Qb.
-// Then
-//
-//     dT/dz = Qb / k(T, z)        =>   T(z) = T_0 + Qb * integral_0^z dz'/k
-//
-// anchored at the surface by radiative balance against THAT FACE'S OWN mean
-// absorbed flux,
-//
-//     eps*sigma*T_0^4 = <F_abs> + Qb   =>   T_0 = ((<F_abs> + Qb)/(eps*sigma))^(1/4).
-//
-// The diurnal wave rides on top of this and has zero cycle mean, so the cycle
-// mean IS the profile above. Including Qb in the surface balance makes T_0
-// continuous as <F_abs> -> 0 and lands a never-lit face exactly on the
-// geothermal floor T_geo = (Qb/(eps*sigma))^(1/4) that the solver itself
-// enforces every step -- seed and floor agree instead of fighting.
-//
-// This is the same analytic profile the R1 study accepted as the deviation-form
-// reference T_ref (memory r1-deviation-form-arrest-gate-2026-08-10): T_0 =
-// (Qb/eps*sigma)^(1/4), T_{i+1} = T_i + Qb*dz_i/k_i. Generalizing T_0 to
-// include <F_abs> is the only change, so the seed and the deviation reference
-// are the same object and stay consistent by construction.
-//
-// WHAT IS DELIBERATELY NOT HERE: the damped diurnal wave
-// exp(-z/delta)*cos(omega t - z/delta). Its amplitude is set by the FIRST
-// HARMONIC of the per-face forcing, and it decays with the top-cell relaxation
-// time, which is ~ one diurnal period by construction -- so omitting it costs
-// at most ~1 cycle of spin-up, while the deep column (the actual bottleneck)
-// costs hundreds. Adding it would also require getting the phase right per
-// face. Measured attribution is in the session notes; if a future study shows
-// the surface term binds, add it here so every path gets it at once.
-//
-// THE KIRCHHOFF (FOURTH-MOMENT) DEPTH PROFILE -- now implemented, and gated on
-// the anchor above having run. For k(z,T) = k_c(z)*g(T) the cycle mean of the
-// conducted flux is constant, and because
-//     <k(T) dT/dz> = k_c * d<G(T)>/dz ,   G(T) = INT_0^T g(s) ds = T + R4*T^4,
-//     R4 = chi/(4*350^3),
-// the EXACT 1-D periodic steady state integrates the POTENTIAL G, not T:
-//     d<G(T)>/dz = Qb / k_c(z)      -- note k_c, NOT k(T).
-// Its surface constant is known in closed form, because the fourth moment IS
-// the energy-closure identity the anchor already computes:
-//     <G(T_0)> = <T_0> + R4*<T_0^4> = T_anchor + R4*T_w^4 .
-// Writing <T(z)^4> = <T(z)>^4 + W(z) for the fourth-moment excess,
-//     G(<T(z)>) = G(T_anchor) + R4*W(0) + Qb*INT dz/k_c - R4*W(z),
-//     W(0) = T_w^4 - T_anchor^4  (exact: both moments are known),
-// so the profile is integrated in G space and inverted per layer.
-//
-// WHY IT IS GATED ON THE ANCHOR. While the anchor was the warm bracket T_w the
-// whole term was IDENTICALLY ZERO, because T_w is DEFINED by
-// eps*sigma*T_w^4 = <F>+Qb = eps*sigma*<T_0^4>, so W(0) = T_w^4 - T_w^4 = 0.
-// Measured before the anchor landed: max 9.16e-4 K over the entire seed field
-// and bit-for-bit identical cycle counts 40/56/60. That is why this is gated on
-// eqSeedAnchorRan() rather than on chi -- every fallback to T_w must also fall
-// back to the plain profile, or the seed would apply a correction its own
-// anchor has already zeroed. The two exact reductions (chi == 0, and a
-// zero-swing face) are therefore held by CONTROL FLOW, not by arithmetic.
-// (kirchprofile_2026-08-12/e2_cycles.log, e5_universal.log.)
-//
-// W(z), AND WHY IT IS NOT exp(-2z/delta). W is dominated by the PEAKINESS of
-// T(t), which lives in the high harmonics, and harmonic n decays as
-// exp(-sqrt(n)*zeta) -- so the peak dies far faster than the fundamental. A
-// single-harmonic exp(-2*zeta) retains 2-3x too much wave near the surface and
-// was measured WORSE than doing nothing on the mid and grazing populations.
-// What ships is the variance propagated harmonic by harmonic on the anchor's
-// OWN spectrum, which costs one weighted sum per node and no extra transform:
-//     d(z) = SUM_n Q_n exp(-2 sqrt(n) zeta(z)) / SUM_n Q_n ,
-//     Q_n  = P_n / |h + Gamma_eff sqrt(n omega) e^(i pi/4)|^2 ,
-//     zeta(z) = INT dz'/delta(z'),  delta = sqrt(2k/(rho cp omega)) .
-// Measured against W(z)/W(0) from a converged 200-cycle reference, mean
-// absolute error 0.080 versus 0.164 for exp(-2 zeta) and 0.273 for dropping the
-// wave outright; worst-node injected error 0.65 K versus 1.39 K and 6.24 K.
-// No fitted constant: Q_n, Gamma_eff, rho and cp are the run's own.
-// (kirchprofile_2026-08-12/e6_wdecay.log, e7_decaymodel.log.)
-//
-// HAYNE ONLY. The potential G exists because k separates as k_c(z)*g(T).
-// Martinez2021 does not separate, so the correction is not applied there and
-// EqSeedResult::kirchhoff_profile reports false rather than silently skipping.
-//
-// WHAT IS NOT A SEED AT ALL. Both CPU paths used to integrate
-// NYEARSEQ*round(year/day) diurnal cycles (24 on the Moon) of ANALYTIC
-// CLEAR-SKY forcing -- no topography, no shadowing, no IR, no indirect, body
-// average albedo -- before the real forcing, and the GPU had no analog. An
-// initial condition is free: a correct solver forgets it. A FORCING is not. It
-// destroyed the correct per-face IC the same code path had just computed
-// (the physics review measured 24.043 K -> 64.375 K surface, +60 K at 1 m on a face that
-// never sees the Sun). It is OFF by default now, and reported when on.
-// See analyticSeedCycles() below.
 
 #include <cstddef>
 #include <string>
 #include <vector>
 
 #include "conductivity_model.h"
-#include "../constants/stefan_boltzmann.h"   // ptm::kStefanBoltzmann
+#include "../constants/stefan_boltzmann.h"
 
 namespace thermal {
 
-// ---------------------------------------------------------------------------
-// Which seed a run uses. ONE knob, so that "reproduce the old baseline" is one
-// word rather than a set of per-path environment variables that can disagree.
-// ---------------------------------------------------------------------------
+/// Seed used by a run (thermal.spinup_seed).
 enum class EqSeedMode {
-    Physical,  ///< shared eqSeedColumn(); analytic pre-conditioner OFF (default)
-    Legacy     ///< each path's pre-2026-08-11 seed; pre-conditioner ON as before
+    Physical,  ///< eqSeedColumn() on every path, analytic pre-conditioner off (default)
+    Legacy     ///< each path's earlier initial profile, analytic pre-conditioner on
 };
 
-/// Parse "physical" | "legacy". Returns false (leaving `out` untouched) on an
-/// unrecognized name so the caller fails loudly instead of silently picking a
-/// seed the user did not ask for.
+/// Parse "physical" or "legacy", or the aliases "default", "perface" and
+/// "historical". Case, '_', '-' and spaces are ignored, and an empty string
+/// gives Physical. Returns false and leaves out unchanged for any other name,
+/// so the caller can stop with an error.
 bool parseEqSeedMode(const std::string& s, EqSeedMode& out);
 
+/// Name of a seed mode: "physical" or "legacy".
 inline const char* eqSeedModeName(EqSeedMode m) {
     return (m == EqSeedMode::Legacy) ? "legacy" : "physical";
 }
 
-// ---------------------------------------------------------------------------
-// WHICH SURFACE ANCHOR the conductive profile hangs from.
-//
-// THE PROBLEM. Steady state pins the FOURTH moment exactly,
-// <eps*sigma*T^4> = <F> + Qb, so T_w = ((<F>+Qb)/(eps*sigma))^(1/4) is the
-// exact <T^4>^(1/4). But the conductive profile is anchored at the CYCLE MEAN
-// <T>, and by Jensen (<T^4>)^(1/4) >= <T> with equality only where T(t) is
-// flat. On the shipped lunar 80N crater that is +45.06 K mean / 83.15 K max
-// against a converged reference. Dark faces are flat, so T_w is already exact
-// there and must STAY exact.
-//
-// THE FIX (derived, no fitted constant). Replace the half-space under the
-// surface by a lumped substrate at T_d coupled through a real conductance G:
-//
-//     eps*sigma*T(t)^4 + G*T(t) = F(t) + Qb + G*T_d ,      T_d = <T(t)> .
-//
-// The samples decouple -- there is no time stepping and no history -- so this
-// is a scalar fixed point on T_d solved by Newton. Its two limits are exact
-// boundary conditions, not approximations:
-//     G -> 0    =>  T_d = < ((F+Qb)/(eps*sigma))^(1/4) >   (the cold bracket)
-//     G -> inf  =>  T_d = T_w                              (the warm bracket)
-// and a flat F makes the two coincide, so a zero-swing face is exact.
-//
-// G IS NOT FITTED. It is fixed by a describing-function variance match: choose
-// the single G whose lumped response reproduces the LINEARIZED total variance
-// of the true half-space response to THIS face's own forcing spectrum.
-//
-//     h    = 4*eps*sigma*T_d^3                          (radiative conductance)
-//     P_n  = one-sided power of F at bin n >= 1, from this face's own rFFT
-//     |T_n|_halfspace = |F_n| / |h + Gamma_eff*sqrt(n*omega)*e^(i*pi/4)|
-//     |T_n|_lumped    = |F_n| / (h + G)
-//     (h+G)^2 = SUM_n P_n / SUM_n [ P_n / (h^2 + sqrt2*h*A_n + A_n^2) ],
-//                                              A_n = Gamma_eff*sqrt(n*omega)
-//     G = max(0, sqrt(...) - h)
-//
-// with Gamma_eff = |Y(omega)|/sqrt(omega) the equivalent thermal inertia of the
-// LAYERED column, from the transmission-line admittance recursion below (it
-// degenerates to sqrt(k*rho*cp) on a homogeneous column). Gamma_eff and h both
-// depend on T_d, so the closure is iterated to a fixed point -- 4 passes.
-//
-// WHERE IT DOES NOT HOLD, it falls back to T_w and SAYS SO (EqSeedAnchorStatus):
-// two-timescale forcing (diurnal + annual -- one omega is the wrong object),
-// radiation exchange ON (F depends on the neighbors, so the anchor has to be
-// re-evaluated inside the Picard loop), latent heat, and faces with too few lit
-// samples to have a resolved forcing shape at all.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Surface temperature the conductive profile is anchored to (thermal.seed_anchor).
+ *
+ * In steady state the surface balance fixes the fourth moment,
+ * eps sigma <T^4> = <F> + Qb, so T_w = ((<F> + Qb)/(eps sigma))^(1/4) equals
+ * <T^4>^(1/4). The conductive profile needs the cycle mean <T>, and
+ * <T> <= <T^4>^(1/4) (Jensen's inequality), with equality only when T(t) is
+ * constant. T_w is therefore exact on dark facets and too warm on lit ones.
+ *
+ * The lumped anchor replaces the half-space below the surface by a substrate
+ * at T_d = <T(t)> coupled through a conductance G:
+ *
+ *     eps sigma T(t)^4 + G T(t) = F(t) + Qb + G T_d.
+ *
+ * Each sample is independent, so T_d is the root of a scalar equation
+ * (eqSeedLumpedAnchor()). G -> 0 gives the zero-inertia limit
+ * T_c = <((F + Qb)/(eps sigma))^(1/4)> and G -> infinity gives T_w. G is
+ * chosen so that the linearized temperature variance of the lumped model
+ * equals that of the layered half-space under this facet's forcing spectrum
+ * P_n (n >= 1):
+ *
+ *     (h + G)^2 = sum_n P_n / sum_n [P_n/(h^2 + sqrt(2) h A_n + A_n^2)],
+ *     A_n = Gamma_eff sqrt(n omega),  h = 4 eps sigma T_d^3,
+ *
+ * with omega = 2 pi/span_s, G = max(0, sqrt(...) - h) and Gamma_eff from
+ * eqSeedGammaEff() at omega. The
+ * denominator is |h + A_n e^(i pi/4)|^2, the half-space response at
+ * frequency n omega. h and Gamma_eff depend on T_d, so G and T_d are iterated
+ * together to a fixed point. Where the closure does not apply, the seed uses
+ * T_w and EqSeedAnchorStatus gives the reason.
+ */
 enum class EqSeedAnchor {
-    Lumped,  ///< derived lumped-substrate anchor T_d (default)
-    Warm     ///< T_w only -- the pre-2026-08-12 anchor, bit-for-bit
+    Lumped,  ///< lumped-substrate anchor T_d (default)
+    Warm     ///< T_w
 };
 
-/// Parse "lumped" | "warm". Returns false (leaving `out` untouched) on an
-/// unrecognized name so the caller fails loudly.
+/// Parse "lumped" or "warm", or the aliases "default" and "derived" (Lumped)
+/// and "warmbracket", "t4" and "legacy" (Warm). An empty string gives Lumped.
+/// Returns false and leaves out unchanged for any other name.
 bool parseEqSeedAnchor(const std::string& s, EqSeedAnchor& out);
 
+/// Name of an anchor: "lumped" or "warm".
 inline const char* eqSeedAnchorName(EqSeedAnchor a) {
     return (a == EqSeedAnchor::Warm) ? "warm" : "lumped";
 }
 
-/// What the anchor actually did for THIS face. Every value other than `Lumped`
-/// and `ZeroSwing` means the seed fell back to T_w, and the reason is reported
-/// rather than swallowed.
+/// Outcome of the anchor for one facet. The anchor was used when
+/// eqSeedAnchorRan() is true. For every other status the seed uses T_w.
 enum class EqSeedAnchorStatus {
     WarmRequested = 0,        ///< thermal.seed_anchor: warm
-    NoForcingSeries,          ///< caller supplied no series (e.g. point mode)
-    Lumped,                   ///< the derived anchor ran
-    ZeroSwing,                ///< F(t) exactly flat: T_d == T_w, T_w kept bitwise
-    LumpedInputLimited,       ///< the anchor ran, but on < 4 lit samples
-    LumpedTwoTimescale,       ///< the anchor ran, but the forcing is two-timescale
-    FallbackTwoTimescale,     ///< power below the diurnal fundamental
-    FallbackRadiationCoupled, ///< F depends on neighbors this iteration
-    FallbackLatentHeat,       ///< a phase change is in the surface budget
-    FallbackNonUniformSamples,///< the caller's samples are not evenly spaced
-    FallbackFewLitSamples,    ///< < min_lit_samples samples with F > 0
-    FallbackShortSpan,        ///< span < ~1 cycle, or span_s <= 0
-    FallbackBadProperties,    ///< cp <= 0, k <= 0, non-finite Gamma_eff
-    FallbackNotConverged      ///< Newton did not reach tolerance
+    NoForcingSeries,          ///< no forcing series given (e.g. point mode)
+    Lumped,                   ///< the lumped anchor was used
+    ZeroSwing,                ///< F(t) constant, or no variance resolved: T_d = T_w, T_w kept
+    LumpedInputLimited,       ///< anchor used, on fewer than input_limited_lit_samples lit samples
+    LumpedTwoTimescale,       ///< anchor used, but much of the forcing variance is below the diurnal frequency
+    FallbackTwoTimescale,     ///< as above, with refuse_two_timescale set
+    FallbackRadiationCoupled, ///< F depends on neighbor temperatures
+    FallbackLatentHeat,       ///< a phase change is in the surface balance
+    FallbackNonUniformSamples,///< samples are not evenly spaced
+    FallbackFewLitSamples,    ///< fewer than min_lit_samples samples with F > 0
+    FallbackShortSpan,        ///< span_s <= 0, or span_s < 0.9 cycle_s
+    FallbackBadProperties,    ///< a non-finite flux sample, or no valid Gamma_eff (cp <= 0, k <= 0)
+    FallbackNotConverged      ///< the iteration did not converge, or T_d left [T_c, T_w]
 };
 
+/// Text name of an anchor status, as written in the seed dump.
 const char* eqSeedAnchorStatusName(EqSeedAnchorStatus s);
 
-/// True when the status means "the derived anchor was used".
+/// True when the lumped anchor was used.
 inline bool eqSeedAnchorRan(EqSeedAnchorStatus s) {
     return s == EqSeedAnchorStatus::Lumped ||
            s == EqSeedAnchorStatus::LumpedInputLimited ||
            s == EqSeedAnchorStatus::LumpedTwoTimescale;
 }
 
-// ---------------------------------------------------------------------------
-// The per-face forcing series the anchor needs. Optional: without it the seed
-// behaves exactly as it did before this file grew an anchor.
-//
-// QUADRATURE DISCLOSURE. `n_samples` is the ONLY information the anchor has
-// about F(t). Production equilibration samples at 48/cycle, and on a
-// shadow-edge face that carries several kelvin of IRREDUCIBLE input error --
-// the anchor cannot know about a shadow entry that falls between two samples.
-// EqSeedResult::n_samples is therefore reported, and the run banner must state
-// it: an accuracy claim without its quadrature is meaningless on those faces.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Forcing series of one facet, for the lumped anchor.
+ *
+ * Optional. Without it the anchor is T_w. The samples are all the anchor knows
+ * of F(t), so a shadow edge that falls between two samples is not resolved.
+ * EqSeedResult::n_samples reports the sample count for that reason.
+ */
 struct EqSeedForcing {
-    /// Absorbed flux samples [W/m^2], uniformly spaced in time, sample i at
-    /// flux[i*stride]. The SAME composition the solver's own forcing uses.
+    /// Absorbed flux samples [W m^-2], evenly spaced in time, sample i at
+    /// flux[i*stride]. Must be composed as the solver's own forcing.
     const double* flux   = nullptr;
     std::size_t   stride = 1;
     int           n_samples = 0;
-    /// Total duration the samples cover [s] = n_samples * dt. The rFFT treats
-    /// the series as periodic with this period, so bin n is the physical
-    /// angular frequency n*2*pi/span_s.
+    /// Duration covered by the samples, n_samples dt [s]. The spectrum treats
+    /// the series as periodic with this period, so bin n is the angular
+    /// frequency 2 pi n/span_s.
     double        span_s  = 0.0;
-    /// The body's diurnal period [s]. Used ONLY to detect the two-timescale
-    /// regime and a sub-cycle span; 0 disables both of those gates.
+    /// Diurnal period [s]. Used only to detect two-timescale forcing and a
+    /// span shorter than a cycle. 0 disables both tests.
     double        cycle_s = 0.0;
 
-    /// cp(T) = cp0 + sum_j cp_coeff[j] * T^(j+1)  -- planet.cp0 / planet.cpCoeff.
-    /// Needed because Gamma_eff = sqrt(k*rho*cp) in the homogeneous limit; the
-    /// seed's conductive profile never needed cp, the admittance does.
+    /// Heat capacity cp(T) = cp0 + sum_j cp_coeff[j] T^(j+1) [J kg^-1 K^-1]
+    /// (Hayne et al., 2017, Eq. A6), from Planet::cp0 and Planet::cpCoeff.
+    /// Needed for Gamma_eff.
     double        cp0        = 0.0;
     const double* cp_coeff   = nullptr;
     int           n_cp_coeff = 0;
 
-    /// Set by the caller when the regime invalidates the closure.
+    /// Set by the caller when the closure does not apply.
     bool radiation_coupled = false;  ///< F depends on neighbor temperatures
-    bool latent_heat       = false;  ///< a phase change is in the surface budget
-    /// The rFFT assumes evenly spaced samples. A caller whose time base is not
-    /// uniform (an event-driven or resampled series) must say so; the anchor
-    /// then stands down instead of computing a spectrum of the wrong signal.
+    bool latent_heat       = false;  ///< a phase change is in the surface balance
+    /// The spectrum assumes evenly spaced samples. A caller with an uneven time
+    /// base sets this, and the anchor is not used.
     bool nonuniform_samples = false;
 
-    /// Fraction of the forcing variance allowed to sit BELOW the diurnal
-    /// fundamental before the face is declared two-timescale. Reported either
-    /// way (EqSeedResult::subdiurnal_variance_fraction) so the choice is
-    /// auditable rather than invisible.
+    /// Largest fraction of the forcing variance below the diurnal frequency
+    /// before the facet is classed two-timescale. The fraction is reported in
+    /// EqSeedResult::subdiurnal_variance_fraction.
     double max_subdiurnal_variance_fraction = 0.05;
-    /// What to DO about it. See the measurement note on
-    /// thermal.seed_anchor_refuse_two_timescale in config_parser.h.
+    /// Use T_w for a two-timescale facet (thermal.seed_anchor_refuse_two_timescale).
+    /// Off by default, because T_w is usually further from the cycle mean than
+    /// the lumped anchor even then.
     bool   refuse_two_timescale = false;
-    /// Fewest samples with F > 0 before a face is REFUSED the anchor outright.
-    /// DEFAULT 0 = never refuse, because refusing means substituting T_w, and
-    /// T_w is +28 K on exactly this population: measured on the 24 grazing
-    /// faces of the 80N crater that carry 1-3 lit samples, refusing moves the
-    /// grazing p95 from 3.6 K to 26.9 K. The condition is real -- with 1-3 lit
-    /// samples the forcing shape is quadrature noise and the anchor's accuracy
-    /// claim does not hold -- so it is DISCLOSED (status LumpedInputLimited)
-    /// rather than acted on. Set to 4 to restore the refusal.
+    /// Fewest samples with F > 0 for the anchor to be used. 0 (the default)
+    /// sets no minimum. With 1-3 lit samples the forcing shape is not resolved,
+    /// but T_w is much warmer than the cycle mean on such grazing facets, so
+    /// they are reported as LumpedInputLimited and the anchor is still used.
     int    min_lit_samples = 0;
-    /// Lit-sample count below which the face is flagged input-limited. Report
-    /// only; the anchor still runs.
+    /// Lit-sample count below which the facet is reported as
+    /// LumpedInputLimited. The anchor is still used.
     int    input_limited_lit_samples = 4;
 };
 
-// ---------------------------------------------------------------------------
-// The seed itself.
-// ---------------------------------------------------------------------------
+/// Inputs of eqSeedColumn() for one facet.
 struct EqSeedInput {
-    /// Time mean of THIS face's absorbed flux over the available forcing span
-    /// [W/m^2]. Whatever the caller's own absorbed-flux composition produces --
-    /// including the two-pass mean indirect flux, which is what makes a face
-    /// warmed only by its neighbors seed above the floor.
+    /// Time mean of the facet's absorbed flux over the forcing span [W m^-2],
+    /// composed as the caller's solver composes it. Including the mean indirect
+    /// flux lets a facet warmed only by its neighbors seed above the floor.
     double mean_absorbed_flux = 0.0;
-    double Qb                 = 0.0;    ///< THIS face's basal flux [W/m^2]
+    double Qb                 = 0.0;    ///< interior heat flow of the facet [W m^-2]
     double emissivity         = 0.95;
-    /// The seed MUST use the same sigma as the surface BC on its own path, or
-    /// it anchors the column somewhere the BC will not hold it. Since
-    /// fix/surface-bc-unification there is exactly one value engine-wide, so
-    /// this default and every caller's explicit value are the same number.
+    /// Stefan-Boltzmann constant [W m^-2 K^-4]. Must equal the value in the
+    /// surface boundary condition, or the seed is anchored where the
+    /// boundary condition will not hold it.
     double sigma              = ptm::kStefanBoltzmann;
 
-    const double* z   = nullptr;        ///< depth grid [m], n nodes, z[0] == 0
-    const double* kc  = nullptr;        ///< conductive k_c(z) [W/m/K], n nodes
-    const double* rho = nullptr;        ///< bulk density [kg/m^3]; Martinez only
+    const double* z   = nullptr;        ///< node depths [m], n values, z[0] = 0
+    const double* kc  = nullptr;        ///< contact conductivity k_c(z) [W m^-1 K^-1], n values
+    const double* rho = nullptr;        ///< bulk density [kg m^-3], n values. Used by the
+                                        ///< Martinez law, Gamma_eff and the depth profile.
     int           n   = 0;
 
-    double            R350 = 0.0;       ///< chi/350^3; 0 disables the T^3 term
+    double            R350 = 0.0;       ///< chi/350^3 [K^-3] (Hayne et al., 2017, Eq. A4), 0 for no T^3 term
     ConductivityModel cond = ConductivityModel::Hayne2017;
 
-    /// REPORT-ONLY diagnostic: the caller's zero-thermal-inertia estimate of
-    /// the cycle-mean surface temperature,
-    ///     <T>_0 = mean_t ( (F(t) + Qb) / (eps*sigma) )^0.25 ,
-    /// over the SAME span as mean_absorbed_flux. It changes no solver state;
-    /// it is dumped alongside the seed so the anchor question can be settled
-    /// with numbers.
-    ///
-    /// WHY IT IS HERE. The conductive part of the seed describes the CYCLE
-    /// MEAN, and at steady state the exact statement the energy balance makes
-    /// is about the FOURTH moment: <eps*sigma*T^4> = <F> + Qb. By Jensen,
-    ///     <T>  <=  (<T^4>)^0.25 = T_0 ,
-    /// with equality only when T(t) is flat. Measured on the shipped lunar
-    /// 80N crater against a 384-lunation reference, T_0 minus the converged
-    /// cycle mean is +0.000 K (median) on the permanently shadowed population
-    /// -- where T(t) IS flat, and where the seed is consequently exact -- but
-    /// +36 K on lit faces (mean diurnal swing 105 K) and +69 K on grazing
-    /// faces (swing 156 K). The two limits bracket the truth:
-    ///     mean_inst_radeq_T  <=  <T>  <=  T_0
-    /// (zero thermal inertia and infinite thermal inertia respectively).
-    /// 0 = not supplied.
+    /// Zero-thermal-inertia estimate of the cycle-mean surface temperature
+    /// [K], mean_t(((F(t) + Qb)/(eps sigma))^(1/4)) over the same span as
+    /// mean_absorbed_flux, supplied by the caller. Only written to the seed
+    /// dump. T_w is the infinite-inertia limit. 0 if not supplied.
     double mean_inst_radeq_T = 0.0;
 
-    /// Which anchor to use. Only consulted when `forcing` is supplied.
+    /// Anchor to use. Read only when forcing is given.
     EqSeedAnchor anchor = EqSeedAnchor::Lumped;
-    /// THIS face's forcing series. Null => the anchor is T_w, as before.
+    /// Forcing series of the facet. Null gives the anchor T_w.
     const EqSeedForcing* forcing = nullptr;
 };
 
+/// Summary and diagnostics of one seed. The solver uses only the profile.
 struct EqSeedResult {
-    double T_surface = 0.0;   ///< T(z=0)
-    double T_deep    = 0.0;   ///< T(z=z_max)
-    bool   clamped_low  = false;   ///< hit the ABSOLUTE_ZERO_K guard
-    // `above_500K` was here. It flagged a seed above the CPU scalar path's
-    // MAX_PHYSICAL_TEMP_K, so that the run could warn that the clamp would
-    // truncate it. That clamp was removed 2026-08-26 (thermal_model.h), so
-    // the flag now has nothing to report and its four warning sites would
-    // have gone on naming a ceiling that no longer exists. There is no
-    // replacement: a radiative-equilibrium seed is physical by construction
-    // at any temperature, and no path bounds it.
+    double T_surface = 0.0;   ///< T(z = 0) [K]
+    double T_deep    = 0.0;   ///< T(z = z_max) [K]
+    bool   clamped_low  = false;   ///< surface raised to ABSOLUTE_ZERO_K
 
-    // --- anchor diagnostics (all report-only; the solver reads T_surface) ---
+    // Anchor diagnostics
     EqSeedAnchorStatus anchor_status = EqSeedAnchorStatus::NoForcingSeries;
-    /// The anchor BEFORE the ABSOLUTE_ZERO_K guard that T_surface carries.
-    /// Reported separately so a study can score the anchor itself rather than
-    /// the seed's floor -- they differ only where the physics is below 2.7 K.
+    /// Anchor temperature [K] before the ABSOLUTE_ZERO_K bound applied to
+    /// T_surface. The two differ only below 2.7 K.
     double T_anchor = 0.0;
-    double T_warm = 0.0;      ///< ((<F>+Qb)/(eps*sigma))^0.25   -- infinite-inertia
-    double T_cold = 0.0;      ///< <((F+Qb)/(eps*sigma))^0.25>   -- zero-inertia
-    double G      = 0.0;      ///< the matched lumped conductance [W/m^2/K]
-    double gamma_eff = 0.0;   ///< |Y(omega)|/sqrt(omega)        [J/m^2/K/s^0.5]
-    double subdiurnal_variance_fraction = 0.0;
-    int    n_samples     = 0; ///< QUADRATURE DISCLOSURE -- report this
-    /// The span and cycle the anchor ACTUALLY used, carried out of the result
-    /// rather than recomputed by the caller. A caller-side recomputation is
-    /// not the same object: on the CPU scalar path the outer `times` vector is
-    /// not the per-face matched one each Model receives, and the census
-    /// printed a quadrature 0.42 % off the one the anchor had been given.
+    double T_warm = 0.0;      ///< T_w = ((<F> + Qb)/(eps sigma))^(1/4), infinite-inertia limit [K]
+    double T_cold = 0.0;      ///< T_c = <((F + Qb)/(eps sigma))^(1/4)>, zero-inertia limit [K]
+    double G      = 0.0;      ///< matched substrate conductance [W m^-2 K^-1]
+    double gamma_eff = 0.0;   ///< Gamma_eff = |Y(omega)|/sqrt(omega) [J m^-2 K^-1 s^-1/2]
+    double subdiurnal_variance_fraction = 0.0;  ///< forcing variance below the diurnal frequency, fraction
+    int    n_samples     = 0; ///< forcing samples the anchor used
+    /// Span and cycle the anchor used [s]. Callers should report these rather
+    /// than recompute them. On the CPU scalar path the caller's time vector
+    /// is not the per-facet series the anchor received.
     double span_s        = 0.0;
     double cycle_s       = 0.0;
     int    n_lit_samples = 0;
-    int    anchor_iterations = 0;
+    int    anchor_iterations = 0;  ///< (G, T_d) fixed-point passes
 
-    /// True when the depth profile was integrated in G space with the
-    /// fourth-moment term (see the Kirchhoff note at the top of this file).
-    /// False means the plain dT/dz = Qb/k(T) profile ran, which is the exact
-    /// same object whenever the anchor is T_w. Report-only, but report it: a
-    /// run that expected the correction and silently got the plain profile
-    /// (Martinez conductivity, or any anchor fallback) is a run whose seed
-    /// accuracy claim does not hold.
+    /// True when the depth profile was integrated in Kirchhoff form with the
+    /// fourth-moment term (see eqSeedColumn()). False when the conductive
+    /// profile dT/dz = Qb/k(T) was used: with the T_w anchor, with the
+    /// Martinez conductivity law, or with chi = 0.
     bool   kirchhoff_profile = false;
-    /// R4*W(0), the G-space size of the correction at the surface [K]. 0 when
-    /// the correction did not run. This is the number that was identically zero
-    /// under the warm-bracket anchor.
+    /// R4 W(0), the correction at the surface in Kirchhoff form [K]. 0 when
+    /// the correction was not applied.
     double kirchhoff_surface_offset = 0.0;
 };
 
-/// Fill T_out[0..n-1] with the cycle-mean conductive steady profile described
-/// above. T_out may be null (then only the summary is returned).
-///
-/// Degenerate inputs are handled explicitly, never silently:
-///   * non-finite or negative <F_abs> / Qb are treated as 0 and FLAGGED via the
-///     return value so the caller can count and report them;
-///   * Qb <= 0 gives an isothermal column at T_0 WHEN chi == 0 or the face does
-///     not swing, which is the correct steady state for an insulated base (and
-///     matches the Dirichlet/Neumann split the bottom BC already makes at
-///     Qb == 0). With chi > 0 and a swinging face it is NOT isothermal: the
-///     Kirchhoff invariant holds <G(T)> constant, so as the diurnal wave dies
-///     the cycle mean RISES to compensate the falling fourth moment. That
-///     rectification is real and is applied;
-///   * a non-positive k at any node stops the integration there and holds the
-///     profile constant below, rather than producing an infinite gradient.
+/**
+ * @brief Cycle-mean steady temperature profile of one column, for the spin-up seed.
+ *
+ * The surface temperature is the anchor: T_w = ((<F> + Qb)/(eps sigma))^(1/4),
+ * or the lumped anchor T_d when the forcing series is given (EqSeedAnchor).
+ * With Qb in the balance, a facet that is never lit seeds at the geothermal
+ * floor T_geo = (Qb/(eps sigma))^(1/4) that the solver applies.
+ *
+ * Below the surface the cycle-mean conducted flux equals Qb. With the T_w
+ * anchor, or for the Martinez conductivity law, the profile is integrated as
+ * dT/dz = Qb/k(T, z), with k at the shallower node of each layer as in the
+ * solver's stencil.
+ *
+ * When the lumped anchor was used and k = k_c(z) (1 + R350 T^3) (Hayne et al.,
+ * 2017, Eq. A4), the profile is integrated in Kirchhoff form instead. With
+ * G(T) = T + R4 T^4 and R4 = R350/4, the cycle-mean flux is k_c d<G>/dz, so
+ * <G> grows linearly in integral dz/k_c. Writing W(z) = <T^4> - <T>^4,
+ *
+ *     G(<T(z)>) = G(T_d) + R4 W(0) + Qb integral_0^z dz'/k_c - R4 W(z),
+ *     W(0) = T_w^4 - T_d^4,  W(z) = W(0) d(z),
+ *     d(z) = sum_n Q_n exp(-2 sqrt(n) zeta(z)) / sum_n Q_n,
+ *     Q_n = P_n / |h + Gamma_eff sqrt(n omega) e^(i pi/4)|^2,
+ *     zeta(z) = integral_0^z dz'/delta,  delta = sqrt(2 k/(rho cp omega)),
+ *
+ * and each node is inverted with eqSeedKirchhoffGInv(). Bin n of the forcing
+ * has skin depth delta/sqrt(n), so its variance decays as exp(-2 sqrt(n) zeta).
+ * With the T_w anchor W(0) = 0, so the plain profile is the same result. With
+ * Qb = 0 and chi > 0 the column is not isothermal: <G> is constant, so <T>
+ * rises with depth as the wave decays.
+ *
+ * Negative and NaN values of <F> and Qb are taken as 0. A value of +infinity
+ * is not caught. A layer with non-positive k or thickness adds no temperature
+ * step. In the Kirchhoff form the profile is held constant from that node down.
+ *
+ * @param in     Facet forcing, column and anchor settings
+ * @param T_out  Profile [K], in.n values (output). May be null for the summary only.
+ * @return Surface and bottom temperatures and anchor diagnostics.
+ */
 EqSeedResult eqSeedColumn(const EqSeedInput& in, double* T_out);
 
-// ---------------------------------------------------------------------------
-// Anchor internals, exposed because the two limits are UNIT TESTS, not
-// statistics: they are boundary conditions, so they hold or the code is wrong.
-// ---------------------------------------------------------------------------
+// The functions below are used by eqSeedColumn() and exposed for unit tests of
+// their limits.
 
-/// Solve   eps*sigma*T(t)^4 + G*T(t) = F(t) + Qb + G*T_d ,  T_d = <T(t)>
-/// for the scalar T_d, with G GIVEN. Newton on T_d; the per-sample quartic is
-/// solved for the DEVIATION u = T - T_d so the G -> inf limit stays
-/// well-conditioned (both <u> and d<u>/dT_d vanish at the same rate).
-///
-///   G = 0    -> <((F+Qb)/(eps*sigma))^0.25>  exactly (one Newton step)
-///   G -> inf -> ((<F>+Qb)/(eps*sigma))^0.25  exactly
-///
-/// Returns < 0 on a malformed input (n <= 0, eps*sigma <= 0, non-finite F).
-/// `iters_out` (optional) receives the outer Newton count; a negative count
-/// means the tolerance was not reached.
+/**
+ * @brief Lumped-substrate anchor T_d [K] for a given conductance G.
+ *
+ * Solves eps sigma T_i^4 + G T_i = F_i + Qb + G T_d for every sample, with
+ * T_d = <T_i>, by Newton iteration on T_d. Each sample quartic is solved for
+ * the deviation u_i = T_i - T_d, so the limit G -> infinity stays well
+ * conditioned. G = 0 gives T_c = <((F + Qb)/(eps sigma))^(1/4)> and
+ * G -> infinity gives T_w = ((<F> + Qb)/(eps sigma))^(1/4).
+ *
+ * @param F           Absorbed flux samples [W m^-2], sample i at F[i*stride].
+ *                    Negative and NaN values are taken as 0.
+ * @param stride      Sample stride
+ * @param n           Number of samples, > 0
+ * @param Qb          Interior heat flow [W m^-2], negative taken as 0
+ * @param eps         Infrared emissivity
+ * @param sigma       Stefan-Boltzmann constant [W m^-2 K^-4]
+ * @param G           Substrate conductance [W m^-2 K^-1], negative taken as 0
+ * @param T_warm_out  If not null, receives T_w [K]
+ * @param T_cold_out  If not null, receives T_c [K]
+ * @param iters_out   If not null, receives the Newton iteration count, or -1
+ *                    if the tolerance was not reached
+ * @return T_d [K], or a value < 0 if F is null, n <= 0, eps sigma <= 0, or
+ *         T_w or T_d is not finite.
+ */
 double eqSeedLumpedAnchor(const double* F, std::size_t stride, int n,
                           double Qb, double eps, double sigma, double G,
                           double* T_warm_out, double* T_cold_out,
                           int* iters_out);
 
-/// The Kirchhoff potential G(T) = INT_0^T g(s) ds = T + R4*T^4 for the Hayne
-/// conductivity g(T) = 1 + 4*R4*T^3, and its inverse. EXACT IDENTITY at R4 == 0
-/// in both directions -- that is the chi == 0 reduction, and it is a returned
-/// value rather than a converged one so it holds to the last bit.
+/// Kirchhoff transform G(T) = integral_0^T g(s) ds = T + R4 T^4 [K] for
+/// k = k_c g(T) with g(T) = 1 + 4 R4 T^3 (Hayne et al., 2017, Eq. A4, with
+/// R4 = R350/4). Returns T unchanged when R4 <= 0.
 inline double eqSeedKirchhoffG(double T, double R4) {
     if (!(R4 > 0.0)) return T;
     return T + R4 * (T * T) * (T * T);
 }
 
-/// Solve T + R4*T^4 = G for T. G is convex and increasing in T, so Newton from
-/// T = G (where the residual is >= 0) converges monotonically down to the root
-/// with no bracketing. Returns G unchanged when R4 == 0.
+/// Inverse of eqSeedKirchhoffG(): the T [K] with T + R4 T^4 = G. The left side
+/// is increasing and convex in T and exceeds G at T = G, so Newton iteration
+/// from T = G decreases monotonically to the root. Returns G unchanged when
+/// R4 <= 0 or G <= 0.
 double eqSeedKirchhoffGInv(double G, double R4);
 
-/// One-sided power spectrum P[0..n/2] of the real series x, normalized so that
-/// sum_{k>=1} P[k] is the sample variance of x (P[0] is zeroed by the caller's
-/// convention here: the DC bin carries no information the anchor can use).
-/// Arbitrary n: radix-2 when n is a power of two, Bluestein otherwise.
+/// One-sided power spectrum P[0..n/2] of the real series x[i*stride],
+/// normalized so that sum_{k>=1} P[k] is the variance of x (divided by n).
+/// P[0] is set to 0. Any n: radix-2 FFT when n is a power of two, Bluestein's
+/// algorithm otherwise.
 void eqSeedOneSidedPower(const double* x, std::size_t stride, int n,
                          std::vector<double>& P_out);
 
-/// Equivalent thermal inertia Gamma_eff = |Y(omega)|/sqrt(omega) of the LAYERED
-/// column (z, kc, rho, n from `in`), linearized about T_ref, from the standard
-/// transmission-line recursion
-///     Y_j = Yl_j * (Y_{j+1} + Yl_j*tanh(g_j d_j)) / (Yl_j + Y_{j+1}*tanh(g_j d_j))
-/// with Yl_j = k_j*g_j, g_j = sqrt(i*omega*rho_j*cp/k_j), terminated at the
-/// bottom with the local semi-infinite value. Reduces to sqrt(k*rho*cp) on a
-/// homogeneous column. Returns < 0 if cp <= 0 or every k <= 0.
+/**
+ * @brief Equivalent thermal inertia Gamma_eff = |Y(omega)|/sqrt(omega) of the layered column.
+ *
+ * Y is the surface admittance from the transmission-line recursion, upward from
+ * the deepest layer, which is taken as semi-infinite:
+ *
+ *     Y_j = Yl_j (Y_{j+1} + Yl_j tanh(g_j d_j)) / (Yl_j + Y_{j+1} tanh(g_j d_j)),
+ *     Yl_j = k_j g_j,  g_j = sqrt(i omega rho_j cp/k_j),
+ *
+ * with d_j the layer thickness and k_j, rho_j the means of the two bounding
+ * nodes. Every layer is at temperature T_ref. For a uniform column
+ * Gamma_eff = sqrt(k rho cp).
+ *
+ * @param in      Column (z, kc, rho, n, R350, cond)
+ * @param fc      Supplies cp(T)
+ * @param omega   Angular frequency [rad s^-1], > 0
+ * @param T_ref   Temperature for k and cp [K]
+ * @return Gamma_eff [J m^-2 K^-1 s^-1/2], or a value < 0 if n < 2, z is null,
+ *         omega <= 0, cp(T_ref) <= 0, or no layer has k > 0, rho > 0 and
+ *         positive thickness.
+ */
 double eqSeedGammaEff(const EqSeedInput& in, const EqSeedForcing& fc,
                       double omega, double T_ref);
 
-// ---------------------------------------------------------------------------
-// nyearseq * round(year / solar_day), floored at one whole diurnal cycle.
-// Moon 24, Europa 2, Mercury 2, an asteroid ~10^4.
-//
-// THE FLOOR IS NOT COSMETIC. round(year/day) is 0 for any body whose solar day
-// exceeds twice its year, and Mercury is exactly that body once its day is the
-// true 175.938-day SOLAR day rather than the 58.646-day sidereal rotation
-// (2 Mercury years = 1 Mercury solar day, so year/day = 0.5). Without the
-// floor, fixing the Mercury solar day would have silently turned the legacy
-// analytic pre-conditioner OFF for Mercury -- a spin-up of zero cycles
-// reported as a spin-up. Inert for every other body and every shipped config:
-// Moon, Europa and every generic body already return >= 1.
-//
-// Shared so that ptm_thermal_sim's cpuAnalyticSeedCycles (which sizes the SIMD
-// equilibrator and the pre-flight banner) and analyticSeedCycles below cannot
-// drift apart.
+/**
+ * @brief Length of the legacy analytic pre-conditioner, nyearseq round(year/day), in diurnal cycles.
+ *
+ * With nyearseq = 2 this is 24 on the Moon, 2 on Europa and 2 on Mercury
+ * (year/day = 0.5, which rounds to 1). The result is at least one cycle: when
+ * the solar day is more than twice the year, round(year/day) is 0, and the
+ * function returns 1 with a message instead. The driver's
+ * cpuAnalyticSeedCycles() calls this function, so the two cannot differ.
+ *
+ * @param planet_day_s   Solar day [s]
+ * @param planet_year_s  Orbital period [s]
+ * @param nyearseq       Multiplier, > 0
+ * @return Cycles, or 0 if planet_day_s <= 0 or nyearseq <= 0.
+ */
 double analyticSeedCyclesFromPeriods(double planet_day_s, double planet_year_s,
                                      int nyearseq);
 
-// ---------------------------------------------------------------------------
-// Length of the CPU analytic clear-sky pre-conditioner, in diurnal cycles.
-//
-//   mode == Physical  -> 0 unless explicitly requested
-//   mode == Legacy    -> analyticSeedCyclesFromPeriods()   (Moon 24, Europa 2)
-//
-// `explicit_cycles` is the resolved thermal.analytic_seed_cycles: < 0 means
-// "unset, follow the mode", >= 0 means "use exactly this many". A caller that
-// gets a non-zero answer MUST print it (see the banner in ptm_thermal_sim).
-// ---------------------------------------------------------------------------
+/**
+ * @brief Length of the CPU analytic pre-conditioner, in diurnal cycles.
+ *
+ * The pre-conditioner integrates clear-sky analytic forcing (no topography,
+ * shadowing or indirect flux) before the real forcing. It changes the
+ * per-facet seed, so it is off in Physical mode. Legacy mode uses
+ * analyticSeedCyclesFromPeriods().
+ *
+ * @param mode             Seed mode
+ * @param explicit_cycles  thermal.analytic_seed_cycles: >= 0 to use this many,
+ *                         < 0 to follow the mode
+ * @param planet_day_s     Solar day [s]
+ * @param planet_year_s    Orbital period [s]
+ * @param nyearseq         Multiplier for legacy mode
+ * @return Cycles. A caller that receives a nonzero value prints it.
+ */
 double analyticSeedCycles(EqSeedMode mode, double explicit_cycles,
                           double planet_day_s, double planet_year_s,
                           int nyearseq);
 
-// ---------------------------------------------------------------------------
-// TWO-TIMESCALE (SEASONAL) CORRECTION -- thermal.seed_seasonal.
-//
-// THE PROBLEM. Every seed above, and every spin-up of a few cycles, is a
-// WINDOW-PERIODIC answer: it describes the column a face would have if the
-// forcing of the seed window repeated forever. At a polar site the deep column
-// remembers the seasons instead (annual skin depth ~0.1-0.2 m, inside the
-// 0.47-1 m column). Measured on a polar ring site against a continuous
-// real-ephemeris reference: dark-season windows -2..-7 K T_min on lit faces,
-// -16..-25 K on seasonally shadowed faces; bright-season windows +1..+5 K.
-// More spin-up of the window forcing converges onto the WRONG answer.
-//
-// THE PHYSICS. For k = k_c(z)*g(T) the conducted flux is k_c dG/dz exactly
-// (G = T + R4*T^4, the Kirchhoff potential), so on seasonal time scales the
-// column is a diffusion problem in G whose surface value is the CYCLE-MEAN
-// surface potential. That value is not the window's quasi-static potential
-// g_qs(m) (m = cycle-mean absorbed flux): the column stores and returns heat,
-// so the surface balance is m(t) - q(t) where q is the storage flux.
-//   * K phases sample the year (period_s), one diurnal cycle each (NS samples);
-//     per phase the lumped anchor gives g_k = T_a + R4*T_w^4 and, from a
-//     flux-shifted anchor, the LOCAL conductance H_k = dm/dg. H_k must be per
-//     phase: on a face lit only in one season it changes several-fold over the
-//     year, and one conductance per harmonic was measured 3-4 K short there.
-//   * The periodic surface potential g_s solves, on the K-phase grid,
-//         g_s,k = g_qs,k(m_k - q_k),   q = C g_s,
-//     C the circulant with eigenvalues Y_n (G-space admittance of THIS face's
-//     layered column, Neumann bottom: Y_0 = 0). Linearized with H_k, then
-//     Newton on the exact flux-shifted anchor.
-//   * At depth: G(z,t) = <g_s> + Qb*INT dz/k_c + sum_n 2Re(g^_n Phi_n(z) e^{iw_n t}),
-//     Phi_n the transmission-line depth transfer.
-//   * The seed is moved in G space by dG(z) = (<g_s> - g_base) + harmonics,
-//     g_base = the base seed's OWN surface potential (G(T_0) + R4*W(0)), so the
-//     base's anchor is removed exactly and only its diurnal (W) structure is
-//     kept. Removing it with a potential computed on a DIFFERENT quadrature was
-//     measured to leave a season-signed 2-8 K error at depth.
-// Measured (prototype, same algorithm): 9 faces, 8 windows, real ephemeris:
-// T_min error from -2..-22 K to <= ~0.5 K (window means), K = 12, NS = 24.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Inputs of the seasonal correction of the seed (thermal.seed_seasonal).
+ *
+ * A seed built from one window of forcing describes the column that window
+ * would produce if it repeated. At high latitude the deep column instead holds
+ * the seasonal cycle (annual skin depth 0.1-0.2 m), so more spin-up of the
+ * window forcing converges to the wrong state. The correction replaces the
+ * mean and seasonal part of the profile with the periodic seasonal solution.
+ *
+ * In Kirchhoff form, G = T + R4 T^4, the conducted flux is k_c dG/dz, so on
+ * seasonal time scales the column is a diffusion problem in G. The year is
+ * sampled at K phases of NS samples (one diurnal cycle each). For each phase
+ * the lumped anchor gives the quasi-static surface potential
+ * g_k = T_d + R4 T_w^4 and, from a flux-shifted anchor, the local conductance
+ * H_k = dm/dg (m the phase mean flux). The periodic surface potential g_s
+ * then solves
+ *
+ *     g_s,k = g_qs,k(m_k - q_k),  q = C g_s,
+ *
+ * where q is the heat flux into storage and C is the circulant with
+ * eigenvalues Y_n, the admittance in G of this facet's layered column with an
+ * insulated bottom (Y_0 = 0). The system is solved linearized with H_k, then
+ * by Newton passes on the exact anchor. At depth the state is
+ * H(z) = <g_s> + sum_n 2 Re(g_n Phi_n(z) e^(i w_n tau)), with Phi_n the
+ * transmission-line depth transfer and g_n the harmonics of g_s. The
+ * conductive term Qb integral dz/k_c is already in the base seed. The seed is shifted in G by
+ * H(z) - g_base, where g_base = G(T_0) + R4 W(0) is the base seed's own
+ * surface potential, so the base anchor is replaced and its diurnal structure
+ * kept.
+ */
 struct EqSeedSeasonal {
-    int    K  = 0;              ///< seasonal phases, uniform over period_s
-    int    NS = 0;              ///< samples per phase, uniform over cycle_s
+    int    K  = 0;              ///< seasonal phases, evenly spaced over period_s, >= 4
+    int    NS = 0;              ///< samples per phase, evenly spaced over cycle_s, >= 4
     double period_s = 0.0;      ///< seasonal period [s]
-    double cycle_s  = 0.0;      ///< diurnal cycle [s] (span of one phase sample)
+    double cycle_s  = 0.0;      ///< diurnal cycle [s], the span of one phase
     double tau_seed_s = 0.0;    ///< seed epoch minus the center of phase 0 [s]
-    /// K*NS absorbed-flux samples [W/m^2], phase-major, WITHOUT indirect flux.
+    /// K*NS absorbed-flux samples [W m^-2], phase-major, without indirect flux
     const float* flux = nullptr;
-    /// Optional per-phase absorbed indirect estimate [W/m^2], K values.
+    /// Optional mean absorbed indirect flux per phase [W m^-2], K values
     const float* q_phase = nullptr;
-    int newton = 2;             ///< exact-anchor Newton passes after the linear solve
+    int newton = 2;             ///< Newton passes on the exact anchor after the linear solve
 };
 
+/// Outcome of the seasonal correction.
 struct EqSeedSeasonalResult {
     bool        applied = false;
-    const char* why     = "not attempted";  ///< refusal reason when !applied
-    double g_mean = 0.0;        ///< <g_s>  [K, G space]
-    double g_base = 0.0;        ///< the base seed's surface potential
-    double dG_surface = 0.0;    ///< correction at z = 0
-    double dG_deep    = 0.0;    ///< correction at z_max
+    const char* why     = "not attempted";  ///< reason when not applied, "" when applied
+    /// <g_s> [K]. eqSeedSeasonalApplyState() reports H at the deepest node instead.
+    double g_mean = 0.0;
+    double g_base = 0.0;        ///< surface potential of the base seed [K]
+    double dG_surface = 0.0;    ///< correction in G at z = 0 [K]
+    double dG_deep    = 0.0;    ///< correction in G at z_max [K]
 };
 
-/// Apply the seasonal correction to the seed profile T_inout[0..in.n-1], which
-/// must be the profile eqSeedColumn(in, ...) returned as `base`. `in.forcing`
-/// supplies cp(T); `in.kc`, `in.rho`, `in.z` the layered column. Refuses (and
-/// leaves T untouched, applied = false, why set) on Martinez conductivity,
-/// missing inputs, or a non-finite answer.
+/**
+ * @brief Apply the seasonal correction to a seed profile.
+ *
+ * T_inout must be the profile eqSeedColumn(in, ...) returned with base.
+ * in.forcing supplies cp(T), and in.z, in.kc, in.rho the column.
+ *
+ * @param in       Column and forcing
+ * @param base     Result of eqSeedColumn() for this profile
+ * @param s        Seasonal forcing
+ * @param T_inout  Profile [K], in.n values, corrected in place
+ * @return applied = false, with why set and T_inout unchanged, for the
+ *         Martinez conductivity law, missing inputs, K or NS below 4, a
+ *         singular system, or a non-finite or sub-floor result.
+ */
 EqSeedSeasonalResult eqSeedSeasonalApply(const EqSeedInput& in, const EqSeedResult& base,
                                          const EqSeedSeasonal& s, double* T_inout);
 
-/// The expensive half of eqSeedSeasonalApply, independent of the base seed: fills
-/// H_out[0..in.n-1] with the face's seasonal state in G space at the seed epoch,
-/// H(z) = <g_s> + sum_n 2Re(g^_n Phi_n(z) e^{i w_n tau}), so a caller can compute it ONCE
-/// and correct any number of re-seeds of the same face cheaply. Returns applied = false
-/// (and why) on the same refusals; H_out untouched then.
+/// Seasonal state of a facet in Kirchhoff form at the seed epoch,
+/// H(z) = <g_s> + sum_n 2 Re(g_n Phi_n(z) e^(i w_n tau)) [K], in.n values in H_out.
+/// It does not depend on the base seed, so it can be computed once and applied
+/// to later seeds of the same facet with eqSeedSeasonalApplyState(). Returns
+/// applied = false in the same cases as eqSeedSeasonalApply(), with H_out
+/// unchanged.
 EqSeedSeasonalResult eqSeedSeasonalState(const EqSeedInput& in, const EqSeedSeasonal& s, double* H_out);
 
-/// The cheap half: dG(z) = H(z) - g_base, g_base = the base seed's own surface potential,
-/// applied in G space to T_inout. When max_z |dT| < min_correction_K the column is left
-/// untouched and the result reports applied = false, why = "below min correction".
+/// Apply a state from eqSeedSeasonalState(): shift T_inout in G by
+/// H(z) - g_base, with g_base the base seed's surface potential. If the
+/// largest change is below min_correction_K [K], T_inout is left unchanged and
+/// why = "below min correction". g_mean is reported as H at the deepest node.
 EqSeedSeasonalResult eqSeedSeasonalApplyState(const EqSeedInput& in, const EqSeedResult& base,
                                               const double* H, double min_correction_K,
                                               double* T_inout);
 
-// ---------------------------------------------------------------------------
-// Cross-path seed recorder -- the instrument for gate G1 ("every path produces
-// the same seed for the same face given the same inputs").
-//
-// Enabled by PTM_DUMP_SEED=<path.csv>. Every path records into the same slot
-// array (one write per face, preallocated, so no locking), and the CSV is
-// written once at the end of the run. Diffing two paths' CSVs is the gate.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Per-facet seed dump, for comparing solver paths.
+ *
+ * Enabled by the environment variable PTM_DUMP_SEED=<path.csv>. Each facet has
+ * a preallocated row written once, so no locking is needed. The CSV is written
+ * at the end of the run, and two solver paths seed alike when their files
+ * agree. With PTM_DUMP_SEED_ALL=1 every seeding pass is kept, as
+ * <path>.<tag>.<pass>.
+ */
 class EqSeedRecorder {
 public:
     static EqSeedRecorder& instance();
 
     bool enabled() const { return enabled_; }
-    /// Size the slot array. Safe to call repeatedly; only grows.
+    /// Size the row array. May be called again, and only grows it.
     void reserve(std::size_t n_faces);
+    /// Record one facet. Facets beyond the reserved size are not recorded.
     void record(std::size_t face, const EqSeedInput& in, const EqSeedResult& r);
-    /// Write the CSV. No-op when disabled or when nothing was recorded.
+    /// Write the CSV. Does nothing when disabled or empty.
     void write(const std::string& tag) const;
 
 private:

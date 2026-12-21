@@ -1,54 +1,29 @@
-// state_identity.h -- WHAT A THERMAL-STATE CHECKPOINT WAS INTEGRATED WITH.
-//
-// The PTMT v2 trailer (thermal/thermal_state_io.h) carries a 64-bit
-// `config_identity_hash` so a restore can refuse a checkpoint that belongs to a
-// different physics. This file is the ONE definition of what that hash covers.
-//
-// ---------------------------------------------------------------------------
-// WHY THIS HASHES THE RESOLVED OBJECTS AND NOT THE CONFIG FILE
-// ---------------------------------------------------------------------------
-// On a built-in body (Moon / Europa / Mercury) the whole `thermophysical:` YAML
-// block is DECORATIVE (the unread-config-key defect). `ks`, `kd`, `H`, `rhos`, `rhod`,
-// `cp0`, `Qb`, `chi`, `albedo` and `emissivity` under that block are read by
-// nothing; only the `*_override` keys are live. Hashing the FILE would
-// therefore do exactly the wrong thing twice over: two runs whose configs
-// differ only in inert text would refuse each other, and two runs with
-// genuinely different physics would compare equal.
-//
-// So the hash is taken over the RESOLVED `Planet` -- after
-// applyConfiguredThermo() has folded in every live override -- plus the
-// `Config` members that shape the depth grid and the conduction law. That is
-// the same stance ptm_eq_certify already takes when it refuses to read those
-// dead scalars (ptm_eq_certify.cpp:29-33).
-//
-// ---------------------------------------------------------------------------
-// ONE NAMED SET, READ BY BOTH THE HASH AND THE REPORT
-// ---------------------------------------------------------------------------
-// identityFields() is the single list. hashOf() folds it and text() prints it;
-// neither has its own idea of what a property is. A property added to the list
-// is therefore automatically covered by the guard AND named in the mismatch
-// report -- which is the failure mode the built-in-body property override's `thermoOverrideRequested()`
-// exists to prevent for the override forwarding, and this copies that stance
-// deliberately.
-//
-// ---------------------------------------------------------------------------
-// WHAT THE HASH DOES **NOT** COVER -- read before quoting it as "identical"
-// ---------------------------------------------------------------------------
-//   * PER-FACE MAPS. An albedo map, a thermal-inertia map, an H map or a
-//     per-face Qb mask (thermal.heat_flow_mask_file) changes the physics face
-//     by face and is NOT in this hash. Two runs that load DIFFERENT maps but
-//     agree on every scalar below produce the SAME hash and will restore each
-//     other's checkpoints. `refgrid_H` (the median H a loaded map publishes) is
-//     hashed and does move with the map, so a wholly different map is usually
-//     -- not always -- caught by that one number.
-//   * THE MESH. Covered separately by `mesh_geomhash` in the trailer.
-//   * VIEW FACTORS / radiation coupling configuration.
-//   * The time window, the output cadence, file paths, and anything else that
-//     legitimately differs between two chunks of ONE run. Those must NOT be in
-//     the hash or every chunk hand-off would refuse.
-//
-// Anything in that list is a real gap in the guard, and callers print this
-// boundary rather than implying the hash is complete.
+/**
+ * @file state_identity.h
+ * @brief Identity hash of the physics a thermal-state checkpoint was integrated with.
+ *
+ * The checkpoint trailer (thermal_state_io.h) carries a 64-bit
+ * config_identity_hash, and a checkpoint whose hash differs is not restored.
+ * The hash is taken over the resolved Planet, after applyConfiguredThermo() has
+ * applied the configured overrides, and over the Config members that set the
+ * depth grid and the conductivity law. It is not taken over the configuration
+ * file. On a built-in body (Moon, Europa, Mercury) the plain property keys of
+ * the `thermophysical:` block (ks, kd, H, rhos, rhod, cp0, Qb, chi, albedo,
+ * emissivity) are not read. Those properties change only through other keys
+ * of the block: the `*_override` keys (albedo, emissivity, ks, kd, H) and
+ * constant_thermal_inertia, which sets cp0 from the inertia and forces
+ * chi = 0, kd = ks and rhod = rhos. A hash of
+ * the file would therefore separate runs that differ only in unread text and
+ * could equate runs whose physics differs.
+ *
+ * The hash does not cover per-face maps (albedo, thermal inertia, H, or the
+ * heat-flow mask thermal.heat_flow_mask_file). Runs that load different maps
+ * with the same scalars have the same hash. refgrid_H, the median H of a
+ * loaded H map, is hashed and usually changes with the map. The mesh is
+ * covered by mesh_geomhash in the trailer. View factors and the radiation
+ * coupling are not covered. The time window, output cadence and file paths are
+ * left out because they differ between chunks of one run.
+ */
 
 #ifndef PTM_THERMAL_STATE_IDENTITY_H
 #define PTM_THERMAL_STATE_IDENTITY_H
@@ -64,20 +39,22 @@
 namespace thermal {
 namespace state_id {
 
-// %.17g -- a round-trippable rendering of a double, so the hash is a pure
-// function of the VALUE and not of a print precision someone may widen later.
+/// Render a double with %.17g, which round-trips, so the hash depends on the
+/// value and not on a print precision.
 inline std::string num(double v) {
     char buf[40];
     std::snprintf(buf, sizeof(buf), "%.17g", v);
     return buf;
 }
 
+/// Render an integer in decimal.
 inline std::string num(int v) {
     char buf[24];
     std::snprintf(buf, sizeof(buf), "%d", v);
     return buf;
 }
 
+/// Render a vector of doubles as "[a,b,...]" with num().
 inline std::string vec(const std::vector<double>& v) {
     std::string s = "[";
     for (std::size_t i = 0; i < v.size(); ++i) {
@@ -87,15 +64,23 @@ inline std::string vec(const std::vector<double>& v) {
     return s + "]";
 }
 
-// THE NAMED SET. Add a property here and it is hashed AND reported, both.
-// `refgrid_H` is passed in rather than read off the Planet because it is
-// published by main() into the Config property bag (refGridHOverride) and is
-// what every solver path actually builds its shared grid on.
+/**
+ * @brief Named properties covered by the identity hash, as (key, value) text.
+ *
+ * This is the only list. hashOf() and text() both read it, so a property added
+ * here is hashed and also named in a mismatch report.
+ *
+ * @param planet     Resolved body properties, after configured overrides
+ * @param config     Thermal configuration (grid and conductivity law)
+ * @param refgrid_H  Median H [m] of a loaded H map, or -1 without one. It is
+ *                   passed in because it lives in the Config property bag, not
+ *                   in Planet, and every solver path builds its shared grid on it.
+ */
 inline std::vector<std::pair<std::string, std::string>>
 identityFields(const Planet& planet, const Config& config, double refgrid_H) {
     std::vector<std::pair<std::string, std::string>> f;
     f.reserve(32);
-    // --- body identity and the resolved thermophysical scalars -------------
+    // Body and resolved thermophysical properties
     f.emplace_back("body",              planet.name);
     f.emplace_back("albedo",            num(planet.albedo));
     f.emplace_back("emissivity",        num(planet.emissivity));
@@ -115,7 +100,7 @@ identityFields(const Planet& planet, const Config& config, double refgrid_H) {
     f.emplace_back("body_radius_km",    num(planet.body_radius_km));
     f.emplace_back("use_hapke_albedo",  num(planet.use_hapke_albedo ? 1 : 0));
     f.emplace_back("hapke_albedo_w",    num(planet.hapke_albedo_w));
-    // --- the depth grid and the conduction law -----------------------------
+    // Depth grid and conductivity law
     f.emplace_back("chi",               num(config.chi));
     f.emplace_back("sigma",             num(config.sigma));
     f.emplace_back("S0",                num(config.S0));
@@ -135,9 +120,9 @@ identityFields(const Planet& planet, const Config& config, double refgrid_H) {
     return f;
 }
 
-// Canonical rendering: one `key=value` per line, in list order. This is what
-// the hash is taken over, and it is also what a log prints so a mismatch can be
-// diffed by eye instead of by re-running both sides.
+/// Canonical text of identityFields(): one `key=value` line per property, in
+/// list order. The hash is taken over this text, and logs print it so two
+/// checkpoints can be compared line by line.
 inline std::string text(const Planet& planet, const Config& config,
                         double refgrid_H) {
     std::string s;
@@ -150,33 +135,41 @@ inline std::string text(const Planet& planet, const Config& config,
     return s;
 }
 
-// FNV-1a, 64-bit, over the canonical rendering. Deterministic across builds and
-// machines: no pointers, no hash_combine on a std::hash whose seed the standard
-// library is free to change.
+/**
+ * @brief 64-bit FNV-1a hash of the canonical text.
+ *
+ * The result is the same on every build and platform. std::hash is not used
+ * because the standard library may change it.
+ * @note 0 means "not recorded" in the checkpoint trailer, so a hash of 0 is
+ *       returned as 1.
+ */
 inline std::uint64_t hashOf(const std::string& canonical) {
     std::uint64_t h = 1469598103934665603ull;
     for (unsigned char c : canonical) {
         h ^= static_cast<std::uint64_t>(c);
         h *= 1099511628211ull;
     }
-    // 0 is the trailer's "not recorded" sentinel, so it must never be a real
-    // hash value. The odds are 2^-64 and the fix is one bit.
     return h ? h : 1ull;
 }
 
+/// Identity hash of a resolved body and configuration: hashOf(text(...)).
 inline std::uint64_t hashOf(const Planet& planet, const Config& config,
                             double refgrid_H) {
     return hashOf(text(planet, config, refgrid_H));
 }
 
-// The mesh-identity number. Same formula the view-factor pipeline already uses
-// for its geomhash gate (radiation/vf_dump_sparse.cpp:302-310 and
-// fluxcubes/flux_cube_geom.cpp:379-396), so a checkpoint and a VF matrix
-// disagree about the mesh in the SAME arithmetic rather than in two.
-//
-// Rigid rotation (latitude_override) preserves every face area, so a rotated
-// mesh hashes identically -- which is correct: the columns are the same
-// columns. A rescaled or re-triangulated mesh does not.
+/**
+ * @brief Mesh identity number sum(A_i) + 1e-9 sum(A_i (i+1)) over facet areas A_i.
+ *
+ * The view-factor file writer (vf_dump_sparse) uses the same formula, so a
+ * checkpoint and a view-factor matrix identify a mesh the same way. A rigid
+ * rotation (latitude_override) keeps every facet area and so the hash, which is
+ * correct because the columns are unchanged. A rescaled or re-triangulated mesh
+ * hashes differently.
+ *
+ * @param face_areas  Facet areas in facet order
+ * @note Change together with the geomhash in the view-factor writers.
+ */
 inline double meshGeomHash(const std::vector<double>& face_areas) {
     double area_sum = 0.0, weighted = 0.0;
     for (std::size_t i = 0; i < face_areas.size(); ++i) {
