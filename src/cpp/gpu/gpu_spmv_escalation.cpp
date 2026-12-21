@@ -1,13 +1,19 @@
-// Stage 1 (GPU-radiosity project): stepwise nnz escalation of the single-GPU
-// radiosity SpMV/Jacobi, to RETIRE the 100M-nnz folklore with data. Builds a
-// synthetic SigmaF<=1 CSR at a target scale, runs RadiosityOpenCLSolver::solve()
-// (the production GPU Jacobi), and reports STABILITY (completes, no crash/wedge),
-// finiteness, convergence, timing, and -- at small scale -- a CPU cross-check.
-//
-// Wedge discipline: run under the cputime stall guard; escalate one rung per
-// invocation so a crash/wedge at a big rung never loses the smaller-rung data.
-//
-// Usage: gpu_spmv_escalation <n_faces> <nnz_per_row> [n_solves=3] [seed=1] [cpu_check=auto]
+/**
+ * @file gpu_spmv_escalation.cpp
+ * @brief Scale test of the single-GPU radiosity solver on a synthetic matrix.
+ *
+ * Builds a random CSR with nnz_per_row entries per row, each row scaled to
+ * sum_j F_ij = 0.5, runs RadiosityOpenCLSolver::solve() n_solves times, and
+ * reports whether the solve completes, whether the output is finite, the
+ * iteration count, residual and timing. For n_faces <= 200,000 it also compares
+ * with a float64 CPU Jacobi on the same matrix. Run one size per invocation, so
+ * a crash or GPU hang at a large size does not lose the results of smaller ones.
+ *
+ * Usage: gpu_spmv_escalation <n_faces> <nnz_per_row> [n_solves=3] [seed=1]
+ *
+ * PTM_ESC_BENCH set: also time the scalar and vector SpMV kernels and a CPU
+ * OpenMP matvec. PTM_ESC_DUMP=<path>: write the GPU output as raw float32.
+ */
 #ifdef PTM_GPU_OPENCL
 #include "radiosity_opencl.h"
 #include "opencl_config.h"
@@ -23,11 +29,12 @@
 #include <utility>
 #include <vector>
 #include <stdexcept>
-#include "../constants/stefan_boltzmann.h"  // ptm::kStefanBoltzmann (the single definition)
+#include "../constants/stefan_boltzmann.h"  // ptm::kStefanBoltzmann
 
 using gpu::opencl::RadiosityOpenCLSolver;
 using gpu::opencl::RadiosityOpenCLConfig;
 
+/// Wall-clock time from a steady clock [ms].
 static double now_ms() {
     return std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -39,14 +46,15 @@ int main(int argc, char** argv) {
     const int    npr = std::atoi(argv[2]);
     const int    n_solves = (argc > 3) ? std::atoi(argv[3]) : 3;
     const unsigned seed = (argc > 4) ? static_cast<unsigned>(std::atoi(argv[4])) : 1u;
-    const bool cpu_check = (n <= 200000);  // CPU mirror only at small scale
+    const bool cpu_check = (n <= 200000);  // CPU comparison only at small scale
 
     const long long nnz = static_cast<long long>(n) * npr;
     std::printf("=== RUNG n_faces=%zu nnz_per_row=%d nnz=%lld (%.2fB)  CSR~%.1f GB ===\n",
                 n, npr, nnz, nnz / 1e9, (nnz * 8.0 + (n + 1) * 4.0) / 1e9);
     std::fflush(stdout);
 
-    // --- synthetic SigmaF<=1 CSR (double values, int cols/rowptrs) ---
+    // Synthetic CSR, float64 values and int32 columns. Columns are drawn at
+    // random, so a row may repeat a column or include its own face.
     std::printf("building synthetic CSR ...\n"); std::fflush(stdout);
     double t0 = now_ms();
     std::vector<int64_t> rowptr(n + 1); std::vector<int> cols; std::vector<double> vals;
@@ -58,7 +66,7 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < n; ++i) {
         double rowsum = 0.0; size_t start = cols.size();
         for (int k = 0; k < npr; ++k) { double v = v_d(rng); vals.push_back(v); cols.push_back(static_cast<int>(col_d(rng))); rowsum += v; }
-        // normalize so Sum_j F_ij = 0.5 (<=1, matches the capped VF regime)
+        // Scale the row to sum_j F_ij = 0.5
         const double scale = (rowsum > 0) ? 0.5 / rowsum : 0.0;
         for (size_t k = start; k < cols.size(); ++k) vals[k] *= scale;
         rowptr[i + 1] = static_cast<int64_t>(cols.size());
@@ -85,8 +93,9 @@ int main(int argc, char** argv) {
         solver.uploadFaceProperties(emiss, refl);
         std::printf("  upload done (%.0f ms)\n", now_ms() - t0); std::fflush(stdout);
 
-        // SpMV micro-benchmark: isolate kernel time (no Jacobi, no transfers).
-        // Single-buffer only. GPU float(values+cols)=8 B/nnz; CPU double+int=12.
+        // SpMV kernel timing without Jacobi or transfers (single-buffer path
+        // only). Bytes read per nnz: 8 on the GPU (float32 value, int32 column),
+        // 12 on the CPU (float64 value, int32 column).
         if (std::getenv("PTM_ESC_BENCH")) {
             const int reps = 20;
             const double gpu_bytes = (double)nnz * 8.0;      // float vals + int cols
@@ -96,7 +105,7 @@ int main(int argc, char** argv) {
             std::printf("  BENCH GPU scalar SpMV: %.2f ms  %.1f GB/s\n", ms_s, gpu_bytes/(ms_s/1e3)/1e9);
             std::printf("  BENCH GPU vector SpMV: %.2f ms  %.1f GB/s  (speedup %.2fx)\n",
                         ms_v, gpu_bytes/(ms_v/1e3)/1e9, ms_s/ms_v);
-            // CPU matvec, OpenMP, same CSR (double values). x = temps (arbitrary).
+            // CPU matvec with OpenMP on the same CSR (float64 values). x = temps, an arbitrary vector.
             std::vector<double> y(n);
             double c0 = now_ms();
             for (int r = 0; r < reps; ++r) {
@@ -126,18 +135,20 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         return 1;
     }
-    // finiteness / physical sanity
+    // Count non-finite outputs and record the output range
     size_t nbad = 0; float omin = 1e30f, omax = -1e30f;
     for (size_t i = 0; i < n; ++i) { float v = gpu_out[i]; if (!std::isfinite(v)) ++nbad; if (v < omin) omin = v; if (v > omax) omax = v; }
 
-    // Optional GPU-output dump (bit-identity oracle: diff single vs chunked path).
+    // Optional output dump, for comparing the single-buffer and chunked paths
+    // (PTM_RADIOSITY_CHUNK_NNZ forces the chunked path).
     if (const char* dump = std::getenv("PTM_ESC_DUMP")) {
         std::FILE* f = std::fopen(dump, "wb");
         if (f) { std::fwrite(gpu_out.data(), sizeof(float), n, f); std::fclose(f);
                  std::printf("  dumped %zu floats to %s\n", n, dump); std::fflush(stdout); }
     }
 
-    // --- small-scale CPU cross-check (mirror: E=eps sig T^4, src=rho Q, B=E+src+rho F B) ---
+    // CPU comparison in float64: E = eps sigma T^4, src = rho Q, B = E + src + rho F B,
+    // cold start E + src, relative tolerance 1e-4 tested every iteration.
     double max_absdiff = -1.0;
     if (cpu_check) {
         const double SIG = ptm::kStefanBoltzmann;
@@ -150,7 +161,8 @@ int main(int argc, char** argv) {
             std::swap(B, Bn);
             if ((mv > 1e-10 ? mc/mv : mc) < 1e-4) break;
         }
-        // GPU output convention: absorbed indirect ~ eps * (F B). Compare the shape.
+        // Absorbed indirect flux eps (F B), compared face by face with the GPU output.
+        // No row normalization is needed, since every row sum is 0.5.
         for (size_t i = 0; i < n; ++i) { double s = 0; for (int64_t k = rowptr[i]; k < rowptr[i+1]; ++k) s += vals[k] * B[cols[k]]; double cpu = 0.95 * s; max_absdiff = std::max(max_absdiff, std::fabs(cpu - (double)gpu_out[i])); }
     }
 
