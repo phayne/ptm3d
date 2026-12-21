@@ -7926,19 +7926,22 @@ void IlluminationModel::traceOccludedBatchedGPU(const GPURayBatch& rays,
 // ---------------------------------------------------------------------------
 // Pinned shadow-ray arithmetic of the GPU direct-solar path.
 //
-// This file builds with -ffast-math, so the evaluation order of a 3-term sum
-// is chosen by the vectorizer and can differ between call sites. The two ray
-// passes use these forms:
+// This file builds with -ffast-math, so the compiler chooses the order of a
+// 3-term sum, and the order can differ between call sites. The forms are:
 //   center pass:  |d|^2 = fma(d0,d0,d1*d1) + d2*d2,  d.n = (d0n0 + d1n1) + d2n2
 //   disk pass:    |d|^2 = fma(d2,d2,d0*d0 + d1*d1),  d.n = fma(d2,n2, d0n0 + d1n1)
 //                 origin = fma(d, eps_d, ray_o) per component
-//   push():       |d|^2 = fma(d0,d0,d1*d1) + d2*d2
-// They are written out here in a precise-FP region, with contraction off and
-// the fused steps spelled as std::fma, so every calling context (serial or
-// parallel) builds the same rays. A different form can change dn in the last
-// bit and flip a shadow test that sits on a tie. PTM_LOG_GPU_RAYHASH logs a
-// hash of the rays for comparison. The CPU path builds its rays separately, so
-// CPU and GPU rays can still differ at float ties.
+//   GPURayBatch::set(), both passes, to normalize d:
+//                 |d|^2 = fma(d0,d0,d1*d1) + d2*d2
+// The helpers below hold these forms in a precise-FP region with contraction
+// and reassociation off and the fused steps spelled as std::fma, so serial and
+// parallel callers build the same rays. The pragmas are Clang's. GCC ignores
+// them and may contract or reorder the unfused sums, so a GCC build does not
+// pin the forms. A different form can change dn in the last bit and flip a
+// shadow test on a tie. Keep the center and disk forms separate and as
+// written, since merging them changes rays at ties. PTM_LOG_GPU_RAYHASH logs a
+// hash of the rays to check a change. The CPU path builds its rays with
+// unpinned sums, so CPU and GPU rays can differ at ties.
 // ---------------------------------------------------------------------------
 namespace {
 #pragma float_control(precise, on, push)
