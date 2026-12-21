@@ -2049,7 +2049,7 @@ Model::Model(const Planet& planet, double lat,
     // batch and GPU paths. With spinup_seed: legacy the init_T() column stays,
     // to reproduce earlier results. If the forcing series is empty (every
     // sample non-finite, or a bad shape), the init_T() column also stays under
-    // physical, and the warning below says so. The two can differ by tens of
+    // physical, and the warning below reports it. The two can differ by tens of
     // kelvin.
     if (config.spinup_seed == EqSeedMode::Physical && !flux_values.empty()) {
         // The lumped anchor takes an FFT of the forcing, which needs evenly
@@ -2179,9 +2179,9 @@ double Model::chooseAdaptiveDt(double target_time) {
     dt_try = std::min(dt_try, to_target);
 
     // Flux events. Where |dQ/dt| > FLUX_DERIV_THRESH the step is limited so that
-    // Q changes by at most FLUX_DQ_TARGET, and halved again while |Q| is below
-    // 2 FLUX_DQ_TARGET, near zero flux. No event step is shorter than
-    // MIN_EVENT_DT.
+    // Q changes by at most FLUX_DQ_TARGET. Near zero flux, where
+    // |Q| < 2 FLUX_DQ_TARGET, that step is halved. No event step is shorter
+    // than MIN_EVENT_DT.
     if (config->EVENT_AWARE_DT && flux_times.size() >= 2 && flux_values.size() == flux_times.size()) {
         const double dSdt = std::abs(estimateFluxDerivative(t));
         if (dSdt > config->FLUX_DERIV_THRESH) {
@@ -2293,9 +2293,13 @@ void warnIfTopCellFourierHigh(const Profile& profile, double dt,
     bool expected = false;
     if (!warned.compare_exchange_strong(expected, true)) return;
 
-    // Estimate of the Crank-Nicolson amplification factor of the shortest
-    // mode, for scale. |g| < 1 for any Fo (A-stable), so this concerns
-    // accuracy, not stability.
+    // (1 - Fo)/(1 + Fo) is the Crank-Nicolson factor of the first node below
+    // the surface alone, with its neighbors held and equal layers on both
+    // sides. The shortest mode decays faster. On a uniform grid its factor is
+    // (1 - 2 Fo)/(1 + 2 Fo), negative above Fo = 1/2, and on the stretched
+    // default lunar grids it turns negative near Fo = 0.6. This value
+    // therefore understates the ringing. |g| < 1 for any Fo (A-stable), so
+    // this concerns accuracy, not stability.
     const double g = (1.0 - Fo) / (1.0 + Fo);
 
     // Formatted in a local stream because callers may leave fixed-point
@@ -2735,9 +2739,10 @@ void Model::run() {
 
                     t += dt_step;
 
-                    // dt_scale grows by DT_GROW when the surface moved less than
-                    // SURF_DMAX/4, shrinks by DT_SHRINK above SURF_DMAX, and
-                    // drops by 4 after a non-finite step. It stays at or above 0.1.
+                    // dt_scale is multiplied by DT_GROW when the surface moved
+                    // less than SURF_DMAX/4, by DT_SHRINK when it moved more than
+                    // SURF_DMAX, and by 0.25 after a non-finite step. It is kept
+                    // within [0.1, MAX_DT_SCALE].
                     if (config->MULTIRATE_ADAPTIVE_STEP) {
                         if (!std::isfinite(dT0)) {
                             dt_scale = std::max(0.1, dt_scale * 0.25);
@@ -2826,7 +2831,7 @@ void Model::run() {
 }
 
 void Model::updateOrbit() {
-    // Hour angle h in [0, 2 pi), with t = 0 at local midnight
+    // Hour angle h in [0, 2 pi) for t >= 0, with t = 0 at local midnight
     double hour_angle = 2.0 * M_PI * std::fmod(t, planet.day) / planet.day + M_PI;
 
     hour_angle = std::fmod(hour_angle, 2.0 * M_PI);
@@ -3040,7 +3045,9 @@ void ThermalBatchSoA::initialize(int layers, int faces, const Planet& planet, co
     H_val = planet.H;
     sigma_sb = SIGMA_SB;
 
-    // At most 8 coefficients are copied, but n_cp_coeffs keeps the full count
+    // At most 8 coefficients fit in cp_coeffs, but n_cp_coeffs keeps the full
+    // count, so a body with more than 8 would make the batch cp and enthalpy
+    // loops read past the array.
     n_cp_coeffs = static_cast<int>(planet.cpCoeff.size());
     for (int i = 0; i < std::min(n_cp_coeffs, 8); ++i) {
         cp_coeffs[i] = planet.cpCoeff[i];
@@ -3178,7 +3185,7 @@ void ThermalBatchSoA::setFluxContiguous(const double* flux_values, int num_faces
 
 void ThermalBatchSoA::advanceTimestep(double dt) {
     // PTM_SOLVER_EQFIX asks for the geothermal floor to be released. This path
-    // always applies the floor, so the run stops rather than keep it unannounced.
+    // always applies the floor, so the run stops rather than apply it without notice.
     static const bool refuse = solverEqFixEnabled();
     if (refuse) {
         std::cerr << "\n[Thermal] FATAL: PTM_SOLVER_EQFIX asks for the T_geo floor "
@@ -3205,7 +3212,9 @@ void ThermalBatchSoA::advanceTimestep(double dt) {
     // steady darkness the surface radiates the interior heat flow, at
     // T_geo = (Qb/(eps sigma))^(1/4), and a steady column lies at or above
     // T_geo. Holding every node at or above T_geo removes the numerical
-    // undershoot of Crank-Nicolson after a sharp loss of sunlight.
+    // undershoot of Crank-Nicolson after a sharp loss of sunlight. The floor
+    // also lifts any physical state below T_geo, such as a column started
+    // colder than its steady profile, and adds energy when it acts.
     // The floor of each facet is found first and then applied layer by layer
     // over all lanes, so the comparison vectorizes. A facet without a floor
     // (Qb <= 0 or NaN, or T_geo not above ABSOLUTE_ZERO_K), and every lane
@@ -3455,7 +3464,7 @@ void initializeBatchGrid(ThermalBatchSoA& batch, const std::vector<double>& z_gr
 
 // k, cp and kappa = k/(rho cp) at every node from the current temperatures.
 // Default law k = kc (1 + R350 T^3) (Hayne et al., 2017, Eq. A4), and
-// cp = c0 + c1 T + c2 T^2 + ... by Horner's rule (Eq. A6).
+// cp = cp0 + sum_j c_j T^(j+1) by Horner's rule (Hayne et al., 2017, Eq. A6).
 void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch) {
     const int n = batch.n_layers;
     const double R350 = batch.R350_val;
@@ -3512,7 +3521,7 @@ void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch) {
         __m512d k_vec = _mm512_mul_pd(kc_vec, factor);
         _mm512_store_pd(k_ptr, k_vec);
 
-        // cp = c0 + T (c1 + T (c2 + ...))
+        // cp = cp0 + T (c_0 + T (c_1 + ...))
         __m512d cp_result;
         if (n_coeffs > 0) {
             cp_result = _mm512_set1_pd(coeffs[n_coeffs - 1]);
@@ -3557,7 +3566,7 @@ void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch) {
             __m256d k_vec = _mm256_mul_pd(kc_vec, factor);
             _mm256_store_pd(k_ptr + base, k_vec);
 
-            // cp = c0 + T (c1 + T (c2 + ...))
+            // cp = cp0 + T (c_0 + T (c_1 + ...))
             __m256d cp_result;
             if (n_coeffs > 0) {
                 cp_result = _mm256_set1_pd(coeffs[n_coeffs - 1]);
@@ -3583,8 +3592,7 @@ void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch) {
     // compiler vectorizes it. The operation order of each expression is fixed,
     // with multiply-adds written through PTM_BATCH_FMA, and the pragma turns off
     // contraction, reassociation and reciprocal rewriting. Results then do not
-    // depend on the compiler, and they equal those of the earlier scalar loops
-    // on arm64. Reordering an expression changes the last bit.
+    // depend on the compiler. Reordering an expression changes the last bit.
     {
 #pragma clang fp contract(off) reassociate(off) reciprocal(off)
     constexpr int BS = THERMAL_BATCH_SIZE;
@@ -3701,9 +3709,10 @@ void applyBottomBCBatch(ThermalBatchSoA& batch) {
 // Crank-Nicolson system for the interior nodes, as in Profile::update_T(). Row
 // j is node i = j + 1. The flux divergence is
 // alpha T[i-1] - (alpha + beta) T[i] + beta T[i+1], with alpha = p_i k[i-1] and
-// beta = q_i k[i]: the conductance of each link is taken at its shallower node
-// (Hayne et al., 2017, Eqs. A15-A17). Half of it is taken at the new time
-// (a, b, c) and half at the old (d). inv_rhocp holds dt/(rho cp) [s m^3 K J^-1].
+// beta = q_i k[i] (Hayne et al., 2017, Eqs. A16-A18). The conductance of each
+// link is taken at its shallower node. The paper gives the explicit step
+// (Eq. A17). Here half of the divergence is taken at the new time (a, b, c)
+// and half at the old (d). inv_rhocp holds dt/(rho cp) [s m^3 K J^-1].
 void buildTridiagonalSystemBatch(ThermalBatchSoA& batch, double dt) {
     const int n = batch.n_layers;
     const int n_int = n - 2;
@@ -4007,8 +4016,9 @@ void solveThomasBatchSIMD(ThermalBatchSoA& batch) {
     // chain of dependent divisions down the column, so the loops run layer by
     // layer over all lanes, as in the AVX-512 branch. The facets' chains then
     // proceed together and each layer step vectorizes. Operation order fixed
-    // (see updateMaterialPropertiesBatchSIMD()): m = a/b, b = fma(-m, c, b) and
-    // d = fma(-m, d, d) for the row below, then x = fma(-c, x+, d) / b.
+    // (see updateMaterialPropertiesBatchSIMD()): m = a_j / b_{j-1},
+    // b_j = fma(-m, c_{j-1}, b_j) and d_j = fma(-m, d_{j-1}, d_j), then
+    // x_j = fma(-c_j, x_{j+1}, d_j) / b_j.
     {
 #pragma clang fp contract(off) reassociate(off) reciprocal(off)
     constexpr int BS = THERMAL_BATCH_SIZE;
