@@ -165,7 +165,11 @@ private:
  * q[j] = k[j] (T[j+1] - T[j])/(z[j+1] - z[j]), with k at the shallower node as
  * in the solver's Crank-Nicolson stencil (Profile::update_T()).
  *
- * @param q_out  n - 1 values (output)
+ * @param z      Node depths [m], increasing
+ * @param T      Node temperatures [K]
+ * @param k      Node conductivities [W m^-1 K^-1]
+ * @param n      Number of nodes, >= 3
+ * @param q_out  Upward flux [W m^-2], n - 1 values (output)
  * @return False if n < 3, an input is null or the grid is not increasing.
  */
 bool eqInterfaceFlux(const double* z, const double* T, const double* k, int n,
@@ -177,8 +181,13 @@ bool eqInterfaceFlux(const double* z, const double* T, const double* k, int n,
  * Inverts the bottom condition of botTemp(),
  * T[n-1] = T[n-2] + Qb (z[n-1] - z[n-2])/k[n-2], with k of the bottom link
  * taken at its shallower node. The residual is then scored against the heat
- * flow the column was integrated with, whatever the configuration says.
+ * flow the column was integrated with, which can differ from the configured
+ * value.
  *
+ * @param z  Node depths [m], increasing
+ * @param T  Node temperatures [K]
+ * @param k  Node conductivities [W m^-1 K^-1]
+ * @param n  Number of nodes
  * @return Qb [W m^-2], or a value <= 0 for a degenerate column.
  * @note States written by versions whose bottom condition used k[n-1] read
  *       back as Qb k[n-2]/k[n-1].
@@ -195,6 +204,9 @@ double eqQbFromState(const double* z, const double* T, const double* k, int n);
  * a cold facet it gives a skin depth several times larger and a cut at a
  * different depth on every facet.
  *
+ * @param z       Node depths [m]
+ * @param n       Number of nodes
+ * @param grid_b  Grid depth in skin depths (Config::b)
  * @return delta_0 [m], or a value <= 0 if n < 2, grid_b <= 0 or z_max <= 0.
  */
 double eqGridSkinDepth(const double* z, int n, int grid_b);
@@ -216,7 +228,10 @@ struct EqCut {
  * The link index is limited to 1..n-3. The bottom link n-2 is excluded,
  * because the bottom boundary condition makes its flux equal Qb in every state.
  *
- * @return j = -1 if n < 4, delta_ref <= 0 or z_max <= 0.
+ * @param z          Node depths [m]
+ * @param n          Number of nodes
+ * @param delta_ref  Skin depth of the longest forcing period [m]
+ * @return The cut, with j = -1 if n < 4, delta_ref <= 0 or z_max <= 0.
  */
 EqCut eqChooseCut(const double* z, int n, double delta_ref);
 

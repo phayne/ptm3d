@@ -77,8 +77,8 @@ const char* eqSeedAnchorStatusName(EqSeedAnchorStatus s) {
 }
 
 // Power spectrum of a real series of any length. A forcing series has however
-// many samples the run provides, so n is general. A power of two uses radix-2;
-// any other n uses Bluestein's chirp-z algorithm with a radix-2 transform of
+// many samples the run provides, so n is general. A power of two uses radix-2.
+// Any other n uses Bluestein's chirp-z algorithm with a radix-2 transform of
 // length >= 2n - 1, so the cost is O(n log n) for every n, including primes.
 // The plan is cached per thread for the last n, since all facets of a mesh
 // share it.

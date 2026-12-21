@@ -3,14 +3,16 @@
  * @brief Identity hash of the physics a thermal-state checkpoint was integrated with.
  *
  * The checkpoint trailer (thermal_state_io.h) carries a 64-bit
- * config_identity_hash, and a restore refuses a checkpoint whose hash differs.
+ * config_identity_hash, and a checkpoint whose hash differs is not restored.
  * The hash is taken over the resolved Planet, after applyConfiguredThermo() has
  * applied the configured overrides, and over the Config members that set the
  * depth grid and the conductivity law. It is not taken over the configuration
- * file. On a built-in body (Moon, Europa, Mercury) only the `*_override` keys of
- * the `thermophysical:` block are read, so a hash of the file would separate
- * runs that differ only in unread text and could equate runs whose physics
- * differs.
+ * file. On a built-in body (Moon, Europa, Mercury) the plain property keys of
+ * the `thermophysical:` block (ks, kd, H, rhos, rhod, cp0, Qb, chi, albedo,
+ * emissivity) are not read. Of those properties only albedo, emissivity, ks,
+ * kd and H can be changed there, through their `*_override` keys. A hash of
+ * the file would therefore separate runs that differ only in unread text and
+ * could equate runs whose physics differs.
  *
  * The hash does not cover per-face maps (albedo, thermal inertia, H, or the
  * heat-flow mask thermal.heat_flow_mask_file). Runs that load different maps
@@ -77,7 +79,7 @@ identityFields(const Planet& planet, const Config& config, double refgrid_H) {
     std::vector<std::pair<std::string, std::string>> f;
     f.reserve(32);
     // Body and resolved thermophysical properties
-    f.emplace_back("body",             planet.name);
+    f.emplace_back("body",              planet.name);
     f.emplace_back("albedo",            num(planet.albedo));
     f.emplace_back("emissivity",        num(planet.emissivity));
     f.emplace_back("day_s",             num(planet.day));

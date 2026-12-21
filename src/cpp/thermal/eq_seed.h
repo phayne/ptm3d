@@ -159,9 +159,9 @@ struct EqSeedForcing {
     /// the lumped anchor even then.
     bool   refuse_two_timescale = false;
     /// Fewest samples with F > 0 for the anchor to be used. 0 (the default)
-    /// never refuses. With 1-3 lit samples the forcing shape is not resolved,
+    /// sets no minimum. With 1-3 lit samples the forcing shape is not resolved,
     /// but T_w is much warmer than the cycle mean on such grazing facets, so
-    /// they are reported as LumpedInputLimited rather than refused.
+    /// they are reported as LumpedInputLimited and the anchor is still used.
     int    min_lit_samples = 0;
     /// Lit-sample count below which the facet is reported as
     /// LumpedInputLimited. The anchor is still used.
@@ -267,8 +267,9 @@ struct EqSeedResult {
  * Qb = 0 and chi > 0 the column is not isothermal: <G> is constant, so <T>
  * rises with depth as the wave decays.
  *
- * Negative or non-finite <F> and Qb are taken as 0. A non-positive k or layer
- * thickness holds the temperature constant from that node down.
+ * Negative and NaN values of <F> and Qb are taken as 0. A value of +infinity
+ * is not caught. A layer with non-positive k or thickness adds no temperature
+ * step. In the Kirchhoff form the profile is held constant from that node down.
  *
  * @param in     Facet forcing, column and anchor settings
  * @param T_out  Profile [K], in.n values (output). May be null for the summary only.
@@ -280,7 +281,7 @@ EqSeedResult eqSeedColumn(const EqSeedInput& in, double* T_out);
 // their limits.
 
 /**
- * @brief Lumped-substrate anchor T_d for a given conductance G [K].
+ * @brief Lumped-substrate anchor T_d [K] for a given conductance G.
  *
  * Solves eps sigma T_i^4 + G T_i = F_i + Qb + G T_d for every sample, with
  * T_d = <T_i>, by Newton iteration on T_d. Each sample quartic is solved for
@@ -437,7 +438,8 @@ struct EqSeedSeasonal {
 struct EqSeedSeasonalResult {
     bool        applied = false;
     const char* why     = "not attempted";  ///< reason when not applied, "" when applied
-    double g_mean = 0.0;        ///< <g_s> [K]
+    /// <g_s> [K]. eqSeedSeasonalApplyState() reports H at the deepest node instead.
+    double g_mean = 0.0;
     double g_base = 0.0;        ///< surface potential of the base seed [K]
     double dG_surface = 0.0;    ///< correction in G at z = 0 [K]
     double dG_deep    = 0.0;    ///< correction in G at z_max [K]
@@ -449,6 +451,9 @@ struct EqSeedSeasonalResult {
  * T_inout must be the profile eqSeedColumn(in, ...) returned with base.
  * in.forcing supplies cp(T), and in.z, in.kc, in.rho the column.
  *
+ * @param in       Column and forcing
+ * @param base     Result of eqSeedColumn() for this profile
+ * @param s        Seasonal forcing
  * @param T_inout  Profile [K], in.n values, corrected in place
  * @return applied = false, with why set and T_inout unchanged, for the
  *         Martinez conductivity law, missing inputs, K or NS below 4, a
@@ -460,8 +465,9 @@ EqSeedSeasonalResult eqSeedSeasonalApply(const EqSeedInput& in, const EqSeedResu
 /// Seasonal state of a facet in Kirchhoff form at the seed epoch,
 /// H(z) = <g_s> + sum_n 2 Re(g_n Phi_n(z) e^(i w_n tau)) [K], in.n values in H_out.
 /// It does not depend on the base seed, so it can be computed once and applied
-/// to later seeds of the same facet with eqSeedSeasonalApplyState(). Refuses
-/// as eqSeedSeasonalApply() does, leaving H_out unchanged.
+/// to later seeds of the same facet with eqSeedSeasonalApplyState(). Returns
+/// applied = false in the same cases as eqSeedSeasonalApply(), with H_out
+/// unchanged.
 EqSeedSeasonalResult eqSeedSeasonalState(const EqSeedInput& in, const EqSeedSeasonal& s, double* H_out);
 
 /// Apply a state from eqSeedSeasonalState(): shift T_inout in G by

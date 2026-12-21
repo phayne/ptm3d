@@ -6,7 +6,8 @@
  * so the map S_{k+1} = Phi(S_k) from the temperature field at the start of one
  * pass to the next is autonomous for every facet, however seasonal the forcing
  * within the block. RRE of order p over the last p+1 states estimates the fixed
- * point of that map (Sidi, 2017):
+ * point of that map (Mesina, 1977; Eddy, 1979; Sidi, 2017). Order p here is
+ * k = p - 1 in Sidi's notation:
  *
  *     u_j = X_{j+1} - X_j,  j = 0..p-1
  *     min || sum_j gamma_j u_j ||_2  subject to  sum_j gamma_j = 1
@@ -122,6 +123,10 @@ inline bool level2Hold(double s_layer, double hold_K) {
  * whose upper layers are still active, so the fit gives the seed a nonzero
  * weight, while deeper layers have converged far from the seed. The result is
  * counted in Stats::near_degenerate and changes nothing else.
+ *
+ * @param gamma0         Weight on the seed
+ * @param seed_distance  max_z |S_0(z) - S_last(z)| [K]
+ * @param tol_K          Tolerance [K]
  */
 inline bool nearDegenerateWindow(double gamma0, double seed_distance, double tol_K) {
     return std::fabs(gamma0) * seed_distance > tol_K;
@@ -207,7 +212,8 @@ inline int minNormLstsq(double* A, int m, int n, const double* b, double* x,
                 // With the update A_i <- c A_i - s A_j, A_j <- s A_i + c A_j
                 // the new inner product is c s (alpha - beta) + (c^2 - s^2) gamma.
                 // It vanishes for t = s/c solving t^2 + 2 zeta t - 1 = 0 with
-                // zeta = (beta - alpha)/(2 gamma). The smaller root is taken.
+                // zeta = (beta - alpha)/(2 gamma). The root of smaller magnitude
+                // is taken, so |t| <= 1 and the rotation is at most 45 degrees.
                 // The sign of zeta matters: with (alpha - beta) the result is
                 // still finite but wrong.
                 const double zeta = (beta - alpha) / (2.0 * gamma);
