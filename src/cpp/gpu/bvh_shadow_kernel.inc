@@ -2,15 +2,16 @@
  * @file bvh_shadow_kernel.inc
  * @brief Text of the OpenCL BVH shadow-ray kernel, compiled for the device and for the host.
  *
- * bvh_opencl.cpp includes this file twice. getBVHKernelSource() stringizes the macro
- * argument with PTM_BVH_KERNEL(...) #__VA_ARGS__ to form the OpenCL program text, and the
- * host_kernel namespace expands it as C++ for the reference path selected by
- * PTM_BVH_HOST_KERNEL=1. Device and host therefore run the same text.
+ * bvh_opencl.cpp includes this file twice. The first include defines PTM_BVH_KERNEL(...) as
+ * #__VA_ARGS__ and stringizes the macro argument into kBVHKernelText, which
+ * getBVHKernelSource() returns after the OpenCL FP_CONTRACT OFF pragma. The second, in the
+ * host_kernel namespace, expands it as C++ for the reference path selected by
+ * PTM_BVH_HOST_KERNEL=1. Device and host therefore run the same kernel text.
  *
- * Inside the macro argument there are no preprocessor directives, which would break the
- * macro, and comments are block comments. Comments are removed before stringizing, but
- * each counts as whitespace, so a comment between two tokens with no space changes the
- * program text. Keep comments on their own lines or after a space.
+ * A preprocessor directive inside the macro argument would break the macro, so the
+ * argument holds none. Comments inside it are block comments. Comments are removed before
+ * stringizing, but each counts as whitespace, so a comment between two tokens with no space
+ * changes the program text. Keep comments on their own lines or after a space.
  */
 PTM_BVH_KERNEL(
 
@@ -39,8 +40,10 @@ PTM_BVH_KERNEL(
  *        float32 cast.
  * @param ray_inv_dir_x,ray_inv_dir_y,ray_inv_dir_z  1 / direction per component, computed
  *        on the host after a component with magnitude below 1e-8 is replaced by +-1e-8
- *        (+1e-8 for zero), so the slab products stay finite.
- * @param ray_tmax_in  Far limit of t. IlluminationModel passes 1e30, the overloads without
+ *        (+1e-8 for zero), so the slab products stay finite. For such a component the
+ *        slab exit distance is shortened, so the Ize factor covers rounding only, not
+ *        this substitution.
+ * @param ray_tmax_in  Far limit of t. IlluminationModel passes 1e30. The overloads without
  *        a far limit pass 1e10.
  * @param ray_tmin_in  Near limit of t, >= 0. IlluminationModel passes the
  *        tnearForLocalOrigin value, or 0 for rise-epsilon rays, which start at the facet.
@@ -55,6 +58,8 @@ PTM_BVH_KERNEL(
  * @note The blocking rules (the t interval, the source-facet skip, the rise test) are those
  *       of the CPU Embree path in IlluminationModel (riseEpsOcclusionFilter,
  *       tnearForLocalOrigin), which evaluates the rise in float64. Change both together.
+ *       The triangle tests differ (the CPU uses Embree's own triangle test), so CPU and GPU
+ *       can disagree for rays through shared edges and vertices.
  */
 __kernel void shadow_ray_kernel(
     /* BVH nodes (SoA) */
@@ -114,9 +119,10 @@ __kernel void shadow_ray_kernel(
     float inv_y = ray_inv_dir_y[ray_id];
     float inv_z = ray_inv_dir_z[ray_id];
 
-    /* Ray setup of the watertight test. kz is the axis of the largest direction */
-    /* component, kx and ky follow it cyclically and swap when dir[kz] < 0 to keep */
-    /* the triangle winding. Sx, Sy, Sz shear and scale the ray onto the +z axis. */
+    /* Ray setup of the watertight test. kz is the axis of the direction */
+    /* component largest in magnitude, kx and ky follow it cyclically and swap */
+    /* when dir[kz] < 0 to keep the triangle winding. Sx, Sy, Sz shear and scale */
+    /* the ray onto the +z axis. */
     float dvec[3];
     dvec[0] = dir_x; dvec[1] = dir_y; dvec[2] = dir_z;
     int kz = 0;
@@ -152,7 +158,7 @@ __kernel void shadow_ray_kernel(
         /* is 1 + 2 gamma(3) in float32, with gamma(n) = n u / (1 - n u) and */
         /* u = 2^-24 (Ize, 2013, Robust BVH Ray Traversal, JCGT 2(2)). Rounding in */
         /* the slab arithmetic then cannot cull a box the ray enters. The factor */
-        /* enlarges every exit distance >= 0, and a negative one fails against */
+        /* enlarges every exit distance > 0, and a negative one fails against */
         /* ray_tmin >= 0 either way. The child tests below use the same factor. */
         float t1, t2;
         float box_tmin = ray_tmin;
@@ -187,16 +193,19 @@ __kernel void shadow_ray_kernel(
 
                 /* Watertight ray-triangle test (Woop, Benthin and Wald, 2013, */
                 /* JCGT 2(1)). The vertices are taken relative to the ray origin */
-                /* and sheared so the ray runs along +z. U, V, W are the 2D edge */
-                /* functions of the edges BC, CA and AB. Two triangles that share */
-                /* an edge compute its edge function from the same float32 vertices */
-                /* with the same products, so the two values are exact negations and */
-                /* no ray passes between the triangles. This needs each product */
-                /* rounded on its own, with no FMA contraction: getBVHKernelSource() */
-                /* prepends the OpenCL FP_CONTRACT OFF pragma, and the host build of */
-                /* bvh_opencl.cpp uses -ffp-contract=off. The test is two-sided. */
-                /* U, V, W of one sign is a hit, and a zero counts, so a ray through */
-                /* a shared edge or vertex hits both neighbors. */
+                /* and sheared so the ray runs along +z. The shear depends only on */
+                /* the ray, so a vertex shared by several triangles gets the same */
+                /* transformed position in each. U, V, W are the 2D edge functions */
+                /* of the edges BC, CA and AB. Each product is rounded on its own, */
+                /* and IEEE rounding preserves order, so a computed edge function */
+                /* never has the sign opposite to its exact value for the */
+                /* transformed vertices. A computed zero counts as inside, so a ray */
+                /* on a shared edge or vertex hits at least one of the triangles */
+                /* that meet there. This holds for meshes without T-vertices. The */
+                /* products must not be fused: getBVHKernelSource() prepends the */
+                /* OpenCL FP_CONTRACT OFF pragma, and the host build of */
+                /* bvh_opencl.cpp uses -fno-fast-math and -ffp-contract=off. The */
+                /* test is two-sided: a hit needs U, V, W without mixed signs. */
                 float Av[3], Bv[3], Cv[3];
                 Av[0] = tri_v0_x[tri_idx] - org_x; Av[1] = tri_v0_y[tri_idx] - org_y; Av[2] = tri_v0_z[tri_idx] - org_z;
                 Bv[0] = tri_v1_x[tri_idx] - org_x; Bv[1] = tri_v1_y[tri_idx] - org_y; Bv[2] = tri_v1_z[tri_idx] - org_z;
@@ -228,8 +237,8 @@ __kernel void shadow_ray_kernel(
                 float hit_t = T / det;
 
                 if (hit_t >= ray_tmin && hit_t <= ray_tmax) {
-                    /* Rise-epsilon filter, the rule of riseEpsOcclusionFilter on */
-                    /* the CPU. A hit on the source facet is ignored, and so is a */
+                    /* Rise-epsilon filter, as in riseEpsOcclusionFilter on the */
+                    /* CPU. A hit on the source facet is ignored, and so is a */
                     /* hit whose rise t (d . n_src) above the source plane is */
                     /* below h_eps. Any other hit blocks the ray. */
                     if ((int)tri_idx == skip_prim) continue;
