@@ -55,7 +55,11 @@ struct SimulationConfig {
         // coupled by radiation, or written. Empty = none.
         // See docs/extended-occluder-architecture.md.
         std::string occluder_file = "";
-        double scale_factor = 1.0;     // factor applied to imported mesh coordinates, > 0
+        // Factor on the imported mesh's vertex coordinates, > 0. Face centers,
+        // areas and normals keep their loaded values, so a value other than 1
+        // gives inconsistent geometry. A mismatch above a factor of 2 stops the
+        // run at the mesh-unit check.
+        double scale_factor = 1.0;
         bool export_basic = false;     // write the basic mesh to VTK
         // Load the precomputed topographic icosphere for the body from
         // topo_directory (default data/topo). The run stops if none exists.
@@ -74,8 +78,8 @@ struct SimulationConfig {
         // Spin-up before the output window, in diurnal cycles of real
         // ephemeris forcing. The same total on every solver path.
         // equilibration_cycles changes only how the total is reached. The CPU
-        // paths also run the analytic pre-conditioner (analytic_seed_cycles),
-        // which this key does not count.
+        // analytic pre-conditioner (analytic_seed_cycles, off under the default
+        // spinup_seed: physical) is not counted here.
         double equilibration_orbits = 1.0;
         // Spin-up cadence [steps per Earth day]. > 0 sets it directly and takes
         // precedence over equilibration_samples_per_diurnal_cycle. -1 = unset.
@@ -110,17 +114,18 @@ struct SimulationConfig {
         bool equilibration_stop_on_certificate = false;
 
         /**
-         * @brief Sub-section `thermal.eq_extrapolation:` (reduced-rank
-         *        extrapolation of the spin-up state across replays).
+         * @brief Sub-section `thermal.eq_extrapolation:` (reduced-rank extrapolation).
          *
-         * Off by default. The forcing block is replayed unchanged, so the map
-         * from one replay to the next is the same at every replay and the
-         * replay is the extrapolation stride. There is no stride key.
+         * Extrapolates the spin-up state across replays. Off by default. The
+         * forcing block is replayed unchanged, so the map from one replay to
+         * the next is the same at every replay and the replay is the
+         * extrapolation stride. There is no stride key.
          */
         struct EqExtrapolation {
             std::string method = "off";  // "off" | "rre"
-            // Polynomial order, >= 3 (validate() rejects lower orders: order 2
-            // was worse than no extrapolation). Needs equilibration_cycles >= order_p + 1.
+            // Polynomial order, >= 3. validate() rejects lower orders, since order 2
+            // makes the error larger than plain replays. Needs equilibration_cycles
+            // >= order_p + 1.
             int    order_p = 4;
             // Error threshold [K]: facets with an estimated error above it are
             // counted as cert_refused. The extrapolated state is used regardless. > 0.
@@ -151,12 +156,14 @@ struct SimulationConfig {
         bool auto_calibrate_gpu = true;
 
         // Per-facet property maps: binary float32, one value per facet in facet
-        // order. thermal_inertia_map holds thermal inertia at 273 K
-        // [J m^-2 K^-1 s^-1/2] and h_parameter_map the H parameter [m]. Set at
-        // most one (validate() rejects both, and ptm_thermal_sim then uses
-        // h_parameter_map). With use_default_property_map true and
-        // both paths empty, the bundled icosphere map for the body is loaded
-        // from <property_maps_directory>/<body>/.
+        // order. thermal_inertia_map holds the depth-weighted thermal inertia
+        // with cp at 273 K [J m^-2 K^-1 s^-1/2] (thermal/thermal_property_map.h),
+        // not I273K of Hayne et al. (2017, Eq. 4), and h_parameter_map the H
+        // parameter [m]. Set at most one (validate() rejects both, and
+        // ptm_thermal_sim then uses h_parameter_map). With
+        // use_default_property_map true and both paths empty, the bundled
+        // icosphere map for the body is loaded from
+        // <property_maps_directory>/<body>/.
         std::string thermal_inertia_map = "";
         std::string h_parameter_map = "";
         bool        use_default_property_map = false;
@@ -178,13 +185,16 @@ struct SimulationConfig {
         double debug_lat_threshold = 10.0; // [deg]
         // Depth grid, YAML keys thermal_m, thermal_n and thermal_b. m is the
         // number of layers in the top diurnal skin depth. b is the depth of the
-        // bottom boundary in diurnal skin depths. The radiative term in k roughly
-        // doubles the skin depth at depth, so b = 15 puts the bottom about nine
+        // bottom boundary in diurnal skin depths of the surface layer. The denser,
+        // more conductive deep regolith and the radiative term of k lengthen the
+        // local skin depth, so b = 15 puts the bottom about seven local
         // e-folding depths down, where the diurnal wave is damped.
         int grid_m = 10;                  // layers per upper skin depth (key thermal_m)
         int grid_n = 15;                  // layer growth factor, non-adaptive grid only (key thermal_n)
         int grid_b = 15;                  // depth of the bottom in skin depths (key thermal_b)
-        double geothermal_heat_flow = -1.0; // interior heat flow Qb [W m^-2], -1 = the body's value
+        // Interior heat flow Qb [W m^-2]. <= 0 = the body's value, so Qb = 0
+        // cannot be set here.
+        double geothermal_heat_flow = -1.0;
         // Localized interior heat flow
         std::string heat_flow_mask_file = "";  // facet index file, must exist
         double heat_flow_mask_value = 1.0;     // Qb on the listed facets [W m^-2]
@@ -355,8 +365,8 @@ struct SimulationConfig {
         std::string seed_window_source = "default";   // not a YAML key: "default" | "config" | "cli" | "env"
 
         // Seasonal correction of the seed (thermal/eq_seed.h, EqSeedSeasonal).
-        // The deep column at high latitude carries the seasonal cycle, which no
-        // seed or spin-up within the run's own window can know. K phases over
+        // The deep column at high latitude carries the seasonal cycle, which a seed
+        // or spin-up within the run's own window cannot represent. K phases over
         // the seasonal period (the eclipse year on the Moon), each one diurnal
         // cycle sampled NS times, are illuminated in a pre-pass. A
         // harmonic-balance solve on each facet's column gives its seasonal
@@ -423,7 +433,8 @@ struct SimulationConfig {
         // --gpu-column-precision overrides. The CPU solvers (float64) ignore it.
         std::string gpu_column_precision = "compensated";
         // Not a YAML key: true when the config or the command line set
-        // gpu_column_precision. A CPU run then also prints the mode.
+        // gpu_column_precision. A CPU run then also prints the mode, and in a
+        // build without OpenCL an explicit "compensated" stops the run.
         bool gpu_column_precision_explicit = false;
 
         // Start of each GPU radiation-coupling re-thermal pass.
@@ -477,8 +488,9 @@ struct SimulationConfig {
         //                   longer than P/384 stops the run.
         //                   Runs on the CPU SIMD batch-outer driver and, with use_gpu, in
         //                   the GPU persistent kernel (n_sub held to the kernel cap of 200
-        //                   per output step, with a warning, and the run stops if that
-        //                   exceeds P/384). Stops the run on the time-outer or lateral
+        //                   per output step, with a warning, and the run stops if the capped
+        //                   substep exceeds P/768, that is dt_out above about 0.26 P).
+        //                   Stops the run on the time-outer or lateral
         //                   driver, with radiation coupling, and on the CPU scalar path.
         std::string column_step = "legacy";
         int         column_step_passes = 2;   // [0, 2], midpoint only. 2 = the scheme, 0 and 1 = diagnostics
@@ -508,7 +520,8 @@ struct SimulationConfig {
         // forcing. It is a forcing, not a seed. equilibration_orbits does not
         // count it, and the GPU has no equivalent.
         //   -1 (default): follow spinup_seed (physical: 0, legacy:
-        //     NYEARSEQ round(year/day), that is Moon 24, Europa 2, Mercury 4)
+        //     2 round(year/day), that is Moon 24, Europa 2, Mercury 2, and at
+        //     least 1)
         //    0: off.  > 0: this many, with a notice.
         // PTM_ANALYTIC_SEED_CYCLES overrides the key.
         double analytic_seed_cycles = -1.0;
@@ -589,16 +602,18 @@ struct SimulationConfig {
         std::vector<int> gpu_device_ids;
         int  gpu_inter_batch_pause_ms = 0;
 
-        // Serialized BVH cache, written after the first build and read on later
-        // runs. Empty = <output>/bvh_cache.bvh1. "off" disables it.
+        // Serialized BVH cache of the GPU shadow-ray tracer (use_gpu: true only),
+        // written after the first build and read on later runs. Empty =
+        // <output>/bvh_cache.bvh1. "off" disables it.
         std::string bvh_cache_file = "";
 
         // Solar-disk rule for direct sunlight:
         //   "legacy" (default): center ray clear gives the full disk, otherwise 9
         //       Hammersley samples. The body sphere is tested on the center ray only.
-        //   "chord": a 25-probe screen, then three columns are bisected and the
-        //       disk edge integrated exactly, with a 128-ray check of the fit
-        //       (1024-sample fallback). Body sphere tested per ray. CPU batch path only.
+        //   "chord": a 25-probe screen, then three columns are bisected and a
+        //       piecewise-linear fit of the disk edge is integrated analytically, with
+        //       a 128-ray check of the fit (1024-sample fallback). Body sphere tested
+        //       per ray. CPU batch path only.
         //   "reference": for validation, about 12,900 rays per partly lit facet and frame.
         std::string solar_disk_scheme = "legacy";
         // Solar limb darkening for the non-legacy schemes: "none" (uniform disk,
@@ -622,8 +637,10 @@ struct SimulationConfig {
         // the SPICE figure) times its eclipse-free direct flux, integrated over
         // each thermal substep. Acts in the spin-up and the output window. No
         // effect without a primary or an eclipse. See docs/thermal-model.md,
-        // section 6.4. Off by default: the GPU and streamed thermal paths do not
-        // implement it and stop when it is on.
+        // section 6.4. Off by default. Implemented on the CPU SIMD batch solver
+        // only: the GPU, CPU scalar, streamed-forcing and lateral (time-outer)
+        // paths stop when it is on, and so does a run whose positions do not come
+        // from SPICE.
         bool resolve_occultations = false;
     } illumination;
     
@@ -721,11 +738,12 @@ struct SimulationConfig {
     } flux_cubes;
 
     /**
-     * @brief Section `shadow_depth:` (largest height above the surface at which
-     *        the Sun is not even partly visible, per facet and output epoch).
+     * @brief Section `shadow_depth:` (per-facet shadow depth above the surface).
      *
-     * A top-level section, like flux_cubes. The pass reads arrays and writes
-     * its own files, so it changes no other output.
+     * The shadow depth is the largest height above the surface at which the Sun
+     * is not even partly visible, per facet and output epoch. A top-level
+     * section, like flux_cubes. The pass reads arrays and writes its own
+     * files, so it changes no other output.
      */
     struct ShadowDepthParams {
         bool enabled = false;
@@ -737,8 +755,9 @@ struct SimulationConfig {
         // 0.0195 m at the defaults.
         int march_steps = 16;
         int bisect_rounds = 4;
-        // Solar-disk samples when the 5-ray probe disagrees. The umbra is
-        // defined by the engine's own finite disk.
+        // Solar-disk directions for a facet whose five probes are all blocked,
+        // at the surface and top rungs only (at least 8). The umbra is defined
+        // by the engine's own finite disk.
         int solar_disk_samples = 128;
         // Per-epoch frames in shadow_depth/. The window statistics and the
         // manifest are written regardless.
@@ -888,8 +907,9 @@ struct SimulationConfig {
         int gpu_devices = 1;
         std::vector<int> gpu_device_ids;
         // Time steps per pool dispatch. 0 or `auto` = sized from free host RAM
-        // at each sweep, at least 4 gpu_devices. A positive integer sets it. A
-        // negative value warns and becomes 0. radiation::planPoolBatchSize().
+        // at each sweep. A positive integer sets it. Either is raised to at least
+        // min(time steps of the sweep, 4 gpu_devices), and a negative value warns
+        // and becomes 0. radiation::planPoolBatchSize().
         int gpu_batch_size = 0;
         int gpu_inter_batch_pause_ms = 0;    // pause between batches [ms]
     } radiation;
@@ -976,8 +996,7 @@ struct SimulationConfig {
     } generic_body;
 
     /**
-     * @brief Section `thermophysical:` (scalar property overrides and the
-     *        albedo and conductivity laws).
+     * @brief Section `thermophysical:` (property overrides, albedo and conductivity laws).
      *
      * Overrides are applied to the body after construction, built-in bodies
      * included. A negative value leaves the body's value.
@@ -1036,20 +1055,22 @@ struct SimulationConfig {
     } advanced;
 
     /**
-     * @brief Section `gpu:` (whether a GPU radiosity rung may run, and on which
-     *        dies each pool may run).
+     * @brief Section `gpu:` (GPU radiosity rung and die placement).
      *
-     * The per-solver keys (gpu_devices, gpu_device_ids, gpu_batch_size) set how
+     * It sets whether a GPU radiosity rung may run, and on which dies each pool
+     * may run. The per-solver keys (gpu_devices, gpu_device_ids, gpu_batch_size) set how
      * an allowed rung runs. The mechanism is in gpu/gpu_guardrails.h, the
      * platform table and the cost of each guard in
      * docs/dev/gpu-wedge-guardrails.md.
      */
     struct GpuParams {
         // Smallest VRAM headroom [GiB] a resident radiosity matrix copy may leave
-        // on a device. Below it the rung is not used on macOS with AMD GPUs, or
-        // on any platform when the key is set, and is flagged elsewhere.
-        // 0 = fit check only. With the default, a matrix that fits by less than
-        // 2 GiB moves the radiosity to the CPU, with a message.
+        // on a device. A smaller margin is enforced on macOS with AMD GPUs, or on
+        // any platform when the key (or PTM_GPU_MIN_VRAM_MARGIN_GIB) is set, and
+        // only flagged elsewhere. Enforced means thin_margin_policy decides: by
+        // default the rung is kept on dies disjoint from the thermal pool and
+        // dropped to the CPU only without that separation or below
+        // hard_min_vram_margin_gib. 0 = fit check only.
         double min_vram_margin_gib = 2.0;
         // auto | shared | disjoint. Whether the radiosity matrix copy and the GPU
         // thermal pool may share dies. See decidePlacement().
