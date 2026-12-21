@@ -11430,14 +11430,28 @@ bool runThermalModelsForAllFacesBatchSoA(
     return success;
 }
 
-// Function to export thermal results to VTK format - complete rewrite
+/**
+ * @brief Append surface temperatures to an existing legacy VTK file.
+ *
+ * The file is read whole, one cell scalar block "temperature_<t>" per output
+ * time is inserted after the last scalar block of the CELL_DATA section (or
+ * before a POINT_DATA or FIELD section), and the file is rewritten in place.
+ * A missing or non-finite temperature is written as 50 K.
+ *
+ * @param vtk_file       Path of the VTK file written by the illumination export
+ * @param mesh           Mesh whose facets are the VTK cells
+ * @param surface_temps  Surface temperature per facet and output time [K]
+ * @param times          Output times, used only for their count
+ * @return true on success, false if the file cannot be read, has no
+ *         CELL_DATA section, or cannot be written.
+ */
 bool addThermalDataToVTK(
     const std::string& vtk_file,
     const std::shared_ptr<Mesh>& mesh,
     const std::vector<std::vector<double>>& surface_temps,
     const std::vector<double>& times) {
 
-    // Read the entire original file
+    // Read the whole file and note the CELL_DATA line and cell count
     std::ifstream infile(vtk_file);
     if (!infile.is_open()) {
         std::cerr << "Failed to open VTK file: " << vtk_file << std::endl;
@@ -11450,7 +11464,6 @@ bool addThermalDataToVTK(
     int cell_data_line = -1;
     int cell_count = 0;
     
-    // Read and parse the file
     while (std::getline(infile, line)) {
         content.push_back(line);
         if (line.find("CELL_DATA") != std::string::npos) {
@@ -11463,32 +11476,31 @@ bool addThermalDataToVTK(
     }
     infile.close();
     
-    // Make sure we found the CELL_DATA section
     if (!found_cell_data) {
         std::cerr << "Could not find CELL_DATA section in VTK file" << std::endl;
         return false;
     }
     
-    // Create temperature data blocks
+    // One scalar block per output time, one value per facet
     std::vector<std::string> temp_data;
     for (size_t t = 0; t < times.size(); t++) {
         temp_data.push_back(std::string("SCALARS temperature_") + std::to_string(t) + " float 1");
         temp_data.push_back("LOOKUP_TABLE default");
         
-        // Write one value per face
         for (size_t f = 0; f < mesh->faces.size(); f++) {
-            double temp = 50.0;  // Default value
+            double temp = 50.0;  // placeholder for a missing value [K]
             if (f < surface_temps.size() && t < surface_temps[f].size()) {
                 temp = surface_temps[f][t];
                 if (std::isnan(temp) || std::isinf(temp)) {
-                    temp = 50.0;  // Safety for visualization
+                    temp = 50.0;  // placeholder for a non-finite value [K]
                 }
             }
             temp_data.push_back(std::to_string(temp));
         }
     }
     
-    // Find the end of all existing CELL_DATA sections to insert our data
+    // Insertion point: after the last scalar block of CELL_DATA, whose values
+    // are assumed to be one per line, or before the next section
     int insert_pos = cell_data_line + 1;
     bool in_scalars = false;
     for (size_t i = cell_data_line + 1; i < content.size(); i++) {
@@ -11498,14 +11510,12 @@ bool addThermalDataToVTK(
         }
         
         if (in_scalars && content[i].find("LOOKUP_TABLE") != std::string::npos) {
-            // Skip the next cell_count lines (the data values)
             i += cell_count;
             in_scalars = false;
-            insert_pos = i + 1;  // Insert after this block
+            insert_pos = i + 1;
             continue;
         }
         
-        // If we find a new section, stop
         if (content[i].find("POINT_DATA") != std::string::npos ||
             content[i].find("FIELD") != std::string::npos) {
             insert_pos = i;
@@ -11513,10 +11523,8 @@ bool addThermalDataToVTK(
         }
     }
     
-    // Insert our temperature data at the proper position
     content.insert(content.begin() + insert_pos, temp_data.begin(), temp_data.end());
     
-    // Write the modified file
     std::ofstream outfile(vtk_file);
     if (!outfile.is_open()) {
         std::cerr << "Failed to open output VTK file for writing" << std::endl;
@@ -11535,82 +11543,51 @@ bool addThermalDataToVTK(
 
 // ---- Equilibration cycling (thermal.equilibration_cycles) ------------------
 //
-// PLACEMENT: this block must stay OUTSIDE the `#ifdef PTM_GPU_OPENCL` that
-// opens just below it. resolveEquilibrationPasses() is called from main() to
-// REFUSE the knob on every non-GPU path, and that refusal has to compile in
-// CPU-only builds — which are precisely the builds where the knob can never be
-// honored. It first shipped inside the guard, which built fine with GPU=ON here
-// and broke the CPU-only CI build outright ("use of undeclared identifier
-// resolveEquilibrationPasses" at the main() call site). Guarding the call site
-// instead would compile, but would silently delete the refusal from the only
-// configuration that needs it.
+// These helpers stay outside the `#ifdef PTM_GPU_OPENCL` below, since
+// main() calls them in every build: it validates the pass count (a CPU run
+// integrates the same length as one block) and rejects pass-stride
+// extrapolation on the non-GPU paths.
 //
-// The unit here is PASSES over the equilibration forcing array, not "extra"
-// cycles. The GPU persistent solver already implements the loop
-// (thermal_opencl.cpp: `const int total_cycles = n_equil_cycles + 1;`): each
-// pass replays the SAME uploaded flux array while buf_T_ persists across
-// passes, so P passes over a B-cycle forcing block integrate P*B diurnal
-// cycles at 1x illumination cost and 1x flux RAM. That is the only affordable
-// route past the RAM wall — a 25-cycle eq array is ~6.1 GB on the 509k-face
-// lunar mesh, so 100+ cycles in ONE array is hard-blocked.
-//
-// ---- SEMANTICS (changed 2026-08-11) ----------------------
-// `thermal.equilibration_orbits` is the INTEGRATED number of diurnal cycles of
-// real, ephemeris-driven spin-up. `thermal.equilibration_cycles` (passes) is a
-// pure MEMORY/COST dial that says how many replays are used to reach it, so
-// the assembled forcing block is
+// thermal.equilibration_orbits is the integrated number of diurnal cycles of
+// ephemeris-driven spin-up. thermal.equilibration_cycles is the number of
+// passes over the equilibration forcing block that make up that number, a
+// memory and cost setting:
 //
 //     block_cycles = equilibration_orbits / equilibration_cycles
 //     integrated   = equilibration_cycles * block_cycles = equilibration_orbits
 //
-// and the configured number is the integrated number on every path and at
-// every pass count. Before this change `equilibration_orbits` was the BLOCK
-// length and the integrated total was orbits x passes, with the pass count
-// defaulting to 2 — so `equilibration_orbits: 25` silently integrated 50
-// lunations on the GPU and 25 on the CPU (measured, see below). The default
-// pass count is now 1, which is what makes "configured == integrated" true for
-// a config that does not mention passes at all.
+// The GPU persistent solver replays the same uploaded flux array on each pass
+// while the column temperatures persist, so P passes over a B-cycle block
+// integrate P B diurnal cycles at the illumination cost and flux memory of
+// one block. The block is the equilibration array as assembled
+// (prepare_flux(0, equilibration_steps)), so any seasonal content inside it is
+// kept. Cycling a single diurnal cycle would lose it.
 //
-// MEASURED, `equilibration_orbits: 3.0`, Moon, res-2 icosphere, before/after
-// the change (integrated diurnal cycles of real forcing before the output
-// window opens):
-//     CPU scalar   27.00 -> 27.00   (3.00 configured + 24.00 analytic seed)
-//     CPU SIMD     27.00 -> 27.00   (3.00 configured + 24.00 analytic seed)
-//     GPU 2-phase   6.00 ->  3.00
-//     GPU 1-phase   7.07 ->  3.04
-//
-// ⚠️ WHAT THIS DOES NOT FIX. Both CPU paths ALSO run a fixed analytic
-// clear-sky pre-conditioner before the real forcing — Model::fastEquilibrate
-// (scalar) and its mirror in the SIMD batch path — of
-// `NYEARSEQ * round(planet.year / planet.day)` diurnal cycles: 24 on the Moon,
-// 2 on Europa, 2 on Mercury (see analyticSeedCyclesFromPeriods for the floor
-// that keeps it from being 0 there), with NYEARSEQ hard-wired to 2 in main(). It is
-// not user-configurable, it is not counted by equilibration_orbits, and the
-// GPU path has no equivalent. So "configured == integrated" is exact on the
-// GPU and is "configured == integrated real-forcing spin-up, plus a fixed
-// analytic seed" on the CPU. The banner below prints the seed length rather
-// than letting it stay invisible. Removing or exposing it is a separate change
-// (it would move every CPU baseline) and is still open.
-//
-// Granularity: we cycle the EQUILIBRATION forcing array as assembled
-// (`prepare_flux(0, equilibration_steps)`). On the shipped lunar year-long
-// config the block is 25 lunations = 738.3 d = 2.02 Earth-years, so the
-// seasonal (declination) content is inside the cycled block and is preserved
-// by construction; cycling a single lunation would discard it. Cycling a
-// *separately assembled* annual array is not done here: it would need a second
-// illumination pass on a second time grid and a second flux buffer, and would
-// not reduce to the current path exactly.
+// The CPU paths can also run an analytic clear-sky pre-conditioner before the
+// real forcing, when thermal.analytic_seed_cycles > 0, or with
+// thermal.spinup_seed: legacy when analytic_seed_cycles is unset. It is off by
+// default, is not counted by equilibration_orbits, and its length is printed
+// at startup ("Equilibration (analytic seed, CPU paths only)").
 static constexpr int kDefaultEquilibrationPasses = 1;
-// The pre-2026-08-11 default, kept only so messages can name it: every run
-// before that date integrated TWICE what its config said on the GPU.
+// Pass count that equilibration_orbits was multiplied by in earlier releases,
+// named in messages only
 static constexpr int kHistoricalEquilibrationPasses = 2;
 
-// Resolve the requested number of equilibration passes from the raw config
-// value (-1 = unset). Precedence: PTM_EQUILIBRATION_CYCLES env > config
-// `equilibration_cycles` > default. Returns 0 on a malformed request —
-// callers MUST treat that as fatal rather than silently continuing with the
-// default (a silent substitution here would misreport the equilibration
-// length of every run).
+/**
+ * @brief Number of equilibration passes requested for a run.
+ *
+ * Precedence: the environment variable PTM_EQUILIBRATION_CYCLES, then the
+ * config value, then kDefaultEquilibrationPasses. A malformed value returns 0,
+ * which callers treat as fatal.
+ *
+ * @param cfg             thermal.equilibration_cycles, -1 if unset
+ * @param explicitly_set  If not null, set true when the config or environment
+ *                        gave a value (also on a malformed one)
+ * @param source          If not null, set to where the value came from:
+ *                        "default", the config key, the environment variable,
+ *                        or "invalid"
+ * @return Number of passes, >= 1, or 0 on a malformed request.
+ */
 static int resolveEquilibrationPassesValue(int cfg,
                                            bool* explicitly_set = nullptr,
                                            std::string* source = nullptr) {
@@ -11661,9 +11638,17 @@ static int resolveEquilibrationPassesValue(int cfg,
     return passes;
 }
 
-// Config-object overload. main() resolves the pass count long before
-// thermal_config exists (it needs it to size the equilibration window), so the
-// raw-value function above is the primitive and this is the thin wrapper.
+/**
+ * @brief resolveEquilibrationPassesValue() for a thermal::Config.
+ *
+ * main() needs the pass count before the thermal Config exists, to size the
+ * equilibration window, so it calls the raw-value form directly.
+ *
+ * @param config          Thermal configuration (property "equilibration_cycles")
+ * @param explicitly_set  As in resolveEquilibrationPassesValue()
+ * @param source          As in resolveEquilibrationPassesValue()
+ * @return Number of passes, >= 1, or 0 on a malformed request.
+ */
 static int resolveEquilibrationPasses(const thermal::Config& config,
                                       bool* explicitly_set = nullptr,
                                       std::string* source = nullptr) {
@@ -11673,19 +11658,25 @@ static int resolveEquilibrationPasses(const thermal::Config& config,
 
 // ---- Pass-stride RRE extrapolation (thermal.eq_extrapolation) --------------
 //
-// PLACEMENT: this stays OUTSIDE the `#ifdef PTM_GPU_OPENCL` below, for exactly
-// the reason spelled out above resolveEquilibrationPasses. The 2026-08-07
-// CPU-only CI break was a helper defined inside the guard and called outside
-// it; the refusal path here is needed most in the build that cannot honor the
-// knob at all.
-//
-// Returns false only on a request we refuse to run. A request we cannot honor
-// (too few passes) is NOT a refusal: it warns and falls back to plain cycling,
-// which is what the physics review specifies.
-//
-// `eq_passes` <= 0 means "the pass budget is not known at this call site" and
-// skips ONLY the budget check, so main() can validate the knob itself long
-// before the solver has resolved a pass count.
+/**
+ * @brief Read and check the pass-stride RRE extrapolation settings.
+ *
+ * Reads thermal.eq_extrapolation (method "off" or "rre", order_p default 4,
+ * tol_K default 0.5 K, hold_K default kHoldKDefault). Like the pass count, it
+ * stays outside the GPU guard so the check compiles in CPU-only builds.
+ * Order p needs p + 1 passes. With fewer passes the run warns and cycles
+ * without extrapolation. The order is never lowered, since order 2 gives a
+ * larger error than no extrapolation.
+ *
+ * @param config     Thermal configuration (properties eq_extrap_*)
+ * @param eq_passes  Passes budgeted for the run. <= 0 if not yet known, which
+ *                   skips only the pass-budget check.
+ * @param out        If not null, receives the options (enabled false when off
+ *                   or when the budget is too small)
+ * @param requested  If not null, set true when the method is not "off"
+ * @return false on an invalid setting (unknown method, order_p < kMinOrderP,
+ *         hold_K or tol_K not positive), true otherwise.
+ */
 static bool resolveEqExtrapolation(const thermal::Config& config,
                                    int eq_passes,
                                    ptm::eqextrap::Options* out,
@@ -11732,10 +11723,10 @@ static bool resolveEqExtrapolation(const thermal::Config& config,
         return false;
     }
 
-    // Budget. Extrapolating at the top of the last pass needs order_p+1
-    // snapshots, i.e. order_p+1 passes. Warn and run plain; never silently
-    // reduce the order (a reduction to p=2 would be worse than not
-    // extrapolating at all).
+    // Extrapolating at the start of the last pass needs order_p + 1
+    // snapshots, so order_p + 1 passes. With fewer, warn and cycle without
+    // extrapolation. The order is not lowered, since order 2 is worse than
+    // no extrapolation.
     if (eq_passes > 0 && eq_passes < o.order_p + 1) {
         std::cout << "[Thermal] WARNING: eq_extrapolation is ON with order_p="
                   << o.order_p << ", which needs equilibration_cycles >= "
@@ -11754,33 +11745,28 @@ static bool resolveEqExtrapolation(const thermal::Config& config,
 
 // ---- Equilibration forcing dump (PTM_DUMP_EQ_LUNATION_MEAN) ----------------
 //
-// DIAGNOSTIC, DEFAULT OFF. When PTM_DUMP_EQ_LUNATION_MEAN names a directory the
-// run assembles the equilibration absorbed-flux block exactly as the thermal
-// solver does (the reduction consumes the solver's OWN prepare_flux output, it
-// does not re-derive illumination), reduces it to a per-face, per-diurnal-cycle
-// mean, writes it, and EXITS before any thermal solve. With the variable unset
-// every function below is unreachable and no state is allocated, so the default
-// path is byte-identical.
+// Diagnostic, off by default. When PTM_DUMP_EQ_LUNATION_MEAN names a directory,
+// the GPU persistent solver reduces its own equilibration absorbed-flux block
+// (the prepare_flux output, not a second illumination pass) to a mean per
+// facet and per diurnal cycle, writes it, and exits before any thermal solve.
+// With the variable unset nothing here runs and nothing is allocated.
 //
-// WHY: the engine's equilibration forcing is `equilibration_orbits` diurnal
-// cycles of REAL ephemeris illumination (25 cycles = 738.26 d on the shipped
-// moon3d config) replayed as one block, so the solver's Poincare period is one
-// PASS over that block, not one diurnal cycle. Any equilibration accelerator
-// that samples the state at a ONE-CYCLE stride assumes the block is one-cycle
-// periodic. The seasonal modulation index
-//     a_f = (max_j Qbar_j - min_j Qbar_j) / (2 * mean_j Qbar_j),  j = 1..n_lun
-// measures how false that assumption is, per face. See the 2026-08-08 audit of
-// the restarted-RRE equilibration accelerator, section "DECISIVE NEXT
-// MEASUREMENT".
+// The equilibration forcing is equilibration_orbits diurnal cycles of
+// ephemeris illumination replayed as one block, so the period of the replayed
+// forcing is one pass over the block, not one diurnal cycle. An accelerator
+// that samples the state once per diurnal cycle assumes the block repeats
+// every cycle. The seasonal modulation index
+//     a_f = (max_j Qbar_j - min_j Qbar_j) / (2 mean_j Qbar_j),  j = 1..n_lun,
+// with Qbar_j the mean absorbed flux of facet f in cycle j, measures how far
+// that assumption fails on each facet.
 //
-// PLACEMENT is deliberately OUTSIDE `#ifdef PTM_GPU_OPENCL`. The reduction
-// hangs off the GPU persistent solver, so a CPU-only build can never produce
-// the dump — which is exactly why its REFUSAL (in main()) must compile there.
-// A GPU-gated definition with a CPU-visible call site is the CPU-only CI break
-// of 2026-08-07, verbatim; do not move this inside the guard.
+// The namespace stays outside `#ifdef PTM_GPU_OPENCL` because main() rejects
+// the variable when the GPU thermal solver is not in use, and that check must
+// compile in CPU-only builds.
 namespace eqlundump {
 
-// Empty string = not requested. Any other value is the output DIRECTORY.
+/// Output directory from PTM_DUMP_EQ_LUNATION_MEAN, empty if unset or set to
+/// "", "0", "false" or "off"
 inline std::string requestedDir() {
     const char* e = std::getenv("PTM_DUMP_EQ_LUNATION_MEAN");
     if (!e) return std::string();
@@ -11805,9 +11791,23 @@ struct Buffers {
     std::vector<float>    max_dir;  // n_faces          (max direct over block)
 };
 
-// Configure, or REFUSE. Every condition that would silently make the dump mean
-// something other than "per-diurnal-cycle mean of the equilibration forcing
-// block" is fatal: a wrong-but-plausible dump is worse than no dump.
+/**
+ * @brief Enable and size the equilibration forcing dump, or stop the run.
+ *
+ * The number of diurnal cycles in the block is round(steps eq_dt / synodic
+ * day), or PTM_DUMP_EQ_LUNATIONS if set. Every condition under which the dump
+ * would not be a per-cycle mean of the equilibration block is fatal: no
+ * separate equilibration phase, an unresolved period, fewer than two cycles,
+ * or a step count not divisible by the cycle count.
+ *
+ * @param b                    Buffers to fill
+ * @param dir                  Output directory, empty to leave the dump off
+ * @param n_faces              Number of facets
+ * @param equilibration_steps  Steps in the equilibration forcing block
+ * @param two_phase            Whether the run has a separate equilibration phase
+ * @param eq_dt_s              Equilibration time step [s]
+ * @param synodic_day_days     Synodic day [d]
+ */
 inline void configure(Buffers& b, const std::string& dir, size_t n_faces,
                       int equilibration_steps, bool two_phase,
                       double eq_dt_s, double synodic_day_days) {
@@ -11829,9 +11829,9 @@ inline void configure(Buffers& b, const std::string& dir, size_t n_faces,
         std::exit(1);
     }
 
-    // n_lun from the physics (block length / synodic day), then cross-checked
-    // against exact divisibility of the sample count. Env override exists for
-    // configs whose cadence is not an integer number of samples per cycle.
+    // Cycles in the block from its length, checked below for exact
+    // divisibility of the step count. PTM_DUMP_EQ_LUNATIONS overrides it for
+    // cadences that do not divide a cycle evenly.
     const double eq_seconds = static_cast<double>(equilibration_steps) * eq_dt_s;
     long long n_lun = static_cast<long long>(eq_seconds / synodic_s + 0.5);
     if (const char* e = std::getenv("PTM_DUMP_EQ_LUNATIONS")) {
@@ -11885,10 +11885,21 @@ inline void configure(Buffers& b, const std::string& dir, size_t n_faces,
                  "solve is performed.\n";
 }
 
-// Reduce one batch of the solver's OWN eq forcing array. flux_eq is laid out
-// [t * batch_n + f] exactly as prepare_flux returns it; direct_solar_values is
-// the whole-mesh illumination table laid out [global_f * total_time_steps + t].
-// Batches cover disjoint face ranges, so concurrent pool workers need no lock.
+/**
+ * @brief Add one batch of the equilibration forcing to the per-cycle sums.
+ *
+ * Batches cover disjoint facet ranges, so concurrent pool workers need no lock.
+ *
+ * @param b                    Dump buffers, unchanged if the dump is off
+ * @param flux_eq              Absorbed flux of the batch as prepare_flux returns
+ *                             it, index t batch_n + f [W m^-2]
+ * @param direct_solar_values  Direct solar flux for the whole mesh, index
+ *                             global_f total_time_steps + t [W m^-2]
+ * @param batch_start          Global index of the first facet in the batch
+ * @param batch_n              Number of facets in the batch
+ * @param equilibration_steps  Steps in the equilibration block
+ * @param total_time_steps     Steps per facet in direct_solar_values
+ */
 inline void accumulateBatch(Buffers& b, const std::vector<float>& flux_eq,
                             const std::vector<double>& direct_solar_values,
                             size_t batch_start, size_t batch_n,
@@ -11921,9 +11932,20 @@ inline void accumulateBatch(Buffers& b, const std::vector<float>& flux_eq,
     }
 }
 
-// Write the products. Returns false on ANY write failure -- the caller must
-// treat that as fatal; a partially written dump that later gets analyzed is a
-// silent-wrong-answer generator.
+/**
+ * @brief Write the per-cycle means, lit counts, facet geometry and a JSON sidecar.
+ *
+ * Arrays are float32 or uint32, facet-major (value[f, j] at f n_lun + j).
+ * The caller treats a false return as fatal, since a partial dump could be
+ * analyzed by mistake.
+ *
+ * @param b            Dump buffers
+ * @param latitudes    Facet latitudes [deg]
+ * @param longitudes   Facet longitudes [deg]
+ * @param planet_name  Body name for the sidecar
+ * @return true if every file was written or the dump is off, false on any
+ *         write failure.
+ */
 inline bool write(const Buffers& b,
                   const std::vector<double>& latitudes,
                   const std::vector<double>& longitudes,
@@ -11998,26 +12020,22 @@ inline bool write(const Buffers& b,
 #ifdef PTM_GPU_OPENCL
 
 // ============================================================================
-// Phase R (auto-calibrate): representative, in-run GPU dispatch calibration.
+// GPU dispatch calibration.
 //
-// The dispatch self-chunk ceiling (max_timesteps_per_dispatch) is a WEDGE knob,
-// not a physics knob: it only bounds how many timesteps one clEnqueueNDRangeKernel
-// runs before a host clFinish, and enqueuePersistentSelfChunked keeps that split
-// NUMERICALLY INERT (same CN updates, same order). A conservative default is safe
-// but slow; a hand-run `--calibrate-gpu` on a generic grid is fast but can be
-// non-representative (F3). The auto path below probes THIS run's actual grid and
-// thermophysical props right before the main solve, injects the measured ceiling
-// in-process (setDispatchCeilingOverride, which the consumer honors ahead of its
-// static cache), and caches it grid-keyed so alternating bodies/resolutions do
-// not re-probe every run. Default ON; opt out with PTM_NO_AUTO_CALIBRATE or
-// config auto_calibrate_gpu:false; PTM_MAX_TIMESTEPS_PER_DISPATCH always wins.
+// The dispatch ceiling (max_timesteps_per_dispatch) bounds how many time steps
+// one kernel launch runs before the host waits for it. It guards against GPU
+// stalls and does not change results: enqueuePersistentSelfChunked applies the
+// same updates in the same order however the steps are split. The automatic
+// calibration probes this run's own grid and properties just before the main
+// solve, sets the ceiling in-process (setDispatchCeilingOverride), and caches
+// it keyed by grid. It is on by default. PTM_NO_AUTO_CALIBRATE or
+// auto_calibrate_gpu: false turns it off, and PTM_MAX_TIMESTEPS_PER_DISPATCH
+// takes precedence over it.
 // ============================================================================
 
-// Restore std::cout's format flags/precision on scope exit. The GPU thermal path
-// leaves std::cout in std::fixed + setprecision(1) (the two-phase dt banner), which
-// would otherwise round the calibration's small grid numbers (dz_min~1e-3 m,
-// kappa~1e-9) to "0.0" in the log. Setting defaultfloat + precision(6) for the
-// duration of a calibration log keeps the printed values honest.
+/// Sets std::cout to defaultfloat with precision 6 and restores the previous
+/// format on scope exit, so small grid values (dz about 1e-3 m, kappa about
+/// 1e-9 m^2 s^-1) are not printed as 0.0 after the fixed-point dt banner
 struct CoutFmtGuard {
     std::ios::fmtflags f;
     std::streamsize    p;
@@ -12027,51 +12045,56 @@ struct CoutFmtGuard {
     ~CoutFmtGuard() { std::cout.flags(f); std::cout.precision(p); }
 };
 
-// Probe description passed to calibrateGpuCore. The manual --calibrate-gpu path
-// synthesizes a generic grid (is_run_grid=false); the auto path fills it from the
-// LOADED run's actual grid + near-surface props (is_run_grid=true), which is what
-// makes the ceiling representative and stops the F3 clamp from firing.
+/// Description of a calibration probe. The manual --calibrate-gpu path builds
+/// a generic grid (is_run_grid false). The automatic path copies the loaded
+/// run's grid and near-surface properties (is_run_grid true), so the ceiling
+/// found applies to the run and the safety clamp is not needed.
 struct CalibrationProbe {
-    std::vector<float> z_grid;        // actual depth grid z(nl) [m], z_grid[0]=0
+    std::vector<float> z_grid;        // depth of each node [m], z_grid[0] = 0
     int    n_layers      = 0;
-    int    batch         = 0;         // faces per single dispatch (per-device load)
-    double dt_output_s   = 0.0;       // worst-case dt the run will pass to the kernel
-    double kc            = 0.0;       // near-surface conductivity [W/m/K]
-    double rho           = 0.0;       // near-surface density [kg/m^3]
-    double cp0           = 0.0;       // BASE heat capacity [J/kg/K] (may be 0 when
-                                      // cp is fully given by cp_coeffs, e.g. Moon)
-    std::vector<float> cp_coeffs;     // cp(T) polynomial coeffs (production kernel)
-    double R350          = 2.7f;      // radiative-conductivity coeff (Hayne 2017)
-    int    cond_model    = 0;         // conductivity law: 0 = Hayne 2017, 1 = Martinez 2021.
-                                      // The probe must integrate the SAME law as the run,
-                                      // or its measured substep count (and hence the safe
-                                      // dispatch ceiling) is unrepresentative.
-    double cp_eff        = 0.0;       // effective near-surface cp for the kappa
-                                      // signature (caller evaluates cp(T_rep));
-                                      // must be > 0 (never divide kappa by 0)
+    int    batch         = 0;         // facets per dispatch (per-device load)
+    double dt_output_s   = 0.0;       // largest output step the run passes to the kernel [s]
+    double kc            = 0.0;       // near-surface contact conductivity [W m^-1 K^-1]
+    double rho           = 0.0;       // near-surface density [kg m^-3]
+    double cp0           = 0.0;       // constant term of the cp polynomial [J kg^-1 K^-1]
+    std::vector<float> cp_coeffs;     // higher cp polynomial coefficients, as in the kernel
+    double R350          = 2.7f;      // chi/350^3 [K^-3], as Profile::R350_val. The default
+                                      // 2.7 is a value of chi, not of chi/350^3.
+    int    cond_model    = 0;         // conductivity law: 0 Hayne et al. (2017), 1 Martinez
+                                      // and Siegler (2021). Must match the run, since the
+                                      // law sets the substep count and so the cost per step.
+    double cp_eff        = 0.0;       // near-surface cp(T_rep) for the diffusivity in the
+                                      // cache key [J kg^-1 K^-1], > 0
     double emissivity    = 0.95;
-    double T_deep        = 100.0;     // deep boundary temp [K] (probe only)
-    double T_initial     = 120.0;     // uniform initial temp [K] (probe only)
-    double ceiling_s     = gpu::dispatchTargetSeconds();  // per-dispatch wall budget
-    double safety_factor = 4.0;       // F3 clamp (generic path only)
+    double T_deep        = 100.0;     // bottom temperature of the probe [K]
+    double T_initial     = 120.0;     // uniform initial temperature of the probe [K]
+    double ceiling_s     = gpu::dispatchTargetSeconds();  // wall-time budget per dispatch [s]
+    double safety_factor = 4.0;       // ceiling divisor on a generic grid
     int    probe_steps_1 = 30;
     int    probe_steps_2 = 120;
-    // Wedge guard: abort before the 4x point if the small point already blew
-    // this. Tied to the dispatch budget — a probe point that takes multiples of
-    // the watchdog budget is itself the hazard we are trying to avoid.
+    // Abort before the larger probe if the smaller one took longer than this
+    // [s], since a probe much longer than the dispatch budget is itself a stall risk
     double probe_budget_s = 2.0 * gpu::dispatchTargetSeconds();
-    bool   is_run_grid   = false;     // true relaxes the F3 4x clamp -> INFO
+    bool   is_run_grid   = false;     // true: the safety clamp becomes a message only
 };
 
-// Measure this host's safe dispatch ceiling for the given probe, filling `out`.
-// Runs the SAME validated persistent-kernel path a production solve uses, so the
-// timing reflects real dispatch cost. Return codes: 0 ok; 2 bad params; 3 OpenCL
-// init fail; 4 non-positive slope (probe too noisy); 6 budget abort (grid too
-// slow to probe safely). NUMERICALLY INERT: nothing here changes a production
-// computed value — it only measures wall time and sets a dispatch-batching ceiling.
+/**
+ * @brief Measure the safe dispatch ceiling of this host for one probe.
+ *
+ * Runs the production persistent kernel at two step counts and fits
+ * wall = overhead + steps per_step. The ceiling is the number of steps that
+ * fits the dispatch budget. The probe times the kernel only, and no result of
+ * the run is changed.
+ *
+ * @param pr   Probe grid, properties and budget
+ * @param out  Receives the profile
+ * @return 0 on success, 2 for invalid parameters, 3 if OpenCL cannot be
+ *         initialized, 4 for a non-positive slope (timing noise), 6 if the
+ *         probe exceeded its budget.
+ */
 static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out) {
     using namespace gpu::opencl;
-    CoutFmtGuard _cout_fmt;   // honest small-number logging; restored on return
+    CoutFmtGuard _cout_fmt;
     if (pr.batch < 1 || pr.n_layers < 2 || pr.ceiling_s <= 0.0 ||
         pr.dt_output_s <= 0.0 || pr.probe_steps_1 < 1 ||
         pr.probe_steps_2 <= pr.probe_steps_1 || pr.safety_factor <= 0.0 ||
@@ -12105,19 +12128,18 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
     std::vector<float> out_temps;
 
     solver.uploadMeshData(pr.z_grid, rho, kc, emissivity, T_deep, Qb);
-    // Mirror the production kernel's heat-capacity model: base cp0 + cp(T)
-    // polynomial + R350, so the probe's per-step substep count is representative.
+    // The run's cp polynomial, R350 and conductivity law, so the probe takes
+    // the same number of substeps per step as the run
     solver.setMaterialParams(static_cast<float>(pr.cp0), pr.cp_coeffs,
                              static_cast<float>(pr.R350),
                              static_cast<float>(ptm::kStefanBoltzmann), pr.cond_model);
 
-    // Two-point regression: wall(P) ~= overhead + P * per_step. Two point counts
-    // separate the fixed per-dispatch overhead (INTERCEPT) from the per-timestep
-    // kernel cost (SLOPE). The slope is transfer-inclusive and thus conservative
-    // (safe) for the ceiling.
+    // Two-point fit wall(P) = overhead + P per_step separates the fixed cost of
+    // a dispatch from the cost per time step. The slope includes transfers, so
+    // the ceiling derived from it errs on the safe side.
     auto run_probe = [&](int steps) -> double {
         solver.uploadInitialTemperature(T_initial);   // same start state each time
-        std::vector<float> flux(static_cast<size_t>(steps) * nf, 5.0f);  // faint cold flux
+        std::vector<float> flux(static_cast<size_t>(steps) * nf, 5.0f);  // constant 5 W m^-2
         auto w0 = std::chrono::high_resolution_clock::now();
         solver.solvePersistentAllTimesteps(flux, out_temps, steps,
                                            static_cast<float>(pr.dt_output_s));
@@ -12126,8 +12148,8 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
     };
 
     double wall1 = run_probe(pr.probe_steps_1);
-    // Wedge budget guard: if the SMALL point already blew the budget, the LARGE
-    // point (~4x steps) would be far worse — abort before running it.
+    // If the smaller probe exceeded the budget, the larger one (4 times the
+    // steps by default) would be worse, so stop here
     if (wall1 > pr.probe_budget_s) {
         std::cerr << "[calibrate-gpu] WARNING: probe budget exceeded ("
                   << pr.probe_steps_1 << "-step wall " << wall1 << "s > "
@@ -12149,17 +12171,14 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
     double overhead_per_batch_s = std::max(0.0, wall1 - pr.probe_steps_1 * per_step_s);
     double per_step_ms = per_step_s * 1000.0;
 
-    // Ceiling: keep ONE dispatch under safe_ceiling_s of PURE stepping time.
+    // Ceiling: the number of steps whose stepping time fits in ceiling_s
     long max_ts_raw   = static_cast<long>(pr.ceiling_s / per_step_s);
     int  conservative = gpu::MachineProfile::conservativeDefault().max_timesteps_per_dispatch;
     int  max_ts = 0;
     long cap = 0;
     if (pr.is_run_grid) {
-        // Representative grid: max_ts_raw already keeps ONE dispatch under
-        // ceiling_s for THIS grid — that IS the binding safety bound, so the 4x
-        // clamp is redundant. Keep only a LOOSE absolute sanity cap to catch a
-        // degenerate (near-zero-slope) measurement, and log at INFO (F3 must not
-        // fire on a representative grid — that is the acceptance criterion).
+        // The run's own grid: max_ts_raw already bounds the dispatch time, so
+        // only a loose cap remains, against a slope near zero
         constexpr long kAbsSanityCap = 50000;
         cap = kAbsSanityCap;
         max_ts = static_cast<int>(std::min<long>(max_ts_raw, cap));
@@ -12174,8 +12193,8 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
                       << " s; 4x clamp not applied.\n";
         }
     } else {
-        // Generic/synthetic probe grid: cannot be trusted to represent
-        // production, so keep the conservative 4x clamp + loud WARNING.
+        // A generic grid may not represent the run, so the ceiling is capped at
+        // safety_factor times the conservative default, with a warning
         cap = static_cast<long>(pr.safety_factor * conservative);
         max_ts = static_cast<int>(std::min<long>(max_ts_raw, cap));
         if (max_ts < 1) max_ts = 1;
@@ -12229,26 +12248,36 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
     return 0;
 }
 
-// Ensure THIS run's grid has a representative dispatch ceiling injected before
-// the main GPU solve. Idempotent per process/grid. Reaching this code implies
-// use_gpu==true, so "GPU requested" holds by construction. Never throws; never
-// crashes the run — on any failure it fails LOUD and leaves the conservative
-// ceiling in force. See the module header above for the policy.
+/**
+ * @brief Set the dispatch ceiling for this run's grid before the main GPU solve.
+ *
+ * Order: PTM_MAX_TIMESTEPS_PER_DISPATCH (no action here), the opt-out, a
+ * ceiling already set for this grid in this process, a matching profile named
+ * by PTM_MACHINE_PROFILE, the host profile, the per-grid cache, and finally a
+ * probe of this grid. A matching profile is reused without a probe. Any
+ * failure prints a warning and leaves the conservative ceiling in force. The
+ * function does not throw.
+ *
+ * @param config             Thermal configuration (auto_calibrate_gpu)
+ * @param planet             Body properties (cp polynomial, emissivity)
+ * @param reference_profile  Column whose grid and near-surface properties are probed
+ * @param batch              Facets per dispatch
+ * @param dt_worst_s         Largest output step passed to the kernel [s]
+ */
 static void ensureGpuCalibrated(const thermal::Config& config,
                                 const thermal::Planet& planet,
                                 const thermal::Profile& reference_profile,
                                 size_t batch, double dt_worst_s) {
     using namespace gpu::opencl;
-    CoutFmtGuard _cout_fmt;   // honest small-number logging; restored on return
+    CoutFmtGuard _cout_fmt;
 
-    // (1) Operator's explicit ceiling always wins — skip auto entirely; the
-    //     static consumer path honors PTM_MAX_TIMESTEPS_PER_DISPATCH with its
-    //     own log line.
+    // (1) An explicit ceiling takes precedence. The dispatch code reads
+    //     PTM_MAX_TIMESTEPS_PER_DISPATCH itself and logs it.
     if (const char* e = std::getenv("PTM_MAX_TIMESTEPS_PER_DISPATCH")) {
         if (e[0] != '\0') return;
     }
 
-    // Grid signature from the LIVE run.
+    // Grid signature from the run's reference column
     const auto& z      = reference_profile.z();
     const auto& kc_ref = reference_profile.kc();
     const auto& rho_ref = reference_profile.rho();
@@ -12260,15 +12289,13 @@ static void ensureGpuCalibrated(const thermal::Config& config,
     }
     const int    n_layers = static_cast<int>(z.size());
     const double kc0 = kc_ref[0], rho0 = rho_ref[0];
-    // Effective near-surface heat capacity. planet.cp0 is only the BASE term and
-    // is 0 for bodies whose cp is a cp(T) polynomial (e.g. the Moon), so evaluate
-    // the real cp(T) at a representative near-surface temperature. This drives the
-    // stability ratio S in the grid signature; the probe itself uses the full
-    // cp0 + cp_coeffs model below so its per-step substep count is representative.
+    // Near-surface heat capacity for the diffusivity in the grid signature.
+    // planet.cp0 is only the constant term c0 (-3.6125 J kg^-1 K^-1 for the
+    // Moon, 0 for Europa), so cp is evaluated at the surface temperature of the
+    // reference column, or 250 K. The probe itself uses the full polynomial.
     const double T_rep = (!T_ref.empty() && T_ref[0] > 0.0) ? T_ref[0] : 250.0;
-    // cp(T) = cp0 + T*(c0 + T*(c1 + ...)) via Horner — the SAME evaluation the GPU
-    // kernel's compute_cp uses (thermal_opencl.cpp) and thermal_model.cpp's
-    // representative estimate.
+    // cp = c0 + T (c1 + T (c2 + ...)) by Horner's rule, with cp0 = c0 and
+    // cpCoeff = {c1, c2, ...}, as compute_cp in the OpenCL kernel
     double cp_eff = planet.cp0;
     if (!planet.cpCoeff.empty()) {
         double result = planet.cpCoeff.back();
@@ -12298,8 +12325,8 @@ static void ensureGpuCalibrated(const thermal::Config& config,
     const double kappa  = kc0 / (rho0 * cp_eff);
     const int    ibatch = static_cast<int>(batch);
 
-    // (2) Opt-out: env or config. Restore today's exact behavior (the static
-    //     profile/conservative consumer path, banner and all).
+    // (2) Opt-out by PTM_NO_AUTO_CALIBRATE or auto_calibrate_gpu: false. The
+    //     dispatch code then uses the host profile or the conservative default.
     bool opted_out = false;
     if (const char* e = std::getenv("PTM_NO_AUTO_CALIBRATE")) {
         if (e[0] != '\0') opted_out = true;
@@ -12311,12 +12338,10 @@ static void ensureGpuCalibrated(const thermal::Config& config,
         return;
     }
 
-    // (3) In-process idempotency: once calibrated for THIS grid this process,
-    //     reuse the already-set override (the selective-rethermal solve benefits
-    //     without a redundant probe). Key on the grid only — batch is excluded so
-    //     a smaller-batch rethermal reuses the larger-batch ceiling (safe:
-    //     per-step cost is ~flat above GPU saturation, so a bigger-batch ceiling
-    //     is conservative for a smaller batch).
+    // (3) A ceiling already set for this grid in this process is kept, so a
+    //     later selective re-run does not probe again. The key leaves out the
+    //     batch size: the cost per step changes little once the GPU is
+    //     saturated, so a ceiling from a larger batch is safe for a smaller one.
     static std::string g_calibrated_key;
     char keybuf[160];
     std::snprintf(keybuf, sizeof(keybuf), "nl%d_dz%.4e_dt%.2f_k%.4e",
@@ -12326,8 +12351,7 @@ static void ensureGpuCalibrated(const thermal::Config& config,
 
     const int cons = gpu::MachineProfile::conservativeDefault().max_timesteps_per_dispatch;
 
-    // Reuse a matching profile: inject its ceiling in-process and mark this grid
-    // done. Shared by every no-re-probe path below (explicit / default / sidecar).
+    // Apply the ceiling of a matching profile and mark this grid done
     auto reuse_profile = [&](int max_ts, const std::string& how) {
         std::cout << "[auto-calibrate] reusing " << how << ": ceiling " << max_ts
                   << " timesteps/dispatch.\n";
@@ -12335,7 +12359,9 @@ static void ensureGpuCalibrated(const thermal::Config& config,
         g_calibrated_key = key;
     };
 
-    // (4) Explicit hand-tuned profile (PTM_MACHINE_PROFILE): authoritative.
+    // (4) A profile named by PTM_MACHINE_PROFILE. A grid mismatch uses the
+    //     conservative ceiling and leaves the file unchanged. A missing or
+    //     unreadable file is created by the probe below.
     const char* explicit_profile = std::getenv("PTM_MACHINE_PROFILE");
     const bool  has_explicit = explicit_profile && explicit_profile[0] != '\0';
     if (has_explicit) {
@@ -12348,7 +12374,6 @@ static void ensureGpuCalibrated(const thermal::Config& config,
                               "explicit PTM_MACHINE_PROFILE (grid matches)");
                 return;
             }
-            // Present but mismatched: DO NOT overwrite a hand-tuned file.
             std::cerr << "[auto-calibrate] WARNING: explicit PTM_MACHINE_PROFILE "
                          "grid mismatch (" << reason << "); NOT overwriting a "
                          "hand-tuned profile. Using the conservative ceiling "
@@ -12357,10 +12382,9 @@ static void ensureGpuCalibrated(const thermal::Config& config,
             g_calibrated_key = key;
             return;
         }
-        // Explicit path set but missing/corrupt: fall through and CREATE it.
     }
 
-    // (5a) Default/host profile: reuse if it is a representative match.
+    // (5a) The host profile, if it matches this grid
     {
         gpu::MachineProfile dp;
         std::string reason;
@@ -12372,7 +12396,7 @@ static void ensureGpuCalibrated(const thermal::Config& config,
             return;
         }
     }
-    // (5b) Sidecar cache: reuse a prior probe for a matching grid (no re-probe).
+    // (5b) The cache of earlier probes, keyed by grid
     {
         gpu::MachineProfile cpf;
         std::string matched;
@@ -12385,12 +12409,9 @@ static void ensureGpuCalibrated(const thermal::Config& config,
         }
     }
 
-    // (6) No usable/matching profile -> calibrate this run's grid in-process.
-    //     Pre-seed the override to the conservative ceiling BEFORE the probe:
-    //     this (a) suppresses the alarming loadMachineProfileOrDefault stderr
-    //     banner the static cache would otherwise emit when the probe dispatches,
-    //     and (b) governs the probe's own launches at the safe conservative
-    //     ceiling.
+    // (6) No matching profile: probe this grid. The conservative ceiling is
+    //     set first, so the probe's own launches run under it and the profile
+    //     loader does not print its missing-profile warning.
     setDispatchCeilingOverride(cons);
 
     std::cout << "[auto-calibrate] no matching host profile; measuring this run's "
@@ -12405,13 +12426,13 @@ static void ensureGpuCalibrated(const thermal::Config& config,
     pr.batch      = ibatch;
     pr.dt_output_s = dt_worst_s;
     pr.kc = kc0; pr.rho = rho0;
-    pr.cp0 = planet.cp0;             // base term (may be 0 for cp(T) bodies)
+    pr.cp0 = planet.cp0;             // constant term c0 of the cp polynomial
     pr.cp_coeffs.assign(planet.cpCoeff.begin(), planet.cpCoeff.end());
     pr.R350 = reference_profile.R350_val;
     pr.cond_model = static_cast<int>(config.conductivity_model);
-    pr.cp_eff = cp_eff;              // effective cp used for the S signature
+    pr.cp_eff = cp_eff;              // cp for the diffusivity in the cache key
     pr.emissivity = (planet.emissivity > 0.0) ? planet.emissivity : 0.95;
-    pr.ceiling_s  = gpu::dispatchTargetSeconds();  // measured survivable window
+    pr.ceiling_s  = gpu::dispatchTargetSeconds();
     pr.is_run_grid = true;
     pr.probe_budget_s = 2.0 * gpu::dispatchTargetSeconds();
 
@@ -12437,7 +12458,7 @@ static void ensureGpuCalibrated(const thermal::Config& config,
         return;
     }
 
-    // Success: inject the representative ceiling in-process and persist it.
+    // Apply the new ceiling and save it to the grid cache and the profile
     setDispatchCeilingOverride(out.max_timesteps_per_dispatch);
     g_calibrated_key = key;
 
@@ -12457,21 +12478,24 @@ static void ensureGpuCalibrated(const thermal::Config& config,
 }
 
 /**
- * @brief GPU-accelerated thermal solver using persistent kernel
+ * @brief Warn once per run when a float32 GPU column is too deep to follow slow change.
  *
- * Processes ALL timesteps in a single GPU kernel launch for maximum efficiency.
- * Data transfer is minimized: upload flux once, download surface temps once.
+ * A float32 node moves only when its increment per substep is at least half an
+ * ulp of its temperature: 2^-17 K = 7.6e-6 K at 128-256 K and 3.8e-6 K at
+ * 64-128 K. With the float32 kernel's substep dt_sub = 0.49 min(dz)^2 /
+ * max(kappa), held to [max(1 s, dt_out/200), dt_out], the slowest secular rate
+ * a node can follow is (ulp/2)/dt_sub. Slower change is rounded away, and
+ * change within a few times that rate is kept with a bias
+ * (docs/thermal-model.md, section "GPU column precision"). The warning is
+ * printed only for the float32 column (thermal.gpu_column_precision: float32)
+ * when the column reaches 0.5 m or deeper, where secular rates of 0.01-1 K per
+ * year occur. kappa is evaluated at 150 K on the reference column, so the
+ * figure is an estimate, not a value per facet.
  *
- * For large meshes (>100K faces), processes faces in batches to fit in GPU memory.
+ * @param prof      Reference column (grid, kc, rho, R350)
+ * @param planet    Body properties (cp polynomial)
+ * @param dt_out_s  Output time step [s]
  */
-// ---- PTM-1058: float32 GPU column stagnation, the user-facing criterion ----------------------------------------
-// A node of the float32 column moves only when its per-substep increment is at least half a float32 ulp of its
-// temperature: 2^-17 K = 7.6e-6 K at 128-256 K, 3.8e-6 K at 64-128 K. With the legacy kernel's substep
-// dt_sub = 0.49 min(dz)^2 / max(kappa) (held to [max(1 s, dt_out/200), dt_out]), the slowest secular rate a node
-// can follow is r_min = (ulp/2) / dt_sub; slower change is rounded away (bit-frozen), and change within a few
-// times r_min is kept with a bias. Printed once per run for a float32 GPU column that reaches 0.5 m or deeper,
-// where secular rates of 0.01-1 K/yr are physical. Uses the reference profile at 150 K: an estimate of the rule,
-// not a per-face figure.
 static void gpuColumnPrecisionAdvisory(const thermal::Profile& prof, const thermal::Planet& planet,
                                        double dt_out_s) {
     static std::atomic<bool> said{false};
@@ -12506,6 +12530,48 @@ static void gpuColumnPrecisionAdvisory(const thermal::Profile& prof, const therm
     std::cerr << o.str() << std::endl;
 }
 
+/**
+ * @brief Thermal model of every facet on the GPU, all time steps per kernel launch.
+ *
+ * The absorbed flux Q = (1 - A) F_direct + (1 - A) F_reflected + eps F_ir,
+ * with the incidence-dependent albedo A (Hayne et al., 2017, Eq. A8, or the
+ * Hapke law), is built on the host per batch of facets and uploaded once. The
+ * column temperatures stay on the device between kernel calls. A run with a
+ * separate equilibration cadence runs in two phases: eq_passes passes over the
+ * equilibration block, then one output cycle. Otherwise the whole window is
+ * replayed eq_passes - 1 times before the output cycle, and a warm start from
+ * initial_state_file integrates it once. Batches run on one device in a
+ * serial loop, or on several through ThermalGPUDevicePool.
+ *
+ * @param mesh                      Mesh (facet count, latitudes, longitudes [deg])
+ * @param direct_solar_values       Direct solar flux, index f total_time_steps + t [W m^-2]
+ * @param primary_reflected_values  Reflected sunlight incident on each facet, same index [W m^-2]
+ * @param primary_ir_values         Infrared flux incident on each facet, same index [W m^-2]
+ * @param times                     Time of each step [s]
+ * @param total_time_steps          Steps in the window, equilibration included
+ * @param equilibration_steps       Leading steps that form the equilibration block
+ * @param config                    Thermal configuration
+ * @param default_visible_albedo    A0 of facets without a map value
+ * @param surface_temps_out         If not null, receives the surface temperature of
+ *                                  every facet and step [K]. Equilibration steps of a
+ *                                  two-phase run stay 0 unless gpu_rethermal is seed_series.
+ * @param face_Qb                   Basal heat flow per facet [W m^-2], or null for the body value
+ * @param face_H_overrides          H per facet [m], or null for the body value
+ * @param ice_acc                   Ice-stability accumulator, or null
+ * @param initial_state_file        Checkpoint to start from (warm start), or empty
+ * @param final_state_file          Checkpoint to write at the end, or empty
+ * @param post_eq_T_out             If not null, receives T(z) after equilibration,
+ *                                  layer-major [K]
+ * @param gpu_devices               Devices to use: 1 for one, 0 for all
+ * @param gpu_device_ids            Device indices to use, overriding gpu_devices
+ * @param gpu_batch_size_override   Facets per batch if > 0
+ * @param gpu_inter_batch_pause_ms  Pause between batches on a device in the pool [ms]
+ * @param eq_indirect_flux          Indirect flux added to equilibration steps,
+ *                                  per facet [W m^-2], or empty (eqIndirectAt()
+ *                                  takes a time series instead in seed-series mode)
+ * @return true on success, false on an invalid setting, a checkpoint that
+ *         cannot be restored, or a GPU failure.
+ */
 bool runThermalModelsForAllFaces_GPU_Persistent(
     const std::shared_ptr<Mesh>& mesh,
     const std::vector<double>& direct_solar_values,
@@ -12532,7 +12598,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     if (refuseEqStopOnCertificate(config, "GPU persistent")) return false;
     using namespace gpu::opencl;
 
-    // Debug output control - set to true for troubleshooting
+    // Set true for per-batch diagnostic output
     constexpr bool GPU_DEBUG_OUTPUT = false;
 
     const size_t n_faces = mesh->faces.size();
@@ -12541,9 +12607,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
 
     auto start_total = std::chrono::high_resolution_clock::now();
 
-    // Initialize output. In two-phase mode, only the output phase temperatures
-    // are stored (not equilibration), saving ~eq_steps/total * memory.
-    // Initialize output
+    // One surface temperature per facet and time step, zero until written
     if (surface_temps_out) {
         surface_temps_out->resize(n_faces);
         for (auto& v : *surface_temps_out) {
@@ -12551,12 +12615,11 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
         }
     }
 
-    // Get thermal model parameters
+    // Body properties, rebuilt from the config for this solver
     thermal::Planet planet(config.getProperty("planet", "Moon"));
     applyConfiguredThermo(planet, config);   // generic-body props + user scalar overrides
-    // Kirchhoff (G1): this path rebuilds its own Planet, so record the infrared
-    // absorptivity it will actually use instead of assuming it matches the
-    // main-scope one. reportKirchhoffConsistency() compares the whole set.
+    // This path builds its own Planet, so record the infrared absorptivity it
+    // uses. reportKirchhoffConsistency() compares it with the other paths.
     recordIrAbsorptivity("gpu_persistent", thermalIrEmissivity(planet));
     thermal::Profile reference_profile(planet, 0.0, config, false,
                                        refGridHOverride(config));
@@ -12565,24 +12628,15 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     gpuColumnPrecisionAdvisory(reference_profile, planet,
                                (total_time_steps > 1 && times.size() > 1) ? (times[1] - times[0]) : 0.0);
 
-    // Shared-seed guards, reported after the batch loop (never silent).
-    // Atomic: the multi-GPU pool seeds batches on several threads at once
-    // (a plain size_t lost increments and could undercount the warning below; PTM-815).
+    // Shared-seed counters, reported after the batch loop. Atomic, since the
+    // multi-GPU pool seeds batches on several threads at once.
     std::atomic<size_t> gpu_seed_floor_faces{0};
     SeedAnchorCensus gpu_anchor_census;
-    // ---- Equilibration spin-up estimate (report-only) --------------------
-    // The same thermal::EqSpinupCensus the CPU SIMD-batch driver prints, on the
-    // path production actually runs. It shipped wired into
-    // runThermalModelsForAllFacesBatchSoA ONLY, so every GPU window -- every
-    // polar-site window -- integrated its spin-up and said nothing about whether that
-    // spin-up was long enough.
-    //
-    // Report-only: it reads the seed column, kc/rho and Qb, and writes only
-    // itself. A run with it on must be byte-identical to the same run with
-    // PTM_EQ_CERTIFICATE=0.
-    //
-    // DECLARED HERE, above the `goto post_batch_loop` in the multi-GPU pool
-    // branch below: a goto may not jump over an initialization.
+    // Spin-up estimate (thermal::EqSpinupCensus), as printed by the CPU batch
+    // driver. It only reads the seed column, kc, rho and Qb, so results are the
+    // same with it off (PTM_EQ_CERTIFICATE=0). Declared above the
+    // `goto post_batch_loop` of the multi-GPU branch, which may not jump over an
+    // initialization.
     const double gpu_eq_target_K = config.getPropertyDouble("eq_target_K", 0.1);
     std::unique_ptr<thermal::EqSpinupCensus> gpu_spinup_census;
     std::vector<uint8_t> gpu_face_dark;      // 1 = never forced, at any step
@@ -12598,38 +12652,28 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                      "identical on every solver path]" << std::endl;
     }
 
-    // Directional-hemispheric (Hapke) albedo gate. The gate is resolved on the
-    // main-scope Planet and forwarded as thermal_config properties (see the
-    // thermal_config build site). This locally-rebuilt Planet does not inherit
-    // it, so re-read it here and drive the host-side flux build below. Default
-    // OFF → byte-identical Hayne-only path preserved for all non-Hapke runs.
+    // Directional-hemispheric (Hapke) albedo, off by default. main() forwards
+    // the setting as the properties use_hapke_albedo and hapke_albedo_w, which
+    // the Planet built here does not inherit, so they are read again.
     const bool   use_hapke = config.getPropertyBool("use_hapke_albedo", false)
                              && config.getPropertyDouble("hapke_albedo_w", -1.0) >= 0.0;
     const double hapke_w   = config.getPropertyDouble("hapke_albedo_w", -1.0);
     planet.use_hapke_albedo = use_hapke;
     planet.hapke_albedo_w   = hapke_w;
     if (use_hapke) {
-        // Mirror the CPU reference log (calculateAbsorbedFlux, ~line 1442) so a
-        // gate-ON run is verifiable from stdout — proves the branch FIRES.
+        // Same message as the CPU path (calculateAbsorbedFlux)
         std::cout << "[GPU Thermal] Using directional-hemispheric (Hapke) albedo "
                      "A_h(i) = 1 - gamma*H(mu0,w)" << std::endl;
-        // this banner used to print `planet.albedo` -- the albedo of the
-        // Planet REBUILT two lines above from the body name, which inherits the
-        // body default and never re-reads the configured value. That is not the
-        // number the physics uses: face_albedos is initialized from
-        // default_visible_albedo (below), and each face's Hapke w is derived
-        // from ITS OWN face_albedos entry. A lunar campaign log therefore
-        // carried two different values for one quantity ("A0 = 0.12" from the
-        // main scope, "A0 = 0.1" here) with no way for a reader to tell which
-        // the solver saw. Report the operative value, and say where it came
-        // from -- per the unwatched side-channel rule.
+        // The albedo printed is default_visible_albedo, which initializes
+        // face_albedos and from which each facet's Hapke w is derived. The
+        // local Planet's albedo is the body default and is not used by the flux.
         std::cout << "[GPU Thermal]   Base albedo A0 = " << fmtSig(default_visible_albedo)
                   << " (operative: face_albedos is initialized to this; a loaded "
                      "albedo map supersedes it per face), single-scattering w = "
                   << fmtSig(hapke_w) << std::endl;
         if (std::abs(planet.albedo - default_visible_albedo) > 1e-9) {
-            // Explicit precision -- see the CPU sibling: the inherited stream
-            // state can print two different values identically (the banner-precision class).
+            // Explicit precision, since the inherited stream format could print
+            // two different values the same way
             std::ios_base::fmtflags f(std::cerr.flags());
             std::streamsize pr = std::cerr.precision();
             std::cerr << std::defaultfloat << std::setprecision(6)
@@ -12646,13 +12690,11 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     }
 
     // ---- Optional initial / final thermal-state checkpoint -------------
-    // The format ('PTMT', layer-major float32) lives in ONE place --
-    // thermal/thermal_state_io.h -- which is what makes a checkpoint written by
-    // this solver readable by the CPU drivers and vice versa.
-    // This block used to be the only copy; the CPU paths had none, and the
-    // coupled-checkpoint hand-off rewrite below had a third.
+    // The format ('PTMT', layer-major float32) is defined in
+    // thermal/thermal_state_io.h and shared with the CPU drivers, so either
+    // can restore a checkpoint written by the other.
     std::vector<float> loaded_initial_T;
-    std::vector<float> loaded_initial_T_lo;   // PTM-1058: a compensated column's low part (PTMT v3)
+    std::vector<float> loaded_initial_T_lo;   // low part of a compensated column (PTMT v3)
     if (!initial_state_file.empty()) {
         std::string st_err;
         if (!thermal::state_io::read(initial_state_file, n_faces, n_layers,
@@ -12669,8 +12711,8 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                   << thermal::state_io::gridFingerprint(z_grid.data(), n_layers)
                   << "\n";
 
-        // The v2 identity guards -- the same reader, comparator and renderer
-        // the CPU restore uses (CpuStateCheckpoint::begin).
+        // Run identity checks (PTMT v2 trailer), the same as the CPU restore
+        // (CpuStateCheckpoint::begin)
         thermal::state_io::Trailer tr;
         std::string t_err;
         const auto st = thermal::state_io::readTrailer(initial_state_file, tr,
@@ -12684,10 +12726,10 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                                   t_err, verdict)) {
             return false;
         }
-        // PTM-1058: the compensated column's residual, carried by a v3 file.
-        // Restored when this run is compensated; otherwise said out loud, never
-        // dropped silently. A v1/v2 file into a compensated run starts from
-        // T_lo = 0, which is exact: a float32 state has no residual.
+        // The low part T_lo of a compensated column, carried by a v3 file, is
+        // restored when this run is compensated and dropped with a warning
+        // otherwise. A v1 or v2 file starts a compensated run from T_lo = 0,
+        // which is exact, since a float32 state has no residual.
         {
             const bool comp = gpu::opencl::columnCompensated();
             const bool has_lo = (st == thermal::state_io::TrailerStatus::Ok) && !tr.T_lo.empty();
@@ -12707,13 +12749,11 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                              "state.\n";
             }
         }
-        // Warm-start seam frame, GPU half, NOT fixed here. The CPU drivers now
-        // re-solve a warm-started window's first frame at its own epoch, so a
-        // chunked CPU run equals the unchunked run at every frame. The GPU
-        // persistent kernel still files the restored column's raw surface
-        // node under output index 0 (thermal_kernels.cl, "ROW 0"), which is
-        // half a substep to a full output interval stale. Said out loud
-        // because a chunked GPU series carries it at every seam.
+        // Known limitation at warm-start seams. The CPU drivers re-solve the
+        // first frame of a warm-started window at its own epoch. The GPU
+        // kernel stores the restored column's surface node as output frame 0
+        // (thermal_kernels.cl, "ROW 0"), which lags by half a substep to one
+        // output interval, so a chunked GPU series differs at every seam.
         std::cerr << "[GPU Thermal] WARNING: warm start -- output frame 0 of this "
                      "window is the checkpoint's RAW surface node, not the surface "
                      "re-solved at this epoch (a known limitation of the GPU "
@@ -12723,47 +12763,29 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                      "use the CPU solver, where the seam is exact.\n";
     }
 
-    // A warm-start chunk is one that resumes from a checkpoint. It forces
-    // equilibration_orbits=0 upstream (main, "[chunked] thermal.initial_state_file
-    // is set"), so it ALWAYS lands on the single-phase solver branch below.
+    // A warm-start chunk resumes from a checkpoint. main() sets
+    // equilibration_orbits to 0 for it, so it takes the single-phase branch below.
     const bool warm_start_run = !initial_state_file.empty();
-    // PTM-812: the seed-series re-thermal (gpu_rethermal: seed_series) re-seeds on the
-    // series window the re-solve armed, exactly as the CPU SIMD driver records it.
+    // The seed-series re-thermal (gpu_rethermal: seed_series) seeds on the
+    // series window armed for the re-solve, as the CPU batch driver records it.
     if (g_seed_indirect.mode == SeedIndirectMode::Series) {
         g_rt_series_lo = g_seed_indirect.t_lo;
         g_rt_series_hi = g_seed_indirect.t_hi;
     }
 
-    // Spin-up census setup. SUPPRESSED on a warm-started chunk: the checkpoint
-    // overwrites T_initial a few lines below, so the seed this would score
-    // never reaches the answer, and a full plausible banner over it would be
-    // fiction (the same rule gpuFillSharedSeed already applies to the anchor
-    // census). The helper states the suppression; it is not silent.
+    // Spin-up census, skipped (with a message) on a warm-started chunk, whose
+    // checkpoint replaces the seed it would score
     gpu_spinup_census = makeSpinupCensusUnlessWarmStart(config,
                                                         initial_state_file);
     if (gpu_spinup_census) {
-        // The dark/forced split, on the same criterion the CPU SIMD-batch
-        // census uses: a face is DARK iff its absorbed flux is zero at every
-        // step of the forcing THIS RUN INTEGRATES. Absorbed flux is
-        //     (1-A)*direct + (1-A)*reflected + eps_ir*IR   [+ eq_indirect]
-        // with A < 1 (both the Hayne and Hapke laws are bounded below 1) and
-        // eps_ir > 0, so "absorbed > 0 at some step" is exactly "one of those
-        // terms > 0 at some step". Testing the raw arrays costs one comparison
-        // per element instead of an applyIncidenceAlbedo() call per element,
-        // which on a multi-million-face window is the difference between
-        // seconds and hours -- and it is the same predicate, not an
-        // approximation of it.
-        //
-        // ⛔ eq_indirect_flux IS part of it. prepare_flux adds that per-face
-        // constant to every equilibration step, and the CPU censuses see it
-        // because they score the composed flux array. Omitting it here would
-        // bin a radiation-coupled PSR face as `dark` on the GPU and as `lit` on
-        // the CPU -- the two banners would then not be comparable on exactly
-        // the population the split exists to expose.
-        //
-        // COST, since this is report-only: a LIT face breaks on its first lit
-        // step, so the full row is scanned only for genuinely dark faces. The
-        // bound is (dark faces x steps), not (all faces x steps).
+        // A facet is dark when its absorbed flux is zero at every step, the
+        // criterion of the CPU batch census. Absorbed flux is
+        //     (1 - A) direct + (1 - A) reflected + eps_ir IR  [+ eq_indirect]
+        // With A < 1 and eps_ir > 0 it is positive at some step exactly when
+        // one of the input terms is, so the raw arrays can be tested
+        // without composing the flux. eq_indirect_flux is included because
+        // prepare_flux adds it at every equilibration step, as the CPU census
+        // sees it. A lit facet stops at its first lit step.
         gpu_face_dark.assign(n_faces, 1);
         const size_t n_steps_dark = static_cast<size_t>(total_time_steps);
         #pragma omp parallel for schedule(static)
@@ -12798,35 +12820,36 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     if (dump_final_state) {
         assembled_final_T.assign(n_layers * n_faces, 0.0f);
     }
-    // PTM-1058: and its low part, when the column is compensated. Rides in the
-    // checkpoint (PTMT v3) so a chunked run continues the same compensated state.
+    // Its low part, when the column is compensated. It is written to the
+    // checkpoint (PTMT v3) so a chunked run continues the compensated state.
     std::vector<float> assembled_final_T_lo;
     std::atomic<size_t> final_T_lo_failed_batches{0};
     if (dump_final_state && gpu::opencl::columnCompensated()) {
         assembled_final_T_lo.assign(n_layers * n_faces, 0.0f);
     }
 
-    // Whole-mesh buffer to receive iter-0's POST-EQUILIBRATION T(z), if
-    // requested by the caller via post_eq_T_out. Filled per-batch right
-    // after the eq-phase solver call (two-phase configs) or at the end
-    // of the single-phase cycle. Used by the radiation-coupling iter
-    // loop so re-thermal can upload the same starting state iter-0 used
-    // for its output cycle.
+    // Whole-mesh T(z) after equilibration, if post_eq_T_out is given. Filled
+    // per batch after the equilibration solve (two-phase) or at the end of
+    // the single-phase cycle. The coupling re-thermal starts from it under
+    // thermal.gpu_rethermal: resume, on a warm-started chunk, and when
+    // seed_series cannot act (spinup_seed not physical). Under seed_series
+    // (the default) with an equilibration span and the physical seed it
+    // re-seeds and re-equilibrates instead.
     std::vector<float> assembled_post_eq_T;
     if (post_eq_T_out) {
         assembled_post_eq_T.assign(n_layers * n_faces, 0.0f);
     }
     // -------------------------------------------------------------------
 
-    // Calculate dt for each phase. When equilibration uses a different cadence
-    // from the output phase, we run the GPU solver in two passes.
+    // Time step of each phase. When equilibration uses a different cadence
+    // from the output phase, the GPU solver runs in two phases.
     const int output_steps = total_time_steps - equilibration_steps;
     float eq_dt = 0.0f;
     float out_dt = 0.0f;
     const bool two_phase = rethermalTwoPhase(times, equilibration_steps,
                                              total_time_steps, &eq_dt, &out_dt);
 
-    // For single-phase (legacy), use a single dt.
+    // Single phase: one time step throughout
     float dt = two_phase ? eq_dt : (total_time_steps > 1 ? static_cast<float>(times[1] - times[0]) : 0.0f);
 
     if (two_phase) {
@@ -12836,13 +12859,12 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                   << out_dt << "s (" << output_steps << " steps)" << std::endl;
     }
 
-    // ---- Equilibration cycling knob ------------------------------------
-    // eq_passes = number of passes over the equilibration forcing array.
-    // solvePersistentMultipleCycles runs (n_equil_cycles + 1) passes, so the
-    // value handed to it is eq_passes - 1. main() has ALREADY divided
-    // thermal.equilibration_orbits by this pass count when it sized the
-    // equilibration window, so eq_passes x (this block) == the configured
-    // number of integrated diurnal cycles. See kDefaultEquilibrationPasses.
+    // ---- Equilibration passes ------------------------------------------
+    // solvePersistentMultipleCycles runs n_equil_cycles + 1 passes, so it is
+    // given eq_passes - 1. main() divided thermal.equilibration_orbits by the
+    // pass count when it sized the equilibration window, so eq_passes times
+    // the block is the configured number of diurnal cycles (see
+    // kDefaultEquilibrationPasses).
     bool   eq_cycles_explicit = false;
     std::string eq_cycles_source;
     const int eq_passes = resolveEquilibrationPasses(config, &eq_cycles_explicit,
@@ -12875,19 +12897,13 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
         std::cout.flags(bf);
         std::cout.precision(bp);
     }
-    // Diurnal cycles of spin-up this window ACTUALLY integrates, for the
-    // spin-up banner. Derived HERE, beside the cycling knob it depends on, and
-    // above the `goto post_batch_loop` below.
-    //
-    // ⛔ It is NOT (times[eq_steps] - times[0]) / day. That is one pass, and
-    // solvePersistentMultipleCycles runs `eq_passes` of them. Quoting one pass
-    // against a p95 requirement would fire the "BELOW the requirement" warning
-    // on a run that is in fact adequately equilibrated -- a false alarm is the
-    // same defect as silence, pointed the other way.
-    //   two-phase : eq_passes x equilibration_steps x eq_dt.
-    //   single    : the array IS the whole window, so the first (eq_passes - 1)
-    //               passes are spin-up in their entirety and the last pass
-    //               contributes only its equilibration prefix.
+    // Diurnal cycles of spin-up this window integrates, for the spin-up
+    // banner. Declared above the `goto post_batch_loop` below. It counts every
+    // pass, not one, or the banner would report too short a spin-up.
+    //   two-phase: eq_passes equilibration_steps eq_dt.
+    //   single phase: the array is the whole window, so the first
+    //   eq_passes - 1 passes are all spin-up and the last contributes only
+    //   its equilibration steps.
     const double gpu_spinup_cycles =
         (planet.day > 0.0)
             ? (two_phase
@@ -12895,9 +12911,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                    : (static_cast<double>(eq_passes - 1) * total_time_steps
                       + equilibration_steps) * dt) / planet.day
             : 0.0;
-    // Paths that do NOT honor the knob must say so — a silently ignored
-    // equilibration request is exactly the class of failure that makes a run
-    // unreproducible.
+    // Warn where an explicit pass count has no effect or a different meaning
     if (eq_cycles_explicit && warm_start_run) {
         std::cerr << "[GPU Thermal] WARNING: equilibration_cycles=" << eq_passes
                   << " requested, but this is a WARM-START chunk "
@@ -12917,9 +12931,8 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     }
 
     // ---- Pass-stride RRE extrapolation ---------------------------------
-    // Default OFF. When off, `eq_extrap.enabled == false`, the eq call sites
-    // below hand the solver a disabled Options and it takes the pre-existing
-    // path with no readback, no upload and no extra allocation.
+    // Off by default. When off, the solver receives disabled Options and does
+    // no readback, upload or extra allocation.
     ptm::eqextrap::Options eq_extrap;
     bool eq_extrap_requested = false;
     if (!resolveEqExtrapolation(config, eq_passes, &eq_extrap, &eq_extrap_requested)) {
@@ -12927,9 +12940,9 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                      "refusing to run.\n";
         return false;
     }
-    // The extrapolation is defined on the EQUILIBRATION pass map. Anything that
-    // is not a two-phase, cold-start equilibration must say out loud that the
-    // knob is inert rather than let the config imply it was applied.
+    // The extrapolation acts on the map from one equilibration pass to the
+    // next, so it applies only to a two-phase run from a cold start. Otherwise
+    // it is turned off with a warning.
     if (eq_extrap.enabled && warm_start_run) {
         std::cerr << "[GPU Thermal] WARNING: eq_extrapolation is ON but this is a "
                      "WARM-START chunk; there is no equilibration pass map to "
@@ -12952,27 +12965,23 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     }
     ptm::eqextrap::Stats eq_extrap_stats;
     std::mutex eq_extrap_mutex;
-    // ONE place that knows the locking rule. The multi-GPU pool runs eq batches
-    // concurrently, so every merge into eq_extrap_stats must hold the mutex;
-    // keeping that discipline at the call sites would mean a future third eq
-    // call site could copy the solver call and quietly omit the lock.
+    // The multi-GPU pool runs equilibration batches concurrently, so every
+    // merge into eq_extrap_stats goes through this function, which holds the mutex
     auto merge_extrap_stats = [&](const ptm::eqextrap::Stats& s) {
         if (!eq_extrap.enabled) return;
         std::lock_guard<std::mutex> lk(eq_extrap_mutex);
         eq_extrap_stats.merge(s);
     };
 
-    // GPU memory constraint: estimate ~50 bytes per face per layer for arrays
-    // Plus flux and output: ~8 bytes per face per timestep * 2
-    // Conservative batch size based on 6 GB GPU memory budget.
-    // Cap at 500K faces/batch: large enough to process typical res-7 meshes in
-    // one batch (fewer per-batch setup/CL-buffer creations + persistent-kernel
-    // launches), small enough to fit comfortably on 4–8 GB integrated GPUs.
+    // Batch size from a 6 GiB device budget: about 50 bytes per facet and layer
+    // for the column arrays, plus 16 bytes per facet and time step for flux and
+    // output. The cap of 500,000 facets per batch puts a resolution-7 icosphere
+    // in one batch and fits devices with 4-8 GB.
     const size_t bytes_per_face = n_layers * 50 + total_time_steps * 8 * 2;
     const size_t gpu_memory_limit = 6ULL * 1024 * 1024 * 1024;  // 6 GB conservative
     const size_t max_batch_size_legacy = std::min(n_faces, gpu_memory_limit / bytes_per_face);
-    // gpu_batch_size_override > 0 lets the user shrink batches (watchdog mitigation
-    // on macOS+AMD; see memory/gpu_hang_amd_macos.md). 0 keeps legacy behavior.
+    // gpu_batch_size_override > 0 makes batches smaller, which shortens each
+    // dispatch and guards against GPU watchdog stalls. 0 uses the size above.
     const size_t BATCH_SIZE = (gpu_batch_size_override > 0)
         ? std::min(n_faces, std::min(max_batch_size_legacy, gpu_batch_size_override))
         : std::min(max_batch_size_legacy, static_cast<size_t>(500000));
@@ -12980,19 +12989,18 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     std::cout << "[GPU Thermal] Using batch size: " << BATCH_SIZE
               << " (n_layers=" << n_layers << ")" << std::endl;
 
-    // Phase R (auto-calibrate): inject a representative dispatch ceiling for THIS
-    // run's grid before the main solve. Bind on the WORST-CASE (largest) dt the
-    // run will pass to the persistent kernel (more substeps => slower step =>
-    // smaller, safer ceiling). No-op / cheap cache-hit when already calibrated,
-    // opted out, or an env ceiling is set. Numerically inert (batching only).
+    // Dispatch ceiling for this grid, at the largest dt the kernel will see:
+    // more substeps per step give a smaller, safer ceiling. Does not change
+    // results.
     ensureGpuCalibrated(config, planet, reference_profile, BATCH_SIZE,
                         static_cast<double>(std::max(eq_dt, out_dt)));
 
-    // Prepare face albedos - handle custom meshes (FITS interpolation) vs standard icospheres (binary files)
+    // Facet albedos A0: a FITS map interpolated to facet centers on a custom
+    // mesh, a precomputed binary file on a standard icosphere, otherwise
+    // default_visible_albedo
     std::vector<double> face_albedos(n_faces, default_visible_albedo);
     bool albedo_loaded = false;
 
-    // Check if we're using a custom mesh
     bool is_custom_mesh = false;
     try {
         auto it = config.custom_properties.find("is_custom_mesh");
@@ -13038,8 +13046,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
         albedo_maps_dir += '/';
     }
 
-    // Records which file the per-face albedos actually came from, so the albedo-map longitude-roll
-    // registration tripwire below can name it.
+    // File the facet albedos came from, named by the longitude-offset check below
     std::string albedo_source_label = "(no albedo map loaded)";
 
     if (!albedo_map_disabled && is_custom_mesh && !body_name.empty() && !skip_fits) {
@@ -13088,7 +13095,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                     while (face_lon < 0) face_lon += 360.0;
                     while (face_lon >= 360.0) face_lon -= 360.0;
 
-                    // Get albedo from map
+                    // A missing value or one outside [0.01, 1] keeps the default
                     double map_albedo = albedo_map->getValue(face_lon, face_lat);
 
                     if (map_albedo != albedo_map->getMissingValue() &&
@@ -13114,7 +13121,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
         }
     }
     else if (!albedo_map_disabled && is_custom_mesh && skip_fits) {
-        // User explicitly set albedo or albedo_maps_directory is empty — skip FITS search
+        // Explicit albedo, or an empty albedo_maps_directory: no FITS search
         if (albedo_explicit) {
             std::cout << "[GPU Thermal] Using explicit uniform albedo " << fmtSig(default_visible_albedo)
                       << " (thermophysical override, FITS auto-search disabled)" << std::endl;
@@ -13125,7 +13132,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     }
     else if (!albedo_map_disabled && !body_name.empty() && config.getProperty("using_generic_body") != "true") {
         // For standard icosphere meshes, try to load pre-computed binary albedo files
-        // (skipped for generic bodies — no pre-computed maps exist)
+        // (not for generic bodies, which have no precomputed maps)
         int mesh_resolution = 5; // Default
         try {
             auto it = config.custom_properties.find("mesh_resolution");
@@ -13177,27 +13184,22 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                   << fmtSig(default_visible_albedo) << std::endl;
     }
 
-    // Albedo-map longitude-roll tripwire (GPU thermal path). See the CPU-path copy for the rationale:
-    // a longitude-rolled map is invisible to every scalar summary, so the check is
-    // spatial. Detect-and-disclose; the map is named, never silently corrected.
+    // Check a loaded map for a longitude offset, which no scalar summary
+    // reveals. A suspect map is reported by name and not corrected.
     if (albedo_loaded) {
         ptm::checkAlbedoMapRegistration(body_name, mesh->latitudes, mesh->longitudes,
                                         face_albedos, albedo_source_label);
     }
 
-    // Per-face Hapke single-scattering albedo (per-face albedo scaling):
-    // precompute w for each face from its map albedo A0 so the Hapke branch is
-    // anchored to that face's OWN albedo rather than the body average. Closed
-    // form, O(n_faces); reused across all timesteps in the prepare_flux loops
-    // below. Inert when Hapke is off (Hayne/constant-albedo paths ignore it).
+    // Hapke single-scattering albedo w of each facet, from its own A0, used by
+    // prepare_flux at every step. Not read when the Hapke law is off.
     std::vector<double> face_w(n_faces);
     for (size_t f = 0; f < n_faces; ++f) face_w[f] = hapkeWFromA0(face_albedos[f]);
 
-    // Effective-albedo on the GPU path. OUTPUT-ONLY: reads the flux
-    // table and face_albedos/face_w, writes only the two file-scope accumulators.
-    // The incidence gate is reproduced here from the SAME planet fields the batch
-    // workers use for their own `use_incidence` (see prepare_flux below) so the
-    // recorded albedo is the one the solver actually absorbed with.
+    // Effective albedo for output only: reads the flux table, face_albedos and
+    // face_w, and writes only the two file-scope accumulators. The incidence
+    // condition uses the same planet fields as use_incidence in prepare_flux,
+    // so the recorded albedo is the one the solver absorbs with.
     {
         const double aeff_a = (planet.albedoCoef.size() >= 2) ? planet.albedoCoef[0] : 0.0;
         const double aeff_b = (planet.albedoCoef.size() >= 2) ? planet.albedoCoef[1] : 0.0;
@@ -13213,56 +13215,47 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     size_t n_batches = (n_faces + BATCH_SIZE - 1) / BATCH_SIZE;
     std::cout << "[GPU Thermal] Processing " << n_faces << " faces in " << n_batches << " batch(es)..." << std::endl;
 
-    // Equilibration forcing dump (diagnostic, default OFF). Declared here so it
-    // is in scope on BOTH the multi-GPU pool path and the serial loop, and ahead
-    // of the `goto post_batch_loop` below. configure() is a no-op when the env
-    // var is unset and fatal when the request cannot be honored exactly.
+    // Equilibration forcing dump (diagnostic, off by default). Declared here,
+    // ahead of the `goto post_batch_loop`, for both the multi-GPU pool and the
+    // serial loop. configure() does nothing when the variable is unset and
+    // stops the run when the dump cannot be made as requested.
     eqlundump::Buffers eq_lun_dump;
     eqlundump::configure(eq_lun_dump, eqlundump::requestedDir(), n_faces,
                          equilibration_steps, two_phase,
                          static_cast<double>(eq_dt),
                          getSynodicDayFromPlanet(planet));
 
-    // ----- Schorghofer & Taylor (2007) ice-stability accumulator setup -----
-    // Pre-size the global accumulator and copy the depth grid. Each batch
-    // contributes its slice of faces to ice_acc->sum_E[layer * n_faces + face].
+    // ----- Ice-stability accumulator (Schorghofer and Taylor, 2007) -----
+    // Each batch adds its facets to ice_acc->sum_E[layer * n_faces + face].
     if (ice_acc) {
         ice_acc->allocate(static_cast<int>(n_faces), static_cast<int>(n_layers));
         for (size_t i = 0; i < n_layers; ++i) ice_acc->z[i] = z_grid[i];
-        // n_samples will be set after the batch loop, once we know how many
-        // output timesteps were accumulated.
+        // n_samples is set after the batch loop, from the output steps accumulated
     }
 
-    // ----- Subsurface depth-map product setup -----
-    // Both GPU paths (single device and the multi-GPU pool) put every face on
-    // this ONE reference grid, so the plan's per-depth (j, w) apply to all of
-    // them -- verified rather than assumed.
+    // ----- Subsurface depth maps -----
+    // Every facet on both GPU paths uses this reference grid, so the depth
+    // interpolation weights of the plan apply to all of them. Checked here.
     if (!depthMapVerifyGrid(z_grid.data(), n_layers, "gpu_persistent")) {
         return false;
     }
-    // The accumulation window in the frame the KERNEL sees. On a two-phase run
-    // the output cycle is its own kernel call whose local step 0 is absolute
-    // step `equilibration_steps`; on a single-phase run local == absolute. Both
-    // are computed here so the two call sites cannot each invent their own.
+    // Accumulation window in the kernel's step numbering. On a two-phase run
+    // the output phase is its own kernel call, whose step 0 is absolute step
+    // equilibration_steps. On a single-phase run the two are the same.
     const int depth_local_two_phase_start = g_depth_map.win_start - equilibration_steps;
     const int depth_local_two_phase_end   = g_depth_map.win_end   - equilibration_steps;
 
-    // ----- Per-batch worker (shared by serial and multi-GPU paths) -----
-    // The lambda contains everything that runs after a ThermalOpenCLSolver is
-    // initialized for one batch: host-side prep + uploads + persistent
-    // kernel + result download + writebacks. Single-GPU calls it inline
-    // from the serial for-loop below; multi-GPU dispatches it via
-    // ThermalGPUDevicePool.submit().
-    //
-    // Bit-equivalence note: capturing all relevant state by reference and
-    // calling the lambda in the serial path is functionally identical to
-    // the previous inline body (same kernel inputs, same execution order on
-    // the same device).
+    // ----- Per-batch worker of the multi-GPU pool -----
+    // Everything after a ThermalOpenCLSolver is initialized for one batch:
+    // host preparation, uploads, the persistent kernel, download and
+    // write-back. ThermalGPUDevicePool::submit() calls it once per batch.
+    // The single-device loop below repeats the same body inline, so a change
+    // here must be made there too. Returns false on failure.
     auto run_batch_on_solver = [&](ThermalOpenCLSolver& solver,
                                     size_t batch_idx,
                                     size_t batch_start,
                                     size_t batch_n) -> bool {
-        // Prepare mesh data for this batch (SoA layout: [layer * batch_n + face_in_batch])
+        // Column properties of the batch, layout [layer * batch_n + face_in_batch]
         std::vector<float> z_grid_f(n_layers);
         for (size_t i = 0; i < n_layers; ++i) {
             z_grid_f[i] = static_cast<float>(z_grid[i]);
@@ -13293,6 +13286,9 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 Qb_batch[f] = static_cast<float>(planet.Qb);
             }
 
+            // rho(z) = rhod - (rhod - rhos) exp(-z/H) and kc(z) likewise, with
+            // the facet's own H (Hayne et al., 2017, Eqs. A2 and A5).
+            // Without per-facet H every facet takes the reference column.
             if (use_per_face_H) {
                 const double H_face = (global_f < face_H_overrides->size())
                                     ? (*face_H_overrides)[global_f]
@@ -13327,6 +13323,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             std::cerr << "[GPU Thermal DEBUG] T_deep (first face): " << T_deep_batch[0] << "\n";
         }
 
+        // Heat capacity polynomial, R350 = chi/350^3 and the conductivity law
         std::vector<float> cp_coeffs_f;
         for (double c : planet.cpCoeff) {
             cp_coeffs_f.push_back(static_cast<float>(c));
@@ -13339,23 +13336,17 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             static_cast<int>(config.conductivity_model)
         );
 
-        // ONE absorbed-flux composition for this batch, used by BOTH the
-        // spin-up seed below and prepare_flux further down. It used to be
-        // written out twice, and the two copies disagreed: prepare_flux
-        // applied the incidence-angle (Hayne / Hapke) albedo A(i) while the
-        // seed used the flat per-face Bond albedo, so the seed was built from
-        // a different forcing than the one the same function then uploaded.
-        // Measured on the lunar 80N crater: up to 48.9 W/m^2 of mean flux and
-        // 39.5 K of seed temperature between the CPU and GPU seeds, all of it
-        // this. Same expression, one place.
+        // Absorbed flux of the batch, used by prepare_flux and by the physical
+        // spin-up seed, so that seed is built from the forcing the kernel
+        // integrates, including the incidence-dependent albedo. The legacy
+        // built-in-body seed below uses each facet's A0 unchanged.
         const double a_coef = (planet.albedoCoef.size() >= 2) ? planet.albedoCoef[0] : 0.0;
         const double b_coef = (planet.albedoCoef.size() >= 2) ? planet.albedoCoef[1] : 0.0;
         const double S_solar = planet.S;
         const bool   has_angular = (planet.albedoCoef.size() >= 2 && S_solar > 0.0);
-        // Incidence-dependent albedo fires for Hayne (has_angular) OR the
-        // Hapke gate. Both need S>0 to recover cos(theta) from flux. When both
-        // are off this is false and applyIncidenceAlbedo is bypassed ->
-        // byte-identical constant-albedo path.
+        // Incidence-dependent albedo for the Hayne law (has_angular) or the
+        // Hapke law. Both need S > 0, since the incidence is recovered from the
+        // direct flux. Otherwise each facet's A0 is used unchanged.
         const bool   use_incidence = has_angular || (use_hapke && S_solar > 0.0);
         const std::function<double(size_t, int)> absorbed_at =
             [&](size_t global_f, int t_abs) -> double {
@@ -13368,39 +13359,30 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                                         ? primary_reflected_values[flux_idx] : 0.0;
             const double ir        = (flux_idx < primary_ir_values.size())
                                         ? primary_ir_values[flux_idx] : 0.0;
-            // Hayne (2017): A(theta) = A0 + a*(theta/(pi/4))^3 +
-            // b*(theta/(pi/2))^8. Hapke branch (opt-in): A_h(mu0) =
-            // 1 - gamma*H(mu0,w), which supersedes Hayne and ignores base_A.
+            // A = A0 + a (theta/(pi/4))^3 + b (theta/(pi/2))^8 (Hayne et al.,
+            // 2017, Eq. A8), or with the Hapke law A_h(mu0) = 1 - gamma H(mu0, w),
+            // with w derived from the facet's A0
             const double albedo = use_incidence
                 ? applyIncidenceAlbedo(base_A, direct,
                                        solarConstForStep(t_abs, S_solar),
                                        a_coef, b_coef, use_hapke, face_w[global_f])
                 : base_A;
-            // Kept as two separate products, NOT (1-A)*(direct+reflected):
-            // a*x + a*y is not bit-identical to a*(x+y) in floating point, and
-            // this expression has to stay byte-identical to the pre-refactor
-            // GPU path under thermal.spinup_seed: legacy.
+            // Q = (1 - A) direct + (1 - A) reflected + eps_ir IR. The two
+            // products are kept separate, since (1 - A)(direct + reflected)
+            // rounds differently and would change results.
             return (1.0 - albedo) * direct + (1.0 - albedo) * reflected
                  + thermalIrEmissivity(planet) * ir;
         };
 
-        // Initial subsurface temperature seed.
-        //
-        // Generic-body path: seed every face with the smooth, longitude-independent
-        // diurnal-mean radiative-equilibrium reference profile (Profile::init_T,
-        // T_avg = T_ss/sqrt(2); docs/equilibration-paper.md §5), identical to the
-        // CPU path's starting state. The legacy per-face seed (else branch) derived
-        // T(z,0) from the *instantaneous* absorbed flux over the first 10
-        // equilibration steps, with a hard 100 K nightside floor, which stamped a
-        // body-fixed day/night (terminator) discontinuity into the subsurface. Once
-        // the configured (higher) thermal inertia is applied on the generic-body
-        // path a finite equilibration no longer erases that imprint, and it
-        // surfaces as the body-fixed "seam" in the spinning-asteroid flybys. The
-        // smooth seed removes it at the source and matches the CPU path.
-        //
-        // Gated on "using_generic_body" (mirrors applyConfiguredThermo / 710db0f):
-        // built-in Moon/Europa/polar-site runs keep the legacy seed and stay
-        // byte-identical to their established baselines.
+        // Initial column temperatures. With thermal.spinup_seed: physical (the
+        // default) every facet gets the shared conductive steady profile
+        // (gpuFillSharedSeed), as on the CPU paths. With legacy, a generic body
+        // starts every facet from the reference profile (Profile::init_T), as
+        // the CPU path does, and a built-in body uses the last branch: a column
+        // from the mean absorbed flux of the first 10 steps, which on a rotating
+        // body imprints the day-night boundary of the start time into the
+        // subsurface, or with PTM_EQ_PERFACE_FLUX=1 an isothermal column at the
+        // facet's mean flux over the seed window.
         std::vector<float> T_initial(batch_n * n_layers);
         if (config.spinup_seed == thermal::EqSeedMode::Physical) {
             GpuSharedSeedContext sc;
@@ -13429,13 +13411,9 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                                  equilibration_steps, times, planet.day,
                                  /*record=*/seedEqSpanNow() && !warm_start_run))
                 applySeedIndirect(sc, absorbed_at, seed_indirect_holder, times);
-            // A warm-started chunk overwrites T_initial with the checkpoint a
-            // few lines below (uploadAllTemps), so the seed computed here never
-            // reaches the answer. Feeding the census and the guards from it
-            // would print a complete, plausible, entirely fictional anchor line
-            // -- with quadrature -- for a run that was seeded by nothing.
-            // The fill itself is left alone so T_initial is
-            // bit-for-bit what it always was; only the REPORTING is suppressed.
+            // On a warm-started chunk the checkpoint replaces T_initial below
+            // (uploadAllTemps), so the seed is computed as usual but not
+            // reported to the anchor census or the floor count
             sc.census = warm_start_run ? nullptr : &gpu_anchor_census;
             const auto seed_t0 = std::chrono::steady_clock::now();
             const size_t seed_floor = gpuFillSharedSeed(sc, T_initial);
@@ -13470,10 +13448,9 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 avg_flux /= n_samples;
 
                 if (perface) {
-                    // seed each column from ITS OWN time-mean
-                    // absorbed flux + Qb. PSR floors (mean ~0) cold-start at the
-                    // geothermal steady state ~24.7 K; sunlit ~unchanged after eq.
-                    // Isothermal at the diurnal-mean equilibrium (no warm floor).
+                    // Isothermal column at ((<Q> + Qb)/(eps sigma))^(1/4) of the
+                    // facet's own mean absorbed flux, so a permanently shadowed
+                    // facet starts near the geothermal equilibrium
                     double T_eq = std::sqrt(std::sqrt(
                         (avg_flux + planet.Qb) / (planet.emissivity * ptm::kStefanBoltzmann)));
                     for (size_t layer = 0; layer < n_layers; ++layer)
@@ -13492,16 +13469,11 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
         }
         solver.uploadInitialTemperature(T_initial);
 
-        // ---- Equilibration spin-up estimate (report-only) ----------------
-        // Scored on the column the kernel is about to start from, for every
-        // seed mode (physical, generic-body reference profile, legacy), which
-        // is why it sits here rather than inside gpuFillSharedSeed: that helper
-        // runs only under `spinup_seed: physical`.
-        //
-        // READ-ONLY. T_initial, kc_ref/rho_ref and the per-face Qb are read;
-        // nothing is written but the census, which reaches stdout and no output
-        // file. THE SAME CALL IS MADE FROM THE SINGLE-DEVICE SERIAL BATCH LOOP
-        // BELOW -- see scoreSpinupCensusGpuBatch for why there are two.
+        // ---- Spin-up estimate (report only) --------------------------------
+        // Scored on the column the kernel starts from, for every seed mode,
+        // which is why it is here and not in gpuFillSharedSeed (physical mode
+        // only). It writes only the census, which goes to stdout. The serial
+        // batch loop makes the same call (see scoreSpinupCensusGpuBatch).
         scoreSpinupCensusGpuBatch(
             gpu_spinup_census.get(), gpu_face_dark, z_grid.data(), n_layers,
             T_initial, batch_start, batch_n, planet, face_H_overrides, face_Qb,
@@ -13515,9 +13487,9 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 float*       dst = T_chunked.data() + layer * batch_n;
                 std::copy(src, src + batch_n, dst);
             }
-            solver.uploadAllTemps(T_chunked);   // zeroes T_lo (PTM-1058)
+            solver.uploadAllTemps(T_chunked);   // also sets T_lo to zero
             if (!loaded_initial_T_lo.empty()) {
-                // PTM-1058: restore the compensated residual, same slicing.
+                // Restore the low part of a compensated column, sliced the same way
                 std::vector<float> lo_chunk(batch_n * n_layers);
                 for (size_t layer = 0; layer < n_layers; ++layer) {
                     const float* src = loaded_initial_T_lo.data()
@@ -13566,21 +13538,11 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
 
                     (void)flux_idx;
                     double absorbed = absorbed_at(global_f, t_start + t);
-                    // Deep radiation-coupling: add the per-face time-mean indirect
-                    // flux to the EQUILIBRATION-phase forcing only. The output
-                    // window already gets the time-varying indirect via the
-                    // coupling loop, so this cannot double-count there.
-                    //
-                    // The test is on the ABSOLUTE step index, not on the shape of
-                    // the call. It used to read `t_start == 0 && n_steps ==
-                    // equilibration_steps`, which identifies the eq call only in
-                    // TWO-PHASE mode; the single-phase branch prepares one array
-                    // with prepare_flux(0, total_time_steps) and therefore dropped
-                    // the term entirely -- silently, after printing the "Loaded
-                    // eq-indirect flux" banner. Absolute-step selection covers both
-                    // and is byte-identical on the two-phase path (its eq call has
-                    // t_start = 0 and every step < equilibration_steps; its output
-                    // call has t_start = equilibration_steps and no step qualifies).
+                    // The equilibration indirect flux is added to equilibration
+                    // steps only. The output window gets the time-varying
+                    // indirect flux from the coupling loop. The test is on the
+                    // absolute step, so it also holds when one call prepares the
+                    // whole window (single phase).
                     if (!eq_indirect_flux.empty()
                             && (t_start + t) < equilibration_steps
                             && global_f < eq_indirect_flux.size()) {
@@ -13593,9 +13555,8 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             return flux;
         };
 
-        // Passes over the eq forcing array, minus the +1 that
-        // solvePersistentMultipleCycles adds internally (total_cycles =
-        // n_equil_cycles + 1). eq_passes defaults to 1 (pre-2026-08-11: 2).
+        // Passes over the equilibration array, less the one that
+        // solvePersistentMultipleCycles adds (total_cycles = n_equil_cycles + 1)
         int equil_cycles = eq_passes - 1;
         std::vector<float> output_temps;
 
@@ -13606,9 +13567,9 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             batch_avg_E_ptr = &batch_avg_E;
         }
 
-        // Per-batch depth-map accumulator, the same shape as batch_avg_E above.
-        // Depth-major, n_depths x batch_n; the sentinels are what make "this
-        // face contributed nothing" distinguishable from "this face was cold".
+        // Per-batch depth-map accumulator, depth-major n_depths x batch_n. The
+        // max and min start at sentinels, so a facet that contributed nothing
+        // can be told from a cold one.
         std::vector<float> batch_dsum, batch_dmax, batch_dmin;
         gpu::opencl::ThermalOpenCLSolver::DepthAccumIO depth_io;
         gpu::opencl::ThermalOpenCLSolver::DepthAccumIO* depth_io_ptr = nullptr;
@@ -13626,25 +13587,21 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             depth_io.readback_failed = &depth_readback_failed;
             depth_io_ptr = &depth_io;
         }
-        // How many output steps THIS batch actually folded in. Set at the call
-        // site that ran, and left at -1 by any path that did not accumulate, so
-        // the merge below can refuse instead of guessing.
+        // Output steps this batch accumulated. -1 if the path that ran did not
+        // accumulate, in which case the merge below stops the run.
         int depth_samples_this_batch = -1;
 
         if (two_phase) {
             if (GPU_DEBUG_OUTPUT || batch_idx == 0) {
-                // Report PASSES (equil_cycles + 1) — the number the kernel
-                // actually runs and logs. The old banner printed equil_cycles
-                // and so understated the eq phase by one full pass.
+                // Passes run by the kernel, equil_cycles + 1
                 std::cout << "[GPU Thermal] Phase 1: " << (equil_cycles + 1)
                           << " eq passes × " << equilibration_steps
                           << " steps (dt=" << std::fixed << std::setprecision(1)
                           << eq_dt << "s)" << std::endl;
             }
             auto flux_eq = prepare_flux(0, equilibration_steps);
-            // Diagnostic dump of the equilibration forcing (default OFF).
-            // Reduces the solver's OWN flux array, then abandons the batch
-            // before any kernel dispatch — the dump path must never run a solve.
+            // Equilibration forcing dump (off by default): reduce this flux
+            // array and leave the batch before any kernel runs
             if (eq_lun_dump.enabled) {
                 eqlundump::accumulateBatch(eq_lun_dump, flux_eq, direct_solar_values,
                                            batch_start, batch_n,
@@ -13652,12 +13609,12 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 return true;
             }
             std::vector<float> eq_output_discard;
-            // Pass-stride RRE. Batch-local Stats: a shared accumulator would be
-            // a data race on every counter under the multi-GPU pool.
+            // RRE statistics are kept per batch and merged under a lock, since
+            // the multi-GPU pool runs batches concurrently
             ptm::eqextrap::Stats batch_extrap_stats;
-            // PTM-808: the eq phase's last interval ends on the output window's
-            // first epoch, so its next-frame flux is output frame 0 -- the flux
-            // the CPU interpolates toward across the same interval.
+            // The last equilibration interval ends at the first output epoch,
+            // so its next-frame flux is output frame 0, the flux the CPU
+            // interpolates toward over the same interval
             const std::vector<float> eq_next_frame = (equilibration_steps < total_time_steps)
                 ? prepare_flux(equilibration_steps, 1) : std::vector<float>();
             solver.solvePersistentMultipleCycles(flux_eq, eq_output_discard,
@@ -13667,11 +13624,11 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                                                  /*depth*/ nullptr,
                                                  eq_next_frame.empty() ? nullptr : &eq_next_frame);
             merge_extrap_stats(batch_extrap_stats);
-            // PTM-812: under gpu_rethermal: seed_series the equilibration span's surface
-            // temperatures are KEPT (the final eq pass's frames), as the CPU paths keep them,
-            // so the coupling sweep solves the enclosure there against real temperatures and
-            // the re-thermal's re-equilibration reads a real indirect series. Under resume
-            // they stay 0 K and the sweep skips the span (rad-skip-eq), as before.
+            // Under gpu_rethermal: seed_series the surface temperatures of the
+            // last equilibration pass are kept, as on the CPU paths, so the
+            // coupling sweep solves the exchange there with real temperatures
+            // and the re-thermal reads a real indirect series. Under resume they
+            // stay 0 K and the sweep skips the equilibration span.
             if (g_gpu_rethermal_seed_series && surface_temps_out
                     && eq_output_discard.size() == static_cast<size_t>(equilibration_steps) * batch_n) {
                 #pragma omp parallel for schedule(static)
@@ -13689,12 +13646,9 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                           << "); the coupling sweep sees 0 K there.\n";
             }
 
-            // Snapshot the post-eq T(z) profile here — this is exactly
-            // the initial state the output cycle is about to run from.
-            // The rad-coupling iter loop reuses this so re-thermal can
-            // skip its own eq phase and run with iter-0's converged
-            // depth profile (instead of a cold-start that may converge
-            // to a different fixed point).
+            // Snapshot T(z) after equilibration, the state the output cycle
+            // starts from. A coupling re-thermal that does not re-seed starts
+            // from it (see assembled_post_eq_T), instead of from a cold start.
             if (post_eq_T_out) {
                 std::vector<float> batch_T_post_eq;
                 try {
@@ -13704,18 +13658,11 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                               << e.what() << "\n";
                     batch_T_post_eq.clear();
                 }
-                // downloadAllTemps packs data with stride = activeFaceCount(),
-                // which EXCEEDS batch_n when the persistent solver was allocated
-                // to a larger capacity (e.g. a shared pool sized to the
-                // re-thermal cap). The old guard compared the size to
-                // batch_n*n_layers and the copy assumed a batch_n stride; both
-                // are wrong in that case, so the snapshot silently captured
-                // NOTHING and the rad-coupling re-thermal later started every
-                // selected face from a zero T(z) column. That was masked by the
-                // old [3,500] K clamp (the zero column was clamped to the 3 K
-                // floor — the long-standing "3 K PSR" artifact) and surfaces as
-                // a 0 K -> runaway divergence once the clamp is removed. Use the
-                // actual active-face stride, and warn loudly if capture fails.
+                // downloadAllTemps packs layers with stride activeFaceCount(),
+                // which exceeds batch_n when the solver was allocated for more
+                // facets (a shared pool sized for the re-thermal). A missed
+                // snapshot would start the re-thermal from a zero column, so
+                // it is warned about.
                 const size_t active = solver.activeFaceCount();
                 if (active >= batch_n && n_layers > 0 &&
                     batch_T_post_eq.size() == active * n_layers) {
@@ -13739,8 +13686,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                           << out_dt << "s)" << std::endl;
             }
             auto flux_out = prepare_flux(equilibration_steps, output_steps);
-            // Two-phase: this call's LOCAL step 0 is absolute step
-            // equilibration_steps, so the depth window is shifted by it.
+            // Step 0 of this call is absolute step equilibration_steps
             if (depth_io_ptr) {
                 depth_io.accum_start = depth_local_two_phase_start;
                 depth_io.accum_end   = depth_local_two_phase_end;
@@ -13758,23 +13704,10 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             depth_samples_this_batch = depthMapSamplesInCall(
                 depth_local_two_phase_start, depth_local_two_phase_end, output_steps);
         } else {
-            // ---- Single-phase (legacy dt, and EVERY warm-start chunk) ----
-            // Two defects used to live on exactly this branch (the post-eq hand-off,
-            // and the mechanism behind the uncoupled first frames of chunks):
-            //
-            //  1. equil_cycles == 1 made solvePersistentMultipleCycles run
-            //     total_cycles = n_equil_cycles + 1 = 2 passes over the chunk's
-            //     OWN flux sequence and report the second. A chunked
-            //     continuation therefore replayed its window instead of
-            //     continuing the trajectory. A warm start's loaded T(z) is
-            //     already equilibrated — that is the entire premise of the
-            //     checkpoint — so it integrates the window exactly once.
-            //
-            //  2. post_eq_T_out was filled ONLY in the two_phase branch above,
-            //     so on this branch the rad-coupling re-thermal was handed an
-            //     all-zero T(z) column for every selected face. The function's
-            //     own doc comment already promised the single-phase fill; the
-            //     code never did it.
+            // ---- Single phase (one dt, and every warm-start chunk) ----
+            // A warm start integrates its window once, with no replay, since
+            // the loaded T(z) is already equilibrated and a replay would not
+            // continue the trajectory. post_eq_T_out is filled here too.
             const int sp_equil_cycles = warm_start_run ? 0 : equil_cycles;
             if (GPU_DEBUG_OUTPUT || batch_idx == 0) {
                 std::cout << "[GPU Thermal] Running " << sp_equil_cycles
@@ -13784,14 +13717,14 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                           << "..." << std::endl;
             }
             auto flux_all = prepare_flux(0, total_time_steps);
-            // Pre-cycles, output discarded. Splitting one (n+1)-cycle call into
-            // an n-cycle call plus a 1-cycle call is numerically inert: buf_T_
-            // persists across calls, kernel/flux/dt are identical, and only the
-            // final cycle ever accumulated. It buys the snapshot point below.
+            // Equilibration cycles, output discarded. Running them as a
+            // separate call gives the same result as one call with an extra
+            // cycle (the column persists on the device and only the last cycle
+            // accumulates) and leaves a point for the snapshot below.
             if (sp_equil_cycles > 0) {
                 std::vector<float> sp_discard;
-                // Replays of the window followed by one more replay: every
-                // cycle's last interval wraps to frame 0 (PTM-808).
+                // Each replay is followed by another, so the last interval of
+                // every cycle interpolates toward frame 0 (final_wraps)
                 solver.solvePersistentMultipleCycles(flux_all, sp_discard,
                                                      total_time_steps, dt,
                                                      sp_equil_cycles - 1,
@@ -13799,8 +13732,8 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                                                      /*depth*/ nullptr, /*flux_next*/ nullptr,
                                                      /*final_wraps*/ true);
             }
-            // Snapshot the state the OUTPUT cycle is about to start from — the
-            // single-phase analog of the two-phase post-eq snapshot above.
+            // Snapshot the state the output cycle starts from, as in the
+            // two-phase branch
             if (post_eq_T_out) {
                 std::vector<float> batch_T_pre_out;
                 try {
@@ -13826,8 +13759,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                                  " re-thermal would start from a zero column\n";
                 }
             }
-            // Single-phase: LOCAL == ABSOLUTE, so the depth window is used
-            // as it stands.
+            // Step numbering of this call is absolute
             if (depth_io_ptr) {
                 depth_io.accum_start = g_depth_map.win_start;
                 depth_io.accum_end   = g_depth_map.win_end;
@@ -13871,14 +13803,10 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                              " a hole in it.\n";
                 return false;
             }
-            // REPLACE, not add. The whole-mesh solver can be ENTERED MORE
-            // THAN ONCE in a radiation-coupled run (measured: two full
-            // Phase-1/Phase-2 passes on the 80N crater arm), and
-            // surface_temps is overwritten each time, so the depth product
-            // must be too. Adding blended iteration 0's window with the
-            // coupled one into a single average -- max and min would still
-            // have looked right, because they are idempotent under a
-            // duplicate contribution and only the mean is not.
+            // Replace, not add. A radiation-coupled run can call this solver
+            // more than once and overwrites surface_temps each time, so the
+            // depth product is overwritten too. Adding would mix the
+            // iterations in the mean (max and min would not show it).
             if (!depthMapMergeBatch(batch_dsum, batch_dmax, batch_dmin,
                                     batch_start, batch_n,
                                     static_cast<std::uint32_t>(depth_samples_this_batch),
@@ -13904,7 +13832,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                     std::copy(src, src + batch_n, dst);
                 }
             }
-            if (!assembled_final_T_lo.empty()) {   // PTM-1058
+            if (!assembled_final_T_lo.empty()) {   // compensated column
                 std::vector<float> batch_T_lo_final;
                 try {
                     solver.downloadAllTempsLo(batch_T_lo_final);
@@ -13978,11 +13906,10 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
         return true;
     };
 
-    // ----- Multi-GPU device-pool dispatch (opt-in) -----
-    // gpu_devices == 1 (default) AND gpu_device_ids empty → fall through to
-    // the single-device serial loop below (byte-identical to legacy code).
-    // gpu_devices == 0 / "auto" → use every enumerated GPU.
-    // gpu_device_ids non-empty → use exactly those device indices.
+    // ----- Multi-GPU device pool -----
+    // gpu_devices == 1 with no gpu_device_ids uses the single-device serial
+    // loop below. gpu_devices == 0 uses every enumerated GPU, and a non-empty
+    // gpu_device_ids uses only those devices.
     const bool use_multi_gpu_thermal =
         (gpu_devices != 1) || !gpu_device_ids.empty();
     if (use_multi_gpu_thermal) {
@@ -14027,10 +13954,9 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
         opencl_config.verbose = false;
         opencl_config.work_group_size = 64;
 
-        // Persistent-solver pool: one ThermalOpenCLSolver per device, sized
-        // to BATCH_SIZE capacity, reused across every batch on its device.
-        // Constructor eagerly calls solver.initialize() per device, so any
-        // OpenCL init failure surfaces here (not mid-loop).
+        // One ThermalOpenCLSolver per device, sized for BATCH_SIZE and reused
+        // for every batch on that device. The constructor initializes every
+        // device, so an OpenCL failure shows here and not in the loop.
         ThermalGPUPoolConfig pool_cfg;
         pool_cfg.devices = selected;
         pool_cfg.max_n_faces = BATCH_SIZE;
@@ -14077,8 +14003,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             return false;
         }
 
-        // Skip the single-device serial loop — work is done.
-        goto post_batch_loop;
+        goto post_batch_loop;   // skip the single-device loop
     }
 
     for (size_t batch_idx = 0; batch_idx < n_batches; ++batch_idx) {
@@ -14114,7 +14039,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
 
         auto batch_start_time = std::chrono::high_resolution_clock::now();
 
-        // Initialize solver for this batch
+        // A solver sized for this batch
         ThermalOpenCLConfig opencl_config;
         opencl_config.verbose = false;
         opencl_config.work_group_size = 64;
@@ -14125,32 +14050,28 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             return false;
         }
 
-        // Prepare mesh data for this batch (SoA layout: [layer * batch_n + face_in_batch])
+        // Column properties of the batch, layout [layer * batch_n + face_in_batch]
         std::vector<float> z_grid_f(n_layers);
         for (size_t i = 0; i < n_layers; ++i) {
             z_grid_f[i] = static_cast<float>(z_grid[i]);
         }
 
-        // Material properties - use reference profile values for now
-        // These are depth-dependent but uniform across faces (could be extended for spatially-varying)
         std::vector<float> rho_batch(batch_n * n_layers);
         std::vector<float> kc_batch(batch_n * n_layers);
         std::vector<float> emissivity_batch(batch_n);
         std::vector<float> T_deep_batch(batch_n);
         std::vector<float> Qb_batch(batch_n);
 
-        // Get reference values from profile
         const auto& rho_ref = reference_profile.rho();
         const auto& kc_ref = reference_profile.kc();
         const auto& T_ref = reference_profile.T();
-        double T_deep_val = T_ref.back();  // Deep temperature from initialized profile
+        double T_deep_val = T_ref.back();  // bottom temperature of the reference profile [K]
         double R350_val = reference_profile.R350_val;
 
-        // When a per-face H map is loaded, override rho(z) and k_c(z) per face
-        // using each face's own H. Without a map, every face shares the
-        // reference profile (legacy behavior). The depth grid (z_grid_f) stays
-        // shared — same caveat as the CPU batch path: built for the body
-        // default skin depth.
+        // With a per-facet H map, rho(z) and kc(z) follow each facet's H
+        // (Hayne et al., 2017, Eqs. A2 and A5). Otherwise every facet takes the
+        // reference column. The depth grid is shared in both cases and is
+        // built for the body's default skin depth, as on the CPU batch path.
         const bool use_per_face_H = (face_H_overrides != nullptr) &&
                                     !face_H_overrides->empty();
 
@@ -14158,7 +14079,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             size_t global_f = batch_start + f;
             emissivity_batch[f] = static_cast<float>(planet.emissivity);
             T_deep_batch[f] = static_cast<float>(T_deep_val);
-            // Use per-face Qb if mask is provided, otherwise planet default
+            // Per-facet basal heat flow if given, otherwise the body's Qb
             if (face_Qb && global_f < face_Qb->size()) {
                 Qb_batch[f] = static_cast<float>((*face_Qb)[global_f]);
             } else {
@@ -14187,7 +14108,6 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
 
         solver.uploadMeshData(z_grid_f, rho_batch, kc_batch, emissivity_batch, T_deep_batch, Qb_batch);
 
-        // Debug: print z grid
         if (GPU_DEBUG_OUTPUT && batch_idx == 0) {
             std::cerr << "[GPU Thermal DEBUG] z_grid (first 10): ";
             for (size_t i = 0; i < std::min(n_layers, (size_t)10); ++i) {
@@ -14200,7 +14120,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             std::cerr << "[GPU Thermal DEBUG] T_deep (first face): " << T_deep_batch[0] << "\n";
         }
 
-        // Set material parameters
+        // Heat capacity polynomial, R350 = chi/350^3 and the conductivity law
         std::vector<float> cp_coeffs_f;
         for (double c : planet.cpCoeff) {
             cp_coeffs_f.push_back(static_cast<float>(c));
@@ -14210,26 +14130,20 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             cp_coeffs_f,
             static_cast<float>(R350_val),
             static_cast<float>(ptm::kStefanBoltzmann),
-            static_cast<int>(config.conductivity_model)  // Stefan-Boltzmann
+            static_cast<int>(config.conductivity_model)  // conductivity law
         );
 
-        // ONE absorbed-flux composition for this batch, used by BOTH the
-        // spin-up seed below and prepare_flux further down. It used to be
-        // written out twice, and the two copies disagreed: prepare_flux
-        // applied the incidence-angle (Hayne / Hapke) albedo A(i) while the
-        // seed used the flat per-face Bond albedo, so the seed was built from
-        // a different forcing than the one the same function then uploaded.
-        // Measured on the lunar 80N crater: up to 48.9 W/m^2 of mean flux and
-        // 39.5 K of seed temperature between the CPU and GPU seeds, all of it
-        // this. Same expression, one place.
+        // Absorbed flux of the batch, used by prepare_flux and by the physical
+        // spin-up seed, so that seed is built from the forcing the kernel
+        // integrates, including the incidence-dependent albedo. The legacy
+        // built-in-body seed below uses each facet's A0 unchanged.
         const double a_coef2 = (planet.albedoCoef.size() >= 2) ? planet.albedoCoef[0] : 0.0;
         const double b_coef2 = (planet.albedoCoef.size() >= 2) ? planet.albedoCoef[1] : 0.0;
         const double S_solar2 = planet.S;
         const bool   has_angular2 = (planet.albedoCoef.size() >= 2 && S_solar2 > 0.0);
-        // Incidence-dependent albedo fires for Hayne (has_angular) OR the
-        // Hapke gate. Both need S>0 to recover cos(theta) from flux. When both
-        // are off this is false and applyIncidenceAlbedo is bypassed ->
-        // byte-identical constant-albedo path.
+        // Incidence-dependent albedo for the Hayne law (has_angular) or the
+        // Hapke law. Both need S > 0, since the incidence is recovered from the
+        // direct flux. Otherwise each facet's A0 is used unchanged.
         const bool   use_incidence2 = has_angular2 || (use_hapke && S_solar2 > 0.0);
         const std::function<double(size_t, int)> absorbed_at =
             [&](size_t global_f, int t_abs) -> double {
@@ -14242,26 +14156,24 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                                         ? primary_reflected_values[flux_idx] : 0.0;
             const double ir        = (flux_idx < primary_ir_values.size())
                                         ? primary_ir_values[flux_idx] : 0.0;
-            // Hayne (2017): A(theta) = A0 + a*(theta/(pi/4))^3 +
-            // b*(theta/(pi/2))^8. Hapke branch (opt-in): A_h(mu0) =
-            // 1 - gamma*H(mu0,w), which supersedes Hayne and ignores base_A.
+            // A = A0 + a (theta/(pi/4))^3 + b (theta/(pi/2))^8 (Hayne et al.,
+            // 2017, Eq. A8), or with the Hapke law A_h(mu0) = 1 - gamma H(mu0, w),
+            // with w derived from the facet's A0
             const double albedo = use_incidence2
                 ? applyIncidenceAlbedo(base_A, direct,
                                        solarConstForStep(t_abs, S_solar2),
                                        a_coef2, b_coef2, use_hapke, face_w[global_f])
                 : base_A;
-            // Kept as two separate products, NOT (1-A)*(direct+reflected):
-            // a*x + a*y is not bit-identical to a*(x+y) in floating point, and
-            // this expression has to stay byte-identical to the pre-refactor
-            // GPU path under thermal.spinup_seed: legacy.
+            // Q = (1 - A) direct + (1 - A) reflected + eps_ir IR. The two
+            // products are kept separate, since (1 - A)(direct + reflected)
+            // rounds differently and would change results.
             return (1.0 - albedo) * direct + (1.0 - albedo) * reflected
                  + thermalIrEmissivity(planet) * ir;
         };
 
-        // Initial subsurface temperature seed. Under thermal.spinup_seed:
-        // physical (the default) every path calls the SAME eqSeedColumn; the
-        // two legacy branches below are kept verbatim so `legacy` reproduces
-        // the pre-2026-08-11 baselines exactly.
+        // Initial column temperatures. With thermal.spinup_seed: physical (the
+        // default) every path uses the same eqSeedColumn. The two legacy
+        // branches reproduce the earlier seeds under spinup_seed: legacy.
         std::vector<float> T_initial(batch_n * n_layers);
         if (config.spinup_seed == thermal::EqSeedMode::Physical) {
             GpuSharedSeedContext sc;
@@ -14290,13 +14202,9 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                                  equilibration_steps, times, planet.day,
                                  /*record=*/seedEqSpanNow() && !warm_start_run))
                 applySeedIndirect(sc, absorbed_at, seed_indirect_holder, times);
-            // A warm-started chunk overwrites T_initial with the checkpoint a
-            // few lines below (uploadAllTemps), so the seed computed here never
-            // reaches the answer. Feeding the census and the guards from it
-            // would print a complete, plausible, entirely fictional anchor line
-            // -- with quadrature -- for a run that was seeded by nothing.
-            // The fill itself is left alone so T_initial is
-            // bit-for-bit what it always was; only the REPORTING is suppressed.
+            // On a warm-started chunk the checkpoint replaces T_initial below
+            // (uploadAllTemps), so the seed is computed as usual but not
+            // reported to the anchor census or the floor count
             sc.census = warm_start_run ? nullptr : &gpu_anchor_census;
             const auto seed_t0 = std::chrono::steady_clock::now();
             const size_t seed_floor = gpuFillSharedSeed(sc, T_initial);
@@ -14316,8 +14224,8 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
         } else {
             const bool perface = eqPerfaceFluxMode();
             for (size_t f = 0; f < batch_n; ++f) {
-                // Get initial flux to estimate equilibrium temperature
-                // Include ALL flux components (direct, reflected, IR) for accurate initialization
+                // Mean absorbed flux over the first steps (all of them in
+                // per-facet mode), from direct, reflected and infrared flux
                 size_t global_f = batch_start + f;
                 double albedo = face_albedos[global_f];
                 double avg_flux = 0.0;
@@ -14328,29 +14236,30 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                     double direct = (flux_idx < direct_solar_values.size()) ? direct_solar_values[flux_idx] : 0.0;
                     double reflected = (flux_idx < primary_reflected_values.size()) ? primary_reflected_values[flux_idx] : 0.0;
                     double ir = (flux_idx < primary_ir_values.size()) ? primary_ir_values[flux_idx] : 0.0;
-                    // Absorbed flux = (1-albedo)*(direct+reflected) + eps*ir
-                    // (Kirchhoff: the infrared absorptivity IS the emissivity)
+                    // (1 - A) (direct + reflected) + eps ir, with the infrared
+                    // absorptivity equal to the emissivity (Kirchhoff's law)
                     avg_flux += (1.0 - albedo) * direct + (1.0 - albedo) * reflected + thermalIrEmissivity(planet) * ir;
                 }
                 avg_flux /= n_samples;
 
                 if (perface) {
-                    // seed each column from ITS OWN time-mean
-                    // absorbed flux + Qb (PSR floors cold-start at the geothermal
-                    // steady state ~24.7 K; sunlit ~unchanged after equilibration).
+                    // Isothermal column at ((<Q> + Qb)/(eps sigma))^(1/4) of the
+                    // facet's own mean absorbed flux, so a permanently shadowed
+                    // facet starts near the geothermal equilibrium
                     double T_eq = std::sqrt(std::sqrt(
                         (avg_flux + planet.Qb) / (planet.emissivity * ptm::kStefanBoltzmann)));
                     for (size_t layer = 0; layer < n_layers; ++layer)
                         T_initial[layer * batch_n + f] = static_cast<float>(T_eq);
                 } else {
-                    // Equilibrium temperature from Stefan-Boltzmann
+                    // T_eq = (<Q>/(eps sigma))^(1/4), set to 100 K below 40 K
+                    // and capped at 400 K
                     double T_eq = std::sqrt(std::sqrt(avg_flux / (planet.emissivity * ptm::kStefanBoltzmann)));
-                    if (T_eq < 40.0) T_eq = 100.0;  // Minimum reasonable temperature
+                    if (T_eq < 40.0) T_eq = 100.0;
                     if (T_eq > 400.0) T_eq = 400.0;
 
                     for (size_t layer = 0; layer < n_layers; ++layer) {
                         size_t idx = layer * batch_n + f;
-                        // Linear interpolation between surface and deep temperature
+                        // Linear in depth from T_eq at the surface to T_deep at the bottom
                         double depth_frac = z_grid[layer] / z_grid[n_layers - 1];
                         T_initial[idx] = static_cast<float>(T_eq * (1.0 - depth_frac) + T_deep_val * depth_frac);
                     }
@@ -14359,23 +14268,17 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
         }
         solver.uploadInitialTemperature(T_initial);
 
-        // ---- Equilibration spin-up estimate (report-only) ----------------
-        // THE SINGLE-DEVICE (thermal.gpu_devices == 1) BATCH LOOP. This body is
-        // a duplicate of the `run_batch_on_solver` lambda the multi-GPU pool
-        // uses, so the estimate has to be scored in BOTH or it is missing on
-        // the default configuration -- which is the configuration every polar landing-site
-        // production window runs. Same call, same helper, no second copy of the
-        // arithmetic.
+        // ---- Spin-up estimate (report only) --------------------------------
+        // This single-device loop (thermal.gpu_devices == 1, the default)
+        // duplicates run_batch_on_solver, so the census is scored here too
         scoreSpinupCensusGpuBatch(
             gpu_spinup_census.get(), gpu_face_dark, z_grid.data(), n_layers,
             T_initial, batch_start, batch_n, planet, face_H_overrides, face_Qb,
             kc_ref.data(), rho_ref.data(), config.conductivity_model, R350_val,
             gpu_eq_target_K);
 
-        // If a chunked-run initial-state file was loaded, overwrite the
-        // (computed-from-flux) initial T with the saved per-face profile
-        // from the previous chunk. Slice the global layer-major buffer
-        // into this batch's local SoA layout: dst[layer*batch_n+f] =
+        // A loaded checkpoint replaces the seed. The whole-mesh layer-major
+        // buffer is sliced to the batch: dst[layer*batch_n + f] =
         // src[layer*n_faces + batch_start + f].
         if (!loaded_initial_T.empty()) {
             std::vector<float> T_chunked(batch_n * n_layers);
@@ -14385,9 +14288,9 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 float*       dst = T_chunked.data() + layer * batch_n;
                 std::copy(src, src + batch_n, dst);
             }
-            solver.uploadAllTemps(T_chunked);   // zeroes T_lo (PTM-1058)
+            solver.uploadAllTemps(T_chunked);   // also sets T_lo to zero
             if (!loaded_initial_T_lo.empty()) {
-                // PTM-1058: restore the compensated residual, same slicing.
+                // Restore the low part of a compensated column, sliced the same way
                 std::vector<float> lo_chunk(batch_n * n_layers);
                 for (size_t layer = 0; layer < n_layers; ++layer) {
                     const float* src = loaded_initial_T_lo.data()
@@ -14398,7 +14301,6 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             }
         }
 
-        // Debug: show initial temperature profile
         if (GPU_DEBUG_OUTPUT && batch_idx == 0) {
             std::cerr << "[GPU Thermal DEBUG] Initial T profile for face 0: ";
             for (size_t layer = 0; layer < std::min(n_layers, (size_t)10); ++layer) {
@@ -14408,8 +14310,8 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             std::cerr << "[GPU Thermal DEBUG] T_deep_val = " << T_deep_val << ", R350_val = " << R350_val << "\n";
             std::cerr << "[GPU Thermal DEBUG] dt = " << dt << " seconds\n";
 
-            // Check stability: Fourier number Fo = kappa * dt / dz^2 should be < 0.5
-            // Use representative values
+            // Fourier number Fo = kappa dt / dz^2 of the top layer at 200 K,
+            // for the explicit limit Fo < 1/2
             double T_repr = 200.0;
             double kc = kc_batch[0];
             double k_repr = kc * (1.0 + R350_val * T_repr * T_repr * T_repr);
@@ -14429,7 +14331,8 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             }
         }
 
-        // Helper: prepare flux data in timestep-major layout for a range of timesteps.
+        // Absorbed flux of the batch for steps [t_start, t_start + n_steps),
+        // layout [t * batch_n + f] [W m^-2]
         auto prepare_flux = [&](int t_start, int n_steps) {
             std::vector<float> flux(static_cast<size_t>(n_steps) * batch_n);
             #pragma omp parallel for schedule(static)
@@ -14440,10 +14343,8 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
 
                     (void)flux_idx;
                     double absorbed = absorbed_at(global_f, t_start + t);
-                    // Deep radiation-coupling: equilibration-phase indirect flux,
-                    // selected on the ABSOLUTE step index. See the sibling
-                    // prepare_flux above for why the test is not on the shape of
-                    // the call.
+                    // Equilibration indirect flux on equilibration steps only,
+                    // tested on the absolute step as in run_batch_on_solver
                     if (!eq_indirect_flux.empty()
                             && (t_start + t) < equilibration_steps
                             && global_f < eq_indirect_flux.size()) {
@@ -14456,15 +14357,13 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             return flux;
         };
 
-        // Number of equilibration cycles (each replays the flux sequence).
-        // eq_passes = passes over the array; solvePersistentMultipleCycles
-        // runs n_equil_cycles + 1, so hand it eq_passes - 1. Default = 1 pass
-        // (pre-2026-08-11 it was 2, which doubled every GPU run's spin-up).
+        // Passes over the equilibration array, less the one that
+        // solvePersistentMultipleCycles adds (total_cycles = n_equil_cycles + 1)
         int equil_cycles = eq_passes - 1;
         std::vector<float> output_temps;
 
-        // Per-batch Schorghofer accumulator buffer. Sized n_layers × batch_n.
-        // The OpenCL solver fills this when ice_acc is enabled.
+        // Per-batch ice-stability accumulator, n_layers x batch_n, filled by
+        // the OpenCL solver when ice_acc is given
         std::vector<float> batch_avg_E;
         std::vector<float>* batch_avg_E_ptr = nullptr;
         if (ice_acc) {
@@ -14472,9 +14371,9 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             batch_avg_E_ptr = &batch_avg_E;
         }
 
-        // Per-batch depth-map accumulator, the same shape as batch_avg_E above.
-        // Depth-major, n_depths x batch_n; the sentinels are what make "this
-        // face contributed nothing" distinguishable from "this face was cold".
+        // Per-batch depth-map accumulator, depth-major n_depths x batch_n. The
+        // max and min start at sentinels, so a facet that contributed nothing
+        // can be told from a cold one.
         std::vector<float> batch_dsum, batch_dmax, batch_dmin;
         gpu::opencl::ThermalOpenCLSolver::DepthAccumIO depth_io;
         gpu::opencl::ThermalOpenCLSolver::DepthAccumIO* depth_io_ptr = nullptr;
@@ -14492,26 +14391,24 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             depth_io.readback_failed = &depth_readback_failed;
             depth_io_ptr = &depth_io;
         }
-        // How many output steps THIS batch actually folded in. Set at the call
-        // site that ran, and left at -1 by any path that did not accumulate, so
-        // the merge below can refuse instead of guessing.
+        // Output steps this batch accumulated. -1 if the path that ran did not
+        // accumulate, in which case the merge below stops the run.
         int depth_samples_this_batch = -1;
 
         if (two_phase) {
-            // ---- Two-phase GPU execution ----
-            // Phase 1: equilibration with coarse dt (temperatures persist on GPU)
+            // ---- Two phases ----
+            // Phase 1: equilibration at its own dt, with temperatures kept on
+            // the device for phase 2
             if (GPU_DEBUG_OUTPUT || batch_idx == 0) {
-                // Report PASSES (equil_cycles + 1) — the number the kernel
-                // actually runs and logs. The old banner printed equil_cycles
-                // and so understated the eq phase by one full pass.
+                // Passes run by the kernel, equil_cycles + 1
                 std::cout << "[GPU Thermal] Phase 1: " << (equil_cycles + 1)
                           << " eq passes × " << equilibration_steps
                           << " steps (dt=" << std::fixed << std::setprecision(1)
                           << eq_dt << "s)" << std::endl;
             }
             auto flux_eq = prepare_flux(0, equilibration_steps);
-            // Diagnostic dump of the equilibration forcing (default OFF); see
-            // the multi-GPU copy above. Abandons the batch before any dispatch.
+            // Equilibration forcing dump (off by default): reduce this flux
+            // array and leave the batch before any kernel runs
             if (eq_lun_dump.enabled) {
                 eqlundump::accumulateBatch(eq_lun_dump, flux_eq, direct_solar_values,
                                            batch_start, batch_n,
@@ -14519,12 +14416,12 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 continue;
             }
             std::vector<float> eq_output_discard;
-            // Pass-stride RRE. Batch-local Stats: a shared accumulator would be
-            // a data race on every counter under the multi-GPU pool.
+            // RRE statistics are kept per batch and merged under a lock, since
+            // the multi-GPU pool runs batches concurrently
             ptm::eqextrap::Stats batch_extrap_stats;
-            // PTM-808: the eq phase's last interval ends on the output window's
-            // first epoch, so its next-frame flux is output frame 0 -- the flux
-            // the CPU interpolates toward across the same interval.
+            // The last equilibration interval ends at the first output epoch,
+            // so its next-frame flux is output frame 0, the flux the CPU
+            // interpolates toward over the same interval
             const std::vector<float> eq_next_frame = (equilibration_steps < total_time_steps)
                 ? prepare_flux(equilibration_steps, 1) : std::vector<float>();
             solver.solvePersistentMultipleCycles(flux_eq, eq_output_discard,
@@ -14534,11 +14431,11 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                                                  /*depth*/ nullptr,
                                                  eq_next_frame.empty() ? nullptr : &eq_next_frame);
             merge_extrap_stats(batch_extrap_stats);
-            // PTM-812: under gpu_rethermal: seed_series the equilibration span's surface
-            // temperatures are KEPT (the final eq pass's frames), as the CPU paths keep them,
-            // so the coupling sweep solves the enclosure there against real temperatures and
-            // the re-thermal's re-equilibration reads a real indirect series. Under resume
-            // they stay 0 K and the sweep skips the span (rad-skip-eq), as before.
+            // Under gpu_rethermal: seed_series the surface temperatures of the
+            // last equilibration pass are kept, as on the CPU paths, so the
+            // coupling sweep solves the exchange there with real temperatures
+            // and the re-thermal reads a real indirect series. Under resume they
+            // stay 0 K and the sweep skips the equilibration span.
             if (g_gpu_rethermal_seed_series && surface_temps_out
                     && eq_output_discard.size() == static_cast<size_t>(equilibration_steps) * batch_n) {
                 #pragma omp parallel for schedule(static)
@@ -14556,14 +14453,9 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                           << "); the coupling sweep sees 0 K there.\n";
             }
 
-            // Snapshot the post-eq T(z) for the rad-coupling re-thermal hand-off
-            // (same purpose as the multi-GPU run_batch_on_solver path). This
-            // single-GPU inline loop previously had NO snapshot, so on
-            // single-GPU runs assembled_post_eq_T stayed all-zero and every
-            // re-thermal'd face started from a 0 K column — masked by the old
-            // [3,500] K clamp (the "3 K PSR" artifact), exposed as 0 K->runaway
-            // divergence once the clamp was removed. downloadAllTemps packs with
-            // stride = activeFaceCount(), so use that (not batch_n).
+            // Snapshot T(z) after equilibration for the coupling loop's
+            // re-thermal, as in run_batch_on_solver. downloadAllTemps packs
+            // layers with stride activeFaceCount(), not batch_n.
             if (post_eq_T_out) {
                 std::vector<float> batch_T_post_eq;
                 try {
@@ -14590,16 +14482,15 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 }
             }
 
-            // Phase 2: output with fine dt (1 cycle, download results).
-            // Accumulator runs over the entire output cycle: [0, output_steps).
+            // Phase 2: one output cycle at the output dt. The ice accumulator
+            // runs over the whole cycle, [0, output_steps).
             if (GPU_DEBUG_OUTPUT || batch_idx == 0) {
                 std::cout << "[GPU Thermal] Phase 2: 1 output cycle × "
                           << output_steps << " steps (dt="
                           << out_dt << "s)" << std::endl;
             }
             auto flux_out = prepare_flux(equilibration_steps, output_steps);
-            // Two-phase: this call's LOCAL step 0 is absolute step
-            // equilibration_steps, so the depth window is shifted by it.
+            // Step 0 of this call is absolute step equilibration_steps
             if (depth_io_ptr) {
                 depth_io.accum_start = depth_local_two_phase_start;
                 depth_io.accum_end   = depth_local_two_phase_end;
@@ -14617,12 +14508,10 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             depth_samples_this_batch = depthMapSamplesInCall(
                 depth_local_two_phase_start, depth_local_two_phase_end, output_steps);
         } else {
-            // ---- Single-phase (legacy dt, and EVERY warm-start chunk) ----
-            // Accumulator runs only on the FINAL cycle, and only for relative
-            // timesteps in the output portion of the trajectory:
-            //   [equilibration_steps, total_time_steps).
-            // See the identical block in the multi-GPU worker above for why a
-            // warm start uses 0 pre-cycles and why the snapshot is taken here.
+            // ---- Single phase (one dt, and every warm-start chunk) ----
+            // The ice accumulator runs on the last cycle only, over the output
+            // steps [equilibration_steps, total_time_steps). A warm start runs
+            // no replay, as in run_batch_on_solver.
             const int sp_equil_cycles = warm_start_run ? 0 : equil_cycles;
             if (GPU_DEBUG_OUTPUT || batch_idx == 0) {
                 std::cout << "[GPU Thermal] Running " << sp_equil_cycles
@@ -14634,8 +14523,8 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             auto flux_all = prepare_flux(0, total_time_steps);
             if (sp_equil_cycles > 0) {
                 std::vector<float> sp_discard;
-                // Replays of the window followed by one more replay: every
-                // cycle's last interval wraps to frame 0 (PTM-808).
+                // Each replay is followed by another, so the last interval of
+                // every cycle interpolates toward frame 0 (final_wraps)
                 solver.solvePersistentMultipleCycles(flux_all, sp_discard,
                                                      total_time_steps, dt,
                                                      sp_equil_cycles - 1,
@@ -14668,8 +14557,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                                  " re-thermal would start from a zero column\n";
                 }
             }
-            // Single-phase: LOCAL == ABSOLUTE, so the depth window is used
-            // as it stands.
+            // Step numbering of this call is absolute
             if (depth_io_ptr) {
                 depth_io.accum_start = g_depth_map.win_start;
                 depth_io.accum_end   = g_depth_map.win_end;
@@ -14688,7 +14576,6 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 g_depth_map.win_start, g_depth_map.win_end, total_time_steps);
         }
 
-        // Copy this batch's accumulator into the global ice_acc buffer.
         if (ice_acc) {
             for (size_t layer = 0; layer < n_layers; ++layer) {
                 const float* src = batch_avg_E.data() + layer * batch_n;
@@ -14714,14 +14601,10 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                              " a hole in it.\n";
                 return false;
             }
-            // REPLACE, not add. The whole-mesh solver can be ENTERED MORE
-            // THAN ONCE in a radiation-coupled run (measured: two full
-            // Phase-1/Phase-2 passes on the 80N crater arm), and
-            // surface_temps is overwritten each time, so the depth product
-            // must be too. Adding blended iteration 0's window with the
-            // coupled one into a single average -- max and min would still
-            // have looked right, because they are idempotent under a
-            // duplicate contribution and only the mean is not.
+            // Replace, not add. A radiation-coupled run can call this solver
+            // more than once and overwrites surface_temps each time, so the
+            // depth product is overwritten too. Adding would mix the
+            // iterations in the mean (max and min would not show it).
             if (!depthMapMergeBatch(batch_dsum, batch_dmax, batch_dmin,
                                     batch_start, batch_n,
                                     static_cast<std::uint32_t>(depth_samples_this_batch),
@@ -14731,8 +14614,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             }
         }
 
-        // If a final-state checkpoint was requested, download this batch's
-        // final T(z) and merge it into the whole-mesh layer-major buffer.
+        // Final T(z) of the batch into the whole-mesh layer-major buffer
         if (dump_final_state) {
             std::vector<float> batch_T_final;
             try {
@@ -14749,7 +14631,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                     std::copy(src, src + batch_n, dst);
                 }
             }
-            if (!assembled_final_T_lo.empty()) {   // PTM-1058
+            if (!assembled_final_T_lo.empty()) {   // compensated column
                 std::vector<float> batch_T_lo_final;
                 try {
                     solver.downloadAllTempsLo(batch_T_lo_final);
@@ -14770,7 +14652,6 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             }
         }
 
-        // Debug: verify output_temps matches kernel output
         if (GPU_DEBUG_OUTPUT) {
             std::cerr << "[GPU Thermal DEBUG] output_temps size: " << output_temps.size()
                       << ", expected: " << (static_cast<size_t>(total_time_steps) * batch_n) << "\n";
@@ -14781,7 +14662,6 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 }
                 std::cerr << "\n";
 
-                // Check several timesteps to see temperature evolution
                 for (int check_t : {0, 10, 100, 500, 832}) {
                     size_t idx = check_t * batch_n;
                     if (idx < output_temps.size()) {
@@ -14792,25 +14672,22 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             }
         }
 
-        // Copy results to output (transpose from timestep-major to face-major)
+        // Surface temperatures from step-major to facet-major
         if (surface_temps_out) {
             if (GPU_DEBUG_OUTPUT) {
                 std::cerr << "[GPU Thermal DEBUG] Copying batch " << (batch_idx + 1)
                           << " results to surface_temps_out (batch_n=" << batch_n
                           << ", output_temps.size=" << output_temps.size() << ")\n";
 
-                // Debug: verify output_temps has valid data before copy
                 if (!output_temps.empty()) {
                     float sample_val = output_temps[0];
                     std::cerr << "[GPU Thermal DEBUG] output_temps[0] = " << sample_val << "\n";
                 }
             }
 
-            // In two-phase mode, output_temps has output_steps entries and
-            // surface_temps_out is also sized to output_steps (no eq data stored).
-            // In single-phase, both have total_time_steps entries.
-            // In two-phase mode, output_temps has output_steps entries.
-            // Copy into the output portion of surface_temps (after eq slots).
+            // Two-phase: output_temps holds the output steps only, copied after
+            // the equilibration slots of surface_temps_out, which has
+            // total_time_steps entries per facet. Single phase: all steps.
             const int copy_n = two_phase ? (total_time_steps - equilibration_steps) : total_time_steps;
             const int copy_offset = two_phase ? equilibration_steps : 0;
 
@@ -14824,7 +14701,6 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             }
 
             if (GPU_DEBUG_OUTPUT) {
-                // Debug: verify copy worked
                 std::cerr << "[GPU Thermal DEBUG] After copy: surface_temps_out[0][0] = "
                           << (*surface_temps_out)[batch_start][0] << "\n";
             }
@@ -14833,12 +14709,12 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
         auto batch_end_time = std::chrono::high_resolution_clock::now();
         auto batch_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
             batch_end_time - batch_start_time);
-        (void)batch_duration;  // Suppress unused warning when not in verbose mode
+        (void)batch_duration;  // used only when the dispatch log is on
         if (gpu::gpuDispatchLogOn()) {
-            // Single-device serial path: this loop never sleeps between
-            // batches (thermal.gpu_inter_batch_pause_ms is read only by the
-            // multi-device pool and the radiation re-thermal), so the batch
-            // wall time IS the whole per-batch cost.
+            // This loop does not pause between batches
+            // (thermal.gpu_inter_batch_pause_ms is read only by the multi-device
+            // pool and the radiation re-thermal), so the batch wall time is
+            // the whole cost per batch.
             gpu::gpuDispatchLog("path=thermal-serial batch=" + std::to_string(batch_idx) +
                                 " faces=" + std::to_string(batch_n) + " batch_ms=" +
                                 std::to_string(batch_duration.count()) + " pause_slept_ms=0");
@@ -14846,13 +14722,10 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     }
 
 post_batch_loop:
-    // Complete the progress bar
     std::cout << "\r[GPU Thermal] Progress: 100.0% (complete)                    " << std::endl;
 
-    // Equilibration forcing dump: every batch reduced its own eq flux array and
-    // returned before dispatching a kernel, so nothing downstream of here has
-    // valid state. Write and stop -- continuing would emit statistics from
-    // uninitialized temperatures.
+    // Equilibration forcing dump: no batch ran a kernel, so there are no
+    // temperatures. Write the dump and exit.
     if (eq_lun_dump.enabled) {
         const bool ok = eqlundump::write(eq_lun_dump, mesh->latitudes,
                                          mesh->longitudes,
@@ -14868,26 +14741,22 @@ post_batch_loop:
     std::cout << "[GPU Thermal] Completed " << n_faces << " faces x " << total_time_steps
               << " timesteps in " << total_duration.count() << " seconds" << std::endl;
 
-    // ---- eq-extrapolation banner --------------------------------------
-    // Printed unconditionally whenever the knob was REQUESTED, including when
-    // it could not be honored. This line IS the guard-rate measurement: it is
-    // the first time a PTM3D run has reported how converged its own deep
-    // column is, per face, without running a second simulation to find out.
+    // ---- Extrapolation summary -----------------------------------------
+    // Printed whenever extrapolation was requested, also when it could not
+    // run. It reports how far each facet's column is from convergence
+    // without a second simulation.
     if (eq_extrap_requested) {
         std::ios_base::fmtflags bf(std::cout.flags());
         std::streamsize bp = std::cout.precision();
         const double med = ptm::eqextrap::percentile(eq_extrap_stats.ehat, 0.50);
         const double p95 = ptm::eqextrap::percentile(eq_extrap_stats.ehat, 0.95);
-        // Five numbers. Trimmed deliberately: the earlier banner reported
-        // counters for guards that never fired and a diagnostic from a theory
-        // the measurements refuted.
-        //   extrapolated  = faces where the extrapolation actually did work
-        //                   (certified count minus the vacuous converged windows)
-        //   declined      = faces the certificate could not certify at tol_K;
-        //                   their state still ships, it is a contraction step
-        //   near-degenerate = REPORTED ONLY, never acted on: windows where the
-        //                   seed weight could displace a converged layer by more
-        //                   than tol_K (|gamma_0| * max|S_0 - S_last| > tol_K)
+        // extrapolated: facets where the extrapolation changed the state
+        //   (certified less the windows that had already converged).
+        // declined: facets not certified at tol_K. Their state is still used,
+        //   as a contraction step.
+        // near_degenerate: reported only, windows where the seed weight could
+        //   move a converged layer by more than tol_K
+        //   (|gamma_0| max|S_0 - S_last| > tol_K).
         const long long extrapolated =
             eq_extrap_stats.certified - eq_extrap_stats.converged_window;
         const double held_frac = eq_extrap_stats.layers_total > 0
@@ -14928,9 +14797,9 @@ post_batch_loop:
         std::cout.precision(bp);
     }
 
-    // Finalize Schorghofer accumulator. n_samples is the number of output
-    // timesteps over which the GPU kernel summed E(T(z,t)). For both two-phase
-    // and single-phase modes, the output window is `output_steps` long.
+    // n_samples of the ice-stability accumulator is the number of output
+    // steps over which the kernel summed E(T(z, t)), output_steps on both
+    // the two-phase and single-phase paths
     if (ice_acc) {
         ice_acc->n_samples = output_steps;
         std::cout << "[Ice stability] Accumulated <E(z)> over " << output_steps
@@ -14938,15 +14807,15 @@ post_batch_loop:
                   << n_faces << " faces" << std::endl;
     }
 
-    // Dump final thermal state if requested. Same writer the CPU drivers use
-    // (thermal/thermal_state_io.h), so the bytes are produced in one place.
+    // Final thermal state, written by the same writer as the CPU drivers
+    // (thermal/thermal_state_io.h)
     if (dump_final_state) {
         std::string st_err;
         thermal::state_io::Trailer tr;
         const bool have_trailer = buildStateTrailer(z_grid.data(), n_layers, tr);
-        // PTM-1058: the compensated column's T_lo rides in the trailer (v3). It
-        // cannot without a trailer, or when a batch's residual did not come back;
-        // either way the checkpoint holds T rounded once, and the log says so.
+        // T_lo of a compensated column is written in the trailer (PTMT v3).
+        // Without a trailer, or when a batch did not return T_lo, the
+        // checkpoint holds T rounded once to float32, with a warning.
         bool wrote_lo = false;
         if (!assembled_final_T_lo.empty()) {
             if (!have_trailer) {
@@ -14982,19 +14851,12 @@ post_batch_loop:
         }
     }
 
-    // Hand the assembled post-eq T(z) profile to the caller (rad-coupling
-    // iter loop). Safety net: a face with an all-zero column was never
-    // equilibrated, and the rad-coupling re-thermal would start it from 0 K
-    // and ramp it to a runaway (the bug that the missing single-GPU snapshot
-    // and the [3,500] K clamp together hid). Warn loudly if any survive so
-    // this class of bug can never silently corrupt a coupled run again.
+    // Hand T(z) after equilibration to the coupling loop. A facet whose column
+    // is all zero was never captured. A re-thermal that starts from this state
+    // (any pass that does not re-seed, see assembled_post_eq_T) would start it
+    // from 0 K and diverge, so such facets are counted and warned about on both
+    // the two-phase and single-phase paths.
     if (post_eq_T_out) {
-        // The `two_phase` gate that used to wrap this check is REMOVED: the
-        // single-phase branch never filled assembled_post_eq_T at all, so the
-        // one configuration where every column was zero was also the one
-        // configuration the tripwire declined to inspect. That is how a
-        // warm-start chunk shipped a coupled run whose re-thermal started from
-        // 0 K.
         size_t n_zero = 0;
         for (size_t fc = 0; fc < n_faces; ++fc) {
             bool all_zero = true;
@@ -15012,7 +14874,8 @@ post_batch_loop:
         *post_eq_T_out = assembled_post_eq_T;
     }
 
-    // Shared-seed guards. Physics statements, reported rather than swallowed.
+    // Shared-seed reports: facets seeded at the floor, the anchor census and
+    // the spin-up estimate
     if (gpu_seed_floor_faces > 0) {
         std::cerr << "[GPU Thermal] WARNING: " << gpu_seed_floor_faces.load() << " of "
                   << n_faces << " faces seeded at the " << thermal::ABSOLUTE_ZERO_K
