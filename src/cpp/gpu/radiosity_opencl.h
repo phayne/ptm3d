@@ -64,9 +64,9 @@ int resolveConvergenceCheckInterval(int configured, size_t nnz);
  * row normalization (uploadRowNorm()). It returns the absorbed indirect flux
  * eps N (F B). All device arithmetic is float32.
  *
- * Iteration stops when max|B_new - B_old| / max|B| < tol (the absolute change
- * when max|B| <= 1e-10), tested every resolveConvergenceCheckInterval()
- * iterations. RadiositySolver::solveJacobi() uses the same quantity and guard
+ * Iteration stops when max|B_new - B_old| / max|B| < max(tol, 1e-6) (the
+ * absolute change when max|B| <= 1e-10), tested every
+ * resolveConvergenceCheckInterval() iterations. RadiositySolver::solveJacobi() uses the same quantity and guard
  * in float64, tests every iteration, does not floor the tolerance, and
  * cold-starts from E + rho Q where this solver cold-starts from E.
  */
@@ -275,9 +275,10 @@ public:
     long getLastTraversals() const { return last_traversals_; }
 
     /**
-     * @brief Residual of the last solve at its last convergence check:
-     *        max|dB| / max|B|, or max|dB| [W m^-2] under PTM_RAD_GPU_ABS_CRITERION.
-     *        After solveTwoBandFused(), the larger of the two bands.
+     * @brief Residual of the last solve at its last convergence check.
+     *
+     * max|dB| / max|B|, or max|dB| [W m^-2] under PTM_RAD_GPU_ABS_CRITERION.
+     * After solveTwoBandFused(), the larger of the two bands.
      */
     double getLastResidual() const { return last_residual_; }
 
@@ -291,9 +292,7 @@ public:
      */
     bool isReady() const { return initialized_; }
 
-    /**
-     * @brief Get timing of last solve in milliseconds
-     */
+    /// Wall time [ms] of the last solve.
     float getLastSolveTimeMs() const { return last_solve_time_ms_; }
 
     /**
@@ -355,13 +354,20 @@ private:
     void computeScratchMaxima(int n_segments, double* out);
 
 public:
-    // Time the SpMV kernel alone (single-buffer path only): run it n_reps times
-    // back to back between two clFinish calls and return the total in
-    // milliseconds. mode 0 = scalar (one work item per row), otherwise vector
-    // (64 work items per row, coalesced). Uses the uploaded CSR with
-    // buf_radiosity_ as x. Throws if the matrix was uploaded in chunks or no
-    // CSR is resident, because OpenCL accepts null cl_mem kernel arguments and
-    // the kernels would then run against null buffers without an error.
+    /**
+     * @brief Time the SpMV kernel alone (single-buffer path only).
+     *
+     * Runs the kernel n_reps times back to back between two clFinish calls,
+     * with the uploaded CSR and buf_radiosity_ as x. Scalar mode uses one work
+     * item per row, vector mode 64 work items per row (coalesced). It throws
+     * rather than launch because OpenCL accepts null cl_mem kernel arguments,
+     * and the kernels would then run against null buffers without an error.
+     *
+     * @param n_reps Kernel launches timed.
+     * @param mode 0 for the scalar kernel, otherwise the vector kernel.
+     * @return Total time of the n_reps launches [ms].
+     * @throws std::runtime_error after a chunked upload or with no CSR resident.
+     */
     double benchmarkSpMV(int n_reps, int mode);
 private:
 
@@ -439,7 +445,8 @@ private:
     // All-zero buffer, written once with clEnqueueWriteBuffer and copied into
     // the visible radiosity at each cold start. clEnqueueFillBuffer is not used:
     // under Apple's OpenCL 1.2 on AMD GPUs it can return CL_SUCCESS and leave
-    // the buffer unfilled (scripts/check_no_fill_buffer.py rejects the call).
+    // arbitrary values in the buffer (scripts/check_no_fill_buffer.py rejects
+    // the call).
     cl_mem buf_zeros_ = nullptr;              // float [n_faces], all 0.0f
 
     // Residual scratch, allocated for every solver in createBuffers():

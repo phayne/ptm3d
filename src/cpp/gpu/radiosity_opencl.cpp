@@ -852,8 +852,9 @@ void RadiosityOpenCLSolver::createBuffers() {
                                         scratch_len * sizeof(float), nullptr, &err);
     check(err, "resid_scratch");
     {
-        // Zeroed with clEnqueueWriteBuffer. clEnqueueFillBuffer can leave the
-        // buffer unfilled under Apple's OpenCL 1.2 on AMD GPUs (see buf_zeros_).
+        // Zeroed with clEnqueueWriteBuffer. clEnqueueFillBuffer can leave
+        // arbitrary values in the buffer under Apple's OpenCL 1.2 on AMD GPUs
+        // (see buf_zeros_).
         const std::vector<float> zeros(scratch_len, 0.0f);
         err = clEnqueueWriteBuffer(context_->queue(), buf_resid_scratch_, CL_TRUE, 0,
                                    scratch_len * sizeof(float), zeros.data(),

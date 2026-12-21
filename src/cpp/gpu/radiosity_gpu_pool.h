@@ -10,9 +10,11 @@
  * under a per-device mutex, and different devices run in parallel.
  *
  * With warm_start off (as RadiositySolver configures the pool), the solve for
- * each timestep depends only on its own inputs (T, Q) and the static data, so
- * the result does not depend on which device runs it. RadiositySolver uses the
- * pool only when two or more devices are selected, and the single-device
+ * each timestep depends only on its own inputs (T, Q) and the static data.
+ * Devices of the same model therefore give the same result for a timestep.
+ * Devices of different models can differ at float32 round-off, because each
+ * device compiles the kernels with relaxed-math options. RadiositySolver uses
+ * the pool only when two or more devices are selected, and the single-device
  * solver directly otherwise.
  */
 
@@ -75,11 +77,14 @@ public:
     bool initialize(size_t n_faces, const RadiosityOpenCLConfig& solver_cfg);
 
     /// Replicate the CSR view-factor matrix, face properties and the
-    /// view-factor row normalization to every initialized device. Returns
-    /// false if any upload fails.
+    /// view-factor row normalization to every initialized device.
     ///
     /// @param csr_values float32 CSR values, the device format. Each device
     ///        uploads them from the caller's array, with no host copy.
+    /// @param csr_col_indices Column index of each non-zero.
+    /// @param csr_row_ptrs Row pointers, n_faces + 1 entries.
+    /// @param emissivity IR emissivity per face.
+    /// @param reflectivity IR reflectivity 1 - emissivity per face.
     /// @param row_norm Per-face 1/max(1, sum_j F_ij), applied inside each
     ///        device's Jacobi iteration. Pass an empty vector to leave every
     ///        device at the seed of 1.0 (F unscaled).
@@ -88,6 +93,7 @@ public:
     ///        every device. An upload failure on any device fails the whole
     ///        pool, so no device runs with different static data from the others.
     /// @param reflectivity_vis Visible-band reflectivity A_i (paired with the above).
+    /// @return false if any device upload fails.
     bool uploadStaticData(
         const std::vector<float>& csr_values,
         const std::vector<int>& csr_col_indices,
@@ -120,7 +126,7 @@ public:
     }
 
     /**
-     * @brief Submit a batch of work to the next-idle device.
+     * @brief Submit a batch of work to the next device in round-robin order.
      *
      * The work callable is `bool(RadiosityOpenCLSolver&, size_t device_idx)`
      * and runs on its own thread (std::async). Devices are taken in round-robin
@@ -130,6 +136,7 @@ public:
      * batches on different devices run in parallel. An exception thrown by the
      * callable is caught, reported and returned as false.
      *
+     * @param work Callback run with the device's solver and its pool index.
      * @return future<bool>, true if the callable returned true.
      */
     std::future<bool> submit(BatchCallback work);
