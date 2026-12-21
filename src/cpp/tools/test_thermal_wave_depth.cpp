@@ -1,101 +1,40 @@
-// test_thermal_wave_depth -- the analytic gate for the solution BELOW the
-// surface, and the measurement the depth-map architecture decision needs.
-//
-// WHY THIS EXISTS. test_bowl_crater gates radiation at the SURFACE. Nothing
-// gated the conduction solution at depth against a closed form, so a
-// subsurface temperature product would have shipped with no analytic anchor at
-// all. This is that anchor.
-//
-// ---------------------------------------------------------------------------
-// THE PROBLEM AND THE CLOSED FORM
-// ---------------------------------------------------------------------------
-// A homogeneous half-space (k, rho, cp, and therefore kappa, constant in z AND
-// in T) forced periodically at the surface. For a surface series decomposed
-// into harmonics, the interior response to harmonic n is exactly
-//
-//     T_n(z,t) = A_n e^(-z/d_n) cos(n*w*t + phi_n - z/d_n),
-//     d_n = sqrt(2*kappa/(n*w)) = d_1/sqrt(n),   d_1 = sqrt(kappa*P/pi)
-//
-// -- amplitude decays by e^(-z/d) and phase lags by z/d, the two independent
-// signatures. Superposition holds because the INTERIOR problem is linear with
-// constant coefficients: once T(0,t) is known the interior is a linear
-// Dirichlet problem, whatever nonlinearity produced T(0,t).
-//
-// ---------------------------------------------------------------------------
-// WHAT THIS GATE DOES **NOT** COVER -- read before quoting it
-// ---------------------------------------------------------------------------
-//  * The SURFACE ENERGY BALANCE. The analytic reference is driven by the
-//    engine's OWN measured T(0,t). A wrong radiative Robin boundary condition
-//    would move T(0,t) and this gate would still pass: it validates interior
-//    conduction and depth interpolation, not the surface solve. That is
-//    tools/test_surface_newton's job, and this file does not duplicate it.
-//  * The CPU SIMD-batch and GPU persistent solvers. This exercises the CPU
-//    SCALAR path (Profile::update_T). The other two implement the same scheme
-//    in their own code and would need their own arm.
-//  * Depth-varying properties. chi = 0, ks == kd, rhos == rhod, cpCoeff empty,
-//    by construction -- a closed form exists only for constant kappa. The
-//    shipped lunar column is NOT homogeneous, so the layer spacing measured
-//    here in units of the LOCAL skin depth is finer at depth than production's.
-//  * Radiation coupling, meshes, view factors, SPICE, and the GPU. None are
-//    touched: safe to run while a production job owns the devices.
-//
-// ---------------------------------------------------------------------------
-// THE TOLERANCE IS DERIVED, NOT CHOSEN
-// ---------------------------------------------------------------------------
-// Substituting T_j^s = exp(i*n*w*s*dt) * exp(-lam*z_j) into the scheme the
-// engine actually runs -- the 3-point nonuniform Laplacian of
-// Profile::update_T assembled Crank-Nicolson in time -- gives the DISCRETE
-// dispersion relation
-//
-//     cosh(lam_h * h) = 1 + i * h^2 / d_eff^2,
-//     d_eff = sqrt(2*kappa/w_eff),   w_eff = (2/dt) * tan(n*w*dt/2)
-//
-// (the w_eff form is CN's own: its amplification factor for exp(i*w*t) is
-// (1 + i*w_eff*dt/2)/(1 - i*w_eff*dt/2)). So
-//
-//     lam_h = acosh(1 + i*h^2/d_eff^2) / h        vs   lam = (1+i)/d_n
-//
-// and the scheme's PREDICTED error at node j is obtained by accumulating
-// lam_h cell by cell across the real grid. There is no free parameter in that
-// prediction. The gate is `measured <= 3 x predicted + floor`, and the test
-// PRINTS measured/predicted at every node so the margin is visible rather than
-// asserted. A number tuned to pass would have no such ratio to show.
-//
-// At the shipped near-surface resolution m = 10 (h = d/10) the prediction is
-// 8.33e-4 relative amplitude and 8.33e-4 rad PER SKIN DEPTH -- reproduced as
-// an explicit self-check below, because the physics review derived the same two numbers
-// independently (3.06e-4*A absolute at one skin depth = e^-1 * 8.33e-4, and
-// 8.35e-4 rad). Two derivations agreeing is what makes this a floor and not a
-// guess. A gate tighter than that FAILS CORRECT CODE.
-//
-// An absolute bar alone can be passed by a first-order scheme with a lucky
-// constant, so the ORDER TEST is a separate, mandatory arm: halve h and dt
-// together and the error must drop by 3.5x-4.5x.
-//
-// ---------------------------------------------------------------------------
-// SEMI-INFINITE VALIDITY
-// ---------------------------------------------------------------------------
-// The engine's column is finite with an insulating bottom, so the wave
-// reflects. Relative contamination of the reference at depth z is
-// exp(-2*(Zd - z/d)) with Zd = z_max/d. The test computes that bound for its
-// deepest probe and REFUSES to score if it is not far below the error floor.
-//
-// ---------------------------------------------------------------------------
-// U2 / DECISION D8 -- the max/min interpolation-commutation bias
-// ---------------------------------------------------------------------------
-// avg commutes with linear interpolation in z; max and min do not, because
-// adjacent layers peak at different times. For one harmonic between nodes at
-// zeta1, zeta2 (depths in skin depths) with weight w:
-//
-//     arch A (interpolate, then max) = |(1-w) e^(-(1+i)zeta1) + w e^(-(1+i)zeta2)|
-//     arch B (max, then interpolate) = (1-w) e^(-zeta1) + w e^(-zeta2)
-//     truth                          = e^(-((1-w)zeta1 + w zeta2))
-//
-// This test evaluates that closed form on the real grid AND measures both
-// architectures from the engine's own solution, so the two are checked against
-// each other rather than either being trusted. A `z = 0.0` probe cannot
-// exercise this at all -- it sits at w = 0, where interpolation is exact by
-// construction -- so the probes are node MIDPOINTS, w = 0.5.
+/**
+ * @file test_thermal_wave_depth.cpp
+ * @brief Damped thermal wave below the surface against its closed form, and the depth-map product path.
+ *
+ * A homogeneous half-space (k, rho and cp constant in depth and temperature, chi = 0)
+ * is forced by Qs(t) = Q0 (1 + 0.5 cos(w t)) on the CPU scalar path (Profile::update_T)
+ * and run to periodic steady state. Harmonic n of the interior response is
+ * T_n(z, t) = A_n exp(-z/d_n) cos(n w t + phi_n - z/d_n), with d_n = sqrt(2 kappa/(n w))
+ * = d_1/sqrt(n) and d_1 = sqrt(kappa P/pi). The interior problem is linear once T(0, t)
+ * is given, so the closed form holds for each harmonic of the computed surface series.
+ *
+ * Tolerances come from the discrete dispersion relation of the scheme the engine runs.
+ * Substituting exp(i n w t - lam z) into the three-point nonuniform Laplacian with
+ * Crank-Nicolson in time gives cosh(lam_h h) = 1 + i h^2/d_eff^2, with
+ * d_eff = sqrt(2 kappa/w_eff) and w_eff = (2/dt) tan(n w dt/2), against lam = (1 + i)/d_n
+ * in the continuum. Summing lam_h h over the cells gives the predicted error at each node.
+ * At h = d/10 it is 8.3e-4 in relative amplitude and in phase [rad] per skin depth.
+ *
+ * Each check prints ok or FAIL, and the program exits 1 if any fails (also if the column
+ * never settles or the depth plan cannot be built). The checks are: the dispersion
+ * relation at h = d/10 gives decay and phase errors within 2% of 8.33e-4 per skin depth.
+ * The column settles to a per-period drift below 1e-7 K, stays above 20 K, has a
+ * cycle-mean profile flat to 0.02 K, and its bottom reflection at the deepest scored
+ * depth (4 skin depths), exp(-2 (z_max/d - 4)), is below 1e-6. For harmonics 1 and 2, at
+ * every node from node 2 down to 4 skin depths, the relative amplitude error and the
+ * phase error [rad] with respect to node 1 are each at most 3 times the predicted error
+ * plus 1e-6. The extra phase lag of the surface node over node 1 equals n w dt/2 to 5%.
+ * Halving the top layer (to a factor 2 within 0.05) and dt reduces the worst
+ * ln-amplitude and phase errors by a factor between 3.5 and 4.5 (second order). Linear
+ * interpolation at layer midpoints lies within the (h^2/8)|T''| bound plus 1e-4 K. The
+ * checks on the max of interpolated temperatures and on the depth-map product path are
+ * described at their sections in main().
+ *
+ * Not covered: the surface energy balance (the reference is driven by the computed
+ * T(0, t), see test_surface_newton), the CPU SIMD batch and GPU solvers, and
+ * depth-dependent properties. No GPU, mesh or SPICE kernel is used.
+ */
 
 #include "../thermal/thermal_model.h"
 #include "../thermal/depth_map_plan.h"
@@ -114,6 +53,7 @@ namespace {
 int g_checks = 0;
 int g_failed = 0;
 
+/// Count one check, print ok or FAIL with its description, and record a failure.
 void check(bool ok, const std::string& what) {
     ++g_checks;
     std::printf("  %s  %s\n", ok ? "ok  " : "FAIL", what.c_str());
@@ -122,45 +62,49 @@ void check(bool ok, const std::string& what) {
 
 using cd = std::complex<double>;
 
-// ---------------------------------------------------------------------------
-// The homogeneous half-space. Every property that could vary with depth or
-// temperature is pinned, and the pinning is VERIFIED below rather than assumed
-// -- a single temperature-dependent term would silently invalidate the closed
-// form this whole file compares against.
-// ---------------------------------------------------------------------------
+/// The homogeneous half-space and its forcing. Properties do not vary with depth or
+/// temperature, which the cycle-mean flatness check in main() confirms.
 struct Setup {
     double P      = 2.5536e6;   // forcing period [s]
-    double k      = 1.0e-3;     // W/m/K
-    double rho    = 1500.0;     // kg/m^3
-    double cp     = 600.0;      // J/kg/K
+    double k      = 1.0e-3;     // conductivity [W m^-1 K^-1]
+    double rho    = 1500.0;     // density [kg m^-3]
+    double cp     = 600.0;      // heat capacity [J kg^-1 K^-1]
     double eps    = 0.95;
-    double Q0     = 86.19;      // W/m^2 -> eps*sigma*T^4 gives T ~ 200 K
-    double amp    = 0.5;        // Qs(t) = Q0 * (1 + amp*cos(w t))
-    int    m      = 10;         // layers per skin depth at the surface
-    int    b      = 15;         // z_max = b * delta
-    double ndeep  = 0.5;        // MIN_LAYERS_DEEP_PER_SKIN
-    int    S      = 768;        // steps per period (Config::MAIN_LOOP_STEPS_PER_DAY)
+    double Q0     = 86.19;      // mean flux [W m^-2], (Q0/(eps sigma))^(1/4) = 200 K
+    double amp    = 0.5;        // Qs(t) = Q0 (1 + amp cos(w t))
+    int    m      = 10;         // layers per skin depth at the surface (Config::m default)
+    int    b      = 15;         // grid depth in skin depths (Config::b default)
+    double ndeep  = 0.5;        // Config::MIN_LAYERS_DEEP_PER_SKIN (default 0.5)
+    int    S      = 768;        // steps per period (Config::MAIN_LOOP_STEPS_PER_DAY default)
 };
 
+/// One run to periodic steady state: the grid, one recorded period and its harmonics.
 struct Run {
     int    n_nodes = 0, S = 0, periods = 0;
     double delta = 0, kappa = 0, dt = 0, z_max = 0;
     double periodicity_K = 0, T_min_seen = 1e300, wall_s = 0;
     std::vector<double> z, dz;
-    std::vector<std::vector<double>> T;   // [node][sample], one settled period
-    // Harmonics of each node's series. H[n][j], n = 1..n_harm.
+    std::vector<std::vector<double>> T;   // [node][sample], one settled period [K]
+    // Complex amplitude of harmonic n at node j, H[n][j], n = 1..kNHarm [K]
     std::vector<std::vector<cd>> H;
     std::vector<double> mean_z;
 };
 
 const int kNHarm = 8;
 
-// One integration to periodic steady state, then one recorded period.
-//
-// Spin-up length is MEASURED, not assumed: the run continues in blocks until
-// the period-over-period residual falls below `settle_K`, and REFUSES (returns
-// periods = 0) if it never does. Assuming a settled column is exactly how a
-// transient gets scored as a discretization error.
+/**
+ * @brief Integrate one column to periodic steady state and record one period.
+ *
+ * The column starts at the radiative-equilibrium mean and runs in blocks of 25 periods.
+ * It counts as settled when the largest change between the last periods of two
+ * consecutive blocks, divided by 25, is below settle_K. A transient left in the
+ * column would otherwise be scored as discretization error.
+ *
+ * @param su           Half-space and forcing
+ * @param settle_K     Largest allowed drift per period [K]
+ * @param max_periods  Periods to run before giving up
+ * @return The run, with periods = 0 if it did not settle.
+ */
 Run integrate(const Setup& su, double settle_K, int max_periods) {
     Run r;
     const auto t_start = std::chrono::steady_clock::now();
@@ -169,20 +113,20 @@ Run integrate(const Setup& su, double settle_K, int max_periods) {
     planet.ks = planet.kd = su.k;
     planet.rhos = planet.rhod = su.rho;
     planet.cp0 = su.cp;
-    planet.cpCoeff.clear();          // -> cp(T) is the constant cp0
-    planet.H   = 0.1;                // irrelevant once ks==kd and rhos==rhod
+    planet.cpCoeff.clear();          // cp(T) = cp0, constant
+    planet.H   = 0.1;                // no effect when ks == kd and rhos == rhod
     planet.day = su.P;
     planet.year = su.P * 12.0;
     planet.emissivity = su.eps;
     planet.Qb  = 0.0;
 
-    static thermal::Config config;   // Profile keeps a POINTER to this
+    static thermal::Config config;   // Profile keeps a pointer to it
     config = thermal::Config();
-    config.chi = 0.0;                // -> R350 = 0 -> k is independent of T
+    config.chi = 0.0;                // R350 = 0, so k does not depend on T
     config.m = su.m;
     config.b = su.b;
     config.MIN_LAYERS_DEEP_PER_SKIN = su.ndeep;
-    config.ADAPTIVE_GRID = true;     // the SHIPPING grid, not a special one
+    config.ADAPTIVE_GRID = true;     // the default grid
 
     thermal::Profile prof(planet, 0.0, config, /*verbose=*/false);
     r.n_nodes = prof.nlayers;
@@ -194,8 +138,7 @@ Run integrate(const Setup& su, double settle_K, int max_periods) {
     r.S     = su.S;
     r.dt    = su.P / su.S;
 
-    // Start from the radiative-equilibrium mean; the spin-up loop measures how
-    // far that is from settled rather than trusting it.
+    // Start at the radiative-equilibrium mean (Q0/(eps sigma))^(1/4)
     const double Tbar0 = std::pow(su.Q0 / (su.eps * config.sigma), 0.25);
     for (int i = 0; i < r.n_nodes; ++i) prof.T()[i] = Tbar0;
     prof.updateThermalProperties();
@@ -210,13 +153,11 @@ Run integrate(const Setup& su, double settle_K, int max_periods) {
             const double t0 = s * r.dt;
             prof.update_T(r.dt, flux(t0), 0.0);
             if (rec) {
-                // ALL NODES AT ONE EPOCH. The interior is now the state at
-                // t0+dt; the surface node still holds the algebraic solve made
-                // with the flux at t0. outputSurfaceTemp is the engine's own
-                // non-mutating helper for exactly this (see its block comment
-                // in thermal_model.cpp) -- without it node 0 trails the
-                // interior by one step, which at S=768 is 8.2e-3 rad, ten
-                // times the tolerance this gate imposes.
+                // All nodes at one time. The interior now holds the state at
+                // t0 + dt, while node 0 holds the surface solved with the flux
+                // at t0. outputSurfaceTemp re-solves the surface at t0 + dt
+                // without changing the column. Without it node 0 would trail
+                // the interior by one step, w dt = 8.2e-3 rad at S = 768.
                 (*rec)[0][s] = thermal::outputSurfaceTemp(prof, flux(t0 + r.dt), 0.0);
                 for (int j = 1; j < r.n_nodes; ++j) (*rec)[j][s] = prof.T()[j];
                 for (int j = 0; j < r.n_nodes; ++j)
@@ -238,15 +179,14 @@ Run integrate(const Setup& su, double settle_K, int max_periods) {
                 for (int s = 0; s < su.S; ++s)
                     res = std::max(res, std::fabs(cur[j][s] - prev[j][s]));
             r.periodicity_K = res;
-            // The residual is over kBlock periods; the per-period drift is
-            // what contaminates the comparison.
+            // The change is over kBlock periods. The criterion is per period.
             if (res / kBlock < settle_K) { r.periods = done; break; }
         }
     }
-    if (r.periods == 0) return r;    // never settled: caller must refuse
+    if (r.periods == 0) return r;    // did not settle, nothing to score
     r.T = cur;
 
-    // ---- harmonics -------------------------------------------------------
+    // ---- Harmonics: H[n][j] = (2/S) sum_s T[j][s] exp(-2 pi i n s/S) -------
     r.H.assign(kNHarm + 1, std::vector<cd>(r.n_nodes, cd(0.0, 0.0)));
     r.mean_z.assign(r.n_nodes, 0.0);
     for (int j = 0; j < r.n_nodes; ++j) {
@@ -267,17 +207,27 @@ Run integrate(const Setup& su, double settle_K, int max_periods) {
     return r;
 }
 
-// The DISCRETE wavenumber of the scheme the engine runs, for local spacing h
-// and harmonic n. Parameter-free; this is the prediction the gate is measured
-// against.
+/**
+ * @brief Complex wavenumber of the discrete scheme for one cell.
+ *
+ * lam_h = acosh(1 + i h^2/d_eff^2)/h with d_eff^2 = 2 kappa/w_eff and
+ * w_eff = (2/dt) tan(omega_n dt/2), from the three-point Laplacian with
+ * Crank-Nicolson in time. The continuum value is (1 + i)/d_n.
+ *
+ * @param h        Cell thickness [m]
+ * @param kappa    Thermal diffusivity [m^2 s^-1]
+ * @param omega_n  Angular frequency of the harmonic [rad s^-1]
+ * @param dt       Time step [s]
+ * @return lam_h [m^-1]
+ */
 cd lambdaDiscrete(double h, double kappa, double omega_n, double dt) {
     const double w_eff = (2.0 / dt) * std::tan(0.5 * omega_n * dt);
     const double d_eff2 = 2.0 * kappa / w_eff;
     return std::acosh(cd(1.0, h * h / d_eff2)) / h;
 }
 
-// Accumulated transfer exponent from node 0 to node j: sum of lam_h*h over the
-// cells between them. exp(-this) is the scheme's predicted amplitude and phase.
+/// Sum of lam_h h over the cells from node 0 to each node j, for harmonic n.
+/// exp(-sum) is the amplitude ratio and phase the scheme predicts at node j.
 std::vector<cd> predictedExponent(const Run& r, int n) {
     const double omega_n = n * 2.0 * M_PI / (r.S * r.dt);
     std::vector<cd> e(r.n_nodes, cd(0.0, 0.0));
@@ -289,6 +239,7 @@ std::vector<cd> predictedExponent(const Run& r, int n) {
     return e;
 }
 
+/// Angle wrapped to [-pi, pi] [rad].
 double wrapPi(double a) {
     while (a >  M_PI) a -= 2.0 * M_PI;
     while (a < -M_PI) a += 2.0 * M_PI;
@@ -297,16 +248,18 @@ double wrapPi(double a) {
 
 }  // namespace
 
+/// Runs the checks described in the file header and in the sections below.
 int main() {
     std::printf("=== test_thermal_wave_depth: damped thermal wave at depth ===\n");
     std::printf("Analytic gate for the CONDUCTION solution below the surface,\n"
                 "and the U2 / D8 max-min interpolation measurement.\n\n");
 
-    // ---- 0. the derivation, self-checked against the physics review's independent one --
+    // ---- 0. Dispersion relation at h = delta/10 ---------------------------
     {
-        // At m = 10 the cell is h = delta/10 and the temporal term is
-        // negligible, so lam_h*h should be 0.100083 + 0.099917i: a relative
-        // mis-decay and a mis-phase of 8.33e-4 PER SKIN DEPTH (ten cells).
+        // With dt = P/100000 the time discretization is negligible, and
+        // lam_h h = 0.100083 + 0.099917i. Over ten cells (one skin depth) the
+        // decay is 8.3e-4 too strong and the phase lag 8.3e-4 rad too small.
+        // Criterion: both within 2% of 8.33e-4.
         const double kappa = 1.0e-9, P = 2.5536e6;
         const double delta = std::sqrt(kappa * P / M_PI);
         const double omega = 2.0 * M_PI / P;
@@ -327,7 +280,7 @@ int main() {
     }
 
     Setup su;
-    const double kSettleK = 1.0e-7;     // per-period drift allowed before scoring
+    const double kSettleK = 1.0e-7;     // largest drift per period before scoring [K]
     Run base = integrate(su, kSettleK, 4000);
 
     if (base.periods == 0) {
@@ -347,7 +300,10 @@ int main() {
                 "(per-period drift %.2e K), %.1f s wall\n",
                 base.S, base.periods, base.periodicity_K / 25.0, base.wall_s);
 
-    // ---- 1. preconditions: the closed form only exists if these hold ------
+    // ---- 1. Preconditions of the closed form -------------------------------
+    // Settled to a drift below 1e-7 K per period, no temperature floor reached
+    // (min T > 20 K), and a cycle-mean profile flat in depth to 0.02 K, as
+    // Qb = 0 with constant properties requires
     {
         check(base.periodicity_K / 25.0 < kSettleK,
               "W1: periodic steady state REACHED (per-period drift < 1e-7 K), so "
@@ -357,9 +313,7 @@ int main() {
                   std::to_string(base.T_min_seen) + " K), so no clamp is in the "
                   "comparison");
 
-        // Homogeneity, verified rather than assumed.
-        // (Reconstruct the profile's own arrays through a second Profile so the
-        //  check is on what the constructor actually built.)
+        // Largest departure of a node's cycle mean from the surface's [K]
         double mean_spread = 0.0;
         for (int j = 1; j < base.n_nodes; ++j)
             mean_spread = std::max(mean_spread,
@@ -372,7 +326,11 @@ int main() {
               "properties are not homogeneous after all");
     }
 
-    // ---- 2. semi-infinite validity ---------------------------------------
+    // ---- 2. Semi-infinite validity ------------------------------------------
+    // The column has an insulated bottom at Zd = z_max/delta skin depths, so the
+    // wave reflects. Relative to the downgoing wave, the reflection at depth z is
+    // exp(-2 (Zd - z/delta)). Criterion: below 1e-6 at the deepest scored depth,
+    // which needs Zd >= 4 + 6.9.
     const double kProbeDeltas = 4.0;    // deepest depth scored, in skin depths
     {
         const double Zd = base.z_max / delta;
@@ -388,23 +346,19 @@ int main() {
               "b = 15 gives Zd = 15)");
     }
 
-    // ---- 3. amplitude decay and phase lag, per harmonic ------------------
-    // Both are scored against the CONTINUUM closed form, with a tolerance
-    // taken from the scheme's own predicted error at that node. The
-    // measured/predicted ratio is printed at every node.
+    // ---- 3. Amplitude decay and phase lag, harmonics 1 and 2 ---------------
+    // Both are compared with the continuum closed form. The tolerance at each
+    // node is 3 times the scheme's predicted error there plus 1e-6 (relative
+    // amplitude, and phase in rad), and the ratio of computed to predicted
+    // error is printed at every node.
     int last_scored = 0;
     while (last_scored + 1 < base.n_nodes &&
            base.z[last_scored + 1] <= kProbeDeltas * delta) ++last_scored;
 
-    // REFERENCE NODE IS 1, NOT 0, and that is a physics decision, not a
-    // convenience. The surface node is MASSLESS -- solveSurfaceBC determines it
-    // algebraically from (Qs, T[1]) -- so it is a diagnostic of an epoch rather
-    // than an integrated state, and pairing it with the interior imports the
-    // engine's documented surface output-epoch convention into a measurement of
-    // conduction. The offset that convention produces is not swept under the
-    // rug: it is measured and pinned by its own check, W4S, below. Everything
-    // a depth product samples is an interior node, so interior-to-interior is
-    // also the quantity that matters.
+    // Amplitudes and phases are taken relative to node 1. The surface node has
+    // no heat capacity and is solved from (Qs, T[1]) at the output time. Its
+    // lag to node 1 exceeds the conduction lag by half a time step, which
+    // section 3b checks.
     const int kRef = 1;
     for (int n = 1; n <= 2; ++n) {
         const double d_n = delta / std::sqrt(static_cast<double>(n));
@@ -426,11 +380,8 @@ int main() {
             const double meas_amp = std::abs(base.H[n][j]) / Ar;
             const double ana_amp  = std::exp(-zeta);
             const double ana_ph   = zeta;
-            // Wrap the ERROR, not the lag: the true lag exceeds pi beyond
-            // z/delta = pi and would otherwise alias to 2*pi. Valid because the
-            // error is ~1e-3 rad, six orders below the pi ambiguity -- and the
-            // amplitude arm, which has no such ambiguity, is an independent
-            // witness that the node ordering is right.
+            // The error is wrapped rather than the lag, since the lag exceeds
+            // pi below z = pi delta. This holds while the error is far below pi.
             const double meas_ph_raw = pr - std::arg(base.H[n][j]);
             const double err_ph_signed = wrapPi(meas_ph_raw - ana_ph);
             const double meas_ph = ana_ph + err_ph_signed;
@@ -475,15 +426,11 @@ int main() {
                   "not");
     }
 
-    // ---- 3b. the surface node's output epoch, measured and PINNED ---------
-    // The lag from node 0 to node 1 comes out HALF A TIME STEP larger than
-    // conduction alone accounts for, identically at every depth and scaling
-    // with harmonic number -- i.e. a pure time-origin offset of the surface
-    // series, not a depth-dependent error. That is the CPU scalar path's known
-    // surface/interior epoch convention (see the outputSurfaceTemp block
-    // comment in thermal_model.cpp, which measures the same thing a different
-    // way). It is asserted here rather than mentioned, so that if it ever stops
-    // being exactly omega*dt/2 this test says so.
+    // ---- 3b. Phase offset of the surface node -----------------------------
+    // The phase lag from node 0 to node 1, minus the predicted conduction lag
+    // across the first cell, must equal half a time step, n w dt/2, to 5% for
+    // harmonics 1 and 2. This is a time offset of the surface series on the
+    // CPU scalar path, not an error that grows with depth.
     {
         const double omega = 2.0 * M_PI / (base.S * base.dt);
         std::printf("\n  --- surface-node output epoch (node 0 vs node 1) ---\n");
@@ -512,9 +459,12 @@ int main() {
               "gates above reference node 1");
     }
 
-    // ---- 4. ORDER TEST ---------------------------------------------------
-    // An absolute bar can be passed by a first-order scheme with a lucky
-    // constant. Halving h and dt together must drop the error ~4x.
+    // ---- 4. Order of accuracy ----------------------------------------------
+    // An error bound alone can be met by a first-order scheme with a small
+    // constant. The run is repeated with m, MIN_LAYERS_DEEP_PER_SKIN and the
+    // steps per period doubled. Criteria: the top layer is halved (factor 2
+    // within 0.05), and the worst harmonic-1 ln-amplitude and phase errors to
+    // 4 skin depths fall by a factor between 3.5 and 4.5.
     {
         Setup fine = su;
         fine.m *= 2;
@@ -523,7 +473,7 @@ int main() {
         Run ref = integrate(fine, kSettleK, 4000);
         check(ref.periods > 0, "W5: the refined run reached periodic steady state");
 
-        // Same interior-referenced metrics the gates above use.
+        // Errors relative to node 1, as in section 3
         auto worstLnAmpErr = [&](const Run& r) {
             const double Ar = std::abs(r.H[1][kRef]), zr = r.z[kRef];
             double worst = 0.0;
@@ -570,9 +520,24 @@ int main() {
         }
     }
 
-    // ---- 5. interpolation at node MIDPOINTS, and U2 / D8 ------------------
-    // w = 0.5, deliberately: w = 0 (a z = 0.0 probe, or any probe landing on a
-    // node) is exact by construction and cannot exercise this at all.
+    // ---- 5. Interpolation at layer midpoints and the max of the interpolant -
+    // Probes are midpoints (w = 0.5), since a probe on a node has no
+    // interpolation error. The mean commutes with linear interpolation in z,
+    // but the max and min do not, because adjacent nodes peak at different
+    // times. For one harmonic between nodes at zeta1, zeta2 (depths in skin
+    // depths), relative to the surface amplitude:
+    //
+    //     A (interpolate, then max) = |(1-w) e^(-(1+i) zeta1) + w e^(-(1+i) zeta2)|
+    //     B (max, then interpolate) = (1-w) e^(-zeta1) + w e^(-zeta2)
+    //     true value                = e^(-((1-w) zeta1 + w zeta2))
+    //
+    // Criteria: within the 4 skin depth window, the interpolated series lies
+    // within the (h^2/8)|T''| bound plus 1e-4 K of the closed form at every
+    // midpoint. Over the whole grid the closed-form bias of B exceeds that of A.
+    // The computed worst bias of B is within 25% of the closed form, and the
+    // computed bias of A is at least its closed form. At a surface amplitude of
+    // 160 K, A stays below 0.15 K and B exceeds it on both the closed form and
+    // the computed values.
     {
         std::printf("\n  --- interpolation at node midpoints (w = 0.5) and the "
                     "max-commutation bias ---\n");
@@ -589,14 +554,11 @@ int main() {
         int    worst_B_layer = -1, worst_A_layer = -1, worst_B_form_layer = -1;
         bool   interp_ok = true;
 
-        // THE WHOLE GRID, not just the scored window. The two architectures
-        // peak in different places -- arch B shallow (large amplitude, small
-        // phase difference) and arch A deep (tiny amplitude, phase difference
-        // approaching pi, where the phasor sum cancels) -- so a scan that
-        // stopped at 4 skin depths would miss arch A's worst case entirely.
-        // Rows below the scored window are marked: their MEASURED values carry
-        // the bottom reflection, at absolute levels ~1e-8 K, while the closed
-        // form is exact algebra everywhere.
+        // The whole grid is scanned, since the closed-form bias of B peaks near
+        // the surface and that of A deep down, where the phase difference across
+        // a cell nears pi and the phasor sum cancels. Rows below the scored
+        // window are marked with *. Their computed values include the bottom
+        // reflection, while the closed form holds at every depth.
         for (int j = 0; j < base.n_nodes - 1; ++j) {
             const bool scored = (j + 1 <= last_scored);
             const double z1 = base.z[j], z2 = base.z[j + 1];
@@ -604,8 +566,8 @@ int main() {
             const double zeta1 = z1 / delta, zeta2 = z2 / delta;
             const double zetaq = zq / delta;
 
-            // Analytic series at the query depth, rebuilt from the MEASURED
-            // surface harmonics -- superposition, exact for the continuum.
+            // Analytic series at the query depth: the computed surface mean and
+            // harmonics 1-8, each propagated by exp(-(1 + i) z/d_n)
             std::vector<double> ana(base.S), interp(base.S);
             for (int s = 0; s < base.S; ++s) {
                 double v = base.mean_z[0];
@@ -632,19 +594,16 @@ int main() {
             const double bias_A = std::fabs(max_interp - max_ana);
             const double bias_B = std::fabs(max_B - max_ana);
 
-            // The closed form, single harmonic, same nodes.
+            // Closed form for one harmonic at the same nodes, per unit surface amplitude
             const double truth = std::exp(-zetaq);
             const double formB = 0.5 * (std::exp(-zeta1) + std::exp(-zeta2));
             const double formA = std::abs(0.5 * std::exp(cd(-zeta1, -zeta1)) +
                                           0.5 * std::exp(cd(-zeta2, -zeta2)));
             const double fA = std::fabs(formA - truth), fB = std::fabs(formB - truth);
 
-            // Interpolation is second order in the local spacing:
-            // |T - interp| <= (h^2/8)|T''| = (h^2/(4 d^2)) * amplitude(zq).
-            // Linear interpolation of a smooth function: |T - interp| <=
-            // (h^2/8)|T''|, and for harmonic n, |T''| = |q_n|^2 |T_n| =
-            // (2n/delta^2) * A_n * exp(-zq/d_n). Summed over the harmonics that
-            // are actually present -- no slack factor, no fitted constant.
+            // Linear interpolation error |T - interp| <= (h^2/8)|T''|. For
+            // harmonic n, |T''| = |lam_n|^2 |T_n| = (2n/delta^2) A_n exp(-z/d_n),
+            // here evaluated at the midpoint and summed over harmonics 1-8
             const double h = z2 - z1;
             double bound = 0.0;
             for (int n = 1; n <= kNHarm; ++n) {
@@ -714,12 +673,9 @@ int main() {
               "than 25% (they are independent: one is a DFT of the engine's own "
               "solution, the other is algebra)");
 
-        // Arch A is NOT confirmed the same way, and saying so is the point.
-        // Its predicted bias (2.5e-5*A) is an order of magnitude BELOW the
-        // solver's own discretization error at the same nodes (1.2e-2 relative
-        // amplitude at 4 skin depths, from the table above), so the measurement
-        // cannot resolve it -- it can only BOUND it. Reporting the ratio of two
-        // numbers when one of them is buried in noise would be theater.
+        // The closed-form bias of A is well below the solver's discretization
+        // error at the same nodes, so the computed value can only bound it from
+        // above
         std::printf("\n       arch A is BOUNDED, not confirmed: its closed-form "
                     "bias %.3e * A sits an order of\n"
                     "       magnitude below the solver's own discretization "
@@ -733,9 +689,8 @@ int main() {
               "W9b: the measured arch-A bias is at least the closed form, i.e. "
               "a consistent UPPER bound rather than a contradiction");
 
-        // The decision, stated on BOTH readings so it does not rest on either
-        // one alone. 0.15 K is the reference floor a depth product is scored
-        // against; A = 160 K is the lunar equatorial diurnal amplitude.
+        // Both biases scaled to the lunar equatorial diurnal amplitude of 160 K
+        // and compared with the 0.15 K reference accuracy of a depth product
         const double kFloorK = 0.15, kAeq = 160.0;
         const double A_form_K = kAeq * worst_A_form;
         const double A_meas_K = kAeq * worst_A_meas / A1;
@@ -754,8 +709,9 @@ int main() {
               "BOTH readings, and arch A stays under it on both. The hybrid is "
               "required; B alone is not sufficient");
 
-        // Grid-independent form, so this transfers to the SHIPPED lunar column,
-        // whose local layer spacing this homogeneous grid does not reproduce.
+        // Biases relative to the local amplitude as functions of h/delta_local
+        // alone (w = 0.5), for use on a column with depth-dependent properties,
+        // whose layer spacing this homogeneous grid does not reproduce
         std::printf("\n       TRANSFERABLE FORM (bias relative to the LOCAL "
                     "amplitude at the query depth,\n"
                     "       as a function of h/delta_local -- the only "
@@ -780,9 +736,8 @@ int main() {
                     "       there is bounded by 0.05 K * the arch A entry "
                     "above.\n");
 
-        // The interpolation error itself -- independent of max/min, and it is
-        // the same size as arch B's bias, because arch B's bias essentially IS
-        // the interpolation error of the max field.
+        // Worst instantaneous interpolation error, which applies to a time
+        // series at a depth between nodes, printed beside the bias of the max
         std::printf("\n       INSTANTANEOUS INTERPOLATION COST, a SEPARATE "
                     "error from the max-commutation one:\n"
                     "       worst %.4f K at A = %.2f K = %.3e * A  ->  %.3f K "
@@ -802,36 +757,24 @@ int main() {
                     kAeq * worst_interp_K / A1, kAeq, A_meas_K, kAeq);
     }
 
-    // ---- 6. THE SHIPPING PRODUCT PATH, end to end -------------------------
-    //
-    // Sections 3-5 score quantities THIS FILE computes for itself. That is a
-    // gate on the solver, not on the product: every arithmetic step between the
-    // solved column and statistics/temperature_z*.bin -- resolving a requested
-    // depth to (j, w), sampling a strided column, replacing the massless
-    // surface node, reducing to avg/max/min -- lived outside it. A wrong node
-    // index or a dropped surface override would have passed everything above.
-    //
-    // So this section drives the SHIPPING code:
-    //   thermal::depthmap::buildPlan      (the same call the engine makes)
-    //   thermal::depthmap::Accumulator    (the same object both solver drivers
-    //                                      fold their columns into)
-    // over the engine's own recorded period, and scores the result against the
-    // analytic reference at the RESOLVED depth, with a bound that has no fitted
-    // constant in it.
+    // ---- 6. Depth-map product path ------------------------------------------
+    // Sections 3-5 test quantities computed in this file. This section runs the
+    // recorded period through the library code that writes the depth maps
+    // (statistics/temperature_z*.bin): thermal::depthmap::buildPlan resolves
+    // each requested depth to a node j and weight w, and Accumulator folds each
+    // column into sums, maxima and minima, with an optional replacement value
+    // for the surface node. The products are compared with a direct reduction
+    // and with the analytic reference at the resolved depth.
     {
         using namespace thermal::depthmap;
         std::printf("\n  --- 6. the shipping depth-map product path, end to end "
                     "---\n");
 
-        // Three probes, and the FIRST of them is load-bearing:
-        //   z = 0        the surface node, j = 0 -- the ONLY probe that enters
-        //                the surface-override branch. Without it W12 below is
-        //                vacuous, which is exactly what it was until a
-        //                falsification run (override disabled) left W12 passing.
-        //                A guard whose input is never varied is invisible.
-        //   an interior NODE (w = 0)   isolates the plumbing: no arithmetic.
-        //   the MIDPOINT of that cell (w = 0.5)  the worst case for
-        //                interpolation. z = 0 cannot exercise it at all.
+        // Three probes: z = 0 (node 0, the only probe that reaches the
+        // surface replacement), the first node at least 2 skin depths deep (w = 0,
+        // no interpolation), and the midpoint of the cell below it (w = 0.5).
+        // Criteria: the plan resolves them to (0, 0), (j_probe, 0) and
+        // (j_probe, 0.5).
         int j_probe = 1;
         while (j_probe + 2 < last_scored && base.z[j_probe] < 2.0 * delta) ++j_probe;
         const double z_node = base.z[j_probe];
@@ -870,20 +813,20 @@ int main() {
                   std::fabs(plan.entries[2].w - 0.5) < 1e-12,
               "W10: the midpoint probe resolves to w = 0.5");
 
-        // Fold the engine's own recorded period through the SHIPPING
-        // accumulator, one column per epoch, exactly as a solver driver does.
-        // Face 0 uses the recorded column as-is; face 1 is fed a deliberately
-        // CORRUPTED surface node together with the correct value as the
-        // `surface_override`, which is the path the CPU SIMD driver takes (the
-        // massless surface is re-evaluated, not read out of the column). If the
-        // override were dropped, face 1 would not match face 0.
+        // Fold the recorded period, one column per output time. Face 0 gets
+        // the column as recorded. Face 1 gets the column with node 0 set to
+        // -999 K and the correct surface value as surface_override, the path a
+        // driver takes when it re-solves the surface at output time.
+        // Criteria: every sample is counted, both faces give identical sums,
+        // maxima and minima at every probe, and neither z = 0 minimum is below
+        // 0 K, so the replacement reached node 0 and nothing else.
         Accumulator acc;
         acc.allocate(plan.size(), 2);
         std::vector<double> col(base.n_nodes), col_bad(base.n_nodes);
         for (int s = 0; s < base.S; ++s) {
             for (int j = 0; j < base.n_nodes; ++j) col[j] = base.T[j][s];
             col_bad = col;
-            col_bad[0] = -999.0;            // would be catastrophic if used
+            col_bad[0] = -999.0;            // must not reach the product
             acc.addColumn(plan, 0, col.data(), 1);
             const double surf_s = base.T[0][s];
             acc.addColumn(plan, 1, col_bad.data(), 1, &surf_s);
@@ -903,15 +846,12 @@ int main() {
               "correct surface override, gives bit-identical avg/max/min at every "
               "probe INCLUDING z=0 -- so the override reaches the surface node, and "
               "the deeper probes prove it reaches nothing else");
-        // Make the falsification explicit: without the override, face 1's z=0
-        // product WOULD be -999 K. Assert that the corrupted value is not what
-        // came out, so a future refactor that quietly drops the override is
-        // caught by a check that names the failure rather than by a bit compare.
+        // Without the replacement, face 1's z = 0 minimum would be -999 K
         check(acc.vmin[0 * 2 + 1] > 0.0 && acc.vmin[0 * 2 + 0] > 0.0,
               "W12b: and neither face's z=0 minimum is the -999 K sentinel, so the "
               "override was genuinely consulted rather than the corruption ignored");
 
-        // --- plumbing, exact: the product equals a direct reduction ---------
+        // --- The product equals a direct reduction of the interpolated series -
         for (std::size_t d = 0; d < plan.size(); ++d) {
             const Entry& e = plan.entries[d];
             double sum = 0.0, mx = -1e300, mn = 1e300;
@@ -923,13 +863,12 @@ int main() {
                 mx = std::max(mx, v);
                 mn = std::min(mn, v);
             }
-            // max and min are SELECTIONS -- no arithmetic -- so they must be
-            // bit-identical, and a wrong node index or a wrong weight shows up
-            // in the last bit. The SUM is a different matter: an S-term
-            // accumulation is reassociated by the vectorizer, so the two orders
-            // can differ by at most (S-1)*u*sum|x|. That bound is derived here,
-            // not chosen, and at S=768 it is ~1e-8 K on a ~1.5e5 K sum, i.e.
-            // ~1e-11 K on the average the product actually writes.
+            // Max and min select a value, so they must be equal bit for bit, and
+            // a wrong node or weight changes the last bit. Each S-term sum lies
+            // within (S-1) u sum|x| of the exact sum (u = eps/2), so two orders
+            // differ by at most (S-1) eps sum|x|. Criterion: |sum difference| <=
+            // S eps |sum|, which covers that for positive temperatures, about
+            // 2.6e-8 K on a sum of 1.5e5 K at S = 768.
             const double reassoc = static_cast<double>(base.S) *
                                    std::numeric_limits<double>::epsilon() *
                                    std::fabs(sum);
@@ -950,17 +889,14 @@ int main() {
                   "floating-point reassociation bound");
         }
 
-        // --- physics: score the product against the analytic reference ------
-        //
-        // The bound has two parts and no fitted constant:
-        //   discretization  the scheme's own predicted error at the bracketing
-        //                   nodes, from the discrete dispersion relation used
-        //                   throughout this file;
-        //   interpolation   sum_h A_h * bias_instantaneous_per_A[h], read out of
-        //                   THE PLAN -- i.e. the very numbers written into
-        //                   statistics/depth_map_z.json. Scoring against them is
-        //                   what makes that manifest a checked claim instead of
-        //                   an unverified annotation.
+        // --- The product against the analytic reference -----------------------
+        // The bound is the sum of two parts. Discretization: the largest
+        // predicted error A_n |exp(-sum lam_h h) - exp(-(1 + i) z/d_n)| over
+        // harmonics 1-8 and the two bracketing nodes. Interpolation: the sum over
+        // the first kBiasHarmonics harmonics of A_h times the plan's
+        // bias_inst_per_A, the coefficients written to statistics/depth_map_z.json.
+        // Criteria: the product's max and avg are each within the bound plus
+        // 1e-4 K of the analytic max and mean.
         std::vector<std::vector<cd>> pred_exp(kNHarm + 1);
         for (int n = 1; n <= kNHarm; ++n) pred_exp[n] = predictedExponent(base, n);
 
@@ -970,8 +906,7 @@ int main() {
             const Entry& e = plan.entries[d];
             const double zq = e.resolved_m;
 
-            // Analytic series at zq, rebuilt by superposition from the MEASURED
-            // surface harmonics (the same construction section 5 uses).
+            // Analytic series at zq, built as in section 5
             double ana_max = -1e300, ana_mean = 0.0;
             for (int sidx = 0; sidx < base.S; ++sidx) {
                 double v = base.mean_z[0];
@@ -987,7 +922,7 @@ int main() {
             }
             ana_mean /= base.S;
 
-            // Discretization at the bracketing nodes, summed over harmonics.
+            // Discretization: the largest over harmonics and bracketing nodes
             double disc = 0.0;
             for (int n = 1; n <= kNHarm; ++n) {
                 const double d_n = delta / std::sqrt(static_cast<double>(n));
@@ -998,7 +933,7 @@ int main() {
                     disc = std::max(disc, An * std::abs(sch - tru));
                 }
             }
-            // Interpolation, from the plan's own published coefficients.
+            // Interpolation, from the plan's coefficients
             double interp_bound = 0.0;
             for (int h = 1; h <= kBiasHarmonics; ++h) {
                 interp_bound += std::abs(base.H[h][0]) * e.bias_inst_per_A[h - 1];
@@ -1024,7 +959,11 @@ int main() {
                   std::to_string(std::fabs(prod_avg - ana_mean)) + " K)");
         }
 
-        // --- snap-to-node is a real behavior change, end to end -------------
+        // --- Snap to node -------------------------------------------------------
+        // The midpoint request with snap_to_node on. Criteria: the plan builds,
+        // the product max equals the max of the snapped node's series exactly,
+        // every bias coefficient of the snapped depth is below 1e-14, and the
+        // recorded residual (resolved minus requested depth) is nonzero.
         {
             Request rq2 = req;
             rq2.depths_m = { z_mid };
@@ -1041,8 +980,7 @@ int main() {
                 for (int j = 0; j < base.n_nodes; ++j) col[j] = base.T[j][sidx];
                 a2.addColumn(p2, 0, col.data(), 1);
             }
-            // It snapped to ONE of the bracketing nodes; whichever it was, the
-            // product must now be that node's own series, exactly.
+            // The node it snapped to, either of the two bracketing nodes
             const int jn = p2.entries[0].on_node && p2.entries[0].w == 0.0
                                ? p2.entries[0].j : p2.entries[0].j + 1;
             double mx = -1e300;
@@ -1052,9 +990,8 @@ int main() {
                   "W17: with snap-to-node ON the product is the SNAPPED node's own "
                   "series, bit-for-bit -- the interpolation is genuinely bypassed, "
                   "not merely re-weighted");
-            // "Zero" here means zero to round-off: the coefficients are
-            // differences of exponentials that cancel identically at w = 0 or
-            // w = 1, so the residue is ~1e-17, not a bit pattern.
+            // At w = 0 or 1 the coefficients are differences of equal
+            // exponentials, zero to round-off rather than exactly zero
             double snapped_budget = 0.0;
             for (int h = 0; h < kBiasHarmonics; ++h) {
                 snapped_budget = std::max(snapped_budget,

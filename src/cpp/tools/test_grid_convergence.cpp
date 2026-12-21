@@ -1,45 +1,28 @@
-// Grid-convergence gate for the depth discretization — the test that decides
-// whether a minimum layer thickness may exist at all.
-//
-// WHY THIS EXISTS. `Profile`'s constructor used to build layer thicknesses as
-// `dz[i] = max(1e-3, z[i+1] - z[i])`, flooring the CPU conduction stencil at
-// 1 mm while leaving the depth grid `z` — which the material model and every
-// GPU path index — untouched. The claim that this was safe is exactly a
-// convergence claim, and it is falsifiable: under grid refinement a correct
-// discretization must converge, and one whose stencil spacing is pinned at a
-// constant CANNOT, because refinement past the pin changes z (and so the
-// sampled properties) while the stencil keeps integrating the same thickness.
-//
-// So this program refines m (layers per skin depth) and measures whether the
-// diurnal solution converges. It runs BOTH arms from one binary:
-//   --floor=0     the shipping behavior, dz == the grid's own spacing
-//   --floor=1e-3  a faithful re-creation of the removed clamp (floor dz only,
-//                 leave z alone, rebuild d3z/g1/g2 from the floored dz —
-//                 exactly what the old constructor did)
-// so the comparison cannot be confounded by two different builds.
-//
-// It also reports the top-cell Fourier number Fo0 = kappa*dt/dz0^2, which is
-// the quantity the derivation says actually limits refinement (see the note in
-// Profile's constructor), and the surface-Newton cap counters, so a run that
-// converges by luck while the Newton is failing cannot pass quietly.
-//
-// GATES (exit 0 = PASS, printed as "[test_grid_convergence] PASS")
-//   1. UNFLOORED CONVERGES, AT FIRST ORDER. With dz == grid spacing and the
-//      substep count scaled as m^2 (constant Fo0, as the derivation requires),
-//      each m -> 2m refinement must shrink the change in diurnal Tmax by a
-//      factor near 2, and the last change must be < 0.05 K.
-//   2. FLOORED STALLS AT THE WRONG ANSWER. This is the falsifier, and note
-//      what it is NOT: it is not "the floored deltas stay large". A stalled
-//      sequence has SMALL successive differences precisely because it is
-//      stuck, so small deltas would wrongly read as convergence. The test is
-//      whether the floored arm approaches the same LIMIT — its finest value
-//      must differ from the unfloored arm's Richardson-extrapolated limit by
-//      more than `stall_K`, and its deltas must fail to contract.
-//   3. NEWTON STAYS HEALTHY. Neither arm may hit the surface-Newton iteration
-//      cap or the growth-side step limiter.
-//
-// Usage:
-//   test_grid_convergence [--quiet]
+/**
+ * @file test_grid_convergence.cpp
+ * @brief Convergence of the diurnal surface temperature under depth-grid refinement.
+ *
+ * A homogeneous asteroid column (TI = 100 J m^-2 K^-1 s^-1/2, 5 h rotation, 2.7 AU)
+ * is driven by equatorial insolation S (1 - A) max(0, cos h) for 40 rotations at
+ * m = 5, 10, 20, 40 and 80 layers per skin depth. The steps per rotation N scale as
+ * m^2, so that the top-cell Fourier number Fo0 = kappa dt/dz0^2 = pi m^2/N stays at
+ * 0.40. Two arms run from one binary: layer thicknesses equal to the grid spacing (as
+ * the engine builds them), and the same grid with every layer thickness raised to at
+ * least 1 mm while z is left unchanged (applyLegacyFloor).
+ *
+ * The program exits 0 and prints "[test_grid_convergence] PASS" if three criteria
+ * hold. 1: on the unfloored arm each change in the last-rotation Tmax is no larger
+ * than the one before, each ratio of successive changes lies in [1.7, 2.3] (first
+ * order), and the last change is below 0.05 K. 2: the floored arm's finest Tmax
+ * differs from the unfloored Richardson limit (order 1) by more than 0.30 K, and its
+ * changes do not contract. A stalled sequence has small successive changes, so the
+ * floored arm is compared with the unfloored limit rather than with itself.
+ * 3: seven stability probes, some far beyond Fo0 = 1, keep the surface temperature
+ * finite and positive. Oscillation after sunrise above Fo0 = 1 is printed, not
+ * failed. The surface-solver convergence summary is printed and is not a criterion.
+ *
+ * Usage: test_grid_convergence [--quiet]
+ */
 #include "../thermal/thermal_model.h"
 #include "../thermal/planetary_properties.h"
 
@@ -52,23 +35,23 @@
 
 namespace {
 
-// The shipped asteroid quickstart's column (examples/quickstart_asteroid_
-// diurnal.yaml, generic_body.surface). TI = sqrt(k*rho*cp) = 100 SI exactly,
-// constant in depth and temperature, so there is one number to reason about.
+/// The column of examples/quickstart_asteroid_diurnal.yaml (generic_body.surface):
+/// TI = sqrt(k rho cp) = 100 J m^-2 K^-1 s^-1/2, constant in depth and temperature.
 struct Column {
     double ks = 0.008333333, kd = 0.008333333;
     double rhos = 1500.0, rhod = 1500.0;
     double cp0 = 800.0;
     double H = 0.02;
-    double period_s = 18000.0;   // 5 h rotation
+    double period_s = 18000.0;   // rotation period [s], 5 h
     double emissivity = 0.95;
     double albedo = 0.05;
     double Qb = 0.018;
-    double S = 1361.0 / (2.7 * 2.7);  // solar constant at a = 2.7 AU
+    double S = 1361.0 / (2.7 * 2.7);  // solar flux at 2.7 AU [W m^-2]
 };
 
+/// A Planet with the column's properties and no incidence-angle albedo law.
 thermal::Planet makePlanet(const Column& c) {
-    thermal::Planet p("Moon");     // any name; every field below is overwritten
+    thermal::Planet p("Moon");     // the fields used are overwritten below
     p.ks = c.ks; p.kd = c.kd;
     p.rhos = c.rhos; p.rhod = c.rhod;
     p.cp0 = c.cp0; p.cpCoeff.clear();
@@ -83,10 +66,10 @@ thermal::Planet makePlanet(const Column& c) {
     return p;
 }
 
-// Re-create the REMOVED clamp exactly: floor dz, leave z alone, then rebuild
-// the grid coefficients from the floored dz — the old constructor's order of
-// operations. Rebuilding d3z/g1/g2 matters; skipping it would emulate a
-// different (and less harmful) bug than the one that shipped.
+/// Raise every layer thickness dz to at least floor_m [m] without changing z, then
+/// rebuild d3z, g1 and g2 from the new dz, as the Profile constructor builds them.
+/// The stencil then integrates thicknesses that differ from the grid that sets
+/// the material properties. floor_m <= 0 leaves the profile unchanged.
 void applyLegacyFloor(thermal::Profile& p, double floor_m) {
     if (!(floor_m > 0.0)) return;
     for (size_t i = 0; i < p.dz().size(); ++i) {
@@ -100,16 +83,17 @@ void applyLegacyFloor(thermal::Profile& p, double floor_m) {
     }
 }
 
+/// Last-rotation surface extrema [K], top-cell Fourier number and thickness [m].
 struct Result {
     double Tmax = 0.0, Tmin = 0.0;
     double Fo0 = 0.0, dz0 = 0.0;
     int    nlayers = 0;
 };
 
-// Drive one column through `n_rot` rotations of analytic diurnal insolation at
-// the equator and report the last rotation's surface extrema. Absorbed flux is
-// S*(1-A)*max(0, cos(hour angle)) — a hard sunrise/sunset corner, which is the
-// forcing that stresses a thin top cell hardest.
+/// Run one column (m layers per skin depth, b = 15, chi = 0) for n_rot rotations of
+/// equatorial insolation S (1 - A) max(0, cos h) and return the extrema of T[0] over
+/// the last rotation. The kink at sunrise and sunset is the forcing that stresses a
+/// thin top cell most.
 Result runColumn(const Column& col, int m, int steps_per_rot, int n_rot,
                  double floor_m) {
     thermal::Planet planet = makePlanet(col);
@@ -148,14 +132,8 @@ Result runColumn(const Column& col, int m, int steps_per_rot, int n_rot,
     return r;
 }
 
-// ---------------------------------------------------------------------------
-// Adversarial stability probe. Drives a column through the hard sunrise corner
-// and reports whether the surface series rings, and how badly. Deliberately
-// includes cases PAST the derived Fo0 <= 1 bound, because the useful question
-// is not "is there a regime where a thin cell misbehaves" (there is, and the
-// derivation predicts exactly where) but "does it stay bounded and does the
-// solver tell you". Reports NaN/negative temperatures, the post-sunrise
-// oscillation count, and the Newton cap counters.
+/// Result of a stability probe: whether T[0] stayed finite and positive, and how
+/// much it oscillated in the eighth of a rotation after the last sunrise.
 struct Probe {
     double Fo0 = 0.0, dz0 = 0.0;
     double Tmax = 0.0, Tmin = 0.0;
@@ -165,6 +143,8 @@ struct Probe {
     bool   positive = true;
 };
 
+/// Run a column as runColumn() does and record the Probe quantities. Cases with
+/// Fo0 > 1 are expected to oscillate after sunrise, and must stay bounded.
 Probe probeColumn(const Column& col, int m, int steps_per_rot, int n_rot,
                   double floor_m) {
     thermal::Planet planet = makePlanet(col);
@@ -185,8 +165,7 @@ Probe probeColumn(const Column& col, int m, int steps_per_rot, int n_rot,
     p.Tmax = -1e30; p.Tmin = 1e30;
 
     const long long total = static_cast<long long>(steps_per_rot) * n_rot;
-    // Watch the 1/8 rotation straight after sunrise on the LAST rotation --
-    // the sharpest forcing corner in the cycle.
+    // The eighth of a rotation after sunrise (phase 3 pi/2) in the last rotation
     const long long watch_lo = total - steps_per_rot + (3 * steps_per_rot) / 4;
     const long long watch_hi = watch_lo + steps_per_rot / 8;
 
@@ -218,24 +197,25 @@ Probe probeColumn(const Column& col, int m, int steps_per_rot, int n_rot,
     return p;
 }
 
+/// Label of an arm in the printed tables.
 const char* arm_name(double floor_m) {
     return (floor_m > 0.0) ? "FLOORED (legacy 1 mm dz clamp)"
                            : "UNFLOORED (dz == grid spacing)";
 }
 
+/// One refinement sequence: Tmax at each m [K] and the changes between them.
 struct Arm {
     std::vector<double> tmax;
     std::vector<double> deltas;
-    bool   contracting  = true;
-    bool   first_order  = true;   // every delta ratio near 2
+    bool   contracting  = true;   // no change larger than the one before
+    bool   first_order  = true;   // every ratio of successive changes in [1.7, 2.3]
     double last_delta   = 0.0;
-    double richardson   = 0.0;    // limit implied by the finest pair, p = 1
+    double richardson   = 0.0;    // limit from the finest pair, order 1 [K]
 };
 
-// One refinement sequence. Substeps scale as m^2 so that Fo0 = pi*m^2/N stays
-// constant across the sweep: without that, refinement changes the temporal
-// error at the same time as the spatial error and the sequence measures
-// neither cleanly.
+/// Run one refinement sequence. Steps per rotation N = ceil(pi m^2/fo_target) keep
+/// Fo0 = pi m^2/N constant, so that refinement does not change the time step error
+/// along with the spatial error.
 Arm runArm(const Column& col, double floor_m, const std::vector<int>& m_list,
            double fo_target, int n_rot, bool quiet) {
     std::printf("\n=== %s ===\n", arm_name(floor_m));
@@ -274,8 +254,8 @@ Arm runArm(const Column& col, double floor_m, const std::vector<int>& m_list,
 
     if (!a.deltas.empty()) {
         a.last_delta = a.deltas.back();
-        // Richardson with observed order p = 1 (halving dz halves the error):
-        // T_inf = T_fine + (T_fine - T_coarse)/(2^p - 1).
+        // Richardson extrapolation with order p = 1:
+        // T_inf = T_fine + (T_fine - T_coarse)/(2^p - 1)
         const size_t n = a.tmax.size();
         a.richardson = a.tmax[n-1] + (a.tmax[n-1] - a.tmax[n-2]);
     }
@@ -288,6 +268,7 @@ Arm runArm(const Column& col, double floor_m, const std::vector<int>& m_list,
 
 }  // namespace
 
+/// Runs both arms and the stability probes and applies the criteria in the file header.
 int main(int argc, char** argv) {
     bool quiet = false;
     for (int i = 1; i < argc; ++i) {
@@ -296,10 +277,10 @@ int main(int argc, char** argv) {
 
     const Column col;
     const std::vector<int> m_list = {5, 10, 20, 40, 80};
-    const double fo_target = 0.40;   // constant across the sweep, < 1
-    const int    n_rot     = 40;     // enough for the surface cycle to repeat
-    const double tol_K     = 0.05;   // convergence tolerance, unfloored arm
-    const double stall_K   = 0.30;   // min offset that counts as "wrong limit"
+    const double fo_target = 0.40;   // top-cell Fourier number held across the sweep
+    const int    n_rot     = 40;     // rotations, so that the surface cycle repeats
+    const double tol_K     = 0.05;   // largest last change of Tmax, unfloored arm [K]
+    const double stall_K   = 0.30;   // smallest offset of the floored limit [K]
 
     std::printf("Grid-convergence gate: shipped asteroid quickstart column\n");
     std::printf("  TI = %.1f SI, P = %.0f s, S = %.1f W/m^2, A = %.2f, eps = %.2f\n",
@@ -311,13 +292,11 @@ int main(int argc, char** argv) {
     const Arm unfloored = runArm(col, 0.0,  m_list, fo_target, n_rot, quiet);
     const Arm floored   = runArm(col, 1e-3, m_list, fo_target, n_rot, quiet);
 
-    // ---- Gate 1: the unfloored arm converges, at the expected order --------
+    // ---- Criterion 1: the unfloored arm converges at first order ----------
     const bool g1 = unfloored.contracting && unfloored.first_order &&
                     (unfloored.last_delta < tol_K);
 
-    // ---- Gate 2: the floored arm stalls at a DIFFERENT limit ---------------
-    // Compared against the unfloored arm's Richardson limit, not against its
-    // own successive differences: a stalled sequence's deltas go to zero.
+    // ---- Criterion 2: the floored arm stalls away from the unfloored limit -
     const double truth  = unfloored.richardson;
     const double stall  = std::fabs(floored.tmax.back() - truth);
     const bool   g2     = (stall > stall_K) && !floored.contracting;
@@ -336,18 +315,17 @@ int main(int argc, char** argv) {
     std::printf("  gate 2 (floored stalls >%.2f K off, non-contracting): %s\n",
                 stall_K, g2 ? "PASS" : "FAIL");
 
-    // ---- Stability probe --------------------------------------------------
-    // Thin top cells against a hard sunrise corner, including cases far past
-    // the derived Fo0 <= 1 bound and a 10-minute super-fast rotator. Nothing
-    // here may produce a non-finite or non-positive temperature; ringing above
-    // Fo0 = 1 is expected and is reported, not failed.
+    // ---- Criterion 3: stability probes --------------------------------------
+    // Thin top cells under the sunrise kink, 20 rotations each, including Fo0 of
+    // about 13 and 52 and a 10-minute rotator. Every case must keep T[0] finite
+    // and positive. Oscillation above Fo0 = 1 is printed only.
     std::printf("\n=== stability probe: thin cell vs. hard sunrise corner ===\n");
     std::printf("  %-26s %5s %7s %11s %8s %7s %11s %6s\n",
                 "case", "m", "N/rot", "dz0 [m]", "Fo0", "flips",
                 "max dT [K]", "finite");
     struct ProbeCase { const char* name; Column col; int m; int steps; };
-    Column fast = col;  fast.period_s = 600.0;                 // 10 min rotator
-    Column loti = col;  loti.ks = loti.kd = 0.00085333331;     // TI = 32 SI
+    Column fast = col;  fast.period_s = 600.0;                 // 10 min rotation
+    Column loti = col;  loti.ks = loti.kd = 0.00085333331;     // TI = 32 J m^-2 K^-1 s^-1/2
     const std::vector<ProbeCase> cases = {
         {"shipped m=10",             col,  10,   768},
         {"refined m=40, Fo<1",       col,  40,  12567},

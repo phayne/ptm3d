@@ -1,44 +1,28 @@
-// Convergence gate for the scalar 1-D surface boundary condition
-// `thermal::surfTemp` (src/cpp/thermal/thermal_model.cpp).
-//
-// WHAT IS UNDER TEST
-// ------------------
-// `surfTemp` solves the surface energy balance
-//
-//     f(T) = Qs + k0*(T1 - T)/dz0 - eps*sigma*T^4 = 0
-//
-// with a relaxed, step-limited Newton iteration (relaxation 0.8, step cap
-// 0.5*T0, max_iter 10, tolerance 1e-3 K). f is strictly decreasing in T, so
-// the root is unique; this program measures how far the iterate actually lands
-// from that root, against a float64 bisection solve of the SAME f.
-//
-// WHY IT EXISTS (the scalar twin of the GPU radiation-off frame collapse)
-// ---------------------------------------------------
-// The pre-fix seed was `T_eq = (Qs/(eps*sigma))^0.25` whenever `Qs > 0`, and
-// `T1` only when Qs was EXACTLY zero. As Qs -> 0+ the seed -> 0 K, while the
-// step limiter caps growth at 1.5x per iteration, so over 10 iterations the
-// iterate can travel at most 1.5^10 = 57.665x from the seed. Every face with
-// 0 < Qs < eps*sigma*(T_root/57.665)^4 therefore returned a spuriously COLD,
-// under-converged surface temperature -- exactly 1.5^10 * T_eq. That band is
-// reached by the 1-D Model path (Profile::update_T -> surfTemp), which feeds
-// runThermalModelForFace and runThermalModelDepthSeries, i.e. the
-// depth-profile science products. The CPU MESH path (applySurfaceBCBatch)
-// warm-starts from the previous surface T and is immune.
-//
-// The fix (identical to the GPU radiation-off fix in the GPU kernel) seeds at the UPPER end of
-// the root bracket, max(T_eq, T1).
-//
-// HOW THE "BEFORE" COLUMN IS PRODUCED
-// -----------------------------------
-// A single binary cannot call two versions of the shipping function, so this
-// program carries a local, clearly-labeled re-implementation of the Newton
-// loop with a selectable seed (`newton_emulated`). Its fidelity is not assumed:
-// every case also runs the REAL shipping `surfTemp`, and the run FAILS if the
-// emulation with the new seed disagrees with it by more than 1e-9 K. The
-// emulation was additionally validated against the actual pre-fix binary --
-// see the recorded numbers in the header of the gate section below.
-//
-// Exit status: 0 = PASS. CI/INSTALL greps "[test_surface_newton] PASS".
+/**
+ * @file test_surface_newton.cpp
+ * @brief Accuracy of the surface energy balance solve on the CPU scalar and SIMD batch paths.
+ *
+ * thermal::surfTemp and thermal::applySurfaceBCBatch both call solveSurfaceBC, which
+ * solves f(T) = Qs + k0 (T1 - T)/dz0 - eps sigma T^4 = 0 (Hayne et al., 2017, Eq. A7)
+ * by Newton iteration from the seed max(T_eq, T1), T_eq = (Qs/(eps sigma))^(1/4).
+ * f is strictly decreasing, so the root is unique. Every result is compared with a
+ * float64 bisection root of the same f.
+ *
+ * The program exits 1 at the first failed check and 0 if all pass. On the main grid
+ * of 24,200 cases (Qs, T1, k0, dz0, eps), surfTemp must lie within 2e-4 K of the root,
+ * on the whole grid and on the subset T1 <= 150 K. This is twice the default
+ * tol_K = 1e-4 K. newton_eqfix<double>, a copy of the solveSurfaceBC loop, must agree
+ * with surfTemp to 1e-9 K on every case. The earlier seed (T_eq whenever Qs > 0, in
+ * newton_emulated) must miss the root by at least 10 K somewhere on the grid, so that
+ * the grid still covers the failure that seed caused. On a second sweep of 252 cases
+ * (G = k0/dz0 from 1e-3 to 100 W m^-2 K^-1, Qs from 0 to 5444 W m^-2, T1 from 5 to
+ * 400 K), surfTemp must lie within 2e-4 K of the root. On ten flux transitions,
+ * surfTemp and applySurfaceBCBatch must agree to 1e-12 K, the batch result must lie
+ * within 2e-4 K of the root, and the earlier batch loop (simd_batch_prefix) must miss
+ * it by at least 10 K on at least one transition. With PTM_SOLVER_EQFIX set, |f|/|df|
+ * at the surface of three columns relaxed to steady state must also be at most 1e-4 K.
+ * The other tables are printed for inspection and do not affect the exit status.
+ */
 
 #include "../thermal/thermal_model.h"
 #include "../thermal/planetary_properties.h"
@@ -53,11 +37,21 @@
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// Reference root: bisection on the same f, in float64, to machine precision.
-// f is strictly decreasing, f(0) = Qs + k0*T1/dz0 > 0 and
-// f(max(T_eq,T1)) <= 0, so [0, max(T_eq,T1)] always brackets the root.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Root of the surface balance f(T) by float64 bisection [K].
+ *
+ * f is strictly decreasing, f(0) = Qs + k0 T1/dz0 > 0 and f(max(T_eq, T1)) <= 0, so
+ * [0, max(T_eq, T1)] brackets the root. The upper end is doubled while f > 0 as a
+ * safeguard. Bisection stops after 200 halvings or when the midpoint equals an end.
+ *
+ * @param Qs     Absorbed flux [W m^-2]
+ * @param k0     Conductivity of the top layer [W m^-1 K^-1]
+ * @param dz0    Thickness of the top layer [m]
+ * @param T1     Temperature of the first interior node [K]
+ * @param eps    Infrared emissivity
+ * @param sigma  Stefan-Boltzmann constant [W m^-2 K^-4]
+ * @return Root [K], or 0 if the bracket is empty.
+ */
 double reference_root(double Qs, double k0, double dz0, double T1,
                       double eps, double sigma)
 {
@@ -71,7 +65,7 @@ double reference_root(double Qs, double k0, double dz0, double T1,
         if (T_eq > hi) hi = T_eq;
     }
     if (hi <= 0.0) return 0.0;
-    // Widen defensively; f(hi) must be <= 0.
+    // Widen the bracket if f(hi) > 0
     int guard = 0;
     while (f(hi) > 0.0 && guard++ < 200) hi *= 2.0;
     for (int i = 0; i < 200; ++i) {
@@ -82,14 +76,23 @@ double reference_root(double Qs, double k0, double dz0, double T1,
     return 0.5 * (lo + hi);
 }
 
-// ---------------------------------------------------------------------------
-// Local re-implementation of the shipping Newton loop with a selectable seed.
-// `new_seed=false` reproduces the scalar surface-Newton under-convergence defect; `new_seed=true` reproduces
-// the fix. Verified against the real surfTemp on every case (see gate below).
-// Keep this textually in step with thermal_model.cpp::surfTemp.
-// ---------------------------------------------------------------------------
-// `max_iter` / `relaxation` default to the shipping values; overriding them is
-// used ONLY by the diagnostic that attributes the residual (see main).
+/**
+ * @brief The surface balance Newton loop that preceded solveSurfaceBC, with a choice of seed [K].
+ *
+ * Each step is relaxation f/df, limited to 0.5 T0 either way, and the loop stops after
+ * max_iter steps or when the step is at most 1e-3 K. With new_seed false the seed is
+ * T_eq whenever Qs > 0 and T1 at Qs = 0. As Qs -> 0 that seed tends to 0 K, and since
+ * the limiter allows growth by at most a factor 1.5 per step, ten steps reach at most
+ * 1.5^10 T_eq = 57.7 T_eq, short of any root above that. With new_seed true the seed is
+ * max(T_eq, T1). This loop gives the "pre-fix" column and the residual attribution
+ * table only. It does not model the solver in use.
+ *
+ * @param Qs, k0, dz0, T1, eps, sigma  As for reference_root()
+ * @param new_seed    Seed at max(T_eq, T1) rather than at T_eq
+ * @param max_iter    Largest number of steps
+ * @param relaxation  Factor applied to the Newton step
+ * @return Final iterate [K].
+ */
 double newton_emulated(double Qs, double k0, double dz0, double T1,
                        double eps, double sigma, bool new_seed,
                        int max_iter = 10, double relaxation = 0.8)
@@ -127,15 +130,25 @@ double newton_emulated(double Qs, double k0, double dz0, double T1,
     return Tnew;
 }
 
-// ---------------------------------------------------------------------------
-// PTM_SOLVER_EQFIX variant of the same loop, in a SELECTABLE precision, so the
-// float32 numbers the GPU twin will actually see can be measured on the host.
-// Keep textually in step with thermal_model.cpp::surfTemp's eqfix branch.
-//
-// `iters_out` receives the number of f-evaluations (the quantity the
-// acceptance table calls "iterations"); `capped_out` is set when the loop
-// exhausted max_iter without meeting the criterion.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Copy of the solveSurfaceBC loop in precision R (double or float) [K].
+ *
+ * Seed max(T_eq, T1). Each step is omega f/df, at most 0.5 T0 of cooling and 4 T0 of
+ * warming, for at most 10 steps. From the second evaluation of f on, the loop stops
+ * when |f| <= max(tol_K 4 eps sigma T^3, 2 |df| eps_mach T), with tol_K =
+ * surfaceBCTolK() and eps_mach the machine epsilon of R. With R = float it shows on
+ * the host what the float32 OpenCL solver computes. Keep in step with solveSurfaceBC
+ * in thermal/thermal_model.h.
+ *
+ * @param Qs_d, k0_d, dz0_d, T1_d, eps_d, sigma_d  As for reference_root(), converted to R
+ * @param iters_out       Evaluations of f: steps + 1 when the test is met, 10 at the cap
+ * @param capped_out      True if 10 steps ran without meeting the test
+ * @param ulp_floor       Include the round-off term 2 |df| eps_mach T in the test
+ * @param min_iter_guard  Skip the test on the first evaluation, as solveSurfaceBC does
+ * @param omega           Relaxation factor of the Newton step
+ * @param steps_out       Newton steps taken, the count solveSurfaceBC reports as iterations
+ * @return Final iterate, converted to double [K].
+ */
 template <typename R>
 double newton_eqfix(double Qs_d, double k0_d, double dz0_d, double T1_d,
                     double eps_d, double sigma_d,
@@ -155,9 +168,8 @@ double newton_eqfix(double Qs_d, double k0_d, double dz0_d, double T1_d,
     }
 
     const int kMaxIter = 10;
-    // Read the SHIPPING tolerance rather than a literal, so that sweeping
-    // PTM_SURFACE_BC_TOLK (the whole point of that knob) does not make the
-    // fidelity tripwire below fire against a solver that is behaving.
+    // The solver's own tolerance, so that an override through PTM_SURFACE_BC_TOLK
+    // applies to both and the 1e-9 K agreement check still holds
     const R   kTolK    = static_cast<R>(thermal::surfaceBCTolK());
     const R   kUlpC    = static_cast<R>(2.0);
     const R   eps_mach = std::numeric_limits<R>::epsilon();
@@ -187,13 +199,8 @@ double newton_eqfix(double Qs_d, double k0_d, double dz0_d, double T1_d,
         if (dTi < -growth_cap) dTi = -growth_cap;
         Tnew = T0 - dTi;
     }
-    // Correction 4: two different quantities, reported separately.
-    //   f-evaluations = iter + 1 when the loop broke on the test (the last
-    //                   evaluation confirms and takes NO step), or kMaxIter
-    //                   when it ran out.
-    //   steps taken   = iter (one per loop body that reached the update).
-    // The shipping loop's count is both at once, which is why a single
-    // "iterations" number cannot be compared between the two.
+    // When the test is met, the last evaluation of f takes no step, so
+    // evaluations exceed steps by one
     if (iters_out)  *iters_out  = (iter < kMaxIter) ? iter + 1 : kMaxIter;
     if (steps_out)  *steps_out  = iter;
     if (capped_out) *capped_out = (iter >= kMaxIter);
@@ -201,22 +208,22 @@ double newton_eqfix(double Qs_d, double k0_d, double dz0_d, double T1_d,
 }
 
 
-// ---------------------------------------------------------------------------
-// The CPU SIMD batch path's PRIVATE Newton, as it stood before
-// fix/surface-bc-unification (thermal_model.cpp::applySurfaceBCBatch at
-// ce4f617^). Reproduced here, and nowhere else, so the before/after numbers in
-// this program are measured rather than quoted. Five fixed iterations, no
-// convergence test, seed = the PREVIOUS surface temperature, no step limiter,
-// and a hard [ABSOLUTE_ZERO_K, 500 K] clamp INSIDE the loop.
-//
-// The 500 K is written as a literal on purpose: it is the historical
-// MAX_PHYSICAL_TEMP_K, which no longer exists in the engine (removed
-// 2026-08-26, thermal_model.h). This function must keep reproducing what the
-// old code DID, so it keeps the old bound; it must not track a constant that
-// has been deleted, or the "before" arm would silently stop being the before.
-// ---------------------------------------------------------------------------
+// Upper bound of the reproduced loop below [K]. The engine itself has no upper
+// temperature bound, so this is a literal rather than an engine constant.
 namespace { constexpr double kHistoricalMaxTempK = 500.0; }
 
+/**
+ * @brief The surface balance loop the CPU SIMD batch path used before solveSurfaceBC [K].
+ *
+ * Five Newton steps of 0.8 f/df from the previous surface temperature T0_prev, with no
+ * convergence test and no step limit, and T clamped to [ABSOLUTE_ZERO_K, 500 K] after
+ * each step. On a sharp flux transition the seed is far from the new root and five
+ * steps do not close the gap. It is the "PREFIX" column of the transition table.
+ *
+ * @param Qs, k0, dz0, T1, eps, sigma  As for reference_root()
+ * @param T0_prev  Surface temperature from the previous step, used as the seed [K]
+ * @return Temperature after five steps [K].
+ */
 double simd_batch_prefix(double Qs, double k0, double dz0, double T1,
                          double T0_prev, double eps, double sigma)
 {
@@ -232,98 +239,52 @@ double simd_batch_prefix(double Qs, double k0, double dz0, double T1,
     return T;
 }
 
+/// One grid case: inputs (Qs [W m^-2], k0 [W m^-1 K^-1], dz0 [m], T1 [K], eps) and
+/// the bisection root, surfTemp result and earlier-seed result [K].
 struct Case {
     double Qs, k0, dz0, T1, eps;
     double T_ref, T_ship, T_old;
 };
 
-// ---------------------------------------------------------------------------
-// GATES.
-//
-// kGateMaxResidual_K -- worst |T_shipping - T_bisection| over the WHOLE grid,
-//   including deliberately adversarial corners (T1 = 400 K under a 5 cm layer
-//   of k = 7.4e-4 W/m/K receiving 1e-14 W/m^2). Measured 2026-08-06 at the fix:
-//   0.092907 K. That residual is NOT a seed problem -- the attribution block
-//   printed by this program shows it collapsing to 3.7e-3 K at max_iter = 12,
-//   1.5e-4 K at max_iter = 20 and 1.0e-11 K at relaxation = 1.0, i.e. it is the
-//   pre-existing truncation of a 10-iteration, 0.8-relaxed loop that has to
-//   descend 4x from the seed. Neither max_iter nor the relaxation factor is
-//   touched by the scalar surface-Newton under-convergence fix. Set to 0.15 K: comfortably above the measured
-//   worst, far below the 399 K the pre-fix seed produced on the same case.
-//   (the physics review's bit-faithful float32 emulation of the GPU twin gave <= 0.022 K on
-//   a narrower grid, with the same max_iter=12 -> 8.7e-4 K signature.)
-//
-// kGatePhysicalResidual_K -- the same worst residual restricted to T1 <= 150 K,
-//   which is where every science-relevant case lives (PSR floors, night side,
-//   ice-depth profiles). Measured 0.000486 K, so this is gated at the Newton
-//   loop's OWN declared tolerance, 1e-3 K. This is the number that matters;
-//   the 0.15 K above is a ceiling on a corner nobody occupies.
-//
-// kGateMinDefectDemo_K -- the pre-fix seed MUST still visibly fail on this
-//   grid. If this ever stops holding, the grid no longer covers the defect and
-//   the "post-fix residual is small" result is vacuous.
-// ---------------------------------------------------------------------------
-// RE-GATED 2026-08-11 (fix/surface-bc-unification). The two thresholds above
-// described the PRE-unification loop: 10 iterations, omega = 0.8, exit on the
-// step. The shipping loop is now omega = 1.0 with the radiatively normalized
-// residual test, whose position error is bounded by tol_K/A <= tol_K = 1e-4 K
-// analytically. Both are therefore re-gated at 2e-4 K, twice the guaranteed
-// bound -- the same bar the physics review's 252-case derivation sweep passes at 1.790e-4 K
-// worst. The old 0.15 K corner (T1 = 400 K under 5 cm of k = 7.4e-4) is no
-// longer a corner: undamped Newton reaches it in 3 steps.
+// Pass criteria. The stopping test |f| <= tol_K 4 eps sigma T^3 bounds the last
+// Newton correction |f|/|df| by tol_K/A, with A = |df|/(4 eps sigma T^3) >= 1, so
+// by at most tol_K = 1e-4 K. The bound is reached on a warm, radiation-dominated
+// surface (A near 1). The error criteria below allow twice that, since the
+// correction estimates the distance to the root only to first order, and the
+// softest column of the 252-case sweep (G = 1e-3 W m^-2 K^-1) reaches the
+// iteration cap.
+
+// Worst |T_surfTemp - T_root| on the main grid, and on its subset T1 <= 150 K [K]
 constexpr double kGateMaxResidual_K      = 2e-4;
 constexpr double kGatePhysicalResidual_K = 2e-4;
+// The earlier seed must miss the root by at least this much somewhere on the main
+// grid, which shows that the grid covers the failure it caused [K]
 constexpr double kGateMinDefectDemo_K    = 10.0;
+// Largest allowed |newton_eqfix<double> - surfTemp| on any case [K]
 constexpr double kEmulationTol_K         = 1e-9;
 
-// Correction 1a (2026-08-11, NEEDS SIGN-OFF). The proposed replacement
-// threshold, 1e-10 K, was set from ONE measured column (grid A cold,
-// 2.684e-14 K) rather than from what the criterion guarantees, and it MISSES
-// on two of the three scored columns: grid B (ks x 8) 2.807e-07 K and the warm
-// Qs = 400 column 4.444e-06 K.
-//
-// The miss is analytic, not a defect. The exit test is |f| <= tol_K*h_rad with
-// h_rad = 4*eps*sigma*T0^3, so the position error obeys
-//     |f|/|df| <= tol_K * h_rad/|df| = tol_K / A,      A = |df|/h_rad >= 1.
-// The GUARANTEED, grid-independent bound is therefore tol_K = 1e-4 K, attained
-// as A -> 1 (a warm, radiation-dominated surface). The measured values track
-// 1/A exactly: A ~ 76 on grid A cold, ~8x that on grid B, ~1 warm. The
-// 2.684e-14 K was quadratic convergence overshooting the bar, not the bar.
-//
-// Gated here at the guaranteed bound. It is still a real and decisive
-// separation, and it is the grid-independent property the change exists to
-// deliver: gate ON gives 2.7e-14 / 2.8e-07 / 4.4e-06 K, all <= 1e-4; gate OFF
-// gives 1.289e-04 / 2.423e-04 / 2.435e-04 K, all >= 1e-4.
-//
-// Correction 1 (2026-08-11). The withdrawn predicate was
-// |T_inf[0] - (Qb/(eps*sigma))^0.25| < 1e-4 K. It bundled the interior-stencil
-// error, which this fix does not touch and which is grid-dependent
-// (-7.2e-05 K on the replica grid, -9.9e-04 K here), so it measured the wrong
-// thing; sweeping the Newton tolerance 1e-4 -> 1e-12 left it unchanged to 7
-// significant figures. The Newton-only quantity is |f|/|df| at the converged
-// column: gate-OFF 1.289e-04 K, gate-ON 2.684e-14 K. Gated at 1e-10 K, four
-// orders above the measured value and six below the pre-fix one.
-constexpr double kGateNewtonResidual_K   = 1e-4;   // = tol_K, the guaranteed bound
+// Under PTM_SOLVER_EQFIX, largest |f|/|df| at the surface of a relaxed column [K].
+// It equals the tol_K bound, which a warm column (A near 1) can approach.
+constexpr double kGateNewtonResidual_K   = 1e-4;
 
-// G2: the derived 252-case sweep. The criterion's analytic position bound is
-// tol_K/A <= tol_K = 1e-4 K; the physics review's numpy reproduction measured 1.790e-4 K
-// worst, the excess coming from the single unphysically soft G = 1e-3 column
-// that reaches the iteration cap. Gated at 2e-4 K = 2*tol_K.
+// Worst |T - T_root| on the 252-case sweep and on the batch transitions [K]
 constexpr double kGateDerivationSweep_K  = 2e-4;
 
-// G1: the CPU scalar and CPU SIMD batch paths call the SAME function on the
-// same inputs, so they must agree to the last bit. Gated at one ulp of a 500 K
-// temperature rather than 0 only because the two call sites read k0/dz0/T1
-// from different containers; any real algorithmic difference is orders larger.
+// Largest |surfTemp - applySurfaceBCBatch| on the transitions [K]. Both call
+// solveSurfaceBC on the same inputs, so any real difference is orders larger.
 constexpr double kGatePathAgreement_K    = 1e-12;
 
-// G3: the pre-unification batch loop MUST still visibly fail on the transition
-// set, or the "it collapses to tolerance" result is vacuous.
+// The earlier batch loop must miss the root by at least this much on at least
+// one transition [K]
 constexpr double kGateMinBatchDefectDemo_K = 10.0;
-constexpr double kSaganSpecNewtonResidual_K = 1e-10;  // reported, MISSES -- see above
+// Smaller threshold for |f|/|df| on the relaxed columns [K]. Printed for
+// comparison only. Columns with A near 1 cannot meet it.
+constexpr double kSaganSpecNewtonResidual_K = 1e-10;
 
 }  // namespace
 
+/// Runs the sweeps and tables, then applies the pass criteria in the file header.
+/// --verbose also lists up to 20 cases where the earlier seed misses by more than 1 K.
 int main(int argc, char** argv)
 {
     bool verbose = false;
@@ -339,18 +300,17 @@ int main(int argc, char** argv)
     using thermal::Profile;
     using thermal::Config;
 
-    // A real Profile so the SHIPPING surfTemp is what gets measured. Its grid
-    // arrays are overwritten per case; only k[0], dz[0], T[1], emissivity and
-    // config->sigma are read by surfTemp.
+    // A real Profile, so that the library's surfTemp is the function tested.
+    // Each case overwrites its arrays. surfTemp reads only k[0], dz[0], T[1],
+    // emissivity and config->sigma.
     Planet planet("Moon");
     Config config;
     config.sigma = ptm::kStefanBoltzmann;
     Profile prof(planet, 0.0, config, /*verbose=*/false);
 
     // --- Parameter space -----------------------------------------------------
-    // Fluxes: the tiny-but-positive band that arms the defect (1e-15 .. 1),
-    // plus Qs == 0 exactly (seed unchanged by the fix -> pre-existing case),
-    // plus sunlit magnitudes for do-no-harm coverage.
+    // Fluxes [W m^-2]: Qs = 0, small positive values 1e-15 to 5 where the
+    // earlier seed fails, and sunlit values up to 1361. 55 values.
     std::vector<double> Qs_list;
     Qs_list.push_back(0.0);
     for (int e = -15; e <= 0; ++e) {
@@ -358,16 +318,16 @@ int main(int argc, char** argv)
     }
     for (double q : {3.0, 10.0, 50.0, 200.0, 600.0, 1361.0}) Qs_list.push_back(q);
 
-    // Subsurface temperature spanning PSR floors to hot sunlit columns.
+    // First interior node [K], from cold-trap floors to hot sunlit columns
     const std::vector<double> T1_list =
         {20.0, 30.0, 50.0, 70.0, 100.0, 150.0, 200.0, 250.0, 300.0, 350.0, 400.0};
 
-    // (k0, dz0) pairs: lunar regolith surface layer through solid water ice.
-    // k0 in W/m/K, dz0 in m.
+    // Top-layer conductivity [W m^-1 K^-1], lunar regolith to solid ice, and
+    // thickness [m], every combination
     const std::vector<double> k0_list  = {7.4e-4, 3.4e-3, 1.0e-2, 5.0e-1, 2.5};
     const std::vector<double> dz0_list = {1.0e-4, 1.0e-3, 1.0e-2, 5.0e-2};
 
-    // Lunar regolith and Europa ice emissivities.
+    // Emissivities of the built-in Moon and Europa
     const std::vector<double> eps_list = {0.95, 0.90};
 
     const bool eqfix_on = thermal::solverEqFixEnabled();
@@ -375,12 +335,11 @@ int main(int argc, char** argv)
     Case  worst_ship_case{}, worst_old_case{};
     long  n_cases = 0, n_old_bad_1K = 0, n_old_bad_001K = 0, n_ship_bad_001K = 0;
 
-    // Per-band bookkeeping: "tiny" = 0 < Qs <= 1 W/m^2, the armed band.
+    // Worst errors for 0 < Qs <= 1 W m^-2
     double worst_ship_tiny = -1.0, worst_old_tiny = -1.0;
-    // "Physical" subset: T1 <= 150 K. A subsurface node at 400 K under an
-    // essentially unilluminated surface is an adversarial construction, not a
-    // state any real column reaches; the science-relevant cases (PSR floors,
-    // night side, ice-depth profiles) all sit here.
+    // Worst error for T1 <= 150 K, which covers cold traps, the night side and
+    // ice-depth profiles. A 400 K interior under an unlit surface is a stress
+    // case rather than a state a real column reaches.
     double worst_ship_phys = -1.0;
     Case worst_ship_phys_case{};
 
@@ -392,7 +351,6 @@ int main(int argc, char** argv)
             for (double dz0 : dz0_list) {
                 for (double T1 : T1_list) {
                     for (double Qs : Qs_list) {
-                        // Load the case into the real Profile.
                         prof.k()[0]  = k0;
                         prof.dz()[0] = dz0;
                         prof.T()[1]  = T1;
@@ -405,13 +363,9 @@ int main(int argc, char** argv)
                                                             config.sigma);
                         const double T_old = newton_emulated(Qs, k0, dz0, T1, eps,
                                                              config.sigma, /*new_seed=*/false);
-                        // The unified criterion is UNCONDITIONAL as of
-                        // fix/surface-bc-unification, so the emulation that the
-                        // tripwire below compares against is always the
-                        // eqfix/solveSurfaceBC loop. newton_emulated() is kept
-                        // only to reproduce the PRE-fix behavior for the
-                        // 'pre-fix' column and the defect-still-demonstrated
-                        // gate; it is no longer a model of shipping code.
+                        // newton_eqfix mirrors solveSurfaceBC and is checked
+                        // against surfTemp. newton_emulated with the earlier
+                        // seed gives the "pre-fix" column.
                         const double T_new =
                             newton_eqfix<double>(Qs, k0, dz0, T1, eps, config.sigma);
 
@@ -487,13 +441,11 @@ int main(int argc, char** argv)
                 worst_ship_phys_case.T_ref, worst_ship_phys_case.T_ship,
                 worst_ship_phys_case.T_old);
 
-    // ---- Residual attribution ----------------------------------------------
-    // The post-fix residual is NOT a seed problem: it is the loop running out
-    // of iterations. Demonstrate that on the worst case by relaxing ONLY
-    // max_iter / the relaxation factor (neither is changed in the shipping
-    // code -- this is a measurement, not a proposal). If the residual collapses
-    // when the iterate is allowed to finish, the seed has done its job and what
-    // remains is the pre-existing (relaxation 0.8, max_iter 10) truncation.
+    // ---- Residual attribution (printed only) --------------------------------
+    // The earlier loop (newton_emulated) with the upper-bracket seed, on the
+    // worst surfTemp case, with more iterations or without relaxation. An error
+    // that shrinks as the loop is allowed to finish comes from truncating a
+    // relaxed iteration, not from the seed.
     {
         const Case& c = worst_ship_case;
         std::printf("  residual attribution on the worst case "
@@ -514,22 +466,23 @@ int main(int argc, char** argv)
         std::printf("\n");
     }
 
-    // ---- The falsifier column ----------------------------------------------
-    // The headline acceptance number is a property of a whole relaxed COLUMN,
-    // not of one surfTemp call: with Qs = 0 and Qb = 0.018 W/m^2 the exact
-    // steady surface temperature is (Qb/(eps*sigma))^0.25, so
-    // T_inf[0] - (Qb/(eps*sigma))^0.25 isolates the solver's own bias with no
-    // reference model in the loop.
-    //
-    // It also demonstrates WHY the T_geo floor and the Newton fix share one
-    // gate: the floor pins layer 0 at exactly that analytic value, so with the
-    // floor on the measured bias is identically zero whatever the Newton does.
-    // Run this with and without PTM_SOLVER_EQFIX to see both halves.
+    // ---- Relaxed columns ----------------------------------------------------
+    // Three lunar columns with Qb = 0.018 W m^-2 are stepped at dt = 3600 s
+    // until T[0] changes by less than 1e-13 K over 512 steps (at most 4e6
+    // steps). For each, |f|/|df| at the surface node is the error of the
+    // surface solve alone. The stopping test holds it below the larger of
+    // tol_K/A and the round-off floor 2 eps_mach T0, so its value depends on
+    // the grid and only the ceiling tol_K does not. At Qs = 0 the steady surface
+    // temperature is (Qb/(eps sigma))^(1/4), and the offset of T[0] from it is
+    // the error of the interior discretization, printed only. Without
+    // PTM_SOLVER_EQFIX the geothermal floor raises T[0] to that value whenever
+    // the solve lands below it, so |f|/|df| is a criterion only under
+    // PTM_SOLVER_EQFIX.
     double newton_worst = -1.0;
     {
         const double Qb  = 0.018;
         const double eps = 0.95;
-        const double sig = thermal::SIGMA_SB;   // the engine's own constant
+        const double sig = thermal::SIGMA_SB;
         const double T_exact = std::sqrt(std::sqrt(Qb / (eps * sig)));
 
         std::printf("=== Relaxed-column acceptance (eqfix gate %s) ===\n",
@@ -553,12 +506,12 @@ int main(int argc, char** argv)
                     "column", "Qs", "steps", "|f|/|df| [K]", "offset [K]");
 
         struct Col { const char* name; double ks; double Qs; };
-        // Two grids (ks sets the skin depth, hence the whole z-grid) and, on
-        // the default grid, a sunlit column so the gate is not scored only on
-        // the cold radiative-balance corner.
+        // Two grids (the conductivity sets the skin depth and so the whole depth
+        // grid), and a sunlit column on the default grid, so the criterion is
+        // not scored only on cold columns. The ks member is not read.
         const Col cols[] = {
             {"grid A (default Moon ks)", -1.0,   0.0},
-            {"grid B (ks x 8)",           -1.0,  0.0},   // ks patched below
+            {"grid B (ks x 8)",           -1.0,  0.0},   // ks and kd times 8, set below
             {"grid A, warm (Qs=400)",     -1.0, 400.0},
         };
         for (int ci = 0; ci < 3; ++ci) {
@@ -592,8 +545,7 @@ int main(int argc, char** argv)
             const double newton_err = std::abs(fs / dfs);
             newton_worst = std::max(newton_worst, newton_err);
             if (Qs_col > 0.0) {
-                // (Qb/(eps*sigma))^0.25 is the zero-insolation steady surface;
-                // it is not the reference for a sunlit column, so no offset.
+                // (Qb/(eps sigma))^(1/4) holds only for Qs = 0, so no offset
                 std::printf("    %-26s %8.1f %10ld  %13.3e  %12s\n",
                             cols[ci].name, Qs_col, steps, newton_err, "n/a");
             } else {
@@ -605,18 +557,14 @@ int main(int argc, char** argv)
         std::printf("\n");
     }
 
-    // ---- Is there an arrest to fix on THIS path? ----------------------------
-    // The R1 deviation form exists to stop the interior increment from being
-    // rounded away when it is added to a ~30 K absolute temperature. That is a
-    // QUANTIZATION effect: it needs |dT_per_substep| to fall below ulp(T). The
-    // replica measured it in float32, where ulp(30 K) = 1.9e-06 K, and its own
-    // float64 arm is the CONTROL against which "arrested" is defined.
-    //
-    // Profile::update_T stores T as aligned_vector<double>. This block measures
-    // the margin directly rather than assuming it: the minimum, over a long
-    // relaxation, of |dT| / ulp(T) for nodes that are still moving. If that
-    // ratio never approaches 1, quantization never binds here and the
-    // deviation form has nothing to fix on this path.
+    // ---- Rounding margin of the float64 column (printed only) ---------------
+    // A column near equilibrium stalls if its per-step change falls below the
+    // spacing of representable temperatures, ulp(T), which in float32 is
+    // 1.9e-6 K at 30 K. Profile stores T in float64. A 30 K column with Qs = 0
+    // is stepped 200,000 times at dt = 3600 s, and the smallest |dT|/ulp(T) of
+    // the node updates that moved is printed for float64 and float32, with the
+    // count of updates that would fall below ulp32(T). A ratio far above 1
+    // means rounding does not stall the column.
     {
         const double Qb = 0.018, eps = 0.95, sig = thermal::SIGMA_SB;
         Planet moon("Moon");
@@ -658,10 +606,11 @@ int main(int argc, char** argv)
                     "  float32 column is what the same state would suffer on the GPU.\n\n");
     }
 
-    // ---- PTM_SOLVER_EQFIX acceptance table ----------------------------------
-    // Report-only: this block does not gate. It measures, over the SAME grid,
-    // what the eqfix Newton does relative to the float64 bisection root, in
-    // float64 and in the float32 the GPU twin runs.
+    // ---- Precision table (printed only) -------------------------------------
+    // On the main grid, the error of newton_eqfix against the bisection root in
+    // float64 and in float32 (the precision of the OpenCL solver), the Newton
+    // work against the earlier loop, and how often float32 reaches the
+    // iteration cap with and without the round-off term in the stopping test.
     {
         std::printf("=== PTM_SOLVER_EQFIX surface-Newton acceptance (report-only) ===\n");
 
@@ -669,8 +618,9 @@ int main(int argc, char** argv)
         std::vector<int> it_cold, it_warm, it_ship_cold, it_ship_warm;
         std::vector<int> st_cold, st_warm;
         long n_cap32 = 0, n_cap32_noulp = 0, n_div = 0, n_grid = 0;
-        // Cap fraction versus surface-temperature band, float32, WITHOUT the
-        // ulp floor -- the population the T_geo-floor removal creates.
+        // Bands of root temperature [K] for the float32 cap fraction: cap counts
+        // solves without the round-off term, cap_floor with it. Surfaces below
+        // T_geo (24.0 K on the Moon) occur only when the geothermal floor is removed.
         struct Band { double lo, hi; long n, cap, cap_floor; };
         Band bands[] = {{1,3,0,0,0}, {3,6,0,0,0}, {6,10,0,0,0}, {10,14,0,0,0},
                         {14,18,0,0,0}, {18,22,0,0,0}, {22,30,0,0,0}, {30,1e9,0,0,0}};
@@ -693,7 +643,8 @@ int main(int argc, char** argv)
                                 Qs, k0, dz0, T1, eps, config.sigma, &i32n, &c32n,
                                 /*ulp_floor=*/false);
 
-                            // Shipping loop's iteration count, same grid.
+                            // Step count of the earlier loop (relaxation 0.8,
+                            // stop when the step is at most 1e-3 K), same seed
                             int i_ship = 0;
                             {
                                 double Tn = T1;
@@ -756,9 +707,8 @@ int main(int argc, char** argv)
                     med(err64), mx(err64));
         std::printf("  |T_eqfix - root|  float32 : median %.4e K   max %.4e K\n",
                     med(err32), mx(err32));
-        // Correction 4: STEPS and F-EVALS are different quantities. The eqfix
-        // loop's final evaluation confirms convergence and takes no step; the
-        // shipping loop steps on every evaluation, so its single count is both.
+        // The last evaluation of f in newton_eqfix takes no step. The earlier
+        // loop steps on every evaluation, so its one count is both.
         std::printf("  median Newton work, cold root<=60 K: eqfix %.1f steps / %.1f f-evals"
                     "   shipping %.1f both\n",
                     medi(st_cold), medi(it_cold), medi(it_ship_cold));
@@ -777,9 +727,8 @@ int main(int argc, char** argv)
                         static_cast<double>(b.cap) / static_cast<double>(b.n),
                         static_cast<double>(b.cap_floor) / static_cast<double>(b.n));
         }
-        // The amplification law A = |df| / (4 eps sigma T0^3) at the lunar
-        // geothermal floor, quoted in the design note. Printed so the value in
-        // the ledger can never drift from the code's own constants.
+        // Radiative stiffness 4 eps sigma T^3 [W m^-2 K^-1] at the lunar
+        // geothermal floor T_geo (Qb = 0.018 W m^-2, eps = 0.95)
         {
             const double Qb = 0.018, e = 0.95, s = ptm::kStefanBoltzmann;
             const double T_geo = std::sqrt(std::sqrt(Qb / (e * s)));
@@ -802,14 +751,12 @@ int main(int argc, char** argv)
 
 
     // =======================================================================
-    // G2 -- the DERIVED 252-case sweep, run against the SHIPPED surfTemp.
-    //
-    // This is the physics review's tol_K derivation grid reproduced against the real code
-    // rather than in numpy: G = k0/dz0 over five decades (1e-3 .. 100
-    // W/m^2/K, i.e. m*Gamma*sqrt(pi/P) from an unphysically soft column to a
-    // fast high-inertia asteroid), Qs over four (0 .. 5444 W/m^2), T1 from
-    // 5 to 400 K. 6 x 7 x 6 = 252 cases. Pass = worst |T - root| <= 2e-4 K,
-    // twice the analytic bound tol_K/A <= tol_K.
+    // Sweep of 252 cases on surfTemp: 6 values of G = k0/dz0 from 1e-3 to
+    // 100 W m^-2 K^-1, 7 of Qs from 0 to 5444 W m^-2 and 6 of T1 from 5 to
+    // 400 K. For a top layer zs/m thick, G = m Gamma sqrt(pi/P) with Gamma the
+    // thermal inertia, so the range runs from an unphysically soft column to a
+    // high-inertia, fast-rotating body. Criterion: worst |T - root| <= 2e-4 K.
+    // The count of cases above 1e-4 K is printed only.
     // =======================================================================
     double g2_worst = -1.0;
     int    g2_worst_it = 0;
@@ -857,23 +804,21 @@ int main(int argc, char** argv)
     }
 
     // =======================================================================
-    // G1a / G3 -- CPU scalar vs CPU SIMD BATCH on the same case, and the
-    // transition cases that the batch path used to fail by tens of kelvin.
-    //
-    // Both arms are the REAL shipped functions: thermal::surfTemp on a real
-    // Profile, and thermal::applySurfaceBCBatch on a real ThermalBatchSoA.
-    // The reference is the bisection root of the same f.
+    // Flux transitions on the CPU scalar and SIMD batch paths: the library's
+    // surfTemp on a Profile and applySurfaceBCBatch on a ThermalBatchSoA, each
+    // compared with the bisection root of the same f. Criteria: the two agree
+    // to 1e-12 K, the batch result lies within 2e-4 K of the root, and the
+    // earlier batch loop misses the root by at least 10 K on some transition.
     // =======================================================================
-    double g1_worst_pair = -1.0;    // |scalar - batch|
-    double g3_worst_new  = -1.0;    // |batch - root|, new code
-    double g3_worst_old  = -1.0;    // |batch - root|, pre-unification loop
+    double g1_worst_pair = -1.0;    // |scalar - batch| [K]
+    double g3_worst_new  = -1.0;    // |batch - root| [K]
+    double g3_worst_old  = -1.0;    // |earlier batch loop - root| [K]
     {
         struct Trans { const char* name; double Qprev, Qnew, T1; };
-        // Q_prev is what set T0_prev; the batch path used to seed from it.
-        // The first six reproduce the physics review's M6 table (moon3d grid, T1 = 24 K for
-        // the sunrise rows -- a cold column taking a sudden flux, which is what
-        // a terminator crossing at the polar-site 1440-step cadence looks like when
-        // n_sub = 1 puts the whole crossing in one substep).
+        // Qprev sets the previous surface temperature T0_prev, the seed of the
+        // earlier batch loop [W m^-2]. The sunrise rows are a cold column
+        // (T1 = 24 K) receiving its full flux in one step, as when a terminator
+        // crossing falls within a single substep.
         const Trans cases_t[] = {
             {"sunrise 0 -> 30 W/m^2",       0.0,   30.0,  24.0},
             {"sunrise 0 -> 127 W/m^2",      0.0,  127.0,  24.0},
@@ -887,7 +832,7 @@ int main(int argc, char** argv)
             {"steady lunar noon",        1197.0, 1197.0, 380.0},
         };
         const double eps_t = 0.95;
-        const double k0_t = 7.4e-4, dz0_t = 3.307907e-3;   // the moon3d grid
+        const double k0_t = 7.4e-4, dz0_t = 3.307907e-3;   // lunar surface layer [W m^-1 K^-1], [m]
         std::printf("=== G1a/G3: CPU scalar vs CPU SIMD batch, and the transition "
                     "cases ===\n");
         std::printf("    %-28s %10s %12s %12s %12s\n", "case", "root [K]",
@@ -895,7 +840,7 @@ int main(int argc, char** argv)
         for (const Trans& tc : cases_t) {
             const double root = reference_root(tc.Qnew, k0_t, dz0_t, tc.T1, eps_t,
                                                config.sigma);
-            // T0_prev: the surface the previous flux would have produced.
+            // Surface in balance with the previous flux
             const double T0_prev = reference_root(tc.Qprev, k0_t, dz0_t, tc.T1,
                                                   eps_t, config.sigma);
 
@@ -907,7 +852,7 @@ int main(int argc, char** argv)
             thermal::surfTemp(prof, tc.Qnew);
             const double T_scalar = prof.T()[0];
 
-            static thermal::ThermalBatchSoA batch;   // 8-face SoA, one real face
+            static thermal::ThermalBatchSoA batch;   // 8 lanes, face 0 solved (n_faces = 1)
             batch.n_layers = 3;
             batch.n_faces  = 1;
             batch.sigma_sb = config.sigma;
@@ -943,7 +888,8 @@ int main(int argc, char** argv)
     }
 
     // =======================================================================
-    // G4 -- iteration counts, before and after, on the same cases.
+    // Newton steps and residual |f|/(4 eps sigma T^3) [K] of the earlier loop
+    // and of solveSurfaceBC on four cases (printed only)
     // =======================================================================
     {
         struct WC { const char* name; double Qs, k0, dz0, T1; };
@@ -958,7 +904,8 @@ int main(int argc, char** argv)
                     "old steps", "new steps", "old |f|/h [K]", "new |f|/h [K]");
         for (const WC& w : wcs) {
             const double eps_w = 0.95, sig = config.sigma;
-            // old: omega = 0.8, exit on |dT| <= 1e-3, same seed
+            // Earlier loop: relaxation 0.8, stop when the step is at most 1e-3 K,
+            // seed max(T_eq, T1)
             double T = w.T1;
             if (w.Qs > 0.0) {
                 const double Te = std::sqrt(std::sqrt(w.Qs / (eps_w * sig)));
@@ -1020,17 +967,10 @@ int main(int argc, char** argv)
                     worst_ship_phys, kGatePhysicalResidual_K);
         return 1;
     }
-    // The GATED quantity is the Newton's own converged position error, not the
-    // column offset.
-    //
-    // Still scored only under PTM_SOLVER_EQFIX, and NOT because the criterion
-    // is gated any more (it is unconditional as of fix/surface-bc-unification)
-    // -- because the T_geo FLOOR is. With the floor on, update_T() overwrites
-    // layer 0 with the analytic (Qb/(eps*sigma))^0.25 after the Newton runs, so
-    // |f|/|df| measured on the relaxed column is the FLOOR's residual and is
-    // blind to the Newton entirely (measured: bit-identical 1.418e-04 K before
-    // and after the criterion changed). Gating it with the floor on would score
-    // a quantity this change does not touch.
+    // |f|/|df| on the relaxed columns is scored only under PTM_SOLVER_EQFIX.
+    // With the geothermal floor in place, update_T() raises the surface node to
+    // T_geo after the solve wherever it lies below, so |f|/|df| on a cold column
+    // then measures the floor rather than the Newton solve.
     if (thermal::solverEqFixEnabled()) {
         if (!(newton_worst <= kGateNewtonResidual_K)) {
             std::printf("[test_surface_newton] FAIL: with PTM_SOLVER_EQFIX on, the "
