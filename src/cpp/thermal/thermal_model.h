@@ -570,10 +570,12 @@ std::vector<double> generateAdaptiveGrid(const Planet& planet, const Config& con
  * @brief Fourier number of the top layer, Fo0 = kappa_0 dt / dz_0^2.
  *
  * Crank-Nicolson is stable for any Fo0, but the amplification factor of the
- * shortest mode, about (1 - Fo0)/(1 + Fo0), is negative for Fo0 > 1, so a
- * sharp change in forcing then decays with oscillation. On the adaptive grid,
- * dz_0 = delta/m (m >= 4 there), with delta computed from kappa_ref, the
- * diffusivity for the contact conductivity and cp at 200 K. So
+ * shortest mode, (1 - 2 Fo0)/(1 + 2 Fo0) on a uniform grid, is negative for
+ * Fo0 > 1/2, so a sharp change in forcing then decays with oscillation. On the
+ * stretched default lunar grids it turns negative near Fo0 = 0.6. The default
+ * warning threshold fo_warn = 1 is therefore above the onset of ringing. On
+ * the adaptive grid, dz_0 = delta/m (m >= 4 there), with delta computed from
+ * kappa_ref, the diffusivity for the contact conductivity and cp at 200 K. So
  * Fo0 = (kappa_0/kappa_ref) pi m^2 / (steps per solar day). The ratio
  * kappa_0/kappa_ref depends on the surface temperature, not on m or the
  * body's skin depth. On the Moon it is at least 1.5 (near 200 K), about 2
