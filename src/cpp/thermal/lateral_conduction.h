@@ -7,10 +7,14 @@
  * Neighbors i and j exchange heat through the conductance
  * G_ij = l_ij h_k / (d_i/k_i + d_j/k_j), a two-point flux in series through the
  * midpoint of the shared edge of length l_ij, with d_i the distance from the
- * centroid of face i to that midpoint. With L the graph Laplacian of G, a step
- * of length dt solves (C + dt L) x = C T_old (backward Euler) or the two stages
- * of TR-BDF2 by Jacobi-preconditioned conjugate gradients. The temperature is
- * then advanced in flux form, Q_i = -dt sum_j G_ij (x_i - x_j) and
+ * centroid of face i to that midpoint. With L the graph Laplacian of G,
+ * backwardEulerStep() solves (C + dt L) x = C T_old (backward Euler) or the two
+ * stages of TR-BDF2 by Jacobi-preconditioned conjugate gradients. The thermal
+ * engine does not call it. It uses Network, whose lateral term is backward Euler,
+ * either solved together with the vertical Crank-Nicolson step (implicitCoupled,
+ * the default thermal.lateral_scheme: monolithic) or split from it
+ * (explicitIncrement and implicitBE, thermal.lateral_scheme: balanced). The
+ * temperature is then advanced in flux form, Q_i = -dt sum_j G_ij (x_i - x_j) and
  * T_i += Q_i / C_i. G_ij = G_ji and the pair terms are antisymmetric, so
  * sum_i Q_i = 0 to round-off at any solver tolerance.
  *
@@ -32,7 +36,7 @@ enum class Scheme { BackwardEuler, TRBDF2 };
 
 /// Options for one lateral step.
 struct SolverOptions {
-    Scheme scheme = Scheme::TRBDF2;   // default. BackwardEuler is first order
+    Scheme scheme = Scheme::TRBDF2;   // default for backwardEulerStep(). BackwardEuler is first order
     double rel_tol = 1e-8;   // ||b - A x||_2 / ||b||_2, per linear solve
     int    max_iter = 2000;   // set per run with iterationCap(Fo_max)
 };
@@ -71,9 +75,19 @@ void assembleConductance(const Adjacency& adj, const uint8_t* edge_active,
 /**
  * @brief One lateral step of length dt [s] on one depth node, in flux form.
  *
- * The scheme is opt.scheme (TR-BDF2 by default). T [K], k [W m^-1 K^-1] and
- * rhocp [J m^-3 K^-1] hold one value per face, and h is the node thickness [m].
- * Faces with no active edge or zero capacity are left unchanged.
+ * The scheme is opt.scheme (TR-BDF2 by default). Faces with no active edge or
+ * zero capacity are left unchanged.
+ *
+ * @param adj          Face adjacency
+ * @param edge_active  Active flag per edge slot, or null for all coupled edges
+ * @param T            Temperature per face [K], updated in place
+ * @param k            Conductivity per face [W m^-1 K^-1]
+ * @param rhocp        Volumetric heat capacity per face [J m^-3 K^-1]
+ * @param h            Node thickness [m]
+ * @param dt           Step [s]
+ * @param opt          Scheme and solver tolerance
+ * @param ws           Scratch space reused across calls
+ * @return Iterations, residual, energy sums and the capped flag.
  *
  * @note If st.capped is set, T is unchanged and the caller must stop the run.
  *       An unconverged iterate applied in flux form still conserves energy, but
@@ -90,12 +104,18 @@ StepStats backwardEulerStep(const Adjacency& adj, const uint8_t* edge_active,
  * inc_i = tau sum_j G_ij (T_j - T_i) / C_i [K], with C_i = rhocp_i A_i h, at the
  * state at the start of the substep. The caller adds it as a source to the
  * vertical Crank-Nicolson step and removes it again before the implicit
- * backward-Euler correction. Faces with zero capacity get 0.
+ * backward-Euler correction. Faces with zero capacity get 0. Both sums are the
+ * same for any thread count.
  *
+ * @param adj        Face adjacency
+ * @param G          Conductance per edge slot from assembleConductance() [W K^-1]
+ * @param T          Temperature per face [K]
+ * @param rhocp      Volumetric heat capacity per face [J m^-3 K^-1]
+ * @param h          Node thickness [m]
+ * @param tau        Substep [s]
+ * @param inc        Receives the increment per face [K]
  * @param sum_q      Receives sum_i C_i inc_i, zero to round-off (may be null)
  * @param sum_abs_q  Receives sum_i |C_i inc_i| (may be null)
- *
- * Both sums are the same for any thread count.
  */
 void explicitIncrement(const Adjacency& adj, const std::vector<double>& G, const double* T,
                        const double* rhocp, double h, double tau, double* inc,
@@ -103,8 +123,10 @@ void explicitIncrement(const Adjacency& adj, const std::vector<double>& G, const
 
 /// Lateral conduction length D* = 8 k / (pi h_eff) [m], with
 /// h_eff = 4 eps sigma T^3 + sqrt(k rho cp) sqrt(omega) [W m^-2 K^-1]
-/// (Hayne et al., 2021, Methods E). k [W m^-1 K^-1], rho [kg m^-3],
-/// cp [J kg^-1 K^-1], T [K], omega the diurnal angular frequency [rad s^-1].
+/// (from Hayne et al., 2021, Methods E: the lateral flux into a disk of diameter D,
+/// 2 D k dT, equals the vertical loss h_eff dT pi D^2/4 at D = D*).
+/// k [W m^-1 K^-1], rho [kg m^-3], cp [J kg^-1 K^-1], T [K], omega the diurnal
+/// angular frequency [rad s^-1].
 double conductionLength(double k, double rho, double cp, double emissivity, double T, double omega);
 
 /// Edge activation: edge (i, j) is active if min(l_i, l_j) < c max(D*_i, D*_j),
@@ -180,13 +202,23 @@ public:
      * thermal::buildTridiagonalSystemBatch leaves them: the surface and bottom values are
      * folded into d, and A of the top row and Cc of the bottom row are 0. Scaling each
      * row by C/tau makes the operator symmetric positive definite, because
-     * h p_i = 1/dz_i and h q_i = 1/dz_{i+1} on the column grid (Hayne et al., 2017,
-     * Eq. A18). The system is solved by conjugate gradients with an exact tridiagonal
+     * h p = 1/dz_up and h q = 1/dz_down, where p and q are the factors of
+     * Hayne et al. (2017, Eq. A18) (g1 and g2 in the code), dz_up and dz_down are the
+     * spacings to the shallower and deeper neighbor nodes, and h = (dz_up + dz_down)/2 is
+     * the node thickness used in C. Each off-diagonal is then -(area/2) K/dz, the same in
+     * both rows it couples. The system is solved by conjugate gradients with an exact tridiagonal
      * (Thomas) solve of each column as preconditioner. The lateral flux of the
      * converged iterate, antisymmetric and summing to zero to round-off, is then applied
      * as a source and each column is solved exactly, T_out = tridiag^-1 (D + src), so
      * lateral energy is conserved to round-off. The backward-Euler lateral term is
      * L-stable, with no lateral overshoot at any Fourier number.
+     *
+     * @param A, B, Cc, D  Row-normalized Crank-Nicolson coefficients and right-hand side,
+     *                     n_layers * nf, layer-major
+     * @param tau          Substep [s]
+     * @param rel_tol      Relative residual tolerance of the solve
+     * @param T_out        Receives the new interior temperatures [K]
+     * @return Iteration, closure and capped diagnostics.
      *
      * @note assemble(K, RC) at the state at the start of the substep must precede this.
      *       If Stats.capped is set, T_out is not written.

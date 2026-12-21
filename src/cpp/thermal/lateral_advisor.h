@@ -6,10 +6,10 @@
  * is conductively isolated from its neighbors when its own conductance to
  * radiative and conductive loss, h = 4 eps sigma T^3 + Gamma sqrt(omega) with
  * Gamma = sqrt(k rho cp), outweighs the lateral conductance across it, that is
- * when D exceeds D* = 8 k / (pi h) (Hayne et al., 2021, Methods, and Hayne et
- * al., in press, Section 2). D* is small on
- * warm surfaces, where radiation dominates h (0.9 mm on sunlit lunar regolith),
- * and grows as the surface cools (6.5 mm at 110 K, 2 cm at 70 K, 4 cm at 50 K).
+ * when D exceeds D* = 8 k / (pi h) (after Hayne et al., 2021, Methods E). D* is
+ * small on warm surfaces, where radiation dominates h (0.9 mm on sunlit lunar
+ * regolith), and grows as the surface cools (6.5 mm at 110 K, 2 cm at 70 K, 4 cm
+ * at 50 K).
  * D* is evaluated with the surface-layer material (ks, rhos, k(T) and cp(T)),
  * as ptm::lateral::conductionLength does for edge activation. Facet size is the
  * mean edge length, the measure the activation rule uses (Adjacency::mean_edge),

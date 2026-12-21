@@ -11,8 +11,10 @@
  *                             + Fc T + Gc T^2 + Hc T^3 + Ic T^4
  *
  * with k in [W m^-1 K^-1], rho in [kg m^-3] and T in [K]. The Hayne law has the
- * form k = A + B T^3 and is fitted to laboratory data on Apollo fines that
- * extend down to about 150 K. Below that it is an extrapolation.
+ * form k = A + B T^3 (Whipple, 1950), with Ks, Kd and chi fitted to Diviner
+ * observations (Hayne et al., 2017, Table A1). Laboratory data constrain it
+ * poorly below about 150 K (Martinez and Siegler, 2021), so at the temperatures
+ * of permanently shadowed regions it is an extrapolation.
  *
  * Only the conductivity law of Martinez and Siegler is implemented. Their
  * density scale height H = 0.056 m is not applied, nor are the bolometric

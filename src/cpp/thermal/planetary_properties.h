@@ -89,11 +89,13 @@ struct ThermophysicalProperties {
 };
 
 /**
- * @brief Bodies with built-in properties: the values of simulation.body that run
- *        without a generic_body block.
+ * @brief Bodies with built-in properties.
  *
+ * These are the values of simulation.body that run without a generic_body block.
  * Any other name has no properties here, and ptm_thermal_sim stops with an
  * error at configuration time unless a generic_body block supplies them.
+ *
+ * @return Canonical body names.
  *
  * @note Adding a body needs a getXxxProperties() function, a row here and a
  *       regenerated src/python/ptm/body_capabilities.py.
@@ -207,8 +209,9 @@ private:
         props.regolith_material = "water_ice";
         props.cp0 = 0.0;                 // [J kg^-1 K^-1]
 
-        // Water ice cp = 7.49 T [J kg^-1 K^-1], an approximation for T below
-        // about 270 K (Giauque and Stout, 1936). cp(100 K) = 749 J kg^-1 K^-1.
+        // cp = 7.49 T [J kg^-1 K^-1], the slope of the water ice fit cp = 90 + 7.49 T
+        // (Klinger, 1981) without its constant term. cp(100 K) = 749 J kg^-1 K^-1, about 11%
+        // below that fit, so the thermal inertia is about 5% low.
         props.cpCoeff = {7.49};          // c1 [J kg^-1 K^-2]
         props.albedoCoef = {};           // albedo independent of incidence
         

@@ -59,7 +59,9 @@ struct OccultationPlan {
     std::vector<int> frame_slot;
     std::vector<Vec3> slot_sun, slot_occ;   // Sun and occulter positions at the frame [km]
     std::vector<double> slot_reff;          // occulter limb radius at the frame [km]
-    std::vector<std::vector<double>> slot_D_raw;   // direct flux without the occultation, all faces [W m^-2]. Empty: use the frame's own
+    // Direct flux without the occultation at the frame, all faces. Empty: the frame's own
+    // direct flux is used.
+    std::vector<std::vector<double>> slot_D_raw;   // [W m^-2]
     // Per slot and face, filled by the frame pass of the thermal driver over the whole mesh
     std::vector<std::vector<double>> slot_D_abs, slot_E;
 

@@ -115,7 +115,7 @@ void pcgSolve(const Adjacency& adj, const std::vector<double>& G, const std::vec
     }
     st.iterations += it;
     st.rel_residual = std::max(st.rel_residual, rnorm / denom);
-    if (!(rnorm / denom <= opt.rel_tol)) {   // cap OR CG breakdown
+    if (!(rnorm / denom <= opt.rel_tol)) {   // iteration cap or CG breakdown
         st.capped = true;
         double worst = -1.0;
         for (int64_t i = 0; i < nf; ++i)
@@ -535,7 +535,7 @@ Network::Stats Network::implicitBE(double* T, double tau, double rel_tol) {
     for (int l = 0; l < L; ++l) {
         st.iterations += it[U(l)];
         const double rr = rnorm[U(l)] / denom[U(l)];
-        if (!(rr <= rel_tol) && !st.capped) {   // cap OR CG breakdown: report the first such layer
+        if (!(rr <= rel_tol) && !st.capped) {   // iteration cap or CG breakdown: report the first such layer
             st.capped = true;
             st.capped_layer = l;
             st.cap = cap[U(l)];
