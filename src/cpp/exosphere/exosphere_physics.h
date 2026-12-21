@@ -72,7 +72,7 @@ namespace constants {
  * For x <= 2 the power series of Abramowitz and Stegun (1964), Eq. 9.6.13
  * with n = 0: K0(x) = -(ln(x/2) + gamma) I0(x) + sum_{k>=1} H_k (x^2/4)^k / (k!)^2,
  * with I0(x) = sum_{k>=0} (x^2/4)^k / (k!)^2 and H_k = 1 + 1/2 + ... + 1/k.
- * With x^2/4 <= 1 the terms beyond k = 12 are below 1e-19 relative, so 12 terms
+ * With x^2/4 <= 1 the terms beyond k = 12 are below 1e-18 relative, so 12 terms
  * reach double precision. For x > 2 the polynomial in 2/x of Eq. 9.8.6, whose
  * error in sqrt(x) e^x K0(x) is below 1.9e-7.
  *
@@ -274,9 +274,12 @@ public:
     /**
      * @brief acos(x) by linear interpolation in the table.
      *
-     * The error is below 4e-8 rad for |x| < 0.99. It grows toward |x| = 1, where
-     * acos has infinite slope, to 6e-5 rad at an angle of 0.012 rad and 2e-3 rad
-     * at most, for angles below about 0.01 rad from 0 or pi.
+     * The error is about 4e-8 rad at most for |x| <= 0.99. It grows toward |x| = 1,
+     * where acos has infinite slope: 6e-5 rad (0.5%) at an angle of 0.012 rad. Angles
+     * below 0.0078 rad from 0 or pi fall in the last table cell, where the result is
+     * nearly linear in 1 - |x| instead of its square root: the absolute error is
+     * at most 2e-3 rad, but the relative error is about 20% at 0.0062 rad and 60% at
+     * 0.0031 rad, the nearest-neighbor spacings of ico7 and ico8 meshes.
      *
      * @param x  Cosine, in [-1, 1]
      * @return Angle [rad] in [0, pi]. Returns pi below the table and 0 at or above x = 1.
@@ -324,13 +327,14 @@ struct TransportCallOptions {
 };
 
 /**
- * @brief Global mass totals of one transport call, in the units of the
- *        emission vector (kg s^-1 for a flux times area).
+ * @brief Global mass totals of one transport call.
  *
- * For non-negative emission, source = deposited + jeans_escaped + unscattered
- * to rounding. A full call with a source mask counts every face in source but
- * deposits only the selected ones. unscattered is emission from sources that could not be launched
- * (T <= 0 or no kernel weight) and is normally 0.
+ * Totals are in the units of the emission vector, [kg s^-1] for a flux times
+ * an area. For non-negative emission, source = deposited + jeans_escaped +
+ * unscattered to rounding. A full call with a source mask counts every face in
+ * source but deposits only the selected ones. unscattered is emission from
+ * sources that could not be launched (T <= 0 or no kernel weight) and is
+ * normally 0.
  */
 struct TransportTotals {
     double source = 0.0;
@@ -361,6 +365,12 @@ struct TransportTotals {
  * @note Every builder and computeTransportProduct use constants::EUROPA_GRAVITY
  *       and EUROPA_ESCAPE_VELOCITY, not the constructor arguments.
  *       buildTransportMatrix also uses EUROPA_RADIUS.
+ * @note P is a density in d [m^-1], not per unit area. In the flat limit the
+ *       chance of landing on a face of area A_j at distance d is P(d) A_j / (2 pi d).
+ *       The weight P(d) A_j therefore favors distant targets in proportion to d:
+ *       without a cutoff the mean hop of the transported mass is (8/pi) (2 sigma^2 / g),
+ *       against (pi/2) (2 sigma^2 / g) for P, and the self weight is smaller
+ *       relative to the neighbors than the landing probability gives.
  */
 class BallisticTransport {
 private:
@@ -377,7 +387,7 @@ private:
     mutable DistanceCache optimized_cache_;
     mutable bool optimized_cache_built_;
 
-    // Decides when temperatures have changed enough to rebuild a stored matrix
+    // Rebuild test: whether the temperatures have changed enough to rebuild a stored matrix
     mutable AdaptiveRebuildController rebuild_controller_;
 
     // Cell index on the sphere for neighbor queries within a cutoff angle
@@ -432,12 +442,14 @@ public:
      * @brief Jeans escape share used for the per-face escape flux.
      *
      * With the Jeans parameter lambda = v_esc^2 m / (2 k T), returns
-     * e^-lambda (1 + lambda) / (2 sqrt(pi lambda)) for 2 <= lambda <= 50, which is
+     * e^-lambda (1 + lambda) / (2 sqrt(pi lambda)) for 2 <= lambda <= 50. This is
      * the Jeans flux of Chamberlain (1963), n v0 (1 + lambda) e^-lambda / (2 sqrt(pi)),
-     * divided by n v_esc, with v0 = sqrt(2 k T / m). Returns 0 for lambda > 50
-     * (T below about 89 K for H2O on Europa) and 0.5 for lambda < 2.
-     * @note The transport kernels use a different expression for their escape
-     *       share (see computeTransportProduct).
+     * divided by n v_esc, with v0 = sqrt(2 k T / m). It is not the fraction of the
+     * emitted (upward) flux faster than v_esc, which is (1 + lambda) e^-lambda, larger
+     * by 2 sqrt(pi lambda) (21 at 130 K). Returns 0 for lambda > 50 (T below about
+     * 89 K for H2O on Europa) and 0.5 for lambda < 2.
+     * @note The transport kernels use a third expression for their escape share
+     *       (see computeTransportProduct). On Europa all three are below 1e-8 below 200 K.
      *
      * @param temperature_K  Surface temperature [K]
      * @return Escape share, 0 for T <= 0.
@@ -451,8 +463,9 @@ public:
      * xi = g d / (2 sigma^2). This is the distribution of the flat-surface range
      * d = v^2 sin(2 theta) / g for molecules leaving with the flux of a Maxwellian
      * (cosine in direction). Its integral over d from 0 to infinity is 1, and its
-     * mean is (pi/2) (2 sigma^2 / g). Returns 0 above xi = 10 here, where the
-     * matrix builders use 50.
+     * mean is (pi/2) (2 sigma^2 / g). It is not a density per unit area (see
+     * BallisticTransport). Returns 0 above xi = 10 here, where the matrix
+     * builders use 50.
      *
      * @param distance_m     Hop distance [m]
      * @param temperature_K  Launch temperature [K]
@@ -869,7 +882,7 @@ public:
     /// Ice thickness h_eq + (h_pole - h_eq) sin^2(latitude) [m], then mass
     /// h ICE_DENSITY, with statistics printed. Resets the running totals.
     /// @throws std::invalid_argument if either thickness is negative or both are 0.
-    void setLatitudinalIceDistribution(double equatorial_thickness = 1e-4,
+    void setLatitudinalIceDistribution(double equatorial_thickness = 1e-4, 
                                        double polar_thickness = 1e-3);
 
     /// Read one ice mass per area [kg m^-2] per line (lines starting with '#'
@@ -998,6 +1011,8 @@ public:
      *
      * @param temperature_K       Launch temperature [K]
      * @param apply_jeans_escape  Remove the escaping share
+     * @return The operator, owned by this model. A later call with another
+     *         temperature, Jeans option or EXO_XI_CUTOFF rebuilds it in place.
      */
     const FixedKernelTransportOperator& fixedKernelOperator(double temperature_K, bool apply_jeans_escape);
     /// The operator if it has been built, else nullptr. Never builds.

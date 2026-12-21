@@ -50,7 +50,7 @@ void VaporPressure::calculateThermalVelocityVectorAVX2(const double* temperature
                                                        double* velocities,
                                                        size_t count) {
     // vbar = sqrt(8 k T / (pi m)) for four temperatures at a time
-    const __m256d factor = _mm256_set1_pd(8.0 * constants::BOLTZMANN_K /
+    const __m256d factor = _mm256_set1_pd(8.0 * constants::BOLTZMANN_K / 
                                           (M_PI * constants::WATER_MOLECULAR_MASS));
 
     size_t i = 0;
@@ -85,7 +85,7 @@ double BallisticTransport::calculateEscapeFraction(double temperature_K) const {
     if (temperature_K <= 0.0) return 0.0;
     
     // Jeans parameter lambda = v_esc^2 m / (2 k T)
-    double lambda = (escape_velocity_ * escape_velocity_ * constants::WATER_MOLECULAR_MASS) /
+    double lambda = (escape_velocity_ * escape_velocity_ * constants::WATER_MOLECULAR_MASS) / 
                    (2.0 * constants::BOLTZMANN_K * temperature_K);
 
     if (lambda > 50.0) {
@@ -183,7 +183,7 @@ void BallisticTransport::buildTransportMatrixOptimized(
 // ExosphereModel
 // ---------------------------------------------------------------------------
 
-ExosphereModel::ExosphereModel(size_t num_faces)
+ExosphereModel::ExosphereModel(size_t num_faces) 
     : num_faces_(num_faces),
       transport_matrix_valid_(false),
       time_step_(3600.0),
@@ -1562,7 +1562,7 @@ void ExosphereModel::exportStatistics(const std::string& filename) const {
 
 namespace {
     /**
-     * @brief Integral of the kernel over the sphere, by 32-point Gauss-Legendre in angle.
+     * @brief Integral of the kernel over the sphere divided by pi, by 32-point Gauss-Legendre.
      *
      * Returns pi R^2 sum_k w_k P(R t_k) sin(t_k), with the nodes mapped from
      * [-1, 1] to t in [0, pi] and P as in transportProbabilityDensity. The area
