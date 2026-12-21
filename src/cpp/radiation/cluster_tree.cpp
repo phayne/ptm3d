@@ -1,3 +1,7 @@
+/**
+ * @file cluster_tree.cpp
+ * @brief Construction and back-facing test of ClusterTree.
+ */
 #include "cluster_tree.h"
 
 #include <algorithm>
@@ -9,6 +13,7 @@ namespace radiation {
 
 namespace {
 
+/// Octant of a point about a center: bit 0 for +x, bit 1 for +y, bit 2 for +z.
 inline int octantIndex(const std::array<double, 3>& point,
                        const std::array<double, 3>& center) {
     int o = 0;
@@ -18,11 +23,13 @@ inline int octantIndex(const std::array<double, 3>& point,
     return o;
 }
 
+/// Difference a - b of two 3-vectors.
 inline std::array<double, 3> sub3(const std::array<double, 3>& a,
                                   const std::array<double, 3>& b) {
     return {{a[0] - b[0], a[1] - b[1], a[2] - b[2]}};
 }
 
+/// Dot product of two 3-vectors.
 inline double dot3(const std::array<double, 3>& a,
                    const std::array<double, 3>& b) {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -43,7 +50,7 @@ void ClusterTree::buildRecursive(Node& node,
         return;
     }
 
-    // AABB
+    // Bounding box of the face centroids
     node.min_bound = face_centers[indices[0]];
     node.max_bound = node.min_bound;
     for (int idx : indices) {
@@ -69,6 +76,7 @@ void ClusterTree::buildRecursive(Node& node,
         child_indices[octantIndex(face_centers[idx], node.center)].push_back(idx);
     }
 
+    // A split that leaves every face in one octant does not refine the node
     int non_empty = 0;
     for (int o = 0; o < 8; ++o) {
         if (!child_indices[o].empty()) ++non_empty;
@@ -110,9 +118,9 @@ void ClusterTree::collectLeaves(
         double inv = 1.0 / static_cast<double>(node.face_indices.size());
         for (int k = 0; k < 3; ++k) {
             leaf.avg_center[k] = c_sum[k] * inv;
-            leaf.avg_normal[k] = n_sum[k] * inv;  // intentionally not renormalized
+            leaf.avg_normal[k] = n_sum[k] * inv;
         }
-        // Normalize avg_normal so threshold comparison is a true cosine.
+        // Normalize the mean normal so the threshold test compares a cosine
         double nrm = std::sqrt(dot3(leaf.avg_normal, leaf.avg_normal));
         if (nrm > 1e-20) {
             for (int k = 0; k < 3; ++k) leaf.avg_normal[k] /= nrm;
@@ -145,7 +153,7 @@ void ClusterTree::build(const std::vector<std::array<double, 3>>& face_centers,
 }
 
 bool ClusterTree::canLeavesSeeEachOther(int a, int b) const {
-    if (a < 0 || b < 0) return true;  // unknown -> conservative
+    if (a < 0 || b < 0) return true;  // unknown leaf: keep the pair
     if (a == b) return true;
     if (a >= static_cast<int>(leaves_.size()) ||
         b >= static_cast<int>(leaves_.size())) {
@@ -157,7 +165,7 @@ bool ClusterTree::canLeavesSeeEachOther(int a, int b) const {
 
     auto r_vec = sub3(lb.avg_center, la.avg_center);
     double r2 = dot3(r_vec, r_vec);
-    if (r2 < 1e-20) return true;  // overlapping centroids — be safe
+    if (r2 < 1e-20) return true;  // coincident mean centers: no direction, keep the pair
     double inv_r = 1.0 / std::sqrt(r2);
     std::array<double, 3> r_hat = {{r_vec[0] * inv_r,
                                     r_vec[1] * inv_r,
@@ -166,10 +174,9 @@ bool ClusterTree::canLeavesSeeEachOther(int a, int b) const {
     double dot_a = dot3(la.avg_normal, r_hat);   // a's avg normal vs direction a->b
     double dot_b = dot3(lb.avg_normal, r_hat);   // b's avg normal vs direction a->b
 
-    // Conservative cull: only prune if BOTH clusters clearly back-face.
-    // Threshold mirrors hmatrix_view_factor.cpp:1422 (CLUSTER_BACKFACE_THRESHOLD = -0.5).
-    // - la's avg normal should point toward b (dot_a > 0); if strongly opposite (< -0.5) -> cull
-    // - lb's avg normal should point toward a (dot_b < 0); if strongly same-direction (> +0.5) -> cull
+    // Leaf a faces b when dot_a > 0, and leaf b faces a when dot_b < 0. The pair
+    // is culled when either leaf faces away by more than the threshold, the
+    // same threshold as HMatrixViewFactor::canClustersSeeEachOther().
     constexpr double kBackfaceThreshold = 0.5;
     if (dot_a < -kBackfaceThreshold) return false;
     if (dot_b >  kBackfaceThreshold) return false;
@@ -180,7 +187,7 @@ size_t ClusterTree::memoryBytes() const {
     size_t bytes = sizeof(*this);
     bytes += leaves_.capacity() * sizeof(Leaf);
     bytes += leaf_id_.capacity() * sizeof(int);
-    // Node tree memory is harder to tally precisely; rough lower bound.
+    // Nodes counted as one per leaf, a lower bound on the tree
     bytes += static_cast<size_t>(numLeaves()) * sizeof(Node);
     return bytes;
 }

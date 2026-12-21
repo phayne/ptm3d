@@ -1,3 +1,13 @@
+/**
+ * @file hmatrix_view_factor.cpp
+ * @brief Construction, storage and product of the H-matrix view-factor matrix.
+ *
+ * build() clusters the faces with an octree, chooses a starting depth, and
+ * builds one block for every pair of clusters at that depth. Each block is
+ * culled, computed entry by entry, compressed to low rank (ACA or truncated
+ * SVD), subdivided into child clusters, or bisected by face lists. The memory
+ * and thread limits in build() bound the working set on large meshes.
+ */
 #include "hmatrix_view_factor.h"
 
 #include <embree4/rtcore.h>
@@ -17,7 +27,7 @@
 #include <Eigen/SVD>
 #include <Eigen/QR>
 
-// Platform-specific includes for memory query and mmap
+// System memory queries and memory mapping
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <sys/sysctl.h>
@@ -36,12 +46,15 @@
 namespace radiation {
 
 /**
- * @brief Get available system memory in bytes
- * @return Available memory in bytes, or 0 if unable to determine
+ * @brief Memory available to the process [bytes].
+ *
+ * On macOS, free plus inactive pages. On Linux, sysinfo freeram, which
+ * excludes buffers and page cache.
+ *
+ * @return Available memory [bytes], or 0 if it cannot be determined.
  */
 static size_t getAvailableMemory() {
 #ifdef __APPLE__
-    // On macOS, use mach API to get free + inactive memory
     mach_port_t host = mach_host_self();
     vm_statistics64_data_t vm_stats;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
@@ -49,7 +62,7 @@ static size_t getAvailableMemory() {
     if (host_statistics64(host, HOST_VM_INFO64,
                           reinterpret_cast<host_info64_t>(&vm_stats),
                           &count) == KERN_SUCCESS) {
-        // Available = free + inactive (can be reclaimed)
+        // Inactive pages can be reclaimed
         vm_size_t page_size;
         host_page_size(host, &page_size);
         size_t available = (vm_stats.free_count + vm_stats.inactive_count) * page_size;
@@ -59,18 +72,17 @@ static size_t getAvailableMemory() {
 #elif defined(__linux__)
     struct sysinfo info;
     if (sysinfo(&info) == 0) {
-        // Available = free + buffers + cached
         return info.freeram * info.mem_unit;
     }
     return 0;
 #else
-    return 0;  // Unknown platform
+    return 0;
 #endif
 }
 
 /**
- * @brief Get total system memory in bytes
- * @return Total memory in bytes, or 0 if unable to determine
+ * @brief Physical memory of the machine [bytes].
+ * @return Total memory [bytes], or 0 if it cannot be determined.
  */
 static size_t getTotalMemory() {
 #ifdef __APPLE__
@@ -91,7 +103,8 @@ static size_t getTotalMemory() {
 #endif
 }
 
-// Thread-safe profiling counters
+// Build counters, reset by build() and printed by printProfilingCounters().
+// Times are summed over threads [us].
 static std::atomic<long long> g_time_view_factor_us{0};
 static std::atomic<long long> g_time_svd_us{0};
 static std::atomic<long long> g_time_cluster_cull_us{0};
@@ -100,77 +113,56 @@ static std::atomic<size_t> g_svd_calls{0};
 static std::atomic<size_t> g_cluster_cull_calls{0};
 static std::atomic<size_t> g_cluster_culled{0};
 
-// Memory diagnostics for OOM debugging
+// Block outcomes and memory, printed with the timing counters
 static std::atomic<size_t> g_aca_attempts{0};
 static std::atomic<size_t> g_aca_successes{0};
-static std::atomic<size_t> g_aca_fail_small{0};      // Block too small
-static std::atomic<size_t> g_aca_fail_maxrank{0};    // Reached max rank
-static std::atomic<size_t> g_aca_fail_norank{0};     // Zero rank (no view factors)
+static std::atomic<size_t> g_aca_fail_small{0};      // fewer than aca_min_block_size rows or columns
+static std::atomic<size_t> g_aca_fail_maxrank{0};    // reached aca_max_rank without compressing
+static std::atomic<size_t> g_aca_fail_norank{0};     // rank 0: no nonzero pivot found
 static std::atomic<size_t> g_sparse_fallback_calls{0};
-static std::atomic<size_t> g_sparse_fallback_skipped{0};  // Skipped due to MAX_SAFE_BLOCK
-static std::atomic<size_t> g_total_index_bytes{0};   // Bytes used for row/col indices
-static std::atomic<size_t> g_peak_block_indices{0};  // Peak index memory for a single block
+static std::atomic<size_t> g_sparse_fallback_skipped{0};  // inadmissible blocks above the sparse cap stored as zero
+static std::atomic<size_t> g_total_index_bytes{0};   // row and column index storage [bytes]
+static std::atomic<size_t> g_peak_block_indices{0};  // never incremented, prints 0
 static std::atomic<size_t> g_hierarchical_recursions{0};
-static std::atomic<size_t> g_aca_fail_to_zero{0};    // Large admissible blocks treated as zero
-static std::atomic<size_t> g_small_blocks_count{0};  // Small blocks (< min_block_size²) stored in RAM
-static std::atomic<size_t> g_small_blocks_bytes{0};  // Estimated bytes for small blocks in RAM
-// Admissible-block subdivision (robustness fix: bisect instead of zero)
-static std::atomic<size_t> g_admissible_subdivided{0};   // Large admissible blocks bisected instead of zeroed
-static std::atomic<size_t> g_subdiv_leaves_lowrank{0};   // Sub-blocks captured as ACA low-rank
-static std::atomic<size_t> g_subdiv_leaves_sparse{0};    // Sub-blocks computed exact sparse
-static std::atomic<size_t> g_subdiv_leaves_zero{0};      // Sub-blocks genuinely empty
-static std::atomic<size_t> g_subdiv_depth_cap_zero{0};   // LAST-RESORT: leaf still huge at depth cap -> zeroed
+static std::atomic<size_t> g_aca_fail_to_zero{0};    // large admissible blocks stored as zero
+static std::atomic<size_t> g_small_blocks_count{0};  // nonzero blocks with n_rows n_cols <= min_block_size^2 kept in memory
+static std::atomic<size_t> g_small_blocks_bytes{0};  // storage of those blocks [bytes]
+// Bisection of large blocks (buildAdmissibleSubdivided)
+static std::atomic<size_t> g_admissible_subdivided{0};   // blocks bisected rather than stored as zero
+static std::atomic<size_t> g_subdiv_leaves_lowrank{0};   // leaves compressed by ACA
+static std::atomic<size_t> g_subdiv_leaves_sparse{0};    // leaves computed entry by entry
+static std::atomic<size_t> g_subdiv_leaves_zero{0};      // leaves with no nonzero entry
+static std::atomic<size_t> g_subdiv_depth_cap_zero{0};   // leaves still too large at the depth cap, stored as zero
 
-// SVD rank cap: how often tryCompressToLowRank() was asked for a tolerance it
-// could not deliver inside max_svd_rank, and returned success anyway.
-//
-// The truncation rank is chosen from the singular-value spectrum against
-// `compression_tolerance`, and then clamped to `max_svd_rank` (50). When the
-// clamp binds, the block does NOT meet the requested tolerance -- and the
-// function still returns true, so the caller stores the approximation and no
-// line of output says the tolerance was abandoned. That silence is the defect;
-// the clamp itself is a legitimate memory bound. These counters turn it into a
-// number, and PTM_HMATRIX_RANK_CAP_FATAL / radiation.hmatrix_rank_cap_fatal
-// turns the number into a stop.
+// SVD rank cap. tryCompressToLowRank() keeps the singular values above
+// compression_tolerance * sigma_max but at most max_svd_rank of them. When the
+// cap binds, the stored block does not meet the tolerance and the function
+// still returns true. These counters record how often and by how much. build()
+// prints a warning, and PTM_HMATRIX_RANK_CAP_FATAL=1 stops the run.
 static std::atomic<size_t> g_svd_rank_capped{0};       // blocks where the cap bound
 static std::atomic<size_t> g_svd_compress_calls{0};    // blocks that reached the rank choice
-// Worst achieved relative residual sigma(rank_cap)/sigma(0) over capped blocks,
-// i.e. the tolerance the builder actually delivered where it promised
-// compression_tolerance. Stored as a double under compare-exchange.
+// Largest sigma(rank_cap)/sigma(0) over capped blocks: the relative tolerance
+// delivered where compression_tolerance was asked
 static std::atomic<double> g_svd_rank_cap_worst_resid{0.0};
-// Largest rank the spectrum asked for, over capped blocks.
+// Largest rank the spectrum asked for, over capped blocks
 static std::atomic<int> g_svd_rank_cap_worst_want{0};
 
-// Near pairs the M1 pre-cull WOULD have deleted, and which now reach the
-// refined kernel instead. Zero means the change is inert on this mesh -- a
-// measured zero, not an assumed one.
+// Near-field pairs whose M1 value is below the storage floor and that are
+// passed to the quadrature rather than dropped
 static std::atomic<size_t> g_precull_near_bypassed{0};
 
-// Near-field EXPOSURE of the ACA cross generators.
-//
-// computeViewFactorRow/Column are the matrix-entry oracles ACA samples to build
-// a low-rank factorization. They see the same pairs computeViewFactorBlock sees,
-// so if a pair is close enough that the M1 centroid estimate is wrong, it is
-// wrong here too -- and until 2026-08-23 these two generators were the only VF
-// code in the engine with NO near-field branch at all. Whether a close pair got
-// the M2 quadrature therefore depended on which BLOCK the octree happened to put
-// it in, which is not a physical property of the pair.
-//
-// These counters exist so the exposure is a measured number rather than an
-// argument. A gate that asserts "the cross generators agree with the dense
-// generator on near pairs" is vacuous if the cross generators never saw one --
-// this is what makes that arm non-vacuous.
-// The MARGIN matters as much as the count. On the two meshes measured
-// 2026-08-23 the count is zero -- but "zero" alone does not say whether the
-// admissibility condition misses the near-field window by a factor of 20 or by
-// 5 percent, and the answer decides whether the gap is unreachable or merely
-// unreached. So the closest approach is recorded too, as min r / (w d) with the
-// CONFIGURED window w -- a fixed 4 here would under-report the moment anyone
-// changed nearfield_window_factor.
-static std::atomic<size_t> g_cross_pairs{0};        // pairs surviving culling in row/col
-static std::atomic<size_t> g_cross_near_pairs{0};   // ... of those, inside the near window
+// Near-field pairs seen by the ACA row and column generators
+// (computeViewFactorRow/Column). These generators sample the same entries as
+// computeViewFactorBlock(), so a near pair must get the quadrature in both. A
+// test of that agreement needs at least one such pair. The closest approach is
+// kept as min r / (w d), with w the configured near-field window factor and
+// d = sqrt(A_i) + sqrt(A_j), which shows how far the admissible blocks stay
+// from the near field.
+static std::atomic<size_t> g_cross_pairs{0};        // pairs that pass the culls in a row or column
+static std::atomic<size_t> g_cross_near_pairs{0};   // of those, pairs inside the near-field window
 static std::atomic<double> g_cross_min_r_over_4d{1.0e300};
 
+/// Count one pair of the ACA generators. d4 is w d, so r/d4 < 1 is near field.
 static inline void noteCrossPair(double r, double d4) {
     ++g_cross_pairs;
     const double ratio = (d4 > 0.0) ? r / d4 : 1.0e300;
@@ -182,9 +174,9 @@ static inline void noteCrossPair(double r, double d4) {
     }
 }
 
-// Shared source of truth for the ACA face-count cap (env PTM_HMATRIX_ACA_CAP,
-// default 12000 faces/side; 0 = off). Read once. Used both by buildBlock's
-// admissible pre-zero guard and by buildAdmissibleSubdivided's per-sub-block gate.
+/// Largest side [faces] of a block on which ACA is attempted, from
+/// PTM_HMATRIX_ACA_CAP (default 12000, 0 for no cap). Read once. Used by
+/// buildBlock() and buildAdmissibleSubdivided().
 static size_t getAcaCap() {
     static const size_t v = [](){
         const char* e = std::getenv("PTM_HMATRIX_ACA_CAP");
@@ -193,10 +185,9 @@ static size_t getAcaCap() {
     return v;
 }
 
-// Visibility-ray lift: fraction of the local face edge to lift the occlusion ray
-// origin ALONG THE FACE NORMAL, clearing local sub-mesh roughness so grazing
-// floor->rim sightlines are not spuriously self-occluded (env PTM_HMATRIX_RAY_LIFT;
-// 0 = legacy along-ray offset only). ~0.3-0.5 clears ~10deg facet roughness.
+/// Lift of the occlusion-ray origin along the origin face's normal, as a
+/// fraction of the face size sqrt(2 A), from PTM_HMATRIX_RAY_LIFT (default 0,
+/// no lift). Read once.
 static double getRayLiftFactor() {
     static const double v = [](){
         const char* e = std::getenv("PTM_HMATRIX_RAY_LIFT");
@@ -205,17 +196,18 @@ static double getRayLiftFactor() {
     return v;
 }
 
-// Whether to bisect+re-ACA large admissible blocks instead of zeroing them.
-// Env PTM_HMATRIX_SUBDIVIDE (1/0) overrides the config flag when set; OFF
-// reproduces the exact legacy zero behavior for A/B verification.
+/// Whether large blocks are bisected (buildAdmissibleSubdivided) rather than
+/// stored as zero. PTM_HMATRIX_SUBDIVIDE (1 or 0), when set, overrides
+/// HMatrixConfig::subdivide_large_admissible.
 static bool subdivideEnabled(const HMatrixConfig& c) {
     static const int env = [](){
         const char* e = std::getenv("PTM_HMATRIX_SUBDIVIDE");
-        return e ? std::atoi(e) : -1;   // -1 = unset, defer to config
+        return e ? std::atoi(e) : -1;   // -1: not set, use the configuration
     }();
     return env < 0 ? c.subdivide_large_admissible : (env != 0);
 }
 
+/// Zero every build counter above.
 static void resetProfilingCounters() {
     g_time_view_factor_us = 0;
     g_time_svd_us = 0;
@@ -224,7 +216,6 @@ static void resetProfilingCounters() {
     g_svd_calls = 0;
     g_cluster_cull_calls = 0;
     g_cluster_culled = 0;
-    // Memory diagnostics
     g_aca_attempts = 0;
     g_aca_successes = 0;
     g_aca_fail_small = 0;
@@ -253,6 +244,8 @@ static void resetProfilingCounters() {
     g_precull_near_bypassed = 0;
 }
 
+/// Print the build counters. total_ms is the block-build time [ms]. The
+/// per-category times are summed over threads, so their shares can exceed 100%.
 static void printProfilingCounters(double total_ms) {
     double vf_ms = g_time_view_factor_us.load() / 1000.0;
     double svd_ms = g_time_svd_us.load() / 1000.0;
@@ -273,7 +266,6 @@ static void printProfilingCounters(double total_ms) {
     std::cout << "    Other overhead:          " << overhead_ms << " ms ("
               << (100.0 * overhead_ms / total_ms) << "%)" << std::endl;
 
-    // Memory diagnostics
     std::cout << "  Memory diagnostics:" << std::endl;
     std::cout << "    ACA attempts:            " << g_aca_attempts.load() << std::endl;
     std::cout << "    ACA successes:           " << g_aca_successes.load()
@@ -308,7 +300,7 @@ static void printProfilingCounters(double total_ms) {
 }
 
 // ============================================================================
-// QuadtreeNode Implementation
+// QuadtreeNode (not reached by build())
 // ============================================================================
 
 void QuadtreeNode::build(const std::vector<std::array<double, 3>>& face_centers,
@@ -322,7 +314,7 @@ void QuadtreeNode::build(const std::vector<std::array<double, 3>>& face_centers,
         return;
     }
 
-    // Compute 2D bounding box (x,y projection, ignoring z for quadtree)
+    // Bounding box of the centroids in x and y
     min_bound = {{face_centers[indices[0]][0], face_centers[indices[0]][1]}};
     max_bound = min_bound;
 
@@ -341,14 +333,12 @@ void QuadtreeNode::build(const std::vector<std::array<double, 3>>& face_centers,
     double dy = max_bound[1] - min_bound[1];
     diameter = std::sqrt(dx * dx + dy * dy);
 
-    // Check stopping conditions
     if (current_depth >= max_depth ||
         static_cast<int>(indices.size()) <= min_size) {
         is_leaf = true;
         return;
     }
 
-    // Partition into quadrants
     std::array<std::vector<int>, 4> child_indices;
 
     for (int idx : indices) {
@@ -359,19 +349,17 @@ void QuadtreeNode::build(const std::vector<std::array<double, 3>>& face_centers,
         child_indices[quadrant].push_back(idx);
     }
 
-    // Check if partitioning is useful (at least 2 non-empty quadrants)
+    // A split that leaves every face in one quadrant does not refine the node
     int non_empty = 0;
     for (int q = 0; q < 4; ++q) {
         if (!child_indices[q].empty()) non_empty++;
     }
 
     if (non_empty < 2) {
-        // Don't subdivide if all points are in one quadrant
         is_leaf = true;
         return;
     }
 
-    // Create children
     is_leaf = false;
     for (int q = 0; q < 4; ++q) {
         if (!child_indices[q].empty()) {
@@ -413,7 +401,7 @@ void QuadtreeNode::getNodesAtDepth(int target_depth, std::vector<QuadtreeNode*>&
 }
 
 // ============================================================================
-// OctreeNode Implementation (3D spatial partitioning)
+// OctreeNode
 // ============================================================================
 
 void OctreeNode::build(const std::vector<std::array<double, 3>>& face_centers,
@@ -427,7 +415,7 @@ void OctreeNode::build(const std::vector<std::array<double, 3>>& face_centers,
         return;
     }
 
-    // Compute 3D bounding box
+    // Bounding box of the centroids
     min_bound = face_centers[indices[0]];
     max_bound = min_bound;
 
@@ -450,14 +438,12 @@ void OctreeNode::build(const std::vector<std::array<double, 3>>& face_centers,
     double dz = max_bound[2] - min_bound[2];
     diameter = std::sqrt(dx * dx + dy * dy + dz * dz);
 
-    // Check stopping conditions
     if (current_depth >= max_depth ||
         static_cast<int>(indices.size()) <= min_size) {
         is_leaf = true;
         return;
     }
 
-    // Partition into 8 octants
     std::array<std::vector<int>, 8> child_indices;
 
     for (int idx : indices) {
@@ -466,19 +452,17 @@ void OctreeNode::build(const std::vector<std::array<double, 3>>& face_centers,
         child_indices[octant].push_back(idx);
     }
 
-    // Check if partitioning is useful (at least 2 non-empty octants)
+    // A split that leaves every face in one octant does not refine the node
     int non_empty = 0;
     for (int o = 0; o < 8; ++o) {
         if (!child_indices[o].empty()) non_empty++;
     }
 
     if (non_empty < 2) {
-        // Don't subdivide if all points are in one octant
         is_leaf = true;
         return;
     }
 
-    // Create children
     is_leaf = false;
     for (int o = 0; o < 8; ++o) {
         if (!child_indices[o].empty()) {
@@ -520,7 +504,7 @@ void OctreeNode::getNodesAtDepth(int target_depth, std::vector<OctreeNode*>& nod
 }
 
 // ============================================================================
-// Block Implementations
+// Block products. Each adds to y, which the caller zeroes.
 // ============================================================================
 
 void SparseBlock::matvec(const double* x, double* y) const {
@@ -542,12 +526,8 @@ size_t SparseBlock::memoryBytes() const {
 void LowRankBlock::matvec(const double* x, double* y) const {
     if (rank == 0) return;
 
-    // y += U * diag(sigma) * V^T * x
-    // Manual loops avoid allocation overhead for small rank matrices
-    // Eigen Map + operations allocate temporaries which hurt performance
-
-    // Step 1: temp = diag(sigma) * V^T * x (rank x 1)
-    // Use stack allocation for small ranks (common case)
+    // y += U diag(sigma) V^T x in two passes, without Eigen temporaries.
+    // First temp = diag(sigma) V^T x, on the stack for rank <= 64.
     constexpr int STACK_THRESHOLD = 64;
     double temp_stack[STACK_THRESHOLD];
     std::vector<double> temp_heap;
@@ -562,7 +542,7 @@ void LowRankBlock::matvec(const double* x, double* y) const {
         temp[r] = sum * sigma(r);
     }
 
-    // Step 2: y += U * temp
+    // Then y += U temp
     for (int i = 0; i < n_rows; ++i) {
         double sum = 0.0;
         for (int r = 0; r < rank; ++r) {
@@ -579,7 +559,6 @@ size_t LowRankBlock::memoryBytes() const {
 }
 
 void DenseBlock::matvec(const double* x, double* y) const {
-    // Manual loop - avoids Eigen Map overhead for small blocks
     for (int i = 0; i < n_rows; ++i) {
         double sum = 0.0;
         for (int j = 0; j < n_cols; ++j) {
@@ -621,45 +600,38 @@ int HMatrixBlock::numCols() const {
 }
 
 void HMatrixBlock::matvec(const double* x, double* y) const {
-    // Note: x and y are in GLOBAL coordinates
-    // Each block type handles the global-to-local mapping differently
-
-    // Special handling for hierarchical blocks - they pass through to children
-    // which have their own global index mappings.
-    // IMPORTANT: HierarchicalBlocks don't store their own indices (memory optimization),
-    // so we check for this FIRST before checking row_indices/col_indices.
+    // x and y are global. A HierarchicalBlock stores no indices of its own and
+    // passes the global vectors to its children, so it is handled before the
+    // empty-index test below.
     if (std::holds_alternative<HierarchicalBlock>(data)) {
         const auto& hier = std::get<HierarchicalBlock>(data);
-        hier.matvec(x, y);  // Pass global arrays directly to children
+        hier.matvec(x, y);
         return;
     }
 
-    // Special handling for disk-backed blocks - they read data from mmap
-    // DiskBlock has a different signature: it needs indices passed in
+    // A DiskBlock reads its own global indices from the file
     if (std::holds_alternative<DiskBlock>(data)) {
         const auto& disk = std::get<DiskBlock>(data);
-        disk.matvec(x, y, row_indices, col_indices);  // Works directly on global arrays
+        disk.matvec(x, y, row_indices, col_indices);
         return;
     }
 
-    // For non-hierarchical blocks, we need indices for global-to-local mapping
+    // Any other block without index maps contributes nothing
     if (row_indices.empty() || col_indices.empty()) return;
 
-    // For non-hierarchical blocks: extract local portions, compute, write back
-    // Extract x values for our columns
+    // Gather x for the block's columns, multiply, and scatter-add into y
     std::vector<double> x_local(col_indices.size());
     for (size_t j = 0; j < col_indices.size(); ++j) {
         x_local[j] = x[col_indices[j]];
     }
 
-    // Compute local y
     std::vector<double> y_local(row_indices.size(), 0.0);
 
     std::visit([&x_local, &y_local](const auto& block) {
         block.matvec(x_local.data(), y_local.data());
     }, data);
 
-    // Add local y to global y
+    // Atomic, because under the Legacy matvec schedule two threads can add to one row
     for (size_t i = 0; i < row_indices.size(); ++i) {
         #pragma omp atomic
         y[row_indices[i]] += y_local[i];
@@ -675,15 +647,14 @@ size_t HMatrixBlock::memoryBytes() const {
 }
 
 // ============================================================================
-// HMatrixViewFactor Implementation
+// HMatrixViewFactor
 // ============================================================================
 
-// Macroscopic (smoothed) face normals via a LOCAL PLANE FIT (PCA of neighbor face
-// centers within `radius`): the eigenvector of the smallest covariance eigenvalue
-// is the local surface normal, oriented to agree with the facet normal. This gives
-// "up" on the flat floor and the true wall orientation on walls (UNLIKE averaging
-// facet normals, which cancels on steep/opposing faces and corrupts the VF). Used
-// for the VF cosine terms so grazing floor<->rim coupling survives on fine meshes.
+// Normal of the local best-fit plane at each face. The face centroids within
+// `radius` are weighted by area, and the eigenvector of the smallest eigenvalue
+// of their covariance about the weighted mean is the plane normal. Its sign is
+// chosen to agree with the facet normal. A face with fewer than 6 neighbors
+// keeps its facet normal. Neighbors are found in a grid of cells of size radius.
 void HMatrixViewFactor::computeSmoothedNormals(double radius) {
     const size_t N = face_centers_.size();
     smoothed_normals_.assign(N, {{0.0, 0.0, 0.0}});
@@ -713,7 +684,7 @@ void HMatrixViewFactor::computeSmoothedNormals(double radius) {
         long long cx = (long long)((ci[0] - mn[0]) * inv);
         long long cy = (long long)((ci[1] - mn[1]) * inv);
         long long cz = (long long)((ci[2] - mn[2]) * inv);
-        // accumulate weighted covariance of neighbor centers about their mean
+        // Area-weighted mean of the neighbor centroids in the 27 surrounding cells
         double sw = 0.0; std::array<double,3> mean = {{0,0,0}};
         std::vector<std::pair<std::array<double,3>,double>> nbr;
         nbr.reserve(64);
@@ -734,6 +705,7 @@ void HMatrixViewFactor::computeSmoothedNormals(double radius) {
                 }
         if (nbr.size() < 6 || sw <= 0) { smoothed_normals_[i] = face_normals_[i]; continue; }
         mean[0]/=sw; mean[1]/=sw; mean[2]/=sw;
+        // Area-weighted covariance about the mean
         Eigen::Matrix3d C = Eigen::Matrix3d::Zero();
         for (auto& pr : nbr) {
             double w = pr.second;
@@ -743,9 +715,9 @@ void HMatrixViewFactor::computeSmoothedNormals(double radius) {
         }
         C(1,0)=C(0,1); C(2,0)=C(0,2); C(2,1)=C(1,2);
         Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(C);
-        Eigen::Vector3d nrm = es.eigenvectors().col(0);   // smallest eigenvalue = normal
+        Eigen::Vector3d nrm = es.eigenvectors().col(0);   // eigenvalues ascend, so column 0 is the normal
         std::array<double,3> sn = {{nrm[0], nrm[1], nrm[2]}};
-        // orient to agree with the facet normal (outward)
+        // Same side as the facet normal
         const auto& fn = face_normals_[i];
         if (sn[0]*fn[0]+sn[1]*fn[1]+sn[2]*fn[2] < 0) { sn[0]=-sn[0]; sn[1]=-sn[1]; sn[2]=-sn[2]; }
         smoothed_normals_[i] = sn;
@@ -770,27 +742,21 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
     n_rows_ = n_faces;
     n_cols_ = n_faces;
 
-    // AUTO-SCALE parameters for very large meshes to prevent block explosion
-    // For 2M faces with min_block_size=64, we'd get ~1M+ blocks which is too many
+    // Above 500,000 faces, coarsen the tree to bound the number of blocks:
+    // min_block_size >= sqrt(n_faces/400), the square root of the faces per
+    // node with about 400 nodes, and max_tree_depth <= 6
     if (n_faces > 500000) {
-        // Scale min_block_size: target ~100-200 leaf blocks per tree dimension
-        // With octree depth 3, we have ~339 nodes, each with ~5893 faces
-        // min_block_size should be at least sqrt(faces_per_node) to avoid excessive subdivision
-        int faces_per_node_estimate = static_cast<int>(n_faces / 400);  // Assume ~400 octree nodes
+        int faces_per_node_estimate = static_cast<int>(n_faces / 400);  // about 400 nodes
         int new_min_block_size = std::max(config_.min_block_size,
             static_cast<int>(std::sqrt(static_cast<double>(faces_per_node_estimate))));
 
-        // Cap max_tree_depth to prevent deep recursion
         int new_max_depth = std::min(config_.max_tree_depth, 6);
 
-        // For >1M face meshes, hierarchical subdivision was previously disabled
-        // entirely to bound block count. That made the top-of-octree non-admissible
-        // blocks (~12k faces/side on Amundsen 4M) undivided, so the sparse-fallback
-        // working set ballooned past 300 GB at ~11% build progress before OOM.
-        // Clamp to 1 level instead: non-admissible huge blocks get a single 8×8
-        // subdivision, capping per-block working memory at ~(n/8)²·56 B while
-        // only ~64× multiplying a minority of blocks (admissible blocks are
-        // unaffected). Empirically keeps peak RSS bounded on 384 GB machines.
+        // Above 1,000,000 faces, allow one level of subdivision. An inadmissible
+        // block is then split once into up to 8 x 8 child pairs, so a child of
+        // a block of side n has about (n/8)^2 candidate pairs. Without any
+        // subdivision, the inadmissible blocks at the starting depth are too
+        // large to compute entry by entry.
         int new_hierarchical_levels = config_.max_hierarchical_levels;
         if (n_faces > 1000000) {
             new_hierarchical_levels = std::min(new_hierarchical_levels, 1);
@@ -820,10 +786,9 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
         }
     }
 
-    // Env override (tuning lever for OOM mitigation): more hierarchical levels
-    // subdivide the near-field non-admissible blocks into smaller leaves,
-    // shrinking per-block view-factor working memory at the cost of more
-    // (mostly cheap) blocks. Overrides the large-mesh clamp above.
+    // PTM_HMATRIX_HIER_LEVELS overrides the level count, including the limit
+    // above. More levels give smaller inadmissible blocks, so less working
+    // memory per block, and more blocks.
     if (const char* env_h = std::getenv("PTM_HMATRIX_HIER_LEVELS")) {
         int h = std::atoi(env_h);
         if (h >= 0) {
@@ -833,13 +798,11 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
         }
     }
 
-    // Always print basic H-matrix build info (this is important for large meshes)
     std::cout << "Building H-matrix view factor for " << n_faces << " faces..." << std::endl;
     {
-        // Show the tolerance in default float notation so an inherited
-        // std::fixed / low-precision stream state (from an upstream caller) cannot
-        // truncate it to a misleading "0.0". Display-only; the value is honored
-        // regardless. Save/restore leaves cout unchanged.
+        // Print the tolerance in default float notation, so a fixed low precision
+        // left on std::cout by a caller cannot print it as 0.0. The stream state
+        // is restored afterward.
         const std::ios::fmtflags saved_fmt = std::cout.flags();
         const std::streamsize saved_prec = std::cout.precision();
         std::cout.unsetf(std::ios::floatfield);
@@ -853,30 +816,27 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
     std::cout << "  Max SVD rank: " << config_.max_svd_rank << std::endl;
     std::cout << "  Max hierarchical levels: " << config_.max_hierarchical_levels << std::endl;
 
-    // Memory estimation for large meshes
+    // Reference sizes: the dense matrix, and a sparse matrix with 1000 entries per row [GiB]
     double estimated_dense_gb = (double(n_faces) * double(n_faces) * sizeof(double)) / (1024.0 * 1024.0 * 1024.0);
     double estimated_sparse_gb = (double(n_faces) * 1000.0 * (sizeof(double) + sizeof(int))) / (1024.0 * 1024.0 * 1024.0);
     std::cout << "  Estimated dense matrix: " << std::fixed << std::setprecision(1) << estimated_dense_gb << " GB" << std::endl;
     std::cout << "  Estimated sparse matrix (1000 nnz/row): " << estimated_sparse_gb << " GB" << std::endl;
     std::cout << "  H-matrix compression target: ~" << (estimated_sparse_gb / 10.0) << " GB" << std::endl;
 
-    // PHASE 1: Precompute face data
+    // Phase 1: face centroids, normals and areas
     auto phase1_start = std::chrono::high_resolution_clock::now();
 
     face_centers_.resize(n_faces);
     face_normals_.resize(n_faces);
     face_areas_.resize(n_faces);
 
-    // Recenter geometry to its bounding-box center. A surface patch can sit at
-    // planetary-scale absolute coordinates (e.g. lunar selenocentric, |Z|~1.7e6 m)
-    // while spanning only meters; at that magnitude a float32 ulp (~0.1 m) exceeds
-    // the feature size, collapsing Embree's BVH and making visibility ray tracing
-    // pathologically slow. The ray origins below derive from face_centers_, and
-    // RadiationExchangeManager applies this SAME bbox-center shift to the Embree
-    // scene vertices (computed identically from mesh_->vertices), so rays and scene
-    // stay in one small-coordinate space. View factors depend only on relative
-    // geometry, so the constant shift is exact; normals/areas use vertex
-    // differences and are unaffected.
+    // Shift the geometry to the center of its vertex bounding box. A surface
+    // patch in body-centered coordinates can lie about 1.7e6 m from the origin
+    // on the Moon, where the float32 spacing (about 0.1 m) exceeds the size of
+    // small features, and Embree's traversal degrades. RadiationExchangeManager
+    // applies the same shift to the scene vertices, so rays and scene share one
+    // frame. View factors depend only on relative positions, and normals and
+    // areas on vertex differences, so the shift does not change them.
     const auto& V0 = mesh_->vertices;
     std::array<double,3> bbmin = {{ V0[0][0], V0[0][1], V0[0][2] }};
     std::array<double,3> bbmax = bbmin;
@@ -891,9 +851,7 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
         0.5 * (bbmin[1] + bbmax[1]),
         0.5 * (bbmin[2] + bbmax[2])
     }};
-    // Published so the caller can CHECK it against the shift it actually
-    // applied to the scene, rather than trusting that two copies of the same
-    // formula stay in step. They did not, for the sparse builder, for a month.
+    // Kept so the caller can check it against the shift it applied to the scene
     scene_origin_shift_ = origin_shift;
 
     #pragma omp parallel for schedule(static)
@@ -903,14 +861,15 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
         const auto& v1 = mesh_->vertices[face[1]];
         const auto& v2 = mesh_->vertices[face[2]];
 
-        // Compute center (in recentered coordinates; see origin_shift above)
+        // Centroid, in the shifted frame
         face_centers_[i] = {{
             (v0[0] + v1[0] + v2[0]) / 3.0 - origin_shift[0],
             (v0[1] + v1[1] + v2[1]) / 3.0 - origin_shift[1],
             (v0[2] + v1[2] + v2[2]) / 3.0 - origin_shift[2]
         }};
 
-        // Compute normal and area
+        // Area and unit normal from the cross product of two edges. A degenerate
+        // face gets the normal +z.
         auto e1 = subtract(v1, v0);
         auto e2 = subtract(v2, v0);
         auto n = cross(e1, e2);
@@ -924,10 +883,11 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
         }
     }
 
-    // Optional: heightfield-horizon visibility (robust grazing-tangent occlusion).
-    // up = radial = normalize(origin_shift) (the patch's selenocentric center);
-    // cell ~ median face pitch (sqrt of mean area). Used in place of the Embree
-    // thin-ray in computeViewFactorRow/Column/Block when enabled.
+    // Optional heightfield horizon for occlusion (PTM_HMATRIX_HORIZON_VIS). The
+    // up direction is the unit vector to the bounding-box center (the local
+    // vertical in body-centered coordinates), and the cell size is
+    // sqrt(2 mean area). Used in place of Embree rays in computeViewFactorBlock()
+    // only.
     {
         const char* hv = std::getenv("PTM_HMATRIX_HORIZON_VIS");
         use_horizon_vis_ = (hv && std::atoi(hv) != 0);
@@ -935,7 +895,7 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
             double mean_area = 0.0;
             for (size_t i = 0; i < n_faces; ++i) mean_area += face_areas_[i];
             mean_area = n_faces ? mean_area / n_faces : 1.0;
-            double cell = std::sqrt(std::max(1e-6, 2.0 * mean_area));   // ~ face pitch
+            double cell = std::sqrt(std::max(1e-6, 2.0 * mean_area));   // about the face spacing [m]
             std::array<double,3> up = origin_shift;
             double Lu = std::sqrt(up[0]*up[0]+up[1]*up[1]+up[2]*up[2]);
             if (Lu > 0) { up[0]/=Lu; up[1]/=Lu; up[2]/=Lu; } else { up = {{0,0,1}}; }
@@ -945,10 +905,11 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
         }
     }
 
-    // Optional: smoothed (macroscopic) normals for the VF cosine terms. Raw
-    // per-facet normals on fine rough meshes decouple grazing floor<->rim pairs;
-    // the local-mean normal gives the resolution-independent VF (validated by
-    // bin/vf_hemisphere_mc: floor<->warm 0.0032 macroscopic vs ~0 per-facet at 400k).
+    // Optional best-fit-plane normals for the view-factor cosines
+    // (PTM_HMATRIX_SMOOTH_NORMALS, radius PTM_HMATRIX_SMOOTH_RADIUS, default 300 m).
+    // On a fine rough mesh the facet normals tilt away from the mean surface,
+    // and grazing pairs, such as a crater floor and a distant rim, can get a
+    // zero cosine from one of them.
     {
         const char* sn = std::getenv("PTM_HMATRIX_SMOOTH_NORMALS");
         use_smoothed_normals_ = (sn && std::atoi(sn) != 0);
@@ -966,11 +927,11 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
     auto phase1_end = std::chrono::high_resolution_clock::now();
     double phase1_ms = std::chrono::duration<double, std::milli>(phase1_end - phase1_start).count();
 
-    // PHASE 2: Build spatial partitioning tree (octree for 3D, or quadtree for 2D)
+    // Phase 2: cluster tree. The octree is always used. A 2-D quadtree would
+    // merge faces that differ only in height, such as a crater floor and the
+    // wall above it.
     auto phase2_start = std::chrono::high_resolution_clock::now();
 
-    // Use 3D octree by default for crater geometry (Z variation matters)
-    // Octree provides better clustering than quadtree for crater floors/rims
     use_octree_ = true;
 
     if (config_.verbose) {
@@ -982,52 +943,37 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
     std::vector<int> all_indices(n_faces);
     std::iota(all_indices.begin(), all_indices.end(), 0);
 
-    // Target faces per node depends on compression method
-    // WITH ACA: Per-block computation is O(n * k) where k is the rank (typically 10-50)
-    //   - However, when ACA fails, we fall back to sparse computation
-    //   - For very large meshes, we need smaller blocks to:
-    //     (a) Increase ACA success rate (better admissibility at smaller scales)
-    //     (b) Reduce memory when sparse fallback is needed
-    //   - Target ~2000 faces/node for large meshes, ~4000 for medium
-    //
-    // WITHOUT ACA (SVD): Per-block computation is O(n²)
-    //   - Need smaller blocks to keep computation tractable
-    //   - Target ~1000 faces/node
+    // Target faces per node at the starting depth. ACA costs O(n k) per block
+    // for rank k, but a block it cannot compress is computed entry by entry at
+    // O(n^2), so larger meshes get smaller nodes (5000, 3000, 2000 faces).
+    // The SVD method computes every block at O(n^2) and uses 1000.
     size_t target_faces_per_node;
     if (config_.compression_method == CompressionMethod::ACA) {
         if (n_faces > 2000000) {
-            target_faces_per_node = 2000;  // Very large mesh: smaller blocks for better ACA
+            target_faces_per_node = 2000;
         } else if (n_faces > 500000) {
-            target_faces_per_node = 3000;  // Large mesh
+            target_faces_per_node = 3000;
         } else {
-            target_faces_per_node = 5000;  // Medium mesh
+            target_faces_per_node = 5000;
         }
     } else {
-        target_faces_per_node = 1000;  // SVD is O(n²), keep blocks small
+        target_faces_per_node = 1000;
     }
 
-    // Calculate target node count based on mesh size
     size_t target_nodes = std::max(size_t(16), (n_faces + target_faces_per_node - 1) / target_faces_per_node);
 
-    // Hard limits - keep block count reasonable
-    // For octree at depth d, we have up to 8^d nodes (vs 4^d for quadtree)
-    // This means octree can achieve similar node counts at lower depth
-    //
-    // CRITICAL: Block pairs = nodes², so node count must be limited aggressively
-    // - 400 nodes → 160K block pairs (manageable)
-    // - 600 nodes → 360K block pairs (heavy)
-    // - 1000 nodes → 1M block pairs (too many for very large meshes)
-    //
-    // For very large meshes (>1M faces), we prioritize completing over optimal compression
+    // The number of root blocks is the square of the node count, so the node
+    // count is capped: 400 nodes (160,000 blocks) above 1.5 million faces, 600
+    // (360,000) above 500,000, and 1000 (1 million) otherwise, with at least 16
     size_t MAX_NODES;
     if (n_faces > 1500000) {
-        MAX_NODES = 400;  // 160K block pairs max for very large meshes (2M+ faces)
+        MAX_NODES = 400;
     } else if (n_faces > 500000) {
-        MAX_NODES = 600;  // 360K block pairs max for large meshes
+        MAX_NODES = 600;
     } else {
-        MAX_NODES = 1000; // 1M block pairs max for medium meshes
+        MAX_NODES = 1000;
     }
-    const size_t MIN_NODES = 16;        // At least 16 nodes for any mesh
+    const size_t MIN_NODES = 16;
 
     target_nodes = std::min(target_nodes, MAX_NODES);
     target_nodes = std::max(target_nodes, MIN_NODES);
@@ -1040,17 +986,19 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
         std::cout << "    Max nodes: " << MAX_NODES << " (~" << MAX_NODES * MAX_NODES / 1000 << "K block pairs)" << std::endl;
     }
 
-    int start_depth = 2;  // Default for small meshes
+    // Starting depth: 2 up to 100,000 faces. Above that, ceil(log8(target_nodes)),
+    // at least 2 and at most max_tree_depth - 2. It is then deepened while the
+    // nodes number fewer than target_nodes/2, and made shallower while they
+    // number more than MAX_NODES.
+    int start_depth = 2;
     size_t num_nodes = 0;
 
     if (use_octree_) {
-        // Build 3D octree
         octree_root_ = std::make_unique<OctreeNode>();
         octree_root_->build(face_centers_, all_indices,
                             config_.max_tree_depth, config_.min_block_size);
 
-        // For octree: 8^d nodes at depth d
-        // We want: 8^d ≈ target_nodes, so d ≈ log8(target_nodes)
+        // Up to 8^d nodes at depth d
         if (n_faces > 100000) {
             int target_depth = static_cast<int>(std::ceil(std::log(double(target_nodes)) / std::log(8.0)));
             start_depth = std::max(2, std::min(target_depth, config_.max_tree_depth - 2));
@@ -1064,7 +1012,6 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
         std::vector<OctreeNode*> octree_nodes;
         octree_root_->getNodesAtDepth(start_depth, octree_nodes);
 
-        // Adjust depth to get target node count
         while (octree_nodes.size() < target_nodes / 2 && start_depth < config_.max_tree_depth - 2) {
             octree_nodes.clear();
             start_depth++;
@@ -1084,12 +1031,12 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
 
         num_nodes = octree_nodes.size();
     } else {
-        // Build 2D quadtree (legacy path)
+        // Quadtree, not reached (use_octree_ is set above)
         quadtree_root_ = std::make_unique<QuadtreeNode>();
         quadtree_root_->build(face_centers_, all_indices,
                               config_.max_tree_depth, config_.min_block_size);
 
-        // For quadtree: 4^d nodes at depth d
+        // Up to 4^d nodes at depth d
         if (n_faces > 100000) {
             int target_depth = static_cast<int>(std::ceil(std::log(double(target_nodes)) / std::log(4.0)));
             start_depth = std::max(2, std::min(target_depth, config_.max_tree_depth - 2));
@@ -1129,10 +1076,9 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
     std::cout << "  " << (use_octree_ ? "Octree" : "Quadtree") << ": using depth " << start_depth
               << " (" << num_nodes << " nodes, ~" << (n_faces / std::max(num_nodes, size_t(1))) << " faces/node)" << std::endl;
 
-    // Store starting depth for hierarchical level limiting
+    // Subdivision levels are counted from the starting depth
     start_depth_ = start_depth;
 
-    // Reset statistics
     num_zero_blocks_ = 0;
     num_sparse_blocks_ = 0;
     num_lowrank_blocks_ = 0;
@@ -1140,10 +1086,9 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
     num_hierarchical_blocks_ = 0;
     total_nnz_ = 0;
 
-    // PHASE 3: Build H-matrix blocks for all node pairs
+    // Phase 3: one root block for every ordered pair of nodes at the starting depth
     auto phase3_start = std::chrono::high_resolution_clock::now();
 
-    // Get the node list based on tree type (need it for block building)
     std::vector<OctreeNode*> octree_nodes;
     std::vector<QuadtreeNode*> quadtree_nodes;
     if (use_octree_) {
@@ -1154,9 +1099,10 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
 
     size_t total_blocks = num_nodes * num_nodes;
 
-    // Safety check: ensure block count is reasonable
-    // With MAX_NODES=2000, we could have up to 4M blocks, but most will be zero
-    constexpr size_t MAX_BLOCKS = 4000000;  // 4M blocks max
+    // Stop rather than allocate more root blocks than this. The depth search
+    // above keeps the node count at or below MAX_NODES <= 1000, so the check
+    // does not fire on the octree path.
+    constexpr size_t MAX_BLOCKS = 4000000;
     if (total_blocks > MAX_BLOCKS) {
         std::cerr << "ERROR: H-matrix would require " << total_blocks << " blocks "
                   << "(max allowed: " << MAX_BLOCKS << ").\n"
@@ -1167,15 +1113,10 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
         throw std::runtime_error("H-matrix too large - block count exceeds safe limit");
     }
 
-    // Memory estimate for block storage
-    // Each block: unique_ptr (8) + variant (~64) + row/col indices (~16 per face avg)
-    size_t estimated_min_memory = total_blocks * 80;  // Very conservative minimum
+    // Memory estimates: 80 bytes of fixed overhead per block, and the row and
+    // column index lists, one int per face of each node, for every block
+    size_t estimated_min_memory = total_blocks * 80;
 
-    // More realistic memory estimate including index storage
-    // Each block pair copies row_indices and col_indices from both nodes
-    // For depth-3 octree with 283 nodes and 11,762 faces/node:
-    //   - Each block stores ~11,762 × 2 = 23,524 ints = 94 KB per block
-    //   - 80,089 blocks × 94 KB = 7.5 GB just for indices!
     size_t faces_per_node = n_faces / std::max(num_nodes, size_t(1));
     size_t index_memory_per_block = faces_per_node * 2 * sizeof(int);
     size_t estimated_index_memory = total_blocks * index_memory_per_block;
@@ -1186,33 +1127,25 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
               << estimated_index_memory / (1024.0 * 1024.0 * 1024.0) << " GB "
               << "(" << faces_per_node << " faces/node × 2 × " << total_blocks << " blocks)" << std::endl;
 
-    // Initial memory report
     size_t avail_before = getAvailableMemory();
     size_t total_mem = getTotalMemory();
     std::cout << "    System memory: " << std::fixed << std::setprecision(1)
               << avail_before / (1024.0 * 1024.0 * 1024.0) << " GB available / "
               << total_mem / (1024.0 * 1024.0 * 1024.0) << " GB total" << std::endl;
 
-    // Warning if estimated memory exceeds available
     if (estimated_index_memory > avail_before * 0.5) {
         std::cout << "    WARNING: Estimated index memory (" << estimated_index_memory / (1024*1024*1024)
                   << " GB) exceeds 50% of available memory!" << std::endl;
         std::cout << "    Consider increasing octree depth to reduce faces per node." << std::endl;
     }
 
-    // Auto-enable out-of-core if memory estimate exceeds threshold
-    // This writes block data to disk as it's computed, keeping only metadata in RAM
-    //
-    // Memory estimate needs to include ACTUAL block data, not just indices:
-    // - Sparse blocks: ~12 bytes per nnz (value + col_idx) + row_ptrs
-    // - Low-rank blocks: (n_rows + n_cols) * rank * 8 bytes for U/V + rank * 8 for sigma
-    //
-    // Empirical observation: For large meshes with ~2000 faces/node and ACA,
-    // actual memory is approximately 3-5x the index storage estimate due to:
-    // - Low-rank blocks dominate memory (U/V matrices at ~1.6 MB per block with rank 50)
-    // - ~5% of blocks become low-rank, ~12% become sparse
-    // Conservative multiplier to trigger out-of-core appropriately
-    size_t estimated_block_data = estimated_index_memory * 4;  // 4x for actual block data
+    // Out-of-core storage writes each block to disk as it is built and keeps
+    // only its descriptor in memory. It is enabled when the estimate exceeds
+    // memory_limit_gb, or 80% of available memory (50% above 500,000 faces),
+    // and always above 1,000,000 faces. The block data, sparse entries at about
+    // 12 bytes and low-rank factors at 8 (n_rows + n_cols) bytes per rank, are
+    // estimated as four times the index storage, an empirical factor.
+    size_t estimated_block_data = estimated_index_memory * 4;
     size_t estimated_total_memory = estimated_index_memory + estimated_min_memory + estimated_block_data;
 
     std::cout << "    Estimated total memory (with block data): ~" << std::fixed << std::setprecision(1)
@@ -1227,8 +1160,8 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
                   << config_.memory_limit_gb << " GB limit)" << std::endl;
     }
 
-    // Use lower threshold (50%) for large meshes to avoid late-stage OOM
-    // Memory estimates are often too low because they don't account for sparse fallbacks
+    // The estimate omits the working memory of blocks computed entry by entry,
+    // so large meshes use the lower threshold
     double ooc_threshold = (n_faces > 500000) ? 0.5 : 0.8;
     if (estimated_total_memory > avail_before * ooc_threshold) {
         auto_enable_out_of_core = true;
@@ -1237,8 +1170,6 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
                   << std::endl;
     }
 
-    // Force out-of-core for very large meshes regardless of memory estimate
-    // because sparse fallback blocks (30-40% of total) use far more memory than estimated
     if (n_faces > 1000000 && !config_.use_out_of_core && !auto_enable_out_of_core) {
         auto_enable_out_of_core = true;
         std::cout << "    Auto-enabling out-of-core storage (mesh > 1M faces)" << std::endl;
@@ -1247,8 +1178,7 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
     if (config_.use_out_of_core || auto_enable_out_of_core) {
         std::string ooc_path = config_.out_of_core_path;
         if (ooc_path.empty()) {
-            // Scratch location: honor $TMPDIR (POSIX; /tmp may be unwritable or
-            // small on shared hosts), fall back to /tmp.
+            // $TMPDIR if set, else /tmp
             const char* tmpdir = std::getenv("TMPDIR");
             std::string tmp_base = (tmpdir && *tmpdir) ? tmpdir : "/tmp";
             while (tmp_base.size() > 1 && tmp_base.back() == '/') tmp_base.pop_back();
@@ -1267,50 +1197,28 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
     std::atomic<size_t> blocks_completed{0};
     const size_t progress_interval = std::max(total_blocks / 100, static_cast<size_t>(1));
 
-    // CRITICAL: Limit concurrency for large meshes to avoid OOM
-    // Each block computation allocates temporary memory for:
-    //   - row_candidates: avg_faces_per_node vectors, each potentially hundreds of entries
-    //   - all_candidates: flattened version, potentially millions of entries
-    //   - ray_visible: boolean array for all candidates
-    //   - Various intermediate vectors during visibility testing
-    //
-    // Memory per block estimate depends on compression method:
-    //
-    // SVD method (original):
-    //   - For N faces/node with M col_faces: up to N*M candidate pairs to evaluate
-    //   - Each candidate: ~64 bytes for RayCandidate struct
-    //   - After geometric culling, typically ~10-30% of pairs remain as candidates
-    //   - For 13K x 13K block: ~170M pairs, ~30M candidates after culling = ~2GB just for candidates
-    //   - Conservative estimate: 200 KB per face in the larger dimension
-    //
-    // ACA method (new):
-    //   - Only computes one row OR one column at a time, not the full N×M block
-    //   - Memory for row/column: O(N) candidates, not O(N²)
-    //   - Each row/column computation: N candidates × 64 bytes = ~640 KB for 10K faces
-    //   - Plus rank×N storage for U,V matrices (rank typically 10-50)
-    //   - Conservative estimate: 10 KB per face (50× less than SVD)
-    //
+    // Thread count for the block build. Each thread holds the working memory of
+    // one block: the candidate pairs and their occlusion rays when the block is
+    // computed entry by entry, O(n^2) for side n, or one row and one column
+    // plus the factors under ACA, O(n k). The count is the smallest of the
+    // memory-based limit, the hard limits by block size, hmatrix_threads, and
+    // PTM_HMATRIX_THREADS, which overrides all of them.
     size_t avg_faces_per_node = n_faces / std::max(num_nodes, size_t(1));
     int max_threads = omp_get_max_threads();
     int threads_to_use = max_threads;
 
-    // Query available system memory
     size_t available_memory = getAvailableMemory();
     size_t total_memory = getTotalMemory();
 
-    // Estimate memory per concurrent block computation
-    // NOTE: ACA is O(n) for successful compression, but ~15-20% of blocks fall back
-    // to sparse computation which is O(n²). We use a weighted estimate to be safe.
+    // Working memory per block: 20 KiB per face under ACA, a weighted mean of
+    // blocks that compress (about 10 KiB per face) and blocks computed entry by
+    // entry (about 60 KiB per face), and 200 KiB per face under SVD, which
+    // computes every block entry by entry. Empirical factors.
     size_t mem_per_block;
     if (config_.compression_method == CompressionMethod::ACA) {
-        // ACA is O(n), but sparse fallback is O(n²)
-        // Sparse fallback: n faces × n faces × ~56 bytes (RayCandidate) / n ≈ 60 KB/face
-        // Weighted estimate: 80% ACA (10 KB) + 20% sparse (60 KB) = 20 KB/face
-        mem_per_block = avg_faces_per_node * 20ULL * 1024ULL;  // 20 KB per face (conservative)
+        mem_per_block = avg_faces_per_node * 20ULL * 1024ULL;
     } else {
-        // SVD: O(n²) memory per block (full candidate matrix)
-        // 200 KB per face is conservative estimate
-        mem_per_block = avg_faces_per_node * 200ULL * 1024ULL;  // 200 KB per face
+        mem_per_block = avg_faces_per_node * 200ULL * 1024ULL;
     }
 
     std::cout << "  Thread limiting for " << avg_faces_per_node << " faces/node "
@@ -1321,11 +1229,10 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
         std::cout << "    System memory: " << (available_memory / (1024*1024*1024)) << " GB available, "
                   << (total_memory / (1024*1024*1024)) << " GB total" << std::endl;
 
-        // Reserve 50% of available memory for safety (system + existing allocations)
-        // The illumination data alone uses ~60GB, so available memory may be very low
+        // Half of the available memory is left for other allocations of the
+        // run, such as the illumination data
         size_t usable_memory = available_memory / 2;
 
-        // Calculate safe thread count
         int safe_threads = static_cast<int>(usable_memory / mem_per_block);
         safe_threads = std::max(1, std::min(safe_threads, max_threads));
         threads_to_use = safe_threads;
@@ -1336,38 +1243,20 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
         std::cout << "    Memory query failed, using heuristic" << std::endl;
     }
 
-    // Apply hard limits based on block size regardless of memory query
-    // These are safety limits to prevent OOM even if memory reporting is inaccurate
-    // ACA uses much less memory, so hard limits are relaxed significantly
+    // Hard limits by block size, applied whatever the memory query reports
     int hard_limit = max_threads;
     if (config_.compression_method == CompressionMethod::ACA) {
-        // ACA: O(n) memory for successful compression, but ~30-40% of blocks
-        // fall back to sparse computation which uses O(n²) memory per thread.
-        // With out-of-core enabled, completed blocks are written to disk, so
-        // we can use more threads for faster computation.
-        // Working memory per thread is ~200-500 MB for sparse fallback blocks.
-
-        // Thread limits with out-of-core enabled (completed blocks go to disk):
-        // CRITICAL: For very large meshes with large blocks (>5000 faces/node),
-        // each thread can use 500MB+ during ACA row/column computation.
-        // Limit threads aggressively based on faces per node.
         if (out_of_core_enabled_) {
-            // Large-block builds blow up memory super-linearly in thread count.
-            // Measured on moon3d (1.7M-face bowl crater, 5756 faces/node, OOC):
-            // 4 threads drained 116 GB by 21% of the block build and OOM-killed
-            // (jetsam, exit -9); 1 thread stayed essentially FLAT (-1.3 GB over
-            // the same span). The cause is not the per-block O(n²) working set
-            // itself (~tens of MB) but multithreaded allocator fragmentation:
-            // each worker's arena grows and freed blocks are not reused across
-            // threads, so RSS climbs without bound. The old "~500 MB/thread"
-            // estimate undercounted this by ~250x. For sparse-fallback-heavy
-            // (concave) clusters we therefore serialize the build; benign
-            // (convex) large meshes that compress cleanly can raise the count
-            // via PTM_HMATRIX_THREADS (env override applied below).
+            // With out-of-core storage, finished blocks leave memory, and the
+            // limit is set by the working memory of blocks in progress. Above
+            // 5000 faces per node the build runs on one thread: with several
+            // threads, resident memory grows much faster than the per-block
+            // working sets account for, which points to allocator fragmentation
+            // across threads. PTM_HMATRIX_THREADS can raise the count for a
+            // mesh whose blocks compress well.
             if (avg_faces_per_node > 8000 || n_faces > 2500000) {
                 hard_limit = std::min(hard_limit, 1);
             } else if (avg_faces_per_node > 5000) {
-                // moon3d-class: proven OOM at 4 threads, flat at 1.
                 hard_limit = std::min(hard_limit, 1);
             } else if (avg_faces_per_node > 3000) {
                 hard_limit = std::min(hard_limit, 2);
@@ -1379,7 +1268,7 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
                 hard_limit = std::min(hard_limit, 16);
             }
         } else {
-            // Without out-of-core, be very conservative (completed blocks stay in RAM)
+            // Without out-of-core storage, finished blocks stay in memory
             if (n_faces > 1500000) {
                 hard_limit = std::min(hard_limit, 2);
             } else if (n_faces > 1000000) {
@@ -1389,16 +1278,12 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
             }
         }
     } else {
-        // SVD: O(n²) memory, keep original conservative limits
+        // SVD computes every block entry by entry, O(n^2) memory per thread
         if (avg_faces_per_node > 10000) {
-            // Very large blocks (>10K faces): limit to 2 threads
-            // Each block can easily use 2-4 GB during computation
             hard_limit = 2;
         } else if (avg_faces_per_node > 5000) {
-            // Large blocks (5K-10K faces): limit to 4 threads
             hard_limit = 4;
         } else if (avg_faces_per_node > 2000) {
-            // Medium blocks (2K-5K faces): limit to 8 threads
             hard_limit = 8;
         }
     }
@@ -1409,15 +1294,13 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
         threads_to_use = hard_limit;
     }
 
-    // Apply manual thread limit if specified via config
+    // hmatrix_threads can only lower the count
     if (config_.hmatrix_threads > 0 && config_.hmatrix_threads < threads_to_use) {
         std::cout << "    Manual thread limit: " << config_.hmatrix_threads << " threads" << std::endl;
         threads_to_use = config_.hmatrix_threads;
     }
 
-    // Env override (highest priority): tuning lever for OOM mitigation.
-    // Peak build memory scales ~linearly with concurrent block computations,
-    // so capping threads is the most direct way to bound RSS on a fixed machine.
+    // PTM_HMATRIX_THREADS sets the count, higher or lower, over every limit above
     if (const char* env_threads = std::getenv("PTM_HMATRIX_THREADS")) {
         int t = std::atoi(env_threads);
         if (t > 0) {
@@ -1432,15 +1315,14 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
     hmatrix_build_threads_ = threads_to_use;
     std::cout << std::flush;
 
-    // Time estimation for progress reporting
     auto block_start_time = std::chrono::high_resolution_clock::now();
     std::atomic<double> estimated_remaining_sec{-1.0};
 
-    // Memory reporting interval (every 10% or every 5000 blocks)
+    // Memory report every 10% of the blocks, but at most once per 5000 blocks
     size_t memory_report_interval = std::max(total_blocks / 10, static_cast<size_t>(5000));
     size_t last_memory_report = 0;
 
-    // Build blocks using appropriate tree type
+    // Root block (i, j) is stored at i * N + j, the layout prepareMatvecSchedule() relies on
     if (use_octree_) {
         #pragma omp parallel for schedule(dynamic) collapse(2)
         for (size_t i = 0; i < octree_nodes.size(); ++i) {
@@ -1448,7 +1330,6 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
                 size_t block_idx = i * octree_nodes.size() + j;
                 root_blocks_[block_idx] = buildBlock(octree_nodes[i], octree_nodes[j], start_depth);
 
-                // Progress update with time estimation
                 size_t completed = ++blocks_completed;
                 if (completed % progress_interval == 0 || completed == total_blocks) {
                     #pragma omp critical(hmatrix_progress)
@@ -1480,18 +1361,17 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
                                   << completed << "/" << total_blocks << ")" << time_str
                                   << "          " << std::flush;
 
-                        // Periodic memory report
                         if (completed - last_memory_report >= memory_report_interval) {
                             last_memory_report = completed;
                             size_t avail_mem = getAvailableMemory();
                             size_t idx_mem = g_total_index_bytes.load();
 
-                            // Check for block explosion (too many sub-blocks being created)
+                            // Warn when the blocks created so far exceed five times the
+                            // root count before half the roots are done
                             size_t total_blocks_created = num_zero_blocks_ + num_sparse_blocks_ +
                                 num_lowrank_blocks_ + num_hierarchical_blocks_ + num_disk_blocks_;
                             size_t expected_blocks_at_completion = (total_blocks_created * total_blocks) / std::max(completed, size_t(1));
 
-                            // Warn if block explosion detected (>5x expected)
                             if (total_blocks_created > 5 * total_blocks && completed < total_blocks / 2) {
                                 std::cout << std::endl << "  [WARNING] Block explosion detected! "
                                           << total_blocks_created << " blocks created from "
@@ -1501,7 +1381,6 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
                                 std::cout << "  [WARNING] Consider increasing min_block_size or disabling H-matrix" << std::endl;
                             }
 
-                            // Check for memory pressure (<10 GB available)
                             if (avail_mem < 10ULL * 1024 * 1024 * 1024) {
                                 std::cout << std::endl << "  [WARNING] Low memory: "
                                           << (avail_mem / (1024.0 * 1024.0 * 1024.0)) << " GB available"
@@ -1514,7 +1393,6 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
                                       << "Index storage: " << (idx_mem / (1024.0 * 1024.0)) << " MB"
                                       << std::endl;
 
-                            // Block type counts for diagnostics
                             std::cout << "  [MEM] Blocks: Zero=" << num_zero_blocks_
                                       << ", Sparse=" << num_sparse_blocks_
                                       << ", LowRank=" << num_lowrank_blocks_
@@ -1522,17 +1400,15 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
                                       << ", Disk=" << num_disk_blocks_
                                       << std::endl;
 
-                            // Estimate memory usage by block type
-                            // ZeroBlock: ~16 bytes each (just n_rows/n_cols)
-                            // DiskBlock: ~64 bytes each (metadata only)
-                            // HierarchicalBlock: ~64 bytes + children vector overhead
-                            // In-memory blocks: varies significantly
+                            // Rough per-block overheads [bytes]: 16 for a zero block, 64 for
+                            // a disk descriptor, 256 for a hierarchical block with its child
+                            // list, 56 for each HMatrixBlock. In-memory block data are not counted.
                             size_t zero_mem = num_zero_blocks_ * 16;
                             size_t disk_mem = num_disk_blocks_ * 64;
-                            size_t hier_mem = num_hierarchical_blocks_ * 256;  // Estimate with children overhead
+                            size_t hier_mem = num_hierarchical_blocks_ * 256;
                             size_t struct_overhead = (num_zero_blocks_ + num_sparse_blocks_ +
                                                       num_lowrank_blocks_ + num_hierarchical_blocks_ +
-                                                      num_disk_blocks_) * 56;  // HMatrixBlock base overhead
+                                                      num_disk_blocks_) * 56;
                             size_t est_overhead = zero_mem + disk_mem + hier_mem + struct_overhead + idx_mem;
 
                             std::cout << "  [MEM] Est. tree overhead: "
@@ -1540,20 +1416,17 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
                                       << ", Hier recursions: " << g_hierarchical_recursions.load()
                                       << std::endl;
 
-                            // Small block stats (key for memory debugging)
                             size_t small_count = g_small_blocks_count.load();
                             size_t small_bytes = g_small_blocks_bytes.load();
                             std::cout << "  [MEM] Small blocks in RAM: " << small_count
                                       << " (" << (small_bytes / (1024.0 * 1024.0)) << " MB)"
                                       << std::endl;
 
-                            // ACA stats
                             std::cout << "  [MEM] ACA: " << g_aca_successes.load() << "/" << g_aca_attempts.load()
                                       << ", Sparse fallback: " << g_sparse_fallback_calls.load()
                                       << ", Skipped: " << g_sparse_fallback_skipped.load()
                                       << std::endl;
 
-                            // Dynamic memory warning when critically low
                             constexpr size_t CRITICAL_MEMORY_GB = 20;
                             if (avail_mem < CRITICAL_MEMORY_GB * 1024ULL * 1024ULL * 1024ULL) {
                                 std::cout << "  [MEM] WARNING: Available memory critically low! "
@@ -1561,12 +1434,9 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
                                           << "or increasing system memory." << std::endl;
                             }
 
-                            // Note: no periodic buffer-cache flush is needed. On macOS the
-                            // out-of-core fd is opened with F_NOCACHE (see initOutOfCore), so
-                            // writes go straight to disk and never accumulate in the unified
-                            // buffer cache. The old F_FULLFSYNC here did not evict cached pages
-                            // (it only forced dirty data to the platter) and was an expensive
-                            // no-op for the RAM problem it was meant to solve.
+                            // No cache flush is needed here. On macOS the out-of-core file
+                            // is opened with F_NOCACHE (initOutOfCore), so its writes do not
+                            // stay in the buffer cache. F_FULLFSYNC would not evict pages.
                         }
                     }
                 }
@@ -1579,7 +1449,6 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
                 size_t block_idx = i * quadtree_nodes.size() + j;
                 root_blocks_[block_idx] = buildBlock(quadtree_nodes[i], quadtree_nodes[j], start_depth);
 
-                // Progress update with time estimation
                 size_t completed = ++blocks_completed;
                 if (completed % progress_interval == 0 || completed == total_blocks) {
                     #pragma omp critical(hmatrix_progress)
@@ -1615,10 +1484,10 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
             }
         }
     }
-    std::cout << std::endl;  // Newline after progress
+    std::cout << std::endl;
 
-    // Free spatial tree to save memory (~14 GB for 2M faces)
-    // The tree is only needed during block building, not for matvec
+    // The tree is not needed after the block build. Every node holds a copy of
+    // its face list, so the tree takes memory of order n_faces times the depth.
     if (use_octree_ && octree_root_) {
         octree_root_.reset();
         std::cout << "  Freed octree after block building" << std::endl;
@@ -1627,11 +1496,11 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
         std::cout << "  Freed quadtree after block building" << std::endl;
     }
 
-    // Finalize out-of-core storage if enabled
+    // Close the out-of-core file for writing, map it, and point every DiskBlock,
+    // including those inside hierarchical blocks, at the mapping
     if (out_of_core_enabled_) {
         finalizeOutOfCore();
 
-        // Helper lambda to recursively update mmap_base in all DiskBlocks
         std::function<void(HMatrixBlock*)> updateMmapBase = [&](HMatrixBlock* block) {
             if (!block) return;
 
@@ -1639,7 +1508,6 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
                 auto& disk = std::get<DiskBlock>(block->data);
                 disk.mmap_base = out_of_core_mmap_;
             } else if (std::holds_alternative<HierarchicalBlock>(block->data)) {
-                // Recurse into children of hierarchical blocks
                 auto& hier = std::get<HierarchicalBlock>(block->data);
                 for (auto& child : hier.children) {
                     updateMmapBase(child.get());
@@ -1647,7 +1515,6 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
             }
         };
 
-        // Update all DiskBlock pointers to the mmap base (recursively)
         for (auto& block : root_blocks_) {
             updateMmapBase(block.get());
         }
@@ -1655,7 +1522,6 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
         std::cout << "  Out-of-core: " << num_disk_blocks_ << " blocks written to disk" << std::endl;
     }
 
-    // Restore original thread count
     omp_set_num_threads(max_threads);
 
     auto phase3_end = std::chrono::high_resolution_clock::now();
@@ -1664,19 +1530,16 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
     auto end_time = std::chrono::high_resolution_clock::now();
     double elapsed = std::chrono::duration<double>(end_time - start_time).count();
 
-    // Near-field physical-bound tripwire. Deliberately OUTSIDE the verbose
-    // block: a clamped view factor is an energy-conservation event, and it
-    // prints nothing when it did not fire.
+    // Reports below are printed whatever the verbose setting. A clamped
+    // near-field view factor means the quadrature exceeded the physical bound.
+    // This report prints nothing when no clamp occurred.
     reportNearFieldBoundClamps("H-matrix builder",
                                rad_config_.nearfield_quadrature_order);
     reportVisibilityUnresolvable("H-matrix builder");
 
-    // NOT behind verbose. Which entries of this matrix came through the ACA
-    // cross generators, and how close those pairs got to the near-field window,
-    // is provenance for the physics -- and until 2026-08-23 the cross
-    // generators skipped the near field entirely, so "how close did they get"
-    // was the difference between a latent defect and an active one. It is one
-    // line, and a verbose-gated diagnostic is a diagnostic nobody reads.
+    // Entries from the ACA row and column generators, and how close those
+    // pairs came to the near-field window. The printed label "r/4d" is r/(w d)
+    // for the configured window factor w.
     {
         const size_t cp = g_cross_pairs.load();
         std::cout << "  ACA cross-generator entries: " << cp;
@@ -1690,19 +1553,13 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
         std::cout << std::endl;
     }
 
-    // NOT behind verbose. Near pairs whose M1 estimate is below the pre-cull
-    // floor now reach the refined kernel instead of being deleted on the
-    // strength of the estimator the refinement exists to replace. A zero here
-    // is a MEASURED zero -- the change was inert on this mesh -- and a non-zero
-    // is the population that used to be silently missing.
+    // Near-field pairs whose M1 value is below the storage floor. They are
+    // passed to the quadrature, since M1 is the estimate that is wrong there.
     std::cout << "  Near pairs that bypassed the M1 pre-cull: "
               << g_precull_near_bypassed.load() << std::endl;
 
-    // NOT behind verbose, and NOT silent. tryCompressToLowRank() clamps its
-    // truncation rank at max_svd_rank and returns success even when the
-    // requested compression_tolerance was not met. That is a defensible memory
-    // bound and an indefensible silence: a block stored at a tolerance nobody
-    // asked for is a physics decision made by a constant.
+    // Blocks stored short of compression_tolerance because the SVD rank cap
+    // bound. A warning, or a stop with PTM_HMATRIX_RANK_CAP_FATAL=1.
     {
         const size_t capped = g_svd_rank_capped.load();
         if (capped > 0) {
@@ -1743,12 +1600,12 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
     }
 }
 
-// Helper to check if two clusters can potentially see each other
 bool HMatrixViewFactor::canClustersSeeEachOther(
     QuadtreeNode* row_node,
     QuadtreeNode* col_node) const {
 
-    // Compute average normals for each cluster
+    // Mean normal and mean center of each cluster. The mean normal is not
+    // normalized, so a cluster with spread normals is culled less often.
     std::array<double, 3> avg_normal_row = {{0, 0, 0}};
     std::array<double, 3> avg_center_row = {{0, 0, 0}};
     for (int idx : row_node->face_indices) {
@@ -1789,40 +1646,35 @@ bool HMatrixViewFactor::canClustersSeeEachOther(
         avg_center_col[2] /= n_col;
     }
 
-    // Direction from row cluster to col cluster
+    // Unit vector from the row cluster to the column cluster
     auto r_vec = subtract(avg_center_col, avg_center_row);
     double r2 = dot(r_vec, r_vec);
-    if (r2 < 1e-20) return true;  // Overlapping clusters - need to check individually
+    if (r2 < 1e-20) return true;  // coincident mean centers: no direction, keep the block
 
     double r = std::sqrt(r2);
     std::array<double, 3> r_hat = {{r_vec[0] / r, r_vec[1] / r, r_vec[2] / r}};
 
-    // For the row cluster to see the col cluster:
-    // avg_normal_row should point toward col (dot > 0)
-    // avg_normal_col should point toward row (dot < 0)
+    // The row cluster faces the column cluster when dot_row > 0, and the column
+    // cluster faces the row cluster when dot_col < 0. The block is culled when
+    // either faces away by more than the threshold, which is loose because the
+    // test uses means.
     double dot_row = dot(avg_normal_row, r_hat);
     double dot_col = dot(avg_normal_col, r_hat);
 
-    // Use a relaxed threshold since we're using averages
-    // If average normals are strongly opposing, skip the block
-    // But be conservative - only skip if very clearly back-facing
     static constexpr double CLUSTER_BACKFACE_THRESHOLD = -0.5;
 
-    // If row cluster clearly faces away from col cluster
     if (dot_row < CLUSTER_BACKFACE_THRESHOLD) return false;
 
-    // If col cluster clearly faces away from row cluster
     if (dot_col > -CLUSTER_BACKFACE_THRESHOLD) return false;
 
-    return true;  // Might be visible, need to check
+    return true;
 }
 
-// Octree version of canClustersSeeEachOther (identical logic, different node type)
+// Same test as the quadtree version above
 bool HMatrixViewFactor::canClustersSeeEachOther(
     OctreeNode* row_node,
     OctreeNode* col_node) const {
 
-    // Compute average normals for each cluster
     std::array<double, 3> avg_normal_row = {{0, 0, 0}};
     std::array<double, 3> avg_center_row = {{0, 0, 0}};
     for (int idx : row_node->face_indices) {
@@ -1863,10 +1715,10 @@ bool HMatrixViewFactor::canClustersSeeEachOther(
         avg_center_col[2] /= n_col;
     }
 
-    // Direction from row cluster to col cluster
+    // Unit vector from the row cluster to the column cluster
     auto r_vec = subtract(avg_center_col, avg_center_row);
     double r2 = dot(r_vec, r_vec);
-    if (r2 < 1e-20) return true;  // Overlapping clusters - need to check individually
+    if (r2 < 1e-20) return true;  // coincident mean centers: no direction, keep the block
 
     double r = std::sqrt(r2);
     std::array<double, 3> r_hat = {{r_vec[0] / r, r_vec[1] / r, r_vec[2] / r}};
@@ -1887,18 +1739,16 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
     QuadtreeNode* col_node,
     int depth) {
 
+    // Index lists are copied into the block only for a block with entries.
+    // A ZeroBlock carries none.
     auto block = std::make_unique<HMatrixBlock>();
-    // NOTE: We defer copying indices until we know the block type.
-    // ZeroBlocks don't need indices, saving memory for large meshes.
 
     int n_rows = static_cast<int>(row_node->face_indices.size());
     int n_cols = static_cast<int>(col_node->face_indices.size());
 
-    // Use references to node indices to avoid copying until we know block type
     const std::vector<int>& row_faces = row_node->face_indices;
     const std::vector<int>& col_faces = col_node->face_indices;
 
-    // Check for empty blocks
     if (n_rows == 0 || n_cols == 0) {
         ZeroBlock zero;
         zero.n_rows = n_rows;
@@ -1909,8 +1759,7 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
         return block;
     }
 
-    // CLUSTER-LEVEL CULLING: Check if clusters can potentially see each other
-    // This is a conservative test using average normals - only skips clearly back-facing clusters
+    // Back-facing cull on the cluster mean normals
     auto cull_start = std::chrono::high_resolution_clock::now();
     bool clusters_visible = canClustersSeeEachOther(row_node, col_node);
     auto cull_end = std::chrono::high_resolution_clock::now();
@@ -1928,9 +1777,8 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
         return block;
     }
 
-    // For small blocks, compute directly
+    // Small block: compute every entry, then offer it to the SVD truncation
     if (n_rows * n_cols <= config_.min_block_size * config_.min_block_size) {
-        // Compute sparse matrix
         SparseBlock sparse;
         auto vf_start = std::chrono::high_resolution_clock::now();
         computeViewFactorBlock(row_faces, col_faces, sparse);
@@ -1939,7 +1787,6 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
         g_view_factor_calls++;
 
         if (sparse.values.empty()) {
-            // No visible faces - don't need indices
             ZeroBlock zero;
             zero.n_rows = n_rows;
             zero.n_cols = n_cols;
@@ -1947,13 +1794,11 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
             #pragma omp atomic
             num_zero_blocks_++;
         } else {
-            // Non-zero small block - track memory usage (atomic variable, no pragma needed)
             g_small_blocks_count++;
 
             #pragma omp atomic
             total_nnz_ += sparse.values.size();
 
-            // Try low-rank compression
             LowRankBlock lowrank;
             auto svd_start = std::chrono::high_resolution_clock::now();
             bool compressed = tryCompressToLowRank(sparse, lowrank, config_.compression_tolerance);
@@ -1961,7 +1806,7 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
             g_time_svd_us += std::chrono::duration_cast<std::chrono::microseconds>(svd_end - svd_start).count();
             g_svd_calls++;
 
-            // OUT-OF-CORE: For very large meshes, write even small blocks to disk
+            // With out-of-core storage, small blocks also go to disk
             if (out_of_core_enabled_) {
                 std::vector<int> row_faces_copy(row_faces);
                 std::vector<int> col_faces_copy(col_faces);
@@ -1972,15 +1817,14 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
                     disk = writeBlockToDisk(sparse, row_faces_copy, col_faces_copy);
                 }
                 block->data = disk;
-                // Keep parent indices populated. writeBlock() serializes them; if
-                // cleared, loaded H-matrix matvec silently skips every disk-backed
-                // block (empty-indices guard in HMatrixBlock::matvec) -> zero flux.
+                // The index lists stay on the block. writeBinary() saves them, and
+                // a block loaded without them is skipped by HMatrixBlock::matvec(),
+                // which would drop its flux.
                 block->row_indices = row_faces;
                 block->col_indices = col_faces;
                 #pragma omp atomic
                 num_disk_blocks_++;
             } else {
-                // In-memory: store as before
                 block->row_indices = row_faces;
                 block->col_indices = col_faces;
                 size_t index_bytes = (n_rows + n_cols) * sizeof(int);
@@ -2004,10 +1848,9 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
         return block;
     }
 
-    // Check admissibility - if clusters are well-separated, try compression
+    // Admissible (well-separated) block: low-rank compression
     if (isAdmissible(row_node, col_node)) {
 
-        // Try ACA first if enabled (much faster for large blocks)
         if (config_.compression_method == CompressionMethod::ACA) {
             LowRankBlock lowrank;
             auto aca_start = std::chrono::high_resolution_clock::now();
@@ -2019,21 +1862,19 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
             g_svd_calls++;
 
             if (aca_success) {
-                // OUT-OF-CORE: Write LowRankBlock to disk instead of storing in RAM
                 if (out_of_core_enabled_) {
                     std::vector<int> row_faces_copy(row_faces);
                     std::vector<int> col_faces_copy(col_faces);
                     DiskBlock disk = writeBlockToDisk(lowrank, row_faces_copy, col_faces_copy);
 
                     block->data = disk;
-                    // Keep parent indices populated (see zero-flux bug note).
+                    // Index lists stay on the block (see the small-block case)
                     block->row_indices = row_faces;
                     block->col_indices = col_faces;
 
                     #pragma omp atomic
                     num_disk_blocks_++;
                 } else {
-                    // In-memory: store as before
                     block->row_indices = row_faces;
                     block->col_indices = col_faces;
                     size_t index_bytes = (n_rows + n_cols) * sizeof(int);
@@ -2046,9 +1887,9 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
                 return block;
             }
 
-            // ACA failed on admissible block - DO NOT subdivide!
-            // For well-separated clusters, compute directly as sparse or zero.
-            // Subdividing admissible blocks causes exponential block explosion.
+            // ACA failed. A block of at most 500 faces per side is computed
+            // entry by entry. A larger one is stored as zero on this path,
+            // which has no bisection.
             constexpr size_t MAX_DIRECT_COMPUTE = 500;
             if (n_rows <= MAX_DIRECT_COMPUTE && n_cols <= MAX_DIRECT_COMPUTE) {
                 SparseBlock sparse;
@@ -2065,13 +1906,12 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
                     #pragma omp atomic
                     total_nnz_ += sparse.values.size();
 
-                    // OUT-OF-CORE: Write sparse block to disk
                     if (out_of_core_enabled_) {
                         std::vector<int> row_faces_copy(row_faces);
                         std::vector<int> col_faces_copy(col_faces);
                         DiskBlock disk = writeBlockToDisk(sparse, row_faces_copy, col_faces_copy);
                         block->data = disk;
-                        // Keep parent indices populated (see zero-flux bug note).
+                        // Index lists stay on the block (see the small-block case)
                         block->row_indices = row_faces;
                         block->col_indices = col_faces;
                         #pragma omp atomic
@@ -2087,8 +1927,6 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
                 }
                 return block;
             } else {
-                // Large admissible block where ACA failed - treat as zero
-                // This is the key fix: prevents memory explosion from subdivision
                 g_aca_fail_to_zero++;
                 ZeroBlock zero;
                 zero.n_rows = n_rows;
@@ -2100,8 +1938,7 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
             }
         }
 
-        // Traditional approach (SVD method only): compute full sparse block, then try SVD compression
-        // WARNING: This path uses O(n²) memory and should only be used with few threads
+        // SVD method: compute every entry, then truncate the SVD. O(n^2) memory per block.
         if (config_.compression_method == CompressionMethod::SVD) {
             SparseBlock sparse;
             auto vf_start = std::chrono::high_resolution_clock::now();
@@ -2120,7 +1957,6 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
                 return block;
             }
 
-            // Non-zero block - copy indices
             block->row_indices = row_faces;
             block->col_indices = col_faces;
             size_t index_bytes = (n_rows + n_cols) * sizeof(int);
@@ -2143,22 +1979,18 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
                 return block;
             }
 
-            // Low-rank failed, use sparse
             block->data = std::move(sparse);
             #pragma omp atomic
             num_sparse_blocks_++;
             return block;
         }
 
-        // ACA mode: if ACA failed on an admissible block, fall through to subdivision
-        // (don't return here - let the code below try hierarchical subdivision)
+        // Both compression methods return above, so an admissible block does
+        // not reach the code below
     }
 
-    // Not admissible and not small - subdivide if possible
-    // Use hierarchical blocks for better scalability on large meshes
-    //
-    // MEMORY SAFETY: Limit hierarchical recursion depth relative to start_depth_.
-    // max_hierarchical_levels limits how many levels of HierarchicalBlock nesting are allowed.
+    // Inadmissible block: split into child-cluster pairs while fewer than
+    // max_hierarchical_levels levels lie between this depth and start_depth_
     int hierarchical_depth = depth - start_depth_;
     bool hierarchical_limit_exceeded = hierarchical_depth >= config_.max_hierarchical_levels;
 
@@ -2167,14 +1999,11 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
 
         g_hierarchical_recursions++;
 
+        // The children carry the index lists, so this block stores none
         HierarchicalBlock hier;
         hier.n_rows = n_rows;
         hier.n_cols = n_cols;
-        // NOTE: HierarchicalBlock.row_indices/col_indices are NOT used by matvec!
-        // matvec just passes through to children which have their own indices.
-        // So we DON'T copy indices here - this saves massive memory.
 
-        // Count valid children first to check if subdivision is worthwhile
         int num_valid_pairs = 0;
         for (int ri = 0; ri < 4; ++ri) {
             if (!row_node->children[ri]) continue;
@@ -2184,11 +2013,10 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
             }
         }
 
-        // Only subdivide if there are multiple children (otherwise no benefit)
+        // A single child pair would repeat this block
         if (num_valid_pairs >= 2) {
             hier.children.reserve(num_valid_pairs);
 
-            // Build child blocks for all quadrant pairs
             for (int ri = 0; ri < 4; ++ri) {
                 if (!row_node->children[ri]) continue;
                 for (int ci = 0; ci < 4; ++ci) {
@@ -2206,10 +2034,6 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
             }
 
             if (!hier.children.empty()) {
-                // NOTE: For HierarchicalBlock, we DON'T need block->row_indices/col_indices
-                // The matvec for HierarchicalBlock just passes through to children.
-                // NOT copying indices here saves massive memory for large meshes!
-
                 block->data = std::move(hier);
                 #pragma omp atomic
                 num_hierarchical_blocks_++;
@@ -2218,20 +2042,10 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
         }
     }
 
-    // Fall back to sparse computation
-    // WARNING: This uses O(n²) memory. For ACA mode with large blocks, this is dangerous.
-    // Only do full sparse computation for small blocks.
-    //
-    // Cap chosen for two regimes:
-    //   - Without OOC: tight (300) to keep concurrent-thread working-set bounded.
-    //   - With OOC: 5000. Rationale:
-    //     * 1.57M-face probe had ~5809 faces/node with cap=2000 silently zeroing
-    //       5749/65469 (8.8%) non-zero blocks. Raising to 5000 covers that regime.
-    //     * 4M-face Amundsen build at cap=10000 grew to 315 GB RSS at only 11%
-    //       completion on a 384 GB machine — sparse-fallback working memory
-    //       (O(n²)·56 B) accumulates too fast on deep-crater geometry even with
-    //       the thread limiter. 5000 caps working set at ~1.4 GB per block ×
-    //       4 threads = 5.6 GB concurrent; completion is safe.
+    // Not subdivided: compute every entry, O(n^2) memory. Under ACA a block
+    // with a side above the cap is stored as zero instead. The cap is 300 faces
+    // in memory and 5000 with out-of-core storage, where finished blocks leave
+    // memory. PTM_HMATRIX_SPARSE_CAP overrides it.
     static const size_t sparse_cap_override_q = [](){
         const char* e = std::getenv("PTM_HMATRIX_SPARSE_CAP");
         return e ? std::strtoul(e, nullptr, 10) : 0UL;
@@ -2241,10 +2055,7 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
 
     if (config_.compression_method == CompressionMethod::ACA &&
         (n_rows > max_sparse_size_q || n_cols > max_sparse_size_q)) {
-        // Block is too large for safe O(n²) computation with many threads
-        // Store as zero block - this sacrifices accuracy but prevents OOM
-        // This should rarely happen if the tree depth and the cap above are sized
-        // to let normal cluster pairs fit.
+        // Near-field coupling of this block is lost. Counted and printed.
         g_sparse_fallback_skipped++;
         ZeroBlock zero;
         zero.n_rows = n_rows;
@@ -2267,7 +2078,6 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
         #pragma omp atomic
         num_zero_blocks_++;
     } else {
-        // Non-zero sparse block - copy indices
         block->row_indices = row_faces;
         block->col_indices = col_faces;
         size_t index_bytes = (n_rows + n_cols) * sizeof(int);
@@ -2284,20 +2094,15 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
 }
 
 // ============================================================================
-// Bounded recursive subdivision of a LARGE admissible block
+// Bisection of a large block by face lists
 // ============================================================================
-// Replaces the old "zero the large admissible block" fallback. Bisects the
-// FACE-INDEX LISTS directly (not octree children, which may be leaves) by spatial
-// median, re-attempts ACA on each compact sub-cluster, and computes small leaves
-// as exact sparse -- so crater floor<->wall coupling survives above ~100k faces
-// without the 266 GB single-block RSS balloon. Fan-out is 2 per level and the
-// indices are PARTITIONED (never duplicated), so total work is LINEAR in block
-// size, not the exponential blow-up the old comment feared (that referred to
-// subdividing the 8x8 octree children, not the face lists). RSS is bounded at
-// every level: no ACA runs on a side > aca_cap and each sparse leaf is
-// <= subdiv_leaf_size. Termination is guaranteed -- each level strictly halves
-// the larger dimension, so both reach <= leaf in finite steps where the sparse
-// leaf branch returns; the absolute depth cap is only a paranoia backstop.
+// The face lists are split directly, not through octree children, which may
+// be leaves. Each level halves the longer list and the halves partition it, so
+// the work is linear in block size. Working memory is bounded at every level:
+// ACA runs on no side above the ACA cap, and a leaf computed entry by entry has
+// sides of at most subdiv_leaf_size. Both sides reach that size after finitely
+// many halvings, so the recursion ends there. The depth cap of 64 is a
+// backstop.
 std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildAdmissibleSubdivided(
     const std::vector<int>& row_faces,
     const std::vector<int>& col_faces,
@@ -2309,22 +2114,21 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildAdmissibleSubdivided(
     const size_t leaf = static_cast<size_t>(std::max(1, config_.subdiv_leaf_size));
     const size_t aca_cap = getAcaCap();
 
-    // Emit one leaf pair: cheap ACA (compact sub-cluster, within cap) else exact
-    // sparse (small enough) else nullptr to signal "recurse". Mirrors the existing
-    // ACA-success and <=500-sparse paths, honoring out-of-core and the zero-flux
-    // index guard. ACA is skipped on the entry block (subdiv_depth == 0): we are
-    // here precisely because ACA on the full block is too big or already failed.
+    // One leaf for the pair (rf, cf): a low-rank block if ACA succeeds, else a
+    // block computed entry by entry if both sides are at most `leaf`, else
+    // nullptr, which means bisect. Storage follows buildBlock(), including
+    // out-of-core writes and the index lists on every block with entries. ACA
+    // is skipped at subdiv_depth 0, since the caller came here because ACA on
+    // the whole block was skipped or failed.
     auto emit_leaf = [&](const std::vector<int>& rf,
                          const std::vector<int>& cf) -> std::unique_ptr<HMatrixBlock> {
         const int rn = static_cast<int>(rf.size());
         const int cn = static_cast<int>(cf.size());
         auto blk = std::make_unique<HMatrixBlock>();
 
-        // (a) Compact sub-cluster within the ACA cap: try cheap low-rank first.
-        // Skipped for near-field (inadmissible) reroutes (try_aca=false): those
-        // blocks are not low-rank, so a rank-capped ACA would under-count the
-        // strong floor<->wall coupling and inject small negative entries; we want
-        // exact sparse leaves there.
+        // (a) ACA within the cap. Not tried for inadmissible blocks
+        // (try_aca false). Their entries are not low rank, so a rank-capped ACA
+        // would underestimate the coupling and can give small negative entries.
         if (try_aca && subdiv_depth > 0 &&
             (aca_cap == 0 || ((size_t)rn <= aca_cap && (size_t)cn <= aca_cap)) &&
             rn >= config_.aca_min_block_size && cn >= config_.aca_min_block_size) {
@@ -2355,7 +2159,7 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildAdmissibleSubdivided(
             }
         }
 
-        // (b) Small enough for an exact sparse leaf.
+        // (b) Every entry computed
         if ((size_t)rn <= leaf && (size_t)cn <= leaf) {
             SparseBlock sparse;
             computeViewFactorBlock(rf, cf, sparse);
@@ -2390,13 +2194,12 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildAdmissibleSubdivided(
             return blk;
         }
 
-        // (c) Still large and ACA didn't take it -> signal "recurse".
+        // (c) Bisect
         return nullptr;
     };
 
-    // Absolute depth backstop (paranoia only; natural termination is guaranteed).
-    // 2^64 faces is absurd, so this never fires for a real mesh; if it ever did,
-    // preserve the legacy OOM safety by zeroing the residual with a warning.
+    // Depth backstop. Each level halves a list, so depth 64 needs more than
+    // 2^64 faces. If it is reached, the block is stored as zero with a message.
     constexpr int kAbsDepthCap = 64;
     if (subdiv_depth >= kAbsDepthCap &&
         ((size_t)n_rows > leaf || (size_t)n_cols > leaf)) {
@@ -2414,17 +2217,17 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildAdmissibleSubdivided(
         #pragma omp atomic
         num_zero_blocks_++;
         g_subdiv_depth_cap_zero++;
-        g_aca_fail_to_zero++;   // keep the legacy metric meaningful
+        g_aca_fail_to_zero++;   // also counted with the large admissible blocks stored as zero
         return blk;
     }
 
-    // Try to emit THIS pair as a single leaf (cheap ACA or exact sparse).
+    // This pair as one leaf, if it qualifies
     if (auto leaf_blk = emit_leaf(row_faces, col_faces)) {
         return leaf_blk;
     }
 
-    // Otherwise spatially bisect the LARGER face list along its longest centroid
-    // extent (median split -> balanced halves -> predictable depth) and recurse.
+    // Otherwise split the longer face list at its median centroid along the
+    // axis of largest extent, so the halves are balanced
     const bool split_rows = (n_rows >= n_cols);
     const std::vector<int>& src = split_rows ? row_faces : col_faces;
 
@@ -2451,8 +2254,7 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildAdmissibleSubdivided(
     std::vector<int> a_half(ordered.begin(), mid);
     std::vector<int> b_half(mid, ordered.end());
 
-    // Degenerate guard: coincident centroids defeat the spatial split -> halve by
-    // index instead (still strictly reduces size, so termination holds).
+    // If the split leaves a half empty, halve by list position instead
     if (a_half.empty() || b_half.empty()) {
         a_half.assign(src.begin(), src.begin() + src.size() / 2);
         b_half.assign(src.begin() + src.size() / 2, src.end());
@@ -2462,7 +2264,7 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildAdmissibleSubdivided(
     HierarchicalBlock hier;
     hier.n_rows = n_rows;
     hier.n_cols = n_cols;
-    // HierarchicalBlock carries no own indices (matvec passes globals to children).
+    // The children carry the index lists
     hier.children.reserve(2);
     if (split_rows) {
         hier.children.push_back(buildAdmissibleSubdivided(a_half, col_faces, subdiv_depth + 1, try_aca));
@@ -2478,7 +2280,7 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildAdmissibleSubdivided(
 }
 
 // ============================================================================
-// Octree version of buildBlock (3D spatial partitioning)
+// Block for a pair of octree clusters
 // ============================================================================
 
 std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
@@ -2486,15 +2288,13 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
     OctreeNode* col_node,
     int depth) {
 
+    // Index lists are copied into the block only for a block with entries.
+    // A ZeroBlock carries none, which saves memory on large meshes.
     auto block = std::make_unique<HMatrixBlock>();
-    // NOTE: We defer copying indices until we know the block type.
-    // ZeroBlocks don't need indices, saving ~7 GB for large meshes.
-    // Indices are copied lazily when needed below.
 
     int n_rows = static_cast<int>(row_node->face_indices.size());
     int n_cols = static_cast<int>(col_node->face_indices.size());
 
-    // Check for empty blocks
     if (n_rows == 0 || n_cols == 0) {
         ZeroBlock zero;
         zero.n_rows = n_rows;
@@ -2505,7 +2305,7 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
         return block;
     }
 
-    // CLUSTER-LEVEL CULLING: Check if clusters can potentially see each other
+    // Back-facing cull on the cluster mean normals
     auto cull_start = std::chrono::high_resolution_clock::now();
     bool clusters_visible = canClustersSeeEachOther(row_node, col_node);
     auto cull_end = std::chrono::high_resolution_clock::now();
@@ -2523,11 +2323,10 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
         return block;
     }
 
-    // Use references to node indices to avoid copying until we know block type
     const std::vector<int>& row_faces = row_node->face_indices;
     const std::vector<int>& col_faces = col_node->face_indices;
 
-    // For small blocks, compute directly
+    // Small block: compute every entry, then offer it to the SVD truncation
     if (n_rows * n_cols <= config_.min_block_size * config_.min_block_size) {
         SparseBlock sparse;
         auto vf_start = std::chrono::high_resolution_clock::now();
@@ -2544,7 +2343,6 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
             #pragma omp atomic
             num_zero_blocks_++;
         } else {
-            // Non-zero small block - track memory usage (atomic variable, no pragma needed)
             g_small_blocks_count++;
 
             #pragma omp atomic
@@ -2557,7 +2355,7 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
             g_time_svd_us += std::chrono::duration_cast<std::chrono::microseconds>(svd_end - svd_start).count();
             g_svd_calls++;
 
-            // OUT-OF-CORE: For very large meshes, write even small blocks to disk
+            // With out-of-core storage, small blocks also go to disk
             if (out_of_core_enabled_) {
                 std::vector<int> row_faces_copy(row_faces);
                 std::vector<int> col_faces_copy(col_faces);
@@ -2568,15 +2366,14 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
                     disk = writeBlockToDisk(sparse, row_faces_copy, col_faces_copy);
                 }
                 block->data = disk;
-                // Keep parent indices populated. writeBlock() serializes them; if
-                // cleared, loaded H-matrix matvec silently skips every disk-backed
-                // block (empty-indices guard in HMatrixBlock::matvec) -> zero flux.
+                // The index lists stay on the block. writeBinary() saves them, and
+                // a block loaded without them is skipped by HMatrixBlock::matvec(),
+                // which would drop its flux.
                 block->row_indices = row_faces;
                 block->col_indices = col_faces;
                 #pragma omp atomic
                 num_disk_blocks_++;
             } else {
-                // In-memory: store as before
                 block->row_indices = row_faces;
                 block->col_indices = col_faces;
                 size_t index_bytes = (n_rows + n_cols) * sizeof(int);
@@ -2600,26 +2397,20 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
         return block;
     }
 
-    // Check admissibility - if clusters are well-separated (in 3D), try compression
+    // Admissible (well-separated) block: low-rank compression
     if (isAdmissible(row_node, col_node)) {
 
-        // Try ACA first if enabled
         if (config_.compression_method == CompressionMethod::ACA) {
-            // Guard: skip ACA for pathologically large admissible blocks.
-            // A near-coplanar crater floor cannot be split in Z by the 3D octree,
-            // so one node can hold hundreds of thousands of faces. ACA on such a
-            // block costs aca_max_rank * O(n) ray-traced row/column evaluations
-            // and balloons RSS (observed: a single block freezing the build for
-            // 10+ min at ~266 GB before the existing aca-fail-to-zero fallback
-            // could trigger). Admissible (well-separated) blocks contribute little
-            // and the code already zeros large ACA failures, so we zero these up
-            // front. Tunable via PTM_HMATRIX_ACA_CAP (faces per side; 0 = off).
+            // ACA is not run on a block with a side above the ACA cap
+            // (PTM_HMATRIX_ACA_CAP). A nearly flat surface, such as a crater
+            // floor, is split little by the octree, so one node can hold a very
+            // large number of faces, and ACA on such a block costs up to
+            // aca_max_rank ray-traced rows and columns of that length.
             const size_t aca_cap = getAcaCap();
             if (aca_cap && ((size_t)n_rows > aca_cap || (size_t)n_cols > aca_cap)) {
-                // Large admissible block: ACA on it would balloon RSS. Instead of
-                // zeroing (which decouples crater floor<->wall above ~100k faces),
-                // bisect the face-index lists and re-attempt ACA on compact
-                // sub-clusters (bounded RSS). OFF reproduces the legacy zero.
+                // Bisect into blocks that ACA can take. With subdivision off the
+                // block is stored as zero, and its coupling, for example between
+                // a crater floor and wall, is lost.
                 if (subdivideEnabled(config_)) {
                     static std::atomic<int> sub_logs{0};
                     if (sub_logs.fetch_add(1) < 8) {
@@ -2659,21 +2450,19 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
             g_svd_calls++;
 
             if (aca_success) {
-                // OUT-OF-CORE: Write LowRankBlock to disk instead of storing in RAM
                 if (out_of_core_enabled_) {
                     std::vector<int> row_faces_copy(row_faces);
                     std::vector<int> col_faces_copy(col_faces);
                     DiskBlock disk = writeBlockToDisk(lowrank, row_faces_copy, col_faces_copy);
 
                     block->data = disk;
-                    // Keep parent indices populated (see zero-flux bug note).
+                    // Index lists stay on the block (see the small-block case)
                     block->row_indices = row_faces;
                     block->col_indices = col_faces;
 
                     #pragma omp atomic
                     num_disk_blocks_++;
                 } else {
-                    // In-memory: store as before
                     block->row_indices = row_faces;
                     block->col_indices = col_faces;
                     size_t index_bytes = (n_rows + n_cols) * sizeof(int);
@@ -2686,17 +2475,11 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
                 return block;
             }
 
-            // ACA failed on admissible block - DO NOT subdivide!
-            // For well-separated clusters, compute directly as sparse or zero.
-            // Subdividing admissible blocks causes exponential block explosion.
-            //
-            // For large blocks, approximating as zero is acceptable since:
-            // 1. They are far apart (admissible = well-separated)
-            // 2. View factors fall off as 1/r^2, so contribution is small
-            // 3. ACA failure often means the block is nearly zero anyway
-            constexpr size_t MAX_DIRECT_COMPUTE = 500;  // Only compute small blocks directly
+            // ACA failed. A block of at most 500 faces per side is computed
+            // entry by entry, and a larger one is bisected (or stored as zero
+            // with subdivision off).
+            constexpr size_t MAX_DIRECT_COMPUTE = 500;
             if (n_rows <= MAX_DIRECT_COMPUTE && n_cols <= MAX_DIRECT_COMPUTE) {
-                // Small enough to compute directly
                 SparseBlock sparse;
                 computeViewFactorBlock(row_faces, col_faces, sparse);
 
@@ -2711,13 +2494,12 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
                     #pragma omp atomic
                     total_nnz_ += sparse.values.size();
 
-                    // OUT-OF-CORE: Write sparse block to disk
                     if (out_of_core_enabled_) {
                         std::vector<int> row_faces_copy(row_faces);
                         std::vector<int> col_faces_copy(col_faces);
                         DiskBlock disk = writeBlockToDisk(sparse, row_faces_copy, col_faces_copy);
                         block->data = disk;
-                        // Keep parent indices populated (see zero-flux bug note).
+                        // Index lists stay on the block (see the small-block case)
                         block->row_indices = row_faces;
                         block->col_indices = col_faces;
                         #pragma omp atomic
@@ -2733,10 +2515,6 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
                 }
                 return block;
             } else {
-                // Large admissible block where ACA failed. Bisect the face-index
-                // lists and re-attempt ACA on compact sub-clusters instead of
-                // zeroing (which decoupled crater floor<->wall above ~100k faces).
-                // OFF reproduces the legacy zero behavior for A/B verification.
                 if (subdivideEnabled(config_)) {
                     g_admissible_subdivided++;
                     return buildAdmissibleSubdivided(row_faces, col_faces, /*subdiv_depth=*/0);
@@ -2752,7 +2530,7 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
             }
         }
 
-        // Traditional SVD approach (only for SVD compression method)
+        // SVD method: compute every entry, then truncate the SVD. O(n^2) memory per block.
         if (config_.compression_method == CompressionMethod::SVD) {
             SparseBlock sparse;
             auto vf_start = std::chrono::high_resolution_clock::now();
@@ -2771,7 +2549,6 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
                 return block;
             }
 
-            // Non-zero block - copy indices
             block->row_indices = row_faces;
             block->col_indices = col_faces;
             size_t index_bytes = (n_rows + n_cols) * sizeof(int);
@@ -2801,17 +2578,10 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
         }
     }
 
-    // Not admissible and not small - subdivide if possible
-    // Octree has 8 children instead of quadtree's 4
-    //
-    // MEMORY SAFETY: Limit hierarchical recursion depth relative to start_depth_.
-    // With 64 child pairs per level, deep recursion can create millions of blocks.
-    // max_hierarchical_levels limits how many levels of HierarchicalBlock nesting are allowed.
-    // For 2M face mesh with start_depth=3 and max_hierarchical_levels=2:
-    //   - Depth 3: buildBlock called from top level (allowed)
-    //   - Depth 4: first level of hierarchical subdivision (allowed)
-    //   - Depth 5: second level of hierarchical subdivision (allowed)
-    //   - Depth 6+: blocked, falls through to sparse/zero
+    // Inadmissible block: split into up to 8 x 8 child-cluster pairs. Each level
+    // can multiply the block count by up to 64, so the levels are limited: with
+    // L = max_hierarchical_levels, blocks at depth start_depth_ + L are not split
+    // and go to the entry-by-entry computation below.
     int hierarchical_depth = depth - start_depth_;
     bool hierarchical_limit_exceeded = hierarchical_depth >= config_.max_hierarchical_levels;
 
@@ -2820,14 +2590,11 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
 
         g_hierarchical_recursions++;
 
+        // The children carry the index lists, so this block stores none
         HierarchicalBlock hier;
         hier.n_rows = n_rows;
         hier.n_cols = n_cols;
-        // NOTE: HierarchicalBlock.row_indices/col_indices are NOT used by matvec!
-        // matvec just passes through to children which have their own indices.
-        // So we DON'T copy indices here - this saves massive memory.
 
-        // Count valid children (up to 8x8 = 64 pairs for octree)
         int num_valid_pairs = 0;
         for (int ri = 0; ri < 8; ++ri) {
             if (!row_node->children[ri]) continue;
@@ -2837,10 +2604,10 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
             }
         }
 
+        // A single child pair would repeat this block
         if (num_valid_pairs >= 2) {
             hier.children.reserve(num_valid_pairs);
 
-            // Build child blocks for all octant pairs
             for (int ri = 0; ri < 8; ++ri) {
                 if (!row_node->children[ri]) continue;
                 for (int ci = 0; ci < 8; ++ci) {
@@ -2858,10 +2625,6 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
             }
 
             if (!hier.children.empty()) {
-                // NOTE: For HierarchicalBlock, we DON'T need block->row_indices/col_indices
-                // The matvec for HierarchicalBlock just passes through to children.
-                // NOT copying indices here saves ~7 GB for large meshes!
-
                 block->data = std::move(hier);
                 #pragma omp atomic
                 num_hierarchical_blocks_++;
@@ -2870,22 +2633,13 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
         }
     }
 
-    // Fall back to sparse computation
-    // CRITICAL: With 48 threads each potentially computing a sparse block,
-    // memory usage per thread = O(n² × sizeof(RayCandidate)) during computation.
-    // RayCandidate is ~56 bytes, so 300×300 block = ~5 MB working memory per thread.
-    // Keep this limit LOW to prevent 48 × 5 MB = 240 MB per batch of simultaneous blocks.
-    //
-    // For very large meshes, even this can add up. The blocks that reach here are
-    // non-admissible (close together) and couldn't be subdivided further, so they
-    // represent genuine nearby interactions that matter for accuracy.
-    //
-    // OUT-OF-CORE MODE: see the matching quadtree comment for rationale.
-    // 5000 is a middle ground: covers a polar site's ~5809 avg faces/node, and
-    // avoids the 315-GB-at-11% blowup seen on 4M Amundsen at cap=10000.
-    // Env PTM_HMATRIX_SPARSE_CAP overrides this for OOM tuning: a smaller cap
-    // skips (zeros) larger nearby blocks instead of doing the O(n²) sparse
-    // compute, trading some near-field accuracy for bounded working memory.
+    // Not split further: compute every entry. The working memory is
+    // O(n^2 sizeof(RayCandidate)) per thread for a block of side n, so under ACA
+    // a block with a side above the cap is bisected instead (or stored as zero
+    // with subdivision off). The cap is 300 faces in memory and 5000 with
+    // out-of-core storage, where finished blocks leave memory.
+    // PTM_HMATRIX_SPARSE_CAP overrides it. These blocks hold the near-field
+    // coupling, the largest view factors of the matrix.
     static const size_t sparse_cap_override = [](){
         const char* e = std::getenv("PTM_HMATRIX_SPARSE_CAP");
         return e ? std::strtoul(e, nullptr, 10) : 0UL;
@@ -2895,13 +2649,9 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
 
     if (config_.compression_method == CompressionMethod::ACA &&
         (n_rows > max_sparse_size || n_cols > max_sparse_size)) {
-        // Inadmissible (near-field) block too large for a single sparse compute.
-        // This is the strongest, most important coupling (e.g. crater floor <->
-        // nearby wall): zeroing it under-radiates PSR floors above ~100k faces,
-        // where the coplanar floor cannot be split in Z by the octree and its
-        // near-field blocks stay > max_sparse_size after hierarchical subdivision.
-        // Bisect the face-index lists and compute bounded sparse leaves instead of
-        // zeroing. OFF (or PTM_HMATRIX_SPARSE_CAP) reproduces the legacy zero.
+        // Bisect into leaves computed entry by entry, without ACA. Stored as
+        // zero with subdivision off, which drops near-field coupling such as
+        // that between a crater floor and the nearby wall.
         if (subdivideEnabled(config_)) {
             g_admissible_subdivided++;
             return buildAdmissibleSubdivided(row_faces, col_faces, /*subdiv_depth=*/0,
@@ -2932,22 +2682,20 @@ std::unique_ptr<HMatrixBlock> HMatrixViewFactor::buildBlock(
         #pragma omp atomic
         total_nnz_ += sparse.values.size();
 
-        // OUT-OF-CORE: Write block to disk instead of storing in RAM
+        // Out-of-core: only the descriptor stays in memory
         if (out_of_core_enabled_) {
-            // Write sparse data to disk, store only DiskBlock metadata in RAM
             std::vector<int> row_faces_copy(row_faces);
             std::vector<int> col_faces_copy(col_faces);
             DiskBlock disk = writeBlockToDisk(sparse, row_faces_copy, col_faces_copy);
 
             block->data = disk;
-            // Keep parent indices populated (see zero-flux bug note).
+            // Index lists stay on the block (see the small-block case)
             block->row_indices = row_faces;
             block->col_indices = col_faces;
 
             #pragma omp atomic
             num_disk_blocks_++;
         } else {
-            // In-memory: store as before
             block->row_indices = row_faces;
             block->col_indices = col_faces;
             size_t index_bytes = (n_rows + n_cols) * sizeof(int);
