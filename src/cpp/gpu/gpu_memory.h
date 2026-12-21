@@ -2,10 +2,10 @@
 
 /**
  * @file gpu_memory.h
- * @brief GPU memory management with Structure of Arrays (SoA) layout
+ * @brief Device buffers and the layer-major thermal state layout for the HIP and CUDA backends.
  *
- * Provides efficient memory allocation and data transfer utilities
- * optimized for coalesced GPU memory access patterns.
+ * Column state is stored layer-major (all faces of layer 0, then layer 1),
+ * so threads that handle adjacent faces read adjacent addresses.
  */
 
 #include "gpu_config.h"
@@ -17,15 +17,15 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include "../constants/stefan_boltzmann.h"  // ptm::kStefanBoltzmann (the single definition)
+#include "../constants/stefan_boltzmann.h"  // ptm::kStefanBoltzmann
 
 namespace gpu {
 
 /**
- * @brief RAII wrapper for GPU device memory
+ * @brief Owning, move-only array in device memory, or in host memory when no GPU is used.
  *
- * Automatically frees memory on destruction. Supports both
- * GPU-allocated memory and provides CPU fallback when GPU unavailable.
+ * The host copy is used when use_gpu is false or no GPU backend is compiled.
+ * Copies longer than the buffer throw std::runtime_error.
  */
 template<typename T>
 class DeviceBuffer {
@@ -33,9 +33,10 @@ public:
     DeviceBuffer() = default;
 
     /**
-     * @brief Allocate device buffer
-     * @param count Number of elements
-     * @param use_gpu If false, allocate on host instead
+     * @brief Allocate `count` elements (device contents uninitialized, host contents zero).
+     * @param count   Number of elements
+     * @param use_gpu If false, allocate on the host instead
+     * @throws std::runtime_error if the device allocation fails
      */
     explicit DeviceBuffer(size_t count, bool use_gpu = true)
         : count_(count), use_gpu_(use_gpu && isGPUCompiled()) {
@@ -86,7 +87,7 @@ public:
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
 
     /**
-     * @brief Get raw device pointer
+     * @brief Pointer to the data: a device pointer on the GPU, a host pointer otherwise.
      */
     T* data() {
         if (use_gpu_) {
@@ -103,7 +104,10 @@ public:
     }
 
     /**
-     * @brief Copy data from host to device
+     * @brief Copy `count` elements from host memory into the buffer (blocking).
+     *
+     * @param host_data Source, at least count elements
+     * @param count     Elements to copy, <= size(). Larger counts throw std::runtime_error.
      */
     void copyFromHost(const T* host_data, size_t count) {
         if (count > count_) {
@@ -128,7 +132,10 @@ public:
     }
 
     /**
-     * @brief Copy data from device to host
+     * @brief Copy the first `count` elements of the buffer into host memory (blocking).
+     *
+     * @param host_data Destination, at least count elements
+     * @param count     Elements to copy, <= size(). Larger counts throw std::runtime_error.
      */
     void copyToHost(T* host_data, size_t count) const {
         if (count > count_) {
@@ -156,7 +163,7 @@ public:
     }
 
     /**
-     * @brief Async copy from host (requires stream)
+     * @brief Copies on a stream. The host copy path is synchronous.
      */
 #if PTM_GPU_ENABLED
     void copyFromHostAsync(const T* host_data, size_t count, gpuStream_t stream) {
@@ -195,7 +202,7 @@ public:
 #endif
 
     /**
-     * @brief Set all elements to zero
+     * @brief Set every byte of the buffer to zero. The device memset is not error-checked.
      */
     void zero() {
         if (use_gpu_) {
@@ -231,56 +238,55 @@ private:
 };
 
 /**
- * @brief Structure of Arrays (SoA) buffer for thermal model
+ * @brief Device arrays for the HIP and CUDA thermal solver, layer-major.
  *
- * Organizes data for coalesced GPU memory access:
- * - T[layer][face] layout: T_all[layer * n_faces + face_id]
- * - Adjacent threads access adjacent memory locations
+ * A per-layer quantity of face f at layer l is element l * n_faces + f.
+ * All arrays are float32.
  */
 struct ThermalSoABuffers {
     // Dimensions
     size_t n_faces = 0;
     size_t n_layers = 0;
 
-    // Primary state arrays [n_faces * n_layers]
-    DeviceBuffer<float> T;           // Temperature
-    DeviceBuffer<float> k;           // Conductivity
-    DeviceBuffer<float> kappa;       // Diffusivity
-    DeviceBuffer<float> cp;          // Heat capacity
-    DeviceBuffer<float> rho;         // Density
-    DeviceBuffer<float> kc;          // Base conductivity (for k(T))
+    // Per face and layer [n_faces * n_layers]
+    DeviceBuffer<float> T;           // Temperature [K]
+    DeviceBuffer<float> k;           // Conductivity [W m^-1 K^-1]
+    DeviceBuffer<float> kappa;       // Diffusivity [m^2 s^-1]
+    DeviceBuffer<float> cp;          // Heat capacity [J kg^-1 K^-1]
+    DeviceBuffer<float> rho;         // Density [kg m^-3]
+    DeviceBuffer<float> kc;          // Contact conductivity in k = kc (1 + R350 T^3) [W m^-1 K^-1]
 
-    // Surface arrays [n_faces]
-    DeviceBuffer<float> flux;        // Surface absorbed flux
+    // Per face [n_faces]
+    DeviceBuffer<float> flux;        // Absorbed surface flux [W m^-2]
     DeviceBuffer<float> emissivity;  // Surface emissivity
     DeviceBuffer<float> albedo;      // Surface albedo
-    DeviceBuffer<float> T_surface;   // Surface temperature (output)
+    DeviceBuffer<float> T_surface;   // Surface temperature (output) [K]
 
-    // Grid geometry [n_layers] - shared across all faces
-    DeviceBuffer<float> z;           // Depth grid
-    DeviceBuffer<float> dz;          // Layer spacing [n_layers - 1]
-    DeviceBuffer<float> g1;          // Coupling coefficient 1
-    DeviceBuffer<float> g2;          // Coupling coefficient 2
+    // Depth grid shared by all faces [n_layers]
+    DeviceBuffer<float> z;           // Node depth [m]
+    DeviceBuffer<float> dz;          // Node spacing [m], n_layers - 1 elements
+    // g1, g2: second-derivative weights at interior nodes, zero at the ends
+    DeviceBuffer<float> g1;          // 2 / (dz_minus (dz_minus + dz_plus)) [m^-2]
+    DeviceBuffer<float> g2;          // 2 / (dz_plus (dz_minus + dz_plus)) [m^-2]
 
     // Bottom boundary [n_faces]
-    DeviceBuffer<float> Qb;          // Bottom heat flux
-    DeviceBuffer<float> T_deep;      // Deep boundary temperature
+    DeviceBuffer<float> Qb;          // Interior heat flow [W m^-2]
+    DeviceBuffer<float> T_deep;      // Deep boundary temperature [K]
 
-    // Material property coefficients (small, constant)
+    // Material coefficients shared by all faces (cp_coeffs is allocated by setMaterialParams)
     DeviceBuffer<float> cp_coeffs;   // cp polynomial coefficients
-    float cp0 = 0.0f;                // Base heat capacity
-    float R350 = 0.0f;               // Radiative conductivity coefficient
+    float cp0 = 0.0f;                // Constant term of cp [J kg^-1 K^-1]
+    float R350 = 0.0f;               // chi / 350^3 [K^-3]
     int n_cp_coeffs = 0;
 
-    // Physical constants
-    float sigma = static_cast<float>(ptm::kStefanBoltzmann);  // Stefan-Boltzmann
+    float sigma = static_cast<float>(ptm::kStefanBoltzmann);  // Stefan-Boltzmann [W m^-2 K^-4]
 
     /**
-     * @brief Allocate all buffers
+     * @brief Allocate every array except cp_coeffs (device contents uninitialized, host contents zero).
      *
-     * @param faces Number of mesh faces
-     * @param layers Number of depth layers per face
-     * @param use_gpu Allocate on GPU (true) or CPU fallback (false)
+     * @param faces   Number of mesh faces
+     * @param layers  Number of depth layers per face
+     * @param use_gpu Allocate on the GPU (true) or on the host (false)
      */
     void allocate(size_t faces, size_t layers, bool use_gpu = true) {
         n_faces = faces;
@@ -313,17 +319,14 @@ struct ThermalSoABuffers {
     }
 
     /**
-     * @brief Get linear index for (face, layer)
-     *
-     * SoA layout: all faces at layer 0, then all faces at layer 1, etc.
-     * This ensures coalesced access when threads iterate over faces.
+     * @brief Linear index of (face, layer): layer * n_faces + face.
      */
     size_t index(size_t face, size_t layer) const {
         return layer * n_faces + face;
     }
 
     /**
-     * @brief Total GPU memory used (bytes)
+     * @brief Total size of all arrays [bytes].
      */
     size_t totalBytes() const {
         return T.bytes() + k.bytes() + kappa.bytes() + cp.bytes() +
@@ -334,7 +337,7 @@ struct ThermalSoABuffers {
     }
 
     /**
-     * @brief Check if buffers are allocated on GPU
+     * @brief True when the arrays are in device memory.
      */
     bool isOnGPU() const {
         return T.isOnGPU();
@@ -342,15 +345,15 @@ struct ThermalSoABuffers {
 };
 
 /**
- * @brief Convert AoS temperature data to SoA layout
+ * @brief Convert per-face temperature columns to the layer-major float32 layout.
  *
- * Input: temps[face][layer] - Array of Structures
- * Output: soa_T[layer * n_faces + face] - Structure of Arrays
+ * Element l * n_faces + f of the output is temps_aos[f][l]. A face with fewer
+ * than n_layers values is padded with zeros.
  *
- * @param temps_aos AoS data [n_faces][n_layers]
- * @param soa_T Output SoA buffer (must be pre-allocated)
- * @param n_faces Number of faces
- * @param n_layers Number of layers
+ * @param temps_aos Columns [n_faces][<= n_layers] (float64)
+ * @param soa_T     Output, resized to n_faces * n_layers
+ * @param n_faces   Number of faces
+ * @param n_layers  Number of layers
  */
 inline void convertAoStoSoA(
     const std::vector<std::vector<double>>& temps_aos,
@@ -374,12 +377,12 @@ inline void convertAoStoSoA(
 }
 
 /**
- * @brief Convert SoA temperature data back to AoS layout
+ * @brief Convert the layer-major float32 layout back to per-face float64 columns.
  *
- * @param soa_T SoA data [n_layers * n_faces]
- * @param temps_aos Output AoS [n_faces][n_layers]
- * @param n_faces Number of faces
- * @param n_layers Number of layers
+ * @param soa_T     Layer-major data [n_layers * n_faces]
+ * @param temps_aos Output columns, resized to [n_faces][n_layers]
+ * @param n_faces   Number of faces
+ * @param n_layers  Number of layers
  */
 inline void convertSoAtoAoS(
     const std::vector<float>& soa_T,
@@ -398,11 +401,11 @@ inline void convertSoAtoAoS(
 }
 
 /**
- * @brief Extract surface temperatures from SoA buffer
+ * @brief Copy layer 0 (the surface node) of a layer-major temperature array.
  *
- * @param soa_T Full SoA temperature buffer
- * @param surface_temps Output surface temperatures [n_faces]
- * @param n_faces Number of faces
+ * @param soa_T         Layer-major temperatures [K]
+ * @param surface_temps Output, resized to n_faces [K]
+ * @param n_faces       Number of faces
  */
 inline void extractSurfaceTemps(
     const std::vector<float>& soa_T,

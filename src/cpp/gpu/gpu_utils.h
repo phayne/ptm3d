@@ -2,7 +2,7 @@
 
 /**
  * @file gpu_utils.h
- * @brief GPU utility functions: error handling, timing, diagnostics
+ * @brief Error checks, stream and timer wrappers, and memory estimates for the HIP and CUDA backends.
  */
 
 #include "gpu_config.h"
@@ -15,9 +15,12 @@
 namespace gpu {
 
 /**
- * @brief GPU error checking macro
+ * @brief Throw std::runtime_error, with file, line and the backend's error
+ * string, when a HIP or CUDA call fails.
  *
- * Usage: GPU_CHECK(gpuMalloc(&ptr, size));
+ * Usage: GPU_CHECK(gpuMalloc(&ptr, size)). GPU_CHECK_LAST() checks the last
+ * kernel launch. Without a GPU backend the call is evaluated and its result
+ * discarded.
  */
 #if PTM_GPU_ENABLED
 #define GPU_CHECK(call)                                                     \
@@ -48,7 +51,7 @@ namespace gpu {
 #endif
 
 /**
- * @brief RAII wrapper for GPU stream
+ * @brief Owning, move-only wrapper for a HIP or CUDA stream.
  */
 class GPUStream {
 public:
@@ -115,7 +118,7 @@ private:
 };
 
 /**
- * @brief GPU timer using events for accurate kernel timing
+ * @brief Timer from GPU events, or from the host clock when no GPU backend is compiled.
  */
 class GPUTimer {
 public:
@@ -154,9 +157,10 @@ public:
 #endif
 
     /**
-     * @brief Get elapsed time in milliseconds
+     * @brief Time between start() and stop() [ms].
      *
-     * Must call stop() before this. Blocks until stop event completes.
+     * Call stop() first. On the GPU this blocks until the stop event has
+     * completed.
      */
     float elapsedMs() {
 #if PTM_GPU_ENABLED
@@ -182,7 +186,10 @@ private:
 };
 
 /**
- * @brief Print GPU device information
+ * @brief Print the device properties held in a GPUConfig.
+ *
+ * @param config Configuration from initializeGPU()
+ * @param out    Output stream
  */
 inline void printDeviceInfo(const GPUConfig& config, std::ostream& out = std::cout) {
     out << "GPU Configuration:\n";
@@ -206,10 +213,10 @@ inline void printDeviceInfo(const GPUConfig& config, std::ostream& out = std::co
 }
 
 /**
- * @brief Compute grid dimensions for kernel launch
+ * @brief Number of blocks that covers a launch, rounded up.
  *
- * @param total_threads Total work items (e.g., number of faces)
- * @param block_size Threads per block
+ * @param total_threads Total work items (for example, the number of faces)
+ * @param block_size    Threads per block, > 0
  * @return Number of blocks (grid size)
  */
 inline int computeGridSize(int total_threads, int block_size) {
@@ -217,11 +224,14 @@ inline int computeGridSize(int total_threads, int block_size) {
 }
 
 /**
- * @brief Estimate memory requirement for thermal batch processing
+ * @brief Device memory needed by ThermalSoABuffers for a mesh, with 20% added.
  *
- * @param n_faces Number of mesh faces
+ * Counts six float arrays per face and layer, six per face and four per
+ * layer, as allocated by ThermalSoABuffers::allocate.
+ *
+ * @param n_faces  Number of mesh faces
  * @param n_layers Depth layers per face
- * @return Estimated GPU memory in bytes
+ * @return Estimated device memory [bytes]
  */
 inline size_t estimateThermalMemory(size_t n_faces, size_t n_layers) {
     // Per-layer arrays: T, k, kappa, cp, rho, kc = 6 arrays
@@ -238,12 +248,13 @@ inline size_t estimateThermalMemory(size_t n_faces, size_t n_layers) {
 }
 
 /**
- * @brief Check if mesh fits in GPU memory
+ * @brief Whether estimateThermalMemory() for a mesh is below the device's available memory.
  *
- * @param config GPU configuration
- * @param n_faces Number of mesh faces
+ * @param config   GPU configuration
+ * @param n_faces  Number of mesh faces
  * @param n_layers Depth layers per face
- * @return true if mesh fits, false otherwise
+ * @return true if the estimate is below config.available_memory. initializeGPU()
+ *         sets that field only for HIP and CUDA, so under OpenCL this returns false.
  */
 inline bool meshFitsInGPU(const GPUConfig& config, size_t n_faces, size_t n_layers) {
     if (!config.isAvailable()) return false;
