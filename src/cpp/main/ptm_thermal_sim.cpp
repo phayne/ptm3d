@@ -8067,8 +8067,10 @@ static bool writeU32F32(const std::string& path, const std::vector<float>& v) {
     return ok;
 }
 /**
- * @brief Write the window maximum, mean and minimum of T, and the maximum and mean of the indirect band,
- *        for one sweep (no-op unless PTM_INDIRECT_SERIES_LATEST is set).
+ * @brief Write the window statistics of T and of one indirect band for one sweep.
+ *
+ * The files hold the window maximum, mean and minimum of T and the maximum and mean of the indirect
+ * band. Nothing is written unless PTM_INDIRECT_SERIES_LATEST is set.
  *
  * @param sweep   Sweep index
  * @param T       Surface temperature [face][step] [K]
@@ -9414,7 +9416,8 @@ bool runThermalModelsForAllFacesBatchSoA(
             }
 
             // Per-facet H parameter: kc and rho of this batch are recomputed with each facet's H. The
-            // grid (z, dz, g1, g2) stays the reference grid, built from the body-default skin depth.
+            // grid (z, dz, g1, g2) stays the shared reference grid, which main() builds at the median H
+            // of the map (refgrid_H).
             std::array<double, thermal::THERMAL_BATCH_SIZE> H_batch{};
             const bool have_face_H = (face_H_overrides != nullptr) &&
                                      !face_H_overrides->empty();
@@ -9894,8 +9897,8 @@ bool runThermalModelsForAllFacesBatchSoA(
                 int cert_samples = 0;
                 int cert_cycles_used = total_substeps / std::max(1, steps_per_day);
                 bool cert_stopped_early = false;
-                // delta_ref from this batch's own grid, which differs from the reference profile's under a
-                // per-facet H map. Without a map the two are equal.
+                // delta_ref from this batch's own grid. copyGridFromProfile copies the reference z[] to every
+                // batch, with or without a per-facet H map, so the value equals the reference one.
                 double batch_delta_ref = eq_cert_delta_ref;
                 if (eq_stop_on_cert) {
                     const double d = thermal::eqGridSkinDepth(batch.z, n_layers,
