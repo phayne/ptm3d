@@ -15139,8 +15139,7 @@ post_batch_loop:
 }
 
 /**
- * @brief Re-solve the thermal columns of selected faces on the GPU in one
- *        radiation-coupling iteration.
+ * @brief Re-solve selected thermal columns on the GPU in one coupling iteration.
  *
  * The absorbed flux of each selected face is composed here as
  * Q = (1 - A)(F_direct + F_reflected) + eps F_ir + Q_indirect, with A the
@@ -15150,7 +15149,7 @@ post_batch_loop:
  * thermal.gpu_rethermal: seed_series (the default) each pass re-seeds and
  * re-equilibrates the selected faces on that flux before the output window.
  * Under resume it restarts from iteration 0's post-equilibration column
- * (docs/radiation-exchange.md, section 7).
+ * (docs/configuration.md, thermal.gpu_rethermal).
  *
  * @param mesh                     Mesh, for the total face count
  * @param face_indices             Global indices of the faces to re-solve
@@ -15599,11 +15598,12 @@ bool runThermalForSelectedFaces_GPU(
         // ---- Optional re-equilibration with indirect flux (resume, two phases) --
         // PTM_EQ_WITH_INDIRECT=1 runs PTM_EQ_INDIRECT_CYCLES (default 2)
         // equilibration cycles with the indirect flux in the forcing before the
-        // output cycle. Iteration 0 equilibrated without indirect flux, which is
-        // not known before the first radiosity solve. On a shadowed face heated
-        // mostly by indirect infrared the deep column is then too cold and draws
-        // heat from the surface through the output window (docs/radiation-exchange.md,
-        // section 7.7). The indirect flux of each equilibration step is taken
+        // output cycle. Iteration 0 equilibrated with no indirect flux under
+        // thermal.eq_indirect_source: off, and otherwise with only a time mean
+        // of it. On a shadowed face heated mostly by indirect infrared, a column
+        // equilibrated without it is too cold and draws heat from the surface
+        // through the output window (docs/radiation-exchange.md, section 7.7).
+        // The indirect flux of each equilibration step is taken
         // from the output window at the same phase of the cycle, which assumes
         // the cycle repeats.
         static const bool eq_with_indirect = []() {
@@ -15661,7 +15661,8 @@ bool runThermalForSelectedFaces_GPU(
                     eq_flux[t * batch_n + f] = static_cast<float>(absorbed);
                 }
             }
-            // One dispatch per cycle with a pause between them. A single kernel
+            // One dispatch per cycle, each followed by the pause
+            // thermal.gpu_inter_batch_pause_ms when it is set. A single kernel
             // over all cycles exceeds the GPU watchdog of the macOS OpenCL
             // driver for AMD GPUs.
             for (int c = 0; c < eq_indirect_cycles; ++c) {
@@ -15772,8 +15773,8 @@ bool runThermalForSelectedFaces_GPU(
             iceAccumulatorFatal("the coupling re-thermal, batch " + std::to_string(batch_idx));
 
         // Ice stability: replace, never add. The solver strides its accumulator
-        // by activeFaceCount(), which exceeds batch_n when a shared pool was
-        // allocated wider than this batch.
+        // by activeFaceCount(), not by its capacity. The pool sets that count to
+        // batch_n before each batch, and the stride is read from the solver here.
         if (ice_acc) {
             const size_t stride = solver.activeFaceCount();
             if (stride < batch_n || rt_avg_E.size() != stride * n_layers) {
@@ -15807,8 +15808,8 @@ bool runThermalForSelectedFaces_GPU(
 
         // Return the coupled end-of-window column, so that a chunk checkpoint
         // holds the coupled state rather than iteration 0's. downloadAllTemps()
-        // strides by activeFaceCount(), which exceeds batch_n when the shared
-        // pool was allocated wider than this batch, so that stride is used here.
+        // strides by activeFaceCount(), not by the capacity of a wider shared
+        // pool, so that stride is used here.
         if (final_T_inout && final_T_touched) {
             std::vector<float> batch_T_final;
             try {
@@ -16298,12 +16299,12 @@ static int findNearestFaceIndexByLatLon(const std::shared_ptr<Mesh>& mesh, doubl
 }
 
 /**
- * @brief Temperature series at requested depths, interpolated linearly in depth
- *        between the nodes of a solved column.
+ * @brief Temperature series of a solved column at requested depths.
  *
- * Used for both column sources, the standalone 1-D re-solve
- * (runThermalModelDepthSeries) and the mesh column recorded during the
- * whole-mesh solve, so that the two differ only in the integration. A depth at
+ * Values are interpolated linearly in depth between nodes. Used for both
+ * column sources, the standalone 1-D re-solve (runThermalModelDepthSeries)
+ * and the mesh column recorded during the whole-mesh solve, so that the two
+ * differ only in the integration. A depth at
  * or above the top node takes node 0. A depth below the deepest node is not
  * extrapolated: its series stays zero and it is counted, and the caller stops
  * the run. A depth equal to the deepest node takes that node.
@@ -16366,8 +16367,7 @@ static std::vector<std::vector<double>> sampleColumnAtDepths(
 }
 
 /**
- * @brief Solve one standalone 1-D column for a location and sample it at the
- *        requested depths.
+ * @brief Solve a standalone 1-D column and sample it at requested depths.
  *
  * Runs thermal::Model on the absorbed-flux series of one face, with that
  * face's H, and returns the temperature at each requested depth for every
@@ -16678,14 +16678,15 @@ struct LocationFluxSource {
 };
 
 /**
- * @brief Write the illumination and surface temperature of each location to
- *        one CSV file.
+ * @brief Write illumination and surface temperature of each location to a CSV file.
  *
  * Each location is mapped to the nearest face (findNearestFaceIndexByLatLon).
  * The file has one row per time step and, per location, the columns
  * <name>_Total, _DirectSolar, _PrimaryReflected, _PrimaryIR, _IndirectFlux
- * (only when indirect_flux is given) and _Ts. A value past the end of its
- * series is written as 0.
+ * (only when indirect_flux is given) and _Ts. An indirect flux or
+ * temperature past the end of its series is written as 0. The illumination
+ * accessors are not bounds-checked here. A location without a name gives
+ * columns with an empty prefix.
  *
  * @param output_file    Output path
  * @param locations_file Locations file (see readLocationsCSV())
@@ -17310,8 +17311,10 @@ void fixOutOfRangeAlbedos(
 bool validateMesh(const std::shared_ptr<ptm::Mesh>& mesh);
 
 /**
- * @brief Check that a mesh has vertices, faces, and one normal, latitude and
- *        longitude per face.
+ * @brief Check that a mesh has faces with normals, latitudes and longitudes.
+ *
+ * The mesh must have vertices and faces, and one normal, latitude and
+ * longitude per face.
  *
  * @param mesh Mesh to check
  * @return false, with a message, if any of these is missing
@@ -17379,9 +17382,9 @@ struct MeshUnitReport {
 // geometrically, and the model would count it twice. The criterion compares
 // the facet scale with the thermal-isolation scale of millimeters to
 // centimeters (docs/radiation-exchange.md, section 8.4). main() stops the run
-// when the finest-5% facet scale is below 0.05 m, one decade above that band,
-// warns between 0.05 m and 1 m, and accepts 1 m and above. These thresholds
-// are those of gui/gui_core/facet_scale.py.
+// when the finest-5% facet scale is below 0.05 m, five times the 1 cm top of
+// that band, and warns when the finest-5% or the mean scale is below 1 m.
+// These thresholds are those of gui/gui_core/facet_scale.py.
 //
 // The test uses the fine end, not the mean. sqrt(mean area) is dominated by
 // the largest facets, so a mesh that is mostly millimeter-scale with a coarse
@@ -17460,8 +17463,9 @@ FacetScaleReport measureFacetScale(const std::shared_ptr<ptm::Mesh>& mesh,
 }
 
 /**
- * @brief Infer the length unit of a mesh and report whether the inference
- *        is safe (see the section comment above).
+ * @brief Infer the length unit of a mesh and whether the inference is safe.
+ *
+ * The four fatal cases are listed in the section comment above.
  *
  * @param mesh           Mesh with face centers and vertices
  * @param body_radius_km Body radius [km], <= 0 if unknown
