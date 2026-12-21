@@ -35,16 +35,37 @@ namespace opencl {
 // Embedded kernel source for radiosity solver
 std::string getRadiosityKernelSource() {
     return R"CL_SOURCE(
-// OpenCL kernels for PTM radiosity solver
-// Implements Jacobi iteration for radiosity equation: B = E + rho * F * B
+/*
+ * OpenCL kernels of the GPU radiosity solver.
+ *
+ * Jacobi iteration for the radiosity B = E + rho Q + rho N (F B) [W m^-2], with E the
+ * thermal emission, Q the solar flux on the facet, rho the facet reflectance, F the
+ * view-factor matrix in CSR form and N = diag(1/max(1, sum_j F_ij)) the row
+ * normalization. The absorbed indirect flux is alpha N (F B), with alpha the
+ * absorptivity of the band. Every per-facet array is float32 of length n_faces, and
+ * the CSR indices are int32. The CPU twins are RadiositySolver::solveJacobi() and
+ * RadiositySolver::solveTwoBandJacobiFused().
+ */
 
-// Stefan-Boltzmann. Checked against ptm::kStefanBoltzmann by the static_assert
-// after this function; OpenCL C cannot include the C++ header.
+// Stefan-Boltzmann constant [W m^-2 K^-4]. OpenCL C cannot include the C++ header,
+// so the static_assert after getRadiosityKernelSource() checks this value against
+// ptm::kStefanBoltzmann.
 #define SIGMA_SB 5.670374419e-8f
 
-// Sparse matrix-vector multiply (CSR format) - Scalar version
-// Each work item handles one row of the matrix
-// Simple but has warp divergence for variable row lengths
+/**
+ * @brief Scalar CSR product y = F x, one work item per row.
+ *
+ * Work items of one wavefront wait for the longest row among them. The host
+ * launches this kernel only from benchmarkSpMV().
+ *
+ * @param values      View factors F_ij of the nonzeros [nnz]
+ * @param col_indices Column j of each nonzero, in [0, n_rows) [nnz]
+ * @param row_ptrs    Row pointers, row i holds entries [row_ptrs[i], row_ptrs[i+1]) [n_rows + 1]
+ * @param x           Input vector [n_rows], the radiosity [W m^-2] when called
+ *                     from the solver
+ * @param y           Output y_i = sum_j F_ij x_j [n_rows]
+ * @param n_rows      Number of rows (facets)
+ */
 __kernel void spmv_kernel(
     __global const float* values,
     __global const int* col_indices,
@@ -66,12 +87,23 @@ __kernel void spmv_kernel(
     y[row] = sum;
 }
 
-// Chunked SpMV (PTM-25 workaround for the 2^31-byte single-buffer wall).
-// Identical math to spmv_kernel but on ONE row-chunk whose values/col_indices
-// buffers each stay below 2^31 bytes, so the int j byte offset cannot overflow.
-// Chunk-local row_ptrs start at 0; col_indices remain GLOBAL indices into the
-// full radiosity vector x[n_faces]. Bit-identical to spmv_kernel (same per-row
-// summation order).
+/**
+ * @brief Scalar CSR product y = F x over one row chunk of a split matrix.
+ *
+ * A matrix too large for one buffer is split on row boundaries, so that the values
+ * and col_indices buffers of each chunk stay within the per-buffer budget (at most
+ * 2.0e9 bytes, below the 2^31-byte limit of a device with 32-bit addressing). Same
+ * per-row summation order as spmv_kernel. The host builds this kernel but does not launch it.
+ *
+ * @param values       View factors of the chunk's nonzeros [chunk nnz]
+ * @param col_indices  Global column indices into x, in [0, n_faces) [chunk nnz]
+ * @param row_ptrs     Chunk-local row pointers, starting at 0 [n_rows_chunk + 1]
+ * @param x            Full input vector [n_faces]
+ * @param y            Full output vector, rows [row_offset, row_offset + n_rows_chunk)
+ *                     written [n_faces]
+ * @param row_offset   Global index of the chunk's first row
+ * @param n_rows_chunk Number of rows in the chunk
+ */
 __kernel void spmv_chunk_kernel(
     __global const float* values,
     __global const int* col_indices,
@@ -94,11 +126,22 @@ __kernel void spmv_chunk_kernel(
     y[row_offset + lr] = sum;
 }
 
-// Chunked CSR-Vector SpMV (PTM-25 chunking + wavefront-per-row coalescing).
-// One work-group per chunk-local row; the wavefront strides the row so global
-// loads coalesce (~5x the scalar kernel's bandwidth). Same per-row tree
-// reduction as spmv_vector_kernel, so single-buffer and chunked vector paths
-// are bit-identical for a given row.
+/**
+ * @brief CSR-vector product y = F x over one row chunk, one work group per row.
+ *
+ * The chunked form of spmv_vector_kernel, with the same stride and tree reduction
+ * per row. The host launches one 64-wide work group per chunk row, once per chunk,
+ * when the matrix is split (see spmv_chunk_kernel for the chunk layout).
+ *
+ * @param values       View factors of the chunk's nonzeros [chunk nnz]
+ * @param col_indices  Global column indices into x, in [0, n_faces) [chunk nnz]
+ * @param row_ptrs     Chunk-local row pointers [n_rows_chunk + 1]
+ * @param x            Full input vector [n_faces]
+ * @param y            Full output vector [n_faces]
+ * @param row_offset   Global index of the chunk's first row
+ * @param n_rows_chunk Number of rows in the chunk
+ * @param shared_sum   Local memory, one float per work item
+ */
 __kernel void spmv_vector_chunk_kernel(
     __global const float* values,
     __global const int* col_indices,
@@ -130,9 +173,24 @@ __kernel void spmv_vector_chunk_kernel(
     if (lid == 0) y[row_offset + lr] = shared_sum[0];
 }
 
-// CSR-Vector SpMV: One work group per row
-// Better warp utilization - threads cooperatively process row elements
-// Work group size should match wavefront/warp size (64 for AMD, 32 for NVIDIA)
+/**
+ * @brief CSR-vector product y = F x, one work group per row.
+ *
+ * The work items of a group stride the row, so neighboring work items read
+ * neighboring nonzeros, and a tree reduction in local memory adds their partial
+ * sums. The host launches 64 work items per row on every device. The halving loop
+ * needs a power-of-two local size. The summation order differs from spmv_kernel's,
+ * so the two kernels agree to float32 round-off.
+ *
+ * @param values      View factors F_ij of the nonzeros [nnz]
+ * @param col_indices Column j of each nonzero, in [0, n_rows) [nnz]
+ * @param row_ptrs    Row pointers [n_rows + 1]
+ * @param x           Input vector [n_rows], the radiosity [W m^-2] when called
+ *                     from the solver
+ * @param y           Output y_i = sum_j F_ij x_j [n_rows]
+ * @param n_rows      Number of rows (facets)
+ * @param shared_sum  Local memory, one float per work item
+ */
 __kernel void spmv_vector_kernel(
     __global const float* values,
     __global const int* col_indices,
@@ -151,17 +209,14 @@ __kernel void spmv_vector_kernel(
     int row_start = row_ptrs[row];
     int row_end = row_ptrs[row + 1];
 
-    // Threads cooperatively process row elements
     float sum = 0.0f;
     for (int j = row_start + lid; j < row_end; j += warp_size) {
         sum += values[j] * x[col_indices[j]];
     }
 
-    // Store partial sum in local memory
     shared_sum[lid] = sum;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Tree reduction within work group
     for (int s = warp_size / 2; s > 0; s >>= 1) {
         if (lid < s) {
             shared_sum[lid] += shared_sum[lid + s];
@@ -169,21 +224,30 @@ __kernel void spmv_vector_kernel(
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    // First thread writes result
     if (lid == 0) {
         y[row] = shared_sum[0];
     }
 }
 
-// Width-2 CSR-Vector SpMV: y1 = F*x1 AND y2 = F*x2 in ONE structural traversal.
-// The two bands of a band-separated radiosity solve share the operator F and
-// differ only in their sources and albedos, so reading each row's (col, val)
-// once and accumulating two dot products halves the CSR traffic of the sweep.
-// Per band the stride (row_start + lid, step warp_size) and the tree reduction
-// are IDENTICAL to spmv_vector_kernel, so each output is bit-identical to what
-// the single-band kernel produces for the same x -- the fusion is a traversal
-// optimization, not a numerical change. `shared` must hold 2 * warp_size floats
-// (band 1 in [0, warp), band 2 in [warp, 2*warp)).
+/**
+ * @brief CSR-vector products y1 = F x1 and y2 = F x2 in one pass over the matrix.
+ *
+ * The IR and visible bands of a band-separated solve share F and differ only in
+ * their sources and reflectances. Each nonzero (column, value) is read once and
+ * used for both products. Per vector the stride and the tree reduction are those
+ * of spmv_vector_kernel. The host launches 64 work items per row.
+ *
+ * @param values      View factors F_ij of the nonzeros [nnz]
+ * @param col_indices Column j of each nonzero, in [0, n_rows) [nnz]
+ * @param row_ptrs    Row pointers [n_rows + 1]
+ * @param x1          IR radiosity [W m^-2] [n_rows]
+ * @param x2          Visible radiosity [W m^-2] [n_rows]
+ * @param y1          Output F x1 [n_rows]
+ * @param y2          Output F x2 [n_rows]
+ * @param n_rows      Number of rows (facets)
+ * @param shared      Local memory of 2 L floats for local size L, partial sums of
+ *                    x1 in [0, L) and of x2 in [L, 2 L)
+ */
 __kernel void spmv_vector2_kernel(
     __global const float* values,
     __global const int* col_indices,
@@ -231,9 +295,22 @@ __kernel void spmv_vector2_kernel(
     }
 }
 
-// Width-2 chunked CSR-Vector SpMV (PTM-25 chunking + band fusion). Same relation
-// to spmv_vector_chunk_kernel that spmv_vector2_kernel has to spmv_vector_kernel:
-// chunk-local row_ptrs, GLOBAL column indices, disjoint output row ranges.
+/**
+ * @brief CSR-vector products y1 = F x1 and y2 = F x2 over one row chunk.
+ *
+ * The two-vector form of spmv_vector_chunk_kernel. The chunk layout is that of
+ * spmv_chunk_kernel, and the arithmetic per vector is that of spmv_vector2_kernel.
+ * Each chunk writes its own rows of y1 and y2.
+ *
+ * @param values       View factors of the chunk's nonzeros [chunk nnz]
+ * @param col_indices  Global column indices, in [0, n_faces) [chunk nnz]
+ * @param row_ptrs     Chunk-local row pointers [n_rows_chunk + 1]
+ * @param x1, x2       Full IR and visible radiosity [W m^-2] [n_faces]
+ * @param y1, y2       Full outputs F x1 and F x2 [n_faces]
+ * @param row_offset   Global index of the chunk's first row
+ * @param n_rows_chunk Number of rows in the chunk
+ * @param shared       Local memory of 2 L floats for local size L
+ */
 __kernel void spmv_vector2_chunk_kernel(
     __global const float* values,
     __global const int* col_indices,
@@ -278,9 +355,24 @@ __kernel void spmv_vector2_chunk_kernel(
     }
 }
 
-// Parallel max reduction kernel
-// Each work group produces one partial max
-// Two-stage approach: first pass reduces to partial maxes, second pass to final
+/**
+ * @brief Maximum of each work group's entries of input[0, n).
+ *
+ * Work group g writes the maximum of its entries to partial_max[g], and the host
+ * takes the maximum over the partials of each segment (computeScratchMaxima()).
+ * A segment of the residual scratch spans whole work groups, so no group mixes
+ * two segments. Every input is an absolute value, so a padding 0 leaves the maximum
+ * unchanged. The host launches exactly n work items, and the [n_faces, seg) tail of
+ * each segment holds zeros it wrote when it allocated the scratch, since the Jacobi
+ * kernels never write there. The halving loop needs a power-of-two local size.
+ *
+ * @param input       Residual scratch, absolute values [n]
+ * @param partial_max One maximum per work group [number of groups]
+ * @param n           Number of entries, the segments reduced times seg
+ * @param shared      Local memory, one float per work item
+ * @note fmax returns the other operand when one is NaN, and the program is built
+ *       with -cl-fast-relaxed-math, so a NaN entry can be lost from the maximum.
+ */
 __kernel void max_reduction_kernel(
     __global const float* input,
     __global float* partial_max,
@@ -292,12 +384,10 @@ __kernel void max_reduction_kernel(
     int wg_size = get_local_size(0);
     int group_id = get_group_id(0);
 
-    // Load value (or 0 if out of bounds)
     float val = (gid < n) ? input[gid] : 0.0f;
     shared[lid] = val;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Tree reduction for max
     for (int s = wg_size / 2; s > 0; s >>= 1) {
         if (lid < s) {
             shared[lid] = fmax(shared[lid], shared[lid + s]);
@@ -305,13 +395,23 @@ __kernel void max_reduction_kernel(
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    // First thread in group writes partial result
     if (lid == 0) {
         partial_max[group_id] = shared[0];
     }
 }
 
-// Compute thermal emission: E = epsilon * sigma * T^4
+/**
+ * @brief Thermal emission E_i = eps_i sigma T_i^4 [W m^-2].
+ *
+ * T^4 is formed as (T^2)^2 in float32, as RadiositySolver::computeThermalEmission()
+ * does in float64. The unfused visible solve passes zero temperatures, so its
+ * emission is 0.
+ *
+ * @param temperatures Facet temperatures [K] [n_faces]
+ * @param emissivity   Facet emissivity eps [n_faces]
+ * @param emission     Output E [W m^-2] [n_faces]
+ * @param n_faces      Number of facets
+ */
 __kernel void emission_kernel(
     __global const float* temperatures,
     __global const float* emissivity,
@@ -327,7 +427,18 @@ __kernel void emission_kernel(
     emission[i] = emissivity[i] * SIGMA_SB * T4;
 }
 
-// Compute reflected solar source: rho * Q_solar
+/**
+ * @brief Scattered solar source S_i = rho_i Q_i [W m^-2].
+ *
+ * rho is the reflectance the host passes: 1 - eps in the gray solve, the visible
+ * Bond albedo A in the band-separated solve. In the band-separated solve the host
+ * scales Q by A_src/A when a separate direct-beam albedo A_src applies.
+ *
+ * @param solar_flux   Solar flux on each facet, Q [W m^-2] [n_faces]
+ * @param reflectivity Reflectance rho [n_faces]
+ * @param solar_source Output S [W m^-2] [n_faces]
+ * @param n_faces      Number of facets
+ */
 __kernel void solar_source_kernel(
     __global const float* solar_flux,
     __global const float* reflectivity,
@@ -340,22 +451,32 @@ __kernel void solar_source_kernel(
     solar_source[i] = reflectivity[i] * solar_flux[i];
 }
 
-// Jacobi iteration update: B_new = E + solar + rho * (rownorm * (F * B_old))
-//
-// row_norm[i] = 1 / max(1, sum_j F_ij) is the SAME energy-conservation
-// renormalization the CPU Jacobi applies to every matvec result
-// (radiation_exchange.cpp solveJacobi / solveTwoBandFused). Applying it here,
-// inside the iteration, is what makes the GPU Jacobi operator identical to the
-// CPU one on a mesh with sum_j F_ij > 1 rows -- previously the GPU applied the
-// row norm only to the FINAL flux, so its iteration matrix was rho*F rather
-// than rho*(norm.F) and the visible band could gain > 1. Where every row sum is
-// <= 1 the buffer is exactly 1.0f and `1.0f * x == x` bitwise, so this is
-// byte-identical to the pre-row-norm kernel on such meshes.
-// The two convergence quantities go into the shared residual scratch as two
-// work-group-aligned segments of `seg` floats -- |dB| then |B| -- so ONE
-// reduction launch and ONE device->host read serve both. |B| is what a RELATIVE
-// stopping criterion needs; reducing it in the same launch is why testing
-// max|dB| / max|B| costs the solve nothing extra over testing max|dB| alone.
+/**
+ * @brief One Jacobi update of the radiosity, B_new = E + S + rho N (F B_old) [W m^-2].
+ *
+ * F_B = F B_old comes from the SpMV launched before this kernel. The row
+ * normalization N_i = row_norm[i] = 1/max(1, sum_j F_ij) scales it on every
+ * update, as in RadiositySolver::solveJacobi(). On fine or concave meshes some
+ * estimated rows sum to more than 1, and without N the iteration gain can exceed 1.
+ * Rows that sum to 1 or less carry 1.0f, which leaves F B unchanged. The kernel
+ * writes |B_new - B_old| to resid_scratch[i] and |B_new| to resid_scratch[seg + i],
+ * so one max_reduction_kernel launch gives max|dB| and max|B| for the host's
+ * stopping test (radiosityStopTest(), relative by default).
+ *
+ * @param emission      Thermal emission E [W m^-2] [n_faces]
+ * @param solar_source  Scattered solar source S [W m^-2] [n_faces]
+ * @param reflectivity  Reflectance rho: 1 - eps (gray and IR solves), A (unfused
+ *                      visible solve) [n_faces]
+ * @param F_B           Product F B_old [W m^-2] [n_faces]
+ * @param row_norm      Row normalization N [n_faces]
+ * @param radiosity_old Previous iterate B_old [W m^-2] [n_faces]
+ * @param radiosity_new Output B_new [W m^-2] [n_faces]
+ * @param resid_scratch Residual scratch, two segments of seg floats used [4 seg]
+ * @param seg           Segment length, n_faces rounded up to a multiple of the
+ *                      reduction work-group size
+ * @param n_faces       Number of facets
+ * @note Change together with jacobi2_kernel and the CPU solveJacobi().
+ */
 __kernel void jacobi_kernel(
     __global const float* emission,
     __global const float* solar_source,
@@ -378,25 +499,37 @@ __kernel void jacobi_kernel(
     resid_scratch[seg + i] = (B_new >= 0.0f) ? B_new : -B_new;
 }
 
-// Fused two-band Jacobi update: ONE launch advances both band vectors.
-//
-//   B_ir_new  = E     + (1-eps) * (rownorm * (F B_ir))
-//   B_vis_new = A Q   + A       * (rownorm * (F B_vis))
-//
-// Term for term this is jacobi_kernel run with each band's own (source, refl)
-// pair -- the IR band's zero solar source and the visible band's zero emission
-// are simply not added, and `x + 0.0f == x` exactly, so each band's update is
-// bit-identical to the corresponding single-band launch.
-//
-// `active_mask` implements the per-band FREEZE that the CPU fused solver uses:
-// bit 0 = IR still iterating, bit 1 = visible still iterating. A frozen band's
-// radiosity and scratch entries are left untouched, so it holds exactly the
-// value its own standalone solve would have stopped at.
-//
-// The four convergence quantities go into the same scratch buffer jacobi_kernel
-// uses, as four work-group-aligned segments of `seg` floats -- |dB_ir|, |B_ir|,
-// |dB_vis|, |B_vis| -- so a single reduction launch and a single device->host
-// read serve both bands and both stopping criteria (absolute and relative).
+/**
+ * @brief One Jacobi update of both bands of the band-separated solve.
+ *
+ * B_ir_new = E + (1 - eps) N (F B_ir) and B_vis_new = A Q + A N (F B_vis) [W m^-2].
+ * Per band this is the jacobi_kernel update with that band's source and
+ * reflectance, without the zero solar term of the IR band and the zero emission
+ * of the visible band. Bit 0 of active_mask selects the IR band and bit 1 the
+ * visible band. The host clears a band's bit once its stopping test passes, as
+ * RadiositySolver::solveTwoBandJacobiFused() stops updating a converged band.
+ * The kernel then writes neither that band's radiosity nor its scratch segments,
+ * and the band keeps its last iterate.
+ *
+ * @param ir_source    IR source E [W m^-2] [n_faces]
+ * @param ir_refl      IR reflectance 1 - eps [n_faces]
+ * @param ir_F_B       Product F B_ir [W m^-2] [n_faces]
+ * @param vis_source   Visible source A Q [W m^-2] [n_faces]
+ * @param vis_refl     Visible reflectance A [n_faces]
+ * @param vis_F_B      Product F B_vis [W m^-2] [n_faces]
+ * @param row_norm     Row normalization N [n_faces]
+ * @param B_ir_old     Previous IR iterate [W m^-2] [n_faces]
+ * @param B_ir_new     Output IR iterate [W m^-2] [n_faces]
+ * @param B_vis_old    Previous visible iterate [W m^-2] [n_faces]
+ * @param B_vis_new    Output visible iterate [W m^-2] [n_faces]
+ * @param band_scratch Residual scratch, |dB_ir|, |B_ir|, |dB_vis| and |B_vis| in four
+ *                     segments of seg floats, reduced by one max_reduction_kernel
+ *                     launch [4 seg]
+ * @param seg          Segment length, as in jacobi_kernel
+ * @param active_mask  Bands to update, bit 0 IR and bit 1 visible
+ * @param n_faces      Number of facets
+ * @note Change together with jacobi_kernel and the CPU solveTwoBandJacobiFused().
+ */
 __kernel void jacobi2_kernel(
     __global const float* ir_source,      /* E = eps sigma T^4 */
     __global const float* ir_refl,        /* 1 - eps */
@@ -435,9 +568,22 @@ __kernel void jacobi2_kernel(
     }
 }
 
-// Fused two-band absorbed indirect flux. Per band identical to
-// indirect_flux_kernel (same absorptivity * (rownorm * F B) product), evaluated
-// for both bands off the single width-2 final traversal.
+/**
+ * @brief Absorbed indirect flux of both bands [W m^-2].
+ *
+ * Q_ir = eps N (F B_ir) and Q_vis = (1 - A) N (F B_vis), the indirect_flux_kernel
+ * product for each band, from one final two-vector SpMV. The caller adds the two
+ * bands.
+ *
+ * @param ir_absorb  IR absorptivity eps [n_faces]
+ * @param ir_F_B     Product F B_ir of the final IR radiosity [W m^-2] [n_faces]
+ * @param vis_absorb Visible absorptivity 1 - A [n_faces]
+ * @param vis_F_B    Product F B_vis of the final visible radiosity [W m^-2] [n_faces]
+ * @param row_norm   Row normalization N [n_faces]
+ * @param ir_out     Output Q_ir [W m^-2] [n_faces]
+ * @param vis_out    Output Q_vis [W m^-2] [n_faces]
+ * @param n_faces    Number of facets
+ */
 __kernel void indirect_flux2_kernel(
     __global const float* ir_absorb,   /* eps */
     __global const float* ir_F_B,
@@ -456,8 +602,22 @@ __kernel void indirect_flux2_kernel(
     vis_out[i] = vis_absorb[i] * (nrm * vis_F_B[i]);
 }
 
-// Compute absorbed indirect flux: Q_indirect = epsilon * (rownorm * (F * B))
-// Same row normalization as jacobi_kernel; the host no longer post-multiplies.
+/**
+ * @brief Absorbed indirect flux Q_ind = alpha N (F B) [W m^-2].
+ *
+ * F_B is F times the final radiosity. alpha is the emissivity eps in the gray and
+ * IR solves (Kirchhoff's law) and 1 - A in the unfused visible solve. N is the
+ * row normalization of jacobi_kernel, applied here, so the host does not apply it
+ * again.
+ *
+ * @param emissivity    Absorptivity alpha of the band [n_faces]
+ * @param F_B           Product F B [W m^-2] [n_faces]
+ * @param row_norm      Row normalization N [n_faces]
+ * @param indirect_flux Output Q_ind [W m^-2] [n_faces]
+ * @param n_faces       Number of facets
+ * @note Change together with indirect_flux2_kernel and the absorbed-flux loop of
+ *       RadiositySolver::solve().
+ */
 __kernel void indirect_flux_kernel(
     __global const float* emissivity,
     __global const float* F_B,
