@@ -3603,34 +3603,40 @@ std::vector<double> importAlbedoMapFromFile(const std::string& filename) {
 }
 
 // ---------------------------------------------------------------------------
-// AbsorbedFluxComposer -- the ONE implementation of
-//     Q_abs(f,t) = (1 - A_vis(f,t)) * (F_direct + F_reflected) + (1 - A_ir) * F_ir
-// shared by every CPU thermal path.
-//
-// The recipe used to live only inside the array-shaped calculateAbsorbedFlux()
-// below, so the STREAMED path -- which exists precisely so that face x timestep
-// arrays are never materialized -- could not call it and carried an inline copy
-// built on a constant per-face albedo. That copy silently dropped the
-// incidence-angle albedo model (Hayne 2017 / Hapke A_h(i)), never published the
-// per-face effective-albedo statistic, and had nowhere to add a supplied
-// equilibration indirect flux. Splitting the routine in two removes the second
-// implementation WITHOUT giving up the memory bound streaming exists for:
-//   * build()    resolves the per-face albedo map and the angular model ONCE.
-//                O(faces) memory -- three double vectors, no time dimension.
-//   * absorbed() is the per-(face, timestep) kernel.
-// The array caller loops over absorbed(); the streamed caller feeds it one
-// (face, timestep) at a time straight from the chunked illumination store.
-//
-// THREADING: absorbed() accumulates the effective-albedo numerator/denominator
-// into PER-FACE slots without atomics, exactly as the original array loop did.
-// Every caller must therefore be parallel over FACES so that face f is touched
-// by one thread only. Both callers are.
+/**
+ * @brief Absorbed surface flux for the CPU thermal paths.
+ *
+ * Q_abs(f, t) = (1 - A_vis(f, t)) (F_direct + F_reflected) + eps F_ir, where
+ * A_vis is the visible albedo at the solar incidence of step t and the infrared
+ * absorptivity equals the emissivity eps (Kirchhoff's law). build() resolves the
+ * per-facet albedo and the angular albedo model once, with memory proportional
+ * to the number of facets. absorbed() evaluates one (facet, step) pair, so the
+ * array path and the streamed path, which never holds a facet-by-step array,
+ * share the same expression.
+ *
+ * @note absorbed() adds to per-facet effective-albedo sums without atomics.
+ * Callers must be parallel over facets, so that each facet is touched by one
+ * thread.
+ */
 // ---------------------------------------------------------------------------
 class AbsorbedFluxComposer {
 public:
-    // Resolve the per-face albedo and the angular albedo model. Returns false,
-    // having said why, rather than silently substituting a uniform albedo.
-    // The infrared absorptivity is NOT an argument: it is thermalIrEmissivity(*planet).
+    /**
+     * @brief Resolve the per-facet albedo and the angular albedo model.
+     *
+     * The infrared absorptivity is not an argument: it is
+     * thermalIrEmissivity(*planet).
+     *
+     * @param albedo_map              Albedo map opened by the caller, or null
+     * @param mesh                    Mesh with facet latitudes and longitudes
+     * @param num_faces               Number of facets
+     * @param default_visible_albedo  Uniform albedo used where no map applies
+     * @param config                  Thermal configuration (albedo keys)
+     * @param planet                  Body properties, required
+     * @param solar_constant          Fallback solar constant [W m^-2]
+     * @param site_tag                Label for the infrared-absorptivity record, or null
+     * @return false, with a message, if the albedo or the planet cannot be resolved.
+     */
     bool build(const std::shared_ptr<ptm::SpatialMap>& albedo_map,
                const std::shared_ptr<Mesh>& mesh,
                size_t num_faces,
@@ -3640,29 +3646,33 @@ public:
                double solar_constant,
                const char* site_tag);
 
-    // The operative visible albedo for (face, ABSOLUTE timestep). Verbatim from
-    // the array loop this was extracted out of.
+    /**
+     * @brief Visible albedo of facet f at step t.
+     *
+     * With the angular model on and the facet lit, cos(theta) = F_direct / S(t),
+     * where S(t) is the solar constant at the body for step t
+     * (solarConstForStep()), clamped to [0, 1].
+     *
+     * @param f            Facet index
+     * @param t            Absolute step index (equilibration and output)
+     * @param direct_flux  Direct solar flux on the facet [W m^-2]
+     * @return Visible albedo, in [0, 1].
+     */
     double visibleAlbedo(size_t f, int t, double direct_flux) const {
         const double base_albedo = face_albedos_[f];
         double visible_albedo = base_albedo;
 
-        // Compute incidence-dependent albedo if enabled and face is illuminated.
-        // GPU Hapke sawtooth Fix A: recover cos(theta) against the per-timestep
-        // instantaneous solar constant (falls back to the fixed value when
-        // the table is legacy).
         if (use_incidence_albedo_ && direct_flux > 0.0) {
             double cos_theta = direct_flux / solarConstForStep(t, solar_constant_);
             cos_theta = std::min(1.0, std::max(0.0, cos_theta));
             double incidence_angle = std::acos(cos_theta);
 
-            // Per-face albedo scaling (defect #2). When a per-face albedo map
-            // was actually loaded, compose the incidence albedo on THIS face's
-            // own A0 (base_albedo) -- Hapke via applyIncidenceAlbedo (the SAME
-            // function + per-face w the GPU flux path uses, so CPU==GPU on
-            // mapped faces), Hayne via the per-face getAlbedoWithIncidence
-            // overload (identical pow polynomial). With NO map loaded, every
-            // face has the uniform default albedo, so we take the EXACT prior
-            // lon/lat path -- byte-identical (paper/polar protection).
+            // With an albedo map, the angular law is applied to this facet's own
+            // A0: Hapke through applyIncidenceAlbedo() with w from A0, the same
+            // function the GPU flux path uses, or otherwise
+            // Planet::getAlbedoWithIncidence() on A0. Without a map every facet
+            // has the default albedo, and the planet's longitude-latitude lookup
+            // is used.
             if (albedo_successfully_loaded_) {
                 if (use_hapke_albedo_) {
                     visible_albedo = applyIncidenceAlbedo(
@@ -3683,35 +3693,39 @@ public:
         return visible_albedo;
     }
 
-    // The per-(face, timestep) kernel. `t` is the ABSOLUTE timestep index.
+    /**
+     * @brief Absorbed flux of facet f at step t.
+     *
+     * Q = (1 - A_vis) (F_direct + F_reflected) + eps F_ir. Also adds A_vis
+     * F_direct and F_direct to the facet's effective-albedo sums when t lies in
+     * the integration window.
+     *
+     * @param f               Facet index
+     * @param t               Absolute step index (equilibration and output)
+     * @param direct_flux     Direct solar flux [W m^-2]
+     * @param reflected_flux  Reflected sunlight from other facets [W m^-2]
+     * @param ir_flux         Infrared flux from other facets [W m^-2]
+     * @return Absorbed flux [W m^-2].
+     */
     double absorbed(size_t f, int t, double direct_flux,
                     double reflected_flux, double ir_flux) {
         const double visible_albedo = visibleAlbedo(f, t, direct_flux);
 
-        // record the OPERATIVE albedo the BC just decided on, flux-
-        // weighted by the direct beam. Per-face accumulators under a loop that
-        // is parallel over FACES, so face f is touched by one thread only.
-        // C2: only over the INTEGRATION window (t is the ABSOLUTE step index --
-        // the table spans equilibration + output). Sweeping the equilibration
-        // block too made this file describe a different window from every other
-        // statistics/*.bin and injected an equilibration-length-dependent
-        // residual into any closure audit that used it.
+        // Direct-flux-weighted albedo, summed over the integration window only,
+        // so that it covers the same steps as the other statistics files
         if (direct_flux > 0.0 && aeffStepInWindow(t)) {
             eff_alb_num_[f] += visible_albedo * direct_flux;
             eff_alb_den_[f] += direct_flux;
         }
 
-        // Apply appropriate albedo to each component
         const double absorbed_direct    = direct_flux * (1.0 - visible_albedo);
         const double absorbed_reflected = reflected_flux * (1.0 - visible_albedo);
         const double absorbed_ir        = ir_flux * ir_emissivity_;
 
-        // Sum all components
         return absorbed_direct + absorbed_reflected + absorbed_ir;
     }
 
-    // publish the operative effective albedo for the statistics
-    // writer. Call once, after every face has been composed.
+    /// Hand the effective-albedo sums to the statistics writer. Call once, after every facet.
     void publishEffectiveAlbedo() {
         g_eff_albedo_num = std::move(eff_alb_num_);
         g_eff_albedo_den = std::move(eff_alb_den_);
@@ -3719,9 +3733,8 @@ public:
     }
 
 private:
-    // Resolve the angular albedo model and (optionally) announce it. Called by
-    // BOTH entry points so the two gates cannot come apart -- the whole point of
-    // this class is that there is one such decision in the program.
+    // Resolve the angular albedo model and optionally print it. Both entry
+    // points call it, so they cannot choose different models.
     void resolveAngularModel(const thermal::Planet* planet,
                              double default_visible_albedo,
                              double solar_constant,
@@ -3739,13 +3752,18 @@ private:
     bool albedo_successfully_loaded_ = false;
 };
 
-// The explicit thermophysical `albedo_map` FITS key is opened by the CALLER on
-// every path -- AbsorbedFluxComposer::build() consumes an already-loaded map, it
-// never opens that key itself. Shared by the CPU SIMD-batch and streamed callers
-// so the two cannot drift; `tag` is only the log prefix.
-// (runThermalModelsForAllFaces keeps its own copy, which additionally prints the
-// map's resolution/range/extent; it is left alone rather than have this helper
-// grow a verbosity flag for one caller.)
+/**
+ * @brief Open the FITS file named by the thermophysical albedo_map key.
+ *
+ * AbsorbedFluxComposer::build() takes an opened map and never reads this key,
+ * so the caller opens it. Used by the SIMD-batch and streamed CPU paths.
+ * runThermalModelsForAllFaces() has its own copy that also prints the map's
+ * extent and range.
+ *
+ * @param config  Thermal configuration
+ * @param tag     Log prefix
+ * @return The map, or null if the key is absent or empty or the file fails to load.
+ */
 static std::shared_ptr<ptm::SpatialMap> loadExplicitAlbedoMap(
     const thermal::Config& config, const char* tag) {
     std::shared_ptr<ptm::SpatialMap> map;
@@ -3773,9 +3791,8 @@ bool AbsorbedFluxComposer::build(
     double solar_constant,
     const char* site_tag) {
 
-    // Infrared absorptivity = emissivity (Kirchhoff); see thermalIrEmissivity().
-    // Without a Planet there is no defensible value, and substituting one is the
-    // original defect, so refuse.
+    // Infrared absorptivity equals the emissivity (Kirchhoff's law, see
+    // thermalIrEmissivity()). Without a Planet it is undefined, so stop.
     if (!planet) {
         std::cerr << "FATAL: absorbed flux was composed without a Planet, so the infrared "
                      "absorptivity is undefined (Kirchhoff: it is the body's emissivity). "
@@ -3788,14 +3805,12 @@ bool AbsorbedFluxComposer::build(
     solar_constant_ = solar_constant;
     mesh_           = mesh ? mesh.get() : nullptr;
 
-    // Validate mesh has expected face count
     if (!mesh || mesh->faces.size() < num_faces) {
         std::cerr << "Error: Mesh has fewer faces (" << (mesh ? mesh->faces.size() : 0)
                   << ") than expected (" << num_faces << ")" << std::endl;
         return false;
     }
 
-    // Safety check: ensure latitude/longitude arrays are correctly sized
     if (mesh->latitudes.size() < num_faces || mesh->longitudes.size() < num_faces) {
         std::cerr << "Error: Mesh latitude/longitude arrays too small. "
                   << "Expected: " << num_faces
@@ -3803,12 +3818,10 @@ bool AbsorbedFluxComposer::build(
         return false;
     }
 
-    // Pre-calculate albedo for each face. `face_albedos` is a reference so the
-    // resolution logic below is character-for-character what it always was.
+    // Per-facet normal-incidence albedo A0, written through the reference face_albedos
     face_albedos_.assign(num_faces, 0.0);
     std::vector<double>& face_albedos = face_albedos_;
 
-    // Check if we're using a custom mesh
     bool is_custom_mesh = false;
     try {
         auto it = config.custom_properties.find("is_custom_mesh");
@@ -3822,17 +3835,16 @@ bool AbsorbedFluxComposer::build(
     std::cout << "Using " << (is_custom_mesh ? "custom" : "standard") << " mesh mode" << std::endl;
     std::cout << "Default albedo: " << fmtSig(default_visible_albedo) << std::endl;
 
-    // Initialize all faces with default albedo
     std::fill(face_albedos.begin(), face_albedos.end(), default_visible_albedo);
 
-    // Create a local non-const pointer for the albedo map to use
-    std::shared_ptr<ptm::SpatialMap> albedo_map_to_use = albedo_map;  // Copy the const pointer
+    // The albedo source, in order: a map opened by the caller, none if
+    // use_albedo_map is false, a global FITS map for a custom mesh, or a binary
+    // per-facet file for a standard icosphere mesh
+    std::shared_ptr<ptm::SpatialMap> albedo_map_to_use = albedo_map;
 
-    // Check if user explicitly provided an albedo map file
     bool explicit_albedo_map = (albedo_map_to_use && albedo_map_to_use->isValid());
     bool albedo_successfully_loaded = false;
 
-    // Check if albedo map loading is disabled via use_albedo_map config option
     bool albedo_map_disabled = (config.getProperty("use_albedo_map") == "0");
 
     if (explicit_albedo_map) {
@@ -3843,13 +3855,14 @@ bool AbsorbedFluxComposer::build(
         std::cout << "Albedo map loading disabled (use_albedo_map: false), "
                   << "using uniform albedo " << fmtSig(default_visible_albedo) << " for all faces" << std::endl;
     }
-    // For custom mesh without explicit albedo map, try to load global albedo map
-    // Skip if: (a) user explicitly set a uniform albedo (use_default_albedo: false), or
-    //          (b) albedo_maps_directory is explicitly set to empty
+    // Custom mesh: search for a global Bond albedo FITS map of the body, unless
+    // thermophysical use_default_albedo is false (explicit uniform albedo) or
+    // albedo_maps_directory is set to empty
     else if (is_custom_mesh) {
         bool albedo_explicit = (config.getProperty("thermophysical_albedo_explicit") == "1");
 
-        // Get the albedo maps directory
+        // Directory: albedo_maps_directory, else PTM_ALBEDO_MAPS_DIR, else
+        // EUROPA_ALBEDO_MAPS_DIR (older name), else data/albedo_maps
         std::string albedo_maps_dir = "data/albedo_maps";
         bool albedo_dir_explicitly_set = false;
         if (config.custom_properties.count("albedo_maps_directory") > 0) {
@@ -3859,12 +3872,10 @@ bool AbsorbedFluxComposer::build(
             albedo_maps_dir = env_dir;
             albedo_dir_explicitly_set = true;
         } else if (const char* env_dir = std::getenv("EUROPA_ALBEDO_MAPS_DIR")) {
-            // Backward compatibility
             albedo_maps_dir = env_dir;
             albedo_dir_explicitly_set = true;
         }
 
-        // Skip FITS search if user explicitly set albedo or albedo_maps_directory is empty
         bool skip_fits = albedo_explicit || (albedo_dir_explicitly_set && albedo_maps_dir.empty());
 
         if (skip_fits) {
@@ -3876,29 +3887,26 @@ bool AbsorbedFluxComposer::build(
                           << "Using uniform albedo " << fmtSig(default_visible_albedo) << std::endl;
             }
         } else {
-            // Ensure directory has trailing slash
             if (!albedo_maps_dir.empty() && albedo_maps_dir.back() != '/' && albedo_maps_dir.back() != '\\') {
                 albedo_maps_dir += '/';
             }
 
-            // Get the target body name from config
             std::string body_name = config.getProperty("target_body_name");
             if (body_name.empty()) {
                 std::cerr << "ERROR: Target body name is not specified in config." << std::endl;
                 return false;
             }
 
-            // Convert to proper case
+            // File name "<Body>-0.5deg-BondAlbedo.fits", body name capitalized
             if (!body_name.empty()) {
                 std::transform(body_name.begin(), body_name.end(), body_name.begin(), ::tolower);
                 body_name[0] = std::toupper(body_name[0]);
             }
 
-            // Try loading the global albedo map for THIS BODY (not hardcoded Europa!)
             std::string albedo_fits_name = body_name + "-0.5deg-BondAlbedo.fits";
             std::vector<std::string> search_paths;
-            search_paths.push_back(albedo_maps_dir + albedo_fits_name);  // User-specified or default path
-            // Only add hardcoded fallback paths if directory was NOT explicitly configured
+            search_paths.push_back(albedo_maps_dir + albedo_fits_name);
+            // The fixed fallback paths are searched only if no directory was configured
             if (!albedo_dir_explicitly_set) {
                 search_paths.push_back("../data/albedo_maps/" + albedo_fits_name);  // From build/ directory
                 search_paths.push_back("data/albedo_maps/" + albedo_fits_name);     // From project root
@@ -3930,8 +3938,8 @@ bool AbsorbedFluxComposer::build(
         }
     }
     else {
-        // For standard icosphere meshes, try to load pre-computed binary albedo files
-        // (Skip for generic bodies — no pre-computed maps exist for arbitrary bodies)
+        // Standard icosphere mesh: a precomputed binary per-facet albedo file
+        // "<Body>_Albedo_res<n>.bin", except for a generic body, which has none
         bool is_generic_body = (config.getProperty("using_generic_body") == "true");
         if (is_generic_body) {
             std::cout << "Generic body: skipping binary albedo map search, using default albedo "
@@ -3939,31 +3947,25 @@ bool AbsorbedFluxComposer::build(
         }
 
         if (!is_generic_body) {
-        // Get the albedo maps directory
         std::string albedo_maps_dir = "data/albedo_maps";
         if (config.custom_properties.count("albedo_maps_directory") > 0) {
             albedo_maps_dir = config.getProperty("albedo_maps_directory");
         } else if (const char* env_dir = std::getenv("PTM_ALBEDO_MAPS_DIR")) {
             albedo_maps_dir = env_dir;
         } else if (const char* env_dir = std::getenv("EUROPA_ALBEDO_MAPS_DIR")) {
-            // Backward compatibility
             albedo_maps_dir = env_dir;
         }
 
-        // Ensure directory has trailing slash
         if (!albedo_maps_dir.empty() && albedo_maps_dir.back() != '/' && albedo_maps_dir.back() != '\\') {
             albedo_maps_dir += '/';
         }
 
-        // Get the target body name from config
         std::string body_name = config.getProperty("target_body_name");
         if (!body_name.empty()) {
-            // Convert to proper case
             std::transform(body_name.begin(), body_name.end(), body_name.begin(), ::tolower);
             body_name[0] = std::toupper(body_name[0]);
             
-            // Get mesh resolution from config
-            int mesh_resolution = 5; // Default
+            int mesh_resolution = 5; // icosphere level when mesh_resolution is not set
             try {
                 auto it = config.custom_properties.find("mesh_resolution");
                 if (it != config.custom_properties.end()) {
@@ -3973,14 +3975,12 @@ bool AbsorbedFluxComposer::build(
                 std::cout << "Warning: Could not parse mesh resolution, using default 5" << std::endl;
             }
             
-            // Construct binary albedo file name: e.g., "Moon_Albedo_res6.bin"
             std::string albedo_filename = body_name + "_Albedo_res" + std::to_string(mesh_resolution) + ".bin";
 
-            // Try multiple paths for the albedo file (supports running from build/ directory)
             std::vector<std::string> search_paths = {
-                albedo_maps_dir + albedo_filename,           // User-specified or default path
-                "../data/albedo_maps/" + albedo_filename,    // Relative from build/ directory
-                "data/albedo_maps/" + albedo_filename        // Relative from project root
+                albedo_maps_dir + albedo_filename,
+                "../data/albedo_maps/" + albedo_filename,    // run from build/
+                "data/albedo_maps/" + albedo_filename        // run from the repository root
             };
 
             std::vector<double> loaded_albedos;
@@ -4002,7 +4002,6 @@ bool AbsorbedFluxComposer::build(
                         << " to "
                         << fmtSig(*std::max_element(loaded_albedos.begin(), loaded_albedos.end())) << std::endl;
 
-                // Copy the loaded albedo values to face_albedos
                 std::copy(loaded_albedos.begin(), loaded_albedos.end(), face_albedos.begin());
                 albedo_successfully_loaded = true;
             } else {
@@ -4018,42 +4017,36 @@ bool AbsorbedFluxComposer::build(
         } // end if (!is_generic_body)
     }
 
-    // Now interpolate the albedo map to each face if we have a FITS map to interpolate
-    // (Binary albedo files are already loaded directly into face_albedos above)
+    // A FITS map is sampled at each facet center. Values outside
+    // [MIN_VALID_ALBEDO, MAX_VALID_ALBEDO] keep the default.
     if (albedo_map_to_use && albedo_map_to_use->isValid()) {
         std::cout << "Interpolating FITS albedo map to " << num_faces << " mesh faces..." << std::endl;
 
         size_t valid_interpolations = 0;
         size_t invalid_interpolations = 0;
 
-        // Use OpenMP for parallel processing
         #pragma omp parallel for reduction(+:valid_interpolations,invalid_interpolations)
         for (size_t f = 0; f < num_faces; f++) {
-            // Ensure we have valid lat/lon data
             if (f < mesh->latitudes.size() && f < mesh->longitudes.size()) {
                 double face_lat = mesh->latitudes[f];
                 double face_lon = mesh->longitudes[f];
 
-                // Normalize longitude to 0-360 range for map lookup
+                // Longitude in [0, 360) for the map lookup
                 while (face_lon < 0) face_lon += 360.0;
                 while (face_lon >= 360.0) face_lon -= 360.0;
 
                 try {
-                    // Get albedo from the map at THIS FACE's location
                     double map_albedo = albedo_map_to_use->getValue(face_lon, face_lat);
 
-                    // Check if we got a valid value
                     if (map_albedo != albedo_map_to_use->getMissingValue() &&
                         map_albedo >= MIN_VALID_ALBEDO &&
                         map_albedo <= MAX_VALID_ALBEDO) {
                         face_albedos[f] = map_albedo;
                         valid_interpolations++;
                     } else {
-                        // Keep default value for this face
                         invalid_interpolations++;
                     }
                 } catch (const std::exception& e) {
-                    // Keep default value on error
                     invalid_interpolations++;
                 }
             } else {
@@ -4061,7 +4054,6 @@ bool AbsorbedFluxComposer::build(
             }
         }
 
-        // Report statistics
         double min_albedo = *std::min_element(face_albedos.begin(), face_albedos.end());
         double max_albedo = *std::max_element(face_albedos.begin(), face_albedos.end());
         double avg_albedo = std::accumulate(face_albedos.begin(), face_albedos.end(), 0.0) / face_albedos.size();
@@ -4073,7 +4065,6 @@ bool AbsorbedFluxComposer::build(
         std::cout << "  Average albedo: " << fmtSig(avg_albedo) << std::endl;
         albedo_successfully_loaded = true;
     } else if (albedo_successfully_loaded) {
-        // Binary albedo file was already loaded - just report statistics
         double min_albedo = *std::min_element(face_albedos.begin(), face_albedos.end());
         double max_albedo = *std::max_element(face_albedos.begin(), face_albedos.end());
         double avg_albedo = std::accumulate(face_albedos.begin(), face_albedos.end(), 0.0) / face_albedos.size();
@@ -4084,7 +4075,8 @@ bool AbsorbedFluxComposer::build(
         std::cout << "Using constant albedo " << fmtSig(default_visible_albedo) << " for all faces" << std::endl;
     }
 
-    // Final validation
+    // Invalid or out-of-range albedos are replaced by the default. The second
+    // loop below repeats the same test and finds nothing.
     size_t corrected_faces = 0;
     for (size_t f = 0; f < num_faces; f++) {
         if (std::isnan(face_albedos[f]) || std::isinf(face_albedos[f]) || 
@@ -4098,7 +4090,6 @@ bool AbsorbedFluxComposer::build(
         std::cout << "Corrected " << corrected_faces << " invalid albedo values" << std::endl;
     }
 
-    // Final validation to ensure all albedo values are valid
     int invalid_count = 0;
     for (size_t f = 0; f < num_faces; f++) {
         if (std::isnan(face_albedos[f]) || 
@@ -4115,42 +4106,27 @@ bool AbsorbedFluxComposer::build(
         std::cout << "Warning: Fixed " << invalid_count << " invalid albedo values" << std::endl;
     }
 
-    // Albedo-map longitude-roll tripwire (CPU absorbed-flux path). A longitude-rolled albedo map keeps
-    // its value distribution intact, so every scalar summary above (range, mean,
-    // effective albedo) looks correct while the albedo sits on the wrong terrain.
-    // The only observable is spatial, so check it spatially. Detect-and-disclose:
-    // the map is reported, never silently corrected. No-op for any body without a
-    // published reference signature, and for meshes that do not cover the sites.
-    //
-    // Gated on a map actually having loaded: a deliberate uniform-albedo run
-    // (use_albedo_map: false) has zero contrast by construction, and warning about
-    // it would be a false alarm.
+    // Check that the albedo map is registered in longitude. A rolled map keeps its
+    // range and mean, so only a spatial test detects it. A misregistered map is
+    // reported, not corrected. The check does nothing for a body without a
+    // reference signature or a mesh that does not cover the reference areas.
+    // It runs only when a map was loaded, since a uniform albedo has no contrast.
     if (albedo_successfully_loaded) {
         ptm::checkAlbedoMapRegistration(config.getProperty("target_body_name"),
                                         mesh->latitudes, mesh->longitudes, face_albedos,
                                         "CPU absorbed-flux albedo map");
     }
 
-    // Apply the Hayne et al. (2017) incidence-angle correction whenever the
-    // body's albedoCoef are set. When a spatially-varying albedo map is in
-    // use, the per-face map value supersedes the body default A0; the angular
-    // correction is *still* applied on top. Previously the gate also required
-    // !using_albedo_map which silently dropped the high-θ correction for
-    // map-using runs and biased nighttime temperatures at high latitudes by
-    // several K.
-    // Incidence-angle-dependent albedo is active when either (a) the body has
-    // Hayne (2017) polynomial coefficients, or (b) the Hapke directional-
-    // hemispheric gate is on. getAlbedoWithIncidence() internally routes to the
-    // correct model (Hapke branch first when use_hapke_albedo). When neither is
-    // set the constant Bond albedo is used and the path is byte-identical.
+    // The angular albedo law is on when the body has the two Hayne et al. (2017,
+    // Eq. A8) coefficients or the Hapke albedo is enabled, and is applied to the
+    // map value where a map is loaded. Otherwise the albedo is constant.
     resolveAngularModel(planet, default_visible_albedo, solar_constant,
                         /*announce=*/true);
     albedo_successfully_loaded_ = albedo_successfully_loaded;
 
-    // per-face flux-weighted effective albedo accumulators. Sized
-    // here (never inside a parallel region) and published to the file-scope
-    // globals by publishEffectiveAlbedo(), so a run that composes flux more
-    // than once reports the LAST (operative) composition, not a silent mixture.
+    // Effective-albedo sums, sized here outside any parallel region. Each
+    // publishEffectiveAlbedo() replaces the published sums, so a run that
+    // composes the flux more than once reports the last composition.
     eff_alb_num_.assign(num_faces, 0.0);
     eff_alb_den_.assign(num_faces, 0.0);
     return true;
@@ -4166,16 +4142,11 @@ void AbsorbedFluxComposer::resolveAngularModel(const thermal::Planet* planet,
                                        (planet->albedoCoef.size() >= 2 || use_hapke_albedo));
 
     if (use_incidence_albedo && announce) {
-        // report the OPERATIVE base albedo (the value face_albedos was
-        // initialized to), not the Planet's, and say so when they differ. On
-        // the CPU path the two agree today -- `planet` here IS the main-scope
-        // Planet -- but the GPU path rebuilds its Planet, and a banner that can
-        // silently mean two things is exactly what the albedo-banner is.
+        // Print the albedo face_albedos was built from, and warn if the
+        // Planet carries a different one (the GPU path builds its own Planet)
         if (std::abs(planet->albedo - default_visible_albedo) > 1e-9) {
-            // Banner-precision class: std::cerr/std::cout inherit whatever precision the
-            // caller left set (measured: 0.07 and 0.120 both printed as "0.1"),
-            // so a diagnostic that exists to show a DISAGREEMENT would print
-            // two identical numbers. Format explicitly through fmtSig().
+            // fmtSig() sets the precision, since the stream may carry a
+            // precision that prints two different albedos alike
             std::cerr << "[albedo] WARNING: Planet(\"" << planet->name
                       << "\") carries albedo " << fmtSig(planet->albedo)
                       << ", which DISAGREES with the operative "
@@ -4202,6 +4173,25 @@ void AbsorbedFluxComposer::resolveAngularModel(const thermal::Planet* planet,
     use_incidence_albedo_ = use_incidence_albedo;
 }
 
+/**
+ * @brief Absorbed flux for every facet and step, from facet-major flux arrays.
+ *
+ * Q = (1 - A_vis) (F_direct + F_reflected) + eps F_ir for each element, through
+ * AbsorbedFluxComposer. The number of steps is inferred from the array length
+ * when it disagrees with time_steps.
+ *
+ * @param direct_solar_values       Direct solar flux, index f * time_steps + t [W m^-2]
+ * @param primary_reflected_values  Reflected sunlight, same layout [W m^-2]
+ * @param primary_ir_values         Infrared flux from other facets, same layout [W m^-2]
+ * @param time_steps                Steps per facet
+ * @param albedo_map                Albedo map, or null
+ * @param mesh                      Mesh with facet latitudes and longitudes
+ * @param default_visible_albedo    Uniform albedo where no map applies
+ * @param config                    Thermal configuration
+ * @param planet                    Body properties, required
+ * @param solar_constant            Fallback solar constant [W m^-2]
+ * @return Absorbed flux in the same layout [W m^-2], or an empty vector on error.
+ */
 std::vector<double> calculateAbsorbedFlux(
     const std::vector<double>& direct_solar_values,
     const std::vector<double>& primary_reflected_values,
@@ -4211,13 +4201,12 @@ std::vector<double> calculateAbsorbedFlux(
     const std::shared_ptr<Mesh>& mesh,
     double default_visible_albedo,
     const thermal::Config& config,
-    // Required: supplies BOTH the angular albedo model and, by Kirchhoff, the
-    // infrared absorptivity. Defaulted to nullptr only for source compatibility;
-    // build() refuses on a null Planet rather than substituting an albedo.
+    // Required. The null default exists for source compatibility only, and
+    // build() fails on a null Planet.
     const thermal::Planet* planet = nullptr,
-    double solar_constant = 0.0) {            // Solar constant for computing incidence angle
+    double solar_constant = 0.0) {
 
-    // Derive time_steps if the provided value doesnâ€™t match array sizes
+    // Infer time_steps from the array length when the two disagree
     const size_t n_values = direct_solar_values.size();
     const size_t face_count = mesh ? mesh->faces.size() : 0;
     if (face_count > 0 && n_values % face_count == 0) {
@@ -4230,31 +4219,27 @@ std::vector<double> calculateAbsorbedFlux(
         }
     }
     
-    // Validate input arrays have expected size
     if (n_values == 0 || primary_reflected_values.size() != n_values || primary_ir_values.size() != n_values) {
         std::cerr << "Error: Input arrays must have matching sizes in calculateAbsorbedFlux" << std::endl;
         std::cerr << "direct_solar: " << direct_solar_values.size() 
                   << ", primary_reflected: " << primary_reflected_values.size()
                   << ", primary_ir: " << primary_ir_values.size() << std::endl;
-        return std::vector<double>(); // Return empty vector to signal error
+        return std::vector<double>(); // empty on error
     }
     
     size_t num_faces = n_values / time_steps;
     
-    // Validate face count makes sense
     if (num_faces * time_steps != n_values) {
         std::cerr << "Error: Input array size not divisible by time_steps in calculateAbsorbedFlux" << std::endl;
         return std::vector<double>();
     }
     
-    // Validate mesh has expected face count
     if (mesh->faces.size() < num_faces) {
         std::cerr << "Error: Mesh has fewer faces (" << mesh->faces.size() 
                   << ") than expected (" << num_faces << ")" << std::endl;
         return std::vector<double>();
     }
     
-    // Safety check: ensure latitude/longitude arrays are correctly sized
     if (mesh->latitudes.size() < num_faces || mesh->longitudes.size() < num_faces) {
         std::cerr << "Error: Mesh latitude/longitude arrays too small. "
                   << "Expected: " << num_faces 
@@ -4270,14 +4255,12 @@ std::vector<double> calculateAbsorbedFlux(
 
     std::vector<double> absorbed_flux(n_values);
 
-    // Apply albedo to calculate absorbed flux for each face at each time step.
-    // Parallel over FACES -- required by the composer's per-face accumulators.
+    // Parallel over facets, as the composer's per-facet sums require
     #pragma omp parallel for schedule(dynamic, 1000)
     for (size_t f = 0; f < num_faces; f++) {
         for (size_t t = 0; t < time_steps; t++) {
             size_t idx = f * time_steps + t;
 
-            // Add explicit bounds checking
             if (idx >= n_values) {
                 #pragma omp critical
                 {
@@ -4300,28 +4283,26 @@ std::vector<double> calculateAbsorbedFlux(
     return absorbed_flux;
 }
 // ---------------------------------------------------------------------------
-// SEED-ANCHOR CENSUS. Every face's anchor either ran or fell back, and the
-// reason is a per-face enum. Nothing about a run is allowed to be silent, so
-// the counts AND the quadrature the anchor was built from are printed once per
-// solver path. The quadrature matters: on a shadow-edge face, n_samples/cycle
-// bounds the accuracy of the anchor from the input side, and an accuracy claim
-// without it means nothing there.
-// ---------------------------------------------------------------------------
 namespace {
 constexpr int kNAnchorStatus = 14;
+/**
+ * @brief Per-path count of how each facet's seed surface anchor was obtained.
+ *
+ * Each facet's anchor either ran or fell back, with the reason as an
+ * EqSeedAnchorStatus. report() prints the counts once per solver path, with
+ * the forcing quadrature the anchor used. On a shadow-edge facet the number of
+ * samples per diurnal cycle limits the accuracy of the anchor.
+ */
 struct SeedAnchorCensus {
     std::atomic<long long> n[kNAnchorStatus];
     std::atomic<int>       samples{0};
-    // The span/cycle come OUT OF THE RESULT, not from a caller-side
-    // recomputation: they must be the pair the anchor was actually given.
+    // Span and cycle as recorded in the seed result, so they are the values
+    // the anchor used [s]
     std::atomic<double>    span_s{0.0};
     std::atomic<double>    cycle_s{0.0};
-    // Whether the depth profile was integrated in Kirchhoff G space, and how
-    // big the fourth-moment term was. Counted and printed for the same reason
-    // the anchor statuses are: a run whose seed silently took the plain profile
-    // where the operator expected the correction is a run whose accuracy claim
-    // does not hold, and "no line printed" is indistinguishable from "forgot to
-    // print". Reported on EVERY path, including as an explicit zero.
+    // Facets whose depth profile was integrated in Kirchhoff (G) space, and the
+    // largest fourth-moment surface term [K]. Printed on every path, including
+    // as zero.
     std::atomic<long long> n_kirchhoff{0};
     std::atomic<double>    kirch_max{0.0};
     SeedAnchorCensus() { for (auto& c : n) c.store(0); }
@@ -4340,11 +4321,15 @@ struct SeedAnchorCensus {
                         std::memory_order_relaxed)) {}
         }
     }
-    // `warm_started` = the run restored thermal.initial_state_file, so no face
-    // was seeded and there is no anchor to report. Say that,
-    // rather than printing nothing: a census line that is simply absent is
-    // indistinguishable from a census that was forgotten, and the whole point
-    // of this line is that the seed cannot be silent.
+    /**
+     * @brief Print the census line for one solver path.
+     *
+     * After a restore from thermal.initial_state_file no facet is seeded, and a
+     * line saying so is printed instead of the counts.
+     *
+     * @param path          Solver path label
+     * @param warm_started  True if the run restored a checkpoint
+     */
     void report(const char* path, bool warm_started = false) const {
         long long tot = 0;
         for (const auto& c : n) tot += c.load();
@@ -4355,9 +4340,8 @@ struct SeedAnchorCensus {
                          "and no anchor was computed. The initial condition is "
                          "the checkpoint.";
             if (tot != 0) {
-                // Cannot happen by construction; if it ever does, the seed and
-                // the restore have both run and the run is reporting two
-                // different initial conditions.
+                // Should not happen. It would mean that both the seed and the
+                // restore ran.
                 std::cout << "  *** BUG: " << tot << " faces nevertheless "
                              "recorded an anchor. ***";
             }
@@ -4378,11 +4362,8 @@ struct SeedAnchorCensus {
         }
         const int    ns = samples.load();
         const double sp = span_s.load(), cy = cycle_s.load();
-        // Explicit formatting, restored afterwards. main() leaves std::cout in
-        // fixed/precision(2) for its banner, and inheriting that made this line
-        // print "2.0 diurnal cycles" on one path and "2.00849" on another for
-        // the SAME number -- a quadrature disclosure whose digits depend on
-        // ambient stream state is not a disclosure.
+        // Local streams with explicit formatting, since main() leaves std::cout
+        // in fixed precision(2) and the same number would print differently by path
         std::ostringstream q;
         q.setf(std::ios::fixed);
         q << std::setprecision(4) << "  [quadrature: " << ns
@@ -4403,38 +4384,32 @@ struct SeedAnchorCensus {
 }  // namespace
 
 
-// Per-face warm-start / checkpoint plumbing for the CPU SCALAR solver.
-// One struct rather than four loose arguments, because this
-// function already carries ten and every caller would have to spell all of them.
-//
-// `n_layers` is the depth-grid size the CHECKPOINT was written with. The CPU
-// scalar path builds a Profile per face and, under ADAPTIVE_GRID with a per-face
-// H map, that grid can differ face to face -- so the match is checked per face
-// and a mismatch is a REFUSAL counted in `refusals`, never a silent cold start.
+/**
+ * @brief Checkpoint columns for one facet on the CPU scalar solver.
+ *
+ * The CPU scalar path builds a Profile per facet, and with ADAPTIVE_GRID and a
+ * per-facet H map the layer count can differ between facets. The match with
+ * n_layers is therefore checked per facet, and a mismatch is counted in
+ * refusals and fails the run.
+ */
 struct FaceStateIO {
     const float* in_column  = nullptr;   // restore from, or null
     float*       out_column = nullptr;   // capture into, or null
-    int          n_layers   = 0;
-    std::atomic<size_t>* refusals = nullptr;
+    int          n_layers   = 0;         // layer count of the checkpoint
+    std::atomic<size_t>* refusals = nullptr;  // facets that could not restore or capture
 };
 
 // ---------------------------------------------------------------------------
-// Whole-mesh thermal-state checkpoint, CPU side.
-//
-// The GPU persistent solver has read and written thermal.initial_state_file /
-// thermal.final_state_file since the chunked workflow was built. No CPU path
-// did. This carries the same format -- literally the same reader and writer,
-// thermal/thermal_state_io.h -- to the CPU scalar, CPU SIMD-batch and streamed
-// drivers, so a file written by either backend is readable by the other.
-//
-// n_layers is derived EXACTLY the way runThermalModelsForAllFaces_GPU_Persistent
-// derives it (Planet from config, applyConfiguredThermo, then a reference
-// Profile at latitude 0). That is what makes a cross-backend restore possible
-// at all: if the two paths sized their grids differently the shape check would
-// fire on every cross-backend load.
-//
-// Every failure here is a REFUSAL. There is no path on which a requested
-// checkpoint is skipped and the run continues.
+/**
+ * @brief Whole-mesh thermal-state checkpoint for the CPU drivers.
+ *
+ * Reads thermal.initial_state_file and writes thermal.final_state_file with the
+ * reader and writer of thermal/thermal_state_io.h, which the GPU persistent
+ * solver also uses, so a file from either backend restores on the other.
+ * n_layers comes from a reference Profile at latitude 0 built the same way as
+ * in runThermalModelsForAllFaces_GPU_Persistent(). A requested checkpoint that
+ * cannot be read or written fails the run.
+ */
 // ---------------------------------------------------------------------------
 struct CpuStateCheckpoint {
     bool   want_in   = false;
@@ -4446,12 +4421,19 @@ struct CpuStateCheckpoint {
     std::string out_path;
     std::string tag;
     std::atomic<size_t> refusals{0};
-    // The reference depth grid this checkpoint is written on / restored onto.
-    // Kept so finish() can attach a v2 trailer describing the grid the solver
-    // actually used, rather than rebuilding a Profile and hoping it matches.
+    // Reference depth grid [m], kept for the v2 trailer that finish() writes
     std::vector<double> ref_z;
 
-    // Returns false if the run must abort. Prints the reason itself.
+    /**
+     * @brief Build the reference grid, restore the input state and prepare the output.
+     *
+     * @param in_path      thermal.initial_state_file, or empty
+     * @param out_path_in  thermal.final_state_file, or empty
+     * @param config       Thermal configuration
+     * @param n_faces_in   Number of facets
+     * @param tag_in       Log prefix
+     * @return false, with a message, if the run must stop.
+     */
     bool begin(const std::string& in_path, const std::string& out_path_in,
                const thermal::Config& config, size_t n_faces_in,
                const char* tag_in) {
@@ -4473,10 +4455,9 @@ struct CpuStateCheckpoint {
             return false;
         }
 
-        // The format carries the SHAPE only -- not the depth grid. Print the
-        // live grid at both ends so a restore onto a different grid with the
-        // same layer count is at least visible in the logs. See the note at the
-        // top of thermal/thermal_state_io.h.
+        // The state array records the shape, not the depth grid. The grid
+        // fingerprint is printed so that a restore onto a different grid with
+        // the same layer count shows in the log.
         const std::string fp = thermal::state_io::gridFingerprint(
             ref_profile.z().data(), n_layers);
         ref_z.assign(ref_profile.z().begin(),
@@ -4500,9 +4481,8 @@ struct CpuStateCheckpoint {
                       << " MiB)\n"
                       << tag << "   live grid " << fp << std::endl;
 
-            // The v2 identity guards. Same reader, same renderer and the same
-            // verdict as the GPU restore path -- one implementation, so the two
-            // backends cannot disagree about whether a state is admissible.
+            // v2 identity trailer, checked by the same functions as on the GPU
+            // restore path
             thermal::state_io::Trailer tr;
             std::string t_err;
             const auto st = thermal::state_io::readTrailer(in_path, tr, t_err);
@@ -4534,7 +4514,14 @@ struct CpuStateCheckpoint {
         for (size_t l = 0; l < n_layers; ++l) assembled[l * n_faces + f] = src[l];
     }
 
-    // Returns false if the run must be treated as failed.
+    /**
+     * @brief Write the end-of-window checkpoint, or check the restore if none is written.
+     *
+     * Fails if any facet refused the warm start, if any value of the output
+     * buffer (filled with NaN at begin()) was not written, or if the write fails.
+     *
+     * @return false, with a message, if the run must be treated as failed.
+     */
     bool finish() {
         if (!want_out) {
             if (refusals.load() > 0) {
@@ -4555,8 +4542,8 @@ struct CpuStateCheckpoint {
                          "Refusing to write '" << out_path << "'." << std::endl;
             return false;
         }
-        // Nothing may reach disk unwritten: the buffer was filled with NaN, so a
-        // face the driver forgot is caught here rather than in the next chunk.
+        // The buffer was filled with NaN, so a facet the driver did not write
+        // is caught here rather than in the next chunk
         size_t n_unset = 0;
         for (float v : assembled) if (!std::isfinite(v)) ++n_unset;
         if (n_unset > 0) {
@@ -4593,28 +4580,34 @@ struct CpuStateCheckpoint {
 };
 
 // ---------------------------------------------------------------------------
-// Spin-up census, scored from ONE materialized column. REPORT-ONLY.
-//
-// thermal::EqSpinupCensus / eqEstimateSpinup shipped wired into exactly one
-// driver -- runThermalModelsForAllFacesBatchSoA -- so the warning that names
-// how many equilibration cycles a run needs against how many it configured was
-// printed by the CPU SIMD-batch solver and by nothing else. Every GPU run, and
-// every `--no-simd-batch` run, integrated its spin-up and said nothing about
-// whether that spin-up was long enough. (The spin-up estimator used to be CPU-only.)
-//
-// This is the shared scorer the other drivers call. It READS z/T/kc/rho and
-// writes only the census, so a run with the census on must be byte-identical to
-// the same run with PTM_EQ_CERTIFICATE=0. That is the acceptance test.
-//
-// k(T) and cp(T) are materialized here from the same two laws the solvers
-// integrate -- thermal::conductivityK() and the cp0 + sum(c_j T^j) polynomial --
-// rather than read out of a solver buffer, because the two paths that call this
-// have their columns at different moments: the CPU SIMD-batch driver scores one
-// substep into the integration (its k/cp arrays are memset to zero until
-// advanceTimestep fills them), while these paths score the SEED, before any
-// step. Deriving both from the same laws is what makes the numbers comparable
-// across paths at all; the residual difference between them is one substep of
-// column evolution and nothing else.
+/**
+ * @brief Add one column to the spin-up census (report only).
+ *
+ * Used by the drivers other than the SIMD-batch driver, which scores its own
+ * columns. The function reads the column and writes only the census, so the
+ * output equals that of a run with PTM_EQ_CERTIFICATE=0. k(T) and cp(T) are
+ * evaluated from the laws the solvers integrate (thermal::conductivityK() and
+ * cp = c0 + c1 T + c2 T^2 + ...), since these paths score the seed before any
+ * step, when no solver buffer holds them.
+ *
+ * @param census             Census to add to
+ * @param z                  Node depths [m]
+ * @param T                  Node temperatures [K]
+ * @param kc                 Contact conductivity per node [W m^-1 K^-1]
+ * @param rho                Density per node [kg m^-3]
+ * @param n                  Number of nodes, columns with fewer than 3 add an empty result
+ * @param planet             Body properties (cp polynomial)
+ * @param cond               Conductivity law
+ * @param R350               chi/350^3 [K^-3]
+ * @param Qb                 Interior heat flow [W m^-2]
+ * @param emissivity         Infrared emissivity
+ * @param P                  Diurnal period [s]
+ * @param target_K           Target equilibration error [K]
+ * @param precision_floor_K  Arithmetic floor of the caller's path [K], 0 if not known
+ * @param zero_forcing       True for a facet that is never lit
+ * @param k_scratch          Work array for k
+ * @param cp_scratch         Work array for cp
+ */
 static void scoreSpinupCensusColumn(thermal::EqSpinupCensus& census,
                                     const double* z, const double* T,
                                     const double* kc, const double* rho,
@@ -4649,26 +4642,26 @@ static void scoreSpinupCensusColumn(thermal::EqSpinupCensus& census,
     ein.sigma = thermal::SIGMA_SB;
     ein.P = P;
     ein.target_K = target_K;
-    // Deliberately 0 unless a caller has MEASURED its path's arithmetic floor.
-    // Inventing one here would let the banner report "target unreachable" on a
-    // number nobody measured, which is the class of silent substitution this
-    // whole object exists to end.
+    // 0 unless the caller knows its path's arithmetic floor, so that no
+    // "target unreachable" verdict rests on an assumed value
     ein.precision_floor_K = precision_floor_K;
     census.add(thermal::eqEstimateSpinup(ein), zero_forcing);
 }
 
-// The census object itself, built the way every driver builds its reference
-// body: from the config, not from whatever Planet the caller happened to have.
-// Returns null when PTM_EQ_CERTIFICATE=0, which is the documented opt-out and
-// the arm the byte-identity acceptance test runs against.
+/**
+ * @brief Spin-up census for the reference body built from the configuration.
+ *
+ * @param config  Thermal configuration (eq_target_K, default 0.1 K)
+ * @return The census, or null when PTM_EQ_CERTIFICATE=0 or the body has no
+ *         positive diurnal period.
+ */
 static std::unique_ptr<thermal::EqSpinupCensus>
 makeSpinupCensus(const thermal::Config& config) {
     if (!thermal::eqCertificateEnabled()) return nullptr;
     const thermal::Planet ref_planet = referenceBody(config);
     if (!(ref_planet.day > 0.0)) {
-        // Every other suppression in this feature is disclosed; this one is
-        // too. A body with no rotation period has no diurnal cycle to count
-        // spin-up in, and n_req is quoted in cycles.
+        // The requirement is counted in diurnal cycles, so a body without a
+        // diurnal period gets none, with a message
         std::cerr << "[eq-spinup] estimate UNAVAILABLE: this body's diurnal "
                      "period resolves to " << ref_planet.day
                   << " s, and the spin-up requirement is counted in diurnal "
@@ -4680,14 +4673,19 @@ makeSpinupCensus(const thermal::Config& config) {
             ref_planet.day,
             config.getPropertyDouble("eq_target_K", 0.1),
             /*precision_floor_K=*/0.0,
-            /*seconds_per_cycle=*/0.0));   // nothing measures it; banner says so
+            /*seconds_per_cycle=*/0.0));   // not known here, and the report says so
 }
 
-// The census, or the reason there is not one. A WARM-STARTED window restores a
-// column that was spun up in an earlier chunk, so it has no spin-up of its own
-// to score and the census is not built at all -- and the refusal is stated,
-// once, instead of leaving an empty banner. All three drivers take this route,
-// so the rule and its wording cannot drift between them.
+/**
+ * @brief Spin-up census, or null with a message for a warm-started window.
+ *
+ * A warm start restores columns spun up in an earlier chunk, so the window has
+ * no spin-up of its own to score. All three CPU drivers use this function.
+ *
+ * @param config              Thermal configuration
+ * @param initial_state_file  thermal.initial_state_file, empty for a cold start
+ * @return The census, or null.
+ */
 static std::unique_ptr<thermal::EqSpinupCensus>
 makeSpinupCensusUnlessWarmStart(const thermal::Config& config,
                                 const std::string& initial_state_file) {
@@ -4701,13 +4699,19 @@ makeSpinupCensusUnlessWarmStart(const thermal::Config& config,
     return nullptr;
 }
 
-// Diurnal cycles of REAL-EPHEMERIS equilibration the run integrates before the
-// output window opens. The same quantity runThermalModelsForAllFacesBatchSoA
-// reports, computed from the same array, so the two banners are commensurate.
-//
-// ⛔ The GPU driver does NOT use this: it replays the equilibration array
-// `eq_passes` times, which this expression cannot see. It derives its own count
-// beside the cycling knob -- see `gpu_spinup_cycles`.
+/**
+ * @brief Diurnal cycles of ephemeris equilibration before the output window.
+ *
+ * (times[equilibration_steps] - times[0]) / day_s, the same quantity
+ * runThermalModelsForAllFacesBatchSoA() reports. The GPU driver repeats the
+ * equilibration array eq_passes times and computes its own count
+ * (gpu_spinup_cycles).
+ *
+ * @param times                Step times [s]
+ * @param equilibration_steps  Number of equilibration steps
+ * @param day_s                Diurnal period [s]
+ * @return Number of cycles, 0 if the inputs do not define one.
+ */
 static double spinupCyclesIntegrated(const std::vector<double>& times,
                                      int equilibration_steps, double day_s) {
     if (!(day_s > 0.0) || equilibration_steps <= 0) return 0.0;
@@ -4715,34 +4719,28 @@ static double spinupCyclesIntegrated(const std::vector<double>& times,
     return (times[equilibration_steps] - times[0]) / day_s;
 }
 
-// Print the census and say WHERE it was scored. The CPU SIMD-batch driver
-// scores one substep into the integration; these paths score the seed. Both are
-// "as early as the column is well defined on that path", and the difference is
-// one substep -- but a reader comparing two logs has to be told which, or the
-// residual looks like a disagreement between the solvers rather than a
-// difference in when the snapshot was taken.
+/**
+ * @brief Print a census scored at the seed, and say where it was scored.
+ *
+ * The SIMD-batch driver scores one substep into the integration, these paths
+ * score the seed. The printed note tells a reader comparing two logs which one
+ * a census came from.
+ *
+ * @param census             Census, or null (nothing printed)
+ * @param path_label         Solver path label
+ * @param cycles_integrated  Equilibration cycles integrated before output
+ */
 static void reportSpinupCensusAtSeed(thermal::EqSpinupCensus* census,
                                      const char* path_label,
                                      double cycles_integrated) {
     if (!census) return;
-    // A LOCAL stream. EqSpinupCensus::line() sets std::fixed and
-    // setprecision() on whatever stream it is handed and does not restore it,
-    // so reporting straight to std::cout leaves every later line in main()
-    // formatted fixed-point at one decimal -- the unwatched side-channel archetype,
-    // where a run prints numbers that are not the numbers it used. Buffering
-    // confines that to this string.
+    // A local stream, since EqSpinupCensus::line() sets std::fixed and the
+    // precision on the stream it is given and does not restore them
     std::ostringstream o;
     const bool scored = census->report(o, cycles_integrated);
     if (scored) {
-        // ⛔ NO MEASURED NUMBERS IN THIS BANNER, deliberately. The mechanism is
-        // permanent; a figure is not, and a stale figure printed by the engine
-        // is the stale substep documentation defect (docs quoting 0.99/2.2/11.9 K for a
-        // solver that now measures 0.549/1.238/5.325). For the record, measured
-        // 2026-09-17 on the shipped 12,800-face lunar 80N crater
-        // (examples/tutorial04_crater80N_radoff.yaml, 1 equilibration cycle):
-        // lit E0 9.209 K at the seed against 71.336 K one substep in, p95
-        // cycles needed 55.1 against 66.5, dark population identical to the
-        // last digit. Not pinned by any gate -- re-measure before quoting.
+        // The note states the mechanism only, with no figures, so that it does
+        // not go stale
         o << "  SCORED AT: the spin-up SEED, before the first step ["
           << path_label << "].\n"
              "    The CPU SIMD-batch driver scores its census ONE SUBSTEP "
@@ -4766,9 +4764,15 @@ static void reportSpinupCensusAtSeed(thermal::EqSpinupCensus* census,
     std::cout << o.str();
 }
 
-// The CPU scalar drivers' report, in one place: both of them need the same
-// reference body, the same cycle count and the same call, and they had two
-// verbatim copies of it.
+/**
+ * @brief Spin-up census report for the CPU scalar and streamed drivers.
+ *
+ * @param census               Census, or null (nothing printed)
+ * @param path_label           Solver path label
+ * @param config               Thermal configuration (reference body period)
+ * @param times                Step times [s]
+ * @param equilibration_steps  Number of equilibration steps
+ */
 static void reportSpinupCensusCpuDriver(thermal::EqSpinupCensus* census,
                                         const char* path_label,
                                         const thermal::Config& config,
@@ -4781,20 +4785,30 @@ static void reportSpinupCensusCpuDriver(thermal::EqSpinupCensus* census,
                                referenceBody(config).day));
 }
 
-// One GPU batch's worth of spin-up scoring. REPORT-ONLY.
-//
-// FACTORED, not inlined, because runThermalModelsForAllFaces_GPU_Persistent has
-// TWO batch loops that duplicate each other: a `run_batch_on_solver` lambda used
-// only by the multi-GPU device pool, and a separate serial body for the
-// single-device default (thermal.gpu_devices == 1). Putting the scorer in only
-// one of them would leave the estimate missing on exactly the configuration
-// production runs -- the defect this change exists to remove, moved one branch
-// sideways. Caught by code-review, not by any gate.
-//
-// Deliberately SERIAL. The multi-GPU pool calls this from a device worker
-// thread, so an OpenMP region here would open one team per device, and
-// EqSpinupCensus::add() serializes on a mutex in any case. Cost is a few
-// seconds on a multi-million-face mesh against a many-minute solve.
+/**
+ * @brief Add one GPU batch's seed columns to the spin-up census (report only).
+ *
+ * runThermalModelsForAllFaces_GPU_Persistent() has two batch loops, the
+ * multi-device pool and the single-device serial loop, and both call this
+ * function. It runs serially, since the pool calls it from a device worker
+ * thread and EqSpinupCensus::add() takes a mutex.
+ *
+ * @param census            Census, or null
+ * @param face_dark         Per-facet flag, nonzero for a facet that is never lit
+ * @param z_grid            Node depths [m]
+ * @param n_layers          Number of nodes
+ * @param T_initial         Seed temperatures of the batch, layer-major [K]
+ * @param batch_start       Global index of the first facet in the batch
+ * @param batch_n           Number of facets in the batch
+ * @param planet            Body properties
+ * @param face_H_overrides  Per-facet H [m], or null
+ * @param face_Qb           Per-facet interior heat flow [W m^-2], or null
+ * @param kc_ref            Reference contact conductivity per node [W m^-1 K^-1]
+ * @param rho_ref           Reference density per node [kg m^-3]
+ * @param cond              Conductivity law
+ * @param R350              chi/350^3 [K^-3]
+ * @param target_K          Target equilibration error [K]
+ */
 static void scoreSpinupCensusGpuBatch(thermal::EqSpinupCensus* census,
                                       const std::vector<uint8_t>& face_dark,
                                       const double* z_grid, size_t n_layers,
@@ -4814,11 +4828,9 @@ static void scoreSpinupCensusGpuBatch(thermal::EqSpinupCensus* census,
     for (size_t i = 0; i < n_layers; ++i) zc[i] = z_grid[i];
     for (size_t f = 0; f < batch_n; ++f) {
         const size_t global_f = batch_start + f;
-        // The same two expressions the float32 upload loop uses, in DOUBLE.
-        // Reading back the uploaded float32 copies would make this disagree
-        // with the CPU census by the rounding of the material arrays and by
-        // nothing physical -- the reasoning GpuSharedSeedContext already gives
-        // for taking kc/rho from the reference profile rather than the buffers.
+        // rho(z) and kc(z) by the same expressions as the float32 upload loop,
+        // in double, so that the census matches the CPU census
+        // (Hayne et al., 2017, Eqs. A2 and A5)
         if (use_per_face_H) {
             const double H_face = (global_f < face_H_overrides->size())
                                 ? (*face_H_overrides)[global_f] : planet.H;
@@ -4835,8 +4847,8 @@ static void scoreSpinupCensusGpuBatch(thermal::EqSpinupCensus* census,
         }
         for (size_t layer = 0; layer < n_layers; ++layer)
             Tc[layer] = T_initial[layer * batch_n + f];
-        // Qb and emissivity in DOUBLE for the same reason: the batch arrays the
-        // kernel receives are float32 casts of exactly these values.
+        // Qb and emissivity in double as well, since the kernel receives float32
+        // casts of these values
         const double qb_f = (face_Qb && global_f < face_Qb->size())
                           ? (*face_Qb)[global_f] : planet.Qb;
         const bool dark = (global_f < face_dark.size()) && face_dark[global_f] != 0;
@@ -4844,17 +4856,45 @@ static void scoreSpinupCensusGpuBatch(thermal::EqSpinupCensus* census,
                                 rhoc.data(), static_cast<int>(n_layers),
                                 planet, cond, R350, qb_f, planet.emissivity,
                                 planet.day, target_K,
-                                // The GPU integrates in float32 and this path's
-                                // arithmetic floor has never been MEASURED.
-                                // Inventing one would print "target
-                                // unreachable" from a number nobody measured;
-                                // 0.0 declares no floor and keeps the GPU and
-                                // CPU estimates directly comparable.
+                                // The float32 floor of the GPU path is not
+                                // known. 0 declares none, as on the CPU paths.
                                 /*precision_floor_K=*/0.0,
                                 dark, k_scratch, cp_scratch);
     }
 }
 
+/**
+ * @brief Run one 1-D thermal column on a given flux series and return its surface temperatures.
+ *
+ * The column (Hayne et al., 2017, Appendix A) is seeded by the thermal::Model
+ * constructor, or restored from a checkpoint column, and integrated over the
+ * whole series: equilibration and output steps alike, with the model's own
+ * equilibration off so the output stays aligned with times.
+ *
+ * @param flux_values          Absorbed flux at each time [W m^-2]
+ * @param times                Times [s]
+ * @param latitude             Facet latitude [deg]
+ * @param config               Thermal configuration
+ * @param equilibration_steps  Leading steps that are equilibration
+ * @param Qb_override          Interior heat flow [W m^-2], used if >= 0
+ * @param H_override           H parameter [m], used if > 0
+ * @param seed_record_face     Global facet index for the seed record (PTM_DUMP_SEED), -1 for none
+ * @param seed_floor_faces     Counter of seeds held at ABSOLUTE_ZERO_K, or null
+ * @param anchor_census        Seed anchor census, or null
+ * @param state                Checkpoint columns for this facet, or null
+ * @param fold_depth_map       Include this column in the depth maps
+ * @param loc_column_face      Global facet index for the location column recorder, -1 for none
+ * @param spinup_census        Spin-up census, or null
+ * @return Surface temperature at each time [K]. Empty on empty input, NaN for a
+ *         refused warm start, 200 K after an exception.
+ * @note fold_depth_map and spinup_census are set only by the two whole-mesh CPU
+ * scalar drivers. The radiation-coupling re-thermal calls this function for a
+ * subset of facets, and must neither add a second contribution to the
+ * facet-averaged depth maps nor score a subset into a mesh-wide census.
+ * loc_column_face is separate from seed_record_face because the re-thermal must
+ * replace the location columns of the facets it recomputes, while it passes -1
+ * as seed_record_face so that those facets are not recorded as seeded.
+ */
 std::vector<double> runThermalModelWithMatchedTimes(
     const std::vector<double>& flux_values,
     const std::vector<double>& times,
@@ -4863,53 +4903,12 @@ std::vector<double> runThermalModelWithMatchedTimes(
     int equilibration_steps,
     double Qb_override = -1.0,
     double H_override  = -1.0,
-    // Global face index for the cross-path seed dump (PTM_DUMP_SEED) and the
-    // seed guard. -1 = not a mesh face (point mode / standalone), record
-    // nothing. `seed_floor_faces` accumulates the ABSOLUTE_ZERO_K hits; the
-    // companion "seed above the CPU clamp" counter is gone with the clamp
-    // itself (thermal_model.h, 2026-08-26).
     long long seed_record_face = -1,
     std::atomic<size_t>* seed_floor_faces = nullptr,
     SeedAnchorCensus*    anchor_census    = nullptr,
-    // Warm start / final-state capture. Null = neither, and this function is
-    // then bit-identical to what it was before CPU checkpoint support.
     FaceStateIO* state = nullptr,
-    // Plan phase 2D. True ONLY from the two whole-mesh CPU scalar drivers, so
-    // the radiation-coupling re-thermal -- which calls this for a SELECTED
-    // subset of faces and would fold a second contribution on top of the first
-    // -- cannot reach it by accident. That combination is refused earlier
-    // anyway; this is the second lock, because a default-on parameter would
-    // have made the refusal the only thing standing between a re-entry and a
-    // double-counted average.
     bool fold_depth_map = false,
-    // Plan phase 2H: global face index for the per-location column recorder,
-    // or -1.
-    //
-    // DELIBERATELY SEPARATE from seed_record_face. That one also drives the
-    // PTM_DUMP_SEED row and the anchor census, and the radiation-coupling CPU
-    // re-thermal -- which must record its column, because its faces are the
-    // ones whose mesh-wide temperature it just replaced -- passes -1 there on
-    // purpose. Reusing one argument for both would have made recording the
-    // re-thermal's column also label those faces as freshly seeded.
-    //
-    // ALSO SEPARATE from 2D's `fold_depth_map`, and the asymmetry is the whole
-    // point of having two flags rather than one: the depth MAP is an average
-    // over faces and MUST NOT be folded twice, so the re-thermal is locked out
-    // of it; the depth CSV is a per-frame series that must be REPLACED by the
-    // re-thermal, because those are exactly the faces whose mesh-wide
-    // temperature the coupling loop just overwrote. One flag for both would
-    // have had to be wrong for one of them.
-    //
-    // ORDER: `fold_depth_map` stays where phase 2D put it so 2D's existing
-    // call sites keep their positional meaning; 2H's is appended after it.
     long long loc_column_face = -1,
-    // Equilibration spin-up estimate (report-only). Non-null ONLY from the two
-    // whole-mesh CPU SCALAR drivers -- the same lock `fold_depth_map` carries
-    // and for the same reason: the radiation-coupling re-thermal calls this for
-    // a SELECTED subset of faces, and scoring those into a mesh-wide census
-    // would print a whole-mesh-looking banner over whichever faces the coupling
-    // loop happened to reselect. It defaults to null so every existing call
-    // site is unchanged and the object is unreachable from them.
     thermal::EqSpinupCensus* spinup_census = nullptr) {
 
     // Validate inputs
@@ -4922,11 +4921,10 @@ std::vector<double> runThermalModelWithMatchedTimes(
 
     const int N = static_cast<int>(times.size());
     
-    // CRITICAL FIX: Create matrix with correct dimensions (2 rows, N columns)
-    // Row 0: times, Row 1: flux values
-    Eigen::MatrixXd flux_arr(2, N);  // NOT (N, 2)!
+    // Forcing table, times in row 0 and flux in row 1
+    Eigen::MatrixXd flux_arr(2, N);
     
-    // Check size matching
+    // On a length mismatch the shorter length is used
     if (flux_values.size() != times.size()) {
         std::cerr << "WARNING: flux_values size (" << flux_values.size() 
                   << ") != times size (" << times.size() << ")" << std::endl;
@@ -4955,17 +4953,15 @@ std::vector<double> runThermalModelWithMatchedTimes(
             planet.Qb = Qb_override;
         }
 
-        // Override H-parameter if a per-face value was supplied (Diviner /
-        // Hayne+2017 map or user custom). This drives the rho(z), k(z) profile
-        // in Profile::Profile() and changes the diurnal thermal inertia.
+        // Per-facet H, which sets the rho(z) and kc(z) profiles
+        // (Hayne et al., 2017, Eqs. A2 and A5)
         if (H_override > 0.0) {
             planet.H = H_override;
         }
 
-        // thermal.seed_window: eq_span -- the scalar seed reads the leading
-        // equilibration_steps samples (the eq forcing this column integrates).
-        // Model keeps a POINTER to its config, so the copy lives to the end of
-        // this scope; legacy passes `config` itself (byte-identical).
+        // With thermal.seed_window: eq_span the seed reads the leading
+        // equilibration_steps samples. Model keeps a pointer to its config, so
+        // the copy must live to the end of this scope.
         thermal::Config eq_span_cfg;
         double eq_span_dt = 0.0;
         std::string eq_span_why;
@@ -4984,19 +4980,9 @@ std::vector<double> runThermalModelWithMatchedTimes(
                             eq_span_copy ? eq_span_cfg : config,
                             false);
 
-        // ---- Warm start -------------------------------
-        // Replace the seed the constructor just applied with the checkpointed
-        // column.
-        //
-        // ORDER IS LOAD-BEARING, and it is the opposite of what it was before
-        // the lit-face seed anchor landed. This block runs BEFORE the seed
-        // diagnostics below and suppresses them, because a restored face HAS NO
-        // SEED: the constructor computed one and this throws it away. Reporting
-        // it -- its floor/clamp guards, its PTM_DUMP_SEED row, and now its
-        // anchor status and quadrature -- would label the run with a
-        // computation that never touched the answer. The census in particular
-        // would print a full, plausible, entirely fictional anchor line for a
-        // warm-started chunk.
+        // Warm start: replace the seed the constructor applied with the
+        // checkpoint column. This must run before the seed diagnostics below,
+        // which are skipped for a restored facet, since its seed is discarded.
         const bool warm_started_face = (state && state->in_column != nullptr);
         if (state && (state->in_column || state->out_column)) {
             if (model.N_z != state->n_layers) {
@@ -5021,10 +5007,8 @@ std::vector<double> runThermalModelWithMatchedTimes(
             }
         }
 
-        // Shared spin-up seed diagnostics. The constructor has already applied
-        // the seed; record it against this face so the CSV can be diffed
-        // against the SIMD-batch and GPU dumps (gate G1), and count the two
-        // guards so they can be reported instead of swallowed.
+        // Seed diagnostics: count the floor guard, add to the anchor census, and
+        // record the seed for comparison with the SIMD-batch and GPU dumps
         if (model.seed_applied && !warm_started_face) {
             if (model.seed_result.clamped_low && seed_floor_faces) ++(*seed_floor_faces);
             if (anchor_census) anchor_census->add(model.seed_result);
@@ -5037,16 +5021,8 @@ std::vector<double> runThermalModelWithMatchedTimes(
             }
         }
 
-        // Equilibration spin-up estimate (report-only). Scored on the seeded
-        // column, before the first step -- the earliest moment at which the
-        // question "is this spin-up long enough?" has an answer.
-        //
-        // SUPPRESSED on a warm-started face, and that is not a convenience: the
-        // checkpoint overwrote the seed a few lines above, so this column was
-        // never integrated from. Scoring it would put a complete, plausible,
-        // entirely fictional spin-up requirement in the banner for a chunk that
-        // did no spin-up at all (the same defect the CPU checkpoint support removed from the anchor
-        // census). The driver discloses the suppression by count.
+        // Spin-up estimate (report only), scored on the seeded column before the
+        // first step. Skipped for a warm-started facet, which has no spin-up.
         if (spinup_census && !warm_started_face) {
             const auto& prof = model.profile;
             const int   nz   = model.N_z;
@@ -5060,23 +5036,20 @@ std::vector<double> runThermalModelWithMatchedTimes(
                 planet, config.conductivity_model, prof.R350_val,
                 planet.Qb, planet.emissivity, planet.day,
                 config.getPropertyDouble("eq_target_K", 0.1),
-                /*precision_floor_K=*/0.0,      // float64 path, no measured floor
+                /*precision_floor_K=*/0.0,      // float64 path, no known floor
                 /*zero_forcing=*/!(fmax > 0.0),
                 k_scratch, cp_scratch);
         }
 
-        // CRITICAL: Don't use internal equilibration - it messes up time alignment
+        // The model's own equilibration stays off, so that output row i is time
+        // times[i]. Equilibration is the leading part of the series.
         model.use_full_time_series = true;
-        // Don't set equilibration_steps in the model - handle it externally
         model.setStartTime(times.front());
 
-        // Run the model
         model.run();
 
-        // End-of-window T(z) for the checkpoint. Captured from the profile,
-        // which is the live state after the last advance -- not from model.T,
-        // whose last row is the same column but stored one output index earlier
-        // in the alignment convention.
+        // End-of-window T(z) for the checkpoint, taken from the profile (the
+        // state after the last step) rather than from the last row of model.T
         if (state && state->out_column) {
             if (!model.captureState(state->out_column, state->n_layers)) {
                 std::cerr << "[warm-start] REFUSING face at lat " << latitude
@@ -5089,9 +5062,7 @@ std::vector<double> runThermalModelWithMatchedTimes(
             }
         }
 
-        // Subsurface temperature maps (plan phase 2D). Folded from THIS
-        // face's own grid and THIS face's own T(z, t), before the surface
-        // series is extracted -- the same matrix, the same instants.
+        // Subsurface temperature maps, from this facet's own grid and T(z, t)
         if (fold_depth_map && depthMapOn() && seed_record_face >= 0 &&
             model.T.rows() == N && model.T.cols() > 0) {
             const auto& face_z = model.profile.getGrid().z;
@@ -5102,30 +5073,22 @@ std::vector<double> runThermalModelWithMatchedTimes(
         // Extract surface temperatures
         temps_out.resize(N, 0.0);
 
-        // The model's T matrix should be N_steps x N_z (time steps x depth layers)
+        // model.T is N steps by N_z nodes
         if (model.T.rows() == N && model.T.cols() > 0) {
             for (int i = 0; i < N; ++i) {
                 temps_out[i] = model.T(i, 0);  // Column 0 is surface
             }
-            // Phase 2H: hand this face's whole T(z, t) to the per-location
-            // recorder. NO surface override here, and that is the point of the
-            // parameter on Series::record: this path's published surface
-            // product IS model.T(i, 0) -- the line directly above -- so the
-            // recorded node 0 already is what statistics/temperature_*.bin is
-            // reduced from at this face. Overriding it with a re-evaluated
-            // surface, as the SIMD path must, would make the CSV disagree with
-            // the mesh at z = 0 on exactly the path where they already agree.
+            // The whole T(z, t) of this facet for the location recorder. Node 0
+            // is recorded as is, since it is the surface value this path
+            // publishes (the SIMD path overrides it with a re-evaluated surface).
             if (loc_column_face >= 0 && locationColumnsOn()) {
                 const int slot =
                     locationColumnSlot(static_cast<std::size_t>(loc_column_face));
                 if (slot >= 0) {
-                    // The grid, ELEMENTWISE, not just its length. With a
-                    // per-face H map ADAPTIVE_GRID gives each face its own z[],
-                    // and two faces can agree on the layer COUNT while their
-                    // node depths differ in the top cell. Recording such a
-                    // column would have the export interpolate this face's
-                    // temperatures on another face's depths -- a wrong-depth
-                    // CSV with nothing in the output to betray it.
+                    // The grid is compared node by node, not only by length.
+                    // With a per-facet H map and ADAPTIVE_GRID two facets can
+                    // have the same layer count and different node depths, and
+                    // the export would interpolate on the wrong depths.
                     const auto& gz = model.profile.getGrid().z;
                     const bool same_len = (gz.size() == g_loc_columns.z.size());
                     bool grid_ok = same_len;
@@ -5135,9 +5098,7 @@ std::vector<double> runThermalModelWithMatchedTimes(
                         }
                     }
                     if (!grid_ok) {
-                        // The REASON, not just the fact: a stand-down that
-                        // reports "node depths differ" when the layer count is
-                        // what differed points the operator at the wrong knob.
+                        // Mark the series with which of the two differed
                         g_loc_columns.series.markBad(
                             slot,
                             same_len
@@ -5159,7 +5120,7 @@ std::vector<double> runThermalModelWithMatchedTimes(
             std::cerr << "ERROR: Unexpected thermal model output size: " 
                       << model.T.rows() << "x" << model.T.cols() 
                       << " (expected " << N << "xN_z)" << std::endl;
-            // Fill with default values
+            // 200 K placeholder, with the error above
             std::fill(temps_out.begin(), temps_out.end(), 200.0);
         }
         
@@ -5167,10 +5128,8 @@ std::vector<double> runThermalModelWithMatchedTimes(
         
     } catch (const std::exception& e) {
         std::cerr << "Exception in thermal model: " << e.what() << std::endl;
-        // A face that threw produced no T(z) column. If a checkpoint was
-        // requested, the assembled buffer would carry zeros here and the next
-        // chunk would resume a dead column (the post-equilibration hand-off's failure mode).
-        // Count it so the driver refuses to write the file at all.
+        // A facet that threw has no T(z) column. With a checkpoint requested it
+        // is counted, so that the driver does not write the file.
         if (state && (state->in_column || state->out_column) && state->refusals)
             ++(*state->refusals);
         temps_out.resize(N, 200.0);  // Default temperature
@@ -5178,6 +5137,24 @@ std::vector<double> runThermalModelWithMatchedTimes(
     }
 }
 
+/**
+ * @brief Write the flux components at listed locations to a CSV file.
+ *
+ * Each location is mapped to the nearest facet (findNearestFaceIndexByLatLon(),
+ * east longitude). The locations file is "name,lat,lon" CSV, or lines of
+ * "lat lon [name]", "lat,lon,name" or "lat,lon" [deg].
+ *
+ * @param output_file               CSV to write
+ * @param locations_file            Locations file
+ * @param mesh                      Mesh
+ * @param illumination_values       Total flux, index f * time_steps + t [W m^-2]
+ * @param direct_solar_values       Direct solar flux, same layout [W m^-2]
+ * @param primary_reflected_values  Reflected sunlight, same layout [W m^-2]
+ * @param primary_ir_values         Infrared flux, same layout [W m^-2]
+ * @param time_strings              Time labels per step
+ * @param time_steps                Steps per facet
+ * @return false if no location can be read or mapped, or the file cannot be opened.
+ */
 bool exportLocationIllumination(
     const std::string& output_file,
     const std::string& locations_file,
@@ -5306,8 +5283,7 @@ bool exportLocationIllumination(
         return false;
     }
 
-    // Map each location to nearest face (robust helper)
-    // Location CSV uses East longitude (IAU convention), same as mesh (atan2)
+    // Nearest facet to each location. Locations and mesh both use east longitude.
     std::vector<size_t> facet_indices;
     facet_indices.reserve(locations.size());
     for (size_t i = 0; i < locations.size(); ++i) {
@@ -5383,7 +5359,15 @@ bool exportLocationIllumination(
     return true;
 }
 
-// Add this function to export body positions
+/**
+ * @brief Write Sun and primary-body positions per step to a CSV file.
+ *
+ * @param output_file        CSV to write
+ * @param sun_positions      Sun position per step
+ * @param primary_positions  Primary-body position per step
+ * @param time_strings       Time labels, one row per entry
+ * @return false if the file cannot be opened.
+ */
 bool exportBodyPositions(
     const std::string& output_file,
     const std::vector<std::array<double, 3>>& sun_positions,
@@ -5414,6 +5398,21 @@ bool exportBodyPositions(
     return true;
 }
 
+/**
+ * @brief Write surface temperatures at listed locations to a CSV file.
+ *
+ * Locations are read as "lat lon [name]" lines [deg] and mapped to the facet
+ * with the smallest (dlat^2 + dlon^2) in degrees, longitude differences wrapped
+ * to [-180, 180].
+ *
+ * @param output_file     CSV to write
+ * @param locations_file  Locations file
+ * @param mesh            Mesh
+ * @param surface_temps   Surface temperature per facet and output step [K]
+ * @param time_strings    Time label per output step
+ * @param time_steps      Number of output steps
+ * @return false on invalid input or if a file cannot be opened.
+ */
 bool exportLocationTemperatureOnly(
     const std::string& output_file,
     const std::string& locations_file,
@@ -5515,7 +5514,16 @@ bool exportLocationTemperatureOnly(
     return true;
 }
 
-// Example of using the improved function with a location file
+/**
+ * @brief Illumination at listed locations from IlluminationModel::calculateLocationIllumination(), written to CSV.
+ *
+ * The start time and the step argument are fixed constants in the call.
+ *
+ * @param location_file  Locations file, "lat lon [name]" or CSV lines [deg]
+ * @param output_file    CSV to write
+ * @param model          Illumination model
+ * @return false if no location is read or the output cannot be opened.
+ */
 bool processLocations(const std::string& location_file, 
                        const std::string& output_file,
                        IlluminationModel& model) {
@@ -5622,6 +5630,22 @@ bool processLocations(const std::string& location_file,
     return true;
 }
 
+/**
+ * @brief Run one thermal column for a location and write T(z, t) to CSV.
+ *
+ * The body is always Europa, whatever the configuration names.
+ *
+ * @param output_file    CSV to write (time in hours, one column per node)
+ * @param flux_values    Absorbed flux per step [W m^-2]
+ * @param times          Times [s]
+ * @param latitude       Latitude [deg]
+ * @param longitude      Longitude [deg], printed only
+ * @param location_name  Label
+ * @param days           Not used
+ * @param config         Thermal configuration
+ * @param verbose        Print model progress
+ * @return false on error.
+ */
 bool runThermalModel(
     const std::string& output_file,
     const std::vector<double>& flux_values,
@@ -5629,7 +5653,7 @@ bool runThermalModel(
     double latitude,
     double longitude,
     const std::string& location_name,
-    int days,  // We'll keep this parameter for backwards compatibility
+    int days,  // not used
     const Config& config,
     bool verbose = false) {
     
@@ -5637,17 +5661,15 @@ bool runThermalModel(
         std::cout << "Running thermal model for location: " 
                   << location_name << " (Lat: " << latitude << ", Lon: " << longitude << ")" << std::endl;
         
-        // Create the planet model (Europa by default)
         Planet europa("Europa");
         
-        // Create a flux array in Eigen format
+        // Forcing table, N rows of (time [s], flux [W m^-2])
         Eigen::MatrixXd flux_arr(flux_values.size(), 2);
         for (size_t i = 0; i < flux_values.size(); i++) {
-            flux_arr(i, 0) = times[i];           // Time (seconds)
-            flux_arr(i, 1) = flux_values[i];      // Flux (W/m^2)
+            flux_arr(i, 0) = times[i];
+            flux_arr(i, 1) = flux_values[i];
         }
         
-        // Use vector of times instead of integer days parameter
         Model thermalModel(europa, latitude * M_PI/180.0, times, flux_arr, config, verbose);
         
         // Run the thermal model
@@ -5702,7 +5724,19 @@ bool runThermalModel(
     }
 }
 
-// Fix the runThermalModelForFace function to ensure time alignment
+/**
+ * @brief Run one thermal column over the whole flux series and return its surface temperatures.
+ *
+ * The body is always Europa. The model's own equilibration is not used, so
+ * output row i is time times[i].
+ *
+ * @param flux_values          Absorbed flux per step [W m^-2]
+ * @param times                Times [s]
+ * @param latitude             Latitude [deg]
+ * @param config               Thermal configuration
+ * @param equilibration_steps  Not used
+ * @return Surface temperature per step [K], empty on error.
+ */
 std::vector<double> runThermalModelForFace(
     const std::vector<double>& flux_values,
     const std::vector<double>& times,
@@ -5711,24 +5745,20 @@ std::vector<double> runThermalModelForFace(
     int equilibration_steps) {
     
     try {
-        // Create planet model
         Planet europa("Europa");
         
-        // Create flux array in the expected format
+        // Forcing table, N rows of (time, flux)
         Eigen::MatrixXd flux_arr(flux_values.size(), 2);
         for (size_t i = 0; i < flux_values.size(); i++) {
             flux_arr(i, 0) = times[i];
             flux_arr(i, 1) = flux_values[i];
         }
         
-        // SIMPLIFIED APPROACH: Create thermal model with all time points
         Model thermalModel(europa, latitude * M_PI/180.0, times, flux_arr, config, false);
         
-        // Do NOT use internal equilibration filtering - let the model run continuously
-        // for all time points, just like the illumination model did
         thermalModel.run();
         
-        // Return ALL temperatures for manual filtering later
+        // All steps are returned. The caller removes the equilibration steps.
         std::vector<double> surface_temps(thermalModel.T.rows());
         for (int i = 0; i < thermalModel.T.rows(); i++) {
             surface_temps[i] = thermalModel.T(i, 0);  // Column 0 = surface
@@ -5740,39 +5770,22 @@ std::vector<double> runThermalModelForFace(
     }
 }
 
-// Apply generic-body thermophysical properties that main() forwarded via the
-// thermal_config "gb_*" properties. The thermal solvers below each rebuild a
-// LOCAL Planet from the body NAME (config "planet"); for a non-built-in generic
-// body (e.g. an asteroid) that name resolves to Europa PLACEHOLDER defaults
-// (planetary_properties.h getPropertiesByName), so the configured surface
-// conductivity ks / the ks->kd depth profile / cp0 / rho / H / cpCoeff (and the
-// constant_thermal_inertia collapse, already baked into the main Planet) never
-// reached the conduction -- thermal inertia was silently ignored for all EMA
-// asteroid runs. Gated on "gb_thermo": built-in Moon/Europa runs (which do not
-// set it) are byte-identical untouched. Call right after the local Planet is
-// built and BEFORE reference_profile, so the depth grid / cp / kc all pick it up.
-//
-// the SECOND block below fixes the defect this gate created. The
-// gb_thermo gate is correct for what it does -- it repairs a generic body whose
-// name-resolved Planet is a placeholder -- but it also meant that the explicit
-// scalar overrides (thermophysical.{ks,kd,emissivity,albedo}_override and the
-// constant_thermal_inertia collapse), which main() resolves onto the MAIN-scope
-// Planet and announces in the log, never reached a NAMED body's solver at all.
-// A Moon run printed "Property override: ks 0.00074 -> 0.00148 W/m/K" and then
-// solved with 0.00074: byte-identical output, announced success, zero effect.
-// Those overrides are therefore forwarded per-knob and applied here on EVERY
-// path. A config that sets no override forwards nothing, so baseline runs stay
-// byte-identical.
 // ---------------------------------------------------------------------------
-// thermal.equilibration_stop_on_certificate is implemented on the CPU SIMD
-// batch path only. Every other entry point REFUSES rather than running a fixed
-// cycle count under a key that asked for a criterion -- a silent downgrade here
-// would be indistinguishable, in the output, from the criterion having been met.
-// ---------------------------------------------------------------------------
+/// True if thermal.equilibration_stop_on_certificate is set.
 static bool eqStopOnCertificateRequested(const thermal::Config& config) {
     return config.getPropertyBool("eq_stop_on_certificate", false);
 }
 
+/**
+ * @brief Stop a run that asks for thermal.equilibration_stop_on_certificate on a path without it.
+ *
+ * Only the CPU SIMD-batch path ends equilibration on the certificate. Running
+ * the fixed cycle count instead would look like a run that met the criterion.
+ *
+ * @param config     Thermal configuration
+ * @param path_name  Solver path label for the message
+ * @return true, with a message, if the run must stop.
+ */
 static bool refuseEqStopOnCertificate(const thermal::Config& config,
                                       const char* path_name) {
     if (!eqStopOnCertificateRequested(config)) return false;
@@ -5789,25 +5802,27 @@ static bool refuseEqStopOnCertificate(const thermal::Config& config,
     return true;
 }
 
-// The depth-map twin of refuseEqStopOnCertificate, and it exists for the same
-// reason: a product asked for and not produced must stop the run where the
-// unsupported path is ENTERED, not be inferred from a flag read a thousand
-// lines earlier in main(). The early guard in main() is a courtesy that saves
-// the illumination phase; THIS is the guarantee.
-//
-// Both CPU scalar paths give every face its own depth grid (generateAdaptiveGrid
-// per face). Whether that MATTERS depends on whether those grids differ, which
-// depends on whether a per-face H map is loaded -- see the block above
-// scalarGridsAreUniform for the whole ruling. Returns true to refuse.
+/**
+ * @brief Stop a depth-map run on a CPU scalar path whose facets have different grids.
+ *
+ * The CPU scalar paths build a depth grid per facet. Without a per-facet H map
+ * all grids are the same (scalarGridsAreUniform()) and the depth maps are
+ * supported. With one, there is no single depth grid for the map manifest, so
+ * the run stops. main() checks this earlier as well, before the illumination
+ * stage. This check runs where the path is entered.
+ *
+ * @param path_name         Solver path label
+ * @param face_H_overrides  Per-facet H [m], or null
+ * @param config            Thermal configuration
+ * @return true, with a message, if the run must stop.
+ */
 static bool refuseDepthMapOnPath(const char* path_name,
                                  const std::vector<double>* face_H_overrides,
                                  const thermal::Config& config) {
     if (!depthMapOn()) return false;
     if (scalarGridsAreUniform(face_H_overrides, config)) {
-        // Supported, and said out loud: this path reaches the same product by
-        // a different route, and a reader comparing two runs needs to know
-        // which route produced which file. The per-face grid check in
-        // depthMapFoldScalarFace is what makes the claim measured.
+        // Supported. The path is recorded and printed, and
+        // depthMapFoldScalarFace() checks each facet's grid against the reference.
         g_depth_map.solver_path = path_name;
         std::cout << "[depth-map] " << path_name
                   << ": no per-face H map is loaded, so every face solves on "
@@ -5841,9 +5856,24 @@ static bool refuseDepthMapOnPath(const char* path_name,
     return true;
 }
 
+/**
+ * @brief Apply the thermophysical properties that main() forwards through the configuration.
+ *
+ * The solvers each build a local Planet from the body name (config "planet").
+ * For a generic body that name resolves to placeholder properties, so main()
+ * forwards the body's properties as "gb_*" keys, applied when "gb_thermo" is
+ * set. Explicit user overrides (thermophysical.*_override, the constant thermal
+ * inertia mode, thermal.geothermal_heat_flow) are forwarded as "ovr_*" keys and
+ * applied on every body when "ovr_thermo" is set. A configuration without
+ * either applies nothing. Call right after the local Planet is built and before
+ * any Profile, so that the depth grid, cp and kc use the result.
+ *
+ * @param planet  Planet to modify
+ * @param config  Thermal configuration with the forwarded keys
+ */
 static void applyConfiguredThermo(thermal::Planet& planet, const thermal::Config& config) {
     double v;
-    // ---- generic bodies: repair the placeholder-resolved Planet -------------
+    // Generic body: replace the placeholder properties
     if (!config.getProperty("gb_thermo", "").empty()) {
         if ((v = config.getPropertyDouble("gb_ks",   -1.0)) >  0.0) planet.ks   = v;
         if ((v = config.getPropertyDouble("gb_kd",   -1.0)) >  0.0) planet.kd   = v;
@@ -5853,50 +5883,38 @@ static void applyConfiguredThermo(thermal::Planet& planet, const thermal::Config
         if ((v = config.getPropertyDouble("gb_H",    -1.0)) >  0.0) planet.H    = v;
         if ((v = config.getPropertyDouble("gb_albedo",     -1.0)) >= 0.0) planet.albedo     = v;
         if ((v = config.getPropertyDouble("gb_emissivity", -1.0)) >  0.0) planet.emissivity = v;
-        // Orbital/rotational scalars (see main): the name-resolved local Planet
-        // otherwise carries Europa placeholder values for these on the generic path.
+        // Rotation and orbit, which otherwise keep the placeholder values
         if ((v = config.getPropertyDouble("gb_day",  -1.0)) >  0.0) planet.day  = v;
         if ((v = config.getPropertyDouble("gb_S",    -1.0)) >  0.0) planet.S    = v;
         if ((v = config.getPropertyDouble("gb_year", -1.0)) >  0.0) planet.year = v;
         if ((v = config.getPropertyDouble("gb_Qb",   -2.0)) >= 0.0) planet.Qb   = v;
-        // cpCoeff forwarded as a comma-separated list; empty string => constant cp.
+        // cpCoeff as a comma-separated list, empty for a constant cp
         planet.cpCoeff = parseCsvDoubles(config.getProperty("gb_cpCoeff", ""));
     }
 
-    // ---- explicit user overrides, on EVERY body -------------------
-    // "ovr_thermo" is the one-lookup fast path (mirroring the gb_thermo gate
-    // above): this function runs PER FACE on the scalar CPU path, so the
-    // overwhelmingly common no-override case must not pay for seven map probes
-    // and an ostringstream.
+    // Explicit user overrides, on every body. "ovr_thermo" lets the common case
+    // with no override return after one lookup, since the CPU scalar path calls
+    // this function once per facet.
     if (config.getProperty("ovr_thermo", "").empty()) return;
 
-    // Presence of a key IS the request (main forwards a key only when the
-    // matching config knob is set), so there is no sentinel to mis-read and an
-    // override of any magnitude survives -- including one that would round to
-    // zero in a sentinel comparison.
+    // main() forwards a key only when the matching setting is given, so the
+    // presence of the key is the request and any value, including 0, is applied
     static const struct { const char* key; double thermal::Planet::* field;
                           const char* label; const char* unit; } kScalarOverrides[] = {
         {"ovr_ks",         &thermal::Planet::ks,         "ks",         " W/m/K"},
         {"ovr_kd",         &thermal::Planet::kd,         "kd",         " W/m/K"},
-        // Regolith density/conductivity e-folding depth. Reaches the solver on
-        // the SAME channel as ks/kd because it is the third parameter of the
-        // same rho(z)/kc(z) law -- a sweep that moves ks and kd but not H is
-        // sweeping two thirds of the profile.
+        // e-folding depth of the rho(z) and kc(z) profiles (Hayne et al., 2017,
+        // Eqs. A2 and A5), the third parameter of the law with ks and kd
         {"ovr_H",          &thermal::Planet::H,          "H",          " m"},
         {"ovr_rhod",       &thermal::Planet::rhod,       "rhod",       " kg/m^3"},
         {"ovr_cp0",        &thermal::Planet::cp0,        "cp0",        " J/kg/K"},
         {"ovr_emissivity", &thermal::Planet::emissivity, "emissivity", ""},
         {"ovr_albedo",     &thermal::Planet::albedo,     "albedo A0",  ""},
-        // `thermal.geothermal_heat_flow` / `--geothermal-heat-flow`
-        // was parsed, applied to the main-scope Planet and announced, and then
-        // discarded by every one of the four solver entry points, which each
-        // rebuild a local Planet from the body NAME. On a built-in body the
-        // knob did nothing on either backend while the log claimed success.
-        // Gated by examples/moon_ico3_qb_falsifier.yaml.
+        // thermal.geothermal_heat_flow or --geothermal-heat-flow
         {"ovr_Qb",         &thermal::Planet::Qb,         "Qb",         " W/m^2"},
     };
 
-    // Only build the echo string on the one call that will actually print it.
+    // The echo string is built only on the call that prints it
     static std::atomic<bool> logged{false};
     const bool want_echo = !logged.load(std::memory_order_relaxed);
     std::ostringstream echo;
@@ -5914,9 +5932,8 @@ static void applyConfiguredThermo(thermal::Planet& planet, const thermal::Config
         planet.*ovr.field = v;
         ++applied;
     }
-    // cpCoeff: an EMPTY forwarded list is meaningful (constant-TI mode wants
-    // cp(T) collapsed to cp0), so the key's presence -- not its content -- is
-    // the trigger.
+    // cpCoeff: an empty list is a valid request (the constant thermal inertia
+    // mode sets cp = cp0), so the presence of the key is the trigger
     {
         auto it = props.find("ovr_cpCoeff");
         if (it != props.end()) {
@@ -5932,15 +5949,42 @@ static void applyConfiguredThermo(thermal::Planet& planet, const thermal::Config
 
     if (applied > 0) {
         g_thermo_override_applied.fetch_add(applied, std::memory_order_relaxed);
-        // Echo ONCE per process. This line is the proof the override reached the
-        // SOLVER -- the banner main() prints only proves it reached main.
+        // Printed once per process. It shows that the override reached the
+        // solver, while main()'s banner shows only that main() read it.
         if (want_echo && !logged.exchange(true, std::memory_order_relaxed)) {
             std::cout << "[Thermo override] applied at solver: " << echo.str() << std::endl;
         }
     }
 }
 
-// Streamed thermal path: read illumination on demand; no giant buffers
+/**
+ * @brief CPU scalar thermal driver that reads the flux per (facet, step) on demand.
+ *
+ * No facet-by-step flux array is held. For each facet the absorbed flux series
+ * is composed by AbsorbedFluxComposer from the three flux callbacks, the
+ * per-facet mean equilibration indirect flux is added over the equilibration
+ * steps, and the column is integrated by runThermalModelWithMatchedTimes().
+ * Facets are processed in chunks of 100,000, in parallel within a chunk.
+ *
+ * @param mesh                 Mesh
+ * @param times                Step times [s]
+ * @param total_time_steps     Equilibration plus output steps
+ * @param config               Thermal configuration
+ * @param default_visible_albedo  Uniform albedo where no map applies
+ * @param thermal_threads      OpenMP threads
+ * @param get_direct           Direct solar flux of (facet, step) [W m^-2]
+ * @param get_reflected        Reflected sunlight of (facet, step) [W m^-2]
+ * @param get_ir               Infrared flux of (facet, step) [W m^-2]
+ * @param surface_temps_out    Surface temperature per facet and step [K], or null
+ * @param face_Qb              Per-facet interior heat flow [W m^-2], or null
+ * @param face_H_overrides     Per-facet H [m], or null
+ * @param planet               Body properties, required by the flux composer
+ * @param equilibration_steps  Leading equilibration steps
+ * @param eq_indirect_flux     Per-facet mean indirect flux for the equilibration steps [W m^-2], or empty
+ * @param initial_state_file   thermal.initial_state_file, or empty
+ * @param final_state_file     thermal.final_state_file, or empty
+ * @return false, with a message, on any error or refusal.
+ */
 bool runThermalModelsForAllFacesStreamed(
     const std::shared_ptr<Mesh>& mesh,
     const std::vector<double>& times,
@@ -5968,7 +6012,7 @@ bool runThermalModelsForAllFacesStreamed(
         return false;
     }
     if (config.spinup_seed == thermal::EqSeedMode::Physical && config.seed_window_eq_span) {
-        // Same cycle the per-face Model uses (Planet(config "planet") when no pointer is passed).
+        // Diurnal period as the per-facet Model sees it
         double w_dt = 0.0; std::string w_why;
         const double w_cyc = planet ? planet->day
                                     : thermal::Planet(config.getProperty("planet", "Moon")).day;
@@ -5978,18 +6022,8 @@ bool runThermalModelsForAllFacesStreamed(
 
     const size_t n_faces = mesh->faces.size();
 
-    // Absorbed-flux composition runs through the SAME AbsorbedFluxComposer every
-    // array path uses. This block used to be a second, lesser implementation:
-    // its own albedo-map search followed by an inline
-    //     face_flux[t] = (1 - A_vis) * (Fd + Fr) + emiss_ir * Fir
-    // with A_vis a per-face CONSTANT. That silently discarded the incidence-angle
-    // albedo model, never published statistics/effective_albedo.bin, and had
-    // nowhere to add a supplied equilibration indirect flux. build() is O(faces)
-    // -- no time dimension -- so the memory bound this whole path exists to hold
-    // is untouched; only the composition moved.
-    //
-    // The explicit `albedo_map` FITS key is opened by the caller on every path;
-    // same helper the CPU SIMD-batch caller uses.
+    // Absorbed flux through AbsorbedFluxComposer, as on the array paths. Its
+    // memory is proportional to the number of facets only.
     std::shared_ptr<ptm::SpatialMap> streamed_albedo_map =
         loadExplicitAlbedoMap(config, "[Streamed]");
 
@@ -6002,19 +6036,15 @@ bool runThermalModelsForAllFacesStreamed(
                      "refusing to run against an unresolved albedo.\n";
         return false;
     }
-    // Rule 7: the angular albedo model is unavailable without a Planet. Every
-    // other CPU path is handed one; say so rather than quietly reverting to the
-    // constant-albedo behavior this fix exists to remove.
+    // Not reached: build() above fails without a Planet
     if (!planet) {
         std::cerr << "[Streamed] WARNING: no Planet was supplied, so the incidence-angle "
                      "albedo model A(theta) cannot be applied and a constant per-face "
                      "albedo is used. Every other CPU thermal path applies it.\n";
     }
 
-    // Deep radiation-coupling: per-face time-mean indirect flux added to the
-    // EQUILIBRATION-phase forcing only, i.e. absolute steps [0, equilibration_steps).
-    // Same gate and same message as the array paths. Empty vector = legacy:
-    // not one element is touched.
+    // Per-facet time-mean indirect flux, added to the equilibration steps
+    // [0, equilibration_steps) only. An empty vector adds nothing.
     if (!eq_indirect_flux.empty() && eq_indirect_flux.size() != n_faces) {
         std::cerr << "[Streamed] FATAL: eq_indirect_flux has "
                   << eq_indirect_flux.size() << " entries for " << n_faces
@@ -6039,20 +6069,12 @@ bool runThermalModelsForAllFacesStreamed(
     std::cerr << "\n[Streamed] Running thermal models for " << n_faces
               << " faces over " << total_time_steps << " steps..." << std::endl;
 
-    // This path calls the CPU SCALAR solver, not the SIMD batch the banner
-    // elsewhere implies -- so it gets the same shared seed through
-    // runThermalModelWithMatchedTimes.
+    // This path uses the CPU scalar solver, and its seed, through
+    // runThermalModelWithMatchedTimes()
     std::atomic<size_t> seed_floor_faces{0};
     SeedAnchorCensus anchor_census;
-    // Equilibration spin-up estimate (report-only). This driver had none: the
-    // census was wired into the CPU SIMD-batch solver and nowhere else, so a
-    // `--no-simd-batch` streamed run reported nothing about its own spin-up.
-    // NOT CONSTRUCTED on a warm start (see makeSpinupCensusUnlessWarmStart);
-    // `initial_state_file` is a RUN-scope input, so on such a window every face
-    // is restored and there is nothing to score. It is read directly rather
-    // than through `ckpt.want_in` so this does not depend on where the
-    // checkpoint object happens to be declared -- CpuStateCheckpoint::begin
-    // sets want_in from exactly this string.
+    // Spin-up estimate (report only), not built on a warm start.
+    // initial_state_file is the same string that sets ckpt.want_in.
     std::unique_ptr<thermal::EqSpinupCensus> spinup_census =
         makeSpinupCensusUnlessWarmStart(config, initial_state_file);
     if (config.spinup_seed == thermal::EqSeedMode::Physical) {
@@ -6061,9 +6083,7 @@ bool runThermalModelsForAllFacesStreamed(
                      "steady profile [thermal.spinup_seed: physical; streamed "
                      "path uses the CPU SCALAR solver]" << std::endl;
     } else {
-        // This branch used to print NOTHING, so a legacy streamed run was the
-        // one path that never stated its own initial condition. Every other
-        // path announces both modes.
+        // Both seed modes are announced, as on every path
         std::cerr << "[eq-seed] equilibration seed: LEGACY Profile::init_T "
                      "global T_avg = T_ss/sqrt(2), flux-blind and "
                      "latitude-blind, blended surface->deep over the skin "
@@ -6071,16 +6091,14 @@ bool runThermalModelsForAllFacesStreamed(
                      "the CPU SCALAR solver]" << std::endl;
     }
 
-    // Warm start / final-state checkpoint. Same format and
-    // same reader/writer as the GPU persistent solver.
+    // Warm start and final-state checkpoint, in the GPU persistent solver's format
     CpuStateCheckpoint ckpt;
     if (!ckpt.begin(initial_state_file, final_state_file, config, n_faces,
                     "[Streamed]")) {
         return false;
     }
-    // Same refusal as the CPU scalar driver, and for the same reason: this path
-    // calls that solver, so a per-face H map under ADAPTIVE_GRID puts each face
-    // on its own depth grid and a one-shape checkpoint cannot describe it.
+    // As in the CPU scalar driver: a per-facet H map with ADAPTIVE_GRID gives
+    // each facet its own grid, which a checkpoint of one shape cannot hold
     if ((ckpt.want_in || ckpt.want_out) && face_H_overrides &&
         !face_H_overrides->empty() && config.ADAPTIVE_GRID) {
         std::cerr << "\n[Streamed] FATAL: a per-face H map is loaded ("
@@ -6122,9 +6140,8 @@ bool runThermalModelsForAllFacesStreamed(
         for (size_t i = 0; i < localN; ++i) {
             size_t f = f0 + i;
 
-            // Build on-the-fly absorbed flux for this face across all times.
-            // Same kernel the array paths call; the loop is parallel over FACES,
-            // which is what the composer's per-face accumulators require.
+            // Absorbed flux of this facet at every step. The loop is parallel
+            // over facets, as the composer's per-facet sums require.
             std::vector<double> face_flux(total_time_steps);
             for (int t = 0; t < total_time_steps; ++t) {
                 face_flux[t] = composer.absorbed(f, t,
@@ -6136,13 +6153,12 @@ bool runThermalModelsForAllFacesStreamed(
                 for (int t = 0; t < eq_hi; ++t) face_flux[t] += eq_indirect_flux[f];
             }
 
-            // Solve thermal for this face with matched times
+            // Per-facet Qb and H, -1 for the planet's value
             double face_qb = (face_Qb && f < face_Qb->size()) ? (*face_Qb)[f] : -1.0;
-            // Per-face H from the property map (-1 = use planet default).
             double face_H = (face_H_overrides && f < face_H_overrides->size())
                           ? (*face_H_overrides)[f]
                           : -1.0;
-            // Warm start / final-state capture for this face.
+            // Checkpoint columns of this facet
             std::vector<float> st_in, st_out;
             FaceStateIO st;
             FaceStateIO* st_ptr = nullptr;
@@ -6175,7 +6191,7 @@ bool runThermalModelsForAllFacesStreamed(
                 (*surface_temps_out)[f].swap(temps);
             }
 
-            // Increment atomic counter (no direct progress bar writes in parallel region)
+            // The progress thread reads the counter. The bar is not written here.
             completed_faces.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -6185,8 +6201,7 @@ bool runThermalModelsForAllFacesStreamed(
     progress_thread.join();
     progressBar.finish();
 
-    // hand the per-face effective albedo to the statistics writer.
-    // Without this a streamed run silently shipped no effective_albedo.bin.
+    // Per-facet effective albedo for the statistics writer
     composer.publishEffectiveAlbedo();
 
     if (seed_floor_faces.load() > 0) {
@@ -6211,7 +6226,35 @@ bool runThermalModelsForAllFacesStreamed(
     return true;
 }
 
-// Function to run thermal models for all mesh faces
+/**
+ * @brief CPU scalar thermal driver over all facets, from facet-major flux arrays (--no-simd-batch).
+ *
+ * The absorbed flux of every facet and step is composed by
+ * calculateAbsorbedFlux(), the per-facet mean equilibration indirect flux is
+ * added over the equilibration steps, and each facet's column is integrated by
+ * runThermalModelWithMatchedTimes(). Facets are processed in chunks of 100,000,
+ * in parallel within a chunk.
+ *
+ * @param thermal_output_dir        Output directory (not used here)
+ * @param mesh                      Mesh
+ * @param direct_solar_values       Direct solar flux, index f * total_time_steps + t [W m^-2]
+ * @param primary_reflected_values  Reflected sunlight, same layout [W m^-2]
+ * @param primary_ir_values         Infrared flux from other facets, same layout [W m^-2]
+ * @param times                     Step times [s]
+ * @param time_steps                Output steps (not used here)
+ * @param config                    Thermal configuration
+ * @param default_visible_albedo    Uniform albedo where no map applies
+ * @param surface_temps_out         Surface temperature per facet and step [K], or null
+ * @param equilibration_steps       Leading equilibration steps
+ * @param total_time_steps          Equilibration plus output steps
+ * @param thermal_threads           OpenMP threads
+ * @param planet                    Body properties, with the per-facet H map
+ * @param face_Qb                   Per-facet interior heat flow [W m^-2], or null
+ * @param eq_indirect_flux          Per-facet mean indirect flux for the equilibration steps [W m^-2], or empty
+ * @param initial_state_file        thermal.initial_state_file, or empty
+ * @param final_state_file          thermal.final_state_file, or empty
+ * @return false if any facet failed or a check refused the run.
+ */
 bool runThermalModelsForAllFaces(
     const std::string& thermal_output_dir,
     const std::shared_ptr<Mesh>& mesh,
@@ -6237,7 +6280,7 @@ bool runThermalModelsForAllFaces(
                              config))
         return false;
     if (config.spinup_seed == thermal::EqSeedMode::Physical && config.seed_window_eq_span) {
-        // Same cycle the per-face Model uses (Planet(config "planet") when no pointer is passed).
+        // Diurnal period as the per-facet Model sees it
         double w_dt = 0.0; std::string w_why;
         const double w_cyc = planet ? planet->day
                                     : thermal::Planet(config.getProperty("planet", "Moon")).day;
@@ -6245,11 +6288,10 @@ bool runThermalModelsForAllFaces(
         noteSeedWindow(w_ok, equilibration_steps, w_dt, w_cyc, w_why, "cpu_scalar");
     }
 
-    // Load albedo map if specified
+    // Explicit albedo_map FITS file, with its extent and range printed
     std::shared_ptr<ptm::SpatialMap> albedo_map;
     std::string albedo_map_path;
 
-    // Check if the property exists in the config
     if (config.custom_properties.find("albedo_map") != config.custom_properties.end()) {
         albedo_map_path = config.getProperty("albedo_map");
         
@@ -6258,7 +6300,6 @@ bool runThermalModelsForAllFaces(
             if (albedo_map->loadFromFITS(albedo_map_path)) {
                 std::cout << "Using albedo map: " << albedo_map_path << std::endl;
                 
-                // Print some statistics about the map
                 std::cout << "  - Map resolution: " << albedo_map->getWidth() << "x" << albedo_map->getHeight() << std::endl;
                 std::cout << "  - Albedo range: " << fmtSig(albedo_map->getMin())
                           << " to " << fmtSig(albedo_map->getMax()) << std::endl;
@@ -6273,14 +6314,13 @@ bool runThermalModelsForAllFaces(
     }
     
 
-    // Calculate total absorbed flux at each face and time
-    // Pass planet for incidence-dependent albedo if available
+    // Absorbed flux of every facet at every step, equilibration included
     double solar_constant = planet ? planet->S : 0.0;
     std::vector<double> absorbed_flux = calculateAbsorbedFlux(
-        direct_solar_values,            // from illumination_model or extracted accessors
+        direct_solar_values,
         primary_reflected_values,
         primary_ir_values,
-        total_time_steps,               // FIX: use total_time_steps, not filtered time_steps
+        total_time_steps,               // all steps, not only the output steps
         albedo_map,
         mesh,
         default_visible_albedo,
@@ -6290,9 +6330,8 @@ bool runThermalModelsForAllFaces(
     
     size_t n_faces = mesh->faces.size();
 
-    // Deep radiation-coupling: per-face time-mean indirect flux on the
-    // EQUILIBRATION-phase forcing only (absolute steps [0, equilibration_steps)).
-    // Empty vector = legacy, not one element touched.
+    // Per-facet time-mean indirect flux, added to the equilibration steps
+    // [0, equilibration_steps) only. An empty vector adds nothing.
     if (!eq_indirect_flux.empty() && equilibration_steps > 0) {
         if (eq_indirect_flux.size() != n_faces) {
             std::cerr << "[Thermal] FATAL: eq_indirect_flux has "
@@ -6314,7 +6353,6 @@ bool runThermalModelsForAllFaces(
                      " indirect flux over steps [0, " << eq_hi << ").\n";
     }
     
-    // Print initial message
     std::cerr << "\nRunning thermal models for " << n_faces << " mesh faces..." << std::endl;
 
     // Warm start / final-state checkpoint. Same format and
@@ -6324,15 +6362,11 @@ bool runThermalModelsForAllFaces(
                     "[Thermal]")) {
         return false;
     }
-    // Unlike every other solver, THIS one builds a Profile per face, and under
-    // ADAPTIVE_GRID the depth grid is a function of that face's H
-    // (thermal_model.cpp, generateAdaptiveGrid). With a per-face H map loaded,
-    // different faces therefore sit on different grids -- and a checkpoint is a
-    // whole-mesh object with exactly one (n_faces, n_layers) shape, so it cannot
-    // describe them. The per-face layer-count check below catches the faces
-    // whose grid has a different SIZE; it cannot catch a face whose grid has the
-    // same size at different depths. Refuse the combination outright rather than
-    // bank a file whose columns mean different things face to face.
+    // This solver builds a Profile per facet, and with ADAPTIVE_GRID the grid
+    // depends on the facet's H (generateAdaptiveGrid()). With a per-facet H map
+    // the grids differ, and a checkpoint has one (n_faces, n_layers) shape. The
+    // per-facet layer-count check would miss grids of equal size and different
+    // depths, so the combination is refused here.
     if ((ckpt.want_in || ckpt.want_out) && planet &&
         !planet->face_H_overrides.empty() && config.ADAPTIVE_GRID) {
         std::cerr << "\n[Thermal] FATAL: a per-face H map is loaded ("
@@ -6347,20 +6381,12 @@ bool runThermalModelsForAllFaces(
         return false;
     }
 
-    // Shared spin-up seed (thermal/eq_seed.h). This path used to seed every
-    // column from ONE global T_avg = T_ss/sqrt(2) -- flux-blind AND
-    // latitude-blind -- and then integrate 24 lunations of analytic clear-sky
-    // forcing on top. Both are gone under spinup_seed: physical.
+    // Spin-up seed (thermal/eq_seed.h). With spinup_seed: physical each column
+    // starts from its conductive steady profile under its mean absorbed flux.
     std::atomic<size_t> seed_floor_faces{0};
     SeedAnchorCensus anchor_census;
-    // Equilibration spin-up estimate (report-only). Same gap as the streamed
-    // driver above: the census existed only on the CPU SIMD-batch path.
-    // NOT CONSTRUCTED on a warm start (see makeSpinupCensusUnlessWarmStart);
-    // `initial_state_file` is a RUN-scope input, so on such a window every face
-    // is restored and there is nothing to score. It is read directly rather
-    // than through `ckpt.want_in` so this does not depend on where the
-    // checkpoint object happens to be declared -- CpuStateCheckpoint::begin
-    // sets want_in from exactly this string.
+    // Spin-up estimate (report only), not built on a warm start.
+    // initial_state_file is the same string that sets ckpt.want_in.
     std::unique_ptr<thermal::EqSpinupCensus> spinup_census =
         makeSpinupCensusUnlessWarmStart(config, initial_state_file);
     if (config.spinup_seed == thermal::EqSeedMode::Physical) {
@@ -6378,27 +6404,21 @@ bool runThermalModelsForAllFaces(
                      "[thermal.spinup_seed: legacy]" << std::endl;
     }
 
-    // Start timing - Add timer here
     auto start_time = std::chrono::high_resolution_clock::now();
     
-    // CHUNKED PROCESSING - for large meshes
-    // Process faces in chunks to limit peak memory usage
-    const size_t CHUNK_SIZE = 100000; // Process 100k faces at a time 
+    // Facets in chunks of 100,000 to bound the memory of the results
+    const size_t CHUNK_SIZE = 100000;
     const size_t NUM_CHUNKS = (n_faces + CHUNK_SIZE - 1) / CHUNK_SIZE;
     
-    // Initialize results container if output is requested
     if (surface_temps_out) {
         surface_temps_out->clear();
         surface_temps_out->resize(n_faces);
     }
     
-    // Atomic counter for progress tracking
     std::atomic<int> completed_faces_total(0);
     
-    // Process in chunks to reduce memory pressure
     bool success = true;
     
-    // Create progress bar for thermal calculation - using cerr for output
     thermal::ProgressBar progressBar(n_faces, "Thermal Simulation", 50, true);
 
     std::atomic<bool> progress_done{false};
@@ -6413,7 +6433,6 @@ bool runThermalModelsForAllFaces(
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
-        // Final update to 100%
         progressBar.update(static_cast<int>(n_faces));
     });
 
@@ -6422,48 +6441,41 @@ bool runThermalModelsForAllFaces(
         size_t end_face = std::min((chunk + 1) * CHUNK_SIZE, n_faces);
         size_t chunk_size = end_face - start_face;
         
-        // Show chunk info only if there are multiple chunks
         if (NUM_CHUNKS > 1) {
             std::cerr << "Processing chunk " << (chunk + 1) << " of " << NUM_CHUNKS 
                       << " (faces " << start_face << " to " << (end_face - 1) << ")" << std::endl;
         }
         
-        // Temporary storage for this chunk
+        // A facet that throws keeps the 50 K placeholder, and the driver returns false
         std::vector<std::vector<double>> chunk_results(chunk_size);
         
-        // Initialize each temperature array with default value of 50.0K (same as original code)
         for (size_t i = 0; i < chunk_size; i++) {
             chunk_results[i].resize(total_time_steps, 50.0);
         }
         
-        // Reset counter for this chunk
-        // completed_faces_atomic.store(0);
-        
-        // Process faces in this chunk in parallel
         #pragma omp parallel for schedule(dynamic, 1) num_threads(thermal_threads)
         for (size_t local_idx = 0; local_idx < chunk_size; local_idx++) {
             size_t f = start_face + local_idx;
             
             try {
-                // Process each face
+                // Steps beyond the flux array get zero flux. This includes every
+                // step if calculateAbsorbedFlux() returned an empty vector.
                 std::vector<double> face_flux(total_time_steps);
                 for (int t = 0; t < total_time_steps; t++) {
                     size_t idx = f * total_time_steps + t;
                     if (idx < absorbed_flux.size()) {
                         face_flux[t] = absorbed_flux[idx];
                     } else {
-                        face_flux[t] = 0.0; // Safety fallback
+                        face_flux[t] = 0.0;
                     }
                 }
 
-                // Run thermal model for this face
+                // Per-facet Qb and H, -1 for the planet's value
                 double face_qb = (face_Qb && f < face_Qb->size()) ? (*face_Qb)[f] : -1.0;
-                // Per-face H from the property map (Diviner / user-supplied);
-                // -1.0 means "use planet default".
                 double face_H = (planet && f < planet->face_H_overrides.size())
                               ? planet->face_H_overrides[f]
                               : -1.0;
-                // Warm start / final-state capture for this face.
+                // Checkpoint columns of this facet
                 std::vector<float> st_in, st_out;
                 FaceStateIO st;
                 FaceStateIO* st_ptr = nullptr;
@@ -6502,23 +6514,9 @@ bool runThermalModelsForAllFaces(
                 if (ckpt.want_out && st.out_column)
                     ckpt.scatterOut(f, st_out.data());
 
-                // Store results locally in the chunk
                 chunk_results[local_idx] = std::move(temps);
                 
-                // Update global progress (one face completed)
                 completed_faces_total.fetch_add(1, std::memory_order_relaxed);
-                
-                // Update progress
-                // int completed = ++completed_faces_atomic;
-                // if (completed % 100 == 0 || completed == static_cast<int>(chunk_size)) {
-                //     // Update the progress bar with global progress
-                //     progressBar.update(start_face + completed);
-                // }
-
-                // Stop poller and finish bar
-                // progress_done.store(true, std::memory_order_relaxed);
-                // progress_thread.join();
-                // progressBar.finish();
 
             } catch (const std::exception& e) {
                 #pragma omp critical
@@ -6535,13 +6533,11 @@ bool runThermalModelsForAllFaces(
             }
         }
         
-        // Copy chunk results to main output if requested
         if (surface_temps_out) {
             for (size_t local_idx = 0; local_idx < chunk_size; local_idx++) {
                 size_t f = start_face + local_idx;
                 (*surface_temps_out)[f] = std::move(chunk_results[local_idx]);
                 
-                // Verify the data was copied correctly
                 if ((*surface_temps_out)[f].size() != total_time_steps) {
                     std::cerr << "Warning: Face " << f << " has " 
                             << (*surface_temps_out)[f].size() 
@@ -6549,8 +6545,8 @@ bool runThermalModelsForAllFaces(
                 }
             }
             
-            // Additional verification: Check for constant temperatures
-            if (chunk == 0 && start_face == 0) {  // Only check first chunk's first few faces
+            // Warn if any of the first five facets has a constant temperature (within 0.01 K)
+            if (chunk == 0 && start_face == 0) {
                 for (size_t check_idx = 0; check_idx < std::min(size_t(5), chunk_size); check_idx++) {
                     const auto& temps = (*surface_temps_out)[check_idx];
                     if (temps.size() > 1) {
@@ -6572,27 +6568,24 @@ bool runThermalModelsForAllFaces(
             }
         }
         
-        // Force cleanup of chunk memory before starting next chunk
+        // Release the chunk's memory before the next chunk
         chunk_results.clear();
         chunk_results.shrink_to_fit();
         
-        // Add a newline between chunks if there are multiple
         if (NUM_CHUNKS > 1 && chunk < NUM_CHUNKS - 1) {
             std::cerr << std::endl;
         }
     }
     
-    // Stop poller and finish bar AFTER all chunks complete
     progress_done.store(true, std::memory_order_relaxed);
     progress_thread.join();
     progressBar.finish();
     
-    // End timing and calculate duration
     auto end_time = std::chrono::high_resolution_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
     double seconds = duration.count() / 1000.0;
     
-    // Shared-seed guards, reported rather than swallowed.
+    // Seed guards, reported
     if (seed_floor_faces.load() > 0) {
         std::cerr << "WARNING: " << seed_floor_faces.load() << " of " << n_faces
                   << " faces seeded at the " << thermal::ABSOLUTE_ZERO_K
@@ -6604,7 +6597,6 @@ bool runThermalModelsForAllFaces(
                                 times, equilibration_steps);
     thermal::EqSeedRecorder::instance().write("cpu-scalar");
 
-    // Print timing information using cerr to match illumination code
     std::cerr << "Thermal computation completed in " << std::fixed << std::setprecision(3)
               << seconds << " seconds (" << duration.count() << " ms)" << std::endl;
 
@@ -6621,18 +6613,18 @@ bool runThermalModelsForAllFaces(
     return success;
 }
 
-// Phase R / per-face mean-flux equilibration seed.
-// The legacy Moon/Europa/polar-site seed derives T(z,0) from the INSTANTANEOUS
-// absorbed flux over the first 10 equilibration steps with a hard 100 K
-// nightside floor — so a PSR floor (which never sees the sun) is stamped at
-// ~100 K and, with no radiation to drain it, its deep column holds ~50 K across
-// the whole run (the 2026-07-21 radoff-PSR-warmth finding). When
-// PTM_EQ_PERFACE_FLUX is set, each column is instead seeded from ITS OWN
-// time-mean absorbed flux (the DC term of the forcing provider — the degenerate
-// case of the Fourier-seed architecture) plus Qb, so a PSR floor cold-starts at
-// the geothermal steady state T_geo=(Qb/(eps*sigma))^0.25 (~24.7 K on the Moon),
-// while sunlit faces (mean flux ~ clear-sky) equilibrate to ~the same state as
-// before. Default OFF => byte-identical to every established baseline.
+/**
+ * @brief True if PTM_EQ_PERFACE_FLUX is set, for the legacy GPU seed.
+ *
+ * Applies with thermal.spinup_seed: legacy on a built-in body. By default that
+ * seed takes T_eq = (<F>/(eps sigma))^(1/4) from the mean absorbed flux of the
+ * first 10 steps and replaces T_eq < 40 K by 100 K, so a permanently shadowed
+ * column starts near 100 K. With the variable set, each column is isothermal at
+ * ((<F> + Qb)/(eps sigma))^(1/4), with <F> over the whole seed window, so a
+ * never-lit column starts at the geothermal steady state. The mode is printed once.
+ *
+ * @return true if the per-facet mean flux is used.
+ */
 static bool eqPerfaceFluxMode() {
     static bool mode = []() {
         const char* e = std::getenv("PTM_EQ_PERFACE_FLUX");
@@ -6650,60 +6642,45 @@ static bool eqPerfaceFluxMode() {
 
 
 // ---------------------------------------------------------------------------
-// SHARED SEED, GPU host side. Fills the persistent solver's initial-temperature
-// buffer from thermal::eqSeedColumn() -- the same function Profile::
-// seedFromMeanFlux (CPU scalar/streamed/point) and the CPU SIMD batch call.
-//
-// The seed is computed in float64 and cast once, so the only CPU/GPU difference
-// in the initial condition is the float32 storage of the final value.
-//
-// What it REPLACES on this path (all three of these are gone under
-// thermal.spinup_seed: physical):
-//   * `if (T_eq < 40) T_eq = 100.0` -- a warm substitution that stamped every
-//     permanently shadowed face at 100 K and, with no radiation to drain it,
-//     held its deep column ~50 K for the whole run;
-//   * a 10-step INSTANTANEOUS flux mean, which is a body-fixed day/night
-//     snapshot -- on a spinning asteroid that is exactly the longitude
-//     discontinuity that shows up as the "seam";
-//   * the `using_generic_body` branch's flux-blind isothermal reference
-//     profile, which removed the seam by removing the per-face information.
-//     The full-span TIME mean is longitude-independent on a spinning body by
-//     construction, so it does not reintroduce the seam -- verified by
-//     measuring the seed's longitude spread at fixed latitude.
-// ---------------------------------------------------------------------------
-// ---- indirect-aware spin-up seed (thermal.seed_indirect) -----------
-// The seed is built from the absorbed DIRECT forcing only, so a never-lit column
-// (indirect flux is its only heat) starts on the geothermal floor and two
-// equilibration lunations leave it ~50 K too cold at depth (physics review replay,
-// runs/stage3_f2/fermi/analyze_f093.txt). The first point at which an indirect
-// estimate exists is the eq-indirect re-solve; this hand-off is ACTIVE ONLY for
-// the duration of that whole-mesh solve (runEqIndirectPass sets it, a scope
-// guard clears it), so the first solve, the coupling re-thermals and every run
-// with thermal.seed_indirect: off never see it -- byte-identical by control
-// flow, not by arithmetic.
+// Indirect-aware spin-up seed (thermal.seed_indirect). The seed is otherwise
+// built from the absorbed direct forcing only, so a never-lit column, whose only
+// heat is indirect flux, starts on the geothermal floor and stays too cold at
+// depth after a short equilibration. An indirect estimate first exists at the
+// eq-indirect re-solve, and the hand-off below is active only during that
+// whole-mesh solve (runEqIndirectPass() sets it, a scope guard clears it). The
+// first solve, the coupling re-thermals and runs with thermal.seed_indirect: off
+// do not see it.
 enum class SeedIndirectMode { Off, Series, Mean };
+/// Indirect flux handed to the seed during the eq-indirect re-solve.
 struct SeedIndirectHandoff {
     SeedIndirectMode mode = SeedIndirectMode::Off;
     const std::vector<std::vector<double>>* series = nullptr;  // [face][abs step], absorbed
     const std::vector<double>* mean = nullptr;                  // per-face <q_ind>, absorbed
     int t_lo = 0;   // first absolute step of the solved (output) window
-    int t_hi = 0;   // one past the last: t_lo + WHOLE cycles only
+    int t_hi = 0;   // one past the last, t_lo plus whole cycles only
     std::string source;
-    // in series mode the EQUILIBRATION forcing also carries
-    // the time-varying indirect, folded by phase. eq_fold[t] lists the absolute
-    // output steps whose time falls in eq step t's interval [t_t, t_t + dt_eq)
-    // modulo the cycle; the eq step takes their box average. Empty when inactive.
+    // In series mode the equilibration forcing also carries the time-varying
+    // indirect flux, folded by phase. eq_fold[t] lists the absolute output steps
+    // whose time falls in equilibration step t's interval [t_t, t_t + dt_eq)
+    // modulo the cycle, and the step takes their mean. Empty when inactive.
     std::vector<std::vector<int>> eq_fold;
 };
 static SeedIndirectHandoff g_seed_indirect;
-// Count of command-line arguments the parser did not recognize (warned, ignored).
-static int g_unknown_cli_args = 0;   // inactive unless mode != Off
+// Count of command-line arguments the parser did not recognize (warned, ignored)
+static int g_unknown_cli_args = 0;
 
-/// The indirect flux an EQUILIBRATION step carries. Without the indirect-aware spin-up seed series
-/// hand-off this is exactly the per-face constant <q_ind> the eq-indirect pass
-/// has always added (eqi[gf]) -- same expression, same value, byte-identical.
-/// With it: the box average of the reduced sweep's indirect series over the
-/// output samples folded onto this eq step by phase.
+/**
+ * @brief Indirect flux carried by an equilibration step.
+ *
+ * Without the series hand-off this is the per-facet constant eqi[gf]. With it,
+ * the mean of the facet's indirect series over the output steps folded onto
+ * this equilibration step by phase.
+ *
+ * @param eqi    Per-facet mean absorbed indirect flux [W m^-2]
+ * @param gf     Global facet index
+ * @param t_abs  Absolute step index
+ * @return Absorbed indirect flux [W m^-2].
+ */
 static inline double eqIndirectAt(const std::vector<double>& eqi, size_t gf, int t_abs) {
     const SeedIndirectHandoff& h = g_seed_indirect;
     if (h.mode == SeedIndirectMode::Series && t_abs >= 0
@@ -6717,50 +6694,46 @@ static inline double eqIndirectAt(const std::vector<double>& eqi, size_t gf, int
     return eqi[gf];
 }
 
-// What the run's seed actually was, for provenance.txt (the indirect-aware spin-up seed default change):
-// the configured value, where it came from, and whether it ACTED -- a default that
-// could not act on this run is recorded as inert with the reason, so an output tree
-// says exactly which initial condition produced it.
+/// thermal.seed_indirect for provenance.txt: the value, its source, and whether it
+/// acted on this run (or why it was inert).
 struct SeedIndirectRecord {
     std::string mode = "off", source = "default", effect = "not evaluated";
 };
 static SeedIndirectRecord g_seed_indirect_record;
 
+/// Configuration name of a seed_indirect mode.
 static const char* seedIndirectName(SeedIndirectMode m) {
     return m == SeedIndirectMode::Series ? "series" : m == SeedIndirectMode::Mean ? "mean" : "off";
 }
 
+/**
+ * @brief Inputs for the GPU host-side seed, gpuFillSharedSeed().
+ *
+ * The seed comes from thermal::eqSeedColumn(), the function the CPU paths also
+ * use, computed in double and cast to float32 once, so the CPU and GPU initial
+ * conditions differ only by that cast.
+ */
 struct GpuSharedSeedContext {
     const thermal::Planet* planet = nullptr;
-    const double* z               = nullptr;   // reference grid, n_layers nodes
+    const double* z               = nullptr;   // reference grid, n_layers nodes [m]
     size_t n_layers               = 0;
-    // Material properties are taken in DOUBLE from the reference profile, not
-    // read back out of the float32 upload buffers. Reading the float32 copies
-    // would make the GPU seed differ from the CPU seed by the rounding of kc
-    // and rho -- i.e. it would break gate G1 for no reason. The final T is
-    // cast to float32 once, which is the GPU's storage precision and is the
-    // only remaining CPU/GPU difference in the initial condition.
-    const double* kc_ref          = nullptr;   // reference profile kc(z)
-    const double* rho_ref         = nullptr;   // reference profile rho(z)
+    // Material properties in double from the reference profile, not the float32
+    // upload buffers, so that the seed matches the CPU seed
+    const double* kc_ref          = nullptr;   // reference profile kc(z) [W m^-1 K^-1]
+    const double* rho_ref         = nullptr;   // reference profile rho(z) [kg m^-3]
     const std::vector<double>* face_H_overrides = nullptr;  // may be null/empty
     const std::vector<double>* face_Qb          = nullptr;  // may be null
     size_t batch_start            = 0;
     size_t batch_n                = 0;
-    /// The absorbed flux for (global face, absolute step), composed by the
-    /// SAME expression the solver's own prepare_flux uses -- including the
-    /// incidence-angle (Hayne / Hapke) albedo. Passing a callable rather than
-    /// the raw direct/reflected/IR arrays is deliberate: the GPU seed used to
-    /// re-derive absorbed flux inline with a FLAT albedo, twenty lines from a
-    /// prepare_flux that applies A(i), so the seed disagreed with the forcing
-    /// the same function then uploaded (measured: up to 39.5 K on the seed of
-    /// a lunar 80N crater face).
+    /// Absorbed flux of (global facet, absolute step) [W m^-2], by the same
+    /// expression as the solver's prepare_flux, incidence-angle albedo included,
+    /// so that the seed sees the forcing the solver integrates.
     const std::function<double(size_t, int)>* absorbed = nullptr;
     int    total_time_steps = 0;
     double R350             = 0.0;
     thermal::ConductivityModel cond = thermal::ConductivityModel::Hayne2017;
-    /// Lit-face seed anchor. `dt_s` and `cycle_s` are what turn the sample
-    /// index into a physical frequency for the variance match; without them
-    /// the anchor cannot run and says so (fallback-short-span).
+    /// Lit-facet seed anchor. dt_s [s] and cycle_s [s] convert the sample index
+    /// to a frequency. Without them the anchor falls back (fallback-short-span).
     thermal::EqSeedAnchor anchor = thermal::EqSeedAnchor::Lumped;
     double dt_s               = 0.0;
     double cycle_s            = 0.0;
@@ -6781,26 +6754,18 @@ struct GpuSharedSeedContext {
     bool record = true;
 };
 
-/// Re-point a GPU seed context at the indirect-aware forcing when the indirect-aware spin-up seed
-/// hand-off is active. `holder` owns the composed callable and must outlive the
-/// gpuFillSharedSeed call. Returns false (no change) when the hand-off is off.
-// PTM_DUMP_SEED_ALL=1 (diagnostic): record and dump every seeding pass,
-// including the CPU re-thermal subset passes. Read once; default off.
-// PTM_DIAG_CPU_FLUX_LEFT_CONST=1 (diagnostic): the CPU SIMD main loop holds the
-// left-endpoint flux over every substep of an interval, as the GPU thermal kernel does under
-// thermal.gpu_flux_forcing: hold (the pre-PTM-808 GPU default), instead of interpolating
-// linearly. Default off.
-// CPU re-thermal start mode phase 2: how a CPU re-thermal (face-subset) pass starts its columns.
-//   reseed       (the default before release/r1-engine): re-seed every pass from scratch on
-//                the warm-bracket fallback, then re-equilibrate over the full span.
-//   resume       restore the column state the last WHOLE-mesh pass reached at the end of
-//                equilibration (times[equilibration_steps]) and integrate only the output
-//                window -- the GPU re-thermal's state hand-off. FATAL if no valid capture.
-//   seed-series  (DEFAULT) re-seed every pass with the lumped series seed from this pass's
-//                own composed flux (it already carries the current indirect), then
-//                re-equilibrate. Where no series window was armed (thermal.seed_indirect off
-//                or inert on this run) it IS reseed, by control flow.
-// Env PTM_CPU_RETHERMAL (unset = seed-series); any other value is FATAL.
+// How a CPU re-thermal pass (a subset of facets) starts its columns, set by
+// PTM_CPU_RETHERMAL:
+//   reseed       re-seed every pass on the warm-bracket fallback, then
+//                re-equilibrate over the full span
+//   resume       restore the columns the last whole-mesh pass reached at
+//                times[equilibration_steps] and integrate the output window only,
+//                as the GPU re-thermal does. Fatal if no valid capture exists.
+//   seed-series  (default when unset) re-seed every pass with the lumped series
+//                seed from this pass's composed flux, which carries the current
+//                indirect flux, then re-equilibrate. Without an armed series window
+//                (thermal.seed_indirect off or inert) this is the same as reseed.
+// Any other value is fatal.
 enum class CpuRethermalMode { Reseed, Resume, SeedSeries };
 static CpuRethermalMode cpuRethermalMode() {
     static const CpuRethermalMode m = [] {
@@ -6814,7 +6779,7 @@ static CpuRethermalMode cpuRethermalMode() {
     }();
     return m;
 }
-// True when PTM_CPU_RETHERMAL was set, false when the default applies.
+/// True when PTM_CPU_RETHERMAL was set, false when the default applies.
 static bool cpuRethermalExplicit() {
     const char* e = std::getenv("PTM_CPU_RETHERMAL");
     return e && *e;
@@ -6824,27 +6789,33 @@ static bool cpuRethermalExplicit() {
 static std::vector<double> g_cpu_post_eq_T, g_cpu_post_eq_surf;
 static int g_cpu_post_eq_steps = -1;
 static int g_cpu_post_eq_layers = 0;
-// The indirect-aware spin-up seed whole-cycle series window [lo, hi), recorded when the eq-indirect pass arms it.
-// The hand-off itself (g_seed_indirect) is reset when that pass ends, so a later re-thermal
-// pass under PTM_CPU_RETHERMAL=seed-series reads the window from here.
+// Whole-cycle series window [lo, hi) of the indirect-aware seed, recorded when the
+// eq-indirect pass arms it. g_seed_indirect is reset when that pass ends, so a
+// later re-thermal pass under PTM_CPU_RETHERMAL=seed-series reads the window here.
 static int g_rt_series_lo = -1, g_rt_series_hi = -1;
 
+// PTM_DIAG_CPU_FLUX_LEFT_CONST=1 (diagnostic, default off): the CPU SIMD main loop
+// holds the left-endpoint flux over every substep of an interval, as the GPU kernel
+// does under thermal.gpu_flux_forcing: hold, instead of interpolating linearly.
 static const bool g_diag_flux_left_const = [] {
     const char* e = std::getenv("PTM_DIAG_CPU_FLUX_LEFT_CONST");
     return e && e[0] == '1';
 }();
+// PTM_DUMP_SEED_ALL=1 (diagnostic, default off): record and dump every seeding
+// pass, the CPU re-thermal subset passes included
 static const bool g_dump_seed_all = [] {
     const char* e = std::getenv("PTM_DUMP_SEED_ALL");
     return e && e[0] == '1';
 }();
 
-// ---- spin-up study diagnostics (2026-11-08), CPU SIMD batch array path only ----------------------
-// PTM_SEED_STATE_FILE=<state.bin>: REPLACE every face's spin-up seed by the column in this PTMT state
-// file, on every pass (whole-mesh and re-thermal), so an external pre-march (or the truth's own
-// column, the "ideal" control) starts the engine's equilibration on the engine's own epoch grid. The
-// file's v2 epoch must equal the run's first epoch to 1 s, else FATAL. Announced once.
-// PTM_DUMP_STATE_ET=<et>:<file>: write the column of every face at the step whose epoch is <et>
-// (to 1 s) as a v2 PTMT state file carrying that epoch; each pass that covers every face rewrites it.
+// ---- Spin-up diagnostics, CPU SIMD-batch array path only ----------------------
+// PTM_SEED_STATE_FILE=<state.bin>: replace every facet's spin-up seed, on every pass
+// (whole-mesh and re-thermal), by the column in this PTMT state file, so that an
+// externally computed state starts the equilibration on the run's own epoch grid.
+// The file's v2 epoch must equal the run's first epoch within 1 s, or the run stops.
+// PTM_DUMP_STATE_ET=<et>:<file>: write every facet's column at the step whose epoch
+// is <et> (within 1 s) as a v2 PTMT state file with that epoch. Each pass that covers
+// every facet rewrites it.
 struct SpinupStateDiag {
     std::once_flag load_once;
     std::vector<float> seed;            // layer-major [l * nf + f]
@@ -6919,6 +6890,20 @@ static void spinupMaybeDump(double t_et, size_t start_face, int faces_in_batch, 
     }
 }
 
+/**
+ * @brief Point a GPU seed context at the indirect-aware forcing while the hand-off is active.
+ *
+ * Series mode adds the facet's indirect series to the absorbed flux, takes the
+ * whole-cycle output window [t_lo, t_hi) at the output cadence, and lets the
+ * lit-facet anchor run, since it now sees an estimate of the indirect flux.
+ * Mean mode adds the facet's mean indirect flux and keeps the window.
+ *
+ * @param sc           Seed context to modify
+ * @param absorbed_at  Absorbed flux of (global facet, absolute step) [W m^-2]
+ * @param holder       Owns the composed callable, must outlive gpuFillSharedSeed()
+ * @param times        Step times [s]
+ * @return false, with no change, when the hand-off is off.
+ */
 static bool applySeedIndirect(GpuSharedSeedContext& sc,
                               const std::function<double(size_t, int)>& absorbed_at,
                               std::function<double(size_t, int)>& holder,
@@ -6933,30 +6918,43 @@ static bool applySeedIndirect(GpuSharedSeedContext& sc,
         };
         sc.t_offset  = h.t_lo;
         sc.n_forcing = h.t_hi - h.t_lo;
-        // The output window is at ONE cadence; the historical seed's dt_s
-        // (times[1]-times[0]) is the EQUILIBRATION cadence under two-phase.
+        // The output window has its own cadence, which differs from the
+        // equilibration cadence times[1] - times[0] under two-phase stepping
         if (h.t_lo + 1 < static_cast<int>(times.size()))
             sc.dt_s = times[h.t_lo + 1] - times[h.t_lo];
-        // The anchor stood down because F depended on neighbor temperatures it
-        // could not see. It now sees the iteration-0 estimate of exactly that,
-        // so it runs (and reports per face in the census as usual).
+        // The anchor is off on radiation-coupled runs because the flux depends on
+        // neighbor temperatures. The series includes the first estimate of that
+        // flux, so the anchor runs.
         sc.radiation_coupled = false;
     } else {
         const auto* mean = h.mean;
         holder = [&absorbed_at, mean](size_t gf, int t) -> double {
             return absorbed_at(gf, t) + (*mean)[gf];
         };
-        // Window and anchor unchanged: T_w of (<F> + <q_ind>), the warm bracket.
+        // Window and anchor unchanged: the warm bracket T_w of <F> + <q_ind>
     }
     sc.absorbed = &holder;
     return true;
 }
 
-/// thermal.seed_window: eq_span on the GPU paths. Re-points the seed at EXACTLY the eq
-/// forcing prepare_flux uploads -- absorbed_at + eqIndirectAt on steps [0, eq) -- on the eq
-/// cadence, with the anchor running (no radiation-coupled stand-down). Returns false (no
-/// change) when eq_span is off or cannot act; the caller then takes the legacy window.
-/// `holder` owns the composed callable and must outlive the gpuFillSharedSeed call.
+/**
+ * @brief Point a GPU seed context at the equilibration forcing (thermal.seed_window: eq_span).
+ *
+ * The seed then reads the forcing prepare_flux uploads on steps
+ * [0, equilibration_steps), absorbed_at plus eqIndirectAt(), at the
+ * equilibration cadence, with the lit-facet anchor on.
+ *
+ * @param sc                   Seed context to modify
+ * @param absorbed_at          Absorbed flux of (global facet, absolute step) [W m^-2]
+ * @param holder               Owns the composed callable, must outlive gpuFillSharedSeed()
+ * @param eq_indirect_flux     Per-facet mean indirect flux [W m^-2], or empty
+ * @param equilibration_steps  Number of equilibration steps
+ * @param times                Step times [s]
+ * @param cycle_s              Diurnal period [s]
+ * @param record               Record the outcome for provenance (noteSeedWindow())
+ * @return false, with no change, when eq_span is off or cannot act. The caller
+ *         then uses the legacy window.
+ */
 static bool applySeedEqSpan(GpuSharedSeedContext& sc,
                             const std::function<double(size_t, int)>& absorbed_at,
                             std::function<double(size_t, int)>& holder,
@@ -6982,12 +6980,19 @@ static bool applySeedEqSpan(GpuSharedSeedContext& sc,
     return true;
 }
 
-// Seeds the batch's faces in parallel and returns how many were clamped at
-// the floor. Every face is independent (its forcing series, its column, its
-// T_initial slots); the shared sinks are safe for concurrent use: the anchor
-// census is atomic and the seed recorder writes one row per face. This loop
-// was serial and ran on the device's pool thread, so seeding a 50k-face batch
-// held that die idle for seconds (2026-11-04 production profile).
+/**
+ * @brief Seed the initial temperature columns of one GPU batch.
+ *
+ * For each facet the absorbed flux series over the seed window is collected,
+ * rho(z) and kc(z) are built (Hayne et al., 2017, Eqs. A2 and A5), and the
+ * column is seeded by thermal::eqSeedColumn(), followed by the seasonal seed
+ * when enabled. Facets are seeded in parallel: each writes only its own slots,
+ * the anchor census is atomic and the seed recorder writes one row per facet.
+ *
+ * @param c          Seed context
+ * @param T_initial  Initial temperatures of the batch, layer-major [K]
+ * @return Number of facets whose seed was held at the floor.
+ */
 static size_t gpuFillSharedSeed(const GpuSharedSeedContext& c,
                                 std::vector<float>& T_initial) {
     const thermal::Planet& pl = *c.planet;
@@ -7007,17 +7012,16 @@ static size_t gpuFillSharedSeed(const GpuSharedSeedContext& c,
             ? static_cast<size_t>((*c.face_indices)[c.batch_start + f])
             : c.batch_start + f;
 
-        // Time mean of THIS face's absorbed flux over the WHOLE forcing span,
-        // and the zero-thermal-inertia bracket on the cycle-mean surface
-        // temperature (report-only; see EqSeedInput::mean_inst_radeq_T).
+        // Time-mean absorbed flux of this facet over the forcing window, and the
+        // mean of the instantaneous radiative-equilibrium temperature
+        // ((F + Qb)/(eps sigma))^(1/4), a zero-inertia bracket (report only)
         const double qb_f = (c.face_Qb && global_f < c.face_Qb->size())
                                 ? (*c.face_Qb)[global_f] : pl.Qb;
         double avg_flux = 0.0, sum_inst_T = 0.0;
         const int n_samples = (c.n_forcing > 0)
                                   ? c.n_forcing
                                   : std::max(1, seedForcingSteps(c.total_time_steps));
-        // The series is MATERIALIZED (not just accumulated) because the lit-face
-        // anchor needs this face's forcing SPECTRUM, not only its mean.
+        // The series is kept, since the lit-facet anchor needs its spectrum
         series.resize(static_cast<size_t>(n_samples));
         for (int t = 0; t < n_samples; ++t) {
             const double Ft = (*c.absorbed)(global_f, c.t_offset + t);
@@ -7050,14 +7054,12 @@ static size_t gpuFillSharedSeed(const GpuSharedSeedContext& c,
         thermal::EqSeedInput in;
         in.mean_absorbed_flux = avg_flux;
         in.Qb                 = qb_f;
-        // Kirchhoff: the eps that balances <F_abs> at the surface must be the
-        // eps that absorbed it. Same single definition as every flux site, so
-        // the seed anchor cannot drift from the forcing it is anchoring to.
+        // The emissivity that absorbed the infrared flux (Kirchhoff's law), the
+        // same value as at every flux site
         in.emissivity         = thermalIrEmissivity(pl);
         in.mean_inst_radeq_T  = sum_inst_T;   // report-only
-        // The OpenCL kernels carry this value as a literal (they cannot include
-        // a C++ header); keeping the host seed on the same constant is what
-        // makes gate G1 exact between the CPU and GPU paths.
+        // The OpenCL kernels carry sigma as a literal. The host seed uses the
+        // same constant, so that CPU and GPU seeds agree.
         in.sigma              = thermal::SIGMA_SB;
         in.z                  = z_col.data();
         in.kc                 = kc_col.data();
@@ -7094,42 +7096,42 @@ static size_t gpuFillSharedSeed(const GpuSharedSeedContext& c,
 }
 
 // =============================================================================
-// TIME-OUTER driver support (lateral conduction, 2026-10-19).
+// Time-outer driver support (lateral conduction).
 //
-// The CPU SIMD driver below is BATCH-OUTER / TIME-INNER: each 8-face batch runs every step,
-// then the next batch starts, so no instant exists at which every face shares a step. Lateral
-// conduction couples neighboring columns, so it needs the inverse: TIME-OUTER, all batches
-// advanced one CN substep in lockstep with a global lateral hand-off between substeps.
+// The CPU SIMD driver is batch-outer: each batch of THERMAL_BATCH_SIZE facets runs
+// every step before the next batch starts, so no instant exists at which all
+// facets share a step. Lateral conduction couples neighboring columns, so it needs
+// the time-outer order: all batches advanced one Crank-Nicolson substep in
+// lockstep, with a lateral exchange between substeps. The batch body runs as usual
+// up to the first step of its time loop (grid, seed, optional analytic
+// pre-conditioner, row 0), saves its column state and stops. The time loop then
+// runs for all batches together, loading each batch's state into a per-thread
+// scratch ThermalBatchSoA before its substep and saving it after. Each batch sees
+// the same substep sequence, so with no lateral exchange the results equal those
+// of the batch-outer driver. Only the n_layers rows that carry state are saved
+// (a whole ThermalBatchSoA has MAX_THERMAL_LAYERS = 512 rows).
 //
-// This is done WITHOUT touching the default path: the batch body runs unchanged up to the
-// first step of its time loop (grid, seed, optional analytic pre-conditioner, row 0), saves
-// its column state, and stops; the time loop then runs below for all batches together,
-// re-loading each batch's state into a per-thread scratch ThermalBatchSoA before its
-// substep and saving it after. The per-substep sequence a batch sees is identical, so with
-// the lateral hand-off empty the products are byte-identical to the batch-outer path (gate
-// G0b). A whole ThermalBatchSoA per batch would be ~327 KiB (MAX_THERMAL_LAYERS = 512); only
-// the n_layers rows that carry state are saved.
+// Saved between substeps: T, the material rows k, cp and kappa that
+// outputSurfaceTempBatch and the census read between refreshes, and the per-facet
+// constants rho, kc (per-facet H), emissivity, flux, Qb and T_eq_init. The
+// tridiagonal rows a, b, c, d are rebuilt by every substep before they are read.
 //
-// What persists between substeps: T (state) and the material rows k/cp/kappa that
-// outputSurfaceTempBatch and the census read between refreshes, plus the per-face
-// constants rho/kc (per-face H), emissivity, flux, Qb, T_eq_init. Everything else
-// (a/b/c/d) is rebuilt by every substep before it is read.
-//
-// Requested by PTM_THERMAL_TIME_OUTER=1 (diagnostic: lateral OFF, used by G0b), or by the
-// lateral-conduction config once it lands. Refused (FATAL) with streamed flux and with
-// thermal.batch_checkpoint, whose per-batch tiles / banking assume batch-outer.
+// Requested by PTM_THERMAL_TIME_OUTER=1 (diagnostic, lateral conduction off) or by
+// thermal.lateral_conduction. Refused with streamed flux and with
+// thermal.batch_checkpoint, which assume the batch-outer order.
 // =============================================================================
-// thermal.lateral_conduction (+ activation c, CG tolerance), set in main from the parsed config.
+/// Lateral conduction settings, set in main() from the parsed configuration.
 struct LateralConductionConfig {
     bool   monolithic = false;   // thermal.lateral_scheme: monolithic
     int    picard = 0;           // thermal.lateral_picard (monolithic only)
-    bool   zero_coupling = false;   // thermal.lateral_zero_coupling (the companion)
-    bool   enabled = false;
-    double activation_c = 2.0;
-    double cg_rel_tol = 1e-8;
+    bool   zero_coupling = false;   // thermal.lateral_zero_coupling
+    bool   enabled = false;      // thermal.lateral_conduction
+    double activation_c = 2.0;   // thermal.lateral_activation_c
+    double cg_rel_tol = 1e-8;    // thermal.lateral_cg_rel_tol
 };
 static LateralConductionConfig g_lateral;
 
+/// True if the time-outer driver is requested (PTM_THERMAL_TIME_OUTER=1 or lateral conduction).
 static bool timeOuterRequested() {
     static const bool env_on = [] {
         const char* e = std::getenv("PTM_THERMAL_TIME_OUTER");
@@ -7138,6 +7140,7 @@ static bool timeOuterRequested() {
     return env_on || g_lateral.enabled;
 }
 
+/// Saved state of one batch between time-outer substeps.
 struct TimeOuterBatch {
     bool   active = false;
     size_t start_face = 0;
@@ -7147,18 +7150,32 @@ struct TimeOuterBatch {
     std::vector<double> state;
 };
 
-// ---- PTM_FLUX_REPLAY (diagnostic; lateral gates G9 and G10'-engine) --------------------------------
-// PTM_FLUX_REPLAY=<file> REPLACES the composed absorbed flux of the CPU SIMD array path on every face
-// and every step with the file's values, so an independent solver (the pit solver) and the engine see the SAME
-// forcing. Format: 8-byte magic "PTMFLXR1", uint64 n_steps, uint64 n_faces, then float64
-// [n_steps][n_faces] absorbed flux, W/m^2, timestep-major. n_steps must equal the run's
-// total_time_steps, unless PTM_FLUX_REPLAY_PERIODIC=1, which reads step t from row t % n_steps and
-// REQUIRES a uniform time grid. Refused (FATAL) in main with radiation ON, the GPU, or the scalar path,
-// and here with streamed flux: replayed forcing must never be mixed silently with composed forcing.
+// ---- PTM_FLUX_REPLAY (diagnostic) --------------------------------
+// PTM_FLUX_REPLAY=<file> replaces the composed absorbed flux of the CPU SIMD array
+// path on every facet and step by the file's values, so that another solver and
+// the engine see the same forcing. Format: 8-byte magic "PTMFLXR1", uint64 n_steps,
+// uint64 n_faces, then float64 absorbed flux [W m^-2], step-major
+// [n_steps][n_faces]. n_steps must equal the run's total_time_steps, unless
+// PTM_FLUX_REPLAY_PERIODIC=1, which reads step t from row t % n_steps and requires
+// a uniform time grid. main() refuses it with radiation on, on the GPU and on the
+// scalar path, and the batch driver refuses it with streamed flux, so replayed and
+// composed forcing are never mixed.
+/// Path in PTM_FLUX_REPLAY, or null.
 static const char* fluxReplayPath() {
     static const char* p = [] { const char* e = std::getenv("PTM_FLUX_REPLAY"); return (e && *e) ? e : nullptr; }();
     return p;
 }
+/**
+ * @brief Read a PTM_FLUX_REPLAY file into a step-major array of the run length.
+ *
+ * @param path              Replay file
+ * @param n_faces           Number of facets
+ * @param total_time_steps  Steps in the run
+ * @param times             Step times [s], checked for uniformity in periodic mode
+ * @param col_major         Output, index t * n_faces + f [W m^-2]
+ * @return false, with a message, if the file does not match the run or holds a
+ *         negative or non-finite flux.
+ */
 static bool loadFluxReplay(const char* path, size_t n_faces, int total_time_steps,
                            const std::vector<double>& times, std::vector<double>& col_major) {
     std::ifstream in(path, std::ios::binary);
@@ -7220,28 +7237,34 @@ static bool loadFluxReplay(const char* path, size_t n_faces, int total_time_step
 }
 
 // =============================================================================
-// Anderson acceleration of the thermal-radiation coupling loop (review 2026-10-18, addendum 3).
+// Anderson acceleration of the thermal-radiation coupling loop
+// (radiation.anderson_acceleration).
 //
-// Variable: x = indirect_flux_series[f][t] over the swept span, which is exactly what the re-thermal
-// consumes. Picard map: x_k -> re-thermal -> sweep -> g_k (the RAW sweep). Residual f_k = g_k - x_k.
-// From iteration 1 on (iteration 0, and the eq-indirect estimate the series seed reads, are untouched):
-//     x_{k+1} = (x_k - dX gamma) + beta (f_k - dF gamma),   dX = dG - dF,   beta = the coupling relaxation
-// with gamma = argmin || W (f_k - dF gamma) ||^2 + lambda ||gamma||^2, W = 1 / (4 eps sigma T^3) per
-// face-step (the least squares, the restart test and the stopping test all live in the same K-equivalent
-// norm), lambda = tikhonov * max diag(dF^T W^2 dF). Mixed flux clipped >= 0. Restart (drop the history)
-// when the weighted residual grows; plain (relaxed) Picard after two restarts.
-// Bands (two-band outputs only; the re-thermal reads the total): split by the latest RAW sweep's
-// per-face, per-step ratio, visible = x * g_vis / (g_vis + g_ir) (0.5 where the raw total < 1e-12),
-// IR = x - visible, so visible + IR = total exactly.
-// Stopping (m >= 1): K-residual max |f| W < tol -> the NEXT update is one PLAIN step x = (1-beta) x + beta g;
-// the loop then stops only if that re-thermal moves no surface T by more than tol (the quoted number);
-// otherwise the history is dropped and Anderson resumes.
-// m = 0: the bookkeeping (capture, residual, log) runs, but the update is the legacy expression
-// (1 - w) x + w g, the bands are legacy-mixed in place and the stopping rule is legacy: products must be
-// byte-identical to Anderson OFF (the depth-0 gate).
-// Memory (double): one raw-sweep buffer, f_prev, g_prev = 3 x faces x span x 8 B; history: 2 m x faces x
-// span x 4 B (float32). 509k x 1320 steps, m = 4: ~38 GB.
+// The unknown is x = indirect_flux_series[f][t] over the swept span, the input of
+// the re-thermal. The fixed-point map is x_k -> re-thermal -> radiation sweep -> g_k
+// (the raw sweep), with residual f_k = g_k - x_k. From iteration 1 on (iteration 0
+// and the eq-indirect estimate are not changed):
+//     x_{k+1} = (x_k - dX gamma) + beta (f_k - dF gamma),  dX = dG - dF,
+// with beta the coupling relaxation and
+// gamma = argmin ||W (f_k - dF gamma)||^2 + lambda ||gamma||^2. The weight
+// W = 1/(4 eps sigma T^3) per facet and step, with T = max(T_surface, T_geo),
+// converts a flux residual to a temperature error [K], and the least squares, the
+// restart test and the stopping test all use it. lambda = tikhonov max diag(dF^T W^2 dF).
+// The new flux is clipped at 0. The history is dropped when the weighted residual
+// grows, and at the third restart Anderson is switched off for the rest of the loop.
+// Bands (two-band outputs only, the re-thermal reads the total): split by the
+// latest raw sweep's per-facet, per-step ratio, visible = x g_vis/(g_vis + g_ir)
+// (0.5 where the raw total < 1e-12) and IR = x - visible.
+// Stopping (m >= 1): once max |f| W < tol the update is one plain step
+// x = (1 - beta) x + beta g. The loop stops if that re-thermal changes no surface
+// temperature by more than tol, otherwise the history is dropped and Anderson resumes.
+// m = 0: residual and log are computed, but the update, the band mixing and the
+// stopping rule are those of the loop without Anderson, and so are the results.
+// Memory: three double buffers (raw sweep, f_prev, g_prev) of facets x span, and a
+// float32 history of 2 m x facets x span. For 5e5 facets, 1320 steps and m = 4 that
+// is about 38 GB.
 // =============================================================================
+/// State of the Anderson iteration for one coupling loop.
 struct AndersonState {
     bool   on = false;            // radiation.anderson_acceleration
     int    m = 0;                 // depth
@@ -7253,7 +7276,7 @@ struct AndersonState {
     int    hist = 0, head = 0, restarts = 0;
     bool   have_prev = false, disabled = false, final_plain = false;
     double res_prev = 0.0;
-    // last iteration's numbers (log + residual record)
+    // Residual statistics of the last iteration [K], for the log and the residual record
     double kres_max = 0.0, kres_p99 = 0.0, kres_rms = 0.0;
 
     void init(bool enable, int depth, double tikhonov, double relax, double emissivity, double Qb,
@@ -7273,18 +7296,30 @@ struct AndersonState {
     size_t idx(size_t f, int t) const { return f * nS + static_cast<size_t>(t - t_lo); }
 };
 
-// One Anderson update after a full sweep of iteration iter >= 1. x = indirect_flux_series (x_k on entry,
-// x_{k+1} on exit); st.G holds the raw sweep g_k; bands hold raw band values (m >= 1) or the already
-// legacy-mixed bands (m = 0). Returns false on an internal failure (never silently).
+/**
+ * @brief One Anderson update after the full sweep of iteration iter >= 1.
+ *
+ * @param st             Anderson state, st.G holds the raw sweep g_k [W m^-2]
+ * @param iter           Coupling iteration
+ * @param x              indirect_flux_series, x_k on entry and x_{k+1} on exit [W m^-2]
+ * @param surface_temps  Surface temperature per facet and step [K], for the weight W
+ * @param bvis           Visible band, raw values (m >= 1) or already mixed (m = 0) [W m^-2]
+ * @param bir            Infrared band, same convention [W m^-2]
+ * @param bands          Two-band outputs are present
+ * @param tol            Stopping tolerance [K]
+ * @param tag            Log label
+ * @return true. The update itself prints its mode and the residual statistics.
+ */
 static bool andersonUpdate(AndersonState& st, int iter, std::vector<std::vector<double>>& x,
                            const std::vector<std::vector<double>>& surface_temps,
                            std::vector<std::vector<double>>& bvis, std::vector<std::vector<double>>& bir,
                            bool bands, double tol, const char* tag) {
     const size_t nF = st.nF, nS = st.nS;
-    const double w_legacy = st.beta;   // iter >= 1: the legacy mixing weight
-    // 1. residual in the K-equivalent norm: per-face partials (deterministic for any thread count)
+    const double w_legacy = st.beta;   // relaxation weight of the plain step
+    // 1. Residual in kelvin. Per-facet partial sums make the result independent
+    //    of the thread count. The histogram has 0.01 dex bins, so p99 is within 2.3 %.
     std::vector<double> part2(nF, 0.0), partmax(nF, 0.0);
-    constexpr int kBins = 1200;        // log10(K residual) in [-9, 3), 0.01 dex: p99 to 2.3 %
+    constexpr int kBins = 1200;        // log10(residual [K]) in [-9, 3)
     std::vector<std::vector<uint32_t>> hist_t;
     #pragma omp parallel
     {
@@ -7325,7 +7360,7 @@ static bool andersonUpdate(AndersonState& st, int iter, std::vector<std::vector<
     st.kres_max = mx; st.kres_p99 = p99; st.kres_rms = std::sqrt(s2 / std::max<double>(1.0, static_cast<double>(Ntot)));
     const double res = std::sqrt(s2);
 
-    // 2. which update
+    // 2. Choice of update
     std::string mode;
     bool legacy = (st.m == 0) || st.disabled;
     if (!legacy && st.m >= 1 && mx < tol && !st.final_plain) {   // converged in the K norm: one plain step
@@ -7333,7 +7368,7 @@ static bool andersonUpdate(AndersonState& st, int iter, std::vector<std::vector<
         legacy = true;
         mode = "PLAIN (K-residual below tol: the confirming plain sweep)";
     }
-    if (!legacy && st.have_prev && res > st.res_prev) {         // growing residual: restart
+    if (!legacy && st.have_prev && res > st.res_prev) {         // residual grew: restart
         ++st.restarts;
         st.hist = 0; st.head = 0;
         if (st.restarts > 2) {
@@ -7344,7 +7379,7 @@ static bool andersonUpdate(AndersonState& st, int iter, std::vector<std::vector<
             mode = "restart #" + std::to_string(st.restarts) + " (residual grew)";
         }
     }
-    // 3. push the newest difference column (also when the update below is plain, so a later AA step has it)
+    // 3. Store the newest difference column, also before a plain update, for later Anderson steps
     if (st.m >= 1 && st.have_prev && !st.disabled) {
         const size_t N = nF * nS;
         const size_t slot = static_cast<size_t>(st.head);
@@ -7361,14 +7396,14 @@ static bool andersonUpdate(AndersonState& st, int iter, std::vector<std::vector<
         st.head = (st.head + 1) % st.m;
         st.hist = std::min(st.hist + 1, st.m);
     }
-    // 4. gamma (weighted, regularized normal equations), solved for the hist columns present
+    // 4. gamma from the weighted, regularized normal equations over the stored columns
     std::vector<double> gamma;
     if (!legacy && st.hist >= 1) {
         const int h = st.hist;
         std::vector<double> A(static_cast<size_t>(h * h), 0.0), bb(static_cast<size_t>(h), 0.0);
         std::vector<int> col(static_cast<size_t>(h));
         for (int c = 0; c < h; ++c) col[static_cast<size_t>(c)] = (st.head - h + c + st.m) % st.m;   // oldest .. newest
-        // per-face partials, reduced serially (deterministic)
+        // Per-facet partial sums, reduced serially so the result does not depend on threads
         std::vector<double> pA(nF * static_cast<size_t>(h * h), 0.0), pb(nF * static_cast<size_t>(h), 0.0);
         #pragma omp parallel for schedule(static)
         for (size_t f = 0; f < nF; ++f) {
@@ -7440,7 +7475,7 @@ static bool andersonUpdate(AndersonState& st, int iter, std::vector<std::vector<
     if (mode.empty()) mode = legacy ? (st.m == 0 ? "legacy mixing (depth 0)" : (st.hist == 0 ? "PLAIN (no history yet)" : "PLAIN"))
                                     : (gamma.empty() ? "PLAIN (no history yet)" : "ANDERSON m=" + std::to_string(st.hist));
     if (!legacy && gamma.empty()) legacy = true;
-    // 5. the update; save f_k, g_k for the next difference
+    // 5. The update. f_k and g_k are saved for the next difference.
     size_t n_clip = 0;
     #pragma omp parallel for schedule(static) reduction(+:n_clip)
     for (size_t f = 0; f < nF; ++f)
@@ -7452,7 +7487,7 @@ static bool andersonUpdate(AndersonState& st, int iter, std::vector<std::vector<
             const double fk = g - xv;
             double xn;
             if (legacy) {
-                xn = (1.0 - w_legacy) * xv + w_legacy * g;   // == the legacy in-sweep expression
+                xn = (1.0 - w_legacy) * xv + w_legacy * g;   // relaxed fixed-point step
             } else {
                 xn = xv + st.beta * fk;
                 for (int c = 0; c < st.m; ++c) {
@@ -7465,7 +7500,7 @@ static bool andersonUpdate(AndersonState& st, int iter, std::vector<std::vector<
             }
             st.f_prev[i] = fk;
             st.g_prev[i] = g;
-            if (bands && st.m >= 1) {   // raw bands -> split the new total by the raw ratio
+            if (bands && st.m >= 1) {   // split the new total by the raw band ratio
                 const double rv = bvis[f][static_cast<size_t>(t)], ri = bir[f][static_cast<size_t>(t)];
                 const double rs = rv + ri;
                 const double ratio = (rs > 1e-12) ? rv / rs : 0.5;
@@ -7490,15 +7525,20 @@ static bool andersonUpdate(AndersonState& st, int iter, std::vector<std::vector<
     return true;
 }
 
-// PTM_CN_SUBSTEP_DIV=<n> (diagnostic; lateral gate G11 and the dt-convergence checks; real n in [1/64, 1024]): the CPU SIMD main loop's
-// CN substep target is planet.day / (768 n) instead of planet.day / 768, in BOTH drivers (batch-outer and
-// time-outer). Default 1 (unset): byte-identical. Said once, loudly.
+/**
+ * @brief Divisor n of the Crank-Nicolson substep target, from PTM_CN_SUBSTEP_DIV (diagnostic).
+ *
+ * The CPU SIMD main loop then targets a substep of planet.day / (768 n) instead
+ * of planet.day / 768, in the batch-outer and time-outer drivers. n is a real
+ * number in [1/64, 1024], so steps coarser than day/768 are possible. Any other
+ * value is fatal. The setting is printed once.
+ *
+ * @return n, 1 when unset.
+ */
 static double cnSubstepDiv() {
     static const double d = [] {
         const char* e = std::getenv("PTM_CN_SUBSTEP_DIV");
         if (!e || !*e) return 1.0;
-        // PTM-846: a real number, so a step COARSER than day/768 can be measured (n < 1). Integer values
-        // parse to the same double as before.
         char* end = nullptr;
         const double n = std::strtod(e, &end);
         if (end == e || *end != '\0' || !(n >= 1.0 / 64.0) || !(n <= 1024.0)) {
@@ -7512,6 +7552,7 @@ static double cnSubstepDiv() {
     return d;
 }
 
+/// True if PTM_CN_SUBSTEP_DIV is set to a value other than 1.
 static bool cnSubstepDivRequested() {
     static const bool r = [] { const char* e = std::getenv("PTM_CN_SUBSTEP_DIV"); return e && *e && std::strtod(e, nullptr) != 1.0; }();
     return r;
