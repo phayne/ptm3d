@@ -140,10 +140,11 @@ public:
      * @param body_radius_km  Body radius used when config.use_latlon is set, in the
      *                        same units as config.position
      * @note LOOK_AT pointing builds right = forward x up, which gives an image
-     *       that is not mirrored. QUATERNION, ROTATION_MATRIX and SPICE_CK take
-     *       the axes from a proper rotation, for which right x up = forward. That
-     *       is the opposite handedness, so those images are mirrored relative to a
-     *       LOOK_AT view with the same boresight and up direction.
+     *       that is not mirrored. QUATERNION and SPICE_CK take the axes from a
+     *       proper rotation, for which right x up = forward, and so does
+     *       ROTATION_MATRIX for a matrix of determinant +1. That is the opposite
+     *       handedness, so those images are mirrored relative to a LOOK_AT view
+     *       with the same boresight and up direction.
      */
     void configure(const CameraConfig& config, double body_radius_km = 0.0);
 

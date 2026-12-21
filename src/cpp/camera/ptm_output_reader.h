@@ -26,6 +26,7 @@ public:
 
     /**
      * @brief Load mesh.ply and time_steps.txt and note which fields exist.
+     * @param output_dir  PTM3D output directory
      * @return False if the directory, the mesh or the time steps cannot be read.
      */
     bool loadFromDirectory(const std::string& output_dir);
@@ -38,17 +39,27 @@ public:
      *
      * ET is the ephemeris time [s past J2000]. Empty lines and lines starting
      * with # are skipped. The times must be in increasing order.
+     *
+     * @param time_file  Path of time_steps.txt
+     * @return False if the file cannot be opened or holds no time step.
      */
     bool loadTimeSteps(const std::string& time_file);
+
+    /// Time interpolation of the output fields
+    enum class Interpolation { NEAREST, LINEAR };
 
     /**
      * @brief Per-facet values of a field at ephemeris time et.
      *
      * LINEAR interpolates between the two output times around et, NEAREST takes
      * the closer one. Before the first or after the last output time the end
-     * frame is returned unchanged. An empty vector means the field is missing.
+     * frame is returned unchanged.
+     *
+     * @param et    Ephemeris time [s past J2000 TDB]
+     * @param mode  LINEAR or NEAREST
+     * @return Per-facet values, empty if the field is missing or cannot be read.
      */
-    enum class Interpolation { NEAREST, LINEAR };
+    ///@{
     std::vector<float> getTemperatureAtET(double et,
                                           Interpolation mode = Interpolation::LINEAR) const;
     std::vector<float> getIlluminationAtET(double et,
@@ -57,6 +68,7 @@ public:
                                           Interpolation mode = Interpolation::LINEAR) const;
     std::vector<float> getPrimaryReflectedAtET(double et,
                                                Interpolation mode = Interpolation::LINEAR) const;
+    ///@}
 
     /// Field values of output step step_index, through the cache
     std::vector<float> loadTimestepData(const std::string& field, int step_index) const;

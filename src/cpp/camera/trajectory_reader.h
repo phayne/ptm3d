@@ -43,8 +43,11 @@ public:
      * read: ET [s past J2000], position [km] and velocity [km s^-1], already
      * relative to the body center in the body-fixed frame. Lines in the standard
      * HORIZONS layouts (JDTDB, calendar date, or one quantity per line) are
-     * skipped, and a file with only such lines fails. target_body and
-     * target_frame are not used.
+     * skipped, and a file with only such lines fails.
+     *
+     * @param filename                   Path of the table
+     * @param target_body, target_frame  Not used
+     * @return False if the file cannot be opened or has no data lines.
      */
     bool loadHORIZONS(const std::string& filename,
                       const std::string& target_body = "MOON",
@@ -59,9 +62,15 @@ public:
      * and rotated into target_frame (IAU_<target_body> if empty). The position
      * is taken as relative to the target body center.
      *
-     * @param epoch_utc  Epoch of MET = 0. If empty, 00:00:00 UTC on January 1
-     *                   of the header year. The second number of the epoch line
-     *                   is read but not used.
+     * @param filename      Path of the PROP_MAN file
+     * @param target_body   Body whose IAU_ frame is used when target_frame is empty,
+     *                      e.g. "MOON"
+     * @param target_frame  Body-fixed frame. Empty selects IAU_<target_body>.
+     * @param epoch_utc     Epoch of MET = 0. If empty, 00:00:00 UTC on January 1
+     *                      of the header year. The second number of the epoch line
+     *                      is read but not used.
+     * @return False if the file cannot be opened, the epoch cannot be converted,
+     *         or no data point is read.
      * @note The velocity is the inertial velocity rotated into the body-fixed
      *       frame, without the omega x r term of a body-fixed velocity. M50,
      *       the mean equator and equinox of 1950, differs from J2000 by about
@@ -78,6 +87,8 @@ public:
      * From SPICE after loadSPK(), otherwise linear interpolation between the
      * tabulated points, which needs closely spaced samples. Outside the table
      * the end point is returned.
+     *
+     * @param et  Ephemeris time [s past J2000 TDB]
      */
     std::array<double, 3> getPosition(double et) const;
 
@@ -86,6 +97,8 @@ public:
      *
      * After loadSPK(), a central difference of SPICE positions over +-1 s.
      * Otherwise linear interpolation of the tabulated velocities.
+     *
+     * @param et  Ephemeris time [s past J2000 TDB]
      */
     std::array<double, 3> getVelocity(double et) const;
 

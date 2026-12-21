@@ -116,6 +116,7 @@ public:
 
     /**
      * @brief Load kernels, PTM3D output, the mesh scene, trajectory and albedo map.
+     * @param config  Simulation settings, copied into the object
      * @return False if SPICE, the PTM3D output, the Embree scene or the trajectory fails.
      *         A missing albedo map gives a warning and a uniform albedo.
      */
@@ -143,6 +144,13 @@ public:
      * LONGITUDE. Rows are written in pixel order, so FITS row 1 is the top image row.
      * A longitude-latitude WCS is added when the principal point and four
      * neighbors at the stencil distance all hit the surface.
+     *
+     * @param filename  Output path, overwritten if present
+     * @param pixels    Pixel values from renderFrame(), row-major
+     * @param nx, ny    Image width and height [pixels]
+     * @param utc_time  Frame time, written to the header
+     * @param et        Ephemeris time of the frame [s past J2000 TDB]
+     * @return False on a CFITSIO error.
      */
     bool writeFITS(const std::string& filename, const std::vector<PixelData>& pixels,
                    int nx, int ny, const std::string& utc_time, double et) const;
@@ -178,7 +186,8 @@ private:
     bool initializeSPICE();
     /// Set the primary body's name, radius and Bond albedo (none for a planet)
     void resolvePrimaryBody();
-    /// Bond albedo of a planet (NASA planetary fact sheet values), 0.12 for other bodies
+    /// Bond albedo of a planet from the NASA planetary fact sheets, 0.12 for other bodies.
+    /// Earth's 0.306 is an earlier value of its sheet, which now gives 0.294.
     static double lookupBondAlbedo(const std::string& body);
 
     /**

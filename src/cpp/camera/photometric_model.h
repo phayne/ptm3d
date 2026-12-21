@@ -57,6 +57,7 @@ public:
 
     /// Lommel-Seeliger law with default parameters
     PhotometricModel();
+    /// Model with the given reflectance law and parameters
     PhotometricModel(ReflectanceType type, const Params& params);
 
     /**
@@ -79,7 +80,9 @@ public:
      * Lambert and Minnaert. The angular shape of the law is unchanged. With
      * A_ref <= 0 no scaling is done.
      *
+     * @param cos_i, cos_e, alpha_rad, solar_flux  As for the overload above
      * @param face_albedo  Albedo of the facet, on the same scale as A_ref
+     * @return Radiance [W m^-2 sr^-1].
      */
     double reflectedRadiance(double cos_i, double cos_e, double alpha_rad,
                              double solar_flux, double face_albedo) const;
@@ -118,6 +121,8 @@ public:
     /**
      * @brief Thermal bolometric radiance, (eps sigma T^4 / pi) times the emission phase factor.
      *
+     * @param T_kelvin  Surface temperature [K]
+     * @param cos_e     Cosine of the emission angle
      * @return Radiance [W m^-2 sr^-1].
      * @note With the default LAMBERTIAN phase factor cos(e) this is not the
      *       radiance of a Lambertian emitter, which does not depend on e
