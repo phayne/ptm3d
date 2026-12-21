@@ -1,27 +1,24 @@
-// lateral_advisor.h -- when does lateral heat conduction matter for THIS mesh?
-//
-// A pre-run advisory, log only. It never enables, disables or alters anything: it compares the
-// mesh's facet sizes with the critical length below which lateral conduction is not negligible,
-// and says whether thermal.lateral_conduction is recommended.
-//
-// The criterion is the one in the Moon3D paper (Hayne et al., in revision, Section 2; after
-// Hayne et al. 2021, Methods): a feature of size D is conductively isolated from its neighbors
-// when its own local conductance to radiative and conductive loss,
-//     h = 4 eps sigma T^3 + Gamma sqrt(omega),   Gamma = sqrt(k rho c_p),
-// outweighs the lateral conductance across it, i.e. when D exceeds
-//     D* = 8 k / (pi h).
-// D* is small on warm surfaces, where radiation dominates h (about 0.9 mm on sunlit lunar
-// regolith), and grows as the surface cools (about 6.5 mm at 110 K, 2 cm at 70 K, 4 cm at 50 K).
-// The paper's numbers use the SURFACE-layer material (k_s, rho_s, the Hayne 2017 k(T) and c_p(T)),
-// which is what the engine's own D* (ptm::lateral::conductionLength, used by the lateral
-// edge-activation rule) evaluates; test_lateral_advisor pins this header's D* to that function.
-//
-// Facet size is the MEAN EDGE LENGTH, the same measure the engine's lateral activation rule uses
-// (lateral_adjacency.cpp, Adjacency::mean_edge), so "smaller than D*" here means what it means
-// there.
-//
-// Header-only and dependency-free apart from conductivity_model.h (itself header-only), so the
-// unit test cannot be satisfied by a stale library.
+/**
+ * @file lateral_advisor.h
+ * @brief Pre-run advice on whether lateral heat conduction matters for a mesh.
+ *
+ * The advice is printed to the log and changes no setting. A feature of size D
+ * is conductively isolated from its neighbors when its own conductance to
+ * radiative and conductive loss, h = 4 eps sigma T^3 + Gamma sqrt(omega) with
+ * Gamma = sqrt(k rho cp), outweighs the lateral conductance across it, that is
+ * when D exceeds D* = 8 k / (pi h) (Hayne et al., 2021, Methods, and Hayne et
+ * al., in press, Section 2). D* is small on
+ * warm surfaces, where radiation dominates h (0.9 mm on sunlit lunar regolith),
+ * and grows as the surface cools (6.5 mm at 110 K, 2 cm at 70 K, 4 cm at 50 K).
+ * D* is evaluated with the surface-layer material (ks, rhos, k(T) and cp(T)),
+ * as ptm::lateral::conductionLength does for edge activation. Facet size is the
+ * mean edge length, the measure the activation rule uses (Adjacency::mean_edge),
+ * so "smaller than D*" means the same in both places.
+ *
+ * @note criticalLength() must match ptm::lateral::conductionLength.
+ *       test_lateral_advisor checks this. The header depends only on
+ *       conductivity_model.h, so the test cannot pass against a stale library.
+ */
 #pragma once
 
 #include <algorithm>
@@ -36,40 +33,39 @@
 namespace ptm {
 namespace lateral {
 
-// Representative temperatures [K] at which the advisory evaluates D*.
-constexpr double kAdvisorColdT   = 50.0;   // cold trap (the CO2 regime); D* ~ 4 cm on lunar regolith
-constexpr double kAdvisorIceT    = 110.0;  // water-ice stability threshold; D* ~ 6.5 mm
-constexpr double kAdvisorSunlitT = 300.0;  // warm, sunlit surface; D* ~ 0.9 mm
+// Temperatures [K] at which the advice evaluates D* (values of D* on lunar regolith)
+constexpr double kAdvisorColdT   = 50.0;   // cold trap, the CO2 regime (D* about 4 cm)
+constexpr double kAdvisorIceT    = 110.0;  // water-ice stability threshold (D* about 6.5 mm)
+constexpr double kAdvisorSunlitT = 300.0;  // warm, sunlit surface (D* about 0.9 mm)
 
 // Recommend lateral conduction when facets smaller than D*(kAdvisorColdT) cover more than this
 // fraction of the surface area.
 constexpr double kAdvisorRecommendAreaFraction = 0.01;
 // Borderline: not recommended, but facets below D*(cold) cover more than kAdvisorBorderlineFloor
-// of the area, or facets below kAdvisorBorderlineFactor * D*(cold) cover more than
-// kAdvisorRecommendAreaFraction. The factor is the engine's default edge-activation multiple
-// (thermal.lateral_activation_c = 2): edges the selective-activation rule would couple.
+// of the area, or facets below kAdvisorBorderlineFactor D*(cold) cover more than
+// kAdvisorRecommendAreaFraction. The factor equals the default edge-activation multiple
+// thermal.lateral_activation_c = 2, so it marks the edges that rule would couple.
 constexpr double kAdvisorBorderlineFloor  = 0.001;
 constexpr double kAdvisorBorderlineFactor = 2.0;
-// "Not needed" still carries the rock caveat when the median facet is within this factor of
-// D*(cold): rock (k ~ 0.1-1 W/m/K) has D* of decimeters to meters.
+// A "not needed" verdict still carries the rock caveat when the median facet is within this
+// factor of D*(cold). Rock (k of 0.1-1 W m^-1 K^-1) has D* of decimeters to meters.
 constexpr double kAdvisorRockCaveatFactor = 100.0;
 
-// The surface node's material, exactly as the engine's batch solver sets it at z = 0
-// (thermal_model.cpp initializeBatchGrid: kc = k_s, rho = rho_s at zero depth;
-// updateMaterialPropertiesBatchSIMD: k = kc (1 + R350 T^3) or Martinez 2021,
-// c_p = cp0 + T (c1 + c2 T + ...)).
+/// Material of the surface node, as the batch solver sets it at z = 0 (kc = ks and
+/// rho = rhos in initializeBatchGrid, k and cp in updateMaterialPropertiesBatchSIMD).
 struct SurfaceMaterial {
-    double ks = 0.0;                    // surface contact conductivity k_s [W/m/K]
-    double rhos = 0.0;                  // surface density rho_s [kg/m^3]
-    double cp0 = 0.0;                   // c_p constant term [J/kg/K]
-    std::vector<double> cpCoeff;        // c_p = cp0 + sum_j cpCoeff[j] T^(j+1)
+    double ks = 0.0;                    // surface contact conductivity [W m^-1 K^-1]
+    double rhos = 0.0;                  // surface density [kg m^-3]
+    double cp0 = 0.0;                   // constant term of cp [J kg^-1 K^-1]
+    std::vector<double> cpCoeff;        // cp = cp0 + sum_j cpCoeff[j] T^(j+1)
     double emissivity = 0.0;
-    double R350 = 0.0;                  // chi / 350^3
+    double R350 = 0.0;                  // chi/350^3 [K^-3]
     thermal::ConductivityModel model = thermal::ConductivityModel::Hayne2017;
-    double day_s = 0.0;                 // solar day [s]; omega = 2 pi / day_s
-    double chi = 0.0;                   // for the log only (R350 is what the law uses)
+    double day_s = 0.0;                 // solar day [s], omega = 2 pi / day_s
+    double chi = 0.0;                   // for the log only. The law uses R350
 };
 
+/// Surface heat capacity cp(T) [J kg^-1 K^-1], by Horner's rule.
 inline double surfaceHeatCapacity(const SurfaceMaterial& m, double T) {
     if (m.cpCoeff.empty()) return m.cp0;
     double r = m.cpCoeff.back();
@@ -77,34 +73,35 @@ inline double surfaceHeatCapacity(const SurfaceMaterial& m, double T) {
     return m.cp0 + T * r;
 }
 
+/// Surface conductivity k(T) [W m^-1 K^-1] under the configured law.
 inline double surfaceConductivity(const SurfaceMaterial& m, double T) {
     return thermal::conductivityK(m.model, T, m.ks, m.rhos, m.R350);
 }
 
-// h = 4 eps sigma T^3 + Gamma sqrt(omega) [W/m^2/K].
+/// Local conductance h = 4 eps sigma T^3 + Gamma sqrt(omega) [W m^-2 K^-1] at T [K].
 inline double surfaceConductance(const SurfaceMaterial& m, double T) {
-    const double sigma = 5.670374419e-8;   // the literal ptm::lateral::conductionLength uses
+    const double sigma = 5.670374419e-8;   // same literal as ptm::lateral::conductionLength
     const double omega = 2.0 * M_PI / m.day_s;
     const double k = surfaceConductivity(m, T);
     return 4.0 * m.emissivity * sigma * T * T * T +
            std::sqrt(k * m.rhos * surfaceHeatCapacity(m, T)) * std::sqrt(omega);
 }
 
-// D*(T) = 8 k / (pi h) [m]. Same expression tree as ptm::lateral::conductionLength.
+/// Critical length D*(T) = 8 k / (pi h) [m]. Same expression as ptm::lateral::conductionLength.
 inline double criticalLength(const SurfaceMaterial& m, double T) {
     const double k = surfaceConductivity(m, T);
     return 8.0 * k / (M_PI * surfaceConductance(m, T));
 }
 
-// Per-face facet size (mean edge length) and area, both in meters.
+/// Facet size (mean edge length) [m] and area [m^2] of each valid face.
 struct FacetSizes {
     std::vector<double> size_m;
     std::vector<double> area_m2;
 };
 
-// V: indexable vertices with [0..2]; F: indexable faces with integer [0..2].
-// to_m: meters per mesh length unit (1 for a mesh in meters, 1000 for kilometers).
-// Degenerate or out-of-range faces are skipped (counted by the caller as size_m.size() < n).
+/// Facet sizes and areas of a mesh. vertices and faces are indexable by [0..2]. to_m is
+/// meters per mesh length unit (1 for meters, 1000 for kilometers). Degenerate faces and
+/// faces with an out-of-range index are skipped, so size_m.size() can be below faces.size().
 template <class VertexVec, class FaceVec>
 FacetSizes measureFacetSizes(const VertexVec& vertices, const FaceVec& faces, double to_m) {
     FacetSizes out;
@@ -133,8 +130,10 @@ FacetSizes measureFacetSizes(const VertexVec& vertices, const FaceVec& faces, do
     return out;
 }
 
+/// Outcome of the lateral-conduction advice.
 enum class AdvisorVerdict { Recommended, Borderline, NotNeeded, Unmeasured };
 
+/// Verdict as printed in the log.
 inline const char* verdictName(AdvisorVerdict v) {
     switch (v) {
         case AdvisorVerdict::Recommended: return "RECOMMENDED";
@@ -144,17 +143,18 @@ inline const char* verdictName(AdvisorVerdict v) {
     }
 }
 
+/// D* at the three temperatures, the area fractions below each, and facet-size statistics.
 struct AdvisorReport {
     AdvisorVerdict verdict = AdvisorVerdict::Unmeasured;
     double dstar_cold = 0.0, dstar_ice = 0.0, dstar_sunlit = 0.0;   // [m]
     double frac_cold = 0.0, frac_ice = 0.0, frac_sunlit = 0.0;      // area fraction with size < D*(T)
-    double frac_cold_x2 = 0.0;                                      // ... < kAdvisorBorderlineFactor D*(cold)
+    double frac_cold_x2 = 0.0;                                      // area fraction with size < kAdvisorBorderlineFactor D*(cold)
     double size_median = 0.0, size_p05 = 0.0, size_p95 = 0.0;       // [m], by face count
-    size_t n_faces = 0;                                             // faces measured
+    size_t n_faces = 0;                                             // faces with a valid size
 };
 
 namespace detail {
-// Nearest-rank percentile of an unsorted copy (q in [0, 1]).
+// Element of rank floor(q (n - 1)) of an unsorted copy, q in [0, 1]. No interpolation.
 inline double percentile(std::vector<double> v, double q) {
     if (v.empty()) return 0.0;
     const size_t k = static_cast<size_t>(q * static_cast<double>(v.size() - 1));
@@ -163,6 +163,8 @@ inline double percentile(std::vector<double> v, double q) {
 }
 }  // namespace detail
 
+/// Evaluate D* and the area fractions for facet sizes fs and surface material m, and set
+/// the verdict. The verdict is Unmeasured if no face has a valid size or D* is not finite.
 inline AdvisorReport evaluateLateralAdvice(const FacetSizes& fs, const SurfaceMaterial& m) {
     AdvisorReport r;
     r.dstar_cold   = criticalLength(m, kAdvisorColdT);
@@ -197,7 +199,7 @@ inline AdvisorReport evaluateLateralAdvice(const FacetSizes& fs, const SurfaceMa
     return r;
 }
 
-// What the formatter needs to know about the run besides the mesh.
+/// Run settings the log text needs besides the mesh.
 struct AdvisorContext {
     bool lateral_on = false;
     std::string unit_label = "meters";        // how the mesh lengths were read
@@ -205,6 +207,7 @@ struct AdvisorContext {
     std::string material_label;               // e.g. "Moon surface layer"
 };
 
+/// Length m [m] in mm, cm, m or km, to three significant figures.
 inline std::string formatLength(double m) {
     char b[64];
     const double a = std::fabs(m);
@@ -216,7 +219,7 @@ inline std::string formatLength(double m) {
     return b;
 }
 
-// A size ratio without exponent notation: 2 significant figures below 10, else 3.
+/// Size ratio without exponent notation: two significant figures below 10, else three.
 inline std::string formatRatio(double x) {
     char b[48];
     if (!(x > 0.0) || !std::isfinite(x)) std::snprintf(b, sizeof b, "%g", x);
@@ -228,6 +231,7 @@ inline std::string formatRatio(double x) {
     return b;
 }
 
+/// Fraction f as a percentage, with "<0.1%" for small nonzero values.
 inline std::string formatPercent(double f) {
     char b[32];
     const double p = 100.0 * f;
@@ -238,7 +242,7 @@ inline std::string formatPercent(double f) {
     return b;
 }
 
-// The advisory as log lines, each already prefixed with "[lateral-advisor] ".
+/// The advice as log lines, each prefixed with "[lateral-advisor] ".
 inline std::vector<std::string> formatLateralAdvice(const AdvisorReport& r, const SurfaceMaterial& m,
                                                     const AdvisorContext& ctx) {
     const std::string P = "[lateral-advisor] ";
@@ -252,7 +256,7 @@ inline std::vector<std::string> formatLateralAdvice(const AdvisorReport& r, cons
         return L;
     }
 
-    // ---- headline -----------------------------------------------------------------------------
+    // Verdict
     if (r.verdict == AdvisorVerdict::Recommended) {
         if (ctx.lateral_on)
             std::snprintf(b, sizeof b, "thermal.lateral_conduction is ON, and appropriate for this mesh: "
@@ -289,7 +293,7 @@ inline std::vector<std::string> formatLateralAdvice(const AdvisorReport& r, cons
     }
     L.push_back(P + b);
 
-    // ---- criterion and inputs -----------------------------------------------------------------
+    // Criterion and inputs
     char klaw[96];
     if (m.model == thermal::ConductivityModel::Martinez2021)
         std::snprintf(klaw, sizeof klaw, "k(T) Martinez & Siegler 2021");
@@ -315,7 +319,7 @@ inline std::vector<std::string> formatLateralAdvice(const AdvisorReport& r, cons
                   kAdvisorIceT, formatPercent(r.frac_cold).c_str(), kAdvisorColdT);
     L.push_back(P + b);
 
-    // ---- what to expect, and what it costs ------------------------------------------------------
+    // Expected effect and cost
     if (r.verdict != AdvisorVerdict::NotNeeded) {
         L.push_back(P + "  " +
                     "For reference (Moon3D crater, facets ~2 mm; Hayne et al., in revision): at 110 K, cold traps "

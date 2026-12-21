@@ -1,26 +1,23 @@
-// thermal_property_map.h
-//
-// Per-face thermophysical-property map loader.
-//
-// Supports two input modes:
-//   * H_PARAMETER     — values are e-folding depths H (m) of the regolith
-//                       density/conductivity profile (Hayne et al. 2017 Diviner fits).
-//   * THERMAL_INERTIA — values are TI(273K) in J m^-2 K^-1 s^-1/2; the loader
-//                       inverts to an effective H per face via bisection so that
-//                       the rest of the thermal model (which is parameterized by H)
-//                       can consume the result directly.
-//
-// File layout (binary, little-endian, host-order; matches the offline tool
-//   `lunar_property_map_generator`):
-//   * <path>           — float32, n_faces values, in mesh-face-index order
-//   * <path>.mask      — uint8,  n_faces values (1 = sampled from raster, 0 = default)
-//                        (optional; if absent, all faces are flagged valid)
-//
-// Bundled-default discovery:
-//   loadDefault(body, ico_level, root, mode) probes
-//     <root>/<body>/{hpar|ti273k}_<body>_ico<level>.bin
-//   The companion mask file is loaded if present.
-
+/**
+ * @file thermal_property_map.h
+ * @brief Per-face maps of the regolith H parameter, read from H or thermal inertia files.
+ *
+ * H is the e-folding depth of the density and conductivity profiles (Hayne et al.,
+ * 2017). A map in H_PARAMETER mode holds H [m] per face. A map in THERMAL_INERTIA mode
+ * holds the thermal inertia at 273 K [J m^-2 K^-1 s^-1/2] per face, and the loader
+ * inverts each value to the H that gives it (depthWeightedTI), since the thermal model
+ * is parameterized by H.
+ *
+ * Files, as written by lunar_property_map_generator: <path> holds n_faces float32
+ * values in host byte order (little-endian on supported hosts), in mesh face order.
+ * An optional mask, <path>.mask or mask_<body>_ico<N>.bin beside it, holds n_faces
+ * uint8 values: 1 for a face sampled from the raster, 0 for the body default. Without
+ * a mask every face is marked as sampled. loadDefault() looks for
+ * <root>/<body>/{hpar|ti273k}_<body>_ico<level>.bin.
+ *
+ * @note The body defaults (the TI inversion and the fallback H) are the Moon's for
+ *       every body.
+ */
 #ifndef PTM_THERMAL_PROPERTY_MAP_H
 #define PTM_THERMAL_PROPERTY_MAP_H
 
@@ -34,46 +31,52 @@
 
 namespace thermal {
 
+/// Per-face H [m] for a mesh, with a mask of faces that fell back to the body default.
 class ThermalPropertyMap {
 public:
+    /// Quantity stored in the input file: H [m] or thermal inertia at 273 K.
     enum class Mode { H_PARAMETER, THERMAL_INERTIA };
 
-    // Auto-discover the bundled icosphere map for (body, ico_level, mode).
-    // Returns std::nullopt if the file does not exist or fails to load.
+    /// Load the bundled icosphere map for body, ico_level and mode from maps_root, or
+    /// from maps_root/<body>. The face count is 20 * 4^ico_level. Returns std::nullopt
+    /// if the file does not exist or fails to load.
     static std::optional<ThermalPropertyMap> loadDefault(
         const std::string& body,
         int ico_level,
         const std::string& maps_root,
         Mode mode);
 
-    // Load a user-supplied custom file. expected_n_faces must equal the mesh
-    // face count or loading fails.
+    /// Load a map file. Its size must be expected_n_faces float32 values, or loading
+    /// fails. H values that are not finite, not positive or above 5 m are replaced by
+    /// the body default and masked.
     static std::optional<ThermalPropertyMap> loadCustom(
         const std::string& path,
         std::size_t expected_n_faces,
         Mode mode);
 
-    // After construction, the H values (always — TI inputs are inverted to H).
+    /// H per face [m]. Thermal inertia input has been inverted to H.
     const std::vector<double>& H_values() const { return H_; }
 
-    // Per-face validity (1 = sampled from raster; 0 = body-default fallback).
+    /// 1 for a face sampled from the raster, 0 for the body-default fallback.
     const std::vector<std::uint8_t>& valid_mask() const { return mask_; }
 
-    // Fraction of faces using the body-default fallback, in [0, 1].
+    /// Fraction of faces using the body-default fallback, in [0, 1].
     double fraction_default() const;
 
-    // Always H_PARAMETER after construction (TI inputs are converted in-place).
+    /// Always H_PARAMETER: the stored values are H whatever the input.
     Mode mode() const { return Mode::H_PARAMETER; }
 
+    /// Quantity in the input file.
     Mode source_mode() const { return source_mode_; }
 
+    /// Path of the input file.
     const std::string& source_path() const { return source_path_; }
 
 private:
     ThermalPropertyMap() = default;
 
-    // Loaders read the on-disk float32 array into raw_, optionally a sidecar
-    // mask file into mask_, and finalize H_ depending on Mode.
+    // Read exactly expected_n values from a raw binary file. False on a missing
+    // file or a size mismatch.
     bool readBinaryFloat32(const std::string& path,
                            std::size_t expected_n,
                            std::vector<float>& out);
@@ -81,9 +84,9 @@ private:
                          std::size_t expected_n,
                          std::vector<std::uint8_t>& out);
 
-    // For TI mode: invert each TI to an effective H using the same forward
-    // integral as `lunar_property_map_generator::depthWeightedTI`.
-    // Body defaults supply ks/kd/rho_s/rho_d/cp(273)/day.
+    // Replace each thermal inertia in H_ by the H in [1e-3, 1] m that gives it under
+    // depthWeightedTI(), the same forward model as lunar_property_map_generator.
+    // body supplies ks, kd, rhos, rhod, cp(273 K) and day.
     void invertTIToH(const ThermophysicalProperties& body);
 
     std::vector<double>          H_;
@@ -91,12 +94,20 @@ private:
     Mode                          source_mode_ = Mode::H_PARAMETER;
     std::string                   source_path_;
 
-    // Body defaults used during inversion + polar fallback (set on load).
+    // Body defaults for the inversion and the fallback H, set on load
     ThermophysicalProperties      body_defaults_;
     bool                          body_defaults_set_ = false;
 };
 
-// Helper exposed for unit-tests / Phase-4 round-trip checks.
+/**
+ * @brief Thermal inertia at 273 K [J m^-2 K^-1 s^-1/2] of a column with e-folding depth H_face [m].
+ *
+ * <I> = (1/zs) Int_0^{10 zs} sqrt(kc(z) rho(z) cp(273 K)) exp(-z/zs) dz, by Simpson's
+ * rule on 200 panels, with kc(z) and rho(z) the profiles of Hayne et al. (2017, Eqs. A2
+ * and A5) and zs the diurnal skin depth of the exp(-z/zs)-weighted mean properties.
+ * The radiative term of k is not included. Used to invert thermal inertia maps and in
+ * round-trip tests.
+ */
 double depthWeightedTI(const ThermophysicalProperties& body, double H_face);
 
 }  // namespace thermal
