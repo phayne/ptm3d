@@ -1,8 +1,9 @@
 /**
  * @file illumination_model.cpp
- * @brief Solar and primary-body illumination of a triangle mesh: SPICE
- *        ephemeris, the Embree shadow scene, the finite solar disk, and the
- *        reflected light and thermal emission of a primary body.
+ * @brief Solar and primary-body illumination of a triangle mesh.
+ *
+ * SPICE ephemeris, the Embree shadow scene, the finite solar disk, and the reflected
+ * light and thermal emission of a primary body.
  */
 #include "illumination_model.h"
 #include "solar_disk_chord.h"
@@ -111,6 +112,7 @@ inline double kmToNativeScale(const std::array<double,3>& face_center) {
  * partly eclipsed or partly blocked disk is sampled the same way on each.
  *
  * @param num_samples  Base sample count N (values below 1 count as 1)
+ * @return Sample count, at least 64.
  */
 inline uint32_t heavySolarSamples(int num_samples) {
     const uint32_t baseN = static_cast<uint32_t>(std::max(1, num_samples));
@@ -118,9 +120,9 @@ inline uint32_t heavySolarSamples(int num_samples) {
 }
 
 /**
- * @brief Warn, once per (body, context), that a primary body is not one of
- *        Earth, Jupiter, Saturn or Mars.
+ * @brief Warn once per (body, context) about an unknown primary body.
  *
+ * The known primaries are Earth, Jupiter, Saturn and Mars.
  * For an unknown primary the IR paths contribute zero flux and the Lambert
  * reflected-light paths take a Bond albedo of 0.3.
  *
@@ -193,6 +195,7 @@ inline void warnPrimaryProbeUnderflowOnce() {
  * @param primary_radius_n  Primary radius R_p, mesh units
  * @param sun_dist_n        Distance to the Sun center, mesh units
  * @param disk_ang          Angular radius of the solar disk [rad]
+ * @return true if the primary overlaps the solar disk, or if the point is inside the primary.
  */
 inline bool primaryDiskOverlap(const std::array<double,3>& ray_origin,
                                const std::array<double,3>& sun_dir,
@@ -270,6 +273,7 @@ inline uint32_t mix32(uint32_t x) {
  * @param c        Face center, mesh units
  * @param n        Face normal
  * @param sun_pos  Sun position [km]
+ * @return 32-bit seed.
  */
 inline uint32_t hashFaceSeed(const std::array<double,3>& c, const std::array<double,3>& n,
                              const std::array<double,3>& sun_pos) {
@@ -408,6 +412,8 @@ void IlluminationModel::cleanupEmbree() {
 
 /**
  * @brief Smallest distance of a face centroid from the origin, over a triangle set.
+ * @param V  Vertices, body-centered, mesh units
+ * @param F  Vertex indices of each triangle
  * @return The radius in mesh units, or numeric_limits<double>::max() for an
  *         empty set. Used for the occluding-sphere radius R_occ.
  */
@@ -430,6 +436,7 @@ static double minFaceCentroidRadius(const std::vector<std::array<double, 3>>& V,
 
 /**
  * @brief Boundary edges of a triangle set.
+ * @param F  Vertex indices of each triangle
  * @return The edges used by exactly one triangle, as (a, b) in the winding of
  *         that triangle, in face order. The order does not depend on hash-map
  *         iteration.
@@ -1745,6 +1752,8 @@ struct RiseEpsQueryContext {
  * face's plane, dz = t_hit (dir . n_src), is below h_eps. These are the hits
  * riseEpsMarch() skips. During the filter call Embree holds the hit distance
  * in ray.tfar.
+ *
+ * @param args  Embree filter arguments. args->context is a RiseEpsQueryContext. Rejected hits get valid = 0.
  */
 void riseEpsOcclusionFilter(const RTCFilterFunctionNArguments* args) {
     const auto* q = reinterpret_cast<const RiseEpsQueryContext*>(args->context);
@@ -2126,8 +2135,9 @@ std::vector<std::array<int, 3>> IlluminationModel::buildInteriorHoleFill(
         for (const auto& av : adj) if (av.second.size() != 2) { closed = false; break; }
         if (!closed) { ++n_skip_open; continue; }
 
-        // Walk the loop in order, then fan-triangulate from its first vertex. Fill triangles cast
-        // shadows only, so their winding does not matter.
+        // Walk the loop in order, then fan-triangulate from its first vertex. Fill triangles are not
+        // illuminated, and neither Embree (built without backface culling, its default) nor the GPU
+        // triangle test depends on winding, so the fan's winding does not matter.
         std::vector<int> loop; loop.reserve(adj.size());
         int start = adj.begin()->first, prev = -1, cur = start;
         while (true) {
@@ -2420,8 +2430,9 @@ bool IlluminationModel::calculateIllumination(
         }
     }
 
-    // Face normals follow the vertex winding and are not turned outward, unlike
-    // calculateIlluminationOptimized()
+    // Face normals follow the vertex winding and are not turned outward. The batch
+    // paths (calculateIlluminationFromMesh() and calculateIlluminationOptimized())
+    // turn them outward, so the two differ on an inward-wound mesh.
     std::vector<std::array<double, 3>> face_normals(mesh_faces.size());
     std::vector<std::array<double, 3>> face_centers(mesh_faces.size());
 
@@ -2448,6 +2459,8 @@ bool IlluminationModel::calculateIllumination(
 
         // Direct solar flux [W m^-2] through the finite solar disk, with eclipses by
         // the primary. Primary reflected light and IR are not computed on this path.
+        // Only illumination_values_ is written. The direct-solar, primary-reflected
+        // and primary-IR series are not.
         #pragma omp parallel for schedule(dynamic)
         for (size_t f = 0; f < mesh_faces.size(); ++f) {
             double illumination = calculateSolarIlluminationWithFiniteDisk(
@@ -2736,7 +2749,7 @@ if (!runDirectSolarGPU(face_centers, face_normals, sun_pos, primary_pos,
             std::fill(timestep_direct_solar.begin(), timestep_direct_solar.end(), 0.0);
         }
 
-        // Sunlight reflected by the primary body, when enabled and the primary is a planet
+        // Sunlight reflected by the primary body, when enabled and the primary is not the Sun
         if (include_primary_reflection_ && !primary_is_sun_) {
             debugPrint("Debug: Calculating Primary reflection for time step " + std::to_string(t+1));
             try {
