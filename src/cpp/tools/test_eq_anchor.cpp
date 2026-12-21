@@ -63,9 +63,11 @@ const double kMoonDay = 29.530588 * 86400.0;   // synodic month [s]
 const double kMoonCp[4] = {2.7431, 2.3616e-3, -1.2340e-5, 8.9093e-9};
 const double kMoonCp0   = -3.6125;
 
-/// Moon-like column of n nodes to z_max [m], geometric spacing from a 3.3 mm
-/// first layer, with kc(z) = kd + (ks - kd) exp(-z/H) and the same form for rho
-/// (Hayne et al., 2017, Eqs. A2 and A5).
+/// Moon-like column of n nodes to z_max [m]. The spacing grows by the factor
+/// (z_max/3.3 mm)^(1/(n-2)) per layer and is then rescaled so that the deepest
+/// node lies at z_max, which makes the first layer about 0.37 mm for the defaults.
+/// kc(z) = kd + (ks - kd) exp(-z/H), and the same form for rho (Hayne et al.,
+/// 2017, Eqs. A2 and A5).
 struct Column {
     std::vector<double> z, kc, rho;
     explicit Column(int n = 50, double z_max = 1.0, double H = 0.06,
@@ -120,7 +122,7 @@ Case moonCase(const Column& c, const std::vector<double>& F, double Qb = 0.018) 
     return k;
 }
 
-/// n samples of peak max(0, cos(2 pi i/n) - bias) [W m^-2]
+/// n samples of peak times max(0, cos(2 pi i/n) - bias) [W m^-2]
 std::vector<double> cosineForcing(int n, double peak, double bias = 0.0) {
     std::vector<double> F(n);
     for (int i = 0; i < n; ++i) {
@@ -485,6 +487,8 @@ struct Bank {
  * eps, sigma, Qb, R350, cp0. float64 cp[n_cp], z[n_nodes], kc[n_nodes],
  * rho[n_nodes], F[n_samples n_faces].
  *
+ * @param path  File path
+ * @param b     Field read from the file (output)
  * @return False if the file cannot be opened or is short.
  */
 bool readBank(const std::string& path, Bank& b) {

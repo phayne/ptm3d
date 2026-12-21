@@ -16,8 +16,8 @@
  * One state is a snapshot, not a cycle mean, and a forced facet scored from it
  * is Indeterminate. Several states (--state repeated) give their mean flux,
  * with half the range across them as the bound on its periodic part.
- * Statistics that cover at least one reference period give a second bound from
- * the surface temperature swing. Without a per-step surface series the
+ * Statistics that cover at least one reference period give a second estimate
+ * from the surface temperature swing. Without a per-step surface series the
  * harmonic mean of 4 eps sigma T^3 is unknown, so the error is bracketed with h
  * between its values at T_min and T_max.
  *
@@ -27,8 +27,9 @@
  * rhos, rhod, cp0, Qb, chi, albedo and emissivity are listed and ignored,
  * because the engine does not read them either. Configurations with per-facet
  * property maps, a generic_body block, constant_thermal_inertia > 0 or a
- * conductivity model other than hayne2017 stop the tool. Qb is read from each
- * state's bottom boundary condition (eqQbFromState()) unless --Qb is given.
+ * conductivity model other than hayne2017 stop the tool. Qb is read from the
+ * bottom boundary condition of the last state (eqQbFromState()) unless --Qb is
+ * given.
  * thermal.geothermal_heat_flow is printed and not used. Values read from
  * --config replace those given on the command line.
  *
@@ -55,9 +56,9 @@
  * Indeterminate, 1 if the tool stopped on an input error.
  *
  * @note The default --b 32 is not the engine default (thermal.thermal_b: 15).
- *       Pass the run's grid with --m, --n and --b or with --config. The state
- *       file does not record its depth grid, so the layer count is the only
- *       check that the rebuilt column matches.
+ *       Pass the run's grid with --m, --n and --b or with --config. The tool
+ *       compares only the layer count of each state with the rebuilt column.
+ *       It does not read the depth grid that version 2 and 3 state files record.
  */
 #include "../thermal/eq_certificate.h"
 #include "../thermal/thermal_model.h"
@@ -605,7 +606,7 @@ int main(int argc, char** argv) {
             dark = have_solar ? !(solar_max[f] > 0.0f)
                               : (swing == 0.0);
 
-            // Bounds on the periodic part of the flux at the cut
+            // Size of the periodic part of the flux at the cut
             if (n_states > 1) {
                 // Half the range across the given states. It bounds only the
                 // periodic part the states resolve.
@@ -623,9 +624,13 @@ int main(int argc, char** argv) {
             } else if (swing > 0.0 && window_covers_P_ref) {
                 // A surface wave of amplitude swing/2 at period P_ref carries a
                 // flux amplitude Gamma sqrt(omega_ref) swing/2, with Gamma the
-                // thermal inertia of the surface node, attenuated to the cut by
-                // exp(-z_c/delta_ref). The whole swing is charged to P_ref, so
-                // the bound is conservative.
+                // thermal inertia of the surface node, attenuated here to the cut
+                // by exp(-z_c/delta_ref). This is an estimate, not a bound. Charging
+                // the whole swing to P_ref overstates it when the swing is mostly
+                // diurnal and P_ref is the year. The attenuation uses the surface
+                // skin depth, and the denser, more conductive layers below damp the
+                // wave less, so on a layered column the flux at the cut can be
+                // several times larger per kelvin of amplitude at P_ref.
                 const double Gamma = std::sqrt(kk[0] * rr[0] * cc[0]);
                 const thermal::EqCut cut = thermal::eqChooseCut(z.data(), n_layers, delta_ref);
                 if (cut.j >= 0) {

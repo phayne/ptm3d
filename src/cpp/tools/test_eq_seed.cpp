@@ -18,7 +18,7 @@
  *     5  No upper bound: 2557 W m^-2 seeds above 400 K, and 6000 W m^-2 above
  *        500 K and within 1e-6 K of the closed form.
  *     6  The same inputs in separate storage give the same bits.
- *     7  The Martinez (2021) law gives a finite, non-decreasing column whose
+ *     7  The Martinez and Siegler (2021) law gives a finite, non-decreasing column whose
  *        T_deep differs from the Hayne one by more than 1e-6 K.
  *     8  analyticSeedCycles() is 0 in physical mode and 24 in legacy mode for
  *        the Moon (nyearseq = 2), an explicit count is used as given, and an
@@ -49,8 +49,10 @@ void check(bool ok, const std::string& what, const std::string& detail = "") {
     if (!ok) ++g_fail;
 }
 
-/// Moon-like column, geometric spacing from a 1 mm first layer, kc and rho
-/// graded as kd + (ks - kd) exp(-z/H) (Hayne et al., 2017, Eqs. A2 and A5).
+/// Moon-like column. The spacing grows by the factor (z_max/1 mm)^(1/(n-2)) per
+/// layer and is then rescaled so that the deepest node lies at z_max, which makes
+/// the first layer about 0.17 mm for the defaults. kc and rho are graded as
+/// kd + (ks - kd) exp(-z/H) (Hayne et al., 2017, Eqs. A2 and A5).
 struct Column {
     std::vector<double> z, kc, rho;
     double ks = 7.4e-4, kd = 3.4e-3, rhos = 1100.0, rhod = 1800.0, H = 0.06;

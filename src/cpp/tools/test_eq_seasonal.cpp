@@ -76,8 +76,10 @@ Run run(const std::vector<double>& z, const std::vector<double>& kc, const std::
     return r;
 }
 
-/// Moon-like column of n nodes to zmax [m], geometric spacing from a 1 mm first
-/// layer, kc and rho graded with H = 0.06 m (Hayne et al., 2017, Eqs. A2 and A5).
+/// Moon-like column of n nodes to zmax [m]. The spacing grows by the factor
+/// (zmax/1 mm)^(1/(n-2)) per layer and is then rescaled so that the deepest node
+/// lies at zmax, which makes the first layer about 0.15 mm for the defaults. kc and
+/// rho are graded with H = 0.06 m (Hayne et al., 2017, Eqs. A2 and A5).
 void moonColumn(std::vector<double>& z, std::vector<double>& kc, std::vector<double>& rho, int n = 40, double zmax = 0.4706) {
     z.resize(n); kc.resize(n); rho.resize(n);
     const double rr = std::pow(zmax / 1e-3, 1.0 / (n - 2));
