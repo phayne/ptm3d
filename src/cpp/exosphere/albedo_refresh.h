@@ -1,21 +1,22 @@
-/*
- * Albedo -> temperature refresh bookkeeping for --albedo-coupling.
+/**
+ * @file albedo_refresh.h
+ * @brief Bookkeeping for rescaling surface temperatures when the albedo changes (--albedo-coupling).
  *
- * The exosphere does not re-solve the thermal model when the surface albedo
- * changes. It rescales the thermal-run temperatures by the radiative-equilibrium
- * factor T_new = T_ref * ((1 - A_new) / (1 - A_ref))^(1/4). For that to be
- * right, A_ref must be the albedo the CURRENT temperature array corresponds to:
- * the thermal run's own per-face albedo until the first refresh, and the albedo
- * of the last refresh after that.
+ * The exosphere does not re-solve the thermal model when the surface albedo changes.
+ * With --albedo-response rescale it multiplies the thermal-run temperatures by the
+ * radiative-equilibrium factor T_new = T_ref ((1 - A_new)/(1 - A_ref))^(1/4), which holds
+ * for a surface in instantaneous radiative equilibrium with sunlight. The default,
+ * --albedo-response diurnal, supplies its own law through updateWith(). In both cases
+ * A_ref must be the albedo the current temperature array corresponds to: the thermal
+ * run's own per-facet albedo until the first refresh, and the albedo of the last refresh
+ * after that.
  *
- * AlbedoRefreshTracker keeps that per-face baseline. The refresh fires when
- * max_f |A_current(f) - A_ref(f)| exceeds the threshold, so slow drift
- * accumulates until it fires instead of being measured pass-to-pass (where a
- * drift below the threshold per pass never fires). When it fires, EVERY face
- * with a nonzero deviation is rescaled relative to its own baseline and the
- * baseline moves to the current albedo, so no sub-threshold drift is lost.
- *
- * Header-only so the unit test exercises the exact code the engine runs.
+ * AlbedoRefreshTracker keeps that per-facet baseline. A refresh fires when
+ * max_f |A_current(f) - A_ref(f)| exceeds the threshold. The deviation is taken against
+ * the baseline, not the previous pass, so slow drift accumulates until it fires. When it
+ * fires, every facet with a nonzero deviation is rescaled from its own baseline and the
+ * baseline moves to the current albedo, so drift below the threshold is not lost.
+ * The code is header-only so that the unit test runs the same code as the engine.
  */
 
 #ifndef PTM_EXOSPHERE_ALBEDO_REFRESH_H
@@ -35,15 +36,16 @@ namespace exosphere {
 /** Result of one AlbedoRefreshTracker::update() call. */
 struct AlbedoRefreshResult {
     bool fired = false;            // threshold exceeded, temperatures rescaled
-    double max_deviation = 0.0;    // max_f |A_current - A_ref| BEFORE the update
+    double max_deviation = 0.0;    // max_f |A_current - A_ref| before the update
     size_t worst_face = 0;         // face attaining max_deviation
     size_t faces_rescaled = 0;     // faces whose temperatures were multiplied
     size_t faces_singular = 0;     // faces skipped because 1 - A_ref ~ 0 (baseline kept)
 };
 
+/// Per-facet albedo baseline of the current temperatures, and the refresh that rescales them.
 class AlbedoRefreshTracker {
 public:
-    /** The radiative-equilibrium temperature factor from A_ref to A_new. */
+    /** Radiative-equilibrium temperature factor from A_ref to A_new, ((1 - A_new)/(1 - A_ref))^(1/4). */
     static double scaleFactor(double a_ref, double a_new) {
         return std::pow((1.0 - a_new) / (1.0 - a_ref), 0.25);
     }
@@ -56,7 +58,7 @@ public:
     bool seeded() const { return !baseline_.empty(); }
     const std::vector<double>& baseline() const { return baseline_; }
 
-    /** max_f |current(f) - baseline(f)|, and the face attaining it. */
+    /** max_f |current(f) - baseline(f)| over the facets both arrays hold, and the facet attaining it. */
     double maxDeviation(const std::vector<double>& current, size_t* worst_face = nullptr) const {
         double dmax = 0.0;
         size_t imax = 0;
@@ -70,14 +72,20 @@ public:
     }
 
     /**
-     * If maxDeviation(current) > threshold, rescale temperatures[f][*] for every
-     * face with a deviation above rescale_min (default 0: every face with a
-     * nonzero deviation) by scaleFactor(baseline[f], current[f]) and
-     * set baseline[f] = current[f]. Otherwise change nothing (the deviation keeps
-     * accumulating against the unchanged baseline).
+     * @brief Rescale temperatures by the radiative-equilibrium factor if the albedo has drifted.
      *
-     * A face with 1 - baseline < 1e-10 cannot be rescaled; it keeps its
-     * baseline and is counted in faces_singular (the caller must report it).
+     * If maxDeviation(current) > threshold, every facet with a deviation above rescale_min
+     * (0: any nonzero deviation) has temperatures[f][*] multiplied by
+     * scaleFactor(baseline[f], current[f]) and its baseline set to current[f]. Otherwise
+     * nothing changes and the deviation keeps accumulating. A facet with
+     * 1 - baseline < 1e-10 cannot be rescaled. It keeps its baseline and is counted in
+     * faces_singular, which the caller reports.
+     *
+     * @param current       Current albedo per facet
+     * @param temperatures  Temperature series per facet [K], rescaled in place
+     * @param threshold     Largest deviation that does not trigger a refresh
+     * @param rescale_min   Smallest per-facet deviation rescaled once triggered, >= 0
+     * @return Trigger result and facet counts.
      */
     AlbedoRefreshResult update(const std::vector<double>& current,
                                std::vector<std::vector<double>>& temperatures,
@@ -91,7 +99,7 @@ public:
         #pragma omp parallel for reduction(+:rescaled,singular)
         for (size_t f = 0; f < n; ++f) {
             if (current[f] == baseline_[f]) continue;
-            // face-local refresh: faces at or below rescale_min keep their baseline.
+            // Facets at or below rescale_min keep their baseline
             if (rescale_min > 0.0 && !(std::abs(current[f] - baseline_[f]) > rescale_min)) continue;
             if (1.0 - baseline_[f] < 1e-10) { ++singular; continue; }
             const double s = scaleFactor(baseline_[f], current[f]);
@@ -105,12 +113,20 @@ public:
     }
 
     /**
-     * update() with the temperature law supplied by the caller (--albedo-response
-     * diurnal, diurnal_albedo_response.h). The trigger, the face selection and the
-     * baseline bookkeeping are identical to update(); for each selected face,
-     * apply(f, current[f]) recomputes that face's temperatures and returns false
-     * if it cannot (the face then keeps its baseline and counts as singular).
-     * update() itself is left untouched so the legacy law stays byte-identical.
+     * @brief update() with a temperature law supplied by the caller.
+     *
+     * Used by --albedo-response diurnal (diurnal_albedo_response.h). The trigger, facet
+     * selection and baseline bookkeeping are those of update(). For each selected facet,
+     * apply(f, current[f]) recomputes that facet's temperatures and returns false if it
+     * cannot, in which case the facet keeps its baseline and counts as singular. update()
+     * is kept as a separate function so the rescale law is unchanged.
+     *
+     * @param current      Current albedo per facet
+     * @param n_faces      Number of facets the caller holds temperatures for
+     * @param threshold    Largest deviation that does not trigger a refresh
+     * @param rescale_min  Smallest per-facet deviation rescaled once triggered, >= 0
+     * @param apply        Callable bool(size_t facet, double albedo)
+     * @return Trigger result and facet counts.
      */
     template <class Apply>
     AlbedoRefreshResult updateWith(const std::vector<double>& current, size_t n_faces,
@@ -138,10 +154,10 @@ private:
     std::vector<double> baseline_;
 };
 
-/** Per-face comparison of the thermal-run albedo with the t = 0 composition albedo. */
+/** Per-facet comparison of the thermal-run albedo with the t = 0 composition albedo. */
 struct AlbedoMismatchReport {
     size_t n_faces = 0;
-    size_t n_over = 0;            // faces with |A_comp - A_thermal| > tolerance
+    size_t n_over = 0;            // facets with |A_comp - A_thermal| > tolerance
     double max_abs = 0.0;
     double mean_signed = 0.0;     // mean of (A_comp - A_thermal) over the compared faces
     size_t worst_face = 0;
@@ -149,6 +165,15 @@ struct AlbedoMismatchReport {
     double worst_composition = 0.0;
 };
 
+/**
+ * @brief Compare two per-facet albedo arrays.
+ *
+ * @param thermal      Albedo the thermal run used
+ * @param composition  Albedo from the surface composition at t = 0 (or another source)
+ * @param tolerance    Per-facet difference counted in n_over
+ * @param exclude      Optional per-facet flags, nonzero to skip the facet
+ * @return Counts, largest and mean signed difference (composition - thermal).
+ */
 inline AlbedoMismatchReport compareThermalAndCompositionAlbedo(
     const std::vector<double>& thermal, const std::vector<double>& composition,
     double tolerance, const std::vector<char>* exclude = nullptr) {
@@ -173,9 +198,15 @@ inline AlbedoMismatchReport compareThermalAndCompositionAlbedo(
 }
 
 /**
- * Print a loud WARNING if any face differs by more than `tolerance`, followed by
- * `consequence` (what the engine does about it; newline-terminated lines).
- * Returns true if the warning was printed.
+ * @brief Print a boxed warning if any facet differs by more than the tolerance.
+ *
+ * @param rep          Result of compareThermalAndCompositionAlbedo()
+ * @param tolerance    Tolerance used for rep
+ * @param what         Context named in the warning
+ * @param consequence  What the engine does about it, as newline-terminated lines
+ * @param os           Output stream
+ * @param other_name   Name of the compared albedo source
+ * @return True if the warning was printed.
  */
 inline bool warnThermalCompositionMismatch(const AlbedoMismatchReport& rep, double tolerance,
                                            const std::string& what, const std::string& consequence,

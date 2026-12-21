@@ -1,7 +1,8 @@
-/*
- * Europa Magnetospheric Plasma Sputtering Model - Implementation
+/**
+ * @file sputtering_model.cpp
+ * @brief Sputtering model: spatial normalization, per-facet rates, mass loss and parameter checks.
  *
- * See sputtering_model.h for documentation and references.
+ * The equations and sources are in sputtering_model.h.
  */
 
 #include "sputtering_model.h"
@@ -54,7 +55,7 @@ void SputteringModel::initializeSpatialDistribution(
 
     spatial_weight_.resize(num_faces_);
 
-    // Compute latitude and longitude if not provided
+    // Latitude and east longitude from the facet centers, if not given
     std::vector<double> latitudes = face_latitudes;
     std::vector<double> longitudes = face_longitudes;
 
@@ -68,10 +69,8 @@ void SputteringModel::initializeSpatialDistribution(
             double r = std::sqrt(pos[0]*pos[0] + pos[1]*pos[1] + pos[2]*pos[2]);
 
             if (r > 0) {
-                // Latitude: angle from equatorial plane
                 latitudes[i] = std::asin(pos[2] / r) * 180.0 / M_PI;
 
-                // Longitude: angle in x-y plane (standard convention)
                 longitudes[i] = std::atan2(pos[1], pos[0]) * 180.0 / M_PI;
             } else {
                 latitudes[i] = 0.0;
@@ -81,7 +80,8 @@ void SputteringModel::initializeSpatialDistribution(
     }
 
     if (!legacy) {
-        // Current set: area-weighted normalization, exact total.
+        // Current set: weights normalized by area, so that sum_i Phi_i a_i = N_tot
+        // (or the absolute map's own total)
         std::vector<double> raw(num_faces_);
         if (hasIonMap()) {
             raw = ion_map_values_;
@@ -107,7 +107,7 @@ void SputteringModel::initializeSpatialDistribution(
         mesh_area_ = area;
         ion_molecule_flux_.resize(num_faces_);
         if (hasIonMap() && ion_map_absolute_) {
-            // molecules cm^-2 s^-1 -> m^-2 s^-1; the map sets the total.
+            // molecules cm^-2 s^-1 -> m^-2 s^-1. The map sets the total.
             ion_total_rate_ = weighted * sputtering_constants::CM2_PER_M2;
             for (size_t i = 0; i < num_faces_; ++i) {
                 ion_molecule_flux_[i] = raw[i] * sputtering_constants::CM2_PER_M2;
@@ -119,8 +119,8 @@ void SputteringModel::initializeSpatialDistribution(
             }
         }
         if (hasO2Map()) {
-            // radiolytic O2 (and stoichiometric H2) from the map, taken out
-            // of the H2O-equivalent gross; it must fit inside the gross on every face.
+            // Radiolytic O2 and stoichiometric H2 from the map are taken out of the
+            // H2O-equivalent gross, so their mass must not exceed the gross on any facet
             const double m_o2 = sputtering_constants::O2_MASS, m_h2o = sputtering_constants::H2O_MASS;
             const double rad_per_o2 = m_o2 + 2.0 * sputtering_constants::H2_MASS;  // kg per O2 produced
             o2_map_total_rate_ = 0.0;
@@ -149,7 +149,7 @@ void SputteringModel::initializeSpatialDistribution(
                       << "(the map carries its own T dependence); max per-face (O2 + H2)/gross "
                       << std::fixed << std::setprecision(4) << worst << std::endl;
         }
-        // Diagnostic weight: area-weighted mean 1.
+        // Diagnostic weight with area-weighted mean 1
         for (size_t i = 0; i < num_faces_; ++i) spatial_weight_[i] = raw[i] * area / weighted;
         reference_ion_flux_ = ion_total_rate_ / area *
                               *std::max_element(spatial_weight_.begin(), spatial_weight_.end());
@@ -173,15 +173,13 @@ void SputteringModel::initializeSpatialDistribution(
         return;
     }
 
-    // Compute spatial weights based on hemisphere and latitude
+    // Legacy set: longitude and latitude factors, normalized to a mean of 1 over facets
     double total_weight = 0.0;
 
     #pragma omp parallel for reduction(+:total_weight)
     for (size_t i = 0; i < num_faces_; ++i) {
-        // Convert to west longitude for Europa convention
         double west_lon = toWestLongitude(longitudes[i]);
 
-        // Compute flux factors
         double lon_factor = computeLongitudeFluxFactor(west_lon);
         double lat_factor = computeLatitudeFluxFactor(latitudes[i]);
 
@@ -189,7 +187,7 @@ void SputteringModel::initializeSpatialDistribution(
         total_weight += spatial_weight_[i];
     }
 
-    // Normalize weights so they sum to num_faces_ (i.e., mean = 1.0)
+    // Weights sum to num_faces_ (mean 1, not area-weighted)
     if (total_weight > 0) {
         double norm = num_faces_ / total_weight;
         #pragma omp parallel for
@@ -198,19 +196,15 @@ void SputteringModel::initializeSpatialDistribution(
         }
     }
 
-    // Compute reference ion flux at trailing apex
-    // Global rate / surface area gives average flux
-    // Trailing apex has maximum weight, so reference = average * max_weight / mean_weight
+    // Flux at the facet of largest weight, the mean flux N_tot / (3.09e13 m^2) times the
+    // largest weight
     double avg_flux = sputtering_constants::GLOBAL_H2O_RATE / sputtering_constants::EUROPA_SURFACE_AREA;
 
-    // Convert to mass flux and find reference
-    // The spatial_weight_ is already normalized so mean = 1.0
     double max_weight = *std::max_element(spatial_weight_.begin(), spatial_weight_.end());
     reference_ion_flux_ = avg_flux * max_weight;
 
     spatial_initialized_ = true;
 
-    // Report initialization
     double min_weight = *std::min_element(spatial_weight_.begin(), spatial_weight_.end());
     std::cout << "Sputtering spatial distribution initialized:" << std::endl;
     std::cout << "  Weight range: " << std::fixed << std::setprecision(3)
@@ -241,7 +235,8 @@ void SputteringModel::computeSputteringRates(
     }
 
     if (!config_.legacyParams()) {
-        // Current set: H2O part temperature-independent, radiolytic part x tau(T).
+        // Current set: gross = m_H2O Phi_i rate_scale [f + (1 - f) tau(T)]. The H2O part
+        // does not depend on T and the radiolytic part is scaled by tau(T).
         const double f = config_.h2o_fraction;
         const double m_o2 = sputtering_constants::O2_MASS, m_2h2 = 2.0 * sputtering_constants::H2_MASS;
         const double o2_of_rad = m_o2 / (m_o2 + m_2h2);
@@ -253,9 +248,10 @@ void SputteringModel::computeSputteringRates(
                                     config_.rate_scale;
         #pragma omp parallel for
         for (size_t i = 0; i < num_faces_; ++i) {
-            const double base = scale * ion_molecule_flux_[i];            // kg m^-2 s^-1 at T_ref
+            const double base = scale * ion_molecule_flux_[i];            // gross at T_ref [kg m^-2 s^-1]
             double h2o, rad, o2;
             if (o2_map) {
+                // O2 from the map, H2 stoichiometric, H2O the rest of the gross at T_ref
                 o2 = o2_map_scale * o2_map_values_[i];
                 rad = o2 / o2_of_rad;
                 h2o = base - rad;
@@ -280,13 +276,12 @@ void SputteringModel::computeSputteringRates(
         return;
     }
 
-    // Global average sputtering flux (molecules/m²/s)
+    // Legacy set: mean molecule flux N_tot / (3.09e13 m^2) [m^-2 s^-1] times rate_scale,
+    // converted to mass flux
     double avg_molecule_flux = sputtering_constants::GLOBAL_H2O_RATE / sputtering_constants::EUROPA_SURFACE_AREA;
 
-    // Apply rate scaling
     avg_molecule_flux *= config_.rate_scale;
 
-    // Convert to mass flux (kg/m²/s)
     double avg_mass_flux = avg_molecule_flux * sputtering_constants::H2O_MASS;
     const double o2_fraction = config_.o2Fraction();
     const double h2_fraction = config_.h2Fraction();
@@ -295,7 +290,7 @@ void SputteringModel::computeSputteringRates(
     for (size_t i = 0; i < num_faces_; ++i) {
         double T = temperatures[i];
 
-        // Check minimum temperature
+        // No sputtering below min_sputtering_temp (legacy cutoff)
         if (T < config_.min_sputtering_temp) {
             state.ion_flux[i] = 0.0;
             state.sputtering_yield[i] = 0.0;
@@ -309,49 +304,44 @@ void SputteringModel::computeSputteringRates(
             continue;
         }
 
-        // Spatial weighting (already normalized to mean=1)
         double spatial_factor = spatial_weight_[i];
 
-        // Temperature-dependent yield enhancement
         double temp_factor = computeTemperatureYieldFactor(T);
 
-        // Store yield factor for diagnostics
         state.sputtering_yield[i] = temp_factor;
 
-        // Total sputtering mass flux for this face
+        // Gross mass flux of this facet [kg m^-2 s^-1]
         double total_sputter_flux = avg_mass_flux * spatial_factor * temp_factor;
 
-        // Partition into products (mass fractions sum to 1; O2/H2 stoichiometric
-        // unless legacy_escape_only)
+        // Split into products. The mass fractions sum to 1, and O2 and H2 are
+        // stoichiometric unless legacy_escape_only is set.
         double h2o_flux = total_sputter_flux * config_.h2o_fraction;
         double o2_flux = total_sputter_flux * o2_fraction;
         double h2_flux = total_sputter_flux * h2_fraction;
 
-        // Store species fluxes
         state.h2o_sputter_flux[i] = h2o_flux;
         state.o2_production_flux[i] = o2_flux;
         state.h2_production_flux[i] = h2_flux;
         state.gross_removal_flux[i] = total_sputter_flux;
 
-        // Compute mass loss (what escapes to space)
+        // Escaping share of each product, lost to space
         double h2o_escape = h2o_flux * config_.h2o_escape_fraction;
         double o2_escape = o2_flux * config_.o2_escape_fraction;
         double h2_escape = h2_flux * config_.h2_escape_fraction;
 
-        // Net mass loss to space
         state.total_mass_loss[i] = h2o_escape + o2_escape + h2_escape;
 
-        // Non-escaping H2O. New accounting: the multiscale path launches it into
-        // the ballistic transport kernel (runMultiTimescaleSimulation). Legacy:
-        // diagnostic only; it was never removed or transported (the old comment
-        // here claimed the transport matrix handled it; it did not).
+        // Non-escaping H2O. The multiscale path (runMultiTimescaleSimulation) launches it
+        // into the ballistic transport kernel. With legacy_escape_only it is a diagnostic,
+        // neither removed nor transported.
         state.redeposition_flux[i] = h2o_flux * (1.0 - config_.h2o_escape_fraction);
 
-        // Non-escaping O2 + H2: non-condensable, an atmospheric reservoir.
+        // Non-escaping O2 + H2, which do not condense: the atmospheric reservoir
         state.reservoir_flux[i] = o2_flux * (1.0 - config_.o2_escape_fraction)
                                 + h2_flux * (1.0 - config_.h2_escape_fraction);
 
-        // Ion flux for diagnostics (convert back to molecules/m²/s)
+        // Diagnostic molecule flux [m^-2 s^-1]. total_sputter_flux already contains
+        // spatial_factor, which is applied here a second time.
         state.ion_flux[i] = (total_sputter_flux / sputtering_constants::H2O_MASS) * spatial_factor;
     }
 }
@@ -377,46 +367,41 @@ double SputteringModel::applySputteringMassLoss(
 
     #pragma omp parallel for reduction(+:total_sputtered,total_escaped,total_redeposited)
     for (size_t i = 0; i < num_faces_; ++i) {
-        // Total mass sputtered from this face this timestep
+        // H2O sputtered from this facet this step [kg m^-2]. The radiolytic share of the
+        // gross is not included.
         double sputtered_mass = state.h2o_sputter_flux[i] * dt;
 
-        // Can't sputter more than available ice
-        // accumulated_mass is in kg/m², multiply by area for total kg
+        // Capped at the ice available [kg m^-2]
         double available_mass = accumulated_mass[i];
 
         if (sputtered_mass > available_mass) {
             sputtered_mass = available_mass;
         }
 
-        // Apply mass loss (sputtering removes ice from surface)
         accumulated_mass[i] -= sputtered_mass;
 
-        // Ensure non-negative
         if (accumulated_mass[i] < 0.0) {
             accumulated_mass[i] = 0.0;
         }
 
-        // Track statistics
+        // Totals in kg
         total_sputtered += sputtered_mass * face_areas[i];
 
-        // Escaped mass (fraction that doesn't return)
         double escaped = sputtered_mass * config_.h2oEscapeFraction();
         total_escaped += escaped * face_areas[i];
 
-        // Redeposited mass (H2O that returns via ballistic transport)
-        // Note: This is handled by the transport matrix, so we just track it
+        // Non-escaping H2O. It is counted here and not transported on this path.
         double redeposited = sputtered_mass * (1.0 - config_.h2oEscapeFraction());
         total_redeposited += redeposited * face_areas[i];
     }
 
-    // Also add O2 and H2 escape to total escaped
+    // Escaping O2 and H2, from the uncapped production fluxes
     #pragma omp parallel for reduction(+:total_escaped)
     for (size_t i = 0; i < num_faces_; ++i) {
         total_escaped += state.o2_production_flux[i] * config_.o2EscapeFraction() * dt * face_areas[i];
         total_escaped += state.h2_production_flux[i] * config_.h2EscapeFraction() * dt * face_areas[i];
     }
 
-    // Update cumulative statistics
     total_sputtered_mass_ += total_sputtered;
     total_escaped_mass_ += total_escaped;
     total_redeposited_mass_ += total_redeposited;
@@ -478,7 +463,7 @@ void SputteringModel::printConfig() const {
     }
     std::cout << "    H2:  " << (config_.h2EscapeFraction() * 100) << "%" << std::endl;
 
-    // Compute expected global rates
+    // Global rates for pure ice at T_ref (current set) or for the legacy mean flux
     const double rate = legacy ? sputtering_constants::GLOBAL_H2O_RATE : ion_total_rate_;
     double h2o_total = rate * sputtering_constants::H2O_MASS * config_.rate_scale;
     std::cout << "\n  Expected global rates (with current settings" << (legacy ? "" : ", pure ice at T_ref") << "):"
