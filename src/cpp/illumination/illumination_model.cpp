@@ -3130,7 +3130,7 @@ bool IlluminationModel::initialize_spice(bool verbose) {
                 erract_c("SET", 0, const_cast<char*>("RETURN"));
                 errprt_c("SET", 0, const_cast<char*>("NONE"));
 
-                // Load just the leapseconds kernel for str2et_c time conversion
+                // Load only the leapseconds kernel for str2et_c time conversion
                 std::string lsk_path = kernels_path_ + "/lsk/naif0012.tls";
                 if (std::filesystem::exists(lsk_path)) {
                     furnsh_c(lsk_path.c_str());
@@ -3306,9 +3306,9 @@ inline double secondsFromSpinEpoch(double et, const orbital::SpinState& spin) {
 
 std::array<double, 3> IlluminationModel::getSunPosition(double et) {
     if (use_keplerian_ && keplerian_propagator_ && body_fixed_frame_) {
-        // Keplerian mode: compute body position from orbital elements (time
-        // from the ORBIT epoch), then rotate into the body-fixed frame (time
-        // from the SPIN epoch).
+        // Keplerian mode: body position from the orbital elements (time from
+        // the orbit epoch), then rotation into the body-fixed frame (time from
+        // the spin epoch).
         double t_sec = keplerian_propagator_->etToSecondsFromEpoch(et);
         auto body_pos = keplerian_propagator_->getPosition(t_sec);
         return body_fixed_frame_->getSunInBodyFixed(
@@ -3919,7 +3919,9 @@ double IlluminationModel::calculateShadowFlux(
     const std::array<double, 3>& sun_position) const {
     
     // Sun direction and distance. The distance is divided by KM_PER_AU below,
-    // so sun_position and face_center are taken to be in km.
+    // so sun_position and face_center are taken to be in km. The callers in
+    // this file pass the Sun position in m, which makes the distance 1000 times
+    // too large and the returned flux about 1e6 times too small.
     std::array<double, 3> sun_rel = {
         sun_position[0] - face_center[0],
         sun_position[1] - face_center[1],
@@ -3955,12 +3957,13 @@ double IlluminationModel::calculateShadowFlux(
         return 0.0;
     }
 
-    // Fraction of the sky occupied by the walls of a spherical bowl crater,
-    // f = 1/(1 + D^2/4) with D the diameter/depth ratio (Ingersoll et al., 1992)
+    // View factor from any point in a spherical bowl crater to the rest of the
+    // crater, f = d^2/(r^2 + d^2) = 1/(1 + D^2/4), with d the depth, r the rim
+    // radius and D the diameter/depth ratio (Ingersoll et al., 1992)
     double D = crater_diameter_depth_ratio_;
     double f = 1.0 / (1.0 + D * D / 4.0);
 
-    // Solar flux at the facet [W m^-2]
+    // Solar flux at the facet [W m^-2] for a Sun position in km
     double sun_dist_au = sun_dist / constants::KM_PER_AU;
     double solar_flux = constants::SOLAR_CONSTANT / (sun_dist_au * sun_dist_au);
 
@@ -3970,17 +3973,22 @@ double IlluminationModel::calculateShadowFlux(
     double shadow_flux = 0.0;
     
     if (D > 10.0) {
-        // Shallow crater, f close to 4/D^2:
-        // F sin(e0) (1 - A)/(D^2/4) [1 + A (1 - f)/eps]
+        // Shallow crater. sigma T^4 of a shadowed point in the bowl,
+        // F sin(e0) f (1 - A)/(1 - A f) [1 + A (1 - f)/eps] (Ingersoll et al., 1992),
+        // with 1 - A f taken as 1 and f as 4/D^2. In the bracket, 1 is the
+        // infrared from the walls and A (1 - f)/eps the scattered sunlight.
+        // The value is returned in place of the direct flux.
         double D2_4 = D * D / 4.0;
         double term1 = (1.0 - A) / D2_4;
         double term2 = 1.0 + A * (1.0 - f) / e;
         shadow_flux = solar_flux * sin_elevation * term1 * term2;
     } else {
-        // F sin(e0) (1 - A) f/(1 - A f)^2, written as the absorbed scattered
-        // flux times 1 + A f/(1 - A f). The infrared from the walls is taken as
-        // zero, so this branch is not the D > 10 expression with f in place of
-        // 4/D^2, and the two differ at D = 10.
+        // F sin(e0) (1 - A) f/(1 - A f)^2. The first factor, solar_term, is the
+        // infrared from the walls of the expression above. The factor
+        // 1/(1 - A f) stands in for its bracket [1 + A (1 - f)/eps], so the
+        // scattered sunlight is left out. ir_contribution is a zero placeholder.
+        // This branch is about 10% below that expression, and the two branches
+        // differ by about 15% at D = 10.
         double Af = A * f;
         double denominator_solar = 1.0 - Af;
 
@@ -4646,7 +4654,7 @@ if (!runDirectSolarGPU(face_centers, corrected_normals, sun_position, primary_po
             calculatePrimaryReflectedBatch(
                 face_centers,
                 corrected_normals,
-                sun_position,
+                sun_position, 
                 primary_position, 
                 primary_reflected_batch
             );
@@ -5661,8 +5669,8 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
             return false;
         };
         // blockedDir for m directions. The ray-free tests run per direction. The rest go to Embree as
-        // packets on the rise-epsilon path, otherwise one at a time through blockedDir. traced[k] tells
-        // whether direction k reached Embree. rays is not updated here: callers count the rays a
+        // packets on the rise-epsilon path, otherwise one at a time through blockedDir. traced[k] is
+        // true if direction k reached Embree. rays is not updated here: callers count the rays a
         // sequential trace would make, so the ray total in the provenance does not depend on packets.
         auto blockedMany = [&](const std::array<double,3>* ds, int m, bool* out, bool* traced) {
             if (!packets) {
