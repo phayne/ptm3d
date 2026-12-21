@@ -1,25 +1,31 @@
-// test_eq_extrapolation — correctness gate for pass-stride RRE extrapolation.
-//
-// WHY THIS TEST EXISTS
-// --------------------
-// The acceptance thresholds in the physics review addendum (A1: 0.267 K certified at 5
-// passes; A3a: 0 missed detections over 72 cases) were measured with ONE
-// specific reference implementation, `eq_compare_2026-08-08/code/modeext.py`
-// `_rre`. If the C++ disagrees with that function, every published number
-// becomes a statement about a different algorithm and the GO decision does not
-// transfer. So the gate is: reproduce it, on well-conditioned AND rank-deficient
-// inputs, to machine precision.
-//
-// This is not hypothetical. The first draft of minNormLstsq() had an inverted
-// sign in the Jacobi rotation, which made the sweep ANTI-diagonalize. It
-// returned finite, plausible-looking temperatures and disagreed with numpy by
-// 17-21 % on a FULL-RANK system. No physics gate would have caught it; only a
-// direct comparison against the reference did.
-//
-// Header-only under test, so nothing links here and no stale library can
-// silently satisfy it (same reasoning as test_conductivity_model).
-//
-// Run:  ./build/bin/test_eq_extrapolation      (exit 0 = pass)
+/**
+ * @file test_eq_extrapolation.cpp
+ * @brief Test of the reduced rank extrapolation of the equilibration state (eq_extrapolation.h).
+ *
+ * eq_extrapolation.h is header-only, so the code under test is compiled into
+ * this program. The checks and their tolerances:
+ *
+ *     [7] ringSlot() returns the last p+1 snapshots oldest first for p = 3, 4
+ *         and every pass count from p+1 to p+6.
+ *     [8] level2Hold() holds a layer whose last-pass change is at most
+ *         HOLD_K = 1e-3 K and not one at 1.1e-3 K or 0.90 K. HOLD_K exceeds
+ *         100 float32 ulp at 30 K. A layer that has not changed since the
+ *         first pass has s_z = 0 and is held at the newest state (difference 0 K).
+ *         nearDegenerateWindow() is true for |gamma_0| seed_distance above tol_K.
+ *     [1] rreColumn() reproduces a NumPy reference implementation
+ *         (numpy.linalg.lstsq, rcond 1e-12) for p = 3 and 4 to 1e-9 K.
+ *     [2] On a sequence of at most p-1 geometric modes it returns the limit
+ *         to 1e-8 K.
+ *     [3] On a column with one mode at p = 4 it returns the limit to 1e-8 K,
+ *         and on identical snapshots it returns them to 1e-9 K, finite.
+ *     [4] A NaN snapshot gives false and the newest snapshot (difference 0 K).
+ *         p = 2 gives a finite result (the configuration accepts p >= 3).
+ *     [5] clampRhat() limits rhat to [1e-6, r_cap] to 1e-15.
+ *     [6] minNormLstsq() solves a 3 x 2 system to 1e-12 and gives the
+ *         minimum-norm solution of a rank-1 system.
+ *
+ * Exit status 0 and "ALL PASS" when every check holds.
+ */
 #include "../thermal/eq_extrapolation.h"
 
 #include <cmath>
@@ -30,20 +36,21 @@ namespace ex = ptm::eqextrap;
 
 static int g_failures = 0;
 
+/// Print one check result and count a failure.
 static void check(bool ok, const char* what, double got, double want) {
     if (!ok) ++g_failures;
     std::printf("  %-58s got %-18.10g want %-18.10g  %s\n",
                 what, got, want, ok ? "PASS" : "*** FAIL ***");
 }
 
+/// Check |got - want| <= tol.
 static void checkNear(const char* what, double got, double want, double tol) {
     check(std::fabs(got - want) <= tol, what, got, want);
 }
 
-// ---------------------------------------------------------------------------
-// 1. GOLDEN VECTORS from modeext.py `_rre`. Four layers, five snapshots.
-//    Produced by: me._rre(list(S), p) on the S below, numpy 1.x, rcond 1e-12.
-// ---------------------------------------------------------------------------
+/// [1] Four layers, five snapshots, against values from a NumPy reference
+/// implementation of RRE (numpy.linalg.lstsq, rcond 1e-12). The expected values
+/// are the limits 250, 220, 182.5 and 143.875 K to round-off.
 static void testGoldenVsReference() {
     std::printf("\n[1] golden vectors vs eq_compare/code/modeext.py::_rre\n");
     const int L = 4;
@@ -89,13 +96,10 @@ static void testGoldenVsReference() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 2. EXACTNESS. RRE of order p annihilates up to p-1 geometric modes exactly,
-//    so on a sequence T_k = T_inf + sum_{m<p} a_m r_m^k it must return T_inf to
-//    machine precision -- with NO reference data needed. This is the property
-//    that makes the whole scheme work: the eq pass map is linear-ish near its
-//    fixed point and its transient is a sum of decaying modes.
-// ---------------------------------------------------------------------------
+/// [2] RRE of order p has p weights with sum 1, enough to remove up to p-1
+/// geometric modes, so on T_k = T_inf + sum_m a_m r_m^k with at most p-1 modes
+/// it returns T_inf to round-off. Near its fixed point the pass map is close to
+/// linear, and its transient is such a sum of decaying modes.
 static void testExactOnGeometricModes() {
     std::printf("\n[2] exactness on <= p-1 geometric modes (analytic, no reference)\n");
     const int L = 50;
@@ -129,11 +133,9 @@ static void testExactOnGeometricModes() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 3. RANK DEFICIENCY. Fewer live modes than p is the COMMON case on a real
-//    mesh (a face deep in shadow relaxes on one time constant). The minimum-norm
-//    solve must still land on the exact limit and must not blow up.
-// ---------------------------------------------------------------------------
+/// [3] Fewer modes than p-1, as on a facet in shadow that relaxes with one time
+/// constant. The least-squares system is rank deficient, and the minimum-norm
+/// solution still gives the limit.
 static void testRankDeficient() {
     std::printf("\n[3] rank-deficient column (1 live mode, p=4)\n");
     const int L = 50, p = 4;
@@ -148,8 +150,8 @@ static void testRankDeficient() {
     for (int l = 0; l < L; ++l) worst = std::max(worst, std::fabs(out[l] - Tinf[l]));
     checkNear("p=4 on a 1-mode column recovers T_inf (max err)", worst, 0.0, 1e-8);
 
-    // Already converged: every snapshot identical. 0/0 everywhere. Must return
-    // that state, finite, and must not produce NaN.
+    // Converged column: identical snapshots, all differences zero. The result
+    // is that state, finite.
     std::vector<double> Xc(static_cast<size_t>(p + 1) * L), oc(L);
     for (int s = 0; s <= p; ++s)
         for (int l = 0; l < L; ++l) Xc[static_cast<size_t>(s) * L + l] = 100.0 + l;
@@ -164,10 +166,8 @@ static void testRankDeficient() {
     checkNear("fully converged column is a fixed point (max err)", wc, 0.0, 1e-9);
 }
 
-// ---------------------------------------------------------------------------
-// 4. REFUSALS. p < 3 must never be executed by rreColumn, and a bad column must
-//    degrade to the newest state rather than to garbage.
-// ---------------------------------------------------------------------------
+/// [4] p = 2 is accepted by rreColumn() (the configuration requires p >= 3),
+/// and a non-finite input returns the newest snapshot.
 static void testRefusals() {
     std::printf("\n[4] refusals and safe degradation\n");
     const int L = 6;
@@ -175,13 +175,12 @@ static void testRefusals() {
     for (int s = 0; s < 3; ++s)
         for (int l = 0; l < L; ++l) X[static_cast<size_t>(s) * L + l] = 200.0 - 10.0 * s + l;
     const bool ok2 = ex::rreColumn(X.data(), 2, L, out.data(), nullptr);
-    // p=2 is inside rreColumn's algebraic domain, but the CONFIG layer refuses
-    // it; assert only that it is well-formed here.
+    // Only finiteness is checked at p = 2
     check(std::isfinite(out[0]), "p=2 result finite (config layer is what refuses it)",
           out[0], out[0]);
     (void)ok2;
 
-    // A NaN anywhere must trigger the fallback to the newest snapshot.
+    // A NaN in the oldest snapshot gives the newest snapshot
     std::vector<double> Xn(5 * L), on(L);
     for (int s = 0; s < 5; ++s)
         for (int l = 0; l < L; ++l) Xn[static_cast<size_t>(s) * L + l] = 150.0 + l - 2.0 * s;
@@ -193,10 +192,8 @@ static void testRefusals() {
 
 }
 
-// ---------------------------------------------------------------------------
-// 5. CERTIFICATE ALGEBRA. rhat clamping is what keeps ehat finite when the
-//    sequence stalls (r -> 1 makes r/(1-r) diverge).
-// ---------------------------------------------------------------------------
+/// [5] The clamp on rhat keeps ehat = kSafety ||T_out - T*|| rhat/(1 - rhat)
+/// finite when the sequence stalls (rhat -> 1).
 static void testCertificateAlgebra() {
     std::printf("\n[5] certificate algebra\n");
     checkNear("rhat = d2/d1 in the normal regime",
@@ -207,18 +204,14 @@ static void testCertificateAlgebra() {
               ex::clampRhat(1.0, 0.0, 0.9995), 0.9995, 1e-15);
     checkNear("rhat floored at 1e-6 on a zero numerator",
               ex::clampRhat(0.0, 4.0, 0.9995), 1e-6, 1e-15);
-    // ehat = safety * dinf * r/(1-r): the amplification at pass stride is O(1),
-    // which is the whole reason the certificate is usable here (at lunation
-    // stride r ~ 0.97 gives ~40x).
+    // At pass stride rhat is typically 0.3-0.6, so r/(1 - r) is of order 1
     const double r = 0.4;
     checkNear("amplification r/(1-r) at a measured pass-stride r=0.4",
               r / (1.0 - r), 0.6666666666666666, 1e-15);
 }
 
-// ---------------------------------------------------------------------------
-// 6. LEAST SQUARES. Direct check of the min-norm solver against a hand-solvable
-//    overdetermined system, plus an exactly singular one.
-// ---------------------------------------------------------------------------
+/// [6] minNormLstsq() on an overdetermined system solved by hand and on a
+/// singular one.
 static void testLeastSquares() {
     std::printf("\n[6] minimum-norm least squares\n");
     // A = [[1,0],[0,1],[1,1]], b = [1,2,3]. Normal equations:
@@ -230,8 +223,7 @@ static void testLeastSquares() {
     checkNear("lstsq x0", x[0], 1.0, 1e-12);
     checkNear("lstsq x1", x[1], 2.0, 1e-12);
 
-    // Exactly singular: two identical columns. Minimum-norm splits the
-    // coefficient evenly instead of returning an arbitrary large pair.
+    // Two identical columns: x0 + x1 = 2, and the minimum-norm solution is (1, 1)
     double As[6] = {1, 1, 1,   1, 1, 1};
     const double bs[3] = {2, 2, 2};
     double xs[2] = {0, 0};
@@ -241,12 +233,9 @@ static void testLeastSquares() {
     checkNear("min-norm splits evenly (x1)", xs[1], 1.0, 1e-12);
 }
 
-// ---------------------------------------------------------------------------
-// 7. RING ADDRESSING. Snapshots are written to slot k % (p+1) as the passes run,
-//    so recovering them oldest-first at the top of the last pass is a modular
-//    index. Get it wrong and RRE is handed a ROTATED sequence: finite, plausible
-//    temperatures, silently wrong. Simulate the writes and assert the reads.
-// ---------------------------------------------------------------------------
+/// [7] Pass k writes its snapshot to slot k mod (p+1). Reading them back oldest
+/// first is a modular index, and an error there hands RRE a rotated sequence
+/// whose result is finite and wrong. The writes are simulated and the reads checked.
 static void testRingAddressing() {
     std::printf("\n[7] ring-buffer addressing (rotation would be silent)\n");
     for (int p = 3; p <= 4; ++p) {
@@ -271,25 +260,16 @@ static void testRingAddressing() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 8. REGRESSION on the MEASURED gate-3a failure (ADDENDUM NOTE 6).
-//
-// The 2026-08-08 validation failed gate 3a: 73 zero-forcing faces moved >1e-4 K
-// at layers >=30, worst 0.465260 K on face 277511. Its measured signature: the
-// UPPER column still moving (4->8 pass change 9.47e-3 K over layers 0..15)
-// while the DEEP column was bit-locked (4->8 change EXACTLY 0 over layers
-// 30..49), and RRE displaced the deep column by a nearly uniform -0.465 K
-// (30.0829 -> 29.6180, 30.7314 -> 30.2662).
-//
-// SCOPE, stated honestly: the 50 column values below are REAL engine data from
-// the banked 8-pass reference. The five-snapshot window that produced the
-// failure is NOT recoverable -- the per-pass snapshots never reach disk (that
-// is its own ledger row). An attempt to reconstruct one gave ||gamma||_1 = 1.29
-// and no displacement, i.e. it did NOT reproduce the mechanism, so it is not
-// used. What IS asserted here is the guard itself, against the MEASURED
-// ||gamma||_1 values from N6.2: the worst healthy active column (5.3) must
-// survive, and the amplification implied by the observed 0.465 K displacement
-// (2.6e5) must be refused.
+/**
+ * @brief [8] The layer hold and the near-degenerate count.
+ *
+ * RRE fits one set of weights per column. For a layer converged since the
+ * first pass (S_0 = a, S_1 = ... = S_p = b) it gives T* = b + gamma_0 (a - b),
+ * a displacement proportional to the seed error. level2Hold() keeps such a
+ * layer at the newest state, and its statistic s_z = |S_p - S_{p-1}| excludes
+ * the seed. S_last is a column of 50 temperatures [K] from a saved state. Only
+ * its largest absolute value is computed, and no check uses it.
+ */
 static void testMeasuredNearDegenerateRegression() {
     std::printf("\n[8] guard vs the MEASURED gate-3a failure (face 277511 column)\n");
     static const double S_last[50] = {
@@ -308,42 +288,33 @@ static void testMeasuredNearDegenerateRegression() {
     double smax = 0.0;
     for (int l = 0; l < L; ++l) smax = std::max(smax, std::fabs(S_last[l]));
 
-    // Level 1 and the box guard are GONE (2026-08-09 trim): gamma_refused and
-    // box_refused were 0 in every validated run, and Level 1's stated rationale
-    // was refuted -- its roundoff bound is 2.6e-5 K against a 0.465 K observed
-    // displacement, 17,800x too small. What remains is tested below.
-
-    // gamma_0 is the quantity that actually bounds the failure mode.
-    // LEVEL 2 (ADDENDUM NOTE 8): absolute HOLD_K on the LAST-pass increment.
-    const double HOLD_K = ex::kHoldKDefault;   // 1e-3 K/pass
+    // Hold threshold on the last-pass change of each layer
+    const double HOLD_K = ex::kHoldKDefault;   // 1e-3 [K per pass]
     check(ex::level2Hold(0.0, HOLD_K),
           "Level 2 HOLDS a bit-locked layer (s_z = 0)", 1, 1);
     check(ex::level2Hold(9.9e-4, HOLD_K),
           "Level 2 HOLDS a layer just under HOLD_K", 1, 1);
     check(!ex::level2Hold(1.1e-3, HOLD_K),
           "Level 2 does NOT hold a layer just over HOLD_K", 1, 1);
-    // The 3b population's deep layers carry a pass-4 increment of
-    // gap*(1-r)/r = 0.4796 * 1.874 = 0.90 K, i.e. 899x above HOLD_K.
+    // A deep layer still relaxing by 0.90 K per pass is not held
     check(!ex::level2Hold(0.90, HOLD_K),
           "Level 2 does NOT hold the 3b population's deep layers (0.90 K/pass)", 1, 1);
     std::printf("       3b deep increment 0.90 K is %.0fx above HOLD_K = %.0e K\n",
                 0.90 / HOLD_K, HOLD_K);
-    // HOLD_K must sit well above the float32 noise floor at both ends of the range.
+    // HOLD_K must lie well above the float32 spacing, 2^-19 K at 30 K and
+    // 2^-15 K at 390 K
     std::printf("       HOLD_K = %.0f ULP at 30 K, %.0f ULP at 390 K\n",
                 HOLD_K / 1.9073486e-06, HOLD_K / 3.0517578e-05);
     check(HOLD_K > 100.0 * 1.9073486e-06,
           "HOLD_K is >100 ULP at 30 K (no ULP floor arm needed)", 1, 1);
 
-    // ---- THE NAMED PREDICTION (N8.1): the 73-face case must now hold at depth.
-    // A layer bit-locked from pass 1: S_0 = a (the seed), S_1..S_4 = b.
-    // Without the hold, sum(gamma)=1 gives T* = b + gamma_0*(a-b) -- displacement
-    // LINEAR in the seed-to-converged distance, which is the measured defect
-    // (0.465 K observed => gamma_0 ~ 0.093, an ordinary weight, NOT roundoff).
-    // With the hold, s_z = |S_4 - S_3| = 0 <= HOLD_K, so T*(z) = b EXACTLY.
+    // A column unchanged since the first pass: S_0 = a (the seed), S_1..S_4 = b.
+    // Without the hold T* = b + gamma_0 (a - b). With it, s_z = |S_4 - S_3| = 0
+    // <= HOLD_K, so every layer stays at b.
     {
         const int L = 4, p = 4;
-        const double a[4] = {29.0, 29.5, 30.0, 30.5};      // seed, ~5 K away
-        const double b[4] = {24.0426, 24.1230, 24.1975, 24.2670};  // converged
+        const double a[4] = {29.0, 29.5, 30.0, 30.5};      // seed, about 5 K away [K]
+        const double b[4] = {24.0426, 24.1230, 24.1975, 24.2670};  // converged [K]
         std::vector<double> X(static_cast<size_t>(p + 1) * L);
         for (int l = 0; l < L; ++l) {
             X[l] = a[l];                                    // S_0 = seed
@@ -374,10 +345,8 @@ static void testMeasuredNearDegenerateRegression() {
                   disp_held, 0.0, 0.0);
     }
 
-    // NEAR-DEGENERATE WINDOW diagnostic (reported, never acted on).
-    // Measured on the affected faces: gamma_0 ~ 0.09, seed distance ~5 K,
-    // so the predicted displacement is ~0.45 K -- above a 0.5 K tol_K? no:
-    // just under it, which is why the count is a diagnostic and not a guard.
+    // Near-degenerate count, reported only. gamma_0 = 0.093 and a 5 K seed
+    // distance give 0.465 K, above tol_K = 0.4 K and below 0.6 K.
     check(ex::nearDegenerateWindow(0.093, 5.0, 0.4),
           "near-degenerate fires when |g0|*seed_dist exceeds tol_K", 1, 1);
     check(!ex::nearDegenerateWindow(0.093, 5.0, 0.6),

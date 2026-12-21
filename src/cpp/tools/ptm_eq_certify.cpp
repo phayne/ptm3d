@@ -1,58 +1,64 @@
-// ptm_eq_certify -- RETROSPECTIVE equilibration certificate, run against a
-// BANKED state. Answers "did the column actually settle?" for a run that has
-// already finished, without re-running the simulation.
-//
-// WHY THIS IS A SEPARATE TOOL. The question is asked after the fact, usually
-// about a run that took hours and whose binary is already gone. It needs the
-// banked 'PTMT' checkpoint and the statistics next to it, and nothing else --
-// no mesh, no view factors, no illumination, no SPICE, no GPU. It is safe to
-// run while a production job owns the devices.
-//
-// THE QUANTITY (see thermal/eq_certificate.h for the derivation):
-//     r_c = qbar_c - Qb   at z_c = min(5*delta_ref, z_max/2),  E = |r_c| / h
-// a conservation law on a spatial gradient, so a float32-ARRESTED column --
-// one that has stopped changing without having converged -- cannot pass it by
-// standing still, which is exactly what every increment-based convergence test
-// lets it do.
-//
-// WHAT IT WILL NOT DO
-//   * It will not call a snapshot a cycle mean. One state of a forced column
-//     does not contain the cycle mean of its interface flux, and the answer
-//     for those faces is INDETERMINATE until either several states spanning a
-//     cycle are supplied (--state repeated) or a phase bound can be measured
-//     from statistics that cover at least one reference period.
-//   * It will not substitute the arithmetic mean of 4*eps*sigma*T^3 for the
-//     harmonic one (up to 8.8x optimistic). Without a per-step surface series
-//     it brackets [4 eps sigma T_min^3, 4 eps sigma T_max^3] and reports the
-//     bracket.
-//   * It will not read the dead `thermophysical:` scalars out of a config.
-//     On a built-in body `ks`, `kd`, `H`, `rhos`, `rhod`, `cp0`, `Qb`, `chi`,
-//     `albedo` and `emissivity` under that block are read by NOTHING
-//     -- the run used the compiled body defaults regardless
-//     of what the file says. Honoring them here would reconstruct a column the
-//     engine never integrated. --config lists them and ignores them, out loud.
-//   * It will not take Qb from the config either. `geothermal_heat_flow` was
-//     inert on every solver entry point for the whole moon3d campaign,
-// so Qb is read out of the STATE's own bottom boundary
-//     condition and the configured value is printed beside it for comparison.
-//
-// USAGE
-//   ptm_eq_certify --state <file.bin> [--state <file.bin> ...]
-//                  [--config <run config.yaml>]
-//                  [--body Moon] [--m 10] [--n 15] [--b 32]
-//                  [--ks=..] [--kd=..] [--rhos=..] [--rhod=..] [--cp0=..]
-//                  [--cpCoeff=c1,c2,..] [--H=..] [--day=..] [--year=..]
-//                  [--eps=..] [--chi=..] [--adaptive=0|1] [--Qb=..]
-//                  [--period-ref diurnal|annual|<seconds>]
-//                  [--delta-ref <m>]
-//                  [--stats <statistics dir>] [--window-seconds <s>]
-//                  [--target-K 0.1]
-//                  [--json out.json] [--csv out.csv] [--csv-stride N]
-//
-// Exit status: 0 = every scored face PASSED. 2 = at least one FAIL.
-// 3 = no FAIL but at least one INDETERMINATE. 1 = the tool refused to run.
-// A nonzero status is a result, not a crash.
-
+/**
+ * @file ptm_eq_certify.cpp
+ * @brief Equilibration certificate for the saved state of a finished run.
+ *
+ * Reads one or more 'PTMT' state files and, optionally, the run's statistics,
+ * rebuilds the depth grid and material properties of one reference column, and
+ * scores every facet with thermal::eqCertifyColumn(). No mesh, view factors,
+ * illumination, SPICE kernels or GPU are needed.
+ *
+ * The tested quantity is the flux residual r_c = qbar_c - Qb at the cut depth
+ * z_c = min(5 delta_ref, z_max/2), converted to kelvin as E = |r_c|/h with
+ * h = 4 eps sigma T^3 (eq_certificate.h). It comes from the spatial gradient of
+ * the state, so a float32 column that has stopped changing short of
+ * equilibrium still fails it.
+ *
+ * One state is a snapshot, not a cycle mean, and a forced facet scored from it
+ * is Indeterminate. Several states (--state repeated) give their mean flux,
+ * with half the range across them as the bound on its periodic part.
+ * Statistics that cover at least one reference period give a second bound from
+ * the surface temperature swing. Without a per-step surface series the
+ * harmonic mean of 4 eps sigma T^3 is unknown, so the error is bracketed with h
+ * between its values at T_min and T_max.
+ *
+ * With --config, only keys the engine acts on are used: simulation.body,
+ * thermal.thermal_m, thermal_n, thermal_b, and thermophysical.ks_override,
+ * kd_override and emissivity_override. The thermophysical scalars ks, kd, H,
+ * rhos, rhod, cp0, Qb, chi, albedo and emissivity are listed and ignored,
+ * because the engine does not read them either. Configurations with per-facet
+ * property maps, a generic_body block, constant_thermal_inertia > 0 or a
+ * conductivity model other than hayne2017 stop the tool. Qb is read from each
+ * state's bottom boundary condition (eqQbFromState()) unless --Qb is given.
+ * thermal.geothermal_heat_flow is printed and not used. Values read from
+ * --config replace those given on the command line.
+ *
+ * Usage:
+ *
+ *     ptm_eq_certify --state <file.bin> [--state <file.bin> ...]
+ *                    [--config <run config.yaml>]
+ *                    [--body Moon] [--m 10] [--n 15] [--b 32]
+ *                    [--ks=..] [--kd=..] [--rhos=..] [--rhod=..] [--cp0=..]
+ *                    [--cpCoeff=c1,c2,..] [--H=..] [--day=..] [--year=..]
+ *                    [--eps=..] [--chi=..] [--adaptive=0|1] [--Qb=..]
+ *                    [--period-ref auto|diurnal|annual|<seconds>]
+ *                    [--delta-ref <m>]
+ *                    [--stats <statistics dir>] [--window-seconds <s>]
+ *                    [--target-K 0.1]
+ *                    [--json out.json] [--csv out.csv] [--csv-stride N]
+ *
+ * The values shown are the defaults. --period-ref auto uses the year if it is
+ * longer than the day, and the day otherwise. delta_ref defaults to
+ * (z_max/b) sqrt(P_ref/day). Every option also takes the --key=value form.
+ *
+ * Exit status: 0 if no facet fails or is Indeterminate on the diurnal-maximum
+ * observable, 2 if at least one fails, 3 if none fails and at least one is
+ * Indeterminate, 1 if the tool stopped on an input error.
+ *
+ * @note The default --b 32 is not the engine default (thermal.thermal_b: 15).
+ *       Pass the run's grid with --m, --n and --b or with --config. The state
+ *       file does not record its depth grid, so the layer count is the only
+ *       check that the rebuilt column matches.
+ */
 #include "../thermal/eq_certificate.h"
 #include "../thermal/thermal_model.h"
 #include "../thermal/thermal_state_io.h"
@@ -78,17 +84,22 @@
 
 namespace {
 
-const double kDay = 86400.0;
+const double kDay = 86400.0;   // [s]
 
+/// Print the reason to stderr and exit with status 1.
 [[noreturn]] void refuse(const std::string& why) {
     std::cerr << "\nREFUSED: " << why << "\n";
     std::exit(1);
 }
 
-// --------------------------------------------------------------------------
-// statistics/<name>.bin -- uint32 N followed by N float32. The same on-disk
-// convention as every other statistics file the engine writes.
-// --------------------------------------------------------------------------
+/**
+ * @brief Read one statistics file: a uint32 count N followed by N float32 values.
+ *
+ * @param path  File path
+ * @param out   Values, one per facet (output)
+ * @param err   Reason on failure (output)
+ * @return False if the file cannot be opened or is short.
+ */
 bool readStatsBin(const std::string& path, std::vector<float>& out,
                   std::string& err) {
     std::ifstream is(path, std::ios::binary);
@@ -103,8 +114,9 @@ bool readStatsBin(const std::string& path, std::vector<float>& out,
     return true;
 }
 
-// time_steps.txt: comment lines, then "<elapsed seconds>  <UTC>". The window is
-// last minus first.
+/// Length of the output window [s] from time_steps.txt, whose lines after the
+/// '#' header are "<ephemeris time [s] past J2000> <UTC>". The window is the
+/// last time minus the first. Returns -1 if the file is missing or has no times.
 double windowSecondsFromTimeSteps(const std::string& path) {
     std::ifstream is(path);
     if (!is) return -1.0;
@@ -122,23 +134,25 @@ double windowSecondsFromTimeSteps(const std::string& path) {
     return have_first ? (last - first) : -1.0;
 }
 
+/// Command-line settings. Negative sentinels (-1, -1e300) leave the body default.
 struct Options {
     std::vector<std::string> states;
     std::string config_path, stats_dir, json_path, csv_path;
     std::string body = "Moon";
     int    m = 10, n = 15, b = 32;
-    int    adaptive = -1;            // -1 = leave the Config default
+    int    adaptive = -1;            // -1 leaves the Config default
     double ks = -1, kd = -1, rhos = -1, rhod = -1, cp0 = -1e300, H = -1;
     double day = -1, year = -1, eps = -1, chi = -1e300, Qb = -1;
     bool   have_cp_coeff = false;
     std::vector<double> cp_coeff;
-    std::string period_ref = "";     // "", "diurnal", "annual", or a number
-    double delta_ref = -1.0;
-    double window_s = -1.0;
-    double target_K = 0.1;
+    std::string period_ref = "";     // "" or "auto", "diurnal", "annual", or seconds
+    double delta_ref = -1.0;         // [m]
+    double window_s = -1.0;          // statistics window [s]
+    double target_K = 0.1;           // [K]
     int    csv_stride = 1;
 };
 
+/// Parse one number for option --key, or stop with status 1.
 double parseNumber(const std::string& key, const std::string& val) {
     const char* b = val.c_str();
     char* e = nullptr;
@@ -148,6 +162,7 @@ double parseNumber(const std::string& key, const std::string& val) {
     return v;
 }
 
+/// Parse a comma-separated list of numbers (--cpCoeff). Empty items are skipped.
 std::vector<double> parseCsv(const std::string& s) {
     std::vector<double> out;
     std::size_t i = 0;
@@ -161,12 +176,16 @@ std::vector<double> parseCsv(const std::string& s) {
     return out;
 }
 
-// --------------------------------------------------------------------------
-// --config. Reads ONLY the keys the engine actually acts on, and refuses on
-// every configuration whose column is not a single reference profile. See the
-// header note: honoring the decorative `thermophysical:` scalars would rebuild
-// a column the engine never integrated.
-// --------------------------------------------------------------------------
+/**
+ * @brief Apply the run configuration given with --config.
+ *
+ * Reads only the keys the engine acts on (see the file header), and stops on
+ * any configuration whose facets do not share one reference column. The
+ * thermophysical scalars the engine ignores are listed and not used, so the
+ * rebuilt column is the one the run integrated.
+ *
+ * @param o  Options, updated in place
+ */
 void applyConfigFile(Options& o) {
 #ifndef HAVE_YAML_CPP
     (void)o;
@@ -233,7 +252,7 @@ void applyConfigFile(Options& o) {
             refuse("this config selects conductivity_model '" +
                    tp["conductivity_model"].as<std::string>() +
                    "'. Only hayne2017 is wired through this tool.");
-        // The LIVE overrides (applyConfiguredThermo's kScalarOverrides).
+        // Overrides the engine applies (applyConfiguredThermo())
         if (tp["ks_override"] && tp["ks_override"].as<double>() > 0.0)
             o.ks = tp["ks_override"].as<double>();
         if (tp["kd_override"] && tp["kd_override"].as<double>() > 0.0)
@@ -241,7 +260,7 @@ void applyConfigFile(Options& o) {
         if (tp["emissivity_override"] && tp["emissivity_override"].as<double>() > 0.0)
             o.eps = tp["emissivity_override"].as<double>();
 
-        // The DEAD ones. Named, not honored -- the engine ignored them too.
+        // Keys the engine does not read for a built-in body: listed, not used
         static const char* const kDead[] = {
             "ks", "kd", "H", "rhos", "rhod", "cp0", "Qb", "chi", "albedo",
             "emissivity"
@@ -262,6 +281,8 @@ void applyConfigFile(Options& o) {
 #endif
 }
 
+/// Parse the command line (usage in the file header). Stops with status 1 on
+/// an unknown option, a malformed number, or no --state.
 Options parseArgs(int argc, char** argv) {
     Options o;
     auto need = [&](int& i, const char* what) -> std::string {
@@ -270,7 +291,7 @@ Options parseArgs(int argc, char** argv) {
     };
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        // --key=value form (matches dump_thermal_grid).
+        // --key=value form, as in dump_thermal_grid
         const std::size_t eq = a.find('=');
         if (a.rfind("--", 0) == 0 && eq != std::string::npos) {
             const std::string k = a.substr(2, eq - 2);
@@ -338,7 +359,7 @@ int main(int argc, char** argv) {
     Options o = parseArgs(argc, argv);
     if (!o.config_path.empty()) applyConfigFile(o);
 
-    // ---- the column the engine would have built ----------------------------
+    // Reference column, built by thermal::Profile as the engine builds it
     thermal::Planet planet(o.body);
     thermal::Config config;
     config.m = o.m; config.n = o.n; config.b = o.b;
@@ -360,7 +381,8 @@ int main(int argc, char** argv) {
     std::vector<double> z(ref.z().begin(), ref.z().begin() + n_layers);
     const double z_max = z[n_layers - 1];
 
-    // ---- reference period + skin depth -------------------------------------
+    // Reference period and its skin depth. delta_0 = z_max/b is the diurnal
+    // skin depth the grid was built on (eqGridSkinDepth()).
     double P_ref = 0.0;
     std::string P_ref_label;
     if (o.period_ref.empty() || o.period_ref == "auto") {
@@ -391,11 +413,11 @@ int main(int argc, char** argv) {
     std::printf("skin depth: grid delta_0 = z_max/b = %.6f m -> delta_ref = %.6f m%s\n",
                 delta0, delta_ref, (o.delta_ref > 0.0) ? "  (--delta-ref)" : "");
 
-    // ---- states ------------------------------------------------------------
+    // States. The first file sets the facet count, and every file must match
+    // it and the layer count of the reference column.
     std::vector<std::vector<float>> states;
     std::size_t n_faces = 0;
     for (const std::string& path : o.states) {
-        // Shape is discovered from the first file, then enforced on the rest.
         std::uint32_t magic = 0, ff = 0, fl = 0;
         {
             std::ifstream is(path, std::ios::binary);
@@ -431,7 +453,8 @@ int main(int argc, char** argv) {
     }
     const int n_states = static_cast<int>(states.size());
 
-    // ---- statistics --------------------------------------------------------
+    // Statistics: surface T_max and T_min, and the direct solar maximum that
+    // classes a facet as dark
     std::vector<float> t_max, t_min, solar_max;
     bool have_T = false, have_solar = false;
     if (!o.stats_dir.empty()) {
@@ -446,7 +469,7 @@ int main(int argc, char** argv) {
             refuse("statistics face count does not match the state's");
         if (have_solar && solar_max.size() != n_faces) have_solar = false;
         if (o.window_s <= 0.0) {
-            // ../time_steps.txt sits next to the statistics directory.
+            // time_steps.txt is in the parent of the statistics directory
             const std::size_t slash = o.stats_dir.find_last_of('/');
             const std::string parent = (slash == std::string::npos)
                                      ? std::string(".")
@@ -461,9 +484,7 @@ int main(int argc, char** argv) {
                     window_covers_P_ref ? "" : "   *** SHORTER THAN P_ref ***");
     }
 
-    // ---- how the cycle mean is established, said before any number ---------
-    // Three routes, in decreasing strength. Whichever applies is reported per
-    // face; none of them is assumed.
+    // State how the cycle-mean flux is established before any result is printed
     std::printf("\ncycle-mean provenance:\n");
     if (n_states > 1) {
         std::printf("  %d states supplied -> qbar is their mean and the "
@@ -492,7 +513,7 @@ int main(int argc, char** argv) {
                     "observables.\n");
     }
 
-    // ---- per-face certification -------------------------------------------
+    // Certificate of every facet
     thermal::EqCertifyCensus census(o.target_K, P_ref);
     const double sigma = ptm::kStefanBoltzmann;
     const double omega_ref = 2.0 * M_PI / P_ref;
@@ -511,9 +532,8 @@ int main(int argc, char** argv) {
 
     #pragma omp parallel
     {
-        // One Profile per thread, reused. Constructing 500k of them would cost
-        // more than the audit; reusing one keeps the ENGINE's property model in
-        // the loop, which a hand-rolled k(T)/cp(T) would not.
+        // One Profile per thread, reused for every facet, so that k(T) and
+        // cp(T) come from the engine's property model
         thermal::Profile prof(planet, 0.0, config, /*verbose=*/false);
         std::vector<double> T(n_layers), kk(n_layers), rr(n_layers), cc(n_layers);
         std::vector<double> q(n_layers - 1), qsum(n_layers - 1);
@@ -543,9 +563,8 @@ int main(int argc, char** argv) {
                     qmax[j] = std::max(qmax[j], q[j]);
                 }
             }
-            // Properties/T left in `prof` are the LAST state's -- that is the
-            // state the column is certified AS, and it is the one tau1, C_below
-            // and Qb_from_state are read from.
+            // The column is certified as the last state. Its T, k, rho and cp
+            // give tau1, C_below and the Qb carried by the state.
             for (int l = 0; l < n_layers; ++l) {
                 kk[l] = prof.k()[l];
                 rr[l] = prof.rho()[l];
@@ -564,8 +583,11 @@ int main(int argc, char** argv) {
             in.P_ref = P_ref;
             in.delta_ref = delta_ref;
             in.target_K = o.target_K;
-            in.T_is_float32 = true;   // it came out of a PTMT checkpoint
+            in.T_is_float32 = true;   // PTMT states hold float32 temperatures
 
+            // h at T_max and T_min bracket the unknown harmonic mean. A facet is
+            // dark if its direct solar maximum is zero, or, without that file,
+            // if its surface temperature did not change over the window.
             bool dark = false;
             double swing = -1.0;
             if (have_T) {
@@ -583,23 +605,27 @@ int main(int argc, char** argv) {
             dark = have_solar ? !(solar_max[f] > 0.0f)
                               : (swing == 0.0);
 
-            // Provenance, in decreasing strength.
+            // Bounds on the periodic part of the flux at the cut
             if (n_states > 1) {
-                // Half-range across the supplied states, at the cut. Measured,
-                // not modeled -- but it is only a bound on the periodic content
-                // the samples actually resolve.
+                // Half the range across the given states. It bounds only the
+                // periodic part the states resolve.
                 const thermal::EqCut cut = thermal::eqChooseCut(z.data(), n_layers, delta_ref);
                 if (cut.j >= 0)
                     in.q_phase_bound = 0.5 * (qmax[cut.j] - qmin[cut.j]);
             }
             if (swing == 0.0) {
-                // The surface did not move by a single float32 bit over the
-                // window. Treated as unforced. When the window is shorter than
-                // P_ref this cannot exclude a longer period, and those faces
-                // are counted so the assumption is visible.
+                // The surface temperature did not change over the window, so
+                // the facet is taken as unforced. A window shorter than P_ref
+                // cannot exclude a longer period, so those facets are counted
+                // and reported.
                 in.no_periodic_forcing = true;
                 if (!window_covers_P_ref) ++l_steady;
             } else if (swing > 0.0 && window_covers_P_ref) {
+                // A surface wave of amplitude swing/2 at period P_ref carries a
+                // flux amplitude Gamma sqrt(omega_ref) swing/2, with Gamma the
+                // thermal inertia of the surface node, attenuated to the cut by
+                // exp(-z_c/delta_ref). The whole swing is charged to P_ref, so
+                // the bound is conservative.
                 const double Gamma = std::sqrt(kk[0] * rr[0] * cc[0]);
                 const thermal::EqCut cut = thermal::eqChooseCut(z.data(), n_layers, delta_ref);
                 if (cut.j >= 0) {
@@ -640,7 +666,7 @@ int main(int argc, char** argv) {
     }
 
     if (csv.is_open()) {
-        // Sorted by face so the file is reproducible regardless of scheduling.
+        // Rows sorted by facet, so the file does not depend on thread scheduling
         std::vector<std::size_t> order(csv_rows.size() / kCsvCols);
         for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
         std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {

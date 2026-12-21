@@ -1,15 +1,31 @@
-// test_eq_seasonal -- the two-timescale (seasonal) seed correction, eqSeedSeasonalApply().
-//
-// No arguments: self-contained checks.
-//   S1  constant season (every phase identical to the base series): the correction
-//       is identically zero, so the seed comes back unchanged (|dT| < 1e-6 K).
-//   S2  a warm season BEFORE the seed epoch raises the deep column and lowers
-//       nothing at depth below the annual mean; refusal paths report a reason.
-// With a file argument: parity harness. The file (little-endian float64) holds
-//   nz, z[nz], kc[nz], rho[nz], K, NS, period_s, cycle_s, tau_s, flux[K*NS],
-//   n_eq, span_eq_s, Feq[n_eq]
-// and the program prints the base seed and the corrected seed, one node per line,
-// so an independent implementation can be compared on IDENTICAL inputs.
+/**
+ * @file test_eq_seasonal.cpp
+ * @brief Test of the seasonal correction of the spin-up seed, eqSeedSeasonalApply() (eq_seed.h).
+ *
+ * Without arguments the program runs three checks on a 40-node Moon-like
+ * column with K = 12 phases of NS = 24 samples, a synodic month as the diurnal
+ * cycle and the eclipse year (346.62 d) as the seasonal period:
+ *
+ *     S1  Every phase equal to the base forcing: the correction is applied
+ *         and changes no node by 1e-6 K or more.
+ *     S2  A bright season centered half a year before the seed epoch and a
+ *         seed window at 1e-3 W m^-2: the correction is applied and the
+ *         deepest node is more than 5 K warmer after it. An input without a
+ *         column and with K = 2 is not applied and gives a reason.
+ *     S3  eqSeedSeasonalState() followed by eqSeedSeasonalApplyState() matches
+ *         the one-call correction to 1e-9 K, and a minimum correction of
+ *         1e6 K leaves the column unchanged with why = "below min correction".
+ *
+ * Exit status 0 when all pass.
+ *
+ * With a file argument the program reads the inputs from that file and prints
+ * the base and corrected seeds, so that an independent implementation can be
+ * compared on the same inputs. The file holds little-endian float64 values:
+ * nz, z[nz], kc[nz], rho[nz], K, NS, period_s, cycle_s, tau_s, flux[K NS],
+ * n_eq, span_eq_s, Feq[n_eq]. The output is one summary line, then
+ * "z T_base T_corrected" per node. Exit status 0 if the correction was
+ * applied, 1 if not, 2 if the file is short.
+ */
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -21,18 +37,24 @@
 
 namespace {
 int g_fail = 0;
+/// Print one check result and count a failure.
 void check(bool ok, const std::string& what, const std::string& detail = "") {
     std::printf("  [%s] %s%s%s\n", ok ? "PASS" : "FAIL", what.c_str(), detail.empty() ? "" : " -- ", detail.c_str());
     if (!ok) ++g_fail;
 }
-const double kCp[4] = {2.7431, 2.3616e-3, -1.2340e-5, 8.9093e-9};   // Moon cp(T) coefficients, cp0 = -3.6125
+// Moon cp(T) coefficients c1..c4 [J kg^-1 K^-1], with c0 = -3.6125 (Hayne et al., 2017, Eq. A6)
+const double kCp[4] = {2.7431, 2.3616e-3, -1.2340e-5, 8.9093e-9};
 
+/// Column, base seed T0 and corrected seed T1 [K], with both results.
 struct Run {
     std::vector<double> z, kc, rho, T0, T1;
     thermal::EqSeedResult base;
     thermal::EqSeedSeasonalResult sr;
 };
 
+/// Seed the column from the window forcing Feq [W m^-2] over span_eq [s]
+/// (Qb = 0.018 W m^-2, eps = 0.95, chi = 2.7), then apply the seasonal
+/// correction for the K x NS phase-major flux.
 Run run(const std::vector<double>& z, const std::vector<double>& kc, const std::vector<double>& rho,
         const std::vector<double>& Feq, double span_eq, int K, int NS, double period, double cycle,
         double tau, const std::vector<float>& flux) {
@@ -54,6 +76,8 @@ Run run(const std::vector<double>& z, const std::vector<double>& kc, const std::
     return r;
 }
 
+/// Moon-like column of n nodes to zmax [m], geometric spacing from a 1 mm first
+/// layer, kc and rho graded with H = 0.06 m (Hayne et al., 2017, Eqs. A2 and A5).
 void moonColumn(std::vector<double>& z, std::vector<double>& kc, std::vector<double>& rho, int n = 40, double zmax = 0.4706) {
     z.resize(n); kc.resize(n); rho.resize(n);
     const double rr = std::pow(zmax / 1e-3, 1.0 / (n - 2));
@@ -68,6 +92,7 @@ void moonColumn(std::vector<double>& z, std::vector<double>& kc, std::vector<dou
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Synodic month and eclipse year [s]
     const double PS = 29.530588 * 86400.0, PA = 346.62 * 86400.0;
     if (argc > 1) {
         std::ifstream f(argv[1], std::ios::binary);
@@ -93,7 +118,7 @@ int main(int argc, char** argv) {
     const int K = 12, NS = 24;
     std::vector<double> day(NS);
     for (int i = 0; i < NS; ++i) { const double ph = 2.0 * M_PI * (i + 0.5) / NS; day[i] = std::max(0.0, 300.0 * std::sin(ph)); }
-    {   // S1: constant season, base on the very same series -> zero correction
+    {   // S1: every phase equals the base series, so the correction is zero
         std::vector<float> flux(static_cast<std::size_t>(K) * NS);
         for (int k = 0; k < K; ++k) for (int i = 0; i < NS; ++i) flux[k * NS + i] = static_cast<float>(day[i]);
         std::vector<double> Feq(day.begin(), day.end());
@@ -121,7 +146,8 @@ int main(int argc, char** argv) {
         const auto rr = thermal::eqSeedSeasonalApply(bad, r.base, s0, T.data());
         check(!rr.applied && std::string(rr.why).size() > 0, "S2 refusal reports a reason", rr.why);
     }
-    {   // S3: state + apply-state == one-shot apply; the min-correction gate leaves the column untouched
+    {   // S3: state then apply-state equals the one-call correction, and a large
+        // minimum correction leaves the column unchanged
         std::vector<float> flux(static_cast<std::size_t>(K) * NS);
         for (int k = 0; k < K; ++k) {
             const double sc = 0.5 + 0.5 * std::cos(2.0 * M_PI * (k + 0.5) / K);

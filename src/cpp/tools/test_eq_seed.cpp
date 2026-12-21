@@ -1,14 +1,34 @@
-// Gate for the ONE shared spin-up seed (src/cpp/thermal/eq_seed.h).
-//
-// Why this file exists: before 2026-08-11 the engine shipped four different
-// initial conditions spanning 46.7 K on a permanently shadowed lunar column,
-// and NO test compared any two of them. The divergence was found by hand.
-// Everything below is a property the seed must have on EVERY solver path, so
-// that a future edit to one path cannot silently reintroduce a private seed.
-//
-// Build: cmake --build build --target test_eq_seed
-// Run:   ./build/bin/test_eq_seed        (exit 0 = pass)
-
+/**
+ * @file test_eq_seed.cpp
+ * @brief Test of the spin-up seed eqSeedColumn() shared by all solver paths (eq_seed.h).
+ *
+ * Every solver path seeds with eqSeedColumn(), so its properties are checked
+ * once here, on a 40-node Moon-like column to 1.2 m with Qb = 0.018 W m^-2,
+ * eps = 0.95 and chi = 2.7 (T_w anchor unless stated):
+ *
+ *     1  A dark column seeds at T_geo = (Qb/(eps sigma))^(1/4) to 1e-12 K,
+ *        and T_deep > T_surface.
+ *     2  The conducted flux k (T[i] - T[i-1])/dz, with k at the shallower node,
+ *        equals Qb at every link to a relative 1e-9.
+ *     3  F = 1e-12 W m^-2 seeds within 1e-9 K of F = 0, and for F = 0 and
+ *        1e-6 to 1400 W m^-2 the surface equals ((F + Qb)/(eps sigma))^(1/4)
+ *        to 1e-12 K.
+ *     4  Qb = 0 gives an isothermal column (spread 0 K), and Qb = 0 with F = 0
+ *        gives ABSOLUTE_ZERO_K at the surface with clamped_low set.
+ *     5  No upper bound: 2557 W m^-2 seeds above 400 K, and 6000 W m^-2 above
+ *        500 K and within 1e-6 K of the closed form.
+ *     6  The same inputs in separate storage give the same bits.
+ *     7  The Martinez (2021) law gives a finite, non-decreasing column whose
+ *        T_deep differs from the Hayne one by more than 1e-6 K.
+ *     8  analyticSeedCycles() is 0 in physical mode and 24 in legacy mode for
+ *        the Moon (nyearseq = 2), an explicit count is used as given, and an
+ *        unknown seed name is rejected.
+ *     9  Kirchhoff depth profile with the lumped anchor (see below).
+ *
+ * The last block checks which seed Model::Model applies: the shared seed for a
+ * finite forcing series, and Profile::init_T(), which does not depend on
+ * latitude, for an empty or all-NaN series. Exit status 0 when all pass.
+ */
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -22,19 +42,21 @@ namespace {
 
 int g_fail = 0;
 
+/// Print one check result and count a failure.
 void check(bool ok, const std::string& what, const std::string& detail = "") {
     std::printf("  [%s] %s%s%s\n", ok ? "PASS" : "FAIL", what.c_str(),
                 detail.empty() ? "" : " -- ", detail.c_str());
     if (!ok) ++g_fail;
 }
 
-// A lunar-like 40-node geometric column, ks/kd/rhos/rhod/H from the Moon.
+/// Moon-like column, geometric spacing from a 1 mm first layer, kc and rho
+/// graded as kd + (ks - kd) exp(-z/H) (Hayne et al., 2017, Eqs. A2 and A5).
 struct Column {
     std::vector<double> z, kc, rho;
     double ks = 7.4e-4, kd = 3.4e-3, rhos = 1100.0, rhod = 1800.0, H = 0.06;
     explicit Column(int n = 40, double z_max = 1.2) {
         z.resize(n); kc.resize(n); rho.resize(n);
-        // Geometric stretching, z[0] = 0 exactly (the surface node).
+        // Geometric spacing, z[0] = 0 at the surface node
         const double r = std::pow(z_max / 1e-3, 1.0 / (n - 2));
         double dz = 1e-3;
         z[0] = 0.0;
@@ -49,6 +71,8 @@ struct Column {
     }
 };
 
+/// Seed input for mean absorbed flux F and interior heat flow Qb [W m^-2],
+/// eps = 0.95, chi = 2.7, no forcing series.
 thermal::EqSeedInput moonInput(const Column& c, double F, double Qb = 0.018) {
     thermal::EqSeedInput in;
     in.mean_absorbed_flux = F;
@@ -71,12 +95,8 @@ int main() {
     const int n = static_cast<int>(col.z.size());
     std::vector<double> T(n);
 
-    // -----------------------------------------------------------------------
-    // 1. A permanently shadowed column seeds EXACTLY on the geothermal floor.
-    //    This is gate G2. The floor the solver enforces every step is
-    //    T_geo = (Qb/(eps*sigma))^0.25; the seed must land on it, not 42-47 K
-    //    above it (CPU SIMD shipped 66.246 K, GPU 71.028 K against 24.043 K).
-    // -----------------------------------------------------------------------
+    // 1. A dark column seeds at the geothermal floor the solver applies,
+    //    T_geo = (Qb/(eps sigma))^(1/4) = 24.04 K for the Moon
     {
         auto in = moonInput(col, 0.0);
         const auto r = thermal::eqSeedColumn(in, T.data());
@@ -90,12 +110,8 @@ int main() {
               "T_deep - T_surf = " + std::to_string(r.T_deep - r.T_surface) + " K");
     }
 
-    // -----------------------------------------------------------------------
-    // 2. The profile satisfies the steady-state PHYSICS residual, not an
-    //    increment test: the conducted flux at every interface equals Qb.
-    //    (An arrested column stops changing; only a residual against physics
-    //    can tell "converged" from "stuck".)
-    // -----------------------------------------------------------------------
+    // 2. The conducted flux equals Qb at every link, the steady-state
+    //    condition below the surface
     {
         auto in = moonInput(col, 0.0);
         thermal::eqSeedColumn(in, T.data());
@@ -107,22 +123,17 @@ int main() {
             const double e = std::fabs(q - in.Qb) / in.Qb;
             if (e > worst) { worst = e; worst_i = i; }
         }
-        // The reconstruction differences two nearby temperatures, so the bound
-        // is set by cancellation in T, not by the integration: ulp(T)/dT per
-        // interface. 1e-9 relative is ~5 orders above that and ~9 orders below
-        // anything physical.
+        // The flux is a difference of two close temperatures, so its error is
+        // set by round-off in T, about ulp(T)/dT per link. 1e-9 is well above
+        // that.
         char buf[160];
         std::snprintf(buf, sizeof buf,
                       "worst |q - Qb|/Qb = %.3e at node %d", worst, worst_i);
         check(worst <= 1e-9, "interface conducted flux == Qb everywhere", buf);
     }
 
-    // -----------------------------------------------------------------------
-    // 3. CONTINUITY as F -> 0. The legacy GPU seed had `if (T_eq < 40) T_eq =
-    //    100.0`, a 60 K jump at an arbitrary flux threshold; the legacy CPU
-    //    seed had a 200 K zero-flux fallback and a 50 K floor. A face with
-    //    1e-30 W/m^2 must not seed 60 K away from a face with exactly 0.
-    // -----------------------------------------------------------------------
+    // 3. The seed is continuous as F -> 0 and has no flux threshold. A facet
+    //    with 1e-12 W m^-2 seeds next to one with 0.
     {
         const auto a = thermal::eqSeedColumn(moonInput(col, 0.0), nullptr);
         const auto b = thermal::eqSeedColumn(moonInput(col, 1e-12), nullptr);
@@ -130,11 +141,8 @@ int main() {
               "seed is continuous at F -> 0+",
               "|dT| = " + std::to_string(std::fabs(b.T_surface - a.T_surface)) + " K");
 
-        // The falsifier for the legacy substitutions. Sweep the flux ACROSS
-        // the legacy GPU threshold (T_eq < 40 K -> 100 K, i.e. F ~ 0.14 W/m^2)
-        // and require the closed form everywhere. The legacy branch would miss
-        // by tens of kelvin here; a re-introduced clamp anywhere in the seed
-        // shows up as a finite worst-case error.
+        // Sweep F from 1e-6 to 1400 W m^-2 in steps of 1.5x and require the
+        // closed form at every flux, so any threshold or clamp shows up
         double worst = 0.0, worst_F = 0.0;
         for (double F = 0.0; F <= 1400.0; F = (F == 0.0 ? 1e-6 : F * 1.5)) {
             const auto r = thermal::eqSeedColumn(moonInput(col, F), nullptr);
@@ -150,12 +158,9 @@ int main() {
               "surface anchor is the closed form at every flux, no thresholds", buf);
     }
 
-    // -----------------------------------------------------------------------
-    // 4. Qb <= 0 (an insulated base -- reachable: rockox_generic-test.yaml
-    //    sets Qb: 0.0) gives an ISOTHERMAL column, and Qb == 0 with F == 0
-    //    hits the documented CMB floor with the flag set, not a silent 0 K
-    //    column that makes cp(T) negative.
-    // -----------------------------------------------------------------------
+    // 4. Qb = 0, an insulated base, gives an isothermal column. With F = 0 as
+    //    well the surface is raised to ABSOLUTE_ZERO_K (2.7 K) and clamped_low
+    //    is set, since cp(T) is negative near 0 K.
     {
         auto in = moonInput(col, 40.0, 0.0);
         const auto r = thermal::eqSeedColumn(in, T.data());
@@ -171,21 +176,15 @@ int main() {
               " K, clamped_low = " + std::to_string(int(z.clamped_low)));
     }
 
-    // -----------------------------------------------------------------------
-    // 5. NO UPPER CLAMP ANYWHERE. Mercury's subsolar cycle mean absorbed flux
-    //    is ~2557 W/m^2, i.e. ~468 K -- the old seeds clamped that to 400 K
-    //    silently, and the CPU scalar solver then clamped the RUN at 500 K.
-    //    Both are gone (thermal_model.h, 2026-08-26), so the seed must track
-    //    the radiative-equilibrium temperature at any magnitude. 6000 W/m^2
-    //    is above the old 500 K ceiling; it must come back as physics.
-    // -----------------------------------------------------------------------
+    // 5. The seed has no upper bound. 2557 W m^-2, a cycle-mean flux at the
+    //    Mercury subsolar point, gives about 467 K.
     {
         const auto m = thermal::eqSeedColumn(moonInput(col, 2557.0), nullptr);
         check(m.T_surface > 400.0,
               "Mercury-scale mean flux is not clamped to 400 K",
               "T_surf = " + std::to_string(m.T_surface) + " K");
         const auto h = thermal::eqSeedColumn(moonInput(col, 6000.0), nullptr);
-        // eps*sigma*T^4 = F + Qb, eps = 0.95, F = 6000 -> T = 583.4 K.
+        // eps sigma T^4 = F + Qb with eps = 0.95 and F = 6000 W m^-2 gives T = 577.7 K
         const double expect =
             std::pow((6000.0 + 0.018) / (0.95 * thermal::SIGMA_SB), 0.25);
         check(h.T_surface > 500.0 && std::fabs(h.T_surface - expect) < 1e-6,
@@ -194,19 +193,13 @@ int main() {
               + std::to_string(expect) + " K");
     }
 
-    // -----------------------------------------------------------------------
-    // 6. DETERMINISM / cross-path identity. Every call site marshals its own
-    //    arrays; the guarantee this file pins is that identical inputs give a
-    //    bit-identical column no matter how they were assembled. The GPU host
-    //    seed deliberately reads the DOUBLE reference kc/rho rather than the
-    //    float32 upload buffers so that this holds there too.
-    // -----------------------------------------------------------------------
+    // 6. Each call site assembles its own arrays. Identical values in separate
+    //    storage must give the same bits.
     {
         std::vector<double> A(n), B(n);
         auto in = moonInput(col, 137.0);
         thermal::eqSeedColumn(in, A.data());
-        // Re-marshal the same numbers through fresh storage, as a different
-        // call site would.
+        // The same values copied to new storage, as another call site would
         std::vector<double> z2(col.z), kc2(col.kc), rho2(col.rho);
         auto in2 = in;
         in2.z = z2.data(); in2.kc = kc2.data(); in2.rho = rho2.data();
@@ -216,10 +209,8 @@ int main() {
         check(same, "identical inputs give a BIT-identical column");
     }
 
-    // -----------------------------------------------------------------------
-    // 7. Martinez 2021 conductivity: the seed must integrate the SELECTED law,
-    //    not silently fall back to Hayne, and must stay finite and monotone.
-    // -----------------------------------------------------------------------
+    // 7. With the Martinez and Siegler (2021) conductivity the seed integrates
+    //    that law, not the Hayne one, and stays finite and non-decreasing
     {
         auto in = moonInput(col, 0.0);
         in.cond = thermal::ConductivityModel::Martinez2021;
@@ -236,11 +227,9 @@ int main() {
               std::to_string(r.T_deep - hay.T_deep) + " K");
     }
 
-    // -----------------------------------------------------------------------
-    // 8. The analytic clear-sky pre-conditioner is OFF under the physical
-    //    seed and ON at its historic length under legacy. It is a forcing,
-    //    not a seed; nothing may turn it on by accident.
-    // -----------------------------------------------------------------------
+    // 8. The analytic clear-sky pre-conditioner is off with the physical seed
+    //    and runs nyearseq round(year/day) = 24 cycles with the legacy seed.
+    //    It changes the forcing, so it must not run unless requested.
     {
         const double day = 29.53 * 86400.0, year = 365.25 * 86400.0;
         check(thermal::analyticSeedCycles(thermal::EqSeedMode::Physical, -1.0,
@@ -257,24 +246,20 @@ int main() {
               "an unknown seed name is REFUSED, not defaulted");
     }
 
-    // -----------------------------------------------------------------------
-    // 9. THE KIRCHHOFF DEPTH PROFILE and its two EXACT reductions.
-    //
-    // The profile integrates the potential G(T) = T + R4*T^4 rather than T,
-    // which adds R4*W(0) with W(0) = T_w^4 - T_anchor^4. Both reductions below
-    // are exact statements, not tolerances, so they are checked BITWISE:
-    //   * chi == 0   -> G is the identity, nothing to add;
-    //   * zero swing -> the anchor IS T_w, so W(0) is identically zero.
-    // Both are held by control flow (the correction is gated on
-    // eqSeedAnchorRan()), which is why bitwise is achievable at all.
-    // -----------------------------------------------------------------------
+    // 9. Kirchhoff depth profile. With the lumped anchor the profile is
+    //    integrated in the potential G(T) = T + R4 T^4, R4 = R350/4, which adds
+    //    R4 W(0) with W(0) = T_w^4 - T_anchor^4. For chi = 0 (G is the identity)
+    //    and for zero swing (the anchor is T_w, W(0) = 0) eqSeedColumn() takes
+    //    the plain integration instead, so those two cases are compared bit
+    //    for bit with it.
     {
         std::printf("\n-- Kirchhoff depth profile --\n");
         const double kMoonDay = 29.530588 * 86400.0;
         const double kMoonCp0 = -3.6125;
         static const double kMoonCp[4] = {2.7431, 2.3616e-3, -1.2340e-5, 8.9093e-9};
 
-        // G and its inverse: exact identity at R4 == 0, round trip otherwise.
+        // G and its inverse: the identity at R4 = 0, and a round trip to a
+        // relative 1e-14 over 5 to 700 K otherwise
         check(thermal::eqSeedKirchhoffG(237.125, 0.0) == 237.125 &&
               thermal::eqSeedKirchhoffGInv(237.125, 0.0) == 237.125,
               "G and G^-1 are the EXACT identity at chi == 0 (bitwise)");
@@ -290,7 +275,7 @@ int main() {
                   "worst relative " + std::to_string(worst));
         }
 
-        // A forcing series with a real diurnal swing, so the anchor runs.
+        // 96 samples of 1361 * 0.88 max(0, cos) [W m^-2], so the anchor runs
         const int ns = 96;
         std::vector<double> Fs(ns);
         for (int i = 0; i < ns; ++i) {
@@ -323,8 +308,8 @@ int main() {
               "the surface node is the anchor, bitwise -- the profile does not "
               "re-litigate it");
 
-        // The invariant itself: at depth the wave is gone, so
-        // G(T(z)) - G(T_anchor) - R4*W(0) must equal Qb * INT dz/k_c exactly.
+        // At the deepest node the wave has decayed, so
+        // G(T) - G(T_anchor) - R4 W(0) = Qb sum dz/k_c, to a relative 1e-9
         {
             double Rk = 0.0;
             for (int i = 1; i < n; ++i) Rk += (col.z[i] - col.z[i - 1]) / col.kc[i - 1];
@@ -338,9 +323,9 @@ int main() {
                   "lhs " + std::to_string(lhs) + " rhs " + std::to_string(rhs));
         }
 
-        // The correction can only WARM the column: W(0) >= 0 raises G. The
-        // comparison has to hold the ANCHOR fixed -- against the warm-anchor
-        // seed the whole column is warmer for a reason that is not this term.
+        // W(0) >= 0, so the fourth-moment term warms the deep column relative to
+        // a plain integration from the same anchor. The T_w seed is warmer at
+        // every depth for another reason, so it is not the comparison.
         {
             double T = rk.T_anchor;
             for (int i = 1; i < n; ++i) {
@@ -353,7 +338,7 @@ int main() {
                       std::to_string(T) + " K");
         }
 
-        // REDUCTION 1 -- chi == 0. Bitwise against the plain integration.
+        // chi = 0: the same bits as the plain integration
         {
             thermal::EqSeedInput i0 = in;
             i0.R350 = 0.0;
@@ -370,8 +355,8 @@ int main() {
                   "REDUCTION chi == 0: BITWISE identical to the plain profile");
         }
 
-        // REDUCTION 2 -- zero diurnal swing. A flat series makes the cold and
-        // warm brackets coincide, so W(0) is identically zero.
+        // Zero swing: a flat series makes the cold and warm brackets equal, so
+        // W(0) = 0 and the profile has the same bits as the plain integration
         {
             std::vector<double> Ff(ns, 220.0);
             thermal::EqSeedForcing ff = fc;
@@ -392,9 +377,9 @@ int main() {
                   "REDUCTION zero swing: BITWISE identical to the plain profile");
         }
 
-        // Qb == 0 is NOT an isothermal column once chi > 0 and the face swings.
-        // d<G>/dz = 0 holds <G> fixed, so as the wave dies <T^4> falls toward
-        // <T>^4 and <T> rises. Suppressing that would be a silent substitution.
+        // With chi > 0 and a diurnal swing, Qb = 0 does not give an isothermal
+        // column. d<G>/dz = 0 holds <G> fixed, so as the wave decays <T^4>
+        // falls toward <T>^4 and <T> rises with depth.
         {
             thermal::EqSeedInput iq = in;
             iq.Qb = 0.0;
@@ -402,8 +387,8 @@ int main() {
             std::vector<double> Tq(n);
             const thermal::EqSeedResult rq = thermal::eqSeedColumn(iq, Tq.data());
             const double R4 = iq.R350 * 0.25;
-            // <G> must be CONSTANT down the column: G(T(z)) - R4*W(z) = G(T_0).
-            // At depth W -> 0, so G(T_deep) - G(T_anchor) == R4*W(0) exactly.
+            // <G> is constant down the column, G(T(z)) - R4 W(z) = G(T_0). At
+            // depth W -> 0, so G(T_deep) - G(T_anchor) = R4 W(0) to a relative 1e-9.
             const double lhs = thermal::eqSeedKirchhoffG(Tq[n - 1], R4) -
                                thermal::eqSeedKirchhoffG(rq.T_anchor, R4);
             check(rq.kirchhoff_profile && Tq[n - 1] > Tq[0] &&
@@ -413,8 +398,8 @@ int main() {
                   "T_deep - T_surf = " + std::to_string(Tq[n - 1] - Tq[0]) + " K");
         }
 
-        // Martinez does not separate as k_c(z)*g(T), so G does not exist for it
-        // -- and that must be REPORTED, not silently skipped.
+        // The Martinez law does not factor as k_c(z) g(T), so it has no
+        // Kirchhoff potential, and kirchhoff_profile reports that
         {
             thermal::EqSeedInput im = in;
             im.cond = thermal::ConductivityModel::Martinez2021;
@@ -424,8 +409,8 @@ int main() {
                   "Martinez2021 does NOT get the Kirchhoff profile, and says so");
         }
 
-        // Every anchor fallback must also fall back to the plain profile: the
-        // correction is identically zero whenever the anchor is T_w.
+        // An anchor fallback uses T_w, where the correction is zero, so the
+        // profile is the plain one
         {
             thermal::EqSeedForcing fr = fc;
             fr.radiation_coupled = true;
@@ -440,13 +425,9 @@ int main() {
         }
     }
 
-    // ---- The seed a Model ACTUALLY applies, and the downgrade ------------
-    // Model::Model applies the shared seed only when it holds a usable forcing
-    // series. When it does not, the column keeps Profile::init_T's flux-blind,
-    // latitude-blind T_ss/sqrt(2) answer -- a 72-74 K different initial
-    // condition on the asteroid facets used to measure it. `seed_applied` is
-    // the machine-readable record of which one a given Model got, and these
-    // checks exist so a future edit cannot make the downgrade invisible again.
+    // Which seed Model::Model applies. The shared seed needs a usable forcing
+    // series. Without one the column keeps Profile::init_T(), which does not
+    // depend on flux or latitude. Model::seed_applied records which was used.
     std::printf("\n[Model::Model -- which seed was actually applied]\n");
     {
         thermal::Planet moon("Moon");
@@ -463,16 +444,15 @@ int main() {
         check(m_ok.seed_applied,
               "a finite 2xN forcing series gets the SHARED per-face seed");
 
-        // No forcing matrix at all: the shared seed cannot run.
+        // No forcing matrix: the shared seed cannot run
         Eigen::MatrixXd none;
         thermal::Model m_none(moon, 0.0, times, none, cfg, false);
         check(!m_none.seed_applied,
               "an EMPTY forcing matrix falls back to Profile::init_T "
               "(warned, not silent)");
 
-        // Entirely non-finite forcing: same downgrade, different cause. This
-        // is the reachable one -- a NaN in the illumination array empties the
-        // series without any malformed call.
+        // All forcing values NaN: the same fallback. A run reaches this case
+        // through non-finite illumination values.
         Eigen::MatrixXd nans(2, static_cast<int>(times.size()));
         for (int i = 0; i < static_cast<int>(times.size()); ++i) {
             nans(0, i) = times[i];
@@ -483,8 +463,8 @@ int main() {
               "an all-non-finite forcing series falls back to Profile::init_T "
               "(warned, not silent)");
 
-        // The two fallbacks must produce the SAME column, and it must be the
-        // latitude-blind one: init_T ignores its lat argument by contract.
+        // init_T() ignores its latitude argument, so latitudes 0 and 1.2 rad
+        // give the same column
         thermal::Model m_eq(moon, 1.2, times, none, cfg, false);
         bool same = (m_eq.N_z == m_none.N_z);
         for (int i = 0; same && i < m_none.N_z; ++i)
