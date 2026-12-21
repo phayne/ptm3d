@@ -1,15 +1,12 @@
 /**
  * @file thermal_kernels.cpp
- * @brief GPU kernel implementations for thermal solver
+ * @brief HIP and CUDA kernels for the batched 1-D thermal solver.
  *
- * This file is compiled with HIP (hipcc) when GPU support is enabled.
- * Contains the actual __global__ kernel implementations.
- *
- * Key design principles:
- * 1. One thread per face - each thread owns a complete depth column
- * 2. Register-based storage - entire T profile kept in registers
- * 3. Coalesced memory access - SoA layout ensures adjacent threads access adjacent memory
- * 4. Linearized surface BC - avoids Newton iterations on GPU
+ * One thread owns one face's depth column in per-thread arrays. Per-node arrays are
+ * layer-major (index layer * n_faces + face), so the threads of a block read adjacent
+ * addresses. The surface emission is linearized about the start-of-step temperature
+ * instead of solved by Newton iteration. Only the HIP and CUDA builds compile this file,
+ * so the OpenCL build and the test suite do not exercise it.
  */
 
 #include "thermal_kernels.h"
@@ -22,13 +19,14 @@
 namespace gpu {
 namespace kernels {
 
-// ============================================================================
-// Device helper functions
-// ============================================================================
-
 /**
- * @brief Horner's method for polynomial evaluation on GPU
- * cp(T) = cp0 + T * (c0 + T * (c1 + T * c2 ...))
+ * @brief cp(T) = base + T (coeffs[0] + T (coeffs[1] + ...)) by Horner's rule.
+ *
+ * @param T        Temperature [K]
+ * @param coeffs   Coefficients of T, T^2, ...
+ * @param n_coeffs Length of coeffs. 0 returns base.
+ * @param base     Constant term cp0 [J kg^-1 K^-1]
+ * @return cp [J kg^-1 K^-1]
  */
 __device__ __forceinline__
 float evalPolynomial(float T, const float* coeffs, int n_coeffs, float base) {
@@ -42,23 +40,15 @@ float evalPolynomial(float T, const float* coeffs, int n_coeffs, float base) {
 }
 
 /**
- * @brief Compute k(T) = kc * (1 + R350 * T^3)   [Hayne et al. (2017)]
+ * @brief k = kc (1 + R350 T^3) with R350 = chi/350^3 (Hayne et al., 2017, Eq. A4).
  *
- * this returned `kc + R350*T^3` -- ADDITIVE, not multiplicative -- and
- * its own doc comment stated that wrong formula, so the two agreed with each
- * other and with nothing else. Every other path in PTM3D uses the
- * multiplicative Hayne form: `thermal_model.cpp` (CPU profile/grid/batch),
- * `thermal_kernels.cl`, and the LIVE OpenCL kernel string in
- * `thermal_opencl.cpp::getEmbeddedKernelSource()`. With R350 = chi/350^3 =
- * 6.297e-8 and kc ~ 1.5e-3 W/m/K, the correct k(350 K) is 5.6e-3; the additive
- * form gave 1.5e-3 + 2.7 = 2.70 W/m/K, ~480x too large, and ~700x at lunar noon.
+ * Same law as Profile::update_k (thermal_model.cpp) and the Hayne branch of the
+ * OpenCL kernel. This backend is not exercised by the OpenCL build or the tests.
  *
- * NOT RUNTIME-TESTED. This translation unit is compiled only by the HIP and
- * CUDA backends (`src/cpp/gpu/CMakeLists.txt:69,:106` configure_file(... .cu
- * COPYONLY)); the macOS/OpenCL build used for every PTM3D result to date never
- * compiles it, so no baseline exists to regress and the fix cannot be executed
- * on this machine. It is a textual correction to match the three live
- * implementations. See docs/KNOWN_LIMITATIONS.md.
+ * @param T    Temperature [K]
+ * @param kc   Contact conductivity [W m^-1 K^-1]
+ * @param R350 chi/350^3 [K^-3]
+ * @return k [W m^-1 K^-1]
  */
 __device__ __forceinline__
 float computeK(float T, float kc, float R350) {
@@ -67,10 +57,9 @@ float computeK(float T, float kc, float R350) {
     return kc * (1.0f + R350 * T3);
 }
 
-// ============================================================================
-// Material Update Kernel
-// ============================================================================
-
+/**
+ * @brief Property update, one thread per node. See launchMaterialUpdateKernel.
+ */
 __global__
 void materialUpdateKernel(
     const float* __restrict__ T,
@@ -93,15 +82,12 @@ void materialUpdateKernel(
 
     float Ti = T[idx];
 
-    // k(T) = kc * (1 + R350 * T^3)   [was stated additively in the HIP/CUDA path]
     float ki = computeK(Ti, kc[idx], R350);
     k[idx] = ki;
 
-    // cp(T) via Horner's method
     float cpi = evalPolynomial(Ti, cp_coeffs, n_cp_coeffs, cp0);
     cp[idx] = cpi;
 
-    // kappa = k / (rho * cp)
     float rhoi = rho[idx];
     kappa[idx] = ki / (rhoi * cpi);
 }
@@ -136,10 +122,9 @@ void launchMaterialUpdateKernel(
     #endif
 }
 
-// ============================================================================
-// Surface Boundary Condition Kernel
-// ============================================================================
-
+/**
+ * @brief Explicit surface-node update, one thread per face. See launchSurfaceBCKernel.
+ */
 __global__
 void surfaceBCKernel(
     float* __restrict__ T,
@@ -154,33 +139,29 @@ void surfaceBCKernel(
     int face = blockIdx.x * blockDim.x + threadIdx.x;
     if (face >= n_faces) return;
 
-    // Surface is at layer 0: index = 0 * n_faces + face = face
+    // Layer 0 of this face is at index face
     float T_surf = T[face];
     float k_surf = k[face];
     float eps = emissivity[face];
     float Q_in = flux[face];
 
-    // Linearized radiative BC
     float T2 = T_surf * T_surf;
     float T3 = T2 * T_surf;
     float T4 = T2 * T2;
 
-    // Radiative emission
     float Q_rad = eps * sigma * T4;
 
-    // Net flux
     float Q_net = Q_in - Q_rad;
 
-    // Linearized update: dT/dt = Q_net / (rho * cp * dz)
-    // Using linearized radiation: d(sigma*T^4)/dT = 4*sigma*T^3
+    // Denominator k0/dz0 + 4 eps sigma T0^3 [W m^-2 K^-1]. The increment
+    // Q_net dt / denom has units [K s] (see launchSurfaceBCKernel).
     float rad_coeff = 4.0f * eps * sigma * T3;
     float cond_coeff = k_surf / dz0;
 
-    // Implicit linearization for stability
     float denom = cond_coeff + rad_coeff;
     if (denom > 1e-10f) {
         float dT = Q_net * dt / denom;
-        // Limit temperature change for stability
+        // Increment clipped to [-10, 10]
         dT = fminf(fmaxf(dT, -10.0f), 10.0f);
         T[face] = T_surf + dT;
     }
@@ -207,22 +188,12 @@ void launchSurfaceBCKernel(
     #endif
 }
 
-// ============================================================================
-// Main Thermal Solver Kernel - Register-based Thomas Algorithm
-// ============================================================================
-
 /**
- * This kernel implements the Crank-Nicolson scheme with Thomas algorithm
- * entirely in GPU registers. Each thread handles one face's depth column.
+ * @brief Crank-Nicolson column step from precomputed properties, one thread per face.
  *
- * The key insight is that for small grids (N <= 64), we can keep the entire
- * tridiagonal system in registers, avoiding all intermediate memory access.
- *
- * Crank-Nicolson discretization:
- *   (1 + r/2) * T_new[i] - r/4 * (T_new[i-1] + T_new[i+1])
- * = (1 - r/2) * T_old[i] + r/4 * (T_old[i-1] + T_old[i+1])
- *
- * where r = kappa * dt / dz^2
+ * The system is the one documented at launchCombinedThermalKernel (thermal_kernels.h).
+ * The column and the tridiagonal coefficients live in per-thread arrays of length
+ * MAX_REGISTER_LAYERS, which the compiler may place in registers or in private memory.
  */
 __global__
 void thermalSolverKernel(
@@ -244,12 +215,10 @@ void thermalSolverKernel(
     int face = blockIdx.x * blockDim.x + threadIdx.x;
     if (face >= n_faces) return;
 
-    // Limit to max register size
+    // Columns longer than the per-thread arrays are left unchanged, without an error
     if (n_layers > MAX_REGISTER_LAYERS) return;
 
-    // =========================================================================
-    // 1. Load temperature column into registers (coalesced read)
-    // =========================================================================
+    // 1. Load the column. Layer-major indexing makes the reads coalesced.
     float T_local[MAX_REGISTER_LAYERS];
     float kappa_local[MAX_REGISTER_LAYERS];
 
@@ -260,69 +229,61 @@ void thermalSolverKernel(
         kappa_local[i] = kappa[idx];
     }
 
-    // Load boundary conditions
     float T_bot = T_deep[face];
     float Q_bot = Qb[face];
     float eps = emissivity[face];
     float Q_surf = flux[face];
 
-    // =========================================================================
-    // 2. Build tridiagonal system in registers
-    // =========================================================================
-    // Crank-Nicolson: A * T_new = B * T_old + source
-    // Tridiagonal system: a[i]*T[i-1] + b[i]*T[i] + c[i]*T[i+1] = d[i]
+    // 2. Tridiagonal system a[i] T'[i-1] + b[i] T'[i] + c[i] T'[i+1] = d[i] for the new T'
 
     float a[MAX_REGISTER_LAYERS];  // Lower diagonal
     float b[MAX_REGISTER_LAYERS];  // Main diagonal
     float c[MAX_REGISTER_LAYERS];  // Upper diagonal
     float d[MAX_REGISTER_LAYERS];  // RHS
 
-    // Interior nodes (i = 1 to n_layers-2)
+    // Interior nodes 1 .. n_layers - 2. kappa_i is used for both links of node i.
     #pragma unroll 4
     for (int i = 1; i < n_layers - 1 && i < MAX_REGISTER_LAYERS - 1; ++i) {
         float dz_minus = z[i] - z[i-1];
         float dz_plus = z[i+1] - z[i];
         float dz_avg = 0.5f * (dz_minus + dz_plus);
 
-        // Fourier number
+        // Fourier numbers of the upper and lower links
         float r_minus = kappa_local[i] * dt / (dz_minus * dz_avg);
         float r_plus = kappa_local[i] * dt / (dz_plus * dz_avg);
 
-        // Crank-Nicolson coefficients (implicit part)
+        // Half of the flux divergence at the new time (left) and half at the old (d)
         a[i] = -0.5f * r_minus;
         c[i] = -0.5f * r_plus;
         b[i] = 1.0f + 0.5f * (r_minus + r_plus);
 
-        // RHS: explicit part
         d[i] = T_local[i] * (1.0f - 0.5f * (r_minus + r_plus))
              + 0.5f * r_minus * T_local[i-1]
              + 0.5f * r_plus * T_local[i+1];
     }
 
-    // =========================================================================
-    // 3. Surface boundary condition (i = 0)
-    // =========================================================================
+    // 3. Surface node: a cell of thickness dz0 with heat capacity. Emission is
+    // linearized about T0, eps sigma T^4 ~ eps sigma T0^4 + h (T - T0) with
+    // h = 4 eps sigma T0^3, and enters in Crank-Nicolson form. Bi r0 = h dt/(rho cp dz0).
     {
         float dz0 = z[1] - z[0];
-        float k0 = k[face];  // k at surface
+        float k0 = k[face];  // k at layer 0
 
-        // Linearized radiative BC
         float T0 = T_local[0];
         float T0_3 = T0 * T0 * T0;
         float T0_4 = T0_3 * T0;
 
-        // Coefficients for surface node
         float r0 = kappa_local[0] * dt / (dz0 * dz0);
 
-        // Radiative coupling coefficient
-        float h_rad = 4.0f * eps * sigma * T0_3;  // Linearized
+        float h_rad = 4.0f * eps * sigma * T0_3;  // [W m^-2 K^-1]
         float Bi = h_rad * dz0 / k0;  // Biot number
 
-        a[0] = 0.0f;  // No node below surface
+        a[0] = 0.0f;  // No node above the surface
         c[0] = -0.5f * r0;
         b[0] = 1.0f + 0.5f * r0 + 0.5f * Bi * r0;
 
-        // RHS with flux source
+        // r0 dz0/k0 = dt/(rho cp dz0). The + h T0 term with the -0.5 Bi r0 T0 above
+        // leaves dt/(rho cp dz0) (Q - eps sigma T0^4 + h T0/2) on the right side.
         float Q_rad = eps * sigma * T0_4;
         float Q_net = Q_surf - Q_rad + h_rad * T0;  // Linearization correction
         d[0] = T0 * (1.0f - 0.5f * r0 - 0.5f * Bi * r0)
@@ -330,15 +291,14 @@ void thermalSolverKernel(
              + r0 * dz0 / k0 * Q_net;
     }
 
-    // =========================================================================
-    // 4. Bottom boundary condition (i = n_layers - 1)
-    // =========================================================================
+    // 4. Bottom node. Where |Qb| > 1e-10, a cell of thickness dz_last heated by Qb.
+    // Otherwise T is fixed at T_deep. The CPU solver and the OpenCL persistentThermalKernel
+    // use T[n-1] = T[n-2] + Qb dz/k_{n-2} for every Qb.
     {
         int i = n_layers - 1;
         float dz_last = z[i] - z[i-1];
 
         if (fabsf(Q_bot) > 1e-10f) {
-            // Flux boundary condition
             float r = kappa_local[i] * dt / (dz_last * dz_last);
             a[i] = -0.5f * r;
             c[i] = 0.0f;
@@ -347,7 +307,6 @@ void thermalSolverKernel(
                  + 0.5f * r * T_local[i-1]
                  + dt * Q_bot / (rho[i * n_faces + face] * cp[i * n_faces + face] * dz_last);
         } else {
-            // Fixed temperature boundary
             a[i] = 0.0f;
             c[i] = 0.0f;
             b[i] = 1.0f;
@@ -355,9 +314,7 @@ void thermalSolverKernel(
         }
     }
 
-    // =========================================================================
-    // 5. Thomas algorithm (forward elimination) - entirely in registers
-    // =========================================================================
+    // 5. Thomas algorithm, forward elimination (no pivoting)
     #pragma unroll 4
     for (int i = 1; i < n_layers && i < MAX_REGISTER_LAYERS; ++i) {
         float w = a[i] / b[i-1];
@@ -365,9 +322,7 @@ void thermalSolverKernel(
         d[i] = d[i] - w * d[i-1];
     }
 
-    // =========================================================================
-    // 6. Back substitution - entirely in registers
-    // =========================================================================
+    // 6. Back substitution
     T_local[n_layers - 1] = d[n_layers - 1] / b[n_layers - 1];
 
     #pragma unroll 4
@@ -375,9 +330,7 @@ void thermalSolverKernel(
         T_local[i] = (d[i] - c[i] * T_local[i+1]) / b[i];
     }
 
-    // =========================================================================
-    // 7. Write back to global memory (coalesced write)
-    // =========================================================================
+    // 7. Store the column
     #pragma unroll 8
     for (int i = 0; i < n_layers && i < MAX_REGISTER_LAYERS; ++i) {
         int idx = i * n_faces + face;
@@ -414,13 +367,12 @@ void launchThermalSolverKernel(
     #endif
 }
 
-// ============================================================================
-// Combined Kernel - Material Update + Thermal Solve
-// ============================================================================
-
 /**
- * Combined kernel that does material property update and thermal solve
- * in a single kernel launch. More efficient for reducing launch overhead.
+ * @brief Property update and Crank-Nicolson column step, one thread per face.
+ *
+ * See launchCombinedThermalKernel (thermal_kernels.h) for the system. The assembly
+ * repeats thermalSolverKernel, with k, cp, kappa and rho taken from per-thread arrays.
+ * Change the two together.
  */
 __global__
 void combinedThermalKernel(
@@ -448,14 +400,13 @@ void combinedThermalKernel(
     if (face >= n_faces) return;
     if (n_layers > MAX_REGISTER_LAYERS) return;
 
-    // Load and update properties in registers
     float T_local[MAX_REGISTER_LAYERS];
     float k_local[MAX_REGISTER_LAYERS];
     float cp_local[MAX_REGISTER_LAYERS];
     float kappa_local[MAX_REGISTER_LAYERS];
     float rho_local[MAX_REGISTER_LAYERS];
 
-    // Load temperature and compute properties
+    // Load the column and evaluate k, cp and kappa at the start-of-step T
     #pragma unroll 8
     for (int i = 0; i < n_layers && i < MAX_REGISTER_LAYERS; ++i) {
         int idx = i * n_faces + face;
@@ -466,31 +417,27 @@ void combinedThermalKernel(
         float rho_i = rho[idx];
         rho_local[i] = rho_i;
 
-        // k(T) = kc * (1 + R350 * T^3)   [was stated additively in the HIP/CUDA path]
         float ki = computeK(Ti, kc_i, R350);
         k_local[i] = ki;
 
-        // cp(T)
         float cpi = evalPolynomial(Ti, cp_coeffs, n_cp_coeffs, cp0);
         cp_local[i] = cpi;
 
-        // kappa = k / (rho * cp)
         kappa_local[i] = ki / (rho_i * cpi);
     }
 
-    // Load boundary conditions
     float T_bot = T_deep[face];
     float Q_bot = Qb[face];
     float eps = emissivity[face];
     float Q_surf = flux[face];
 
-    // Build and solve tridiagonal system (same as thermalSolverKernel)
+    // Tridiagonal system, assembled as in thermalSolverKernel
     float a[MAX_REGISTER_LAYERS];
     float b[MAX_REGISTER_LAYERS];
     float c[MAX_REGISTER_LAYERS];
     float d[MAX_REGISTER_LAYERS];
 
-    // Interior nodes
+    // Interior nodes. kappa_i is used for both links of node i.
     #pragma unroll 4
     for (int i = 1; i < n_layers - 1 && i < MAX_REGISTER_LAYERS - 1; ++i) {
         float dz_minus = z[i] - z[i-1];
@@ -509,7 +456,7 @@ void combinedThermalKernel(
              + 0.5f * r_plus * T_local[i+1];
     }
 
-    // Surface BC
+    // Surface node with linearized emission (see thermalSolverKernel, step 3)
     {
         float dz0 = z[1] - z[0];
         float T0 = T_local[0];
@@ -531,7 +478,7 @@ void combinedThermalKernel(
              + r0 * dz0 / k_local[0] * Q_net;
     }
 
-    // Bottom BC
+    // Bottom node: flux cell where |Qb| > 1e-10, otherwise fixed at T_deep
     {
         int i = n_layers - 1;
         float dz_last = z[i] - z[i-1];
@@ -552,7 +499,7 @@ void combinedThermalKernel(
         }
     }
 
-    // Thomas algorithm - forward elimination
+    // Thomas algorithm, forward elimination (no pivoting)
     #pragma unroll 4
     for (int i = 1; i < n_layers && i < MAX_REGISTER_LAYERS; ++i) {
         float w = a[i] / b[i-1];
@@ -568,7 +515,7 @@ void combinedThermalKernel(
         T_local[i] = (d[i] - c[i] * T_local[i+1]) / b[i];
     }
 
-    // Write back to global memory
+    // Store T at the new time and k, cp, kappa at the start-of-step T
     #pragma unroll 8
     for (int i = 0; i < n_layers && i < MAX_REGISTER_LAYERS; ++i) {
         int idx = i * n_faces + face;
