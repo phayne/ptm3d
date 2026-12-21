@@ -24654,8 +24654,8 @@ int main(int argc, char** argv) {
         // Fast path: the chunks are consecutive face slabs of the flat layout,
         // so take them by bulk copy (see IlluminationModel::takeChunkedSeries)
         // and recompute the total with the same add as the per-element loop
-        // below. Serial, that loop plus the zero-fill of four flat arrays was
-        // 34 s of single-threaded wall on a 7.5-day MP038 window (2026-11-04).
+        // below. Serial, that loop plus the zero-fill of four flat arrays took
+        // tens of seconds of single-threaded wall time on a large mesh.
         if (illumination_model->takeChunkedSeries(num_faces, total_time_steps,
                                                   illumination_values, direct_solar_values,
                                                   primary_reflected_values, primary_ir_values)) {

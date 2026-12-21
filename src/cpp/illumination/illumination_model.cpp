@@ -4756,9 +4756,8 @@ if (!runDirectSolarGPU(face_centers, corrected_normals, sun_position, primary_po
         
         // Store results. Parallel over faces: every (f, t) is its own slot,
         // and the only arithmetic is one add, so this is the serial loop's
-        // answer exactly. Serial, it cost as much as the direct-solar pass
-        // (2026-11-04 MP038 production profile: 56 s of 338 s): each write
-        // lands time_steps doubles past the last one.
+        // answer exactly. Serial, it cost as much as the direct-solar pass on
+        // a large mesh: each write lands time_steps doubles past the last one.
         if (using_chunked_storage_) {
             // Store in chunked storage for large meshes
             #pragma omp parallel for schedule(static)
@@ -8233,8 +8232,8 @@ void IlluminationModel::traceOccludedBatchedGPU(const GPURayBatch& rays,
 //   disk pass:    |d|^2 = fma(d2,d2,d0*d0 + d1*d1),  d.n = fma(d2,n2, d0n0 + d1n1)
 //                 origin = fma(d, eps_d, ray_o) per component
 //   push():       |d|^2 = fma(d0,d0,d1*d1) + d2*d2
-// Moving the build into parallel loops changed those forms (MP038: dn's float
-// differed in 3 of 72 disk batches; outputs unchanged, but a tie could flip).
+// Moving the build into parallel loops changed those forms. dn's float differed
+// in a few disk batches of a large mesh. Outputs were unchanged, but a tie could flip.
 // The forms are therefore written out here, in a precise-FP region with
 // contraction off and the fused steps spelled as std::fma, so they are the
 // same in every calling context. They reproduce 655002b's rays bit for bit

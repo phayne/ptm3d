@@ -139,31 +139,10 @@ PATTERNS = [
 #: entry survives edits elsewhere in the file and dies the moment its own line
 #: is edited (an edited line is a new line and must not carry the form).
 #:
-#: The entries are grandfathered under Paul's ruling of 2026-11-04 (PTM-820):
-#: the short form carries no location information, so lines that ALREADY
-#: carried it when the check was added stay as they are; the check is for new
-#: text. They are the five code comments that stack/r2026-11-v2 brings to
-#: main (they are not on main when this table is written, so on main every
-#: entry is reported as "not present" -- a notice, not a failure). Nothing may
-#: be ADDED here except by the same kind of ruling: fix new text instead.
-#: Remove an entry once its line is gone; the whole-tree scan names stale ones.
-ALLOW_LINES: dict[tuple[str, str], str] = {
-    ("src/cpp/illumination/illumination_model.cpp",
-     "b32ff919fb00d01ebab744d0cc4c10af948024885753906a37aa5b236486b7d7"):
-        "PTM-820 grandfathered: production-profile comment (store loop)",
-    ("src/cpp/illumination/illumination_model.cpp",
-     "84130230b715e395bbd1cc886f9e68fe4a23f1f89655d4fba52973006ec274c9"):
-        "PTM-820 grandfathered: parallel-build FP-order comment",
-    ("src/cpp/illumination/illumination_model.h",
-     "d011b47272fc27e910e07f4d8c5fe9805dc06759cd44d2c2e5a63292ad388e07"):
-        "PTM-820 grandfathered: per-frame array cost comment",
-    ("src/cpp/illumination/illumination_model.h",
-     "fc91269cb88ac8b21d3f4bcf6dd8cf74e38419a70059792bd690ef102ae6bef9"):
-        "PTM-820 grandfathered: prep-state scan comment",
-    ("src/cpp/main/ptm_thermal_sim.cpp",
-     "ad9dbead8394d659fb6b6c7434a85d23fbd6c30bc953efb3c39b546b4516b759"):
-        "PTM-820 grandfathered: single-threaded wall-time comment",
-}
+#: The table is empty, and keeping it empty is the goal: every entry is a hole
+#: in the gate. Fix the text instead of adding a line here. If an entry is ever
+#: added, remove it once its line is gone; the whole-tree scan names stale ones.
+ALLOW_LINES: dict[tuple[str, str], str] = {}
 
 
 def line_key(path, line):
@@ -920,11 +899,10 @@ def main(argv):
 
 
 def _report_grandfathered(seen, whole_tree):
-    """Say how many lines ALLOW_LINES let through, and which entries are stale.
+    """Report how many lines ALLOW_LINES let through, and name stale entries.
 
-    A notice, never a failure: the entries exist ahead of the lines they cover
-    (see ``ALLOW_LINES``), so "not present" is expected on a tree the stack
-    has not reached. Named so the table cannot outlive its lines unnoticed.
+    An entry is stale when its line is not in the tree. This is a
+    notice, never a failure, so a stale entry is seen and removed.
     """
     if seen:
         print(f"check_site_id_patterns: {len(seen)} matching line(s) exempted "
