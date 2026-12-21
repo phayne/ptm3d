@@ -3003,16 +3003,21 @@ std::pair<double, double> IlluminationModel::latLonFromCartesian(double x, doubl
     };
 }
 
-// The kernel-directory resolution report, filled in by initialize_spice() and
-// read back by whoever reports a downstream SPICE failure (see the header).
 namespace {
+// Kernel-directory resolution report, written by initialize_spice() and read
+// by any code that reports a later SPICE failure
 std::string g_spice_kernel_search_report;
 
-// A kernel directory is USABLE by this engine only if it carries the
-// leapseconds kernel the engine actually loads. Every entry point hardcodes
-// this same relative name (initialize_spice's Keplerian branch,
-// camera_simulator.cpp, ptm/paths.py), and without it str2et_c cannot resolve
-// an epoch on ANY path -- SPICE or Keplerian.
+/**
+ * @brief Whether a kernel directory holds the leapseconds kernel lsk/naif0012.tls.
+ *
+ * Without it str2et_c cannot convert an epoch, in SPICE or Keplerian mode. The
+ * same relative name is used by the Keplerian branch of initialize_spice(), by
+ * camera_simulator.cpp and by ptm/paths.py.
+ *
+ * @param dir  Kernel directory
+ * @return True if dir is not empty and contains lsk/naif0012.tls.
+ */
 bool kernelDirIsUsable(const std::string& dir) {
     if (dir.empty()) return false;
     std::error_code ec;
@@ -3028,25 +3033,16 @@ const std::string& IlluminationModel::spiceKernelSearchReport() {
 bool IlluminationModel::initialize_spice(bool verbose) {
     static bool spice_initialized = false;
 
-    // Resolve the kernel directory. The ladder, in order:
-    //   1. an explicit setKernelsPath() value  -- library callers, camera CLI
-    //   2. $PTM_SPICE_KERNELS                  -- documented override
-    //   3. $PTM_DATA_ROOT/kernels              -- the data-root contract
-    //   4. compiled-in SPICE_KERNELS_DIR       -- last resort (CMake cache var,
-    //                                             default <repo>/data/kernels)
-    //
-    // Rungs 1 and 2 are EXPLICIT instructions and are taken exactly as given,
-    // usable or not: silently demoting one would hide a typo and would undo the
-    // env override restored by the generic-body metakernel fix. Rungs 3 and 4 are implicit, so a rung that
-    // carries no leapseconds kernel is passed over -- otherwise a build whose
-    // compiled-in directory is empty (any fresh worktree or clone: the *.tm
-    // files are tracked, lsk/ pck/ spk/ are not) ends the search on a directory
-    // that cannot serve any run, and dies screens later in str2et_c with a bare
-    // SPICE(NOLEAPSECONDS). If no implicit rung is usable the compiled-in
-    // default is still taken, so the diagnostics keep naming it.
-    //
-    // Never fall back to a developer-machine path (portability audit P0,
-    // PORT-02); every rung is recorded and printed on any failure below.
+    // Resolve the kernel directory from, in order: (1) a setKernelsPath() value
+    // (library callers, camera command line), (2) $PTM_SPICE_KERNELS,
+    // (3) $PTM_DATA_ROOT/kernels, (4) the compiled-in SPICE_KERNELS_DIR (CMake
+    // cache variable, default <repo>/data/kernels).
+    // Entries 1 and 2 are explicit and are taken as given, usable or not, so a
+    // typo is reported rather than skipped. Entries 3 and 4 are skipped when they
+    // hold no leapseconds kernel. A fresh clone tracks the *.tm files but not
+    // lsk/, pck/ or spk/, and would otherwise stop later in str2et_c with
+    // SPICE(NOLEAPSECONDS). If neither is usable the compiled-in default is kept,
+    // so the diagnostics name it. Every entry is recorded in the search report.
     if (!kernels_path_resolved_) {
         struct Rung {
             std::string source;
@@ -3082,8 +3078,7 @@ bool IlluminationModel::initialize_spice(bool verbose) {
             }
         }
         if (chosen.empty()) {
-            // No usable implicit rung: keep the compiled-in default, which is
-            // what this resolved to before the ladder gained rung 3.
+            // No usable implicit entry: keep the compiled-in default
             chosen = rungs.back().path;
             chosen_source = rungs.back().source;
         }
@@ -3111,9 +3106,7 @@ bool IlluminationModel::initialize_spice(bool verbose) {
 
         kernels_path_ = chosen;
         kernels_path_resolved_ = true;
-        // Say which directory the run is using, unconditionally. Which kernels
-        // a run read is provenance, not debug output, and the same argument
-        // that made "Loaded SPICE meta-kernel:" unconditional applies here.
+        // Printed at every verbosity: the kernels a run read are part of its provenance
         std::cout << "SPICE kernel directory: " << kernels_path_
                   << "  (" << chosen_source << ")" << std::endl;
     }
@@ -3131,7 +3124,7 @@ bool IlluminationModel::initialize_spice(bool verbose) {
                 erract_c("SET", 0, const_cast<char*>("RETURN"));
                 errprt_c("SET", 0, const_cast<char*>("NONE"));
 
-                // Load just the leapseconds kernel for str2et_c time conversion
+                // Load only the leapseconds kernel for str2et_c time conversion
                 std::string lsk_path = kernels_path_ + "/lsk/naif0012.tls";
                 if (std::filesystem::exists(lsk_path)) {
                     furnsh_c(lsk_path.c_str());
@@ -3139,11 +3132,9 @@ bool IlluminationModel::initialize_spice(bool verbose) {
                         std::cout << "Keplerian mode: loaded leapseconds kernel for time conversion" << std::endl;
                     }
                 } else {
-                    // No "may use approximation": there is no approximation
-                    // path. str2et_c cannot convert the configured start_time
-                    // without an LSK and the run dies on it a few screens
-                    // later, so say what will happen and name every directory
-                    // the ladder looked in.
+                    // There is no fallback time conversion. Without an LSK,
+                    // str2et_c cannot convert start_time and the run stops there,
+                    // so say so and name every directory searched.
                     std::cerr << "WARNING: Keplerian mode, but the leapseconds kernel is missing:\n"
                               << "  " << lsk_path << "\n"
                               << "  The absolute epoch cannot be resolved without it; the run will\n"
@@ -3167,23 +3158,11 @@ bool IlluminationModel::initialize_spice(bool verbose) {
 
             std::cout << "Initializing SPICE with meta-kernel" << std::endl;
 
-            // Resolve the meta-kernel path from the configured value.
-            //
-            // An ABSOLUTE value is used EXACTLY as given; only a RELATIVE value is
-            // resolved against a directory. The previous unconditional concatenation
-            // (kernels_path_ + "/" + value) turned an absolute path into
-            // "<kernel dir>//Users/.../metakernel.tm", which cannot exist -- so every
-            // config carrying an absolute generic_body.spice_metakernel (i.e. every
-            // EMA asteroid config) missed, and then fell through to the substitution
-            // below.
-            //
-            // A RELATIVE value is tried in a fixed order, and every candidate is
-            // named if none of them exists:
-            //   1. <kernel dir>/<value>  -- the built-in moon.tm / europa.tm pattern
-            //   2. <cwd>/<value>         -- the repo-root-relative pattern used by the
-            //                               committed data/horizons_cache body configs
-            // The resolved path is echoed on success, so the log always states which
-            // file was actually furnsh'd rather than the raw config string.
+            // Meta-kernel path. An absolute value is used as given. A relative
+            // value is tried as <kernel dir>/<value> (the built-in moon.tm and
+            // europa.tm) and then <cwd>/<value> (repository-relative paths in the
+            // data/horizons_cache body configs). Every candidate is named if none
+            // exists, and the resolved path is printed on success.
             const std::filesystem::path meta_kernel_arg(meta_kernel_filename_);
             std::vector<std::string> meta_kernel_candidates;
             if (meta_kernel_arg.is_absolute()) {
@@ -3214,7 +3193,7 @@ bool IlluminationModel::initialize_spice(bool verbose) {
 
             // A Europa/Galilean metakernel (europa.tm) references jup365.bsp,
             // which the default Moon kernel fetch omits. Point the user at the
-            // fetch set that actually includes it, so the bare command in the
+            // fetch set that includes it, so the bare command in the
             // hint does not leave them failing on the same missing kernel.
             const bool galilean_metakernel =
                 (meta_kernel_filename_.find("europa") != std::string::npos);
@@ -3238,24 +3217,19 @@ bool IlluminationModel::initialize_spice(bool verbose) {
                           << "  (see INSTALL.md \"SPICE kernel data\"), or correct\n"
                           << "  generic_body.spice_metakernel in the configuration."
                           << std::endl;
-                // No substitution. This used to fall back to europa.tm, which for
-                // any non-Europa body meant proceeding with EUROPA's ephemeris and
-                // then silently dropping to the Keplerian fallback -- a completed
-                // rc=0 run with the wrong physics, off by up to 52 K per face on a
-                // measured Chimaera case. A metakernel that was
-                // explicitly configured and cannot be found is fatal.
+                // A configured meta-kernel that cannot be found is fatal. Loading
+                // another body's meta-kernel instead would let the run finish with
+                // the wrong ephemeris.
                 return false;
             }
 
             furnsh_c(meta_kernel.c_str());
 
-            // Fail loud if furnsh could not load the metakernel or any kernel it
-            // references. Under erract=RETURN a missing file (e.g. europa.tm's
-            // jup365.bsp, which the default Moon kernel fetch omits) does NOT throw:
-            // it latches a SPICE error and leaves subsequent str2et_c/spkpos_c as
-            // silent no-ops, producing a garbage epoch. Do not cache a failed init
-            // (leave spice_initialized false) and return false so the caller aborts
-            // instead of running with an uninitialized epoch.
+            // Under erract RETURN a missing kernel referenced by the meta-kernel
+            // (such as jup365.bsp for europa.tm) does not throw. It sets the SPICE
+            // error status, and later str2et_c and spkpos_c calls return without
+            // output, leaving the epoch undefined. A failed load is therefore not
+            // cached (spice_initialized stays false) and the caller is told to stop.
             if (failed_c()) {
                 SpiceChar short_msg[81] = {0};
                 SpiceChar long_msg[1841] = {0};
@@ -3305,17 +3279,19 @@ double IlluminationModel::convertTimeToET(const std::string& time_str) {
 }
 
 namespace {
-// Seconds from the SPIN epoch, for the body-fixed rotation.
-//
-// The Keplerian branches used to rotate the body by the seconds from the
-// ORBIT epoch. That was invisible only because both epochs were pinned to
-// J2000 (neither generic_body key was wired); with orbit.epoch honored it
-// would have shifted the rotational phase by omega * (orbit epoch - J2000).
-//
-// The expression is deliberately the propagator's own
-// (KeplerianPropagator::etToSecondsFromEpoch: JD round trip, then scale), so
-// that when spin.epoch_jd == orbit.epoch_jd -- every config written before
-// this change -- the angle is BIT-identical to what it was.
+/**
+ * @brief Seconds from the spin epoch, the time argument of the body-fixed rotation.
+ *
+ * The Keplerian branches take orbit positions from the orbit epoch and the
+ * rotation from this time. The expression is that of
+ * KeplerianPropagator::etToSecondsFromEpoch (a round trip through Julian date,
+ * then a scale), so when spin.epoch_jd equals the orbit epoch the two times
+ * agree to the last bit.
+ *
+ * @param et    Ephemeris time [s] past J2000
+ * @param spin  Spin state. epoch_jd is the Julian date at which the prime meridian angle is W0.
+ * @return Time since the spin epoch [s].
+ */
 inline double secondsFromSpinEpoch(double et, const orbital::SpinState& spin) {
     const double jd = 2451545.0 + et / 86400.0;
     return (jd - spin.epoch_jd) * 86400.0;
@@ -3324,9 +3300,9 @@ inline double secondsFromSpinEpoch(double et, const orbital::SpinState& spin) {
 
 std::array<double, 3> IlluminationModel::getSunPosition(double et) {
     if (use_keplerian_ && keplerian_propagator_ && body_fixed_frame_) {
-        // Keplerian mode: compute body position from orbital elements (time
-        // from the ORBIT epoch), then rotate into the body-fixed frame (time
-        // from the SPIN epoch).
+        // Keplerian mode: body position from the orbital elements (time from
+        // the orbit epoch), then rotation into the body-fixed frame (time from
+        // the spin epoch).
         double t_sec = keplerian_propagator_->etToSecondsFromEpoch(et);
         auto body_pos = keplerian_propagator_->getPosition(t_sec);
         return body_fixed_frame_->getSunInBodyFixed(
@@ -3348,12 +3324,10 @@ std::array<double, 3> IlluminationModel::getSunPosition(double et) {
     // Fall back to Keplerian propagation for out-of-range times.
     if (failed_c()) {
         reset_c();
-        // reset_c() clears the SPICE error and emits nothing,
-        // so before this counter existed a substituted epoch left no trace
-        // anywhere. Count it and remember the span; reportEphemerisFallback()
-        // prints the one summary line at end of run. Deliberately NOT a
-        // per-epoch message: a fully-uncovered run would print one line per
-        // timestep and be scrolled past exactly like the noise it would be.
+        // reset_c() clears the error without output. Count the substituted epoch
+        // and record its span. reportEphemerisFallback() prints one summary line
+        // at the end of the run, since a per-epoch message would print once per
+        // time step on an uncovered run.
         ephemeris_report_.fallback_et_min =
             std::min(ephemeris_report_.fallback_et_min, et);
         ephemeris_report_.fallback_et_max =
@@ -3368,16 +3342,15 @@ std::array<double, 3> IlluminationModel::getSunPosition(double et) {
         return {{0.0, 0.0, 0.0}};
     }
 
-    // For generic SPICE bodies (HORIZONS SPK), we get the Sun position in
-    // ECLIPJ2000 (inertial) and must rotate to body-fixed using the spin state.
-    // Built-in bodies use IAU body-fixed frames directly from SPICE.
+    // A generic SPICE body (HORIZONS SPK) is queried in ECLIPJ2000 and rotated to
+    // body-fixed with its spin state. Built-in bodies are queried directly in
+    // their IAU body-fixed frame.
     if (body_fixed_frame_ && !use_keplerian_) {
-        // spkpos_c returns Sun relative to body in ECLIPJ2000.
-        // getSunInBodyFixed expects body position relative to Sun in ecliptic J2000.
-        // body_pos_ecliptic = -(Sun relative to body) = body relative to Sun.
+        // spkpos_c gives the Sun relative to the body. getSunInBodyFixed takes the
+        // body relative to the Sun, so the vector is negated.
         std::array<double, 3> body_pos = {{-position[0], -position[1], -position[2]}};
 
-        // Convert SPICE et to seconds from spin epoch
+        // Seconds from the spin epoch
         double spin_epoch_et = (body_fixed_frame_->spinState().epoch_jd - 2451545.0) * 86400.0;
         double t_sec = et - spin_epoch_et;
 
@@ -3393,8 +3366,14 @@ std::array<double, 3> IlluminationModel::getSunPosition(double et) {
 
 namespace {
 
-// ET -> "YYYY-MM-DDTHH:MM:SS" for a human-readable coverage line. Whole
-// seconds: this is a diagnostic span, not an epoch grid.
+/**
+ * @brief Format an ephemeris time as UTC "YYYY-MM-DDTHH:MM:SS" for log lines.
+ *
+ * Whole seconds, since the result labels a diagnostic span, not an epoch grid.
+ *
+ * @param et  Ephemeris time [s] past J2000
+ * @return UTC string, or "ET <value>" if SPICE cannot convert it.
+ */
 std::string etToUtcString(double et) {
     char buf[64];
     et2utc_c(et, "ISOC", 0, static_cast<SpiceInt>(sizeof(buf)), buf);
@@ -3407,10 +3386,16 @@ std::string etToUtcString(double et) {
     return std::string(buf);
 }
 
-// Name a SPICE call that failed, clear the latched error, and say what the
-// caller lost by it. The caller has already tested failed_c(), so unlike
-// IlluminationModel::checkSpiceError this does not re-test -- and unlike it,
-// the "what is missing because of this" half is the load-bearing part.
+/**
+ * @brief Report a failed SPICE call during the coverage check and clear the error.
+ *
+ * The caller has already tested failed_c(). Unlike
+ * IlluminationModel::checkSpiceError, the warning states that the call's
+ * contribution to the reported coverage is missing.
+ *
+ * @param what   Name of the SPICE call
+ * @param which  Kernel or object the call was made for
+ */
 void reportSpiceError(const char* what, const char* which) {
     SpiceChar short_msg[81] = {0};
     getmsg_c("SHORT", sizeof(short_msg), short_msg);
@@ -3423,8 +3408,7 @@ void reportSpiceError(const char* what, const char* which) {
 }  // namespace
 
 bool IlluminationModel::checkSpkCoverage(double et_start, double et_end, bool strict) {
-    // A configured-Keplerian run has no SPK and nothing to check. Say nothing:
-    // it did not ask for SPICE, so there is no substitution to disclose.
+    // A configured Keplerian run uses no SPK, so there is nothing to check or report
     if (use_keplerian_) {
         return true;
     }
@@ -3442,16 +3426,11 @@ bool IlluminationModel::checkSpkCoverage(double et_start, double et_end, bool st
     bods2c_c(target_body_name_.c_str(), &body_id, &found);
     if (failed_c()) { reset_c(); found = SPICEFALSE; }
     if (!found) {
-        // NOT a pass. `coverage_checked` stays false so provenance.txt records
-        // "unresolved" rather than a measured verdict, and `strict` is honored
-        // here as everywhere else -- this branch is REACHABLE on exactly the
-        // configs the check exists for. setGenericBody() only substitutes the
-        // NAIF ID into target_body_name_ when generic_body.naif_id is set, and
-        // that key is optional and empty by default, so a small-body SPICE
-        // config without it keeps a human-readable name that SPICE cannot
-        // resolve -- then spkpos_c fails at every epoch and the whole run is
-        // Keplerian. Returning true here would have made strict mode degrade
-        // to permissive on precisely the Justitia SPK coverage scenario.
+        // Not a pass. coverage_checked stays false, so the provenance records the
+        // coverage as not checked, and strict mode stops the run. A small-body
+        // SPICE config without generic_body.naif_id (optional, empty by default)
+        // keeps a name SPICE cannot resolve, spkpos_c then fails at every epoch,
+        // and the whole run would use the Keplerian fallback.
         std::cerr << "\n[ephemeris] WARNING: cannot resolve '" << target_body_name_
                   << "' to a NAIF body code, so the SPK coverage of this run's window"
                      " could not be checked.\n"
@@ -3476,12 +3455,11 @@ bool IlluminationModel::checkSpkCoverage(double et_start, double et_end, bool st
 
     ephemeris_report_.coverage_checked = true;
 
-    // Union the coverage of every loaded SPK for this body. spkcov_c ADDS to
-    // the window, so one cell accumulates across kernels -- which is what a
-    // metakernel naming several SPKs needs. 10,000 intervals of headroom: a
-    // planetary or small-body SPK normally has one, and overflowing the cell
-    // signals SPICE(WINDOWEXCESS) rather than truncating, which the loop below
-    // reports instead of swallowing.
+    // Union of the coverage of every loaded SPK for this body. spkcov_c adds to
+    // the window it is given, so one cell accumulates across the kernels of a
+    // meta-kernel. A cell of 20,000 doubles holds 10,000 intervals. An SPK
+    // normally has one, and an overflow raises SPICE(WINDOWEXCESS), which the
+    // loop below reports.
     SPICEDOUBLE_CELL(cover, 20000);
     SPICEDOUBLE_CELL(one, 20000);      // one kernel's coverage, reused per kernel
     scard_c(0, &cover);
@@ -3490,9 +3468,8 @@ bool IlluminationModel::checkSpkCoverage(double et_start, double et_end, bool st
     ktotal_c("SPK", &spk_count);
     if (failed_c()) { reset_c(); spk_count = 0; }
 
-    // A kernel this loop cannot read is a HOLE in the coverage it reports, and
-    // a coverage check with an unreported hole is worse than none: it would
-    // bless a window the SPK does not actually span. Name every skip.
+    // A kernel that cannot be read leaves a gap in the reported coverage, so
+    // every skipped kernel is named
     int kernels_with_body = 0, kernels_unreadable = 0;
 
     for (SpiceInt i = 0; i < spk_count; ++i) {
@@ -3508,17 +3485,11 @@ bool IlluminationModel::checkSpkCoverage(double et_start, double et_end, bool st
         }
         if (!kfound) continue;
 
-        // Whether THIS kernel carries the body is asked of a scratch cell, not
-        // inferred from the union's interval count: spkcov_c UNIONS into the
-        // cell it is given, so a second kernel overlapping the first adds no
-        // interval (and a kernel bridging two intervals removes one). Counting
-        // `wncard_c` growth reported "1 of 4" for a metakernel naming four
-        // overlapping SPKs -- which is the case the union exists to handle.
-        //
-        // Two spkcov_c calls rather than a third cell plus wnunid_c/copy_c:
-        // the accumulation is what spkcov_c already does, and reading a loaded
-        // kernel's DAF summary records twice is far cheaper than 160 KiB of
-        // stack and four more failure branches.
+        // Whether this kernel covers the body is read from a scratch cell. The
+        // growth of the union's interval count cannot tell, because a kernel
+        // that overlaps an earlier one adds no interval. The kernel is then read
+        // a second time into the union, which is cheaper than a third cell and
+        // a wnunid_c call.
         scard_c(0, &one);
         spkcov_c(file, body_id, &one);
         if (failed_c()) {
@@ -3565,10 +3536,10 @@ bool IlluminationModel::checkSpkCoverage(double et_start, double et_end, bool st
         return true;
     }
 
-    // erract is RETURN, so a latched SPICE error turns every LATER call into a
-    // no-op -- including the first getSunPosition, which would then take the
-    // fallback branch spuriously and mis-seed the counter. Clear it here and
-    // report the verdict as unmeasured rather than as a measurement.
+    // Under erract RETURN an uncleared SPICE error turns every later call into a
+    // no-op, so the first getSunPosition() would take the fallback branch and
+    // count a false fallback. Clear the error and report the coverage as not
+    // verified.
     auto unverified = [&](const char* what) {
         reportSpiceError(what, "the accumulated coverage window");
         std::cerr << "[ephemeris] WARNING: this run's window was NOT verified"
@@ -3613,12 +3584,9 @@ bool IlluminationModel::checkSpkCoverage(double et_start, double et_end, bool st
            "  Run window:   " << etToUtcString(ephemeris_report_.window_et_min)
         << " .. " << etToUtcString(ephemeris_report_.window_et_max)
         << "  (equilibration spin-up included -- it integrates BEFORE start_time)\n";
-    // With more than one interval the span above is the HULL, not the covered
-    // set, so the window can sit inside the printed span and still fall in a
-    // gap. A reader who sees a coverage line that visibly brackets the run
-    // window under a banner saying it does not span it will read a false
-    // positive and clear the flag. List the intervals rather than leave it
-    // inferable.
+    // With more than one interval the printed span is the hull of the covered
+    // set, and the window can lie inside it and still fall in a gap. The
+    // intervals are listed so the message does not appear to contradict itself.
     if (n_intervals > 1) {
         msg << "  The span above is the HULL of " << n_intervals
             << " intervals, NOT one continuous span.\n";
@@ -3659,8 +3627,7 @@ bool IlluminationModel::checkSpkCoverage(double et_start, double et_end, bool st
 }
 
 void IlluminationModel::reportEphemerisFallback() const {
-    // Nothing was substituted on a configured-Keplerian run, and nothing was
-    // asked of SPICE: silence is honest there.
+    // No report when SPICE was not used (configured Keplerian) or never queried
     if (!ephemeris_report_.spice_mode || ephemeris_report_.sun_queries == 0) {
         return;
     }
@@ -3719,8 +3686,8 @@ std::string IlluminationModel::ephemerisProvenanceBlock() const {
 
     os << "ephemeris_mode=" << (r.spice_mode ? "spice" : "keplerian") << '\n';
     if (!r.spice_mode) {
-        // Configured Keplerian: no SPK, no substitution, and saying so is the
-        // point -- an absent key would read as "not recorded".
+        // Configured Keplerian. The key is written anyway, since an absent key
+        // would read as "not recorded".
         os << "ephemeris_keplerian_fallback_epochs=0 of 0 (not applicable:"
               " configured Keplerian)\n";
         return os.str();
@@ -3746,10 +3713,9 @@ std::string IlluminationModel::ephemerisProvenanceBlock() const {
     } else if (r.coverage_checked) {
         os << "ephemeris_spk_coverage=none (no loaded SPK covers this body)\n";
     } else {
-        // "Not measured" and "measured as absent" are different facts, and a
-        // provenance file that conflates them is the per-epoch Keplerian fallback failure mode in a
-        // new place. `window_within_coverage` is omitted below for the same
-        // reason: false would read as a measurement.
+        // "Not checked" differs from "checked and absent". For the same reason
+        // window_within_coverage is omitted below, where false would read as a
+        // checked result.
         os << "ephemeris_spk_coverage=not measured (see the [ephemeris] warning"
               " in this run's log)\n";
     }
@@ -3764,7 +3730,8 @@ std::string IlluminationModel::ephemerisProvenanceBlock() const {
 }
 
 std::array<double, 3> IlluminationModel::getPrimaryPosition(double et) {
-    // For heliocentric bodies without a primary, return zero vector
+    // Zero vector for a body without a primary, and in Keplerian mode, which
+    // has no ephemeris for a primary
     if (!has_primary_body_ || use_keplerian_) {
         return {{0.0, 0.0, 0.0}};
     }
@@ -3781,7 +3748,7 @@ std::array<double, 3> IlluminationModel::getPrimaryPosition(double et) {
     return {{position[0], position[1], position[2]}};
 }
 
-// Helper method for SPICE in IlluminationModel class
+// Print and clear a pending SPICE error
 void IlluminationModel::checkSpiceError(const std::string& operation) {
     if (failed_c()) {
         SpiceChar short_msg[81];
@@ -3858,7 +3825,8 @@ bool IlluminationModel::loadPositionsFromFile(const std::string& filename) {
         std::getline(file, line);
     }
     
-    // Parse data
+    // Rows: index, et, sun_x, sun_y, sun_z, primary_x, primary_y, primary_z,
+    // comma separated
     int expected_time_steps = time_steps_;
     sun_positions_.clear();
     primary_positions_.clear();
@@ -3881,10 +3849,9 @@ bool IlluminationModel::loadPositionsFromFile(const std::string& filename) {
                   << sun_positions_.size() << std::endl;
     }
     
-    // Convert ephemeris times to strings
+    // The file carries no time strings, so each step is labeled "Time <i>"
     time_strings_.resize(times_.size());
     for (size_t i = 0; i < times_.size(); i++) {
-        // Format time as ISO string (simplified approach)
         std::stringstream ss;
         ss << "Time " << i;
         time_strings_[i] = ss.str();
@@ -3903,7 +3870,7 @@ std::array<double, 3> IlluminationModel::normalize(const std::array<double, 3>& 
     double length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
     
     if (length < constants::EPSILON) {
-        return {{0.0, 0.0, 0.0}}; // Return zero vector if the input is too short
+        return {{0.0, 0.0, 0.0}}; // zero vector for a length below EPSILON
     }
     
     return {{
@@ -3917,8 +3884,8 @@ std::array<double, 3> IlluminationModel::calculateFaceNormal(
     const std::array<double, 3>& v1,
     const std::array<double, 3>& v2,
     const std::array<double, 3>& v3) {
-    
-    // Calculate two edges of the triangle
+
+    // Unit normal (v2 - v1) x (v3 - v1), right-handed in the vertex order
     std::array<double, 3> edge1 = {{
         v2[0] - v1[0],
         v2[1] - v1[1],
@@ -3930,15 +3897,13 @@ std::array<double, 3> IlluminationModel::calculateFaceNormal(
         v3[1] - v1[1],
         v3[2] - v1[2]
     }};
-    
-    // Calculate cross product of edges
+
     std::array<double, 3> normal = {{
         edge1[1] * edge2[2] - edge1[2] * edge2[1],
         edge1[2] * edge2[0] - edge1[0] * edge2[2],
         edge1[0] * edge2[1] - edge1[1] * edge2[0]
     }};
-    
-    // Normalize the resulting vector
+
     return normalize(normal);
 }
 
@@ -3947,13 +3912,16 @@ double IlluminationModel::calculateShadowFlux(
     const std::array<double, 3>& face_normal,
     const std::array<double, 3>& sun_position) const {
     
-    // Calculate sun direction and distance
+    // Sun direction and distance. The distance is divided by KM_PER_AU below,
+    // so sun_position and face_center are taken to be in km. The callers in
+    // this file pass the Sun position in m, which makes the distance 1000 times
+    // too large and the returned flux about 1e6 times too small.
     std::array<double, 3> sun_rel = {
         sun_position[0] - face_center[0],
         sun_position[1] - face_center[1],
         sun_position[2] - face_center[2]
     };
-    
+
     double sun_dist = vectorLength(sun_rel);
     
     if (sun_dist < constants::EPSILON) {
@@ -3966,8 +3934,8 @@ double IlluminationModel::calculateShadowFlux(
         sun_rel[2] / sun_dist
     };
     
-    // Calculate solar elevation angle (angle from horizontal plane)
-    // For a spherical body, the local "up" is the normalized face center
+    // Solar elevation above the horizontal plane of a sphere: local up is the
+    // unit facet center, and face_normal is not used
     std::array<double, 3> up_dir = face_center;
     double body_radius = vectorLength(up_dir);
     if (body_radius > constants::EPSILON) {
@@ -3975,51 +3943,54 @@ double IlluminationModel::calculateShadowFlux(
         up_dir[1] /= body_radius;
         up_dir[2] /= body_radius;
     }
-    
-    // Solar elevation is the angle between sun direction and horizontal plane
-    // sin(elevation) = dot product of sun direction with local up
+
     double sin_elevation = dotProduct(sun_dir, up_dir);
-    
-    // If sun is below local horizon, no shadow flux
+
+    // No shadow flux with the Sun below the horizon
     if (sin_elevation <= 0.0) {
         return 0.0;
     }
-    
-    // Calculate the f parameter based on crater geometry
-    // From the paper: f = 1/(1 + D²/4) where D is diameter/depth ratio
+
+    // View factor from any point in a spherical bowl crater to the rest of the
+    // crater, f = d^2/(r^2 + d^2) = 1/(1 + D^2/4), with d the depth, r the rim
+    // radius and D the diameter/depth ratio (Ingersoll et al., 1992)
     double D = crater_diameter_depth_ratio_;
     double f = 1.0 / (1.0 + D * D / 4.0);
-    
-    // Calculate solar flux at body distance
+
+    // Solar flux at the facet [W m^-2] for a Sun position in km
     double sun_dist_au = sun_dist / constants::KM_PER_AU;
     double solar_flux = constants::SOLAR_CONSTANT / (sun_dist_au * sun_dist_au);
-    
-    // Use the body's albedo and emissivity
+
     double A = body_albedo_;
     double e = body_emissivity_;
     
     double shadow_flux = 0.0;
     
     if (D > 10.0) {
-        // Use simplified equation (10) for large D (shallow craters)
-        // σT⁴ = F₀ sin(e₀) * (1-A)/(D²/4) * [1 + A(1-f)/e]
+        // Shallow crater. sigma T^4 of a shadowed point in the bowl,
+        // F sin(e0) f (1 - A)/(1 - A f) [1 + A (1 - f)/eps] (Ingersoll et al., 1992),
+        // with 1 - A f taken as 1 and the leading f as 4/D^2. In the bracket, 1 is the
+        // infrared from the walls and A (1 - f)/eps the scattered sunlight.
+        // The value is returned in place of the direct flux.
         double D2_4 = D * D / 4.0;
         double term1 = (1.0 - A) / D2_4;
         double term2 = 1.0 + A * (1.0 - f) / e;
         shadow_flux = solar_flux * sin_elevation * term1 * term2;
     } else {
-        // Use full equation (8) for more accurate calculation
+        // F sin(e0) (1 - A) f/(1 - A f)^2. The first factor, solar_term, is the
+        // infrared from the walls of the expression above. The factor
+        // 1/(1 - A f) stands in for its bracket [1 + A (1 - f)/eps], so the
+        // scattered sunlight is left out. ir_contribution is a zero placeholder.
+        // For lunar values (A = 0.12, eps = 0.95) and D from 5 to 10 this branch
+        // is about 10% below that expression, and the two branches differ by
+        // about 15% at D = 10. Both gaps grow with A.
         double Af = A * f;
         double denominator_solar = 1.0 - Af;
-        
-        // Solar scattering term
+
         double solar_term = solar_flux * sin_elevation * (1.0 - A) * f / denominator_solar;
-        
-        // Multiple scattering enhancement
+
         double scattering_enhancement = 1.0 + Af / denominator_solar;
-        
-        // For the thermal term, we'd need wall temperatures
-        // For now, we'll use a simplified approach
+
         double ir_contribution = 0.0;
         
         shadow_flux = solar_term * scattering_enhancement + ir_contribution;
@@ -4029,14 +4000,14 @@ double IlluminationModel::calculateShadowFlux(
 }
 
 
-// Implementation of the finite solar disk model with shadow flux
+// Direct solar flux on one facet with a finite solar disk
 double IlluminationModel::calculateSolarIlluminationWithFiniteDisk(
     const std::array<double, 3>& face_center,
     const std::array<double, 3>& face_normal,
-    const std::array<double, 3>& sun_position,        // SPICE in km
-    const std::array<double, 3>& primary_position,    // SPICE in km
+    const std::array<double, 3>& sun_position,        // SPICE [km]
+    const std::array<double, 3>& primary_position,    // SPICE [km]
     int num_samples,
-    int src_face)                                     // rise-epsilon P1: source core-face id (-1 = no self-skip)
+    int src_face)                                     // source core facet for self-skip, -1 for none
 {
     if (solar_disk_scheme_ != SolarDiskScheme::Legacy) {
         static std::atomic<bool> warned{false};
@@ -4047,16 +4018,15 @@ double IlluminationModel::calculateSolarIlluminationWithFiniteDisk(
                       << " applies to the batch (mesh) path. Values from this path use the legacy rule."
                       << std::endl;
     }
-    // Shadow-ray rise-epsilon P1: topological self-skip is active only with a valid mesh source face id (the lat/lon
-    // point path passes -1). Default OFF -> byte-identical. Rise-epsilon is the independent
-    // rise-based discriminator (takes precedence when both are set). Either starts the ray AT the face.
+    // Topological self-skip and the rise-epsilon test need a mesh source facet
+    // (the lat/lon point path passes -1). Rise-epsilon takes precedence when
+    // both are set. Either one starts the shadow ray at the facet itself.
     const bool selfskip = use_topo_selfskip_ && src_face >= 0;
     const bool riseeps  = use_rise_eps_ && src_face >= 0;
     const bool at_face  = selfskip || riseeps;
-    // Convert SPICE positions to meters for geometric tests
     const std::array<double,3> sun_pos_m     = kmToMeters(sun_position);
-    // the eclipse sphere must live in MESH-NATIVE units (km for global
-    // icosphere meshes, m for DEM/site meshes) -- center AND radius together.
+    // The eclipse sphere, center and radius, is in mesh units (km for global
+    // icosphere meshes, m for DEM meshes)
     const double km_to_native = kmToNativeScale(face_center);
     const std::array<double,3> primary_pos_n = {
         primary_position[0] * km_to_native,
@@ -4065,7 +4035,9 @@ double IlluminationModel::calculateSolarIlluminationWithFiniteDisk(
     };
     const double primary_radius_n = primary_radius_ * km_to_native;
 
-    // Geometry in meters: vector from face to Sun (meters)
+    // Facet to Sun [m]. On a km mesh face_center is in km, which shifts the
+    // direction by up to R/d (about 1.2e-5 rad for the Moon), small against the
+    // solar angular radius (4.7e-3 rad at 1 AU).
     std::array<double, 3> sun_rel_m = {
         sun_pos_m[0] - face_center[0],
         sun_pos_m[1] - face_center[1],
@@ -4076,11 +4048,11 @@ double IlluminationModel::calculateSolarIlluminationWithFiniteDisk(
         return enable_shadow_flux_ ? calculateShadowFlux(face_center, face_normal, sun_pos_m) : 0.0;
     }
     std::array<double, 3> sun_dir = { sun_rel_m[0]/sun_dist_m, sun_rel_m[1]/sun_dist_m, sun_rel_m[2]/sun_dist_m };
-    // ray parameters t from raySphereIntersect are in MESH-NATIVE units
-    // (sun_dir is a unit vector), so the "nearer than the Sun" bound must be too.
+    // raySphereIntersect returns t in mesh units (sun_dir is a unit vector), so
+    // the "nearer than the Sun" bound is converted to mesh units too
     const double sun_dist_n = sun_dist_m * (km_to_native / 1000.0);
 
-    // Solar angular radius uses km distance
+    // Angular radius of the Sun, asin(R_sun/d) [rad], from the distance in km
     const std::array<double,3> face_center_km = metersToKm(face_center);
     std::array<double,3> sun_rel_km = {
         sun_position[0] - face_center_km[0],
@@ -4093,37 +4065,25 @@ double IlluminationModel::calculateSolarIlluminationWithFiniteDisk(
     const double disk_ang   = std::asin(s);
     const double disk_scale = std::sin(disk_ang);
 
-    // Finite-disk-aware outward-facing test
+    // Some of the disk is above the facet plane while cos(i) > -sin(disk_ang)
     double cos_inc0 = dotProduct(face_normal, sun_dir);
     if (cos_inc0 <= -std::sin(disk_ang)) {
         return enable_shadow_flux_ ? calculateShadowFlux(face_center, face_normal, sun_pos_m) : 0.0;
     }
 
-    // Analytical body-occlusion pre-check (same logic as batch/GPU paths).
-    // TOPOLOGY GATE (not shape): run this cull ONLY on OPEN patch meshes. On a
-    // CLOSED (watertight) mesh the Embree BVH holds the full body and self-
-    // occludes, so this analytic sphere test is unnecessary and over-culls
-    // sunward-tilted grazing facets on shaped bodies -- disable it and let Embree
-    // do all occlusion (matching the GPU path, correct on closed bodies). On an
-    // OPEN micro-patch (lunar/Europa) the BVH has no far-side geometry, so shadow
-    // rays would pass THROUGH the bulk body; here the analytic body-sphere is the
-    // SOLE self-occlusion guard.
-    //
-    // Cull only when the body SPHERE actually lies BETWEEN the face and the sun,
-    // i.e. the forward ray (origin=fc, dir=sun) intersects the body sphere at
-    // t>0. This forward test -- NOT a bare |fc x sun| < R_occ line test -- is
-    // what distinguishes a genuine far-side/behind-the-limb face from a sunward-
-    // tilted face just past the geometric terminator whose grazing ray only comes
-    // near the near limb going AWAY from the body. The old bare-line test (with a
-    // 0.998*|fc| inset that masked it) wrongly culled mu>0 sunward facets once the
-    // inset was tightened. R_occ = body-level radius (min core + occluder-ring
-    // face-centroid radius, PTM-780), which is relief-adaptive and never exceeds a
-    // face's own radius, so no lit face is culled. Ungated by mu -- the forward-intersection condition
-    // already excludes lit sunward facets. See mesh_is_open_ / body_radius_occ_
-    // notes and memory ptm-mu-gate-open-mesh-selfocclusion-fail.
+    // Analytic body-occlusion test, as in the batch and GPU paths, on open
+    // patch meshes only. A closed mesh holds the whole body in the Embree scene,
+    // which occludes itself, and the sphere test would cull sunward grazing
+    // facets of a shaped body. An open patch has no far-side geometry, so the
+    // sphere is its only guard against rays passing through the body.
+    // The facet is culled only if the ray toward the Sun meets the sphere at
+    // t > 0. A test on the distance of the line from the center would also cull
+    // sunward facets close past the terminator. R_occ is the smallest facet-center
+    // radius of the core and occluder ring, never above a facet's own radius, so
+    // no lit facet is culled and no cos(i) condition is needed.
     if (mesh_is_open_ && body_radius_occ_native_ > 0.0) {
         const double fc_dot_sun = face_center[0]*sun_dir[0] + face_center[1]*sun_dir[1] + face_center[2]*sun_dir[2];
-        if (fc_dot_sun < 0.0) {  // cheap early-out; a forward hit implies this
+        if (fc_dot_sun < 0.0) {  // necessary for a forward hit from outside the sphere
             const std::array<double,3> body_center = {0.0, 0.0, 0.0};
             double tb1, tb2;
             if (raySphereIntersect(face_center, sun_dir, body_center,
@@ -4135,9 +4095,10 @@ double IlluminationModel::calculateSolarIlluminationWithFiniteDisk(
         }
     }
 
-    // local-horizon (skyline) cull of the grazing DIRECT sun. Azimuth-specific;
-    // catches the over-tessellation/grazing leak where the single Embree ray hops the mm
-    // rim. Gated (default OFF -> byte-identical). CPU path; built in initializeScene().
+    // Optional local-horizon cull of the grazing direct Sun (off by default, CPU
+    // only, built in initializeScene()). It is azimuth-specific and catches a
+    // grazing ray that clears a millimeter-scale rim of a finely
+    // tessellated mesh.
     if (use_horizon_cull_ && horizon_direct_.built()) {
         const std::array<double,3> p_local = {
             face_center[0] - (scene_has_offset_ ? scene_origin_offset_[0] : 0.0),
@@ -4148,15 +4109,16 @@ double IlluminationModel::calculateSolarIlluminationWithFiniteDisk(
             return enable_shadow_flux_ ? calculateShadowFlux(face_center, face_normal, sun_pos_m) : 0.0;
     }
 
-    // Local up and elevation
+    // sin of the solar elevation above the spherical horizon
     std::array<double, 3> up = face_center;
     double r_up = vectorLength(up);
     if (r_up > constants::EPSILON) { up[0]/=r_up; up[1]/=r_up; up[2]/=r_up; }
     const double sin_elev = dotProduct(sun_dir, up);
 
-    // Robust origin offsets (meters). Self-skip (P1) / rise-epsilon: under self-skip or rise-epsilon the ray
-    // starts AT the face (eps_n=eps_d=0) and self/self-relief hits are rejected by primID / out-of-plane
-    // rise. Default OFF -> unchanged (2x/1x).
+    // Ray origin offset along the normal (2 eps) and toward the Sun (1 eps), with
+    // eps from calculateSafeRayOffset(). Under self-skip or rise-epsilon the ray starts at the facet,
+    // and hits on the facet itself are rejected by primitive id or by rise
+    // above the facet plane.
     const double eps_base = calculateSafeRayOffset(face_center, face_normal);
     const double eps_n = at_face ? 0.0 : 2.0 * eps_base;
     const double eps_d = at_face ? 0.0 : 1.0 * eps_base;
@@ -4167,25 +4129,20 @@ double IlluminationModel::calculateSolarIlluminationWithFiniteDisk(
         face_center[2] + face_normal[2] * eps_n + sun_dir[2] * eps_d
     };
 
-    // is the primary anywhere on the solar disk (penumbra OR umbra)?
-    // See primaryDiskOverlap(). False outside an eclipse -> byte-identical.
+    // True when the primary covers any part of the solar disk (penumbra or umbra)
     const bool eclipse_partial = (!primary_is_sun_) &&
         primaryDiskOverlap(ray_origin_base, sun_dir, primary_pos_n, primary_radius_n,
                            sun_dist_n, disk_ang);
 
-    // Center-ray fast path; use meters for eclipse/horizon
-    // !eclipse_partial vetoes the fast path for the WHOLE eclipse. The
-    // old center-ray test broke the penumbra at both ends: before the primary
-    // covered the disk center it returned FULL sun, and the moment it did it
-    // returned ZERO -- while the limb of the Sun was still visible. Falling
-    // through to the finite-disk sampler is correct at both ends, and in full
-    // umbra the sampler returns exactly the same 0 / shadow-flux this branch did
-    // (every sample is eclipse-skipped, so sum_cos == 0).
+    // Center-ray fast path, for a Sun well above the horizon and the facet plane.
+    // It is not taken during an eclipse, where one center ray would give full Sun
+    // or none while only part of the disk is covered. In full umbra every disk
+    // sample is skipped, so the sampler below returns zero (or the shadow flux).
     if (!eclipse_partial && sin_elev > 2.0 * std::sin(disk_ang) && cos_inc0 > 0.10) {
         if (use_geometric_horizon_ && checkLunarHorizon(ray_origin_base, sun_dir, vectorLength(face_center))) {
             return enable_shadow_flux_ ? calculateShadowFlux(face_center, face_normal, sun_pos_m) : 0.0;
         }
-        // Terrain occlusion via Embree. Rise-epsilon / self-skip re-trace when active (default OFF).
+        // Terrain occlusion by Embree, with the rise-epsilon or self-skip trace when enabled
         {
             std::vector<std::array<double,3>> o(1, ray_origin_base);
             std::vector<std::array<double,3>> d(1, sun_dir);
@@ -4203,10 +4160,11 @@ double IlluminationModel::calculateSolarIlluminationWithFiniteDisk(
                 return solar_irr * cos_inc0;
             }
         }
-        // If center ray blocked, fall back to finite-disk sampling
+        // A blocked center ray falls through to disk sampling
     }
 
-    // Disk basis with decorrelation
+    // Orthonormal basis of the disk, rotated by a per-facet random angle, and a
+    // per-facet sample offset, so neighboring facets do not share sample patterns
     std::array<double, 3> u, v; createCoordinateSystem(sun_dir, u, v);
     uint32_t seed = hashFaceSeed(face_center, face_normal, sun_position);
     double theta = (seed & 0xFFFFu) * (2.0*M_PI / 65536.0);
@@ -4214,17 +4172,21 @@ double IlluminationModel::calculateSolarIlluminationWithFiniteDisk(
     double uoff = ((seed >> 16) & 0xFFu) / 256.0;
     double voff = ((seed >> 24) & 0xFFu) / 256.0;
 
-    // Irradiance with km
+    // Solar irradiance at the facet's distance [W m^-2]
     double sun_dist_au = sun_dist_km / constants::KM_PER_AU;
     double solar_irr = constants::SOLAR_CONSTANT / (sun_dist_au * sun_dist_au);
 
     const uint32_t baseN   = static_cast<uint32_t>(std::max(1, num_samples));
-    uint32_t heavyN        = heavySolarSamples(num_samples);   // one shared definition
-    // in the penumbra, 8 samples quantize the eclipsed fraction at
-    // ~12.5 % (~21 K near half-obscuration). Start heavy when the primary
-    // overlaps the disk. Outside an eclipse this is the old initialN exactly.
+    uint32_t heavyN        = heavySolarSamples(num_samples);   // shared with the batch paths
+    // In an eclipse, 8 samples resolve the covered fraction only to 1/8, so
+    // sampling starts at the heavy count
     uint32_t initialN      = eclipse_partial ? heavyN : std::max<uint32_t>(8, baseN);
 
+    // N Hammersley points mapped to the disk of radius sin(disk_ang) in the plane
+    // normal to sun_dir (uniform brightness, no limb darkening). A sample hidden
+    // by the primary or by terrain contributes zero, and a visible one
+    // contributes max(0, n . s). The flux is the irradiance times the mean over
+    // all samples.
     auto sample_and_accumulate = [&](uint32_t N, double& sum_cos_out,
                                      uint32_t& total_out, uint32_t& visible_out,
                                      uint32_t& blocked_visible_out)
@@ -4254,7 +4216,7 @@ double IlluminationModel::calculateSolarIlluminationWithFiniteDisk(
 
             bool sskip = false;
 
-            // Eclipse clip
+            // Eclipse: the primary lies on the ray nearer than the Sun
             if (!primary_is_sun_) {
                 double t1, t2;
                 if (raySphereIntersect(ray_origin_base, sd, primary_pos_n, primary_radius_n, t1, t2)) {
@@ -4267,7 +4229,7 @@ double IlluminationModel::calculateSolarIlluminationWithFiniteDisk(
             total_out++;
         }
 
-        // Start each survivor ray slightly along its own direction too (eps_d=0 under self-skip)
+        // Each remaining ray starts eps_d along its own direction (zero under self-skip)
         std::vector<std::array<double,3>> origins;
         origins.reserve(dirs.size());
         for (const auto& sd : dirs) {
@@ -4276,7 +4238,7 @@ double IlluminationModel::calculateSolarIlluminationWithFiniteDisk(
                                 ray_origin_base[2] + sd[2]*eps_d });
         }
 
-        // Terrain occlusion for survivors. Rise-epsilon / self-skip re-trace (default OFF).
+        // Terrain occlusion of the remaining rays
         std::vector<uint8_t> occ;
         if (riseeps)
             occ = traceOccludedRiseEps(origins, dirs, std::vector<int>(dirs.size(), src_face),
@@ -4310,7 +4272,8 @@ double IlluminationModel::calculateSolarIlluminationWithFiniteDisk(
         return enable_shadow_flux_ ? calculateShadowFlux(face_center, face_normal, sun_pos_m) : 0.0;
     }
 
-    // Upsample if partial terrain occlusion detected
+    // Resample at the heavy count when terrain blocks some samples but fewer
+    // than it leaves visible
     const bool partial_by_topo = (visible_cnt > 0 && blocked_visible_cnt > 0 && blocked_visible_cnt < visible_cnt);
     if (partial_by_topo && heavyN > initialN) {
         double sc2 = 0.0; uint32_t ts2=0, v2=0, bv2=0;
@@ -4329,31 +4292,27 @@ bool IlluminationModel::checkLunarHorizon(
     const std::array<double, 3>& ray_origin,
     const std::array<double, 3>& ray_direction,
     double lunar_radius) const {
-    
-    // Ray-sphere intersection with lunar body centered at origin
+
+    // Blocked if the ray meets a sphere of radius lunar_radius centered at the
+    // origin at t > 0.001 (mesh units), the margin excluding the start point
     std::array<double, 3> lunar_center = {{0.0, 0.0, 0.0}};
     double t1, t2;
-    
-    // Use existing ray-sphere intersection method
+
     if (raySphereIntersect(ray_origin, ray_direction, lunar_center, lunar_radius, t1, t2)) {
-        // Check if intersection occurs in front of the ray origin
-        // t1 is the near intersection, t2 is the far intersection
-        
-        // For horizon checking, we care about the nearest positive intersection
+        // t1 is the near intersection, t2 the far one
         double nearest_t = -1.0;
-        if (t1 > 0.001) {  // Small epsilon to avoid self-intersection
+        if (t1 > 0.001) {
             nearest_t = t1;
         } else if (t2 > 0.001) {
             nearest_t = t2;
         }
-        
+
         if (nearest_t > 0.0) {
-            // Ray hits lunar surface before reaching infinity
-            return true;  // Blocked by lunar horizon
+            return true;
         }
     }
-    
-    return false;  // Ray escapes to space - sun is visible
+
+    return false;
 }
 
 bool IlluminationModel::calculateIlluminationFromMesh(
@@ -4361,45 +4320,32 @@ bool IlluminationModel::calculateIlluminationFromMesh(
     const std::string& start_time,
     double duration_days) {
     
-    // Ensure the mesh has pre-calculated face properties
     if (mesh->face_normals.empty() || mesh->face_centers.empty()) {
         std::cerr << "Error: Mesh face properties not calculated. Please call calculateFaceProperties first." << std::endl;
         return false;
     }
     
-    // CRITICAL FIX: Create corrected copies of normals and centers
-    // We need to ensure normals point outward for topographic meshes
+    // Illumination normals, oriented outward below. Facet centers are used as given.
     std::vector<std::array<double, 3>> corrected_normals = mesh->face_normals;
     const std::vector<std::array<double, 3>>& face_centers = mesh->face_centers;
 
-    // PTM-Class1 fix (env PTM_ILLUM_TRUE_NORMALS): replace the per-face radial flip -- which REVERSES
-    // genuine overhang faces (true winding normal radial-negative), manufacturing mu>0 and spurious
-    // direct sun on the underside of ledges / rock-base slope breaks -- with a topology-propagated
-    // consistent orientation. On a consistently-wound manifold the winding normal IS the true outward
-    // (up to a per-connected-component global sign, resolved by majority radial-outward vote, which
-    // equals seeding from a definitely-up face and BFS across shared edges). The radial test only
-    // breaks ties per disconnected component. Default OFF -> byte-identical (radial flip below runs
-    // verbatim). Phase-2 census (scripts/ptm_illum_deepdive/phase2_overhang_census.csv): winding
-    // globally consistent (0/763,839 inconsistent manifold edges); 15,476 overhangs (3.0%), 90.1% of
-    // the >380K radoff hot tail. Applies to the ILLUMINATION normal only (direct-solar cos_inc + the
-    // rise-eps source normal); thermal-emission and view-factor normals are unchanged (radoff energy
-    // balance depends on the normal only via direct_solar, so this is the complete radoff fix; the VF
-    // path would need a rebuild and is out of scope).
+    // PTM_ILLUM_TRUE_NORMALS (off by default) replaces the per-facet radial flip
+    // with an orientation propagated through the mesh topology. The radial flip
+    // reverses a true overhang, whose outward normal points radially inward, and
+    // so lights the underside of ledges. On a consistently wound manifold the
+    // winding normal is the outward normal up to one sign per connected
+    // component, chosen here by a majority vote of radial-outward facets. Only
+    // the illumination normal changes (direct-solar cos(i) and the rise-epsilon
+    // source normal). Emission and view-factor normals do not.
     bool use_true_normals = false;
     if (const char* tn = std::getenv("PTM_ILLUM_TRUE_NORMALS"))
         if (tn[0]=='1'||tn[0]=='t'||tn[0]=='T'||tn[0]=='y'||tn[0]=='Y') use_true_normals = true;
 
-    // DECLINE on a mesh whose normals were ANALYTICALLY substituted.
-    // MeshUtils::setupMesh() deliberately replaces the winding normal with the
-    // radial normal on a smooth icosphere to remove a ~0.5 K pentagon-vertex bias
-    // (test_pentagon_bias). Recomputing the winding normal here would silently undo
-    // that fix -- measured on ico3: 1,208 / 1,280 faces (94.4%) of direct_solar_avg
-    // changed, up to 1.86 K in temperature_max, while the banner reported "0
-    // overhang faces". The discriminator is the mesh's own record of the
-    // substitution, NOT a guess at mesh type, so imported/DEM meshes (which never
-    // carry it) are untouched bit-for-bit. There is nothing to gain here either
-    // way: on an analytic sphere every radial normal already points outward, so the
-    // overhang population this override exists to rescue is empty by construction.
+    // Not applied to a mesh whose normals MeshUtils::setupMesh() replaced with
+    // radial normals (a smooth icosphere, to remove a pentagon-vertex bias of
+    // about 0.5 K, test_pentagon_bias). Recomputing winding normals would undo
+    // that, and a sphere has no overhangs. The test reads the mesh's own record
+    // of the substitution, so imported and DEM meshes are unaffected.
     if (use_true_normals && mesh->analytic_radial_normals) {
         std::cout << "[IlluminationModel] TRUE normals DECLINED (env "
                      "PTM_ILLUM_TRUE_NORMALS is set): this mesh carries ANALYTIC RADIAL "
@@ -4414,7 +4360,7 @@ bool IlluminationModel::calculateIlluminationFromMesh(
 
     if (use_true_normals) {
         const size_t nfc = mesh->faces.size();
-        // 1. raw winding normals from the mesh's own vertex order (BEFORE any flip)
+        // 1. Winding normals from the vertex order, before any flip
         std::vector<std::array<double,3>> nwv(nfc);
         for (size_t i = 0; i < nfc; ++i) {
             const auto& f = mesh->faces[i];
@@ -4430,7 +4376,8 @@ bool IlluminationModel::calculateIlluminationFromMesh(
             if (L > 0) { n[0]/=L; n[1]/=L; n[2]/=L; }
             nwv[i] = n;
         }
-        // 2. union-find connected components over shared edges + winding-consistency audit
+        // 2. Connected components over shared edges (union-find), and a count of
+        //    edges traversed in the same direction by two facets (inconsistent winding)
         std::vector<int> parent(nfc);
         for (size_t i = 0; i < nfc; ++i) parent[i] = static_cast<int>(i);
         auto uf_find = [&parent](int x){ while (parent[x]!=x){ parent[x]=parent[parent[x]]; x=parent[x]; } return x; };
@@ -4451,38 +4398,35 @@ bool IlluminationModel::calculateIlluminationFromMesh(
                 if (it == emap.end()) { emap.emplace(key, std::make_pair(static_cast<int>(i), dir)); }
                 else {
                     uf_union(static_cast<int>(i), it->second.first);
-                    if (it->second.second == dir) ++inconsistent;  // same directed traversal => inconsistent
-                    it->second.first = static_cast<int>(i);        // track last (tolerate >2 fans)
+                    if (it->second.second == dir) ++inconsistent;  // same direction: inconsistent
+                    it->second.first = static_cast<int>(i);        // last facet, for edges with more than two
                 }
             }
         }
-        // 3. per-component majority-outward global sign (== seed-from-up-face BFS on a consistent mesh)
+        // 3. One sign per component, by majority vote of n . c >= 0
         std::unordered_map<int,long> vote;
         for (size_t i = 0; i < nfc; ++i) {
             const auto& c = face_centers[i];
             double dr = c[0]*nwv[i][0] + c[1]*nwv[i][1] + c[2]*nwv[i][2];
             vote[uf_find(static_cast<int>(i))] += (dr >= 0.0) ? 1 : -1;
         }
-        // 4. winding-consistency gate: a junk (non-manifold / inconsistent) winding cannot be oriented
-        //    topologically -> WARN LOUDLY and fall back to the radial flip (never silently proceed).
+        // 4. With more than 1% inconsistent edges the winding cannot orient the
+        //    mesh. Warn and use the radial flip.
         if (inconsistent > nfc / 100) {
             std::cout << "[IlluminationModel] TRUE normals REFUSED: winding INCONSISTENT ("
                       << inconsistent << " same-direction manifold half-edges > 1% of " << nfc
                       << " faces); falling back to the radial-flip orientation.\n";
             use_true_normals = false;
         } else {
-            // Report what the override ACTUALLY did, not just the overhang subset:
-            // count every face whose illumination normal ends up different from the
-            // default radial-flip normal, and the largest angular change. An earlier
-            // banner reported only the overhang count, which read "0 overhang faces
-            // (0.00 %)" on a run that in fact replaced all 1,280 normals.
+            // Count every facet whose normal differs from the radial-flip normal,
+            // the largest rotation, and the overhangs
             int overhang = 0;
-            size_t differ = 0;    // differ from the default normal at all (incl. round-off)
-            size_t reversed = 0;  // differ by more than 90 deg, i.e. orientation reversed
-            double max_dot = 1.0; // smallest cos(angle) seen => largest rotation
+            size_t differ = 0;    // any difference, including round-off
+            size_t reversed = 0;  // rotated by more than 90 deg
+            double max_dot = 1.0; // smallest cos(angle), the largest rotation
             for (size_t i = 0; i < nfc; ++i) {
                 const auto& c = face_centers[i];
-                // What the default (radial-flip) path would have used for this face.
+                // Normal of the default radial-flip path
                 std::array<double,3> n0 = mesh->face_normals[i];
                 if (c[0]*n0[0] + c[1]*n0[1] + c[2]*n0[2] < 0.0) {
                     n0[0] = -n0[0]; n0[1] = -n0[1]; n0[2] = -n0[2];
@@ -4505,12 +4449,9 @@ bool IlluminationModel::calculateIlluminationFromMesh(
                               : std::acos(std::max(-1.0, std::min(1.0, max_dot))) * 180.0 / M_PI;
             std::ostringstream rot;
             rot << std::scientific << std::setprecision(3) << max_rot_deg;
-            // Report the whole picture. "differ" counts every face whose illumination
-            // normal is not bit-identical to the default one, which on a well-wound mesh
-            // is dominated by last-ulp round-off between two algebraically equal ways of
-            // normalizing the same cross product -- read it together with the max
-            // rotation. "reversed" is the physically meaningful subset: the faces whose
-            // orientation the radial flip actually had backwards.
+            // On a well-wound mesh "differ" is mostly round-off between two ways of
+            // normalizing the same cross product, so it is printed with the largest
+            // rotation. "reversed" counts the facets the radial flip had backward.
             std::cout << "[IlluminationModel] TRUE (winding-consistent) normals ENABLED "
                          "(env PTM_ILLUM_TRUE_NORMALS): winding "
                       << (inconsistent==0 ? "GLOBALLY CONSISTENT" : "near-consistent") << " ("
@@ -4528,25 +4469,21 @@ bool IlluminationModel::calculateIlluminationFromMesh(
         }
     }
 
-    // Radial-flip orientation (default; and the fallback when TRUE normals are refused). Byte-identical
-    // to the historical path whenever PTM_ILLUM_TRUE_NORMALS is unset.
+    // Radial flip, the default and the fallback when topological orientation
+    // is not possible. Direct solar, primary IR and primary reflection all
+    // depend on the sign of the normal.
     if (!use_true_normals) {
-        // Check and fix normal orientations for topographic meshes
-        // This is essential for correct primary IR and reflection calculations
         int flipped_count = 0;
         for (size_t i = 0; i < corrected_normals.size(); i++) {
             const auto& center = face_centers[i];
             auto& normal = corrected_normals[i];
 
-            // For a mesh centered at the origin, the face center vector
-            // should point in the same general direction as the normal (both outward)
+            // For a body centered at the origin, an outward normal has n . c >= 0
             double dot = center[0] * normal[0] +
                          center[1] * normal[1] +
                          center[2] * normal[2];
 
-            // If dot product is negative, the normal points inward
             if (dot < 0) {
-                // Flip the normal to point outward
                 normal[0] = -normal[0];
                 normal[1] = -normal[1];
                 normal[2] = -normal[2];
@@ -4562,11 +4499,10 @@ bool IlluminationModel::calculateIlluminationFromMesh(
         }
     }
     
-    // Shared surface-side rule self-check: the surface side these illumination normals face must be EXACTLY the
-    // one the shared rule (src/cpp/mesh/face_orientation.h) gives, because that rule is what
-    // mc_ref_pp traces and what the VF_REPLACE gate compares a CSR against. Read-only (cannot
-    // change any output); runs only when a VF_REPLACE CSR is in use. Any disagreement is FATAL:
-    // it would mean the engine and the referee define "up" differently.
+    // With a PTM_HMATRIX_VF_REPLACE view-factor matrix, the side these normals
+    // face must agree on every facet with the shared rule of mesh/face_orientation.h,
+    // which mc_ref_pp traces and against which the replacement matrix is checked.
+    // The check changes no output, and any disagreement stops the run.
     if (const char* vfr = std::getenv("PTM_HMATRIX_VF_REPLACE"); vfr && vfr[0]) {
         const bool want = ptm::orient::trueNormalsRequestedFromEnv() && !mesh->analytic_radial_normals;
         const ptm::orient::FaceOrientation ref =
@@ -4600,21 +4536,18 @@ bool IlluminationModel::calculateIlluminationFromMesh(
         std::cerr << "Failed to initialize ray tracing." << std::endl;
         return false;
     }
-    
-    // Get the number of faces for allocation
+
     size_t num_faces = mesh->faces.size();
-    
-    // Start timer for performance measurement
+
     auto start_time_point = std::chrono::high_resolution_clock::now();
-    
-    // Initialize SPICE if not already done
+
     if (!initialize_spice(debug_output_enabled_)) {
         std::cerr << "Failed to initialize SPICE." << std::endl;
         return false;
     }
     
-    // Set up time steps for simulation
-    // External grid (non-uniform) overrides the uniform grid when set.
+    // Epochs: an external (non-uniform) grid of the right length overrides the
+    // uniform grid
     const bool use_external_grid = !external_ets_.empty() &&
         static_cast<int>(external_ets_.size()) == time_steps_;
     double et_start = 0.0;
@@ -4627,120 +4560,95 @@ bool IlluminationModel::calculateIlluminationFromMesh(
     } else {
         et_start = convertTimeToET(start_time);
         et_end = et_start + duration_days * constants::SECONDS_PER_DAY;
-        // HALF-OPEN cadence: time_steps_ samples covering [et_start, et_end),
-        // i.e. et_start + t*(span/time_steps_). This matches the other three
-        // uniform-grid constructions in this file (calculateIllumination,
-        // calculateIlluminationBatch, calculateLocationIllumination), which
-        // have always divided by time_steps_.
-        //
-        // It used to divide by (time_steps_ - 1) -- a closed grid whose last
-        // sample sits exactly on et_end. That is wrong for any windowed or
-        // chunked use: consecutive windows then either overlap by one sample or
-        // gap, and when the caller's span includes an equilibration prefix the
-        // stretch displaces every OUTPUT epoch. ptm_thermal_sim no longer
-        // reaches this branch at all (it always installs an explicit two-block
-        // grid via setExternalTimeGrid), but any other caller gets the tiling
-        // convention. See docs/chunked-run-equivalence.md.
+        // Half-open grid: time_steps_ samples et_start + t (span/time_steps_)
+        // covering [et_start, et_end), as in the other uniform grids of this
+        // file. Consecutive windows then tile without overlap or gap (see
+        // docs/chunked-run-equivalence.md). ptm_thermal_sim always installs an
+        // explicit grid through setExternalTimeGrid().
         et_step = (et_end - et_start) / time_steps_;
     }
     
-    // Check if we should use chunked storage for very large meshes
-    using_chunked_storage_ = (num_faces * time_steps_ > 100000000); // Over 100M elements
-    
-    // Initialize storage for results
+    // Chunked storage above 1e8 facet-steps
+    using_chunked_storage_ = (num_faces * time_steps_ > 100000000);
+
     if (using_chunked_storage_) {
         initializeChunkedStorage(num_faces, time_steps_);
     } else {
-        // Resize all result vectors
         illumination_values_.resize(num_faces * time_steps_, 0.0);
         direct_solar_values_.resize(num_faces * time_steps_, 0.0);
         primary_reflected_values_.resize(num_faces * time_steps_, 0.0);
         primary_ir_values_.resize(num_faces * time_steps_, 0.0);
     }
     
-    // Resize and calculate ephemeris data
     times_.resize(time_steps_);
     time_strings_.resize(time_steps_);
     sun_positions_.resize(time_steps_);
     primary_positions_.resize(time_steps_);
-    
-    
-    // std::ostringstream progress_prefix;
-    // progress_prefix << "Computing " << time_steps_ << " time steps: ";
-    // thermal::ProgressBar progress_bar(time_steps_, progress_prefix.str(), 50, show_progress_);
-    
-    // resolve_occultations: the eclipse-free retrace must use these exact normals.
+
+
+    // resolve_occultations: the eclipse-free retrace must use these same normals
     if (retain_illum_normals_) illum_normals_ = corrected_normals;
 
-    // Generate time steps and get positions
+    // Epochs, UTC labels (ms), and Sun and primary positions relative to the target
     for (int t = 0; t < time_steps_; t++) {
-        // Calculate ephemeris time
         double et = use_external_grid
             ? external_ets_[t]
             : (et_start + t * et_step);
         times_[t] = et;
 
-        // Convert ET to string
         char time_string[100];
         et2utc_c(et, "ISOC", 3, 100, time_string);
         time_strings_[t] = std::string(time_string);
 
-        // Get positions of sun and primary body relative to target body
         sun_positions_[t] = getSunPosition(et);
         primary_positions_[t] = getPrimaryPosition(et);
-
-        //progress_bar.update(t + 1);
     }
 
-    // progress_bar.finish();
-
-    // Calculate illumination for each time step with CORRECTED face properties
+    // Fluxes at each epoch, with the oriented normals
     thermal::ProgressBar illum_progress(time_steps_, "Calculating illumination: ", 50, show_progress_);
     
     for (int t = 0; t < time_steps_; t++) {
-        // Get positions for this time step
         const auto& sun_position = sun_positions_[t];
         const auto& primary_position = primary_positions_[t];
-        
-        // Initialize temporary arrays for batch processing
+
         std::vector<double> direct_solar_batch(num_faces, 0.0);
         std::vector<double> primary_reflected_batch(num_faces, 0.0);
         std::vector<double> primary_ir_batch(num_faces, 0.0);
-        
-        // CRITICAL: Use corrected_normals instead of mesh->face_normals
+
+        // Per-frame timings for the GPU dispatch log
         using frame_clock = std::chrono::steady_clock;
         const auto fr_t0 = frame_clock::now();
         bool fr_on_gpu = true;
 
-        // Calculate direct solar illumination with finite disk model
+        // Direct solar with a finite disk, on the GPU when available, else the CPU
 if (!runDirectSolarGPU(face_centers, corrected_normals, sun_position, primary_position,
                                direct_solar_batch, constants::N_SOLAR_SAMPLES)) {
             fr_on_gpu = false;
             calculateDirectSolarBatchWithFiniteDisk(
-                face_centers,                    // Use original face centers
-                corrected_normals,                // Use CORRECTED normals
+                face_centers,
+                corrected_normals,                // oriented normals
                 sun_position,
                 primary_position,
                 direct_solar_batch
             );
         }
         const auto fr_t1 = frame_clock::now();
-        
-        // Calculate primary IR heating
+
+        // Thermal infrared from the primary
         calculatePrimaryIRBatch(
-            face_centers,                    // Use original face centers
-            corrected_normals,                // Use CORRECTED normals
+            face_centers,
+            corrected_normals,
             primary_position,
             sun_position,
             primary_ir_batch
         );
         const auto fr_t2 = frame_clock::now();
-        
-        // Calculate primary-reflected solar light if enabled
+
+        // Sunlight reflected by the primary, if enabled
         if (include_primary_reflection_) {
             calculatePrimaryReflectedBatch(
-                face_centers,                // Use original face centers
-                corrected_normals,            // Use CORRECTED normals
+                face_centers,
+                corrected_normals,
                 sun_position, 
                 primary_position, 
                 primary_reflected_batch
@@ -4775,9 +4683,9 @@ if (!runDirectSolarGPU(face_centers, corrected_normals, sun_position, primary_po
                 // Compute total illumination
                 double total_illumination = direct_solar_batch[f] + 
                                           primary_reflected_batch[f];
-                // Note: Primary IR is typically not included in "illumination"
-                // but stored separately
-                
+                // Illumination is direct plus reflected sunlight. Primary IR is
+                // stored separately.
+
                 illumination_values_[idx] = total_illumination;
                 direct_solar_values_[idx] = direct_solar_batch[f];
                 primary_reflected_values_[idx] = primary_reflected_batch[f];
@@ -4805,7 +4713,7 @@ if (!runDirectSolarGPU(face_centers, corrected_normals, sun_position, primary_po
     releaseGpuDirectScratch();
 #endif
     
-    // Calculate statistics for reporting
+    // Summary statistics over facet-steps with a nonzero total flux
     double total_flux = 0.0;
     double max_flux = 0.0;
     double min_flux = std::numeric_limits<double>::max();
@@ -4889,10 +4797,9 @@ if (!runDirectSolarGPU(face_centers, corrected_normals, sun_position, primary_po
     return true;
 }
 
-// Batch processing for direct solar illumination with finite disk model
-// Direct-solar dispatcher: the GPU mirror when the GPU tracer is ready and the
-// active shadow-ray mode is mirrored on the GPU; otherwise false (caller runs
-// the CPU path). Never silent: an unmirrored mode or a GPU failure is announced.
+// Direct solar on the GPU when the GPU tracer is ready and the active
+// shadow-ray mode has a GPU version. Returns false otherwise, and the caller
+// runs the CPU path. A mode without a GPU version and a GPU failure are reported.
 bool IlluminationModel::runDirectSolarGPU(const std::vector<std::array<double, 3>>& face_centers,
                                           const std::vector<std::array<double, 3>>& face_normals,
                                           const std::array<double, 3>& sun_position,
@@ -4906,8 +4813,8 @@ bool IlluminationModel::runDirectSolarGPU(const std::vector<std::array<double, 3
         ~PassCounter() { if (m->gpu_illum_requested_) ++m->gpu_direct_passes_seen_; }
     } pass_counter{this};
     if (solar_disk_scheme_ != SolarDiskScheme::Legacy) {
-        // The GPU kernel implements the legacy center-ray rule only. Never mix: the whole direct-solar
-        // pass runs on the CPU scheme instead, and the run says so.
+        // The GPU kernel implements only the legacy center-ray rule, so the whole
+        // direct-solar pass runs on the CPU, and the run reports it
         if (gpu_illum_requested_) {
             recordGpuFallback("solar_disk_scheme=" + solarDiskSchemeName(solar_disk_scheme_) +
                               " has no GPU implementation");
@@ -4968,8 +4875,8 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDisk(
     std::vector<double>& direct_solar_values,
     int num_samples)
 {
-    // illumination.solar_disk_scheme: the legacy body below is untouched; any other scheme is a
-    // separate function (a runtime branch inside the legacy loop moves its fast-math codegen).
+    // Schemes other than legacy are a separate function, since a runtime branch
+    // inside the legacy loop would change its fast-math code generation
     if (solar_disk_scheme_ != SolarDiskScheme::Legacy) {
         calculateDirectSolarBatchDiskScheme(face_centers, face_normals, sun_position, primary_position,
                                             direct_solar_values, num_samples);
@@ -4989,10 +4896,11 @@ void IlluminationModel::calculateDirectSolarUnocculted(
     const std::array<double, 3>& sun_position,
     std::vector<double>& direct_solar_values)
 {
-    // Every primary-occultation test in the direct-solar paths (center-ray veto, heavy sampling,
-    // per-sample sphere clip, the chord scheme's eclipse routing) is gated by !primary_is_sun_.
-    // Setting it for the duration of the call disables them and nothing else; the primary position
-    // passed below is then never read. Restored on every exit path.
+    // Every primary-occultation test of the direct-solar paths (center-ray veto,
+    // heavy sampling, per-sample sphere clip, eclipse routing of the chord scheme)
+    // requires !primary_is_sun_. Setting the flag for this call disables those
+    // tests and nothing else, and the primary position below is not read. The
+    // flag is restored on every exit path.
     struct Restore {
         bool& flag; bool saved;
         ~Restore() { flag = saved; }
@@ -5031,8 +4939,8 @@ bool IlluminationModel::primaryFigureFromSpice(double et, double& a_km, double& 
         why = "pxform(" + from + " -> " + target_body_frame_ + ") failed";
         return false;
     }
-    // Spheroid: equatorial radius = mean of the two equatorial axes (Jupiter 71492/71492, Earth
-    // 6378.1366/6378.1366 in pck00010/11), polar radius = the third.
+    // Spheroid: equatorial radius a = mean of the two equatorial axes (equal for
+    // Jupiter and Earth in pck00010 and pck00011), polar radius c = the third [km]
     a_km = 0.5 * (radii[0] + radii[1]);
     c_km = radii[2];
     pole = {{R[0][2], R[1][2], R[2][2]}};   // the primary's +z axis in the target frame
@@ -5051,8 +4959,8 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
     std::vector<double>& direct_solar_values,
     int num_samples)
 {
-    // Every array here is indexed by the real face id (see the header): the id is the self-skip /
-    // rise-epsilon source primitive and the sample-rotation seed (PTM-1053).
+    // Every array is indexed by the mesh facet id, since the id is the source
+    // primitive for self-skip and rise-epsilon and seeds the sample rotation
     const size_t n = face_centers.size();
     if (face_normals.size() != n)
         throw std::invalid_argument("calculateDirectSolarBatchLegacy: face_normals size " +
@@ -5070,12 +4978,12 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
     if (n == 0 || face_ids.empty()) return;
     const size_t n_ids = face_ids.size();
 
-    // Convert SPICE positions from km to meters for direction computation
-    // (SPICE returns km; the Sun is far enough that the mesh-unit mismatch on
-    // global km meshes is a ~1e-9 direction error, and sun_dist_km below is exact)
+    // Sun position in m for the Sun direction. On a km mesh the facet centers
+    // are in km, which shifts the direction by up to R/d (about 1.2e-5 rad for
+    // the Moon), small against the solar angular radius (4.7e-3 rad at 1 AU).
     const std::array<double,3> sun_pos_m = kmToMeters(sun_position);
-    // the eclipse sphere must live in MESH-NATIVE units (km for global
-    // icosphere meshes, m for DEM/site meshes) -- center AND radius together.
+    // The eclipse sphere, center and radius, is in mesh units (km for global
+    // icosphere meshes, m for DEM meshes)
     const double km_to_native = kmToNativeScale(face_centers[0]);
     const std::array<double,3> primary_pos_n = {
         primary_position[0] * km_to_native,
@@ -5090,10 +4998,8 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
     };
     auto u01 = [&](uint32_t s) -> double { return (hash32(s) & 0xFFFFFFU) / double(0x1000000U); };
 
-    // Pre-compute a conservative body radius for the analytical body-
-    // occlusion pre-check below. Use the MEAN face-center radius so that
-    // faces genuinely elevated above the mean sphere (mountain tops near
-    // the terminator) can still pass to the Embree terrain check.
+    // Mean facet-center radius. Not used: the body-occlusion test below uses
+    // body_radius_occ_native_.
     double body_radius_m_ = 0.0;
     {
         double sum_r = 0.0;
@@ -5109,7 +5015,7 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
         const auto& fc = face_centers[i];
         const auto& fn = face_normals[i];
 
-        // Sun vector from this face (both in meters)
+        // Facet to Sun
         std::array<double, 3> sun_rel = {
             sun_pos_m[0] - fc[0],
             sun_pos_m[1] - fc[1],
@@ -5118,53 +5024,36 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
         double sun_dist_m = vectorLength(sun_rel);
         if (sun_dist_m <= constants::EPSILON) { direct_solar_values[i] = 0.0; continue; }
         std::array<double, 3> sun_dir = { sun_rel[0]/sun_dist_m, sun_rel[1]/sun_dist_m, sun_rel[2]/sun_dist_m };
-        // ray parameters t are in MESH-NATIVE units (sun_dir is unit).
+        // Ray parameters t are in mesh units (sun_dir is a unit vector)
         const double sun_dist_n = sun_dist_m * (km_to_native / 1000.0);
 
-        // Incidence cosine
+        // cos(i) at the disk center
         double cos_inc0 = dotProduct(fn, sun_dir);
 
-        // Solar disk geometry (SUN_RADIUS and sun_dist_km both in km)
+        // Angular radius of the Sun, asin(R_sun/d) [rad], from distances in km
         double sun_dist_km = sun_dist_m / 1000.0;
         double s = constants::SUN_RADIUS / sun_dist_km;
         if (s > 1.0) s = 1.0;
         const double disk_ang   = std::asin(s);
         const double disk_scale = std::sin(disk_ang); // equals s
 
-        // Finite-disk horizon gate:
-        // Entire disk below horizon if n·s <= -sin(disk_ang)
+        // The whole disk is below the facet plane if n . s <= -sin(disk_ang)
         if (cos_inc0 <= -std::sin(disk_ang)) {
             direct_solar_values[i] = enable_shadow_flux_ ? calculateShadowFlux(fc, fn, sun_pos_m) : 0.0;
             continue;
         }
 
-        // Analytical body-occlusion pre-check. A face whose center is behind
-        // the terminator plane (dot(fc, sun_dir) < 0) AND whose shadow ray
-        // passes through the occluding sphere (closest approach < R_occ) cannot
-        // see the sun regardless of terrain-slope normal orientation. This
-        // catches nightside faces that Embree's mesh trace misses, which
-        // otherwise produce spurious illumination up to ~8° past the
-        // terminator on topographic meshes.
-        //
-        // TOPOLOGY GATE (not shape): run this cull ONLY on OPEN patch meshes. On a
-        // CLOSED (watertight) mesh the Embree BVH self-occludes, so the pre-check
-        // is unnecessary and over-culls sunward-tilted grazing facets on shaped
-        // bodies -- disable it and let Embree do all occlusion. On an OPEN micro-
-        // patch the BVH has no far-side geometry, so the analytic body-sphere is
-        // the SOLE self-occlusion guard.
-        //
-        // Cull only when the body SPHERE lies BETWEEN the face and the sun: the
-        // forward ray (origin=fc, dir=sun) must intersect the body sphere at t>0.
-        // A bare |fc x sun| < R_occ line test culls sunward-tilted (mu>0) facets
-        // just past the terminator whose ray only grazes the near limb going away
-        // from the body -- the forward-intersection condition excludes them. R_occ
-        // = body-level radius (min core-face centroid radius), relief-adaptive and
-        // never larger than a face's own radius, so no lit face is culled. See
-        // mesh_is_open_ / body_radius_occ_ notes and memory
-        // ptm-mu-gate-open-mesh-selfocclusion-fail.
+        // Analytic body-occlusion test on open patch meshes, as in the single-facet
+        // path. An open patch has no far-side geometry, so without it a facet
+        // past the terminator could see the Sun through the body. On a closed
+        // mesh Embree occludes and the test is skipped, since it would cull
+        // sunward grazing facets of a shaped body. A facet is culled only if the
+        // ray toward the Sun meets the sphere of radius R_occ at t > 0. R_occ is
+        // the smallest facet-center radius of the core and occluder ring, never
+        // above a facet's own radius, so no lit facet is culled.
         if (mesh_is_open_ && body_radius_occ_native_ > 0.0) {
             const double fc_dot_sun = fc[0]*sun_dir[0] + fc[1]*sun_dir[1] + fc[2]*sun_dir[2];
-            if (fc_dot_sun < 0.0) {  // cheap early-out; a forward hit implies this
+            if (fc_dot_sun < 0.0) {  // necessary for a forward hit from outside the sphere
                 const std::array<double,3> body_center = {0.0, 0.0, 0.0};
                 double tb1, tb2;
                 if (raySphereIntersect(fc, sun_dir, body_center,
@@ -5178,8 +5067,8 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
             }
         }
 
-        // local-horizon (skyline) cull of the grazing DIRECT sun (mirror of the
-        // single-face path). Gated (default OFF -> byte-identical). CPU batch path.
+        // Optional local-horizon cull of the grazing direct Sun, as in the
+        // single-facet path (off by default)
         if (use_horizon_cull_ && horizon_direct_.built()) {
             const std::array<double,3> p_local = {
                 fc[0] - (scene_has_offset_ ? scene_origin_offset_[0] : 0.0),
@@ -5192,10 +5081,10 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
             }
         }
 
-        // Robust origin. Self-skip (P1) / rise-epsilon: with topological self-skip OR rise-epsilon the ray
-        // starts AT the face (eps_n=eps_d=0) and self/self-relief hits are rejected by primID / out-of-
-        // plane rise, so a real mm-scale local occluder is detected instead of hopped by the 1 cm
-        // offset. Default OFF -> unchanged (2x/1x).
+        // Ray origin offset 2 eps along the normal and 1 eps toward the Sun. Under
+        // self-skip or rise-epsilon the ray starts at the facet and hits on the
+        // facet itself are rejected by primitive id or by rise above the facet
+        // plane, so an occluder smaller than the offset is still seen.
         const bool at_face = use_topo_selfskip_ || use_rise_eps_;
         const double eps_base = calculateSafeRayOffset(fc, fn);
         const double eps_n = at_face ? 0.0 : 2.0 * eps_base;
@@ -5207,27 +5096,23 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
             fc[2] + fn[2] * eps_n + sun_dir[2] * eps_d
         };
 
-        // is the primary anywhere on the solar disk (penumbra OR umbra)?
-        // Computed once per face and used twice: to veto the center-ray fast path
-        // (which would otherwise report full sun for any face less than ~50 %
-        // obscured) and to escalate the disk sampling below. False whenever no
-        // eclipse is in progress -> byte-identical outside eclipses.
+        // True when the primary covers any part of the solar disk (penumbra or
+        // umbra). It disables the center-ray fast path, which would give full Sun
+        // while the disk center is still uncovered, and raises the sample count.
         const bool eclipse_partial = (!primary_is_sun_) &&
             primaryDiskOverlap(ray_o, sun_dir, primary_pos_n, primary_radius_n,
                                sun_dist_n, disk_ang);
 
-        // Center-ray fast path only if center is above horizon
+        // Center-ray fast path when the disk center is above the facet plane and
+        // no eclipse is in progress: a clear center ray gives the full disk,
+        // S cos(i)
         if (cos_inc0 > 0.0) {
-            // any overlap of the primary with the solar disk sends this
-            // face to the finite-disk sampler. The old center-ray-only test is a
-            // strict subset of eclipse_partial, so this is never less
-            // conservative than before.
             bool blocked = eclipse_partial;
 
             if (!blocked) {
                 bool center_clear;
                 if (use_rise_eps_) {
-                    // single-ray core: no per-face heap vectors, no nested OpenMP region
+                    // single-ray form: no per-facet heap vectors and no nested OpenMP region
                     center_clear = !occludedRiseEps1(ray_o, sun_dir, static_cast<int>(i), fn);
                 } else {
                     std::vector<std::array<double,3>> o(1, ray_o), d(1, sun_dir);
@@ -5245,34 +5130,31 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
                     continue;
                 }
             }
-            // if blocked, fall through to finite-disk sampling
+            // A blocked center ray falls through to disk sampling
         }
-        // If cos_inc0 <= 0 but disk is partially visible, we also fall through to sampling
+        // So does a disk center below the facet plane with part of the disk above it
 
-        // Finite disk sampling (decorrelated), single Embree packet query
+        // Finite-disk sampling, with all rays of the facet traced in one query
         std::array<double, 3> u, v;
         createCoordinateSystem(sun_dir, u, v);
 
-        // Per-face decorrelation to reduce spatial banding
+        // Per-facet basis rotation and sample offset, against spatial banding
         uint32_t seed = 0x9E3779B1u ^ uint32_t(i);
         double theta = u01(seed) * 2.0 * M_PI;
         std::array<double,3> ur, vr; rotateBasis(u, v, theta, ur, vr);
         double uoff = u01(seed ^ 0x85EBCA6Bu);
         double voff = u01(seed ^ 0xC2B2AE35u);
 
-        // the default 9 samples (constants::N_SOLAR_SAMPLES) quantize the
-        // eclipsed fraction at ~11 %, ~21 K near half-obscuration. Escalate to the same heavy count
-        // the single-face path uses (illumination_model.cpp heavyN) whenever the
-        // primary overlaps the disk. Untouched -> byte-identical -- outside an
-        // eclipse.
+        // The default 9 samples (constants::N_SOLAR_SAMPLES) resolve the covered
+        // fraction of an eclipsed disk only to 1/9, so an eclipse uses the heavy
+        // count, the same as in the single-facet and GPU batch paths (64 at the
+        // default)
         const uint32_t baseN = static_cast<uint32_t>(std::max(8, num_samples));
-        // ONE heavyN definition, shared with the single-face and
-        // GPU batch paths. Identical at the default 9 samples (all 64).
         const uint32_t N = eclipse_partial ? heavySolarSamples(num_samples) : baseN;
         std::vector<std::array<double, 3>> dirs; dirs.reserve(N);
         std::vector<uint8_t> skip; skip.reserve(N);
 
-        // Generate directions on the solar disk and filter only by eclipse (terrain via Embree)
+        // Sample directions on the disk. skip: 0 traced, 1 eclipsed, 2 below the facet plane.
         for (uint32_t k = 0; k < N; ++k) {
             double su, sv; hammersley(k, N, uoff, voff, su, sv);
             double dx, dy; squareToConcentricDisk(su, sv, dx, dy);
@@ -5290,7 +5172,7 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
 
             bool sskip = false;
 
-            // Eclipse clip (before occlusion) — mesh-native units
+            // Eclipse: the primary lies on the ray nearer than the Sun (mesh units)
             if (!primary_is_sun_) {
                 double t1, t2;
                 if (raySphereIntersect(ray_o, sd, primary_pos_n, primary_radius_n, t1, t2)) {
@@ -5298,16 +5180,16 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
                 }
             }
 
-            // A sample at or below the face's own plane adds exactly 0 to sum_cos below (c <= 0), but it
-            // is a disk sample, so it stays in the skip.size() denominator. Do not trace it (code 2).
+            // A sample at or below the facet plane adds 0 to sum_cos (c <= 0) but
+            // stays in the skip.size() denominator. It is not traced.
             if (!sskip && !(dotProduct(fn, sd) > 0.0)) { skip.push_back(2); continue; }
             skip.push_back(sskip ? 1 : 0);
             if (!sskip) dirs.push_back(sd);
         }
 
-        // No valid samples (full eclipse). Below-plane samples are not eclipse-skipped: they count in
-        // total_out exactly as before, so a face whose only surviving samples are below its plane
-        // still reaches the flux <= 0 branch at the end, not this one.
+        // Every sample eclipsed (totality). A facet whose only uneclipsed samples
+        // are below its plane is not handled here but reaches the flux <= 0
+        // branch at the end.
         bool any_unskipped = !dirs.empty();
         if (!any_unskipped)
             for (uint8_t sk : skip) if (sk == 2) { any_unskipped = true; break; }
@@ -5316,7 +5198,7 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
             continue;
         }
 
-        // Start each sample a bit along its own direction as well (eps_d=0 under self-skip -> at fc)
+        // Each sample starts eps_d along its own direction (zero under self-skip)
         std::vector<std::array<double,3>> origins; origins.reserve(dirs.size());
         for (const auto& sd : dirs) {
             origins.push_back({ ray_o[0] + sd[0]*eps_d,
@@ -5324,7 +5206,7 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
                                 ray_o[2] + sd[2]*eps_d });
         }
 
-        // Terrain occlusion for survivors. Rise-epsilon / self-skip re-trace (default OFF -> traceOccluded).
+        // Terrain occlusion of the traced samples (traceOccluded unless rise-epsilon or self-skip is on)
         std::vector<uint8_t> occ;
         if (use_rise_eps_) {
             occ.assign(dirs.size(), 0);
@@ -5335,7 +5217,7 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
         else
             occ = traceOccluded(origins, dirs, /*coherent=*/true);
 
-        // Accumulate cosine-weighted contributions for unblocked samples
+        // Sum of n . s over the unblocked samples
         double sum_cos = 0.0;
         uint32_t total_out = 0;
         size_t m = 0;
@@ -5359,15 +5241,9 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
 
         double sun_dist_au = sun_dist_km / constants::KM_PER_AU;
         double solar_irr = constants::SOLAR_CONSTANT / (sun_dist_au * sun_dist_au);
-        // normalize by the ATTEMPTED disk samples, not the survivors.
-        // total_out counts only the samples that were NOT eclipse-skipped, so a
-        // face with 95 % of the solar disk behind the primary renormalized its
-        // 5 % of surviving samples back up to FULL SUN -- the eclipse was a step
-        // function at totality instead of a ramp through the penumbra.
-        // Terrain-blocked samples were always (correctly) kept in the
-        // denominator; only the eclipse-skipped ones were deleted. skip.size()
-        // == total_out whenever nothing is eclipse-skipped, so this is exactly a
-        // no-op outside an eclipse.
+        // F = S (sum of n . s)/N over all disk samples, eclipsed ones included.
+        // Dividing by the uneclipsed count total_out would restore a mostly
+        // eclipsed disk to full Sun. Outside an eclipse skip.size() == total_out.
         double flux = solar_irr * (sum_cos / double(skip.size()));
         if (flux <= 0.0 && enable_shadow_flux_) {
             flux = calculateShadowFlux(fc, fn, sun_pos_m);
@@ -5378,25 +5254,26 @@ void IlluminationModel::calculateDirectSolarBatchLegacy(
 
 
 // ---------------------------------------------------------------------------------------------------
-// Probe-then-chord solar disk (illumination.solar_disk_scheme: chord | reference).
-// Fermi solar-disk spec 2026-11-05 section 2; solar_disk_chord.h holds the area integrals.
+// Probe-then-chord solar disk (illumination.solar_disk_scheme: chord or reference). The area
+// integrals are in solar_disk_chord.h.
 //
-// The legacy rule (calculateDirectSolarBatchWithFiniteDisk) returns the FULL disk whenever the disk
-// center is visible and otherwise counts 9 Hammersley samples, with the R_occ body sphere tested on
-// the center ray only. This rule instead:
-//   1. analytic pre-culls: the whole disk below the face plane, or the whole disk inside the body
-//      sphere's occluding cone (float64 cone test) -> 0 with no rays;
-//   2. a 25-probe screen in a limb-aligned frame (y = local vertical): the center, 16 probes on the
-//      limb (r = 0.999) and 8 at r = 0.6. All clear -> the full disk with the face-plane clip; all
-//      blocked -> 0. (The first version used a 2/4 limb ladder; it missed side occluders, PTM-838.)
-//   3. otherwise bisects three columns (x = 0 and +/-0.6 of the chord half-width at the center-column
-//      edge, K = 10 halvings) and integrates the piecewise-linear edge exactly with the cosine weight;
-//   4. checks the fitted edge with 128 rays and falls back to 1024 rotated Hammersley samples when a
-//      column has no edge, the columns disagree, or a check ray lands on the wrong side of the fit.
-// Every ray's "blocked" is: body sphere hit OR at/below the face plane OR terrain (the same Embree
-// predicate the legacy path uses). Faces whose disk the primary overlaps (eclipses) keep the legacy
-// heavy path. "reference" is the validation scheme: a 57-ray screen, then a jittered 128 x 128
-// stratified grid (~12,900 rays inside the disk) wherever the screen is not all clear.
+// The legacy rule (calculateDirectSolarBatchWithFiniteDisk) takes the full disk whenever the disk
+// center is visible and otherwise averages 9 Hammersley samples, with the R_occ body sphere tested on
+// the center ray only. The chord rule:
+//   1. Culls analytically, with no rays, a disk wholly below the facet plane or wholly inside the
+//      occluding cone of the body sphere.
+//   2. Traces 25 probes in a frame aligned with the limb (y = local vertical): the center, 16 on the
+//      limb (r = 0.999) and 8 at r = 0.6. All clear gives the full disk clipped by the facet plane,
+//      all blocked gives zero. A screen with fewer limb probes misses occluders at the side of the disk.
+//   3. Otherwise bisects three columns (x = 0 and x = +/-0.6 of the chord half-width at the edge found
+//      in the center column, 10 halvings each) and integrates the piecewise-linear edge analytically with
+//      the cosine weight.
+//   4. Checks the fitted edge with 128 rays, and uses 1024 rotated Hammersley samples instead when a
+//      column has no edge, the columns disagree, or a check ray lies on the wrong side of the fit.
+// A ray is blocked if it meets the body sphere, lies at or below the facet plane, or hits terrain (the
+// Embree test of the legacy rule). Facets whose disk the primary overlaps (eclipses) use the legacy
+// heavy path. "reference" is for validation: a 57-ray screen, then a jittered, stratified 128 x 128
+// grid (about 12,900 rays inside the disk) wherever the screen is not all clear.
 // ---------------------------------------------------------------------------------------------------
 std::string IlluminationModel::solarDiskSchemeName(SolarDiskScheme s) {
     switch (s) {
@@ -5523,7 +5400,7 @@ bool IlluminationModel::setSolarDiskChordTemporal(double delta) {
 
 bool IlluminationModel::setSolarDiskChordFallbackN(int n) {
     if (n < 8 || n > 4096) return false;
-    if (chord_fallback_env_) {   // the diagnostic env override wins; say so if the config disagrees
+    if (chord_fallback_env_) {   // the diagnostic environment override wins, with a warning if the config differs
         if (n != chord_fallback_n_)
             std::cerr << "[solar-disk] WARNING: illumination.solar_disk_chord_fallback_n = " << n
                       << " is overridden by PTM_SOLAR_CHORD_FALLBACK_N=" << chord_fallback_n_ << "." << std::endl;
@@ -5607,8 +5484,9 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
     // Packet tracing needs the rise-epsilon origin (eps_d = 0: every ray of a face starts at its centroid).
     const bool packets = chord_packets_ != 0 && riseEpsPacketOK();
 
-    // Temporal bracket state: two fit slots per face, valid only for consecutive calls whose Sun steps
-    // agree (equal frame spacing), so a cadence change, a new pass or a different face set starts over.
+    // Temporal bracket state: two fit slots per facet, used only when the last two calls were
+    // consecutive and the Sun moved less than 2 deg per call, by steps equal within 5%. A cadence
+    // change, a new pass or a different facet set starts over.
     const bool temporal_on = (chord_temporal_delta_ > 0.0) && !reference;
     bool temporal_ok = false;
     if (temporal_on) {
@@ -5632,10 +5510,10 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
     }
 
     std::vector<uint8_t> eclipse_face(n, 0);
-    // Per-thread class counters (summed into sd_counts_ after the loop: the same totals without a shared
-    // atomic cache line per face) and, under PTM_SOLAR_CHORD_PROFILE, per-stage ray and time tallies.
+    // Per-thread class counters, summed into sd_counts_ after the loop to avoid a shared atomic per
+    // facet, and per-stage ray and time tallies under PTM_SOLAR_CHORD_PROFILE
     using SdClock = std::chrono::steady_clock;
-    const bool prof = (chord_profile_ == 1);   // per-stage timers (overhead); 2 = per-call wall + counts only
+    const bool prof = (chord_profile_ == 1);   // per-stage timers (with overhead). 2 = per-call wall time and counts only
     const auto t_call0 = SdClock::now();
     enum : int { kCull = 0, kScreenFull, kScreenZero, kScreenPartial, kColumns, kVerify, kFallback, kScreenTmp, kNStage };
     struct alignas(64) SdThreadTally {
@@ -5683,14 +5561,16 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
         const double S = constants::SOLAR_CONSTANT / (sun_dist_au * sun_dist_au);
         auto shadow_or_zero = [&]() { return enable_shadow_flux_ ? calculateShadowFlux(fc, fn, sun_pos_m) : 0.0; };
 
-        // 1a. whole disk below the face plane (same gate as legacy)
+        // 1a. Whole disk below the facet plane, cos(i) <= -sin(alpha), as in the legacy rule
         if (c0 <= -std::sin(alpha)) {
             ++L.below_plane;
             direct_solar_values[i] = shadow_or_zero();
             if (prof) { ++L.p_faces[kCull]; profSplit(kCull); }
             continue;
         }
-        // 1b. whole disk inside the body sphere's occluding cone (open meshes only)
+        // 1b. Whole disk inside the cone of the body sphere seen from the facet (open meshes only):
+        //     theta + alpha < beta, with theta the angle of the Sun from nadir and
+        //     beta = asin(R_occ/r) the cone half-angle
         if (sphere_on) {
             const double rf = vectorLength(fc);
             if (rf > R_occ) {
@@ -5706,7 +5586,7 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
                 }
             }
         }
-        // Ray origin exactly as the legacy batch path derives it.
+        // Ray origin as in the legacy batch path
         const bool at_face = use_topo_selfskip_ || use_rise_eps_;
         const double eps_base = calculateSafeRayOffset(fc, fn);
         const double eps_n = at_face ? 0.0 : 2.0 * eps_base;
@@ -5722,7 +5602,7 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
         }
 
         uint64_t rays = 0;
-        // The per-ray predicate: sphere, face plane, terrain.
+        // Per-ray test: facet plane, body sphere, terrain. Increments rays when Embree is called.
         auto blockedDir = [&](const std::array<double,3>& d) -> bool {
             if (!(dotProduct(fn, d) > 0.0)) return true;
             if (sphere_on && dotProduct(fc, d) < 0.0) {
@@ -5748,7 +5628,8 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
             }
             return occludedOffsetCPU1(o, d);
         };
-        // Limb-aligned frame: v = local vertical projected on the sky plane, u = v x s.
+        // Limb-aligned frame: v = local vertical projected on the plane normal to s, u = v x s.
+        // Disk point (x, y), in disk radii, maps to the direction s + tan(alpha) (x u + y v), normalized.
         std::array<double,3> vv{}, uu{};
         {
             const double rf = vectorLength(fc);
@@ -5771,12 +5652,7 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
             return std::array<double,3>{ d[0]/l, d[1]/l, d[2]/l };
         };
         auto blockedXY = [&](double x, double y) { return blockedDir(dirXY(x, y)); };
-        // Many directions at once, with blockedDir's answer for each. The free tests (face plane, body
-        // sphere) run per direction as in blockedDir; the survivors go to Embree as 16-ray packets on the
-        // default rise-epsilon filter path, else one by one through blockedDir. traced[k] says whether
-        // direction k reached Embree; `rays` is NOT updated here (callers count the rays they would have
-        // traced sequentially, so the provenance ray total is unchanged).
-        // blockedDir's ray-free part: at/below the face plane, or into the body sphere.
+        // The ray-free part of blockedDir: at or below the facet plane, or into the body sphere
         auto freeBlocked = [&](const std::array<double,3>& d) -> bool {
             if (!(dotProduct(fn, d) > 0.0)) return true;
             if (sphere_on && dotProduct(fc, d) < 0.0) {
@@ -5786,6 +5662,10 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
             }
             return false;
         };
+        // blockedDir for m directions. The ray-free tests run per direction. The rest go to Embree as
+        // packets on the rise-epsilon path, otherwise one at a time through blockedDir. traced[k] is
+        // true if direction k reached Embree. rays is not updated here: callers count the rays a
+        // sequential trace would make, so the ray total in the provenance does not depend on packets.
         auto blockedMany = [&](const std::array<double,3>* ds, int m, bool* out, bool* traced) {
             if (!packets) {
                 for (int k = 0; k < m; ++k) {
@@ -5817,14 +5697,15 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
         };
         const double Bx = ta * dotProduct(fn, uu), By = ta * dotProduct(fn, vv);
         const double P = 0.999;
+        // Fraction for a disk clear of terrain, clipped only by the facet plane
         auto fullDisk = [&]() {
             return law.uniform ? std::max(0.0, ptm::disk::diskMeanCosAboveHorizon(c0, alpha))
                                : ptm::sdisk::fullDiskFraction(c0, Bx, By, law);
         };
-        // chord_fallback_n_ rotated Hammersley samples (the legacy sampler's basis and per-face rotation), every ray
-        // through the full predicate. Limb-darkened when a law is set. Kept one ray at a time, exactly as written in
-        // edd3ca6: a chunked/packet form (tried 2026-11-07) changed the -ffast-math codegen of the sample direction
-        // and flipped one grazing sample in 1.3e8 face-frames (AGT 72-h gate); the fallback is ~1% of chord time.
+        // chord_fallback_n_ rotated Hammersley samples (the basis and per-facet rotation of the legacy
+        // sampler), each through the full test, weighted by the limb-darkening law when one is set.
+        // Rays are traced one at a time: a packet form changes the -ffast-math code generation of the
+        // sample direction and can flip a grazing sample.
         auto hammersley64 = [&]() {
             std::array<double,3> u0, v0; createCoordinateSystem(s, u0, v0);
             const uint32_t seed = 0x9E3779B1u ^ uint32_t(i);
@@ -5845,7 +5726,8 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
             }
             return wsum > 0.0 ? sum / wsum : 0.0;
         };
-        // Column bisection at x: 0 clear, 1 blocked, 2 blocked below / visible above the edge, 3 inverted.
+        // Column bisection at x, 10 halvings between y = -h and h: 0 clear, 1 blocked, 2 blocked below
+        // and visible above the edge, 3 the reverse
         auto column = [&](double x, double& ye) -> int {
             const double h = std::sqrt(std::max(0.0, 1.0 - x*x)) * 0.9999;
             const bool bl = blockedXY(x, -h), bh = blockedXY(x, h);
@@ -5858,11 +5740,11 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
             ye = 0.5 * (lo + hi);
             return bl ? 2 : 3;
         };
-        // Temporal bracket (solar_disk_chord_temporal = delta > 0, results-changing): the column's edge is
-        // predicted by extrapolating this face's fits from the two previous calls, the two ends of
-        // [y_pred - delta, y_pred + delta] are traced, and if they bracket an edge of the expected
-        // orientation the bisection runs inside the bracket, with enough halvings to end no wider than
-        // column()'s final interval. Otherwise the full column(). Returns column()'s status codes.
+        // Temporal bracket (solar_disk_chord_temporal = delta > 0, changes results). The edge is predicted
+        // by linear extrapolation of this facet's fits in the two previous calls, and the ends of
+        // [y_pred - delta, y_pred + delta] are traced. If they bracket an edge of the expected orientation,
+        // bisection runs inside the bracket until it is no wider than 2h/1024 (column()'s final interval)
+        // or 10 halvings. Otherwise the full column(). Returns column()'s status codes.
         auto columnT = [&](double x, double ypred, bool bl_exp, double& ye) -> int {
             const uint64_t r_in = rays;
             const double h = std::sqrt(std::max(0.0, 1.0 - x*x)) * 0.9999;
@@ -5888,7 +5770,7 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
             L.temporal_miss_rays += rays - r_in;
             return st;
         };
-        // This face's two previous fits, if both were chord fits of the last two calls with one orientation.
+        // This facet's two previous fits, if both were chord fits of the last two calls with one orientation
         bool have_hist = false; double yp[3] = {0.0, 0.0, 0.0}; bool bl_hist = false;
         if (temporal_ok) {
             const auto& h1 = sd_hist_[2 * i + ((call_index - 1) & 1u)];
@@ -5907,9 +5789,9 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
 
         double f = 0.0;
         if (!reference) {
-            // Probe screen (PTM-838): the center, chord_ring_n_[0] probes on the limb (r = 0.999) and
-            // chord_ring_n_[1] at r = 0.6, offset by half a step. Full disk only if all are clear, zero only
-            // if all are blocked; anything else goes to the chord. Every probe is traced (no short circuit).
+            // Probe screen: the center, chord_ring_n_[0] probes on the limb (r = 0.999) and chord_ring_n_[1]
+            // at r = 0.6, offset by half a step. Full disk only if all are clear, zero only if all are
+            // blocked. Anything else goes to the chord.
             int nclear = 0, nprobe = 1;
             stage = kScreenTmp;
             // Probe positions and answers, kept for the adaptive check (first kScrKeep probes).
@@ -5917,11 +5799,10 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
             double scr_x[kScrKeep], scr_y[kScrKeep]; bool scr_b[kScrKeep]; int n_scr = 0;
             bool mixed_screen = false;
             {
-                // The probes in the sequential order, in chunks of 64. With packets the screen stops at the
-                // first 16-ray packet after which it has seen both a clear and a blocked probe: the class
-                // (partial) is then decided and no later probe can change it. `rays` still counts every
-                // probe the full screen traces (the free tests run for all of them), so the provenance
-                // ray total is the rule's count. The adaptive check needs every probe, so it keeps all.
+                // Probes in sequential order, in chunks of 64. With packets the screen stops after the
+                // first 16-ray packet that completes a mix of clear and blocked probes, since the class
+                // (partial) is then decided. rays still counts every probe the full screen would trace.
+                // The adaptive check needs every probe, so it disables the early stop.
                 const bool early = packets && chord_check_adaptive_n_ == 0;
                 std::array<double,3> pd[64]; bool bk[64], tr[64]; int m = 0, nblk = 0;
                 bool mixed = false;
@@ -6014,15 +5895,15 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
                     } else {
                         const double xs[3] = { -xa, 0.0, xa }, ys[3] = { y1, y0, y2 };
                         const int side = (s0 == 2) ? +1 : -1;
-                        // Edge-consistency check: trace chord_verify_n_ points well away from the fitted edge
-                        // (more than chord_verify_margin_ disk radii) where the face sees the Sun; any point on
-                        // the wrong side of the fit means the 3-column edge does not describe this disk.
+                        // Edge check: chord_verify_n_ points more than chord_verify_margin_ disk radii from
+                        // the fitted edge and above the facet plane. Any point on the wrong side of the fit
+                        // means the three-column edge does not describe this disk.
                         bool consistent = true;
                         stage = kVerify;
                         int vn = chord_verify_n_;
                         if (chord_check_adaptive_n_ > 0) {
-                            // The screen probes against the fit, with the check's own rules (margin, face
-                            // plane): all agree -> chord_check_adaptive_n_ check points, else the full check.
+                            // Screen probes compared with the fit under the same margin and plane rules. If
+                            // all agree, chord_check_adaptive_n_ check points, else the full check.
                             bool agree = true;
                             for (int j = 0; j < std::min(n_scr, nprobe) && agree; ++j) {
                                 const double dx = scr_x[j], dy = scr_y[j];
@@ -6035,10 +5916,10 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
                             if (agree && n_scr == nprobe) { vn = chord_check_adaptive_n_; ++L.adaptive_reduced; }
                             else ++L.adaptive_full;
                         }
-                        // Check points in k order, up to 128 per chunk. The chunk is traced as two packet
-                        // groups, the points predicted visible and those predicted blocked (coherent lanes
-                        // resolve together), then walked in k order: the walk stops at the first inconsistent
-                        // point and counts only the rays up to it (the sequential loop's answer and count).
+                        // Check points in k order, up to 128 per chunk, within 0.98 of the disk radius. Each
+                        // chunk is traced as two groups, points predicted visible and points predicted
+                        // blocked, so packet lanes stay coherent. The walk in k order stops at the first
+                        // inconsistent point and counts the rays up to it, as a sequential loop would.
                         int k = 0;
                         while (k < vn && consistent) {
                             constexpr int kChunk = 128;
@@ -6088,7 +5969,8 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
                 }
             }
         } else {
-            // Screen: 9 probes, a 32-point limb ring at r = 0.999 and a 16-point ring at r = 0.7.
+            // Screen of 57 probes: the center and 8 at r = 0.999, a 32-point limb ring at r = 0.999 and a
+            // 16-point ring at r = 0.7
             int nclear = 0, ntot = 0;
             auto probe = [&](double x, double y) { ++ntot; if (!blockedXY(x, y)) ++nclear; };
             probe(0.0, 0.0);
@@ -6098,8 +5980,9 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
             if (nclear == ntot) {
                 f = fullDisk(); ++L.full;
             } else {
-                // Stratified jittered grid, NG x NG cells over [-1,1]^2; each cell's jittered point that
-                // falls inside the disk carries the cell's area. Deterministic jitter (face, call, cell).
+                // Stratified jittered grid of NG x NG cells over [-1,1]^2. A jittered point inside the
+                // disk carries its cell's area, and f = sum(w I) area/(pi <I>). The jitter depends only
+                // on facet, call and cell.
                 const int NG = 128;
                 const double cell = 2.0 / NG, ca = cell * cell;
                 const uint32_t base = hash32(static_cast<uint32_t>(i) * 0x9E3779B1u ^
@@ -6159,8 +6042,8 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
             if (!df) std::cerr << "[solar-disk] WARNING: could not write " << fnm.str() << std::endl;
         }
         if (chord_profile_ != 0) {
-            // One line per call (frame). Times are thread-seconds; emb = inside rtcOccluded1 (incl. the
-            // filter callback); host = stage time minus emb. The tally does not cover the eclipse subset.
+            // One line per call (frame). Times are thread-seconds. emb is the time inside rtcOccluded1,
+            // filter callback included. The tally does not cover the eclipse subset.
             static const char* names[kNStage] = { "cull", "screen_full", "screen_zero", "screen_partial",
                                                   "columns", "verify", "fallback", "tmp" };
             std::ostringstream o;
@@ -6178,12 +6061,10 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
         }
     }
 
-    // Eclipse faces: the legacy heavy path for those face ids only. It reads the full arrays by real
-    // face id (self-skip / rise-epsilon source primitive, sample-rotation seed), so each eclipse face
-    // gets exactly the value a legacy-scheme run gives it. Before PTM-1053 this passed a compacted
-    // copy, and the subset position stood in for the face id: under rise-epsilon with
-    // PTM_ILLUM_RISE_HABS=0 or topological self-skip, about half of the eclipse faces hit their own
-    // triangle and read 0.
+    // Eclipse facets: the legacy heavy path for those facet ids only. It reads the full arrays by
+    // mesh facet id (the self-skip and rise-epsilon source primitive and the sample-rotation seed), so
+    // each eclipse facet gets the value a legacy-scheme run gives it. A compacted copy indexed by
+    // position would make facets hit their own triangle under self-skip or rise-epsilon.
     std::vector<size_t> ecl;
     for (size_t i = 0; i < n; ++i) if (eclipse_face[i]) ecl.push_back(i);
     if (!ecl.empty()) {
@@ -6201,8 +6082,9 @@ void IlluminationModel::calculateDirectSolarBatchDiskScheme(
     }
 }
 
-// CPU Embree occlusion for one offset-path ray: the arithmetic of traceOccluded's CPU branch, without
-// its GPU dispatch (a solar-disk scheme must never mix CPU and GPU rays inside one face's disk).
+// CPU Embree occlusion for one offset-path ray, the arithmetic of the CPU branch of traceOccluded
+// without its GPU dispatch, so that one facet's disk is never traced partly on the CPU and partly on
+// the GPU
 bool IlluminationModel::occludedOffsetCPU1(const std::array<double, 3>& origin,
                                            const std::array<double, 3>& direction) const {
     if (!embree_scene_) return false;
