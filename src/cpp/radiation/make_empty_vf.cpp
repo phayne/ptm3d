@@ -1,28 +1,21 @@
 /**
  * @file make_empty_vf.cpp
- * @brief Emit a correctly-dimensioned, current-format (HMAT/v2) EMPTY view-factor
- *        file (nnz=0) for a mesh, via HMatrixViewFactor::writeBinary.
+ * @brief Command-line tool: write an empty H-matrix view-factor file (HMAT
+ *        version 2, no nonzeros) with the face count of a mesh.
  *
- * Purpose (AGT rolling-VF campaign): ptm_thermal_sim rebuilds the (multi-GB)
- * H-matrix ONLY when the configured view_factors.hmat is MISSING or fails to
- * load; if it exists AND loads, it is used and then overridden at run time by
- * PTM_HMATRIX_VF_REPLACE (the corrected per-partner CSR). A stale-format base
- * (e.g. the old MFFV/v1 lunar polar site D file) FAILS to load and silently triggers the
- * full recompute -- the exact wedge we avoid (the stale-format fallback). This tool
- * writes a base that the CURRENT binary loads clean with nnz=0, using the
- * production serializer so the format can never drift from the loader.
+ * ptm_thermal_sim builds the H-matrix only when the configured file is missing
+ * or fails to load. A file that loads is used as the base matrix, and
+ * PTM_HMATRIX_VF_REPLACE can then replace its entries with a CSR matrix built
+ * elsewhere. An empty base lets such a run start without building a matrix it
+ * will replace. A file in an older format fails to load and starts a full
+ * build. The file is written by HMatrixViewFactor::writeBinary, the same code
+ * the engine uses, and read back with readBinary to check its dimensions.
  *
- * It reads only the face count from the PLY header (the same count the sim's
- * mesh loader reports for a triangulated PLY) and round-trips the result
- * through readBinary as a fail-loud self-check.
- *
- * Meshes the sim loads but this tool cannot parse -- legacy VTK 5.1 BINARY, for
- * one, which is what the 509,337-face moon3d flagship ships as -- can supply the
- * count directly with --faces N. The count is then the CALLER's claim, so it is
- * echoed and the loader's own face-count/geomhash gate remains the thing that
- * catches a wrong one (a base .vf whose dimensions disagree with the mesh fails
- * to load, which is the recompute wedge this tool exists to prevent). Prefer the
- * PLY form whenever the mesh is a PLY.
+ * The face count comes from the "element face" line of a PLY header, or from
+ * --faces N for a mesh this tool cannot read (for example legacy VTK binary).
+ * A count given with --faces is not checked against any mesh here. A file whose
+ * dimensions do not match the mesh fails to load in the engine, which then
+ * builds the full matrix.
  *
  * Usage: make_empty_vf <mesh.ply> <out.vf>
  *        make_empty_vf --faces <N> <out.vf>
@@ -36,8 +29,8 @@
 
 #include "hmatrix_view_factor.h"
 
-// Read the 'element face N' count from a binary/ascii PLY header. Fail loud on
-// anything it can't prove -- never guess a face count for a base .vf.
+// Face count N from the 'element face N' line of a PLY header (binary or
+// ASCII). A missing file, a non-PLY file or N = 0 stops the program (exit 3).
 static size_t ply_face_count(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { std::cerr << "FATAL: cannot open mesh PLY '" << path << "'\n"; std::exit(3); }
@@ -100,8 +93,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Fail-loud self-check: the production reader must load it back with the
-    // right dimensions and zero non-zeros.
+    // Read the file back with the engine's reader and check its dimensions
     radiation::HMatrixViewFactor H2;
     if (!H2.readBinary(out)) {
         std::cerr << "FATAL: round-trip readBinary FAILED for '" << out

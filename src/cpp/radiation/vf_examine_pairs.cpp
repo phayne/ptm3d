@@ -1,11 +1,25 @@
 /**
  * @file vf_examine_pairs.cpp
- * @brief Careful, concrete re-examination of whether deep-floor faces geometrically
- *        see the warm rim, decoupling the three effects that could zero F_warm:
- *        (1) facet-normal backface cull (cos_i<0), (2) target backface (cos_j<0),
- *        (3) occlusion. Uses a GENEROUS ray offset (lift along macroscopic up) to
- *        avoid grazing self-occlusion artifacts, and reports counts under both the
- *        per-facet normal and the macroscopic up normal.
+ * @brief Command-line tool: count which crater-floor to warm-face pairs could
+ *        exchange radiation, separating three causes of zero coupling.
+ *
+ * For a sample of floor faces and every face with T_max above warm_K, the tool
+ * counts pairs that pass (1) the source cosine test, cos_i > 0, against the
+ * facet normal and against the mean local vertical "up", (2) the target cosine
+ * test, cos_j > 0, and (3) a straight-line occlusion test with both ends lifted
+ * lift_m along up, which avoids self-occlusion at grazing angles. Results are
+ * printed as percentages of all floor-warm pairs.
+ *
+ * The geometry is that of a single crater on a body-centered mesh: up is the
+ * direction of the bounding-box center from the origin, the crater center is
+ * the median of the face centroids in the plane normal to up, floor faces are
+ * the lowest quarter (along up) of the faces within 2500 m of the center, and
+ * "far" means more than 6000 m from it. Distances are in mesh units, taken as
+ * meters. Facet normals are the mean of the PLY vertex normals (nx, ny, nz),
+ * which the mesh must carry.
+ *
+ * Inputs: a binary little-endian PLY with int32 face indices, and tmax.bin, N
+ * float32 values of T_max [K] in face order.
  *
  * Usage: vf_examine_pairs <mesh.ply> <tmax.bin> [warm_K=250] [n_floor=20] [lift_m=15]
  */
@@ -25,7 +39,10 @@ static double dot(const V3&a,const V3&b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
 static V3 sub(const V3&a,const V3&b){return {{a[0]-b[0],a[1]-b[1],a[2]-b[2]}};}
 static V3 nrm3(const V3&a){double L=std::sqrt(dot(a,a));return L>0?V3{{a[0]/L,a[1]/L,a[2]/L}}:a;}
 
+// Size in bytes of a PLY scalar type (4 for any type not listed)
 static int psz(const std::string&t){ if(t=="double"||t=="float64")return 8; if(t=="char"||t=="uchar"||t=="int8"||t=="uint8")return 1; if(t=="short"||t=="ushort")return 2; return 4; }
+// Read vertices, optional vertex normals and faces from a binary
+// little-endian PLY. Only the first three indices of each face are kept.
 static bool readPLY(const std::string&p,std::vector<V3>&V,std::vector<std::array<int,3>>&F,std::vector<V3>&N){
     std::ifstream f(p,std::ios::binary); if(!f)return false; std::string ln; size_t nv=0,nf=0; bool iv=false;
     std::vector<std::pair<std::string,std::string>> vp;
@@ -67,7 +84,8 @@ int main(int argc,char**argv){
     V3 ex=nrm3({{up[1]*rf[2]-up[2]*rf[1],up[2]*rf[0]-up[0]*rf[2],up[0]*rf[1]-up[1]*rf[0]}});
     V3 en={{up[1]*ex[2]-up[2]*ex[1],up[2]*ex[0]-up[0]*ex[2],up[0]*ex[1]-up[1]*ex[0]}};
     std::vector<double> hr(nf),uu(nf); for(size_t i=0;i<nf;++i){double e=dot(ctr[i],ex),n=dot(ctr[i],en);hr[i]=std::hypot(e,n);uu[i]=dot(ctr[i],up);}
-    // crater center via median, recompute hr about it
+    // Crater center: median of the centroid coordinates in the plane normal to
+    // up. hr is the horizontal distance from it [m].
     { std::vector<double> xs(nf),ys(nf); for(size_t i=0;i<nf;++i){xs[i]=dot(ctr[i],ex);ys[i]=dot(ctr[i],en);}
       auto md=[&](std::vector<double>v){std::nth_element(v.begin(),v.begin()+v.size()/2,v.end());return v[v.size()/2];};
       double cx=md(xs),cy=md(ys); for(size_t i=0;i<nf;++i)hr[i]=std::hypot(xs[i]-cx,ys[i]-cy); }
@@ -77,7 +95,7 @@ int main(int argc,char**argv){
     size_t step=std::max<size_t>(1,fl.size()/nfloor);
 
     long warm_total=0, vis_line=0, facet_front=0, up_front=0, facet_front_vis=0, up_front_vis=0, far_vis=0;
-    long cj_front=0, phys_couple=0;   // warm face faces the floor (cos_j>0); physically-coupling pairs
+    long cj_front=0, phys_couple=0;   // warm face faces the floor (cos_j > 0), and pairs that pass all three tests
     RTCOccludedArguments oa; rtcInitOccludedArguments(&oa);
     int probed=0;
     for(size_t k=0;k<fl.size();k+=step){ size_t i=fl[k]; probed++;
@@ -86,7 +104,8 @@ int main(int argc,char**argv){
             V3 rv=sub(ctr[j],ci); double r=std::sqrt(dot(rv,rv)); if(r<1)continue; V3 d={{rv[0]/r,rv[1]/r,rv[2]/r}};
             double ci_f=dot(nrm[i],d), ci_u=dot(up,d), cj=-dot(nrm[j],d);
             if(ci_f>0.0) facet_front++; if(ci_u>0.0) up_front++; if(cj>0.0) cj_front++;
-            // generous-offset straight-line occlusion: lift BOTH ends along up by `lift`
+            // Occlusion along the straight line between the two centroids, with
+            // both ends lifted along up by lift, trimmed by 0.1% at each end
             V3 o={{ci[0]-sh[0]+lift*up[0], ci[1]-sh[1]+lift*up[1], ci[2]-sh[2]+lift*up[2]}};
             V3 t={{ctr[j][0]-sh[0]+lift*up[0], ctr[j][1]-sh[1]+lift*up[1], ctr[j][2]-sh[2]+lift*up[2]}};
             V3 dv=sub(t,o); double dl=std::sqrt(dot(dv,dv)); V3 dh={{dv[0]/dl,dv[1]/dl,dv[2]/dl}};

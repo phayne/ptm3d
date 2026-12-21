@@ -1,16 +1,37 @@
 /**
  * @file vf_face_probe.cpp
- * @brief Ground-truth probe of a single face's view-factor row, replicating the
- *        production VF visibility (recentered Embree core scene + the exact
- *        geometric culling of computeViewFactorRow) but per-pair rtcOccluded1,
- *        with RTC_SCENE_FLAG_ROBUST toggleable via env PTM_VF_ROBUST.
+ * @brief Command-line tool: recompute the view-factor row of one crater-floor
+ *        face, or the mean over a sample of floor faces, with one occlusion
+ *        ray per pair, to tell real occlusion from false occlusion.
  *
- * Decides whether the fine-mesh floor->far-rim coupling collapse is a
- * non-robust-BVH false-occlusion artifact (recovered by robust mode) vs true
- * occlusion. Reports the probe face's F-total / F-far(>6km) / F-near(<2km) /
- * F-warm(T>250) and the far-band passed-cull / occluded / visible counts.
+ * Each pair is kept if it faces both ways with cosines >= 0.01 and the
+ * centroid estimate F_ij = A_j cos_i cos_j / (pi r^2) is at least 1e-9.
+ * Occlusion is traced in a scene recentered on the bounding-box center, with
+ * the absolute margins of visibilityRayLegacy() (0.5 m at each end, visible
+ * below 0.1 m), not the margins of visibilityRay(). These cuts and margins
+ * differ from those of the engine builders. F_ij is the centroid estimate
+ * times the visible fraction of the traced rays.
  *
- * Usage: vf_face_probe <mesh.ply binary_little_endian> [tmax.bin] [face_idx|-1]
+ * Output: the mean of F_total, F_far (targets more than 6 km from the crater
+ * center), F_near (within 2 km) and F_warm (targets with T_max > 250 K), and for
+ * the far targets the counts that pass the cuts, are occluded (visible fraction
+ * below 0.5) and are visible, with where along the ray the occluding hits lie.
+ *
+ * Elevation is the coordinate along the axis with the largest component of the
+ * mean centroid, taken with its sign, so "lowest" means deepest only where that
+ * component is positive. The crater center is the median of the face centroids
+ * in the other two coordinates. face_idx >= 0 probes that face, -1 (default)
+ * the lowest face within 1 km of the center, and -2 up to 150 faces among the
+ * lowest quarter within 2.5 km. Normals are the mean PLY vertex normals when
+ * the mesh has them, the winding normals otherwise.
+ *
+ * Environment: PTM_VF_ROBUST (nonzero sets RTC_SCENE_FLAG_ROBUST),
+ * PTM_VF_NLIFT (lift of both ends along their normals [m], default 0),
+ * PTM_VF_MSAMPLE (above 1, trace to the target centroid and its three
+ * vertices, default 1, the centroid only), PTM_VF_IGNORE_NEAR (a hit at t/r below this
+ * fraction is not counted as occlusion, default 0).
+ *
+ * Usage: vf_face_probe <mesh.ply> [tmax.bin] [face_idx]
  */
 #include <iostream>
 #include <fstream>
@@ -30,8 +51,7 @@ static V3 sub(const V3&a,const V3&b){return {a[0]-b[0],a[1]-b[1],a[2]-b[2]};}
 static double dot(const V3&a,const V3&b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
 static V3 cross(const V3&a,const V3&b){return {a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};}
 
-// Minimal binary_little_endian PLY reader handling mixed property types
-// (float/double/int...). Extracts vertex x,y,z (whatever their declared type).
+// Size in bytes of a PLY scalar type (4 for any type not listed)
 static int plySize(const std::string& t){
     if(t=="float"||t=="float32"||t=="int"||t=="int32"||t=="uint"||t=="uint32") return 4;
     if(t=="double"||t=="float64") return 8;
@@ -39,6 +59,10 @@ static int plySize(const std::string& t){
     if(t=="short"||t=="ushort"||t=="int16"||t=="uint16") return 2;
     return 4;
 }
+// Read vertices, optional vertex normals (nx, ny, nz) and faces from a binary
+// little-endian PLY. Float and double vertex properties are read, any other
+// type is read as float. Faces are a uchar count and int32 indices, of which the
+// first three are kept.
 static bool readPLY(const std::string& path, std::vector<V3>& verts,
                     std::vector<std::array<int,3>>& faces, std::vector<V3>& vnorms) {
     std::ifstream f(path, std::ios::binary);
@@ -133,8 +157,8 @@ int main(int argc, char** argv) {
       std::nth_element(ys.begin(),ys.begin()+nf/2,ys.end()); double cy=ys[nf/2];
       for(size_t i=0;i<nf;++i)hr[i]=std::hypot(xc[i]-cx,yc[i]-cy); }
 
-    // Build probe set: want>=0 -> that face; -1 -> deepest within 1km;
-    // -2 -> sample up to 150 floor faces (hr<2500, lowest 25% elevation).
+    // Probe set: face_idx >= 0 that face, -1 the lowest face within 1 km,
+    // -2 up to 150 floor faces (within 2.5 km, lowest quarter by elevation)
     std::vector<long> probes;
     if(want>=0) probes.push_back(want);
     else if(want==-1){ double best=1e30; long pf=-1; for(size_t i=0;i<nf;++i) if(hr[i]<1000.0&&ctr[i][up]<best){best=ctr[i][up];pf=(long)i;} probes.push_back(pf); }
@@ -170,11 +194,11 @@ int main(int argc, char** argv) {
             double ci_=di,cj_=-dj; if(ci_<0.01||cj_<0.01)continue;
             double estF=(area[j]/M_PI)*(ci_*cj_)/r2; if(estF<1e-9)continue;
             if(farband)cull_far++;
-            // Fractional visibility: trace from face i's centroid (lifted along ni)
-            // to msample points on the TARGET face j (centroid + vertices, lifted
-            // along nrm[j]). V = visible fraction = area-integrated visibility,
-            // which captures the sliver of a grazing target visible above an
-            // intervening wall (the M1 centroid line alone misses it).
+            // Visible fraction: trace from the centroid of face i (lifted along
+            // its normal) to msample points on face j (the centroid, plus the
+            // vertices when msample > 1, lifted along its normal). Tracing to
+            // the vertices catches part of a target that shows above an
+            // intervening wall while its centroid is hidden.
             std::vector<V3> tgtpts; tgtpts.push_back(ctr[j]);
             if(msample>1){ for(int k=0;k<3;++k) tgtpts.push_back(V[Fc[j][k]]); }
             V3 P0base={ci[0]-shift[0]+nlift*ni[0], ci[1]-shift[1]+nlift*ni[1], ci[2]-shift[2]+nlift*ni[2]};
@@ -195,7 +219,7 @@ int main(int argc, char** argv) {
                 rh1.hit.geomID=RTC_INVALID_GEOMETRY_ID; rtcIntersect1(scene,&rh1,&iargs);
                 bool hit = (rh1.hit.geomID!=RTC_INVALID_GEOMETRY_ID);
                 double thr = hit ? (rh1.ray.tfar/dlen) : 1.0;
-                // Occluding only if the hit is beyond the near self-occlusion zone.
+                // A hit closer than ignore_near * r is not counted as occlusion
                 bool occ = hit && (thr >= ignore_near);
                 if(!occ) nvis++;
                 if(farband && hit){ sum_thr+=thr; nhit++; if(thr<0.5)hit_near++; else hit_far++; }

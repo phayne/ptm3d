@@ -1,3 +1,7 @@
+/**
+ * @file nearfield_quadrature.cpp
+ * @brief Warnings, reports and environment switches for nearfield_quadrature.h.
+ */
 #include "nearfield_quadrature.h"
 
 #include <cstdlib>

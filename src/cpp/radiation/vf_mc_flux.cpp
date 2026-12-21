@@ -1,17 +1,36 @@
 /**
  * @file vf_mc_flux.cpp
- * @brief Geometric GROUND-TRUTH indirect flux on the crater floor by cosine-weighted
- *        hemisphere Monte-Carlo (Embree), weighting each ray's hit by eps*sigma*T_hit^4.
+ * @brief Command-line tool: Monte Carlo estimate of the infrared flux absorbed
+ *        by crater-floor faces from the surrounding terrain, independent of any
+ *        view-factor matrix.
  *
- *        This is the DEFINITION of the absorbed indirect IR a floor face should receive:
- *          H_i = eps_i * (1/N) * sum_rays [ eps_j * sigma * T_hit^4 ]   (cosine-sampled => F_ij)
- *        independent of the H-matrix view-factor estimator. Comparing this to the model's
- *        delivered indirect (the QIDT dump, ~0.49 W/m2 median at 100k) decides whether the
- *        floor-center coupling deficit is a VF under-count (H_mc >> delivered) or physical
- *        (H_mc ~ delivered).
+ * From the centroid of each floor face, n_rays cosine-weighted rays are cast
+ * over the hemisphere around up, and the absorbed flux is
  *
- * Hemisphere is taken around the MACROSCOPIC UP (the flat-floor normal), the physically
- * correct receiving hemisphere; the per-facet normal is reported by vf_hemisphere_mc.
+ *     H_i = eps (1/N) sum_rays eps sigma T_j^4   [W m^-2]
+ *
+ * where T_j is T_max of the face hit, a miss contributes zero, and a hit on the
+ * back of a face contributes zero. The same eps is used for receiver and
+ * emitters. Reflected infrared is not included. Every emitter is taken at its
+ * T_max, so for the same geometry H_i is at least the directly emitted flux at
+ * any one time. The hemisphere is around up, not around each facet normal (see
+ * vf_hemisphere_mc for both). Rays start 1 m along their own direction from the
+ * centroid. The tool prints percentiles of H over the floor faces and the
+ * temperature T = ((H_median + Qb)/(eps sigma))^(1/4) of a floor in radiative
+ * balance with that flux and Qb = 0.018 W m^-2, the lunar interior heat flow.
+ *
+ * The geometry is that of a single crater on a body-centered mesh: up is the
+ * direction of the bounding-box center from the origin, the crater center is
+ * the median of the face centroids in the plane normal to up, floor faces are
+ * the lowest quarter (along up) of the faces within 2500 m of the center, and
+ * "far" means more than 6000 m from it. Distances are in mesh units, taken as
+ * meters. Facet normals, used only for the back-face test, are the mean of the
+ * PLY vertex normals (nx, ny, nz), which the mesh must carry. The scene is recentered on the bounding-box
+ * center, as in the engine.
+ *
+ * Inputs: a binary little-endian PLY with int32 face indices, and tmax.bin, N
+ * float32 values of T_max [K] in face order. The optional output is N float32
+ * values of H [W m^-2], zero for faces that are not floor faces.
  *
  * Usage: vf_mc_flux <mesh.ply> <tmax.bin> [n_rays=8000] [eps=0.95] [out_perface.bin]
  */
@@ -27,17 +46,20 @@
 #include <random>
 #include <algorithm>
 #include <embree4/rtcore.h>
-#include "../constants/stefan_boltzmann.h"  // ptm::kStefanBoltzmann (the single definition)
+#include "../constants/stefan_boltzmann.h"  // ptm::kStefanBoltzmann
 
 using V3 = std::array<double, 3>;
 static double dot(const V3&a,const V3&b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
 static V3 cross(const V3&a,const V3&b){return {{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]}};}
 static V3 norm3(const V3&a){double L=std::sqrt(dot(a,a));return L>0?V3{{a[0]/L,a[1]/L,a[2]/L}}:a;}
 
+// Size in bytes of a PLY scalar type (4 for any type not listed)
 static int plySize(const std::string&t){
     if(t=="float"||t=="float32"||t=="int"||t=="int32"||t=="uint"||t=="uint32")return 4;
     if(t=="double"||t=="float64")return 8; if(t=="char"||t=="uchar"||t=="int8"||t=="uint8")return 1;
     if(t=="short"||t=="ushort"||t=="int16"||t=="uint16")return 2; return 4; }
+// Read vertices, optional vertex normals and faces from a binary
+// little-endian PLY. Only the first three indices of each face are kept.
 static bool readPLY(const std::string&path,std::vector<V3>&verts,std::vector<std::array<int,3>>&faces,std::vector<V3>&vn){
     std::ifstream f(path,std::ios::binary); if(!f)return false;
     std::string line; size_t nv=0,nf=0; bool inV=false; std::vector<std::pair<std::string,std::string>> vp;
@@ -100,7 +122,8 @@ int main(int argc,char**argv){
       for(size_t i=0;i<nf;++i)if(hr[i]<2500.0&&uu[i]<=thr)floorf.push_back(i); }
     std::cout<<"floor faces="<<floorf.size()<<"  rays/face="<<NR<<"  eps="<<EPS<<"\n";
 
-    // Per-floor-face geometric indirect flux around the MACROSCOPIC UP hemisphere.
+    // Absorbed flux per floor face, hemisphere around up. Each face has its own
+    // random seed, so the result does not depend on the thread count.
     std::vector<float> perface(nf,0.f);
     std::vector<double> Hvals(floorf.size(),0.0);
     #pragma omp parallel for schedule(dynamic)
@@ -125,14 +148,13 @@ int main(int argc,char**argv){
             rtcIntersect1(sc,&rh,&ia);
             if(rh.hit.geomID!=RTC_INVALID_GEOMETRY_ID){ unsigned p=rh.hit.primID;
                 if(p<nf){
-                    // Only count the EMITTING (front) side: the ray must arrive on the
-                    // hit face's outward-normal side (ray_dir . n_j < 0). A back-hit means
-                    // face j's hot front faces away from the floor -> no emission toward it.
+                    // Count only hits on the front of face j (d . n_j < 0). A face
+                    // seen from behind emits nothing toward the floor.
                     double cj = d[0]*nrm[p][0]+d[1]*nrm[p][1]+d[2]*nrm[p][2];
                     if(cj < 0.0){ double T=tmax[p]; acc += EPS*SIG*T*T*T*T; }
                 } }
         }
-        double H = EPS * acc / NR;   // absorbed indirect = eps_i * mean(eps_j sigma T^4)
+        double H = EPS * acc / NR;   // eps times the mean of eps sigma T_j^4 over rays [W m^-2]
         Hvals[fi]=H; perface[i]=float(H);
     }
     std::sort(Hvals.begin(),Hvals.end());
