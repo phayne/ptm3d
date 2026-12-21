@@ -3,9 +3,9 @@
  * @brief Tests of the K0 transport kernel, facet areas in m^2, and the deposition smoothing switch.
  *
  * besselK0 must match reference values of K0 to 1e-6 relative on both branches,
- * be continuous and decreasing across the branch switch at x = 2, and give the
- * analytic mean hop <xi> = 8/pi of the kernel as the transport uses it. Facet
- * areas must be in m^2 whatever the mesh length unit: on a km-unit ico5 at a
+ * be continuous and decreasing across the branch switch at x = 2, and reproduce
+ * the mean hop <xi> = 8/pi that the transport builds produce (see test_mean_hop).
+ * Facet areas must be in m^2 whatever the mesh length unit: on a km-unit ico5 at a
  * uniform 120 K, total_sublimation_rate_kg_s in atmospheric_mass.csv must equal
  * Phi(T) sum(A [m^2]) to 1e-5 through both setMesh() and loadMesh(). setMesh()
  * must throw for a mesh that is not a closed sphere (total area off by more than
@@ -105,8 +105,13 @@ static void test_k0_continuity() {
 /// xi K0(xi), xi = d/d_char, d_char = 2 k T/(m g). Summed over the ring of
 /// circumference 2 pi d on a plane, the density in hop length is proportional
 /// to xi^2 K0(xi), so <xi> = int xi^3 K0 dxi / int xi^2 K0 dxi = 4/(pi/2) = 8/pi,
-/// from int_0^inf xi^(mu-1) K0(xi) dxi = 2^(mu-2) Gamma(mu/2)^2. Composite
-/// Simpson on [0, 40], relative tolerance 1e-4.
+/// from int_0^inf xi^(mu-1) K0(xi) dxi = 2^(mu-2) Gamma(mu/2)^2.
+/// This is the distribution of the builds, not the physical one. p(d) is
+/// itself the hop-length density of Lambertian Maxwellian emission
+/// (int p dd = 1, mean xi = pi/2), so the weight per unit target area that
+/// reproduces it is p(d)/(2 pi d). The weight p(d) A lengthens the mean hop by
+/// 16/pi^2 = 1.62. The test guards the K0 evaluation and pins the present
+/// weighting. Composite Simpson on [0, 40], relative tolerance 1e-4.
 static void test_mean_hop() {
     std::cout << "\n[EXO-01] mean ballistic hop of the areal kernel xi^2 K0(xi)\n";
     const double xmax = 40.0;
@@ -239,8 +244,8 @@ static double read_total_sublimation(const fs::path& out_dir) {
  * Phi(T) sum(A [m^2]) to 1e-5 relative. Phi(T) = P_v(T) sqrt(m/(2 pi k T))
  * [kg m^-2 s^-1] is the Hertz-Knudsen flux with unit sticking from
  * VaporPressure::calculateSublimationFlux, with log10(P_v [Pa]) =
- * -2663.5/T + 12.537 (Marti and Mauersberger, 1993, fitted to data at 170-250 K, so
- * 120 K is an extrapolation). Both sides use the same flux law, so the check
+ * -2663.5/T + 12.537 (Marti and Mauersberger, 1993, valid from 170 K to the
+ * triple point, so 120 K is an extrapolation). Both sides use the same flux law, so the check
  * tests the area units only.
  *
  * @param path_name  Label for the output line

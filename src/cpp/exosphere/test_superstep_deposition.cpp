@@ -102,6 +102,7 @@ static constexpr double kEpoch = 100.0 * exo::timescale_constants::EUROPA_DIURNA
  * @param area_ratio  > 0: exposed-area availability with this grain ratio. 0: linear.
  * @param two         Sputter transport as a second source group
  * @param max_step    Maximum super-step in epochs (0 = none)
+ * @return The system with its evolution, state and cached diurnal averages.
  */
 static Sys makeSys(bool consistent, double area_ratio, bool two, int max_step = 0) {
     Sys s;
@@ -575,6 +576,8 @@ struct LimRun { bool ok = false; std::string err; double max_dev = NAN, max_c = 
  * @param local_mode  Non-zero: face-local albedo refresh
  * @param tol         Local refresh tolerance
  * @param fraction    Local refresh fraction
+ * @return Completion, error text, largest albedo deviation at a refresh, final
+ *         concentrations and sublimated total.
  */
 static LimRun runLimiter(bool limit, int cap, int epochs, int local_mode = 0, double tol = 1e-3,
                          double fraction = 0.0) {

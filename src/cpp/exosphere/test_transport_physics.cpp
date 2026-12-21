@@ -3,8 +3,8 @@
  * @brief Printed checks of vapor pressure, hop kernel, matrix mass conservation and a short model run.
  *
  * Source of the program test_exosphere_physics, built only with BUILD_TESTS. It
- * includes exosphere_physics.cpp directly, so it needs no exosphere library. The
- * program prints values for inspection. A vapor pressure far outside its band
+ * includes exosphere_physics.cpp directly, and CMake also links it against
+ * exosphere_core. The program prints values for inspection. A vapor pressure far outside its band
  * and a column sum above 1 + 1e-6 print a message, but there is no pass
  * criterion and the exit code is always 0.
  */
@@ -23,8 +23,9 @@ using namespace ptm::exosphere;
  * @brief Vapor pressure of water ice at 50-200 K against order-of-magnitude bands.
  *
  * VaporPressure::calculateVaporPressure evaluates
- * log10(P [Pa]) = -2663.5/T + 12.537 (Marti and Mauersberger, 1993, fitted to
- * data at 170-250 K, so the lower temperatures are an extrapolation). A value
+ * log10(P [Pa]) = -2663.5/T + 12.537 (Marti and Mauersberger, 1993, valid from
+ * 170 K to the triple point, so the temperatures below 170 K are an
+ * extrapolation). A value
  * more than a factor of 100 outside its band prints a warning.
  */
 void test_vapor_pressure() {
@@ -120,7 +121,7 @@ void test_transport_probability() {
  */
 void test_mass_conservation() {
     std::cout << "\n=== Testing Mass Conservation in Transport Matrix ===\n" << std::endl;
-
+    
     // Octahedron vertices [m] (not used below, only the facet centers are)
     std::vector<std::array<double, 3>> vertices = {
         {1.5608e6, 0, 0},      // +x
@@ -243,7 +244,7 @@ void test_mass_conservation() {
  */
 void test_exosphere_evolution() {
     std::cout << "\n=== Testing Exosphere Time Evolution ===\n" << std::endl;
-
+    
     size_t n_faces = 100;
     std::vector<std::array<double, 3>> face_centers(n_faces);
     std::vector<double> face_areas(n_faces);
