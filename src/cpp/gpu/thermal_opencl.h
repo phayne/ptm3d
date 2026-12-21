@@ -7,8 +7,12 @@
  * One work item integrates one facet's column in float32. The persistent kernel
  * runs a whole sequence of output steps in one launch, with the surface energy
  * balance, Crank-Nicolson interior rows and the interior heat flow at the bottom
- * (Hayne et al., 2017, Appendix A). The CPU twins are ThermalBatchSoA and Profile
- * in thermal/thermal_model.h. The kernel text is embedded in thermal_opencl.cpp.
+ * (Hayne et al., 2017, Appendix A). The legacy step follows the step order of
+ * Profile::update_T, and the midpoint step is written to mirror
+ * ThermalBatchSoA::advanceTimestepMidpoint (thermal/thermal_model.h).
+ * ThermalBatchSoA::advanceTimestep orders the step differently. It keeps the
+ * start-of-step surface conductivity and applies the bottom boundary after the
+ * interior solve. The kernel text is embedded in thermal_opencl.cpp.
  */
 
 #ifdef PTM_GPU_OPENCL
@@ -37,12 +41,12 @@ struct ThermalOpenCLConfig {
 /**
  * @brief OpenCL solver for the subsurface temperature columns of a batch of facets.
  *
- * Device buffers are sized at construction for a capacity of n_faces columns.
- * Per-layer arrays are stored layer-major, value[layer * n_active + face], with
- * the active face count as the stride. Temperatures, properties and fluxes are
- * float32 on the device. The production entry points are the persistent solves,
- * which run many output steps per launch. This solver is separate from the
- * HIP/CUDA solver in thermal_gpu.h.
+ * Device buffers are created by initialize() for a capacity of n_faces columns,
+ * the count given to the constructor. Per-layer arrays are stored layer-major,
+ * value[layer * n_active + face], with the active face count as the stride.
+ * Temperatures, properties and fluxes are float32 on the device. The production
+ * entry points are the persistent solves, which run many output steps per
+ * launch. This solver is separate from the HIP/CUDA solver in thermal_gpu.h.
  */
 class ThermalOpenCLSolver {
 public:
@@ -74,6 +78,9 @@ public:
      * @brief As initialize(), on one given device.
      *
      * Used by ThermalGPUDevicePool to place one solver on each of several GPUs.
+     *
+     * @param device_handle Device from OpenCLContext::enumerateGPUs()
+     * @return true on success, as for initialize().
      */
     bool initialize(const OpenCLDeviceInfo& device_handle);
 
@@ -106,7 +113,8 @@ public:
      * @param cp0        Constant term of cp [J kg^-1 K^-1]
      * @param cp_coeffs  Higher coefficients of cp, lowest order first
      * @param R350       chi / 350^3 [K^-3] of the Hayne law
-     * @param sigma      Stefan-Boltzmann constant [W m^-2 K^-4]
+     * @param sigma      Stefan-Boltzmann constant [W m^-2 K^-4] used by every kernel.
+     *                   Callers pass the value of ptm::kStefanBoltzmann.
      * @param cond_model 0 = Hayne et al. (2017), k = kc (1 + R350 T^3).
      *                   1 = Martinez and Siegler (2021), Eq. 10. It has no default,
      *                   so that every caller states the law the configuration asks for.
@@ -121,8 +129,11 @@ public:
         int cond_model);
 
     /**
-     * @brief Upload the temperature of every node [K], layer-major,
-     *        n_layers x n_active. Zeroes T_lo of a compensated column.
+     * @brief Upload the initial temperature of every node.
+     *
+     * Zeroes T_lo of a compensated column.
+     *
+     * @param T_initial Node temperatures [K], layer-major, n_layers x n_active
      */
     void uploadInitialTemperature(const std::vector<float>& T_initial);
 
@@ -130,12 +141,14 @@ public:
     void uploadFlux(const std::vector<float>& flux);
 
     /**
-     * @brief Advance every column by one step dt [s] with the single-step kernel.
+     * @brief Advance every column by one step with the single-step kernel.
      *
      * The single-step kernel (combinedThermalKernel) linearizes the surface
      * radiation inside the tridiagonal system and ties the bottom row to T_deep.
      * It is a different discretization from the persistent kernel and the CPU
      * solvers. Throws for a compensated column.
+     *
+     * @param dt Step [s]
      */
     void advanceTimestep(float dt);
 
@@ -151,6 +164,8 @@ public:
      * T_all must hold n_layers x n_active values, layer-major
      * (T[layer * n_active + face]), or the call throws. The chunked runner uses it
      * to start a chunk from the final state of the previous one.
+     *
+     * @param T_all Node temperatures [K], n_layers x n_active, layer-major
      */
     void uploadAllTemps(const std::vector<float>& T_all);
 
@@ -162,8 +177,12 @@ public:
      * float32 column has no residual. To restore a compensated state, call
      * uploadAllTempsLo() after uploadAllTemps(). Layout and size follow
      * downloadAllTemps(). Both throw if the column is not compensated.
+     *
+     * @param T_lo_all Receives T_lo [K], layout as downloadAllTemps()
      */
     void downloadAllTempsLo(std::vector<float>& T_lo_all);
+    /// Upload T_lo [K] (see downloadAllTempsLo()).
+    /// @param T_lo_all T_lo [K], layout as downloadAllTemps()
     void uploadAllTempsLo(const std::vector<float>& T_lo_all);
 
     /// Wait until every command on the queue has finished.
@@ -262,9 +281,9 @@ public:
      * The flux is uploaded once and only the output pass is read back. With flux
      * interpolation on, the last step of each equilibration pass interpolates
      * toward all_flux frame 0, the start of the replayed sequence. The last step of
-     * the output pass interpolates toward flux_next if given, toward frame 0 if
-     * final_wraps, and otherwise holds its flux. Both accumulators run only during
-     * the output pass. Parameters shared with solvePersistentAllTimesteps() have the
+     * the output pass interpolates toward frame 0 if final_wraps, otherwise toward
+     * flux_next if it is given, and otherwise holds its flux. Both accumulators run
+     * only during the output pass. Parameters shared with solvePersistentAllTimesteps() have the
      * same meaning.
      *
      * @param n_equil_cycles Equilibration passes before the output pass, >= 0
@@ -305,6 +324,8 @@ public:
      * contexts per batch, which has hung the macOS OpenCL driver for AMD GPUs.
      * n = 0 restores the capacity. n above the capacity is set to the capacity
      * with a warning.
+     *
+     * @param n Faces of the next calls, 0 for the capacity
      */
     void setActiveFaceCount(size_t n);
 
@@ -347,8 +368,8 @@ private:
     void reportSubstepCap(cl_command_queue queue, float dt_output);
     // Set the args after flux_mode (cap flag buffer, midpoint passes and n_sub,
     // and T_lo for the compensated program) for an output step dt_output.
-    // Returns false after printing why. A midpoint step that midpointGpuSubsteps()
-    // refuses, or a midpoint grid with fewer than 3 nodes, ends the process.
+    // Returns false after printing why. A midpoint step for which midpointGpuSubsteps()
+    // returns false, or a midpoint grid with fewer than 3 nodes, ends the process.
     bool setColumnStepArgs(float dt_output);
 
     void buildKernels();
@@ -440,6 +461,8 @@ void setDispatchCeilingOverride(int max_timesteps_per_dispatch);
  * in the CPU SIMD driver. false: the flux at the start of the step is held for
  * the whole step, which reproduces older GPU products. main sets it from
  * thermal.gpu_flux_forcing or PTM_GPU_FLUX_FORCING (interpolate or hold).
+ *
+ * @param interpolate true to interpolate, false to hold
  */
 void setFluxInterpolation(bool interpolate);
 bool fluxInterpolation();
@@ -473,6 +496,7 @@ int columnStepMidpointPasses();
  * midpoint step (-DPTM_COLUMN_COMPENSATED). false (the default) builds the
  * float32 program.
  *
+ * @param on true for the compensated column
  * @note Call before any ThermalOpenCLSolver is initialized.
  */
 void setColumnCompensated(bool on);
@@ -483,8 +507,9 @@ bool columnCompensated();
  *
  * n_rule = max(8, ceil(dt_out / (P/1024))), the CPU rule, and
  * n_sub = min(n_rule, 200), the cap that keeps one launch short. The step is
- * refused when the cap makes the substep longer than P/768 (dt_out > 0.26 P),
- * where the error of the scheme exceeds 0.5 K. The solver calls it at each
+ * refused when the cap makes the substep longer than P/768 (dt_out > 0.26 P).
+ * There a substep convergence test of the scheme, extrapolated at second order,
+ * puts the largest error above 0.5 K. The solver calls it at each
  * launch, and main calls it before any GPU work.
  *
  * @param dt_out     Output step [s], > 0

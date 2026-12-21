@@ -122,8 +122,10 @@ static constexpr int kGpuSubstepsMax = 200;
 static constexpr double kMidpointStepsPerDayGpu = 1024.0;
 static constexpr int    kMidpointMinSubstepsGpu = 8;
 // Longest midpoint substep accepted when the cap shortens the rule's count,
-// as P/768. The largest error of the midpoint step is second order in the
-// substep and, extrapolated, reaches 0.5 K near P/777. The cap binds above
+// as P/768. In a substep convergence test the largest error of the midpoint
+// step falls as the square of the substep and, extrapolated, reaches 0.5 K near
+// P/777. The error at a given substep depends on the body and the forcing.
+// The cap binds above
 // dt_out = 200 P/1024 = 0.195 P, and the step is refused above
 // dt_out = 200 P/768 = 0.26 P.
 static constexpr double kMidpointCapMaxDtDivGpu = 768.0;
@@ -140,6 +142,8 @@ namespace {
  *
  * @param dt_out     Output step [s]
  * @param planet_day Solar day P [s]
+ * @return The ratio dt_out / (P/1024), evaluated in float64 with contraction,
+ *         reassociation and reciprocal multiplication off.
  */
 double midpointSubstepRatio(double dt_out, double planet_day) {
 #pragma clang fp contract(off) reassociate(off) reciprocal(off)
@@ -341,6 +345,8 @@ void setDispatchCeilingOverride(int max_timesteps_per_dispatch) {
  * PTM_MAX_TIMESTEPS_PER_DISPATCH (if a positive integer), the machine profile,
  * and the conservative default. That choice is made once and printed. The
  * calibration cannot set a value while the environment variable is set.
+ *
+ * @return Output steps per launch, >= 1.
  */
 static int gpuMaxTimestepsPerDispatch() {
     // ensureGpuCalibrated reports the calibrated value itself.
@@ -375,9 +381,9 @@ static int gpuMaxTimestepsPerDispatch() {
  * The caller sets every kernel argument except n_timesteps and t_offset, which
  * are set here for each launch. The accumulator windows are in session step
  * indices and need no change. max_ts is an upper bound only. The ceiling comes
- * from a probe on a cold uniform column, while a warm sunlit column has a larger
- * diffusivity through the radiative term of k, hence more substeps and a longer
- * launch. So the first launch uses at most the conservative default, every launch is
+ * from a probe on a cold uniform column, and a production column can cost more
+ * per step, since its substep count and its surface Newton steps depend on its
+ * temperatures. So the first launch uses at most the conservative default, every launch is
  * timed, and the next one is sized to the time budget from the observed cost
  * per step, growing by at most a factor of two. The kernel carries the state in
  * buf_T_ and indexes flux and frames by t_offset, so the launch sizes change no
@@ -1889,9 +1895,11 @@ __kernel void persistentThermalKernel(
 )CL_SOURCE";
 }
 
-// The kernel text defines its own SIGMA because OpenCL C cannot include a C++
-// header. A change of ptm::kStefanBoltzmann stops the build here, and a change
-// of the kernel literal fails kernelSigmaMatchesHost() in buildKernels().
+// The kernel text defines SIGMA, but no kernel uses it. Every kernel takes sigma
+// as an argument, set by setMaterialParams(), and the callers pass the value of
+// ptm::kStefanBoltzmann. The macro is still kept equal to ptm::kStefanBoltzmann.
+// A change of the C++ constant stops the build here, and a change of the kernel
+// literal fails kernelSigmaMatchesHost() in buildKernels().
 static_assert(ptm::kStefanBoltzmann == 5.670374419e-8,
               "ptm::kStefanBoltzmann changed. Update the `#define SIGMA` in "
               "getEmbeddedKernelSource() (and re-run "
@@ -2080,8 +2088,7 @@ bool ThermalOpenCLSolver::initialize(const OpenCLDeviceInfo& device_handle) {
 void ThermalOpenCLSolver::buildKernels() {
     // PTM_SOLVER_EQFIX asks for the geothermal floor T_geo to be released. The
     // kernel applies that floor on every substep and cannot release it, so the
-    // run ends here instead of running with the floor under a log that says
-    // otherwise.
+    // run ends here rather than run with the floor still applied.
     {
         const char* e = std::getenv("PTM_SOLVER_EQFIX");
         if (e && *e && std::strcmp(e, "0") != 0) {
@@ -3117,7 +3124,10 @@ namespace {
  *
  * @param ring         p + 1 snapshots, slot cycle % (p + 1)
  * @param newest_cycle Pass index of the newest snapshot
- * @param T_star       Receives T* [K], n_layers x n_faces, layer-major
+ * @param n_faces      Active faces, the stride of the layer-major arrays
+ * @param n_layers     Nodes per column
+ * @param opt          Extrapolation options (order_p, hold_K, tol_K)
+ * @param T_star      Receives T* [K], n_layers x n_faces, layer-major
  * @param rhat_out     Receives the contraction ratio per face and depth block,
  *                     [face * kNBlocks + block], NaN for a face whose solve
  *                     failed. The ratio is the norm of the last snapshot
@@ -3266,7 +3276,10 @@ bool eqExtrapolateRing(const std::vector<std::vector<float>>& ring,
  * @param T_star The extrapolated state [K], layer-major
  * @param rhat   Contraction ratios from eqExtrapolateRing()
  * @param held   Held-layer mask from eqExtrapolateRing()
- * @param stats  Receives ehat and the counts. Nothing is done if null.
+ * @param n_faces  Active faces, the stride of the layer-major arrays
+ * @param n_layers Nodes per column
+ * @param opt      Extrapolation options (order_p, hold_K, tol_K)
+ * @param stats Receives ehat and the counts. Nothing is done if null.
  */
 void eqScoreCertificate(const std::vector<float>& T_out,
                         const std::vector<float>& T_star,
@@ -3472,8 +3485,8 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
 
     // Flux interpolation args. Equilibration passes replay all_flux, so their
     // last step interpolates toward frame 0 (mode 1). The output pass
-    // interpolates toward flux_next if given, toward frame 0 if final_wraps,
-    // and otherwise holds the flux over its last step (mode 2). That step sets
+    // interpolates toward frame 0 if final_wraps, otherwise toward flux_next if
+    // it is given, and otherwise holds the flux over its last step (mode 2). That step sets
     // only the end state and the ice-stability sample taken at its end.
     const bool interp = fluxInterpolation();
     cl_mem buf_next_wrap = nullptr, buf_next_final = nullptr;
