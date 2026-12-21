@@ -1,23 +1,19 @@
-/*
- * Regression tests for the exosphere review blockers EXO-01 and EXO-02.
+/**
+ * @file test_bessel_k0_and_areas.cpp
+ * @brief Tests of the K0 transport kernel, facet areas in m^2, and the deposition smoothing switch.
  *
- * EXO-01: besselK0(x) must match reference K0 to 1e-6 relative on both
- *         branches, be continuous across the x = 2 branch switch, and give
- *         the analytic mean hop <xi> = 8/pi for the areal kernel xi^2 K0(xi).
- * EXO-02: face areas must be in m^2 whatever the mesh length unit. Checked
- *         end to end: a km-unit icosphere with uniform T must report
- *         total_sublimation_rate_kg_s = Phi(T) * sum(A [m^2]) in
- *         atmospheric_mass.csv, through BOTH setMesh() and loadMesh(); and a
- *         mesh that is not a closed sphere must be refused, while coarse
- *         flat-faceted icospheres (ico3, ico4) must be accepted (tolerance
- *         1e-2, Paul 2026-09-22).
- * Smoothing (Paul 2026-09-22): spatial smoothing is OFF by default (a true
- *         no-op), EXO_DEP_SMOOTH_DEG opts in, and an invalid value is refused.
+ * besselK0 must match reference values of K0 to 1e-6 relative on both branches,
+ * be continuous and decreasing across the branch switch at x = 2, and give the
+ * analytic mean hop <xi> = 8/pi of the kernel as the transport uses it. Facet
+ * areas must be in m^2 whatever the mesh length unit: on a km-unit ico5 at a
+ * uniform 120 K, total_sublimation_rate_kg_s in atmospheric_mass.csv must equal
+ * Phi(T) sum(A [m^2]) to 1e-5 through both setMesh() and loadMesh(). setMesh()
+ * must throw for a mesh that is not a closed sphere (total area off by more than
+ * 1e-2 relative) and accept the flat-faceted ico3 and ico4. Deposition smoothing
+ * must be off by default, take effect when EXO_DEP_SMOOTH_DEG is set, and throw
+ * for an invalid value.
  *
- * Uses only public API present before the fix, so the same file builds
- * against the unfixed code (where it fails).
- *
- * Exit code 0 = all PASS, 1 = at least one FAIL.
+ * Exit code 0 when every check passes, 1 otherwise.
  */
 
 #include <array>
@@ -45,14 +41,19 @@ namespace fs = std::filesystem;
 
 static int g_failures = 0;
 
+/// Print one PASS or FAIL line and count failures.
 static void check(bool ok, const std::string& what) {
     std::cout << (ok ? "  PASS  " : "  FAIL  ") << what << std::endl;
     if (!ok) ++g_failures;
 }
 
 // ---------------------------------------------------------------------------
-// EXO-01
+// K0 kernel
 // ---------------------------------------------------------------------------
+
+/// K0 at eight points from 0.1 to 15 against scipy.special.k0, relative
+/// tolerance 1e-6. The x > 2 branch (Abramowitz and Stegun 9.8.6) is good to
+/// about 2e-7 relative, so the tolerance holds on both branches.
 static void test_k0_values() {
     std::cout << "\n[EXO-01] K0 reference values (scipy.special.k0, cross-checked against\n"
                  "         the integral of exp(-x cosh u) to <= 4.4e-16)\n";
@@ -76,6 +77,8 @@ static void test_k0_values() {
     }
 }
 
+/// Relative jump of K0 across the branch switch at x = 2 below 1e-6, and K0
+/// strictly decreasing on [1.5, 2.5].
 static void test_k0_continuity() {
     std::cout << "\n[EXO-01] continuity and monotonicity across the x = 2 branch switch\n";
     const double below = exo::besselK0(2.0);
@@ -97,13 +100,17 @@ static void test_k0_continuity() {
     check(monotone, "K0 strictly decreasing on [1.5, 2.5] (step 1e-3)");
 }
 
-// Mean hop for the kernel as the transport code uses it: probability per unit
-// AREA proportional to d * K0(d / d_char), so the ring-weighted density is
-// xi^2 K0(xi) and <xi> = int xi^3 K0 / int xi^2 K0 = 4 / (pi/2) = 8/pi.
+/// Mean hop length of the kernel as the transport builds use it. A target of
+/// area A at distance d gets weight p(d) A, with p proportional to
+/// xi K0(xi), xi = d/d_char, d_char = 2 k T/(m g). Summed over the ring of
+/// circumference 2 pi d on a plane, the density in hop length is proportional
+/// to xi^2 K0(xi), so <xi> = int xi^3 K0 dxi / int xi^2 K0 dxi = 4/(pi/2) = 8/pi,
+/// from int_0^inf xi^(mu-1) K0(xi) dxi = 2^(mu-2) Gamma(mu/2)^2. Composite
+/// Simpson on [0, 40], relative tolerance 1e-4.
 static void test_mean_hop() {
     std::cout << "\n[EXO-01] mean ballistic hop of the areal kernel xi^2 K0(xi)\n";
     const double xmax = 40.0;
-    const int n = 400000;  // composite Simpson, even
+    const int n = 400000;  // composite Simpson, n even
     const double h = xmax / n;
     double m2 = 0.0, m3 = 0.0;
     for (int i = 0; i <= n; ++i) {
@@ -122,8 +129,12 @@ static void test_mean_hop() {
 }
 
 // ---------------------------------------------------------------------------
-// EXO-02
+// Facet areas and deposition smoothing
 // ---------------------------------------------------------------------------
+
+/// Icosphere of 20 4^levels facets on a sphere of the given radius (vertices
+/// in the radius's unit). Each level splits every triangle into four and
+/// projects the new edge midpoints onto the sphere.
 static ptm::Mesh make_icosphere(int levels, double radius) {
     const double t = (1.0 + std::sqrt(5.0)) / 2.0;
     std::vector<std::array<double, 3>> v = {
@@ -163,7 +174,8 @@ static ptm::Mesh make_icosphere(int levels, double radius) {
     return m;
 }
 
-// Independent reference: flat-triangle area of the mesh rescaled to meters.
+/// Total flat-triangle area of a mesh [m^2], computed here as an independent
+/// reference. to_m is the length of one mesh unit in meters.
 static double total_area_m2(const ptm::Mesh& m, double to_m) {
     double s = 0.0;
     for (const auto& tri : m.faces) {
@@ -180,6 +192,8 @@ static double total_area_m2(const ptm::Mesh& m, double to_m) {
     return s * to_m * to_m;
 }
 
+/// Write temperature/temperature_0000.bin (uint32 facet count, then one
+/// float32 per facet) with T [K] on every facet.
 static void write_uniform_temperature(const fs::path& dir, size_t n_faces, float T) {
     fs::create_directories(dir / "temperature");
     std::ofstream f(dir / "temperature" / "temperature_0000.bin", std::ios::binary);
@@ -189,7 +203,8 @@ static void write_uniform_temperature(const fs::path& dir, size_t n_faces, float
     f.write(reinterpret_cast<const char*>(t.data()), static_cast<std::streamsize>(t.size() * 4));
 }
 
-// Same binary layout as the delivered exosphere mesh.ply (double xyz, uchar/int list).
+/// Write a binary little-endian PLY with double x, y, z vertices and uchar/int
+/// face index lists, and no other properties.
 static void write_ply(const fs::path& path, const ptm::Mesh& m) {
     std::ofstream f(path, std::ios::binary);
     f << "ply\nformat binary_little_endian 1.0\n"
@@ -205,6 +220,8 @@ static void write_ply(const fs::path& path, const ptm::Mesh& m) {
     }
 }
 
+/// total_sublimation_rate_kg_s (column 8) of the first data row of
+/// atmosphere/atmospheric_mass.csv [kg s^-1], NaN if it is missing.
 static double read_total_sublimation(const fs::path& out_dir) {
     std::ifstream f(out_dir / "atmosphere" / "atmospheric_mass.csv");
     std::string header, row;
@@ -215,6 +232,20 @@ static double read_total_sublimation(const fs::path& out_dir) {
     return cols.size() > 7 ? std::stod(cols[7]) : std::nan("");  // total_sublimation_rate_kg_s
 }
 
+/**
+ * @brief Reported total sublimation rate for a km-unit mesh against the m^2 reference.
+ *
+ * A km-unit ico5 (20,480 facets) at a uniform 120 K must report
+ * Phi(T) sum(A [m^2]) to 1e-5 relative. Phi(T) = P_v(T) sqrt(m/(2 pi k T))
+ * [kg m^-2 s^-1] is the Hertz-Knudsen flux with unit sticking from
+ * VaporPressure::calculateSublimationFlux, with log10(P_v [Pa]) =
+ * -2663.5/T + 12.537 (Marti and Mauersberger, 1993, fitted to data at 170-250 K, so
+ * 120 K is an extrapolation). Both sides use the same flux law, so the check
+ * tests the area units only.
+ *
+ * @param path_name  Label for the output line
+ * @param via_file   true: write a PLY and use loadMesh(). false: setMesh().
+ */
 static void test_reported_rate(const std::string& path_name, bool via_file) {
     const double R_km = exo::constants::EUROPA_RADIUS / 1000.0;
     const ptm::Mesh mesh_km = make_icosphere(5, R_km);  // 20480 faces, vertices in km
@@ -259,6 +290,8 @@ static void test_reported_rate(const std::string& path_name, bool via_file) {
     check(failure.empty() && std::abs(got / expected - 1.0) < 1e-5, os.str());
 }
 
+/// setMesh() must throw for the northern half of a km-unit ico4, whose total
+/// area is about half of 4 pi R^2.
 static void test_open_mesh_refused() {
     const double R_km = exo::constants::EUROPA_RADIUS / 1000.0;
     ptm::Mesh full = make_icosphere(4, R_km);
@@ -281,6 +314,8 @@ static void test_open_mesh_refused() {
     check(refused, "setMesh refuses an open hemisphere (sum A = 0.5 x 4 pi R^2)");
 }
 
+/// setMesh() must accept km-unit ico3 and ico4. Their flat-facet areas fall
+/// short of 4 pi R^2 by 0.48% and 0.12%, inside the 1e-2 tolerance.
 static void test_coarse_icospheres_accepted() {
     const double R_km = exo::constants::EUROPA_RADIUS / 1000.0;
     for (int levels : {3, 4}) {
@@ -301,12 +336,14 @@ static void test_coarse_icospheres_accepted() {
     }
 }
 
-// Transport + smoothing on a meter-unit ico5 with one emitting face.
+/// Facet centers (projected onto the sphere) [m], areas [m^2], temperatures [K]
+/// and emission of the smoothing test case.
 struct SmoothCase {
     std::vector<std::array<double, 3>> centers;
     std::vector<double> areas, temps, emission;
 };
 
+/// Meter-unit ico5 at a uniform 130 K with unit emission from facet 777 only.
 static SmoothCase make_smooth_case() {
     const ptm::Mesh m = make_icosphere(5, exo::constants::EUROPA_RADIUS);  // meters
     SmoothCase c;
@@ -328,6 +365,9 @@ static SmoothCase make_smooth_case() {
     return c;
 }
 
+/// Deposition smoothing: off by default, so smoothField returns its input
+/// unchanged. EXO_DEP_SMOOTH_DEG=5 must lower the deposition peak below 0.9 of
+/// the unsmoothed peak, and an unparsable value must throw.
 static void test_smoothing_default_off() {
     std::cout << "\n[smoothing] OFF by default, opt-in via EXO_DEP_SMOOTH_DEG, invalid refused\n";
     ::unsetenv("EXO_DEP_SMOOTH_DEG");
@@ -336,13 +376,13 @@ static void test_smoothing_default_off() {
     std::vector<double> dep_off;
     bt.computeTransportProduct(c.centers, c.areas, c.temps, c.emission, dep_off);
 
-    // smoothField with its default radius must be an exact no-op.
+    // smoothField with its default radius (0) must return its input unchanged
     std::vector<double> spike(c.centers.size(), 0.0), out;
     spike[777] = 1.0;
     bt.smoothField(c.areas, spike, out);
     check(out == spike, "smoothField(default radius) returns its input unchanged (bitwise)");
 
-    // An explicit opt-in must actually smooth the deposition field.
+    // A 5 deg smoothing radius must lower the deposition peak
     ::setenv("EXO_DEP_SMOOTH_DEG", "5", 1);
     std::vector<double> dep_on;
     bool threw_on = false;
@@ -359,7 +399,7 @@ static void test_smoothing_default_off() {
        << peak_off << " off -> " << peak_on << " on)";
     check(!threw_on && peak_on < 0.9 * peak_off, os.str());
 
-    // An invalid value must be refused, not ignored.
+    // An unparsable value must throw, not be ignored
     ::setenv("EXO_DEP_SMOOTH_DEG", "eight", 1);
     bool refused = false;
     try {

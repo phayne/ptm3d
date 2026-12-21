@@ -1,9 +1,20 @@
-/*
- * Test program to analyze equilibrium bias in exosphere transport
+/**
+ * @file test_equilibrium_bias.cpp
+ * @brief Diagnostic of geometric bias in the smooth-kernel transport matrix on an icosphere mesh.
  *
- * This tests what happens when we iterate the transport matrix to equilibrium
- * with uniform initial conditions. Any systematic bias should show up as
- * pentagon-adjacent faces having different equilibrium mass.
+ * M[j,i] is the fraction of the emission of facet i deposited on facet j. The
+ * matrix builds set the Jeans escape fraction to zero below about 178 K
+ * (v_esc / sqrt(2 k T/m) >= 5), so at the uniform 100 K used here a uniform
+ * emission flux gives a uniform deposition flux only if
+ * sum_i M[j,i] A_i = A_j for every j. Facets that touch a vertex shared by five
+ * facets (pentagon facets) are compared with all others for three quantities,
+ * each expected to be 1: the deposition flux of a unit emission flux, the mass
+ * per area after relaxing from a uniform start, and (M A)_j / A_j. The results
+ * are printed. There is no pass criterion and the exit code is 0 (1 if the mesh
+ * cannot be opened).
+ *
+ * Usage: test_equilibrium_bias [mesh.ply], default PTM_TEST_EUROPA_MESH. The PLY
+ * must have the layout ptm_thermal_sim writes (see readPLYMesh).
  */
 
 #include <cstdlib>
@@ -21,7 +32,10 @@
 
 using namespace ptm::exosphere;
 
-// Simple PLY reader for binary little-endian format
+/// Read vertices and triangles from a binary little-endian PLY with x, y, z,
+/// nx, ny, nz as doubles and float latitude and longitude after each face's
+/// index list. The header is read for the counts only, so another layout is
+/// misread without an error. Returns false only if the file cannot be opened.
 bool readPLYMesh(const std::string& filename,
                  std::vector<std::array<double, 3>>& vertices,
                  std::vector<std::array<int, 3>>& faces) {
@@ -69,6 +83,7 @@ bool readPLYMesh(const std::string& filename,
     return true;
 }
 
+/// Triangle centroids and flat triangle areas, in the mesh's length unit.
 void calculateFaceGeometry(const std::vector<std::array<double, 3>>& vertices,
                            const std::vector<std::array<int, 3>>& faces,
                            std::vector<std::array<double, 3>>& face_centers,
@@ -101,6 +116,8 @@ void calculateFaceGeometry(const std::vector<std::array<double, 3>>& vertices,
     }
 }
 
+/// Mark facets with at least one vertex shared by exactly five facets. On a
+/// subdivided icosphere these are the 12 vertices of the base icosahedron.
 void identifyPentagonFaces(const std::vector<std::array<int, 3>>& faces,
                            std::set<int>& pentagon_vertices,
                            std::vector<bool>& is_pentagon_face,
@@ -162,33 +179,32 @@ int main(int argc, char* argv[]) {
     // Use uniform temperature to isolate geometric effects
     std::vector<double> temperatures(n, 100.0);
 
-    // Build transport matrix with smooth kernel
+    // Smooth-kernel build with pair threshold 1e-12. It applies its area-weighted
+    // Sinkhorn correction when the bias range exceeds 2%.
     std::cout << "\nBuilding transport matrix with smooth kernel..." << std::endl;
     BallisticTransport transport;
     auto M = transport.buildTransportMatrixSmooth(face_centers, face_areas, temperatures, 1e-12);
 
     std::cout << "Matrix: " << n << " x " << n << ", " << M.nonZeros() << " non-zeros" << std::endl;
 
-    // === Test 1: Uniform emission, check deposition flux ===
+    // Test 1: deposition flux of a unit emission flux on every facet, expected 1
     std::cout << "\n=== Test 1: Uniform Emission Test ===" << std::endl;
     std::cout << "All faces emit flux = 1.0 kg/(m²·s)" << std::endl;
 
-    // Emission vector: emission(i) = flux * area_i
+    // Emission rate of facet i = flux A_i
     Eigen::VectorXd emission(n);
     for (size_t i = 0; i < n; ++i) {
-        emission(i) = 1.0 * face_areas[i];  // 1.0 kg/(m²·s) * area
+        emission(i) = 1.0 * face_areas[i];  // 1 kg m^-2 s^-1 times area
     }
 
-    // Deposition
     Eigen::VectorXd deposition = M * emission;
 
-    // Deposition flux
     Eigen::VectorXd deposition_flux(n);
     for (size_t i = 0; i < n; ++i) {
         deposition_flux(i) = deposition(i) / face_areas[i];
     }
 
-    // Analyze by face type
+    // Split by facet class
     std::vector<double> flux_pent, flux_regular;
     for (size_t i = 0; i < n; ++i) {
         if (is_pentagon_face[i]) {
@@ -211,33 +227,29 @@ int main(int argc, char* argv[]) {
     std::cout << "  Ratio:             " << (flux_pent_mean / flux_reg_mean) << std::endl;
     std::cout << "  Bias:              " << std::setprecision(4) << ((flux_pent_mean / flux_reg_mean - 1.0) * 100.0) << "%" << std::endl;
 
-    // === Test 2: Iterate to equilibrium ===
+    // Test 2: relaxation from a uniform mass per area m = 1. dm/dt is the
+    // deposition flux minus the emission flux, with the emission flux equal to
+    // m. Explicit Euler steps of 0.01 (in units of the emission time), m clamped
+    // at 0. m stays uniform if (M A)_j = A_j.
     std::cout << "\n=== Test 2: Equilibrium Iteration ===" << std::endl;
     std::cout << "Starting with uniform mass, iterating transport..." << std::endl;
 
-    // Start with uniform mass per unit area
     Eigen::VectorXd mass_per_area(n);
     for (size_t i = 0; i < n; ++i) {
-        mass_per_area(i) = 1.0;  // 1 kg/m²
+        mass_per_area(i) = 1.0;  // 1 kg m^-2
     }
-
-    // Iterate: mass evolves as net_flux = deposition_flux - emission_flux
-    // For equilibrium analysis, assume emission_flux ∝ mass_per_area (sublimation-limited)
 
     int max_iters = 1000;
     double dt = 0.01;  // Relative time step
 
     for (int iter = 0; iter < max_iters; ++iter) {
-        // Emission proportional to current mass
         Eigen::VectorXd emission_iter(n);
         for (size_t i = 0; i < n; ++i) {
             emission_iter(i) = mass_per_area(i) * face_areas[i];
         }
 
-        // Deposition
         Eigen::VectorXd deposition_iter = M * emission_iter;
 
-        // Update mass
         for (size_t i = 0; i < n; ++i) {
             double dep_flux = deposition_iter(i) / face_areas[i];
             double em_flux = mass_per_area(i);  // emission flux = mass per area (normalized)
@@ -245,7 +257,7 @@ int main(int argc, char* argv[]) {
             if (mass_per_area(i) < 0) mass_per_area(i) = 0;
         }
 
-        // Print progress every 100 iterations
+        // Progress every 200 iterations
         if ((iter + 1) % 200 == 0) {
             std::vector<double> mass_pent, mass_regular;
             for (size_t i = 0; i < n; ++i) {
@@ -264,7 +276,6 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // Final analysis
     std::vector<double> final_mass_pent, final_mass_regular;
     for (size_t i = 0; i < n; ++i) {
         if (is_pentagon_face[i]) {
@@ -283,12 +294,9 @@ int main(int argc, char* argv[]) {
     std::cout << "  Ratio:             " << (final_pent / final_reg) << std::endl;
     std::cout << "  Bias:              " << ((final_pent / final_reg - 1.0) * 100.0) << "%" << std::endl;
 
-    // === Test 3: Analyze what M * area gives us ===
+    // Test 3: (M A)_j / A_j, the deposition flux of a unit emission flux
+    // written as a matrix property, expected 1
     std::cout << "\n=== Test 3: Row Sum Analysis (M * areas) ===" << std::endl;
-
-    // If emission is uniform flux (1), then emission(i) = area_i
-    // deposition(j) = sum_i M[j,i] * area_i
-    // This should equal area_j for uniform equilibrium
 
     Eigen::VectorXd areas_vec(n);
     for (size_t i = 0; i < n; ++i) {
@@ -297,7 +305,6 @@ int main(int argc, char* argv[]) {
 
     Eigen::VectorXd weighted_row_sum = M * areas_vec;
 
-    // Compute ratio weighted_row_sum / area for each face
     std::vector<double> ratio_pent, ratio_regular;
     for (size_t i = 0; i < n; ++i) {
         double ratio = weighted_row_sum(i) / face_areas[i];
@@ -317,22 +324,12 @@ int main(int argc, char* argv[]) {
     std::cout << "  Pent/Reg ratio:    " << (r_pent / r_reg) << std::endl;
     std::cout << "  Bias:              " << ((r_pent / r_reg - 1.0) * 100.0) << "%" << std::endl;
 
-    // === Test 4: Compute "effective receiving area" for each face ===
+    // Test 4: spread of the same ratio. Before the Sinkhorn correction
+    // M[j,i] = p_ji A_j / norm_i, with norm_i = (self weight + sum_k p_ki A_k)
+    // / (1 - escape_i), so (M A)_j = A_j sum_i p_ji A_i / norm_i. Nothing in
+    // that construction makes the sum factor sum_i p_ji A_i / norm_i equal 1.
     std::cout << "\n=== Test 4: Effective Receiving Area ===" << std::endl;
 
-    // For face j, the effective receiving area is:
-    // A_eff[j] = sum_i M[j,i] * A_i * (A_j / A_j) = sum_i M[j,i] * A_i
-    // At equilibrium, we want A_eff[j] = A_j for all j
-
-    // The issue is that M[j,i] contains A_j in numerator
-    // M[j,i] = p[j,i] * A_j / sum_k(p[k,i] * A_k)
-    //
-    // So: sum_i M[j,i] * A_i = sum_i [p[j,i] * A_j / norm_i] * A_i
-    //                        = A_j * sum_i [p[j,i] * A_i / norm_i]
-    //
-    // For this to equal A_j, we need sum_i [p[j,i] * A_i / norm_i] = 1
-
-    // This is NOT guaranteed! Let's compute it.
     std::vector<double> sum_factor_pent, sum_factor_regular;
     for (size_t j = 0; j < n; ++j) {
         double sum_factor = weighted_row_sum(j) / face_areas[j];
@@ -343,7 +340,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // This is the same as Test 3, but let's also look at the distribution
+    // Mean, standard deviation, minimum and maximum
     auto compute_stats = [](const std::vector<double>& v) {
         double sum = std::accumulate(v.begin(), v.end(), 0.0);
         double mean = sum / v.size();

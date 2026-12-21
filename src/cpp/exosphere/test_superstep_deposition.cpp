@@ -1,30 +1,47 @@
-// Unit tests for the multiscale super-step deposition. Self-contained;
-// exit code 0 = all checks pass.
-//
-// A super-step holds deposition fixed while each face's emission follows its ice
-// availability. Pre-fix, deposition was held at its START-of-step value, so a step
-// in which availability fell deposited more than it emitted. Now deposition is held
-// at the global scale whose deposition equals what the kernel retains from the
-// step's own emission (a scalar Newton solve per source group).
-//
-//  (1) Exact step-mean availability (linear mode): stepFace() against quadrature,
-//      including a face that fills to pure ice mid-step.
-//  (2) Synthetic depleting system, sputtering OFF, linear and exposed-area modes:
-//      the legacy step FAILS the conservation audit (deposition exceeds retained
-//      emission); the new step passes at <= 1e-6 per step, and the cumulative
-//      identity sublimated - deposited = not redeposited - residual closes.
-//  (3) The same with sputter transport (two source groups).
-//  (4) The audit throws when deposition and the kernel's retention disagree.
-//  (5) Constant availability (exact equilibrium, and zero flux): the new step is
-//      bit-identical to the legacy step.
-//  (6) Step refinement: halving the super-step, the new cumulative totals converge
-//      (Cauchy differences shrink) and conserve at every step size; the legacy
-//      residual shrinks with the step, i.e. it is a step-size artifact.
-//  (7) Ice inventory: the state change equals the booked fluxes (new), which the
-//      legacy trapezoid mean violates in linear mode.
-//  (8) End to end (ico3 synthetic body, --multiscale, CPU), sputtering OFF and ON:
-//      the run completes (the audit throws otherwise) and evolution_summary.txt
-//      reports a residual <= 1e-6; the legacy step reports a larger one.
+/**
+ * @file test_superstep_deposition.cpp
+ * @brief Tests of super-step mass conservation, the albedo step limit and the face-local refresh.
+ *
+ * Over a super-step each facet's emission follows its ice availability while
+ * deposition is held fixed. In the consistent mode
+ * (superstep_consistent_deposition, the default, called "new" in the output)
+ * the deposition of each source group (sublimation, transported sputter) is
+ * scaled so that it equals what the kernel retains from the step-mean emission
+ * of the same step. A Newton solve with a finite-difference Jacobian finds the
+ * scales of both groups together. The legacy mode holds deposition at its
+ * start-of-step value, so a step in which availability falls deposits more than
+ * it retains, and in linear availability mode it takes the trapezoid mean of
+ * the availability. Checks:
+ * (1) The exact step-mean availability (linear mode) of stepFace() equals
+ * Simpson quadrature to 1e-9, including a facet that fills to pure ice
+ * mid-step.
+ * (2) In a synthetic depleting system without sputtering, in linear and
+ * exposed-area modes, the legacy step deposits more than it retains (step
+ * residual above 1e-4 of the emission), while the consistent step passes the
+ * conservation audit at <= 1e-6 per step and closes
+ * emitted - deposited = not redeposited - residual to 1e-12.
+ * (3) The same with sputter transport (two source groups).
+ * (4) The audit throws when deposition and the kernel's retention disagree by 1%.
+ * (5) With constant availability (exact equilibrium, and zero flux) both modes
+ * give identical bytes.
+ * (6) For super-steps of 200 down to 12 epochs, the consistent totals converge
+ * (each difference between successive step sizes below 0.75 of the previous)
+ * and conserve at every size, while the legacy residual shrinks with the step,
+ * so it is a step-size error.
+ * (7) The ice inventory change equals the booked fluxes to 1e-9 (the legacy
+ * trapezoid mean violates this in linear mode), deposition beyond pure ice
+ * overflows the layer, and a cached kernel that deposits more than its source
+ * throws.
+ * (8) End to end on a km-unit ico3 body, without and with sputtering,
+ * evolution_summary.txt reports a maximum step residual <= 1e-6 for the
+ * consistent mode and > 1e-6 for the legacy mode.
+ * (9) With albedo coupling and the albedo step limit, every albedo refresh
+ * fires within 1.5 times the threshold, and the result depends much less on the
+ * super-step cap.
+ * (10) Masked raw transport updates reproduce a full transport call to 1e-12,
+ * and the face-local albedo refresh reproduces the global refresh.
+ * Exit code 0 when every check passes, 1 otherwise.
+ */
 
 #include "exosphere_physics.h"
 #include "multitimescale_evolution.h"
@@ -55,6 +72,7 @@ namespace exo = ptm::exosphere;
 namespace fs = std::filesystem;
 
 static int g_fail = 0, g_total = 0;
+/// Print one PASS or FAIL line with the value and its limit, and count failures.
 static void check(bool ok, const std::string& name, double value = 0.0, double limit = 0.0) {
     ++g_total;
     if (!ok) ++g_fail;
@@ -63,7 +81,8 @@ static void check(bool ok, const std::string& name, double value = 0.0, double l
 }
 
 // ---------------------------------------------------------------------------
-// Synthetic system: 16 hot faces that deplete, 48 cold faces that receive.
+/// Synthetic system of 64 facets: 16 hot facets that deplete and 48 cold facets
+/// that receive.
 struct Sys {
     size_t n = 64;
     exo::IceLayerConfig cfg;
@@ -73,9 +92,17 @@ struct Sys {
     std::vector<double> areas;
 };
 
+/// One epoch, 100 Europa diurnal periods of 3.5512 d (about 355 d) [s].
 static constexpr double kEpoch = 100.0 * exo::timescale_constants::EUROPA_DIURNAL_PERIOD;
 
-// area_ratio > 0: exposed-area mode with that grain ratio. two: sputter transport.
+/**
+ * @brief Build the synthetic depleting system with its cached fluxes.
+ *
+ * @param consistent  superstep_consistent_deposition
+ * @param area_ratio  > 0: exposed-area availability with this grain ratio. 0: linear.
+ * @param two         Sputter transport as a second source group
+ * @param max_step    Maximum super-step in epochs (0 = none)
+ */
 static Sys makeSys(bool consistent, double area_ratio, bool two, int max_step = 0) {
     Sys s;
     s.cfg.thermal_skin_depth = 0.05;
@@ -89,7 +116,8 @@ static Sys makeSys(bool consistent, double area_ratio, bool two, int max_step = 
         s.areas[i] = 1.0e6 * (1.0 + 0.01 * static_cast<double>(i));
         const bool hot = i < 16;
         conc[i] = hot ? 0.10 + 0.01 * static_cast<double>(i) : 0.30;
-        // Hot: depletion time M/E ~ 150 yr; cold: negligible emission.
+        // Hot facets: depletion time M/E = 4.6e9 (1 + 0.1 i) s, 146 yr for
+        // facet 0. Cold facets: negligible emission.
         sub[i] = hot ? M / (4.6e9 * (1.0 + 0.1 * static_cast<double>(i))) : 1e-15;
         sput[i] = two ? 0.2 * sub[i] + 1e-14 : 0.0;
     }
@@ -98,12 +126,14 @@ static Sys makeSys(bool consistent, double area_ratio, bool two, int max_step = 
     mc.superstep_consistent_deposition = consistent;
     mc.max_superstep_epochs = max_step;
     s.mte = std::make_unique<exo::MultiTimescaleEvolution>(s.n, mc);
+    // Sputtered H2O: 0.765 transported, 0.2208 escapes, the rest to the reservoir
     const double share = 0.765;
     if (two) s.mte->setSputterPartition(share, 0.2208, 1.0 - share - 0.2208);
 
-    // Emission at cache time (availability-scaled) and a kernel that redeposits
-    // it mostly onto the cold faces, 10% back onto the hot ones, retaining
-    // rho = 1 - 1e-3 of the sublimation (the rest is Jeans escape).
+    // Emission at cache time (scaled by availability) and a kernel that
+    // redeposits 90% of what it retains on the cold facets and 10% on the hot
+    // ones, retaining rho = 1 - 1e-3 of the sublimation (the rest is Jeans
+    // escape) and the transported share of the sputtering
     auto& d = s.mte->getMutableDiurnalAverages();
     double S = 0.0, P = 0.0, w_hot = 0.0, w_cold = 0.0;
     for (size_t i = 0; i < s.n; ++i) {
@@ -130,7 +160,8 @@ static Sys makeSys(bool consistent, double area_ratio, bool two, int max_step = 
     return s;
 }
 
-// Mimic runMultiTimescaleSimulation: per iteration, rescale, one epoch, then a super-step.
+/// Advance total_epochs as runMultiTimescaleSimulation does: rescale the cached
+/// fluxes, one epoch, then a super-step of up to superstep - 1 epochs.
 static void runSys(Sys& s, int total_epochs, int superstep) {
     int e = 0;
     while (e < total_epochs) {
@@ -143,6 +174,11 @@ static void runSys(Sys& s, int total_epochs, int superstep) {
 }
 
 // ---------------------------------------------------------------------------
+/// (1) Step-mean availability of stepFace() against Simpson quadrature of
+/// f(t) = min(1, f_eq + (f0 - f_eq) exp(-A t)), the solution of df/dt = B - A f
+/// with f_eq = B/A, for a depleting, a recovering and a filling facet. The
+/// legacy trapezoid mean must be off by more than 1e-3 (control), and both
+/// modes must reach the same end state to 1e-13.
 static void test_exact_linear_mean() {
     std::printf("\n(1) exact step-mean availability (linear mode) vs quadrature\n");
     exo::IceLayerConfig cfg;
@@ -174,6 +210,8 @@ static void test_exact_linear_mean() {
     }
 }
 
+/// (2) and (3) The depleting system over 400 epochs in super-steps of 50, legacy
+/// against consistent. area_ratio and two as in makeSys.
 static void test_depleting(double area_ratio, bool two) {
     const std::string mode = std::string(area_ratio > 0.0 ? "exposed-area" : "linear") +
                              (two ? ", sputter transport" : ", sputtering OFF");
@@ -213,6 +251,7 @@ static void test_depleting(double area_ratio, bool two) {
     }
 }
 
+/// (4) Booked retention lowered by 1% must make the step audit throw.
 static void test_audit_throws() {
     std::printf("\n(4) the audit throws when deposition disagrees with the kernel's retention\n");
     Sys s = makeSys(true, 0.0, false);
@@ -225,6 +264,8 @@ static void test_audit_throws() {
           "tampered retention -> std::runtime_error (step conservation audit)");
 }
 
+/// True if the composition, ice mass and cumulative fields of a and b have
+/// identical bytes.
 static bool sameState(const Sys& a, const Sys& b) {
     auto eq = [](const std::vector<double>& x, const std::vector<double>& y) {
         return x.size() == y.size() && std::memcmp(x.data(), y.data(), x.size() * sizeof(double)) == 0;
@@ -236,6 +277,9 @@ static bool sameState(const Sys& a, const Sys& b) {
            eq(a.state->cumulative_sputtered, b.state->cumulative_sputtered);
 }
 
+/// (5) Uniform 50% non-ice with every facet redepositing what it emits, and a
+/// zero-flux case: both modes give identical bytes over 300 epochs, and the
+/// consistent solve accepts the start-of-step scale without iterating.
 static void test_constant_availability() {
     std::printf("\n(5) constant availability: new step bit-identical to the legacy step\n");
     for (int zero = 0; zero < 2; ++zero) {
@@ -254,7 +298,7 @@ static void test_constant_availability() {
             auto& d = s.mte->getMutableDiurnalAverages();
             for (size_t i = 0; i < s.n; ++i) {
                 s.areas[i] = 1e6 * (1.0 + 0.01 * static_cast<double>(i));
-                // Each face redeposits exactly what it emits (f0 = 0.5 is the equilibrium).
+                // Each facet redeposits what it emits, so f0 = 0.5 is the equilibrium
                 sub[i] = zero ? 0.0 : 1e-9 * (1.0 + 0.1 * static_cast<double>(i));
                 d.avg_sublimation_flux[i] = sub[i] * 0.5;
                 d.avg_deposition_flux[i] = sub[i] * 0.5;
@@ -270,6 +314,11 @@ static void test_constant_availability() {
     }
 }
 
+/// (6) Super-steps of 200, 100, 50, 25 and 12 epochs over 800 epochs
+/// (exposed-area mode, sputter transport). The consistent deposited total must
+/// converge (successive differences shrink below 0.75 of the previous, last
+/// change below 1e-3 relative), and the legacy residual must fall by more than
+/// a factor of 2 from the longest to the shortest step.
 static void test_refinement() {
     std::printf("\n(6) super-step refinement (exposed-area mode, sputter transport, 800 epochs)\n");
     const int steps[] = {200, 100, 50, 25, 12};
@@ -301,6 +350,8 @@ static void test_refinement() {
           "legacy residual shrinks with the step (a step-size artifact)", res_old[0] / res_old[4], 2.0);
 }
 
+/// (7) Ice inventory against the booked fluxes, layer overflow on a pure-ice
+/// facet, and the check on a cached kernel that deposits more than its source.
 static void test_inventory() {
     std::printf("\n(7) ice inventory = booked fluxes\n");
     Sys neu = makeSys(true, 0.0, false), old = makeSys(false, 0.0, false);
@@ -311,9 +362,10 @@ static void test_inventory() {
     check(old.mte->getStatistics().max_inventory_error_rel > 1e-4,
           "legacy trapezoid (linear): booked emission disagrees with the state change (control)",
           old.mte->getStatistics().max_inventory_error_rel, 1e-4);
-    // A pure-ice face that receives more than it can emit: the excess overflows
-    // the layer. Face 0 (half ice) emits; the kernel puts everything (rho = 1) on
-    // face 1 (pure ice). Overflow = (step deposition - emission) x area x dt on face 1.
+    // A pure-ice facet that receives more than it emits overflows the layer.
+    // Facet 0 (half ice) emits, and the kernel puts all of it (rho = 1) on
+    // facet 1 (pure ice). Overflow = (step deposition - emission) x area x dt
+    // on facet 1, to 1e-12 relative.
     for (double r : {0.0, 2.0}) {
         exo::IceLayerConfig cfg;
         cfg.thermal_skin_depth = 0.05;
@@ -342,7 +394,7 @@ static void test_inventory() {
         check(e.getStatistics().max_step_residual_rel <= 1e-6, std::string("... and the step conserves (") +
               (r > 0 ? "exposed-area" : "linear") + ")", e.getStatistics().max_step_residual_rel, 1e-6);
     }
-    // A cached kernel that deposits more than its source is refused.
+    // A cached kernel that deposits more than its source must throw
     {
         Sys s = makeSys(true, 0.0, false);
         auto& d = s.mte->getMutableDiurnalAverages();
@@ -360,7 +412,10 @@ static void test_inventory() {
 }
 
 // ---------------------------------------------------------------------------
-// End to end, as in test_sputter_mass_accounting.cpp.
+// End-to-end runs on a synthetic body
+
+/// Icosphere of 20 4^levels facets on a sphere of the given radius, built as in
+/// test_sputter_mass_accounting.cpp.
 static ptm::Mesh make_icosphere(int levels, double radius) {
     const double t = (1.0 + std::sqrt(5.0)) / 2.0;
     std::vector<std::array<double, 3>> v = {
@@ -400,7 +455,9 @@ static ptm::Mesh make_icosphere(int levels, double radius) {
     return m;
 }
 
-static const int kNt = 8;
+static const int kNt = 8;  // temperature frames per diurnal cycle
+/// Synthetic thermal output, T = 150 + dT - 70 |sin(lat)| + 8 cos(2 pi t/kNt + 0.37 f)
+/// [K] for frame t and facet f.
 static void writeThermal(const fs::path& dir, const ptm::Mesh& mesh, double dT = 0.0) {
     fs::create_directories(dir / "temperature");
     const size_t n = mesh.faces.size();
@@ -423,13 +480,19 @@ static void writeThermal(const fs::path& dir, const ptm::Mesh& mesh, double dT =
     }
 }
 
+/// Number that follows key in text, NaN if key is absent.
 static double summaryValue(const std::string& text, const std::string& key) {
     const size_t p = text.find(key);
     if (p == std::string::npos) return std::nan("");
     return std::stod(text.substr(p + key.size()));
 }
 
+/// One end-to-end run: completion, error text, cumulative step residual [kg],
+/// maximum step residual relative to emission, and emitted mass [kg], all from
+/// evolution_summary.txt.
 struct E2E { bool ok = false; std::string err; double residual = NAN, max_rel = NAN, emitted = NAN; };
+/// 2000 epochs of 100 diurnal cycles on a km-unit ico3 body (export every 500),
+/// with sputtering at rate_scale 50 or without, in the given deposition mode.
 static E2E runEndToEnd(bool sputtering, bool consistent) {
     E2E r;
     char tmpl[] = "/tmp/test_superstep_deposition_XXXXXX";
@@ -474,6 +537,7 @@ static E2E runEndToEnd(bool sputtering, bool consistent) {
     return r;
 }
 
+/// (8) Both modes end to end, without and with sputtering.
 static void test_end_to_end() {
     std::printf("\n(8) end to end: --multiscale on a synthetic ico3 body\n");
     for (int sp = 0; sp < 2; ++sp) {
@@ -492,12 +556,26 @@ static void test_end_to_end() {
 }
 
 // ---------------------------------------------------------------------------
-// (9) with albedo coupling, a super-step ends when a face's albedo would
-// pass the refresh threshold, so the refresh is never late by more than one epoch's
-// drift, and the answer no longer depends on the super-step size.
-static double kLimiterDT = -22.0;  // cooler body: one epoch moves the albedo by << threshold
+// (9) With albedo coupling, the albedo step limit ends a super-step when a
+// facet's albedo would cross the refresh threshold, so a refresh is late by at
+// most one epoch's albedo change and the result depends much less on the
+// super-step cap.
+static double kLimiterDT = -22.0;  // 22 K cooler: one epoch moves the albedo far below threshold
+/// One limiter run: completion, error text, maximum albedo deviation at a
+/// refresh, maximum final non-ice concentration, total sublimated [kg], and the
+/// final concentration of every facet.
 struct LimRun { bool ok = false; std::string err; double max_dev = NAN, max_c = NAN, sub = NAN;
                 std::vector<double> conc; };
+/**
+ * @brief Albedo-coupled multiscale run on the cooler km-unit ico3 body.
+ *
+ * @param limit       Albedo step limit on or off
+ * @param cap         Maximum super-step in epochs (0 = none)
+ * @param epochs      Epochs of 100 diurnal cycles, final state exported only
+ * @param local_mode  Non-zero: face-local albedo refresh
+ * @param tol         Local refresh tolerance
+ * @param fraction    Local refresh fraction
+ */
 static LimRun runLimiter(bool limit, int cap, int epochs, int local_mode = 0, double tol = 1e-3,
                          double fraction = 0.0) {
     LimRun r;
@@ -521,7 +599,8 @@ static LimRun runLimiter(bool limit, int cap, int epochs, int local_mode = 0, do
     bool ok = integ->loadTemperatureData((root / "thermal").string(), kNt);
     integ->enableIceLayerModel(0.05);
     try {
-        // Linear composition albedo 0.65 (ice) .. 0.10; c = 0.05 -> 0.6225 = thermal albedo.
+        // A = 0.65 (1 - c) + 0.10 c (CompositionAlbedoConfig defaults), so the
+        // initial c = 0.05 gives A = 0.6225, the thermal albedo set here
         ok = ok && integ->setThermalAlbedoUniform(0.6225, "uniform 0.6225 (test)") &&
              integ->enableAlbedoCoupling(exo::CompositionAlbedoConfig());
         if (ok) integ->runMultiTimescaleSimulation(epochs, 100, 0);
@@ -547,6 +626,11 @@ static LimRun runLimiter(bool limit, int cap, int epochs, int local_mode = 0, do
     return r;
 }
 
+/// (9) 3000 epochs with the limiter on (cap none, 100, 25) and off (cap none,
+/// 25). Limiter off (control): a refresh fires beyond 2 times the threshold and
+/// the maximum non-ice concentration moves by more than 1e-3 with the cap.
+/// Limiter on: every refresh within 1.5 times the threshold, the cap dependence
+/// cut by more than a factor of 4, and sublimated totals within 1% across caps.
 static void test_albedo_step_limiter() {
     std::printf("\n(9) albedo step limiter: refresh never late, step-size independent\n");
     const int E = 3000;
@@ -569,9 +653,11 @@ static void test_albedo_step_limiter() {
           std::abs(on0.sub / on2.sub - 1.0), 0.01);
 }
 
-// (10) the transport is linear per source up to the row-bias correction
-// and mass fix, so masked raw updates reproduce a full call; and the face-local
-// refresh reproduces the global refresh (exactly at tolerance 0).
+/// (10) The transport is linear per source up to the row-bias correction and the
+/// mass fix, so raw sums updated by the masked difference of two source fields
+/// and then finalized reproduce a full call on the new field (to 1e-12 of the
+/// peak). The face-local refresh reproduces the global refresh to 1e-9 at
+/// tolerance 0 and fraction 0, and to 1e-3 at tolerance 1e-2.
 static void test_local_refresh() {
     std::printf("\n(10) face-local refresh\n");
     const double R = exo::constants::EUROPA_RADIUS;
@@ -614,6 +700,7 @@ static void test_local_refresh() {
     om.calibration_out = &c_old;
     bt.computeTransportProduct(ctr, area, T1, e1, r_old, 1e-10, om);
     std::cout.rdbuf(old);
+    // Update the raw and calibration sums of field 1 by the masked sources' change
     for (size_t j = 0; j < n; ++j) { raw1[j] += r_new[j] - r_old[j]; cal1[j] += c_new[j] - c_old[j]; }
     exo::BallisticTransport::finalizeTransport(area, raw1, cal1, d_loc);
     double worst = 0.0, dmax = 0.0;

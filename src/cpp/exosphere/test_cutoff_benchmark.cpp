@@ -1,6 +1,14 @@
-/*
- * Benchmark for kernel cutoff optimization
- * Compares cached matrix build with and without cutoff
+/**
+ * @file test_cutoff_benchmark.cpp
+ * @brief Timing benchmark of the transport-matrix builds with and without the kernel cutoff.
+ *
+ * Builds the transport matrix for n quasi-uniform points on Europa (argument 1,
+ * default 5000) under a subsolar temperature field of 50-130 K: the cached shell
+ * build with the default cutoff xi = 15, without the angular cutoff
+ * (EXO_NO_CUTOFF=1) and with xi = 10, then the spatial-index and smooth-kernel
+ * builds with xi = 15 and xi = 10. The cutoff angle of a source at temperature T
+ * is theta_max = 2 k T xi_cutoff / (m g R). Build times and nonzero counts are
+ * printed. There is no pass criterion and the exit code is always 0.
  */
 
 #include <iostream>
@@ -13,14 +21,17 @@
 
 using namespace ptm::exosphere;
 
-// Generate an icosahedral mesh with N subdivisions
+/// Fibonacci lattice of n_faces points on a sphere of Europa's radius, each
+/// given the area 4 pi R^2 / n_faces [m^2]. Not an icosahedral mesh, despite
+/// the name.
 void generateIcosahedralMesh(size_t n_faces,
                              std::vector<std::array<double, 3>>& face_centers,
                              std::vector<double>& face_areas) {
     face_centers.clear();
     face_areas.clear();
 
-    // Simple Fibonacci lattice for quasi-uniform points on sphere
+    // Longitude steps by 2 pi / golden ratio and cos(colatitude) is uniform in
+    // (-1, 1), so the points are quasi-uniform in area
     double R = constants::EUROPA_RADIUS;
     double total_area = 4.0 * M_PI * R * R;
     double area_per_face = total_area / n_faces;
@@ -41,7 +52,8 @@ void generateIcosahedralMesh(size_t n_faces,
     }
 }
 
-// Generate temperature distribution (subsolar heating)
+/// Subsolar temperature field T = T_min + (T_max - T_min) mu^(1/4) [K], with
+/// mu = max(0, x/R) and the subsolar point on +x. The night side is at T_min.
 void generateTemperatures(const std::vector<std::array<double, 3>>& face_centers,
                          std::vector<double>& temperatures,
                          double T_min, double T_max) {
@@ -56,7 +68,7 @@ void generateTemperatures(const std::vector<std::array<double, 3>>& face_centers
 }
 
 int main(int argc, char* argv[]) {
-    // Parse arguments
+    // Argument 1: number of points
     size_t n_faces = 5000;  // Default mesh size
     if (argc > 1) {
         n_faces = std::atoi(argv[1]);
@@ -79,7 +91,8 @@ int main(int argc, char* argv[]) {
 
     std::cout << "\nTemperature range: [" << 50.0 << ", " << 130.0 << "] K" << std::endl;
 
-    // Create transport object
+    // Tests 1-3 share this object. The distance cache is built in test 1, so
+    // the times of tests 2 and 3 exclude it.
     BallisticTransport transport;
 
     std::cout << "\n--- Test 1: With Cutoff (default) ---" << std::endl;
@@ -97,6 +110,8 @@ int main(int argc, char* argv[]) {
 
     std::cout << "\n--- Test 2: Without Cutoff (EXO_NO_CUTOFF=1) ---" << std::endl;
     {
+        // Without the angular cutoff every pair is binned. The kernel itself
+        // is still zero beyond xi = 50.
         setenv("EXO_NO_CUTOFF", "1", 1);
 
         auto start = std::chrono::high_resolution_clock::now();
@@ -127,7 +142,7 @@ int main(int argc, char* argv[]) {
 
     std::cout << "\n--- Test 4: Spatial Index (O(N*k) complexity) ---" << std::endl;
     {
-        // Create new transport object for fresh spatial index
+        // A new object, so no spatial index is reused from an earlier build
         BallisticTransport transport2;
 
         auto start = std::chrono::high_resolution_clock::now();
