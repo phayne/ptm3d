@@ -1,20 +1,28 @@
-// Unit tests for the gardened lag with the sputter split. Self-contained;
-// exit code 0 = all checks pass.
-//
-//  (1) Box depth vs the Python reference: Lambda_99(t)^2 = K99 t (Costello et al.
-//      2021 Eq. 1, Cases A and B; reference values printed by scripts/jwst/gardening.py,
-//      removed from the tree 2026-10-29, see the archived repository).
-//  (2) Spencer criterion: at d = 0, beta (a + p_w + p_r - B) <= v_m is absorbing
-//      (no lag, the box loses ice); just above it a lag forms; a lag on a sub-critical
-//      face is gardened away and the face then stays at d = 0.
-//  (3) Steady state: d -> d* with beta [(a + p_w)/u* + p_r - B] = v_m, from below
-//      and from above; closed form vs RK4 with gardening and the shielded split.
-//  (4) Veneer gardening: dm_f/dt = B - Jv - rho (1 - phi) v_m, the gardened frost
-//      goes to the box; lag under the veneer untouched.
-//  (5) Regression: v_m = 0, no shield: solveGardenFaceStep == solveLagFaceStep (1e-12).
-//  (6) Global mass closure with gardening, entrainment and the split (64 faces):
-//      inventory change + (sublimated + sputtered - deposited) - entrained <= 1e-12.
-//  (7) t = 0 invariance in garden mode: availabilities bit-identical to the legacy.
+/**
+ * @file test_lag_gardening.cpp
+ * @brief Unit tests for the gardened lag with the sputter split (solveGardenFaceStep).
+ *
+ * In garden mode micrometeoroid gardening at rate v_m mixes the lag back into a box
+ * of depth h_g(t) = sqrt(h_mm^2 + K99 t), and H2O sputter ejection crosses the lag
+ * like sublimation while the radiolytic part does not. Self-contained. The program
+ * exits with 0 when every check passes and with 1 otherwise.
+ *  (1) Box depth: Lambda_99(t)^2 = K99 t (Costello et al., 2021, Eq. 1, Cases A and
+ *      B) matches reference values from an independent Python implementation to
+ *      1e-12, and K99 = 3.84e-9 (B) and 1.10e-9 (A) m^2 yr^-1.
+ *  (2) Spencer criterion: at d = 0 the state is absorbing (no lag forms, the box
+ *      loses ice) when beta (a + p_w + p_r - B) <= v_m, and a lag forms slightly
+ *      above it. A lag on a sub-critical facet is gardened away and the facet stays at d = 0.
+ *  (3) Steady state d* from beta [(a + p_w)/u* + p_r - B] = v_m, u* = 1 + (d*)/l, is
+ *      reached from below and from above. The closed form matches RK4 to 1e-8.
+ *  (4) Veneer gardening: dm_f/dt = B - Jv - rho_ice (1 - phi) v_m, the gardened frost
+ *      goes into the box, and the lag under the veneer is unchanged.
+ *  (5) With v_m = 0 and no shield, solveGardenFaceStep equals solveLagFaceStep to 1e-10.
+ *  (6) Global mass closure with gardening, entrainment and the split (64 facets):
+ *      inventory change + (sublimated + sputtered - deposited) - entrained = 0 to
+ *      1e-12 of the initial inventory.
+ *  (7) At t = 0 in garden mode the availabilities equal those of the model without a
+ *      lag, bit for bit, and the box starts at h_mm = 1 cm.
+ */
 
 #include "multitimescale_evolution.h"
 #include "ice_layer_model.h"
@@ -29,7 +37,8 @@
 namespace exo = ptm::exosphere;
 namespace gc = ptm::exosphere::gardening_constants;
 
-static int g_fail = 0, g_total = 0;
+static int g_fail = 0, g_total = 0;  // failed and total checks
+/// Count one check and print PASS or FAIL with its value and limit.
 static void check(bool ok, const std::string& name, double value = 0.0, double limit = 0.0) {
     ++g_total;
     if (!ok) ++g_fail;
@@ -37,14 +46,17 @@ static void check(bool ok, const std::string& name, double value = 0.0, double l
     std::fflush(stdout);
 }
 
-static constexpr double YR = 365.25 * 86400.0;
-static constexpr double kEpoch = 100.0 * exo::timescale_constants::EUROPA_DIURNAL_PERIOD;
-static constexpr double RHO = exo::layer_constants::ICE_DENSITY;
+static constexpr double YR = 365.25 * 86400.0;  // Julian year [s]
+static constexpr double kEpoch = 100.0 * exo::timescale_constants::EUROPA_DIURNAL_PERIOD;  // [s]
+static constexpr double RHO = exo::layer_constants::ICE_DENSITY;  // [kg m^-3]
+/// Lag growth per unit ice lost, beta = c/[(1 - c) rho_ice (1 - phi)] [m^3 kg^-1].
 static double betaOf(double c, double phi = 0.6) { return c / ((1.0 - c) * RHO * (1.0 - phi)); }
 
+/// (1) Gardening depth against the Python reference values, and the K99 constants.
 static void test_box_depth_vs_python() {
     std::printf("\n(1) box depth vs the Python reference values (Lambda at lambda = 4.605)\n");
-    // python3 -c "import gardening as g; print(repr(float(g.gardening_depth(t, lam=g.LAMBDA_SAT, case=C))))"
+    // Lambda_99(t) [m] at lambda = 4.605 for t [yr], printed to full precision by an
+    // independent Python implementation of Costello et al. (2021) Eq. 1.
     struct Ref { char c; double t_yr, lambda_m; };
     const Ref refs[] = {
         {'A', 1e2, 0.00033203265436657504}, {'A', 1e3, 0.001049979445349829}, {'A', 1e4, 0.0033203265436657498},
@@ -67,11 +79,13 @@ static void test_box_depth_vs_python() {
           "h_g(100 kyr) = sqrt(1 cm^2 + Lambda_99^2) (Case B)", h, 0.022);
 }
 
+/// (2) Spencer criterion for the absorbing d = 0 state.
 static void test_spencer() {
     std::printf("\n(2) Spencer criterion: d = 0 absorbing iff beta (a + p_w + p_r - B) <= v_m\n");
     const double f = 0.5, c = 0.05, beta = betaOf(c), ell = 5e-6, vm = 0.3e-6 / YR, gv = RHO * 0.4 * vm;
     const double M = 500.0, B = 1e-12, Jw = 2e-12, Jr = 5e-13;
-    // Critical sublimation: beta (Js f + (Jw + Jr) f - B) = vm.
+    // Critical sublimation Js_c from beta (Js f + (Jw + Jr) f - B) = v_m.
+    // gv = rho_ice (1 - phi) v_m with phi = 0.6 is the veneer gardening rate [kg m^-2 s^-1].
     const double Js_c = ((vm / beta + B) / f) - Jw - Jr;
     for (double k : {0.9, 0.999}) {
         const auto st = exo::solveGardenFaceStep(k * Js_c, Jw, Jr, B, 0.0, 0.0, M, f, beta, ell, vm, gv, 1e12);
@@ -83,21 +97,28 @@ static void test_spencer() {
     }
     const auto up = exo::solveGardenFaceStep(1.01 * Js_c, Jw, Jr, B, 0.0, 0.0, M, f, beta, ell, vm, gv, 1e12);
     check(up.d_end > 0.0 && !up.absorbing, "above critical (x1.01): a lag forms", up.d_end, 0.0);
-    // A lag on a sub-critical face is gardened away, then the face is absorbing.
+    // A lag on a sub-critical facet is gardened away, then the facet is absorbing.
     const double d0 = 2e-6;
     const auto gone = exo::solveGardenFaceStep(0.5 * Js_c, Jw, Jr, B, d0, 0.0, M, f, beta, ell, vm, gv, 1e12);
     check(gone.d_end == 0.0 && gone.absorbing, "sub-critical face with a lag: gardened to d = 0, then absorbing",
           gone.d_end, 0.0);
-    // A thin box runs dry mid-step; the rest of the step is recycling (no chatter).
+    // A thin box runs dry within the step. The rest of the step recycles what lands,
+    // with no switching back and forth between regimes.
     const auto dry = exo::solveGardenFaceStep(1.01 * Js_c, Jw, Jr, B, 0.0, 0.0, 9.0, f, beta, ell, vm, gv, 1e12);
     const double em = dry.sub_int + dry.sputw_int + dry.sputr_int;
     check(std::abs((9.0 - dry.M_end + B * 1e12) / (em + 0.0) - 1.0) < 1e-9,
           "box runs dry mid-step: emitted = box ice + deposition (mass)", std::abs((9.0 - dry.M_end + B * 1e12) / em - 1.0), 1e-9);
-    // Gardening off: the same sub-critical face grows a lag (the lag-barrier behavior).
+    // Gardening off: the same sub-critical facet grows a lag (the lag-barrier behavior).
     const auto nog = exo::solveGardenFaceStep(0.5 * Js_c, Jw, Jr, B, 0.0, 0.0, M, f, beta, ell, 0.0, 0.0, 1e12);
     check(nog.d_end > 0.0, "v_m = 0: every net source grows a lag", nog.d_end, 0.0);
 }
 
+/**
+ * @brief RK4 reference for the gardened substrate regime.
+ *
+ * Integrates dd/dt = beta (ap/(1 + d/l) + pr - B) - v_m and the barriered emission
+ * dI/dt = ap/(1 + d/l) over time T in K equal steps, with ap = (Js + Jw) f and pr = Jr f.
+ */
 static void rk4(double ap, double pr, double B, double beta, double ell, double vm, double d0, double T, int K,
                 double& d_out, double& I_out) {
     auto rhs = [&](double d, double& dd, double& di) {
@@ -116,6 +137,7 @@ static void rk4(double ap, double pr, double B, double beta, double ell, double 
     d_out = d; I_out = I;
 }
 
+/// (3) Steady state d* and the closed form against RK4 (gardening, shielded H2O ejection).
 static void test_steady_state() {
     std::printf("\n(3) steady state d* and closed form vs RK4 (gardening, shielded H2O ejection)\n");
     const double f = 0.6, c = 0.08, beta = betaOf(c), ell = 5e-6, vm = 0.3e-6 / YR, gv = RHO * 0.4 * vm;
@@ -131,7 +153,7 @@ static void test_steady_state() {
     check(hi.d_end > d_star && std::abs(hi.d_end / d_star - 1.0) < 1e-6, "d -> d* from above (lag gardened back)",
           std::abs(hi.d_end / d_star - 1.0), 1e-6);
     const auto at = exo::solveGardenFaceStep(Js, Jw, Jr, B, d_star, 0.0, M, f, beta, ell, vm, gv, 1e12);
-    // At d*, the ice loss equals v_m / beta: the gardening returns the lag as fast as it forms.
+    // At d* the box loses ice at v_m/beta, so gardening returns the lag as fast as it forms.
     check(std::abs(at.d_end / d_star - 1.0) < 1e-9 && std::abs((M - at.M_end) / (vm / beta * 1e12) - 1.0) < 1e-6,
           "at d*: steady; box ice loss = (v_m / beta) t", std::abs((M - at.M_end) / (vm / beta * 1e12) - 1.0), 1e-6);
     for (double dd0 : {0.0, 0.5 * d_star, 2.0 * d_star}) {
@@ -150,6 +172,7 @@ static void test_steady_state() {
     }
 }
 
+/// (4) Veneer gardening and recycling with gardening.
 static void test_veneer() {
     std::printf("\n(4) veneer gardening\n");
     const double vm = 1.2e-6 / YR, gv = RHO * 0.4 * vm, Js = 1e-13, Jw = 1e-14, Jr = 1e-15, T = 1e11;
@@ -160,7 +183,7 @@ static void test_veneer() {
     check(std::abs(st.M_end - (M + gv * T)) < 1e-12 * M && std::abs(st.box_gain - gv * T) < 1e-15,
           "gardened frost goes into the box ice");
     check(st.d_end == d0, "lag under the veneer untouched");
-    // Deposition below Jv + gv on a bare face: frost is gardened in as it lands (recycling).
+    // Deposition below Jv + gv on a bare facet: frost is gardened in as it lands (recycling).
     const double Bm = Js + Jw + Jr + 0.5 * gv;
     const auto r = exo::solveGardenFaceStep(Js, Jw, Jr, Bm, 0.0, 0.0, 0.0, 0.4, betaOf(0.1), 5e-6, vm, gv, T);
     const double emit = r.sub_int + r.sputw_int + r.sputr_int;
@@ -169,6 +192,7 @@ static void test_veneer() {
           std::abs((emit + r.box_gain) / (Bm * T) - 1.0), 1e-12);
 }
 
+/// (5) With v_m = 0 and no shield the garden step reduces to the lag-barrier step.
 static void test_regression_vs_lag() {
     std::printf("\n(5) v_m = 0, no shield: garden step == lag-barrier step\n");
     double worst = 0.0;
@@ -196,6 +220,7 @@ static void test_regression_vs_lag() {
 }
 
 // ---------------------------------------------------------------------------
+/// Synthetic 64-facet system: ice layer model, its state, and the multiscale evolution.
 struct Sys {
     size_t n = 64;
     std::unique_ptr<exo::IceLayerModel> model;
@@ -204,6 +229,13 @@ struct Sys {
     std::vector<double> areas, sub, sput;
 };
 
+/**
+ * @brief Build the 64-facet system with cached diurnal averages and the per-facet sputter split.
+ *
+ * Facets 0-15 are hot, the rest cold. Sublimation is redeposited with 0.1% lost,
+ * and the transported sputter share with it, 5% on the hot group and 95% on the cold.
+ * @param garden Gardening (1.2 um yr^-1) and the sputter shield on
+ */
 static Sys makeSys(bool garden) {
     Sys s;
     exo::IceLayerConfig cfg;
@@ -232,8 +264,8 @@ static Sys makeSys(bool garden) {
     const double share = 0.765;
     s.mte->setSputterPartition(share, 0.2208, 1.0 - share - 0.2208);
     auto& d = s.mte->getMutableDiurnalAverages();
-    // Per-face composition: 90% H2O ejection (1 - e_H2O = 0.85 of it transported),
-    // radiolytic part: 10% escapes, the rest atmospheric loss.
+    // Per-facet composition: 90% H2O ejection, of which 0.85 is transported and 0.15
+    // escapes. Of the radiolytic 10%, 10% escapes and the rest is atmospheric loss.
     d.sput_w.assign(s.n, 0.9); d.sput_tw.assign(s.n, 0.85); d.sput_ew.assign(s.n, 0.15); d.sput_er.assign(s.n, 0.1);
     d.sputter_face_transport_frac.assign(s.n, 0.9 * 0.85);
     d.sputter_face_escape_frac.assign(s.n, 0.9 * 0.15 + 0.1 * 0.1);
@@ -258,6 +290,7 @@ static Sys makeSys(bool garden) {
     return s;
 }
 
+/// (6) Global mass closure with gardening, entrainment and the sputter split.
 static void test_global_mass() {
     std::printf("\n(6) global mass closure: gardening + entrainment + sputter split (64 faces)\n");
     Sys s = makeSys(true);
@@ -294,6 +327,7 @@ static void test_global_mass() {
     check(std::abs(h - std::sqrt(1e-4 + gc::K(gc::U_CASE_B) * s.state->lag_time)) < 1e-15, "box depth follows h_g(t)", h, 0.0);
 }
 
+/// (7) At t = 0 the garden-mode availabilities equal those of the model without a lag.
 static void test_t0() {
     std::printf("\n(7) t = 0 invariance in garden mode\n");
     Sys g = makeSys(true);
@@ -316,6 +350,7 @@ static void test_t0() {
           "box starts at h_mm = 1 cm (ice mass differs from the 5 cm legacy layer; composition does not)");
 }
 
+/// Run every group of checks. Exit code 0 when all pass, 1 otherwise.
 int main() {
     test_box_depth_vs_python();
     test_spencer();

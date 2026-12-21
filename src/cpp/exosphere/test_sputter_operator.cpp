@@ -1,16 +1,25 @@
-// the fixed-temperature transport operator (built once, reused) against
-// the direct per-call kernel of BallisticTransport::computeTransportProduct.
-//
-//   (1) the kernel table's interpolation error is small;
-//   (2) raw deposition and calibration match the direct kernel face by face,
-//       at the sputter launch temperature (677 K, all pairs) and at 150 K with
-//       Jeans escape (a kernel cutoff below pi, taper active);
-//   (3) the finalized deposition matches a full direct call, and conserves mass;
-//   (4) the face-local delta update equals a full application (linearity);
-//   (5) the result does not depend on the thread count (bit-identical);
-//   (6) timing, direct vs operator.
-//
-// Usage: test_sputter_operator [ico_levels=5]
+/**
+ * @file test_sputter_operator.cpp
+ * @brief Unit tests for FixedKernelTransportOperator against the direct kernel of
+ *        BallisticTransport::computeTransportProduct.
+ *
+ * The operator is built once for a fixed launch temperature and reused. Two cases
+ * run on an icosphere of Europa's radius: the sputter launch temperature 677.3 K
+ * (U = 0.054 eV) without Jeans escape, where every pair is in range, and 150 K with
+ * Jeans escape, where the kernel is cut off below an angular distance of pi. The
+ * program exits with 0 when every check passes and with 1 otherwise.
+ *  (1) The kernel table interpolates with a maximum relative error below 1e-6.
+ *  (2) Raw deposition and calibration match the direct kernel facet by facet, within
+ *      max(1e-6, twice the direct kernel's own round-off spread).
+ *  (3) The finalized deposition matches a full direct call and conserves the raw total
+ *      to 1e-12. The raw total equals emission minus Jeans escape.
+ *  (4) A masked update with the changed sources equals a full application (linearity).
+ *  (5) The raw product and the calibration are identical with 1 thread and with
+ *      max(4, default) threads.
+ *  (6) Timing of the direct call and of the operator (printed, not checked).
+ *
+ * Usage: test_sputter_operator [ico_levels=5]
+ */
 
 #include "exosphere_physics.h"
 #include "../mesh/mesh_utils.h"
@@ -29,7 +38,8 @@
 
 namespace exo = ptm::exosphere;
 
-static int g_fail = 0, g_total = 0;
+static int g_fail = 0, g_total = 0;  // failed and total checks
+/// Count one check and print PASS or FAIL with its value and limit.
 static void check(bool ok, const std::string& name, double value = 0.0, double limit = 0.0) {
     ++g_total;
     if (!ok) ++g_fail;
@@ -37,7 +47,13 @@ static void check(bool ok, const std::string& name, double value = 0.0, double l
     std::fflush(stdout);
 }
 
-// Same construction as test_sputter_mass_accounting.cpp.
+/**
+ * @brief Icosphere with the given number of subdivision levels (20 x 4^levels facets).
+ *
+ * Same construction as in test_sputter_mass_accounting.cpp.
+ * @param levels Subdivision levels
+ * @param radius Sphere radius [m]
+ */
 static ptm::Mesh make_icosphere(int levels, double radius) {
     const double t = (1.0 + std::sqrt(5.0)) / 2.0;
     std::vector<std::array<double, 3>> v = {
@@ -77,10 +93,12 @@ static ptm::Mesh make_icosphere(int levels, double radius) {
     return m;
 }
 
+/// Facet centroids projected onto the sphere [m] and flat-triangle areas [m^2].
 struct Geo {
     std::vector<std::array<double, 3>> centers;
     std::vector<double> areas;
 };
+/// Facet geometry of a mesh, with centroids moved radially to radius R.
 static Geo geometry(const ptm::Mesh& m, double R) {
     Geo g;
     for (const auto& tri : m.faces) {
@@ -101,9 +119,9 @@ static Geo geometry(const ptm::Mesh& m, double R) {
     return g;
 }
 
-// max_j |a_j - b_j| / max_j |b_j| (a field-scale relative error) and the
-// face-by-face max |a_j / b_j - 1| over faces with |b_j| > 1e-6 max |b|.
+/// Field-scale error max_j |a_j - b_j| / max_j |b_j| and per-facet error max |a_j / b_j - 1|.
 struct Diff { double field = 0.0, face = 0.0; };
+/// Differences of a from the reference b. The per-facet error skips facets with |b_j| <= 1e-6 max |b|.
 static Diff diff(const std::vector<double>& a, const std::vector<double>& b) {
     double bmax = 0.0, dmax = 0.0, rmax = 0.0;
     for (double v : b) bmax = std::max(bmax, std::abs(v));
@@ -116,12 +134,21 @@ static Diff diff(const std::vector<double>& a, const std::vector<double>& b) {
     d.face = rmax;
     return d;
 }
+/// Plain sum of the elements.
 static double sum(const std::vector<double>& v) {
     double s = 0.0;
     for (double x : v) s += x;
     return s;
 }
 
+/**
+ * @brief Checks (1)-(6) at one uniform launch temperature.
+ * @param g      Facet geometry
+ * @param T      Launch temperature of every source [K]
+ * @param jeans  Apply Jeans escape in the kernel
+ * @param label  Case name for the output
+ * @param timing Print the timing line
+ */
 static void run_case(const Geo& g, double T, bool jeans, const char* label, bool timing) {
     const size_t n = g.centers.size();
     std::printf("\n=== %s: %zu faces, T = %.1f K, Jeans escape %s ===\n", label, n, T, jeans ? "on" : "off");
@@ -133,7 +160,7 @@ static void run_case(const Geo& g, double T, bool jeans, const char* label, bool
         const double x = g.centers[i][0] / exo::constants::EUROPA_RADIUS;
         e1[i] = g.areas[i] * (1.0 + 2.0 * std::max(0.0, x)) * (0.5 + U(rng));
     }
-    // A second field that differs on ~5% of the sources.
+    // A second field that differs from the first on about 5% of the sources.
     e2 = e1;
     std::vector<char> changed(n, 0);
     for (size_t i = 0; i < n; ++i) {
@@ -197,7 +224,8 @@ static void run_case(const Geo& g, double T, bool jeans, const char* label, bool
           dr.face, lim_r);
     check(dc.face < lim_c, "calibration vs the direct kernel: max per-face rel. diff (< max(1e-6, 2 x noise))",
           dc.face, lim_c);
-    // Every source scatters exactly (1 - escape) of its emission.
+    // Each source's kernel row is normalized, so the deposited total is the emission
+    // minus the Jeans escape.
     const double target_total = sum(e1) - tt.jeans_escaped;
     check(std::abs(tt.deposited / target_total - 1.0) < 1e-12,
           "operator raw total = emission - Jeans escape (per-source normalization)",
@@ -238,7 +266,8 @@ static void run_case(const Geo& g, double T, bool jeans, const char* label, bool
     check(diff(masked_e1, r_only).field == 0.0, "mask selects exactly the masked sources (bit-identical)",
           diff(masked_e1, r_only).field, 0.0);
 
-    // (5) thread-count invariance.
+    // (5) thread-count invariance: the operator applied with 1 and with max(4, default)
+    // threads, and a second operator built with 1 thread.
     const int nt = omp_get_max_threads();
     omp_set_num_threads(1);
     std::vector<double> r1;
@@ -260,11 +289,12 @@ static void run_case(const Geo& g, double T, bool jeans, const char* label, bool
     }
 }
 
+/// Run both cases on an icosphere (default 5 levels). Exit code 0 when all checks pass.
 int main(int argc, char** argv) {
     const int levels = (argc > 1) ? std::atoi(argv[1]) : 5;
     const double R = exo::constants::EUROPA_RADIUS;
     const Geo g = geometry(make_icosphere(levels, R), R);
-    // The sputter launch temperature (U = 0.054 eV) and a sublimation-like one.
+    // The sputter launch temperature (U = 0.054 eV) and a sublimation-like 150 K.
     run_case(g, 677.3, false, "sputter launch temperature", true);
     run_case(g, 150.0, true, "150 K with Jeans escape (cutoff < pi)", true);
     std::printf("\n%d / %d checks passed\n", g_total - g_fail, g_total);

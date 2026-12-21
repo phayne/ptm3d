@@ -1,24 +1,31 @@
-// Unit tests for the --albedo-coupling temperature refresh (albedo_refresh.h) and
-// the thermal-run albedo reference in PTMExosphereIntegration.
-// Self-contained; exit code 0 = all checks pass.
-//
-//  (a) slow drift below the threshold per pass fires a refresh once the
-//      CUMULATIVE change since the last refresh passes the threshold;
-//  (b) no drift is lost across refreshes: the final temperature equals the
-//      rescale from the true thermal albedo to the final albedo;
-//  (c) the t = 0 thermal-vs-composition mismatch warning fires (and does not
-//      fire when the two agree), and coupling refuses without a thermal albedo;
-//  (d) hapke-intimate honors a pinned non-ice endmember (--nonice-albedo) on a
-//      uniform map;
-//  (e) optional, given <mesh.ply> <Europa_Albedo_res6.bin> (FITS beside the .bin):
-//      map-fill faces are seeded from the map value the thermal run used, so on
-//      every in-range fill face the t = 0 composition albedo, the temperature
-//      reference and the thermal albedo agree; --fill-ice-fraction=uniform
-//      (the old seed) is shown to disagree there.
-//
-// The legacy rule (compare to the previous pass, skip faces below the threshold)
-// is emulated verbatim from ptm_exosphere_integration.cpp at 323cf11 (:1663 and
-// :1686) to show each check discriminates.
+/**
+ * @file test_albedo_refresh.cpp
+ * @brief Unit tests for the --albedo-coupling temperature refresh (AlbedoRefreshTracker)
+ *        and the thermal-run albedo reference in PTMExosphereIntegration.
+ *
+ * Temperatures follow an albedo change by the radiative-equilibrium factor
+ * T_new = T_ref ((1 - A_new)/(1 - A_ref))^(1/4), with A_ref the albedo the current
+ * temperatures correspond to. Self-contained. The program exits with 0 when every
+ * check passes and with 1 otherwise.
+ *  (a) Drift below the threshold per pass fires a refresh once the change since the
+ *      last refresh exceeds the threshold.
+ *  (b) No drift is lost across refreshes: the final temperature equals the rescale
+ *      from the thermal-run albedo to the final albedo, to 1e-6.
+ *  (c) The t = 0 warning for a mismatch between the thermal-run and the composition
+ *      albedo appears above a difference of 1e-3 and not below it. Coupling is not
+ *      enabled without a thermal-run albedo, or with an invalid one on a facet that
+ *      uses it.
+ *  (d) hapke-intimate uses a fixed non-ice endmember (--nonice-albedo) on a uniform map.
+ *  (e) Optional, given <mesh.ply> <albedo .bin> (with the FITS file beside the .bin):
+ *      map-fill facets are seeded from the map value the thermal run used, so on every
+ *      in-range fill facet the t = 0 composition albedo, the temperature reference
+ *      and the thermal-run albedo agree. The uniform seed (--fill-ice-fraction=uniform)
+ *      disagrees there (control).
+ *
+ * LegacyRefresh emulates the per-pass rule as a control: compare with the previous
+ * pass and rescale only facets whose change reaches the threshold. Each check that
+ * the tracker passes, that rule fails.
+ */
 
 #include "albedo_refresh.h"
 #include "composition_albedo.h"
@@ -43,7 +50,8 @@
 
 namespace exo = ptm::exosphere;
 
-static int g_fail = 0, g_total = 0;
+static int g_fail = 0, g_total = 0;  // failed and total checks
+/// Count one check and print PASS or FAIL with its value and limit.
 static void check(bool ok, const std::string& name, double value = 0.0, double limit = 0.0) {
     ++g_total;
     if (!ok) ++g_fail;
@@ -54,40 +62,43 @@ static void check(bool ok, const std::string& name, double value = 0.0, double l
 // ---------------------------------------------------------------------------
 // Synthetic drift: 4 faces, 3 timesteps.
 // ---------------------------------------------------------------------------
-static const std::vector<double> kThermal = {0.50, 0.60, 0.40, 0.55};
-static const std::vector<double> kT0 = {100.0, 110.0, 120.0};
+static const std::vector<double> kThermal = {0.50, 0.60, 0.40, 0.55};  // thermal-run albedo per facet
+static const std::vector<double> kT0 = {100.0, 110.0, 120.0};          // thermal-run temperatures [K]
 
-// Per-pass drift: face 0 darkens 0.004/pass (below the 0.01 threshold per pass),
-// face 1 darkens 0.001/pass (never triggers alone), face 2 is fixed, face 3
-// oscillates +/-0.003.
+/// Albedo at pass p. Facet 0 darkens by |d0| per pass (default 0.004, below the 0.01
+/// threshold), facet 1 by 0.001 per pass, facet 2 is fixed, and facet 3 alternates
+/// between A and A + 0.003.
 static std::vector<double> albedoAtPass(int p, double d0 = -0.004) {
     return {kThermal[0] + d0 * p, kThermal[1] - 0.001 * p, kThermal[2],
             kThermal[3] + ((p % 2) ? 0.003 : 0.0)};
 }
+/// Thermal-run temperatures kT0 on every facet.
 static std::vector<std::vector<double>> freshTemperatures() {
     return std::vector<std::vector<double>>(kThermal.size(), kT0);
 }
 
-// Legacy (323cf11) per-pass rule, verbatim in effect: previous = last pass,
-// trigger on the per-pass max change, rescale only faces above threshold.
+/// Per-pass refresh rule (control): the reference is the previous pass, the trigger
+/// is the largest change in one pass, and only facets that changed by at least the
+/// threshold are rescaled.
 struct LegacyRefresh {
     std::vector<double> previous, current;
     int fired = 0;
     void seed(const std::vector<double>& a) { previous = a; current = a; }
     void pass(const std::vector<double>& a, std::vector<std::vector<double>>& T, double thr) {
-        previous = current;                                   // :1663
+        previous = current;
         current = a;
         const double m = exo::CompositionAlbedoMapper::maxAlbedoChange(previous, current);
         if (!(m > thr)) return;
         ++fired;
         for (size_t f = 0; f < current.size(); ++f) {
-            if (std::abs(current[f] - previous[f]) < thr) continue;   // :1686
+            if (std::abs(current[f] - previous[f]) < thr) continue;
             const double s = std::pow((1.0 - current[f]) / (1.0 - previous[f]), 0.25);
             for (double& t : T[f]) t *= s;
         }
     }
 };
 
+/// Largest relative error of T against kT0 rescaled from the thermal-run albedo to A_target.
 static double maxRelErrVsThermalRescale(const std::vector<std::vector<double>>& T,
                                         const std::vector<double>& A_target) {
     double e = 0.0;
@@ -100,10 +111,11 @@ static double maxRelErrVsThermalRescale(const std::vector<std::vector<double>>& 
     return e;
 }
 
+/// (a), (b): AlbedoRefreshTracker on the synthetic drift, with the per-pass rule as control.
 static void test_tracker() {
     const double thr = 0.01;
 
-    // (a) first refresh fires at pass 3 (cumulative 0.012 > 0.01; 0.004 and 0.008 do not).
+    // (a) The first refresh fires at pass 3 (cumulative 0.012 > 0.01, after 0.004 and 0.008).
     {
         exo::AlbedoRefreshTracker tr;
         tr.seed(kThermal);
@@ -134,8 +146,9 @@ static void test_tracker() {
               eL, 1e-3);
     }
 
-    // (b) sub-threshold faces ride along: face 0 fires every pass (0.012/pass) while
-    // face 1 drifts 0.001/pass. The legacy rule dropped face 1's drift for good.
+    // (b) Facets below the threshold are rescaled with the others: facet 0 fires every
+    // pass (0.012 per pass) while facet 1 drifts 0.001 per pass. The per-pass rule
+    // never applies facet 1's drift.
     {
         exo::AlbedoRefreshTracker tr;
         tr.seed(kThermal);
@@ -163,13 +176,14 @@ static void test_tracker() {
         check(e < 1e-6, "(b) after a non-firing pass, T == thermal rescale to the last-refresh albedo", e, 1e-6);
         const double pending = tr.maxDeviation(albedoAtPass(31));
         check(pending <= thr, "(b) pending drift is kept (bounded by the threshold), not discarded", pending, thr);
-        // One more refresh brings it home exactly.
+        // A forced refresh (threshold 0) then reaches the thermal rescale to A_final.
         const auto r = tr.update(albedoAtPass(31), T, 0.0);
         const double e2 = maxRelErrVsThermalRescale(T, albedoAtPass(31));
         check(r.fired && e2 < 1e-6, "(b) forcing a refresh then reaches the thermal rescale to A_final", e2, 1e-6);
     }
 
-    // Singular baseline is reported, not silently rescaled.
+    // A facet with A_ref = 1 cannot be rescaled. It is skipped and counted, and its
+    // baseline is kept.
     {
         exo::AlbedoRefreshTracker tr;
         tr.seed({1.0, 0.5});
@@ -182,8 +196,13 @@ static void test_tracker() {
 }
 
 // ---------------------------------------------------------------------------
-// Class-level checks on a km-unit ico4 (5120 faces).
+// Checks of PTMExosphereIntegration on an ico4 mesh in km (5120 facets).
 // ---------------------------------------------------------------------------
+/**
+ * @brief Icosphere with the given number of subdivision levels (20 x 4^levels facets).
+ * @param levels Subdivision levels
+ * @param radius Sphere radius, in the caller's length unit
+ */
 static ptm::Mesh make_icosphere(int levels, double radius) {
     const double t = (1.0 + std::sqrt(5.0)) / 2.0;
     std::vector<std::array<double, 3>> v = {
@@ -223,7 +242,7 @@ static ptm::Mesh make_icosphere(int levels, double radius) {
     return m;
 }
 
-// Run fn with std::cout captured; returns the captured text.
+/// Run fn with std::cout captured, and return the captured text.
 template <class F>
 static std::string captureCout(F&& fn) {
     std::ostringstream buf;
@@ -233,6 +252,7 @@ static std::string captureCout(F&& fn) {
     return buf.str();
 }
 
+/// Write a per-facet map: uint64 count, then float64 values.
 static void writeBin(const std::string& path, const std::vector<double>& a) {
     std::ofstream o(path, std::ios::binary);
     const uint64_t n = a.size();
@@ -240,6 +260,7 @@ static void writeBin(const std::string& path, const std::vector<double>& a) {
     o.write(reinterpret_cast<const char*>(a.data()), static_cast<std::streamsize>(a.size() * sizeof(double)));
 }
 
+/// (c), (d): thermal-run albedo reference, mismatch warning, and the hapke-intimate endmember.
 static void test_integration(const std::filesystem::path& root) {
     const ptm::Mesh mesh = make_icosphere(4, 1560.8);
     const size_t n = mesh.faces.size();
@@ -252,7 +273,7 @@ static void test_integration(const std::filesystem::path& root) {
         return integ;
     };
 
-    // (c) refuse without a thermal albedo.
+    // (c) No coupling without a thermal-run albedo. Invalid albedos and short maps are rejected.
     {
         auto integ = make("refuse");
         bool ok = true;
@@ -267,7 +288,8 @@ static void test_integration(const std::filesystem::path& root) {
               "(c) thermal albedo map with the wrong face count is refused");
     }
 
-    // (c) mismatch warning: thermal 0.5 vs linear-law composition 0.65*0.95 + 0.10*0.05 = 0.6225.
+    // (c) Mismatch warning: thermal 0.5 against the linear-law composition albedo
+    // A = A_ice (1 - c) + A_nonice c = 0.65 x 0.95 + 0.10 x 0.05 = 0.6225 at c = 0.05.
     {
         auto integ = make("mismatch");
         check(integ->setThermalAlbedoUniform(0.5, "uniform 0.5 (test)"), "(c) set thermal albedo 0.5");
@@ -306,7 +328,8 @@ static void test_integration(const std::filesystem::path& root) {
               "(c) warning tolerance is 1e-3 (0.9e-3 silent, 1.1e-3 warns)");
     }
 
-    // Thermal map with an invalid value: refused where it is the temperature reference...
+    // A thermal map with an invalid value stops the coupling where that value is the
+    // temperature reference.
     {
         auto integ = make("badmap_linear");
         std::vector<double> m(n, 0.5);
@@ -319,7 +342,8 @@ static void test_integration(const std::filesystem::path& root) {
         });
         check(!ok, "(c) thermal map value -1 on a referenced face: coupling refused");
     }
-    // ...but accepted on a hapke-intimate fill face, which is anchored and never uses it.
+    // It is accepted on a hapke-intimate fill facet, which is anchored at its composition
+    // albedo and does not use the thermal value.
     {
         auto integ = make("badmap_hapke");
         std::vector<double> m(n, 0.6225);
@@ -371,7 +395,8 @@ static void test_integration(const std::filesystem::path& root) {
         check(out2.find("WARNING") == std::string::npos && out2.find("Anchored") == std::string::npos,
               "(d) no mismatch and no anchored faces (every face inverted)");
 
-        // Without the pin the endmember is the map's P10 = 0.6225 itself.
+        // Without --nonice-albedo the non-ice endmember is the map's 10th percentile,
+        // which on a uniform map is the map value 0.6225 itself.
         auto integ2 = make("hapke_p10");
         exo::HapkeIceFractionConfig cfg2 = cfg;
         cfg2.nonice_albedo = -1.0;
@@ -385,7 +410,11 @@ static void test_integration(const std::filesystem::path& root) {
     }
 }
 
-// (e) Real map: fill faces follow the albedo the thermal run used.
+/**
+ * @brief (e) On a real map, fill facets follow the albedo the thermal run used.
+ * @param mesh_path Mesh of the thermal run
+ * @param map_path  Per-facet Bond albedo map (.bin) of the thermal run
+ */
 static void test_real_map_fill(const std::filesystem::path& root, const std::string& mesh_path,
                                const std::string& map_path) {
     ptm::MeshUtils mu;
@@ -438,7 +467,7 @@ static void test_real_map_fill(const std::filesystem::path& root, const std::str
     check(fix.ok && old.ok, "(e) hapke-intimate init + coupling on the real map (both fill modes)");
     if (!fix.ok || !old.ok) return;
 
-    // The endmember range of the forward model on this map.
+    // Albedo range of the inverted (class 0) facets, the range the forward model covers.
     double a_lo = 1.0, a_hi = 0.0;
     for (size_t i = 0; i < n; ++i) {
         if (fix.cls[i] == 0.0) { a_lo = std::min(a_lo, map[i]); a_hi = std::max(a_hi, map[i]); }
@@ -467,6 +496,7 @@ static void test_real_map_fill(const std::filesystem::path& root, const std::str
           "(e) banners: map-value seeding reported; uniform seeding WARNS with the count");
 }
 
+/// Run (a)-(d), and (e) when a mesh and a map are given. Exit code 0 when all checks pass.
 int main(int argc, char** argv) {
     std::printf("=== test_albedo_refresh ===\n");
     test_tracker();

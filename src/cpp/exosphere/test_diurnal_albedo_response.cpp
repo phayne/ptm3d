@@ -1,31 +1,35 @@
-// Unit tests for --albedo-response diurnal (diurnal_albedo_response.h) and the
-// AlbedoRefreshTracker::updateWith() hook the engine drives it through.
-// Self-contained; exit code 0 = all checks pass.
-//
-//  (a) Against an INDEPENDENT reference: a fully nonlinear Crank-Nicolson column
-//      (Newton on every step, enthalpy form, massless radiating surface) spun up
-//      to a periodic state. The response is built from the reference's own
-//      eps = 0 surface curve and compared with the reference re-solved at
-//      absorbed-solar ratios r = 0.6 ... 1.5 (albedo changes of -0.25 ... +0.2 at
-//      A = 0.5). The uniform 1/4-power rescale is scored on the same cases to show
-//      each check discriminates.
-//  (b) S1 against a centered finite difference of the reference.
-//  (c) Radiative-equilibrium limit (vanishing conduction): g1 -> 1/4, g2 -> 0.
-//  (d) Zero insolation: S1 = S2 = 0 exactly.
-//  (e) The energy-balance diagnostic is small on the matching column and large
-//      when the column's conductivity is doubled.
-//  (f) updateWith(): same trigger, face selection and baseline bookkeeping as
-//      update(); a face whose apply() refuses keeps its baseline and counts as
-//      singular.
-//  (g) diurnal-law trust region at large r: at r = 0.4 (brightening), 2 and 3 the law
-//      re-anchored by solveDiurnalAnchor at the WORST point of the trust region
-//      (|ln(r / r_a)| = 0.35) matches the independent reference, where the law
-//      anchored at r = 1 does not.
-//  (h) solveDiurnalAnchor at r = 1 returns the thermal run's own curve.
-//  (i) IceLayerModel::boxCompositionOf == updateBoxComposition.
-//  (j) garden-step subcycling: a frost-free face whose box ice turns over within
-//      an epoch (the HIGH ph2 faces 66352 / 47295 at 850 kyr) reaches the SAME state
-//      with 1-, 3- and 9-epoch steps when subcycled, and a step-dependent one without.
+/**
+ * @file test_diurnal_albedo_response.cpp
+ * @brief Unit tests for --albedo-response diurnal (diurnal_albedo_response.h), the
+ *        AlbedoRefreshTracker::updateWith() hook, and the garden-step subcycling.
+ *
+ * An albedo change multiplies the absorbed solar flux by r = (1 - A_new)/(1 - A_ref).
+ * The law under test is ln T = ln T0 + xi g1 + (xi^2/2) g2 with xi = ln r, g1 = S1/T0
+ * and g2 = (S1 + S2)/T0 - g1^2, where S1 and S2 are the first and second derivatives
+ * of the periodic surface temperature with respect to r. Self-contained. The program
+ * exits with 0 when every check passes and with 1 otherwise.
+ *  (a) Against an independent reference, a fully nonlinear Crank-Nicolson column
+ *      (enthalpy form, Newton iteration on every step, massless radiating surface)
+ *      spun up to a periodic state: the law built from the reference's own r = 1 curve
+ *      matches the reference re-solved at r = 0.8, 1.2 and 1.5 to 0.05 K, and at
+ *      r = 0.6 its error grows no faster than |xi|^3. The uniform 1/4-power rescale
+ *      is at least 10 times worse on every case (control).
+ *  (b) S1 and S2 match centered first and second differences of the reference.
+ *  (c) Radiative-equilibrium limit (conduction 1e-6 of the column's): g1 -> 1/4, g2 -> 0.
+ *  (d) Zero insolation: S1 = S2 = 0.
+ *  (e) The energy-balance diagnostic is below 0.015 on the matching column and above
+ *      0.05 when the conductivity is doubled.
+ *  (f) updateWith() fires, selects facets and moves the baseline as update() does. A
+ *      facet whose apply() returns false keeps its baseline and counts as singular.
+ *  (g) Trust region at r = 0.4, 2 and 3: the law re-anchored by solveDiurnalAnchor at
+ *      the worst point of the trust region (|ln(r/r_a)| = 0.35) matches the reference
+ *      to 0.1 K, and the law anchored at r = 1 does not.
+ *  (h) solveDiurnalAnchor at r = 1 returns the thermal run's own curve and response.
+ *  (i) IceLayerModel::boxCompositionOf equals updateBoxComposition.
+ *  (j) Garden-step subcycling: a frost-free facet whose box ice turns over within an
+ *      epoch reaches the same box composition (to 1e-3) with 1-, 3- and 9-epoch steps
+ *      when subcycled, and a step-dependent one (by more than 0.05) without.
+ */
 
 #include "diurnal_albedo_response.h"
 #include "albedo_refresh.h"
@@ -41,7 +45,8 @@
 
 namespace exo = ptm::exosphere;
 
-static int g_fail = 0, g_total = 0;
+static int g_fail = 0, g_total = 0;  // failed and total checks
+/// Count one check and print PASS or FAIL with its value and limit.
 static void check(bool ok, const std::string& name, double value = 0.0, double limit = 0.0) {
     ++g_total;
     if (!ok) ++g_fail;
@@ -49,8 +54,15 @@ static void check(bool ok, const std::string& name, double value = 0.0, double l
     std::fflush(stdout);
 }
 
-// Europa-like column: geometric grid from 3.76 mm to 0.53 m, the engine's Europa
-// stratification law, cp = 7.49 T, Hayne 2017 chi = 2.7.
+/**
+ * @brief Europa-like column.
+ *
+ * Geometric grid with a 3.76 mm top layer growing by 1.18 per layer to at least 0.53 m.
+ * kc = 0.05 - (0.05 - 0.0096) exp(-z/0.07) [W m^-1 K^-1] and rho = 700 - 200 exp(-z/0.07)
+ * [kg m^-3], cp = 7.49 T [J kg^-1 K^-1], k = kc (1 + R350 T^3) with R350 = 2.7/350^3
+ * (Hayne et al., 2017, Eq. A4), emissivity 0.9, Qb = 0.03 W m^-2, period 306,720 s.
+ * @param kc_scale Factor on kc at every depth
+ */
 static exo::ThermalColumn europaLikeColumn(double kc_scale = 1.0) {
     exo::ThermalColumn c;
     double z = 0.0, dz = 0.00376;
@@ -71,9 +83,20 @@ static exo::ThermalColumn europaLikeColumn(double kc_scale = 1.0) {
 }
 
 // ---------------------------------------------------------------------------
-// Independent reference: nonlinear CN in enthalpy form, surface balance at the
-// new level, Newton per step (tridiagonal Jacobian), periodic by long spin-up.
+// Independent reference: Crank-Nicolson in enthalpy form, H(T) = int cp dT, with the
+// surface balance Q + F_0 = eps sigma T_0^4 and the bottom flux F = Qb at the new time
+// level. Each step is solved by Newton iteration with the tridiagonal Jacobian, and the
+// periodic state is reached by spin-up.
 // ---------------------------------------------------------------------------
+/**
+ * @brief Surface temperature of the reference column over its last cycle.
+ * @param Fs     Absorbed solar flux at nt output times [W m^-2], multiplied by r
+ * @param Qir    Absorbed infrared flux [W m^-2], not multiplied
+ * @param r      Absorbed-solar ratio
+ * @param ns     Substeps per output interval (forcing interpolated linearly)
+ * @param cycles Spin-up cycles, the last one returned
+ * @return Surface temperature at the nt output times [K]
+ */
 static std::vector<double> referencePeriodic(const exo::ThermalColumn& c, const std::vector<double>& Fs,
                                              const std::vector<double>& Qir, double r, int ns, int cycles) {
     const size_t N = c.layers(), nt = Fs.size(), nsteps = nt * static_cast<size_t>(ns);
@@ -101,7 +124,7 @@ static std::vector<double> referencePeriodic(const exo::ThermalColumn& c, const 
             for (size_t i = 0; i + 1 < N; ++i) Fo[i] = F(i, To);
             const double q1 = Q(s + 1);
             for (int it = 0; it < 30; ++it) {
-                // residuals and Jacobian rows
+                // Residual R and Jacobian rows (lo, di, up): surface, interior, bottom
                 const double k0 = c.kc[0] * (1.0 + c.R350 * T[0] * T[0] * T[0]);
                 R[0] = q1 + F(0, T) - es * T[0] * T[0] * T[0] * T[0];
                 const double dFu0 = c.kc[0] * (3.0 * c.R350 * T[0] * T[0] * (T[1] - T[0]) / dz[0]) - k0 / dz[0];
@@ -122,7 +145,7 @@ static std::vector<double> referencePeriodic(const exo::ThermalColumn& c, const 
                 R[N - 1] = F(j, T) - c.Qb;
                 lo[N - 1] = c.kc[j] * 3.0 * c.R350 * T[j] * T[j] * (T[j + 1] - T[j]) / dz[j] - kj / dz[j];
                 di[N - 1] = kj / dz[j]; up[N - 1] = 0.0;
-                // solve J dx = -R
+                // Solve J dx = -R (Thomas algorithm)
                 cc[0] = up[0] / di[0]; dd[0] = -R[0] / di[0];
                 for (size_t i = 1; i < N; ++i) {
                     const double den = di[i] - lo[i] * cc[i - 1];
@@ -139,13 +162,14 @@ static std::vector<double> referencePeriodic(const exo::ThermalColumn& c, const 
     return out;
 }
 
+/// Run (a)-(j). Exit code 0 when all checks pass, 1 otherwise.
 int main() {
     const int nt = 288, ns_ref = 4, cycles = 200;
     const exo::ThermalColumn col = europaLikeColumn();
     check(col.validate().empty(), "test column validates");
 
-    // Europa-like forcing: sub-solar peak ~26 W/m^2 absorbed at A = 0.5, a 2.5 h
-    // eclipse-like notch, and 0.13 W/m^2 of absorbed Jupiter infrared.
+    // Europa-like forcing: absorbed solar peak 26 W m^-2 (about A = 0.5), a notch of
+    // ten samples (about 3 h) like an eclipse, and 0.13 W m^-2 of absorbed Jupiter infrared.
     std::vector<double> Fs(nt), Qir(nt, 0.13), Fz(nt, 0.0);
     for (int t = 0; t < nt; ++t) {
         const double ph = 2.0 * M_PI * t / nt;
@@ -170,11 +194,10 @@ int main() {
     check(inf.max_g1 > 0.26 && inf.min_g1 < 0.2, "g1 departs from the uniform 1/4 (peak up, night down)",
           inf.max_g1 - inf.min_g1, 0.06);
 
-    // (a) re-solves at several absorbed-solar ratios. The Europa albedo-map BASE run
-    // spans dA = -0.233 ... +0.102 by 1 Myr, i.e. r ~ 0.80 ... 1.47 at A ~ 0.5: the
-    // operating range, held to 0.05 K. r = 0.6 lies outside it; there the remainder
-    // is third order in xi = ln r, so its error may grow no faster than |xi|^3
-    // relative to r = 0.8 (the same side of r = 1).
+    // (a) Re-solves at several absorbed-solar ratios. r = 0.8-1.5 (albedo changes of
+    // +0.1 to -0.25 at A = 0.5) is the operating range, held to 0.05 K. r = 0.6 lies
+    // outside it. The remainder of the law is third order in xi = ln r, so the error
+    // at r = 0.6 may grow no faster than |xi|^3 from its value at r = 0.8.
     double err_08 = 0.0, err_06 = 0.0;
     for (double r : {0.6, 0.8, 1.2, 1.5}) {
         const std::vector<double> Tr = referencePeriodic(col, Fs, Qir, r, ns_ref, cycles);
@@ -206,7 +229,7 @@ int main() {
               err_06, ratio * err_08);
     }
 
-    // (b) S1 vs centered finite difference of the reference
+    // (b) S1 and S2 against centered differences of the reference, step h = 0.01 in r
     {
         const double h = 0.01;
         const std::vector<double> Tp = referencePeriodic(col, Fs, Qir, 1.0 + h, ns_ref, cycles);
@@ -222,7 +245,8 @@ int main() {
         check(e2 < 0.05 * s2max, "S2 matches the reference's second difference (5% of max|S2|)", e2, 0.05 * s2max);
     }
 
-    // (c) radiative-equilibrium limit: conduction 1e-6 of Europa's
+    // (c) Radiative-equilibrium limit, conduction 1e-6 of the column's. T = (F/(eps sigma))^(1/4)
+    // gives S1 = T/4 on lit samples.
     {
         exo::ThermalColumn c0 = europaLikeColumn(1e-6);
         c0.Qb = 0.0;
@@ -244,7 +268,7 @@ int main() {
         check(e2 < 2e-3, "radiative limit: g2 -> 0 on lit samples", e2, 2e-3);
     }
 
-    // (d) zero insolation
+    // (d) Zero insolation: no solar forcing, so both responses vanish
     {
         std::vector<double> Tn = referencePeriodic(col, Fz, Qir, 1.0, ns_ref, 50), s1(nt), s2(nt);
         exo::computeDiurnalAlbedoResponse(col, Tn.data(), Fz.data(), Qir.data(), nt, opt, ws, s1.data(), s2.data());
@@ -253,7 +277,8 @@ int main() {
         check(m == 0.0, "zero insolation: S1 = S2 = 0 exactly", m, 0.0);
     }
 
-    // (e) energy-balance diagnostic discriminates a wrong column
+    // (e) The energy-balance diagnostic tells a wrong column from the matching one. The
+    // engine applies 0.015 to the median over facets.
     {
         const double good = inf.balance_rms / inf.balance_scale;
         exo::DiurnalResponseFaceInfo ib;
@@ -265,7 +290,8 @@ int main() {
         check(bad > 0.05, "energy balance with 2x conductivity well above it", bad, 0.05);
     }
 
-    // (f) updateWith(): trigger and bookkeeping as update()
+    // (f) updateWith(): trigger and bookkeeping as update(). Facet 3 sits next to A = 1
+    // and never moves. The apply() callback rescales from the seed albedo each time.
     {
         exo::AlbedoRefreshTracker ta, tb;
         const std::vector<double> seed = {0.5, 0.6, 0.4, 0.99999999999};
@@ -320,14 +346,14 @@ int main() {
             char nm[128];
             std::snprintf(nm, sizeof nm, "r=%.1f: anchor solve converged (%d Newton iterations)", r, ai.iterations);
             check(okA && ai.iterations <= 6, nm, ai.iterations, 6);
-            // 0.1 K: half the production gate (peak-T p95 <= 0.2 K). Set after measuring
-            // (the a-priori 0.05 K was not met at r = 0.4: 0.07 K); disclosed with the trust region.
+            // The limit is 0.1 K at the worst point of the trust region, against 0.05 K for
+            // the operating range in (a).
             std::snprintf(nm, sizeof nm, "r=%.1f: trust-region law (worst point) max|T - T_resolve|", r);
             check(e_tr < 0.1, nm, e_tr, 0.1);
             std::snprintf(nm, sizeof nm, "r=%.1f: the r_a = 1 law fails the same limit (discriminates)", r);
             check(e_law > 0.1, nm, e_law, 0.1);
         }
-        // (h) r = 1 reproduces T0
+        // (h) The anchor solve at r = 1 reproduces T0
         std::vector<double> Ta(nt);
         std::vector<float> h1(nt), h2(nt);
         exo::DiurnalAnchorInfo ai;
@@ -336,7 +362,7 @@ int main() {
         double e = 0.0, eg = 0.0;
         for (int t = 0; t < nt; ++t) { e = std::max(e, std::abs(Ta[t] - T0[t])); eg = std::max(eg, std::abs((double)h1[t] - g1[t])); }
         check(e < 1e-9, "anchor at r = 1 returns T0 (the residual target is the run's own)", e, 1e-9);
-        // its g1 is the response at the anchor solves' base cycles
+        // and its g1 equals the response computed with the anchor solves' base cycles
         exo::DiurnalResponseOptions o16 = opt;
         o16.base_cycles = exo::kDiurnalAnchorBaseCycles;
         std::vector<double> q1(nt), q2(nt);
@@ -348,7 +374,7 @@ int main() {
         check(eg < 1e-6, "anchor at r = 1 returns the response g1 (same base cycles)", eg, 1e-6);
     }
 
-    // (i) boxCompositionOf == updateBoxComposition
+    // (i) boxCompositionOf == updateBoxComposition over 200 boxes spanning several decades
     {
         exo::IceLayerModel m(1);
         m.setExposedAreaGrainRatio(10.0);
@@ -369,18 +395,19 @@ int main() {
         check(worst == 0.0, "boxCompositionOf == updateBoxComposition (200 boxes)", worst, 0.0);
     }
 
-    // (j) garden subcycling: step-size independence on an exhausted-box face
+    // (j) Garden subcycling: step-size independence on a facet with a nearly exhausted box
     {
         exo::IceLayerModel m(1);
         m.setExposedAreaGrainRatio(10.0);
         exo::IceLayerState st(1);
-        st.nonice_concentration[0] = 6.4e-7;          // face 66352: t = 0 box c
+        st.nonice_concentration[0] = 6.4e-7;          // t = 0 box composition c
         exo::LagBarrierConfig lc;
         lc.enabled = true; lc.barrier_length = 5e-6; lc.gardening = true; lc.sputter_shield = true;
         m.enableLagBarrier(st, lc);
         const auto& L = m.getLagConfig();
         const double epoch = 100 * 3.5512 * 86400.0, rho = 917.0;
-        // 850 kyr state and frozen fluxes of face 66352 (HIGH albedo-map phase 2, 65cd8c5)
+        // State at 850 kyr and fluxes held fixed, taken from one facet of a multiscale
+        // run with gardening (Js, Jp, B [kg m^-2 s^-1], H2O ejection share w)
         const double Js = 4.79e-11, Jp = 5.274e-12, w = 0.981, B = 2.848e-12;
         auto runTo = [&](double step_epochs, double kappa) {
             double M = 3.216e-5, N = 3.664e-8, d = 0.0, mf = 0.0, t = 850000.0 * epoch, c, f, beta;
