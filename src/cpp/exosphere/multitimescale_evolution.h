@@ -713,8 +713,14 @@ inline int gardenSubcycleSubsteps(double kappa, int cap, double M, double mf, do
  * gross sputter, w apw + (1 - w) apr with w the H2O share of the gross potential.
  * Without a deposition value (have_B false) the recycling regime cannot be identified
  * and the substrate rule is used (veneer: 1, no box ice: 0, else f/(1 + d/l) for
- * shielded parts and f for the others). Arguments are as in solveGardenFaceStep(),
- * with Jp the gross sputter potential and M the box ice.
+ * shielded parts and f for the others).
+ *
+ * @param Js, B, ell, gv, shield As in solveGardenFaceStep()
+ * @param Jp      Pure-ice gross sputter potential [kg m^-2 s^-1]
+ * @param w       H2O-ejection share of the gross sputter potential
+ * @param have_B  True once a deposition value is known
+ * @param d, mf, M, f Current lag [m], veneer [kg m^-2], box ice [kg m^-2] and exposed ice fraction
+ * @param as, apw, apr, ap Output availabilities: sublimation, H2O ejection, radiolytic, gross sputter
  */
 inline void gardenInstantAvailability(double Js, double Jp, double w, double B, bool have_B, double d,
                                       double mf, double M, double f, double ell, double gv, bool shield,
@@ -746,6 +752,13 @@ inline void gardenInstantAvailability(double Js, double Jp, double w, double B, 
  * recycling regime cannot be identified and the substrate rule is used (veneer: 1, 1,
  * no substrate ice: 0, 0, else f/(1 + d/l), f), which equals
  * IceLayerModel::getSublimationAvailability() and getSputterAvailability().
+ *
+ * @param Js, Jp  Pure-ice sublimation and gross sputter potentials [kg m^-2 s^-1]
+ * @param B       Deposition [kg m^-2 s^-1]
+ * @param have_B  True once a deposition value is known
+ * @param d, mf, M, f Current lag [m], veneer [kg m^-2], substrate ice [kg m^-2] and exposed ice fraction
+ * @param ell     Barrier length l [m]
+ * @param as, ap  Output sublimation and sputter availabilities
  */
 inline void lagInstantAvailability(double Js, double Jp, double B, bool have_B, double d, double mf,
                                    double M, double f, double ell, double& as, double& ap) {
@@ -1653,6 +1666,10 @@ public:
      * @brief Set the diurnal means from the cached potentials and the current availabilities.
      *
      * Replaces a full diurnal computation between transport refreshes.
+     *
+     * @param ice_model  Ice layer model
+     * @param ice_state  Ice layer state
+     * @param face_areas Facet areas [m^2]
      */
     void applyScaledFluxes(const IceLayerModel& ice_model,
                            const IceLayerState& ice_state,
@@ -1684,6 +1701,8 @@ public:
      * transport source, the cache totals and the audits see the H2O and radiolytic
      * parts in their current proportion.
      *
+     * @param ice_model Ice layer model
+     * @param st        Ice layer state
      * @param Js, Jp Pure-ice sublimation and gross sputter potentials per facet [kg m^-2 s^-1]
      */
     void setGardenSputterFractions(const IceLayerModel& ice_model, const IceLayerState& st,
@@ -1756,13 +1775,18 @@ public:
     }
 
     /**
-     * @brief Lag barrier: distance moved by the emission pattern since the transport was cached, 0-1.
+     * @brief Lag barrier: distance moved by the emission pattern since the transport was cached.
      *
      * The total-variation distance between the normalized current and cached per-facet
      * emission, the larger of the sublimation and sputter values. A uniform decay is not
      * a pattern change, since the deposition scale absorbs it. A pattern change means
      * the cached deposition pattern departs from its sources, and the caller recomputes
      * the transport above LagBarrierConfig::source_refresh_tol.
+     *
+     * @param ice_model  Ice layer model
+     * @param ice_state  Ice layer state
+     * @param face_areas Facet areas [m^2]
+     * @return Total-variation distance, 0-1 (0 if the cache is empty).
      */
     double lagSourcePatternDrift(const IceLayerModel& ice_model, const IceLayerState& ice_state,
                                  const std::vector<double>& face_areas) const {
@@ -1798,8 +1822,10 @@ public:
      * caller forces a full diurnal computation when the albedo coupling changes
      * temperatures, and with the lag barrier when the emission pattern drifts
      * (lagSourcePatternDrift()). There is no periodic or concentration-threshold
-     * refresh, and ptm_exosphere_main rejects --cache-refresh and --no-analytical. The
-     * arguments are not used.
+     * refresh, and ptm_exosphere_main rejects --cache-refresh and --no-analytical.
+     *
+     * @param ice_model, ice_state, face_areas, current_epoch Not used
+     * @return True if the cache is empty.
      */
     bool needsCacheRefresh(const IceLayerModel& ice_model,
                            const IceLayerState& ice_state,
@@ -1926,6 +1952,13 @@ public:
      * so this bound limits the change, within the step, of the emission that the
      * deposition solve averages over and of the pattern the cached transport holds. The
      * garden mode goes to computeSafeEpochCountGarden().
+     *
+     * @param ice_model      Ice layer model
+     * @param st             Ice layer state
+     * @param face_areas     Facet areas [m^2]
+     * @param epoch_duration Length of one epoch [s]
+     * @param max_epochs     Epochs remaining in the run
+     * @return Number of epochs, in [1, max_epochs].
      */
     int computeSafeEpochCountLag(const IceLayerModel& ice_model, const IceLayerState& st,
                                  const std::vector<double>& face_areas, double epoch_duration,
@@ -1994,6 +2027,9 @@ public:
      * (its c and albedo move), substrate exhaustion, and a veneer vanishing. Recycling
      * facets give no event, since their emission is B. The box depth grows by at most
      * 10% in one step: K99 t <= 0.21 h^2, since (1.1 h)^2 = 1.21 h^2.
+     *
+     * @param ice_model, st, face_areas, epoch_duration, max_epochs As in computeSafeEpochCountLag()
+     * @return Number of epochs, in [1, max_epochs].
      */
     int computeSafeEpochCountGarden(const IceLayerModel& ice_model, const IceLayerState& st,
                                     const std::vector<double>& face_areas, double epoch_duration,
@@ -2236,7 +2272,13 @@ public:
      * barrier nonice_out is the unchanged composition (in the garden mode the predicted
      * box composition) and lag_thickness_out, if given, the lag thickness at the end.
      *
-     * @param solve_deposition false holds deposition at its start-of-step scale
+     * @param ice_model         Ice layer model
+     * @param ice_state         Ice layer state, not changed
+     * @param face_areas        Facet areas [m^2]
+     * @param epoch_duration    Step length [s]
+     * @param nonice_out        Receives the predicted c per facet
+     * @param solve_deposition  false holds deposition at its start-of-step scale
+     * @param lag_thickness_out Receives the lag thickness at the end [m], or null
      */
     void predictConcentrations(const IceLayerModel& ice_model,
                                const IceLayerState& ice_state,
@@ -2992,8 +3034,12 @@ public:
      * @brief Turn on the sputter accounting. Call before the first epoch.
      *
      * The shares are fractions of the gross sputtered mass: transported (non-escaping
-     * H2O), escaping, and reservoir (non-escaping O2 + H2). Throws
-     * std::invalid_argument unless all are >= 0 and they sum to 1 within 1e-12.
+     * H2O), escaping, and reservoir (non-escaping O2 + H2).
+     *
+     * @param transport_share Non-escaping H2O share, transported
+     * @param escape_share    Escaping share
+     * @param reservoir_share Non-escaping O2 + H2 share
+     * @note Throws std::invalid_argument unless all are >= 0 and they sum to 1 within 1e-12.
      */
     void setSputterPartition(double transport_share, double escape_share, double reservoir_share) {
         const double sum = transport_share + escape_share + reservoir_share;
@@ -3009,14 +3055,7 @@ public:
         stats_.sputter_partition_active = true;
     }
 
-    /**
-     * @brief Global sputter mass audit of the current flux state [kg s^-1].
-     *
-     * gross = redeposited + escaped + reservoir must close within 1e-6 relative (the
-     * caller checks and throws). redeposited is taken from the deposition field, the
-     * kernel output after rescaling. dep_excess_rel tests that deposition does not
-     * exceed sublimation plus the sputter transport source.
-     */
+    /// Totals [kg s^-1] and relative closures of sputterFluxAudit().
     struct SputterAudit {
         double gross = 0.0, transport_source = 0.0, redeposited = 0.0, escaped = 0.0, reservoir = 0.0;
         double sublimation = 0.0, deposition = 0.0, deposition_from_sublimation = 0.0;
@@ -3024,6 +3063,17 @@ public:
         double transport_rel = 0.0;     // |transport_source - redeposited| / transport_source
         double dep_excess_rel = 0.0;    // (deposition - sublimation - transport_source) / (sublimation + transport_source)
     };
+    /**
+     * @brief Global sputter mass audit of the current flux state [kg s^-1].
+     *
+     * gross = redeposited + escaped + reservoir must close within 1e-6 relative (the
+     * caller checks and throws). redeposited is taken from the deposition field, the
+     * kernel output after rescaling. dep_excess_rel tests that deposition does not
+     * exceed sublimation plus the sputter transport source.
+     *
+     * @param face_areas Facet areas [m^2]
+     * @return Audit totals and relative closures.
+     */
     SputterAudit sputterFluxAudit(const std::vector<double>& face_areas) const {
         SputterAudit a;
         const auto& d = *diurnal_avg_;

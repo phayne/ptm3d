@@ -107,11 +107,15 @@ namespace gardening_constants {
  *     J = J_0 f / (1 + d/l),  l = 4 D_K / v = [4 pi/(8 + pi)] [phi/(1 - phi)] r / tau,
  *
  * with 4 pi/(8 + pi) = 1.128 and f the exposed ice area fraction of the mixture. The
- * defaults r = 5 um, phi_lag = 0.6 and tau = 2 give l = 4.23 um. Sputtering is not
- * slowed by the lag, since energetic ions reach centimeter depths. The exception is the
- * H2O ejection in the garden mode with sputter_shield. Deposition onto a facet with no
- * net loss builds a frost veneer m_f, which sublimates and sputters at the full rate
- * over the whole facet. Deposition never removes lag. The albedo moves toward that of
+ * defaults r = 5 um, phi_lag = 0.6 and tau = 2 give l = 4.23 um. The lag does not slow
+ * sputtering. This is a model assumption: radiolysis by energetic electrons and protons
+ * reaches millimeters to centimeters, below any lag the model forms, although the heavy
+ * ions that dominate sputtering deposit their energy within a few um (see sputter_shield
+ * below). The exception is the H2O ejection in the garden mode with sputter_shield.
+ * Deposition at or above the full frost loss Js + Jp builds a frost veneer m_f, which
+ * sublimates and sputters at the full rate over the whole facet. Deposition between the
+ * substrate emission and Js + Jp is re-emitted as it arrives (recycling, see
+ * solveLagFaceStep()). Deposition never removes lag. The albedo moves toward that of
  * the non-ice endmember as the lag grows, A = A_lag + (A_mix - A_lag) exp(-d/delta_opt)
  * (CompositionAlbedoMapper::computeAlbedoWithLag). Thermal inertia does not change.
  */
@@ -193,7 +197,7 @@ struct IceLayerState {
     // Running totals per facet [kg m^-2]
     std::vector<double> cumulative_sublimated;  // ice lost to sublimation
     std::vector<double> cumulative_sputtered;   // ice lost to sputtering
-    std::vector<double> cumulative_deposited;   // ice gained from deposition
+    std::vector<double> cumulative_deposited;   // deposition received, including any that does not fit in a pure-ice layer
     std::vector<double> cumulative_escaped;     // sputtered mass that escapes (IceLayerModel::applySputtering)
 
     // Crystallinity state, set by IceCrystallizationModel
@@ -382,6 +386,9 @@ public:
      * @brief Set the ice mass of one facet from its state.
      *
      * (1 - c) h rho_ice, or substrate_ice + frost_veneer with the lag barrier.
+     *
+     * @param state    Ice layer state (modified)
+     * @param face_idx Facet index
      */
     void updateIceMass(IceLayerState& state, size_t face_idx) const {
         if (lag_enabled_ && state.hasLag()) {
@@ -401,9 +408,13 @@ public:
     }
 
     /**
-     * @brief True if the facet holds ice.
+     * @brief Whether the facet holds ice.
      *
      * c < 1, or substrate_ice + frost_veneer > 0 with the lag barrier.
+     *
+     * @param state    Ice layer state
+     * @param face_idx Facet index
+     * @return True if the facet holds ice.
      */
     bool hasIce(const IceLayerState& state, size_t face_idx) const {
         if (lag_enabled_ && state.hasLag()) {
@@ -419,6 +430,10 @@ public:
      * the exposed-area mode. 0 when c = 1. Sublimation and sputtering are multiplied by
      * it, so loss slows as non-ice material accumulates. The lag barrier is not
      * applied here (see getSublimationAvailability()).
+     *
+     * @param state    Ice layer state
+     * @param face_idx Facet index
+     * @return Availability, 0-1.
      */
     double getIceAvailabilityFactor(const IceLayerState& state, size_t face_idx) const {
         double nonice = state.nonice_concentration[face_idx];
@@ -449,6 +464,9 @@ public:
      * Geometric cross section per unit volume scales as 1/D, so with equal extinction
      * efficiencies the ice share of the cross section is (phi/D_ice) / (phi/D_ice +
      * (1 - phi)/D_nonice). Meaningful only in the exposed-area mode (r > 0).
+     *
+     * @param phi Ice volume fraction, clamped to [0, 1]
+     * @return Exposed ice area fraction f, 0-1.
      */
     double exposedAreaFraction(double phi) const {
         const double r = exposed_area_grain_ratio_;
@@ -530,10 +548,14 @@ public:
     }
 
     /**
-     * @brief c, f and beta of a box with non-ice volume N [m^3 m^-2] and ice mass M [kg m^-2].
+     * @brief c, f and beta of a box from its contents.
      *
      * The same expressions as updateBoxComposition(), for a box that is not in the
      * state (the garden-step subcycling uses it between substeps).
+     *
+     * @param N       Non-ice volume [m^3 m^-2]
+     * @param M       Ice mass [kg m^-2]
+     * @param c, f, beta Output non-ice fraction, exposed ice fraction and lag growth [m^3 kg^-1]
      * @note updateBoxComposition() keeps its own copy of the expressions, since a shared
      *       helper could change its rounding under -ffast-math. Change both together.
      *       test_diurnal_albedo_response checks that they agree.
@@ -557,6 +579,10 @@ public:
      *
      * getIceAvailabilityFactor() without the lag barrier. With it, 1 under a frost
      * veneer, f / (1 + d/l) on the substrate, and 0 once the substrate holds no ice.
+     *
+     * @param state Ice layer state
+     * @param i     Facet index
+     * @return Availability, 0-1.
      */
     double getSublimationAvailability(const IceLayerState& state, size_t i) const {
         if (!(lag_enabled_ && state.hasLag())) return getIceAvailabilityFactor(state, i);
