@@ -7926,21 +7926,19 @@ void IlluminationModel::traceOccludedBatchedGPU(const GPURayBatch& rays,
 // ---------------------------------------------------------------------------
 // Pinned shadow-ray arithmetic of the GPU direct-solar path.
 //
-// This TU builds with -ffast-math, so the evaluation order of a 3-term sum is
-// the vectorizer's choice and depends on the loop around it. The serial ray
-// build compiled the same source differently at its two call sites
-// (disassembly of ptm_thermal_sim at 655002b):
+// This file builds with -ffast-math, so the evaluation order of a 3-term sum
+// is chosen by the vectorizer and can differ between call sites. The two ray
+// passes use these forms:
 //   center pass:  |d|^2 = fma(d0,d0,d1*d1) + d2*d2,  d.n = (d0n0 + d1n1) + d2n2
 //   disk pass:    |d|^2 = fma(d2,d2,d0*d0 + d1*d1),  d.n = fma(d2,n2, d0n0 + d1n1)
 //                 origin = fma(d, eps_d, ray_o) per component
 //   push():       |d|^2 = fma(d0,d0,d1*d1) + d2*d2
-// Moving the build into parallel loops changed those forms. dn's float differed
-// in a few disk batches of a large mesh. Outputs were unchanged, but a tie could flip.
-// The forms are therefore written out here, in a precise-FP region with
-// contraction off and the fused steps spelled as std::fma, so they are the
-// same in every calling context. They reproduce 655002b's rays bit for bit
-// (PTM_LOG_GPU_RAYHASH). Pinning the CPU and GPU ray construction to ONE
-// precise form is the real fix and moves outputs at float ties (BUGS.md).
+// They are written out here in a precise-FP region, with contraction off and
+// the fused steps spelled as std::fma, so every calling context (serial or
+// parallel) builds the same rays. A different form can change dn in the last
+// bit and flip a shadow test that sits on a tie. PTM_LOG_GPU_RAYHASH logs a
+// hash of the rays for comparison. The CPU path builds its rays separately, so
+// CPU and GPU rays can still differ at float ties.
 // ---------------------------------------------------------------------------
 namespace {
 #pragma float_control(precise, on, push)
