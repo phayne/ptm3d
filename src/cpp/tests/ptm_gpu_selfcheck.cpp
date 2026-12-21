@@ -1,34 +1,34 @@
-// ptm_gpu_selfcheck -- is the GPU shadow-ray tracer right on THIS hardware?
-//
-// GPU illumination (illumination.use_gpu) was validated against CPU Embree on
-// one GPU model (AMD Radeon Pro W6800X, macOS, 2026-11-03; PTM-794). A
-// different GPU, driver or OpenCL compiler can still mis-execute the kernel:
-// the macOS OpenCL CPU device does (PTM-797). This program answers the
-// question for the devices it finds, in a few seconds, with no data files.
-//
-// What it does, per enumerated OpenCL GPU:
-//   1. builds two synthetic crater meshes in memory (one with ~20 m facets,
-//      one with ~2 mm facets, the two scales the lunar work spans) and a
-//      259,200-triangle crater whose BVH is deep (>= 17 levels);
-//   2. traces shadow rays toward 8 Sun directions from 0.5 to 60 degrees
-//      elevation through the PRODUCTION entry point
-//      (BVHRayTracer::traceShadowRaysEx, production BVH settings), in the ray
-//      classes production uses: rays lifted off the face, and at-face rays
-//      that skip their own facet and apply the rise-epsilon filter (with
-//      h_eps = 0.2 facet, and with h_eps = 0);
-//   3. compares every answer with a float64 brute-force ground truth computed
-//      on exactly the float32 geometry and rays the device was given.
-// Rays whose float64 answer is within a small tolerance of a tie (an edge
-// grazed, a hit at the near limit) are excluded and counted: either answer is
-// correct for them. Every other ray must agree. The kernel compiled for the
-// host (the engine's PTM_BVH_HOST_KERNEL reference) is checked the same way;
-// if THAT disagrees, the self-check itself is broken and says so.
-//
-// Exit status: 0 PASS (every device), 1 FAIL (a device gave a wrong answer),
-// 2 SKIP (no OpenCL GPU support in this build, or no device), 3 INVALID (the
-// check could not be trusted: reference disagreed, too many ties, or a
-// vacuous scene). Usage: ptm_gpu_selfcheck [--device all|N] [--pause-ms N]
-// [--rays-per-direction N]. Also reachable as `ptm gpu-selfcheck`.
+/**
+ * @file ptm_gpu_selfcheck.cpp
+ * @brief Command-line check of the OpenCL shadow-ray tracer on the GPUs of this computer.
+ *
+ * A GPU, driver or OpenCL compiler can mis-execute the BVH shadow kernel, so this
+ * program checks each OpenCL GPU it finds before illumination.use_gpu is turned on.
+ * It needs no data files and runs in a few seconds.
+ *
+ * It builds three synthetic bowl craters in memory: one with 20 m facets, one with
+ * 2 mm facets, and a 259,200-triangle crater whose BVH has at least 17 levels. It
+ * traces shadow rays toward 8 Sun directions from 0.5 to 60 deg elevation through
+ * BVHRayTracer::traceShadowRaysEx with the BVH settings of the illumination model.
+ * The ray classes are those of the illumination model: rays lifted off the facet,
+ * and rays from the facet that skip their own facet and apply the rise-epsilon
+ * filter with h_eps = 0.2 facet edge and with h_eps = 0. The deep crater is traced
+ * with lifted rays only.
+ * Every answer is compared with a float64 brute-force intersection on the same
+ * float32 geometry and rays the device was given. Rays whose float64 answer
+ * changes within a small tolerance (a grazed edge, a hit at the near limit) are
+ * counted as near-ties and excluded, since either answer is correct for them.
+ * Every other ray must agree. The same kernel compiled for the host
+ * (PTM_BVH_HOST_KERNEL) is checked first. If it disagrees, the check itself is
+ * wrong and no device result is reported.
+ *
+ * Exit status: 0 PASS (every device agrees), 1 FAIL (a device gave a wrong answer
+ * or an OpenCL error), 2 SKIP (no OpenCL GPU support in this build, or no device),
+ * 3 INVALID (the host reference disagreed, too many near-ties, or a scene that
+ * cannot fail).
+ * Usage: ptm_gpu_selfcheck [--device all|N] [--pause-ms N] [--rays-per-direction N].
+ * Also run by `ptm gpu-selfcheck`.
+ */
 
 #include <algorithm>
 #include <array>
@@ -68,9 +68,10 @@ struct Scene {
     std::vector<Vec3> N, C;                     // unit normal (up), centroid
 };
 
-// A bowl crater (depth/diameter 0.2) with a raised rim and deterministic
-// roughness, on an n x n vertex grid. Coordinates are rounded to float32 at
-// construction, so the device and the ground truth see the same geometry.
+/// Bowl crater of radius R [m] (depth/diameter 0.2) with a raised rim and fixed
+/// roughness, on an n x n vertex grid spanning 3.2 R. Coordinates are rounded to
+/// float32 at construction, so the device and the float64 reference see the same
+/// geometry. Normals point up (+z).
 Scene makeCrater(const std::string& name, double R, int n) {
     Scene s;
     s.name = name;
@@ -108,7 +109,7 @@ Scene makeCrater(const std::string& name, double R, int n) {
     return s;
 }
 
-// Shadow rays in the layout traceShadowRaysEx takes.
+/// Shadow rays in the structure-of-arrays layout traceShadowRaysEx takes.
 struct Rays {
     std::string cls;
     std::vector<float> ox, oy, oz, dx, dy, dz, tmin, tmax, dn, heps;
@@ -116,12 +117,13 @@ struct Rays {
     size_t size() const { return ox.size(); }
 };
 
-// The production ray classes. 0 "lifted": origin a quarter facet above the
-// face, plain any-hit occlusion. 1 "at-face": origin on the face, its own
-// facet skipped, hits rising less than 0.2 facet out of its plane ignored
-// (PTM_ILLUM_RISE_EPS with PTM_ILLUM_RISE_KEPS=0.2). 2 "at-face0": the same
-// with h_eps = 0, i.e. only hits behind the face plane are ignored
-// (PTM_ILLUM_RISE_HABS=0, the validated production recipe).
+/// Shadow rays of class cls from randomly chosen sunlit facets, per_dir rays per
+/// Sun direction. Class 0 "lifted": origin a quarter facet edge above the centroid,
+/// plain any-hit occlusion. Class 1 "at-face": origin at the centroid, its own facet
+/// skipped, hits that rise less than h_eps = 0.2 facet edge out of the facet plane
+/// ignored (PTM_ILLUM_RISE_EPS with PTM_ILLUM_RISE_KEPS=0.2). Class 2 "at-face0":
+/// the same with h_eps = 0, so every hit except on the skipped facet counts
+/// (PTM_ILLUM_RISE_HABS=0). A facet counts as sunlit if n . d > 0.02.
 Rays makeRays(const Scene& s, int cls, int per_dir, uint32_t seed) {
     const bool at_face = cls != 0;
     Rays r;
@@ -158,7 +160,7 @@ Rays makeRays(const Scene& s, int cls, int per_dir, uint32_t seed) {
     return r;
 }
 
-// Depth of a built BVH (root = level 1).
+/// Depth of a built BVH, with the root at level 1.
 int bvhDepth(const gpu::opencl::BVHBuilder& b) {
     const auto& N = b.nodes();
     if (N.empty()) return 0;
@@ -172,8 +174,10 @@ int bvhDepth(const gpu::opencl::BVHBuilder& b) {
     return best;
 }
 
-// float64 brute force on the float32 inputs. 0 clear, 1 blocked, 2 near-tie
-// (the answer flips within the tolerances; either answer is acceptable).
+/// Float64 brute-force occlusion (Moller-Trumbore) on the float32 inputs. Each ray
+/// is tested twice, once with the barycentric and distance tolerances loosened and
+/// once tightened. Returns 0 clear, 1 blocked, or 2 near-tie where the two tests
+/// differ and either answer is acceptable.
 std::vector<uint8_t> groundTruth(const Scene& s, const Rays& r) {
     const double eb = 1e-4;               // barycentric tolerance
     const double et = 1e-4 * s.edge;      // distance tolerances, m
@@ -215,10 +219,14 @@ std::vector<uint8_t> groundTruth(const Scene& s, const Rays& r) {
     return out;
 }
 
+/// Counts for one ray set. Near-ties are excluded from decided, blocked and wrong.
+/// other_than_ref counts every ray, near-ties included, that differs from the host kernel.
 struct Tally {
     size_t rays = 0, decided = 0, blocked = 0, ties = 0, wrong = 0, other_than_ref = 0;
 };
 
+/// Score device answers got against the float64 reference gt and, if ref is given,
+/// against the host-kernel answers.
 Tally score(const std::vector<uint8_t>& gt, const std::vector<uint8_t>& got,
             const std::vector<uint8_t>* ref) {
     Tally t;
@@ -283,9 +291,9 @@ int main(int argc, char** argv) {
     std::vector<Scene> scenes;
     scenes.push_back(makeCrater("crater_20m_facets", 500.0, 81));
     scenes.push_back(makeCrater("crater_2mm_facets", 0.05, 81));
-    // A large mesh for a deep BVH (~19 levels): a ray's traversal stack then
-    // holds more entries than the kernel's former 30-entry cap allowed for at
-    // the smaller scales (PTM-795 dropped whole subtrees past that cap).
+    // A large mesh gives a deep BVH (at least 17 levels, checked below), so a ray's
+    // traversal stack holds many entries. A stack too small for the tree drops
+    // whole subtrees, which only a deep tree reveals.
     scenes.push_back(makeCrater("crater_deep_bvh", 500.0, 361));
     const size_t kDeep = 2;
 
@@ -305,7 +313,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    // The check must be able to fail: every case needs both answers, and few ties.
+    // The check must be able to fail: every case needs 5-95% blocked rays and at
+    // most 2% near-ties
     bool invalid = false;
     for (const auto& c : cases) {
         Tally t = score(c.gt, c.gt, nullptr);
@@ -332,7 +341,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    BVHConfig bcfg;  // the production settings (illumination_model.cpp)
+    BVHConfig bcfg;  // the settings of the illumination model (illumination_model.cpp)
     bcfg.max_triangles_per_leaf = 4;
     bcfg.use_sah = true;
     bcfg.verbose = false;
@@ -360,12 +369,10 @@ int main(int argc, char** argv) {
                              r.skip, r.dn, r.heps, occ);
     };
 
-    // Reference: the same kernel text compiled for the host (the engine's
-    // PTM_BVH_HOST_KERNEL path), on the first device's context. If it is wrong,
-    // the harness is wrong, and no device verdict can be trusted.
-    // The variable is unset afterwards whatever it was: inherited from the
-    // caller's environment it would turn the device check into a second host
-    // check and a PASS that tested nothing.
+    // Reference: the same kernel text compiled for the host (PTM_BVH_HOST_KERNEL),
+    // on the first device's context. If it is wrong, the check is wrong and no
+    // device result can be trusted. The variable is unset afterwards whatever its
+    // earlier value, since if set it would make the device check a second host check.
     std::vector<std::vector<uint8_t>> ref(cases.size());
     {
         if (std::getenv("PTM_BVH_HOST_KERNEL"))
@@ -412,7 +419,7 @@ int main(int argc, char** argv) {
         if (device_sel >= 0 && static_cast<int>(di) != device_sel) continue;
         ++n_checked;
         std::printf("\n[gpu-selfcheck] device %zu: %s\n", di, devices[di].name.c_str());
-        bool dev_ok = true, aborted = false;  // wrong answers: keep reporting; errors: stop
+        bool dev_ok = true, aborted = false;  // an error stops this device
         double worst_ms = 0.0;
         bool first_dispatch = true;
         for (size_t si = 0; si < scenes.size() && !aborted; ++si) {

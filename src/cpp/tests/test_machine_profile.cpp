@@ -1,12 +1,18 @@
-// Phase R (R1) CPU unit test for the per-host GPU machine profile record.
-//
-// Exercises the parts of gpu/machine_profile.h that need NO GPU: JSON
-// round-trip, load-or-default fallback + fail-loud warning, corrupt-profile
-// rejection, and $PTM_MACHINE_PROFILE path resolution. The actual GPU
-// measurement (`ptm_thermal_sim --calibrate-gpu`) is validated separately.
-//
-// Build/run standalone (no cmake needed):
-//   clang++ -std=c++17 src/cpp/tests/test_machine_profile.cpp -o /tmp/tmp_test && /tmp/tmp_test
+/**
+ * @file test_machine_profile.cpp
+ * @brief Unit test of the per-host GPU machine profile (gpu/machine_profile.h), with no GPU.
+ *
+ * Checks the conservative default, the resolution of the dispatch time budget (default,
+ * gpu.dispatch_target_s, PTM_GPU_DISPATCH_TARGET_S, rejection of invalid values), the JSON
+ * round trip, the grid match that decides whether a stored profile is reused, the fallback to
+ * the default with a warning when no profile exists, the reduction on load of a stored step
+ * ceiling that exceeds the budget, rejection of a corrupt profile, and the PTM_MACHINE_PROFILE
+ * path. The GPU measurement itself (`ptm_thermal_sim --calibrate-gpu`) is not tested here.
+ * Writes scratch files in /tmp. Pass: every check passes (exit 0).
+ *
+ * The test has no CMake target. Build and run it with
+ *   clang++ -std=c++17 src/cpp/tests/test_machine_profile.cpp -o /tmp/tmp_test && /tmp/tmp_test
+ */
 
 #include "../gpu/machine_profile.h"
 #include <cassert>
@@ -28,7 +34,7 @@ int main() {
     const std::string path = "/tmp/ptm_test_machine_profile.json";
     std::remove(path.c_str());
 
-    // 1. Conservative default has the documented safe values.
+    // 1. The conservative default: 50 steps per launch, 1.5 s, batch 8000, not calibrated
     {
         MachineProfile d = MachineProfile::conservativeDefault();
         CHECK(!d.valid, "conservativeDefault marked invalid (not calibrated)");
@@ -37,8 +43,8 @@ int main() {
         CHECK(d.recommended_batch_size == 8000, "default batch == 8000");
     }
 
-    // 1b. The dispatch target: default, config value, environment override,
-    //     and refusal of nonsense (2026-11-04, default lowered 2.0 -> 1.5 s).
+    // 1b. The dispatch budget: default 1.5 s, config value, environment override,
+    //     and values outside 0.1-10 s or not numeric ignored
     {
         auto reset = [] { gpu::dispatch_target_detail::state() = {}; };
         unsetenv("PTM_GPU_DISPATCH_TARGET_S"); reset();
@@ -59,7 +65,7 @@ int main() {
         unsetenv("PTM_GPU_DISPATCH_TARGET_S"); reset();
     }
 
-    // 2. Round-trip: save a measured profile, load it back, fields survive.
+    // 2. Round trip: save a calibrated profile, load it back, compare every field
     {
         MachineProfile p;
         p.valid = true;
@@ -96,7 +102,9 @@ int main() {
         CHECK(q.device_name == "Synthetic GPU", "round-trip device string");
     }
 
-    // 2b. gridMatchesProfile: the reuse/re-calibrate decision (auto-calibrate).
+    // 2b. gridMatchesProfile, which decides between reusing a stored profile and
+    //     calibrating again. It requires the same number of layers, the ratio
+    //     S = dt kappa / dz_min^2 within 25%, and the batch size within a factor of 2.
     {
         MachineProfile s;                 // a representative stored profile
         s.n_layers_probe    = 50;
@@ -125,28 +133,28 @@ int main() {
         // batch within 2x => match (16000 = 2x of 8000, at the boundary).
         CHECK(gridMatchesProfile(50, 5.0e-4, 3600.0, 3.0e-9, 16000, s, why),
               "gridMatchesProfile: batch 2x within tolerance matches");
-        // A pre-v2 profile (no grid provenance) never matches => safe re-calibrate.
+        // A profile without grid provenance (schema before v2) never matches, so the run
+        // calibrates again
         MachineProfile old = s; old.is_run_grid = 0; old.dz_min_probe = 0.0;
         CHECK(!gridMatchesProfile(50, 5.0e-4, 3600.0, 3.0e-9, 8000, old, why),
               "gridMatchesProfile: pre-v2 profile never matches (safe re-calibrate)");
     }
 
-    // 3. Missing file => load fails; load-or-default returns conservative default.
+    // 3. Missing file: load fails, and load-or-default returns the conservative default
     {
         std::string missing = "/tmp/ptm_test_does_not_exist_ptm.json";
         std::remove(missing.c_str());
         MachineProfile q;
         CHECK(!loadMachineProfile(q, missing), "loadMachineProfile fails on missing file");
-        MachineProfile d = loadMachineProfileOrDefault(missing);  // WARNS to stderr
+        MachineProfile d = loadMachineProfileOrDefault(missing);  // warns on stderr
         CHECK(!d.valid && d.max_timesteps_per_dispatch == 50,
               "load-or-default returns conservative default on miss");
     }
 
-    // 3b. Stale ceiling (calibrated against the pre-2026-08-16 25 s budget) is
-    //     re-derived DOWN on load from its own measured per-step cost, so a
-    //     cached profile cannot keep a ~25 s launch alive. This is the exact
-    //     record that killed examples/europa_high_res.yaml: 2986 timesteps at
-    //     8.371841 ms/step = 25.0 s per dispatch.
+    // 3b. A stored ceiling whose launch time exceeds the budget is reduced on load
+    //     from the profile's own per-step cost, so a stored profile cannot keep a
+    //     long launch. Here 2986 steps at 8.371841 ms per step is a 25.0 s launch,
+    //     and the 1.5 s budget gives floor(1.5 s / 8.371841 ms) = 179 steps.
     {
         const std::string stale = "/tmp/ptm_test_stale_profile.json";
         MachineProfile p;
@@ -171,12 +179,12 @@ int main() {
         const double implied = q.max_timesteps_per_dispatch *
                                q.kernel_ms_per_step_per_batch / 1000.0;
         CHECK(implied <= 1.5, "re-derived ceiling implies a <= 1.5 s launch");
-        // The grid signature must survive the downgrade untouched, or the
-        // profile would stop matching its own run grid and re-probe forever.
+        // The grid provenance must be kept, or the profile would stop matching
+        // its own run grid and every run would calibrate again.
         CHECK(q.n_layers_probe == 21 && q.is_run_grid == 1,
               "downgrade preserves grid provenance");
 
-        // A profile already inside the budget is left exactly as stored.
+        // A profile already inside the budget is left unchanged
         MachineProfile ok = p;
         ok.max_timesteps_per_dispatch = 100;   // 100 * 8.37 ms = 0.84 s
         ok.safe_dispatch_ceiling_s = 1.5;
@@ -186,8 +194,8 @@ int main() {
         CHECK(r.max_timesteps_per_dispatch == 100,
               "in-budget ceiling is NOT touched");
 
-        // No measured per-step cost + a laxer declared budget => clamp to the
-        // uncalibrated default rather than trust it.
+        // No per-step cost and a declared budget above the current one: the
+        // ceiling is clamped to the default of 50 steps
         FILE* f = std::fopen(stale.c_str(), "w");
         std::fputs("{ \"schema_version\": 1, \"max_timesteps_per_dispatch\": 7523, "
                    "\"safe_dispatch_ceiling_s\": 25.0 }", f);
@@ -199,7 +207,7 @@ int main() {
         std::remove(stale.c_str());
     }
 
-    // 4. Corrupt profile (non-positive ceiling) is rejected, not silently used.
+    // 4. A corrupt profile (ceiling <= 0) is rejected
     {
         std::string bad = "/tmp/ptm_test_bad_profile.json";
         FILE* f = std::fopen(bad.c_str(), "w");

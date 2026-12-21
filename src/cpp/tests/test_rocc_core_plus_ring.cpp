@@ -1,44 +1,37 @@
-// PTM-780 regression test: the open-mesh body sphere R_occ must be the minimum
-// face-centroid radius over the core AND the occluder ring, not the core alone.
-//
-// Geometry (meters, Moon-sized body, site at the north pole):
-//   - CORE: a small plateau whose vertices lie on the sphere R + 2000 m, plus one
-//     test facet at its +x edge tilted 10 deg toward +x (the Sun's azimuth).
-//   - RING: a flat annulus on the sphere R (2 km below the core), 2-20 km from
-//     the site. Open patch, so the analytic body-sphere pre-check is active.
-//
-// Sun directions from the test facet (depression below the local horizontal,
-// toward +x), one per time step:
-//   t0  -5.0 deg (Sun 5 deg ABOVE the horizontal): lit control, sets the scale.
-//   t1  +0.5 deg: the ray's closest approach is ~66 m below the facet, so it
-//       dips under the core-only sphere (R + ~2000 m) but stays ~1.9 km above
-//       the ring and every other triangle. Modeled terrain lets the Sun in.
-//       PRE-FIX: culled by the core-only sphere -> 0 W/m^2 (the PTM-780 false
-//       shadow). POST-FIX: R_occ = ring minimum ~R -> lit, flux ~ S*sin(9.5 deg).
-//   t2  +3.0 deg: closest approach ~380 m below R, about 91 km out, well past
-//       the 20 km ring. The ring does not block it; only the sphere does, and
-//       it must keep doing so after the fix (the sphere still stands in for
-//       the body beyond the modeled terrain). Dark both before and after.
-//
-// Arms: {with ring, without ring} x {batch path (calculateIlluminationOptimized,
-// the kernel production uses), single-face path (calculateIllumination)}.
-// Without a ring, R_occ comes from the core in both builds, so t1 must stay
-// dark there: the fix acts only through the ring.
-//
-// SEAM case (the companion seal). Same core, but the ring is FLUSH with the core
-// (radius R + 2000 m) and starts 600 m out, leaving a 300 m seam gap past the
-// 300 m plateau edge, like the registered AGT rings; one ring sector 15 km away
-// sits 5 km lower, so min(core, ring) is
-// far below the core. With the Sun 2 deg below the horizontal the facet's ray
-// dips into the gap ~140 m out and then runs UNDER the flush ring sheet, never
-// touching a triangle; its closest approach (R + ~945 m) stays above the lowered
-// sphere. Physically it is underground: it must be dark.
-//   pre-fix engine:      dark (the core-only sphere catches it)
-//   R_occ fix alone:     LIT  (the leak this case exists to catch)
-//   R_occ + seam curtain: dark (the ring's inner-loop curtain blocks it)
-//
-// No SPICE, no GPU: positions come from a precomputed file written next to the
-// binary's working directory (removed on exit). Exit 0 = PASS, 1 = FAIL.
+/**
+ * @file test_rocc_core_plus_ring.cpp
+ * @brief Test that the body sphere of an open mesh, radius R_occ, is the smallest facet-centroid
+ *        radius over the core and the occluder ring together.
+ *
+ * Geometry, in meters, on a Moon-sized sphere (R = 1737.4 km) at the north pole. The core is a
+ * 600 m plateau with its vertices on the sphere R + 2000 m, plus a test facet, a 20 m triangle
+ * 5 m above that sphere beyond the +x edge of the plateau, tilted 10 deg toward +x (the
+ * Sun's azimuth). The ring is a flat annulus on the sphere R, 2 km below the core, 2-20 km from
+ * the pole. The Sun is toward +x at a depression d below the local horizontal, one frame each:
+ * t0 d = -5 deg (Sun 5 deg up). Lit control.
+ * t1 d = 0.5 deg. The ray's closest approach to the body center is 66 m below the facet, under
+ *    the sphere of the core alone (about R + 2000 m) but 1.9 km above the ring. No modeled
+ *    terrain blocks it, so with the ring R_occ is that of the ring, the facet is lit, and the
+ *    flux ratio t1/t0 is sin(9.5 deg)/sin(15 deg) within 2%. Without the ring R_occ comes from
+ *    the core and the facet stays dark.
+ * t2 d = 3 deg. The closest approach is 380 m below R, about 91 km out, past the 20 km ring. Only
+ *    the body sphere, which stands in for the body beyond the modeled terrain, blocks it, so the
+ *    facet is dark with and without the ring.
+ * Each case runs on the batch path (calculateIlluminationOptimized) and the single-facet path
+ * (calculateIllumination), and checks R_occ and its source ("core" or "ring") where the getters
+ * exist.
+ *
+ * Seam case: the same core with a ring flush with it (on the sphere R + 2000 m) starting 600 m
+ * from the pole, which leaves a 300 m gap past the plateau edge. Ring vertices 10 km or more
+ * out at azimuths 160-200 deg are 5 km lower, so min(core, ring) is far below the core. With the
+ * Sun 2 deg below the horizontal the ray drops into the gap about 140 m out and then runs under the
+ * ring without touching a triangle. Its closest approach, about R + 945 m, is above the lowered
+ * sphere. The ray is underground, so the facet must be dark. The body sphere alone does not
+ * block it. The shadow-only curtain hung from the ring's boundary edges does.
+ *
+ * No SPICE kernels and no GPU: positions come from files written in the working directory and
+ * removed on exit. Pass: exit 0. Exit 1 on any failure.
+ */
 #include "illumination/illumination_model.h"
 
 #include <array>
@@ -74,8 +67,8 @@ V3 onSphere(double x, double y, double r) {
     return {x, y, std::sqrt(r * r - x * x - y * y)};
 }
 
-// Plateau grid (on radius R + kCoreUp) plus one tilted test facet. Returns the
-// index of the test facet in `faces`.
+/// Plateau grid on radius R + kCoreUp plus the tilted test facet. Returns the index of the
+/// test facet in F.
 int buildCore(std::vector<V3>& V, std::vector<F3>& F) {
     const double rc = kR + kCoreUp;
     const int n = 4;                 // 4 x 4 cells, 150 m each, x,y in [-300, 300]
@@ -91,7 +84,7 @@ int buildCore(std::vector<V3>& V, std::vector<F3>& F) {
         }
     // Test facet: a 20 m triangle centered at (330, 0), 5 m above the plateau
     // sphere, with normal (sin t, 0, cos t). The in-plane axes are
-    // u = (cos t, 0, -sin t) and v = (0, 1, 0); counter-clockwise about n.
+    // u = (cos t, 0, -sin t) and v = (0, 1, 0), counterclockwise about n.
     const double t = kTiltDeg * kDeg;
     const V3 c = {330.0, 0.0, std::sqrt(rc * rc - 330.0 * 330.0) + 5.0};
     const V3 u = {std::cos(t), 0.0, -std::sin(t)};
@@ -108,9 +101,9 @@ int buildCore(std::vector<V3>& V, std::vector<F3>& F) {
     return static_cast<int>(F.size()) - 1;
 }
 
-// Annulus on radius `rsph`, 36 sectors, at the given ground radii. If pit_depth
-// > 0, the vertices of the sector around azimuth 180 deg beyond 10 km are lowered
-// by pit_depth (a distant low basin that sets min(core, ring)).
+/// Annulus on the sphere rsph [m], 36 sectors, with vertex rings at the given distances from
+/// the pole [m]. If pit_depth > 0, the vertices at azimuths 160-200 deg and 10 km or more out
+/// are lowered by pit_depth [m], a distant basin that sets min(core, ring).
 void buildRingAt(std::vector<V3>& V, std::vector<F3>& F, const std::vector<double>& radii,
                  double rsph, double pit_depth) {
     const int na = 36;
@@ -128,17 +121,18 @@ void buildRingAt(std::vector<V3>& V, std::vector<F3>& F, const std::vector<doubl
         }
 }
 
-// Flat annulus on radius R, 2-20 km from the pole (2 km below the core).
+/// Flat annulus on radius R, 2-20 km from the pole (2 km below the core).
 void buildRing(std::vector<V3>& V, std::vector<F3>& F) {
     buildRingAt(V, F, {2e3, 4e3, 7e3, 10e3, 14e3, 20e3}, kR, 0.0);
 }
 
-// Flush annulus on the core sphere, 0.6-20 km (a 300 m seam gap past the plateau
-// edge), with a 5 km-deep basin sector beyond 10 km.
+/// Annulus flush with the core sphere, 0.6-20 km (a 300 m gap past the plateau edge), with a
+/// basin 5 km deep beyond 10 km.
 void buildSeamRing(std::vector<V3>& V, std::vector<F3>& F) {
     buildRingAt(V, F, {600.0, 1e3, 2e3, 4e3, 7e3, 10e3, 14e3, 20e3}, kR + kCoreUp, 5000.0);
 }
 
+/// Smallest facet-centroid distance from the body center [m], the expected R_occ.
 double minCentroidRadius(const std::vector<V3>& V, const std::vector<F3>& F) {
     double m = 1e300;
     for (const auto& f : F) {
@@ -152,9 +146,10 @@ double minCentroidRadius(const std::vector<V3>& V, const std::vector<F3>& F) {
 // Sun directions: depression d below the horizontal toward +x.
 const std::vector<double> kDepressionDeg = {-5.0, 0.5, 3.0};
 
-// Seam case: t0 lit control (Sun 5 deg up), t1 the underground leak (2 deg down).
+// Seam case: t0 lit control (Sun 5 deg up), t1 the underground ray (2 deg down)
 const std::vector<double> kSeamDepressionDeg = {-5.0, 2.0};
 
+/// Write Sun positions for the given depressions [deg] to a CSV file and return its path.
 std::string writePositions(const std::vector<double>& dep, const char* tag) {
     const std::string path = std::string("test_rocc_core_plus_ring_positions_") + tag + "_" +
                              std::to_string(static_cast<long>(getpid())) + ".csv";
@@ -170,8 +165,8 @@ std::string writePositions(const std::vector<double>& dep, const char* tag) {
     return path;
 }
 
-// Compile-time detection of the post-fix getters, so the SAME source builds
-// against the pre-fix engine and fails there on behavior, not on compilation.
+/// True if IlluminationModel has the R_occ getters. Without them the getter checks are
+/// skipped and the flux checks still run.
 template <typename T, typename = void>
 struct HasRoccGetter : std::false_type {};
 template <typename T>
@@ -179,6 +174,7 @@ struct HasRoccGetter<T, std::void_t<decltype(std::declval<const T&>().bodyOcclus
                                     decltype(std::declval<const T&>().bodyOcclusionRadiusSource())>>
     : std::true_type {};
 
+/// Check R_occ [m] to 1e-6 m and its source against the expected values.
 template <typename M>
 void checkRoccGetter(const M& m, double expect, const char* expect_src, const std::string& arm) {
     if constexpr (HasRoccGetter<M>::value) {
@@ -195,6 +191,8 @@ void checkRoccGetter(const M& m, double expect, const char* expect_src, const st
 
 struct ArmResult { std::vector<double> flux; bool ok = false; };
 
+/// Run the illumination model on the core, with or without the ring, on the batch or the
+/// single-facet path, and return the test facet's direct flux per frame [W m^-2].
 ArmResult runArm(bool with_ring, bool batch, const std::string& pos_file, size_t nt,
                  const std::vector<V3>& coreV, const std::vector<F3>& coreF, int test_face,
                  const std::vector<V3>& ringV, const std::vector<F3>& ringF,
@@ -263,7 +261,7 @@ int main() {
     }
     std::remove(pos.c_str());
 
-    // ---- SEAM case -------------------------------------------------------
+    // Seam case
     std::vector<V3> seamV;
     std::vector<F3> seamF;
     buildSeamRing(seamV, seamF);

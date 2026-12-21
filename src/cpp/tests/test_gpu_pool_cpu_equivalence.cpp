@@ -1,25 +1,30 @@
-// Multi-device thermal pool equivalence gate (PTM-1060), on the OpenCL CPU device ONLY.
-//
-// The GPU thermal driver splits a mesh into batches and hands them round-robin to a pool of per-device
-// solvers (ThermalGPUDevicePool); a device's solver is reused for its next batch, narrowed to the batch
-// with setActiveFaceCount. The single-device path instead makes a fresh solver per batch. Both must give
-// the SAME answer, bit for bit, for any device count, for the float32 column and the compensated column
-// (thermal.gpu_column_precision: compensated, PTM-1058), including an uneven last batch.
-//
-// This gate runs that dispatch on the OpenCL CPU device, listed N times (one context per "device", as the
-// pool makes one per GPU), so it needs no GPU and never selects one: GPU device ids are not even requested.
-// For N = 1..8 and three face counts (one an exact multiple of the batch, two with a remainder) it checks:
-//   1. every face is written exactly once by the pool (a write counter, not a re-derivation of the split);
-//   2. the surface frames and the final column (T, and T_lo when compensated) equal the serial path's
-//      byte for byte;
-//   3. the self-chunked dispatch is inert: a session split into 7-step sub-dispatches equals the unsplit one.
-// It does NOT test GPU hardware or the GPU driver. PTM-1060 is the example: a fill call that zeroes correctly
-// on the CPU device and leaves garbage on the GPU made a two-die GPU run wrong while this gate passed. A pass
-// here says the host partitioning and the kernel are deterministic and device-count invariant, nothing about
-// the dies; the device-count equivalence on GPU hardware is checked by the GPU validation arms
-// (docs/dev/validation-baselines.md).
-//
-// Exit 0 = PASS, 1 = FAIL, 77 = SKIPPED (no OpenCL CPU device, or a non-OpenCL GPU build; printed loudly).
+/**
+ * @file test_gpu_pool_cpu_equivalence.cpp
+ * @brief Test that the multi-device GPU thermal pool gives the single-device result bit for bit,
+ *        run on the OpenCL CPU device only.
+ *
+ * The GPU thermal driver splits a mesh into batches and hands them round-robin to a pool of
+ * per-device solvers (ThermalGPUDevicePool). A device's solver is reused for its next batch,
+ * narrowed to that batch with setActiveFaceCount. The single-device path makes a new solver per
+ * batch. Both must give the same result, bit for bit, for any device count, for the float32
+ * column and the compensated column (thermal.gpu_column_precision: compensated), including an
+ * uneven last batch.
+ *
+ * The test lists the OpenCL CPU device N times, one context per entry as the pool makes one per
+ * GPU, so it needs no GPU and never selects one. For N = 1..8 and 3000, 3001 and 4801 facets in
+ * batches of 1000 it checks that
+ * 1. the pool writes every facet exactly once (a write counter, not a recomputation of the split),
+ * 2. the output frames and the final column (T, and T_lo when compensated) equal
+ *    those of the serial path bit for bit,
+ * 3. (3001 facets) a session split into launches of at most 7 output steps equals the default
+ *    split.
+ * It does not test GPU hardware or drivers. A device operation that is correct on the CPU device
+ * and wrong on a GPU passes here. Device-count equivalence on GPUs is part of the validation
+ * suite (docs/dev/validation-baselines.md).
+ *
+ * Exit 0 PASS, 1 FAIL (including check 3 not run because PTM_MAX_TIMESTEPS_PER_DISPATCH is set),
+ * 77 SKIPPED (no OpenCL CPU device, or a build without OpenCL, with a message).
+ */
 #ifndef PTM_GPU_OPENCL
 #include <cstdio>
 int main() {
@@ -45,6 +50,7 @@ using gpu::opencl::ThermalOpenCLSolver;
 
 namespace {
 
+/// First OpenCL CPU device on any platform. False if there is none or it also reports a GPU type.
 bool cpuDevice(OpenCLDeviceInfo& d) {
     cl_uint np = 0;
     if (clGetPlatformIDs(0, nullptr, &np) != CL_SUCCESS || np == 0) return false;
@@ -68,8 +74,12 @@ bool cpuDevice(OpenCLDeviceInfo& d) {
     return false;
 }
 
-// A small lunar-like problem: graded regolith, a diurnal cycle with per-face amplitude and phase, every
-// seventh face permanently dark (the geothermal floor binds there), two-phase solve as in the driver.
+/// A small lunar problem. Density and contact conductivity grade with depth over H = 0.06 m between
+/// the surface and deep values of Hayne et al. (2017), Table A1, on 23 nodes (top layer 3.3 mm,
+/// growth 1.3). Absorbed flux is amp max(0, cos(2 pi t/P + phase)) with P = 29.53 d and per-facet
+/// amp of 120-320 W m^-2 and phase. Every seventh facet has zero flux, so only the interior heat
+/// flow (0.016 W m^-2) heats it. The solve has two phases as in the driver: 24 steps of P/24, then
+/// 60 output steps of P/60.
 struct Problem {
     size_t nf = 0, nl = 0;
     int eq_steps = 24, out_steps = 60;
@@ -107,6 +117,7 @@ Problem makeProblem(size_t nf) {
     return P;
 }
 
+/// Facets [s, s + n) of a layer-major array [l*nf + f], as a layer-major array of n facets.
 std::vector<float> slice(const std::vector<float>& a, size_t nf, size_t nl, size_t s, size_t n) {
     std::vector<float> o(n * nl);
     for (size_t l = 0; l < nl; ++l)
@@ -114,11 +125,14 @@ std::vector<float> slice(const std::vector<float>& a, size_t nf, size_t nl, size
     return o;
 }
 
+/// Output frames [t*nf + f], final column T and its compensation term T_lo [l*nf + f], and
+/// write counts.
 struct Result {
     std::vector<float> out, T, T_lo;
     std::vector<int> writes;   // per face: how many batches wrote it
 };
 
+/// A Result filled with NaN and zero write counts.
 Result alloc(const Problem& P) {
     Result R;
     R.out.assign(static_cast<size_t>(P.out_steps) * P.nf, NAN);
@@ -128,7 +142,9 @@ Result alloc(const Problem& P) {
     return R;
 }
 
-// One batch, in the driver's order (run_batch_on_solver, two-phase branch).
+/// Solve facets [start, start + n) on solver s and store the results in R, with the calls in the
+/// driver's order (run_batch_on_solver, two-phase branch). Emissivity 0.95, heat flow
+/// 0.016 W m^-2, Hayne et al. (2017) heat capacity polynomial, chi = 2.7.
 bool runBatch(ThermalOpenCLSolver& s, const Problem& P, size_t start, size_t n, Result& R, bool comp) {
     const size_t nf = P.nf, nl = P.nl;
     std::vector<float> em(n, 0.95f), Td(n, 250.0f), Qb(n, 0.016f);
@@ -167,19 +183,22 @@ bool runBatch(ThermalOpenCLSolver& s, const Problem& P, size_t start, size_t n, 
     return true;
 }
 
+/// True if two arrays have the same size and bytes. NaN compares equal to the same NaN.
 bool sameBits(const std::vector<float>& a, const std::vector<float>& b) {
     return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
 }
 
 int g_fail = 0;
+/// Print one check result and count a failure.
 void check(bool ok, const std::string& what) {
     std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
     if (!ok) ++g_fail;
 }
 
+/// The single-device reference: a new solver for each batch, batches in order.
 Result serial(const OpenCLDeviceInfo& dev, const Problem& P, size_t batch, bool comp) {
     gpu::opencl::ThermalOpenCLConfig sc;
-    sc.work_group_size = 1;   // the CPU device's per-kernel work-group limit; work items are independent
+    sc.work_group_size = 1;   // CPU device limit for this kernel
     Result R = alloc(P);
     for (size_t s = 0; s < P.nf; s += batch) {
         const size_t n = std::min(batch, P.nf - s);
@@ -215,13 +234,14 @@ int main() {
                         nf, batch, nb, nf - (nb - 1) * batch);
             const Result ref = serial(dev, P, batch, comp);
             if (nf == 3001) {
-                // 3. Self-chunking is inert: the same serial run with every session cut into <= 7-step
-                // sub-dispatches (the default starts at 50 and grows with measured cost).
+                // 3. Launch boundaries change no value: the same serial run with every session cut
+                // into launches of at most 7 output steps. By default the first launch has at most
+                // 50 steps and later ones are sized from the timed cost per step.
                 const char* pin = std::getenv("PTM_MAX_TIMESTEPS_PER_DISPATCH");
                 if (pin && *pin) {
                     std::printf("  [SKIP] split-inertness check: PTM_MAX_TIMESTEPS_PER_DISPATCH=%s pins the ceiling, "
                                 "so the 7-step override cannot apply. Unset it to run this check.\n", pin);
-                    ++g_fail;   // a gate that cannot run is not a pass
+                    ++g_fail;   // a check that cannot run counts as a failure
                 } else {
                     gpu::opencl::setDispatchCeilingOverride(7);
                     const Result split = serial(dev, P, batch, comp);

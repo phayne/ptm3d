@@ -1,25 +1,34 @@
-// Shadow-ray rise-epsilon unit test: the OUT-OF-PLANE RISE discriminator vs the 1 cm ray-origin offset
-// on a synthetic steep sunward wall inside a rim shadow. Reproduces the exact algorithm in
-// IlluminationModel::traceOccludedRiseEps (iterative rtcIntersect1 from the TRUE centroid, tnear~0,
-// NO metric offset, NO ring skip; a hit is a real occluder iff its rise dz = (P_hit - c_src)*n_src
-// >= h_eps = rise_keps * local_edge, else it is self-relief and the march continues past it) on a
-// hand-built Embree4 scene, and shows:
-//   (A) the production offset (fc + 2cm*n + 1cm*s, tnear 1cm) HOPS the real 2.47 mm rim -> LEAK;
-//   (B) the 0.12 mm coplanar self-relief neighbor is SKIPPED (dz < h_eps) -> no acne;
-//   (C) the 2.47 mm real rim occluder is DETECTED (dz >= h_eps) -> shadowed;
-//   (D) a near-coplanar 0.10 mm real occluder (dz < h_eps) is SKIPPED -> lit. This DOCUMENTS the
-//       ~10% near-coplanar residual: a single-hit dz test cannot separate a 0.1 mm-rise genuine
-//       occluder from self-relief. It is a known limitation of a single-hit rise test, NOT a bug
-//       (the per-face horizon/skyline integral is the more robust cure for that tail).
-// Geometry mirrors the diagnosed leak population: a near-vertical wall facing the ~6.8deg sun near-
-// normally (cos_inc up to 1), a real occluder rising ~2.47 mm out of the wall's own tangent plane
-// (median of the 107 float64-confirmed spurious leaks) vs the ~0.12 mm coplanar self-relief -- the
-// ~20x rise separation the offset (distance) and self-skip (topology) both miss.
-//
-// Standalone build/run (no CMake target; Embree4 at /usr/local per CMakeLists):
-//   DEVELOPER_DIR=/Library/Developer/CommandLineTools clang++ -std=c++17 -O2 -I/usr/local/include \
-//       src/cpp/tests/test_riseeps_occlusion.cpp /usr/local/lib/libembree4.dylib \
-//       -o /tmp/test_riseeps_occlusion && /tmp/test_riseeps_occlusion
+/**
+ * @file test_riseeps_occlusion.cpp
+ * @brief Test of the rise-epsilon shadow test against the offset ray origin on a sunlit wall.
+ *
+ * The rise-epsilon test of IlluminationModel (traceOccludedRiseEps, riseEpsMarch) is copied here
+ * and run on a small Embree scene. The ray starts at the centroid of the source facet with
+ * tnear = 0 and no offset. A hit counts as an occluder only if it rises
+ * dz = (P_hit - c_src) . n_src >= h_eps = rise_keps * edge above the source facet plane. Lower
+ * hits are taken as relief of the facet's own surface and the march continues past them.
+ *
+ * Scene: a vertical source wall (normal +x, edges about 2 mm) lit by a Sun 6.8 deg above the
+ * horizon toward +x, so the incidence on the wall is near normal. Parallel walls at x = X rise
+ * exactly X out of the source plane. h_eps = 0.2 x 2.5 mm = 0.5 mm. Checks:
+ * (A) The offset origin (fc + 2 cm n + 1 cm s, tnear 1 cm) starts about 30 mm off the wall, past a
+ *     rim that rises 2.47 mm, so the wall is lit where it should be shadowed.
+ * (B) A neighbor rising 0.12 mm (dz < h_eps) is skipped, so a bare wall shows no self-shadowing.
+ * (C) The 2.47 mm rim (dz >= h_eps) is found and the wall is shadowed.
+ * (D) A real occluder rising only 0.10 mm (dz < h_eps) is skipped and the wall is lit. A test on
+ *     the rise of one hit point cannot tell such an occluder from relief of the facet's own
+ *     surface. This is a limitation of the method, and the test records it as the expected result.
+ * (E) The multi-hit refinement (PTM_ILLUM_RISE_EPS2): a tilted occluder entered near its low edge
+ *     (hit-point rise about 0.2 mm) but with a vertex 3 mm above the plane blocks the ray when the
+ *     float64 crossing is inside the triangle. It still finds the rim and adds no self-shadowing.
+ * Pass: every check passes (exit 0).
+ *
+ * The test has no CMake target and does not link the engine. With Embree 4 in /usr/local:
+ *   DEVELOPER_DIR=/Library/Developer/CommandLineTools clang++ -std=c++17 -O2 -I/usr/local/include \
+ *       src/cpp/tests/test_riseeps_occlusion.cpp /usr/local/lib/libembree4.dylib \
+ *       -o /tmp/test_riseeps_occlusion && /tmp/test_riseeps_occlusion
+ * @note The rise tests here are copies of the engine's. Change them together.
+ */
 #include <embree4/rtcore.h>
 #include <cstdio>
 #include <cmath>
@@ -29,22 +38,20 @@
 
 using V3 = std::array<float,3>;
 
-// Sun at azimuth +x, elevation el (deg); up = +z. A near-vertical wall with normal +x sees this
-// grazing sun near-normally (cos_inc = n.sun ~ cos(el) ~ 1), exactly like the leak population.
+/// Unit vector to the Sun at azimuth +x and elevation el_deg [deg], with up = +z. A wall with
+/// normal +x sees it at incidence cos(i) = cos(el), near 1.
 static std::array<double,3> sunDir(double el_deg) {
     double e = el_deg * M_PI / 180.0;
     return {{ std::cos(e), 0.0, std::sin(e) }};
 }
 
-// Build a scene: source wall (prim 0, x=0 plane, normal +x), plus any subset of parallel occluding
-// walls at chosen x-offsets. A wall parallel to the source at x=X rises exactly X out of the source
-// tangent plane, so the ray's hit there has dz ~ X (dz = t*(sun.n) and sun.n ~ 1). primIDs in build
-// order: source=0, then each requested wall as two triangles.
-// OPTION 3: per-prim double vertices, captured at scene build so the rise-eps2 OR layer can
-// recompute the hit-triangle max rise + a float64 barycentric-interior test (mirrors production
-// face_verts_local_). g_tri[prim] = {A,B,C} for the prim built in order.
+/// Vertices of each primitive of the last scene built, g_tri[prim] = {A, B, C}, for the
+/// multi-hit test (the engine keeps face_verts_local_ for the same purpose).
 static std::vector<std::array<std::array<double,3>,3>> g_tri;
 
+/// Scene of the source wall (prim 0, plane x = 0, normal +x) and one parallel wall at each x in
+/// wall_x [m], two triangles each, in that order. A hit on the wall at x = X has
+/// dz = t (d . n) = X.
 static RTCScene buildScene(RTCDevice dev, const std::vector<double>& wall_x) {
     RTCScene scene = rtcNewScene(dev);
     rtcSetSceneFlags(scene, RTC_SCENE_FLAG_ROBUST);
@@ -60,10 +67,10 @@ static RTCScene buildScene(RTCDevice dev, const std::vector<double>& wall_x) {
         tris.push_back({i0,i1,i2});
         g_tri.push_back({{ {{a[0],a[1],a[2]}}, {{b[0],b[1],b[2]}}, {{c[0],c[1],c[2]}} }});
     };
-    // prim 0: source near-vertical wall at x=0, centroid (0,0,0), normal +x (edges ~2 mm).
+    // prim 0: source wall at x = 0, centroid (0,0,0), normal +x, edges 2-3.2 mm
     addTri({0,-0.001f,-0.001f}, {0,0.001f,-0.001f}, {0,0,0.002f});
-    // each requested occluding wall: a parallel vertical wall at x=X, spanning +/-5 mm in y and z so
-    // the y=0 center ray (which hits x=X at z ~ X*tan(el) < 0.3 mm) lands on it.
+    // Each wall spans +/-5 mm in y and z, so the ray from the centroid, which reaches x = X at
+    // z = X tan(el) < 0.3 mm, hits it
     for (double x : wall_x) {
         float xf = (float)x;
         addTri({xf,-0.005f,-0.005f}, {xf,0.005f,-0.005f}, {xf,0.005f,0.005f});
@@ -82,10 +89,9 @@ static RTCScene buildScene(RTCDevice dev, const std::vector<double>& wall_x) {
     return scene;
 }
 
-// OPTION 3 geometry: source wall (prim 0) + ONE TILTED occluder triangle (prim 1) that the center
-// ray CROSSES near its low shared edge (hit-point rise ~0.2 mm < h_eps) while a far vertex rises to
-// ~3 mm (>> h_eps). This is the near-coplanar residual the single hit-POINT dz test misses but the
-// hit-TRIANGLE rise catches -- the exact case OPTION 3 targets.
+/// Scene of the source wall (prim 0) and one tilted occluder (prim 1) that the ray from the
+/// centroid crosses near its low edge (hit-point rise about 0.2 mm, below h_eps) while its far
+/// vertex rises 3 mm. The single-hit test skips it and the multi-hit refinement blocks on it.
 static RTCScene buildSceneTilted(RTCDevice dev) {
     RTCScene scene = rtcNewScene(dev);
     rtcSetSceneFlags(scene, RTC_SCENE_FLAG_ROBUST);
@@ -100,8 +106,8 @@ static RTCScene buildSceneTilted(RTCDevice dev) {
         g_tri.push_back({{ {{a[0],a[1],a[2]}}, {{b[0],b[1],b[2]}}, {{c[0],c[1],c[2]}} }});
     };
     addTri({0,-0.001f,-0.001f}, {0,0.001f,-0.001f}, {0,0,0.002f});            // prim 0: source wall
-    // prim 1: low edge AB at x=0.2 mm (z=0), far vertex C at x=3 mm (z=+10 mm). Center ray from the
-    // origin (dir ~ +x, +z 6.8deg) crosses near AB at x~0.21 mm; C rises to 3 mm.
+    // prim 1: low edge AB at x = 0.2 mm (z = 0), far vertex C at x = 3 mm (z = 10 mm). The ray from
+    // the origin, 6.8 deg above +x, crosses it near AB at x of about 0.21 mm.
     addTri({0.0002f,-0.005f,0.0f}, {0.0002f,0.005f,0.0f}, {0.003f,0.0f,0.010f});
     V3* vb=(V3*)rtcSetNewGeometryBuffer(geom,RTC_BUFFER_TYPE_VERTEX,0,RTC_FORMAT_FLOAT3,sizeof(V3),verts.size());
     for(size_t i=0;i<verts.size();++i) vb[i]=verts[i];
@@ -111,7 +117,9 @@ static RTCScene buildSceneTilted(RTCDevice dev) {
     return scene;
 }
 
+/// Closest hit of a ray: whether it hit, the primitive, and the distance [m].
 struct Hit { bool hit; unsigned prim; float t; };
+/// Closest hit along d (normalized here) from o, beyond tnear [m].
 static Hit nearestHit(RTCScene s, std::array<double,3> o, std::array<double,3> d, float tnear) {
     double dl = std::sqrt(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
     RTCRayHit rh{};
@@ -124,21 +132,23 @@ static Hit nearestHit(RTCScene s, std::array<double,3> o, std::array<double,3> d
     return { rh.hit.geomID!=RTC_INVALID_GEOMETRY_ID, rh.hit.primID, rh.ray.tfar };
 }
 
-// Production offset path: origin = fc + 2cm*n + 1cm*s, tnear = 1cm floor. Occluded iff any hit.
+/// Offset-origin shadow test of the illumination model with its 1 cm floor: origin
+/// fc + 2 cm n + 1 cm s, tnear 1 cm, occluded if anything is hit.
 static bool occludedBuggy(RTCScene s, std::array<double,3> fc, std::array<double,3> n,
                           std::array<double,3> sd) {
     double dl = std::sqrt(sd[0]*sd[0]+sd[1]*sd[1]+sd[2]*sd[2]);
     std::array<double,3> shat = {sd[0]/dl, sd[1]/dl, sd[2]/dl};
-    const double eps_n = 0.02, eps_d = 0.01;   // 2x/1x of the 1cm floor
+    const double eps_n = 0.02, eps_d = 0.01;   // 2x and 1x the 1 cm floor [m]
     std::array<double,3> o = { fc[0]+n[0]*eps_n+shat[0]*eps_d,
                                fc[1]+n[1]*eps_n+shat[1]*eps_d,
                                fc[2]+n[2]*eps_n+shat[2]*eps_d };
     return nearestHit(s, o, sd, 0.01f).hit;
 }
 
-// Rise-epsilon (the traceOccludedRiseEps algorithm): march from the centroid (tnear~0), rejecting a
-// hit as self-relief iff prim==src OR its rise dz = t*(dir_hat . n_src) < h_eps; the first hit with
-// dz >= h_eps is a real occluder. Reports the occluder's dz and the largest self-relief dz skipped.
+/// Rise-epsilon test as in riseEpsMarch: march from the centroid with tnear = 0, skipping the
+/// source primitive and every hit with dz = t (d . n_src) < h_eps. The first hit with
+/// dz >= h_eps is an occluder. Reports its primitive and dz and the largest dz skipped [m].
+/// At most 64 steps, and a step that does not advance tnear ends the march as lit.
 static bool occludedRiseEps(RTCScene s, std::array<double,3> fc, std::array<double,3> sd,
                             std::array<double,3> ns, unsigned src, double h_eps,
                             unsigned& occ_prim, double& occ_dz, double& max_skip_dz) {
@@ -150,20 +160,21 @@ static bool occludedRiseEps(RTCScene s, std::array<double,3> fc, std::array<doub
         Hit h = nearestHit(s, fc, sd, tnear);
         if (!h.hit) return false;                       // clear to the sun
         double dz = (double)h.t * dir_dot_n;
-        if (h.prim==src || dz < h_eps) {                // self / self-relief -> skip, march past it
+        if (h.prim==src || dz < h_eps) {                // source facet or its relief: march past it
             if (h.prim != src) max_skip_dz = std::max(max_skip_dz, dz);
             float tn = h.t + std::max(h.t*1e-4f, 1e-6f);
             if (!(tn > tnear)) return false;
             tnear = tn; continue;
         }
-        occ_prim = h.prim; occ_dz = dz; return true;    // real occluder (rises >= h_eps out of plane)
+        occ_prim = h.prim; occ_dz = dz; return true;    // occluder, rises >= h_eps out of the plane
     }
     return false;
 }
 
-// Rise-epsilon OPTION 3 (use_rise_eps2_): identical march, but a would-be-skip hit (prim!=src,
-// dz<h_eps) STILL blocks iff it is a float64-INTERIOR crossing (bary_min > bary_eps) of a triangle
-// whose max-vertex rise >= h_eps. Mirrors the production traceOccludedRiseEps OR layer exactly.
+/// Rise-epsilon test with the multi-hit refinement (PTM_ILLUM_RISE_EPS2), as in riseEpsMarch.
+/// The same march, but a low hit on another primitive (dz < h_eps) still blocks if the triangle
+/// has a vertex at least h_eps above the source plane and the float64 crossing
+/// (Moller-Trumbore) has smallest barycentric coordinate > bary_eps.
 static bool occludedRiseEps2(RTCScene s, std::array<double,3> fc, std::array<double,3> sd,
                              std::array<double,3> ns, unsigned src, double h_eps, double bary_eps) {
     double dl = std::sqrt(sd[0]*sd[0]+sd[1]*sd[1]+sd[2]*sd[2]);
@@ -195,7 +206,7 @@ static bool occludedRiseEps2(RTCScene s, std::array<double,3> fc, std::array<dou
                     double qx=sy*e1z-sz*e1y, qy=sz*e1x-sx*e1z, qz=sx*e1y-sy*e1x;
                     double vv=(dh[0]*qx+dh[1]*qy+dh[2]*qz)*invd;
                     double bmin=std::min(u,std::min(vv,1.0-u-vv));
-                    if (bmin > bary_eps) self_or_low = false;   // real interior occluder
+                    if (bmin > bary_eps) self_or_low = false;   // interior crossing: occluder
                 }
             }
         }
@@ -207,7 +218,7 @@ static bool occludedRiseEps2(RTCScene s, std::array<double,3> fc, std::array<dou
     return false;
 }
 
-// Raw first non-source hit and its dz -- used to MEASURE each wall's out-of-plane rise directly.
+/// dz [m] of the first hit on a primitive other than the source, to check the rise of each wall.
 static bool firstNonSrcDz(RTCScene s, std::array<double,3> fc, std::array<double,3> sd,
                           std::array<double,3> ns, unsigned src, double& dz_out) {
     double dl = std::sqrt(sd[0]*sd[0]+sd[1]*sd[1]+sd[2]*sd[2]);
@@ -226,23 +237,23 @@ static bool firstNonSrcDz(RTCScene s, std::array<double,3> fc, std::array<double
 int main() {
     RTCDevice dev = rtcNewDevice("");
 
-    const std::array<double,3> fc = {0,0,0};              // TRUE centroid (rise-eps starts here)
-    const std::array<double,3> n  = {1,0,0};              // steep wall normal, sunward, ~90deg slope
-    const auto sd = sunDir(6.8);                          // grazing max-elevation sun (near-normal on the wall)
+    const std::array<double,3> fc = {0,0,0};              // source centroid, the ray origin
+    const std::array<double,3> n  = {1,0,0};              // wall normal, toward the Sun
+    const auto sd = sunDir(6.8);                          // low Sun, near-normal on the wall
     const unsigned src = 0;                               // source wall primID
-    // h_eps = rise_keps * local_edge. Production defaults: k=0.2, mesh median edge ~2.5 mm -> 0.5 mm.
+    // h_eps = rise_keps * local_edge, with the default k = 0.2 and a 2.5 mm facet edge
     const double local_edge = 0.0025;                     // 2.5 mm facet
     const double rise_keps  = 0.2;
     const double h_eps = rise_keps * local_edge;          // 0.5 mm
 
-    // Rise magnitudes matching the diag: self-relief 0.12 mm, real rim 2.47 mm, near-coplanar 0.10 mm.
+    // Wall rises: relief of the source surface 0.12 mm, rim 2.47 mm, near-coplanar occluder 0.10 mm
     const double X_SELF = 0.00012, X_RIM = 0.00247, X_NEAR = 0.00010;
 
-    RTCScene sRim   = buildScene(dev, {X_SELF, X_RIM});   // self-relief + real rim
-    RTCScene sSelf  = buildScene(dev, {X_SELF});          // self-relief only (acne check)
-    RTCScene sNear  = buildScene(dev, {X_NEAR});          // near-coplanar real occluder (residual)
+    RTCScene sRim   = buildScene(dev, {X_SELF, X_RIM});   // relief and rim
+    RTCScene sSelf  = buildScene(dev, {X_SELF});          // relief only (self-shadowing check)
+    RTCScene sNear  = buildScene(dev, {X_NEAR});          // near-coplanar occluder, below h_eps
     RTCScene sOpen  = buildScene(dev, {});                // bare wall
-    RTCScene sRimO  = buildScene(dev, {X_RIM});           // real rim only (dz measurement)
+    RTCScene sRimO  = buildScene(dev, {X_RIM});           // rim only (dz check)
 
     int pass=0, fail=0;
     auto check=[&](const char* name, bool got, bool want){
@@ -257,7 +268,7 @@ int main() {
     printf("Rise-epsilon occlusion test (steep sunward wall, 6.8deg sun; h_eps = %.1f x %.1f mm = %.2f mm)\n",
            rise_keps, local_edge*1000, h_eps*1000);
 
-    // -- MEASURE the separating quantity: self-relief rise vs real occluder rise --
+    // The rise dz of the relief and of the rim, on either side of h_eps
     double dz_self=0, dz_rim=0;
     firstNonSrcDz(sSelf, fc, sd, n, src, dz_self);
     firstNonSrcDz(sRimO, fc, sd, n, src, dz_rim);
@@ -265,31 +276,31 @@ int main() {
     checkd("self-relief neighbor rise dz (expect ~0.12 mm, < h_eps)", dz_self, 0.00008, 0.00016);
     checkd("real rim occluder rise dz (expect ~2.47 mm, >= h_eps)",   dz_rim,  0.00230, 0.00260);
 
-    // -- rim occluder PRESENT: face is geometrically shadowed; correct = SHADOWED --
+    // Rim present: the wall is in shadow
     printf("-- rim occluder PRESENT (correct = SHADOWED) --\n");
-    // (A) production offset LEAKS: lit when the 2.47 mm rim must shadow it (offset hops the rim).
+    // (A) The offset origin starts past the 2.47 mm rim, so the wall is wrongly lit
     bool leak = occludedBuggy(sRim, fc, n, sd);
     check("BUGGY offset (2cm n + 1cm s, tnear 1cm) -> LEAK (lit)", leak, false);
     printf("     [buggy offset lifts the origin ~29 mm off the wall plane -> above the 2.47 mm rim: %s]\n",
            leak?"SHADOWED":"lit (the diagnosed leak)");
-    // (B)+(C) rise-eps skips the 0.12 mm self-relief and DETECTS the 2.47 mm rim -> SHADOWED.
+    // (B) and (C) Rise epsilon skips the 0.12 mm relief and blocks on the 2.47 mm rim
     unsigned op; double odz, msdz;
     bool ss = occludedRiseEps(sRim, fc, sd, n, src, h_eps, op, odz, msdz);
     check("RISE-EPS skips 0.12mm self-relief, detects 2.47mm rim", ss, true);
     printf("     [rise-eps skipped self-relief up to %.3f mm (< %.2f mm), then blocked on rim primID=%u at dz=%.3f mm]\n",
            msdz*1000, h_eps*1000, op, odz*1000);
 
-    // -- rim occluder ABSENT: open sunward wall; correct = lit; acne check --
+    // No rim: the wall is lit, and relief must not shadow it
     printf("-- self-relief ONLY, no rim (correct = lit; acne check) --\n");
-    // (B) rise-eps stays LIT on the near-coplanar self-relief neighbor -> no acne.
+    // (B) Rise epsilon stays lit with the 0.12 mm relief
     bool acne = occludedRiseEps(sSelf, fc, sd, n, src, h_eps, op, odz, msdz);
     check("RISE-EPS open wall + 0.12mm self-relief stays lit (no acne)", acne, false);
-    // Bare wall stays lit too (baseline).
+    // Bare wall, both tests lit
     check("RISE-EPS bare wall lit", occludedRiseEps(sOpen, fc, sd, n, src, h_eps, op, odz, msdz), false);
-    // Production offset also lit on the bare wall (consistent baseline).
     check("BUGGY offset bare wall lit", occludedBuggy(sOpen, fc, n, sd), false);
 
-    // -- DOCUMENTED RESIDUAL: a genuine 0.10 mm-rise occluder (< h_eps) is skipped -> lit --
+    // (D) An occluder rising 0.10 mm (< h_eps) is skipped and the wall is lit, a limitation
+    // of the method
     printf("-- near-coplanar 0.10 mm REAL occluder (dz < h_eps): DOCUMENTED ~10%% residual --\n");
     bool nearres = occludedRiseEps(sNear, fc, sd, n, src, h_eps, op, odz, msdz);
     check("RISE-EPS near-coplanar 0.10mm occluder SKIPPED (residual, lit)", nearres, false);
@@ -298,11 +309,11 @@ int main() {
            "      per-face horizon/skyline integral is the more robust cure for this near-coplanar tail.]\n",
            X_NEAR*1000);
 
-    // -- OPTION 3 (rise-eps2): the TILTED near-coplanar occluder the single hit-POINT dz misses --
+    // (E) Multi-hit refinement: the tilted occluder skipped by the single-hit test
     printf("-- OPTION 3 (rise-eps2): tilted occluder crossed near its low edge (dz~0.2mm < h_eps) but\n"
            "   rising to ~3mm at a far vertex; single-hit dz MISSES it, the hit-TRIANGLE rise CATCHES it --\n");
-    const double bary_eps = 0.0;   // production default: strictly-inside interior test
-    { // rebuild so g_tri matches the scene being queried (g_tri is scene-scoped)
+    const double bary_eps = 0.0;   // engine default: the crossing must be strictly inside
+    { // each scene is built immediately before its query, since g_tri holds the last scene built
         RTCScene sT = buildSceneTilted(dev);
         double dz_t=0; firstNonSrcDz(sT, fc, sd, n, src, dz_t);
         checkd("tilted occluder hit-POINT rise dz (expect ~0.2 mm, < h_eps)", dz_t, 0.00010, 0.00045);
@@ -312,13 +323,13 @@ int main() {
               occludedRiseEps2(sT, fc, sd, n, src, h_eps, bary_eps), true);
         rtcReleaseScene(sT);
     }
-    { RTCScene sSb = buildScene(dev, {X_SELF});                     // self-relief only: tri_max<h_eps
+    { RTCScene sSb = buildScene(dev, {X_SELF});                     // relief only: tri_max < h_eps
       check("rise-eps2 open wall + 0.12mm self-relief stays lit (NO acne)",
             occludedRiseEps2(sSb, fc, sd, n, src, h_eps, bary_eps), false); rtcReleaseScene(sSb); }
     { RTCScene sOb = buildScene(dev, {});
       check("rise-eps2 bare wall lit (NO acne)",
             occludedRiseEps2(sOb, fc, sd, n, src, h_eps, bary_eps), false); rtcReleaseScene(sOb); }
-    { RTCScene sRb = buildScene(dev, {X_SELF, X_RIM});             // superset: still catches the 2.47mm rim
+    { RTCScene sRb = buildScene(dev, {X_SELF, X_RIM});             // rim still found
       check("rise-eps2 still detects the 2.47mm rim (superset of base) -> SHADOWED",
             occludedRiseEps2(sRb, fc, sd, n, src, h_eps, bary_eps), true); rtcReleaseScene(sRb); }
 
