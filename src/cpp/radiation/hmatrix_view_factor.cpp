@@ -3448,10 +3448,12 @@ struct RandomizedSVDResult {
  * With k = min(target_rank + oversampling, m, n), a Gaussian test matrix Omega
  * (n x k) gives Y = (A A^T)^q A Omega. Householder QR of Y gives an orthonormal
  * basis Q (m x k), and the SVD of the small matrix B = Q^T A = U_B Sigma V^T
- * gives U = Q U_B. The power steps are not re-orthonormalized (Algorithm 4.3 of
- * Halko et al.), so for large q round-off limits the accuracy of the smaller
- * singular values. The cost is O(m n k) against O(m n min(m, n)) for a full
- * SVD. If k >= min(m, n) - 1 the full Jacobi SVD is returned instead.
+ * gives U = Q U_B. The power steps are not re-orthonormalized (Halko et al.,
+ * 2011, Algorithm 4.3), so singular values below about mu^(1/(2q+1)) sigma_0
+ * are lost to round-off (their Remark 4.3), with mu the machine precision.
+ * At the default q = 2 that is about 7e-4 sigma_0, and a truncation tolerance
+ * near or below it is not met. The cost is O(m n k) against O(m n min(m, n))
+ * for a full SVD. If k >= min(m, n) - 1 the full Jacobi SVD is returned instead.
  *
  * @param A                 Block, m x n
  * @param target_rank       Rank sought
@@ -3919,10 +3921,12 @@ bool HMatrixViewFactor::tryCompressToLowRankACA(
 
         if (j_pivot < 0) {
             // The residual row is zero on every unused column, as for a floor
-            // facet occluded from the whole column cluster. Stopping here would
-            // end the approximation at rank 0 although other rows of the block
-            // are nonzero. The row is marked used and the next unused row is
-            // tried without adding a term, at most m times.
+            // facet occluded from the whole column cluster. Stopping here at
+            // the first row would return rank 0 although other rows are nonzero,
+            // and the caller may then store the whole block as zeros, removing
+            // its infrared coupling (for a crater, floor to wall). The row is
+            // marked used and the next unused row is tried without adding a
+            // term, at most m times.
             used_rows[i_pivot] = true;
             int alt = -1;
             for (int i = 0; i < m; ++i) { if (!used_rows[i]) { alt = i; break; } }
@@ -4161,11 +4165,11 @@ int HMatrixViewFactor::refinedQuadratureOrder(int fi, int fj) const {
     // m = max(ceil(w d / r), nearfield_quadrature_order), clamped to
     // [1, kMaxNearFieldQuadOrder], with d = sqrt(A_i) + sqrt(A_j) and w the
     // near-field window factor. The adaptive term is 1 at the window edge and
-    // rises as the pair closes. The configured order is a floor under it, not
-    // a replacement: the fixed order 3 of the sparse builder gave about four
-    // times the mass-weighted error of max(3, adaptive) against a Richardson
-    // reference, so this builder is never coarser than the sparse builder on
-    // the same pair. The order is symmetric in (fi, fj).
+    // rises as the pair closes, to 10 for two adjacent equilateral facets at
+    // the default window factor 4. The configured order, the fixed order of
+    // the sparse builder, is a floor under it, not a replacement, so this
+    // builder never uses a lower order than the sparse builder on the same
+    // pair. The order is symmetric in (fi, fj).
     const double d = std::sqrt(face_areas_[fi]) + std::sqrt(face_areas_[fj]);
     auto rv = subtract(face_centers_[fj], face_centers_[fi]);
     const double r0 = std::sqrt(dot(rv, rv));
@@ -4240,8 +4244,8 @@ bool HMatrixViewFactor::isVisible(int face_a, int face_b) const {
 namespace {
 
 /// Append every global row a root block writes, through hierarchical
-/// children. Returns false if a descendant is disk-backed, since its row map
-/// is in the out-of-core file.
+/// children. Returns false at a disk-backed block, although its row map is
+/// also kept in memory, so an out-of-core matrix always takes the atomic schedule.
 bool collectWrittenRows(const radiation::HMatrixBlock& blk, std::vector<int>& out) {
     if (const auto* hb = std::get_if<radiation::HierarchicalBlock>(&blk.data)) {
         bool ok = true;
@@ -4601,9 +4605,11 @@ std::array<double, 3> HMatrixViewFactor::cross(
 
 // File layout, all in host byte order: magic and version (uint32), n_rows,
 // n_cols and the number of root blocks (size_t), then for each root block a
-// bool presence flag and the block, then six size_t block counts. A block is
-// its row and column index vectors, a BlockType byte and the payload of that
-// type. std::vector lengths are size_t, Eigen matrix and vector dimensions int.
+// bool presence flag and the block, then five size_t block counts (zero,
+// sparse, low-rank, dense, hierarchical) and the total number of stored
+// entries (size_t). A block is its row and column index vectors, a BlockType
+// byte and the payload of that type. std::vector lengths are size_t, Eigen
+// matrix and vector dimensions int.
 //
 // The magic is the ASCII codes of "HMAT" as one integer, so a little-endian
 // file begins with the bytes "TAMH".
@@ -4734,6 +4740,8 @@ static void writeHierarchicalBlock(std::ostream& out, const HierarchicalBlock& b
     }
 }
 
+/// Write a block as its row and column index vectors, a BlockType byte and the
+/// payload of that type. Children of a hierarchical block are written recursively.
 static void writeBlock(std::ostream& out, const HMatrixBlock& block) {
     // Write row/col indices
     writeVector(out, block.row_indices);
@@ -4907,6 +4915,8 @@ static HierarchicalBlock readHierarchicalBlock(std::istream& in) {
     return block;
 }
 
+/// Read a block written by writeBlock(), children included. Throws
+/// std::runtime_error on an unknown block type.
 static std::unique_ptr<HMatrixBlock> readBlock(std::istream& in) {
     auto block = std::make_unique<HMatrixBlock>();
 
@@ -5240,7 +5250,7 @@ bool HMatrixViewFactor::writeBinary(const std::string& filename) const {
         }
         std::cout << " done" << std::endl;
 
-        // Block counts, read back and printed by readBinary()
+        // Block counts and total stored entries, read back by readBinary()
         out.write(reinterpret_cast<const char*>(&num_zero_blocks_), sizeof(num_zero_blocks_));
         out.write(reinterpret_cast<const char*>(&num_sparse_blocks_), sizeof(num_sparse_blocks_));
         out.write(reinterpret_cast<const char*>(&num_lowrank_blocks_), sizeof(num_lowrank_blocks_));
