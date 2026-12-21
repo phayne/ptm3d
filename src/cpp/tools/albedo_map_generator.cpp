@@ -1,3 +1,15 @@
+/**
+ * @file albedo_map_generator.cpp
+ * @brief Per-facet albedo files for icosphere meshes, sampled from a global
+ *        albedo map in FITS format.
+ *
+ * For each mesh resolution N from min_res to max_res, the albedo at every facet
+ * center is interpolated bilinearly from the map. Facets left without a value
+ * take that of the nearest facet with one, and values outside [0.01, 0.99] are
+ * replaced by a weighted mean of nearby facets. The result is written as
+ * <Body>_Albedo_res<N>.bin, the file the thermal engine reads for that mesh
+ * resolution.
+ */
 #include "../mesh/mesh_utils.h"
 #include "../maps/spatial_map.h"
 #include "../constants/constants.h"
@@ -16,28 +28,36 @@
 
 using namespace ptm;
 
-// Constants for albedo processing
 namespace {
-    constexpr double MIN_REASONABLE_ALBEDO = 0.01;  // Minimum reasonable albedo
-    constexpr double MAX_REASONABLE_ALBEDO = 0.99;  // Maximum reasonable albedo
-    constexpr double DEFAULT_ALBEDO = 0.5;         // Default value if no valid albedo found
+    // Albedos outside [MIN_REASONABLE_ALBEDO, MAX_REASONABLE_ALBEDO] are replaced
+    // by fixOutOfRangeAlbedos()
+    constexpr double MIN_REASONABLE_ALBEDO = 0.01;
+    constexpr double MAX_REASONABLE_ALBEDO = 0.99;
+    // Initial value of every facet, and the marker of a facet with no map
+    // value yet. A map value equal to it is also treated as missing.
+    constexpr double DEFAULT_ALBEDO = 0.5;
 }
 
-// Longitude range for handling the prime meridian edge cases
+/**
+ * @brief Longitude margin for a mesh of a given resolution [deg].
+ *
+ * 2.5 times 360/(5 4^N), limited to 0.5-5 deg. Not called in this program.
+ *
+ * @param resolution Icosphere subdivision level N
+ */
 double calculateLongitudeBuffer(int resolution) {
-    // For an icosphere at resolution N, triangles are approximately 360°/(4^N * 5) in angular size
-    // We want buffer to be 2-3x a typical triangle width to ensure smooth transitions
     double base_triangle_size = 360.0 / (std::pow(4, resolution) * 5);
     double buffer = std::min(5.0, std::max(0.5, base_triangle_size * 2.5));
-    
-    // Print info about the buffer being used
-    //std::cout << "Using longitude boundary buffer of " << buffer
-    //          << "° for mesh resolution " << resolution << std::endl;
 
     return buffer;
 }
 
-// Progress bar utility function
+/**
+ * @brief Draw a text progress bar on the current line of standard output.
+ * @param current  Items done
+ * @param total    Items in all
+ * @param barWidth Bar width in characters
+ */
 void printProgressBar(size_t current, size_t total, int barWidth = 50) {
     float progress = static_cast<float>(current) / total;
     int pos = static_cast<int>(barWidth * progress);
@@ -57,6 +77,15 @@ void exportAlbedoMapToFile(const std::string& filename, const std::vector<double
 std::vector<double> importAlbedoMapFromFile(const std::string& filename);
 
 
+/**
+ * @brief Basic checks that a file is FITS before CFITSIO opens it.
+ *
+ * The file must exist, be at least one 2880-byte FITS block long, and begin
+ * with the SIMPLE keyword.
+ *
+ * @param filename Path of the FITS file
+ * @return True if all checks pass.
+ */
 bool validateFITSFile(const std::string& filename) {
     std::cout << "Validating FITS file: " << filename << std::endl;
     
@@ -72,7 +101,7 @@ bool validateFITSFile(const std::string& filename) {
         return false;
     }
     
-    // Check file size (should be at least 2880 bytes for a valid FITS file)
+    // A FITS file holds at least one 2880-byte block
     testFile.seekg(0, std::ios::end);
     std::streamsize fileSize = testFile.tellg();
     if (fileSize < 2880) {
@@ -93,6 +122,19 @@ bool validateFITSFile(const std::string& filename) {
     return true;
 }
 
+/**
+ * @brief Read a 2-D FITS image into a SpatialMap with CFITSIO, without FITSReader.
+ *
+ * The fallback when SpatialMap::loadFromFITS fails. The bounds follow from the
+ * linear WCS keywords as in FITSReader::readWCS: lon_min = CRVAL1 -
+ * (CRPIX1 - 1) CDELT1 and lon_max = lon_min + NAXIS1 CDELT1, likewise for
+ * latitude. A missing keyword defaults on its own: CRPIX to the image center,
+ * CRVAL to 0, CDELT to 1 deg. NaN pixels are set to 0.
+ *
+ * @param map      Map to fill
+ * @param filename Path of the FITS file
+ * @return True on success.
+ */
 bool directLoadFITSToSpatialMap(SpatialMap& map, const std::string& filename) {
     fitsfile* fptr = nullptr;
     int status = 0;
@@ -128,7 +170,7 @@ bool directLoadFITSToSpatialMap(SpatialMap& map, const std::string& filename) {
     double crval1 = 0, crval2 = 0;  // Value at reference pixel
     double cdelt1 = 0, cdelt2 = 0;  // Pixel size/increment
     
-    // Get WCS keywords (with fallback defaults for lunar maps)
+    // WCS keywords, each with its own default when absent
     fits_read_key(fptr, TDOUBLE, "CRPIX1", &crpix1, nullptr, &status);
     if (status) {
         status = 0;
@@ -165,7 +207,7 @@ bool directLoadFITSToSpatialMap(SpatialMap& map, const std::string& filename) {
         cdelt2 = 1.0;  // Default to 1 degree per pixel
     }
     
-    // Calculate coordinate ranges (matches FITSReader::readWCS convention)
+    // Bounds as FITSReader::readWCS computes them
     double lon_min = crval1 - (crpix1 - 1) * cdelt1;
     double lon_max = lon_min + width * cdelt1;
     double lat_min = crval2 - (crpix2 - 1) * cdelt2;
@@ -233,7 +275,7 @@ bool directLoadFITSToSpatialMap(SpatialMap& map, const std::string& filename) {
     
     std::cout << "Data range: " << min_val << " to " << max_val << std::endl;
     
-    // Manually initialize the SpatialMap with the data we've loaded
+    // Fill the SpatialMap from the pixel array
     bool success = map.initializeFromData(
         image_data.data(), 
         width, 
@@ -253,7 +295,16 @@ bool directLoadFITSToSpatialMap(SpatialMap& map, const std::string& filename) {
     return true;
 }
 
-// Function to safely load FITS file with error handling
+/**
+ * @brief Check the FITS structure with CFITSIO, then load it with
+ *        SpatialMap::loadFromFITS.
+ *
+ * The primary HDU must be a 2-D image. Exceptions are caught and reported.
+ *
+ * @param map      Map to fill
+ * @param filename Path of the FITS file
+ * @return True if the map loaded with positive dimensions.
+ */
 bool safelyLoadFITSFile(SpatialMap& map, const std::string& filename) {
     try {
         // First validate the file
@@ -263,8 +314,7 @@ bool safelyLoadFITSFile(SpatialMap& map, const std::string& filename) {
         
         std::cout << "Attempting to load FITS file..." << std::endl;
         
-        // Step-by-step FITS loading with additional validation
-        // 1. First check if we can open the file with CFITSIO directly
+        // 1. Open with CFITSIO
         fitsfile* fptr = nullptr;
         int status = 0;
         
@@ -278,7 +328,7 @@ bool safelyLoadFITSFile(SpatialMap& map, const std::string& filename) {
             return false;
         }
         
-        // 2. Get basic information about the FITS file
+        // 2. Count the HDUs
         int num_hdus = 0;
         fits_get_num_hdus(fptr, &num_hdus, &status);
         
@@ -292,7 +342,7 @@ bool safelyLoadFITSFile(SpatialMap& map, const std::string& filename) {
         
         std::cout << "FITS file has " << num_hdus << " HDUs" << std::endl;
         
-        // 3. Move to the primary HDU (image data)
+        // 3. Move to the primary HDU
         int hdu_type = 0;
         fits_movabs_hdu(fptr, 1, &hdu_type, &status);
         
@@ -304,14 +354,14 @@ bool safelyLoadFITSFile(SpatialMap& map, const std::string& filename) {
             return false;
         }
         
-        // 4. Check that this is an image HDU
+        // 4. It must be an image
         if (hdu_type != IMAGE_HDU) {
             std::cerr << "Error: Primary HDU is not an image (" << hdu_type << ")" << std::endl;
             fits_close_file(fptr, &status);
             return false;
         }
         
-        // 5. Get the dimensions of the image
+        // 5. It must be two-dimensional
         int num_dims = 0;
         fits_get_img_dim(fptr, &num_dims, &status);
         
@@ -334,13 +384,11 @@ bool safelyLoadFITSFile(SpatialMap& map, const std::string& filename) {
         
         std::cout << "FITS image dimensions: " << dims[0] << "x" << dims[1] << std::endl;
         
-        // Close the FITS file - we've validated it, now let SpatialMap load it
         fits_close_file(fptr, &status);
         
-        // 6. Now let SpatialMap attempt to load the file
+        // 6. Load through SpatialMap
         std::cout << "Validated FITS structure, now loading into SpatialMap..." << std::endl;
         
-        // Try loading with verbose output for debugging
         bool result = map.loadFromFITS(filename);
         
         if (!result) {
@@ -348,7 +396,6 @@ bool safelyLoadFITSFile(SpatialMap& map, const std::string& filename) {
             return false;
         }
         
-        // Validate data after loading
         if (map.getWidth() <= 0 || map.getHeight() <= 0) {
             std::cerr << "Error: Loaded map has invalid dimensions: " 
                       << map.getWidth() << "x" << map.getHeight() << std::endl;
@@ -368,12 +415,25 @@ bool safelyLoadFITSFile(SpatialMap& map, const std::string& filename) {
 }
 
 /**
- * This utility pre-computes albedo maps for different mesh resolutions.
- * It loads a high-resolution albedo FITS map and calculates the appropriate
- * albedo for each face in meshes of different resolutions.
+ * @brief Write per-facet albedo files for a range of icosphere resolutions.
+ *
+ * Usage: albedo_map_generator <albedo.fits> <output_dir> [min_res] [max_res],
+ * with resolutions 3 to 7 by default. For each resolution:
+ * (1) the map is interpolated bilinearly at each facet center, at the facet's
+ * latitude (north positive) as every engine sampling path does, and values in
+ * [0, 1] other than the map's missing value are kept,
+ * (2) the same interpolation is repeated for facets still at DEFAULT_ALBEDO,
+ * (3) facets still without a value take the value of the nearest facet that
+ * has one, (4) fixOutOfRangeAlbedos() replaces values outside [0.01, 0.99],
+ * (5) values are clamped to [0.01, 1], and values equal to the map's missing
+ * value, NaN or outside [0, 1] are set to DEFAULT_ALBEDO.
+ * The body name in the output file name is guessed from the input file name
+ * (lunar or moon, mercury, europa, mars, enceladus, titan, ceres) and is
+ * Europa otherwise.
+ *
+ * @return 0 on success, 1 on a usage error or when the map cannot be read.
  */
 int main(int argc, char** argv) {
-    // Parse arguments
     if (argc < 3) {
         std::cout << "Usage: " << argv[0] << " <high_res_albedo.fits> <output_dir> [min_res] [max_res]" << std::endl;
         std::cout << "  min_res: Minimum resolution level (default: 3)" << std::endl;
@@ -386,15 +446,12 @@ int main(int argc, char** argv) {
     int min_resolution = (argc > 3) ? std::stoi(argv[3]) : 3;
     int max_resolution = (argc > 4) ? std::stoi(argv[4]) : 7;
     
-    // Create output directory if it doesn't exist
     std::filesystem::create_directories(output_dir);
     
-    // Load high-resolution albedo map
     std::cout << "Loading high-resolution albedo map: " << input_map << std::endl;
     SpatialMap albedo_map;
 
-    // Primary path: use SpatialMap::loadFromFITS (correct WCS via FITSReader)
-    // Fallback: directLoadFITSToSpatialMap with manual WCS handling
+    // SpatialMap::loadFromFITS first, then the direct CFITSIO reader
     if (!safelyLoadFITSFile(albedo_map, input_map)) {
         std::cout << "Standard FITS loading failed, trying direct approach..." << std::endl;
         if (!directLoadFITSToSpatialMap(albedo_map, input_map)) {
@@ -403,7 +460,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Add additional validation after loading
     if (albedo_map.getMin() < 0.0 || albedo_map.getMax() > 1.0) {
         std::cout << "Warning: Albedo values outside expected range [0,1]." << std::endl;
         std::cout << "Map range: " << albedo_map.getMin() << " to " << albedo_map.getMax() << std::endl;
@@ -421,7 +477,7 @@ int main(int argc, char** argv) {
     for (int resolution = min_resolution; resolution <= max_resolution; resolution++) {
         std::cout << "\nGenerating mesh for resolution " << resolution << "..." << std::endl;
         
-        // Create mesh at this resolution
+        // Icosphere of 20 4^N facets, facet latitudes and longitudes in degrees
         MeshUtils mesh_utils;
         mesh_utils.setMeshResolution(resolution);
         auto mesh = mesh_utils.getMesh();
@@ -429,14 +485,13 @@ int main(int argc, char** argv) {
         size_t num_faces = mesh->faces.size();
         std::cout << "Mesh has " << num_faces << " faces" << std::endl;
         
-        // Pre-calculate albedo for each face
         std::vector<double> face_albedos(num_faces, DEFAULT_ALBEDO);
         int direct_averaging_count = 0;
         
-        // First pass: Try to get average albedo within each triangle
+        // First pass: bilinear interpolation at each facet center. No average
+        // over the facet area is taken.
         std::cout << "Performing triangle-based averaging..." << std::endl;
         
-        // Thread-safe progress tracking
         std::atomic<size_t> completed(0);
         std::mutex progress_mutex;
         const size_t total_faces = mesh->faces.size();
@@ -444,35 +499,30 @@ int main(int argc, char** argv) {
         
         #pragma omp parallel
         {
-            // Ensure each thread has its own local count
             #pragma omp single
             direct_averaging_count = 0;
             
-            // Thread-local storage for face albedos
+            // Not used
             std::vector<double> local_face_albedos(num_faces, DEFAULT_ALBEDO);
             
-            // Get the number of faces in the mesh
             size_t num_faces = mesh->faces.size();
-            // Thread-local counter
             int local_count = 0;
             
-            // Parallel loop over faces
             #pragma omp for schedule(dynamic, 100) nowait
             for (size_t f = 0; f < num_faces; f++) {
                 const auto& face = mesh->faces[f];
                 
-                // Skip invalid faces
+                // Skip facets with a vertex index out of range
                 if (face[0] >= mesh->vertices.size() || 
                     face[1] >= mesh->vertices.size() || 
                     face[2] >= mesh->vertices.size()) {
                     continue;
                 }
                 
-                // Use face center coordinates directly
-                double lat = mesh->latitudes[f];  // Use face center latitude
-                double lon = mesh->longitudes[f]; // Use face center longitude
+                double lat = mesh->latitudes[f];
+                double lon = mesh->longitudes[f];
                 
-                // Normalize longitude to [0, 360) for map lookup
+                // Longitude to [0, 360) [deg]
                 while (lon < 0.0) {
                     lon += 360.0;
                 }
@@ -480,22 +530,18 @@ int main(int argc, char** argv) {
                     lon -= 360.0;
                 }
                 
-                // Use the improved bilinear interpolation which now properly handles
-                // wraparound at the 0°/360° boundary for cylindrical maps.
-                // Sample at the face's physical +latitude (north positive) to match every
-                // runtime sampling path (thermal ptm_thermal_sim.cpp, thermal_model.cpp,
-                // albedo_manager.cpp all use getValue(lon, +lat)). The previous
-                // getValue(lon, -lat) flipped the hemisphere in the baked per-face bins.
+                // Bilinear interpolation, wrapping at 0/360 deg on a global map.
+                // The latitude is north positive, as in every engine path that
+                // samples the map (ptm_thermal_sim, thermal_model, albedo_manager).
                 double map_albedo = albedo_map.getValue(lon, lat);
                 
-                // Store valid albedo values
+                // Keep values in [0, 1] that are not the map's missing value
                 if (map_albedo != albedo_map.getMissingValue() && 
                     map_albedo >= 0.0 && map_albedo <= 1.0) {
                     face_albedos[f] = map_albedo;
                     local_count++;
                 }
                 
-                // Update progress
                 size_t current = ++completed;
                 if (current % update_frequency == 0 || current == total_faces) {
                     std::lock_guard<std::mutex> lock(progress_mutex);
@@ -503,37 +549,33 @@ int main(int argc, char** argv) {
                 }
             }
             
-            // Combine local counts
             #pragma omp atomic
             direct_averaging_count += local_count;
         }
         
-        std::cout << std::endl;  // End the progress bar line
+        std::cout << std::endl;
         
-        // Report statistics
         std::cout << "Triangle-based averaging found valid albedos for " << direct_averaging_count 
                   << " of " << num_faces << " faces ("
                   << (100.0 * direct_averaging_count / num_faces) << "%)" << std::endl;
         
-        // Second pass: For faces without valid averages, try bilinear interpolation at face centers
+        // Second pass: the same interpolation for facets still at DEFAULT_ALBEDO.
+        // It gives the same result as the first pass, so it adds a value only
+        // where the first pass skipped the facet.
         if (direct_averaging_count < num_faces) {
             int interpolation_count = 0;
             
             std::cout << "Performing bilinear interpolation at face centers..." << std::endl;
             for (size_t f = 0; f < num_faces; f++) {
                 if (face_albedos[f] == DEFAULT_ALBEDO) {
-                    // Get face center lat/lon (physical +latitude, north positive)
                     double lat = mesh->latitudes[f];
                     double lon = mesh->longitudes[f];
 
-                    // Normalize longitude to [0,360] range for map lookup
                     while (lon < 0) lon += 360.0;
                     while (lon >= 360.0) lon -= 360.0;
 
-                    // Get interpolated albedo value at the physical +latitude (the albedo generator latitude flip fix)
                     double map_albedo = albedo_map.getValue(lon, lat);
                     
-                    // Use map value if physically valid (0-1 range)
                     if (map_albedo != albedo_map.getMissingValue() && 
                         map_albedo >= 0.0 && map_albedo <= 1.0) {
                         face_albedos[f] = map_albedo;
@@ -545,7 +587,8 @@ int main(int argc, char** argv) {
             std::cout << "Bilinear interpolation added albedos for " << interpolation_count 
                       << " more faces" << std::endl;
             
-            // Third pass: Fill remaining gaps with nearest neighbor values
+            // Third pass: copy the value of the nearest facet that has one. The
+            // search is over all facets, so it costs O(n_gaps n_faces).
             int remaining_gaps = num_faces - direct_averaging_count - interpolation_count;
             if (remaining_gaps > 0) {
                 std::cout << "Filling remaining " << remaining_gaps << " gaps with nearest neighbors..." << std::endl;
@@ -558,21 +601,19 @@ int main(int argc, char** argv) {
                 int filled_count = 0;
                 for (size_t f = 0; f < num_faces; f++) {
                     if (!has_valid_albedo[f]) {
-                        // Find nearest face with a valid albedo
                         double min_distance = std::numeric_limits<double>::max();
                         size_t nearest_face = f;
                         
                         for (size_t other_f = 0; other_f < num_faces; other_f++) {
                             if (has_valid_albedo[other_f]) {
-                                // Calculate spherical distance between face centers
+                                // Distance sqrt(dlat^2 + dlon^2) [deg], with dlon
+                                // wrapped to [-180, 180] and not scaled by cos(lat)
                                 double dlat = mesh->latitudes[f] - mesh->latitudes[other_f];
                                 double dlon = mesh->longitudes[f] - mesh->longitudes[other_f];
                                 
-                                // Handle longitude wrapping at 180°
                                 if (dlon > 180.0) dlon -= 360.0;
                                 if (dlon < -180.0) dlon += 360.0;
                                 
-                                // Simple spherical distance approximation
                                 double dist = std::sqrt(dlat*dlat + dlon*dlon);
                                 
                                 if (dist < min_distance) {
@@ -582,7 +623,6 @@ int main(int argc, char** argv) {
                             }
                         }
                         
-                        // Copy albedo from nearest valid face
                         if (nearest_face != f) {
                             face_albedos[f] = face_albedos[nearest_face];
                             filled_count++;
@@ -595,17 +635,16 @@ int main(int argc, char** argv) {
             }
         }
         
-        // Fix any out-of-range albedo values
         std::cout << "\nPerforming final quality check on albedo values..." << std::endl;
         fixOutOfRangeAlbedos(face_albedos, mesh);
         
-        // Add detailed numerical validation to prevent any potential issues
+        // Clamp to [MIN_SAFE_ALBEDO, 1]. Zero, negative, NaN and infinite values
+        // become MIN_SAFE_ALBEDO.
         std::cout << "\nPerforming detailed numerical validation..." << std::endl;
         int numerical_issues_fixed = 0;
-        const double MIN_SAFE_ALBEDO = 0.01;  // Absolute minimum to prevent div/0 errors
+        const double MIN_SAFE_ALBEDO = 0.01;
 
         for (size_t f = 0; f < face_albedos.size(); f++) {
-            // Check for exact zeros (dangerous for division), NaN, infinity
             if (face_albedos[f] == 0.0 || std::isnan(face_albedos[f]) || 
                 std::isinf(face_albedos[f]) || face_albedos[f] < 0.0) {
                 
@@ -613,7 +652,6 @@ int main(int argc, char** argv) {
                 numerical_issues_fixed++;
             }
             
-            // Ensure all values are within a physically safe range
             if (face_albedos[f] < MIN_SAFE_ALBEDO) {
                 face_albedos[f] = MIN_SAFE_ALBEDO;
                 numerical_issues_fixed++;
@@ -631,18 +669,16 @@ int main(int argc, char** argv) {
             std::cout << "No numerical stability issues found." << std::endl;
         }
         
-        // Perform final validation to catch missing values
+        // A value equal to the map's missing value, or invalid, becomes DEFAULT_ALBEDO
         std::cout << "Performing final validation to catch missing values..." << std::endl;
         int missing_values_fixed = 0;
         for (size_t f = 0; f < face_albedos.size(); f++) {
-            // Check for missing values or other invalid values
             if (face_albedos[f] == albedo_map.getMissingValue() || 
                 std::isnan(face_albedos[f]) || 
                 std::isinf(face_albedos[f]) ||
                 face_albedos[f] < 0.0 || 
                 face_albedos[f] > 1.0) {
                     
-                // Replace with default albedo
                 face_albedos[f] = DEFAULT_ALBEDO;
                 missing_values_fixed++;
             }
@@ -654,7 +690,6 @@ int main(int argc, char** argv) {
             std::cout << "No missing or invalid values found." << std::endl;
         }
         
-        // Compute statistics about the final albedo distribution
         double min_albedo = 1.0;
         double max_albedo = 0.0;
         double sum_albedo = 0.0;
@@ -670,16 +705,13 @@ int main(int argc, char** argv) {
         std::cout << "Final albedo range: " << min_albedo << " to " << max_albedo 
                   << " (mean: " << mean_albedo << ")" << std::endl;
         
-        // Save the face albedo map to a file
-        // Extract body name from the input file or use a command-line parameter
-        std::string body_name = "Europa"; // Default to Europa
+        // Body name for the output file, from the input file name, else Europa
+        std::string body_name = "Europa";
 
-        // Try to determine the body from the input file name
         std::filesystem::path input_path(input_map);
         std::string filename = input_path.filename().string();
         std::transform(filename.begin(), filename.end(), filename.begin(), ::tolower);
 
-        // Check for known body names in the input filename
         if (filename.find("lunar") != std::string::npos || filename.find("moon") != std::string::npos) {
             body_name = "Moon";
         } else if (filename.find("mercury") != std::string::npos) {
@@ -708,12 +740,22 @@ int main(int argc, char** argv) {
     return 0;
 }
 
-// Fix out-of-range albedo values
+/**
+ * @brief Replace albedos outside [0.01, 0.99] by an inverse-distance mean of
+ *        nearby in-range facets.
+ *
+ * For each such facet the in-range facets within 30 deg are found, with
+ * distance sqrt(dlat^2 + dlon^2) [deg] (dlon wrapped, not scaled by cos(lat)).
+ * The 12 nearest are averaged with weights 1/(d + 0.001). A facet with no
+ * in-range facet within 30 deg keeps its value.
+ *
+ * @param face_albedos Per-facet albedos, modified in place
+ * @param mesh         Mesh giving the facet latitudes and longitudes [deg]
+ */
 void fixOutOfRangeAlbedos(std::vector<double>& face_albedos, const std::shared_ptr<Mesh>& mesh) {
     const size_t num_faces = face_albedos.size();
     if (num_faces == 0) return;
     
-    // Identify faces with unreasonable albedo values
     std::vector<size_t> problematic_faces;
     for (size_t f = 0; f < num_faces; f++) {
         if (face_albedos[f] < MIN_REASONABLE_ALBEDO || face_albedos[f] > MAX_REASONABLE_ALBEDO) {
@@ -729,15 +771,13 @@ void fixOutOfRangeAlbedos(std::vector<double>& face_albedos, const std::shared_p
     std::cout << "Found " << problematic_faces.size() << " faces with unreasonable albedo values ("
               << (100.0 * problematic_faces.size() / num_faces) << "%)." << std::endl;
     
-    // Fix each problematic face using valid neighbors
     int fixed_count = 0;
     
     #pragma omp parallel for reduction(+:fixed_count)
     for (size_t i = 0; i < problematic_faces.size(); i++) {
         size_t f = problematic_faces[i];
         
-        // Find valid neighbors with reasonable albedos
-        std::vector<std::pair<size_t, double>> valid_neighbors; // face_id, distance
+        std::vector<std::pair<size_t, double>> valid_neighbors; // facet index, distance [deg]
         
         for (size_t other_f = 0; other_f < num_faces; other_f++) {
             if (other_f == f || 
@@ -746,78 +786,76 @@ void fixOutOfRangeAlbedos(std::vector<double>& face_albedos, const std::shared_p
                 continue;
             }
             
-            // Calculate spherical distance between face centers
             double dlat = mesh->latitudes[f] - mesh->latitudes[other_f];
             double dlon = mesh->longitudes[f] - mesh->longitudes[other_f];
             
-            // Handle longitude wrapping
             if (dlon > 180.0) dlon -= 360.0;
             if (dlon < -180.0) dlon += 360.0;
             
-            // Simple spherical distance approximation
             double dist = std::sqrt(dlat*dlat + dlon*dlon);
             
-            // Only consider neighbors within a reasonable distance (30 degrees)
             if (dist <= 30.0) {
                 valid_neighbors.push_back({other_f, dist});
             }
         }
         
-        // If we found valid neighbors, compute weighted average
         if (!valid_neighbors.empty()) {
-            // Sort by distance (closest first)
             std::sort(valid_neighbors.begin(), valid_neighbors.end(), 
                     [](const auto& a, const auto& b) { return a.second < b.second; });
             
-            // Take up to 12 closest neighbors
             const size_t max_neighbors = 12;
             if (valid_neighbors.size() > max_neighbors) {
                 valid_neighbors.resize(max_neighbors);
             }
             
-            // Calculate inverse-distance weighted average
+            // Inverse-distance weights. The 0.001 deg offset keeps a
+            // coincident facet finite.
             double sum_weights = 0.0;
             double weighted_sum = 0.0;
             
             for (const auto& [neighbor_f, dist] : valid_neighbors) {
-                // Add a small epsilon to avoid division by zero
                 double weight = 1.0 / (dist + 0.001);
                 sum_weights += weight;
                 weighted_sum += weight * face_albedos[neighbor_f];
             }
             
-            // Update albedo with weighted average
             face_albedos[f] = weighted_sum / sum_weights;
             fixed_count++;
         }
     }
     
-    // Report results
     std::cout << "Fixed " << fixed_count << " faces with unreasonable albedo values ("
               << (100.0 * fixed_count / problematic_faces.size()) << "% of problematic faces)." << std::endl;
     
-    // Check if any problematic faces remain
     int remaining_bad = problematic_faces.size() - fixed_count;
     if (remaining_bad > 0) {
         std::cout << "Warning: " << remaining_bad << " faces still have unreasonable albedo values." << std::endl;
     }
 }
 
-// Export the face albedo map to a binary file
+/**
+ * @brief Write per-facet albedos in the engine's binary albedo format.
+ *
+ * Layout, in native byte order: the facet count as size_t (8 bytes on 64-bit
+ * builds), then one float64 albedo per facet. importAlbedoMapFromFile() in
+ * ptm_thermal_sim reads the same layout and rejects a file whose size is not
+ * 8 + 8 n bytes. Errors are printed, not returned.
+ *
+ * @param filename Output path. Missing parent directories are created.
+ * @param albedos  Albedo of each facet
+ */
 void exportAlbedoMapToFile(const std::string& filename, const std::vector<double>& albedos) {
     try {
-        // Create directory if it doesn't exist
         std::filesystem::path filePath(filename);
         std::filesystem::create_directories(filePath.parent_path());
         
-        // Open file with explicit error checking
         std::ofstream file(filename, std::ios::binary);
         if (!file) {
             std::cerr << "Failed to open file for writing: " << filename << std::endl;
             return;
         }
         
-        // Write the number of elements as a header
+        // Header: facet count as size_t
         size_t num_faces = albedos.size();
         if (num_faces == 0) {
             std::cerr << "Warning: Exporting empty albedo map" << std::endl;
@@ -825,26 +863,22 @@ void exportAlbedoMapToFile(const std::string& filename, const std::vector<double
         
         file.write(reinterpret_cast<char*>(&num_faces), sizeof(num_faces));
         
-        // Check if write succeeded
         if (!file.good()) {
             std::cerr << "Error writing header to file: " << filename << std::endl;
             return;
         }
         
-        // Write all albedo values
+        // Albedos as float64
         file.write(reinterpret_cast<const char*>(albedos.data()), num_faces * sizeof(double));
         
-        // Check if write succeeded
         if (!file.good()) {
             std::cerr << "Error writing data to file: " << filename << std::endl;
             return;
         }
         
-        // Make sure all data is flushed to disk
         file.flush();
         file.close();
         
-        // Verify file was written correctly
         if (std::filesystem::exists(filename)) {
             std::cout << "Successfully wrote " << num_faces << " albedo values to " << filename << std::endl;
         } else {
@@ -856,34 +890,38 @@ void exportAlbedoMapToFile(const std::string& filename, const std::vector<double
     }
 }
 
-// Import a face albedo map from a binary file
+/**
+ * @brief Read a per-facet albedo file written by exportAlbedoMapToFile().
+ *
+ * Not called in this program.
+ *
+ * @param filename Path of the .bin file
+ * @return The albedos, or an empty vector if the file is missing or its size
+ *         is not sizeof(size_t) + 8 n bytes.
+ */
 std::vector<double> importAlbedoMapFromFile(const std::string& filename) {
     try {
-        // Check if file exists
         if (!std::filesystem::exists(filename)) {
             std::cerr << "File does not exist: " << filename << std::endl;
             return {};
         }
         
-        // Get file size for validation
         std::uintmax_t fileSize = std::filesystem::file_size(filename);
         if (fileSize < sizeof(size_t)) {
             std::cerr << "File too small to be valid: " << filename << std::endl;
             return {};
         }
         
-        // Open file with explicit error checking
         std::ifstream file(filename, std::ios::binary);
         if (!file) {
             std::cerr << "Failed to open file for reading: " << filename << std::endl;
             return {};
         }
         
-        // Read the number of elements
         size_t num_faces = 0;
         file.read(reinterpret_cast<char*>(&num_faces), sizeof(num_faces));
         
-        // Validate num_faces against file size
+        // The file must hold exactly the header and num_faces float64 values
         size_t expected_size = sizeof(size_t) + num_faces * sizeof(double);
         if (expected_size != fileSize) {
             std::cerr << "File size mismatch. Expected: " << expected_size 
@@ -891,13 +929,10 @@ std::vector<double> importAlbedoMapFromFile(const std::string& filename) {
             return {};
         }
         
-        // Allocate memory for albedo values
         std::vector<double> albedos(num_faces);
         
-        // Read all albedo values
         file.read(reinterpret_cast<char*>(albedos.data()), num_faces * sizeof(double));
         
-        // Check if read succeeded
         if (!file.good() && !file.eof()) {
             std::cerr << "Error reading data from file: " << filename << std::endl;
             return {};

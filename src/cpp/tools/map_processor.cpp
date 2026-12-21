@@ -1,3 +1,8 @@
+/**
+ * @file map_processor.cpp
+ * @brief Command-line utility to resample, describe, or convert to CSV a FITS map
+ *        read through ptm::SpatialMap.
+ */
 #include "../maps/spatial_map.h"
 #include <iostream>
 #include <string>
@@ -5,6 +10,10 @@
 
 using namespace ptm;
 
+/**
+ * @brief Print the command summary to standard output.
+ * @param progName Program name shown in the usage line
+ */
 void printUsage(const char* progName) {
     std::cout << "Europa Map Processor Utility" << std::endl;
     std::cout << "Usage: " << progName << " <command> [options]" << std::endl;
@@ -20,6 +29,13 @@ void printUsage(const char* progName) {
     std::cout << "      Convert a FITS map to CSV format" << std::endl;
 }
 
+/**
+ * @brief Whether "--global" appears among the arguments.
+ * @param argc        Argument count
+ * @param argv        Argument vector
+ * @param start_index First index searched
+ * @return True if any argv[i] with i >= start_index equals "--global".
+ */
 bool hasGlobalFlag(int argc, char** argv, int start_index) {
     for (int i = start_index; i < argc; i++) {
         if (std::string(argv[i]) == "--global") {
@@ -29,6 +45,17 @@ bool hasGlobalFlag(int argc, char** argv, int start_index) {
     return false;
 }
 
+/**
+ * @brief Run one command: resample, info or csv.
+ *
+ * resample interpolates the input bilinearly onto a width x height grid over
+ * the same longitude and latitude bounds (SpatialMap::resample). For resample
+ * and info, --global resets the bounds to 0-360 deg longitude and -90 to 90 deg
+ * latitude after the map is read, whatever the FITS header gives.
+ *
+ * @return 0 on success, 1 on a usage error, a read or write failure, or an
+ *         exception.
+ */
 int main(int argc, char** argv) {
     if (argc < 2) {
         printUsage(argv[0]);

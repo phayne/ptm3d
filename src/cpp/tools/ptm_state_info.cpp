@@ -1,33 +1,23 @@
-// ptm_state_info -- "what is this checkpoint?"
-//
-// A banked PTMT thermal state (thermal/thermal_state_io.h) is 12 bytes of
-// header and a raw float32 block. ptm_eq_certify SCORES one; nothing printed
-// what it IS. Every identity guard the format may grow later, and every
-// restore refusal it already has, is undebuggable without a way to look at the
-// file -- so this tool exists before those guards do.
-//
-// WHY C++ AND NOT PYTHON. The format is trivially readable from Python, and
-// that is exactly the problem: a Python reader would be a SECOND
-// implementation of a format whose own header comment records that being
-// duplicated three times was the original defect. This tool
-// calls state_io::probe() and state_io::read() -- the engine's own code -- so
-// it cannot drift from what a restore will actually accept. The optional
-// --body grid reconstruction has the same argument in a stronger form: it
-// builds thermal::Profile, so the depth grid it reports is the one the solver
-// would build, not a re-derivation of the formula.
-//
-// WHAT IT CANNOT TELL YOU, and says so out loud. The v1 format records the
-// SHAPE and nothing else: no depth grid, no epoch, no body, no thermophysics,
-// no mesh identity, no coupling state. Those are the unchecked checkpoint grid
-// and the unrecorded checkpoint epoch. A PTMT v2 file closes them by carrying an identity
-// trailer, which this tool prints in full and whose CRC32 it verifies over the
-// whole file. For a v1 file the questions are still unanswered, and this tool
-// prints them as unanswered rather than omitting them, because a report that is
-// silent about what it did not check reads exactly like one that checked.
-//
-// No mesh, no view factors, no SPICE, no GPU: safe to run while a production
-// job owns the devices.
-
+/**
+ * @file ptm_state_info.cpp
+ * @brief Describe and check PTMT thermal-state checkpoints.
+ *
+ * For each file the tool prints the header (magic, n_faces, n_layers), the
+ * length against the version 1 rule 12 + 4 n_faces n_layers bytes, temperature
+ * statistics over the layer-major block T[l n_faces + f], and, when the file
+ * has one, the identity trailer (depth grid, epoch, body, grid parameters, mesh
+ * and physics hashes, flags) after its CRC32 is verified over the whole file.
+ * The byte layout is documented at state_io::kMagic in thermal_state_io.h.
+ * Reading goes through state_io::probe(), readTrailer() and read(), the
+ * functions a restore uses, so the tool accepts what a restore accepts.
+ *
+ * With --body the tool also builds the depth grid the engine would build for
+ * the given body and grid parameters (thermal::Profile), checks it against the
+ * file's layer count and recorded grid, and reports the grid skin depth
+ * z_max/b and the geothermal flux implied by each column's bottom boundary
+ * condition. A version 1 file records only its shape, so for it the tool lists
+ * what cannot be checked. No mesh, view factors, SPICE kernels or GPU are used.
+ */
 #include "../thermal/thermal_state_io.h"
 #include "../thermal/thermal_model.h"
 #include "../thermal/eq_certificate.h"
@@ -110,11 +100,13 @@ const char* kUsage =
 "    ptm_eq_certify(1) -- scores a banked state for equilibration.\n"
 "    src/cpp/thermal/thermal_state_io.h -- the format, and its known gaps.\n";
 
+/// Print a usage error to stderr and exit with status 2.
 [[noreturn]] void usageError(const std::string& why) {
     std::fprintf(stderr, "ptm_state_info: %s\n\nRun with --help.\n", why.c_str());
     std::exit(2);
 }
 
+/// The whole of val as a number, or a usage error naming --key.
 double parseNumber(const std::string& key, const std::string& val) {
     const char* b = val.c_str();
     char* e = nullptr;
@@ -124,6 +116,7 @@ double parseNumber(const std::string& key, const std::string& val) {
     return v;
 }
 
+/// The whole of val as a base-10 integer, or a usage error naming --key.
 long parseInt(const std::string& key, const std::string& val) {
     const char* b = val.c_str();
     char* e = nullptr;
@@ -133,21 +126,25 @@ long parseInt(const std::string& key, const std::string& val) {
     return v;
 }
 
+/// Command-line options.
 struct Options {
     std::vector<std::string> files;
     bool per_layer = false;
     bool json = false;
-    // Grid reconstruction (inactive until --body is given).
+    // Grid reconstruction, active once --body is given
     bool   want_grid = false;
     std::string body = "Moon";
     int    m = 10, n = 15, b = 15;
-    int    adaptive = -1;
+    int    adaptive = -1;   // -1 keeps Config::ADAPTIVE_GRID
+    // Property overrides. A value <= 0 (cp0 and chi: <= -1e299) keeps the
+    // body's own value.
     double ks = -1, kd = -1, rhos = -1, rhod = -1, cp0 = -1e300, H = -1;
     double day = -1, eps = -1, chi = -1e300;
     bool   have_cp_coeff = false;
     std::vector<double> cp_coeff;
 };
 
+/// Comma-separated numbers for --cp-coeff. Empty items are skipped.
 std::vector<double> parseCsv(const std::string& s) {
     std::vector<double> out;
     std::size_t i = 0;
@@ -162,6 +159,12 @@ std::vector<double> parseCsv(const std::string& s) {
     return out;
 }
 
+/**
+ * @brief Parse the command line.
+ *
+ * --help prints the usage and exits with 0. Any other error exits with 2.
+ * At least one file must be named, and --b must be positive.
+ */
 Options parseArgs(int argc, char** argv) {
     Options o;
     for (int i = 1; i < argc; ++i) {
@@ -202,14 +205,14 @@ Options parseArgs(int argc, char** argv) {
     return o;
 }
 
-// ---------------------------------------------------------------------------
-// Statistics over a layer-major block. Deliberately reports the counts that
-// distinguish a real integrated column from a cold-start artifact:
-//   n_nonfinite  -- a NaN in a checkpoint poisons every face it restores into
-//   n_below_cmb  -- below 2.7 K is unphysical (thermal_model.h ABSOLUTE_ZERO_K)
-//   n_exact_zero -- the post-equilibration hand-off signature: an all-zero column banked because the
-//                   single-phase branch never filled the post-eq hand-off
-// ---------------------------------------------------------------------------
+/**
+ * @brief Temperature statistics over a block of values.
+ *
+ * min, max and mean are over the finite values [K]. The counts separate an
+ * integrated column from one that was never filled: n_nonfinite (NaN or
+ * infinite), n_below_cmb (below ABSOLUTE_ZERO_K = 2.7 K), and n_exact_zero
+ * (exactly 0 K, the value of a column written before it was filled).
+ */
 struct Stats {
     double min = std::numeric_limits<double>::infinity();
     double max = -std::numeric_limits<double>::infinity();
@@ -217,6 +220,8 @@ struct Stats {
     std::uint64_t n = 0, n_nonfinite = 0, n_below_cmb = 0, n_exact_zero = 0;
 };
 
+/// Statistics of n float32 values, summed in long double. With no finite
+/// value, min, max and mean are 0.
 Stats statsOf(const float* v, std::size_t n) {
     Stats s;
     long double sum = 0.0L;
@@ -236,6 +241,8 @@ Stats statsOf(const float* v, std::size_t n) {
     return s;
 }
 
+/// Element at index size/2 after partial sorting (the upper median for an
+/// even count), or 0 for an empty vector. Reorders v.
 double median(std::vector<double>& v) {
     if (v.empty()) return 0.0;
     const std::size_t mid = v.size() / 2;
@@ -243,6 +250,7 @@ double median(std::vector<double>& v) {
     return v[mid];
 }
 
+/// Escape double quotes, backslashes and newlines for a JSON string.
 std::string jsonEscape(const std::string& s) {
     std::string o;
     for (char c : s) {
@@ -253,20 +261,25 @@ std::string jsonEscape(const std::string& s) {
     return o;
 }
 
-// ---------------------------------------------------------------------------
-// The reconstructed grid, when --body was given. Everything here is the
-// ENGINE's own code -- thermal::Profile for z/kc/rho, conductivityK() for the
-// k(T) law, eqGridSkinDepth()/eqQbFromState() for the two derived numbers --
-// so nothing in this tool re-derives a formula the solver owns.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Depth grid and properties the engine builds for the --body settings.
+ *
+ * z, kc and rho come from thermal::Profile, k(T) from conductivityK(), and the
+ * derived numbers from eqGridSkinDepth() and eqQbFromState(), so no formula of
+ * the solver is repeated here.
+ */
 struct Grid {
     bool built = false;
     int n_layers = 0;
+    // Depth of the last node [m], grid skin depth z_max/b [m], the body's
+    // built-in geothermal flux [W m^-2], and chi/350^3 [K^-3]
     double z_max = 0.0, delta0 = 0.0, Qb_compiled = 0.0, R350 = 0.0;
     thermal::ConductivityModel cond = thermal::ConductivityModel::Hayne2017;
     std::vector<double> z, kc, rho;
 };
 
+/// Build the reference column for the --body settings, or return an unbuilt
+/// Grid when --body was not given.
 Grid buildGrid(const Options& o) {
     Grid g;
     if (!o.want_grid) return g;
@@ -301,6 +314,12 @@ Grid buildGrid(const Options& o) {
 
 }  // namespace
 
+/**
+ * @brief Report on each named checkpoint.
+ * @return 0 if every file is a valid checkpoint, 1 if any file cannot be
+ *         read, has a malformed trailer, or disagrees with the --body grid
+ *         in layer count or depth, 2 on a usage error.
+ */
 int main(int argc, char** argv) {
     const Options o = parseArgs(argc, argv);
     const Grid grid = buildGrid(o);
@@ -322,10 +341,9 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        // The identity trailer, if the file has one. readTrailer() streams the
-        // whole file to verify its CRC32, so a length-correct but zero-filled
-        // cloud-sync placeholder -- which probe() and the magic check both pass
-        // -- is caught here and nowhere else.
+        // The identity trailer, if the file has one. readTrailer() reads the
+        // whole file to verify its CRC32, which catches a zero-filled
+        // placeholder of the right length that probe() accepts.
         thermal::state_io::Trailer tr;
         std::string tr_err;
         const auto tr_status = thermal::state_io::readTrailer(path, tr, tr_err);
@@ -350,9 +368,9 @@ int main(int argc, char** argv) {
         const Stats surf = statsOf(T.data(), NF);                    // layer 0
         const Stats bot  = statsOf(T.data() + (NL - 1) * NF, NF);    // layer NL-1
 
-        // The grid, if one was reconstructed, must agree on the layer count.
-        // This is the ONLY shape check the format makes available, and it is
-        // the same one ptm_eq_certify refuses on.
+        // A reconstructed grid must have the file's layer count, the one shape
+        // check a version 1 file allows. ptm_eq_certify makes the same check.
+        // Qb_from_state is then computed for every column with finite values.
         bool grid_ok = grid.built &&
                        (static_cast<std::size_t>(grid.n_layers) == NL);
         double qb_min = 0, qb_med = 0, qb_max = 0;
@@ -382,19 +400,10 @@ int main(int argc, char** argv) {
             }
         }
 
-        // The depth-grid cross-check the trailer makes possible: what the file
-        // RECORDS against what --body/--m/--n/--b would BUILD. Computed HERE,
-        // above the output branch, so it reaches the exit status in --json mode
-        // too -- a script asking this question is exactly the caller who uses
-        // --json, and a check that only runs in the human report is a check a
-        // script cannot have.
-        // The layer-count mismatch counted toward the exit status ONLY in the
-        // text branch, so `--json --body Moon --b 32` on a 23-layer file exited
-        // 0 while the same command without --json exited 1. That predates this
-        // change (the merge-base binary does it too) and is fixed here rather
-        // than left as a promise the usage text now makes and the tool does not
-        // keep. --json is the form a script uses; a check a script cannot have
-        // is not a check.
+        // The layer-count check and the comparison of the recorded grid with the
+        // reconstructed one are made before the output branch, so they set the
+        // exit status with --json as well as in the text report. Nodes differ
+        // when |z_file - z_built| > 1e-12 |z_built|.
         if (grid.built && !grid_ok) ++bad;
 
         bool     tr_grid_checked  = false;
@@ -458,12 +467,9 @@ int main(int argc, char** argv) {
                             qb_min, qb_med, qb_max,
                             (unsigned long long)qb_degenerate);
             if (have_tr) {
-                // EVERY float64 trailer field may be NaN -- that is the
-                // format's documented "not recorded" -- and `nan` is not valid
-                // JSON. So every one of them goes through jnum(), which emits
-                // `null` instead. Guarding only some of them (which an earlier
-                // draft of this function did) produces output that parses on
-                // the files you happened to test and fails on the rest.
+                // Any float64 trailer field may be NaN ("not recorded"), which
+                // JSON cannot represent, so each one is written through jnum()
+                // as null when it is not finite
                 auto jnum = [](const char* key, double v) {
                     if (std::isfinite(v)) std::printf(",\"%s\":%.17g", key, v);
                     else                  std::printf(",\"%s\":null", key);
@@ -523,11 +529,9 @@ int main(int argc, char** argv) {
 
         if (fi) std::printf("\n");
         std::printf("=== %s ===\n", path.c_str());
-        // Print the magic MOST-SIGNIFICANT-BYTE FIRST, which is the reading
-        // that spells the format's name. The four bytes on disk are the
-        // reverse ("TMTP") because the file is little-endian, and printing
-        // THAT is how this project once invented a nonexistent "MFFV" format
-        // out of VFFM's magic. Say both, once, so nobody has to guess.
+        // The magic is printed most significant byte first, which spells the
+        // format's name ('PTMT'), and then in on-disk order, which on a
+        // little-endian host is the reverse ('TMTP')
         std::printf("format        %-8s magic 0x%08X = '%c%c%c%c' "
                     "(on disk, little-endian: '%c%c%c%c')\n",
                     have_tr ? "PTMT v2" : "PTMT v1",
@@ -593,9 +597,9 @@ int main(int argc, char** argv) {
             }
         }
 
-        // ---- the reconstructed grid, and what it lets us measure ----------
+        // The reconstructed grid and the quantities derived from it
         if (grid.built && !grid_ok) {
-            // `++bad` already counted above the output branch, so --json gets it.
+            // Already counted in bad above
             std::printf("\nGRID MISMATCH  body=%s m=%d n=%d b=%d builds %d layers; "
                         "this file has %u.\n"
                         "               The format does NOT record its own depth "
@@ -627,7 +631,7 @@ int main(int argc, char** argv) {
                         "  that is , which was inert for a whole campaign.\n");
         }
 
-        // ---- the identity trailer, when the file carries one ---------------
+        // The identity trailer, when the file has one
         if (have_tr) {
             std::printf("\nIDENTITY TRAILER (READ FROM THE FILE -- not reconstructed)\n");
             std::printf("  trailer       version %u, %u bytes, CRC32 0x%08X VERIFIED\n"
@@ -652,9 +656,9 @@ int main(int argc, char** argv) {
             std::printf("  body          %s\n",
                         tr.body_name.empty() ? "(not recorded)"
                                              : tr.body_name.c_str());
-            // refgrid_H < 0 is the engine's "no per-face H map was loaded, so
-            // the grid was built on the body's own H" sentinel, not a depth.
-            // Printing it as "-1 m" reads like a measurement.
+            // The engine writes refgrid_H = -1 when no per-face H map was
+            // loaded and the grid was built on the body's own H. It is not a
+            // depth, so it is not printed as one.
             if (std::isfinite(tr.refgrid_H) && tr.refgrid_H > 0.0)
                 std::printf("  grid          m=%d n=%d b=%d   refgrid_H %.9g m "
                             "(median H of a loaded per-face map)\n",
@@ -701,11 +705,8 @@ int main(int argc, char** argv) {
                         "                coincidence on others is worse than "
                         "an absent one.\n");
 
-            // The one cross-check this tool can make that nothing else does:
-            // the grid the file RECORDS against the grid the given --body/--m/
-            // --n/--b would BUILD. A disagreement here is the unchecked checkpoint grid
-            // caught in the act. Computed above the output branch so --json
-            // gets it too; only the rendering lives here.
+            // The recorded grid against the grid the --body settings build,
+            // computed above the output branch
             if (tr_grid_checked && tr_grid_disagree) {
                 std::printf("\n  GRID DISAGREEMENT: the file's own z[] and the "
                             "grid --body %s\n"
@@ -724,7 +725,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        // ---- what this file CANNOT answer ---------------------------------
+        // What the file does not record
         if (!have_tr) {
             std::printf("\nNOT RECORDED BY THE v1 FORMAT (each one is a known gap of v1):\n"
                         "  depth grid z[]      no  -- a restore onto a different grid with the\n"
