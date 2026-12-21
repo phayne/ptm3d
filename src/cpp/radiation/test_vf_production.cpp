@@ -955,11 +955,11 @@ int main(int argc, char** argv) {
     // symmetric double-area rule reads 1.517, 1.274, 1.185 and 1.140 at orders
     // m = 1 to 4 (m = 3 is the default). The band accepts orders 2 and 3 and
     // rejects order 1 (no near-field treatment), a one-sided point-to-area rule
-    // (0.82-0.95 here) and a factor-of-two error (2.37). The rule overestimates
-    // here. For sub-cells at the same position along the shared edge, the
-    // distance between their centroids is shorter than the typical distance
-    // between their points, so the kernel is sampled above its cell average.
-    // The lower edge therefore sits slightly below the closed form.
+    // (0.82-0.95 here) and a factor-of-two error (2.37). The double-area rule
+    // overestimates here. For sub-cells at the same position along the shared
+    // edge, the distance between their centroids is shorter than the typical
+    // distance between their points, so the kernel is sampled above its cell
+    // average. The lower edge therefore sits slightly below the closed form.
     double tol_touch_lo = 0.98, tol_touch_hi = 1.40;
     // [R1a] to [R3c] Reciprocity residuals, relative. M1 and the symmetric
     // M2 both make A_i F_ij = A_j F_ji an algebraic identity, so all three are
