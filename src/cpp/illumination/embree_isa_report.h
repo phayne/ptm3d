@@ -1,32 +1,15 @@
+/**
+ * @file embree_isa_report.h
+ * @brief One-line report of the SIMD instruction set of the Embree traversal kernels in use.
+ *
+ * Embree compiles one BVH traversal kernel per SIMD instruction set, up to the EMBREE_MAX_ISA of its
+ * own build, and at run time uses the widest one that is both compiled in and supported by the CPU.
+ * Packaged builds (Homebrew, for example) are often limited to SSE2, which leaves AVX and AVX-512
+ * unused. Ray traversal is most of the illumination phase, so the report makes the instruction set
+ * visible in every run. It casts no ray and changes no result. CMakeLists.txt prints the library path
+ * and its EMBREE_MAX_ISA at configure time (see INSTALL.md, "Embree ISA (performance)").
+ */
 #pragma once
-// ---------------------------------------------------------------------------
-// Report, once per process, which Embree SIMD kernels we actually got.
-//
-// Embree compiles one BVH traversal kernel per SIMD ISA, fixed at ITS OWN build
-// time by EMBREE_MAX_ISA, and dispatches at run time to the widest one that was
-// compiled in AND that the CPU supports. A redistributable build has to run on
-// every CPU it might land on, so Homebrew's embree 4.3.3 bottle is built
-// EMBREE_MAX_ISA=SSE2. On this project's Mac Pro -- a Cascade Lake Xeon W with
-// AVX-512 -- that means PTM3D has been running SSE2 BVH4 traversal all along,
-// and nothing in Embree's default output or in PTM3D said so.
-//
-// Ray traversal is roughly 83 % of the illumination phase. Measured 2026-08-15
-// against the IDENTICAL Embree 4.3.3 source rebuilt with EMBREE_MAX_ISA=AVX512:
-// -7.0 % on the illumination phase of the calib120 arm end to end, over 18
-// paired interleaved repeats, 18/18 favoring the multi-ISA build, with the
-// ray-free thermal phase measured alongside as a null control. (A traversal
-// micro-benchmark showed rtcOccluded1 1.22-1.45x; that ratio is NOT an
-// end-to-end ratio and should not be quoted as one.)
-//
-// So: say it, every run, unprompted. A silent few percent -- attached to a
-// library swap that also moves results -- is exactly the kind of thing that
-// hides for a year. This is a DIAGNOSTIC ONLY: it casts no ray, changes no
-// result, and changes no default.
-//
-// Build-side companion: CMakeLists.txt prints the library path and its
-// EMBREE_MAX_ISA at configure time, and honors -DEMBREE_ROOT=<prefix>.
-// See INSTALL.md, "Embree ISA (performance)".
-// ---------------------------------------------------------------------------
 
 #include <embree4/rtcore.h>
 
@@ -36,18 +19,21 @@
 
 namespace ptm {
 
-// Call after creating any RTCDevice. Safe to call from every Embree consumer
-// (illumination, view factors, camera, viewshed): it prints on the first call
-// only. `inline` and not `static` on purpose -- a function-local static in an
-// inline function is one object across the whole program, so "once" means once
-// per process rather than once per translation unit.
+/**
+ * @brief Print the Embree version and traversal instruction set to stderr, once per process.
+ *
+ * Call after creating any RTCDevice. Every Embree user (illumination, view factors, camera,
+ * viewshed) may call it, and only the first call prints. A warning follows if the CPU supports
+ * AVX or AVX-512 and the library has no kernels for it. With PTM_EMBREE_VERBOSE set to a value
+ * other than 0, Embree's own device report follows on stdout.
+ *
+ * @param device  Any Embree device. A null device prints nothing.
+ * @note The function is inline, not static, so that its function-local flag is one object in the
+ *       whole program and "once" means once per process, not once per translation unit.
+ */
 inline void reportEmbreeIsaOnce(RTCDevice device) {
-    // Atomic exchange, not a plain bool: illumination, view factors and the
-    // camera each initialize their own device, and a multi-site driver can do
-    // so concurrently. A plain `static bool` read-then-write is a data race
-    // that can print the banner twice or interleave two copies of it, which
-    // would make the comment above ("once per process") a promise the code
-    // does not keep. Zero cost on the non-first call.
+    // Atomic exchange: several devices can be created concurrently, and a plain
+    // static bool would race and could print the report twice.
     static std::atomic<bool> done{false};
     if (!device || done.exchange(true)) return;
 
@@ -55,35 +41,24 @@ inline void reportEmbreeIsaOnce(RTCDevice device) {
     const bool ray8  = rtcGetDeviceProperty(device, RTC_DEVICE_PROPERTY_NATIVE_RAY8_SUPPORTED)  != 0;
     const bool ray16 = rtcGetDeviceProperty(device, RTC_DEVICE_PROPERTY_NATIVE_RAY16_SUPPORTED) != 0;
 
-    // The widest native packet width is the ISA tier, in the only terms Embree
-    // exposes programmatically: 16-wide requires AVX-512 kernels, 8-wide
-    // requires AVX/AVX2, 4-wide-only means SSE2/SSE4.2. These properties report
-    // what this RUN resolved to -- the intersection of what the library was
-    // compiled with and what this CPU has -- which is the number that matters,
-    // not either input alone.
-    //
-    // ONE CAVEAT, and it is the reason for the `packets_off` branch below:
-    // Embree gates these properties on EMBREE_RAY_PACKETS as well as on the
-    // ISA. A library built AVX512 but RAY_PACKETS=OFF reports 4=8=16=no while
-    // happily running AVX-512 single-ray traversal -- and PTM3D's hot path IS
-    // single-ray (rtcOccluded1). Inferring "SSE2" there would be a false alarm
-    // from the one line whose job is to be trustworthy, so that case reports
-    // that it cannot tell instead of guessing. All-widths-absent is the
-    // signature: no shipped ISA configuration produces it, since even an SSE2
-    // build has native 4-wide.
+    // The widest native packet width identifies the instruction set in use:
+    // 16-wide needs AVX-512 kernels, 8-wide AVX or AVX2, 4-wide only SSE2 or
+    // SSE4.2. These properties describe what this run resolved to, the
+    // intersection of the library build and the CPU. Embree also reports no
+    // packet width at all when it was built with EMBREE_RAY_PACKETS=OFF, even
+    // though single-ray traversal (rtcOccluded1, the path used here) may still
+    // run AVX-512. Every instruction set build has native 4-wide packets, so
+    // all widths absent means the instruction set cannot be read this way.
     const bool packets_off = !ray4 && !ray8 && !ray16;
     const char* tier = packets_off ? "cannot determine (built without ray packets)"
                      : ray16       ? "AVX-512 (16-wide)"
                      : ray8        ? "AVX/AVX2 (8-wide)"
                                    : "SSE (4-wide)";
 
-    // Ask the CPU at RUN time, not the __AVX__ compile macros: those follow
-    // PTM3D's own -march flags, so a build without -march=native would claim
-    // "no AVX" on an AVX machine and the warning below would silently never
-    // fire. The question is what this CPU has, not what we were compiled for.
+    // Query the CPU at run time. The __AVX__ macros follow PTM3D's own -march
+    // flags and would hide AVX on a machine that has it.
     bool cpu_has_avx = false, cpu_has_avx512 = false;
-    // __builtin_cpu_supports is a GCC/Clang builtin; MSVC (the Phase 2 Windows
-    // target) has no such thing and would fail to compile here.
+    // __builtin_cpu_supports exists in GCC and Clang only, not in MSVC
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
     cpu_has_avx    = __builtin_cpu_supports("avx");
     cpu_has_avx512 = __builtin_cpu_supports("avx512f");
@@ -119,16 +94,10 @@ inline void reportEmbreeIsaOnce(RTCDevice device) {
                   << " AVX-512 kernels; running " << tier << "." << std::endl;
     }
 
-    // Embree's own verbose block is the definitive statement of which targets
-    // were compiled in and which the CPU supports. It is many lines, so it is
-    // opt-in. A throwaway device keeps the engine's real device untouched --
-    // it is a different instance, but an identically-configured one, so its
-    // target report is the same.
-    //
-    // The announcement goes to std::cout, not std::cerr, because Embree writes
-    // its verbose block to std::cout: split across two streams, `2>log` would
-    // file the announcement and the report it announces in different places.
-    // cerr is flushed first so the banner above still precedes both.
+    // Optional: Embree's own report of compiled and supported targets, from a
+    // separate device so the engine's device is untouched. Embree writes it to
+    // stdout, so the announcement goes there too. stderr is flushed first so the
+    // line above comes before both.
     const char* v = std::getenv("PTM_EMBREE_VERBOSE");
     if (v && *v && *v != '0') {
         std::cerr.flush();

@@ -1,41 +1,20 @@
-// solar_disk_visibility.h -- the ONE spelling of "how much of the solar disk
-// can this point see", shared by every passive measurement product.
-//
-// WHY THIS IS A HEADER AND NOT A SECOND COPY
-// ------------------------------------------
-// The Sun is not a point. Its angular radius is ~0.2666 deg at 1 AU, so a
-// shadow edge is smeared by dist*tan(theta_sun): 0.045 m at a 10 m occluder,
-// 0.45 m at 100 m. The penumbral-eclipse fix removed a center-ray test from the engine's own
-// direct-solar path for exactly this reason -- it "broke the penumbra at both
-// ends" -- and the flux-cube pass then grew a ladder of its own to say the same
-// thing for a cube. The shadow-depth pass needs the identical question asked at
-// a point above the surface.
-//
-// Three spellings of one concept is the defect class of the primary/eclipse fallbacks:
-// they agree today and drift later. So the ladder lives here, once, and both
-// passes call it. It is header-only for the same reason primary_disk.h is: the
-// standalone tests exercise exactly the arithmetic the engine runs.
-//
-// THE LADDER, and what each rung costs
-// ------------------------------------
-//   alpha <= 0          -> point sun, one binary ray (the legacy behavior)
-//   probe unanimous     -> 1.0 or 0.0, no further rays
-//   probe split         -> `samples` directions across the disk
-//
-// The probe set is ptm::disk::probeOffset -- center plus the four rim points at
-// radius 1 -- and the escalation set is the engine's own Hammersley /
-// Shirley-Chiu concentric-disk pair. Neither is invented here.
-//
-// ⛔ A UNANIMOUSLY BLOCKED PROBE IS ACCEPTED AS ZERO WITHOUT ESCALATING, and a
-// consumer has to know that. Five rays cannot prove a 0.53 deg disk carries no
-// clear sliver; they can only fail to find one. Escalating the blocked side as
-// well would multiply the ray budget of a permanently shadowed face by ~26x for
-// a refinement that is bounded by the probe geometry, and the flux-cube pass has
-// always made the same trade (a unanimous 0 there is likewise unescalated). What
-// removes the arbitrariness is the BASIS: `basis_ref` lets the caller put two of
-// the four rim probes exactly on the disk extremes along the axis it cares
-// about, so the rung that matters for that product is sampled exactly rather
-// than wherever an arbitrary basis happens to land.
+/**
+ * @file solar_disk_visibility.h
+ * @brief Unoccluded fraction of the solar disk seen from a point, for the flux-cube and shadow-depth passes.
+ *
+ * The Sun has an angular radius of about 0.267 deg at 1 AU, so a shadow edge is blurred over
+ * d tan(alpha) at distance d from the occluder (0.047 m at 10 m). The flux-cube pass calls
+ * solarDiskVisibility(). The shadow-depth pass builds the same probe and refinement directions with
+ * DiskFrame for its batched rays. It is header-only so the standalone tests exercise the same arithmetic.
+ *
+ * The estimate has three levels. With alpha <= 0 the Sun is a point and one ray decides. Otherwise
+ * five probe rays (ptm::disk::probeOffset: the center and four rim points) are cast, and a unanimous
+ * probe gives 1 or 0. A split probe is refined with N Hammersley directions mapped to the disk
+ * (ptm::disk::hammersley, squareToConcentricDisk).
+ * @note A probe with all five rays blocked returns 0 without refinement, so a thin clear sliver
+ *       between the probe directions is missed. basis_ref lets the caller put two rim probes on the
+ *       disk extremes along the axis that matters for its product.
+ */
 #ifndef PTM_SOLAR_DISK_VISIBILITY_H
 #define PTM_SOLAR_DISK_VISIBILITY_H
 
@@ -52,18 +31,18 @@ namespace disk {
 
 using Vec3 = std::array<double, 3>;
 
-// Orthonormal basis (t, b) spanning the plane perpendicular to `s_hat`.
-//
-// `basis_ref` is the vector t is made perpendicular to. Pass {0,0,0} for the
-// historical choice -- +Z, or +X when the Sun is within ~26 deg of the pole --
-// which is what the flux-cube pass has always used and what keeps it
-// bit-identical. Pass the local vertical to get b lying IN the plane containing
-// the Sun direction and that vertical, which puts probe offsets (0, +-1) exactly
-// on the upper and lower solar limb as seen from a point looking along the
-// vertical. That is the pair a height search lives or dies on.
-//
-// A `basis_ref` parallel to `s_hat` would give a degenerate cross product, so it
-// falls back to the historical choice rather than emitting a zero basis.
+/**
+ * @brief Orthonormal basis (t, b) of the plane perpendicular to s_hat.
+ *
+ * t = normalize(a x s_hat) and b = s_hat x t, where a is basis_ref if it is nonzero and not within
+ * about 2.6 deg of s_hat (|cos| < 0.999), and otherwise +Z, or +X when s_hat is within about 26 deg
+ * of the Z axis. With basis_ref along the local vertical, b is the projection of the vertical onto the
+ * plane of the sky, so probe offsets (0, +1) and (0, -1) fall on the upper and lower solar limb.
+ *
+ * @param s_hat      Unit vector toward the disk center
+ * @param basis_ref  Reference vector, or {0, 0, 0} for the default (+Z or +X), which the flux-cube pass uses
+ * @param t, b       Output unit vectors
+ */
 inline void solarDiskBasis(const Vec3& s_hat, const Vec3& basis_ref,
                            Vec3& t, Vec3& b) {
     auto cross = [](const Vec3& p, const Vec3& q) -> Vec3 {
@@ -81,9 +60,8 @@ inline void solarDiskBasis(const Vec3& s_hat, const Vec3& basis_ref,
     const double ref_len = norm(basis_ref);
     if (ref_len > 0.0) {
         const Vec3 r = unit(basis_ref);
-        // Reject a reference that is (nearly) parallel to the Sun direction:
-        // the cross product would be noise, and a noisy basis is worse than the
-        // historical one because it is not reproducible.
+        // A reference nearly parallel to the Sun direction would give an ill-conditioned
+        // cross product, so the default basis is used instead
         const double align = std::fabs(r[0]*s_hat[0] + r[1]*s_hat[1] + r[2]*s_hat[2]);
         if (align < 0.999) a = r;
     }
@@ -95,15 +73,18 @@ inline void solarDiskBasis(const Vec3& s_hat, const Vec3& basis_ref,
 }
 
 
-// The disk frame at a point: the basis plus the ONE direction formula. Callers
-// that batch their ray casting need the directions up front and cannot use the
-// callback form below, but they must use the SAME arithmetic -- so it lives
-// here, once, and both forms are built on it.
+/**
+ * @brief Disk frame at a point: the basis of solarDiskBasis and the direction of a point on the disk.
+ *
+ * Callers that cast rays in batches build directions with this struct, and solarDiskVisibility uses
+ * it too, so both use the same arithmetic. A disk offset (dx, dy), in units of the angular radius,
+ * maps to the direction normalize(s_hat + tan(alpha) (dx t + dy b)).
+ */
 struct DiskFrame {
     Vec3 s_hat{0.0, 0.0, 0.0};
     Vec3 t{0.0, 0.0, 0.0};
     Vec3 b{0.0, 0.0, 0.0};
-    double ta = 0.0;              // tan(alpha)
+    double ta = 0.0;              // tan(alpha), alpha the angular radius [rad]
 
     void set(const Vec3& sun_dir, double alpha, const Vec3& basis_ref) {
         s_hat = sun_dir;
@@ -118,13 +99,13 @@ struct DiskFrame {
         if (l > 0.0) { d[0] /= l; d[1] /= l; d[2] /= l; }
         return d;
     }
-    // The k-th PROBE direction, k in [0, PRIMARY_DISK_PROBES).
+    // Probe direction k, k in [0, PRIMARY_DISK_PROBES)
     Vec3 probe(uint32_t k) const {
         double dx, dy;
         ptm::disk::probeOffset(k, dx, dy);
         return dir(dx, dy);
     }
-    // The i-th ESCALATION direction out of N.
+    // Refinement direction i of N (unrotated Hammersley set, concentric mapping)
     Vec3 sample(uint32_t i, uint32_t N) const {
         double u, v, dx, dy;
         ptm::disk::hammersley(i, N, 0.0, 0.0, u, v);
@@ -133,16 +114,21 @@ struct DiskFrame {
     }
 };
 
-// Unoccluded fraction of the solar disk seen from `o`, in [0, 1].
-//
-//   o          ray origin, in the mesh's own frame
-//   s_hat      unit direction to the disk CENTER
-//   alpha      angular RADIUS of the disk, radians. <= 0 => point sun.
-//   samples    escalation count when the probe splits
-//   basis_ref  see solarDiskBasis; {0,0,0} for the historical basis
-//   occluded   the engine's own ray test, injected
-//   split      set when the probe disagreed, i.e. the disk is PARTIALLY
-//              occluded -- which is what a `penumbral` flag should mean
+/**
+ * @brief Unoccluded fraction of the solar disk seen from a point, in [0, 1].
+ *
+ * Every direction counts equally (no cosine weight and no limb darkening). A split probe is refined
+ * with max(8, samples) directions, and the result is the clear fraction of those.
+ *
+ * @param o          Ray origin, in the mesh frame and units
+ * @param s_hat      Unit vector toward the disk center
+ * @param alpha      Angular radius of the disk [rad]. alpha <= 0 treats the Sun as a point.
+ * @param samples    Number of refinement directions when the probe is split
+ * @param basis_ref  See solarDiskBasis. {0, 0, 0} gives the default basis.
+ * @param occluded   Ray test (origin, unit direction) -> true if blocked, supplied by the caller
+ * @param split      Set true when the probe was split, that is when the disk is partly occluded
+ * @return Unoccluded fraction of the disk.
+ */
 inline double solarDiskVisibility(
         const Vec3& o, const Vec3& s_hat, double alpha, int samples,
         const Vec3& basis_ref,

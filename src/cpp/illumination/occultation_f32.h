@@ -1,12 +1,21 @@
-// occultation_f32.h -- float32 mirror of occultation.h for the GPU thermal kernel (design:
-// docs/dev/occultation-gpu-design.md, option A). Written in the subset of C++ that ports line by line to
-// OpenCL C: float arithmetic only, fixed-size arrays, no allocation, no exceptions. The double-precision
-// code in occultation.h is the definition; test_occultation_f32 holds this mirror to it on the CPU, which
-// is the validation available until the GPU is used again.
-//
-// Track layout (per flagged interval): K + 1 nodes, 7 floats each: Sun xyz, occulter xyz (km, target
-// body-fixed), limb radius (km). Times are seconds from the interval's first frame (float: an interval of
-// a day is resolved to ~4 ms).
+/**
+ * @file occultation_f32.h
+ * @brief Float32 copy of the occultation light curve of occultation.h, for a GPU port of the thermal kernel.
+ *
+ * Written in the subset of C++ that ports line by line to OpenCL C: float arithmetic, fixed-size
+ * arrays, no allocation and no exceptions (design: docs/dev/occultation-gpu-design.md). occultation.h
+ * is the definition, and tools/test_occultation_f32 compares this copy with it on the CPU. No engine
+ * code calls it yet.
+ *
+ * Track layout per flagged interval: K + 1 nodes of 7 floats, Sun xyz and occulter xyz (target
+ * body-fixed [km]) and the limb radius [km]. Times are seconds from the interval's first frame, so a
+ * one-day interval is resolved to about 4 ms in float.
+ *
+ * @note Change together with occultation.h. It differs in three ways. The table lookup clamps rho to
+ *       the table range instead of falling back to the ring integral, so the host must size the range.
+ *       trackAt() needs n >= 4 nodes. faceContacts() keeps at most kMaxContacts contacts and does not
+ *       merge near-duplicates.
+ */
 #ifndef PTM_OCCULTATION_F32_H
 #define PTM_OCCULTATION_F32_H
 
@@ -16,12 +25,12 @@ namespace ptm {
 namespace occ {
 namespace f32 {
 
-static const int kMaxContacts = 8;
-static const int kMaxNodes = 512;
+static const int kMaxContacts = 8;   // contacts kept per face and interval
+static const int kMaxNodes = 512;    // size of the node buffer in faceContacts(), n must not exceed it
 
 inline float len3(const float* a) { return std::sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]); }
 
-// 2 asin(|u_hat - v_hat| / 2): never acos of a dot product.
+// Angle between two vectors [rad], 2 asin(|u_hat - v_hat|/2), as occultation.h angleBetween()
 inline float angleBetween(const float* u, const float* v) {
     const float nu = len3(u), nv = len3(v);
     if (!(nu > 0.0f) || !(nv > 0.0f)) return 0.0f;
@@ -30,7 +39,7 @@ inline float angleBetween(const float* u, const float* v) {
     return 2.0f * std::asin(h < 1.0f ? h : 1.0f);
 }
 
-// The band-coordinate lens of occultation.h, in float.
+// Hidden fraction of a uniform disk, the band-coordinate lens of occultation.h hiddenFractionUniform()
 inline float hiddenFractionUniform(float x, float rho) {
     if (!(rho > 0.0f)) return 0.0f;
     x = std::fabs(x);
@@ -51,15 +60,16 @@ inline float hiddenFractionUniform(float x, float rho) {
     return B < 0.0f ? 0.0f : (B > 1.0f ? 1.0f : B);
 }
 
-// Limb-darkened table lookup (the layout of HiddenFractionTable: n_rho rows of n_u values over the band
-// coordinate u = (x - max(0, rho - 1)) / (rho + 1 - max(0, rho - 1))). table == nullptr: uniform law.
+// Hidden fraction from the limb-darkened table, in the layout of HiddenFractionTable: n_rho rows of n_u
+// values over u = (x - max(0, rho - 1)) / (rho + 1 - max(0, rho - 1)). t.v == nullptr selects the
+// uniform law.
 struct Table { const float* v = nullptr; int n_u = 0, n_rho = 0; float rho_lo = 0.0f, rho_hi = 0.0f; };
 inline float hiddenFraction(float x, float rho, const Table& t) {
     if (!t.v) return hiddenFractionUniform(x, rho);
     x = std::fabs(x);
     if (x >= 1.0f + rho) return 0.0f;
     if (rho >= 1.0f && x <= rho - 1.0f) return 1.0f;
-    float r = rho < t.rho_lo ? t.rho_lo : (rho > t.rho_hi ? t.rho_hi : rho);   // the host sizes the range
+    float r = rho < t.rho_lo ? t.rho_lo : (rho > t.rho_hi ? t.rho_hi : rho);   // clamped, see the file note
     const float fj = (r - t.rho_lo) / (t.rho_hi - t.rho_lo) * (float)(t.n_rho - 1);
     int j = (int)fj; if (j >= t.n_rho - 1) j = t.n_rho - 2;
     const float wj = fj - (float)j;
@@ -76,10 +86,11 @@ inline float hiddenFraction(float x, float rho, const Table& t) {
     return (1.0f - wj) * va + wj * vb;
 }
 
+// Geometry seen from one face, as occultation.h FaceGeom and faceGeometry()
 struct Geom { float x, rho; int valid; };
 inline Geom faceGeometry(const float* face, const float* sun, const float* occ, float r_sun, float r_occ) {
     Geom g; g.x = 0.0f; g.rho = 0.0f; g.valid = 0;
-    // Face-relative vectors first: |sun| ~ 1e8-1e9 km against |face| ~ 1e3 km.
+    // Face-relative vectors are formed before anything else: |sun| is 1e8-1e9 km and |face| about 1e3 km
     const float u[3] = {sun[0] - face[0], sun[1] - face[1], sun[2] - face[2]};
     const float v[3] = {occ[0] - face[0], occ[1] - face[1], occ[2] - face[2]};
     const float du = len3(u), dv = len3(v);
@@ -93,7 +104,7 @@ inline Geom faceGeometry(const float* face, const float* sun, const float* occ, 
 }
 inline float visibleFraction(const Geom& g, const Table& t) { return g.valid ? 1.0f - hiddenFraction(g.x, g.rho, t) : 1.0f; }
 
-// Cubic Lagrange on uniform nodes; tau = seconds from the first node, span = the interval length.
+// Positions at tau [s] from the first node by cubic Lagrange on n uniform nodes over span [s]. n >= 4.
 inline void trackAt(const float* nodes, int n, float span, float tau, float* sun, float* occ, float* r) {
     const float h = span / (float)(n - 1);
     float f = tau / h;
@@ -119,15 +130,17 @@ inline void trackAt(const float* nodes, int n, float span, float tau, float* sun
     }
 }
 
+// Face geometry at tau [s]
 inline Geom geomAt(const float* nodes, int n, float span, const float* face, float r_sun, float tau) {
     float s[3], o[3], r;
     trackAt(nodes, n, span, tau, s, o, &r);
     return faceGeometry(face, s, o, r_sun, r);
 }
-inline float bandS(const Geom& g) { return g.valid ? g.x - g.rho : 1e9f; }
+inline float bandS(const Geom& g) { return g.valid ? g.x - g.rho : 1e9f; }   // x - rho, large if invalid
 
-// Contact times (seconds from the interval start), sorted, at most kMaxContacts. Same algorithm as
-// faceContacts in occultation.h: node scan, bisection, golden-section for extrema between nodes.
+// Contact times [s from the interval start], sorted, at most kMaxContacts, written to out. Returns the
+// count. The algorithm of occultation.h faceContacts(): node scan, bisection (40 halvings), and
+// golden-section search at interior extrema.
 inline int faceContacts(const float* nodes, int n, float span, const float* face, float r_sun, float* out) {
     int nc = 0;
     const float h = span / (float)(n - 1);
@@ -189,8 +202,9 @@ inline int faceContacts(const float* nodes, int n, float span, const float* face
     return nc;
 }
 
-// Integral over [a, b] (seconds from the interval start) of D~ (E - E~); same pieces and rules as
-// correctionIntegral in occultation.h (2 smoothstep-mapped 8-point Gauss-Legendre panels per partial piece).
+// Integral over [a, b] [s from the interval start] of D~ (E - E~), with the pieces and rules of
+// occultation.h correctionIntegral() and two smoothstep-mapped 8-point Gauss-Legendre panels per
+// partial piece
 inline float correctionIntegral(const float* nodes, int n, float span, const float* face, float r_sun, const Table& t,
                                 const float* con, int nc, float D0, float D1, float E0, float E1, float a, float b) {
     static const float gx[8] = {-0.9602898565f, -0.7966664774f, -0.5255324099f, -0.1834346425f,
