@@ -1911,19 +1911,19 @@ Model::Model(const Planet& planet, double lat,
   use_full_time_series(false), equilibration_steps(0),
   main_simulation_steps(0)
 {
-    // Initialize model
     Qs = 0.0;
     t = 0.0;
     N_z = profile.z().size();
 
-    // Initialize flux index
     flux_idx = 1;
+    // Denormals flush to zero on SSE targets. This sets the floating-point
+    // mode of the calling thread, not only of this model.
     #if defined(__SSE__)
     _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
     _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
     #endif
 
-    // Build output_time_points
+    // Without output times, NPERDAY evenly spaced times over one solar day from t = 0
     if (output_times.empty()) {
         int steps_per_day = std::max(1, config.NPERDAY);
         output_time_points.reserve(steps_per_day);
@@ -1934,7 +1934,6 @@ Model::Model(const Planet& planet, double lat,
         output_time_points = output_times;
     }
 
-    // Use output_time_points consistently
     if (!output_time_points.empty()) {
         endtime = output_time_points.back();
     } else {
@@ -1942,10 +1941,11 @@ Model::Model(const Planet& planet, double lat,
     }
     N_steps = static_cast<int>(output_time_points.size());
     
-    // Extract flux arrays from the input matrix if provided (robust to 2xN or Nx2)
-    // `n_forcing_dropped` / `bad_forcing_shape` are consumed by the seed block
-    // below: an empty forcing series silently changes the initial condition,
-    // so the reason has to survive to the point where that is reported.
+    // Flux series from flux_arr: 2xN with times in row 0, or Nx2 with times in
+    // column 0. A 2x2 matrix is read as 2xN. Non-finite samples are dropped and
+    // any other shape discards the series, each with a warning. An empty series
+    // means the analytic flux. bad_forcing_shape is kept for the initial-profile
+    // warning below, since an empty series also changes the initial condition.
     size_t n_forcing_dropped = 0;
     bool   bad_forcing_shape = false;
     if (flux_arr.size() > 0) {
@@ -1968,13 +1968,12 @@ Model::Model(const Planet& planet, double lat,
                 else ++n_forcing_dropped;
             }
         } else {
-            // Unexpected shape; leave arrays empty => fallback to analytic flux
             bad_forcing_shape = true;
             tv.clear();
         }
 
-        // Non-finite samples are DROPPED, which silently shortens the series
-        // the seed averages and the solver interpolates. Say so.
+        // Dropped samples shorten the series the solver interpolates and the
+        // initial profile averages
         if (n_forcing_dropped > 0) {
             std::cerr << "[thermal] WARNING: dropped " << n_forcing_dropped
                       << " of " << (R == 2 ? C : R)
@@ -1990,7 +1989,8 @@ Model::Model(const Planet& planet, double lat,
                          " flux." << std::endl;
         }
 
-        // Sort by time and dedupe identical time stamps
+        // Sort by time. Of samples with equal times, one value is kept. The sort
+        // is not stable, so which one is not specified.
         if (!tv.empty()) {
             std::sort(tv.begin(), tv.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
             flux_times.clear(); flux_values.clear();
@@ -1999,7 +1999,6 @@ Model::Model(const Planet& planet, double lat,
             double last_t = std::numeric_limits<double>::quiet_NaN();
             for (const auto& p : tv) {
                 if (!flux_times.empty() && p.first == last_t) {
-                    // overwrite last sample on duplicate time
                     flux_values.back() = p.second;
                 } else {
                     flux_times.push_back(p.first);
@@ -2007,13 +2006,13 @@ Model::Model(const Planet& planet, double lat,
                     last_t = p.first;
                 }
             }
-            // Ensure rolling index valid
             flux_idx = (flux_times.size() > 1 ? 1u : 0u);
         }
-        
-        // sanitize flux series (strictly increasing, dedupe)
+
+        // Make the times strictly increasing: samples within 1e-9 s of the
+        // previous kept time are merged into it, keeping the later value. The
+        // series is already sorted here, so the sort branch does not run.
         if (!flux_times.empty()) {
-            // Pair and sort if needed
             bool sorted = std::is_sorted(flux_times.begin(), flux_times.end());
             if (!sorted) {
                 std::vector<std::pair<double,double>> tv;
@@ -2025,7 +2024,6 @@ Model::Model(const Planet& planet, double lat,
                 flux_values.resize(tv.size());
                 for (size_t i=0;i<tv.size();++i) { flux_times[i]=tv[i].first; flux_values[i]=tv[i].second; }
             }
-            // Deduplicate non-increasing timestamps
             std::vector<double> times_clean;
             std::vector<double> values_clean;
             times_clean.reserve(flux_times.size());
@@ -2036,53 +2034,31 @@ Model::Model(const Planet& planet, double lat,
                     times_clean.push_back(flux_times[i]);
                     values_clean.push_back(flux_values[i]);
                 } else {
-                    // Keep last value on duplicate timestamps
                     values_clean.back() = flux_values[i];
                 }
             }
             flux_times.swap(times_clean);
             flux_values.swap(values_clean);
-            // Reset rolling index
             flux_idx = 1;
         }
     }
     
-    // ---- Shared spin-up seed (thermal/eq_seed.h) ---------------------------
-    // Profile::init_T ran in the initializer list above and produced the
-    // legacy flux-blind, latitude-blind T_avg = T_ss/sqrt(2) column. Now that
-    // this face's OWN forcing has been extracted, replace it with the shared
-    // per-face conductive steady profile. Legacy mode leaves init_T's answer
-    // in place, so a `spinup_seed: legacy` run reproduces the old baseline.
-    //
-    // The `!flux_values.empty()` term is a SILENT DOWNGRADE if it ever fires
-    // under Physical: the column then integrates init_T's answer while the
-    // run's own banner has already announced the shared per-face seed. It is
-    // reachable without a malformed call -- a forcing series that is entirely
-    // non-finite, or a matrix that is neither 2xN nor Nx2, empties the series
-    // in the block above. Measured difference between the two initial
-    // conditions on the 623 Chimaera grazing facets used as this fix's probe:
-    // init_T gives 178.021482 K at EVERY face and EVERY depth, the shared seed
-    // gives 104.21 / 105.42 / 105.40 / 106.52 K and varies with depth -- an
-    // E_0 of 72-74 K, which dominates the equilibration requirement. That is
-    // not a difference a run may take without saying so.
+    // Initial profile (thermal/eq_seed.h). The initializer list set the column
+    // with init_T(). With spinup_seed: physical it is replaced here by the
+    // steady conductive profile for this column's mean absorbed flux, as on the
+    // batch and GPU paths. With spinup_seed: legacy the init_T() column stays,
+    // to reproduce earlier results. If the forcing series is empty (every
+    // sample non-finite, or a bad shape), the init_T() column also stays under
+    // physical, and the warning below says so. The two can differ by tens of
+    // kelvin.
     if (config.spinup_seed == EqSeedMode::Physical && !flux_values.empty()) {
-        // Lit-face anchor: this path already holds the face's own forcing
-        // series, so it gets the same anchor the batch paths get. The rFFT
-        // needs an EVENLY SPACED time base; this path's `times` come straight
-        // from the caller and are not guaranteed uniform (the duplicate-
-        // timestamp cleanup above can leave gaps, and a concatenated
-        // equilibration+output series changes cadence at the seam), so
-        // non-uniformity is detected and DECLARED rather than silently
-        // spectrum-analyzed.
-        //
-        // seed_forcing_steps is the REPAIR for the seam case, and it is
-        // strictly a repair: consulted only once the FULL series has already
-        // failed the test, and honored only if the prefix passes it. A run
-        // whose series was uniform takes the identical path it always did, and
-        // a prefix that is itself non-uniform (because the sanitization above
-        // dropped or merged samples and moved the seam) changes nothing and
-        // still reports FallbackNonUniformSamples. See
-        // Config::seed_forcing_steps.
+        // The lumped anchor takes an FFT of the forcing, which needs evenly
+        // spaced samples. The cleanup above can leave gaps, and a series that
+        // joins equilibration and output windows changes spacing at the join.
+        // If the full series is uneven, the first seed_forcing_steps samples
+        // are used when they are even. Otherwise the series is flagged as
+        // nonuniform and the seed reports FallbackNonUniformSamples
+        // (see Config::seed_forcing_steps).
         const std::size_t n_all = flux_values.size();
         auto uniform_over = [&](std::size_t n) {
             if (n < 2) return false;
@@ -2097,8 +2073,8 @@ Model::Model(const Planet& planet, double lat,
 
         std::size_t n_seed = n_all;
         bool uniform = false;
-        // thermal.seed_window: eq_span -- the seed IS the equilibration
-        // forcing: the leading seed_forcing_steps samples, unconditionally.
+        // thermal.seed_window: eq_span. The seed always uses the first
+        // seed_forcing_steps samples, the equilibration forcing.
         const bool eq_span_seed = config.seed_window_eq_span &&
             config.seed_forcing_steps >= 2 &&
             static_cast<std::size_t>(config.seed_forcing_steps) <= n_all &&
@@ -2116,10 +2092,8 @@ Model::Model(const Planet& planet, double lat,
             }
         }
 
-        // The MEAN and the anchor window are deliberately the SAME object: the
-        // closure is solved against the series' own warm bracket, and a mean
-        // taken over a different quadrature than the spectrum would make the
-        // two inconsistent.
+        // The mean flux is taken over the same samples as the anchor spectrum,
+        // so the two are consistent
         double sum = 0.0;
         for (std::size_t i = 0; i < n_seed; ++i) sum += flux_values[i];
         seed_mean_flux = sum / static_cast<double>(n_seed);
@@ -2130,12 +2104,14 @@ Model::Model(const Planet& planet, double lat,
             const double dt0 = flux_times[1] - flux_times[0];
             fc.flux               = flux_values.data();
             fc.n_samples          = static_cast<int>(n_seed);
-            fc.span_s             = dt0 * fc.n_samples;
+            fc.span_s             = dt0 * fc.n_samples;   // one period of the samples [s]
             fc.cycle_s            = planet.day;
             fc.cp0                = planet.cp0;
             fc.cp_coeff           = planet.cpCoeff.empty() ? nullptr
                                                            : planet.cpCoeff.data();
             fc.n_cp_coeff         = static_cast<int>(planet.cpCoeff.size());
+            // eq_span samples already contain the scattered and thermal flux,
+            // so the anchor is used under radiation coupling too
             fc.radiation_coupled  = eq_span_seed ? false
                                                  : config.seed_forcing_radiation_coupled;
             fc.nonuniform_samples = !uniform;
@@ -2147,7 +2123,6 @@ Model::Model(const Planet& planet, double lat,
             have_forcing ? &fc : nullptr, config.seed_anchor);
         seed_applied   = true;
     } else if (config.spinup_seed == EqSeedMode::Physical) {
-        // Asked for the shared seed, could not run it. Name the substitute.
         std::cerr << "[eq-seed] WARNING: thermal.spinup_seed is 'physical' but "
                      "this column has NO usable forcing series ("
                   << (bad_forcing_shape
@@ -2164,9 +2139,10 @@ Model::Model(const Planet& planet, double lat,
                   << std::endl;
     }
 
-    // Calculate physics-based time step using von Neumann stability criterion
+    // Explicit stability limit of the column (getTimeStep()). Crank-Nicolson
+    // does not need it. run() uses it for the settling steps and for the
+    // loop without fixed substeps.
     dt = getTimeStep(profile, planet, planet.day, config, show_progress);
-    // Initialize adaptive state
     dt_scale = 1.0;
     last_surface_T = std::numeric_limits<double>::quiet_NaN();
     
@@ -2178,17 +2154,15 @@ Model::Model(const Planet& planet, double lat,
     }
 }
 
-// Select an adaptive dt using near-surface stability/accuracy and remaining time
 double Model::chooseAdaptiveDt(double target_time) {
-    // Base constraints
     double to_target = std::max(0.0, target_time - t);
     if (to_target <= 0.0)
         return 0.0;
-    // Enforce minimum temporal sampling of diurnal cycle
+    // At least NPERDAY steps per solar day
     const double dt_day = planet.day / std::max(1, config->NPERDAY);
 
-    // Surface-controlled stability bound (Von Neumann-like using top cell)
-    double dt_surf = dt_day; // fallback
+    // Explicit stability limit of the top layer, F dz0^2 / kappa0
+    double dt_surf = dt_day;
     if (!profile.dz().empty() && !profile.kappa().empty()) {
         const double dz0    = profile.dz().front();
         const double kappa0 = profile.kappa().front();
@@ -2197,19 +2171,21 @@ double Model::chooseAdaptiveDt(double target_time) {
         }
     }
 
-    // Apply adaptive scaling and cap
+    // Scaled by dt_scale, which run() adjusts from the surface change per step
+    // and which is held to [0.1, MAX_DT_SCALE]. The step ends at target_time
+    // at the latest.
     double dt_try = dt_surf * std::min(config->MAX_DT_SCALE, std::max(0.1, dt_scale));
 
-    // Do not step beyond target time
     dt_try = std::min(dt_try, to_target);
 
-    // Event-aware adjustments based on flux time series
+    // Flux events. Where |dQ/dt| > FLUX_DERIV_THRESH the step is limited so that
+    // Q changes by at most FLUX_DQ_TARGET, and halved again while |Q| is below
+    // 2 FLUX_DQ_TARGET, near zero flux. No event step is shorter than
+    // MIN_EVENT_DT.
     if (config->EVENT_AWARE_DT && flux_times.size() >= 2 && flux_values.size() == flux_times.size()) {
-        // Derivative-based limiter
         const double dSdt = std::abs(estimateFluxDerivative(t));
         if (dSdt > config->FLUX_DERIV_THRESH) {
             double dt_event = std::max(config->MIN_EVENT_DT, config->FLUX_DQ_TARGET / dSdt);
-            // If near zero-crossing in flux, tighten further
             double S_now = interpolateFlux(t);
             if (std::abs(S_now) < 2.0 * config->FLUX_DQ_TARGET) {
                 dt_event = std::max(config->MIN_EVENT_DT, 0.5 * dt_event);
@@ -2217,7 +2193,10 @@ double Model::chooseAdaptiveDt(double target_time) {
             dt_try = std::min(dt_try, dt_event);
         }
 
-        // Knot-aware limiter: do not cross a large jump between adjacent samples
+        // If the series segment [lo, hi] with flux_times[hi] the first sample
+        // at or after t changes Q by FLUX_DQ_TARGET or more, the step ends at
+        // that sample. When t falls on a sample, the segment tested is the one
+        // ending at t, and a large jump there gives a step of MIN_EVENT_DT.
         auto hi_it = std::lower_bound(flux_times.begin(), flux_times.end(), t);
         size_t hi = (hi_it == flux_times.end()) ? flux_times.size()-1
                                                 : std::distance(flux_times.begin(), hi_it);
@@ -2229,7 +2208,6 @@ double Model::chooseAdaptiveDt(double target_time) {
             double seg_dt = std::max(1e-9, t1 - t0);
             double dQ = std::abs(v1 - v0);
 
-            // If the segment jump is large, snap to the next knot
             if (dQ >= config->FLUX_DQ_TARGET) {
                 double to_knot = std::max(0.0, t1 - t);
                 dt_try = std::min(dt_try, std::max(config->MIN_EVENT_DT, to_knot));
@@ -2240,14 +2218,13 @@ double Model::chooseAdaptiveDt(double target_time) {
     return std::max(1e-6, dt_try);
 }
 
-// Clamp a base dt using event-awareness and target_time guard
+// The flux-event limits of chooseAdaptiveDt() applied to a given step. Not called.
 double Model::eventLimitedDt(double base_dt, double target_time) {
     if (!config || !config->EVENT_AWARE_DT) return base_dt;
     if (flux_times.size() < 2 || flux_values.size() != flux_times.size()) return base_dt;
 
     double dt_out = base_dt;
 
-    // Derivative-based limiter
     const double dSdt = std::abs(estimateFluxDerivative(t));
     if (dSdt > config->FLUX_DERIV_THRESH) {
         double dt_event = std::max(config->MIN_EVENT_DT, config->FLUX_DQ_TARGET / dSdt);
@@ -2258,7 +2235,6 @@ double Model::eventLimitedDt(double base_dt, double target_time) {
         dt_out = std::min(dt_out, dt_event);
     }
 
-    // Knot-aware limiter: avoid crossing large jump until we land on the knot
     auto hi_it = std::lower_bound(flux_times.begin(), flux_times.end(), t);
     size_t hi = (hi_it == flux_times.end()) ? flux_times.size()-1
                                             : std::distance(flux_times.begin(), hi_it);
@@ -2274,19 +2250,19 @@ double Model::eventLimitedDt(double base_dt, double target_time) {
         }
     }
 
-    // Do not overshoot the target
     double to_target = std::max(0.0, target_time - t);
     if (to_target > 0.0) dt_out = std::min(dt_out, to_target);
 
     return std::max(1e-6, dt_out);
 }
 
-// Estimate dQ/dt at current time using linear interpolation of flux series
+// Slope of the flux series over the segment containing time [W m^-2 s^-1]
 double Model::estimateFluxDerivative(double time) {
     if (flux_times.size() < 2 || flux_values.size() != flux_times.size()) return 0.0;
 
     const size_t n = flux_times.size();
-    // Advance rolling index while time increases; keep within [1, n-1]
+    // The index only moves forward, so calls must come in nondecreasing time.
+    // It stays within [1, n-1].
     while (flux_idx < n && flux_times[flux_idx] < time) ++flux_idx;
     if (flux_idx == 0)      flux_idx = 1;
     if (flux_idx >= n)      flux_idx = n - 1;
@@ -2312,20 +2288,18 @@ void warnIfTopCellFourierHigh(const Profile& profile, double dt,
     const double Fo = topCellFourierNumber(profile, dt);
     if (!(Fo > fo_warn)) return;
 
-    // Once per process. An over-refined run substeps tens of thousands of
-    // times; a per-step warning would bury the run's real output.
+    // Once per process, since a warning per step would bury the run's output
     static std::atomic<bool> warned{false};
     bool expected = false;
     if (!warned.compare_exchange_strong(expected, true)) return;
 
-    // Amplification of the stiffest mode under CN, for scale. |g| < 1 always
-    // (A-stable), so this is an accuracy statement, not a stability one.
+    // Estimate of the Crank-Nicolson amplification factor of the shortest
+    // mode, for scale. |g| < 1 for any Fo (A-stable), so this concerns
+    // accuracy, not stability.
     const double g = (1.0 - Fo) / (1.0 + Fo);
 
-    // Formatted into a local stream, NOT straight to cerr. Callers upstream
-    // leave std::fixed/setprecision(1) sticky on cerr, under which a
-    // sub-millimeter dz0 prints as "0.0" -- the one number this message exists
-    // to report. (Observed on the m=20 positive control.)
+    // Formatted in a local stream because callers may leave fixed-point
+    // format with one decimal set on cerr, which prints a sub-millimeter dz0 as 0.0
     std::ostringstream msg;
     msg << std::scientific << std::setprecision(4);
     msg << "[Thermal WARNING] Top-cell Fourier number Fo0 = " << Fo
@@ -2345,54 +2319,37 @@ void warnIfTopCellFourierHigh(const Profile& profile, double dt,
 }
 
 std::vector<double> generateAdaptiveGrid(const Planet& planet, const Config& config, bool verbose) {
-    // Angular frequency of diurnal forcing
+    // Angular frequency of the diurnal forcing [rad s^-1]
     const double omega = (planet.day > 0.0) ? (2.0 * M_PI / planet.day) : 0.0;
 
-    // Reference time step from diurnal sampling
+    // Reference step, NPERDAY per solar day [s]
     const int steps_per_day = std::max(1, config.NPERDAY);
     const double dt_ref = planet.day / static_cast<double>(steps_per_day);
 
-    // Legacy explicit-FTCS thickness ceiling, RETIRED as the deep constraint
-    // (2026-08) and kept only for the short-column fallback below.
-    //
-    // WHY IT WAS WRONG. dz_stab = sqrt(kappa*dt_ref/Fmax) is the explicit-FTCS
-    // stability bound. This solver is Crank-Nicolson -- unconditionally stable
-    // -- so it bounded nothing, and the inequality is inverted even for FTCS
-    // (FTCS wants dz LARGER than the bound at fixed dt, not smaller). Worse,
-    // kappa cancels against the local skin depth delta(z) = sqrt(2*kappa/omega):
-    //     dz_stab/delta(z) = sqrt(pi/(NPERDAY*Fmax)) = 0.517
-    // independent of depth, body and material. So it silently pinned >= 1.935
-    // layers per LOCAL skin depth all the way down, made the deep column
-    // uniform and shadowed MIN_LAYERS_DEEP_PER_SKIN into dead code. (A float64
-    // column harness put the deep growth ratio at 1.0003 on lunar b=32 and the
-    // proxy as the binding constraint on 31 of its 50 layers.)
-    //
-    // WHAT REPLACES IT. Nothing but the honest resolution target: the deep
-    // thickness is now set by MIN_LAYERS_DEEP_PER_SKIN (default 0.5 layers per
-    // local skin depth) under the same R_MAX growth cap.
-    //
-    // MEASURED COST (engine, tutorial04 lunar 80N crater, 12,800 faces, both
-    // arms same binary options and same view factors; per-face temperature_min):
-    //   b=32 radiation-off, 50 -> 28 layers: worst face 0.029 K (1 eq cycle),
-    //     0.049 K (10 cycles), 0.050 K (50 cycles -- the production length,
-    //     where it saturates)
-    //   b=15 radiation-off, 30 -> 23 layers: worst face 0.052 K
-    //   b=15 radiation-coupled, 30 -> 23 layers: worst face 0.018 K
-    // i.e. at or below the 0.15 K floor of the reference this was scored
-    // against, for a 44% layer cut on the lunar production column.
+    // The legacy grid also caps dz at sqrt(kappa dt_ref/Fmax), the explicit
+    // (FTCS) stability length. That bound does not apply to Crank-Nicolson,
+    // and FTCS requires dz above it, not below. Its ratio to the local skin
+    // depth sqrt(2 kappa/omega) is sqrt(pi/(NPERDAY Fmax)), about 0.52 with
+    // the defaults at every depth, so it would force about two layers per
+    // local skin depth all the way down. The deep layers are set instead by
+    // MIN_LAYERS_DEEP_PER_SKIN under the growth cap R_MAX. The cap remains
+    // only in the short-column fallback below.
     const double Fmax = std::min(0.49, config.F);
 
-    // Local property models vs. depth (same as Profile ctor uses)
+    // Properties with depth, as in the Profile constructor (Hayne et al.,
+    // 2017, Eqs. A2 and A5). k is the contact conductivity kc alone, without
+    // the radiative term.
     auto k_at = [&](double z)->double {
         const double df = std::exp(-z / std::max(1e-12, planet.H));
-        return planet.kd + (planet.ks - planet.kd) * df + 0.0; // base lattice conduction kc
+        return planet.kd + (planet.ks - planet.kd) * df + 0.0;
     };
     auto rho_at = [&](double z)->double {
         const double df = std::exp(-z / std::max(1e-12, planet.H));
         return planet.rhod + (planet.rhos - planet.rhod) * df;
     };
+    // cp at 200 K, as in the Profile constructor, since c0 alone can be
+    // negative. 600 J kg^-1 K^-1 is used if the polynomial gives less than 100.
     auto cp_at = [&](double /*z*/)->double {
-        // Use representative cp at T=200K instead of cp0 (which may be negative for polynomial form)
         double cp_representative = planet.cp0;
         double T_representative = 200.0;
         double T_power = T_representative;
@@ -2400,8 +2357,7 @@ std::vector<double> generateAdaptiveGrid(const Planet& planet, const Config& con
             cp_representative += planet.cpCoeff[j] * T_power;
             T_power *= T_representative;
         }
-        // Ensure cp is positive and reasonable
-        if (cp_representative < 100.0) cp_representative = 600.0;  // Fallback to typical lunar regolith value
+        if (cp_representative < 100.0) cp_representative = 600.0;
         return cp_representative;
     };
     auto kappa_at = [&](double z)->double {
@@ -2411,75 +2367,72 @@ std::vector<double> generateAdaptiveGrid(const Planet& planet, const Config& con
         return k / (rr * cc);
     };
 
-    // Surface skin depth for diurnal
+    // Diurnal skin depth at the surface, delta0 = sqrt(2 kappa0/omega) [m],
+    // or 0.1 m for a body that does not rotate. Total depth b delta0, at least 10 um.
     const double kappa0 = kappa_at(0.0);
-    const double delta0 = (omega > 0.0) ? std::sqrt(2.0 * kappa0 / omega) : 0.1; // safe fallback
-    const double zmax   = std::max(10.0 * 1e-6, config.b * delta0);               // total model depth
+    const double delta0 = (omega > 0.0) ? std::sqrt(2.0 * kappa0 / omega) : 0.1;
+    const double zmax   = std::max(10.0 * 1e-6, config.b * delta0);
 
-    // Resolution target: layers per skin depth decays with depth
+    // Layers per local skin depth: N_top = max(4, m) at the surface, decaying
+    // as exp(-z/(e_decay delta0)) to the floor MIN_LAYERS_DEEP_PER_SKIN
     const int    N_top = std::max(4, config.m);
-    const double e_decay = std::max(0.5, config.RES_DECAY_SKINS); // e-folds of δ0
+    const double e_decay = std::max(0.5, config.RES_DECAY_SKINS);
     auto target_layers_per_skin = [&](double z)->double {
-        // Depth expressed in surface skin depths
         double s = z / std::max(1e-12, delta0);
         double N = static_cast<double>(N_top) * std::exp(-s / e_decay);
         return std::max<double>(config.MIN_LAYERS_DEEP_PER_SKIN, N);
     };
 
-    // Geometric stretching constraint
-    const double Rmax = std::max(1.05, config.R_MAX); // ensure progress > 1
+    // Growth factor per layer, at least 1.05
+    const double Rmax = std::max(1.05, config.R_MAX);
 
-    // Safety guard to avoid runaway layer counts
-    const size_t MAX_LAYERS = 100000; // hard cap
+    const size_t MAX_LAYERS = 100000;
 
     const double dz0_res  = delta0 / target_layers_per_skin(0.0);
     const double dz0_stab = std::sqrt(std::max(1e-20, kappa0 * dt_ref / Fmax));
 
-    // One march, two constraint sets. apply_stability_proxy = false is the
-    // default (resolution + growth cap only); true reproduces the pre-2026-08
-    // grid exactly and is used only by the short-column fallback below.
+    // March down from the surface. Without the stability cap (the default)
+    // each layer is limited by the resolution target and the growth cap. With
+    // it, the legacy grid results, used only by the short-column fallback.
     auto march = [&](bool apply_stability_proxy)->std::vector<double> {
         std::vector<double> zg;
         zg.reserve(static_cast<size_t>(config.m * config.b) + 16);
         zg.push_back(0.0);
 
-        // Pick initial dz from the near-surface resolution target. The proxy
-        // never binds here (N_top >= 4 makes dz0_res <= delta0/4, well below
-        // dz0_stab = 0.517*delta0), so the top layer is identical either way.
+        // Top layer delta0/N_top. dz0_stab/delta0 = sqrt(pi/(NPERDAY Fmax)),
+        // so the cap thins the top layer only when NPERDAY Fmax > pi N_top^2,
+        // which the defaults (24, 0.49) do not reach for any N_top >= 4.
         double dz_prev = std::max(1e-6, apply_stability_proxy
                                             ? std::min(dz0_res, dz0_stab)
                                             : dz0_res);
 
         while (zg.back() < zmax && zg.size() < MAX_LAYERS) {
-            const double z_mid   = zg.back() + 0.5 * dz_prev; // properties at layer midpoint
+            // Local skin depth, from kappa half a previous layer below the last node
+            const double z_mid   = zg.back() + 0.5 * dz_prev;
             const double kap_mid = kappa_at(z_mid);
             const double delta_m = (omega > 0.0) ? std::sqrt(2.0 * kap_mid / omega) : delta0;
 
-            // Resolution ceiling: desired dz for current depth based on layers per skin depth
+            // Next layer: the resolution target, at most Rmax times the last
             const double Nps     = target_layers_per_skin(z_mid);
             const double dz_res  = std::max(1e-8, delta_m / Nps);
 
-            // Candidate next thickness (respect growth cap)
             double dz_next = std::min(Rmax * dz_prev, dz_res);
             if (apply_stability_proxy) {
                 dz_next = std::min(dz_next,
                                    std::sqrt(std::max(1e-20, kap_mid * dt_ref / Fmax)));
             }
 
-            // Ensure we always make progress and respect a tiny floor
             const double dz_floor = 1e-8;
-            dz_next = std::max(dz_next, std::min(0.5 * dz_prev, dz_floor)); // avoid zero step
+            dz_next = std::max(dz_next, std::min(0.5 * dz_prev, dz_floor));
 
-            // If the next step would overshoot zmax too much, clamp last layer to land exactly on zmax
+            // The last layer is cut to end at zmax, so it may be thin
             double z_next = zg.back() + dz_next;
             if (z_next > zmax) {
                 dz_next = zmax - zg.back();
                 z_next  = zmax;
             }
 
-            // Guard against non-progress due to extreme constraints
             if (dz_next <= 0.0 || !(z_next > zg.back())) {
-                // Force a minimal increase
                 dz_next = std::max(dz_floor, 1.01 * dz_prev);
                 z_next = std::min(zmax, zg.back() + dz_next);
             }
@@ -2488,8 +2441,8 @@ std::vector<double> generateAdaptiveGrid(const Planet& planet, const Config& con
             dz_prev = dz_next;
         }
 
+        // If MAX_LAYERS stopped the march, the last node is moved to zmax
         if (zg.back() < zmax) {
-            // Enforce final depth if loop stopped on MAX_LAYERS
             zg.back() = zmax;
         }
         return zg;
@@ -2497,34 +2450,22 @@ std::vector<double> generateAdaptiveGrid(const Planet& planet, const Config& con
 
     std::vector<double> z = march(/*apply_stability_proxy=*/false);
 
-    // Short-column guard. A column this shallow is all near-surface: there is
-    // no deep region to coarsen, and its discretization error lives in the top
-    // few layers, where this change does not reach. (623 Chimaera is the
-    // worked example: the column harness put its error at 1.34 K near-surface
-    // and charged 0.24 K for relaxing R_MAX on it, while the deep floor bought
-    // one layer.) So keep the pre-2026-08 grid rather than shave one or two
-    // layers off it; verified byte-identical on the shipped Chimaera TI-200
-    // configuration, 18 layers, all 18,304 faces.
-    //
-    // THE TEST IS ON THE LEGACY GRID'S HEIGHT, NOT THE COARSENED ONE, and that
-    // distinction is load-bearing. The coarsened count is a function of m as
-    // well as of b, so keying the guard off it makes the grid NON-MONOTONE in
-    // m: on the lunar convergence column, m=5 fell under the threshold and kept
-    // 34 legacy layers while m=10 cleared it and got 33 coarsened ones, so
-    // refining m COARSENED the grid. That broke test_grid_convergence's
-    // Richardson ladder (measured: gate 2 flipped at deep floor 0.5, gate 1 at
-    // 0.33/0.75/1.0; with this trigger the same sweep passes). "Short column"
-    // has to mean a property of the column -- b and the material -- and the
-    // legacy grid's height is the m-robust proxy for it available here.
+    // Short columns keep the legacy grid. A column whose legacy grid has
+    // fewer than MIN_TOTAL_LAYERS_FOR_DEEP_COARSENING layers lies within a few
+    // skin depths of the surface, where coarsening at depth saves a layer or
+    // two and its error is set near the surface. The test counts the legacy
+    // grid, not the coarsened one. The coarsened count depends on m, and a
+    // test on it can give a coarser grid for a larger m, which breaks the
+    // refinement sequence in test_grid_convergence.
     const size_t min_total =
         static_cast<size_t>(std::max(0, config.MIN_TOTAL_LAYERS_FOR_DEEP_COARSENING));
     bool used_legacy = false;
     const size_t n_coarse = z.size();
     size_t n_legacy = 0;
     if (z.size() < min_total) {
-        // Only reachable when the coarse grid is already short; the legacy grid
-        // is never shorter than the coarse one for any realistic NPERDAY, so
-        // skipping this march when n_coarse >= min_total decides nothing.
+        // The legacy grid is built only when the coarsened one is short. For
+        // usual NPERDAY the legacy grid is never the shorter of the two, so
+        // this skips no case the test would accept.
         std::vector<double> z_legacy = march(/*apply_stability_proxy=*/true);
         n_legacy = z_legacy.size();
         if (n_legacy < min_total && n_legacy > n_coarse) {
@@ -2534,10 +2475,8 @@ std::vector<double> generateAdaptiveGrid(const Planet& planet, const Config& con
     }
 
     if (used_legacy) {
-        // Once per process: this is a documented guard, not an anomaly, but it
-        // means the run is NOT using the configured deep resolution and that
-        // must not be silent. generateAdaptiveGrid runs once per face on the
-        // scalar path, so a per-call print would bury the run's real output.
+        // The configured deep resolution is not in use, so this is reported.
+        // Once per process, since the scalar path builds a grid per facet.
         static std::atomic<bool> announced{false};
         bool expected = false;
         if (announced.compare_exchange_strong(expected, true)) {
@@ -2569,7 +2508,6 @@ std::vector<double> generateAdaptiveGrid(const Planet& planet, const Config& con
     return z;
 }
 
-// Warm start. See the declaration in thermal_model.h.
 bool Model::restoreState(const float* T_column, int n) {
     if (!T_column || n <= 0 || n != N_z ||
         static_cast<int>(profile.T().size()) != n) {
@@ -2577,12 +2515,11 @@ bool Model::restoreState(const float* T_column, int n) {
     }
     auto& Tv = profile.T();
     for (int i = 0; i < n; ++i) {
-        // float32 -> float64 is exact; the quantization happened at the write.
+        // Exact. The rounding to float32 happened when the state was written.
         Tv[i] = static_cast<double>(T_column[i]);
     }
-    // Same order the constructor uses (update_k, update_cp, recomputeKappa), so
-    // a restored profile is indistinguishable from a freshly seeded one apart
-    // from the temperatures themselves.
+    // k, cp, then kappa, in the constructor's order, so the properties of a
+    // restored column are those of a new column at the same temperatures
     profile.updateThermalProperties(/*update_k_first=*/true);
     warm_started = true;
     return true;
@@ -2598,20 +2535,17 @@ bool Model::captureState(float* T_column, int n) const {
     return true;
 }
 
-// Run the model
 void Model::run() {
     try {
-        // Guard: no outputs requested
         if (output_time_points.empty()) {
             if (show_progress) std::cerr << "Model::run: no output time points\n";
             return;
         }
 
-        // DEBUG: Print diagnostic info for first equatorial face (|lat| < threshold)
-        // Enabled via config->THERMAL_DEBUG flag (set by --thermal-debug CLI option)
+        // Debug output (--thermal-debug) for the first column in the process
+        // with |lat| below DEBUG_LAT_THRESHOLD [deg]
         int my_face_id = debug_face_counter.fetch_add(1);
         double lat_deg = std::abs(lat * 180.0 / M_PI);
-        // Only debug the first face that is near the equator
         static std::atomic<bool> equatorial_face_found{false};
         bool is_debug_face = false;
         const bool thermal_debug_enabled = config && config->THERMAL_DEBUG;
@@ -2621,7 +2555,6 @@ void Model::run() {
             is_debug_face = true;
         }
 
-        // Construct debug output path
         std::string debug_output_path = "/tmp/thermal_debug.txt";
         if (config && !config->DEBUG_OUTPUT_DIR.empty()) {
             debug_output_path = config->DEBUG_OUTPUT_DIR + "/thermal_debug.txt";
@@ -2686,27 +2619,25 @@ void Model::run() {
             dbg.close();
         }
 
-        // Allocate output arrays BEFORE first write
+        // One row per output time
         T.resize(static_cast<int>(output_time_points.size()), N_z);
         lt.resize(static_cast<int>(output_time_points.size()));
 
         t = output_time_points[0];
         ProgressBar progressBar(output_time_points.size(), "Thermal Simulation", 50, show_progress);
 
-        // Analytic clear-sky pre-conditioner. This is a FORCING, not a seed:
-        // it integrates `equil_days` diurnal cycles of an idealized
-        // cos(lat)*cos(h) insolation with no topography, no shadowing, no IR
-        // and no indirect flux, and it OVERWRITES the physically correct
-        // per-face initial condition the constructor just computed. Off by
-        // default (spinup_seed: physical); see thermal/eq_seed.h.
+        // Analytic clear-sky preconditioning (fastEquilibrate()): equil_days
+        // solar days of flat-surface insolation cos(lat) cos(h), with no
+        // shadowing and no scattered or thermal flux. It replaces the initial
+        // profile set by the constructor. Zero unless spinup_seed: legacy or
+        // thermal.analytic_seed_cycles asks for it (analyticSeedCycles()).
         const int equil_days = static_cast<int>(std::llround(
             analyticSeedCycles(config->spinup_seed, config->analytic_seed_cycles,
                                planet.day, planet.year, config->NYEARSEQ)));
         if (equil_days > 0 && warm_started) {
-            // A restored checkpoint is a continuation. Spinning it up again
-            // under idealized clear-sky forcing would discard exactly the state
-            // the previous chunk spent its integration producing. Skipped, and
-            // said out loud -- once per process, because this runs per face.
+            // A restored column is already spun up, and the analytic forcing
+            // would overwrite it. Reported once per process, since this runs
+            // for every facet.
             static std::atomic<bool> announced{false};
             if (!announced.exchange(true)) {
                 std::cerr << "[warm-start] thermal.initial_state_file is set, so the "
@@ -2719,75 +2650,29 @@ void Model::run() {
             fastEquilibrate(equil_days, t);
         }
 
-        // Initialize flux at the first time point
+        // Qs at the first output time
         surfFlux();
 
-        // Store the first output BEFORE the settling loop below.
-        //
-        // OUTPUT TIME ALIGNMENT. T(0, :) is the state AT output_time_points[0],
-        // and zero time has elapsed there, so it is the initial condition
-        // exactly -- the same thing the SIMD batch driver writes at its index 0
-        // (ptm_thermal_sim.cpp, runThermalModelsForAllFacesBatchSoA). Storing
-        // it after the settling loop (which this did until
-        // fix/output-time-alignment) filed a column that had already relaxed
-        // 0.4*dt toward equilibrium with Qs(t_0) under index 0. Because the
-        // surface node's radiative relaxation time is far shorter than dt, that
-        // is not a small perturbation: measured 141.5 K max / 41.2 K mean
-        // against the shared spin-up seed on tutorial04_crater80N_radoff with
-        // equilibration_orbits = 0.
-        //
-        // It only ever reached a product when there was no equilibration prefix
-        // to discard it (equilibration_orbits = 0); with a prefix, index 0 of
-        // this matrix is an equilibration step that never gets exported.
+        // Row 0 is the state at the first output time, before any step: the
+        // initial condition. It is stored before the settling steps below.
+        // On a cold start the surface node is stored as it is, not re-solved
+        // at the first flux as later rows are. This convention is tested by
+        // scripts/check_output_time_alignment.py. With an equilibration
+        // prefix, row 0 is an equilibration step and is not exported.
         for (int j = 0; j < N_z; j++) T(0, j) = profile.T()[j];
-        // ROW 0 IS THE INITIAL CONDITION, VERBATIM -- INCLUDING ITS SURFACE
-        // NODE. Deliberately NOT re-solved at times[0], unlike every row below
-        // (fix/frame-forcing-epoch). Two shipped gates assert this convention
-        // -- check_output_time_alignment.py's seed and checkpoint anchors, and
-        // the warm-start G1 gate -- and it is a convention question, not a
-        // measurement question, so it is not settled here.
-        //
-        // What it costs, measured on the 80 N crater: with
-        // equilibration_orbits = 0 the analytic seed's surface differs from
-        // the surface that balances flux[0] against the seed's own interior by
-        // up to 226.93 K on 11,641 of 12,800 faces; on a mid-lunation
-        // warm-start seam the restored checkpoint's surface layer differs by
-        // 0.0145 K max. A seam landing on a sunrise would be the former, not
-        // the latter.
-        //
-        // Note this row is only EXPORTED as output index 0 when there is no
-        // equilibration prefix. With a prefix (the default) row 0 is an
-        // equilibration step that is never exported, and the exported index 0
-        // is a row below -- which does get the corrected surface.
-        //
-        // A WARM START IS THE EXCEPTION. A restored
-        // checkpoint is the column the previous chunk integrated to exactly
-        // this epoch, and that chunk -- like a single-shot run passing through
-        // the same epoch -- reported this frame with the surface re-solved at
-        // flux[0] (the "FORCING EPOCH" re-evaluation in the loop below). Filing
-        // the checkpoint's raw node instead put a different number under the
-        // seam frame than the unchunked run (0.44 K on
-        // scripts/test_chunk_seam_equivalence.py). So on a warm start row 0 is
-        // re-evaluated exactly as every other row is: read-only, Qs is already
-        // flux[0] (surfFlux() above), nothing is written back.
+        // On a warm start the surface is re-solved at the first flux, read
+        // only, as for every later row. The restored column is the state an
+        // unchunked run reaches at this time, and that run reports the
+        // re-solved surface here (scripts/test_chunk_seam_equivalence.py).
         if (warm_started) {
             T(0, 0) = outputSurfaceTemp(profile, Qs, planet.Qb);
         }
         lt(0) = output_time_points[0];
         progressBar.update(1);
 
-        // Small initial settling, COLD START ONLY. Unchanged there, so every
-        // output from index 1 on is bit-identical to before: it perturbs the
-        // initial condition by 0.4*dt of integration at Qs(t_0), which the
-        // solver then forgets.
-        //
-        // Skipped on a warm start. There the perturbation is
-        // not forgotten on the timescale of a chunk: a continuous run passes
-        // through the seam epoch without it, so applying it to a restored
-        // column made every frame of the next chunk differ from the unchunked
-        // run -- measured 0.14 K on frames well past the seam on the scalar
-        // arm of scripts/test_chunk_seam_equivalence.py. A restored column is
-        // already a converged state; it has nothing to settle.
+        // Settling on a cold start: four steps of dt/10 at the first flux, then
+        // the clock is reset. Skipped on a warm start, where the extra
+        // integration would make the chunk differ from an unchunked run.
         if (!warm_started) {
             double initial_dt = dt / 10.0;
             for (int i = 0; i < 4; i++) {
@@ -2797,31 +2682,25 @@ void Model::run() {
         }
         t = output_time_points[0];
 
-        // Remaining outputs
         int num_outputs = static_cast<int>(output_time_points.size());
-        // Debug: sample at 24 local times (every 4 timesteps for 96 total = 24 samples)
+        // Debug face: about 24 output times, evenly spaced, and the last
         std::vector<int> debug_steps;
         if (is_debug_face) {
             int step_interval = std::max(1, num_outputs / 24);
             for (int s = 0; s < num_outputs; s += step_interval) {
                 debug_steps.push_back(s);
             }
-            // Also make sure we get the last timestep
             if (debug_steps.back() != num_outputs - 1) {
                 debug_steps.push_back(num_outputs - 1);
             }
         }
 
-        // Large-dt CN substepping for the main output loop.
-        // When config->MAIN_LOOP_STEPS_PER_DAY > 0, divide each output interval
-        // into n_sub CN steps sized for ~thermal-diffusion accuracy at the
-        // finest depth layer (see note in thermal_model.h). For Moon that
-        // gives ~11 substeps per 72-step-per-lunar-day output interval, vs
-        // ~69 substeps under the Fourier-stable choice — ~6x fewer
-        // profile.update_T calls per face with max |dT| < 10 K on the
-        // Moon-benchmark test config. Falls back to the adaptive/Fourier-stable
-        // driver when the flag is 0 so existing users who tuned dt_scale or
-        // MULTIRATE_ADAPTIVE_STEP get identical behavior.
+        // With MAIN_LOOP_STEPS_PER_DAY > 0 (the default), each output interval
+        // is split into equal Crank-Nicolson substeps, at least that many per
+        // solar day. The step is set by accuracy, since the scheme is stable
+        // for any step (see Config::MAIN_LOOP_STEPS_PER_DAY). With 0, the loop
+        // steps at the explicit limit dt, or adaptively with
+        // MULTIRATE_ADAPTIVE_STEP.
         const bool use_cn_substep = config && config->MAIN_LOOP_STEPS_PER_DAY > 0;
         const double cn_target_dt = use_cn_substep
             ? (planet.day / static_cast<double>(config->MAIN_LOOP_STEPS_PER_DAY))
@@ -2856,6 +2735,9 @@ void Model::run() {
 
                     t += dt_step;
 
+                    // dt_scale grows by DT_GROW when the surface moved less than
+                    // SURF_DMAX/4, shrinks by DT_SHRINK above SURF_DMAX, and
+                    // drops by 4 after a non-finite step. It stays at or above 0.1.
                     if (config->MULTIRATE_ADAPTIVE_STEP) {
                         if (!std::isfinite(dT0)) {
                             dt_scale = std::max(0.1, dt_scale * 0.25);
@@ -2870,29 +2752,25 @@ void Model::run() {
 
             t = target_time;
             for (int j = 0; j < N_z; j++) T(i, j) = profile.T()[j];
-            // FORCING EPOCH (fix/frame-forcing-epoch). The interior is now the
-            // state at target_time, but T[0] is still the surface the LAST
-            // SUBSTEP solved -- flux at target_time - dt_sub, against the
-            // interior at target_time - dt_sub. Re-evaluate the massless
-            // surface at this epoch. surfFlux() reads the member `t`, which
-            // was just pinned to target_time, so Qs is the flux at times[i].
-            //
-            // This does not perturb the run: the next substep calls
-            // surfFlux() at exactly this t and update_T() then solves the
-            // surface from the same (Qs, T[1], k[0]), so the number computed
-            // here is the number that solve produces. Nothing is written back
-            // into the column -- see outputSurfaceTemp().
+            // The interior is now the state at target_time, but T[0] is the
+            // surface solved at the start of the last substep, with that
+            // time's flux and interior. The surface node has no heat capacity,
+            // so it is re-solved for output at target_time (surfFlux() reads t,
+            // now target_time). outputSurfaceTemp() does not write to the
+            // column, and the next substep solves the surface from the same
+            // Qs, T[1] and k[0], so the run is not changed.
             surfFlux();
             T(i, 0) = outputSurfaceTemp(profile, Qs, planet.Qb);
             lt(i) = target_time;
             progressBar.update(i + 1);
 
-            // DEBUG: Print at sample timesteps (24 local times)
+            // Debug face: full profile at the sampled output times
             if (is_debug_face && std::find(debug_steps.begin(), debug_steps.end(), i) != debug_steps.end()) {
                 std::ofstream dbg(debug_output_path, std::ios::app);
                 dbg << std::setprecision(6) << std::fixed;
 
-                // Calculate local time (0-24 hours within the lunar day)
+                // Hours into the solar day, t mod day (t = 0 is local midnight
+                // for the analytic flux)
                 double time_in_day = std::fmod(t, planet.day);
                 double local_hour = 24.0 * time_in_day / planet.day;
 
@@ -2902,7 +2780,6 @@ void Model::run() {
                 dbg << "Qs (surface flux) = " << Qs << " W/m^2" << std::endl;
                 dbg << std::endl;
 
-                // Print header
                 dbg << std::setw(4) << "idx" << " "
                     << std::setw(10) << "depth(m)" << " "
                     << std::setw(10) << "T(K)" << " "
@@ -2914,7 +2791,6 @@ void Model::run() {
                     << std::endl;
                 dbg << std::string(90, '-') << std::endl;
 
-                // Print FULL profile (all layers)
                 for (int j = 0; j < N_z; ++j) {
                     dbg << std::setw(4) << j << " "
                         << std::setw(10) << profile.z()[j] << " "
@@ -2932,7 +2808,6 @@ void Model::run() {
         }
         progressBar.finish();
 
-        // DEBUG: Final summary
         if (is_debug_face) {
             std::ofstream dbg(debug_output_path, std::ios::app);
             dbg << std::setprecision(10);
@@ -2945,28 +2820,27 @@ void Model::run() {
             std::cerr << "\n*** THERMAL DEBUG: Output written to " << debug_output_path << " ***\n" << std::endl;
         }
     } catch (const std::exception& e) {
+        // Reported but not rethrown, so the caller sees a normal return
         std::cerr << "ERROR in thermal model: " << e.what() << std::endl;
     }
 }
 
 void Model::updateOrbit() {
-    // Calculate solar angle based on time of day
-    // FIXED: Add M_PI to make t=0 correspond to midnight
+    // Hour angle h in [0, 2 pi), with t = 0 at local midnight
     double hour_angle = 2.0 * M_PI * std::fmod(t, planet.day) / planet.day + M_PI;
-    
-    // Normalize to 0-2Ï€ range
+
     hour_angle = std::fmod(hour_angle, 2.0 * M_PI);
-    
-    // Correct solar zenith angle calculation for equator
+
+    // cos(zenith) = cos(lat) cos(h) for zero solar declination, at any latitude
     double cos_zenith = std::cos(lat) * std::cos(hour_angle);
-    
-    // Only apply flux when sun is above horizon
+
+    // No flux with the sun below the horizon
     double flux_factor = std::max(0.0, cos_zenith);
 
-    // Absorptivity (1 - A). Default path uses the constant Bond albedo. With the
-    // Hapke directional-hemispheric gate on, A varies with incidence via the
-    // analytic A_h(mu0). The default branch keeps the exact prior expression so
-    // gate-off runs are byte-identical.
+    // Absorptivity 1 - A, with A the body albedo, or the Hapke
+    // directional-hemispheric albedo A_h(i) when use_hapke_albedo is set. With
+    // an albedo map, A0 is read at lon = 0 with lat in radians, where the map
+    // lookup expects degrees.
     double one_minus_A = 1.0 - planet.albedo;
     if (planet.use_hapke_albedo && flux_factor > 0.0) {
         double incidence_angle = std::acos(std::min(1.0, flux_factor));
@@ -2974,24 +2848,20 @@ void Model::updateOrbit() {
         one_minus_A = 1.0 - A_h;
     }
 
-    // Calculate absorbed solar flux
     Sabs = planet.S * flux_factor * one_minus_A;
 }
 
-// Set surface flux Qs based on time series or default solar calculation
 void Model::surfFlux() {
     if (flux_times.empty() || flux_values.empty()) {
-        // No flux array provided, use default solar calculation
         updateOrbit();
         Qs = Sabs;
     } else {
-        // Use interpolated flux from the provided array - exact time matching
         Qs = interpolateFlux(t);
     }
 }
 
+// One step toward the next output time. Not called by the engine.
 void Model::advance() {
-    // Determine the next output target (if any)
     double target_time = t + dt;
     if (!output_time_points.empty()) {
         auto it = std::upper_bound(output_time_points.begin(), output_time_points.end(), t);
@@ -3000,39 +2870,30 @@ void Model::advance() {
         }
     }
 
-    // Use adaptive dt that honors flux events and knots
     double actual_dt = chooseAdaptiveDt(target_time);
     if (actual_dt <= 0.0) return;
 
-    // Update orbital position and surface flux at current time
     updateOrbit();
     surfFlux();
 
-    // Snapshot old temperatures
     std::vector<double> old_temps(profile.T().begin(), profile.T().end());
 
-    // Integrate
     profile.update_T(actual_dt, Qs, planet.Qb);
 
-    // Simple safety: if surface changed too much, retry with smaller step once
+    // If the surface changed by more than 5 K, the step is repeated once at half length
     double max_surf_change = std::abs(profile.T()[0] - old_temps[0]);
     if (max_surf_change > 5.0) {
         double smaller_dt = std::max(1e-6, 0.5 * actual_dt);
-        // Revert safely into aligned_vector
-        profile.T().assign(old_temps.begin(), old_temps.end());  // FIX: replace operator=
+        profile.T().assign(old_temps.begin(), old_temps.end());
         profile.update_T(smaller_dt, Qs, planet.Qb);
         actual_dt = smaller_dt;
     }
 
-    // Advance time
     t += actual_dt;
 }
 
-// Equilibration is unconditionally stable under Crank-Nicolson (Profile::update_T),
-// so the Fourier-stable config dt (~5000 steps/day for Moon) is wildly conservative.
-// Accuracy is dominated by thermal-diffusion resolution at the finest depth layer;
-// src/cpp/tools/test_equilibration_dt.cpp shows planet.day / 192 gives <1 K worst-case
-// error at 24 lunar days of forcing, ~26x fewer steps than the Fourier-stable choice.
+// Analytic clear-sky preconditioning for a number of solar days, starting at
+// local midnight. The clock is then set to target_time.
 void Model::fastEquilibrate(int days, double target_time) {
     if (show_progress) {
         std::cout << "Running fast equilibration for " << days << " days..." << std::endl;
@@ -3040,8 +2901,9 @@ void Model::fastEquilibrate(int days, double target_time) {
 
     ProgressBar eqProgressBar(days, "Fast Equilibration", 50, show_progress);
 
-    // Fixed at 192 steps/day (see accuracy note above). Override via
-    // config->EQUILIBRATION_STEPS_PER_DAY if future bodies need finer.
+    // Crank-Nicolson is stable for any step, so the step is set by accuracy:
+    // EQUILIBRATION_STEPS_PER_DAY per solar day, or 192 if that is 0 or less
+    // (tools/test_equilibration_dt.cpp).
     const int steps_per_day = (config && config->EQUILIBRATION_STEPS_PER_DAY > 0)
                                 ? config->EQUILIBRATION_STEPS_PER_DAY
                                 : 192;
@@ -3050,12 +2912,11 @@ void Model::fastEquilibrate(int days, double target_time) {
     for (int day = 0; day < days; day++) {
         eqProgressBar.update(day);
         for (int step = 0; step < steps_per_day; step++) {
+            // Flat-surface flux at zero declination, as in updateOrbit()
             const double day_fraction = static_cast<double>(step) / steps_per_day;
             const double hour_angle = 2.0 * M_PI * day_fraction + M_PI;
             const double cos_zenith = std::cos(lat) * std::cos(hour_angle);
             const double flux_factor = std::max(0.0, cos_zenith);
-            // Absorptivity: constant Bond albedo by default; gated Hapke A_h(i)
-            // when enabled (gate off -> byte-identical to prior expression).
             double one_minus_A = 1.0 - planet.albedo;
             if (planet.use_hapke_albedo && flux_factor > 0.0) {
                 double inc = std::acos(std::min(1.0, flux_factor));
@@ -3074,35 +2935,33 @@ void Model::fastEquilibrate(int days, double target_time) {
     t = target_time;
 }
 
-// Efficient vector length calculation
+/// Euclidean length of a 3-vector. Not used.
 inline double vectorLength(const std::array<double, 3>& v) {
     return std::sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
 }
 
-// Optimized dot product calculation
+/// Dot product of two 3-vectors. Not used.
 inline double dotProduct(const std::array<double, 3>& v1, const std::array<double, 3>& v2) {
     return v1[0]*v2[0] + v1[1]*v2[1] + v1[2]*v2[2];
 }
 
-// Fast calculation of T^3 for radiative conductivity
+/// x^3. Not used.
 inline double cube(double x) {
     return x * x * x;
 }
 
-// Calculate optimal grid parameters
+// Grid parameters m, n and b from the body's properties. Not called. kappa
+// uses c0 alone, which is negative for the Moon, so the skin depth is then NaN.
 void calculateOptimalGridParameters(const Planet& planet, Config& config) {
-    // Calculate skin depth
     double kappa = planet.ks / (planet.rhos * planet.cp0);
     double skin_depth = skinDepth(planet.day, kappa);
-    
-    // Optimize grid spacing based on skin depth
+
+    // m = (100 m)/skin depth, limited to 10-20
     config.m = std::max(10, std::min(20, static_cast<int>(100.0 / skin_depth)));
-    
-    // Growth factor for geometric progression
+
     config.n = 5;
-    
-    // Total depth in skin depths
-    // OPTIMIZATION: Replace std::sqrt with faster approximation if needed
+
+    // b = sqrt(year/day), at least 10
     config.b = std::max(10, static_cast<int>(std::sqrt(planet.year / planet.day)));
     
     std::cout << "Optimal grid parameters:" << std::endl;
@@ -3113,14 +2972,13 @@ void calculateOptimalGridParameters(const Planet& planet, Config& config) {
     std::cout << "  Total depth: " << skin_depth * config.b << " m" << std::endl;
 }
 
-// Interpolate flux at given time using robust bracket search and linear interp
+// Absorbed flux at time [W m^-2], linear between samples and constant beyond
+// the ends of the series. Without a series it returns Sabs.
 double Model::interpolateFlux(double time) {
-    // If no external series, caller should have computed Sabs; be defensive
     if (flux_times.size() == 0 || flux_values.size() != flux_times.size()) {
         return Sabs;
     }
 
-    // Clamp queries outside data range
     if (time <= flux_times.front()) {
         return flux_values.front();
     }
@@ -3128,21 +2986,19 @@ double Model::interpolateFlux(double time) {
         return flux_values.back();
     }
 
-    // Find upper bracket hi where flux_times[hi] >= time
+    // flux_times[hi] is the first sample at or after time
     auto it_hi = std::lower_bound(flux_times.begin(), flux_times.end(), time);
     size_t hi = std::distance(flux_times.begin(), it_hi);
-    if (hi == 0) hi = 1;                // safety
+    if (hi == 0) hi = 1;
     if (hi >= flux_times.size()) hi = flux_times.size() - 1;
     size_t lo = hi - 1;
 
-    // Skip any degenerate segment with identical timestamps
     double t0 = flux_times[lo], t1 = flux_times[hi];
     double v0 = flux_values[lo], v1 = flux_values[hi];
     if (t1 <= t0) {
-        return v1; // degenerate; return upper value
+        return v1;
     }
 
-    // Linear interpolation
     double w = (time - t0) / (t1 - t0);
     double val = v0 + w * (v1 - v0);
 
@@ -3150,20 +3006,15 @@ double Model::interpolateFlux(double time) {
 }
 
 // =============================================================================
-// SIMD Batch Thermal Solver Implementation (SIMD-over-Pixels)
+// SIMD batch solver. THERMAL_BATCH_SIZE facets share one depth grid and are
+// advanced together. Batch arrays hold element (layer, f) at
+// layer * THERMAL_BATCH_SIZE + f, so each layer is one vector.
 // =============================================================================
 
 void ThermalBatchSoA::initialize(int layers, int faces, const Planet& planet, const Config& config) {
-    // this used to silently clamp to
-    // MAX_THERMAL_LAYERS, which looked protective but did nothing --
-    // copyGridFromProfile() (always called right after, see
-    // runThermalModelsForAllFacesBatchSoA) overwrote n_layers again with the
-    // profile's raw, unclamped count and had no bound check of its own, so an
-    // oversized grid silently passed the "clamp" here and then overflowed the
-    // fixed-size per-layer stack arrays there. Refuse loudly instead, at both
-    // call sites, matching the GPU host-side MAX_LAYERS check
-    // (thermal_opencl.cpp) rather than truncating the physics or corrupting
-    // the stack.
+    // The per-layer arrays have fixed size. A taller grid stops the run rather
+    // than overflow them or be truncated. copyGridFromProfile() checks again,
+    // as does the OpenCL host code against its own MAX_LAYERS.
     if (layers > MAX_THERMAL_LAYERS) {
         std::cerr << "\n[Thermal] FATAL: this run's depth grid has " << layers
                   << " layers, but the CPU SIMD batch solver (ThermalBatchSoA) can only "
@@ -3179,7 +3030,6 @@ void ThermalBatchSoA::initialize(int layers, int faces, const Planet& planet, co
     n_layers = layers;
     n_faces = std::min(faces, THERMAL_BATCH_SIZE);
 
-    // Store material parameters
     cp0 = planet.cp0;
     R350_val = config.getR350();
     cond_model = config.conductivity_model;
@@ -3190,21 +3040,19 @@ void ThermalBatchSoA::initialize(int layers, int faces, const Planet& planet, co
     H_val = planet.H;
     sigma_sb = SIGMA_SB;
 
-    // Copy cp polynomial coefficients
+    // At most 8 coefficients are copied, but n_cp_coeffs keeps the full count
     n_cp_coeffs = static_cast<int>(planet.cpCoeff.size());
     for (int i = 0; i < std::min(n_cp_coeffs, 8); ++i) {
         cp_coeffs[i] = planet.cpCoeff[i];
     }
 
-    // Initialize surface properties
     for (int f = 0; f < THERMAL_BATCH_SIZE; ++f) {
         emissivity[f] = planet.emissivity;
         flux[f] = 0.0;
         Qb[f] = planet.Qb;
-        T_eq_init[f] = 200.0;  // Default initial temperature
+        T_eq_init[f] = 200.0;  // [K], used by copyGridFromProfile() unless reset
     }
 
-    // Zero out all arrays
     std::memset(T, 0, sizeof(T));
     std::memset(cp, 0, sizeof(cp));
     std::memset(k, 0, sizeof(k));
@@ -3219,14 +3067,8 @@ void ThermalBatchSoA::initialize(int layers, int faces, const Planet& planet, co
 
 void ThermalBatchSoA::copyGridFromProfile(const Profile& ref_profile,
                                           const double* H_per_face) {
-    // the actual overflow site. This used to
-    // assign ref_profile.nlayers straight into n_layers with NO bound check,
-    // then loop z/dz/g1/g2 and (below) the per-face kc/rho/T arrays out to
-    // that unclamped count -- a discrete buried-ice-layer grid (thermal_m:
-    // 150) builds 450 layers, 3.5x past the (then-)128-layer capacity of
-    // every array here, corrupting the rest of this thread-local
-    // ThermalBatchSoA and beyond (confirmed stack-buffer-overflow via
-    // AddressSanitizer). Refuse loudly instead of overflowing.
+    // The layer count is set here from the reference profile, so the bound is
+    // checked here too, before any per-layer array is written
     if (ref_profile.nlayers > MAX_THERMAL_LAYERS) {
         std::cerr << "\n[Thermal] FATAL: this run's reference profile has "
                   << ref_profile.nlayers << " depth layers, but the CPU SIMD batch "
@@ -3245,7 +3087,7 @@ void ThermalBatchSoA::copyGridFromProfile(const Profile& ref_profile,
     }
     n_layers = ref_profile.nlayers;
 
-    // Copy grid arrays (shared across all faces in batch)
+    // One grid for all facets of the batch
     for (int i = 0; i < n_layers; ++i) {
         z[i] = ref_profile.z()[i];
     }
@@ -3257,10 +3099,9 @@ void ThermalBatchSoA::copyGridFromProfile(const Profile& ref_profile,
         g2[i] = ref_profile.g2()[i];
     }
 
-    // Initialize base conductivity and density for all faces.
-    // When H_per_face is supplied, each face gets its own exp(-z/H_f) profile;
-    // otherwise the batch's shared H_val drives a single profile shared by all
-    // faces in the batch (legacy path).
+    // kc and rho with depth (Hayne et al., 2017, Eqs. A2 and A5), with each
+    // facet's own H when H_per_face is given, otherwise H_val for all. The
+    // grid itself is the reference profile's, built with its H.
     if (H_per_face) {
         for (int f = 0; f < n_faces; ++f) {
             const double Hf = (H_per_face[f] > 0.0) ? H_per_face[f] : H_val;
@@ -3284,7 +3125,7 @@ void ThermalBatchSoA::copyGridFromProfile(const Profile& ref_profile,
         }
     }
 
-    // Initialize temperature to equilibrium value for all layers and faces
+    // Uniform column at T_eq_init, until the initial profile is applied
     for (int layer = 0; layer < n_layers; ++layer) {
         for (int f = 0; f < n_faces; ++f) {
             T[layer * THERMAL_BATCH_SIZE + f] = T_eq_init[f];
@@ -3296,33 +3137,30 @@ void ThermalBatchSoA::setFlux(const double* flux_values, int num_faces) {
     for (int f = 0; f < std::min(num_faces, THERMAL_BATCH_SIZE); ++f) {
         flux[f] = flux_values[f];
     }
-    // Zero-pad remaining slots
+    // Unused lanes get zero flux
     for (int f = num_faces; f < THERMAL_BATCH_SIZE; ++f) {
         flux[f] = 0.0;
     }
 }
 
-// SIMD-optimized flux setter for contiguous input (column-major flux layout)
+// num_faces must not exceed THERMAL_BATCH_SIZE. Unlike setFlux(), the
+// portable path does not limit it.
 void ThermalBatchSoA::setFluxContiguous(const double* flux_values, int num_faces) {
 #if defined(AVX512_ENABLED)
     if (num_faces == THERMAL_BATCH_SIZE) {
-        // Full batch: single SIMD load of 8 contiguous doubles
         __m512d flux_vec = _mm512_loadu_pd(flux_values);
         _mm512_store_pd(flux, flux_vec);
         return;
     }
 #elif defined(AVX2_ENABLED)
     if (num_faces >= 4) {
-        // Load first 4 with AVX2
         __m256d flux_vec0 = _mm256_loadu_pd(flux_values);
         _mm256_store_pd(flux, flux_vec0);
         if (num_faces >= THERMAL_BATCH_SIZE) {
-            // Load second 4 with AVX2
             __m256d flux_vec1 = _mm256_loadu_pd(flux_values + 4);
             _mm256_store_pd(flux + 4, flux_vec1);
             return;
         }
-        // Handle remaining faces (5-7) with scalar
         for (int f = 4; f < num_faces; ++f) {
             flux[f] = flux_values[f];
         }
@@ -3332,29 +3170,15 @@ void ThermalBatchSoA::setFluxContiguous(const double* flux_values, int num_faces
         return;
     }
 #endif
-    // Scalar fallback or partial batch
     std::memcpy(flux, flux_values, num_faces * sizeof(double));
-    // Zero-pad remaining slots
     for (int f = num_faces; f < THERMAL_BATCH_SIZE; ++f) {
         flux[f] = 0.0;
     }
 }
 
 void ThermalBatchSoA::advanceTimestep(double dt) {
-    // PTM_SOLVER_EQFIX refusal, NARROWED 2026-08-11.
-    //
-    // The original refusal rested on three things: this path's private
-    // 5-iteration Newton, the missing R1 deviation form, and the T_geo floor.
-    // The first is gone -- applySurfaceBCBatch now calls the shared
-    // solveSurfaceBC, so this path runs exactly the specification the scalar
-    // path does. What remains is the floor: the loop at the end of this
-    // function applies it UNCONDITIONALLY and there is no code here that
-    // honors the gate's request to release it.
-    //
-    // So the refusal stays, for one reason and stated as that one reason: a
-    // run that sets PTM_SOLVER_EQFIX and gets the floor anyway would be a
-    // silent substitution, which is the failure mode the gate exists to
-    // prevent. Refuse rather than accept-and-ignore.
+    // PTM_SOLVER_EQFIX asks for the geothermal floor to be released. This path
+    // always applies the floor, so the run stops rather than keep it unannounced.
     static const bool refuse = solverEqFixEnabled();
     if (refuse) {
         std::cerr << "\n[Thermal] FATAL: PTM_SOLVER_EQFIX asks for the T_geo floor "
@@ -3377,25 +3201,15 @@ void ThermalBatchSoA::advanceTimestep(double dt) {
     solveThomasBatchSIMD(*this);
     applyBottomBCBatch(*this);
 
-    // Geothermal-equilibrium floor (mirrors the GPU persistent kernel and the
-    // scalar Profile::update_T path). In steady darkness the surface radiates
-    // the interior heat flux Qb, so no node can sustain a temperature below
-    // T_geo = (Qb/(eps*sigma))^0.25. The under-resolved CN substep at a sharp
-    // sunlit->shadow transition lets the upper column of a low-inertia face
-    // drift numerically below this physical floor; clamping each face's column
-    // at T_geo corrects only that sub-floor drift (real PSR floors converge to
-    // T_geo from above -> no-op). Per-face, physics-set, NOT a fixed clamp.
-    //
-    // NOT touched by PTM_SOLVER_EQFIX: this path REFUSES to run under the gate
-    // (see advanceTimestep) rather than accept the flag and keep the floor
-    // anyway.
-    //
-    // Lane-parallel form (2026-11-01, CPU perf): the per-face floor is resolved
-    // first, then applied layer-outer over all lanes so the compare/select
-    // vectorizes. A face whose floor is inactive (Qb <= 0, NaN, or a T_geo at or
-    // below absolute zero) gets -inf, which no temperature is below, so it is
-    // left untouched exactly as the old `continue` left it. Lanes past n_faces
-    // get -inf as well: they are never read back, and this keeps them unchanged.
+    // Geothermal floor, as in Profile::update_T() and the OpenCL kernel. In
+    // steady darkness the surface radiates the interior heat flow, at
+    // T_geo = (Qb/(eps sigma))^(1/4), and a steady column lies at or above
+    // T_geo. Holding every node at or above T_geo removes the numerical
+    // undershoot of Crank-Nicolson after a sharp loss of sunlight.
+    // The floor of each facet is found first and then applied layer by layer
+    // over all lanes, so the comparison vectorizes. A facet without a floor
+    // (Qb <= 0 or NaN, or T_geo not above ABSOLUTE_ZERO_K), and every lane
+    // past n_faces, gets -inf and is left unchanged.
     double floor_T[THERMAL_BATCH_SIZE];
     for (int f = 0; f < THERMAL_BATCH_SIZE; ++f) {
         floor_T[f] = -std::numeric_limits<double>::infinity();
@@ -3406,7 +3220,7 @@ void ThermalBatchSoA::advanceTimestep(double dt) {
         if (!(T_geo > ABSOLUTE_ZERO_K)) continue;
         floor_T[f] = T_geo;
     }
-    if (ledger_floor_J) ledgerFloorInjection(*this, floor_T);   // PTM-846 opt-in; off = nullptr
+    if (ledger_floor_J) ledgerFloorInjection(*this, floor_T);   // energy ledger, off when nullptr
     for (int layer = 0; layer < n_layers; ++layer) {
         double* __restrict Tl = &T[layer * THERMAL_BATCH_SIZE];
         for (int f = 0; f < THERMAL_BATCH_SIZE; ++f) {
@@ -3415,11 +3229,11 @@ void ThermalBatchSoA::advanceTimestep(double dt) {
     }
 }
 
-// ---- PTM-846: energy ledger helpers and the opt-in implicit-midpoint column step -----------------
+// ---- Energy ledger and the implicit-midpoint column step ----------------------------------------
 
 double ThermalBatchSoA::nodeEnthalpyPerMass(double Tv) const {
-    // cp(T) = cp0 + sum_j c_j T^(j+1) (the Horner form updateMaterialPropertiesBatchSIMD evaluates),
-    // so H(T) = integral_0^T cp = cp0 T + sum_j c_j T^(j+2) / (j+2).
+    // cp(T) = cp0 + sum_j c_j T^(j+1), as in updateMaterialPropertiesBatchSIMD(),
+    // so H(T) = integral_0^T cp = cp0 T + sum_j c_j T^(j+2) / (j+2)
     double h = cp0 * Tv;
     double Tp = Tv * Tv;
     for (int j = 0; j < n_cp_coeffs; ++j) {
@@ -3438,9 +3252,9 @@ double ThermalBatchSoA::columnEnthalpy(int f) const {
     return H;
 }
 
-// Enthalpy the T_geo floor is about to inject (capacitive nodes 1..n-2 only; the surface and bottom
-// nodes are algebraic). Called before the clamp, only when the ledger is on.
 void ledgerFloorInjection(ThermalBatchSoA& b, const double* floor_T) {
+    // Interior nodes 1 to n-2 only. The surface and bottom nodes have no heat
+    // capacity in the scheme. Called before the floor is applied.
     for (int f = 0; f < b.n_faces; ++f) {
         double inj = 0.0;
         for (int i = 1; i <= b.n_layers - 2; ++i) {
@@ -3467,9 +3281,10 @@ void ThermalBatchSoA::advanceTimestepMidpoint(double dt, int passes) {
                      "thermal.column_step: midpoint." << std::endl;
         std::exit(1);
     }
+    // The OpenCL kernel built with PTM_COLUMN_MIDPOINT takes the same step. Change both together.
     constexpr int BS = THERMAL_BATCH_SIZE;
     const int n = n_layers;
-    if (n < 3) {   // no capacitive node: there is no column for the scheme to act on
+    if (n < 3) {   // no interior node, so the ordinary step is taken
         advanceTimestep(dt);
         return;
     }
@@ -3482,22 +3297,23 @@ void ThermalBatchSoA::advanceTimestepMidpoint(double dt, int passes) {
     const double tol_K = surfaceBCTolK();
     double T1L[BS], T0L[BS], beta_s[BS];
 
-    updateMaterialPropertiesBatchSIMD(*this);   // pass 0: k, cp at T^n (layer 0 = the stored surface)
+    updateMaterialPropertiesBatchSIMD(*this);   // pass 0: k, cp at T^n, with layer 0 the stored surface
     for (int pass = 0; pass <= passes; ++pass) {
         if (pass > 0) {
-            // Midpoint state of the previous pass. Layer 0 already holds that pass's effective
-            // (midpoint) surface, so k0 below is k(T0 at the midpoint) -- the GPU's post-Newton k0
-            // refresh, done consistently.
+            // Properties at the midpoint of the previous pass, (T^n + T^{n+1})/2. Layer 0 already
+            // holds that pass's midpoint surface, so k0 is k at the midpoint surface temperature.
+            // The rows are then rebuilt on T^n.
             for (int i = 1; i < n; ++i)
                 for (int f = 0; f < BS; ++f) T[i * BS + f] = 0.5 * (Tn[i * BS + f] + T[i * BS + f]);
             updateMaterialPropertiesBatchSIMD(*this);
             for (int f = 0; f < BS; ++f) T1L[f] = T[BS + f];
             for (int i = 1; i < n; ++i)
-                for (int f = 0; f < BS; ++f) T[i * BS + f] = Tn[i * BS + f];   // rows are built on T^n
+                for (int f = 0; f < BS; ++f) T[i * BS + f] = Tn[i * BS + f];
         } else {
             for (int f = 0; f < BS; ++f) T1L[f] = Tn[BS + f];
         }
-        // Surface solved at the linearization point T1L, and its slope dT0/dT1 there.
+        // Surface solved at the linearization point T1L, and its slope there,
+        // dT0/dT1 = (k0/dz0) / (k0/dz0 + 4 eps sigma T0^3)
         for (int f = 0; f < n_faces; ++f) {
             const double k0 = k[f];
             const SurfaceBCSolution s = solveSurfaceBC(flux[f], T1L[f], k0, dz0, emissivity[f], sig, tol_K);
@@ -3509,8 +3325,8 @@ void ThermalBatchSoA::advanceTimestepMidpoint(double dt, int passes) {
         }
         buildTridiagonalSystemBatch(*this, dt);
         // Top row: replace the held surface by T0_eff = T0L + beta (T1^n/2 + T1^{n+1}/2 - T1L).
-        // buildTridiagonalSystemBatch put (dt/rho c) alpha T0L on the right-hand side (both halves);
-        // add the explicit remainder and move the T1^{n+1} part to the diagonal.
+        // buildTridiagonalSystemBatch() put (dt/rho c) alpha T0L on the right-hand side (both
+        // halves). The remainder goes to the right-hand side and the T1^{n+1} part to the diagonal.
         for (int f = 0; f < n_faces; ++f) {
             const double a0 = -0.5 * (dt / (rho[BS + f] * cp[BS + f])) * (g1_0 * k[f]);
             b_coef[f] += a0 * beta_s[f];
@@ -3518,11 +3334,12 @@ void ThermalBatchSoA::advanceTimestepMidpoint(double dt, int passes) {
         }
         solveThomasBatchSIMD(*this);
         applyBottomBCBatch(*this);
+        // Layer 0 keeps the midpoint surface T0_eff
         for (int f = 0; f < n_faces; ++f)
             T[f] = T0L[f] + beta_s[f] * (0.5 * (Tn[BS + f] + T[BS + f]) - T1L[f]);
     }
 
-    // Geothermal-equilibrium floor: identical to advanceTimestep.
+    // Geothermal floor, as in advanceTimestep()
     double floor_T[BS];
     for (int f = 0; f < BS; ++f) {
         floor_T[f] = -std::numeric_limits<double>::infinity();
@@ -3554,6 +3371,7 @@ void applyImplicitSurfaceCouplingBatch(ThermalBatchSoA& batch, double dt) {
         const double beta_s = (k0 / dz0) / D;
         const double rc1 = batch.rho[THERMAL_BATCH_SIZE + f] * batch.cp[THERMAL_BATCH_SIZE + f];
         const double a0 = -0.5 * (dt / rc1) * (g1 * k0);   // the top row's coupling to node 0 (folded away)
+        // Undo the fold of T0* into the implicit half and put alpha + beta T1 in its place
         batch.b_coef[f] += a0 * beta_s;
         batch.d_coef[f] += a0 * T0s - a0 * alpha_s;
     }
@@ -3569,13 +3387,14 @@ void ThermalBatchSoA::advanceTimestepWithSource(double dt, const double* src) {
     updateMaterialPropertiesBatchSIMD(*this);
     applySurfaceBCBatch(*this, dt);
     buildTridiagonalSystemBatch(*this, dt);
+    // The source increment [K] enters the right-hand side of each interior row
     const int n_int = n_layers - 2;
     for (int j = 0; j < n_int; ++j)
         for (int f = 0; f < THERMAL_BATCH_SIZE; ++f)
             d_coef[j * THERMAL_BATCH_SIZE + f] += src[j * THERMAL_BATCH_SIZE + f];
     solveThomasBatchSIMD(*this);
     applyBottomBCBatch(*this);
-    // Geothermal-equilibrium floor: identical to advanceTimestep.
+    // Geothermal floor, as in advanceTimestep() but without the energy ledger
     for (int f = 0; f < n_faces; ++f) {
         const double qb = Qb[f];
         if (qb <= 0.0) continue;
@@ -3588,16 +3407,11 @@ void ThermalBatchSoA::advanceTimestepWithSource(double dt, const double* src) {
     }
 }
 
-// Initialize batch grid from z-grid vector
+// Batch grid, kc and rho from a depth grid, with H_val for all facets. Call
+// after initialize(), which sets n_faces and the material parameters. Not called.
 void initializeBatchGrid(ThermalBatchSoA& batch, const std::vector<double>& z_grid,
                          const Planet& planet) {
-    // this free function has no caller in the
-    // current tree (found while auditing every MAX_THERMAL_LAYERS silent
-    // std::min alongside ThermalBatchSoA::initialize()'s, which DID have live
-    // callers and DID contribute to the overflow there), but a silent
-    // std::min here is the same contract violation waiting for a caller: it
-    // would quietly integrate a coarser column than the config asked for,
-    // with nothing in the log. Same loud refusal as the two live sites.
+    // A grid taller than MAX_THERMAL_LAYERS stops the run rather than be truncated
     if (static_cast<int>(z_grid.size()) > MAX_THERMAL_LAYERS) {
         std::cerr << "\n[Thermal] FATAL: initializeBatchGrid() was given a " << z_grid.size()
                   << "-layer z-grid, but the CPU SIMD batch solver (ThermalBatchSoA) can only "
@@ -3607,28 +3421,25 @@ void initializeBatchGrid(ThermalBatchSoA& batch, const std::vector<double>& z_gr
     }
     batch.n_layers = static_cast<int>(z_grid.size());
 
-    // Copy z values
     for (int i = 0; i < batch.n_layers; ++i) {
         batch.z[i] = z_grid[i];
     }
 
-    // Compute dz. No minimum-thickness clamp, for the reasons derived at the
-    // matching site in Profile's constructor: a floor applied to dz alone
-    // desynchronizes the stencil's column from the z-indexed material model
-    // and from the GPU, and the constraint that actually binds (CN's
-    // oscillatory error) is the dimensionless kappa*dt/dz0^2, not a length.
+    // Exact differences of z with no minimum, as in the Profile constructor,
+    // so that the stencil, the depth-indexed properties and the GPU solver
+    // see the same column
     for (int i = 0; i < batch.n_layers - 1; ++i) {
         batch.dz[i] = z_grid[i+1] - z_grid[i];
     }
 
-    // Compute grid coefficients g1, g2
+    // p_i and q_i (Hayne et al., 2017, Eq. A18), as in the Profile constructor
     for (int i = 0; i < batch.n_layers - 2; ++i) {
         double d3z_val = batch.dz[i+1] * batch.dz[i] * (batch.dz[i+1] + batch.dz[i]);
         batch.g1[i] = 2.0 * batch.dz[i+1] / d3z_val;
         batch.g2[i] = 2.0 * batch.dz[i] / d3z_val;
     }
 
-    // Initialize base conductivity and density for all faces
+    // kc and rho with depth (Hayne et al., 2017, Eqs. A2 and A5)
     for (int layer = 0; layer < batch.n_layers; ++layer) {
         double depth = batch.z[layer];
         double depth_factor = std::exp(-depth / batch.H_val);
@@ -3642,7 +3453,9 @@ void initializeBatchGrid(ThermalBatchSoA& batch, const std::vector<double>& z_gr
     }
 }
 
-// Update material properties (k, cp, kappa) for all faces in batch using SIMD
+// k, cp and kappa = k/(rho cp) at every node from the current temperatures.
+// Default law k = kc (1 + R350 T^3) (Hayne et al., 2017, Eq. A4), and
+// cp = c0 + c1 T + c2 T^2 + ... by Horner's rule (Eq. A6).
 void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch) {
     const int n = batch.n_layers;
     const double R350 = batch.R350_val;
@@ -3650,8 +3463,8 @@ void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch) {
     const int n_coeffs = batch.n_cp_coeffs;
     const double* coeffs = batch.cp_coeffs;
 
-    // Martinez & Siegler (2021): scalar over the whole batch, taken before the
-    // SIMD blocks so those stay bit-for-bit unchanged for the default law.
+    // Martinez and Siegler (2021) conductivity from T and rho, in scalar code
+    // ahead of the vector branches, which serve the default law only
     if (batch.cond_model == ConductivityModel::Martinez2021) {
         for (int layer = 0; layer < n; ++layer) {
             double* T_ptr     = batch.layer_ptr(batch.T, layer);
@@ -3688,19 +3501,18 @@ void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch) {
         double* kappa_ptr = batch.layer_ptr(batch.kappa, layer);
         double* rho_ptr = batch.layer_ptr(batch.rho, layer);
 
-        // Load T for 8 faces
         __m512d T_vec = _mm512_load_pd(T_ptr);
         __m512d kc_vec = _mm512_load_pd(kc_ptr);
         __m512d rho_vec = _mm512_load_pd(rho_ptr);
 
-        // Compute k = kc * (1 + R350 * T^3)
+        // k = kc (1 + R350 T^3)
         __m512d T2 = _mm512_mul_pd(T_vec, T_vec);
         __m512d T3 = _mm512_mul_pd(T2, T_vec);
         __m512d factor = _mm512_fmadd_pd(r350_vec, T3, one);
         __m512d k_vec = _mm512_mul_pd(kc_vec, factor);
         _mm512_store_pd(k_ptr, k_vec);
 
-        // Compute cp using Horner's method
+        // cp = c0 + T (c1 + T (c2 + ...))
         __m512d cp_result;
         if (n_coeffs > 0) {
             cp_result = _mm512_set1_pd(coeffs[n_coeffs - 1]);
@@ -3714,7 +3526,6 @@ void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch) {
         }
         _mm512_store_pd(cp_ptr, cp_result);
 
-        // Compute kappa = k / (rho * cp)
         __m512d rho_cp = _mm512_mul_pd(rho_vec, cp_result);
         __m512d kappa_vec = _mm512_div_pd(k_vec, rho_cp);
         _mm512_store_pd(kappa_ptr, kappa_vec);
@@ -3733,20 +3544,20 @@ void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch) {
         double* kappa_ptr = batch.layer_ptr(batch.kappa, layer);
         double* rho_ptr = batch.layer_ptr(batch.rho, layer);
 
-        // Process 4 faces at a time (two AVX2 loads for 8 faces)
+        // Four facets per vector
         for (int base = 0; base < THERMAL_BATCH_SIZE; base += 4) {
             __m256d T_vec = _mm256_load_pd(T_ptr + base);
             __m256d kc_vec = _mm256_load_pd(kc_ptr + base);
             __m256d rho_vec = _mm256_load_pd(rho_ptr + base);
 
-            // Compute k = kc * (1 + R350 * T^3)
+            // k = kc (1 + R350 T^3)
             __m256d T2 = _mm256_mul_pd(T_vec, T_vec);
             __m256d T3 = _mm256_mul_pd(T2, T_vec);
             __m256d factor = _mm256_fmadd_pd(r350_vec, T3, one);
             __m256d k_vec = _mm256_mul_pd(kc_vec, factor);
             _mm256_store_pd(k_ptr + base, k_vec);
 
-            // Compute cp using Horner's method
+            // cp = c0 + T (c1 + T (c2 + ...))
             __m256d cp_result;
             if (n_coeffs > 0) {
                 cp_result = _mm256_set1_pd(coeffs[n_coeffs - 1]);
@@ -3760,7 +3571,6 @@ void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch) {
             }
             _mm256_store_pd(cp_ptr + base, cp_result);
 
-            // Compute kappa = k / (rho * cp)
             __m256d rho_cp = _mm256_mul_pd(rho_vec, cp_result);
             __m256d kappa_vec = _mm256_div_pd(k_vec, rho_cp);
             _mm256_store_pd(kappa_ptr + base, kappa_vec);
@@ -3768,19 +3578,13 @@ void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch) {
     }
 
 #else
-    // Portable fallback (arm64 NEON, any non-AVX target), lane-parallel: every
-    // loop runs over all THERMAL_BATCH_SIZE lanes with a constant trip count, the
-    // way the AVX-512 branch does, so the compiler vectorizes it (NEON 2 x f64).
-    //
-    // OPERATION ORDER IS PINNED. Under -ffast-math the legacy face-at-a-time loop
-    // left association and fusion to the compiler, and a vectorized loop gets
-    // different choices (measured: k and d moved in the last bit on 10% of
-    // elements when the loops were merely reordered). So each expression below
-    // is written in the exact order the legacy arm64 scalar loop compiled to --
-    // established bitwise against the legacy library on 0.5 M random inputs per
-    // expression (session notes 2026-11-01) -- with reassociation, contraction
-    // and reciprocal rewriting switched off, so the result no longer depends on
-    // the compiler's choices at all.
+    // Portable path (arm64 NEON and other non-AVX targets). Every loop runs
+    // over all THERMAL_BATCH_SIZE lanes with a constant trip count, so the
+    // compiler vectorizes it. The operation order of each expression is fixed,
+    // with multiply-adds written through PTM_BATCH_FMA, and the pragma turns off
+    // contraction, reassociation and reciprocal rewriting. Results then do not
+    // depend on the compiler, and they equal those of the earlier scalar loops
+    // on arm64. Reordering an expression changes the last bit.
     {
 #pragma clang fp contract(off) reassociate(off) reciprocal(off)
     constexpr int BS = THERMAL_BATCH_SIZE;
@@ -3792,13 +3596,13 @@ void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch) {
         double* __restrict cp_p    = batch.layer_ptr(batch.cp, layer);
         double* __restrict kappa_p = batch.layer_ptr(batch.kappa, layer);
 
-        // k = kc * (1 + R350 * T^3), as kc * fma(T*T, R350*T, 1)
+        // k = kc (1 + R350 T^3), as kc * fma(T*T, R350*T, 1)
         for (int f = 0; f < BS; ++f) {
             const double t = t_p[f];
             k_p[f] = kc_p[f] * PTM_BATCH_FMA(t * t, R350 * t, 1.0);
         }
 
-        // cp by Horner: poly = fma(poly, T, c_j); cp = fma(T, poly, cp0)
+        // cp by Horner's rule: poly = fma(poly, T, c_j), then cp = fma(T, poly, cp0)
         double cp_val[BS];
         if (n_coeffs > 0) {
             double poly[BS];
@@ -3812,7 +3616,6 @@ void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch) {
             for (int f = 0; f < BS; ++f) cp_val[f] = cp0_val;
         }
 
-        // kappa = k / (rho * cp)
         for (int f = 0; f < BS; ++f) {
             cp_p[f] = cp_val[f];
             kappa_p[f] = k_p[f] / (rho_p[f] * cp_val[f]);
@@ -3822,31 +3625,13 @@ void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch) {
 #endif
 }
 
-// Apply surface boundary condition using Newton-Raphson iteration
-// Surface boundary condition for the SoA batch path.
-//
-// This used to be a fourth, private implementation of the surface energy
-// balance, and it was the worst one in the codebase as well as the default
-// mesh solver (thermal.use_gpu defaults false). It seeded from the PREVIOUS
-// T[0] -- off-bracket at any transition -- ran exactly 5 iterations with no
-// convergence test, had no step limiter, and applied a hard [2.7, 500] K clamp
-// INSIDE the Newton loop, which can terminate iteration on a legitimately hot
-// face and is exactly the arbitrary cutoff this project has ruled against.
-// Measured single-call errors against a float64 Brent root, all one-signed
-// warm: +22.958 K (0 -> 127 W/m^2), +13.416 K (0 -> 255), +28.686 K
-// (1197 -> 0 at T1 = 100 K) -- i.e. a warm bias at every terminator crossing,
-// shadow exit and eclipse transition.
-//
-// It is deleted. The batch keeps its SoA layout; the per-face solve is the
-// shared solveSurfaceBC(). The AVX-512/AVX2 kernels are NOT reinstated in
-// vector form: the exit criterion is per-lane data-dependent, so a vector
-// version would either run every lane to the worst lane's iteration count or
-// need mask bookkeeping -- a fifth implementation to keep in step with the
-// other three, which is precisely how this divergence was created. The surface
-// solve is one scalar root find per face against a 50-layer Thomas sweep, so
-// it is not where this path's time goes.
+// Surface temperature of each facet from the surface energy balance, solved by
+// the shared solveSurfaceBC() against the current T1 and k0. The surface is then
+// held over the step. The solve stays scalar: its stopping test is per facet,
+// so a vector form would be another implementation to keep in step with the
+// scalar and OpenCL solvers, and it costs little next to the tridiagonal sweep.
 void applySurfaceBCBatch(ThermalBatchSoA& batch, double dt) {
-    (void)dt;   // the surface balance is quasi-static; dt enters the interior solve
+    (void)dt;   // unused, since the surface node has no heat capacity
     const double sigma  = batch.sigma_sb;
     const double dz0    = batch.dz[0];
     const double tol_K  = surfaceBCTolK();
@@ -3862,10 +3647,11 @@ void applySurfaceBCBatch(ThermalBatchSoA& batch, double dt) {
     }
 }
 
-// Apply bottom boundary condition (geothermal heat flux)
+// Bottom node from the interior heat flow, dT/dz = Qb/k (Hayne et al., 2017,
+// Eq. A12), after the solve. As in botTemp(), k is taken at the shallower node of
+// the bottom link, the conductance the interior stencil gives that link, so the
+// link carries exactly Qb.
 void applyBottomBCBatch(ThermalBatchSoA& batch) {
-    // PTM-853: k of the bottom LINK, k_{N-2} (see botTemp): the CN stencil's conductance for the
-    // (N-2, N-1) link, so the link conducts exactly Qb. k_{N-1} (before) admitted Qb k_{N-2}/k_{N-1}.
     const int last = batch.n_layers - 1;
     const double dz_bottom = batch.dz[last - 1];
 
@@ -3873,10 +3659,10 @@ void applyBottomBCBatch(ThermalBatchSoA& batch) {
     __m512d dz_vec = _mm512_set1_pd(dz_bottom);
 
     __m512d T_prev = _mm512_load_pd(batch.layer_ptr(batch.T, last - 1));
-    __m512d k_last = _mm512_load_pd(batch.layer_ptr(batch.k, last - 1));   // the link's k (PTM-853)
+    __m512d k_last = _mm512_load_pd(batch.layer_ptr(batch.k, last - 1));   // k of the bottom link
     __m512d Qb_vec = _mm512_load_pd(batch.Qb);
 
-    // T_bottom = T_prev + Qb * dz / k
+    // T_bottom = T_prev + Qb dz / k
     __m512d delta_T = _mm512_div_pd(_mm512_mul_pd(Qb_vec, dz_vec), k_last);
     __m512d T_bottom = _mm512_add_pd(T_prev, delta_T);
 
@@ -3887,7 +3673,7 @@ void applyBottomBCBatch(ThermalBatchSoA& batch) {
 
     for (int base = 0; base < THERMAL_BATCH_SIZE; base += 4) {
         __m256d T_prev = _mm256_load_pd(batch.layer_ptr(batch.T, last - 1) + base);
-        __m256d k_last = _mm256_load_pd(batch.layer_ptr(batch.k, last - 1) + base);   // the link's k (PTM-853)
+        __m256d k_last = _mm256_load_pd(batch.layer_ptr(batch.k, last - 1) + base);   // k of the bottom link
         __m256d Qb_vec = _mm256_load_pd(batch.Qb + base);
 
         __m256d delta_T = _mm256_div_pd(_mm256_mul_pd(Qb_vec, dz_vec), k_last);
@@ -3897,13 +3683,13 @@ void applyBottomBCBatch(ThermalBatchSoA& batch) {
     }
 
 #else
-    // Portable fallback, lane-parallel, order pinned (see updateMaterialPropertiesBatchSIMD):
-    // T_bottom = T_prev + (Qb * dz) / k.
+    // Portable path, operation order fixed (see updateMaterialPropertiesBatchSIMD()):
+    // T_bottom = T_prev + (Qb dz) / k
     {
 #pragma clang fp contract(off) reassociate(off) reciprocal(off)
     for (int f = 0; f < THERMAL_BATCH_SIZE; ++f) {
         const double T_prev = batch.T[(last - 1) * THERMAL_BATCH_SIZE + f];
-        const double k_val = batch.k[(last - 1) * THERMAL_BATCH_SIZE + f];   // the link's k (PTM-853)
+        const double k_val = batch.k[(last - 1) * THERMAL_BATCH_SIZE + f];   // k of the bottom link
         const double Qb = batch.Qb[f];
 
         batch.T[last * THERMAL_BATCH_SIZE + f] = T_prev + (Qb * dz_bottom) / k_val;
@@ -3912,10 +3698,15 @@ void applyBottomBCBatch(ThermalBatchSoA& batch) {
 #endif
 }
 
-// Build Crank-Nicolson tridiagonal system for batch
+// Crank-Nicolson system for the interior nodes, as in Profile::update_T(). Row
+// j is node i = j + 1. The flux divergence is
+// alpha T[i-1] - (alpha + beta) T[i] + beta T[i+1], with alpha = p_i k[i-1] and
+// beta = q_i k[i]: the conductance of each link is taken at its shallower node
+// (Hayne et al., 2017, Eqs. A15-A17). Half of it is taken at the new time
+// (a, b, c) and half at the old (d). inv_rhocp holds dt/(rho cp) [s m^3 K J^-1].
 void buildTridiagonalSystemBatch(ThermalBatchSoA& batch, double dt) {
     const int n = batch.n_layers;
-    const int n_int = n - 2;  // Interior nodes (excluding surface and bottom)
+    const int n_int = n - 2;
 
     if (n_int <= 0) return;
 
@@ -3925,14 +3716,13 @@ void buildTridiagonalSystemBatch(ThermalBatchSoA& batch, double dt) {
     __m512d dt_vec = _mm512_set1_pd(dt);
 
     for (int j = 0; j < n_int; ++j) {
-        const int i = j + 1;  // Interior node index [1..n-2]
+        const int i = j + 1;
         const double g1_val = batch.g1[i - 1];
         const double g2_val = batch.g2[i - 1];
 
         __m512d g1_vec = _mm512_set1_pd(g1_val);
         __m512d g2_vec = _mm512_set1_pd(g2_val);
 
-        // Load data for 8 faces at layers i-1, i, i+1
         __m512d k_im1 = _mm512_load_pd(batch.layer_ptr(batch.k, i - 1));
         __m512d k_i = _mm512_load_pd(batch.layer_ptr(batch.k, i));
         __m512d rho_i = _mm512_load_pd(batch.layer_ptr(batch.rho, i));
@@ -3942,7 +3732,6 @@ void buildTridiagonalSystemBatch(ThermalBatchSoA& batch, double dt) {
         __m512d T_i = _mm512_load_pd(batch.layer_ptr(batch.T, i));
         __m512d T_ip1 = _mm512_load_pd(batch.layer_ptr(batch.T, i + 1));
 
-        // Compute coupling coefficients
         __m512d alpha = _mm512_mul_pd(g1_vec, k_im1);
         __m512d beta = _mm512_mul_pd(g2_vec, k_i);
         __m512d rho_cp = _mm512_mul_pd(rho_i, cp_i);
@@ -3971,8 +3760,8 @@ void buildTridiagonalSystemBatch(ThermalBatchSoA& batch, double dt) {
         _mm512_store_pd(batch.layer_ptr(batch.d_coef, j), d_vec);
     }
 
-    // Fold boundary values into RHS and zero boundary coefficients
-    // d[0] -= a[0] * T[0]
+    // The boundary nodes are held over the step, so their terms move to the
+    // right-hand side: d[0] -= a[0] T[0] and d[n_int-1] -= c[n_int-1] T[n-1]
     __m512d T_surf = _mm512_load_pd(batch.layer_ptr(batch.T, 0));
     __m512d a_0 = _mm512_load_pd(batch.layer_ptr(batch.a_coef, 0));
     __m512d d_0 = _mm512_load_pd(batch.layer_ptr(batch.d_coef, 0));
@@ -3980,7 +3769,6 @@ void buildTridiagonalSystemBatch(ThermalBatchSoA& batch, double dt) {
     _mm512_store_pd(batch.layer_ptr(batch.d_coef, 0), d_0);
     _mm512_store_pd(batch.layer_ptr(batch.a_coef, 0), _mm512_setzero_pd());
 
-    // d[n_int-1] -= c[n_int-1] * T[n-1]
     __m512d T_bottom = _mm512_load_pd(batch.layer_ptr(batch.T, n - 1));
     __m512d c_last = _mm512_load_pd(batch.layer_ptr(batch.c_coef, n_int - 1));
     __m512d d_last = _mm512_load_pd(batch.layer_ptr(batch.d_coef, n_int - 1));
@@ -4034,7 +3822,7 @@ void buildTridiagonalSystemBatch(ThermalBatchSoA& batch, double dt) {
         }
     }
 
-    // Fold boundary values (AVX2)
+    // Boundary terms to the right-hand side
     for (int base = 0; base < THERMAL_BATCH_SIZE; base += 4) {
         __m256d T_surf = _mm256_load_pd(batch.layer_ptr(batch.T, 0) + base);
         __m256d a_0 = _mm256_load_pd(batch.layer_ptr(batch.a_coef, 0) + base);
@@ -4052,10 +3840,10 @@ void buildTridiagonalSystemBatch(ThermalBatchSoA& batch, double dt) {
     }
 
 #else
-    // Portable fallback, lane-parallel, order pinned (see updateMaterialPropertiesBatchSIMD):
+    // Portable path, operation order fixed (see updateMaterialPropertiesBatchSIMD()):
     //   a = (-0.5 inv) alpha,  c = (-0.5 inv) beta,  b = fma(0.5 inv, alpha+beta, 1),
     //   d = fma(0.5 inv, fma(beta, T+, fma(-(alpha+beta), T, alpha T-)), T),
-    //   boundary folds d -= a T_surf and d -= c T_bottom as fused negated products.
+    //   and the boundary terms d -= a T_surf and d -= c T_bottom as fma(-a, T_surf, d).
     {
 #pragma clang fp contract(off) reassociate(off) reciprocal(off)
     constexpr int BS = THERMAL_BATCH_SIZE;
@@ -4084,15 +3872,10 @@ void buildTridiagonalSystemBatch(ThermalBatchSoA& batch, double dt) {
                               PTM_BATCH_FMA(-ab, batch.T[idx_i], alpha * batch.T[idx_im1]));
             batch.d_coef[coef_idx] = PTM_BATCH_FMA(half_inv, explicit_part, batch.T[idx_i]);
         }
-        // Legacy-compatibility fix-up for a partial batch with an ODD face count.
-        // The legacy loop (runtime bound n_faces) was vectorized two lanes at a
-        // time, and its odd trailing lane fell to a scalar epilogue that the
-        // compiler had associated differently: explicit part
-        // fma(beta, T+, fma(alpha, T-, -((alpha+beta) T))) instead of the body's
-        // fma(beta, T+, fma(-(alpha+beta), T, alpha T-)) (measured per lane,
-        // n_faces = 1..7, 2026-11-01). Only the last batch of a mesh can be
-        // partial, so this touches at most one face per run; it is kept so the
-        // arm64 output stays byte-identical to the pre-2026-11 builds.
+        // In a partial batch with an odd number of facets, the last facet's
+        // explicit part is formed as fma(beta, T+, fma(alpha, T-, -((alpha+beta) T))),
+        // the order the earlier scalar loop used for that lane, so arm64 results
+        // are unchanged. Only the last batch of a mesh can be partial.
         if (batch.n_faces < BS && (batch.n_faces & 1)) {
             const int f = batch.n_faces - 1;
             const int idx_im1 = (i - 1) * BS + f, idx_i = i * BS + f, idx_ip1 = (i + 1) * BS + f;
@@ -4108,7 +3891,7 @@ void buildTridiagonalSystemBatch(ThermalBatchSoA& batch, double dt) {
         }
     }
 
-    // Fold boundaries (lane-parallel)
+    // Boundary terms to the right-hand side
     for (int f = 0; f < BS; ++f) {
         batch.d_coef[f] = PTM_BATCH_FMA(-batch.a_coef[f], batch.T[f], batch.d_coef[f]);
         batch.a_coef[f] = 0.0;
@@ -4122,14 +3905,17 @@ void buildTridiagonalSystemBatch(ThermalBatchSoA& batch, double dt) {
 #endif
 }
 
-// Solve 8 tridiagonal systems in parallel using SIMD Thomas algorithm
+// Thomas algorithm, one tridiagonal system per facet, all facets of the batch
+// together. For positive k, rho and cp, b = 1 + |a| + |c| in every row before
+// the boundary terms move, so the matrix is strictly diagonally dominant and
+// elimination without pivoting is stable. Row j's solution is written to T[j + 1].
 void solveThomasBatchSIMD(ThermalBatchSoA& batch) {
-    const int n = batch.n_layers - 2;  // Interior nodes only
+    const int n = batch.n_layers - 2;  // interior nodes
 
     if (n <= 0) return;
 
 #if defined(AVX512_ENABLED)
-    // Forward sweep: eliminate sub-diagonal
+    // Forward sweep: eliminate the sub-diagonal
     for (int j = 1; j < n; ++j) {
         __m512d a_j = _mm512_load_pd(batch.layer_ptr(batch.a_coef, j));
         __m512d b_jm1 = _mm512_load_pd(batch.layer_ptr(batch.b_coef, j - 1));
@@ -4157,7 +3943,6 @@ void solveThomasBatchSIMD(ThermalBatchSoA& batch) {
         __m512d d_last = _mm512_load_pd(batch.layer_ptr(batch.d_coef, last));
         __m512d b_last = _mm512_load_pd(batch.layer_ptr(batch.b_coef, last));
         __m512d x_last = _mm512_div_pd(d_last, b_last);
-        // Store to T[last+1] because coefficients are for interior nodes [1..n_layers-2]
         _mm512_store_pd(batch.layer_ptr(batch.T, last + 1), x_last);
     }
 
@@ -4174,7 +3959,7 @@ void solveThomasBatchSIMD(ThermalBatchSoA& batch) {
     }
 
 #elif defined(AVX2_ENABLED)
-    // Forward sweep (AVX2: process 4 faces at a time)
+    // Forward sweep, four facets per vector
     for (int j = 1; j < n; ++j) {
         for (int base = 0; base < THERMAL_BATCH_SIZE; base += 4) {
             __m256d a_j = _mm256_load_pd(batch.layer_ptr(batch.a_coef, j) + base);
@@ -4193,7 +3978,7 @@ void solveThomasBatchSIMD(ThermalBatchSoA& batch) {
         }
     }
 
-    // Back substitution (AVX2)
+    // Back substitution
     {
         int last = n - 1;
         for (int base = 0; base < THERMAL_BATCH_SIZE; base += 4) {
@@ -4218,16 +4003,12 @@ void solveThomasBatchSIMD(ThermalBatchSoA& batch) {
     }
 
 #else
-    // Portable fallback (arm64 NEON, any non-AVX target), lane-parallel.
-    //
-    // The historical fallback solved one face at a time (face-outer, layer-inner).
-    // Each Thomas sweep is a serial chain of dependent divides down the column, so
-    // that order runs ~8 latency-bound chains back to back and was the single
-    // largest cost of the arm64 thermal solve (61% of it, measured 2026-11-01).
-    // Layer-outer, lane-inner -- the AVX-512 branch's order -- keeps the 8 face
-    // chains in flight together and lets the compiler vectorize each layer step.
-    // Order pinned (see updateMaterialPropertiesBatchSIMD): m = a/b, then fused
-    // b -= m c and d -= m d; back substitution x = fma(-c, x+, d) / b.
+    // Portable path (arm64 NEON and other non-AVX targets). Each sweep is a
+    // chain of dependent divisions down the column, so the loops run layer by
+    // layer over all lanes, as in the AVX-512 branch. The facets' chains then
+    // proceed together and each layer step vectorizes. Operation order fixed
+    // (see updateMaterialPropertiesBatchSIMD()): m = a/b, b = fma(-m, c, b) and
+    // d = fma(-m, d, d) for the row below, then x = fma(-c, x+, d) / b.
     {
 #pragma clang fp contract(off) reassociate(off) reciprocal(off)
     constexpr int BS = THERMAL_BATCH_SIZE;
