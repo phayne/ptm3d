@@ -148,8 +148,8 @@ namespace ptm {
                 double total_escape_rate;        // kg/s, not set
                 double net_loss_rate;            // kg/s, set to the escape rate
 
-                double polar_deposition_rate = 0.0;   // kg/s, net gain summed over |lat| > 70 deg
-                double equatorial_loss_rate = 0.0;    // kg/s, net loss summed over |lat| < 30 deg
+                double polar_deposition_rate = 0.0;   // kg/s, sum of net gains of the faces at |lat| > 70 deg with a net gain
+                double equatorial_loss_rate = 0.0;    // kg/s, sum of net losses of the faces at |lat| < 30 deg with a net loss
 
                 // Not set
                 double polar_deposition_fraction = 0.0;
@@ -410,8 +410,11 @@ namespace ptm {
             /**
              * @brief Global sublimation, deposition and escape rates [kg s^-1].
              *
-             * Also the net deposition over |lat| > 70 deg and the net loss over
-             * |lat| < 30 deg. The timestep index is not used.
+             * Also the summed net gain of the faces at |lat| > 70 deg that gain mass, and
+             * the summed net loss of the faces at |lat| < 30 deg that lose mass (faces of
+             * the other sign are left out).
+             *
+             * @param timestep_idx Not used
              */
             void analyzeMassBalance(int timestep_idx);
 
@@ -478,6 +481,8 @@ namespace ptm {
 
             /**
              * @brief Emission rate of a face [kg s^-1].
+             * @param face_idx Face index
+             * @return Emission rate [kg s^-1], 0 for face_idx >= num_faces_.
              * @note Not called by the program. emission_rates_ is never filled, so
              *       any face_idx < num_faces_ reads past the end of an empty vector.
              *       The same holds for the three getters below.
@@ -690,6 +695,9 @@ namespace ptm {
              *
              * The composition albedo when the coupling is on, else the albedo map the
              * composition was initialized from, else the uniform fallback.
+             *
+             * @param face_idx Face index
+             * @return Bond albedo.
              */
             double getFaceAlbedo(int face_idx) const;
 
@@ -698,6 +706,8 @@ namespace ptm {
              *
              * Not used for the temperature rescale, which takes the thermal-run
              * albedo from setThermalAlbedoUniform() or loadThermalAlbedoMap().
+             *
+             * @param albedo Bond albedo
              */
             void setInitialAlbedo(double albedo) { initial_albedo_ = albedo; }
 
@@ -761,6 +771,8 @@ namespace ptm {
              * True (default): deposition over a super-step is consistent with that
              * step's emission. False: deposition is held at its start-of-step value,
              * which does not conserve mass. Needed to reproduce older products.
+             *
+             * @param on True for the step-consistent deposition
              */
             void setSuperstepConsistentDeposition(bool on) { superstep_consistent_deposition_ = on; }
 
@@ -769,6 +781,8 @@ namespace ptm {
              *
              * On when cfg.enabled, the command-line default. Applied at the start of
              * runMultiTimescaleSimulation().
+             *
+             * @param cfg Barrier configuration (LagBarrierConfig, ice_layer_model.h)
              */
             void setLagBarrier(const LagBarrierConfig& cfg) { lag_cfg_ = cfg; }
             const LagBarrierConfig& getLagBarrier() const { return lag_cfg_; }
@@ -782,6 +796,8 @@ namespace ptm {
              * True (default): a super-step ends before any face's predicted albedo
              * moves past the refresh threshold. False: super-steps ignore the albedo
              * change, so the temperature refresh can lag by a whole step.
+             *
+             * @param on True to end super-steps at the albedo threshold
              */
             void setAlbedoStepLimit(bool on) { albedo_step_limit_ = on; }
 
@@ -790,6 +806,8 @@ namespace ptm {
              *
              * True (default): the sputtered-H2O transport operator is built once and
              * reused. False: the kernel is recomputed at every refresh.
+             *
+             * @param on True to build the operator once and reuse it
              */
             void setSputterOperatorCache(bool on) { sputter_operator_cache_ = on; }
 

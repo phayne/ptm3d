@@ -1,7 +1,9 @@
 /**
  * @file ptm_exosphere_integration.cpp
- * @brief Coupling of the exosphere and ice model to PTM3D output: input, the
- *        per-timestep and multi-timescale drivers, mass bookkeeping and output.
+ * @brief Coupling of the exosphere and ice model to PTM3D thermal output.
+ *
+ * The file holds the input readers, the per-timestep and multi-timescale drivers,
+ * the mass bookkeeping and the output writers.
  */
 #include "ptm_exosphere_integration.h"
 #include "../fileio/frame_naming.h"
@@ -2596,9 +2598,9 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
             // Step 2: Evolve one epoch to establish concentration_change_rate_
             evolveEpoch(epoch, epoch_duration);
 
-            // Step 3: super-step length. The rates of the epoch evolved in step 2 predict how
-            // many more epochs can pass before depletion events carry more than the
-            // cache tolerance of the emission (computeSafeEpochCount).
+            // Step 3: super-step length. computeSafeEpochCount() uses the rates of the
+            // epoch evolved in step 2 to count the epochs, at most max_step, before the
+            // faces with predicted composition events carry more than 10% of the emission.
             int safe_extra = 0;
             {
                 int remaining = num_epochs - epoch - 1;
@@ -2616,7 +2618,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                                   *ice_layer_model_, *ice_layer_state_, face_areas_, epoch_duration, max_step)
                             : multiscale_evolution_->computeSafeEpochCount(
                                   *ice_layer_state_, face_areas_, epoch_duration, max_step)) - 1;
-                        // The count includes the epoch already evolved
+                        // The count is taken to include the epoch already evolved, so 1 is subtracted
                         safe_extra = std::max(0, safe_extra);
                     }
                     // --max-superstep-epochs: the whole step (1 + safe_extra) stays within the cap.
