@@ -84,8 +84,10 @@ struct RadiationConfig {
     // Drop candidates before ranking when the average normal of either octree
     // leaf points away from the other leaf by more than 120 deg (cosine below
     // -0.5), the same threshold as the H-matrix cluster cull. The test uses leaf
-    // averages, not individual faces.
-    bool use_cluster_cull = true;
+    // averages, not individual faces, so on rough terrain it drops pairs of
+    // faces that see each other and leaves shadowed faces too cold. Off by
+    // default. The adaptive builder prints a warning once when it is on.
+    bool use_cluster_cull = false;
 
     // Monte Carlo ray-gather view factors (mc_view_factor.cpp) in place of the
     // sparse builder. Each entry carries the sampling noise of the rays cast

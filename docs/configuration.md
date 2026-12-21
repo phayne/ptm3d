@@ -588,6 +588,7 @@ the command line takes precedence. The full key list, with the physics behind ea
 | `view_factor_file` | string | `""` | Save/load path for the view-factor matrix. A relative path is resolved against the directory of the configuration file. A file that exists is loaded as stored, whatever the other settings, so use a new name after changing them |
 | `use_hmatrix` | bool | false | Hierarchical-matrix compression for large meshes |
 | `max_neighbors` | int | 500 | Most partner faces kept per face in the sparse view-factor matrix. Shadowed terrain is too cold when faces reach it. Set it larger than the number of faces to avoid this (radiation-exchange.md §4.4) |
+| `use_cluster_cull` | bool | false | Approximate pre-cull of candidate pairs on the mean normals of octree leaves. On rough terrain it drops pairs of faces that see each other and leaves shadowed faces too cold, so it is off by default. A run that enables it prints a warning (radiation-exchange.md §4.4) |
 | `use_monte_carlo_vf` | bool | false | Monte Carlo ray-gather view-factor builder |
 | `mc_rays_per_face` | int | 100000 | Rays cast per face by that builder. Read only when it is selected |
 | `nearfield_quadrature_order` | int | 3 | Order of the symmetric double-area quadrature for near-field pairs. 3 is the validated value. Order 1 is the centroid estimator with no near-field treatment. It is +51.7 % in error on the closed form for a touching pair (order 3 is +18.5 %), and the log identifies it at startup as a diagnostic setting |

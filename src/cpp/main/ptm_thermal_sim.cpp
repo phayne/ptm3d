@@ -17550,8 +17550,9 @@ void showUsage(const char* programName) {
     std::cout << "                             (shadow = only faces at least --rad-min-shadow-fraction shadowed).\n";
     std::cout << "  --rad-min-shadow-fraction F  Shadow fraction a face must reach to be included when\n";
     std::cout << "                             --rad-exchange-selection shadow is in force (default: 0.3).\n";
-    std::cout << "  --rad-cluster-cull         Enable cluster-pair visibility culling during VF assembly\n";
-    std::cout << "  --rad-no-cluster-cull      Disable it (default: enabled)\n";
+    std::cout << "  --rad-cluster-cull         Enable the approximate cluster-pair cull during VF assembly\n";
+    std::cout << "                             (drops visible pairs on rough terrain and prints a warning)\n";
+    std::cout << "  --rad-no-cluster-cull      Disable it (default: disabled)\n";
     std::cout << "  --rad-force-hmatrix        Force the H-matrix path (vestigial: the large-mesh\n";
     std::cout << "                             auto-disable it defeated no longer exists)\n";
     std::cout << "  --rad-vf-monte-carlo       Compute view factors by Monte Carlo ray-gather instead of\n";
@@ -20437,7 +20438,7 @@ int main(int argc, char** argv) {
     int rad_max_neighbors = 2000;                // Hard ceiling per face
     int rad_min_neighbors = 20;                  // Minimum neighbors per face
     int rad_max_neighbors_override = -1;         // -1 = use adaptive, >0 = fixed override
-    bool rad_use_cluster_cull = true;            // Conservative octree cluster-pair cull before ranking
+    bool rad_use_cluster_cull = false;           // Approximate octree cluster-pair cull before ranking
     int rad_nearfield_quadrature_order = 3;      // Near-pair double-area quadrature order (sparse builder)
     double rad_nearfield_window_factor = 4.0;    // near/far switch, both in-engine builders
     // --rad-force-hmatrix sets this and rad_use_hmatrix. The value is passed on

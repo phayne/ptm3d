@@ -9,6 +9,24 @@
   element size. The sparse builder's structure is now private to its file. No change on x86-64,
   where the merged code was not used; H-matrix matrices that an arm64 build of an earlier version
   completed on rough meshes may be corrupt and should be rebuilt.
+- **Sparse view factors: the cluster cull is off by default (changes results on rough
+  terrain):** `radiation.use_cluster_cull` now defaults to `false` in the engine, the parser and
+  the Python defaults. The cull drops candidate pairs on the mean normals of octree leaves, not
+  of the faces, so on rough terrain it removes pairs of faces that see each other. In a synthetic
+  test (the 85°N crater mesh `data/meshes/lunar_crater_85N.ply` with every vertex moved
+  vertically by a random amount of 5 m standard deviation, CPU, the engine's standard sparse
+  builder, one lunation at 2 h steps), the lunation-mean temperature of faces never lit over the
+  lunation was up to 48.9 K higher with the cull off, and 39 of those 10,510 faces changed by
+  more than 2 K. In an independent ray test of the 40 largest dropped entries, both faces of
+  every pair are turned toward each other and nothing lies between them. On the unmodified
+  crater the matrices with and without the cull are identical. The build took 0.67 of the time
+  without the cull on both meshes. Of the seven CPU validation arms, six are byte-identical. The
+  arm that builds a sparse matrix in the engine (80°N crater) changes by at most 0.011 K in the
+  mean temperature, 0.005 K in the maximum and 0.002 K in the minimum. Setting
+  `use_cluster_cull: true` or `--rad-cluster-cull` still enables the cull, and the run prints
+  one warning that it is approximate. A matrix already saved to `view_factor_file` is read as
+  stored, so a cached matrix built with the cull is reused until it is deleted or renamed. New
+  test: `test_vf_cluster_cull`.
 - **Sparse view factors at every mesh size (changes results above 100,000 faces):** the engine
   no longer switches to the H-matrix for meshes of more than 100,000 faces. A run that builds its
   view factors gets the sparse matrix, the validated default, unless the configuration sets

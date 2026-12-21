@@ -157,6 +157,23 @@ set_target_properties(test_vf_method_default PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
+# The sparse builder has no cluster cull by default: on a rough plane the
+# default matrix equals the use_cluster_cull false matrix bit for bit, and
+# use_cluster_cull true gives a different matrix and warns once.
+add_executable(test_vf_cluster_cull test_vf_cluster_cull.cpp)
+target_link_libraries(test_vf_cluster_cull PRIVATE
+    radiation
+    mesh_utils
+    ${EMBREE_LIBRARIES}
+)
+target_include_directories(test_vf_cluster_cull PRIVATE ${EMBREE_INCLUDE_DIRS})
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(test_vf_cluster_cull PRIVATE OpenMP::OpenMP_CXX)
+endif()
+set_target_properties(test_vf_cluster_cull PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
 # Ingersoll bowl-crater validation driven by the PRODUCTION radiation module
 # (Embree-occluded ViewFactorCalculator + RadiositySolver). Writes .npy outputs.
 add_executable(bowl_crater_ptm bowl_crater_ptm.cpp)

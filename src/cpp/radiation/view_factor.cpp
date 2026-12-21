@@ -892,6 +892,17 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
         std::cout << "    Target captured energy: " << (config_.captured_energy_target * 100) << "%" << std::endl;
         std::cout << "    Min neighbors/face: " << config_.min_neighbors << std::endl;
         std::cout << "    Max neighbors/face: " << config_.max_neighbors << std::endl;
+
+        // The cluster cull acts only in the adaptive selection. It is printed
+        // once per process, however many matrices are built.
+        static std::atomic<bool> cluster_cull_warned{false};
+        if (cluster_tree_ && !cluster_cull_warned.exchange(true)) {
+            std::cerr << "\n*** WARNING: APPROXIMATE CLUSTER CULL (radiation.use_cluster_cull: true).\n"
+                         "*** Candidate pairs are dropped on the mean normals of octree leaves, not of\n"
+                         "*** the faces themselves. On rough terrain this drops pairs of faces that see\n"
+                         "*** each other, and shadowed faces then receive too little radiation. The\n"
+                         "*** default is off.\n" << std::endl;
+        }
     }
 
     // Selection statistics for the log
