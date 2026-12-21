@@ -3187,9 +3187,11 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     // When not null, receives T(z) [K] of every facet at the end of the
     // equilibration (layer-major, n_layers x n_faces). On a single-phase run,
     // which includes every warm-started chunk, it holds the state at the start
-    // of the output cycle. With thermal.gpu_rethermal: resume the coupling
-    // re-solve starts from it and runs only the output cycle. With seed_series
-    // (the default) the re-solve re-seeds and re-equilibrates instead.
+    // of the output cycle. The coupling re-solve starts from it and runs only
+    // the output cycle under thermal.gpu_rethermal: resume, on a warm-started
+    // chunk, or when spinup_seed is not physical. Under seed_series (the
+    // default) with an equilibration span and the physical seed it re-seeds and
+    // re-equilibrates instead.
     std::vector<float>* post_eq_T_out = nullptr,
     // Multi-GPU settings (thermal.gpu_* in config_parser.h). gpu_devices = 1
     // with no gpu_device_ids is the single-device path, 0 uses every GPU, and
@@ -3223,11 +3225,11 @@ bool runThermalForSelectedFaces_GPU(
     const std::vector<std::vector<double>>& indirect_flux_series,
     // T(z) [K] at the end of the first solve's equilibration (layer-major,
     // n_layers x n_faces). Required: with a wrong size the call returns false
-    // and the caller falls back to the CPU re-solve. With
-    // thermal.gpu_rethermal: resume, or on a warm-started chunk, the re-solve
-    // starts from it and skips its own equilibration. With seed_series (the
-    // default) and an equilibration span, it re-seeds and re-equilibrates on the
-    // composed flux.
+    // and the caller falls back to the CPU re-solve. The re-solve starts from
+    // it and skips its own equilibration under thermal.gpu_rethermal: resume,
+    // on a warm-started chunk, or when spinup_seed is not physical. Under
+    // seed_series (the default) with an equilibration span and the physical
+    // seed it re-seeds and re-equilibrates on the composed flux.
     const std::vector<float>& post_eq_T_state,
     const std::vector<double>& times,
     int total_time_steps,
