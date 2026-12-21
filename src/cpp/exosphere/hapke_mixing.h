@@ -1,37 +1,39 @@
-/*
- * Hapke intimate-mixture albedo model for the exosphere ice-fraction coupling
- * (--ice-fraction-from-albedo=hapke-intimate).
+/**
+ * @file hapke_mixing.h
+ * @brief Hapke intimate-mixture Bond albedo of ice and a non-ice endmember.
  *
- * Scattering model: the thermal engine's own closed form, i.e. isotropic
- * scatterers with the Hapke H-function approximation, no opposition effect and
- * no macroscopic roughness (ptm_thermal_sim.cpp applyIncidenceAlbedo,
- * thermal_model.cpp Planet::albedoWithIncidenceFromA0):
+ * Used by --ice-fraction-from-albedo=hapke-intimate. Isotropic scatterers with the Hapke
+ * approximation to the H-function, no opposition effect and no macroscopic roughness
+ * (Hapke, 2012):
  *
- *   gamma      = sqrt(1 - w)
- *   H(mu)      = (1 + 2 mu) / (1 + 2 mu gamma)
- *   A_h(mu0)   = 1 - gamma H(mu0)                   directional-hemispheric
- *   A_B(w)     = 2 * int_0^1 mu A_h(mu) dmu          spherical (Bond) albedo
+ *     gamma    = sqrt(1 - w)
+ *     H(mu)    = (1 + 2 mu) / (1 + 2 mu gamma)
+ *     A_h(mu0) = 1 - gamma H(mu0)              directional-hemispheric albedo
+ *     A_B(w)   = 2 int_0^1 mu A_h(mu) dmu       spherical (Bond) albedo
  *
- * A_B is evaluated with 64-point Gauss-Legendre quadrature; sphericalAlbedoAnalytic()
- * is the exact integral, kept as the test reference.
+ * The thermal engine's Hapke option (Planet::albedoWithIncidenceFromA0) uses the same
+ * A_h(mu0), but sets gamma per facet from the normal albedo, gamma = (1 - A0)/(1 + 2 A0).
+ * A_B is evaluated by 64-point Gauss-Legendre quadrature. sphericalAlbedoAnalytic() is
+ * the exact integral, kept as the test reference.
  *
  * Anisotropic grains (w, g) enter through the similarity relation
- *   w* = w (1 - g) / (1 - w g),   A_B(w, g) = A_B(w*).
+ * w* = w (1 - g)/(1 - w g), with A_B(w, g) = A_B(w*).
  *
- * Intimate mixing of an ice and a non-ice endmember. Let f be the ice share of
- * the extinction cross section (the projected-area fraction in the geometric-optics
- * limit, where Q_ext = 2 for both grain types). Then
- *   w_mix = f w_ice + (1 - f) w_non                       (extinction-weighted)
- *   g_mix = [f w_ice g_ice + (1 - f) w_non g_non] / w_mix  (scattering-weighted,
- *                                                           sigma_sca = w sigma_ext)
+ * Intimate mixing. Let f be the ice share of the extinction cross section (the
+ * projected-area fraction in the geometric-optics limit, where Q_ext = 2 for both grain
+ * types). Then
  *
- * Exposed ice area versus volume. With equal Q_ext, sigma_ext per unit volume
- * scales as 1/D, so for an ice volume fraction phi (of the solids) and grain-size
- * ratio r = D_ice / D_nonice:
- *   f   = phi / (phi + r (1 - phi))
- *   phi = f r / (f r + 1 - f)
- * Sublimation scales with the exposed ice AREA f. The ice-layer model keeps its
- * bookkeeping in VOLUME (nonice_concentration c = 1 - phi).
+ *     w_mix = f w_ice + (1 - f) w_non                         (weighted by extinction)
+ *     g_mix = [f w_ice g_ice + (1 - f) w_non g_non] / w_mix    (weighted by scattering)
+ *
+ * Exposed ice area and volume. With equal Q_ext the extinction cross section per unit
+ * volume scales as 1/D, so for an ice volume fraction phi of the solids and grain-size
+ * ratio r = D_ice/D_nonice,
+ *
+ *     f = phi / (phi + r (1 - phi)),    phi = f r / (f r + 1 - f)
+ *
+ * Sublimation scales with the exposed ice area f. The ice-layer model keeps its
+ * bookkeeping in volume (nonice_concentration c = 1 - phi).
  */
 
 #ifndef PTM_EXOSPHERE_HAPKE_MIXING_H
@@ -46,8 +48,8 @@ namespace ptm {
 namespace exosphere {
 namespace hapke {
 
-// 64-point Gauss-Legendre nodes/weights mapped to [0, 1]. Computed once by
-// Newton iteration on P_64 (converges to machine precision in a few steps).
+/// 64-point Gauss-Legendre nodes and weights on [0, 1], from Newton iteration on the
+/// roots of P_64 (converged to machine precision in a few steps).
 struct GaussLegendre64 {
     static constexpr int N = 64;
     std::array<double, N> mu{};
@@ -68,7 +70,7 @@ struct GaussLegendre64 {
                 x -= dx;
                 if (std::abs(dx) < 1e-16) break;
             }
-            // Recompute the derivative at the converged node for the weight.
+            // Weight 2/((1 - x^2) P'_64(x)^2) at the converged node, halved for [0, 1]
             double p0 = 1.0, p1 = x;
             for (int k = 2; k <= N; ++k) {
                 double p2 = ((2.0 * k - 1.0) * x * p1 - (k - 1.0) * p0) / k;
@@ -82,19 +84,21 @@ struct GaussLegendre64 {
     }
 };
 
+/// The shared Gauss-Legendre table, built on first use.
 inline const GaussLegendre64& gaussLegendre64() {
     static const GaussLegendre64 gl;
     return gl;
 }
 
-// Engine closed form: A_h(mu0) = 1 - gamma*H(mu0), isotropic scatterers.
+/// Directional-hemispheric albedo A_h(mu0) = 1 - gamma H(mu0), gamma = sqrt(1 - w), for
+/// isotropic scatterers. w is limited to 0-1, mu0 is the cosine of incidence.
 inline double directionalHemisphericAlbedo(double w, double mu0) {
     const double gamma = std::sqrt(std::max(0.0, 1.0 - std::clamp(w, 0.0, 1.0)));
     const double H = (1.0 + 2.0 * mu0) / (1.0 + 2.0 * mu0 * gamma);
     return 1.0 - gamma * H;
 }
 
-// Spherical (Bond) albedo A_B(w) = 2 int_0^1 mu A_h(mu) dmu, 64-point Gauss-Legendre.
+/// Spherical (Bond) albedo A_B(w) = 2 int_0^1 mu A_h(mu) dmu by 64-point Gauss-Legendre.
 inline double sphericalAlbedo(double w) {
     const auto& gl = gaussLegendre64();
     double s = 0.0;
@@ -104,10 +108,10 @@ inline double sphericalAlbedo(double w) {
     return 2.0 * s;
 }
 
-// Exact integral of the same expression (test reference only):
-//   int_0^1 mu (1+2mu)/(1+a mu) dmu = 1/a + c - (c/a) ln(1+a),  a = 2 gamma, c = (a-2)/a^2
-//   A_B = 1 - 2 gamma [1/a + c - (c/a) ln(1+a)]
-// Loses precision as gamma -> 0 (w -> 1); valid for gamma >= ~1e-3.
+/// Exact A_B(w), the test reference for sphericalAlbedo():
+///     int_0^1 mu (1 + 2 mu)/(1 + a mu) dmu = 1/a + c - (c/a) ln(1 + a),  a = 2 gamma, c = (a - 2)/a^2
+///     A_B = 1 - 2 gamma [1/a + c - (c/a) ln(1 + a)]
+/// Loses precision as gamma -> 0 (w -> 1). Valid for gamma >= about 1e-3.
 inline double sphericalAlbedoAnalytic(double w) {
     const double gamma = std::sqrt(std::max(0.0, 1.0 - std::clamp(w, 0.0, 1.0)));
     const double a = 2.0 * gamma;
@@ -116,21 +120,23 @@ inline double sphericalAlbedoAnalytic(double w) {
     return 1.0 - 2.0 * gamma * I;
 }
 
-// Similarity relation: anisotropic (w, g) -> isotropic-equivalent w*.
+/// Similarity relation: isotropic-equivalent w* = w (1 - g)/(1 - w g) of a grain with (w, g).
 inline double similarityW(double w, double g) {
     return w * (1.0 - g) / (1.0 - w * g);
 }
 
-// Inverse of the similarity relation: w = w* / (1 - g + w* g).
+/// Inverse of the similarity relation: w = w* / (1 - g + w* g).
 inline double wFromSimilarityW(double w_star, double g) {
     return w_star / (1.0 - g + w_star * g);
 }
 
+/// Bond albedo of grains with single-scattering albedo w and asymmetry g, A_B(w*).
 inline double bondAlbedo(double w, double g) {
     return sphericalAlbedo(similarityW(w, g));
 }
 
-// Invert A_B(w*) = A for w* in [0, 1] by bisection (A_B is strictly increasing in w*).
+/// Solve A_B(w*) = A for w* in [0, 1] by bisection (A_B increases strictly with w*).
+/// Throws std::invalid_argument if A is outside [0, A_B(1)].
 inline double invertSphericalAlbedo(double A) {
     const double A_max = sphericalAlbedo(1.0);
     if (!(A >= 0.0) || A > A_max) {
@@ -144,30 +150,35 @@ inline double invertSphericalAlbedo(double A) {
     return 0.5 * (lo + hi);
 }
 
-// Single-scattering albedo w of an endmember with Bond albedo A and asymmetry g.
+/// Single-scattering albedo w of an endmember with Bond albedo A and asymmetry g.
 inline double singleScatteringAlbedoFromBond(double A, double g) {
     return wFromSimilarityW(invertSphericalAlbedo(A), g);
 }
 
-// Exposed-area (extinction) fraction <-> volume fraction, r = D_ice / D_nonice.
+/// Ice extinction (exposed-area) fraction f = phi/(phi + r (1 - phi)) from the ice volume
+/// fraction phi, with r = D_ice/D_nonice. phi is limited to 0-1.
 inline double exposedAreaFromVolume(double phi, double r) {
     phi = std::clamp(phi, 0.0, 1.0);
     const double den = phi + r * (1.0 - phi);
     return (den > 0.0) ? phi / den : 0.0;
 }
 
+/// Ice volume fraction phi = f r/(f r + 1 - f) from the extinction fraction f, the inverse
+/// of exposedAreaFromVolume(). f is limited to 0-1.
 inline double volumeFromExposedArea(double f, double r) {
     f = std::clamp(f, 0.0, 1.0);
     const double den = f * r + 1.0 - f;
     return (den > 0.0) ? f * r / den : 0.0;
 }
 
-// Two-endmember intimate mixture.
+/// Intimate mixture of an ice and a non-ice endmember, each with single-scattering
+/// albedo w and asymmetry parameter g.
 struct IntimateMixture {
     double w_ice = 0.0, g_ice = 0.0;
     double w_non = 0.0, g_non = 0.0;
 
-    // Bond albedo of the mixture with ice extinction fraction f.
+    /// Bond albedo of the mixture at ice extinction fraction f (limited to 0-1), with
+    /// w and g mixed by the rules in the file header.
     double bond(double f) const {
         f = std::clamp(f, 0.0, 1.0);
         const double w = f * w_ice + (1.0 - f) * w_non;
@@ -176,8 +187,9 @@ struct IntimateMixture {
         return bondAlbedo(w, g);
     }
 
-    // Solve bond(f) = A for f in [0, 1] by bisection, clamping at the endmembers.
-    // clamp: -1 if A <= bond(0) (f = 0), +1 if A >= bond(1) (f = 1), else 0.
+    /// Solve bond(f) = A for f in [0, 1] by bisection, assuming bond(f) increases with f.
+    /// Outside the endmembers f is set to 0 or 1, and clamp (if given) reports -1 for
+    /// A <= bond(0), +1 for A >= bond(1), else 0.
     double invert(double A, int* clamp = nullptr) const {
         const double A0 = bond(0.0), A1 = bond(1.0);
         if (A <= A0) { if (clamp) *clamp = -1; return 0.0; }
@@ -192,7 +204,7 @@ struct IntimateMixture {
     }
 };
 
-// Build the mixture from endmember Bond albedos and asymmetry parameters.
+/// Mixture from the endmember Bond albedos and asymmetry parameters (w from each Bond albedo).
 inline IntimateMixture makeIntimateMixture(double A_ice, double g_ice,
                                            double A_non, double g_non) {
     IntimateMixture m;

@@ -1,29 +1,21 @@
-/*
- * Composition-to-Albedo Mapping for Exosphere-Thermal Coupling
+/**
+ * @file composition_albedo.h
+ * @brief Surface Bond albedo from the non-ice concentration of the ice layer.
  *
- * Maps non-ice concentration (from IceLayerModel) to surface Bond albedo
- * using a linear mixing model between pure ice and non-ice endmembers.
+ * The default map is linear between a pure-ice and a non-ice endmember,
  *
- * Physical basis:
- * - Pure water ice on Europa has high albedo (~0.5-0.9 depending on grain size)
- * - Non-ice lag deposits (silicates, salts, organics) have low albedo (~0.05-0.15)
- * - As ice sublimes, non-ice material concentrates at the surface
- * - Lower albedo -> higher absorbed solar flux -> higher temperature -> more sublimation
- * - This positive feedback drives thermal segregation of volatiles
+ *     A(c) = A_ice (1 - c) + A_nonice c,    c = nonice_concentration, 0-1
  *
- * The linear mixing model is:
- *   A(c) = A_ice * (1 - c) + A_nonice * c
- * where c = nonice_concentration [0, 1]
+ * with the endmembers set by --albedo-ice and --albedo-nonice (or a per-facet non-ice map).
+ * In the coupled model, sublimation raises c, A(c) falls, and the absorbed solar flux and
+ * temperature of the facet rise, which raises sublimation again. This file computes only
+ * the albedo term of that loop.
  *
- * Endmember values are configurable at runtime via --albedo-ice and --albedo-nonice.
- *
- * Hapke intimate mode (--ice-fraction-from-albedo=hapke-intimate): the forward
- * model is instead the SAME intimate Hapke mixture used to initialize the
- * concentrations (hapke_mixing.h), so the albedo computed from the initial
- * composition reproduces the observed map:
- *   phi = 1 - c,  f = phi / (phi + r (1 - phi)),  A = A_B(mixture(f))
- * The linear rule above cannot do that, and would jump the albedo on the first
- * coupling step with no change in composition.
+ * With --ice-fraction-from-albedo=hapke-intimate the forward model is the intimate Hapke
+ * mixture that initialized the concentrations (hapke_mixing.h),
+ * phi = 1 - c, f = phi/(phi + r (1 - phi)), A = A_B(mixture(f)), so the albedo of the
+ * initial composition reproduces the observed map. The linear rule does not, and would
+ * change the albedo on the first coupling step with no change in composition.
  */
 
 #ifndef COMPOSITION_ALBEDO_H
@@ -39,21 +31,19 @@
 namespace ptm {
 namespace exosphere {
 
-/**
- * Configuration for composition-albedo mapping
- */
+/// Parameters of the composition-to-albedo map.
 struct CompositionAlbedoConfig {
-    // Pure water ice Bond albedo (endmember at nonice_concentration = 0)
+    // Bond albedo of pure ice (c = 0)
     double albedo_ice = 0.65;
 
-    // Non-ice lag deposit Bond albedo (endmember at nonice_concentration = 1)
+    // Bond albedo of the non-ice lag (c = 1)
     double albedo_nonice = 0.10;
 
-    // Minimum albedo change to trigger temperature update
+    // Albedo change that triggers a temperature update
     double albedo_update_threshold = 0.01;
 
-    // Hapke intimate forward model (hapke-intimate mode only; off by default).
-    // When true, albedo_ice / albedo_nonice are ignored in favor of the mixture.
+    // Use the Hapke intimate mixture (hapke-intimate mode only, off by default). When
+    // true, albedo_ice, albedo_nonice and any per-facet non-ice map are not used.
     bool hapke_intimate = false;
     hapke::IntimateMixture hapke_mixture;   // endmember w, g
     double grain_ratio = 10.0;              // r = D_ice / D_nonice
@@ -63,6 +53,7 @@ struct CompositionAlbedoConfig {
     CompositionAlbedoConfig(double a_ice, double a_nonice, double threshold = 0.01)
         : albedo_ice(a_ice), albedo_nonice(a_nonice), albedo_update_threshold(threshold) {}
 
+    /// Print the forward model and its parameters.
     void print() const {
         std::cout << "\n=== Composition-Albedo Coupling Configuration ===" << std::endl;
         if (hapke_intimate) {
@@ -79,12 +70,12 @@ struct CompositionAlbedoConfig {
 };
 
 /**
- * Maps non-ice concentration to surface albedo via linear mixing
+ * @brief Bond albedo per facet from the non-ice concentration, by linear or Hapke intimate mixing.
  */
 class CompositionAlbedoMapper {
 private:
     CompositionAlbedoConfig config_;
-    std::vector<double> nonice_endmember_map_;  // Optional per-face non-ice albedo
+    std::vector<double> nonice_endmember_map_;  // Optional per-facet non-ice albedo
 
 public:
     CompositionAlbedoMapper() = default;
@@ -93,22 +84,26 @@ public:
         : config_(config) {}
 
     /**
-     * Set per-face non-ice albedo endmembers from a spatial albedo map.
-     * When set, A(c, face) = A_ice*(1-c) + A_map[face]*c instead of
-     * using the uniform albedo_nonice scalar.
+     * @brief Set a per-facet non-ice albedo endmember.
+     *
+     * The linear map then uses A(c, f) = A_ice (1 - c) + A_map[f] c in place of the
+     * uniform albedo_nonice. Not used in hapke-intimate mode.
+     *
+     * @param map  Non-ice Bond albedo per facet
      */
     void setNoniceEndmemberMap(const std::vector<double>& map) {
         nonice_endmember_map_ = map;
     }
 
-    /** Check if per-face non-ice endmember map is loaded */
+    /** True if a per-facet non-ice endmember map is set. */
     bool hasNoniceMap() const { return !nonice_endmember_map_.empty(); }
 
     /**
-     * Compute albedo for a single face from its non-ice concentration
-     * @param nonice_concentration Non-ice volume fraction [0, 1]
-     * @param face_idx Face index (used for per-face endmember map)
-     * @return Bond albedo
+     * @brief Bond albedo of one facet from its non-ice concentration.
+     *
+     * @param nonice_concentration  Non-ice volume fraction c, limited to 0-1
+     * @param face_idx              Facet index into the per-facet non-ice map, if set
+     * @return Bond albedo.
      */
     double computeAlbedo(double nonice_concentration, size_t face_idx = 0) const {
         double c = std::clamp(nonice_concentration, 0.0, 1.0);
@@ -123,12 +118,21 @@ public:
     }
 
     /**
-     * Lag-barrier albedo (IceLayerModel::enableLagBarrier): a lag of thickness d [m]
-     * over the mixture darkens the face toward the non-ice endmember,
-     *   A = A_lag + (A_mix - A_lag) exp(-d / delta_opt),
-     * A_mix = computeAlbedo(c), A_lag = computeAlbedo(1) (hapke-intimate: the mixture at
-     * f = 0, i.e. the non-ice endmember). Written as A_mix - (A_mix - A_lag)(1 - e^-x)
-     * with expm1, so d = 0 returns A_mix bit for bit.
+     * @brief Bond albedo of a facet covered by a non-ice lag (IceLayerModel::enableLagBarrier).
+     *
+     * A lag of thickness d over the mixture moves the albedo toward the non-ice endmember,
+     *
+     *     A = A_lag + (A_mix - A_lag) exp(-d/delta_opt)
+     *
+     * with A_mix = computeAlbedo(c) and A_lag = computeAlbedo(1) (in hapke-intimate mode
+     * the mixture at f = 0, the non-ice endmember). It is evaluated as
+     * A_mix - (A_mix - A_lag)(1 - exp(-d/delta_opt)) with expm1, and d <= 0 returns A_mix.
+     *
+     * @param nonice_concentration  Non-ice volume fraction c of the mixture below the lag
+     * @param lag_thickness         Lag thickness d [m]
+     * @param delta_opt             Optical e-folding depth of the lag [m], > 0
+     * @param face_idx              Facet index into the per-facet non-ice map, if set
+     * @return Bond albedo.
      */
     double computeAlbedoWithLag(double nonice_concentration, double lag_thickness, double delta_opt,
                                 size_t face_idx = 0) const {
@@ -138,6 +142,7 @@ public:
         return a_mix - (a_mix - a_lag) * (-std::expm1(-lag_thickness / delta_opt));
     }
 
+    /// computeAlbedoWithLag() for every facet. albedos_out is resized to the input.
     void computeAlbedosWithLag(const std::vector<double>& nonice_concentration,
                                const std::vector<double>& lag_thickness, double delta_opt,
                                std::vector<double>& albedos_out) const {
@@ -149,9 +154,10 @@ public:
     }
 
     /**
-     * Compute albedos for all faces
-     * @param nonice_concentration Per-face non-ice concentration [0, 1]
-     * @param albedos_out Output per-face albedos (resized if needed)
+     * @brief computeAlbedo() for every facet.
+     *
+     * @param nonice_concentration  Non-ice concentration per facet, 0-1
+     * @param albedos_out           Albedo per facet, resized to the input
      */
     void computeAlbedos(const std::vector<double>& nonice_concentration,
                         std::vector<double>& albedos_out) const {
@@ -164,10 +170,11 @@ public:
     }
 
     /**
-     * Compute maximum albedo change between two albedo arrays
-     * @param old_albedos Previous per-face albedos
-     * @param new_albedos Current per-face albedos
-     * @return Maximum absolute albedo change across all faces
+     * @brief Largest per-facet albedo change, max_i |new_i - old_i|.
+     *
+     * @param old_albedos  Previous albedo per facet
+     * @param new_albedos  Current albedo per facet, at least as long as old_albedos
+     * @return Largest absolute change.
      */
     static double maxAlbedoChange(const std::vector<double>& old_albedos,
                                   const std::vector<double>& new_albedos) {
@@ -179,18 +186,17 @@ public:
     }
 
     /**
-     * Compute per-face nonice_concentration from observed Bond albedo map
-     * using percentile-based linear scaling.
+     * @brief Non-ice concentration per facet from an observed Bond albedo map, by percentile scaling.
      *
-     * Bright faces (albedo near P_high) → c ≈ 0 (pure ice)
-     * Dark faces  (albedo near P_low)  → c ≈ 1 (no ice)
+     * c = (A_high - A_obs)/(A_high - A_low), limited to 0-1, where A_low and A_high are the
+     * percentile_low and percentile_high values of the map (linear interpolation between
+     * sorted values). Facets at or above A_high get c = 0 (pure ice), and facets at or below
+     * A_low get c = 1. If A_high - A_low < 1e-10, every facet gets c = 0.5 with a warning.
      *
-     * c(face) = (A_high - A_obs(face)) / (A_high - A_low), clamped [0, 1]
-     *
-     * @param observed_albedos Per-face observed Bond albedos from FITS map
-     * @param percentile_low Lower percentile (e.g., 5 → darkest 5% get c=1)
-     * @param percentile_high Upper percentile (e.g., 95 → brightest 5% get c=0)
-     * @param concentrations_out Output per-face nonice_concentration [0-1]
+     * @param observed_albedos    Observed Bond albedo per facet
+     * @param percentile_low      Lower percentile, 0-100 (5: the darkest 5% get c = 1)
+     * @param percentile_high     Upper percentile, 0-100 (95: the brightest 5% get c = 0)
+     * @param concentrations_out  Non-ice concentration per facet, 0-1, resized to the input
      */
     static void computeConcentrationsFromAlbedoMap(
         const std::vector<double>& observed_albedos,
@@ -203,11 +209,11 @@ public:
 
         if (n == 0) return;
 
-        // Compute percentiles by sorting a copy
+        // Percentiles from a sorted copy
         std::vector<double> sorted_albedos(observed_albedos);
         std::sort(sorted_albedos.begin(), sorted_albedos.end());
 
-        // Percentile indices (linear interpolation)
+        // Fractional ranks, interpolated linearly between neighbors
         double idx_low = (percentile_low / 100.0) * (n - 1);
         double idx_high = (percentile_high / 100.0) * (n - 1);
 
@@ -229,7 +235,7 @@ public:
             return;
         }
 
-        // Map each face: bright → c=0 (ice), dark → c=1 (no ice)
+        // Bright facets map to c = 0 (ice), dark facets to c = 1 (no ice)
         double sum = 0.0;
         size_t n_at_zero = 0, n_at_one = 0;
         #pragma omp parallel for reduction(+:sum,n_at_zero,n_at_one)

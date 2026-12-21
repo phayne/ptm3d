@@ -1,20 +1,16 @@
-/*
- * Ice Crystallization Model for Europa Exosphere Simulation
+/**
+ * @file ice_crystallization_model.h
+ * @brief Crystalline fraction of surface water ice under thermal crystallization and radiation amorphization.
  *
- * Tracks the competition between thermal recrystallization and radiation
- * amorphization of water ice on Europa's surface.
- *
- * Physics:
- * - Freshly deposited or radiation-processed ice is amorphous
- * - Thermal energy drives recrystallization (amorphous -> cubic crystalline)
- * - Magnetospheric ion bombardment drives amorphization (crystalline -> amorphous)
- * - The equilibrium crystalline fraction depends on temperature and radiation dose
- *
- * Key references:
- * - Mitchell et al. (2017) Icarus: Avrami kinetics for thermal recrystallization
- * - Famá et al. (2010) Surface Science: Radiation amorphization cross-sections
- * - Nordheim et al. (2022) PSJ: Magnetospheric ion flux maps for Europa
- * - Cartwright et al. (2025) PSJ: JWST observations of crystalline ice distribution
+ * Per facet the crystalline fraction phi obeys
+ * dphi/dt = k_cryst (1 - phi) - k_amorph phi, solved exactly over each step.
+ * k_cryst is an Arrhenius rate from the Avrami kinetics of Mitchell et al. (2017, Icarus),
+ * with an Avrami exponent that falls with porosity. k_amorph is the radiation dose rate
+ * divided by the amorphization dose (Famá et al., 2010, Surface Science). The dose rate
+ * follows a parametric trailing/leading and polar pattern after Nordheim et al. (2022,
+ * PSJ), scaled to the amorphization timescale of about 15 days of Cartwright et al.
+ * (2025, PSJ). Newly deposited ice is amorphous and dilutes the crystalline fraction by
+ * mass.
  */
 
 #ifndef ICE_CRYSTALLIZATION_MODEL_H
@@ -29,62 +25,59 @@
 namespace ptm {
 namespace exosphere {
 
-// Physical constants for crystallization model
+/// Physical constants and default parameters of the crystallization model.
 namespace crystallization_constants {
-    // Gas constant [J/(mol·K)]
+    // Gas constant [J mol^-1 K^-1]
     constexpr double R_GAS = 8.314;
 
-    // Activation energy for crystallization [J/mol]
-    // Mitchell et al. (2017), Table 2, Stage 2: 60-64 kJ/mol
+    // Activation energy of crystallization [J mol^-1], the mean of 60-64 kJ/mol
+    // (Mitchell et al., 2017, Table 2, stage 2)
     constexpr double DEFAULT_ACTIVATION_ENERGY = 62000.0;  // 62 kJ/mol (mean)
 
-    // Pre-exponential factor K_0^(1/n) [s^-1]
-    // Mitchell et al. (2017), Table 2
+    // Pre-exponential factor K_0^(1/n) [s^-1] (Mitchell et al., 2017, Table 2)
     constexpr double DEFAULT_PRE_EXPONENTIAL = 3.9e19;
 
-    // Avrami exponent range (porosity-dependent)
-    // Mitchell et al. (2017): n decreases from ~4 (compact) to ~1.5 (porous)
+    // Avrami exponent, from about 4 for compact ice to about 1.5 for porous ice
+    // (Mitchell et al., 2017), interpolated linearly in porosity up to POROSITY_MAX
     constexpr double N_LOW_POROSITY = 4.0;    // Compact ice (porosity ~ 0)
     constexpr double N_HIGH_POROSITY = 1.5;   // Highly porous ice (porosity ~ 0.7)
     constexpr double POROSITY_MAX = 0.7;      // Maximum porosity for interpolation
 
-    // Amorphization dose threshold [eV per (16 amu) molecule]
-    // Famá et al. (2010), Leto & Baratta (2003)
+    // Dose that amorphizes crystalline ice [eV per 16 amu]
+    // (Famá et al., 2010, Leto and Baratta, 2003)
     constexpr double DEFAULT_AMORPHIZATION_DOSE = 3.0;
 
-    // Base radiation dose rate at trailing hemisphere equator [eV/(molecule·s)]
-    // Calibrated from Cartwright et al. (2025): amorphization timescale ~ 15 days
-    // dose_rate = E_a / tau = 3.0 / (15 * 86400) ≈ 2.3e-6
+    // Dose rate at the trailing apex on the equator [eV molecule^-1 s^-1], set so that the
+    // amorphization time there is about 15 days (Cartwright et al., 2025):
+    // 3.0 eV / (15 x 86400 s) = 2.3e-6
     constexpr double DEFAULT_BASE_DOSE_RATE = 2.3e-6;
 
-    // Hemisphere dose contrast (trailing/leading)
-    // Nordheim et al. (2022): S+ ion flux ratio ~ 5:1
+    // Trailing/leading dose ratio, after the S+ ion flux ratio of about 5 (Nordheim et al., 2022)
     constexpr double DEFAULT_HEMISPHERE_DOSE_CONTRAST = 5.0;
 
-    // Polar dose enhancement factor (pole/equator)
-    // Nordheim et al. (2022): O+ and S+ at 1 keV show ~2.5x enhancement
+    // Pole/equator dose ratio, after the about 2.5x enhancement of 1 keV O+ and S+
+    // (Nordheim et al., 2022)
     constexpr double DEFAULT_POLAR_DOSE_ENHANCEMENT = 2.5;
 
-    // Default porosity values
-    // Cartwright et al. (2025): millimeter observations, 40-70% at low latitudes
+    // Porosity at the equator and the poles. Cartwright et al. (2025) cite 40-70% for the
+    // leading hemisphere from ALMA 3 mm observations. The polar value and the linear
+    // latitude dependence have no source.
     constexpr double DEFAULT_EQUATORIAL_POROSITY = 0.50;
     constexpr double DEFAULT_POLAR_POROSITY = 0.20;
 
-    // Minimum temperature for crystallization to occur [K]
-    // Below this, rate is effectively zero (negligible on geological timescales)
+    // Below this temperature k_cryst is set to zero [K]. At 80 K the Arrhenius rate gives
+    // a timescale near 1e13 yr.
     constexpr double MIN_CRYSTALLIZATION_TEMP = 80.0;
 
-    // Seconds per year (for timescale conversions)
+    // Julian year [s]
     constexpr double SECONDS_PER_YEAR = 365.25 * 24.0 * 3600.0;
 }
 
-/**
- * Configuration for ice crystallization model
- */
+/// Parameters of the crystallization model (defaults in crystallization_constants).
 struct CrystallizationConfig {
     bool enabled = false;
 
-    // --- Mitchell et al. (2017) Avrami kinetics parameters ---
+    // --- Avrami kinetics (Mitchell et al., 2017) ---
 
     // Activation energy [J/mol]
     double activation_energy = crystallization_constants::DEFAULT_ACTIVATION_ENERGY;
@@ -98,26 +91,26 @@ struct CrystallizationConfig {
     // Avrami exponent for porous ice (porosity ~ 0.7)
     double n_high_porosity = crystallization_constants::N_HIGH_POROSITY;
 
-    // --- Famá et al. (2010) / Cartwright et al. (2025) amorphization parameters ---
+    // --- Amorphization (Famá et al., 2010, Cartwright et al., 2025) ---
 
-    // Dose threshold for amorphization [eV/molecule]
+    // Amorphization dose [eV/molecule]
     double amorphization_dose = crystallization_constants::DEFAULT_AMORPHIZATION_DOSE;
 
-    // Base radiation dose rate at trailing equator [eV/(molecule·s)]
+    // Dose rate at the trailing apex on the equator [eV/(molecule·s)]
     double base_dose_rate = crystallization_constants::DEFAULT_BASE_DOSE_RATE;
 
-    // Trailing/leading hemisphere dose contrast
+    // Trailing/leading dose ratio, >= 1
     double hemisphere_dose_contrast = crystallization_constants::DEFAULT_HEMISPHERE_DOSE_CONTRAST;
 
-    // Polar/equatorial dose enhancement factor
+    // Pole/equator dose ratio
     double polar_dose_enhancement = crystallization_constants::DEFAULT_POLAR_DOSE_ENHANCEMENT;
 
     // --- Porosity parameters ---
 
-    // Equatorial porosity (from millimeter observations, Cartwright et al. 2025)
+    // Porosity at the equator (within the 40-70% cited by Cartwright et al., 2025)
     double equatorial_porosity = crystallization_constants::DEFAULT_EQUATORIAL_POROSITY;
 
-    // Polar porosity
+    // Porosity at the poles
     double polar_porosity = crystallization_constants::DEFAULT_POLAR_POROSITY;
 
     // --- Initial state ---
@@ -125,32 +118,35 @@ struct CrystallizationConfig {
     // Initial crystalline fraction (0 = fully amorphous, 1 = fully crystalline)
     double initial_crystalline_fraction = 0.0;
 
-    // Minimum temperature for crystallization [K]
+    // Below this temperature k_cryst = 0 [K]
     double min_crystallization_temp = crystallization_constants::MIN_CRYSTALLIZATION_TEMP;
 };
 
 
 /**
- * Ice Crystallization Model
+ * @brief Crystalline fraction of surface ice per facet.
  *
- * Tracks the crystalline fraction of surface ice per mesh face,
- * evolving under the competition between thermal recrystallization
- * and radiation-driven amorphization.
+ * Thermal crystallization raises it and radiation amorphization lowers it. Porosity and
+ * dose rate are fixed per facet by initializePorosity() and initializeRadiationDoseRate().
+ * The crystalline fraction itself is held by the caller.
  */
 class IceCrystallizationModel {
 private:
     CrystallizationConfig config_;
     size_t num_faces_;
 
-    // Pre-computed per-face values
+    // Per-facet values set at initialization
     std::vector<double> radiation_dose_rate_;  // [eV/(molecule·s)] per face
     std::vector<double> porosity_;             // [0-1] per face
 
 public:
     /**
-     * Constructor
-     * @param num_faces Number of mesh faces
-     * @param config Model configuration
+     * @brief Model for num_faces facets.
+     *
+     * Porosity starts at the equatorial value and the dose rate at zero on every facet.
+     *
+     * @param num_faces  Number of mesh facets
+     * @param config     Model parameters
      */
     explicit IceCrystallizationModel(size_t num_faces,
                                       const CrystallizationConfig& config = CrystallizationConfig())
@@ -162,32 +158,29 @@ public:
     // --- Initialization ---
 
     /**
-     * Initialize porosity distribution from face coordinates
-     * Uses latitude-dependent model calibrated to Cartwright et al. (2025) observations
+     * @brief Set porosity per facet, linear in |latitude| from the equatorial to the polar value.
      *
-     * @param latitudes Face center latitudes [degrees]
+     * The result is limited to 0.05-0.70.
+     *
+     * @param latitudes  Facet center latitudes [deg], one per facet
      */
     void initializePorosity(const std::vector<double>& latitudes) {
         for (size_t i = 0; i < num_faces_; ++i) {
             double abs_lat = std::abs(latitudes[i]);
             double t = abs_lat / 90.0;  // 0 at equator, 1 at pole
 
-            // Linear interpolation between equatorial and polar porosity
             porosity_[i] = config_.equatorial_porosity
                          + (config_.polar_porosity - config_.equatorial_porosity) * t;
 
-            // Clamp to valid range
             porosity_[i] = std::clamp(porosity_[i], 0.05, 0.70);
         }
     }
 
     /**
-     * Initialize radiation dose rate distribution from face coordinates
-     * Parametric model calibrated to Nordheim et al. (2022) ion flux maps
-     * and Cartwright et al. (2025) ~15-day amorphization timescale
+     * @brief Set the radiation dose rate per facet from computeRadiationDoseRate().
      *
-     * @param latitudes Face center latitudes [degrees]
-     * @param longitudes Face center longitudes [degrees, 0-360 east]
+     * @param latitudes   Facet center latitudes [deg]
+     * @param longitudes  Facet center east longitudes [deg]
      */
     void initializeRadiationDoseRate(const std::vector<double>& latitudes,
                                      const std::vector<double>& longitudes) {
@@ -197,8 +190,9 @@ public:
     }
 
     /**
-     * Initialize crystalline fraction for all faces
-     * @param crystalline_fraction Vector to initialize (must be pre-allocated)
+     * @brief Set every facet's crystalline fraction to initial_crystalline_fraction.
+     *
+     * @param crystalline_fraction  One entry per facet, already sized
      */
     void initializeCrystallineFraction(std::vector<double>& crystalline_fraction) const {
         for (size_t i = 0; i < num_faces_; ++i) {
@@ -209,11 +203,10 @@ public:
     // --- Core Physics ---
 
     /**
-     * Compute Avrami exponent as function of porosity
-     * Mitchell et al. (2017): n decreases from ~4 (compact) to ~1.5 (porous)
+     * @brief Avrami exponent, n = n_low + (n_high - n_low) min(porosity/0.7, 1).
      *
-     * @param porosity Volume fraction of pore space [0-1]
-     * @return Avrami exponent n
+     * @param porosity  Pore volume fraction, 0-1
+     * @return n, from n_low_porosity (4) at zero porosity to n_high_porosity (1.5) at 0.7 and above.
      */
     inline double avramiExponent(double porosity) const {
         double t = std::clamp(porosity / crystallization_constants::POROSITY_MAX, 0.0, 1.0);
@@ -222,14 +215,19 @@ public:
     }
 
     /**
-     * Compute thermal crystallization rate [1/s]
-     * Mitchell et al. (2017) Avrami kinetics with Arrhenius temperature dependence
+     * @brief Effective first-order crystallization rate [s^-1].
      *
-     * K_eff = n * K_0^(1/n) * exp(-Delta_H / (R*T))
+     *     k_cryst = n K_0^(1/n) exp(-E_a/(R T))
      *
-     * @param temperature_K Surface temperature [K]
-     * @param porosity Volume fraction of pore space [0-1]
-     * @return Effective first-order crystallization rate [1/s]
+     * with K_0^(1/n) = pre_exponential and E_a = activation_energy (Mitchell et al., 2017).
+     * The Avrami law X = 1 - exp(-(k t)^n), with k = K_0^(1/n) exp(-E_a/(R T)), gives
+     * dX/dt = n k (k t)^(n-1) (1 - X). The model keeps its coefficient at k t = 1, n k, as
+     * a constant first-order rate in dphi/dt = k_cryst (1 - phi). This is an approximation:
+     * the Avrami rate is slower early and faster late. Zero below min_crystallization_temp.
+     *
+     * @param temperature_K  Surface temperature [K]
+     * @param porosity       Pore volume fraction, 0-1
+     * @return k_cryst [s^-1], >= 0.
      */
     inline double crystallizationRate(double temperature_K, double porosity) const {
         if (temperature_K < config_.min_crystallization_temp) return 0.0;
@@ -239,17 +237,15 @@ public:
                        * std::exp(-config_.activation_energy
                                 / (crystallization_constants::R_GAS * temperature_K));
 
-        // Effective first-order rate from Avrami kinetics
-        // For the linearized ODE d(phi)/dt = k_eff * (1 - phi), k_eff ≈ n * k^(1/n)
+        // First-order rate for dphi/dt = k_eff (1 - phi), k_eff = n k (k_inv_n is k)
         return n * k_inv_n;
     }
 
     /**
-     * Compute radiation amorphization rate [1/s]
-     * Based on Famá et al. (2010): rate = dose_rate / E_amorphization
+     * @brief Amorphization rate k_amorph = dose_rate / amorphization_dose [s^-1] (Famá et al., 2010).
      *
-     * @param dose_rate Energy deposition rate [eV/(molecule·s)]
-     * @return Amorphization rate [1/s]
+     * @param dose_rate  Energy deposition rate [eV molecule^-1 s^-1]
+     * @return k_amorph [s^-1], 0 if amorphization_dose <= 0.
      */
     inline double amorphizationRate(double dose_rate) const {
         if (config_.amorphization_dose <= 0.0) return 0.0;
@@ -257,31 +253,29 @@ public:
     }
 
     /**
-     * Compute radiation dose rate at a given location
-     * Parametric model from Nordheim et al. (2022) flux patterns
+     * @brief Radiation dose rate at a location, a parametric pattern after Nordheim et al. (2022).
      *
-     * @param latitude_deg Latitude [degrees, -90 to +90]
-     * @param longitude_deg East longitude [degrees, 0-360]
-     * @return Dose rate [eV/(molecule·s)]
+     *     D = D0 [1/C + (1 - 1/C) (1 + cos(lon_E - 90 deg))/2] [1 + (P - 1) (|lat|/90)^1.5]
+     *
+     * with D0 = base_dose_rate, C = hemisphere_dose_contrast and P = polar_dose_enhancement.
+     * The trailing apex is at 90 E (270 W).
+     *
+     * @param latitude_deg   Latitude [deg], -90 to 90
+     * @param longitude_deg  East longitude [deg]
+     * @return Dose rate [eV molecule^-1 s^-1].
      */
     double computeRadiationDoseRate(double latitude_deg, double longitude_deg) const {
-        // Longitude factor: trailing hemisphere enhanced
-        // Trailing apex at 90°E (= 270°W in IAU west-positive). Cassidy et al.
-        // (2013) and Nordheim et al. (2022) place the trailing apex 90° east of
-        // sub-Jupiter; the run's mesh.ply (IAU east-positive from SPICE) and
-        // Galileo Bond-albedo map are consistent with this convention. The
-        // previous value of 270.0 here was 180° offset from the data and has
-        // been corrected.
-        // Nordheim et al. (2022): S+ trailing/leading ratio ~5:1
+        // Longitude factor, largest at the trailing apex. With sub-Jupiter at 0 deg, the
+        // trailing apex is 90 deg east of it (270 W), as in Cassidy et al. (2013) and
+        // Nordheim et al. (2022). Longitudes here are east-positive, as in the mesh.
         double trailing_angle_rad = (longitude_deg - 90.0) * M_PI / 180.0;
         double cos_trailing = std::cos(trailing_angle_rad);
 
-        // Map cos from [-1, +1] to [1/contrast, 1]
+        // Map cos from [-1, 1] linearly to [1/contrast, 1]
         double min_factor = 1.0 / config_.hemisphere_dose_contrast;
         double lon_factor = min_factor + (1.0 - min_factor) * std::max(0.0, (cos_trailing + 1.0) / 2.0);
 
-        // Latitude factor: polar enhancement
-        // Nordheim et al. (2022): O+ at 1 keV shows ~2.5x pole/equator
+        // Latitude factor, from 1 at the equator to polar_dose_enhancement at the poles
         double abs_lat = std::abs(latitude_deg);
         double lat_factor = 1.0 + (config_.polar_dose_enhancement - 1.0)
                           * std::pow(abs_lat / 90.0, 1.5);
@@ -290,18 +284,19 @@ public:
     }
 
     /**
-     * Evolve crystalline fraction for one face over a timestep
+     * @brief Advance one facet's crystalline fraction over a step at fixed temperature.
      *
-     * Solves the competition ODE analytically:
-     *   d(phi_C)/dt = k_cryst * (1 - phi_C) - k_amorph * phi_C
+     * Exact solution of dphi/dt = k_cryst (1 - phi) - k_amorph phi with constant rates:
      *
-     * Solution: phi_C(t) = phi_eq + (phi_C(0) - phi_eq) * exp(-(k_cryst + k_amorph)*dt)
-     * where phi_eq = k_cryst / (k_cryst + k_amorph)
+     *     phi(t + dt) = phi_eq + (phi(t) - phi_eq) exp(-(k_cryst + k_amorph) dt),
+     *     phi_eq = k_cryst / (k_cryst + k_amorph)
      *
-     * @param dt Time step [s]
-     * @param temperature_K Surface temperature [K]
-     * @param face_idx Face index (for pre-computed porosity and dose rate)
-     * @param crystalline_fraction Current crystalline fraction [0-1], modified in place
+     * Unchanged if k_cryst + k_amorph < 1e-30 s^-1.
+     *
+     * @param dt                    Time step [s]
+     * @param temperature_K         Surface temperature [K]
+     * @param face_idx              Facet index (selects porosity and dose rate)
+     * @param crystalline_fraction  Crystalline fraction, 0-1, updated in place
      */
     void evolveCrystallinity(double dt, double temperature_K, size_t face_idx,
                              double& crystalline_fraction) const {
@@ -314,23 +309,20 @@ public:
         double k_total = k_cryst + k_amorph;
         if (k_total < 1e-30) return;  // No change if both rates are negligible
 
-        // Equilibrium crystalline fraction
         double phi_eq = k_cryst / k_total;
 
-        // Analytical solution for the linear ODE
         double decay = std::exp(-k_total * dt);
         crystalline_fraction = phi_eq + (crystalline_fraction - phi_eq) * decay;
 
-        // Clamp to valid range
         crystalline_fraction = std::clamp(crystalline_fraction, 0.0, 1.0);
     }
 
     /**
-     * Evolve crystallinity for all faces
+     * @brief Advance every facet's crystalline fraction with evolveCrystallinity().
      *
-     * @param dt Time step [s]
-     * @param temperatures Per-face surface temperatures [K]
-     * @param crystalline_fraction Per-face crystalline fractions [0-1], modified in place
+     * @param dt                    Time step [s]
+     * @param temperatures          Surface temperature per facet [K]
+     * @param crystalline_fraction  Crystalline fraction per facet, 0-1, updated in place
      */
     void evolveAllFaces(double dt, const std::vector<double>& temperatures,
                         std::vector<double>& crystalline_fraction) const {
@@ -341,20 +333,18 @@ public:
     }
 
     /**
-     * Evolve crystallinity for all faces using a pre-computed crystallization
-     * rate per face — the time-averaged Avrami rate <k_cryst(T(t))>.
+     * @brief Advance every facet's crystalline fraction with a given time-averaged k_cryst.
      *
-     * This is the correct way to apply the analytical D34 ODE solution over
-     * an epoch when temperature varies on a much faster timescale than the
-     * epoch (the multi-timescale operator-splitting case). Calling
-     * evolveAllFaces with the diurnal-mean temperature instead is biased by
-     * Jensen's inequality because k_cryst is exponential in T:
-     * &lt;k_cryst(T)&gt; can exceed k_cryst(&lt;T&gt;) by orders of magnitude near
-     * Europa's crystallization knife-edge (~125 K).
+     * Used over a multi-timescale epoch, where temperature varies much faster than the
+     * epoch. The rate passed in is the time average <k_cryst(T(t))>. The rate at the mean
+     * temperature, k_cryst(<T>), would be biased low (Jensen's inequality, k_cryst being
+     * exponential in 1/T), by orders of magnitude near 125 K, where k_cryst passes the
+     * default amorphization rate. The update is the same exact solution as
+     * evolveCrystallinity().
      *
-     * @param dt Time step [s] (typically one full epoch)
-     * @param k_cryst_per_face Per-face time-averaged crystallization rate [s^-1]
-     * @param crystalline_fraction Per-face crystalline fractions [0-1], modified in place
+     * @param dt                    Time step [s], typically one epoch
+     * @param k_cryst_per_face      Time-averaged crystallization rate per facet [s^-1]
+     * @param crystalline_fraction  Crystalline fraction per facet, 0-1, updated in place
      */
     void evolveAllFacesWithRate(double dt,
                                 const std::vector<double>& k_cryst_per_face,
@@ -374,21 +364,21 @@ public:
     }
 
     /**
-     * Apply depositional amorphization
-     * Freshly deposited ice at Europa temperatures is amorphous.
-     * The crystalline fraction is diluted by mass-weighted mixing.
+     * @brief Dilute the crystalline fraction with newly deposited amorphous ice.
      *
-     * @param deposited_mass Mass of newly deposited ice [kg/m^2]
-     * @param existing_ice_mass Existing ice mass before deposition [kg/m^2]
-     * @param crystalline_fraction Current crystalline fraction, modified in place
+     * Vapor deposited at Europa surface temperatures is taken to be amorphous, so
+     * phi <- phi m / (m + dm). Unchanged if either mass is <= 0.
+     *
+     * @param deposited_mass        Newly deposited ice dm [kg m^-2]
+     * @param existing_ice_mass     Ice m before deposition [kg m^-2]
+     * @param crystalline_fraction  Crystalline fraction, updated in place
      */
     static void applyDepositionalAmorphization(double deposited_mass,
                                                double existing_ice_mass,
                                                double& crystalline_fraction) {
         if (deposited_mass <= 0.0 || existing_ice_mass <= 0.0) return;
 
-        // Deposited ice is fully amorphous (crystalline_fraction = 0)
-        // New fraction is mass-weighted average
+        // Mass-weighted mean with the deposit at phi = 0
         double total_mass = existing_ice_mass + deposited_mass;
         crystalline_fraction = crystalline_fraction * existing_ice_mass / total_mass;
     }
@@ -403,10 +393,11 @@ public:
     double getRadiationDoseRate(size_t face_idx) const { return radiation_dose_rate_[face_idx]; }
 
     /**
-     * Compute crystallization timescale [years] for a face
-     * @param temperature_K Surface temperature [K]
-     * @param face_idx Face index
-     * @return Crystallization timescale in years (1/k_cryst), or -1 if rate is zero
+     * @brief Crystallization timescale 1/k_cryst of a facet [yr].
+     *
+     * @param temperature_K  Surface temperature [K]
+     * @param face_idx       Facet index
+     * @return 1/k_cryst [yr], or -1 if k_cryst < 1e-30 s^-1.
      */
     double crystallizationTimescale_yr(double temperature_K, size_t face_idx) const {
         double k = crystallizationRate(temperature_K, porosity_[face_idx]);
@@ -415,9 +406,10 @@ public:
     }
 
     /**
-     * Compute amorphization timescale [years] for a face
-     * @param face_idx Face index
-     * @return Amorphization timescale in years (1/k_amorph)
+     * @brief Amorphization timescale 1/k_amorph of a facet [yr].
+     *
+     * @param face_idx  Facet index
+     * @return 1/k_amorph [yr], or -1 if k_amorph < 1e-30 s^-1.
      */
     double amorphizationTimescale_yr(size_t face_idx) const {
         double k = amorphizationRate(radiation_dose_rate_[face_idx]);
@@ -427,9 +419,7 @@ public:
 
     // --- Diagnostics ---
 
-    /**
-     * Print model configuration
-     */
+    /// Print the parameters and crystallization timescales at 86-132 K for the polar and equatorial porosity.
     void printConfig() const {
         std::cout << "\n=== Ice Crystallization Model ===" << std::endl;
         std::cout << "  Activation energy: " << config_.activation_energy / 1000.0 << " kJ/mol"
@@ -453,7 +443,7 @@ public:
         std::cout << "  Initial crystalline fraction: " << std::setprecision(2)
                   << (config_.initial_crystalline_fraction * 100) << "%" << std::endl;
 
-        // Example timescales
+        // Timescales at sample temperatures
         std::cout << "\n  Crystallization timescales (low porosity / high porosity):" << std::endl;
         double temps[] = {86.0, 100.0, 110.0, 120.0, 132.0};
         for (double T : temps) {
@@ -489,7 +479,7 @@ public:
                       << format_time(k_low) << " / " << format_time(k_high) << std::endl;
         }
 
-        // Amorphization timescale at trailing equator
+        // Amorphization timescale at the trailing apex on the equator
         double k_amorph = amorphizationRate(config_.base_dose_rate);
         if (k_amorph > 0) {
             double tau_amorph_days = 1.0 / (k_amorph * 86400.0);
@@ -500,9 +490,7 @@ public:
         std::cout << std::fixed;
     }
 
-    /**
-     * Print crystallinity statistics
-     */
+    /// Print the mean and range of the crystalline fraction and the facet counts above 0.9 and below 0.1.
     void printStatistics(const std::vector<double>& crystalline_fraction) const {
         double sum = 0.0, min_val = 1.0, max_val = 0.0;
         size_t n_crystalline = 0, n_amorphous = 0, n_mixed = 0;
