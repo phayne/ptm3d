@@ -4,51 +4,55 @@
 
 /**
  * @file mc_view_factor.h
- * @brief Monte-Carlo ray-gather view factor construction for large meshes.
+ * @brief Monte Carlo ray-gather view-factor builder.
  *
- * For each source face, shoot N cosine-weighted hemispherical rays and count
- * first-hit primIDs. F_{ij} ≈ hits[j] / N. Output is a sparse CSR
- * ViewFactorMatrix that plugs into the existing radiosity solver unchanged.
- *
- * This path exists to scale beyond the H-matrix limit on 4M+ meshes where
- * H-matrix build memory exceeds available RAM and sparse-VF + adaptive
- * neighbors truncates accuracy at the max_neighbors cap.
+ * Each source face casts N cosine-weighted rays over its hemisphere, and the
+ * fraction that first hits face j estimates F_ij. The result is a sparse CSR
+ * ViewFactorMatrix used by the radiosity solver in the same way as the other
+ * builders. The builder runs only when radiation.use_monte_carlo_vf is true
+ * (default false). The standard method is the sparse view-factor matrix,
+ * built in the engine (view_factor.cpp) or read from an offline sparse
+ * assembly through PTM_HMATRIX_VF_REPLACE. This builder is not that method.
  */
 
 #include <memory>
 
 #include "view_factor.h"
 
-// Forward declarations for Embree (pulled in from view_factor.h)
+// Embree handle types (as in view_factor.h)
 typedef struct RTCDeviceTy* RTCDevice;
 typedef struct RTCSceneTy* RTCScene;
 
 namespace radiation {
 
 /**
- * @brief Build view factor matrix via Monte Carlo ray-gather.
+ * @brief Build a view-factor matrix by Monte Carlo ray gathering.
  *
- * @param mesh          Triangulated mesh (faces are the source/target set).
- * @param device        Committed Embree device.
- * @param scene         Committed Embree scene built from @p mesh.
- * @param config        Radiation configuration. Fields consumed:
- *                        - max_neighbors: per-face top-K cap on unique targets
- *                        - visibility_threshold: min F_ij to retain (pre-top-K)
- * @param rays_per_face Number of cosine-weighted rays per source face.
- * @param scene_origin_shift  The constant translation the CALLER applied to
- *                      @p scene's vertices before their float32 conversion.
- *                      Ray origins are translated by it. Default zero, for a
- *                      scene built at mesh coordinates.
+ * F_ij is estimated as hits_j / N from N cosine-weighted rays launched at the
+ * centroid of face i. A single entry has relative standard error
+ * sqrt((1 - F_ij)/(N F_ij)) (binomial counting). Each pair is then made
+ * reciprocal by averaging A_i F_ij and A_j F_ji, and pairs inside the
+ * near-field window (isNearFieldPair) are replaced by the double-area
+ * quadrature of nearfield_quadrature.h. The sky fraction of a row is
+ * 1 - sum_j F_ij. The environment variable PTM_MC_LEGACY=1 skips the
+ * reciprocity and near-field steps and is for comparison only.
  *
- *                      This used to be recomputed here from the mesh bounding
- *                      box on the assumption that the caller had recentered the
- *                      scene the same way. A caller who had not -- any harness,
- *                      any gate -- got ray origins displaced by the whole
- *                      bounding-box offset and a matrix built from rays that
- *                      mostly missed the geometry, with no error anywhere. It
- *                      is a parameter now for the same reason
- *                      ViewFactorCalculator::setSceneOriginShift is.
- * @return Sparse CSR view factor matrix F with row_i · 1 ≤ 1, indexed by face.
+ * @param mesh          Triangulated mesh. Its faces are both sources and targets.
+ * @param device        Embree device (not used).
+ * @param scene         Committed Embree scene of @p mesh.
+ * @param config        Radiation settings. Read: max_neighbors (entries kept per
+ *                      row, largest first), visibility_threshold (smallest F_ij
+ *                      kept), nearfield_window_factor and
+ *                      nearfield_quadrature_order.
+ * @param rays_per_face Rays per source face, N.
+ * @param scene_origin_shift  Translation [m] the caller subtracted from the
+ *                      mesh vertices when building @p scene. Ray origins are
+ *                      shifted by the same amount. Zero for a scene built in
+ *                      mesh coordinates.
+ * @return Sparse CSR matrix F, row i holding F_ij for the faces j that i sees.
+ * @note The top-K cap and the threshold act on each row separately, so a pair
+ *       can be stored in one direction only. A row sum can exceed 1. Such rows
+ *       are counted and reported with a warning.
  */
 ViewFactorMatrix computeMonteCarlo(
     const std::shared_ptr<ptm::Mesh>& mesh,

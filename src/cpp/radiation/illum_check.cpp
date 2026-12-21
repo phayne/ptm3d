@@ -1,16 +1,23 @@
 /**
  * @file illum_check.cpp
- * @brief Independent grazing-Sun shadow-ray check: for a given Sun direction, trace
- *        shadow rays from every Sun-facing face with a CONFIGURABLE origin lift and
- *        report the lit fraction. Sweeping the lift reveals whether the production
- *        illumination's shadowing of the inner crater ring at grazing Sun is REAL
- *        (lit fraction stable vs lift) or a fine-mesh self-shadow ARTIFACT (lit
- *        fraction jumps up as the ray origin clears sub-grid roughness).
+ * @brief Command-line tool: fraction of Sun-facing faces that are lit, with
+ *        shadow rays started at a chosen height above each face.
  *
- * Usage: illum_check <mesh.ply> <sx> <sy> <sz>  [lift_m=2]  [graze_cos=0.07] [occluder.ply]
- *        sx,sy,sz = Sun position (any units; only the direction is used).
- *        occluder.ply = optional extra occlusion geometry (e.g. the 200km ring) added
- *        to the Embree scene so the shadow test matches the production illumination.
+ * A face faces the Sun if cos(incidence) = n . s > graze_cos, with s the unit
+ * vector toward (sx, sy, sz) from the origin. Its shadow ray starts lift_m
+ * along the facet normal from the centroid and runs toward the Sun. Repeating
+ * the run with several lifts separates real shadows, whose lit fraction does
+ * not change with the lift, from self-shadowing by sub-facet roughness of the
+ * mesh, which goes away as the origin rises.
+ *
+ * An optional occluder mesh (for example a coarse ring of distant terrain) is
+ * added to the scene but not tested. The scene is recentered on the bounding
+ * box of both meshes, as in illumination_model.cpp. Facet normals are the
+ * mean of the PLY vertex normals (nx, ny, nz), which the mesh must carry.
+ * If ILLUM_OUT is set, one byte per face (1 lit, 0 otherwise) is written to
+ * that path.
+ *
+ * Usage: illum_check <mesh.ply> <sx> <sy> <sz> [lift_m=2] [graze_cos=0.07] [occluder.ply]
  */
 #include <iostream>
 #include <fstream>
@@ -26,7 +33,10 @@
 using V3 = std::array<double,3>;
 static double dot(const V3&a,const V3&b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
 static V3 nrm(const V3&a){double L=std::sqrt(dot(a,a));return L>0?V3{{a[0]/L,a[1]/L,a[2]/L}}:a;}
+// Size in bytes of a PLY scalar type (4 for any type not listed)
 static int psz(const std::string&t){ if(t=="double"||t=="float64")return 8; if(t=="char"||t=="uchar"||t=="int8"||t=="uint8")return 1; if(t=="short"||t=="ushort")return 2; return 4; }
+// Read vertices, optional vertex normals and faces from a binary
+// little-endian PLY. Only the first three indices of each face are kept.
 static bool readPLY(const std::string&p,std::vector<V3>&V,std::vector<std::array<int,3>>&F,std::vector<V3>&N){
     std::ifstream f(p,std::ios::binary); if(!f)return false; std::string ln; size_t nv=0,nf=0; bool iv=false;
     std::vector<std::pair<std::string,std::string>> vp;
@@ -55,14 +65,13 @@ int main(int argc,char**argv){
     for(size_t i=0;i<nf;++i){const V3&a=V[F[i][0]],&b=V[F[i][1]],&c=V[F[i][2]];
         ctr[i]={{(a[0]+b[0]+c[0])/3,(a[1]+b[1]+c[1])/3,(a[2]+b[2]+c[2])/3}};
         fn[i]=nrm({{N[F[i][0]][0]+N[F[i][1]][0]+N[F[i][2]][0],N[F[i][0]][1]+N[F[i][1]][1]+N[F[i][2]][1],N[F[i][0]][2]+N[F[i][1]][2]+N[F[i][2]][2]}}); }
-    // Optional occluder mesh (e.g. the 200km ring) — adds occlusion geometry so
-    // the shadow test matches the production illumination scene (core + ring).
+    // Optional occluder mesh, added to the scene to block rays only
     std::vector<V3> Vo,No; std::vector<std::array<int,3>> Fo;
     bool have_occ = (argc>7);
     if(have_occ){ if(!readPLY(argv[7],Vo,Fo,No)){std::cerr<<"occluder load fail\n";return 1;} }
 
-    // recenter to COMBINED bbox center (mirror illumination_model.cpp float32 fix
-    // over the full core+occluder scene)
+    // Recenter on the bounding-box center of both meshes, as illumination_model.cpp
+    // does, to limit float32 round-off in the scene coordinates
     V3 bbmin=V[0],bbmax=V[0];
     auto upd=[&](const std::vector<V3>&P){ for(auto&v:P)for(int k=0;k<3;++k){bbmin[k]=std::min(bbmin[k],v[k]);bbmax[k]=std::max(bbmax[k],v[k]);} };
     upd(V); if(have_occ) upd(Vo);

@@ -1,51 +1,33 @@
 /**
  * @file vf_dump_sparse.cpp
- * @brief Dump the PRODUCTION in-engine sparse view-factor matrix to a CSR file.
+ * @brief Command-line tool: build the in-engine sparse view-factor matrix
+ *        (ViewFactorCalculator) for a mesh and write it as a CSR file.
  *
- * WHY THIS EXISTS
- * ---------------
- * PTM3D computes view factors three ways -- the in-engine sparse builder
- * (view_factor.cpp), the in-engine H-matrix builder, and an OFFLINE Monte-Carlo
- * referee pipeline (tools/vf_referee/mc_ref_pp.cpp + assemble_vf.py)
- * -- and until now nothing compared their answers. Each was gated against
- * closed forms in isolation, which is necessary and not sufficient: the view-factor divisor defect was a
- * factor-of-two inflation in the offline assembler that every in-isolation
- * invariant passed, and the 2026-08-23 near-field bias was a -21.7 percent
- * error on touching pairs in the in-engine builder that the offline pipeline
- * would have contradicted immediately, had anyone asked it.
+ * The file has the layout written by tools/vf_referee/assemble_vf.py, so
+ * tools/vf_referee/test_vf_cross_agreement.py can compare the two matrices
+ * entry by entry on the same mesh:
  *
- * Asking it needs both matrices in one format. The offline pipeline already
- * writes CSR; this writes the same CSR from the in-engine sparse builder, so
- * tools/vf_referee/test_vf_cross_agreement.py can difference them entry by
- * entry on one synthetic mesh.
- *
- * THE FILE FORMAT is assemble_vf.py's, exactly, so one reader serves
- * both sides:
  *     int32    N
- *     float64  geomhash = sum(A) + sum(A_i * (i+1)) * 1e-9
+ *     float64  geomhash = sum(A) + 1e-9 sum(A_i (i+1))
  *     int64    indptr[N + 1]
  *     int64    nnz
  *     int32    cols[nnz]
- *     float32  data[nnz]           <- F_ij, the view factor, NOT A_i F_ij
- * Row i holds the partners face i RECEIVES from, matching both the assembler
- * and ViewFactorMatrix.
+ *     float32  data[nnz]           F_ij, not A_i F_ij
  *
- * THE MESH READER is deliberately local and deliberately strict: binary
- * little-endian PLY, float64 vertices, uchar + 3 x int32 faces -- the exact
- * layout the gate writes and mc_ref_pp reads. It does NOT use MeshUtils,
- * because MeshUtils::importTriangulatedMesh auto-orients normals outward from
- * the mesh centroid, and the gate's geometry (a small element under a disk that
- * faces DOWN at it) is not star-shaped. Silently flipping a normal would make
- * the two sides disagree for a reason that has nothing to do with the kernel.
- * Normals come from the winding, cross(v1 - v0, v2 - v0), which is what the
- * assembler and mc_ref_pp both use.
+ * Row i holds F_ij for the faces j that face i sees, as in ViewFactorMatrix.
  *
- * NEIGHBOR TRUNCATION IS OFF BY DEFAULT here, and that is a deliberate
- * difference from a production run: the shipped adaptive selector targets
- * captured_energy_target = 0.95 and so reads ~0.949 of a closed form BY DESIGN
- * (gate arm [D2]). Comparing a 95-percent-captured matrix against a full
- * offline one would measure the selector, not the estimator. Pass
- * --adaptive-neighbors to score the production selector instead.
+ * The mesh must be a binary little-endian PLY with three float64 vertex
+ * properties and triangular faces with int32 indices. Normals follow the
+ * winding, cross(v1 - v0, v2 - v0), as in assemble_vf.py and mc_ref_pp, and
+ * are not reoriented. MeshUtils is not used because it turns normals away from
+ * the mesh centroid, which flips faces on a mesh that is not star-shaped. The
+ * scene is built in mesh coordinates, not recentered.
+ *
+ * Neighbor selection differs from a run. By default every face is a candidate
+ * neighbor (max_neighbors = N, adaptive_neighbors off), so the matrix is not
+ * truncated. A run uses the adaptive selector, which stops at
+ * captured_energy_target (0.95 by default) and so recovers about 95% of a
+ * closed-form row sum. --adaptive-neighbors turns the selector on.
  *
  * Usage:
  *   vf_dump_sparse <mesh.ply> <out.csr> [--quad-order M]
@@ -78,8 +60,10 @@ namespace {
     std::exit(1);
 }
 
-// Strict binary-little-endian PLY reader; see the header comment for why it is
-// local. Anything it does not understand is fatal, never guessed at.
+/// Read a binary little-endian PLY with three float64 vertex properties. Any
+/// other format or vertex layout, a truncated file, or a non-triangle face
+/// stops the program with an error. Faces are read as a uchar count and int32
+/// indices without checking the declared face property types.
 std::shared_ptr<ptm::Mesh> readBinaryPly(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) fail("cannot open " + path);
@@ -140,7 +124,8 @@ std::shared_ptr<ptm::Mesh> readBinaryPly(const std::string& path) {
     return mesh;
 }
 
-// Winding normals and centroids. NOT auto-oriented -- see the header comment.
+/// Set the face centroids and winding normals of m (not reoriented) and return
+/// the face areas [m^2]. A zero-area face stops the program with an error.
 std::vector<double> computeFaceData(ptm::Mesh& m) {
     const size_t nf = m.faces.size();
     m.face_centers.resize(nf);
@@ -166,6 +151,7 @@ std::vector<double> computeFaceData(ptm::Mesh& m) {
     return areas;
 }
 
+/// Embree scene of m in mesh coordinates (float32 vertices).
 RTCScene makeScene(RTCDevice dev, const ptm::Mesh& m) {
     RTCScene scene = rtcNewScene(dev);
     RTCGeometry g = rtcNewGeometry(dev, RTC_GEOMETRY_TYPE_TRIANGLE);
@@ -205,9 +191,8 @@ int main(int argc, char** argv) {
         if (a == "--quad-order") quad_order = std::stoi(need("--quad-order"));
         else if (a == "--visibility-threshold") vis_threshold = std::stod(need("--visibility-threshold"));
         else if (a == "--window-factor") window_factor = std::stod(need("--window-factor"));
-        // --ns-threshold selected the estimator through a DIFFERENT quantity
-        // (Ns = r / (A_i A_j)^(1/4)). Silently accepting the old number under
-        // the new rule would change the physics without saying so.
+        // --ns-threshold set a different quantity, Ns = r / (A_i A_j)^(1/4),
+        // so it is refused rather than mapped onto --window-factor
         else if (a == "--ns-threshold")
             fail("--ns-threshold was removed with adaptive_ns_threshold (2026-08-23). "
                  "The near/far switch is now r < w (sqrt(A_i) + sqrt(A_j)); use "
@@ -232,11 +217,11 @@ int main(int argc, char** argv) {
     const std::vector<double> areas = computeFaceData(*mesh);
     const size_t n = mesh->faces.size();
 
-    radiation::RadiationConfig cfg;                 // production defaults, then:
+    radiation::RadiationConfig cfg;                 // RadiationConfig defaults, then:
     cfg.adaptive_neighbors = adaptive;
     cfg.max_neighbors = (max_neighbors > 0) ? max_neighbors : static_cast<int>(n);
     cfg.search_radius_factor = 1000.0;              // the extent-based radius already
-                                                    // covers the mesh; belt and braces
+                                                    // covers the mesh, this is a margin
     cfg.verbose = false;
     if (quad_order > 0) {
         if (quad_order > radiation::kMaxConfigNearFieldQuadOrder)
@@ -282,9 +267,8 @@ int main(int argc, char** argv) {
     double max_rowsum = 0.0;
     for (size_t i = 0; i < n; ++i) {
         F.getRow(static_cast<int>(i), cols, vals);
-        // Ascending column order, so the file is directly comparable to the
-        // assembler's (which sorts by row then leaves columns as they fall) and
-        // so a bisecting reader can be used on either.
+        // Columns in ascending order within each row, so a reader can search
+        // a row by bisection
         std::vector<size_t> order(cols.size());
         for (size_t k = 0; k < order.size(); ++k) order[k] = k;
         std::sort(order.begin(), order.end(),
@@ -299,9 +283,8 @@ int main(int argc, char** argv) {
         indptr[i + 1] = static_cast<int64_t>(out_cols.size());
     }
 
-    // Same geomhash formula as assemble_vf.py, so a mismatch between the
-    // two sides is visible as a mesh-identity failure rather than as a silent
-    // comparison of two different geometries.
+    // Same geomhash formula as assemble_vf.py, so a comparison of matrices
+    // for two different meshes fails on the hash
     double area_sum = 0.0, weighted = 0.0;
     for (size_t i = 0; i < n; ++i) {
         area_sum += areas[i];

@@ -1,3 +1,8 @@
+/**
+ * @file face_selection.cpp
+ * @brief Geometric and illumination-based face classification utilities
+ *        (see face_selection.h).
+ */
 #include "face_selection.h"
 
 #include <embree4/rtcore.h>
@@ -55,7 +60,7 @@ std::vector<double> computeHorizonAngles(
             normals[i][2] /= len;
         }
 
-        // Ensure outward-pointing
+        // Point the normal away from the origin (body-centered mesh)
         double dot = centers[i][0] * normals[i][0] +
                      centers[i][1] * normals[i][1] +
                      centers[i][2] * normals[i][2];
@@ -66,15 +71,14 @@ std::vector<double> computeHorizonAngles(
         }
     }
 
-    // For each face, trace rays in multiple azimuth directions at varying elevations
+    // For each face and azimuth, find the horizon elevation by bisection
     #pragma omp parallel for schedule(dynamic)
     for (size_t i = 0; i < n; ++i) {
         const auto& center = centers[i];
         const auto& normal = normals[i];
 
-        // Create local coordinate system
-        // u = arbitrary perpendicular to normal
-        // v = normal x u
+        // Tangent frame: u is a coordinate axis projected onto the facet
+        // plane, v = n x u
         std::array<double, 3> u, v;
 
         if (std::abs(normal[0]) < 0.9) {
@@ -116,7 +120,7 @@ std::vector<double> computeHorizonAngles(
                 cos_az * u[2] + sin_az * v[2]
             }};
 
-            // Binary search for horizon angle
+            // Bisection on elevation above the facet plane [deg], to 1 deg
             double low = 0.0;
             double high = 90.0;
 
@@ -133,7 +137,7 @@ std::vector<double> computeHorizonAngles(
                     cos_el * horiz[2] + sin_el * normal[2]
                 }};
 
-                // Offset origin slightly above surface
+                // Start the ray 0.01 mesh units above the centroid
                 double offset = 0.01;
                 std::array<double, 3> origin = {{
                     center[0] + offset * normal[0],
@@ -159,10 +163,10 @@ std::vector<double> computeHorizonAngles(
                 rtcIntersect1(scene, &rayhit);
 
                 if (rayhit.hit.geomID != RTC_INVALID_GEOMETRY_ID) {
-                    // Hit terrain - horizon is higher
+                    // Hit terrain: the horizon is higher
                     low = mid;
                 } else {
-                    // No hit - horizon is lower
+                    // No hit: the horizon is lower
                     high = mid;
                 }
             }
@@ -228,7 +232,7 @@ std::vector<int> findDepressionFaces(
     }
     mean_radius /= n;
 
-    // Find faces below mean radius by threshold
+    // Fractional depth below the mean radius
     for (size_t i = 0; i < n; ++i) {
         double relative_depth = (mean_radius - radii[i]) / mean_radius;
         if (relative_depth > depth_threshold) {

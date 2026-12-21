@@ -1,14 +1,14 @@
 /**
  * @file benchmark_gpu_visibility.cpp
- * @brief Rays-per-second micro-benchmark: CPU Embree 16-wide packets vs GPU OpenCL BVH.
+ * @brief Command-line benchmark: occlusion rays per second on the CPU (Embree,
+ *        16- or 8-wide packets) and on the GPU (OpenCL BVH).
  *
- * Loads a triangulated mesh (PLY), generates N realistic view-factor-style shadow
- * rays (source face -> nearby target face, backface-culled, origin offset along
- * normal, tmax = |dir| - eps), and times both engines on the same ray set.
- *
- * This is a prototype for Tier 3 (GPU-dispatched visibility) of the view-factor
- * optimization effort. It does NOT modify the production VF build path; it only
- * measures whether GPU dispatch of shadow rays is worth pursuing on this system.
+ * The tool loads a triangulated mesh, generates num_rays centroid-to-centroid
+ * rays between nearby faces that face each other, and times both tracers on
+ * the same rays. Each ray starts eps = 1e-4 sqrt(mean face area) along the
+ * source normal and has length r - 2 eps. The tool also reports the fraction
+ * of rays on which the two tracers agree. It is not part of the view-factor
+ * build. Without PTM_GPU_OPENCL only the CPU is timed.
  *
  * Usage: benchmark_gpu_visibility <mesh.ply> [num_rays=1000000] [runs=3]
  */
@@ -38,7 +38,7 @@
 
 namespace {
 
-// --- AVX-512 detection (copy of view_factor.cpp pattern) -----------------
+// True if the CPU supports AVX-512F (CPUID leaf 7, EBX bit 16), as in view_factor.cpp
 bool hasAVX512() {
 #if defined(__x86_64__) || defined(_M_X64)
     unsigned int eax, ebx, ecx, edx;
@@ -57,14 +57,14 @@ bool hasAVX512() {
 #endif
 }
 
-// --- Ray definition ---------------------------------------------------------
+// One occlusion ray
 struct Ray {
     std::array<double, 3> origin;
     std::array<double, 3> dir;    // normalized
-    float tmax;                   // tfar along dir
+    float tmax;                   // length along dir [m]
 };
 
-// --- Embree scene construction (adapted from benchmark_hmatrix.cpp) ----
+// Embree scene of the mesh in mesh coordinates (not recentered)
 RTCScene createEmbreeScene(RTCDevice device, const std::shared_ptr<ptm::Mesh>& mesh) {
     RTCScene scene = rtcNewScene(device);
     RTCGeometry geom = rtcNewGeometry(device, RTC_GEOMETRY_TYPE_TRIANGLE);
@@ -94,7 +94,7 @@ RTCScene createEmbreeScene(RTCDevice device, const std::shared_ptr<ptm::Mesh>& m
     return scene;
 }
 
-// --- Face geometry ---------------------------------------------------------
+// Face centroids, unit normals and areas
 struct FaceGeom {
     std::vector<std::array<double, 3>> centers;
     std::vector<std::array<double, 3>> normals;
@@ -139,7 +139,7 @@ FaceGeom buildFaceGeom(const std::shared_ptr<ptm::Mesh>& mesh) {
         } else {
             g.normals[i] = {{0, 0, 1}};
         }
-        // Orient outward (away from origin, matching PTM convention)
+        // Point the normal away from the origin (body-centered mesh)
         double rd = g.normals[i][0] * g.centers[i][0] +
                     g.normals[i][1] * g.centers[i][1] +
                     g.normals[i][2] * g.centers[i][2];
@@ -152,7 +152,7 @@ FaceGeom buildFaceGeom(const std::shared_ptr<ptm::Mesh>& mesh) {
     return g;
 }
 
-// --- Simple uniform spatial grid for nearest-face queries -------------------
+// Uniform grid of face centroids for neighbor queries
 struct FaceGrid {
     std::array<double, 3> mn{{0, 0, 0}};
     std::array<double, 3> mx{{0, 0, 0}};
@@ -181,7 +181,7 @@ struct FaceGrid {
         }
         for (int k = 0; k < 3; ++k) {
             double extent = std::max(1e-12, mx[k] - mn[k]);
-            // pad slightly to keep boundary faces in-grid
+            // Pad the box by 1e-6 of its extent so boundary faces fall inside
             mx[k] += 1e-6 * extent;
             mn[k] -= 1e-6 * extent;
             extent = mx[k] - mn[k];
@@ -194,7 +194,7 @@ struct FaceGrid {
         }
     }
 
-    // Append all face indices within [cx ± r] to out.
+    // Append the faces in every cell that overlaps the cube p +/- r
     void query(const std::array<double, 3>& p, double r, std::vector<int>& out) const {
         std::array<int, 3> lo{}, hi{};
         for (int k = 0; k < 3; ++k) {
@@ -213,10 +213,13 @@ struct FaceGrid {
     }
 };
 
-// --- Ray generation: realistic VF shadow rays ------------------------------
-// Strategy: sample random source face; use spatial grid to find candidates
-// within search_radius; shuffle; accept first target that passes backface cull.
-// Matches the candidate distribution of view_factor.cpp's findNeighbors path.
+// Generate up to num_rays occlusion rays. For each ray a random source face is
+// drawn, the faces within the search radius are scanned from a random start,
+// and the first one that faces the source (and is faced by it) is the target.
+// The search radius is min(20 sqrt(mean face area), 0.1 x bounding-box
+// diagonal), so the rays sample near pairs. The sparse builder searches
+// max(search_radius_factor sqrt(mean area), full diagonal), so these rays are
+// shorter on average than those of a view-factor build.
 std::vector<Ray> generateVFRays(const FaceGeom& g, size_t num_rays, uint64_t seed) {
     const size_t n = g.centers.size();
     const double EPS_REL = 1e-4;
@@ -236,8 +239,7 @@ std::vector<Ray> generateVFRays(const FaceGeom& g, size_t num_rays, uint64_t see
     }
     double dx = mx[0] - mn[0], dy = mx[1] - mn[1], dz = mx[2] - mn[2];
     double diag = std::sqrt(dx*dx + dy*dy + dz*dz);
-    // Mirror view_factor.cpp's adaptive radius (face-based ~10*sqrt(A),
-    // capped at a fraction of the mesh extent so we don't cross the whole scene).
+    // Search radius 20 sqrt(mean area), at most a tenth of the diagonal
     double search_r = std::min(20.0 * sqrt_area, 0.10 * diag);
     if (search_r <= 0) search_r = 0.05 * diag;
 
@@ -268,7 +270,7 @@ std::vector<Ray> generateVFRays(const FaceGeom& g, size_t num_rays, uint64_t see
         grid.query(c_i, search_r, cands);
         if (cands.empty()) continue;
 
-        // Shuffle lightly: pick a random start index and walk forward.
+        // Scan the candidates from a random start
         std::uniform_int_distribution<size_t> cand_dist(0, cands.size() - 1);
         size_t start = cand_dist(rng);
         bool accepted = false;
@@ -314,7 +316,7 @@ std::vector<Ray> generateVFRays(const FaceGeom& g, size_t num_rays, uint64_t see
     return rays;
 }
 
-// --- CPU 16-wide Embree packet visibility (same pattern as view_factor.cpp) -
+// Occlusion of each ray with Embree 16-wide packets (1 = occluded)
 void cpuVisibility16(RTCScene scene, const std::vector<Ray>& rays,
                      std::vector<uint8_t>& occluded_out) {
     const size_t n = rays.size();
@@ -378,7 +380,7 @@ void cpuVisibility16(RTCScene scene, const std::vector<Ray>& rays,
     }
 }
 
-// --- CPU 8-wide fallback ---------------------------------------------------
+// Occlusion of each ray with Embree 8-wide packets (1 = occluded)
 void cpuVisibility8(RTCScene scene, const std::vector<Ray>& rays,
                     std::vector<uint8_t>& occluded_out) {
     const size_t n = rays.size();
@@ -442,6 +444,7 @@ void cpuVisibility8(RTCScene scene, const std::vector<Ray>& rays,
     }
 }
 
+// Occlusion on the CPU, 16-wide with AVX-512 and 8-wide otherwise
 void cpuVisibility(RTCScene scene, const std::vector<Ray>& rays,
                    std::vector<uint8_t>& occluded_out, bool use_avx512) {
     if (use_avx512) {
@@ -451,6 +454,8 @@ void cpuVisibility(RTCScene scene, const std::vector<Ray>& rays,
     }
 }
 
+// Fraction of rays with the same occlusion result in a and b (0 if the sizes
+// differ or are zero)
 double sampleAgree(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
     if (a.size() != b.size() || a.empty()) return 0.0;
     size_t agree = 0;
@@ -550,7 +555,7 @@ int main(int argc, char** argv) {
         return 4;
     }
 
-    // Pre-build SoA buffers once for GPU (transfer time is measured per-run).
+    // Ray arrays for the GPU, built once. The transfer is timed in every run.
 #ifdef PTM_GPU_OPENCL
     std::vector<float> gpu_org_x(rays.size()), gpu_org_y(rays.size()), gpu_org_z(rays.size());
     std::vector<float> gpu_dir_x(rays.size()), gpu_dir_y(rays.size()), gpu_dir_z(rays.size());
@@ -566,7 +571,7 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    // Warm-up runs (not timed) so we measure steady state.
+    // One untimed run of each tracer before the timed runs
     std::vector<uint8_t> cpu_occ, gpu_occ;
     std::cout << "Warming up..." << std::endl;
     cpuVisibility(scene, rays, cpu_occ, use_avx512);
@@ -626,8 +631,8 @@ int main(int argc, char** argv) {
     double speedup = cpu_ms / gpu_ms;
     std::cout << "\nGPU speedup vs CPU: " << speedup << "x "
               << (speedup >= 1.0 ? "(GPU faster)" : "(GPU slower)") << std::endl;
-    // Also report kernel-only speedup (excluding CPU->GPU transfer), since
-    // transfer overhead is amortisable if we keep rays resident.
+    // Kernel-only speedup, without the CPU-to-GPU transfer, which can be
+    // avoided if the rays stay on the GPU
     if (gpu_kernel_ms_per_run > 0) {
         double kernel_rps = rays.size() / (gpu_kernel_ms_per_run / 1000.0);
         double kernel_speedup = cpu_ms / gpu_kernel_ms_per_run;

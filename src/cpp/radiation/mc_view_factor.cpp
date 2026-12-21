@@ -1,3 +1,7 @@
+/**
+ * @file mc_view_factor.cpp
+ * @brief Monte Carlo ray-gather view-factor builder (see mc_view_factor.h).
+ */
 #include "mc_view_factor.h"
 #include "nearfield_quadrature.h"
 #include "../thermal/thermal_model.h"  // ProgressBar
@@ -28,8 +32,8 @@ namespace radiation {
 
 namespace {
 
-// Build an orthonormal tangent frame (u, v, n) at a face.
-// Matches the IlluminationModel::createCoordinateSystem convention.
+/// Orthonormal frame (u, v, n) at a face with unit normal n, with u = up x n
+/// normalized and v = n x u. up is +z, or +y when |n_z| > 0.9.
 inline void buildFrame(const std::array<double, 3>& n,
                        std::array<double, 3>& u,
                        std::array<double, 3>& v) {
@@ -53,8 +57,10 @@ inline void buildFrame(const std::array<double, 3>& n,
     v[2] = n[0] * u[1] - n[1] * u[0];
 }
 
-// Cosine-weighted hemisphere sample in local (u, v, n) frame.
-// Malley's method: sample uniform disk, lift to sphere.
+/// Cosine-weighted direction (x, y, z) in the local (u, v, n) frame from two
+/// uniform deviates in [0, 1). Malley's method: a uniform point on the unit
+/// disk, r = sqrt(xi1), phi = 2 pi xi2, projected up to the hemisphere,
+/// z = sqrt(1 - xi1). The density is cos(theta)/pi per steradian.
 inline void cosineHemisphere(double xi1, double xi2,
                              double& x, double& y, double& z) {
     double r = std::sqrt(xi1);
@@ -82,19 +88,18 @@ ViewFactorMatrix computeMonteCarlo(
     std::cout << "  Rays per face: " << rays_per_face << std::endl;
     std::cout << "  Top-K compaction cap: " << max_neighbors << " neighbors/face" << std::endl;
 
-    // ----- Precompute per-face geometry -----
+    // Per-face centroids, normals, areas and tangent frames
     std::vector<std::array<double, 3>> centers(n_faces);
     std::vector<std::array<double, 3>> normals(n_faces);
     std::vector<std::array<double, 3>> us(n_faces), vs(n_faces);
     std::vector<double> areas(n_faces);
 
-    // Prefer the mesh's own face data when it carries it, exactly as
-    // ViewFactorCalculator::precomputeFaceData does. The fallback below orients
-    // normals by "away from the body center at the origin", which is right for
-    // a body-centered mesh and WRONG for anything else -- on a gate cap built
-    // about the origin it points every normal out of the back of the surface,
-    // and the gather then reports 100 percent sky and an empty matrix with no
-    // error. The two builders must not disagree about which way a face looks.
+    // Face centers and normals come from the mesh when it carries them, as in
+    // ViewFactorCalculator::precomputeFaceData, so that both builders agree on
+    // which way a face looks. The fallback points each normal away from the
+    // origin, which is correct only for a body-centered mesh. On a local patch
+    // near the origin it can turn normals into the surface, and the gather then
+    // sees only sky.
     const bool use_mesh_data = (mesh->face_centers.size() == n_faces &&
                                 mesh->face_normals.size() == n_faces);
     if (!use_mesh_data) {
@@ -131,7 +136,7 @@ ViewFactorMatrix computeMonteCarlo(
             centers[i] = mesh->face_centers[i];
             normals[i] = mesh->face_normals[i];
         } else {
-            // Orient outward (matches view_factor.cpp's own fallback).
+            // Point the normal away from the origin (the same fallback as view_factor.cpp)
             double rd = normals[i][0] * centers[i][0]
                       + normals[i][1] * centers[i][1]
                       + normals[i][2] * centers[i][2];
@@ -145,22 +150,20 @@ ViewFactorMatrix computeMonteCarlo(
         buildFrame(normals[i], us[i], vs[i]);
     }
 
-    // Ray-origin offset to avoid self-intersection.
+    // Ray origins are lifted 1e-4 sqrt(mean face area) along the normal so the
+    // ray does not hit its own face
     double avg_area = 0.0;
     for (double a : areas) avg_area += a;
     avg_area /= static_cast<double>(n_faces);
     const double eps = 1e-4 * std::sqrt(std::max(avg_area, 1e-20));
 
-    // The caller's mesh -> scene translation. NOT recomputed here: this used to
-    // derive the bounding-box center itself and assume the caller had shifted
-    // the scene identically, which is true for RadiationExchangeManager and
-    // false for every harness. A mismatch does not error, it silently produces
-    // a matrix from rays that started outside the geometry.
+    // Mesh-to-scene translation, as supplied by the caller. If it does not
+    // match the scene, the rays start away from the geometry and no error is
+    // raised.
     const std::array<double, 3>& origin_shift = scene_origin_shift;
 
-    // ----- Per-face histograms: hit_face -> count -----
-    // Written by one thread per source (OMP for is work-partitioned by source),
-    // so no cross-thread contention on individual maps.
+    // Hit count per target face, one map per source. Each source is handled by
+    // one thread, so the maps need no locking.
     std::vector<std::unordered_map<int, int>> histograms(n_faces);
     std::vector<int> sky_counts(n_faces, 0);
 
@@ -172,7 +175,9 @@ ViewFactorMatrix computeMonteCarlo(
 
     #pragma omp parallel
     {
-        // Thread-local PRNG, deterministic across runs given same thread count.
+        // One random stream per thread, seeded by thread number. Sources are
+        // handed to threads dynamically, so which rays a face receives, and
+        // the matrix, can differ between runs even at a fixed thread count.
         std::mt19937_64 rng(0xc0ffeeULL + static_cast<uint64_t>(omp_get_thread_num()));
         std::uniform_real_distribution<double> U(0.0, 1.0);
 
@@ -260,7 +265,8 @@ ViewFactorMatrix computeMonteCarlo(
                         if (hit != src_int) {
                             hist[hit]++;
                         }
-                        // else: self-hit from near-origin numerical noise, drop.
+                        // A hit on the source face is round-off near the
+                        // origin and is dropped
                     } else {
                         ++sky_local;
                     }
@@ -270,7 +276,7 @@ ViewFactorMatrix computeMonteCarlo(
             sky_counts[src] = sky_local;
 
             const size_t done = progress.fetch_add(1, std::memory_order_relaxed) + 1;
-            // Update progress bar every ~0.1% or at completion to avoid lock thrash.
+            // Update the progress bar every 4096 faces and at the end
             if ((done & 0xFFFu) == 0 || done == n_faces) {
                 #pragma omp critical
                 pb.update(static_cast<int>(done));
@@ -283,12 +289,9 @@ ViewFactorMatrix computeMonteCarlo(
     const double wall_tracing = std::chrono::duration<double>(t1 - t0).count();
     std::cout << "  Ray tracing + accumulation: " << wall_tracing << " s" << std::endl;
 
-    // ----- Reciprocity, then the near field --------------------------------
-    //
-    // Two things the ray gather cannot give on its own, both of which every
-    // other builder in the engine gives by construction. PTM_MC_LEGACY=1
-    // restores the raw gather; it warns, and it is the negative control for
-    // gate arm [M], not a production setting.
+    // Reciprocity, then the near field. The raw gather has neither. With
+    // PTM_MC_LEGACY=1 both steps are skipped, with a warning, so the raw gather
+    // can be compared.
     const bool mc_legacy = [] {
         const char* e = std::getenv("PTM_MC_LEGACY");
         const bool want = (e && std::string(e) == "1");
@@ -300,8 +303,8 @@ ViewFactorMatrix computeMonteCarlo(
         return want;
     }();
 
-    // F_ij as the gather measured it, per source. Kept as a dense-per-row map so
-    // the near-field pass can overwrite an entry the gather already has.
+    // F_ij = hits/N from the gather, one map per row, so the near-field pass can
+    // overwrite an entry
     std::vector<std::unordered_map<int, double>> F(n_faces);
     {
         const double inv_n = 1.0 / static_cast<double>(rays_per_face);
@@ -315,17 +318,18 @@ ViewFactorMatrix computeMonteCarlo(
     size_t sym_pairs = 0;
     double sym_worst_rel = 0.0;
     if (!mc_legacy) {
-        // Reciprocity. The gather is a per-source estimator, so A_i F_ij and
-        // A_j F_ji are two independent measurements of the same physical
-        // quantity and disagree at the sampling noise. Combine them:
+        // Reciprocity. A_i F_ij and A_j F_ji are independent estimates of the
+        // same quantity from the two sources' rays. Their mean
         //
         //     F_ij <- (A_i F_ij + A_j F_ji) / (2 A_i)
         //
-        // which restores A_i F_ij == A_j F_ji exactly and is the lower-variance
-        // estimate of both. The divisor is 2 unconditionally: a direction the
-        // gather never sampled is a MEASURED ZERO, not a missing datum. That is
-        // the view-factor divisor ruling, and dividing by "the directions that reported" is
-        // exactly the bug it was.
+        // satisfies A_i F_ij = A_j F_ji. Its variance is below that of either
+        // estimate when the two areas differ by less than a factor of about 3.
+        // For larger area contrasts it is noisier than the estimate from the
+        // smaller face.
+        // The divisor is always 2: a direction with no hits is an estimate of
+        // zero, not a missing value, and dividing by the number of directions
+        // with hits would bias the pair high.
         std::vector<std::unordered_map<int, double>> Fs(n_faces);
         for (size_t i = 0; i < n_faces; ++i) {
             for (const auto& kv : F[i]) {
@@ -348,16 +352,12 @@ ViewFactorMatrix computeMonteCarlo(
         F.swap(Fs);
     }
 
-    // Near field. The gather launches every ray from the face CENTROID, so a
-    // touching pair is estimated by the same point-source sampler as a distant
-    // one and carries M1's one-sided bias -- the bias the in-engine builders
-    // removed on 2026-08-23. Inside the SHARED window the shared quadrature
-    // replaces the gather's value outright.
-    //
-    // The pairs are enumerated from the GEOMETRY, not from the gather's
-    // histogram: a near pair the gather happened to miss is a sampling failure,
-    // and taking the histogram as the pair set would let that failure survive
-    // the fix.
+    // Near field. Every ray starts at the face centroid, so for a close pair
+    // the gather estimates a point-to-area view factor, which differs from the
+    // area-to-area value. Pairs inside the near-field window (isNearFieldPair)
+    // take the value of nearFieldPairIntegral instead. The pairs are found from
+    // the geometry, not from the hit counts, so a near pair that received no
+    // rays is included too.
     size_t near_pairs = 0, near_replaced = 0, near_blocked = 0;
     double near_worst_rel = 0.0;
     if (!mc_legacy) {
@@ -365,8 +365,9 @@ ViewFactorMatrix computeMonteCarlo(
         for (size_t i = 0; i < n_faces; ++i) smax = std::max(smax, std::sqrt(areas[i]));
         const double reach = std::max(config.nearfield_window_factor * 2.0 * smax, 1e-12);
 
-        // Uniform grid over face centers at the window's own reach, so every
-        // near partner of a face is in its own cell or one of the 26 around it.
+        // Uniform grid over face centers with cell size reach = 2 w max(sqrt(A)),
+        // the largest possible window, so every near partner of a face is in
+        // its own cell or one of the 26 around it
         std::array<double, 3> gmin = centers[0], gmax = centers[0];
         for (size_t i = 1; i < n_faces; ++i)
             for (int k = 0; k < 3; ++k) {
@@ -417,9 +418,10 @@ ViewFactorMatrix computeMonteCarlo(
                                          config.nearfield_window_factor)) continue;
                     ++near_pairs;
 
-                    // Same occlusion convention as the other builders: ONE
-                    // canonical centroid-to-centroid ray through the shared
-                    // rule. Ray origins are recentered like the gather's.
+                    // Occlusion as in the other builders: one centroid-to-centroid
+                    // ray from the lower face index (visibilityRay). The
+                    // endpoints are shifted into scene coordinates here. An
+                    // occluded pair is removed in both directions.
                     const std::array<double, 3> pa{{centers[i][0] - origin_shift[0],
                                                     centers[i][1] - origin_shift[1],
                                                     centers[i][2] - origin_shift[2]}};
@@ -456,6 +458,7 @@ ViewFactorMatrix computeMonteCarlo(
                         continue;
                     }
 
+                    // g = A_i F_ij = A_j F_ji, so both directions are set from it
                     const auto& ta = mesh->faces[i];
                     const auto& tb = mesh->faces[j];
                     const double g = nearFieldPairIntegral(
@@ -481,7 +484,8 @@ ViewFactorMatrix computeMonteCarlo(
         }
     }
 
-    // ----- Top-K compaction + triplet assembly -----
+    // Keep the max_neighbors largest entries of each row, drop entries below
+    // visibility_threshold, and assemble the CSR matrix
     const double inv_n_rays = 1.0 / static_cast<double>(rays_per_face);
     const double min_value = std::max(config.visibility_threshold, 0.0);
 
@@ -493,7 +497,7 @@ ViewFactorMatrix computeMonteCarlo(
     double sky_frac_sum = 0.0;
     size_t total_unique = 0;
 
-    // Rough reservation: assume ~max_neighbors per source on average.
+    // Reserve for max_neighbors/2 entries per row
     row_indices.reserve(n_faces * static_cast<size_t>(max_neighbors) / 2);
     col_indices.reserve(row_indices.capacity());
     values.reserve(row_indices.capacity());
@@ -522,8 +526,8 @@ ViewFactorMatrix computeMonteCarlo(
                 });
             entries.resize(static_cast<size_t>(max_neighbors));
         }
-        // Deterministic row order: an unordered_map's iteration order is not a
-        // property of the data, and the CSR built from it would not be either.
+        // Sort by column index. The iteration order of an unordered_map does
+        // not depend on the data alone.
         std::sort(entries.begin(), entries.end(),
                   [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
                       return a.second < b.second;
@@ -538,12 +542,10 @@ ViewFactorMatrix computeMonteCarlo(
             row_sum += e.first;
         }
 
-        // The sky channel is now DERIVED, not accumulated. It has to be: the
-        // near-field replacement and the reciprocity combination both change
-        // row sums, and carrying the gather's own miss count alongside them
-        // would report a closure the matrix does not have. Sum F + F_sky = 1 by
-        // construction, and a row that would need a negative sky is counted and
-        // reported rather than clamped in silence.
+        // Sky fraction F_sky = 1 - sum_j F_ij of the stored row. The miss
+        // count of the gather is not used, because reciprocity and the near
+        // field change the row sums. A row with sum > 1 gets F_sky = 0 in this
+        // summary and is counted in the warning below. Its entries are kept.
         double sky_frac = 1.0 - row_sum;
         if (sky_frac < 0.0) {
             ++sky_clamped;

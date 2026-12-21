@@ -1,13 +1,29 @@
 /**
  * @file vf_hemisphere_mc.cpp
- * @brief Ground-truth view factor by cosine-weighted hemisphere Monte-Carlo ray
- *        casting (Embree), the DEFINITION of a view factor with exact occlusion.
- *        For floor faces, classify each ray's hit as warm (Tmax>thr) / cold terrain
- *        / sky(miss). Cosine weighting => hit-fraction = VF to that set.
+ * @brief Command-line tool: Monte Carlo view factors from crater-floor faces to
+ *        terrain, to warm terrain and to far warm terrain.
  *
- * Decides whether the production H-matrix floor->warm-rim coupling (~0 at 400k) is
- * CORRECT (the floor genuinely can't see warm terrain per-facet) or an M1/visibility
- * under-count. Reports VF around (a) the facet normal and (b) the macroscopic up.
+ * From the centroid of every k-th floor face, k = max(1, n_floor/200), n_rays
+ * cosine-weighted rays are cast and each first hit is classified. With cosine
+ * weighting the fraction of rays that hit a set of faces estimates the
+ * point-to-area view factor from the centroid to that set. Rays start 1 m
+ * along their own direction from the centroid, plus PTM_VF_MC_LIFT [m]
+ * (default 0) along up. A hit on the back of a face counts as terrain. The
+ * tool prints F_terrain, F_warm (T_max > warm_K) and F_warm_far (warm and more
+ * than 6000 m from the center), once with the hemisphere around each facet
+ * normal and once around up, averaged over all rays of all sampled faces.
+ *
+ * The geometry is that of a single crater on a body-centered mesh: up is the
+ * direction of the bounding-box center from the origin, the crater center is
+ * the median of the face centroids in the plane normal to up, floor faces are
+ * the lowest quarter (along up) of the faces within 2500 m of the center, and
+ * "far" means more than 6000 m from it. Distances are in mesh units, taken as
+ * meters. Facet normals are the mean of the PLY vertex normals (nx, ny, nz),
+ * which the mesh must carry. The scene is recentered on the bounding-box
+ * center, as in the engine.
+ *
+ * Inputs: a binary little-endian PLY with int32 face indices, and tmax.bin, N
+ * float32 values of T_max [K] in face order.
  *
  * Usage: vf_hemisphere_mc <mesh.ply> <tmax.bin> [n_rays=4000] [warm_K=250]
  */
@@ -29,10 +45,13 @@ static double dot(const V3&a,const V3&b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
 static V3 cross(const V3&a,const V3&b){return {{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]}};}
 static V3 norm3(const V3&a){double L=std::sqrt(dot(a,a));return L>0?V3{{a[0]/L,a[1]/L,a[2]/L}}:a;}
 
+// Size in bytes of a PLY scalar type (4 for any type not listed)
 static int plySize(const std::string&t){
     if(t=="float"||t=="float32"||t=="int"||t=="int32"||t=="uint"||t=="uint32")return 4;
     if(t=="double"||t=="float64")return 8; if(t=="char"||t=="uchar"||t=="int8"||t=="uint8")return 1;
     if(t=="short"||t=="ushort"||t=="int16"||t=="uint16")return 2; return 4; }
+// Read vertices, optional vertex normals and faces from a binary
+// little-endian PLY. Only the first three indices of each face are kept.
 static bool readPLY(const std::string&path,std::vector<V3>&verts,std::vector<std::array<int,3>>&faces,std::vector<V3>&vn){
     std::ifstream f(path,std::ios::binary); if(!f)return false;
     std::string line; size_t nv=0,nf=0; bool inV=false; std::vector<std::pair<std::string,std::string>> vp;
@@ -68,7 +87,7 @@ int main(int argc,char**argv){
         ctr[i]={{(a[0]+b[0]+c[0])/3,(a[1]+b[1]+c[1])/3,(a[2]+b[2]+c[2])/3}};
         V3 vnn={{VN[Fc[i][0]][0]+VN[Fc[i][1]][0]+VN[Fc[i][2]][0],VN[Fc[i][0]][1]+VN[Fc[i][1]][1]+VN[Fc[i][2]][1],VN[Fc[i][0]][2]+VN[Fc[i][1]][2]+VN[Fc[i][2]][2]}};
         nrm[i]=norm3(vnn); }
-    // recenter (match production) + Embree scene
+    // Embree scene recentered on the bounding-box center
     V3 bbmin=V[0],bbmax=V[0]; for(auto&v:V)for(int k=0;k<3;++k){bbmin[k]=std::min(bbmin[k],v[k]);bbmax[k]=std::max(bbmax[k],v[k]);}
     V3 sh={{0.5*(bbmin[0]+bbmax[0]),0.5*(bbmin[1]+bbmax[1]),0.5*(bbmin[2]+bbmax[2])}};
     RTCDevice dev=rtcNewDevice(nullptr); RTCScene sc=rtcNewScene(dev);
@@ -81,7 +100,8 @@ int main(int argc,char**argv){
 
     std::vector<float> tmax(nf,0.f); { std::ifstream tf(argv[2],std::ios::binary); tf.read((char*)tmax.data(),nf*sizeof(float)); }
 
-    // local frame: up = radial = normalize(sh); floor = within 2500 m of center, lowest 25% u
+    // up = direction of the bounding-box center. Floor faces: within 2500 m of
+    // the crater center and in the lowest quarter along up.
     V3 up=norm3(sh);
     const double LIFT = std::getenv("PTM_VF_MC_LIFT") ? std::atof(std::getenv("PTM_VF_MC_LIFT")) : 0.0;
     std::cout<<"  ray lift along up = "<<LIFT<<" m\n";
@@ -123,8 +143,8 @@ int main(int argc,char**argv){
         Fterr=double(terr)/tot; Fwarm=double(warm)/tot; Ffar=double(far)/tot;
     };
     double a1,a2,a3,b1,b2,b3;
-    sample(up, a1,a2,a3);                 // cosine-weighted around macroscopic UP
-    double Ft,Fw,Ff; long np=0; // facet: per-face axis -> do a combined pass
+    sample(up, a1,a2,a3);                 // hemisphere around up
+    double Ft,Fw,Ff; long np=0; // hemisphere around each facet normal
     { std::mt19937 rng(777); std::uniform_real_distribution<double> U(0,1);
       long terr=0,warm=0,far=0,tot=0; RTCIntersectArguments ia; rtcInitIntersectArguments(&ia);
       for(size_t fi=0;fi<floorf.size();fi+=step){ size_t i=floorf[fi]; const V3&c=ctr[i]; const V3 axis=nrm[i];

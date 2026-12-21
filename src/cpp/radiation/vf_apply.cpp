@@ -1,12 +1,14 @@
 /**
  * @file vf_apply.cpp
- * @brief Compute y = F * v for a saved H-matrix view-factor matrix and an
- *        arbitrary per-face input vector v (float64 .npy). Diagnostic for
- *        WHERE a face's view-factor coupling points (e.g. floor -> warm rim):
- *        feed v_j = 1{warm}  -> y_i = floor i's VF to the warm set, or
- *        v_j = sigma*T_j^4   -> y_i = single-bounce incident IR on face i.
+ * @brief Command-line tool: multiply a saved H-matrix view-factor matrix by a
+ *        per-face vector, y = F v.
  *
- * Usage: vf_apply <hmatrix.hmat> <in_v.npy float64> <out_y.npy>
+ * With v_j = 1 on a set of faces and 0 elsewhere, y_i is the view factor from
+ * face i to that set. With v_j = eps_j sigma T_j^4, y_i is the infrared flux
+ * reaching face i directly from the other faces [W m^-2], without multiple
+ * scattering. Input and output are 1-D float64 .npy files of length N.
+ *
+ * Usage: vf_apply <hmatrix.hmat> <in_v.npy> <out_y.npy>
  */
 #include <iostream>
 #include <fstream>
@@ -19,6 +21,7 @@
 #include "hmatrix_view_factor.h"
 
 namespace {
+/// Write a 1-D float64 array as a version 1.0 .npy file.
 void write_npy(const std::string& path, const std::vector<double>& data, size_t n) {
     std::ofstream f(path, std::ios::binary);
     std::string hdr = "{'descr': '<f8', 'fortran_order': False, 'shape': (" +
@@ -36,7 +39,9 @@ void write_npy(const std::string& path, const std::vector<double>& data, size_t 
             static_cast<std::streamsize>(data.size() * sizeof(double)));
 }
 
-// Minimal .npy float64 1-D reader (assumes <f8, C order, 1-D; handles v1.0 header).
+/// Read expect_n float64 values from a version 1.0 .npy file. The header is
+/// not parsed beyond a check for '<f8', which only warns, and a short read
+/// also only warns.
 std::vector<double> read_npy_f8(const std::string& path, size_t expect_n) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { std::cerr << "cannot open " << path << "\n"; return {}; }

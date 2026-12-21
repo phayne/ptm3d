@@ -1,11 +1,12 @@
 /**
  * @file vf_rowsum_dump.cpp
- * @brief Dump per-face view-factor row sums Sum_j F_ij (= terrain view factor,
- *        1 - F_sky) from a saved production H-matrix (.hmat) by computing F*1.
+ * @brief Command-line tool: write the row sums sum_j F_ij of a saved H-matrix
+ *        view-factor matrix, computed as F times a vector of ones.
  *
- * This is the model's actual per-face floor->terrain coupling, to compare
- * against a geometric DEM horizon-scan ground truth (research repository)
- * and so test whether the PSR-floor radiation is under-counted by VF truncation.
+ * The row sum of face i is its view factor to the terrain in the matrix, and
+ * 1 - sum_j F_ij its sky view factor. Comparing the row sums with a horizon
+ * calculation on the same terrain shows how much coupling the matrix omits.
+ * The output is a 1-D float64 .npy file of length N.
  *
  * Usage: vf_rowsum_dump <hmatrix.hmat> <out_rowsum.npy>
  */
@@ -20,6 +21,7 @@
 #include "hmatrix_view_factor.h"
 
 namespace {
+/// Write a C-order .npy file (version 1.0) of the given shape and dtype string.
 template <typename T>
 void write_npy(const std::string& path, const std::vector<T>& data,
                const std::vector<size_t>& shape, const char* dtype) {
@@ -64,9 +66,9 @@ int main(int argc, char** argv) {
     std::cout << "  N = " << N << " faces" << std::endl;
 
     std::vector<double> ones(N, 1.0), rowsum(N, 0.0);
-    H.matvec(ones, rowsum);          // rowsum[i] = Sum_j F_ij = terrain VF
+    H.matvec(ones, rowsum);          // rowsum[i] = sum_j F_ij, the terrain view factor
 
-    // stats
+    // Range and mean of the row sums
     double mn = 1e30, mx = -1e30, sum = 0.0;
     for (double r : rowsum) { mn = std::min(mn, r); mx = std::max(mx, r); sum += r; }
     std::cout << "  Sum_j F_ij (terrain VF, all faces): min=" << mn
