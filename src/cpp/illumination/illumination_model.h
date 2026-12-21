@@ -1390,8 +1390,7 @@ private:
 
     // Per-frame working storage of the GPU direct-solar path, reused across
     // frames (grow-only). Allocating, serially filling, and freeing these
-    // arrays every frame cost ~8x the GPU kernel on MP038 (profile of
-    // 2026-11-04: 94 s of host work around 10.5 s of kernel). Released by
+    // arrays every frame cost several times the GPU kernel itself. Released by
     // releaseGpuDirectScratch() when the frame loop ends, so it does not stay
     // resident through the thermal phase. Not shared across threads: the
     // direct-solar pass runs one frame at a time.
@@ -1403,7 +1402,7 @@ private:
     struct GpuDirectScratch {
         std::vector<GpuDirectPrep> prep;
         // One byte per face for the serial scans (a Prep is ~128 B, so a
-        // scan of prep[i].state touched every cache line of ~0.2 GB on MP038).
+        // scan of prep[i].state would touch every cache line of the prep array).
         std::vector<uint8_t> state;         // DONE / CENTER / DISK
         std::vector<uint8_t> heavy;         // eclipse_partial (penumbral sample count)
         GPURayBatch center, disk;
