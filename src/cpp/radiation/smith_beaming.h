@@ -1,28 +1,29 @@
+/**
+ * @file smith_beaming.h
+ * @brief Directional thermal emission of a rough surface (thermal beaming).
+ *
+ * The statistical roughness model of Smith (1967). A surface with a Gaussian
+ * distribution of micro-slopes does not emit isotropically. Its Sun-facing
+ * micro-facets are the warmest, so thermal radiation is beamed toward the Sun. At a crater wall under a grazing Sun this
+ * sends more of the wall's emission toward the floor than a Lambertian emitter
+ * would. The factor
+ *
+ *     chi(cos_sun, cos_e, cos_psi, w) = (rough-surface radiance toward d) /
+ *                                       (Lambertian radiance toward d)
+ *
+ * is normalized so that (1/pi) times the integral of chi cos_e over the emission
+ * hemisphere is 1. The facet's total emission eps sigma T^4 is unchanged and
+ * only its angular distribution changes. Here cos_sun = n . s_hat in [0, 1],
+ * cos_e = n . d in [0, 1] and cos_psi = d . s_hat in [-1, 1], with n the mean
+ * surface normal, s_hat the Sun direction and d the emission direction.
+ * chi is above 1 toward the Sun, below 1 away from it, and tends to 1 as w
+ * tends to 0. See docs/radiation-exchange.md, section 8.
+ *
+ * @note radiation_exchange.cpp and the tests test_beam_chi and
+ *       test_camera_beaming share these functions, so the engine and the tests
+ *       evaluate the same model.
+ */
 #pragma once
-
-// Smith (1967) statistical-roughness anisotropic thermal-emission model.
-//
-// A rough surface (Gaussian micro-slope distribution, RMS slope w) does NOT
-// emit isotropically: its hot Sun-facing micro-facets beam thermal IR
-// preferentially toward the Sun. At the lunar pole, where the Sun grazes the
-// horizon and a crater wall is sloped toward the floor, this redistributes IR
-// from the wall toward the floor -- a Sun-direction-dependent enhancement of
-// wall->floor heating that the Lambertian radiosity misses.
-//
-// This header provides the directional emission factor
-//   chi(cos_sun, cos_e, cos_psi; w)
-//     = (rough-surface radiance toward d) / (smooth-Lambertian radiance toward d),
-// energy-normalized so the cos_e-weighted hemispherical mean of chi is exactly 1
-// (pure angular redistribution; the wall still emits eps*sigma*T^4 in total).
-//   cos_sun = n . s_hat   (mean normal . Sun),        in [0,1]
-//   cos_e   = n . d        (mean normal . emission dir), in [0,1]
-//   cos_psi = d . s_hat    (emission dir . Sun),        in [-1,1]
-//
-// chi -> 1 everywhere as w -> 0. Toward the Sun (small psi) chi > 1; away, < 1.
-//
-// The math here is the single source of truth shared by the production radiosity
-// manager (radiation_exchange.cpp) and the standalone validator
-// (test_beam_chi.cpp).
 
 #include <vector>
 #include <cmath>
@@ -31,16 +32,31 @@
 namespace radiation {
 namespace smith {
 
-// Smith Lambda for a Gaussian (Beckmann) slope distribution, RMS slope w.
-// a = cot(theta) / (sqrt(2) w). Lambda = 0.5 [ exp(-a^2)/(a sqrt(pi)) - erfc(a) ].
+/**
+ * @brief Smith (1967) Lambda function for a Gaussian slope distribution.
+ *
+ * Lambda(a) = (1/2) [exp(-a^2)/(a sqrt(pi)) - erfc(a)], with
+ * a = cot(theta)/(sqrt(2) w) for a direction at polar angle theta and slope
+ * standard deviation w. Lambda is taken as 0 for a > 8, where it is below
+ * 1e-28, and a is held at 1e-6 or above near grazing.
+ *
+ * @param a  cot(theta)/(sqrt(2) w), >= 0
+ * @return Lambda(a), dimensionless.
+ */
 inline double lambda(double a) {
     if (a > 8.0) return 0.0;          // near-normal incidence: no masking
     if (a < 1e-6) a = 1e-6;           // grazing guard
     return 0.5 * (std::exp(-a * a) / (a * std::sqrt(M_PI)) - std::erfc(a));
 }
 
-// Monostatic Smith masking/shadowing G1(theta) = 1/(1+Lambda) for a direction at
-// polar angle theta from the mean normal (cos_t in (0,1]).
+/**
+ * @brief Smith (1967) masking function G_1 = 1/(1 + Lambda) for one direction.
+ *
+ * @param cos_t  Cosine of the angle between the direction and the mean normal,
+ *               0 or below gives 0, 1 or above gives 1
+ * @param w      Slope standard deviation, > 0
+ * @return Fraction of the rough surface visible from the direction, 0-1.
+ */
 inline double G1(double cos_t, double w) {
     if (cos_t <= 0.0) return 0.0;
     if (cos_t >= 1.0) return 1.0;
@@ -50,10 +66,23 @@ inline double G1(double cos_t, double w) {
     return 1.0 / (1.0 + lambda(a));
 }
 
-// I(d) = integral over the Gaussian micro-slope distribution of
-//   max(0, m.s_hat) * max(0, m.d),  m = (-p,-q,1)/|.|,  p = w*u, q = w*v.
-// Hot Sun-facing facets (m.s_hat) projected toward d (m.d). The per-dim weights
-// gw carry the unit-Gaussian normalization in u = p/w.
+/**
+ * @brief Slope-distribution integral of insolation times projection toward d.
+ *
+ * I(d) is the mean over the Gaussian slope distribution of
+ * max(0, m . s_hat) max(0, m . d), with micro-facet normal
+ * m = (-p, -q, 1)/sqrt(1 + p^2 + q^2) and slopes p = w u, q = w v. The first
+ * factor weights each micro-facet by its insolation, the second projects it
+ * toward d. The tensor-product quadrature runs over the unit Gaussian
+ * variables u and v.
+ *
+ * @param s      Sun direction in the frame of the mean normal (z up), unit vector
+ * @param d      Emission direction in the same frame, unit vector
+ * @param w      Slope standard deviation
+ * @param nodes  Quadrature nodes in u (and v)
+ * @param gw     Quadrature weights, normalized to sum 1
+ * @return I(d), dimensionless.
+ */
 inline double integral(const double s[3], const double d[3], double w,
                        const std::vector<double>& nodes,
                        const std::vector<double>& gw) {
@@ -75,36 +104,36 @@ inline double integral(const double s[3], const double d[3], double w,
     return acc;
 }
 
-// Flat, energy-normalized chi table on a regular grid:
-//   index(is,ie,iphi) = (is*ne + ie)*nphi + iphi
-// cos_sun cell centers (is+0.5)/ns in (0,1); cos_e cell centers (ie+0.5)/ne in
-// (0,1); AZIMUTH cosine cos_phi cell centers -1 + 2(iphi+0.5)/nphi in (-1,1).
-//
-// ⛔ THE THIRD AXIS IS cos_phi, NOT cos_psi (changed 2026-08-24). chi is a
-// function of (theta_sun, theta_e, phi), and cos_psi = d.s_hat is a DERIVED
-// quantity: cos_psi = cos_sun cos_e + sin_sun sin_e cos_phi. On a regular
-// (cos_sun, cos_e, cos_psi) grid most cells are geometrically UNREACHABLE
-// (|cos_phi| > 1) and were filled with chi = 1, so every trilinear stencil
-// straddling that curved boundary was dragged toward 1 -- and at the lunar pole
-// the wall->floor flux sits right ON the boundary (near-zero phase, cos_phi ~ +1),
-// which is where chi is largest and varies fastest.
-//
-// MEASURED on the real flux-weighted wall->floor pair distribution (the physics review's
-// calc10_pairs.npy, 5.3M pairs, w = 32.5 deg): exact flux-weighted mean chi
-// 1.657; the old cos_psi-indexed 24x24x33 table read 1.595 (-3.8%, p95 pointwise
-// error 24%), and refining that grid to 64x128x129 only reached 1.617 -- the bias
-// is the parametrization, not the resolution. Re-indexed on cos_phi at the SAME
-// 24x24x33 the error drops to -0.33% (p95 1.6%), and at 48x48x65 to -0.12%
-// (p95 1.2%). Reproduce with scripts/chi_table_resolution.py (its --pairs input is
-// a measurement, not a repo artifact; the script says so and refuses to invent one).
-//
-// The evalChi() signature is unchanged: it still takes cos_psi and does the
-// conversion, so no caller has to know this.
+/**
+ * @brief Tabulate chi on a regular (cos_sun, cos_e, cos_phi) grid.
+ *
+ * chi = pi G_1(cos_e) I(d) / (cos_e Z), with Z the integral of G_1 I over the
+ * emission hemisphere for the same Sun direction, so that each cos_sun slab is
+ * normalized separately. Cell centers are (is + 0.5)/ns for cos_sun,
+ * (ie + 0.5)/ne for cos_e and -1 + 2 (iphi + 0.5)/nphi for cos_phi, and the
+ * flat index is (is ne + ie) nphi + iphi. Values are limited to [0, 4], and a
+ * non-finite value is stored as 1.
+ *
+ * The third axis is the cosine of the emission azimuth phi, counted from the
+ * Sun's azimuth, not cos_psi = cos_sun cos_e + sin_sun sin_e cos_phi. On a
+ * regular cos_psi grid many cells are geometrically unreachable, and the
+ * interpolation is biased low next to cos_phi = 1, where chi is largest and the
+ * wall-to-floor exchange under a grazing Sun is concentrated.
+ * scripts/chi_table_resolution.py compares table resolutions.
+ *
+ * @param w_rad  RMS slope [rad], used as the standard deviation w of each
+ *               slope component, > 0
+ * @param ns     Number of cos_sun cells
+ * @param ne     Number of cos_e cells
+ * @param nphi   Number of cos_phi cells
+ * @return Table of ns ne nphi values, for evalChi() or evalChiAxis().
+ */
 inline std::vector<float> buildChiTable(double w_rad, int ns, int ne, int nphi) {
     std::vector<float> table(static_cast<size_t>(ns) * ne * nphi, 1.0f);
     const double w = w_rad;
 
-    // Gaussian-slope quadrature (unit Gaussian in u = p/w), normalized to sum 1.
+    // Slope quadrature: 33 equally spaced nodes in u = p/w on [-4, 4], with
+    // unit Gaussian weights normalized to sum 1
     const int Nq = 33;
     std::vector<double> nodes(Nq), gw(Nq);
     const double umin = -4.0, umax = 4.0, du = (umax - umin) / (Nq - 1);
@@ -117,7 +146,7 @@ inline std::vector<float> buildChiTable(double w_rad, int ns, int ne, int nphi) 
     }
     for (int k = 0; k < Nq; ++k) gw[k] /= wsum;
 
-    // Hemisphere quadrature for the energy-normalization integral Z(theta_sun).
+    // Midpoint rule in polar and azimuth angle for the normalization integral Z
     const int Nt = 24, Np = 48;
     const double dtheta = (M_PI / 2.0) / Nt;
     const double dphi = (2.0 * M_PI) / Np;
@@ -128,7 +157,7 @@ inline std::vector<float> buildChiTable(double w_rad, int ns, int ne, int nphi) 
         double sin_sun = std::sqrt(std::max(0.0, 1.0 - cos_sun * cos_sun));
         double s[3] = { sin_sun, 0.0, cos_sun };
 
-        // Z = integral over the emission hemisphere of G1(theta') I(d') dOmega'.
+        // Z = integral over the emission hemisphere of G_1(theta') I(d') dOmega'.
         double Z = 0.0;
         for (int it = 0; it < Nt; ++it) {
             double te = (it + 0.5) * dtheta;
@@ -148,7 +177,7 @@ inline std::vector<float> buildChiTable(double w_rad, int ns, int ne, int nphi) 
             double sin_e = std::sqrt(std::max(0.0, 1.0 - cos_e * cos_e));
             double g1 = G1(cos_e, w);
             for (int iphi = 0; iphi < nphi; ++iphi) {
-                // Every cell is reachable now: cos_phi spans its own full range.
+                // Every cell is reachable, since cos_phi covers [-1, 1]
                 double cphi = -1.0 + 2.0 * (iphi + 0.5) / nphi;
                 double sphi = std::sqrt(std::max(0.0, 1.0 - cphi * cphi));
                 double d[3] = { sin_e * cphi, sin_e * sphi, cos_e };
@@ -164,28 +193,28 @@ inline std::vector<float> buildChiTable(double w_rad, int ns, int ne, int nphi) 
     return table;
 }
 
-// The cos_sun axis of the chi lookup, pre-resolved.
-//
-// WHY THIS EXISTS (perf/beaming-overhead, 2026-08-25): cos_sun = n_j . s_hat
-// depends only on the EMITTER and on the timestep's Sun direction -- never on
-// which receiver the pair points at. In the production beam pass every emitter
-// appears in hundreds to thousands of pairs, so evalChi() was recomputing one
-// sqrt, one multiply-add and the whole cos_sun index/weight triple once per PAIR
-// instead of once per FACE. MEASURED on the r50 beam pass (193.6 M pairs, 48
-// threads): the chi lookup was 0.775 ns of the kernel's 1.195 ns/pair (65% of
-// it), and hoisting this axis out of the pair loop took the whole kernel to
-// 1.001 ns/pair.
-//
-// The fields are exactly the quantities evalChi() used to compute inline, with
-// the same expressions in the same order, so the hoisted path is bit-identical
-// to the per-pair one -- verified, not assumed (see the beaming gates).
+/**
+ * @brief The cos_sun axis of a chi lookup, resolved once per emitter.
+ *
+ * cos_sun depends only on the emitter and the Sun direction, not on the
+ * receiver, so the caller resolves it once per emitter and time step and reuses
+ * it for every pair of that emitter. evalChi() builds the same record with
+ * resolveSunAxis(), so both lookups give the same result.
+ */
 struct SunAxis {
     double sin_sun;   // sqrt(max(0, 1 - cos_sun^2))
     double ds;        // trilinear weight on the cos_sun axis
     int    is0, is1;  // bracketing chi-table slabs
-    bool   active;    // cos_sun > 0; false => chi is identically 1
+    bool   active;    // cos_sun > 0. If false, chi is 1
 };
 
+/**
+ * @brief Interpolation slabs and weight on the cos_sun axis.
+ *
+ * @param cos_sun  Cosine of the solar incidence angle on the mean normal
+ * @param ns       Number of cos_sun cells in the table
+ * @return The resolved axis. active is false for cos_sun <= 0.
+ */
 inline SunAxis resolveSunAxis(double cos_sun, int ns) {
     SunAxis ax{};
     ax.active = (cos_sun > 0.0);
@@ -199,15 +228,27 @@ inline SunAxis resolveSunAxis(double cos_sun, int ns) {
     return ax;
 }
 
-// Trilinear lookup with the cos_sun axis already resolved by the caller. This is
-// THE implementation; evalChi() below is a thin wrapper that resolves the axis
-// first, so the hoisted production path and the reference path cannot drift
-// apart. The caller still supplies cos_psi = d.s_hat, and the azimuth cosine the
-// table is indexed on is derived here. Returns 1.0 outside the active domain
-// (cos_sun <= 0, cos_e <= 0) and for a geometrically UNREACHABLE (cos_sun,
-// cos_e, cos_psi) triple (|cos_phi| > 1), which is what the exact expression
-// does too. The degenerate slabs sin_sun -> 0 / sin_e -> 0 are azimuth-
-// independent, so any cos_phi reads the same value; 0 is used.
+/**
+ * @brief Trilinear lookup of chi with the cos_sun axis already resolved.
+ *
+ * The azimuth cosine is recovered from
+ * cos_phi = (cos_psi - cos_sun cos_e)/(sin_sun sin_e). When sin_sun sin_e is
+ * 1e-9 or less, chi does not depend on azimuth and cos_phi = 0 is used.
+ * A cos_phi within 1e-6 outside [-1, 1] is clamped to the boundary. Rounding
+ * puts the principal plane, which carries most of the wall-to-floor exchange
+ * under a grazing Sun, a few ulp outside the range, so rejecting there would
+ * turn beaming off where it matters most.
+ *
+ * @param table    Table from buildChiTable()
+ * @param ns, ne, nphi  Table dimensions
+ * @param ax       cos_sun axis from resolveSunAxis()
+ * @param cos_sun  n . s_hat
+ * @param cos_e    n . d
+ * @param cos_psi  d . s_hat
+ * @return chi. 1 if the table is empty, cos_sun <= 0, cos_e <= 0, or
+ *         |cos_phi| > 1 + 1e-6 (an unreachable triple).
+ * @note evalChi() calls this function, so the two lookups cannot differ.
+ */
 inline float evalChiAxis(const std::vector<float>& table, int ns, int ne, int nphi,
                          const SunAxis& ax, double cos_sun, double cos_e,
                          double cos_psi) {
@@ -218,16 +259,9 @@ inline float evalChiAxis(const std::vector<float>& table, int ns, int ne, int np
     double cphi = 0.0;
     if (denom > 1e-9) {
         cphi = (cos_psi - cos_sun * cos_e) / denom;
-        // ⛔ CLAMP AT THE BOUNDARY, DO NOT REJECT THERE. |cos_phi| = 1 is the
-        // principal plane -- the azimuth that carries essentially all of the
-        // grazing-Sun wall->floor flux -- and a caller that forms cos_psi from
-        // its own sin_sun/sin_e lands there at 1 +/- a few ulp. Rejecting on a
-        // bare `> 1.0` sends exactly that geometry to chi = 1, i.e. beaming
-        // silently OFF where it matters most; it cost one build to find, under
-        // -O3 without -ffast-math (with -ffast-math the reassociation happened to
-        // land on the other side, so the failure was not even reproducible
-        // across optimization settings). Reject only genuinely unreachable
-        // triples, which no geometric caller can produce.
+        // Clamp at the boundary and reject only unreachable triples. A test of
+        // cphi > 1 alone would return chi = 1 for the principal plane, which
+        // rounding places at 1 plus a few ulp depending on compiler options.
         constexpr double kReach = 1e-6;
         if (cphi < -1.0 - kReach || cphi > 1.0 + kReach) return 1.0f;
         cphi = std::min(1.0, std::max(-1.0, cphi));
@@ -254,8 +288,12 @@ inline float evalChiAxis(const std::vector<float>& table, int ns, int ne, int np
     return static_cast<float>(c0 * (1 - ax.ds) + c1 * ax.ds);
 }
 
-// Trilinear lookup into a table from buildChiTable(). Unchanged signature and
-// unchanged result: it resolves the cos_sun axis and defers to evalChiAxis().
+/**
+ * @brief Trilinear lookup of chi in a table from buildChiTable().
+ *
+ * Resolves the cos_sun axis and calls evalChiAxis(). Arguments and result as
+ * for evalChiAxis().
+ */
 inline float evalChi(const std::vector<float>& table, int ns, int ne, int nphi,
                      double cos_sun, double cos_e, double cos_psi) {
     if (table.empty()) return 1.0f;

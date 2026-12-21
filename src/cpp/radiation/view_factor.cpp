@@ -1,5 +1,9 @@
+/**
+ * @file view_factor.cpp
+ * @brief Sparse view-factor matrix: CSR storage, .vf file format, and the builder.
+ */
 #include "view_factor.h"
-#include "../thermal/thermal_model.h"  // For ProgressBar
+#include "../thermal/thermal_model.h"  // ProgressBar
 
 #include <embree4/rtcore.h>
 #include <embree4/rtcore_ray.h>
@@ -26,9 +30,11 @@
 namespace radiation {
 
 // ============================================================================
-// Memory Query Functions (for adaptive neighbor selection)
+// Host memory queries (memory budget of the adaptive partner selection)
 // ============================================================================
 
+/// Available host memory [bytes]: free plus inactive pages on macOS, free
+/// memory from sysinfo on Linux (page cache excluded), 0 otherwise.
 static size_t getAvailableMemory() {
 #ifdef __APPLE__
     mach_port_t host = mach_host_self();
@@ -38,7 +44,7 @@ static size_t getAvailableMemory() {
                           reinterpret_cast<host_info64_t>(&vm_stats), &count) == KERN_SUCCESS) {
         vm_size_t page_size;
         host_page_size(host, &page_size);
-        // Available = free + inactive (can be reclaimed)
+        // Inactive pages can be reclaimed
         return (vm_stats.free_count + vm_stats.inactive_count) * page_size;
     }
     return 0;
@@ -53,6 +59,7 @@ static size_t getAvailableMemory() {
 #endif
 }
 
+/// Total host memory [bytes], 0 if it cannot be read.
 static size_t getTotalMemory() {
 #ifdef __APPLE__
     int64_t memsize;
@@ -74,10 +81,9 @@ static size_t getTotalMemory() {
 
 size_t hostAvailableMemoryBytes() {
 #if defined(__linux__)
-    // sysinfo freeram excludes the page cache, which on a Linux host is most of
-    // the reclaimable memory; MemAvailable is the kernel's own estimate of what
-    // a new allocation can get without swapping. The VF builder above keeps its
-    // freeram reading unchanged (its neighbor selection must not move).
+    // MemAvailable is the kernel's estimate of what a new allocation can get
+    // without swapping, including reclaimable page cache. The view-factor
+    // builder keeps the sysinfo reading, so its partner selection is unchanged.
     if (FILE* f = std::fopen("/proc/meminfo", "r")) {
         char line[256];
         unsigned long long kb = 0;
@@ -93,10 +99,10 @@ size_t hostAvailableMemoryBytes() {
 size_t hostTotalMemoryBytes() { return getTotalMemory(); }
 
 // ============================================================================
-// SIMD Batch Visibility Testing (AVX-512 / AVX2)
+// Occlusion rays traced in packets of 16 or 8
 // ============================================================================
 
-// Check for AVX-512 support at runtime
+/// True on an x86-64 CPU with AVX-512F (CPUID leaf 7). False on any other CPU.
 static bool hasAVX512() {
 #if defined(__x86_64__) || defined(_M_X64)
     // Check CPUID for AVX-512F support
@@ -118,28 +124,23 @@ static bool hasAVX512() {
 #endif
 }
 
-// Ray candidate for batch visibility testing.
+// One occlusion ray of a batch, in scene coordinates.
 //
-// File-local (anonymous namespace) on purpose. hmatrix_view_factor.cpp defines
-// a DIFFERENT radiation::RayCandidate (72 bytes against these 56). With both at
-// namespace scope the two were one type to the linker -- an ODR violation -- so
-// the out-of-line std::vector<RayCandidate> members the compiler emits in each
-// file were merged into one copy, built for one layout and run on the other.
-// In the arm64 Release build the reallocating push_back path is out of line,
-// the sparse builder's 56-byte copy won, and the H-matrix build crashed
-// ("Unhandled exception: vector") once an ACA row outgrew its 500-entry
-// reservation -- on rough meshes only. Which members are out of line depends
-// on the compiler and target, so the types must not share a name at all.
+// The type is in an anonymous namespace because hmatrix_view_factor.cpp
+// defines a different radiation::RayCandidate. Two definitions of one name at
+// namespace scope break the one-definition rule. The linker may then keep one
+// copy of the std::vector members for both layouts, and the build crashes.
 namespace {
 struct RayCandidate {
     std::array<double, 3> origin;
     std::array<double, 3> dir;
     float tfar;
-    int neighbor_idx;  // Track which neighbor this ray corresponds to
+    int neighbor_idx;  // index of the pair in the caller's list
 };
 }  // namespace
 
-// AVX-512 16-wide ray packet visibility test
+/// Visibility of candidates [start_idx, end_idx) with 16-wide Embree packets.
+/// visible[k] is true if ray k hits nothing before tfar.
 static void batchedVisibilityTest16(
     RTCScene scene,
     const std::vector<RayCandidate>& candidates,
@@ -149,7 +150,6 @@ static void batchedVisibilityTest16(
 
     constexpr int BATCH_SIZE = 16;
 
-    // 64-byte aligned arrays for AVX-512
     alignas(64) float org_x[BATCH_SIZE];
     alignas(64) float org_y[BATCH_SIZE];
     alignas(64) float org_z[BATCH_SIZE];
@@ -176,12 +176,12 @@ static void batchedVisibilityTest16(
             dir_z[batch_count] = static_cast<float>(c.dir[2]);
             tnear[batch_count] = 0.0f;
             tfar_arr[batch_count] = c.tfar;
-            valid[batch_count] = -1;  // -1 means valid ray
+            valid[batch_count] = -1;  // -1 marks an active lane
             batch_count++;
             i++;
         }
 
-        // Mark remaining slots as invalid
+        // Unused lanes of a partial packet are inactive
         for (int j = batch_count; j < BATCH_SIZE; ++j) {
             valid[j] = 0;
             org_x[j] = org_y[j] = org_z[j] = 0.0f;
@@ -220,7 +220,7 @@ static void batchedVisibilityTest16(
     }
 }
 
-// AVX2 8-wide ray packet visibility test
+/// As batchedVisibilityTest16(), with 8-wide packets.
 static void batchedVisibilityTest8(
     RTCScene scene,
     const std::vector<RayCandidate>& candidates,
@@ -230,7 +230,6 @@ static void batchedVisibilityTest8(
 
     constexpr int BATCH_SIZE = 8;
 
-    // 32-byte aligned arrays for AVX2
     alignas(32) float org_x[BATCH_SIZE];
     alignas(32) float org_y[BATCH_SIZE];
     alignas(32) float org_z[BATCH_SIZE];
@@ -257,12 +256,12 @@ static void batchedVisibilityTest8(
             dir_z[batch_count] = static_cast<float>(c.dir[2]);
             tnear[batch_count] = 0.0f;
             tfar_arr[batch_count] = c.tfar;
-            valid[batch_count] = -1;  // -1 means valid ray
+            valid[batch_count] = -1;  // -1 marks an active lane
             batch_count++;
             i++;
         }
 
-        // Mark remaining slots as invalid
+        // Unused lanes of a partial packet are inactive
         for (int j = batch_count; j < BATCH_SIZE; ++j) {
             valid[j] = 0;
             org_x[j] = org_y[j] = org_z[j] = 0.0f;
@@ -301,7 +300,7 @@ static void batchedVisibilityTest8(
     }
 }
 
-// Thread-safe initialization of SIMD mode (called once before parallel region)
+// Packet width, chosen once before the parallel region (not thread-safe)
 static bool g_simd_initialized = false;
 static bool g_use_avx512 = false;
 
@@ -317,9 +316,10 @@ static void initializeSIMDVisibility() {
     }
 }
 
-// Batched visibility test using Embree ray packets
-// Automatically selects AVX-512 (16-wide) or AVX2 (8-wide) based on CPU support
-// NOTE: initializeSIMDVisibility() must be called before using this from parallel code
+/// Visibility of every candidate, with 16-wide packets on AVX-512 CPUs and
+/// 8-wide packets otherwise. The caller treats a ray with tfar < 0 as visible
+/// without using its result.
+/// @note Call initializeSIMDVisibility() before using this from parallel code.
 static void batchedVisibilityTest(
     RTCScene scene,
     const std::vector<RayCandidate>& candidates,
@@ -337,9 +337,10 @@ static void batchedVisibilityTest(
     }
 }
 
-// Prepare ray for one pair, through the SHARED scale-aware rule
-// (radiation::visibilityRay, nearfield_quadrature.h). p1/p2 are centroids in
-// MESH coordinates, in canonical order; area1/area2 are their faces' areas.
+/// Occlusion ray for one pair by the rule shared with the H-matrix builder
+/// (visibilityRay()). p1 and p2 are face centers in mesh coordinates, lower
+/// face index first, and area1 and area2 the face areas [m^2]. tfar is -1
+/// when the segment is too short to trace.
 static RayCandidate prepareRay(
     const std::array<double, 3>& p1,
     const std::array<double, 3>& p2,
@@ -415,13 +416,13 @@ void ViewFactorMatrix::buildFromTriplets(size_t n_faces,
         row_counts[row]++;
     }
 
-    // Sort each row by column index for efficient access
+    // Sort each row by column index, as get() requires
     #pragma omp parallel for schedule(dynamic)
     for (size_t i = 0; i < n_faces; ++i) {
         int64_t start = row_ptrs_[i];
         int64_t end = row_ptrs_[i + 1];
         if (end - start > 1) {
-            // Simple insertion sort for small arrays
+            // Insertion sort (rows are short)
             for (int64_t j = start + 1; j < end; ++j) {
                 int col = col_indices_[j];
                 double val = values_[j];
@@ -505,7 +506,7 @@ void ViewFactorMatrix::matvec(const std::vector<double>& x, std::vector<double>&
 void ViewFactorMatrix::matvecTranspose(const std::vector<double>& x, std::vector<double>& y) const {
     y.assign(n_cols_, 0.0);
 
-    // This is less efficient but correct for sparse transpose
+    // Serial loop, so the atomic update is not needed for correctness
     for (size_t i = 0; i < n_rows_; ++i) {
         int64_t start = row_ptrs_[i];
         int64_t end = row_ptrs_[i + 1];
@@ -546,16 +547,17 @@ size_t ViewFactorMatrix::memoryUsage() const {
            row_ptrs_.size() * sizeof(int64_t);
 }
 
-// Magic number for sparse view factor file format: "VFFM" = View Factor File Matrix
+// .vf file layout, host byte order: magic, version (uint32 each), n_rows,
+// n_cols, nnz (uint64 each), n_rows + 1 row pointers (int32), nnz column
+// indices (int32), nnz values (double).
+// Magic number "VFFM" as a character constant (the bytes "MFFV" on a
+// little-endian host)
 static constexpr uint32_t SPARSE_VF_MAGIC = 0x5646464D;
 
-// On-disk version. The BYTE LAYOUT is unchanged between 1 and 2; the version is
-// a PHYSICS provenance stamp. A v1 file was written by the pre-2026-08-23
-// one-sided near-field (M2) estimator, whose edge/vertex-touching entries read
-// about -22% low. Loading one is legal -- refusing would force a rebuild of
-// multi-GB production matrices, which is the view-factor rebuild hazard wedge trap -- but it is
-// announced, because a v1 and a v2 matrix on the same mesh are DIFFERENT
-// physics and the outputs do not say so.
+// Versions 1 and 2 have the same layout. Version 1 files were written with an
+// earlier near-field estimator, one-sided, whose entries for faces that share
+// an edge or vertex are about 22% low. They are read with a notice, so that a
+// large matrix need not be rebuilt but the difference is visible in the log.
 static constexpr uint32_t SPARSE_VF_VERSION = 2;
 static constexpr uint32_t SPARSE_VF_VERSION_MIN_SUPPORTED = 1;
 
@@ -563,7 +565,6 @@ bool ViewFactorMatrix::writeBinary(const std::string& filename) const {
     std::ofstream file(filename, std::ios::binary);
     if (!file) return false;
 
-    // Write magic number and version for format detection
     file.write(reinterpret_cast<const char*>(&SPARSE_VF_MAGIC), sizeof(SPARSE_VF_MAGIC));
     file.write(reinterpret_cast<const char*>(&SPARSE_VF_VERSION), sizeof(SPARSE_VF_VERSION));
 
@@ -576,11 +577,8 @@ bool ViewFactorMatrix::writeBinary(const std::string& filename) const {
     file.write(reinterpret_cast<const char*>(&ncols), sizeof(uint64_t));
     file.write(reinterpret_cast<const char*>(&nnz), sizeof(uint64_t));
 
-    // Write row pointers as int32 (the on-disk .vf format is v1/int32 for
-    // backward compatibility with every existing .vf file). row_ptrs_ is int64
-    // in memory; fail loud rather than silently truncate if this CSR is too
-    // large to serialize -- a > 2^31-nnz matrix is an in-memory GPU/VF_REPLACE
-    // object, never written to the legacy .vf format.
+    // Row pointers are 32-bit in the file. A matrix with a pointer beyond that
+    // range is not written, rather than truncated.
     {
         std::vector<int32_t> rp32(row_ptrs_.size());
         for (size_t i = 0; i < row_ptrs_.size(); ++i) {
@@ -612,7 +610,6 @@ bool ViewFactorMatrix::readBinary(const std::string& filename) {
     std::ifstream file(filename, std::ios::binary);
     if (!file) return false;
 
-    // Read and verify magic number and version
     uint32_t magic, version;
     file.read(reinterpret_cast<char*>(&magic), sizeof(magic));
     file.read(reinterpret_cast<char*>(&version), sizeof(version));
@@ -635,9 +632,9 @@ bool ViewFactorMatrix::readBinary(const std::string& filename) {
     file.read(reinterpret_cast<char*>(&nnz), sizeof(uint64_t));
 
     if (version < SPARSE_VF_VERSION && nnz > 0) {
-        // Same bytes, different physics. Say so; do not refuse.
-        // An empty stub (nnz == 0) carries no near-field entries, so it is not
-        // announced -- the polar-site VF_REPLACE route deliberately loads one.
+        // Same layout, older near-field estimator. An empty file (nnz == 0) has
+        // no near-field entries and gets no notice. The PTM_HMATRIX_VF_REPLACE
+        // route loads such a file as a placeholder.
         std::cout << "\n  *** LOADED A v" << version << " SPARSE VIEW-FACTOR FILE: "
                   << filename << "\n      Its near-field (M2) entries were built by the "
                      "one-sided estimator retired on\n      2026-08-23, which reads about "
@@ -652,9 +649,7 @@ bool ViewFactorMatrix::readBinary(const std::string& filename) {
     n_rows_ = nrows;
     n_cols_ = ncols;
 
-    // Read row pointers (on-disk v1 format stores them as int32) and widen to
-    // the int64 in-memory representation. Byte-for-byte compatible with every
-    // existing .vf file.
+    // Row pointers are 32-bit in the file and 64-bit in memory
     {
         std::vector<int32_t> rp32(nrows + 1);
         file.read(reinterpret_cast<char*>(rp32.data()),
@@ -694,7 +689,7 @@ ViewFactorCalculator::ViewFactorCalculator(const std::shared_ptr<ptm::Mesh>& mes
 }
 
 ViewFactorCalculator::~ViewFactorCalculator() {
-    // Note: We don't own the Embree device/scene, so don't release them
+    // The Embree device and scene belong to the caller
 }
 
 void ViewFactorCalculator::precomputeFaceData() {
@@ -705,19 +700,18 @@ void ViewFactorCalculator::precomputeFaceData() {
     face_normals_.resize(n_faces);
     face_areas_.resize(n_faces);
 
-    // Check if mesh already has pre-computed face data with outward-oriented normals
-    // PTM3D's MeshUtils ensures normals point outward (away from body center)
+    // Use the mesh's own centers and normals when present. MeshUtils orients
+    // those normals outward, away from the body center.
     bool use_mesh_data = (mesh_->face_centers.size() == n_faces &&
                           mesh_->face_normals.size() == n_faces);
 
     if (use_mesh_data) {
-        // Use pre-computed face centers and outward-oriented normals from mesh
         #pragma omp parallel for schedule(static)
         for (size_t i = 0; i < n_faces; ++i) {
             face_centers_[i] = mesh_->face_centers[i];
             face_normals_[i] = mesh_->face_normals[i];
 
-            // Still need to compute areas
+            // Area from the vertices
             const auto& face = mesh_->faces[i];
             const auto& v0 = mesh_->vertices[face[0]];
             const auto& v1 = mesh_->vertices[face[1]];
@@ -732,7 +726,7 @@ void ViewFactorCalculator::precomputeFaceData() {
             std::cout << "Using pre-computed face data from mesh (outward-oriented normals)" << std::endl;
         }
     } else {
-        // Compute face data from scratch and orient normals outward
+        // Centers, normals and areas from the vertices, normals turned outward
         #pragma omp parallel for schedule(static)
         for (size_t i = 0; i < n_faces; ++i) {
             const auto& face = mesh_->faces[i];
@@ -740,14 +734,12 @@ void ViewFactorCalculator::precomputeFaceData() {
             const auto& v1 = mesh_->vertices[face[1]];
             const auto& v2 = mesh_->vertices[face[2]];
 
-            // Compute center
             face_centers_[i] = {{
                 (v0[0] + v1[0] + v2[0]) / 3.0,
                 (v0[1] + v1[1] + v2[1]) / 3.0,
                 (v0[2] + v1[2] + v2[2]) / 3.0
             }};
 
-            // Compute normal and area
             auto e1 = subtract(v1, v0);
             auto e2 = subtract(v2, v0);
             auto n = cross(e1, e2);
@@ -760,14 +752,12 @@ void ViewFactorCalculator::precomputeFaceData() {
                 face_normals_[i] = {{0.0, 0.0, 1.0}};
             }
 
-            // Ensure outward-pointing normals (away from body center at origin)
-            // This matches PTM3D convention: normal · center > 0 means outward
+            // Outward means n . c >= 0, with the body center at the origin
             const auto& c = face_centers_[i];
             double radial_dot = face_normals_[i][0] * c[0] +
                                 face_normals_[i][1] * c[1] +
                                 face_normals_[i][2] * c[2];
             if (radial_dot < 0) {
-                // Flip to point outward
                 face_normals_[i][0] = -face_normals_[i][0];
                 face_normals_[i][1] = -face_normals_[i][1];
                 face_normals_[i][2] = -face_normals_[i][2];
@@ -781,7 +771,7 @@ void ViewFactorCalculator::precomputeFaceData() {
 
     face_data_computed_ = true;
 
-    // Build spatial grid
+    // Candidate-search grid with cells of 10 sqrt(mean face area)
     double avg_area = 0.0;
     for (double a : face_areas_) avg_area += a;
     avg_area /= n_faces;
@@ -789,8 +779,7 @@ void ViewFactorCalculator::precomputeFaceData() {
     spatial_grid_.build(face_centers_, cell_hint);
     spatial_grid_built_ = true;
 
-    // Build lightweight cluster-pair visibility cull tree (conservative pre-filter
-    // before per-face neighbor ranking). Gated by config flag.
+    // Octree for the cluster cull applied before partner ranking
     if (config_.use_cluster_cull) {
         cluster_tree_ = std::make_unique<ClusterTree>();
         cluster_tree_->build(face_centers_, face_normals_);
@@ -822,27 +811,25 @@ ViewFactorMatrix ViewFactorCalculator::computeAll() {
     return computeSubset(all_faces);
 }
 
-// Static debug counters for view factor computation (centroid method)
+// Pair counts for the log, far pairs (centroid formula)
 static std::atomic<int> g_angle_reject{0};
 static std::atomic<int> g_vis_reject{0};
 static std::atomic<int> g_accepted{0};
 static std::atomic<bool> g_first_accept_printed{false};
 
-// Static debug counters for subdivision method
+// Pair counts for the log, near pairs (quadrature)
 static std::atomic<int> g_subdiv_angle_reject{0};
 static std::atomic<int> g_subdiv_vis_reject{0};
 static std::atomic<int> g_subdiv_accepted{0};
 static std::atomic<int> g_subdiv_weight_zero{0};
 
-// Pairs whose occlusion ray was never traced because the segment left after
-// both margins was shorter than the auto-pass floor -- "assumed visible". On a
-// mesh whose facets are smaller than the margins this is EVERY near pair, and
-// before 2026-08-23 it was reported nowhere.
+// Pairs taken as visible without a ray, because the segment left after both
+// end margins was too short to trace. On a mesh with facets smaller than the
+// margins this is every near pair, so the count is reported.
 static std::atomic<long long> g_ray_autopass{0};
 
-// The near-field physical-bound tripwire counters now live in
-// nearfield_quadrature.h, next to the clamp that increments them, because the
-// H-matrix builder shares both.
+// The counts of near-field values limited to their physical bound are kept in
+// nearfield_quadrature.h, which the H-matrix builder shares.
 
 ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& face_indices) {
     size_t n_subset = face_indices.size();
@@ -852,13 +839,9 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
         std::cout << "Computing view factors for " << n_subset << " faces..." << std::endl;
     }
 
-    // Compute search radius based on mesh extent, not just face size.
-    // For crater/terrain meshes, we need to search far enough to find
-    // faces on opposite walls that can exchange radiation.
-    //
-    // Use the larger of:
-    // 1. search_radius_factor * sqrt(avg_area) - for fine meshes
-    // 2. mesh_extent / 2 - to ensure we can reach across the crater
+    // Search radius: the larger of search_radius_factor sqrt(mean face area)
+    // and the diagonal of the bounding box of the face centers in face_indices,
+    // so that a face can reach the opposite wall of a crater
     double avg_area = 0.0;
     for (int idx : face_indices) {
         avg_area += face_areas_[idx];
@@ -866,7 +849,6 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
     avg_area /= n_subset;
     double face_based_radius = config_.search_radius_factor * std::sqrt(avg_area);
 
-    // Compute mesh extent from bounding box
     double min_x = std::numeric_limits<double>::max();
     double max_x = std::numeric_limits<double>::lowest();
     double min_y = std::numeric_limits<double>::max();
@@ -885,7 +867,7 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
     double extent_y = max_y - min_y;
     double extent_z = max_z - min_z;
     double mesh_extent = std::sqrt(extent_x * extent_x + extent_y * extent_y + extent_z * extent_z);
-    double extent_based_radius = mesh_extent;  // Full diagonal to reach any face
+    double extent_based_radius = mesh_extent;  // full diagonal
 
     double search_radius = std::max(face_based_radius, extent_based_radius);
 
@@ -895,49 +877,46 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
                   << std::endl;
     }
 
-    // Collect triplets in thread-local storage
+    // Triplets are collected per thread and merged after the loop
     std::vector<std::vector<int>> local_rows(omp_get_max_threads());
     std::vector<std::vector<int>> local_cols(omp_get_max_threads());
     std::vector<std::vector<double>> local_vals(omp_get_max_threads());
 
-    // Compute memory budget for adaptive selection
+    // Memory budget of the adaptive selection, in entries
     size_t memory_budget = 0;
     size_t max_total_entries = 0;
     if (config_.adaptive_neighbors) {
         memory_budget = computeMemoryBudget(n_total);
-        max_total_entries = memory_budget / 12;  // 12 bytes per CSR entry
+        max_total_entries = memory_budget / 12;  // 12 bytes per entry (double + int)
         std::cout << "  Using adaptive neighbor selection:" << std::endl;
         std::cout << "    Target captured energy: " << (config_.captured_energy_target * 100) << "%" << std::endl;
         std::cout << "    Min neighbors/face: " << config_.min_neighbors << std::endl;
         std::cout << "    Max neighbors/face: " << config_.max_neighbors << std::endl;
     }
 
-    // Statistics tracking (atomic for thread safety)
+    // Selection statistics for the log
     std::atomic<size_t> global_entry_count{0};
     std::atomic<size_t> total_neighbors{0};
     std::atomic<size_t> faces_at_min{0};
     std::atomic<size_t> faces_at_max{0};
     std::atomic<size_t> faces_at_target{0};
 
-    // Initialize SIMD visibility testing BEFORE parallel region (thread-safe)
+    // Choose the packet width before the parallel region
     if (config_.adaptive_neighbors) {
         initializeSIMDVisibility();
-        std::cout << std::flush;  // Ensure output is visible before parallel region
+        std::cout << std::flush;
     }
 
-    // Timing for diagnostics
     auto start_time = std::chrono::high_resolution_clock::now();
 
-    // Progress tracking with atomic counter for thread-safe updates
-    // Always show progress bar (not gated by verbose) since this is a long operation
+    // Progress bar, shown in every run. It is updated every n/1000 faces, and
+    // at least every 1000 faces.
     std::atomic<size_t> progress_counter{0};
-    // For large meshes, update more frequently (every 1000 faces or 0.1%)
     const size_t progress_interval = std::min(
-        std::max(n_subset / 1000, static_cast<size_t>(1)),   // Update ~1000 times
-        static_cast<size_t>(1000)                             // But at least every 1000 faces
+        std::max(n_subset / 1000, static_cast<size_t>(1)),
+        static_cast<size_t>(1000)
     );
     thermal::ProgressBar progress_bar(static_cast<int>(n_subset), "View factor computation: ", 50, true);
-    // Show initial 0% progress immediately
     progress_bar.update(0);
 
     #pragma omp parallel
@@ -947,25 +926,22 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
         local_cols[tid].reserve(n_subset * 50 / omp_get_max_threads());
         local_vals[tid].reserve(n_subset * 50 / omp_get_max_threads());
 
-        // Thread-local scratch buffer for candidates (avoids per-face allocation)
+        // Candidate list reused for every face of this thread
         std::vector<int> candidates;
-        candidates.reserve(10000);  // Pre-allocate for typical crater geometry
+        candidates.reserve(10000);
 
         #pragma omp for schedule(dynamic, 16)
         for (size_t i = 0; i < n_subset; ++i) {
             int face_i = face_indices[i];
 
-            // Find candidate neighbor faces (using by-reference overload)
             findNeighbors(face_i, search_radius, candidates);
 
-            // Select neighbors and compute view factors
-            // Adaptive method returns precomputed geometry to avoid redundant calculations
+            // Adaptive selection keeps the pair geometry for the evaluation
             if (config_.adaptive_neighbors) {
                 auto neighbors_with_geom = selectNeighborsAdaptive(face_i, candidates,
                                                                     global_entry_count,
                                                                     max_total_entries);
 
-                // Track statistics
                 size_t n_neighbors = neighbors_with_geom.size();
                 total_neighbors.fetch_add(n_neighbors, std::memory_order_relaxed);
 
@@ -977,7 +953,6 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
                     faces_at_target.fetch_add(1, std::memory_order_relaxed);
                 }
 
-                // Compute view factors using SIMD batch visibility testing
                 auto view_factors = computeViewFactorsBatched(face_i, neighbors_with_geom);
 
                 for (const auto& [face_j, F_ij] : view_factors) {
@@ -986,10 +961,9 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
                     local_vals[tid].push_back(F_ij);
                 }
             } else {
-                // Fixed method: use original computeAdaptive (no precomputed geometry)
+                // Fixed selection, each pair evaluated by computeAdaptive()
                 auto neighbors = selectNeighborsFixed(face_i, candidates);
 
-                // Track statistics
                 size_t n_neighbors = neighbors.size();
                 total_neighbors.fetch_add(n_neighbors, std::memory_order_relaxed);
 
@@ -1001,13 +975,11 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
                     faces_at_target.fetch_add(1, std::memory_order_relaxed);
                 }
 
-                // Compute view factors (full computation for each pair)
                 for (int face_j : neighbors) {
                     double F_ij = computeAdaptive(face_i, face_j);
 
-                    // Symmetric storage floor: keep or drop is a property of
-                    // the PAIR, not of the direction being asked. See
-                    // radiation::keepPairEntryF.
+                    // The storage threshold is applied to the pair, not to
+                    // one direction (keepPairEntryF())
                     if (radiation::keepPairEntryF(F_ij, face_areas_[face_i],
                                                   face_areas_[face_j],
                                                   config_.visibility_threshold)) {
@@ -1018,11 +990,8 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
                 }
             }
 
-            // Update progress counter (all threads increment)
+            // Whichever thread reaches a multiple of the interval draws the bar
             size_t current = ++progress_counter;
-
-            // Only one thread updates the display to avoid contention
-            // Use modulo on current count so updates happen regularly regardless of which thread
             if (current % progress_interval == 0) {
                 #pragma omp critical(progress_update)
                 {
@@ -1032,16 +1001,13 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
         }
     }
 
-    // Finalize progress bar
     progress_bar.finish();
 
-    // Report computation time
     auto end_time = std::chrono::high_resolution_clock::now();
     double elapsed_sec = std::chrono::duration<double>(end_time - start_time).count();
     std::cout << std::endl << "  View factor computation time: " << std::fixed << std::setprecision(1)
               << elapsed_sec << " seconds" << std::endl;
 
-    // Print neighbor selection statistics
     if (config_.adaptive_neighbors) {
         double avg_neighbors = static_cast<double>(total_neighbors.load()) / n_subset;
         std::cout << std::endl << "  Adaptive neighbor selection complete:" << std::endl;
@@ -1054,18 +1020,17 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
                   << faces_at_max.load() << std::endl;
         std::cout << "    Total neighbor selections: " << global_entry_count.load() << std::endl;
 
-        // Calculate actual vs theoretical max memory
         size_t actual_entries = global_entry_count.load();
         size_t max_possible = n_subset * static_cast<size_t>(config_.max_neighbors);
         double savings_pct = 100.0 * (1.0 - static_cast<double>(actual_entries) / max_possible);
         std::cout << "    Memory savings vs fixed max: " << std::fixed << std::setprecision(1)
                   << savings_pct << "%" << std::endl;
 
-        // The memory budget is a hard ceiling shared by all faces: once it is
-        // reached, every face selected afterwards keeps fewer partners than its
-        // selection asked for, in thread-scheduling order. Such a matrix is
-        // truncated, so it is not used. This is the sparse method's only size
-        // limit; the method is never switched to make a mesh fit.
+        // The memory budget is shared by all faces. Once it is reached, every
+        // face selected afterwards keeps fewer partners than its selection asked
+        // for, in thread-scheduling order. The matrix is then incomplete, so the
+        // run stops. This is the only size limit of the sparse method, and the
+        // method is not switched to make a mesh fit.
         if (actual_entries >= max_total_entries) {
             std::cerr << "\nFATAL: the sparse view-factor build reached its memory budget ("
                       << max_total_entries << " entries, half of the memory available when it "
@@ -1078,12 +1043,10 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
         }
     }
 
-    // Print debug summary after progress bar completes (only in verbose mode)
     if (config_.verbose) {
         std::cout << "View factor computation complete." << std::endl;
     }
 
-    // Merge thread-local data
     std::vector<int> all_rows, all_cols;
     std::vector<double> all_vals;
 
@@ -1101,19 +1064,16 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
         all_vals.insert(all_vals.end(), local_vals[t].begin(), local_vals[t].end());
     }
 
-    // Build sparse matrix
     ViewFactorMatrix F;
     F.buildFromTriplets(n_total, all_rows, all_cols, all_vals);
 
     reportNearFieldBoundClamps();
     radiation::reportVisibilityUnresolvable("sparse builder");
 
-    // NOT behind verbose. How many candidate pairs the occlusion ray actually
-    // rejected is the only evidence in the log that the ray did anything at
-    // all: a ray fired into a scene it is not registered with, or one whose
-    // margins swallow the whole segment, returns "visible" for every pair and
-    // is indistinguishable from a mesh with no occlusion. A zero here on
-    // concave terrain is a defect, not a clean bill of health.
+    // Occlusion summary, printed in every run. A ray traced in the wrong frame,
+    // or one whose margins cover the whole segment, finds every pair visible,
+    // and this count is the only sign of it in the log. On concave terrain a
+    // count of zero indicates such a defect.
     {
         const long long far_rej = g_vis_reject.load();
         const long long near_rej = g_subdiv_vis_reject.load();
@@ -1131,9 +1091,7 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
         }
         std::cout << std::endl;
 
-        // Reset unconditionally. These used to be cleared only inside the
-        // verbose block, so a non-verbose run that called computeSubset twice
-        // reported the SECOND build's counts as the sum of both.
+        // Reset in every run, so the next build reports its own counts
         g_angle_reject = 0;
         g_vis_reject = 0;
         g_accepted = 0;
@@ -1152,7 +1110,6 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
         std::cout << "Memory usage: " << F.memoryUsage() / (1024.0 * 1024.0)
                   << " MB" << std::endl;
 
-        // Print debug rejection statistics
         std::cout << "View factor rejection statistics (centroid method):" << std::endl;
         std::cout << "  Rejected by angle check: " << g_angle_reject.load() << std::endl;
         std::cout << "  Rejected by visibility: " << g_vis_reject.load() << std::endl;
@@ -1163,7 +1120,7 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
         std::cout << "  Rejected by visibility: " << g_subdiv_vis_reject.load() << std::endl;
         std::cout << "  Accepted: " << g_subdiv_accepted.load() << std::endl;
 
-        // Diagnostic: Check row sum variation (indicates view factor consistency)
+        // Row-sum statistics over rows with at least one entry
         auto row_sums = F.rowSums();
         double min_sum = 1e9, max_sum = 0.0, sum_total = 0.0;
         int zero_rows = 0;
@@ -1184,13 +1141,13 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
         std::cout << "  Row sum range: [" << min_sum << ", " << max_sum << "]" << std::endl;
         std::cout << "  Mean row sum: " << mean_sum << std::endl;
 
-        // Check variation in row sums for neighboring faces
-        // High variation among neighbors indicates potential speckling source
+        // Largest row-sum ratio between faces up to 5 indices apart, among the
+        // first 5000 faces. Index neighbors are usually spatial neighbors, and a
+        // large ratio between them shows as speckle in the indirect flux.
         double max_neighbor_variation = 0.0;
         int high_var_face = -1;
         for (size_t i = 0; i < n_total && i < 5000; ++i) {
             if (row_sums[i] == 0) continue;
-            // Check adjacent faces (assuming roughly sequential numbering)
             for (int offset = 1; offset <= 5; ++offset) {
                 if (i + offset < n_total && row_sums[i + offset] > 0) {
                     double ratio = row_sums[i] / row_sums[i + offset];
@@ -1221,11 +1178,10 @@ double ViewFactorCalculator::computePair(int face_i, int face_j) {
 }
 
 double ViewFactorCalculator::computeSkyViewFactor(int face_idx) {
-    // Sky view factor = 1 - sum of terrain view factors
-    // For now, compute by summing all view factors to other faces
+    // Faces beyond search_radius_factor sqrt(mean area) are not counted, so
+    // for a distant horizon this overstates the sky view factor
     double terrain_sum = 0.0;
 
-    // Find all neighbors within search radius
     double avg_area = 0.0;
     for (double a : face_areas_) avg_area += a;
     avg_area /= face_areas_.size();
@@ -1242,19 +1198,8 @@ double ViewFactorCalculator::computeSkyViewFactor(int face_idx) {
 }
 
 double ViewFactorCalculator::computeCentroid(int face_i, int face_j) {
-    // M1: Centroid approximation
-    // F_ij ≈ (A_j / π) * (cos θ_i * cos θ_j) / r²
-    //
-    // For two faces to exchange radiation:
-    // - Face i must "look toward" face j: the component of n_i along r_ij should
-    //   have the right sign. For outward normals, this means dot(n_i, r_hat) > 0.
-    //   For inward normals, it would be dot(n_i, r_hat) < 0.
-    // - Similarly for face j looking back at face i.
-    //
-    // To handle arbitrary normal orientations, we check if the faces are
-    // geometrically oriented toward each other: normals should point in
-    // "opposite" directions relative to the connecting vector.
-    // This is captured by: dot(n_i, r_hat) * dot(n_j, r_hat) < 0
+    // Far pair, centroid formula F_ij = A_j cos_i cos_j / (pi r^2), with r the
+    // distance between face centers and normals pointing outward
 
     const auto& c_i = face_centers_[face_i];
     const auto& c_j = face_centers_[face_j];
@@ -1262,7 +1207,7 @@ double ViewFactorCalculator::computeCentroid(int face_i, int face_j) {
     const auto& n_j = face_normals_[face_j];
     double A_j = face_areas_[face_j];
 
-    // Vector from i to j
+    // Vector from center i to center j
     auto r_vec = subtract(c_j, c_i);
     double r2 = dot(r_vec, r_vec);
     if (r2 < 1e-20) return 0.0;
@@ -1270,48 +1215,29 @@ double ViewFactorCalculator::computeCentroid(int face_i, int face_j) {
     double r = std::sqrt(r2);
     std::array<double, 3> r_hat = {{r_vec[0] / r, r_vec[1] / r, r_vec[2] / r}};
 
-    // Compute dot products with connecting vector r_hat (pointing from i to j)
-    double dot_i = dot(n_i, r_hat);   // n_i · r_hat
-    double dot_j = dot(n_j, r_hat);   // n_j · r_hat
+    double dot_i = dot(n_i, r_hat);
+    double dot_j = dot(n_j, r_hat);
 
-    // View factor formula with OUTWARD normals (PTM3D convention):
-    //
-    // For face i to "see" face j:
-    //   - Face i's outward normal should have a component toward face j
-    //     → cos_i = n_i · r_hat > 0 (face i looks toward j)
-    //   - Face j's outward normal should have a component toward face i
-    //     → cos_j = n_j · (-r_hat) = -dot_j > 0 (face j looks toward i)
-    //
-    // For mutual visibility: dot_i > 0 AND dot_j < 0
-    //
-    // The view factor formula is:
-    //   F_ij = A_j * cos_i * cos_j / (π * r²)
-    // where cos_i = dot_i and cos_j = -dot_j (both positive for visible faces)
+    // Both faces must face each other: cos_i = n_i . r_hat > 0 and
+    // cos_j = -n_j . r_hat > 0
+    double cos_i = dot_i;
+    double cos_j = -dot_j;
 
-    double cos_i = dot_i;       // n_i · r_hat (positive if i faces toward j)
-    double cos_j = -dot_j;      // n_j · (-r_hat) (positive if j faces toward i)
-
-    // Skip nearly-grazing angles (avoid numerical issues). kGrazingCosCut is
-    // shared with the near-field kernel and, since 2026-08-23, with the
-    // H-matrix builder.
+    // Grazing and back-facing pairs contribute zero (kGrazingCosCut, shared
+    // with the near-field kernel and the H-matrix builder)
     if (cos_i < kGrazingCosCut || cos_j < kGrazingCosCut) {
         g_angle_reject++;
         return 0.0;
     }
 
-    // Check visibility using ray tracing, in CANONICAL (min index first) order.
-    // Mutual visibility is a symmetric geometric relation, but isVisible() is
-    // not exactly symmetric in its arguments -- the ray starts at p1, and
-    // Embree's float32 traversal can answer differently from the two ends of
-    // the same segment. Letting that decide puts a direction-dependent ZERO
-    // into an otherwise analytically reciprocal estimator. computeSubdivision
-    // has canonicalized since 2026-08-23; the far field does now too.
+    // Occlusion ray from the lower face index to the higher. Embree traverses in
+    // float32 and can answer differently from the two ends of one segment, so a
+    // fixed order keeps F_ij and F_ji both zero or both nonzero.
     if (!isVisible(std::min(face_i, face_j), std::max(face_i, face_j))) {
         g_vis_reject++;
         return 0.0;
     }
 
-    // View factor formula
     double F_ij = (A_j / M_PI) * (cos_i * cos_j) / r2;
 
     g_accepted++;
@@ -1320,27 +1246,18 @@ double ViewFactorCalculator::computeCentroid(int face_i, int face_j) {
 }
 
 double ViewFactorCalculator::computeSubdivision(int face_i, int face_j, int order) {
-    // M2: SYMMETRIC double-area sub-centroid quadrature. The estimator itself
-    // lives in nearfield_quadrature.h and is SHARED with the H-matrix builder
-    // (one function, two callers). Everything this method still owns is the
-    // part that is genuinely sparse-builder-specific: the canonical ordering
-    // and the single occlusion ray.
-    //
-    // KNOWN LIMITATION, unchanged: occlusion is a SINGLE centroid-to-centroid
-    // ray. No sample point carries its own visibility, so a partially occluded
-    // near pair is still all-or-nothing.
+    // Near pair: symmetric quadrature over both faces (nearFieldPairIntegral(),
+    // shared with the H-matrix builder). Occlusion is one ray between the face
+    // centers, so a partly occluded near pair counts as fully visible or fully
+    // hidden.
 
-    // Canonical ordering. min(i,j) is always the outer loop of the shared
-    // kernel, so the summation ORDER -- not merely the exact-arithmetic value
-    // -- is the same whichever direction is asked, and the two directions agree
-    // to the last bit before the final division by the asking face's area.
+    // The lower face index is always the outer loop of the quadrature, so both
+    // directions sum in the same order and give the same g before the division
+    // by the area of face_i
     const int fa = std::min(face_i, face_j);
     const int fb = std::max(face_i, face_j);
 
-    // The visibility query is issued in canonical order too. Mutual visibility
-    // is a symmetric geometric relation; the ray-offset arithmetic in
-    // isVisible() is not exactly symmetric in its arguments, and letting that
-    // decide would put a direction-dependent zero back into the estimator.
+    // The occlusion ray also runs from the lower index (see computeCentroid())
     if (!isVisible(fa, fb)) {
         g_subdiv_vis_reject++;
         return 0.0;
@@ -1349,7 +1266,7 @@ double ViewFactorCalculator::computeSubdivision(int face_i, int face_j, int orde
     const auto& tri_a = mesh_->faces[fa];
     const auto& tri_b = mesh_->faces[fb];
 
-    // g == A_i F_ij == A_j F_ji, bit-identical for both directions.
+    // g = A_i F_ij = A_j F_ji [m^2], the same value for both directions
     int n_valid = 0;
     const double g = nearFieldPairIntegral(
         mesh_->vertices[tri_a[0]], mesh_->vertices[tri_a[1]], mesh_->vertices[tri_a[2]],
@@ -1374,10 +1291,7 @@ void ViewFactorCalculator::reportNearFieldBoundClamps() {
 }
 
 double ViewFactorCalculator::computeAdaptive(int face_i, int face_j) {
-    // Near/far selection through the SHARED rule (nearfield_quadrature.h), the
-    // same one the H-matrix builder uses. Before 2026-08-23 this path used
-    // Ns = r / (A_i A_j)^(1/4) against adaptive_ns_threshold, a geometric mean
-    // that is blind to an area contrast.
+    // Near/far choice by isNearFieldPair(), the rule the H-matrix builder uses
 
     const auto& c_i = face_centers_[face_i];
     const auto& c_j = face_centers_[face_j];
@@ -1394,45 +1308,31 @@ double ViewFactorCalculator::computeAdaptive(int face_i, int face_j) {
 
 double ViewFactorCalculator::computeWithPrecomputed(int face_i, int face_j,
                                                      const PrecomputedGeometry& geom) {
-    // Compute view factor using precomputed geometry from neighbor selection
-    // This avoids redundant distance/angle calculations for the centroid method
-    //
-    // For far faces (Ns > threshold), we can use the precomputed values directly.
-    // For nearby faces requiring subdivision, we fall back to full computation
-    // since subdivision requires computing at multiple sample points.
-
+    // Far pairs reuse the distance and cosines from partner selection. Near
+    // pairs need the sample points, so they go to computeSubdivision().
     if (isNearFieldPair(geom.r, face_areas_[face_i], face_areas_[face_j],
                         config_.nearfield_window_factor)) {
-        // Close faces: use subdivision method (needs full computation at sample points)
         return computeSubdivision(face_i, face_j, config_.nearfield_quadrature_order);
     }
 
-    // Far faces: use centroid method with precomputed geometry
-    // View factor formula with OUTWARD normals (PTM3D convention):
-    //   cos_i = dot(n_i, r_hat)   (positive if face i looks toward j)
-    //   cos_j = -dot(n_j, r_hat)  (positive if face j looks toward i)
+    // Centroid formula, as in computeCentroid()
     double cos_i = geom.dot_ni_rhat;
     double cos_j = -geom.dot_nj_rhat;
 
-    // Skip faces that don't face each other or nearly-grazing angles
     if (cos_i < kGrazingCosCut || cos_j < kGrazingCosCut) {
         return 0.0;
     }
 
-    // Check visibility using ray tracing, canonical order (see computeCentroid).
     if (!isVisible(std::min(face_i, face_j), std::max(face_i, face_j))) {
         return 0.0;
     }
 
-    // View factor formula: F_ij = (A_j / π) * (cos_i * cos_j) / r²
     double A_j = face_areas_[face_j];
     double F_ij = (A_j / M_PI) * (cos_i * cos_j) / geom.r2;
 
     return std::max(0.0, F_ij);
 }
 
-// Compute view factors for all neighbors of a face using SIMD batch visibility testing
-// Returns vector of (neighbor_idx, F_ij) pairs for non-zero view factors
 std::vector<std::pair<int, double>> ViewFactorCalculator::computeViewFactorsBatched(
     int face_i,
     const std::vector<NeighborData>& neighbors) {
@@ -1442,11 +1342,11 @@ std::vector<std::pair<int, double>> ViewFactorCalculator::computeViewFactorsBatc
 
     results.reserve(neighbors.size());
 
-    // Separate neighbors into far (centroid) and near (subdivision) by the
-    // shared near-field window (nearfield_quadrature.h).
+    // Split the partners into far pairs (centroid formula, rays in packets)
+    // and near pairs (quadrature, one ray each) by isNearFieldPair()
     struct FarNeighbor {
-        int idx;              // Index in neighbors vector
-        int face_j;           // Face index
+        int idx;              // index in neighbors
+        int face_j;
         double cos_i;
         double cos_j;
         double r2;
@@ -1456,7 +1356,7 @@ std::vector<std::pair<int, double>> ViewFactorCalculator::computeViewFactorsBatc
     std::vector<size_t> near_neighbor_indices;
 
     far_neighbors.reserve(neighbors.size());
-    near_neighbor_indices.reserve(neighbors.size() / 10);  // Usually few near neighbors
+    near_neighbor_indices.reserve(neighbors.size() / 10);
 
     for (size_t idx = 0; idx < neighbors.size(); ++idx) {
         const auto& nd = neighbors[idx];
@@ -1464,14 +1364,12 @@ std::vector<std::pair<int, double>> ViewFactorCalculator::computeViewFactorsBatc
 
         if (isNearFieldPair(nd.geom.r, face_areas_[face_i], face_areas_[face_j],
                             config_.nearfield_window_factor)) {
-            // Near face: needs subdivision method
             near_neighbor_indices.push_back(idx);
         } else {
-            // Far face: can use centroid with batch visibility
             double cos_i = nd.geom.dot_ni_rhat;
             double cos_j = -nd.geom.dot_nj_rhat;
 
-            // Skip faces that don't face each other (angle filter)
+            // Grazing and back-facing pairs contribute zero
             if (cos_i >= kGrazingCosCut && cos_j >= kGrazingCosCut) {
                 far_neighbors.push_back({
                     static_cast<int>(idx), face_j,
@@ -1481,15 +1379,12 @@ std::vector<std::pair<int, double>> ViewFactorCalculator::computeViewFactorsBatc
         }
     }
 
-    // Process far neighbors with batch visibility testing
     if (!far_neighbors.empty()) {
-        // Prepare rays for batch visibility
         std::vector<RayCandidate> rays;
         rays.reserve(far_neighbors.size());
 
         for (const auto& fn : far_neighbors) {
-            // Canonical order (see computeCentroid): the segment is the same
-            // either way, the float32 traversal is not.
+            // Ray from the lower face index (see computeCentroid())
             const int fa = std::min(face_i, fn.face_j);
             const int fb = std::max(face_i, fn.face_j);
             RayCandidate ray = prepareRay(face_centers_[fa], face_centers_[fb],
@@ -1498,13 +1393,11 @@ std::vector<std::pair<int, double>> ViewFactorCalculator::computeViewFactorsBatc
             rays.push_back(ray);
         }
 
-        // Batch visibility test
         std::vector<bool> visible;
         batchedVisibilityTest(scene_, rays, visible);
 
-        // Compute view factors for visible pairs
         for (size_t r = 0; r < far_neighbors.size(); ++r) {
-            // Skip invalid rays (tfar < 0 means too close, treat as visible)
+            // tfar < 0: segment too short to trace, taken as visible
             const bool auto_pass = (rays[r].tfar < 0.0f);
             bool is_visible = auto_pass ? true : visible[r];
             if (auto_pass) g_ray_autopass++;
@@ -1523,7 +1416,7 @@ std::vector<std::pair<int, double>> ViewFactorCalculator::computeViewFactorsBatc
         }
     }
 
-    // Process near neighbors with subdivision method (individual visibility)
+    // Near pairs, one occlusion ray each
     for (size_t idx : near_neighbor_indices) {
         const auto& nd = neighbors[idx];
         double F_ij = computeSubdivision(face_i, nd.neighbor_idx, config_.nearfield_quadrature_order);
@@ -1538,10 +1431,9 @@ std::vector<std::pair<int, double>> ViewFactorCalculator::computeViewFactorsBatc
 }
 
 bool ViewFactorCalculator::isVisible(int face_a, int face_b) {
-    // ONE rule, shared with the H-matrix builder: radiation::visibilityRay()
-    // in nearfield_quadrature.h. Scale-relative margins, a float32 floor taken
-    // from the scene's own coordinates, and an auto-pass that fires when the
-    // gap is below that floor rather than below a hard-coded tenth of a meter.
+    // Segment by visibilityRay(), shared with the H-matrix builder. The end
+    // margins scale with the face sizes. A gap below the float32 resolution of
+    // the scene coordinates is taken as visible without a ray.
     const radiation::VisibilitySegment seg = radiation::visibilityRay(
         face_centers_[face_a], face_centers_[face_b],
         face_areas_[face_a], face_areas_[face_b], scene_origin_shift_);
@@ -1576,12 +1468,11 @@ std::vector<int> ViewFactorCalculator::findNeighbors(int face_idx, double radius
     return result;
 }
 
-// By-reference overload: avoids allocation when caller provides pre-allocated buffer
 void ViewFactorCalculator::findNeighbors(int face_idx, double radius, std::vector<int>& result) {
     result.clear();  // Clear but keep capacity
 
     if (!spatial_grid_built_) {
-        // Fallback: linear search (slow)
+        // No grid: test every face center against the radius
         const auto& c = face_centers_[face_idx];
         double r2 = radius * radius;
 
@@ -1597,7 +1488,6 @@ void ViewFactorCalculator::findNeighbors(int face_idx, double radius, std::vecto
     spatial_grid_.query(face_centers_[face_idx], radius, result);
 }
 
-// Vector utilities
 std::array<double, 3> ViewFactorCalculator::subtract(const std::array<double, 3>& a,
                                                       const std::array<double, 3>& b) {
     return {{a[0] - b[0], a[1] - b[1], a[2] - b[2]}};
@@ -1636,7 +1526,6 @@ void ViewFactorCalculator::SpatialGrid::build(
 
     if (centers.empty()) return;
 
-    // Find bounding box
     min_bound = centers[0];
     max_bound = centers[0];
 
@@ -1647,25 +1536,22 @@ void ViewFactorCalculator::SpatialGrid::build(
         }
     }
 
-    // Add small margin
+    // Pad each side by 1% of the extent plus one cell
     for (int d = 0; d < 3; ++d) {
         double margin = (max_bound[d] - min_bound[d]) * 0.01 + cell_size_hint;
         min_bound[d] -= margin;
         max_bound[d] += margin;
     }
 
-    // Determine cell size and grid dimensions
     for (int d = 0; d < 3; ++d) {
         double extent = max_bound[d] - min_bound[d];
         grid_dims[d] = std::max(1, static_cast<int>(extent / cell_size_hint) + 1);
         cell_size[d] = extent / grid_dims[d];
     }
 
-    // Allocate cells
     int total_cells = grid_dims[0] * grid_dims[1] * grid_dims[2];
     cells.resize(total_cells);
 
-    // Insert centers into cells
     for (size_t i = 0; i < centers.size(); ++i) {
         int cell_idx = getCellIndex(centers[i]);
         if (cell_idx >= 0 && cell_idx < total_cells) {
@@ -1682,13 +1568,13 @@ std::vector<int> ViewFactorCalculator::SpatialGrid::query(
     return result;
 }
 
-// By-reference overload: avoids allocation when caller provides pre-allocated buffer
+// Every face in the cells that overlap the cube of half-width radius. No
+// distance test is applied, by this function or by its callers.
 void ViewFactorCalculator::SpatialGrid::query(
     const std::array<double, 3>& center, double radius, std::vector<int>& result) const {
 
     result.clear();  // Clear but keep capacity
 
-    // Find cell range to search
     std::array<int, 3> min_cell, max_cell;
     for (int d = 0; d < 3; ++d) {
         min_cell[d] = std::max(0, static_cast<int>((center[d] - radius - min_bound[d]) / cell_size[d]));
@@ -1696,12 +1582,10 @@ void ViewFactorCalculator::SpatialGrid::query(
                                static_cast<int>((center[d] + radius - min_bound[d]) / cell_size[d]));
     }
 
-    // Search relevant cells
     for (int iz = min_cell[2]; iz <= max_cell[2]; ++iz) {
         for (int iy = min_cell[1]; iy <= max_cell[1]; ++iy) {
             for (int ix = min_cell[0]; ix <= max_cell[0]; ++ix) {
                 int cell_idx = ix + iy * grid_dims[0] + iz * grid_dims[0] * grid_dims[1];
-                // Note: We return all faces in range; caller will check actual distance
                 result.insert(result.end(), cells[cell_idx].begin(), cells[cell_idx].end());
             }
         }
@@ -1721,31 +1605,30 @@ int ViewFactorCalculator::SpatialGrid::getCellIndex(const std::array<double, 3>&
 }
 
 // ============================================================================
-// Adaptive Neighbor Selection
+// Partner selection
 // ============================================================================
 
 size_t ViewFactorCalculator::computeMemoryBudget(size_t n_faces) const {
     size_t available = getAvailableMemory();
     size_t total = getTotalMemory();
 
-    // If we can't query memory, use a conservative default
+    // If the query fails, assume 8 GB available
     if (available == 0) {
         std::cout << "  Warning: Could not query available memory, using conservative estimate" << std::endl;
-        // Assume 16 GB available, use 50%
         available = 8ULL * 1024 * 1024 * 1024;
     }
 
-    // Reserve 50% of available memory for safety
+    // Use half of the available memory
     size_t budget = available / 2;
 
-    // Subtract estimated overhead
-    size_t embree_bvh = n_faces * 80;      // ~80 bytes per face for BVH
-    size_t working_arrays = n_faces * 100;  // Thread-local buffers
+    // Less an estimated overhead per face
+    size_t embree_bvh = n_faces * 80;      // Embree BVH, about 80 bytes per face
+    size_t working_arrays = n_faces * 100;  // per-thread buffers
     size_t overhead = embree_bvh + working_arrays;
 
     if (budget <= overhead) {
         std::cerr << "  Warning: Very low available memory" << std::endl;
-        // Minimum budget: enough for 50 neighbors per face
+        // Fall back to 50 entries per face
         return n_faces * 50 * 12;
     }
 
@@ -1769,15 +1652,15 @@ std::vector<NeighborData> ViewFactorCalculator::selectNeighborsAdaptive(
 
     if (candidates.empty()) return {};
 
-    // Compute potential view factor for each candidate and store geometry
-    // We store the raw dot products so they can be reused in view factor computation
+    // Ranking weight and pair geometry of each candidate. The signed dot
+    // products are kept for the view-factor evaluation.
     struct CandidateData {
         int j;
         double r;
         double r2;
-        double dot_ni_rhat;  // Raw dot product (signed)
-        double dot_nj_rhat;  // Raw dot product (signed)
-        double potential;    // For sorting (uses absolute cosines)
+        double dot_ni_rhat;
+        double dot_nj_rhat;
+        double potential;    // A_j cos_i cos_j / r^2
     };
     std::vector<CandidateData> candidate_data;
     candidate_data.reserve(candidates.size());
@@ -1785,9 +1668,8 @@ std::vector<NeighborData> ViewFactorCalculator::selectNeighborsAdaptive(
     const auto& c_i = face_centers_[face_i];
     const auto& n_i = face_normals_[face_i];
 
-    // Cluster-pair visibility pre-cull (conservative). Source leaf looked up once;
-    // for each candidate the test is an O(1) dot-product check against precomputed
-    // per-leaf average center/normal. Safe no-op when tree was not built.
+    // Cluster cull (use_cluster_cull): one test of the average centers and
+    // normals of the two octree leaves per candidate. No effect without a tree.
     const ClusterTree* cluster = cluster_tree_.get();
     const int src_leaf = (cluster != nullptr) ? cluster->leafId(face_i) : -1;
 
@@ -1796,9 +1678,7 @@ std::vector<NeighborData> ViewFactorCalculator::selectNeighborsAdaptive(
     for (int j : candidates) {
         if (j == face_i) continue;  // Skip self
 
-        // Conservative cluster-pair cull BEFORE computing per-face geometry.
-        // Saves subtract + sqrt + two dot products per culled candidate and,
-        // more importantly, removes them from the ranking set.
+        // A culled candidate is also left out of the ranking sum
         if (cluster != nullptr && src_leaf >= 0) {
             int j_leaf = cluster->leafId(j);
             if (j_leaf >= 0 && j_leaf != src_leaf &&
@@ -1818,18 +1698,15 @@ std::vector<NeighborData> ViewFactorCalculator::selectNeighborsAdaptive(
         double r = std::sqrt(r2);
         std::array<double, 3> r_hat = {{r_vec[0]/r, r_vec[1]/r, r_vec[2]/r}};
 
-        // Store raw dot products (signed) for later view factor computation
         double dot_ni = dot(n_i, r_hat);
         double dot_nj = dot(n_j, r_hat);
 
-        // EARLY BACKFACE CULLING: Skip if faces cannot see each other
-        // Face i must see j (dot_ni > 0) and face j must face toward i (dot_nj < 0)
-        // Note: dot_nj is dot(n_j, r_hat) where r_hat points from i to j
-        // So for j to face i, n_j should point toward i, meaning dot_nj < 0
+        // Back-facing pairs are dropped: face i must face j (n_i . r_hat > 0)
+        // and face j must face i (n_j . r_hat < 0), with r_hat from i to j
         if (dot_ni <= 0.0 || dot_nj >= 0.0) continue;
 
-        // Potential uses absolute cosines (for ranking purposes)
-        // Since we passed backface culling: dot_ni > 0, -dot_nj > 0
+        // Ranking weight, pi F_ij of the centroid formula. The target is a
+        // fraction of its sum over all front-facing candidates, before occlusion.
         double potential = A_j * dot_ni * (-dot_nj) / r2;
         total_potential += potential;
 
@@ -1838,32 +1715,28 @@ std::vector<NeighborData> ViewFactorCalculator::selectNeighborsAdaptive(
 
     if (candidate_data.empty()) return {};
 
-    // Use std::nth_element for O(K) partial selection instead of O(K log K) full sort
-    // We only need the top max_neighbors candidates sorted
+    // Only the strongest max_neighbors candidates need to be in order
     auto cmp = [](const CandidateData& a, const CandidateData& b) {
-        return a.potential > b.potential;  // Descending order (highest first)
+        return a.potential > b.potential;  // strongest first
     };
 
     size_t max_needed = std::min(candidate_data.size(),
                                   static_cast<size_t>(config_.max_neighbors));
 
     if (max_needed < candidate_data.size()) {
-        // Partial sort: O(K) to partition, then O(N log N) to sort only top N
         std::nth_element(candidate_data.begin(),
                          candidate_data.begin() + max_needed,
                          candidate_data.end(),
                          cmp);
 
-        // Now sort only the top portion for greedy selection
         std::sort(candidate_data.begin(),
                   candidate_data.begin() + max_needed,
                   cmp);
     } else {
-        // Small number of candidates: full sort is fine
         std::sort(candidate_data.begin(), candidate_data.end(), cmp);
     }
 
-    // Select neighbors until target captured energy is reached
+    // Keep the strongest candidates until the target is reached
     std::vector<NeighborData> selected;
     selected.reserve(std::min(candidate_data.size(), static_cast<size_t>(config_.max_neighbors)));
 
@@ -1871,18 +1744,16 @@ std::vector<NeighborData> ViewFactorCalculator::selectNeighborsAdaptive(
     double target = config_.captured_energy_target * total_potential;
 
     for (const auto& cand : candidate_data) {
-        // Check global memory ceiling
+        // Memory budget shared by all faces
         size_t current_count = global_entry_count.load(std::memory_order_relaxed);
         if (current_count >= max_total_entries) {
-            break;  // Global memory limit reached
+            break;
         }
 
-        // Check hard per-face ceiling
         if (static_cast<int>(selected.size()) >= config_.max_neighbors) {
             break;
         }
 
-        // Store neighbor with precomputed geometry
         NeighborData nd;
         nd.neighbor_idx = cand.j;
         nd.geom.r = cand.r;
@@ -1895,7 +1766,7 @@ std::vector<NeighborData> ViewFactorCalculator::selectNeighborsAdaptive(
         captured += cand.potential;
         global_entry_count.fetch_add(1, std::memory_order_relaxed);
 
-        // Check if we've captured enough energy AND have minimum neighbors
+        // Stop once the target is reached with at least min_neighbors
         if (captured >= target &&
             static_cast<int>(selected.size()) >= config_.min_neighbors) {
             break;
@@ -1911,7 +1782,7 @@ std::vector<int> ViewFactorCalculator::selectNeighborsFixed(
 
     if (candidates.empty()) return {};
 
-    // If we have fewer candidates than max, return all (except self)
+    // Every candidate except face_i itself if there are at most max_neighbors
     std::vector<int> neighbors;
     neighbors.reserve(candidates.size());
     for (int j : candidates) {
@@ -1924,7 +1795,8 @@ std::vector<int> ViewFactorCalculator::selectNeighborsFixed(
         return neighbors;
     }
 
-    // Sort by potential view factor and keep top max_neighbors
+    // Otherwise the strongest by A_j |cos_i| |cos_j| / r^2. Back-facing
+    // candidates are not removed here.
     std::vector<std::pair<double, int>> potential_vf;
     potential_vf.reserve(neighbors.size());
 
@@ -1950,10 +1822,9 @@ std::vector<int> ViewFactorCalculator::selectNeighborsFixed(
         double cos_j = std::abs(dot(n_j, r_hat));
 
         double potential = A_j * cos_i * cos_j / r2;
-        potential_vf.push_back({-potential, j});  // Negative for descending sort
+        potential_vf.push_back({-potential, j});  // negated, so the sort puts the strongest first
     }
 
-    // Partial sort to get top max_neighbors
     std::partial_sort(potential_vf.begin(),
                       potential_vf.begin() + config_.max_neighbors,
                       potential_vf.end());

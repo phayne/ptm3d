@@ -1,48 +1,26 @@
-// radiosity_reconstruction.h
-// ---------------------------------------------------------------------------
-// Host-side reconstruction of the terrain's OUTGOING radiosity B from the
-// quantities the engine already publishes.
-//
-// WHY THIS FILE EXISTS AT ALL
-// ---------------------------
-// The converged radiosity vectors B_ir / B_vis are function-local inside
-// RadiositySolver::solveTwoBand (radiation_exchange.cpp:1691) and are discarded
-// when it returns; on the multi-GPU pool route B never leaves the device. Only
-// the ABSORBED band fluxes escape, via lastIndirect{IR,Visible}() and their
-// batch siblings.
-//
-// A passive probe (a flux cube) needs B, not the absorbed flux. Rather than add
-// a device->host readback to a kernel path that is currently bit-identical to
-// the CPU, the host inverts the solver's own two closing identities. The
-// inversion is EXACT, not approximate: solveTwoBand computes
-//
-//     Q_ind_ir [i] = eps_i     * (B_ir [i] - emission  [i]) / (1 - eps_i)
-//     Q_ind_vis[i] = (1 - A_i) * (B_vis[i] - vis_source[i]) /      A_i
-//
-// (radiation_exchange.cpp:1726-1742, with emission = eps*sigma*T^4,
-// vis_source = A_src*Q_dir, reflectivity_ = 1 - emissivity_), so
-//
-//     B_ir [i] = eps_i*sigma*T_i^4 + (1 - eps_i) * ( Q_ind_ir [i] / eps_i    )
-//     B_vis[i] = A_src_i * Q_dir_i +      A_i    * ( Q_ind_vis[i] / (1 - A_i) )
-//
-// which is what this header spells, ONCE. Both the flux-cube post-solve pass
-// and test_flux_cube_identity call these functions; neither writes the algebra
-// out again. That is deliberate -- the per-step source-albedo update is the defect class where one
-// formula acquires two spellings that agree today and drift later.
-//
-// GUARDS
-// ------
-// The inversion divides by eps_i and by (1 - A_i). Where either denominator
-// collapses the identity is ill-posed and the SOLVER ITSELF silently switches
-// to a fallback (last_jacobi_incoming_, guarded by REFL_GUARD = 1e-9) that the
-// host cannot observe or reproduce. So this header REFUSES rather than
-// approximating: checkReconstructible() returns a reason string and the caller
-// is expected to make that a hard error. Never a quiet substitution.
-//
-// UNITS: everything is W/m^2 except temperature (K). B is OUTGOING radiosity
-// (emitted + reflected), i.e. exactly what a passive patch's view-factor row
-// should be dotted against.
-// ---------------------------------------------------------------------------
+/**
+ * @file radiosity_reconstruction.h
+ * @brief Outgoing radiosity of each facet recovered from its absorbed fluxes.
+ *
+ * The radiosity solver (RadiositySolver::solveTwoBand) keeps the absorbed
+ * indirect fluxes of each band but not the converged radiosities B. With
+ * R = 1 - eps the infrared reflectance and A the diffuse visible albedo, it
+ * computes
+ *
+ *     Q_ir  = eps (B_ir - eps sigma T^4) / (1 - eps)
+ *     Q_vis = (1 - A) (B_vis - A_src Q_dir) / A
+ *
+ * where A_src Q_dir is the first scattering of the direct beam. Inverting these
+ * gives
+ *
+ *     B_ir  = eps sigma T^4 + (1 - eps) Q_ir / eps
+ *     B_vis = A_src Q_dir + A Q_vis / (1 - A)
+ *
+ * B is the outgoing radiosity (emitted plus reflected) [W m^-2], the quantity a
+ * view-factor row is multiplied by to give the flux arriving at a passive
+ * target. test_flux_cube_identity checks that these functions reproduce the
+ * solver's own B to 1e-12 relative.
+ */
 #ifndef PTM_RADIOSITY_RECONSTRUCTION_H
 #define PTM_RADIOSITY_RECONSTRUCTION_H
 
@@ -52,42 +30,64 @@
 
 namespace radiation {
 
-// Stefan-Boltzmann, the same constant the solver's computeThermalEmission uses.
+// Stefan-Boltzmann constant [W m^-2 K^-4], equal to ptm::kStefanBoltzmann, which
+// the solver uses for the emission
 constexpr double kReconSigmaSB = 5.670374419e-8;
 
-// Denominator floors. A face outside these cannot be reconstructed, because the
-// solver's own REFL_GUARD fallback becomes active and is invisible from here.
-constexpr double kReconMinEmissivity = 1e-3;   // eps_i must exceed this
-constexpr double kReconMaxAlbedo     = 1.0 - 1e-3;  // A_i must stay below this
+// Limits for the inversion. As eps -> 0 or A -> 1 the facet absorbs nothing in
+// that band, so the absorbed flux cannot determine the reflected part of B,
+// and the factors (1 - eps)/eps and A/(1 - A) amplify its round-off.
+constexpr double kReconMinEmissivity = 1e-3;   // eps must exceed this
+constexpr double kReconMaxAlbedo     = 1.0 - 1e-3;  // A must stay below this
 
-// Thermal-IR outgoing radiosity of one face.
-//   eps        emissivity of the face (operative value; PTM_RAD_EMISSIVITY aware)
-//   T          surface temperature [K]
-//   q_ind_ir   absorbed indirect IR flux [W/m^2] (lastIndirectIR()[i])
+/**
+ * @brief Outgoing thermal infrared radiosity of one facet [W m^-2].
+ *
+ * B_ir = eps sigma T^4 + (1 - eps) Q_ir / eps.
+ *
+ * @param eps       Emissivity the solver used for the facet, > kReconMinEmissivity
+ * @param T         Surface temperature [K]
+ * @param q_ind_ir  Absorbed indirect infrared flux, lastIndirectIR() [W m^-2]
+ * @return B_ir [W m^-2].
+ */
 inline double reconstructBIR(double eps, double T, double q_ind_ir) {
     const double T2 = T * T;
     const double emission = eps * kReconSigmaSB * T2 * T2;
     return emission + (1.0 - eps) * (q_ind_ir / eps);
 }
 
-// Visible (solar) outgoing radiosity of one face.
-//   a_src      incidence-dependent two-band SOURCE albedo actually used this step
-//   q_dir      direct-beam solar flux on the face [W/m^2]
-//   a_bond     hemispheric/Bond albedo = the diffuse OPERATOR reflectance
-//   q_ind_vis  absorbed indirect visible flux [W/m^2] (lastIndirectVisible()[i])
-// NOTE the two albedos are different physical quantities and are NOT
-// interchangeable (radiation_exchange.h:320-340). Passing a_bond for a_src is
-// the two-band source-albedo defect, not a simplification.
+/**
+ * @brief Outgoing visible radiosity of one facet [W m^-2].
+ *
+ * B_vis = A_src Q_dir + A Q_vis / (1 - A).
+ *
+ * @param a_src      Albedo for the direct beam at its incidence angle, as used
+ *                   by the solver in this step (RadiositySolver::setSolarSourceAlbedo)
+ * @param q_dir      Direct solar flux on the facet [W m^-2]
+ * @param a_bond     Diffuse (Bond) albedo, the reflectance of the scattering
+ *                   operator, < kReconMaxAlbedo
+ * @param q_ind_vis  Absorbed indirect visible flux, lastIndirectVisible() [W m^-2]
+ * @return B_vis [W m^-2].
+ * @note a_src and a_bond differ in general. Passing the Bond albedo for a_src
+ *       gives a wrong B_vis whenever the albedo depends on incidence.
+ */
 inline double reconstructBVis(double a_src, double q_dir,
                               double a_bond, double q_ind_vis) {
     return a_src * q_dir + a_bond * (q_ind_vis / (1.0 - a_bond));
 }
 
-// Whether every face can be reconstructed. Returns true when it can; otherwise
-// returns false and fills `reason` with the offending face and value. The
-// caller must treat false as a hard error -- reconstructing anyway would divide
-// by a collapsing denominator, and falling back silently is the failure mode
-// this whole file is arranged to avoid.
+/**
+ * @brief Check that every facet is within the limits of the inversion.
+ *
+ * @param emissivity   Emissivity per facet
+ * @param bond_albedo  Diffuse (Bond) albedo per facet
+ * @param reason       Receives the first failing facet and its value, or is
+ *                     cleared if all pass
+ * @return True if every facet has eps > kReconMinEmissivity and
+ *         A < kReconMaxAlbedo.
+ * @note The caller stops with an error on false. No approximate value is
+ *       substituted.
+ */
 inline bool checkReconstructible(const std::vector<double>& emissivity,
                                  const std::vector<double>& bond_albedo,
                                  std::string& reason) {
