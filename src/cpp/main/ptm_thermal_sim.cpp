@@ -2449,8 +2449,9 @@ struct IntegrationWindow { int start = 0; int steps = 0; };
  * The window lies in the output segment after the equilibration steps, so day
  * counts are converted at the output cadence. The run's mean cadence,
  * total_time_steps / total_simulation_days, is used only when the output
- * cadence is not known, since it mixes in the equilibration cadence and would
- * shorten the window when the two differ. The window is limited to the run.
+ * cadence is not known, since it mixes in the equilibration cadence and gives
+ * the wrong window length when the two differ (too short when the
+ * equilibration cadence is the coarser). The window is limited to the run.
  *
  * @param equilibration_steps           Number of equilibration steps
  * @param total_time_steps              Number of steps in the run
@@ -3079,11 +3080,12 @@ static inline int envTristateFlag(const char* name) {
 
 // ---- PTM_RAD_SKIP_EQ_STEPS: skip the radiosity sweep over the equilibration steps ----
 // The coupling loop's radiosity sweep runs over every step, equilibration
-// included. On the GPU two-phase path the whole-mesh solver records surface
-// temperatures over the output window only, so the equilibration steps would
-// be solved against a 0 K surface. With the GPU re-solve in resume mode, and
-// the face selection limited to the output window (PTM_RAD_SELECT_OUTPUT_WINDOW),
-// those steps feed nothing.
+// included. With thermal.gpu_rethermal: resume on a GPU two-phase run, the
+// whole-mesh solver records surface temperatures over the output window
+// only, so the equilibration steps would be solved against a 0 K surface.
+// The resume re-solve does not read them, and with the facet selection
+// limited to the output window (PTM_RAD_SELECT_OUTPUT_WINDOW) those steps
+// feed nothing. Under seed_series the equilibration span is recorded and used.
 // The variable is on unless set to 0, but the skip is used only on a GPU
 // two-phase run with thermal.gpu_rethermal: resume and no location export. On
 // any other path (CPU re-solve, single cadence, the default seed_series
@@ -3103,11 +3105,12 @@ static inline bool radSkipEqStepsForced() {
 // ---- PTM_RAD_SELECT_OUTPUT_WINDOW -------------------------------------------
 // The coupling loop's facet selection takes max_t of the indirect flux and
 // predicts the output-window response pred_dT = (1 - A) dF / (4 eps sigma T^3).
-// On the GPU two-phase path the equilibration part of that maximum is computed
-// against a 0 K surface, so it is not a flux the output window sees. The
-// maximum is then taken over [equilibration_steps, total) only. The variable
-// is on unless set to 0, but the restriction applies only on a GPU two-phase
-// run whose re-solve is not seed_series, or when the variable is set to 1.
+// On a GPU two-phase run with thermal.gpu_rethermal: resume, the
+// equilibration part of that maximum is computed against a 0 K surface,
+// so it is not a flux the output window sees. The maximum is then taken over
+// [equilibration_steps, total) only. The variable is on unless set to 0, but
+// the restriction applies only on a GPU two-phase run whose re-solve is not
+// seed_series, or when the variable is set to 1.
 // On other paths the equilibration span carries real temperatures and is kept.
 /// True unless PTM_RAD_SELECT_OUTPUT_WINDOW is set off.
 static inline bool radSelectOutputWindowEnabled() {
@@ -3119,10 +3122,12 @@ static inline bool radSelectOutputWindowEnabled() {
  * @brief Whether the run is two-phase: equilibration and output at different cadences.
  *
  * On a two-phase run the GPU solvers run the equilibration as a separate call
- * at eq_dt and record surface temperatures over the output window only. On a
- * single-cadence run the solvers record every step, and the coupling re-solve
- * reads the flux from t = 0. Shared by the whole-mesh GPU solver, the
- * selected-facet re-solve and the PTM_RAD_SKIP_EQ_STEPS check.
+ * at eq_dt. Under thermal.gpu_rethermal: resume they record surface
+ * temperatures over the output window only. Under seed_series (the default)
+ * the equilibration span is recorded as well. On a single-cadence run the
+ * solvers record every step, and the coupling re-solve reads the flux from
+ * t = 0. Shared by the whole-mesh GPU solver, the selected-facet re-solve and
+ * the PTM_RAD_SKIP_EQ_STEPS check.
  *
  * @param times                Step times [s]
  * @param equilibration_steps  Number of equilibration steps
@@ -3180,10 +3185,11 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     const std::string& initial_state_file = "",
     const std::string& final_state_file   = "",
     // When not null, receives T(z) [K] of every facet at the end of the
-    // equilibration (layer-major, n_layers x n_faces). The coupling re-solve
-    // starts from it and runs only the output cycle with the updated flux. On a
-    // single-phase run, which includes every warm-started chunk, it holds the
-    // state at the start of the output cycle.
+    // equilibration (layer-major, n_layers x n_faces). On a single-phase run,
+    // which includes every warm-started chunk, it holds the state at the start
+    // of the output cycle. With thermal.gpu_rethermal: resume the coupling
+    // re-solve starts from it and runs only the output cycle. With seed_series
+    // (the default) the re-solve re-seeds and re-equilibrates instead.
     std::vector<float>* post_eq_T_out = nullptr,
     // Multi-GPU settings (thermal.gpu_* in config_parser.h). gpu_devices = 1
     // with no gpu_device_ids is the single-device path, 0 uses every GPU, and
@@ -3211,11 +3217,17 @@ bool runThermalForSelectedFaces_GPU(
     const std::vector<double>& primary_reflected_values,
     const std::vector<double>& primary_ir_values,
     // Absorbed indirect flux per facet and step [W m^-2] from the radiosity
-    // solver (already multiplied by the emissivity), added to the composed flux
+    // solver, added to the composed flux. The infrared part is already
+    // multiplied by the emissivity and, in the two-band solve (the default),
+    // the visible part by 1 - A.
     const std::vector<std::vector<double>>& indirect_flux_series,
     // T(z) [K] at the end of the first solve's equilibration (layer-major,
-    // n_layers x n_faces). When sized for the mesh, the re-solve starts from it
-    // and skips its own equilibration.
+    // n_layers x n_faces). Required: with a wrong size the call returns false
+    // and the caller falls back to the CPU re-solve. With
+    // thermal.gpu_rethermal: resume, or on a warm-started chunk, the re-solve
+    // starts from it and skips its own equilibration. With seed_series (the
+    // default) and an equilibration span, it re-seeds and re-equilibrates on the
+    // composed flux.
     const std::vector<float>& post_eq_T_state,
     const std::vector<double>& times,
     int total_time_steps,
