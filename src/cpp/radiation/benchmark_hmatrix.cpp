@@ -1,9 +1,16 @@
 /**
  * @file benchmark_hmatrix.cpp
- * @brief Benchmark comparing H-matrix vs sparse view factor performance
+ * @brief Memory, build time and matrix-vector product time of the H-matrix
+ *        view factors against the sparse view-factor matrix.
  *
- * Tests memory usage, compression ratios, and MVP performance for
- * different mesh sizes based on Potter et al. (2023) approach.
+ * The sparse view-factor matrix is the standard method and the default
+ * (radiation.use_hmatrix: false). The H-matrix stores well-separated blocks in
+ * low-rank form, after Potter et al. (2023). On spherical bowl craters of 456
+ * to 2,940 facets the tool prints both matrices' memory and build time, the
+ * time per product, and the largest difference between the two products. It
+ * then repeats one mesh over a range of compression tolerances, checks that a
+ * saved and reloaded H-matrix gives the same product, and compares the
+ * randomized and Jacobi SVD.
  */
 
 #include <iostream>
@@ -29,7 +36,18 @@ namespace benchmark {
 constexpr double PI = 3.14159265358979323846;
 
 /**
- * @brief Generate a bowl-shaped crater mesh
+ * @brief Spherical bowl crater mesh, a cap of the sphere of radius
+ *        R = (d^2 + r_rim^2) / (2 d) with its floor at z = -d and rim at z = 0.
+ *
+ * Vertex rings are equally spaced in polar angle from the floor to the rim,
+ * which gives n_azimuth (2 n_rings - 1) facets. Face centers and unit normals
+ * are filled, with the normals turned toward the sphere center (into the bowl).
+ *
+ * @param diameter           Rim diameter 2 r_rim [m]
+ * @param depth_to_diameter  d / (2 r_rim), in (0, 0.5] (no deeper than a hemisphere)
+ * @param n_rings            Number of vertex rings, >= 1
+ * @param n_azimuth          Vertices per ring, >= 3
+ * @return The mesh.
  */
 std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
     double diameter,
@@ -48,7 +66,7 @@ std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
     // Center vertex (crater floor)
     mesh->vertices.push_back({{0.0, 0.0, -d}});
 
-    // Generate rings
+    // Ring k at polar angle (k / n_rings) theta_max from the sphere's axis
     for (int ring = 1; ring <= n_rings; ++ring) {
         double t = static_cast<double>(ring) / n_rings;
         double theta = t * theta_max;
@@ -61,7 +79,7 @@ std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
         }
     }
 
-    // Generate faces - center to first ring
+    // Fan from the floor center to the first ring
     for (int az = 0; az < n_azimuth; ++az) {
         int next_az = (az + 1) % n_azimuth;
         mesh->faces.push_back({{0, 1 + az, 1 + next_az}});
@@ -84,7 +102,7 @@ std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
         }
     }
 
-    // Compute face properties
+    // Face centers and unit normals
     mesh->face_centers.resize(mesh->faces.size());
     mesh->face_normals.resize(mesh->faces.size());
 
@@ -134,9 +152,7 @@ std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
     return mesh;
 }
 
-/**
- * @brief Create Embree scene from mesh
- */
+/// Committed Embree scene with the mesh as one float32 triangle geometry.
 RTCScene createEmbreeScene(RTCDevice device, const std::shared_ptr<ptm::Mesh>& mesh) {
     RTCScene scene = rtcNewScene(device);
 
@@ -172,24 +188,34 @@ RTCScene createEmbreeScene(RTCDevice device, const std::shared_ptr<ptm::Mesh>& m
     return scene;
 }
 
+/// Sizes and timings from one runBenchmark() call. Times are per call [ms].
 struct BenchmarkResult {
     size_t n_faces;
     double sparse_build_time_ms;
     double hmatrix_build_time_ms;
     size_t sparse_memory_bytes;
     size_t hmatrix_memory_bytes;
-    double compression_ratio;
+    double compression_ratio;        // sparse bytes / H-matrix bytes
     double sparse_mvp_time_ms;
     double hmatrix_mvp_time_ms;
-    double mvp_speedup;
-    size_t num_zero_blocks;
-    size_t num_sparse_blocks;
-    size_t num_lowrank_blocks;
-    size_t num_hierarchical_blocks;
+    double mvp_speedup;              // sparse product time / H-matrix product time
+    size_t num_zero_blocks;          // Not set
+    size_t num_sparse_blocks;        // Not set
+    size_t num_lowrank_blocks;       // Not set
+    size_t num_hierarchical_blocks;  // Not set
 };
 
 /**
- * @brief Run benchmark for a given mesh size
+ * @brief Build both matrices on one bowl (1 km across, depth/diameter 0.2) and compare them.
+ *
+ * The product is F x with x a vector of ones, so each entry is a row sum of F.
+ * Both matrices use visibility_threshold 1e-8. The sparse calculator runs with
+ * max_neighbors 5,000 and search_radius_factor 50.
+ *
+ * @param n_rings            Vertex rings of the bowl
+ * @param n_azimuth          Vertices per ring
+ * @param hmatrix_tolerance  SVD truncation tolerance, relative to the largest singular value
+ * @return Sizes, build times and product times.
  */
 BenchmarkResult runBenchmark(int n_rings, int n_azimuth, double hmatrix_tolerance) {
     BenchmarkResult result;
@@ -288,7 +314,8 @@ BenchmarkResult runBenchmark(int n_rings, int n_azimuth, double hmatrix_toleranc
     result.mvp_speedup = result.sparse_mvp_time_ms / result.hmatrix_mvp_time_ms;
     std::cout << "    MVP speedup: " << result.mvp_speedup << "x" << std::endl;
 
-    // Check accuracy
+    // Largest absolute and relative difference of the H-matrix product from
+    // the sparse one
     double max_error = 0.0;
     double max_rel_error = 0.0;
     for (size_t i = 0; i < result.n_faces; ++i) {
@@ -318,12 +345,12 @@ int main(int argc, char** argv) {
 
     std::vector<radiation::benchmark::BenchmarkResult> results;
 
-    // Test different mesh sizes (start small to avoid memory issues)
+    // (n_rings, n_azimuth) of each bowl
     std::vector<std::pair<int, int>> mesh_sizes = {
-        {10, 24},   // ~480 faces
-        {15, 36},   // ~1080 faces
-        {20, 48},   // ~1920 faces
-        {25, 60},   // ~3000 faces
+        {10, 24},   // 456 faces
+        {15, 36},   // 1,044 faces
+        {20, 48},   // 1,872 faces
+        {25, 60},   // 2,940 faces
     };
 
     double tolerance = 1e-2;
@@ -357,7 +384,7 @@ int main(int argc, char** argv) {
                   << std::endl;
     }
 
-    // Test different tolerances (using smaller mesh)
+    // Compression tolerances on the 1,044-facet bowl
     std::cout << "\n\n========== TOLERANCE STUDY (1500 faces) ==========" << std::endl;
     std::vector<double> tolerances = {1e-1, 5e-2, 1e-2, 5e-3, 1e-3};
 
@@ -366,10 +393,9 @@ int main(int argc, char** argv) {
         auto result = radiation::benchmark::runBenchmark(15, 36, tol);
     }
 
-    // Test serialization
+    // Save and reload: the reloaded matrix must reproduce the product to 1e-10
     std::cout << "\n\n========== SERIALIZATION TEST ==========" << std::endl;
     {
-        // Build H-matrix
         double diameter = 1000.0;
         double depth_to_diameter = 0.2;
         auto mesh = radiation::benchmark::generateBowlCraterMesh(diameter, depth_to_diameter, 15, 36);
@@ -427,7 +453,10 @@ int main(int argc, char** argv) {
         rtcReleaseDevice(device);
     }
 
-    // Compare Randomized SVD vs JacobiSVD
+    // Randomized against Jacobi SVD on the 1,872-facet bowl: build time and
+    // the sum of all row sums of F. ACA, the default compression method,
+    // handles the admissible blocks in both runs, and the SVD method applies
+    // only to the other blocks that are compressed.
     std::cout << "\n\n========== SVD METHOD COMPARISON ==========" << std::endl;
     {
         double diameter = 1000.0;
@@ -442,7 +471,7 @@ int main(int argc, char** argv) {
         config.enabled = true;
         config.verbose = false;
 
-        // Test Randomized SVD (default)
+        // Randomized SVD (the default svd_method)
         {
             radiation::HMatrixConfig hconfig;
             hconfig.compression_tolerance = 0.01;

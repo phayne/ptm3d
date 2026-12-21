@@ -1,13 +1,15 @@
 /**
- * H-Matrix Profiling Tool
+ * @file profile_hmatrix.cpp
+ * @brief Build time of the H-matrix view factors on paraboloid bowl craters.
  *
- * Identifies computational bottlenecks in the H-matrix view factor computation.
- * Instruments each phase to measure time spent in:
- * - Face data precomputation
- * - Quadtree construction
- * - View factor computation (ray tracing + geometry)
- * - SVD compression
- * - Block construction overhead
+ * Builds HMatrixViewFactor on bowls of 456 to 2,940 facets and prints the
+ * total build time with a breakdown into geometry checks, ray tracing and SVD
+ * compression, and the fraction of facet pairs culled before ray tracing.
+ *
+ * @note No CMake target builds this file. The counters it prints are defined
+ *       here in radiation::profile, and the library does not increment them,
+ *       so every count and partial time reads zero. Only the total build time
+ *       is timed.
  */
 
 #include <iostream>
@@ -26,7 +28,8 @@
 namespace radiation {
 namespace profile {
 
-// Global counters for profiling (atomic for thread safety)
+// Event counters, atomic for use from build threads (not incremented by the
+// library, see the file note)
 std::atomic<size_t> g_ray_trace_count{0};
 std::atomic<size_t> g_view_factor_calls{0};
 std::atomic<size_t> g_culled_backface{0};
@@ -35,11 +38,12 @@ std::atomic<size_t> g_culled_distance{0};
 std::atomic<size_t> g_svd_calls{0};
 std::atomic<size_t> g_svd_total_elements{0};
 
-// Timing accumulators (in microseconds)
+// Time accumulators [us]
 std::atomic<long long> g_time_ray_trace_us{0};
 std::atomic<long long> g_time_geometry_us{0};
 std::atomic<long long> g_time_svd_us{0};
 
+/// Set every counter and time accumulator to zero.
 void resetCounters() {
     g_ray_trace_count = 0;
     g_view_factor_calls = 0;
@@ -53,6 +57,7 @@ void resetCounters() {
     g_time_svd_us = 0;
 }
 
+/// Print the counters, each as a count and a percentage of the view factor calls.
 void printCounters() {
     std::cout << "\n=== PROFILING RESULTS ===" << std::endl;
     std::cout << "View factor calls:     " << g_view_factor_calls.load() << std::endl;
@@ -72,7 +77,19 @@ void printCounters() {
     std::cout << "  SVD compression:     " << (g_time_svd_us.load() / 1000.0) << " ms" << std::endl;
 }
 
-// Generate a bowl crater mesh for testing
+/**
+ * @brief Paraboloid bowl crater mesh, z = h (r/R)^2 - h.
+ *
+ * The floor center is at z = -h and the rim at z = 0. Vertices lie on
+ * n_rings rings at equal radial spacing plus the center, which gives
+ * n_azimuth (2 n_rings - 1) facets. Only vertices and faces are filled.
+ *
+ * @param diameter           Rim diameter 2R [m]
+ * @param depth_to_diameter  h / (2R)
+ * @param n_rings            Number of vertex rings, >= 1
+ * @param n_azimuth          Vertices per ring, >= 3
+ * @return The mesh.
+ */
 std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
     double diameter, double depth_to_diameter, int n_rings, int n_azimuth) {
 
@@ -81,10 +98,6 @@ std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
     double radius = diameter / 2.0;
     double depth = diameter * depth_to_diameter;
 
-    // Parabolic bowl: z = depth * (r/radius)^2 - depth
-    // So z ranges from -depth (center) to 0 (rim)
-
-    // Generate vertices
     // Center vertex
     mesh->vertices.push_back({{0.0, 0.0, -depth}});
 
@@ -103,14 +116,13 @@ std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
         }
     }
 
-    // Generate faces
-    // Center fan
+    // Center fan, n_azimuth triangles
     for (int az = 0; az < n_azimuth; ++az) {
         int next_az = (az + 1) % n_azimuth;
         mesh->faces.push_back({{0, 1 + az, 1 + next_az}});
     }
 
-    // Ring strips
+    // Strips between rings, two triangles per azimuth step
     for (int ring = 1; ring < n_rings; ++ring) {
         int base_inner = 1 + (ring - 1) * n_azimuth;
         int base_outer = 1 + ring * n_azimuth;
@@ -131,6 +143,7 @@ std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
     return mesh;
 }
 
+/// Committed Embree scene with the mesh as one float32 triangle geometry.
 RTCScene createEmbreeScene(RTCDevice device, const std::shared_ptr<ptm::Mesh>& mesh) {
     RTCScene scene = rtcNewScene(device);
 
@@ -164,14 +177,15 @@ RTCScene createEmbreeScene(RTCDevice device, const std::shared_ptr<ptm::Mesh>& m
     return scene;
 }
 
+/// Timings [ms] and counts from one profiling run.
 struct ProfilingResult {
     int num_faces;
     double total_time_ms;
-    double precompute_time_ms;
-    double quadtree_time_ms;
-    double block_build_time_ms;
+    double precompute_time_ms;   // Not set
+    double quadtree_time_ms;     // Not set
+    double block_build_time_ms;  // Not set
 
-    // From counters
+    // From the counters
     size_t view_factor_calls;
     size_t ray_traces;
     size_t culled_total;
@@ -184,6 +198,14 @@ struct ProfilingResult {
     size_t svd_calls;
 };
 
+/**
+ * @brief Build the H-matrix on one bowl (1 km across, depth/diameter 0.2) and time it.
+ *
+ * @param n_rings    Vertex rings of the bowl
+ * @param n_azimuth  Vertices per ring
+ * @param tolerance  SVD truncation tolerance, relative to the largest singular value
+ * @return Total build time and the counter values.
+ */
 ProfilingResult runProfiling(int n_rings, int n_azimuth, double tolerance) {
     ProfilingResult result;
     resetCounters();
@@ -250,12 +272,12 @@ int main(int argc, char** argv) {
 
     std::vector<radiation::profile::ProfilingResult> results;
 
-    // Test different mesh sizes
+    // (n_rings, n_azimuth) of each bowl
     std::vector<std::pair<int, int>> mesh_sizes = {
-        {10, 24},   // ~480 faces
-        {15, 36},   // ~1080 faces
-        {20, 48},   // ~1920 faces
-        {25, 60},   // ~3000 faces
+        {10, 24},   // 456 faces
+        {15, 36},   // 1,044 faces
+        {20, 48},   // 1,872 faces
+        {25, 60},   // 2,940 faces
     };
 
     double tolerance = 1e-2;
@@ -293,10 +315,10 @@ int main(int argc, char** argv) {
                   << std::endl;
     }
 
-    // Analysis
+    // Shares of the total build time, for the largest mesh
     std::cout << "\n\n========== BOTTLENECK ANALYSIS ==========" << std::endl;
     if (!results.empty()) {
-        const auto& r = results.back();  // Use largest mesh
+        const auto& r = results.back();
         double accounted = r.geometry_time_ms + r.ray_trace_time_ms + r.svd_time_ms;
         double overhead = r.total_time_ms - accounted;
 
