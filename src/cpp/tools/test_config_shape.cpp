@@ -1,33 +1,14 @@
-// test_config_shape -- the YAML SHAPE guards in ConfigParser::loadFromYAML.
-//
-// WHY THIS EXISTS
-// ---------------
-// yaml-cpp iterates a SCALAR node as an EMPTY range. Every key the parser reads
-// with `for (const auto& item : node)` therefore has the same latent failure: a
-// value written without brackets clears the destination container and then
-// never fills it, and the run proceeds on an empty list.
-//
-// Measured on the shipped depth-map binary (2026-09-06), before the guard:
-//
-//   output:                     the run COMPLETED, exit 0, wrote no subsurface
-//     map_depths_m: 0.05        maps, and said NOTHING -- a forgotten pair of
-//                               brackets is a silent surface-only run
-//                               
-//
-//   output:                     the run STOPPED, exit 1, reporting
-//     map_depth_stats: avg      "output.map_depth_stats is empty" -- for a file
-//                               that plainly named a statistic. Right verdict,
-//                               wrong diagnosis, and the wrong fix to try
-//                               
-//
-// The arms below pin BOTH directions: the malformed forms are refused and the
-// message names the list form, and every legal spelling -- a list, an empty
-// list, a null, an absent key -- still parses to exactly the values it did
-// before. Without that second half the guard could refuse everything and still
-// look like a fix.
-//
-// Standalone, like every other test here: no ctest, no gtest.
-//   ./build/bin/test_config_shape
+/**
+ * @file test_config_shape.cpp
+ * @brief Tests the list-shape checks and the lateral-scheme default of ConfigParser::loadFromYAML.
+ *
+ * Each case writes a small YAML file and loads it. A list-valued key written
+ * as a scalar or a map must fail to load, and the message must contain the
+ * listed phrases. Every valid spelling (a list, the block form, an empty list,
+ * null, an absent key) must load to the expected values. The program prints
+ * one line per check and passes, with exit status 0, only if every check
+ * holds. Run as ./build/bin/test_config_shape.
+ */
 
 #include "config_parser.h"
 
@@ -42,9 +23,10 @@
 
 namespace {
 
-int g_checks = 0;
-int g_failed = 0;
+int g_checks = 0;  ///< Checks run
+int g_failed = 0;  ///< Checks failed
 
+/// Count one check and print ok or FAIL with its description.
 void check(bool ok, const std::string& what) {
     ++g_checks;
     if (ok) {
@@ -55,11 +37,11 @@ void check(bool ok, const std::string& what) {
     }
 }
 
-// Scratch YAML files, removed when the test ends. One throwaway directory, so
-// nothing is left behind and no two arms can collide on a name.
+// Scratch YAML files in one temporary directory, removed when the test ends
 std::string g_dir;
 std::vector<std::string> g_temps;
 
+/// Create the scratch directory under /tmp on first use, and return it. Exits with status 2 on failure.
 std::string scratchDir() {
     if (!g_dir.empty()) return g_dir;
     char tmpl[] = "/tmp/ptm_config_shape_XXXXXX";
@@ -72,6 +54,7 @@ std::string scratchDir() {
     return g_dir;
 }
 
+/// Write body to a new numbered YAML file in the scratch directory and return its path.
 std::string writeConfig(const std::string& body) {
     const std::string path = scratchDir() + "/case" +
                              std::to_string(g_temps.size()) + ".yaml";
@@ -82,19 +65,21 @@ std::string writeConfig(const std::string& body) {
     return path;
 }
 
+/// Remove the scratch files and directory.
 void cleanup() {
     for (const auto& p : g_temps) ::remove(p.c_str());
     if (!g_dir.empty()) ::rmdir(g_dir.c_str());
 }
 
-// `(threw, message)` from one load. The parser wraps every internal throw as
-// "Error loading config: <msg>", so the caller matches on the inner text.
+/// Result of one load: whether it threw, the message, and the parsed configuration.
+/// loadFromYAML prefixes the message ("Error loading config: "), so checks match a substring.
 struct Load {
     bool threw = false;
     std::string message;
     ptm::SimulationConfig config;
 };
 
+/// Write body to a scratch file and load it with ConfigParser::loadFromYAML.
 Load load(const std::string& body) {
     Load result;
     const std::string path = writeConfig(body);
@@ -108,13 +93,20 @@ Load load(const std::string& body) {
     return result;
 }
 
+/// True if the load's message contains needle.
 bool says(const Load& load, const std::string& needle) {
     return load.message.find(needle) != std::string::npos;
 }
 
-// One load, then one arm per thing the message has to say. Loading the same
-// config once per needle would parse it three times and print the refusal three
-// times, which buries the one line a reader wants.
+/**
+ * @brief Check that body fails to load and that the message contains every needle.
+ *
+ * The file is loaded once and each needle is a separate check.
+ *
+ * @param body     YAML text
+ * @param needles  Phrases the message must contain
+ * @param what     Description printed with the checks
+ */
 void refuses(const std::string& body,
              std::initializer_list<const char*> needles,
              const std::string& what) {
@@ -138,9 +130,8 @@ void refuses(const std::string& body,
 int main() {
     std::cout << "test_config_shape -- YAML list keys that are not lists\n";
 
-    // ------------------------------------------------------------------
-    // 1. output.map_depths_m
-    // ------------------------------------------------------------------
+    // [1] output.map_depths_m: a scalar, a quoted list and a map fail, the value
+    // is quoted back safely, valid spellings parse
     std::cout << "\n[1] output.map_depths_m\n";
     refuses("output:\n  map_depths_m: 0.05\n",
             {"must be a YAML LIST",              // the shape expected
@@ -152,8 +143,8 @@ int main() {
     refuses("output:\n  map_depths_m:\n    a: 1\n", {"a mapping"},
             "a mapping is refused and named as one");
     {
-        // The quoted-back value is file content on its way to a terminal.
-        // A scalar carrying an escape sequence must not reach it intact.
+        // The quoted value must have control characters replaced and be cut
+        // after 60 characters
         const Load r = load("output:\n  map_depths_m: \"\\e[31mred\"\n");
         check(r.threw && r.message.find('\x1b') == std::string::npos &&
                   says(r, "?[31mred"),
@@ -187,10 +178,7 @@ int main() {
               "an EMPTY list is accepted -- it is how the product is off");
     }
     {
-        // `map_depths_m:` with nothing after it. yaml-cpp's operator bool() is
-        // IsDefined(), so this arrives at the guard truthy while being neither
-        // a sequence nor a scalar. It is the natural spelling of "none" and
-        // must keep meaning the same as [], or a legal file starts failing.
+        // The key with nothing after it is a null node and must mean the same as []
         const Load r = load("output:\n  map_depths_m:\n");
         check(!r.threw && r.config.output.map_depths_m.empty(),
               "a NULL value means off, exactly as [] does");
@@ -201,9 +189,8 @@ int main() {
               "an ABSENT key is off, and is not a refusal");
     }
 
-    // ------------------------------------------------------------------
-    // 2. output.map_depth_stats
-    // ------------------------------------------------------------------
+    // [2] output.map_depth_stats: a scalar fails, valid spellings parse, the
+    // default is kept when the key is absent
     std::cout << "\n[2] output.map_depth_stats\n";
     refuses("output:\n  map_depth_stats: avg\n",
             {"must be a YAML LIST",
@@ -211,12 +198,7 @@ int main() {
              "(avg)"},
             "a bare scalar statistic is refused");
     {
-        // The misdiagnosis this replaced. "output.map_depth_stats is empty" was
-        // the WRONG sentence for a file that named a statistic, and it sent the
-        // reader to look for a missing value rather than a missing pair of
-        // brackets. The replacement may MENTION that old report -- it explains
-        // where the run would otherwise have stopped -- but it must not be the
-        // diagnosis, and the value the file gave has to appear.
+        // A file that names a statistic must not be told its list is empty
         const Load r = load("output:\n  map_depth_stats: avg\n");
         check(r.threw && !says(r, "output.map_depth_stats is empty"),
               "the refusal no longer DIAGNOSES a named statistic as an empty list");
@@ -229,10 +211,8 @@ int main() {
               "a real list still parses to its two statistics");
     }
     {
-        // A NULL statistic list stays legal AT THE PARSER and is caught later,
-        // by depth_map_plan's empty-statistic clause, where "is empty" is the
-        // true sentence. Moving it here would refuse a file the engine has
-        // always been able to read and diagnose correctly.
+        // A null statistic list loads as empty. The depth-map plan reports an
+        // empty list later, where that message is correct.
         const Load r = load("output:\n  map_depth_stats:\n");
         check(!r.threw && r.config.output.map_depth_stats.empty(),
               "a NULL statistic list parses to empty and is left to the plan");
@@ -243,18 +223,10 @@ int main() {
               "an ABSENT statistic key keeps the engine's default three");
     }
 
-    // ------------------------------------------------------------------
-    // 3. do no harm: the guard fires on these two keys and nothing else
-    // ------------------------------------------------------------------
-    // ------------------------------------------------------------------
-    // 3. the GPU device lists -- the same defect, and a SAFETY one
-    // ------------------------------------------------------------------
-    // `gpu_device_ids` overrides `gpu_devices` only while it is NON-EMPTY
-    // (config_parser.h:173-179). A scalar therefore does not pin a different
-    // card, it drops the pin: the run falls back to `gpu_devices`, which is 1
-    // (first GPU) by default and EVERY enumerated GPU at 0/auto. Written next
-    // to `gpu_devices: 0`, `gpu_device_ids: 2` silently means "all of them" --
-    // the load pattern that hard-wedges this machine's W6800X.
+    // [3] gpu_device_ids in thermal, illumination and radiation. The list
+    // overrides gpu_devices only when non-empty, so a scalar read as an empty
+    // list would fall back to gpu_devices (0 selects every GPU). The message
+    // must say so.
     std::cout << "\n[3] the GPU device lists (thermal / illumination / radiation)\n";
     for (const char* section : {"thermal", "illumination", "radiation"}) {
         const std::string sec(section);
@@ -270,8 +242,7 @@ int main() {
             check(!r.threw, "a real " + sec + ".gpu_device_ids list still parses");
         }
         {
-            // Bare `gpu_device_ids:` keeps meaning "no explicit pin", exactly
-            // as omitting the key does. Refusing it would break a legal file.
+            // A null value means no explicit selection, as an absent key does
             const Load r = load(sec + ":\n  gpu_device_ids:\n");
             check(!r.threw, "a NULL " + sec + ".gpu_device_ids is still 'no pin'");
         }
@@ -284,9 +255,8 @@ int main() {
               "...and the indices it parses are the ones written");
     }
 
-    // ------------------------------------------------------------------
-    // 4. generic_body.shape.semi_axes_km -- TWO silent skips, not one
-    // ------------------------------------------------------------------
+    // [4] generic_body.shape.semi_axes_km: a scalar and a list of other than
+    // three values fail, three values parse in order
     std::cout << "\n[4] generic_body.shape.semi_axes_km\n";
     refuses("generic_body:\n  shape:\n    semi_axes_km: 1.2\n",
             {"must be a YAML LIST", "keep its DEFAULT", "(1.2)"},
@@ -312,12 +282,8 @@ int main() {
               "a shape block WITHOUT the key is untouched by the guard");
     }
 
-    // ------------------------------------------------------------------
-    // 4b. flux_cubes.locations (PTM-599) -- a sequence of MAPS
-    // ------------------------------------------------------------------
-    // Before the guard, a scalar or a single mapping written without `- `
-    // failed an IsSequence() test and was dropped silently: the run then
-    // checked no location name and no position against the geometry cache.
+    // [4b] flux_cubes.locations, a list of maps: a scalar, a single map, and an
+    // entry with only one of lat_deg and lon_deg fail
     std::cout << "\n[4b] flux_cubes.locations\n";
     refuses("flux_cubes:\n  locations: pad_A\n",
             {"must be a YAML LIST", "flux_cubes.locations", "(pad_A)"},
@@ -350,22 +316,17 @@ int main() {
             {"only one of", "pad_A"},
             "an entry with lat_deg but no lon_deg is refused (half a coordinate)");
 
-    // ------------------------------------------------------------------
-    // 5. do no harm: the guard is per key, not blanket strictness
-    // ------------------------------------------------------------------
+    // [5] Scalar keys next to the list keys still parse
     std::cout << "\n[5] the guard is scoped\n";
     {
-        // The control. `gpu_batch_size` sits beside `gpu_device_ids`, is read
-        // with the same direct-node style, and is a SCALAR key -- so if the
-        // change had become blanket strictness rather than a per-key guard,
-        // this is what would break.
+        // thermal.gpu_batch_size is a scalar read by subscript, like gpu_device_ids
         const Load r = load("thermal:\n  gpu_batch_size: 4096\n");
         check(!r.threw && r.config.thermal.gpu_batch_size == 4096,
               "a neighboring SCALAR key is unaffected -- the guard is per key, "
               "not blanket strictness");
     }
     {
-        // radiation.gpu_batch_size: an integer, or `auto` (= 0, host-RAM sized).
+        // radiation.gpu_batch_size: an integer, or auto (stored as 0)
         const Load a = load("radiation:\n  gpu_batch_size: auto\n");
         check(!a.threw && a.config.radiation.gpu_batch_size == 0,
               "radiation.gpu_batch_size: auto parses as 0 (auto)");
@@ -386,13 +347,9 @@ int main() {
               "a complete, well-formed depth-map block parses unchanged");
     }
 
-    // ------------------------------------------------------------------
-    // 6. thermal.lateral_scheme default -- not a shape guard, a DEFAULT
-    // ------------------------------------------------------------------
-    // The validated production scheme is monolithic (G15 2026-10-21 overturned
-    // the balanced split). A lateral-ON file that omits the key must get it,
-    // through loadFromYAML itself; test_config_parity.py only compares the
-    // header with engine_defaults.py and cannot see a load-time override.
+    // [6] thermal.lateral_scheme defaults to monolithic when the file omits it,
+    // and an explicit balanced is kept. Checked through loadFromYAML, since
+    // test_config_parity.py compares only the header with engine_defaults.py.
     std::cout << "\n[6] thermal.lateral_scheme default\n";
     {
         const Load r = load("thermal:\n  lateral_conduction: true\n");
@@ -406,16 +363,14 @@ int main() {
               "a file with no thermal section: lateral OFF, scheme monolithic");
     }
     {
-        // Explicit balanced stays available for A/B attribution.
         const Load r = load("thermal:\n  lateral_conduction: true\n"
                             "  lateral_scheme: balanced\n");
         check(!r.threw && r.config.thermal.lateral_scheme == "balanced",
               "an EXPLICIT lateral_scheme: balanced is still honored");
     }
     {
-        // lateral_picard needs the monolithic scheme (validate()). With the
-        // default it is now accepted without naming the scheme; an explicit
-        // balanced is still refused.
+        // validate() accepts lateral_picard > 0 only with the monolithic scheme,
+        // so it passes with the default scheme and fails with balanced
         const Load dflt = load("thermal:\n  lateral_conduction: true\n"
                                "  lateral_picard: 2\n");
         const Load bal = load("thermal:\n  lateral_conduction: true\n"

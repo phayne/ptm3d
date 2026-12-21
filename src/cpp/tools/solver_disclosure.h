@@ -1,65 +1,18 @@
-// solver_disclosure.h -- which thermal solver actually ran, and why.
-//
-// The defect this closes
-// ----------------------
-// PTM3D ships four reachable whole-mesh thermal solvers, and one of them is
-// selected by a MEMORY-SIZE ESTIMATE rather than by configuration:
-//
-//   ptm_thermal_sim.cpp:  use_streamed_thermal =
-//                             using_chunked_storage
-//                          && (memory_required_gb_est > STREAM_THRESHOLD_GB)
-//
-// Above that threshold a CPU run cannot materialize the face x timestep
-// illumination arrays. The only thing the log said about it was "Will stream
-// illumination to the thermal solver" -- a statement about ILLUMINATION
-// storage, which never mentioned that the SOLVER changed too. A 509,337-face x
-// 1440-step lunar run estimates 16.4 GB by that predicate's own arithmetic
-// (faces x steps x 8 B x 3 arrays, divided by 1024^3) and so crosses the 10 GB
-// default; production runs took the swap and no log recorded it.
-//
-// SINCE perf/streamed-simd-batch the swap is no longer a swap of SOLVER. The
-// streamed branch now feeds the configured integrator: with the shipped
-// use_simd_batch=true it dispatches runThermalModelsForAllFacesBatchSoA in
-// STREAMED mode (CpuStreamedBatch), which marshals one 8-face x total-steps
-// flux tile per batch out of the chunked store instead of materializing the
-// arrays -- same solver, same composer, same seed as a non-streamed default
-// run. --no-simd-batch still reaches the scalar-core streamed driver
-// (CpuStreamed), which is what that flag asks for.
-//
-// What the scalar-for-batch substitution used to cost is deliberately NOT
-// characterized here. The scalar streamed path is byte-identical to the
-// --no-simd-batch run the same config would otherwise get (measured on
-// 0bb5218, 80N tutorial crater: only provenance.txt differs, 0.000 K on every
-// temperature statistic, on four config variants). How far the two integrators
-// diverge is an open question being settled elsewhere, and a number pinned here
-// would go stale the moment it is answered -- which is the exact failure this
-// file was written to prevent.
-//
-// Three caveats this file used to print are gone, and must not come back. The
-// streamed path applying a constant albedo instead of the configured angular
-// model, producing no effective_albedo statistic, and dropping the
-// equilibration indirect-flux term were all closed by
-// fix/streamed-flux-composition (66c6dd7) and fix/ir-albedo-kirchhoff
-// (2aa8f67). Each was re-measured on 0bb5218 on 2026-08-12 with a falsifier
-// that fires the right way: toggling incidence_angle_albedo moves streamed
-// temperature_avg by 17.0 K mean / 24.5 K max over 11,400 faces, a supplied
-// eq_indirect_flux_file (uniform 2 W/m^2) moves it by 3.00 K mean / 26.0 K max
-// over all 12,800, and effective_albedo.bin is written on every streamed run
-// and md5-equal to the scalar run's. Printing them today would stamp a defect
-// that no longer exists into every run's provenance.
-//
-// The contract
-// ------------
-// Every run states, exactly once and in one place, which thermal solver
-// executed and why it was selected -- to the log and to provenance.txt, so a
-// finished run directory answers the question without its log.
-//
-// The value reported MUST come from the same variable the dispatch branches
-// on. A banner re-derived from a second copy of the predicate can drift out of
-// sync with the branch, and a banner that can disagree with reality is worse
-// than no banner. Callers therefore compute the path ONCE, disclose it, and
-// switch on the same value -- see the `switch` in solveWholeMeshThermal and
-// the streamed branch beside it.
+/**
+ * @file solver_disclosure.h
+ * @brief Records which whole-mesh thermal solver ran and why, in the log and in provenance.txt.
+ *
+ * The streamed solver paths are chosen by an estimate of the illumination
+ * memory, not by a configuration key. With chunked illumination storage, and
+ * with radiation exchange and the GPU thermal solver off, the engine streams
+ * when faces x steps x 8 bytes x 3 arrays exceeds 10 GiB (PTM_RAM_ILLUM_MAX_GB
+ * overrides the threshold). Streaming changes where the absorbed flux comes
+ * from, not the integrator: with use_simd_batch true the streamed path runs the
+ * SIMD batch solver on flux composed per batch, and with use_simd_batch false
+ * (--no-simd-batch) it runs the scalar solver. The caller computes the path
+ * once, discloses it, and dispatches on the same value, so the record cannot
+ * disagree with the branch taken.
+ */
 
 #ifndef PTM_SOLVER_DISCLOSURE_H
 #define PTM_SOLVER_DISCLOSURE_H
@@ -68,23 +21,25 @@
 
 namespace ptm {
 
-// The whole-mesh thermal solvers this executable can dispatch to.
+/// Whole-mesh thermal solvers the engine can dispatch to, by entry point.
 enum class ThermalSolverPath {
-    Unset,            // nothing disclosed yet
-    CpuScalar,        // runThermalModelsForAllFaces
-    CpuSimdBatch,     // runThermalModelsForAllFacesBatchSoA        (default)
-    CpuStreamed,      // runThermalModelsForAllFacesStreamed        (scalar core)
-    CpuStreamedBatch, // runThermalModelsForAllFacesBatchSoA, streamed flux
-                      //                                           (SIMD batch core)
-    GpuPersistent     // runThermalModelsForAllFaces_GPU_Persistent
+    Unset,            ///< Nothing disclosed yet
+    CpuScalar,        ///< runThermalModelsForAllFaces
+    CpuSimdBatch,     ///< runThermalModelsForAllFacesBatchSoA (default)
+    CpuStreamed,      ///< runThermalModelsForAllFacesStreamed (scalar core)
+    CpuStreamedBatch, ///< runThermalModelsForAllFacesBatchSoA with streamed flux (SIMD batch core)
+    GpuPersistent     ///< runThermalModelsForAllFaces_GPU_Persistent
 };
 
-// The short label for a path, PUBLIC so that anything recording provenance
-// against the solver names it from the same table the banner does. Phase 2H's
-// per-location column recorder stamps this into every locations/*_depths.csv;
-// a second hand-written table would be free to drift from the banner, and a
-// provenance line that disagrees with the run's own disclosure is worse than
-// none.
+/**
+ * @brief Human-readable label of a solver path, as printed in the banner.
+ *
+ * The location column recorder writes the same label into locations/<name>_depths.csv,
+ * so that file and the log name the path from one table.
+ *
+ * @param p  Solver path
+ * @return The label, or "none" for Unset.
+ */
 inline const char* thermalSolverPathName(ThermalSolverPath p) {
     switch (p) {
         case ThermalSolverPath::CpuScalar:        return "CPU scalar";
@@ -97,95 +52,119 @@ inline const char* thermalSolverPathName(ThermalSolverPath p) {
     return "none";
 }
 
-// Why that path was taken. `MemoryThreshold` is the invisible one this file
-// exists for.
+/// Why a solver path was taken.
 enum class ThermalSolverReason {
-    Unset,
-    ConfigFlag,       // an explicit request (thermal.use_gpu, --no-simd-batch)
-    Default,          // nothing asked; the shipped default applied
-    MemoryThreshold   // the illumination footprint estimate crossed a threshold
+    Unset,            ///< Nothing disclosed yet
+    ConfigFlag,       ///< An explicit request (thermal.use_gpu, --no-simd-batch)
+    Default,          ///< No request, the default applied
+    MemoryThreshold   ///< The illumination memory estimate exceeded the streaming threshold
 };
 
-// The radiation-coupling selective re-thermal, which re-solves a SUBSET of
-// faces after each radiosity pass and therefore owns the final temperatures of
-// those faces. It has its own dispatch and its own GPU->CPU fallback.
+/**
+ * @brief Solver of the selective re-thermal in radiation coupling.
+ *
+ * The re-thermal solves a subset of faces again after each radiosity pass, so
+ * it sets the final temperatures of those faces. It has its own dispatch and
+ * its own fallback from GPU to CPU.
+ */
 enum class RethermalPath {
-    NotRun,           // no radiation coupling, or no face selected
-    GpuSelectedFaces, // runThermalForSelectedFaces_GPU
-    CpuScalarFaces,   // runThermalModelWithMatchedTimes, per selected face
-    CpuSimdBatchFaces // runThermalModelsForAllFacesBatchSoA on the selection
-                      //: the whole-mesh CPU integrator
+    NotRun,           ///< No radiation coupling, or no face selected
+    GpuSelectedFaces, ///< runThermalForSelectedFaces_GPU
+    CpuScalarFaces,   ///< runThermalModelWithMatchedTimes, per selected face
+    CpuSimdBatchFaces ///< runThermalModelsForAllFacesBatchSoA on the selected faces
 };
 
-// Announce the whole-mesh thermal solver. Prints the banner on the first call.
-//
-// Idempotent by design: solveWholeMeshThermal is invoked more than once on the
-// equilibration-indirect path, and re-announcing would be noise. A repeat with
-// the SAME path is silent. A repeat with a DIFFERENT path means the run
-// changed solver mid-flight, which no caller intends -- that warns loudly and
-// the record becomes "mixed", so provenance.txt cannot claim a single path the
-// run did not have.
-//
-//   path                 the value the dispatch itself switches on
-//   reason               how it was chosen
-//   detail               one line naming the deciding quantity (estimate and
-//                        threshold, flag name, ...). Goes verbatim into
-//                        provenance.txt, so keep it to one line.
-//   simd_batch_requested the effective use_simd_batch setting, so an override
-//                        of it by the streamed path can be reported as such.
+/**
+ * @brief Record the whole-mesh thermal solver and print the banner on the first call.
+ *
+ * solveWholeMeshThermal runs more than once when the equilibration indirect
+ * flux is used, so a repeat with the same path prints nothing. A repeat with a
+ * different path prints a warning, and the record becomes "mixed".
+ *
+ * @param path                  The value the dispatch switches on
+ * @param reason                How the path was chosen
+ * @param detail                One line naming the deciding quantity (estimate and
+ *                              threshold, flag name). Written to provenance.txt as is,
+ *                              so it must not contain a newline.
+ * @param simd_batch_requested  The effective use_simd_batch setting
+ */
 void discloseThermalSolverPath(ThermalSolverPath path,
                                ThermalSolverReason reason,
                                const std::string& detail,
                                bool simd_batch_requested);
 
-// Announce the radiation-coupling selective re-thermal. Same idempotency rule;
-// a GPU->CPU fallback between coupling iterations is a genuine change and is
-// reported as "mixed" rather than hidden behind whichever ran last.
+/**
+ * @brief Record the solver of the radiation-coupling re-thermal.
+ *
+ * A repeat with the same path prints nothing. A different path, such as a
+ * fallback from GPU to CPU between coupling iterations, prints a warning and
+ * the record becomes "mixed".
+ *
+ * @param path    Re-thermal solver
+ * @param detail  One line on why it was chosen
+ */
 void discloseRethermalPath(RethermalPath path, const std::string& detail);
 
-// Stable machine-readable ids, for provenance.txt and for tests.
-const char* thermalSolverPathId(ThermalSolverPath p);   // "cpu_simd_batch", ...
+/// Stable identifier of a solver path for provenance.txt ("cpu_simd_batch", "cpu_streamed", ...).
+const char* thermalSolverPathId(ThermalSolverPath p);
+/// Name of the function a solver path calls.
 const char* thermalSolverEntryPoint(ThermalSolverPath p);
-// The time integrator a path actually runs. This is the field that answers "did
-// my physics change?", and it is the reason streaming needs two ids:
-// CpuStreamed reports "cpu_scalar" (the integrator it loops, byte-identical to
-// a --no-simd-batch run), CpuStreamedBatch reports "cpu_simd_batch" (the same
-// integrator a non-streamed default run uses, fed from the chunk store).
-//
-// Read it together with `thermal_solver_simd_batch_requested`. A run that asked
-// for the SIMD batch solver and got `cpu_scalar` did change integrator. That
-// substitution, and only that, is what `thermal_solver_caveats` reports -- the
-// size of the resulting difference is not asserted here.
+/**
+ * @brief Identifier of the time integrator a path runs.
+ *
+ * CpuStreamed reports "cpu_scalar" and CpuStreamedBatch reports
+ * "cpu_simd_batch", the integrators of the corresponding non-streamed paths.
+ * GpuPersistent reports "gpu_opencl_float32".
+ *
+ * @param p  Solver path
+ * @return "cpu_scalar", "cpu_simd_batch", "gpu_opencl_float32", or "none" for Unset.
+ */
 const char* thermalSolverCoreId(ThermalSolverPath p);
+/// Stable identifier of a selection reason ("config_flag", "default", "memory_threshold").
 const char* thermalSolverReasonId(ThermalSolverReason r);
+/// Stable identifier of a re-thermal path ("gpu_selected_faces", ..., "not_run").
 const char* rethermalPathId(RethermalPath p);
 
-// The caveat token for a (path, simd_batch_requested) pair, or "none".
-//
-// ONE definition, called by both the banner and the provenance writer, for the
-// same reason the path itself is computed once: a log line and a provenance key
-// that are derived separately can disagree, and then neither can be trusted.
+/**
+ * @brief Caveat token for a solver path, or "none".
+ *
+ * The only caveat is a scalar integrator run in place of a requested SIMD
+ * batch solver (CpuStreamed with simd_batch_requested true). The engine's
+ * dispatch does not produce that pair. The banner and provenance.txt both call
+ * this function, so they report the same token.
+ *
+ * @param p                     Solver path
+ * @param simd_batch_requested  The effective use_simd_batch setting
+ * @return "cpu_scalar_integrator_substituted_for_requested_simd_batch" for that
+ *         pair, otherwise "none".
+ */
 const char* thermalSolverCaveats(ThermalSolverPath p, bool simd_batch_requested);
 
-// Accessors, for the provenance writer and for callers that need to assert.
+// Recorded values, for the provenance writer and for checks by callers
+/// First whole-mesh solver path disclosed (Unset if none).
 ThermalSolverPath   recordedThermalSolverPath();
+/// Reason recorded with it.
 ThermalSolverReason recordedThermalSolverReason();
+/// Detail line recorded with it, with the detail of any later path appended.
 std::string         recordedThermalSolverDetail();
+/// First re-thermal path disclosed (NotRun if none).
 RethermalPath       recordedRethermalPath();
 
-// Append the thermal-solver record to <output_dir>/provenance.txt.
-//
-// Appended rather than written with the rest of the provenance because the
-// rest is written before the expensive work starts (so a run that dies in the
-// solver still leaves a record of what it was), while the solver path is only
-// known once the solver has been dispatched. Returns false and warns on any
-// failure, including "nothing was ever disclosed" -- that case means a solver
-// entry point was added without a disclosure, which is the exact regression
-// this file exists to prevent.
+/**
+ * @brief Append the thermal-solver record to <output_dir>/provenance.txt.
+ *
+ * The rest of provenance.txt is written before the solve, so that a run that
+ * fails in the solver still has one, and the solver path is known only after
+ * dispatch. If no path was disclosed, a warning names the likely cause (a
+ * solver entry point without a discloseThermalSolverPath() call) and the keys
+ * are written as "none".
+ *
+ * @param output_dir  Run directory holding provenance.txt
+ * @return False, with a warning, if the file cannot be appended to or closed.
+ */
 bool appendThermalSolverProvenance(const std::string& output_dir);
 
-// Test hook: forget the recorded path. Only for unit tests that exercise more
-// than one path in a single process.
+/// Clear the record, for tests that exercise more than one path in one process.
 void resetThermalSolverDisclosureForTest();
 
 }  // namespace ptm

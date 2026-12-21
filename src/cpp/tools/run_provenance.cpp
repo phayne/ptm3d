@@ -1,4 +1,7 @@
-// run_provenance.cpp -- see run_provenance.h for the contract.
+/**
+ * @file run_provenance.cpp
+ * @brief Writes provenance.txt and config_used.yaml (see run_provenance.h).
+ */
 
 #include "run_provenance.h"
 
@@ -24,22 +27,25 @@
 namespace ptm {
 namespace {
 
-// ---------------------------------------------------------------------------
-// MD5 (RFC 1321). Written out rather than pulled from a dependency because the
-// engine links no crypto library and this project identifies binaries by md5 --
-// the value is checked against `md5 build/bin/ptm_thermal_sim` in the tests, so
-// a transcription error cannot survive.
-// ---------------------------------------------------------------------------
+/**
+ * @brief Streaming MD5 digest (RFC 1321).
+ *
+ * Implemented here because the engine links no cryptographic library. The
+ * result must equal the system md5 of the same file, since binaries are
+ * identified by that checksum.
+ */
 struct Md5 {
     std::uint32_t a = 0x67452301u, b = 0xefcdab89u, c = 0x98badcfeu, d = 0x10325476u;
-    std::uint64_t length = 0;                 // total message length in bytes
+    std::uint64_t length = 0;                 // total message length [bytes]
     std::array<std::uint8_t, 64> block{};
     std::size_t block_used = 0;
 
+    /// Rotate a 32-bit word left by s bits.
     static std::uint32_t rotl(std::uint32_t x, int s) {
         return (x << s) | (x >> (32 - s));
     }
 
+    /// Process one 64-byte block: four rounds of 16 operations (RFC 1321, section 3.4).
     void transform(const std::uint8_t* p) {
         static const std::uint32_t K[64] = {
             0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu,
@@ -64,6 +70,7 @@ struct Md5 {
             4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
             6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
 
+        // Message words are little-endian
         std::uint32_t M[16];
         for (int i = 0; i < 16; ++i) {
             M[i] = static_cast<std::uint32_t>(p[i * 4])
@@ -87,6 +94,7 @@ struct Md5 {
         a += A; b += B; c += C; d += D;
     }
 
+    /// Add n bytes to the message.
     void update(const std::uint8_t* p, std::size_t n) {
         length += n;
         while (n > 0) {
@@ -97,7 +105,10 @@ struct Md5 {
         }
     }
 
+    /// Pad the message, process the last block, and return the digest as lowercase hex.
     std::string finish() {
+        // Padding: one 0x80 byte, zeros to 56 bytes mod 64, then the message
+        // length in bits as a little-endian 64-bit integer
         const std::uint64_t bits = length * 8;
         std::uint8_t pad = 0x80;
         update(&pad, 1);
@@ -105,8 +116,7 @@ struct Md5 {
         while (block_used != 56) update(&pad, 1);
         std::uint8_t tail[8];
         for (int i = 0; i < 8; ++i) tail[i] = static_cast<std::uint8_t>((bits >> (8 * i)) & 0xff);
-        // update() would add these 8 bytes to `length`, which no longer
-        // matters: the padded length is already fixed.
+        // Copied directly, since the length field is not part of the message length
         std::memcpy(block.data() + block_used, tail, 8);
         transform(block.data());
 
@@ -119,6 +129,7 @@ struct Md5 {
     }
 };
 
+/// Current time in UTC as an ISO 8601 string, YYYY-MM-DDThh:mm:ssZ.
 std::string isoUtcNow() {
     const std::time_t t = std::time(nullptr);
     std::tm tm{};
@@ -132,9 +143,16 @@ std::string isoUtcNow() {
     return buf;
 }
 
-// argv, re-joined for the record. Any element containing whitespace is quoted
-// so the line can be pasted back into a shell; a value like an output path with
-// a space would otherwise reconstruct as two arguments.
+/**
+ * @brief Join the command line into one line that can be pasted back into a shell.
+ *
+ * An element that is empty or contains whitespace, a quote or a backslash is
+ * enclosed in double quotes, and each double quote or backslash inside it is
+ * escaped by a backslash.
+ *
+ * @param argv  Command-line arguments
+ * @return The joined line.
+ */
 std::string joinArgv(const std::vector<std::string>& argv) {
     std::ostringstream out;
     for (std::size_t i = 0; i < argv.size(); ++i) {
@@ -199,7 +217,7 @@ bool writeRunProvenance(const RunProvenance& p) {
     std::error_code ec;
     std::filesystem::create_directories(p.output_dir, ec);
 
-    // --- verbatim copy of the configuration --------------------------------
+    // Copy the configuration file as read
     std::string config_copy;
     std::string config_md5;
     std::string config_abs;
@@ -207,9 +225,8 @@ bool writeRunProvenance(const RunProvenance& p) {
         config_abs = std::filesystem::weakly_canonical(p.config_file, ec).string();
         if (ec) { config_abs = p.config_file; ec.clear(); }
         const std::string dest = p.output_dir + "/config_used.yaml";
-        // copy_file with overwrite: a re-run into the same directory must
-        // replace the previous copy, not fail and leave the older config
-        // sitting next to newer outputs.
+        // Overwrite, so that a re-run into the same directory does not leave an
+        // older configuration next to newer outputs
         std::filesystem::copy_file(config_abs, dest,
                                    std::filesystem::copy_options::overwrite_existing, ec);
         if (ec) {
@@ -247,28 +264,20 @@ bool writeRunProvenance(const RunProvenance& p) {
     kv("engine_compiler", PTM_BUILD_COMPILER);
     kv("engine_binary", exe.empty() ? "unknown" : exe);
     kv("engine_binary_md5", exe_md5.empty() ? "unknown" : exe_md5);
-    // Rule 7: name the limit of the checksum instead of letting a reader
-    // assume it covers the whole engine. With static libraries -- the default
-    // -- the executable IS the engine, and its md5 is a complete identity.
-    // Under BUILD_SHARED_LIBS a change confined to (say) libthermal moves the
-    // library and leaves this md5 unchanged, so the reader has to be told.
+    // With static libraries (the default) the executable contains the whole
+    // engine and its md5 identifies it. With BUILD_SHARED_LIBS a change in a
+    // library such as libthermal leaves this md5 unchanged, so the build type
+    // is recorded.
     kv("engine_shared_libraries", PTM_BUILD_SHARED_LIBS);
-    // Embree is the one dependency that is ALWAYS a dynamic library and is NOT
-    // results-neutral, so the md5 above cannot stand in for it: `brew upgrade
-    // embree`, or rebuilding the same prefix with a different EMBREE_MAX_ISA,
-    // changes outputs with every other field here unchanged. Measured
-    // 2026-08-15 on an SSE2 -> multi-ISA swap of identical Embree 4.3.3
-    // sources: Europa and Bennu byte-identical, a lunar polar DEM patch moved
-    // 75 of 260 output files, worst face-frame |dT| 0.0091 K. These two keys
-    // are what lets a future results diff be attributed instead of guessed at.
+    // Embree is a shared library outside the checksum above, and a different
+    // Embree version or maximum instruction set can change the outputs with
+    // every other field here unchanged. Both are recorded.
     kv("embree_library", PTM_BUILD_EMBREE_LIB);
     kv("embree_max_isa", PTM_BUILD_EMBREE_MAX_ISA);
-    // Thread count belongs in the provenance for the same reason Embree does:
-    // it changes the bytes. Several OpenMP reductions in the solver and the
-    // statistics accumulators sum in thread-partition order, so the same
-    // binary on the same config at 8 and at 48 threads writes different
-    // statistics files. A baseline manifest that does not record this compares
-    // two runs that were never comparable.
+    // The thread count changes the last bits of the outputs. Several OpenMP
+    // reductions in the solver and the statistics sum in thread-partition
+    // order, so the same binary and configuration at different thread counts
+    // writes different statistics files.
     {
         const char* env_nt = std::getenv("OMP_NUM_THREADS");
         kv("omp_num_threads_env", env_nt && *env_nt ? env_nt : "(unset)");
