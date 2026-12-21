@@ -241,8 +241,8 @@ bool shadowed(RTCScene scene, const std::array<double, 3>& c,
 //   PTM_BOWL_WINDOW      radiation.nearfield_window_factor (default 4). 0 gives
 //                        the centroid rule M1 for every pair, 1e12 the
 //                        near-field quadrature M2 for every pair.
-//   PTM_BOWL_NSTHRESH    refused with an error. It set a threshold on a
-//                        different quantity, and PTM_BOWL_WINDOW takes its place.
+//   PTM_BOWL_NSTHRESH    stops the program with an error. The near-field
+//                        window is set with PTM_BOWL_WINDOW.
 //   PTM_BOWL_NOOCCLUSION=1  empty Embree scene, every pair visible
 //   PTM_BOWL_RECIP=1     floor row sums averaged with the reciprocal estimate,
 //                        (sum_j F_ij + sum_j A_j F_ji / A_i)/2
@@ -293,12 +293,12 @@ bool   env_flag(const char* k)          { const char* v = env_c(k); return v && 
 std::string env_s(const char* k, const std::string& d) { const char* v = env_c(k); return v ? std::string(v) : d; }
 
 /// Centroid-to-centroid visibility for the kernel probe. Each end of the ray is
-/// offset by min(max(0.001 r, 0.5), 0.1 r), and a segment shorter than 0.1
-/// after both offsets counts as visible (lengths in mesh units). This is not the
-/// rule of ViewFactorCalculator::isVisible(), which uses
-/// radiation::visibilityRay() (nearfield_quadrature.h). On the unit-diameter
-/// bowl every pair closer than 0.125 is taken as visible. Returns true if p1
-/// sees p2.
+/// offset by min(max(0.001 L, 0.5), 0.1 L), with L the centroid distance, and a
+/// segment shorter than 0.1 after both offsets counts as visible (lengths in
+/// mesh units). This is not the rule of ViewFactorCalculator::isVisible(),
+/// which uses radiation::visibilityRay() (nearfield_quadrature.h). On the
+/// unit-diameter bowl every pair closer than 0.125 is taken as visible.
+/// Returns true if p1 sees p2.
 bool ray_visible(RTCScene scene, const std::array<double, 3>& p1,
                  const std::array<double, 3>& p2) {
     std::array<double, 3> d = {{p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]}};
@@ -1092,9 +1092,10 @@ int main(int argc, char** argv) {
         //                        of Eq. 8 (default 0.12)
         //   PTM_BOWL_SCATTER=0   no reflected sunlight (solver solar source set
         //                        to 0, the A = 0 limit)
-        //   PTM_SOLAR_ALBEDO     read by RadiositySolver at construction. Unset,
-        //                        the gray solver reflects sunlight with 1 - eps,
-        //                        set, with A. Reflection of radiosity between
+        //   PTM_SOLAR_ALBEDO     read by RadiositySolver at construction. If it is
+        //                        unset, the gray solver reflects sunlight with 1 - eps.
+        //                        If it is set to A with 0 < A < 1, the solver reflects
+        //                        sunlight with A. Reflection of radiosity between
         //                        faces in the gray solver uses 1 - eps.
         //   PTM_BOWL_BOUNCES=1   one Jacobi iteration (single bounce), otherwise
         //                        up to 200
@@ -1394,9 +1395,11 @@ int main(int argc, char** argv) {
 
         // Sweep of 14 solar elevations from 0.05 deg to 0.92 beta_c. The
         // analytic curves use the wall effective temperature T_w: floor
-        // temperature T_w (1 - F_sky)^(1/4) and absorbed flux
-        // eps sigma T_w^4 sum_j F_ij. They take the floor absorptivity as 1,
-        // while the mesh values (Tfm, Qm) use eps.
+        // temperature Tfi = T_w (1 - F_sky)^(1/4) and absorbed flux
+        // Qa = eps sigma T_w^4 sum_j F_ij. Each has one factor of eps fewer than
+        // the mesh values, for which Tfm^4 is about eps (1 - F_sky) T_w^4 and
+        // Qm = eps^2 sigma sum_j F_ij T_j^4. Tfi is about 1.3% above Tfm and Qa
+        // about 5% above Qm.
         const int NB = 14;
         std::vector<double> bsweep(NB), Tfm(NB), Tfi(NB), Qm(NB), Qa(NB), Twa(NB);
         std::vector<double> T;                       // warm-started across β
