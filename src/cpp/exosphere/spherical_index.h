@@ -1,19 +1,13 @@
-/*
- * Spherical Spatial Index for Exosphere Transport
+/**
+ * @file spherical_index.h
+ * @brief Grid of latitude bands on the unit sphere for neighbor queries between facets.
  *
- * Provides O(N log N) neighbor finding on a sphere using a hierarchical
- * equal-area partitioning scheme inspired by HEALPix.
- *
- * Key features:
- * - Equal-area cells ensure uniform sampling density
- * - Hierarchical structure allows multi-resolution queries
- * - Query by angular radius returns only faces within theta_max
- * - Thread-safe read operations after build
- *
- * Complexity:
- * - Build: O(N log N)
- * - Query all neighbors within theta: O(k + log N) where k = number of neighbors
- * - Memory: O(N + C) where C = number of cells
+ * Facet centers are binned into cells of one width s in colatitude. A band at
+ * colatitude theta holds about (2 pi / s) sin(theta) cells, so cells have roughly
+ * equal area. The grid has one level. Each cell keeps a list of the cells that can
+ * hold facets within the largest query radius, so a query tests only the facets of
+ * those cells. Building the lists costs O(C^2) for C cells.
+ * Queries are const and may run concurrently once build() has returned.
  */
 
 #ifndef SPHERICAL_INDEX_H
@@ -30,15 +24,15 @@
 namespace ptm {
 namespace exosphere {
 
-// Simple spherical cell for spatial indexing
+/// One cell of the grid and the facets whose centers fall in it.
 struct SphericalCell {
-    int cell_id;
-    double theta_center;    // Colatitude of cell center [0, pi]
-    double phi_center;      // Longitude of cell center [0, 2*pi]
-    double angular_radius;  // Angular radius of cell
-    std::vector<size_t> face_indices;  // Faces in this cell
+    int cell_id;            // band * (n_phi_base + 1) + index within the band
+    double theta_center;    // Colatitude of the cell center [rad], (band + 0.5) s, may exceed pi
+    double phi_center;      // Longitude of the cell center [rad], in [0, 2 pi)
+    double angular_radius;  // Assumed angular radius of the cell [rad]
+    std::vector<size_t> face_indices;  // Facets in this cell
 
-    // Get unit vector for cell center
+    /// Unit vector of the cell center
     std::array<double, 3> getUnitCenter() const {
         return {
             std::sin(theta_center) * std::cos(phi_center),
@@ -48,48 +42,53 @@ struct SphericalCell {
     }
 };
 
+/**
+ * @brief Grid index of facet centers on the sphere, queried by angular distance.
+ *
+ * Facet centers are reduced to float32 unit vectors, so any length unit may be used.
+ * A query is complete only up to the max_query_radius given to build(): the neighbor
+ * list of a cell holds every cell whose center lies within that radius plus the
+ * assumed radii of both cells.
+ */
 class SphericalSpatialIndex {
 private:
     // Grid parameters
-    int n_theta_bands_;      // Number of latitude bands
-    int n_phi_base_;         // Base number of longitude divisions at equator
-    double cell_angular_size_;  // Approximate angular size of each cell
+    int n_theta_bands_;      // Number of latitude bands, ceil(pi / s)
+    int n_phi_base_;         // ceil(2 pi / s). A band holds max(1, floor(n_phi_base sin(theta))) cells
+    double cell_angular_size_;  // Band width s [rad]
 
     // Cell storage
     std::vector<SphericalCell> cells_;
     std::unordered_map<int, size_t> cell_id_to_index_;
 
-    // Face data
-    std::vector<std::array<float, 3>> unit_centers_;  // Unit vectors for each face
+    // Facet data
+    std::vector<std::array<float, 3>> unit_centers_;  // Unit vector of each facet center
     size_t num_faces_;
 
-    // Lookup table: for each cell, list of neighboring cells
+    // Ids of the cells that can hold facets within the query radius, per cell (same order as cells_)
     std::vector<std::vector<int>> cell_neighbors_;
 
-    // Convert (theta, phi) to cell ID
+    /// Cell id of colatitude theta [rad] and longitude phi [rad].
     int getCellId(double theta, double phi) const {
-        // Clamp theta to valid range
         theta = std::max(0.0, std::min(M_PI, theta));
 
-        // Which latitude band?
         int band = static_cast<int>(theta / cell_angular_size_);
         band = std::min(band, n_theta_bands_ - 1);
 
-        // Number of phi divisions for this band (fewer near poles)
+        // Fewer cells per band toward the poles
         double band_theta = (band + 0.5) * cell_angular_size_;
         int n_phi = std::max(1, static_cast<int>(n_phi_base_ * std::sin(band_theta)));
 
-        // Which phi cell?
         while (phi < 0) phi += 2.0 * M_PI;
         while (phi >= 2.0 * M_PI) phi -= 2.0 * M_PI;
         int phi_idx = static_cast<int>(phi / (2.0 * M_PI) * n_phi);
         phi_idx = std::min(phi_idx, n_phi - 1);
 
-        // Encode as single integer: band * max_phi + phi_idx
+        // Unique, since a band has at most n_phi_base cells
         return band * (n_phi_base_ + 1) + phi_idx;
     }
 
-    // Get cell ID from unit vector
+    /// Cell id of a unit vector.
     int getCellIdFromUnitVector(const std::array<float, 3>& u) const {
         double theta = std::acos(std::max(-1.0f, std::min(1.0f, u[2])));
         double phi = std::atan2(u[1], u[0]);
@@ -97,7 +96,7 @@ private:
         return getCellId(theta, phi);
     }
 
-    // Precompute neighboring cells for each cell
+    /// Fill cell_neighbors_ for queries up to max_query_radius [rad]. O(C^2) in the number of cells.
     void buildCellNeighborList(double max_query_radius) {
         cell_neighbors_.resize(cells_.size());
 
@@ -118,8 +117,8 @@ private:
                 dot = std::max(-1.0, std::min(1.0, dot));
                 double dist = std::acos(dot);
 
-                // Include cell if it could contain points within max_query_radius
-                // Add cell radii as buffer
+                // Cell j can hold facets within max_query_radius of a facet in cell i
+                // if the centers are closer than that radius plus both cell radii
                 if (dist <= max_query_radius + cell_i.angular_radius + cell_j.angular_radius) {
                     neighbors.push_back(cell_j.cell_id);
                 }
@@ -132,9 +131,16 @@ private:
 public:
     SphericalSpatialIndex() : n_theta_bands_(0), n_phi_base_(0), cell_angular_size_(0), num_faces_(0) {}
 
-    // Build the index from face centers
-    // cell_size_degrees: target angular size of each cell in degrees
-    // max_query_radius: maximum query radius in radians (for neighbor precomputation)
+    /**
+     * @brief Bin facet centers into cells and precompute the neighbor lists.
+     *
+     * A center at the origin is placed at the north pole. Prints the cell counts
+     * and the build time.
+     *
+     * @param face_centers       Facet centers, any length unit
+     * @param cell_size_degrees  Band width s [deg]
+     * @param max_query_radius   Largest angular radius later queries may use [rad]
+     */
     void build(const std::vector<std::array<double, 3>>& face_centers,
                double cell_size_degrees = 10.0,
                double max_query_radius = M_PI / 3.0) {
@@ -144,14 +150,12 @@ public:
         num_faces_ = face_centers.size();
         if (num_faces_ == 0) return;
 
-        // Convert cell size to radians
         cell_angular_size_ = cell_size_degrees * M_PI / 180.0;
 
-        // Compute grid dimensions
         n_theta_bands_ = static_cast<int>(std::ceil(M_PI / cell_angular_size_));
         n_phi_base_ = static_cast<int>(std::ceil(2.0 * M_PI / cell_angular_size_));
 
-        // Precompute unit vectors for all faces
+        // Unit vectors in float32
         unit_centers_.resize(num_faces_);
         #pragma omp parallel for
         for (size_t i = 0; i < num_faces_; ++i) {
@@ -169,14 +173,14 @@ public:
             }
         }
 
-        // Assign faces to cells
+        // Assign facets to cells
         std::unordered_map<int, std::vector<size_t>> cell_faces;
         for (size_t i = 0; i < num_faces_; ++i) {
             int cell_id = getCellIdFromUnitVector(unit_centers_[i]);
             cell_faces[cell_id].push_back(i);
         }
 
-        // Create cell objects
+        // One cell object for each occupied cell
         cells_.clear();
         cells_.reserve(cell_faces.size());
         cell_id_to_index_.clear();
@@ -185,9 +189,12 @@ public:
             SphericalCell cell;
             cell.cell_id = cell_id;
             cell.face_indices = faces;
-            cell.angular_radius = cell_angular_size_ * 0.75;  // Conservative estimate
+            // Half the diagonal of a square cell is 0.71 s. This is not an upper bound:
+            // cells near the poles reach about 0.87 s from their centers, and up to
+            // about 1.1 s when 180 deg is not a multiple of s.
+            cell.angular_radius = cell_angular_size_ * 0.75;
 
-            // Compute cell center from ID
+            // Cell center from the id, as in getCellId()
             int band = cell_id / (n_phi_base_ + 1);
             int phi_idx = cell_id % (n_phi_base_ + 1);
             cell.theta_center = (band + 0.5) * cell_angular_size_;
@@ -200,7 +207,6 @@ public:
             cells_.push_back(std::move(cell));
         }
 
-        // Build neighbor lists
         buildCellNeighborList(max_query_radius);
 
         auto end = std::chrono::high_resolution_clock::now();
@@ -212,8 +218,17 @@ public:
                   << duration.count() << " ms" << std::endl;
     }
 
-    // Query all faces within angular distance theta_max of face i
-    // Returns vector of (face_index, cos_theta) pairs
+    /**
+     * @brief Facets whose centers lie within angular distance theta_max of facet face_i.
+     *
+     * Complete only for theta_max up to the max_query_radius given to build(). The
+     * test cos(theta) >= cos(theta_max) is made in float32.
+     *
+     * @param face_i     Query facet, excluded from the results
+     * @param theta_max  Angular radius [rad]
+     * @param results    Cleared, then filled with (facet index, cos(theta)) pairs.
+     *                   Empty if face_i is out of range or the index is empty.
+     */
     void queryNeighbors(size_t face_i, double theta_max,
                        std::vector<std::pair<size_t, float>>& results) const {
         results.clear();
@@ -222,7 +237,7 @@ public:
         const auto& u_i = unit_centers_[face_i];
         float cos_theta_max = static_cast<float>(std::cos(theta_max));
 
-        // Find which cell this face is in
+        // Cell of the query facet
         int cell_id = getCellIdFromUnitVector(u_i);
         auto it = cell_id_to_index_.find(cell_id);
         if (it == cell_id_to_index_.end()) return;
@@ -230,7 +245,7 @@ public:
         size_t cell_idx = it->second;
         const auto& neighbor_cell_ids = cell_neighbors_[cell_idx];
 
-        // Check all faces in neighboring cells
+        // Test every facet of the neighbor cells
         for (int neighbor_id : neighbor_cell_ids) {
             auto nit = cell_id_to_index_.find(neighbor_id);
             if (nit == cell_id_to_index_.end()) continue;
@@ -249,7 +264,7 @@ public:
         }
     }
 
-    // Query using precomputed cos(theta_max) threshold
+    /// Same as queryNeighbors(), with the threshold given as cos(theta_max).
     void queryNeighborsByCosTheta(size_t face_i, float cos_theta_max,
                                   std::vector<std::pair<size_t, float>>& results) const {
         results.clear();
@@ -257,7 +272,7 @@ public:
 
         const auto& u_i = unit_centers_[face_i];
 
-        // Find which cell this face is in
+        // Cell of the query facet
         int cell_id = getCellIdFromUnitVector(u_i);
         auto it = cell_id_to_index_.find(cell_id);
         if (it == cell_id_to_index_.end()) return;
@@ -265,7 +280,7 @@ public:
         size_t cell_idx = it->second;
         const auto& neighbor_cell_ids = cell_neighbors_[cell_idx];
 
-        // Check all faces in neighboring cells
+        // Test every facet of the neighbor cells
         for (int neighbor_id : neighbor_cell_ids) {
             auto nit = cell_id_to_index_.find(neighbor_id);
             if (nit == cell_id_to_index_.end()) continue;
@@ -284,17 +299,16 @@ public:
         }
     }
 
-    // Get unit vector for a face
+    /// Unit vector of facet i's center (float32)
     const std::array<float, 3>& getUnitCenter(size_t i) const {
         return unit_centers_[i];
     }
 
-    // Accessors
     size_t numFaces() const { return num_faces_; }
-    size_t numCells() const { return cells_.size(); }
-    double cellAngularSize() const { return cell_angular_size_; }
+    size_t numCells() const { return cells_.size(); }  // occupied cells only
+    double cellAngularSize() const { return cell_angular_size_; }  // band width [rad]
 
-    // Statistics
+    /// Print the number of cells and the minimum, maximum and mean facets and neighbor cells per cell.
     void printStatistics() const {
         if (cells_.empty()) {
             std::cout << "Spherical index is empty" << std::endl;
@@ -331,7 +345,7 @@ public:
                   << ", avg=" << (double)total_neighbors / cells_.size() << std::endl;
     }
 
-    // Memory usage in bytes
+    /// Approximate heap memory [bytes], without the id-to-cell map.
     size_t memoryUsage() const {
         size_t mem = unit_centers_.size() * sizeof(std::array<float, 3>);
         mem += cells_.size() * sizeof(SphericalCell);
@@ -344,7 +358,7 @@ public:
         return mem;
     }
 
-    // Clear all data
+    /// Release all data. build() must be called again before a query.
     void clear() {
         cells_.clear();
         cell_id_to_index_.clear();

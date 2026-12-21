@@ -1,10 +1,14 @@
-/*
- * PTM Exosphere Model - CLI wrapper
+/**
+ * @file ptm_exosphere_main.cpp
+ * @brief Europa water exosphere and surface ice program driven by PTM3D surface temperatures.
  *
- * This file provides a compact, robust CLI that delegates core work to
- * PTMExosphereIntegration (defined in ptm_exosphere_integration.*).
- * The previous file had many partially-applied edits; we replace the
- * top-level definitions with a minimal, maintainable surface.
+ * The program reads the mesh and the per-step surface temperatures of a thermal run
+ * (--ptm-output) and hands the work to PTMExosphereIntegration, which writes the
+ * results under --output. Without --multiscale it runs the per-timestep diurnal
+ * simulation with a 3600 s step. With --multiscale it runs the multi-timescale
+ * evolution in epochs of --cycles-per-epoch diurnal cycles. Options add plasma
+ * sputtering, the ice layer with its lag deposit, ice crystallization and the
+ * albedo-composition feedback.
  */
 
 #include <iostream>
@@ -35,10 +39,10 @@
 #include "diurnal_albedo_response.h"
 #include "thermal/thermal_model.h"
 
-// Physical constants used here
+// Exosphere physical constants
 namespace exo_const = ptm::exosphere::constants;
 
-// Minimal Mesh view used by this CLI (we mostly hand off to MeshUtils/PTM integration)
+/// Facet geometry with facet latitudes and longitudes. Not used.
 struct MeshView {
     std::vector<std::array<double,3>> vertices;
     std::vector<std::array<int,3>> faces;
@@ -46,18 +50,25 @@ struct MeshView {
     std::vector<double> face_lon;
 };
 
-// Modified Bessel function K0: use the single shared implementation in
-// exosphere_physics.h. (A private duplicate lived here and carried the same
-// x <= 2 defect, EXO-01; do not reintroduce a local copy.)
+// Modified Bessel function K0 from exosphere_physics.h, used only by the code
+// that is not compiled below. Use this shared implementation rather than a local copy.
 using ptm::exosphere::besselK0;
 
-// Load mesh using MeshUtils; return nullptr on error.
+/**
+ * @brief Load a mesh with MeshUtils.
+ *
+ * Tries MeshUtils::loadMeshFromFile, then importTriangulatedMesh with scale 1. An
+ * empty path gives a level-4 icosphere, but main() always passes a path.
+ *
+ * @param mesh_path  Mesh file
+ * @return The mesh, or nullptr after a message if the file is missing or unreadable.
+ */
 static std::shared_ptr<ptm::Mesh> load_mesh_with_meshutils(const std::string& mesh_path)
 {
     ptm::MeshUtils mu;
     try {
         if (mesh_path.empty()) {
-            // Default to a small icosphere if no path is provided
+            // Level-4 icosphere when no path is given
             mu.setMeshResolution(4);
             mu.setupMesh();
             return mu.getMesh();
@@ -66,11 +77,11 @@ static std::shared_ptr<ptm::Mesh> load_mesh_with_meshutils(const std::string& me
             std::cerr << "Mesh file not found: " << mesh_path << std::endl;
             return nullptr;
         }
-        // Preferred robust loader (supports PTM PLY/VTK)
+        // PTM3D PLY or VTK
         if (mu.loadMeshFromFile(mesh_path)) {
             return mu.getMesh();
         }
-        // Fallback: attempt import of triangulated mesh
+        // Otherwise import as a generic triangulated mesh
         if (mu.importTriangulatedMesh(mesh_path, 1.0)) {
             return mu.getMesh();
         }
@@ -82,7 +93,15 @@ static std::shared_ptr<ptm::Mesh> load_mesh_with_meshutils(const std::string& me
     }
 }
 
-// Ensure face centers (if present in MeshUtils) are exactly on nominal spherical radius
+/**
+ * @brief Scale the stored facet centers of a mesh to target_radius.
+ *
+ * Centers at the origin are left unchanged. PTMExosphereIntegration::setMesh projects
+ * the centers onto Europa's radius again, so this step does not change the run.
+ *
+ * @param m              Mesh, may be null
+ * @param target_radius  Sphere radius [m]
+ */
 static void ensure_face_centers_on_sphere(std::shared_ptr<ptm::Mesh> m,
                                           double target_radius = exo_const::EUROPA_RADIUS)
 {
@@ -97,7 +116,7 @@ static void ensure_face_centers_on_sphere(std::shared_ptr<ptm::Mesh> m,
     }
 }
 
-// Progress bar utility
+/// Text progress bar with a time-to-finish estimate, used only by the code that is not compiled below.
 class ProgressBar {
 private:
     int total_steps_;
@@ -143,6 +162,8 @@ public:
     }
 };
 
+// Not compiled: a stand-alone simulator (ExosphereSimulator) and PLY loader that
+// main() does not use.
 #if 0
 
 class ExosphereVTUExporter {
@@ -335,9 +356,9 @@ private:
     double initial_equatorial_thickness_ = 1e-4;  // 0.1 mm
     double initial_polar_thickness_ = 1e-3;       // 1 mm
 
-    // NEW: per-rebuild jitter controls
+    // Per-rebuild jitter controls
     int rebuild_id_ = 0;
-    double phase_jitter_amp_ = 0.05; // radians (~2.9°), tiny jitter to decorrelate in time
+    double phase_jitter_amp_ = 0.05; // [rad] (about 2.9 deg), small jitter to decorrelate in time
 
     // Verify transport matrix consistency
     void verifyTransportMatrixConsistency() {
@@ -710,16 +731,16 @@ public:
             const auto& v0 = mesh_->vertices[face[0]];
             const auto& v1 = mesh_->vertices[face[1]];
             const auto& v2 = mesh_->vertices[face[2]];
-            // Face center (as before)
+            // Face center
             face_centers_[i][0] = (v0[0] + v1[0] + v2[0]) / 3.0;
             face_centers_[i][1] = (v0[1] + v1[1] + v2[1]) / 3.0;
             face_centers_[i][2] = (v0[2] + v1[2] + v2[2]) / 3.0;
 
-            // Spherical triangle area (replaces planar cross-product area)
+            // Spherical triangle area
             face_areas_[i] = calculateSphericalTriangleArea(v0, v1, v2);
         }
         
-        // CRITICAL: Ensure all face centers are on the sphere surface
+        // Project the face centers onto the sphere
         ensureFaceCentersOnSphere(face_centers_, constants::EUROPA_RADIUS);
         
         // Update the mesh's face_centers to match
@@ -828,10 +849,10 @@ public:
         double angle_B = angle(n2, n1, n0);
         double angle_C = angle(n0, n2, n1);
         
-        // Spherical excess E = A + B + C - π
+        // Spherical excess E = A + B + C - pi
         double E = angle_A + angle_B + angle_C - M_PI;
         
-        // Area = R² * E
+        // Area = R^2 E
         double area = constants::EUROPA_RADIUS * constants::EUROPA_RADIUS * E;
         
         // Fallback to planar approximation if spherical calculation fails
@@ -854,9 +875,8 @@ public:
     double calculateVaporPressure(double T) {
         if (T <= 0.0) return 0.0;
 
-        // Marti & Mauersberger (1993) formula for low temperatures
-        // Valid for Europa's range (50-150K)
-        // NOTE: Formula uses base-10 logarithm: log10(P[Pa]) = -2663.5/T + 12.537
+        // log10(P [Pa]) = -2663.5/T + 12.537 (Marti and Mauersberger, 1993), from data
+        // at 170-250 K and extrapolated to colder surfaces
         double log10_p = -2663.5 / T + 12.537;
         return std::pow(10.0, log10_p);
     }
@@ -880,13 +900,12 @@ public:
         // Clamp to avoid numerical issues with acos
         dot = std::max(-1.0, std::min(1.0, dot));
         
-        // For consistency, always use the nominal Europa radius
-        // This ensures transport calculations are consistent even if
-        // face centers have tiny variations
+        // The nominal Europa radius is used, so that small differences in the
+        // radii of the face centers do not enter the distances
         return constants::EUROPA_RADIUS * std::acos(dot);
     }
     
-    // --- ADD: small Gauss-Legendre helper (n=6) for self-cap integral ---
+    // Six-point Gauss-Legendre integral of the hop kernel over a facet's own cap
     double integrateSelfCap(const double T, const double face_area) const {
         if (T <= 0.0 || face_area <= 0.0) return 0.0;
         constexpr int N = 6;
@@ -900,7 +919,7 @@ public:
             0.4679139345726910, 0.3607615730481386, 0.1713244923791704
         };
 
-        // Convert area to angular cap radius θ_cap via A = π R^2 θ_cap^2  (small-angle approx)
+        // Angular cap radius theta_cap from A = pi R^2 theta_cap^2 (small-angle approximation)
         double R = constants::EUROPA_RADIUS;
         double theta_cap = std::sqrt(std::max(face_area, 0.0) / (M_PI * R * R));
         theta_cap = std::min(theta_cap, 0.25); // safety clamp (very small faces)
@@ -917,11 +936,11 @@ public:
         double a = 0.0, b = theta_cap;
         double integral = 0.0;
         for (int k = 0; k < N; ++k) {
-            double t = 0.5 * ((b - a) * x[k] + (b + a)); // map to [0, θ_cap]
+            double t = 0.5 * ((b - a) * x[k] + (b + a)); // map to [0, theta_cap]
             double d = R * t;
             double pd = p_density(d);
             double jac = 0.5 * (b - a);
-            // Surface element over spherical ring: 2π R^2 sin t dt
+            // Surface element of a ring: 2 pi R^2 sin t dt
             integral += w[k] * pd * (2.0 * M_PI * R * R * std::sin(t)) * jac;
         }
         return integral; // raw probability mass contribution over the face cap (unnormalized)
@@ -951,7 +970,7 @@ public:
             return;
         }
 
-        // Original shell-based method
+        // Shell-binned kernel
         std::vector<Eigen::Triplet<double>> triplets;
         triplets.reserve(n_faces * 64); // slightly smaller (no sort buffer)
 
@@ -982,7 +1001,7 @@ public:
             disable_ring_corr = (std::atoi(envp) != 0);
         }
 
-        // Precompute mean theta (unchanged)
+        // Mean facet angular radius
         double mean_theta = 0.0;
         for (double th : theta_face) mean_theta += th;
         mean_theta /= std::max<size_t>(1, theta_face.size());
@@ -1026,7 +1045,7 @@ public:
                 }
                 local_emit++;
 
-                // Escape fraction (unchanged logic)
+                // Escape fraction
                 double vth = std::sqrt(2.0 * constants::BOLTZMANN_K * T_i / constants::WATER_MOLECULAR_MASS);
                 double ratio = constants::EUROPA_ESCAPE_VELOCITY / vth;
                 double escape_frac = 0.0;
@@ -1045,7 +1064,7 @@ public:
                     shell_entries[s].clear();
                 }
 
-                // PASS 1: Compute θ_max and bin simultaneously (no sort)
+                // PASS 1: theta_max and shell binning in one pass (no sort)
                 double theta_max_local = 0.0;
 
                 const auto& uc_i = unit_centers[i];
@@ -1179,7 +1198,7 @@ public:
     double calculateEscapeFraction(double temperature_K) {
         if (temperature_K <= 0.0) return 0.0;
         
-        // Jeans escape parameter: λ = (m * v_esc²) / (2kT)
+        // Jeans escape parameter lambda = m v_esc^2 / (2 k T)
         double lambda = (constants::WATER_MOLECULAR_MASS * constants::EUROPA_ESCAPE_VELOCITY * 
                         constants::EUROPA_ESCAPE_VELOCITY) / 
                     (2.0 * constants::BOLTZMANN_K * temperature_K);
@@ -1337,7 +1356,7 @@ public:
         std::cout << "  Avg: " << avg_T << " K" << std::endl;
         
         // Build transport matrix using first timestep temperatures
-        // NEW: increment rebuild id before building to apply initial jitter
+        // The rebuild id is incremented first, so the first build also gets a jitter phase
         rebuild_id_++;
         buildTransportMatrix(temperatures_[0]);
         
@@ -1392,7 +1411,7 @@ public:
                     thermal_velocity_[t][i] = std::sqrt(8.0 * constants::BOLTZMANN_K * T / 
                                                     (M_PI * constants::WATER_MOLECULAR_MASS));
                     
-                    // Emission flux (kg/m²/s)
+                    // Emission flux [kg m^-2 s^-1]
                     emission_flux_[t][i] = vapor_density_[t][i] * thermal_velocity_[t][i] / 4.0;
                     
                     // Limit emission to available ice
@@ -1637,7 +1656,6 @@ std::shared_ptr<Mesh> loadMesh(const std::string& mesh_file, const std::string& 
     }
 
     // 2) Fallback: existing PLY reader (will parse header and read vertices/faces)
-    // NOTE: Keep original implementation intact below.
     std::ifstream file(ply_file, std::ios::binary);
     if (!file.is_open()) {
         std::cerr << "Error: Could not open mesh file: " << ply_file << std::endl;
@@ -1673,7 +1691,7 @@ std::shared_ptr<Mesh> loadMesh(const std::string& mesh_file, const std::string& 
     mesh->vertices.resize(n_vertices);
     if (has_normals) mesh->normals.resize(n_vertices);
     
-    // CRITICAL FIX: Detect units and convert
+    // Vertices in km are converted to m
     bool vertices_in_km = false;
     
     for (int i = 0; i < n_vertices; ++i) {
@@ -1704,7 +1722,7 @@ std::shared_ptr<Mesh> loadMesh(const std::string& mesh_file, const std::string& 
         }
     }
     
-    // Read faces (fallback parser expects triangles; if not, it will error)
+    // Read faces. The fallback parser expects triangles.
     mesh->faces.resize(n_faces);
     if (has_face_latlon) {
         mesh->latitudes.resize(n_faces);
@@ -1742,12 +1760,18 @@ std::shared_ptr<Mesh> loadMesh(const std::string& mesh_file, const std::string& 
 
 #endif
 
-// Main function
-// Cross-check the declared thermal-run albedo against the thermal run's own
-// config_used.yaml (a verbatim copy of the config it read): a uniform declaration
-// against `use_albedo_map: true`, or a map against `use_albedo_map: false`, is
-// almost certainly the wrong temperature reference. A line-based read of one key,
-// not a YAML parser, so a contradiction WARNS rather than refuses.
+/**
+ * @brief Warn if the declared thermal-run albedo contradicts the thermal run's config.
+ *
+ * Reads the first use_albedo_map key of config_used.yaml, the copy of the config the
+ * thermal run read. A uniform declaration against `use_albedo_map: true`, or a map
+ * against `use_albedo_map: false`, most likely names the wrong temperature reference.
+ * The file is scanned line by line, not parsed as YAML, so a contradiction gives a
+ * warning, not an error.
+ *
+ * @param ptm_dir       Thermal output directory
+ * @param declared_map  True if a per-facet thermal-run albedo map was declared
+ */
 static void checkThermalConfigAlbedoMode(const std::string& ptm_dir, bool declared_map) {
     const std::string cfg = ptm_dir + "/config_used.yaml";
     std::ifstream in(cfg);
@@ -1779,25 +1803,34 @@ static void checkThermalConfigAlbedoMode(const std::string& ptm_dir, bool declar
         }
         return;
     }
-    // config_parser.h: illumination.use_albedo_map defaults to true (auto-discovered map).
+    // illumination.use_albedo_map defaults to true (a map is used when one is found)
     std::cout << "  Thermal config cross-check: " << cfg << " has no use_albedo_map key (the thermal "
               << "default is true: an auto-discovered map, when one exists)"
               << (declared_map ? "" : "; WARNING: a uniform thermal albedo was declared, check it")
               << std::endl;
 }
 
-// --albedo-response diurnal: the thermal engine's depth column for the body the
-// thermal run simulated. Only built-in Europa with the engine's DEFAULT column is
-// supported, and that is checked positively rather than inferred: the run's
-// command line must be `--config <file>` alone, and its config_used.yaml may hold
-// only the standard sections, with `thermal:` keys from a whitelist of solver
-// controls that do not change the column and `thermophysical:` limited to
-// albedo_override (a deep-grid or chi override would move
-// the surface energy balance too little for the prepare step's check to see).
-// The grid is thermal::generateAdaptiveGrid (the function Profile::Profile calls)
-// and kc/rho follow Profile::Profile (thermal_model.cpp): x(z) = x_d + (x_s - x_d) e^{-z/H}.
-// No thermal::Profile is constructed here, so no thermal-library object crosses
-// into this translation unit.
+/**
+ * @brief Thermal column of the thermal run, for --albedo-response diurnal.
+ *
+ * Only the built-in Europa body with the engine's default column is supported, and
+ * that is checked from the run's files, not assumed. provenance.txt must name body
+ * europa (any case) with generic_body=false, and the command line must be
+ * `<exe> --config <file>` with nothing else. config_used.yaml may hold only the
+ * standard sections, `thermal:` keys from a list of solver controls that do not
+ * change the column, and `thermophysical:` albedo_override. A deep-grid or chi
+ * override is excluded because it moves the surface energy balance too little for
+ * the balance check of prepareDiurnalAlbedoResponse() to detect.
+ *
+ * The grid is thermal::generateAdaptiveGrid() with the default thermal::Config, as
+ * Profile::Profile builds it. kc(z) = kd + (ks - kd) exp(-z/H) and
+ * rho(z) = rhod + (rhos - rhod) exp(-z/H) (Hayne et al., 2017, Eqs. A2 and A5).
+ *
+ * @param ptm_dir  Thermal output directory
+ * @param col      Column, filled on success
+ * @param err      Reason on failure
+ * @return true if the run qualifies and the column passes ThermalColumn::validate().
+ */
 static bool buildThermalColumnForRun(const std::string& ptm_dir, ptm::exosphere::ThermalColumn& col,
                                      std::string& err) {
     std::ifstream in(ptm_dir + "/provenance.txt");
@@ -1817,8 +1850,8 @@ static bool buildThermalColumnForRun(const std::string& ptm_dir, ptm::exosphere:
               "supports only the built-in Europa column";
         return false;
     }
-    // Command line: `<exe> --config <file>` and nothing else (every other flag of
-    // ptm_thermal_sim is either a column/forcing override or unverifiable here).
+    // Command line: `<exe> --config <file>` and nothing else. Every other flag of
+    // ptm_thermal_sim overrides the column or its forcing, or cannot be checked here.
     {
         in.clear();
         in.seekg(0);
@@ -1834,7 +1867,7 @@ static bool buildThermalColumnForRun(const std::string& ptm_dir, ptm::exosphere:
             return false;
         }
     }
-    // config_used.yaml: standard sections only; `thermal:` keys from the whitelist.
+    // config_used.yaml: standard sections only, and `thermal:` keys from the list
     {
         std::ifstream yc(ptm_dir + "/config_used.yaml");
         if (!yc) {
@@ -1843,8 +1876,8 @@ static bool buildThermalColumnForRun(const std::string& ptm_dir, ptm::exosphere:
         }
         static const std::vector<std::string> kSections = {"simulation", "mesh", "thermal", "illumination",
                                                            "output", "advanced", "thermophysical"};
-        // thermophysical: only the albedo override (it does not touch the column; the
-        // albedo is verified against statistics/effective_albedo.bin in the prepare step).
+        // thermophysical: only the albedo override. It does not touch the column, and the
+        // albedo is checked against statistics/effective_albedo.bin when the response is built.
         static const std::vector<std::string> kThermophysicalKeys = {"albedo_override"};
         static const std::vector<std::string> kThermalKeys = {
             "run_thermal_mesh", "threads", "thermal_n", "equilibration_orbits", "equilibration_steps_per_day",
@@ -1884,7 +1917,7 @@ static bool buildThermalColumnForRun(const std::string& ptm_dir, ptm::exosphere:
             }
             if (section != "thermal" && section != "thermophysical") continue;
             if (child_indent == std::string::npos) child_indent = first;
-            if (first != child_indent) continue;   // nested under a whitelisted key
+            if (first != child_indent) continue;   // nested under a listed key
             if (section == "thermophysical") {
                 if (!has(kThermophysicalKeys, key)) {
                     err = "the thermal config sets thermophysical." + key + " (" + ptm_dir + "/config_used.yaml); "
@@ -1923,6 +1956,16 @@ static bool buildThermalColumnForRun(const std::string& ptm_dir, ptm::exosphere:
     return err.empty();
 }
 
+/**
+ * @brief Parse the options, configure PTMExosphereIntegration and run one mode.
+ *
+ * --help lists the options. Arguments are read in order, then the checks that
+ * involve several options run. Some options switch on what they need: --epochs
+ * turns on --multiscale, and --multiscale, --albedo-coupling, --crystallization and
+ * the albedo-map options turn on the ice layer model.
+ *
+ * @return 0 on success or after --help, 1 on a usage error or a failed stage.
+ */
 int main(int argc, char** argv)
 {
     std::string ptm_dir;
@@ -1936,7 +1979,7 @@ int main(int argc, char** argv)
     bool sputtering_enabled = false;
     double sputtering_rate_scale = 1.0;
     double sputtering_hemisphere_contrast = 3.0;
-    // Sputter mass accounting / products. Defaults live in SputteringConfig.
+    // Sputter mass accounting and products, with the defaults of SputteringConfig
     ptm::exosphere::SputteringConfig sputter_cfg;
     std::string sputter_physics_flag;   // first sputter-physics flag seen (needs --sputtering)
     std::vector<std::pair<std::string, double>> sputter_overrides;  // numeric sputter flags, in order
@@ -1947,30 +1990,31 @@ int main(int argc, char** argv)
 
     // Multi-timescale evolution options
     bool multiscale_enabled = false;
-    int multiscale_epochs = 1000;           // Default: ~1000 years
-    int multiscale_cycles_per_epoch = 100;  // 100 diurnal cycles ≈ 1 year
+    int multiscale_epochs = 1000;           // with the default epoch, about 970 years
+    int multiscale_cycles_per_epoch = 100;  // 100 Europa days of 3.55 d, about 0.97 years
     int multiscale_export_interval = 100;   // Export every 100 epochs
-    // Not user-settable (M3): runMultiTimescaleSimulation() always super-steps
-    // with the closed-form solution and recomputes the diurnal cycle only on the
-    // first epoch or when albedo coupling changes temperatures. The CLI rejects
-    // --no-analytical and --cache-refresh rather than accept and ignore them.
+    // Not settable: runMultiTimescaleSimulation() always super-steps with the
+    // closed-form solution and recomputes the diurnal cycle only on the first epoch
+    // or when albedo coupling changes the temperatures. --no-analytical and
+    // --cache-refresh are therefore errors.
     bool analytical_acceleration = true;
     int cache_refresh_interval = 0;
     double convergence_threshold = -1.0;    // <0 = use default (1e-6)
     double flux_convergence_threshold = -1.0; // <0 = use default (0.01 = 1%)
     int diurnal_stride = 1;                 // Use every Nth timestep in diurnal averaging
-    bool superstep_legacy_deposition = false;  // reproduce the pre-fix super-step
-    bool no_albedo_step_limit = false;         // reproduce the unlimited super-step
+    bool superstep_legacy_deposition = false;  // deposition held over a super-step (not mass-conserving)
+    bool no_albedo_step_limit = false;         // super-steps not ended by the albedo change
     bool albedo_refresh_global = false;        // full recompute at every refresh
     double albedo_refresh_tol = 1e-2;          // face-local refresh tolerance
-    double albedo_refresh_fraction = 0.0;      // face-local refresh: faces past this x threshold are rescaled
+    double albedo_refresh_fraction = 0.0;      // rescale faces whose albedo moved > this x threshold
     std::string albedo_response = "diurnal";   // temperature law at an albedo refresh
     bool albedo_response_flag = false;         // --albedo-response given explicitly
-    double albedo_response_trust = 0.35;       // diurnal-law trust radius in |ln(r / r_anchor)|
+    double albedo_response_trust = 0.35;       // trust radius in |ln(r / r_anchor)|, r = (1-A)/(1-A_th)
     double garden_subcycle_kappa = 0.1;        // garden-step subcycling (0 = off)
     int max_superstep_epochs = 0;              // 0 = no cap
     std::string superstep_flag;                // first super-step flag seen (needs --multiscale)
-    // Lag-layer diffusion barrier (multiscale; on by default, --no-lag-barrier = legacy).
+    // Lag-layer diffusion barrier, on by default in --multiscale. --no-lag-barrier
+    // gives the well-mixed layer.
     ptm::exosphere::LagBarrierConfig lag_cfg;
     bool no_lag_barrier = false;
     bool no_gardening = false, no_sputter_shield = false;   // lag gardening
@@ -1981,10 +2025,10 @@ int main(int argc, char** argv)
     // Albedo-composition coupling options
     bool albedo_coupling_enabled = false;
     ptm::exosphere::CompositionAlbedoConfig albedo_config;
-    // Bond albedo the thermal run used (the albedo the loaded temperatures correspond
-    // to). Required in albedo-coupling mode: --thermal-albedo A (uniform; the older
-    // --initial-albedo is an alias) or --thermal-albedo-map F (per-face .bin).
-    // hapke-intimate defaults to its --ice-fraction-albedo-map. No silent default.
+    // Bond albedo the thermal run used, to which the loaded temperatures correspond.
+    // Albedo coupling requires --thermal-albedo A (uniform, alias --initial-albedo) or
+    // --thermal-albedo-map F (per-facet .bin). Without either, hapke-intimate takes its
+    // --ice-fraction-albedo-map and every other mode stops with an error.
     double thermal_albedo = std::numeric_limits<double>::quiet_NaN();
     std::string thermal_albedo_flag;     // which flag set thermal_albedo
     std::string thermal_albedo_map_path;
@@ -1995,7 +2039,7 @@ int main(int argc, char** argv)
     double albedo_percentile_high = 95.0; // Upper percentile for concentration scaling
 
     // Ice fraction from albedo (--ice-fraction-from-albedo=uniform|percentile|hapke-intimate).
-    // uniform (default) = the legacy uniform --dust-fraction on every face.
+    // uniform (default) puts --dust-fraction on every facet.
     std::string ice_fraction_mode;        // empty = not given (uniform)
     ptm::exosphere::HapkeIceFractionConfig hapke_cfg;
     std::string hapke_param_given;        // first hapke-only flag seen (for mode checks)
@@ -2005,7 +2049,7 @@ int main(int argc, char** argv)
     bool crystallization_enabled = false;
     ptm::exosphere::CrystallizationConfig cryst_config;
 
-    // Simple argument parsing
+    // A value option without its value falls through to "Unknown arg"
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--ptm-output" && i+1 < argc) { ptm_dir = argv[++i]; }
@@ -2158,9 +2202,9 @@ int main(int argc, char** argv)
                 std::cerr << "Error: " << a << " must be > 0" << std::endl;
                 return 1;
             }
-            if (a == "--gardening-rate") lag_cfg.gardening_rate = v * 1e-6 / (365.25 * 86400.0);  // um/yr
+            if (a == "--gardening-rate") lag_cfg.gardening_rate = v * 1e-6 / (365.25 * 86400.0);  // [um/yr] to [m/s]
             else if (a == "--gardening-box-depth") lag_cfg.box_depth0 = v;
-            else if (a == "--gardening-k99") {                                                  // m^2/yr
+            else if (a == "--gardening-k99") {                                                  // [m^2/yr] to [m^2/s]
                 lag_cfg.box_K99 = v / (365.25 * 86400.0);
                 lag_cfg.garden_K99_explicit = true;
             }
@@ -2170,8 +2214,9 @@ int main(int argc, char** argv)
         else if (a == "--gardening-case" && i+1 < argc) {
             if (garden_param_flag.empty()) garden_param_flag = a;
             const std::string v = argv[++i];
-            // K99 = u pi c^2 h^2 / (2 x 4.605) [m^2/yr], Costello et al. 2021 Eq. 1 (v = -4);
-            // u = 7.03e-12 (B) / 2.02e-12 (A) km^-2 yr^-1, h = 0.04, c = 1 (as in the removed scripts/jwst/gardening.py; see the archived repository).
+            // Costello et al. (2021), Eq. 1 with v = -4: gardening_constants::K gives
+            // K99 = 10^6 u pi c^2 h^2 / (2 x 4.605) [m^2/yr], with u = 7.03e-12 (case B) or
+            // 2.02e-12 (case A) [km^-2 yr^-1], h = 0.04 and c = 1, converted to [m^2/s].
             if (v == "B" || v == "A") lag_cfg.garden_case = v[0];
             else { std::cerr << "Error: --gardening-case must be A or B" << std::endl; return 1; }
         }
@@ -2537,7 +2582,8 @@ int main(int argc, char** argv)
         }
     }
 
-    // Resolve --ice-fraction-from-albedo. uniform leaves every legacy path untouched.
+    // Resolve --ice-fraction-from-albedo. --init-from-albedo-map is the percentile mode,
+    // and uniform changes nothing.
     if (init_from_albedo_map) {
         if (!ice_fraction_mode.empty() && ice_fraction_mode != "percentile") {
             std::cerr << "Error: --init-from-albedo-map (an alias for "
@@ -2561,7 +2607,7 @@ int main(int argc, char** argv)
         return 1;
     }
     if (ice_fraction_mode == "percentile") {
-        // Identical to the legacy --init-from-albedo-map.
+        // Same as --init-from-albedo-map
         init_from_albedo_map = true;
         albedo_coupling_enabled = true;
         ice_layer_enabled = true;
@@ -2628,7 +2674,7 @@ int main(int argc, char** argv)
     std::cout << "Exosphere output directory: " << output_dir << std::endl;
     std::cout << "Number of timesteps: " << timesteps << std::endl;
 
-    // Load mesh (prefer user-specified mesh_file; otherwise try PTM directory mesh.ply)
+    // Mesh: --mesh, or mesh.ply in the thermal output directory
     std::string mesh_path = mesh_file.empty() ? (ptm_dir + "/mesh.ply") : mesh_file;
     std::cout << "Loading mesh: " << mesh_path << "..." << std::flush;
     auto t_mesh_start = std::chrono::steady_clock::now();
@@ -2651,15 +2697,15 @@ int main(int argc, char** argv)
                   << "recomputed at every refresh (683f1cc behavior)" << std::endl;
     }
 
-    // Let integrator use the mesh from MeshUtils or load from path using its public API
+    // With --mesh the integrator loads the file again, and the mesh loaded above only
+    // gave the face count printed. Otherwise the integrator takes the mesh loaded above.
     if (!mesh_file.empty()) {
-        // Prefer integrator loading when a file path is explicitly provided
         if (!integrator.loadMesh(mesh_file)) {
             std::cerr << "Failed to load mesh via integrator: " << mesh_file << std::endl;
             return 1;
         }
     } else {
-        // Use the mesh we already loaded (throws on unusable geometry, EXO-02)
+        // setMesh throws if the mesh geometry is unusable
         try {
             integrator.setMesh(mesh);
         } catch (const std::exception& e) {
@@ -2679,16 +2725,17 @@ int main(int argc, char** argv)
     double temp_sec = std::chrono::duration<double>(t_temp_end - t_temp_start).count();
     std::cout << " done (" << std::fixed << std::setprecision(1) << temp_sec << " s)" << std::endl;
 
-    // Sputter-physics flags without sputtering would be silently ignored.
+    // Sputter-physics flags have no effect without --sputtering, so they are an error
     if (!sputter_physics_flag.empty() && !sputtering_enabled) {
         std::cerr << "Error: " << sputter_physics_flag << " requires --sputtering" << std::endl;
         return 1;
     }
 
-    // Sputter parameter set. The legacy set (--sputter-legacy-params, implied
-    // by --sputter-legacy-escape-only) takes the old values, then the overrides. The
-    // current set DERIVES the H2O escape fraction and launch temperature from the
-    // binding energy U and fixes the O2/H2 fates, so those overrides are refused.
+    // Sputter parameter set. The legacy set (--sputter-legacy-params, implied by
+    // --sputter-legacy-escape-only) takes its fixed values, then the overrides. The
+    // current set derives the H2O escape fraction and launch temperature from the
+    // binding energy U and fixes the fates of O2 and H2, so the overrides of those
+    // four values are errors with it.
     if (sputter_cfg.legacyParams()) {
         sputter_cfg.applyLegacyParams();
     }
@@ -2798,8 +2845,8 @@ int main(int argc, char** argv)
 
     // Enable albedo-composition coupling if requested (requires ice layer model)
     if (albedo_coupling_enabled) {
-        // Load per-face non-ice endmember map before enabling coupling
-        // (legacy linear model; hapke-intimate refuses these flags above)
+        // Per-facet non-ice endmember map of the legacy linear model, loaded before the
+        // coupling is enabled. With hapke-intimate these flags are errors (see above).
         if (!albedo_nonice_map_path.empty() || !albedo_maps_dir.empty()) {
             integrator.loadNoniceAlbedoMap(albedo_nonice_map_path, albedo_maps_dir);
         }
@@ -2811,7 +2858,7 @@ int main(int argc, char** argv)
                 albedo_percentile_low, albedo_percentile_high);
         }
 
-        // Temperature reference: the albedo the thermal run used. Refuse rather than guess.
+        // Temperature reference: the albedo the thermal run used. There is no default.
         bool thermal_ok = false;
         if (!thermal_albedo_map_path.empty()) {
             std::cout << "\nThermal-run albedo: per-face map " << thermal_albedo_map_path
@@ -2845,8 +2892,9 @@ int main(int argc, char** argv)
             std::cerr << "Error: albedo coupling could not be enabled" << std::endl;
             return 1;
         }
-        // Temperature law at a refresh. The legacy reproduction flags imply the legacy
-        // law unless --albedo-response is given.
+        // Temperature law at a refresh. --superstep-legacy-deposition, --no-albedo-step-limit
+        // and sputtering with --sputter-legacy-escape-only imply --albedo-response rescale
+        // unless --albedo-response is given.
         const bool legacy_repro = superstep_legacy_deposition || no_albedo_step_limit ||
                                   (sputtering_enabled && sputter_cfg.legacy_escape_only);
         if (legacy_repro && !albedo_response_flag && albedo_response == "diurnal") {
@@ -2909,7 +2957,7 @@ int main(int argc, char** argv)
                   << " (closed-form super-stepping always on)" << std::endl;
 
         // Calculate total simulation time for display
-        double diurnal_period = 3.5512 * 24.0 * 3600.0;  // seconds
+        double diurnal_period = 3.5512 * 24.0 * 3600.0;  // Europa's day [s]
         double epoch_duration = multiscale_cycles_per_epoch * diurnal_period;
         double total_years = multiscale_epochs * epoch_duration / (365.25 * 24.0 * 3600.0);
         std::cout << "  Total simulation time: " << std::scientific << std::setprecision(2)
@@ -2949,8 +2997,8 @@ int main(int argc, char** argv)
             std::cerr << "WARNING: --garden-subcycle-kappa 0: garden-step subcycling OFF (legacy; "
                       << "exhausted-box faces then depend on the super-step length)" << std::endl;
         }
-        // Lag-layer diffusion barrier (default on). The legacy reproduction modes imply
-        // --no-lag-barrier (they reproduce pre-fix products); say so.
+        // Lag-layer diffusion barrier (default on). --superstep-legacy-deposition and
+        // --sputter-legacy-escape-only imply --no-lag-barrier, with a warning.
         if (!no_lag_barrier && (superstep_legacy_deposition ||
                                 (sputtering_enabled && sputter_cfg.legacy_escape_only))) {
             if (!lag_param_flag.empty()) {
@@ -2971,7 +3019,7 @@ int main(int argc, char** argv)
             return 1;
         }
         lag_cfg.gardening = lag_cfg.enabled && !no_gardening;
-        // Box deepening: an explicit --gardening-k99 wins; otherwise K99 from the case, h, c.
+        // Box deepening: --gardening-k99 if given, else K99 from the case, h and c
         if (!lag_cfg.garden_K99_explicit) lag_cfg.box_K99 = lag_cfg.costelloK99();
         lag_cfg.sputter_shield = lag_cfg.enabled && !no_sputter_shield && sputtering_enabled;
         if (lag_cfg.enabled && !lag_cfg.gardenMode()) {
@@ -2990,7 +3038,7 @@ int main(int argc, char** argv)
                                                     analytical_acceleration,
                                                     cache_refresh_interval);
         } catch (const std::exception& e) {
-            // e.g., an invalid EXO_DEP_SMOOTH_DEG: fail loudly with the reason.
+            // For example an invalid EXO_DEP_SMOOTH_DEG. Print the reason and stop.
             std::cerr << "Error: " << e.what() << std::endl;
             return 1;
         }
@@ -2999,7 +3047,7 @@ int main(int argc, char** argv)
             std::cerr << "WARNING [lag]: the lag-layer diffusion barrier is a --multiscale model; this "
                       << "per-timestep run uses the legacy well-mixed ice layer" << std::endl;
         }
-        // Standard diurnal simulation
+        // Per-timestep diurnal simulation, 3600 s step, every step exported
         std::cout << "\nRunning standard diurnal simulation..." << std::endl;
         integrator.runSimulation(3600.0, true);
     }
