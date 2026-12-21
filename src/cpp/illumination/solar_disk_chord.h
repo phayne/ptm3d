@@ -1,23 +1,20 @@
-// solar_disk_chord.h -- area integrals for the probe-then-chord solar-disk rule.
-//
-// Header-only geometry, no rays (illumination_model.cpp traces them). The disk is the unit disk in a
-// limb-aligned frame: x along u, y along v, where v is the local vertical projected onto the plane of
-// the sky (y = +1 is the top limb, toward the zenith). A direction (x, y) on the disk is
-// normalize(s + tan(alpha) * (x u + y v)). The face's incidence cosine across the disk is, to O(alpha^2),
-// the linear field w(x, y) = A + Bx x + By y with A = n.s, Bx = tan(alpha) n.u, By = tan(alpha) n.v.
-//
-// chordFraction() integrates max(0, w) * L(mu) over the part of the disk on one side of a
-// piecewise-linear edge, divided by pi * <L>. So a fully visible disk entirely above the face plane
-// returns A = cos(i), and flux = S * chordFraction(...). L is the limb-darkening law (uniform: L = 1).
-//
-// The integral is evaluated piece by piece in x: the x range is cut at every point where the active
-// lower or upper bound can change (PL knots, edge/circle, weight-line/circle and edge/weight-line
-// crossings), so on each piece the bounds are fixed smooth functions. With x = sin(theta) the disk
-// boundary sqrt(1 - x^2) = cos(theta) is smooth too, and 16-point Gauss-Legendre in theta (and, for a
-// limb-darkened disk, in phi with y = sqrt(1 - x^2) sin(phi)) is exact to ~1e-12 for these integrands.
-// No sampling: the result does not depend on a sample count.
-//
-// Fermi solar-disk spec 2026-11-05, section 2 (~/projects/solar_disk_spec_2026-11/SPEC.md).
+/**
+ * @file solar_disk_chord.h
+ * @brief Area integrals over the solar disk for the chord scheme of the direct solar flux.
+ *
+ * Geometry only. The rays are cast in illumination_model.cpp. The disk is the unit disk in a frame
+ * aligned with the limb: x along u, y along v, where v is the local vertical projected onto the
+ * plane of the sky, so y = +1 is the limb nearest the zenith. A disk point (x, y) is the direction
+ * normalize(s + tan(alpha) (x u + y v)). To O(alpha^2) the face's incidence cosine across the disk is
+ * the linear field w(x, y) = A + Bx x + By y, with A = n.s, Bx = tan(alpha) n.u and
+ * By = tan(alpha) n.v.
+ *
+ * The integral is split in x at every point where a bound of the y range can change (knots of the
+ * edge, and crossings among the edge, the circle and the zero line of w), so that on each piece the
+ * bounds are smooth. With x = sin(theta) the circle y = cos(theta) is smooth as well, and 16-point
+ * Gauss-Legendre in theta (and in phi, y = cos(theta) sin(phi), for a limb-darkened disk) is accurate
+ * to about 1e-12. The result does not depend on a sample count. See docs/solar-disk-scheme.md.
+ */
 #ifndef PTM_SOLAR_DISK_CHORD_H
 #define PTM_SOLAR_DISK_CHORD_H
 
@@ -29,11 +26,15 @@
 namespace ptm {
 namespace sdisk {
 
-// Limb-darkening law I(mu)/I(1) = sum_k a[k] mu^k, k = 0..5 (Neckel & Labs 1994 form, eq. 5).
-// mean = <I>/I(1) over the disk = 2 sum_k a[k]/(k+2) (their eq. 6, F/I).
+/**
+ * @brief Limb-darkening law I(mu)/I(1) = sum_k a[k] mu^k, k = 0..5 (the polynomial form of Neckel and Labs, 1994).
+ *
+ * mu is the cosine of the emergence angle on the Sun, mu = sqrt(1 - x^2 - y^2) on the unit disk.
+ * mean() is the disk average <I>/I(1) = 2 sum_k a[k]/(k + 2).
+ */
 struct LimbLaw {
     std::array<double, 6> a{{1.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
-    bool uniform = true;
+    bool uniform = true;          // true: L = 1, and the integrals skip the mu quadrature
     double mean() const {
         double m = 0.0;
         for (int k = 0; k < 6; ++k) m += 2.0 * a[k] / (k + 2.0);
@@ -46,19 +47,23 @@ struct LimbLaw {
     }
 };
 
+/// Uniform disk, L = 1.
 inline const LimbLaw& uniformLaw() {
     static const LimbLaw u{};
     return u;
 }
 
-// Bolometric solar limb darkening from Neckel & Labs (1994, Sol. Phys. 153, 91), Table I: the 30
-// continuum 5th-order polynomials P5(mu; lambda), 303-1099 nm, averaged with the weight of the
-// disk-CENTER spectral intensity, I_c(lambda) ~ F_lambda / (F/I)(lambda), F_lambda = the AM0
-// extraterrestrial irradiance (280-4000 nm). Flux outside 303-1099 nm (26% of AM0) takes the nearest
-// tabulated law (303 nm below, 1099 nm above). The paper gives no bolometric law; this weighting is
-// ours. Derivation, inputs and the band-limited alternative: docs/solar-disk-scheme.md.
-//   sum a_k = 0.999997, F/I = <I>/I(1) = 0.8293, I(mu = 0)/I(1) = 0.350 (linear u = 0.6: 0.800, 0.400).
-// Normalization: fluxes divide by <I>, so a fully visible disk still delivers S cos(i).
+/**
+ * @brief Bolometric solar limb darkening derived from Neckel and Labs (1994, Sol. Phys. 153, 91).
+ *
+ * The 30 continuum fifth-order polynomials of their Table I (303-1099 nm) are averaged with weights
+ * equal to the disk-center spectral intensity, I_c(lambda) = F_lambda/(F/I)(lambda), with F_lambda the
+ * AM0 extraterrestrial irradiance (280-4000 nm). Flux outside 303-1099 nm (26% of AM0) takes the
+ * law of the nearest tabulated wavelength. The paper gives no bolometric law, and this weighting is
+ * PTM3D's own (docs/solar-disk-scheme.md). The coefficients sum to 0.999997, <I>/I(1) = 0.8293 and
+ * I(0)/I(1) = 0.350 (a linear law with u = 0.6 gives 0.800 and 0.400). Fluxes are divided by <I>,
+ * so a fully visible disk still delivers S cos(i).
+ */
 inline const LimbLaw& neckelLabs1994Bolometric() {
     static const LimbLaw l = [] {
         LimbLaw x;
@@ -70,7 +75,7 @@ inline const LimbLaw& neckelLabs1994Bolometric() {
 }
 
 namespace detail {
-// 16-point Gauss-Legendre on [-1, 1].
+// 16-point Gauss-Legendre nodes (glX) and weights (glW) on [-1, 1]
 inline const std::array<double, 16>& glX() {
     static const std::array<double, 16> x{{
         -0.9894009349916499, -0.9445750230732326, -0.8656312023878318, -0.7554044083550030,
@@ -90,7 +95,7 @@ inline const std::array<double, 16>& glW() {
 
 struct Line { double p, q; };   // y = p + q x
 
-// x in [-1, 1] where the line meets the unit circle (0 or 2 roots appended).
+// Append the x of the two points where the line meets the unit circle, if it crosses it
 inline void lineCircle(const Line& L, std::vector<double>& out) {
     // x^2 + (p + q x)^2 = 1  ->  (1 + q^2) x^2 + 2 p q x + p^2 - 1 = 0
     const double a = 1.0 + L.q * L.q, b = 2.0 * L.p * L.q, c = L.p * L.p - 1.0;
@@ -100,15 +105,29 @@ inline void lineCircle(const Line& L, std::vector<double>& out) {
     out.push_back((-b - sq) / (2.0 * a));
     out.push_back((-b + sq) / (2.0 * a));
 }
+// Append the x where two lines cross, unless they are parallel
 inline void lineLine(const Line& L1, const Line& L2, std::vector<double>& out) {
     const double dq = L1.q - L2.q;
     if (std::fabs(dq) > 1e-300) out.push_back((L2.p - L1.p) / dq);
 }
 }  // namespace detail
 
-// Integral over the unit disk of max(0, A + Bx x + By y) * L(mu) / (pi <L>), restricted to y >= e(x)
-// (side = +1) or y <= e(x) (side = -1). e is piecewise linear through (xs[k], ys[k]), k < nc, xs
-// ascending, extended linearly beyond the end knots. nc = 0 means no edge (the whole disk).
+/**
+ * @brief Fraction of the full-disk flux delivered by the part of the solar disk on one side of an edge.
+ *
+ * Returns the integral over the unit disk of max(0, A + Bx x + By y) L(mu) / (pi <L>), restricted to
+ * y >= e(x) (side = +1) or y <= e(x) (side = -1). A fully visible disk entirely above the face plane
+ * returns A = cos(i), and the direct flux on the face is S chordFraction(...).
+ *
+ * @param A, Bx, By  Coefficients of the linear incidence-cosine field (see the file header)
+ * @param xs, ys     Knots of the piecewise-linear edge e(x), xs ascending. The first and last
+ *                   segments extend linearly beyond the end knots. nc = 1 gives the horizontal
+ *                   line y = ys[0].
+ * @param nc         Number of knots. 0 means no edge (the whole disk).
+ * @param side       +1 keeps the part above the edge, -1 the part below
+ * @param law        Limb-darkening law (uniform by default)
+ * @return Flux on the face as a fraction of S.
+ */
 inline double chordFraction(double A, double Bx, double By, const double* xs, const double* ys, int nc,
                             int side, const LimbLaw& law = uniformLaw()) {
     using detail::Line;
@@ -129,7 +148,7 @@ inline double chordFraction(double A, double Bx, double By, const double* xs, co
         while (k < knots.size() && x > knots[k]) ++k;
         return seg[k].p + seg[k].q * x;
     };
-    // Weight zero line A + Bx x + By y = 0.
+    // Zero line of the weight, A + Bx x + By y = 0
     const bool have_wline = std::fabs(By) > 1e-300;
     const Line wline = have_wline ? Line{-A / By, -Bx / By} : Line{0.0, 0.0};
 
@@ -193,7 +212,7 @@ inline double chordFraction(double A, double Bx, double By, const double* xs, co
     return acc / norm;
 }
 
-// The whole disk, clipped by the face plane only (no terrain edge).
+/// chordFraction for the whole disk, clipped only by the face plane (no terrain edge).
 inline double fullDiskFraction(double A, double Bx, double By, const LimbLaw& law = uniformLaw()) {
     return chordFraction(A, Bx, By, nullptr, nullptr, 0, +1, law);
 }

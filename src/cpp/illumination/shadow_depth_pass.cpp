@@ -1,4 +1,7 @@
-// shadow_depth_pass.cpp -- see shadow_depth_pass.h for the design rationale.
+/**
+ * @file shadow_depth_pass.cpp
+ * @brief Shadow depth pass: march and bisection height search with batched solar-disk probes (see shadow_depth_pass.h).
+ */
 #include "shadow_depth_pass.h"
 
 #include "solar_disk_visibility.h"
@@ -20,36 +23,36 @@ namespace {
 
 using Vec3 = std::array<double, 3>;
 
+/// Euclidean length of a.
 inline double len3(const Vec3& a) {
     return std::sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
 }
+/// a / |a|, or the zero vector if |a| = 0.
 inline Vec3 unit3(const Vec3& a) {
     const double l = len3(a);
     return (l > 0.0) ? Vec3{a[0]/l, a[1]/l, a[2]/l} : Vec3{0.0, 0.0, 0.0};
 }
+/// Dot product of a and b.
 inline double dot3(const Vec3& a, const Vec3& b) {
     return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
 }
 
-// Per-face search state, level-synchronous. Every face at a given rung is
-// evaluated in ONE batched trace; that is the whole reason this is not a
-// per-face loop calling a single-ray probe.
+/// Search state of one face. All faces at the same rung are evaluated in one batched trace.
 enum class Status : uint8_t {
-    kMarching,     // still climbing the rungs, everything so far umbral
-    kBisecting,    // bracket found, refining
-    kLit,          // clear at the surface -> 0.0
-    kSentinel,     // umbral at every rung up to h_max
-    kDone
+    kMarching,     // climbing the rungs, umbral at every rung so far
+    kBisecting,    // bracket found, refining it
+    kLit,          // clear at the surface, depth 0
+    kSentinel,     // umbral at every rung up to h_max, depth +inf
+    kDone          // not used
 };
 
 struct FaceState {
     Status st = Status::kMarching;
-    double lo = 0.0;   // greatest height verified UMBRAL
-    double hi = 0.0;   // least height verified CLEAR
+    double lo = 0.0;   // greatest height found umbral [m]
+    double hi = 0.0;   // least height found clear [m]
 };
 
-// Write <dir>/<name>_<NNNN>.bin in the engine's frame convention:
-// uint32 face count, then float32[F].
+/// Write a per-face map in the engine's frame format: uint32 face count, then float32[F]. Returns false on an I/O error.
 bool writeFrame(const std::string& path, const std::vector<float>& v) {
     std::ofstream o(path, std::ios::binary);
     if (!o) return false;
@@ -60,6 +63,7 @@ bool writeFrame(const std::string& path, const std::vector<float>& v) {
     return static_cast<bool>(o);
 }
 
+/// Write a chunk-merge sum: uint32 count, then float64[F]. Returns false on an I/O error.
 bool writeRawSum(const std::string& path, const std::vector<double>& v) {
     std::ofstream o(path, std::ios::binary);
     if (!o) return false;
@@ -70,6 +74,7 @@ bool writeRawSum(const std::string& path, const std::vector<double>& v) {
     return static_cast<bool>(o);
 }
 
+/// Write a chunk-merge count: uint32 count, then uint32[F]. Returns false on an I/O error.
 bool writeRawCount(const std::string& path, const std::vector<uint32_t>& v) {
     std::ofstream o(path, std::ios::binary);
     if (!o) return false;
@@ -80,8 +85,8 @@ bool writeRawCount(const std::string& path, const std::vector<uint32_t>& v) {
     return static_cast<bool>(o);
 }
 
-// Same naming rule as every other per-step product: width
-// from the window's epoch count, minimum six digits.
+/// Frame index string for epoch k, with the width rule of every per-step product
+/// (from the window's epoch count, at least six digits).
 std::string frameIndex(int k, int n_steps) {
     return ptm::frameIndexString(k, n_steps);
 }
@@ -118,23 +123,11 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
         err = "shadow depth: the output time axis is empty.";
         return false;
     }
-    // The same invariant flux_cube_pass asserts, for the same reason: the output
-    // epoch grid divides the COMBINED equilibration+output span, so re-deriving
-    // it is the output-epoch drift defect. If these do not add up, the rows this pass writes do not
-    // line up with time_steps.txt and nothing downstream would notice.
-    //
-    // ⛔ THE RELATION IS `<=`, NOT `==`, AND THAT IS NOT A LOOSENING.
-    // A CHUNKED run sets thermal.checkpoint_lookahead_steps: 1 -- the chunk
-    // integrates one grid point PAST its exported window so the checkpoint it
-    // hands the next chunk is the state at that chunk's FIRST epoch. The extra
-    // point is integrated and never exported, so total_time_steps is
-    // equilibration + output + lookahead. Requiring equality refuses every
-    // chunked window: MEASURED on a 2-chunk crater80N run, 118 + 59 != 178.
-    // (flux_cube_pass.cpp:265 still carries the `!=` form and therefore still
-    // refuses a chunked window -- filed, not fixed here.)
-    //
-    // What must hold is that the exported epochs are the FIRST n_steps after
-    // equilibration, which is what the absolute-step indexing below assumes.
+    // The exported epochs are the first n_steps after equilibration, as in the
+    // flux-cube pass, so frames line up with time_steps.txt. The test is <=, not
+    // ==, because a chunked run (thermal.checkpoint_lookahead_steps: 1) integrates
+    // one step past its exported window to hand the next chunk the state at its
+    // first epoch.
     if (in.equilibration_steps + n_steps > in.total_time_steps) {
         std::ostringstream m;
         m << "shadow depth: inconsistent time axis -- equilibration_steps ("
@@ -148,9 +141,8 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
     {
         const int extra = in.total_time_steps - in.equilibration_steps - n_steps;
         if (extra > 0) {
-            // Say it out loud. One extra step is the documented chunk
-            // lookahead; more than one is a config this pass has never been
-            // shown correct for, and it must not pass in silence.
+            // One extra step is the chunk lookahead. More than one is not an
+            // expected configuration, so it is reported with a warning.
             std::cout << "[shadow-depth] time axis: " << in.equilibration_steps
                       << " equilibration + " << n_steps << " output = "
                       << (in.equilibration_steps + n_steps) << " of "
@@ -185,9 +177,8 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
     if (in.march_steps < 1)  { err = "shadow depth: march_steps must be >= 1."; return false; }
     if (in.bisect_rounds < 0){ err = "shadow depth: bisect_rounds must be >= 0."; return false; }
 
-    // ⛔ THE tnear GATE. See the header. Both halves are checked, and the
-    // resolved value is PRINTED, because a number nobody sees is a number
-    // nobody can catch.
+    // tnear check (see the note in shadow_depth_pass.h): the scene offset must be
+    // applied, and the resolved tnear must be reported, printed, and at most h_max/100
     if (!in.scene_has_offset) {
         std::ostringstream m;
         m << "shadow depth: the ray scene has NO origin offset applied. The batched "
@@ -232,9 +223,8 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
               << "[shadow-depth] scene origin offset APPLIED; resolved ray tnear = "
               << in.resolved_tnear_m << " m (limit " << tnear_limit << " m)\n";
     {
-        // The ray budget, up front. This pass is the most expensive optional
-        // product in the tree and an operator should learn that before it runs,
-        // not from the wall clock.
+        // Upper bound on probe rays, printed before the search: (march_steps + 1
+        // + bisect_rounds) rungs of five probes per face and epoch
         const double worst_rungs = static_cast<double>(in.march_steps + 1 + in.bisect_rounds);
         const double worst = static_cast<double>(F) * n_steps * worst_rungs *
                              static_cast<double>(ptm::disk::PRIMARY_DISK_PROBES);
@@ -244,7 +234,7 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
                      "clear at the surface cost ONE rung.\n";
     }
 
-    // Per-face vertical (body radial) and the per-face radius, computed once.
+    // Per-face vertical: the unit vector from the body center through the centroid
     std::vector<Vec3> up(F);
     size_t n_degenerate = 0;
     for (size_t i = 0; i < F; ++i) {
@@ -268,37 +258,33 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
 
     // ----------------------------------------------------- accumulators
     std::vector<double> sum_depth(F, 0.0);
-    std::vector<uint32_t> cnt_depth(F, 0u);           // resolved AND nonzero epochs
+    std::vector<uint32_t> cnt_depth(F, 0u);           // epochs with a finite, nonzero depth
     std::vector<float> max_depth(F, std::numeric_limits<float>::quiet_NaN());
     std::vector<float> min_depth(F, std::numeric_limits<float>::quiet_NaN());
     std::vector<double> sum_lit(F, 0.0), sum_unres(F, 0.0);
     std::vector<uint32_t> cnt_evaluated(F, 0u);
 
-    // Consistency-gate counters, over the whole window. COUNTED, not sampled.
+    // Counters of the comparison with direct_solar, over every face and epoch
     uint64_t gate_n_evaluated = 0;
     uint64_t gate_v_direct_pos_depth_nonzero = 0;  // direct>0 && depth != 0
     uint64_t gate_v_depth_pos_direct_pos = 0;      // depth>0  && direct > 0
     uint64_t gate_v_zero_cospos_direct_zero = 0;   // depth==0 && cos>0 && direct==0
     uint64_t gate_n_zero_cos_nonpositive = 0;      // the legitimate-difference set
     uint64_t mono_checked = 0, mono_failures = 0;
-    // Attribution for the check-3 violations (depth==0 & cos_inc>0 but the
-    // engine reports no direct flux): how much of the solar disk this pass's
-    // probe actually saw at the surface, as a histogram over the clear-probe
-    // count. A disagreement concentrated at 1-2 clear probes out of 5 is a LIMB
-    // SLIVER -- this ladder puts two probes exactly on the solar limb in the
-    // vertical plane, while the engine's direct-solar sampler is a concentric
-    // point set that does not reach the limb -- and is bounded by the solar
-    // angular radius. A disagreement spread across the histogram is not, and
-    // would be a defect. Reported either way; the gate cannot say "5 violations"
-    // and leave the reader with nothing to act on.
+    // Histograms, over the number of probes clear at the surface (0-5), of the
+    // face-epochs that fail check 1 (direct > 0 but depth != 0) and check 3
+    // (depth == 0 and cos_inc > 0 but direct == 0). Two probes lie on the solar
+    // limb in the vertical plane, which the engine's direct-solar samples do not
+    // reach, so check-3 cases with one or two clear probes are limb slivers,
+    // bounded by the solar angular radius. Cases spread across the histogram
+    // would indicate a defect.
     std::array<uint64_t, 6> gate_c3_clear_hist{};
     std::array<uint64_t, 6> gate_c1_clear_hist{};
 
     std::vector<float> depth(F);
     std::vector<FaceState> state(F);
 
-    // Scratch, reused across rungs so a 2.4 M-face mesh does not reallocate
-    // 21 times per epoch.
+    // Scratch buffers, reused across rungs and epochs
     std::vector<size_t> active, split_idx;
     std::vector<Vec3> origins, dirs, probe_o;
     std::vector<uint8_t> blocked;
@@ -316,7 +302,7 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
             err = std::string("shadow depth: cannot create ") + frames_dir + ": " + e.what();
             return false;
         }
-        // Frames of the other index width are a previous run's.
+        // Frames with another index width are left from a previous run
         const long long stale = ptm::removeOtherWidthFrames(
             frames_dir, "shadow_depth", ptm::frameIndexWidth(n_steps));
         if (stale > 0) {
@@ -326,9 +312,8 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
         }
     }
 
-    // Deterministic monotonicity sample: a fixed stride over faces and epochs,
-    // so the audit covers the same population on a re-run and two runs can be
-    // compared face for face.
+    // Overhang audit sample on a fixed stride over faces and epochs, so a re-run
+    // audits the same face-epochs
     const int mono_ep_stride = (in.monotonicity_epochs > 0)
         ? std::max(1, n_steps / in.monotonicity_epochs) : 0;
     const size_t mono_f_stride = (in.monotonicity_faces > 0)
@@ -336,10 +321,9 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
 
     // ------------------------------------------------------------- epochs
     for (int k = 0; k < n_steps; ++k) {
-        const int at = in.equilibration_steps + k;   // ABSOLUTE step
+        const int at = in.equilibration_steps + k;   // absolute step
         const Vec3 sun_km = (*in.sun_positions)[static_cast<size_t>(at)];
-        // Sun position in MESH units. The engine does this conversion explicitly
-        // and so does this pass; see the units note in the header.
+        // Sun position in mesh units (see PassInputs::mesh_to_km)
         const Vec3 sun_mesh = {sun_km[0] * mesh_per_km,
                                sun_km[1] * mesh_per_km,
                                sun_km[2] * mesh_per_km};
@@ -351,11 +335,13 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
 
         const bool mono_epoch = (mono_ep_stride > 0) && (k % mono_ep_stride == 0);
 
-        // The rung evaluator: for every face in `active`, is the WHOLE solar
-        // disk occluded at that face's height? Fills `umbral`, one byte per
-        // active face. Returns false when the injected caster broke its
-        // contract -- a SHORT return would otherwise be read as "not blocked"
-        // and would light up the terrain silently.
+        // Rung evaluator: for each face in faces, is the whole solar disk occluded
+        // at height heights[j]? Fills umbral with one byte per face, and the count
+        // of clear probes per face in clear_probes if given. With
+        // escalate_on_blocked, a face whose five probes are all blocked is
+        // refined with max(8, solar_disk_samples) disk directions. Returns false
+        // if the ray caster returns the wrong number of results, which would
+        // otherwise read as clear.
         auto evaluateRung = [&](const std::vector<size_t>& faces,
                                 const std::vector<double>& heights,
                                 std::vector<uint8_t>& umbral,
@@ -369,8 +355,7 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
             frames.resize(n);
             probe_o.resize(n);
 
-            // Pass 1: the PRIMARY_DISK_PROBES directions, every face, ONE
-            // batched trace.
+            // Probe directions for every face, cast in one batch
             origins.resize(n * static_cast<size_t>(nprobe));
             dirs.resize(n * static_cast<size_t>(nprobe));
             #pragma omp parallel for schedule(static)
@@ -382,16 +367,14 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
                 const Vec3 o = {fc[0] + up[i][0]*h, fc[1] + up[i][1]*h, fc[2] + up[i][2]*h};
                 const Vec3 rel = {sun_mesh[0] - o[0], sun_mesh[1] - o[1], sun_mesh[2] - o[2]};
                 const double d_mesh = len3(rel);
-                // The engine's own solar angular radius: asin(R_sun/distance),
-                // both in km, recomputed per face-epoch from the REAL distance
-                // rather than a 1 AU constant (illumination_model.cpp:3538,
-                // :4362).
+                // Solar angular radius asin(R_sun/d) from the distance of this
+                // origin [km], as the engine computes it
                 const double d_km = d_mesh * km_per_mesh;
                 double sr = (d_km > 0.0) ? (in.solar_radius_km / d_km) : 1.0;
                 if (sr > 1.0) sr = 1.0;
-                // basis_ref = the local vertical, so probe offsets (0, +-1) land
-                // exactly on the upper and lower solar limb in the vertical
-                // plane. Those are the two rays a height search is decided by.
+                // basis_ref = the local vertical puts probes (0, +1) and (0, -1)
+                // on the upper and lower solar limb in the vertical plane, the
+                // two rays that decide a height search
                 frames[j].set(unit3(rel), std::asin(sr), up[i]);
                 probe_o[j] = o;
                 for (int q = 0; q < nprobe; ++q) {
@@ -416,38 +399,23 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
                 for (int q = 0; q < nprobe; ++q)
                     if (!blocked[j * nprobe + q]) ++clear;
                 if (clear_probes) (*clear_probes)[faces[j]] = static_cast<uint8_t>(clear);
-                // ⭐ A CLEAR PROBE IS PROOF, AND NOTHING MAY OVERTURN IT.
-                // The question here is BOOLEAN -- is any part of the solar disk
-                // visible -- so one probe ray that reaches the Sun settles it.
-                // The first version of this pass escalated a SPLIT probe to the
-                // 128-sample set and then took `any_clear` from the escalation
-                // alone, which could report UMBRAL for a face whose probe had
-                // already found the Sun: the escalation point set does not
-                // contain the probe directions, and at the solar limb it does
-                // not come close to them. MEASURED on the 80N crater A/B run
-                // (12,800 faces x 118 epochs): 2 of the 5 check-1 gate
-                // violations were exactly that self-contradiction. A fraction
-                // needs the escalation; a boolean does not.
+                // The question is whether any part of the disk is visible, so one
+                // clear probe settles it. Refinement is not applied to a split
+                // probe: its directions do not include the probe directions and
+                // do not reach the limb, so it could report umbral for a face
+                // whose probe already reached the Sun.
                 if (clear > 0) { umbral[j] = 0; continue; }
                 umbral[j] = 1;
                 if (escalate_on_blocked) split_idx.push_back(j);
             }
             if (split_idx.empty()) return true;
 
-            // Escalation of the BLOCKED side -- the only side where more samples
-            // can change a boolean answer. Five rays cannot prove a 0.53 deg
-            // disk carries no clear sliver; they can only fail to find one.
-            //
-            // It runs only at the rungs whose answer is FINAL -- the surface
-            // (is this face lit at h = 0?) and the search ceiling (is this face
-            // unresolved?) -- because those two carry the product's semantics,
-            // 0.0 and +inf. Escalating every rung would multiply a permanently
-            // shadowed face's ray budget by ~26x to move a bracket by less than
-            // the height equivalent of the solar angular radius. The cost of
-            // that choice is stated in the manifest rather than hidden: an
-            // intermediate rung is decided by the probe alone, so a reported
-            // ceiling can be biased HIGH by at most the height a theta_sun
-            // rotation of the limb ray spans at the local occluder distance.
+            // Refinement of faces whose five probes are all blocked, since five
+            // rays can miss a clear sliver of the disk. The caller asks for it
+            // only at the surface rung (which decides 0) and the top rung (which
+            // decides +inf). Elsewhere the probe alone decides, so a reported
+            // ceiling can be high by at most the height that a rotation of the
+            // limb ray by theta_sun spans at the occluder distance.
             const uint32_t N = static_cast<uint32_t>(std::max(8, in.solar_disk_samples));
             origins.resize(split_idx.size() * N);
             dirs.resize(split_idx.size() * N);
@@ -476,14 +444,12 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
             return true;
         };
 
-        // ---- MARCH ----------------------------------------------------
-        // `first_clear_rung` records where each face first went clear; the
-        // monotonicity audit is the only consumer. Reset per epoch.
+        // ---- march ------------------------------------------------------
+        // first_clear_rung records the first clear rung of each face, for the
+        // overhang audit
         std::fill(first_clear_rung.begin(), first_clear_rung.end(), -1);
-        // How many of the probe rays were clear AT THE SURFACE. Kept for the
-        // consistency gate, which otherwise cannot say WHY it disagreed with
-        // direct_solar -- and "5 violations" with no attribution is a number
-        // nobody can act on.
+        // Number of probes clear at the surface, for the histograms of the
+        // direct_solar comparison
         std::fill(surface_clear.begin(), surface_clear.end(), uint8_t(0));
         std::vector<uint8_t> umbral;
         std::vector<double> heights;
@@ -496,9 +462,7 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
                 if (state[i].st == Status::kMarching) active.push_back(i);
             if (active.empty()) break;
             heights.assign(active.size(), h);
-            // Escalate the blocked side only where the answer is final: the
-            // surface rung decides "lit" (0.0) and the top rung decides
-            // "unresolved" (+inf).
+            // Refine all-blocked probes only at the surface and top rungs
             const bool escalate = (r == 0) || (r == in.march_steps);
             if (!evaluateRung(active, heights, umbral, err, escalate,
                               (r == 0) ? &surface_clear : nullptr)) return false;
@@ -519,7 +483,7 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
             }
         }
 
-        // ---- BISECT ---------------------------------------------------
+        // ---- bisection inside [lo, hi] -----------------------------------
         for (int b = 0; b < in.bisect_rounds; ++b) {
             active.clear();
             for (size_t i = 0; i < F; ++i)
@@ -549,15 +513,11 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
             }
         }
 
-        // ---- MONOTONICITY AUDIT (sampled, reported, never zeroed) ------
-        //
-        // The march stops at the first clear rung, so nothing above it has been
-        // looked at. An overhang can make a higher rung umbral again, which
-        // would mean the reported ceiling is the bottom of a stack rather than
-        // the top of one. That is DEFENSIBLE -- it is the contiguous column a
-        // person standing there is inside -- but it has to be measured, not
-        // assumed away, because a bisection over a non-monotone predicate is
-        // exactly the failure this ladder was chosen to avoid.
+        // ---- overhang audit (sampled) -------------------------------------
+        // The march stops at the first clear rung. Under an overhang a higher
+        // rung can be umbral again, and the reported ceiling is then the top of
+        // the umbral column that starts at the surface, not the greatest umbral
+        // height. The audit counts such rungs on the sampled faces and epochs.
         if (mono_epoch && mono_f_stride > 0) {
             std::vector<size_t> mf;
             for (size_t i = 0; i < F; i += mono_f_stride)
@@ -578,7 +538,9 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
             }
         }
 
-        // ---- CONSISTENCY GATE vs the engine's own direct_solar ---------
+        // ---- comparison with the engine's direct_solar -------------------
+        // Check 1: direct > 0 implies depth == 0. Check 2: depth > 0 implies
+        // direct == 0. Check 3: depth == 0 and cos_inc > 0 imply direct > 0.
         if (in.direct_solar) {
             const size_t stride = static_cast<size_t>(in.total_time_steps);
             for (size_t i = 0; i < F; ++i) {
@@ -605,7 +567,7 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
             }
         }
 
-        // ---- accumulate + write the frame ------------------------------
+        // ---- accumulate the statistics and write the frame ---------------
         for (size_t i = 0; i < F; ++i) {
             const float d = depth[i];
             if (std::isnan(d)) continue;
@@ -628,13 +590,9 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
     }
 
     // ------------------------------------------------------- statistics
-    //
-    // avg/max/min are over RESOLVED, NONZERO epochs only, and NaN where a face
-    // had none. Folding the 0.0 epochs in would make the mean of a face that is
-    // lit for half the window read as half its real ceiling, and folding the
-    // +inf epochs in would make it +inf. The fractions carry those two
-    // populations instead, which is what makes the three fields readable
-    // together.
+    // avg, max and min are over epochs with a finite nonzero depth, NaN where a
+    // face has none. Lit (0) and unresolved (+inf) epochs are counted by the two
+    // fractions instead, which are over all evaluated epochs.
     std::vector<float> avg(F, std::numeric_limits<float>::quiet_NaN());
     std::vector<float> lit_frac(F, std::numeric_limits<float>::quiet_NaN());
     std::vector<float> unres_frac(F, std::numeric_limits<float>::quiet_NaN());
@@ -661,10 +619,8 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
     ok &= writeFrame(stats_dir + "/shadow_unresolved_frac.bin", unres_frac);
     if (!ok) { err = "shadow depth: a statistics write failed."; return false; }
 
-    // Chunk merge needs sum+count for every field whose merge is not a max.
-    // `max` merges as a max of maxima and needs nothing; `avg` and BOTH
-    // fractions do not, and without these side files a chunked window would
-    // silently ship the last chunk's fraction. Budgeted here, not later.
+    // Chunk merge needs a sum and a count for avg and for both fractions. max
+    // and min merge as a maximum of maxima and a minimum of minima.
     if (in.write_raw_stats) {
         const std::string raw_dir = stats_dir + "/_raw";
         try { std::filesystem::create_directories(raw_dir); }
@@ -680,17 +636,12 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
         rok &= writeRawCount(raw_dir + "/shadow_lit_frac_count.bin", ones_evaluated);
         rok &= writeRawSum  (raw_dir + "/shadow_unresolved_frac_sum.bin",   sum_unres);
         rok &= writeRawCount(raw_dir + "/shadow_unresolved_frac_count.bin", ones_evaluated);
-        // min is not merge-reconstructible from a max-of-maxima rule, but it IS
-        // a min-of-minima, which ptm_merge_chunks already does for every
-        // datatype. Nothing extra is needed for it.
         if (!rok) { err = "shadow depth: a raw statistics write failed."; return false; }
     }
 
     // --------------------------------------------------------- manifest
-    //
-    // Written LAST, deliberately: its presence certifies that every map beside
-    // it is complete. A reader that finds the maps and no manifest is looking
-    // at an interrupted run, and should say so rather than average it.
+    // Written last, so its presence marks every map beside it as complete. Maps
+    // without a manifest come from an interrupted run.
     {
         std::ostringstream js;
         js << std::setprecision(17);
