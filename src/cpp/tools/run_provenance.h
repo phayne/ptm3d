@@ -39,7 +39,7 @@ std::string md5File(const std::string& path);
  */
 std::string selfExecutablePath(const char* argv0);
 
-/// What the engine knows about a run at its start, written by writeRunProvenance().
+/// Description of a run at its start, written by writeRunProvenance().
 struct RunProvenance {
     std::string output_dir;        ///< Run directory to write into
     std::string config_file;       ///< Configuration file as given on the command line ("" = none)
@@ -54,16 +54,15 @@ struct RunProvenance {
     /// does not link OpenMP, so the call cannot be made in this library. 0 means
     /// not supplied, and the file records it as unknown.
     int         omp_max_threads = 0;
-    /// Lateral-conduction settings in effect, recorded whether lateral conduction is
-    /// on or off, and the verdict of the pre-run lateral advisor ("RECOMMENDED",
-    /// "BORDERLINE", "not needed", "UNMEASURED", "silenced", "not run" or
-    /// "not run (no thermal run)").
-    bool        lateral_conduction = false;
-    std::string lateral_scheme;
-    int         lateral_picard = 0;
-    double      lateral_cg_rel_tol = 0.0;
-    double      lateral_activation_c = 0.0;
-    bool        lateral_zero_coupling = false;
+    // Lateral-conduction settings in effect, recorded whether lateral conduction is on or off
+    bool        lateral_conduction = false;     ///< thermal.lateral_conduction
+    std::string lateral_scheme;                 ///< Scheme run, from thermal.lateral_scheme
+    int         lateral_picard = 0;             ///< thermal.lateral_picard
+    double      lateral_cg_rel_tol = 0.0;       ///< thermal.lateral_cg_rel_tol
+    double      lateral_activation_c = 0.0;     ///< thermal.lateral_activation_c
+    bool        lateral_zero_coupling = false;  ///< thermal.lateral_zero_coupling
+    /// Pre-run lateral advisor verdict: "RECOMMENDED", "BORDERLINE", "not needed",
+    /// "UNMEASURED", "silenced", "not run" or "not run (no thermal run)"
     std::string lateral_advisor_verdict = "not run";
     double      lateral_advisor_dstar_50K_m = 0.0;     ///< Advisor D* at 50 K [m], 0 when the advisor gave none
     double      lateral_advisor_area_frac_50K = 0.0;   ///< Area fraction of facets smaller than that D*

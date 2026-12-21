@@ -34,7 +34,7 @@ enum class ThermalSolverPath {
 /**
  * @brief Human-readable label of a solver path, as printed in the banner.
  *
- * The location column recorder writes the same label into locations/*_depths.csv,
+ * The location column recorder writes the same label into locations/<name>_depths.csv,
  * so that file and the log name the path from one table.
  *
  * @param p  Solver path
@@ -115,6 +115,9 @@ const char* thermalSolverEntryPoint(ThermalSolverPath p);
  * CpuStreamed reports "cpu_scalar" and CpuStreamedBatch reports
  * "cpu_simd_batch", the integrators of the corresponding non-streamed paths.
  * GpuPersistent reports "gpu_opencl_float32".
+ *
+ * @param p  Solver path
+ * @return "cpu_scalar", "cpu_simd_batch", "gpu_opencl_float32", or "none" for Unset.
  */
 const char* thermalSolverCoreId(ThermalSolverPath p);
 /// Stable identifier of a selection reason ("config_flag", "default", "memory_threshold").
@@ -132,13 +135,19 @@ const char* rethermalPathId(RethermalPath p);
  *
  * @param p                     Solver path
  * @param simd_batch_requested  The effective use_simd_batch setting
+ * @return "cpu_scalar_integrator_substituted_for_requested_simd_batch" for that
+ *         pair, otherwise "none".
  */
 const char* thermalSolverCaveats(ThermalSolverPath p, bool simd_batch_requested);
 
 // Recorded values, for the provenance writer and for checks by callers
+/// First whole-mesh solver path disclosed (Unset if none).
 ThermalSolverPath   recordedThermalSolverPath();
+/// Reason recorded with it.
 ThermalSolverReason recordedThermalSolverReason();
+/// Detail line recorded with it, with the detail of any later path appended.
 std::string         recordedThermalSolverDetail();
+/// First re-thermal path disclosed (NotRun if none).
 RethermalPath       recordedRethermalPath();
 
 /**

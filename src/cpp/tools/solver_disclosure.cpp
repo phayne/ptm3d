@@ -30,6 +30,8 @@ struct Record {
  * Global because the dispatch and the provenance writer are far apart in
  * main() with no shared object. Not thread-safe: every call is made from
  * main() outside any parallel region.
+ *
+ * @return The record, created on first use.
  */
 Record& record() {
     static Record r;

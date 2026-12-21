@@ -137,7 +137,10 @@ std::filesystem::path findRepoRootForData(const std::string& yaml_file) {
  * @param must_exist  True if the key is a required input of this run. A missing
  *                    file then prints the error and exits with status 1.
  * @param key_name    Dotted key name for the error message
- * @return The resolved path, or the unresolved one when it is not required.
+ * @return The path to use: the value as written (rules 1 and 3), or the
+ *         candidate under PTM_DATA_ROOT or the repository root (rules 2 and 4).
+ *         When the key is not required, a path that does not exist is returned
+ *         too, normalized. An empty value is returned as is.
  */
 std::string resolveDataPath(const std::string& value,
                             const std::filesystem::path& repo_root,
@@ -191,8 +194,10 @@ std::string resolveDataPath(const std::string& value,
  * @brief Warn, in one line, about every key under thermophysical: that the parser does not read.
  *
  * Material properties (ks, kd, H, rhos, rhod, cp0, Qb, chi, albedo,
- * emissivity) are read only under generic_body.surface. On a built-in body
- * the *_override keys change them. Of the use_default_<key> flags only
+ * emissivity) are read only under generic_body.surface. Five of them can be
+ * changed on any body with thermophysical.ks_override, kd_override,
+ * H_override, albedo_override and emissivity_override. rhos, rhod, cp0, Qb
+ * and chi have no override. Of the use_default_<key> flags only
  * use_default_albedo is read. Unread keys are named, not mapped to the read
  * ones, since that would change the results of existing configurations.
  *
@@ -240,13 +245,13 @@ void warnUnreadThermophysicalKeys(const YAML::Node& thermo) {
 }
 
 /**
- * @brief Warn about keys under generic_body: and its shape, orbit, spin and
- *        surface subsections that the parser does not read.
+ * @brief Warn about keys under generic_body: and its subsections that the parser does not read.
  *
- * The read lists are kept by hand and must change with the reads in the
- * root["generic_body"] branch of loadFromYAML. Keys used only outside the
- * engine (spk_file, read by the GUI, and the albedo provenance keys of the
- * body-config writer) are listed as a note, not as a warning.
+ * The subsections are shape, orbit, spin and surface. The read lists are kept
+ * by hand and must change with the reads in the root["generic_body"] branch of
+ * loadFromYAML. Keys used only outside the engine (spk_file, read by the GUI,
+ * and the albedo provenance keys of the body-config writer) are listed as a
+ * note, not as a warning.
  *
  * @param gb  The generic_body: node
  */
@@ -560,11 +565,15 @@ int ConfigParser::applyEngineEnv(const std::string& filename) {
 
 namespace {
 /**
- * @brief True for a (section, key) that loadFromYAML reads by subscript, not
- *        through getWithDefault (lists, sub-maps, presence tests).
+ * @brief True for a (section, key) that loadFromYAML reads by subscript.
  *
+ * These are lists, sub-maps and presence tests, read without getWithDefault.
  * Such keys are not recorded by noteRead, so the unread-key report needs this
  * list. It must change with those reads.
+ *
+ * @param section  Top-level section name
+ * @param key      Key within that section
+ * @return True if loadFromYAML reads the key by subscript.
  */
 bool readDirectly(const std::string& section, const std::string& key) {
     static const std::set<std::pair<std::string, std::string>> k = {
@@ -677,9 +686,11 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             const auto& thermal = root["thermal"];
             config.thermal.run_thermal_mesh = getWithDefault(thermal, "run_thermal_mesh", config.thermal.run_thermal_mesh);
             config.thermal.threads = getWithDefault(thermal, "threads", config.thermal.threads);
-            // Depth grid: thermal_m layers in the upper skin depth, thermal_n
-            // the layer growth factor, thermal_b skin depths to the bottom
-            // (also set by --thermal-m, --thermal-n, --thermal-b)
+            // Depth grid: thermal_m layers per skin depth at the top, thermal_b
+            // skin depths to the bottom. thermal_n is the growth of the
+            // non-adaptive grid (each layer 1 + 1/n times the one above, Hayne
+            // et al., 2017, Eq. A33) and has no effect on the adaptive grid the
+            // engine uses. Also set by --thermal-m, --thermal-n, --thermal-b.
             config.thermal.grid_m = getWithDefault(thermal, "thermal_m", config.thermal.grid_m);
             config.thermal.grid_n = getWithDefault(thermal, "thermal_n", config.thermal.grid_n);
             config.thermal.grid_b = getWithDefault(thermal, "thermal_b", config.thermal.grid_b);
@@ -1081,7 +1092,8 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             config.radiation.use_monte_carlo_vf = getWithDefault(rad, "use_monte_carlo_vf", config.radiation.use_monte_carlo_vf);
             config.radiation.mc_rays_per_face = getWithDefault(rad, "mc_rays_per_face", config.radiation.mc_rays_per_face);
             // Roughness-beamed thermal emission (Smith, 1967): beaming switches it
-            // on, rms_slope_deg [deg] sets the slope distribution
+            // on and needs rms_slope_deg > 0 [deg], the RMS slope of the sub-facet
+            // distribution. The engine stops on beaming: true without a slope.
             config.radiation.beaming = getWithDefault(rad, "beaming", config.radiation.beaming);
             config.radiation.rms_slope_deg = getWithDefault(rad, "rms_slope_deg", config.radiation.rms_slope_deg);
             config.radiation.beam_vf_threshold = getWithDefault(rad, "beam_vf_threshold", config.radiation.beam_vf_threshold);
@@ -1249,9 +1261,11 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             config.thermophysical.constant_thermal_inertia = getWithDefault(
                 thermo, "constant_thermal_inertia",
                 config.thermophysical.constant_thermal_inertia);
-            // Scalar overrides of the body's properties. A negative value (the
-            // default -1) leaves the body value. The _override suffix keeps them
-            // apart from the unread property keys some configurations carry.
+            // Scalar overrides of the body's properties. albedo_override applies
+            // at >= 0, and emissivity_override, ks_override, kd_override and
+            // H_override at > 0. The default -1 leaves the body value. The
+            // _override suffix keeps them apart from the unread property keys
+            // some configurations carry.
             config.thermophysical.albedo_override = getWithDefault(
                 thermo, "albedo_override", config.thermophysical.albedo_override);
             config.thermophysical.emissivity_override = getWithDefault(
@@ -1274,9 +1288,9 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                 thermo, "albedo_hapke_w", config.thermophysical.albedo_hapke_w);
 
             // Conductivity law: hayne2017 (default) or martinez2021. An unknown
-            // value is printed here and stored as written. ptm_thermal_sim stops
-            // on it right after loading, with a message that names the valid
-            // values. A throw here would give only the generic load-failure message.
+            // value is printed here and stored as written, and ptm_thermal_sim
+            // stops on it right after loading (exit status 1), naming the valid
+            // values.
             {
                 std::string cm = getWithDefault<std::string>(
                     thermo, "conductivity_model",
@@ -2161,8 +2175,9 @@ bool ConfigParser::validate(const SimulationConfig& config) {
             }
         }
     }
-    // equilibration_steps_per_day: -1 (unset, cadence from
-    // equilibration_samples_per_diurnal_cycle) or > 0
+    // equilibration_steps_per_day: -1 (unset: the cadence comes from
+    // equilibration_samples_per_diurnal_cycle when that is > 0, otherwise it
+    // is the output cadence) or > 0
     if (config.thermal.equilibration_steps_per_day != -1.0 &&
         config.thermal.equilibration_steps_per_day <= 0.0) {
         std::cerr << "Error: equilibration_steps_per_day must be > 0 "
