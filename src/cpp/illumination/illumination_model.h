@@ -447,7 +447,8 @@ public:
      * they contain no lsk/naif0012.tls. For a Keplerian body only the leapseconds kernel is loaded.
      * Otherwise the metakernel is loaded.
      * @param verbose  Print the kernel loads and run the SPICE diagnostic checks
-     * @return false if the kernels cannot be loaded.
+     * @return false if the kernel directory is unresolved or the metakernel cannot be loaded. In
+     *         Keplerian mode a missing leapseconds kernel gives a warning, not false.
      * @note The loaded state is process-wide: after the first successful call, later calls (from any
      *       object) do not load another metakernel. Set the body before the first call.
      */
