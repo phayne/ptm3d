@@ -1,43 +1,27 @@
-// test_flux_cube_identity.cpp
-// ---------------------------------------------------------------------------
-// STAGE 0 of the flux-cube implementation: the test that can KILL decision D3.
-//
-// D3 says the flux-cube pass reconstructs the terrain's outgoing radiosity
-// B_vis / B_ir on the HOST, from fields the engine already publishes, instead
-// of reading B back out of the solver (which on the multi-GPU pool route would
-// mean a new device->host transfer in a kernel path that is currently
-// bit-identical to the CPU).
-//
-// That decision is worth exactly as much as the claim "the reconstruction is
-// EXACT, not approximate". This file tests that claim and nothing else. If the
-// identity does not close to 1e-12 relative, D3 is dead, the readback is
-// unavoidable, and the schedule moves by half a day. Run this FIRST.
-//
-// WHAT MAKES IT DISCRIMINATING
-// ----------------------------
-// A test that closes the identity on a uniform enclosure proves almost nothing:
-// with one emissivity, one albedo and A_src == A_bond, six different wrong
-// formulas all give the right answer. So:
-//
-//   * Every face gets a DISTINCT emissivity, a DISTINCT Bond albedo and a
-//     DISTINCT two-band source albedo, with A_src != A_bond everywhere. Swapping
-//     the two albedos, or dropping the (1-eps)/eps weighting, then moves the
-//     answer far outside 1e-12.
-//   * Arm B runs an enclosure with Sigma_j F_ij = 1.5 > 1, so vf_row_norm_ is
-//     active inside the iteration. The identity must be blind to it (the row
-//     norm is absorbed into the absorbed flux), and this is the arm that proves
-//     it rather than assuming it.
-//   * Four NEGATIVE CONTROLS deliberately mis-spell the reconstruction and are
-//     REQUIRED to fail the same 1e-12 bar. A test whose negative controls pass
-//     is not measuring anything; if any control comes in under tolerance this
-//     file reports FAIL, not PASS.
-//
-// The reconstruction under test is the SHIPPED one -- radiosity_reconstruction.h
-// -- not a copy written for the test. That is the point: the flux-cube pass and
-// this test call the same two inline functions, so they cannot drift.
-//
-// Exit code = number of failures. 0 == the identity holds and D3 stands.
-// ---------------------------------------------------------------------------
+/**
+ * @file test_flux_cube_identity.cpp
+ * @brief Test that the outgoing radiosity reconstructed on the host from the
+ *        solver's published fields equals the solver's own radiosity.
+ *
+ * The flux-cube pass needs the outgoing radiosity B_ir and B_vis of each
+ * terrain face, but the solver publishes only the absorbed indirect fluxes. The
+ * functions in radiosity_reconstruction.h invert the solver's closing
+ * identities, B_ir = eps sigma T^4 + (1 - eps) q_ir/eps and
+ * B_vis = A_src Q_dir + A q_vis/(1 - A), with A the Bond albedo and A_src the
+ * source albedo. This test calls those same functions and requires agreement
+ * with the B retained by the CPU two-band solver to 1e-12 relative.
+ *
+ * A uniform enclosure would not discriminate between correct and incorrect
+ * formulas, so every face has a distinct emissivity, Bond albedo and source
+ * albedo, with A_src != A everywhere. Arm B has row sums of 1.5, so the row
+ * normalization vf_row_norm_ acts inside the iteration, and the identity must
+ * hold regardless, since the normalization is part of the absorbed flux. Four
+ * negative controls use wrong formulas and must miss by more than 1e-12. A
+ * control that comes in under the tolerance is a failure.
+ *
+ * Exit status is the number of failures. Writes
+ * output/flux_cubes/stage0_identity.csv when that directory exists.
+ */
 
 #include "radiation_exchange.h"
 #include "radiosity_reconstruction.h"
@@ -59,7 +43,8 @@ using radiation::ViewFactorMatrix;
 
 namespace {
 
-// Symmetric, fully-coupled N-face enclosure, every row summing to s.
+/// Symmetric, fully coupled N-face enclosure with F_ij = s/(N - 1) for i != j,
+/// so every row sums to s.
 ViewFactorMatrix buildEnclosure(int N, double s) {
     const double c = s / static_cast<double>(N - 1);
     std::vector<int> rows, cols;
@@ -78,22 +63,22 @@ struct ArmResult {
     double rel_vis = 0.0;     // max|B_vis_recon - B_vis_retained| / max|B_vis|
     double max_b_ir = 0.0;
     double max_b_vis = 0.0;
-    // Negative controls, same normalization. Each MUST exceed the tolerance.
+    // Negative controls, same normalization. Each must exceed the tolerance.
     double ctl_swap_albedo = 0.0;   // A_src <-> A_bond
     double ctl_bond_as_src = 0.0;   // source albedo replaced by the Bond value
     double ctl_drop_refl = 0.0;     // IR: drop the (1-eps) reflected term
     double ctl_eps_weight = 0.0;    // IR: divide by (1-eps) instead of eps
 };
 
-// One arm: build heterogeneous properties, solve two-band on the CPU with B
-// retained, then reconstruct from the PUBLISHED quantities only.
+/// One arm: assign distinct properties per face, solve two-band on the CPU with
+/// B retained, reconstruct B from the published quantities only, and return
+/// the relative errors and the negative-control misses.
 ArmResult runArm(const char* label, int N, double s, bool shadow_face0) {
     ArmResult r;
 
-    // --- Heterogeneous, all-distinct properties. eps spans lunar regolith
-    // (0.95) to a dark rock analog; A_bond spans the measured site A range
-    // (0.137 - 0.290) widened both ways; A_src is deliberately offset from
-    // A_bond by a face-dependent amount so the two can never be confused.
+    // Distinct properties on every face: eps 0.80-0.98, Bond albedo 0.10-0.45,
+    // source albedo 0.12-0.32 above the Bond albedo, T 90-350 K and direct flux
+    // 200-1100 W m^-2. Face 0 can be a shadowed floor at 24.5 K.
     std::vector<double> areas(N, 1.0), emiss(N), bond(N), a_src(N), T(N), solar(N);
     for (int i = 0; i < N; ++i) {
         const double u = static_cast<double>(i) / static_cast<double>(N - 1);
@@ -107,11 +92,10 @@ ArmResult runArm(const char* label, int N, double s, bool shadow_face0) {
 
     ViewFactorMatrix F = buildEnclosure(N, s);
 
-    // Activate two-band the way PRODUCTION does -- config key band_separated,
-    // i.e. enableTwoBand() AFTER a per-face Bond albedo is installed. The
-    // PTM_RAD_TWO_BAND env route is evaluated during construction, before any
-    // per-face albedo can exist, so it would fall back to the gray path here
-    // and silently test nothing.
+    // Two-band is enabled as the band_separated configuration key does it:
+    // enableTwoBand() after setSolarAlbedo() has installed the per-face Bond
+    // albedo. The PTM_RAD_TWO_BAND route is read in the constructor, before a
+    // per-face albedo exists, so the environment variables are cleared.
     unsetenv("PTM_RAD_TWO_BAND");
     unsetenv("PTM_SOLAR_ALBEDO");
     unsetenv("PTM_RAD_EMISSIVITY");
@@ -124,10 +108,10 @@ ArmResult runArm(const char* label, int N, double s, bool shadow_face0) {
     cfg.use_gpu = false;
     cfg.verbose = false;
     solver.setConfig(cfg);
-    solver.setSolarAlbedo(bond);              // OPERATOR (diffuse) reflectance
-    solver.enableTwoBand();                   // band separation, config route
-    solver.setSolarSourceAlbedo(a_src);       // two-band SOURCE albedo
-    solver.setRetainRadiosityB(true);         // stage-0 hook, default off
+    solver.setSolarAlbedo(bond);              // Bond albedo (diffuse reflectance)
+    solver.enableTwoBand();                   // band separation, configuration route
+    solver.setSolarSourceAlbedo(a_src);       // albedo of the direct-beam source term
+    solver.setRetainRadiosityB(true);         // keep B for the comparison (off by default)
 
     solver.solve(T, solar);
 
@@ -135,9 +119,9 @@ ArmResult runArm(const char* label, int N, double s, bool shadow_face0) {
     const std::vector<double>& q_vis = solver.lastIndirectVisible();
     const std::vector<double>& b_ir_ref  = solver.retainedBIR();
     const std::vector<double>& b_vis_ref = solver.retainedBVis();
-    // operativeEmissivity() is what the solver actually used (PTM_RAD_EMISSIVITY
-    // aware); reconstructing against the REQUESTED value instead would be a
-    // second, silent way to be wrong.
+    // operativeEmissivity() is the emissivity the solver used, which
+    // PTM_RAD_EMISSIVITY can override. The reconstruction must use it, not the
+    // requested value.
     const std::vector<double>& eps_op = solver.operativeEmissivity();
 
     if (b_ir_ref.size() != static_cast<size_t>(N) ||
@@ -163,14 +147,16 @@ ArmResult runArm(const char* label, int N, double s, bool shadow_face0) {
         r.max_b_ir  = std::max(r.max_b_ir,  std::abs(b_ir_ref[i]));
         r.max_b_vis = std::max(r.max_b_vis, std::abs(b_vis_ref[i]));
 
-        // --- the shipped reconstruction, the thing under test
+        // The reconstruction under test
         const double b_ir  = radiation::reconstructBIR(eps_op[i], T[i], q_ir[i]);
         const double b_vis = radiation::reconstructBVis(a_src[i], solar[i],
                                                         bond[i], q_vis[i]);
         num_ir  = std::max(num_ir,  std::abs(b_ir  - b_ir_ref[i]));
         num_vis = std::max(num_vis, std::abs(b_vis - b_vis_ref[i]));
 
-        // --- negative controls: each must move the answer, or the test is blind
+        // Negative controls: visible with the two albedos swapped, visible with
+        // the Bond albedo as source albedo, IR without the reflected term, and IR
+        // with q_ir divided by (1 - eps) instead of eps
         const double c_swap = radiation::reconstructBVis(bond[i], solar[i],
                                                           a_src[i], q_vis[i]);
         n_swap = std::max(n_swap, std::abs(c_swap - b_vis_ref[i]));
@@ -223,10 +209,11 @@ int main() {
     const double TOL = 1e-12;
     int fail = 0;
 
-    // Arm A: open scene (Sigma F < 1, some flux escapes to sky), face 0 a PSR floor.
+    // Arm A: open scene (row sums 0.70, the rest escapes to the sky), face 0 a
+    // shadowed floor
     ArmResult a = runArm("A open, Sigma F = 0.70", 48, 0.70, true);
     std::printf("\n");
-    // Arm B: concave scene with Sigma F > 1, so the row normalization is live.
+    // Arm B: row sums 1.50, so the row normalization acts
     ArmResult b = runArm("B concave, Sigma F = 1.50", 48, 1.50, true);
     std::printf("\n");
 
@@ -243,7 +230,8 @@ int main() {
             std::printf("  FAIL arm %s: visible identity error %.3e >= %.1e\n", names[k], x.rel_vis, TOL);
             ++fail;
         }
-        // A negative control that PASSES means the arm cannot tell right from wrong.
+        // A negative control under the tolerance means the arm cannot tell a right
+        // reconstruction from a wrong one
         struct Ctl { const char* what; double v; };
         const Ctl ctls[4] = {
             {"A_src<->A_bond swap", x.ctl_swap_albedo},

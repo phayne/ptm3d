@@ -1,11 +1,17 @@
-// Unit test of radiation::planPoolBatchSize, the multi-GPU radiosity pool batch
-// rule (radiation.gpu_batch_size). Pure function: no GPU, no files, no env.
-//
-// Covers: host-RAM tiers (ample / tight / below reserve), the corrected host
-// bytes per face-step (PTM-833), device-count rounding (1-4 devices), the sweep
-// cap and the split-in-two rule, the floor, the explicit override and its
-// floor-raise WARNING (PTM-829), the env budget and the unknown-memory fallback,
-// plus invariants over a grid of inputs. Exit 0 = all pass.
+/**
+ * @file test_pool_batch_size.cpp
+ * @brief Unit test of radiation::planPoolBatchSize, the rule that sets the
+ *        number of timesteps per multi-GPU radiosity dispatch
+ *        (radiation.gpu_batch_size).
+ *
+ * The function is pure, so no GPU, file or environment is used. Covered:
+ * host-RAM tiers (ample, tight, below the reserve), the host cost of 72 bytes
+ * per face and step, rounding to a multiple of the device count (1-4 devices),
+ * the sweep cap and the split into two batches, the floor, an explicit value
+ * and the warning when it is raised to the floor, the environment budget, the
+ * fallback when host memory is unknown, and invariants over a grid of inputs.
+ * Exit status 0 when every check passes.
+ */
 #include "radiation_exchange.h"
 
 #include <cstdio>
@@ -16,12 +22,15 @@ using radiation::PoolBatchPlan;
 using radiation::planPoolBatchSize;
 
 static int g_fail = 0, g_pass = 0;
+// Count a pass, or print the condition and a formatted message and count a failure
 #define CHECK(cond, ...) do { if (cond) { ++g_pass; } else { ++g_fail; \
     std::printf("FAIL %s:%d: %s -- ", __FILE__, __LINE__, #cond); \
     std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
 
 static constexpr size_t GiB = size_t{1} << 30;
 
+/// Inputs for the automatic rule (no configured value), with avail_gib of
+/// total_gib host memory free [GiB].
 static PoolBatchInputs autoIn(int n_steps, int dev, size_t faces, size_t avail_gib,
                               size_t total_gib = 384) {
     PoolBatchInputs in;
@@ -30,16 +39,19 @@ static PoolBatchInputs autoIn(int n_steps, int dev, size_t faces, size_t avail_g
     return in;
 }
 
+/// True if any warning of the plan contains needle.
 static bool hasWarning(const PoolBatchPlan& p, const char* needle) {
     for (const auto& w : p.warnings) if (w.find(needle) != std::string::npos) return true;
     return false;
 }
 
 int main() {
-    const size_t kAGT = 1797542;   // the 1.8 M-face core+ring site
+    const size_t kAGT = 1797542;   // a 1.8 M-face mesh
+    // A 4,990-face mesh
     const size_t kW6h = 4990;
 
-    // --- PTM-833: the per-step host cost is 9 doubles, not 6 ----------------
+    // Host cost per timestep: 9 doubles (72 bytes) per face, not below the
+    // 63 bytes per face the batch buffers occupy on a 1.8 M-face mesh
     {
         PoolBatchPlan p = planPoolBatchSize(autoIn(312, 4, kAGT, 300));
         CHECK(p.bytes_per_step == 72 * kAGT, "bytes_per_step %zu", p.bytes_per_step);
@@ -47,8 +59,9 @@ int main() {
               "per-step cost must not under-count the measured 63 B footprint");
     }
 
-    // --- RAM tier: ample. 3-day AGT slice (312 steps): whole sweep fits, so it
-    //     is split in two (156 = the measured saturation point). -------------
+    // RAM tier ample, 312 steps: the whole sweep fits, so it is split into two
+    // batches of 156, each at least kPoolOverlapMinSteps (150). The reserve is
+    // 10% of 384 GiB.
     {
         PoolBatchPlan p = planPoolBatchSize(autoIn(312, 4, kAGT, 300));
         CHECK(p.batch == 156 && p.n_dispatch == 2, "batch %d dispatch %d", p.batch, p.n_dispatch);
@@ -56,16 +69,16 @@ int main() {
         CHECK(p.reserve_bytes == static_cast<size_t>(0.10 * 384.0 * GiB), "reserve %zu", p.reserve_bytes);
         CHECK(p.warnings.empty(), "unexpected warning");
     }
-    // 30-day hourly window (~975 steps incl. eq span), same host: budget
-    // 0.25 x (300 - 38.4) GiB = 65.4 GiB affords 542 steps -> 2 even batches.
+    // 975 steps, same host: the budget 0.25 (300 - 38.4) GiB = 65.4 GiB affords
+    // 542 steps, so two batches of 488 (975/2 rounded up to a multiple of 4)
     {
         PoolBatchPlan p = planPoolBatchSize(autoIn(975, 4, kAGT, 300));
         CHECK(p.affordable == 542, "affordable %lld", p.affordable);
         CHECK(p.batch == 488 && p.n_dispatch == 2, "batch %d dispatch %d", p.batch, p.n_dispatch);
         CHECK(p.batch * p.bytes_per_step <= p.budget_bytes, "over budget");
     }
-    // --- RAM tier: tight (60 GiB free of 384): budget 5.4 GiB affords 44 steps;
-    //     8 even batches of 39 -> rounded up to 40 (device multiple, <= 44). --
+    // RAM tier tight, 60 GiB free of 384: the budget 5.4 GiB affords 44 steps.
+    // 312 steps need 8 batches of 39, rounded up to 40 (a multiple of 4, <= 44).
     {
         PoolBatchPlan p = planPoolBatchSize(autoIn(312, 4, kAGT, 60));
         CHECK(p.affordable == 44, "affordable %lld", p.affordable);
@@ -73,45 +86,46 @@ int main() {
         CHECK(p.batch % 4 == 0, "not a device multiple");
         CHECK(p.warnings.empty(), "unexpected warning");
     }
-    // --- RAM tier: below the reserve -> floor, WITH a warning. --------------
+    // Below the reserve (30 GiB free, 38.4 GiB reserve): the floor 4 x 4 = 16
+    // is used, with a warning
     {
         PoolBatchPlan p = planPoolBatchSize(autoIn(312, 4, kAGT, 30));
         CHECK(p.affordable == 0, "affordable %lld", p.affordable);
         CHECK(p.batch == 16, "batch %d", p.batch);
         CHECK(hasWarning(p, "below the floor"), "floor use must warn");
     }
-    // Small host (MacBook class, 64 GiB total, 40 GiB free): reserve is the
-    // 6.4 GiB fraction; budget 8.4 GiB affords 69 -> 5 batches of 63 -> 64.
+    // 64 GiB host, 40 GiB free: the reserve is 10% (6.4 GiB), and the budget
+    // 8.4 GiB affords 69 steps, so 5 batches of 63, rounded up to 64
     {
         PoolBatchPlan p = planPoolBatchSize(autoIn(312, 4, kAGT, 40, 64));
         CHECK(p.affordable == 69, "affordable %lld", p.affordable);
         CHECK(p.batch == 64 && p.n_dispatch == 5, "batch %d dispatch %d", p.batch, p.n_dispatch);
     }
-    // Reserve minimum (4 GiB) binds on a 16 GiB host.
+    // The 4 GiB reserve minimum applies on a 16 GiB host
     {
         PoolBatchPlan p = planPoolBatchSize(autoIn(312, 2, kAGT, 10, 16));
         CHECK(p.reserve_bytes == 4 * GiB, "reserve %zu", p.reserve_bytes);
     }
 
-    // --- Sweep cap / split rule on a small mesh (W6h: 1080 steps). ----------
+    // Sweep cap and split rule on the 4,990-face mesh, 1080 steps: two batches of 540
     {
         PoolBatchPlan p = planPoolBatchSize(autoIn(1080, 4, kW6h, 300));
         CHECK(p.batch == 540 && p.n_dispatch == 2, "batch %d dispatch %d", p.batch, p.n_dispatch);
     }
-    {   // under 2 x 150 steps: whole sweep, one dispatch
+    {   // fewer than 2 x 150 steps: whole sweep, one dispatch
         PoolBatchPlan p = planPoolBatchSize(autoIn(200, 4, kW6h, 300));
         CHECK(p.batch == 200 && p.n_dispatch == 1, "batch %d dispatch %d", p.batch, p.n_dispatch);
     }
-    {   // 299 steps: halves of 150 -> split; 150 rounds up to 152 (device multiple)
+    {   // 299 steps: halves of 150, so split, and 150 rounds up to 152 (a multiple of 4)
         PoolBatchPlan p = planPoolBatchSize(autoIn(299, 4, kW6h, 300));
         CHECK(p.batch == 152 && p.n_dispatch == 2, "batch %d dispatch %d", p.batch, p.n_dispatch);
     }
-    {   // 298 steps: halves of 149 -> whole sweep
+    {   // 298 steps: halves of 149, so the whole sweep in one batch
         PoolBatchPlan p = planPoolBatchSize(autoIn(298, 4, kW6h, 300));
         CHECK(p.batch == 298 && p.n_dispatch == 1, "batch %d dispatch %d", p.batch, p.n_dispatch);
     }
 
-    // --- Device counts 1..4 on the 30-day window --------------------------
+    // Device counts 1-4 at 975 steps: 488, or 489 for 3 devices
     {
         const int expect[5] = {0, 488, 488, 489, 488};
         for (int d = 1; d <= 4; ++d) {
@@ -119,14 +133,16 @@ int main() {
             CHECK(p.batch == expect[d] && p.batch % d == 0 && p.n_dispatch == 2,
                   "d=%d batch %d dispatch %d", d, p.batch, p.n_dispatch);
         }
-        // tight, 3 devices: affords 44 -> 23 batches, even 43; 45 would break the
-        // budget, so 43 stays (uneven, rotated), NOT 42 (= a 24th batch and pause)
+        // Tight tier, 3 devices: 44 affordable steps give 23 batches of 43. The
+        // next multiple of 3, 45, exceeds the budget, so 43 is kept (uneven, with
+        // the remainder rotated). 42 would need a 24th batch.
         PoolBatchPlan p = planPoolBatchSize(autoIn(975, 3, kAGT, 60));
         CHECK(p.affordable == 44 && p.batch == 43 && p.n_dispatch == 23,
               "batch %d aff %lld dispatch %d", p.batch, p.affordable, p.n_dispatch);
     }
 
-    // --- Explicit overrides (PTM-829) ---------------------------------------
+    // Explicit values: used as given without consulting RAM, clamped to the
+    // sweep, and raised to the floor (16) with a warning when below it
     {
         PoolBatchInputs in = autoIn(312, 4, kAGT, 300); in.configured = 96;
         PoolBatchPlan p = planPoolBatchSize(in);
@@ -145,28 +161,30 @@ int main() {
         CHECK(p.batch == 10 && hasWarning(p, "below the pool floor"), "floor = sweep: %d", p.batch);
     }
 
-    // --- Shape: whole steps per device only when it keeps count + budget -----
-    {   // main's own case: the budget affords 49 of 312 on 4 devices -> 7 batches,
-        // evened 45, rounded up to 48 (whole steps per device, same count, <= 49)
+    // Shape: whole steps per device only when that keeps the batch count and
+    // the budget
+    {   // The budget affords 49 of 312 steps on 4 devices: 7 batches, evened to
+        // 45, rounded up to 48 (whole steps per device, same count, <= 49)
         PoolBatchInputs in = autoIn(312, 4, kAGT, 300); in.env_budget_mb = 6048;
         PoolBatchPlan p = planPoolBatchSize(in);
         CHECK(p.affordable == 49 && p.batch == 48 && p.n_dispatch == 7,
               "aff %lld batch %d dispatch %d", p.affordable, p.batch, p.n_dispatch);
         CHECK(p.why.find("whole steps per device") != std::string::npos, "%s", p.why.c_str());
-        // affords 45: rounding 45 up to 48 would break the budget -> stay at 45,
-        // uneven, 7 batches (NOT 44 = 8 batches); solveBatch rotates the remainder.
+        // Affords 45: rounding up to 48 would exceed the budget, so 45 is kept,
+        // uneven, in 7 batches (44 would need 8). solveBatch rotates the remainder.
         in.env_budget_mb = 5555; p = planPoolBatchSize(in);
         CHECK(p.affordable == 45 && p.batch == 45 && p.n_dispatch == 7,
               "aff %lld batch %d dispatch %d", p.affordable, p.batch, p.n_dispatch);
         CHECK(p.why.find("uneven") != std::string::npos, "%s", p.why.c_str());
     }
 
-    // --- Budget sources ------------------------------------------------------
+    // Budget sources: PTM_RAD_POOL_BATCH_BUDGET_MB, and the fixed 4096 MiB
+    // fallback, with a warning, when host memory is unknown
     {
         PoolBatchInputs in = autoIn(312, 4, kAGT, 300); in.env_budget_mb = 4096;
         PoolBatchPlan p = planPoolBatchSize(in);
         CHECK(p.budget_source == "PTM_RAD_POOL_BATCH_BUDGET_MB", "%s", p.budget_source.c_str());
-        // 4096 MiB / (72 B x 1.8 M) = 33 steps (it was 49 under the 48 B count)
+        // 4096 MiB / (72 B x 1,797,542 faces) = 33 steps, so 10 batches of 32
         CHECK(p.affordable == 33 && p.batch == 32, "aff %lld batch %d", p.affordable, p.batch);
         PoolBatchInputs u = autoIn(312, 4, kAGT, 0, 0);   // query failed
         p = planPoolBatchSize(u);
@@ -174,7 +192,7 @@ int main() {
               "unknown memory must warn: %s", p.budget_source.c_str());
     }
 
-    // --- Edge cases -----------------------------------------------------------
+    // Edge cases: empty sweep, tiny sweep, zero faces
     {
         PoolBatchPlan p = planPoolBatchSize(autoIn(0, 4, kAGT, 300));
         CHECK(p.batch == 1, "empty sweep batch %d", p.batch);
@@ -184,7 +202,11 @@ int main() {
         CHECK(p.batch >= 1 && p.batch <= 1000, "zero faces %d", p.batch);
     }
 
-    // --- Invariants over a grid ---------------------------------------------
+    // Invariants over a grid of inputs: the batch lies between the floor and the
+    // sweep and the dispatch count matches it. Unless the floor was forced, the
+    // batch fits the budget in the fewest batches it allows, and it is the whole
+    // sweep or a multiple of the device count, unless rounding up would exceed
+    // the budget or add a batch.
     {
         const int steps[] = {1, 5, 16, 17, 100, 149, 300, 301, 312, 720, 975, 1080, 8760};
         const size_t faces[] = {100, 4990, 509337, kAGT, 2400000, 12000000};
@@ -196,7 +218,7 @@ int main() {
             bool ok = p.batch >= fl && p.batch <= N && p.n_dispatch == (N + p.batch - 1) / p.batch;
             const bool floored = hasWarning(p, "below the floor");
             if (!floored) ok = ok && (static_cast<size_t>(p.batch) * p.bytes_per_step <= p.budget_bytes);
-            if (!floored) {   // fewest batches the budget allows (+1 only for the split)
+            if (!floored) {   // fewest batches the budget allows (one more only for the split)
                 const long long mb = std::min<long long>(N, p.affordable);
                 long long nb = (N + mb - 1) / mb;
                 if (nb == 1 && (N + 1) / 2 >= radiation::kPoolOverlapMinSteps) nb = 2;

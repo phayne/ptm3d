@@ -1,19 +1,22 @@
-// test_vf_method_default -- the view-factor method is what the configuration
-// says, at every mesh size (CPU only, a few seconds).
-//
-//   1. A plain configuration (radiation on, nothing said about the method)
-//      builds the SPARSE view-factor matrix below and above 100,000 faces.
-//      Until 2026-12 the manager switched such a run to the H-matrix above
-//      100,000 faces without being asked; case 1b fails on that code.
-//   2. radiation.use_hmatrix: true builds the H-matrix, and the solver that
-//      solves it prints the non-standard-method warning exactly once.
-//   3. A sparse solver prints no warning, and neither does the empty H-matrix
-//      stub under a PTM_HMATRIX_VF_REPLACE matrix (the route that loads the
-//      offline view factors): that run solves the replacement.
-//
-// The meshes are flat planes: every pair of faces is coplanar, so the sparse
-// build finds no partner and finishes quickly even at 100,000+ faces, while
-// still going through the full method selection and builder.
+/**
+ * @file test_vf_method_default.cpp
+ * @brief Test that the view-factor method is the one the configuration asks
+ *        for, at every mesh size (CPU only, a few seconds).
+ *
+ * The sparse view-factor matrix is the standard method and the default.
+ * Case 1: a configuration that enables radiation and says nothing about the
+ * method builds the sparse matrix at 20,000 faces (1a) and at 101,250 faces
+ * (1b). Case 1b fails if the method is switched to the H-matrix above 100,000
+ * faces. Case 2: radiation.use_hmatrix: true builds the H-matrix, and the
+ * radiosity solver on it prints the non-standard-method warning once. Case 3:
+ * a solver on the sparse matrix prints no warning (3a), and neither does a
+ * solver on an empty H-matrix stub when PTM_HMATRIX_VF_REPLACE names a CSR
+ * matrix that replaces it (3b), since that run solves the replacement.
+ *
+ * The meshes are flat planes. Every pair of faces is coplanar, so the sparse
+ * build finds no partner and is quick even above 100,000 faces, while the run
+ * still goes through the method selection and the builder.
+ */
 
 #include <cmath>
 #include <cstdint>
@@ -36,13 +39,14 @@ namespace {
 
 int g_fail = 0;
 
+/// Print one check result and count a failure.
 void check(bool ok, const std::string& what) {
     std::cout << (ok ? "  PASS  " : "  FAIL  ") << what << std::endl;
     if (!ok) ++g_fail;
 }
 
-// nx x nx unit squares in z = 0, two triangles each, counter-clockwise from
-// +z, so every geometric normal is +z.
+/// nx x nx unit squares in z = 0, two triangles each, counter-clockwise seen
+/// from +z, so every geometric normal is +z.
 std::shared_ptr<ptm::Mesh> plane(int nx) {
     auto m = std::make_shared<ptm::Mesh>();
     for (int j = 0; j <= nx; ++j)
@@ -57,6 +61,7 @@ std::shared_ptr<ptm::Mesh> plane(int nx) {
     return m;
 }
 
+/// Area of each triangle, half the norm of the edge cross product.
 std::vector<double> areas(const ptm::Mesh& m) {
     std::vector<double> a(m.faces.size());
     for (size_t f = 0; f < m.faces.size(); ++f) {
@@ -72,7 +77,8 @@ std::vector<double> areas(const ptm::Mesh& m) {
     return a;
 }
 
-// Runs fn with std::cerr captured; returns how often the warning was printed.
+/// Run fn with std::cerr captured and return the number of times it printed
+/// the non-standard-method warning.
 template <class Fn>
 int countWarnings(Fn fn) {
     std::ostringstream cap;
@@ -86,7 +92,8 @@ int countWarnings(Fn fn) {
     return n;
 }
 
-// Case 1: plain configuration, method selected and built by the manager.
+/// Case 1: a plain configuration, with the method selected and built by
+/// RadiationExchangeManager, must give the sparse matrix and no H-matrix.
 void plainConfigIsSparse(int nx) {
     auto mesh = plane(nx);
     const size_t n = mesh->faces.size();
@@ -112,11 +119,11 @@ int main() {
         return 2;
     }
 
-    // 1a/1b: below and above the old 100,000-face switch.
+    // 1a/1b: below and above 100,000 faces
     plainConfigIsSparse(100);   // 20,000 faces
     plainConfigIsSparse(225);   // 101,250 faces
 
-    // 2: explicit opt-in builds the H-matrix; its solver warns once.
+    // 2: radiation.use_hmatrix: true builds the H-matrix, and its solver warns once
     auto mesh = plane(40);      // 3,200 faces
     const std::vector<double> a = areas(*mesh);
     const std::vector<double> eps(a.size(), 0.95);
@@ -151,9 +158,10 @@ int main() {
         check(nw == 0, "sparse solver prints no warning (printed " + std::to_string(nw) + ")");
     }
 
-    // 3b: empty H-matrix stub + PTM_HMATRIX_VF_REPLACE: the replacement is
-    // solved, so no warning. Files as make_empty_vf / the offline assembler
-    // write them (an empty CSR is a valid replacement).
+    // 3b: an empty H-matrix stub with PTM_HMATRIX_VF_REPLACE set. The solver
+    // solves the replacement, so it prints no warning. The two files follow the
+    // layouts written by make_empty_vf and tools/vf_referee/assemble_vf.py, and
+    // a CSR with no entries is a valid replacement.
     {
         char dir[] = "/tmp/test_vf_method_default.XXXXXX";
         if (!mkdtemp(dir)) { std::perror("mkdtemp"); return 2; }
@@ -162,7 +170,7 @@ int main() {
         const uint64_t n = a.size();
         {
             std::ofstream f(stub, std::ios::binary);
-            const uint32_t magic = 0x484D4154, ver = 2;   // "HMAT" v2, 0 blocks
+            const uint32_t magic = 0x484D4154, ver = 2;   // "HMAT" v2, 80-byte header, 0 blocks
             f.write(reinterpret_cast<const char*>(&magic), 4);
             f.write(reinterpret_cast<const char*>(&ver), 4);
             f.write(reinterpret_cast<const char*>(&n), 8);
@@ -171,6 +179,8 @@ int main() {
             f.write(zeros, 80 - 24);
         }
         {
+            // CSR: int32 n, float64 area hash, int64 indptr[n + 1], int64 nnz,
+            // then nnz column indices and values (none here)
             double geomhash = 0.0;   // the solver's mesh-identity hash
             for (size_t i = 0; i < n; ++i) geomhash += a[i] + static_cast<double>(i + 1) * a[i] * 1e-9;
             std::ofstream f(csr, std::ios::binary);
