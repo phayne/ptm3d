@@ -3975,7 +3975,7 @@ double IlluminationModel::calculateShadowFlux(
     if (D > 10.0) {
         // Shallow crater. sigma T^4 of a shadowed point in the bowl,
         // F sin(e0) f (1 - A)/(1 - A f) [1 + A (1 - f)/eps] (Ingersoll et al., 1992),
-        // with 1 - A f taken as 1 and f as 4/D^2. In the bracket, 1 is the
+        // with 1 - A f taken as 1 and the leading f as 4/D^2. In the bracket, 1 is the
         // infrared from the walls and A (1 - f)/eps the scattered sunlight.
         // The value is returned in place of the direct flux.
         double D2_4 = D * D / 4.0;
@@ -3987,8 +3987,9 @@ double IlluminationModel::calculateShadowFlux(
         // infrared from the walls of the expression above. The factor
         // 1/(1 - A f) stands in for its bracket [1 + A (1 - f)/eps], so the
         // scattered sunlight is left out. ir_contribution is a zero placeholder.
-        // This branch is about 10% below that expression, and the two branches
-        // differ by about 15% at D = 10.
+        // For lunar values (A = 0.12, eps = 0.95) and D from 5 to 10 this branch
+        // is about 10% below that expression, and the two branches differ by
+        // about 15% at D = 10. Both gaps grow with A.
         double Af = A * f;
         double denominator_solar = 1.0 - Af;
 
