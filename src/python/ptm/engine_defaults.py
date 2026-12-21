@@ -178,7 +178,7 @@ ENGINE_DEFAULTS = {
     'radiation.radiance_prune_eps': 0.0,
     'radiation.rms_slope_deg': 0.0,
     'radiation.use_aca': True,
-    'radiation.use_cluster_cull': True,
+    'radiation.use_cluster_cull': False,
     'radiation.use_gpu': False,
     'radiation.use_hmatrix': False,
     'radiation.use_monte_carlo_vf': False,

@@ -649,6 +649,19 @@ jobs:
             exit 1
           fi
 
+      # The sparse builder has no cluster cull by default. On a rough plane the
+      # default matrix must equal the use_cluster_cull false matrix bit for bit,
+      # and use_cluster_cull true must give a different matrix and warn once.
+      - name: Build + run cluster-cull default test
+        run: |
+          set -uo pipefail
+          cmake --build build --target test_vf_cluster_cull -j2
+          rc=0
+          ./build/bin/test_vf_cluster_cull | tee vf_cluster_cull.log || rc=$?
+          [ "$rc" -eq 0 ] || { echo "::error::test_vf_cluster_cull exited $rc"; exit 1; }
+          grep -q '^test_vf_cluster_cull: PASSED' vf_cluster_cull.log \
+            || { echo '::error::test_vf_cluster_cull printed no PASSED verdict'; exit 1; }
+
       # Two independent view-factor implementations, subtracted. The two gates
       # above and vf-assembler-gate below each score ONE implementation against
       # closed forms in isolation, which is necessary and not sufficient: the divisor defect

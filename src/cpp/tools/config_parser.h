@@ -861,7 +861,7 @@ struct SimulationConfig {
         double captured_energy_target = 0.95;     // fraction of the radiative potential each facet's neighbors capture
         int max_neighbors = 500;                  // largest number of neighbors per facet
         int min_neighbors = 20;                   // smallest number of neighbors per facet
-        bool use_cluster_cull = true;             // conservative octree cluster-pair cull before ranking
+        bool use_cluster_cull = false;            // approximate octree cluster-pair cull before ranking (drops visible pairs on rough terrain)
         // Near-field quadrature order m of the in-engine sparse view-factor
         // builder. Both facets of a near pair are sampled at the centroids of
         // m x m equal-area sub-triangles (m^2 points per facet, m^4 kernel

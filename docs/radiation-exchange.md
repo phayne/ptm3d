@@ -279,8 +279,15 @@ it starts. A build that reaches the cap stops with an error instead of returning
 matrix; load a precomputed matrix through `view_factor_file` instead (for large meshes, the
 offline pipeline of §4.7).
 
-A conservative cluster-level cull (`use_cluster_cull`, default on) removes candidate clusters
-whose average normal is strongly back-facing before the per-face ranking.
+An optional cluster-level cull (`use_cluster_cull`, default off) removes candidates before the
+per-face ranking when the mean normal of either octree leaf points away from the other leaf by
+more than 120°. The test uses the mean normals of the leaves, not those of the faces, so it is
+approximate. On rough terrain it drops pairs of faces that see each other, which leaves shadowed
+faces too cold. On the 85°N crater mesh `data/meshes/lunar_crater_85N.ply` with every vertex
+moved vertically by a random amount of 5 m standard deviation, the lunation-mean temperature of
+faces never lit was up to 48.9 K higher without the cull, and the build took 0.67 of
+the time. On the unmodified crater the cull removes nothing. A run that turns the cull on prints
+a warning.
 
 ### 4.5 Row-sum renormalization
 
@@ -1254,7 +1261,7 @@ beaming. An anisothermal sub-facet treatment is not implemented.
 | `captured_energy_target` | 0.95 | Fraction of radiative potential to capture |
 | `max_neighbors` | 500 | Ceiling on partners per face of the sparse matrix. Set it larger than the number of faces for shadowed terrain (§4.4) |
 | `min_neighbors` | 20 | Floor on partners per face |
-| `use_cluster_cull` | true | Conservative cluster-level back-face pre-cull |
+| `use_cluster_cull` | false | Approximate cluster-level back-face pre-cull (§4.4). It drops pairs of faces that see each other on rough terrain, and a run that enables it prints a warning |
 | `nearfield_quadrature_order` | 3 | Order $m$ of the near-field M2 double-area quadrature (§4.2); 1–8. The exact order on the sparse builder, a floor on the H-matrix builder |
 | `nearfield_window_factor` | 4.0 | Near-field criterion for both built-in builders. A pair is near when $r < w (\sqrt{A_i} + \sqrt{A_j})$. 0 selects M1 everywhere, and a very large value selects M2 |
 | `use_monte_carlo_vf` | false | Monte Carlo ray-gather view-factor builder |
@@ -1289,8 +1296,8 @@ beaming. An anisothermal sub-facet treatment is not implemented.
 --rad-view-factor-file FILE       Save/load pre-computed view factors
 --rad-vf-monte-carlo              Build view factors by Monte Carlo ray-gather
 --rad-mc-rays N                   Rays per face for the Monte Carlo builder
---rad-cluster-cull                Enable the cluster-pair visibility pre-cull
---rad-no-cluster-cull             Disable it
+--rad-cluster-cull                Enable the approximate cluster-pair pre-cull (warns)
+--rad-no-cluster-cull             Disable it (default)
 --rad-captured-energy F           Captured-energy target (default 0.95)
 --rad-max-neighbors N             Fixed neighbor count (disables adaptive selection)
 --rad-use-svd                     Use SVD instead of ACA
