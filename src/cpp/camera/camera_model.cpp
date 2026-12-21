@@ -1,3 +1,7 @@
+/**
+ * @file camera_model.cpp
+ * @brief Pinhole camera setup, SPICE instrument pointing and pixel ray generation.
+ */
 #include "camera_model.h"
 
 #include <iostream>
@@ -5,7 +9,7 @@
 #include <cmath>
 #include <algorithm>
 
-// SPICE (for configureFromSPICE)
+// SPICE, for configureFromSPICE()
 extern "C" {
 #include "SpiceUsr.h"
 }
@@ -29,9 +33,7 @@ void CameraModel::configure(const CameraConfig& config, double body_radius_km) {
     nx_ = config.nx;
     ny_ = config.ny;
 
-    // ------------------------------------------------------------------
-    // Position (body-fixed frame, mesh units as passed in)
-    // ------------------------------------------------------------------
+    // Position, body-fixed, in the units of config.position
     if (config.use_latlon) {
         position_ = latlonaltToXYZ(config.latitude_deg, config.longitude_deg,
                                    config.altitude_km, body_radius_km);
@@ -39,10 +41,8 @@ void CameraModel::configure(const CameraConfig& config, double body_radius_km) {
         position_ = config.position;
     }
 
-    // ------------------------------------------------------------------
-    // Orientation (R_cam→world via forward_/right_/up_)
-    // Camera convention: +Z boresight (forward), +X right, +Y up.
-    // ------------------------------------------------------------------
+    // Orientation: the camera axes right, up and forward (boresight) in the
+    // body-fixed frame
     switch (config.pointing) {
         case CameraConfig::Pointing::QUATERNION:
             setAxesFromQuaternion(config.quaternion);
@@ -53,9 +53,8 @@ void CameraModel::configure(const CameraConfig& config, double body_radius_km) {
             break;
 
         case CameraConfig::Pointing::SPICE_CK:
-            // SPICE-driven orientation is applied per frame via configureFromSPICE;
-            // during the LOOK_AT-less bootstrap fall back to identity and rely on
-            // the simulator to call configureFromSPICE before rendering.
+            // The orientation is set for each frame by configureFromSPICE().
+            // Until then use rotation_matrix if one was given, else the identity.
             if (config.rotation_matrix != std::array<std::array<double, 3>, 3>{{
                     {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0} }}) {
                 setAxesFromRotationMatrix(config.rotation_matrix);
@@ -73,10 +72,11 @@ void CameraModel::configure(const CameraConfig& config, double body_radius_km) {
             } else {
                 forward_ = vec::normalize(vec::sub(config.look_at, position_));
             }
-            // Gram-Schmidt: right = forward x up, then recompute up
+            // right = forward x up, then up = right x forward. This frame is
+            // left-handed (right x up = -forward), which keeps the image unmirrored.
             right_ = vec::normalize(vec::cross(forward_, config.up_vector));
             if (vec::length(right_) < 1e-10) {
-                // Degenerate case: forward parallel to up. Pick an alt up.
+                // forward is parallel to up: use +Y, or +X if forward is near +Y
                 std::array<double, 3> alt_up = {0, 1, 0};
                 if (std::abs(vec::dot(forward_, alt_up)) > 0.99) {
                     alt_up = {1, 0, 0};
@@ -88,15 +88,9 @@ void CameraModel::configure(const CameraConfig& config, double body_radius_km) {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Intrinsics. Supports three parameterizations:
-    //   (a) explicit FOV (fov_x_deg > 0) — sensor dimensions are reconstructed
-    //       from FOV + focal length for pixel-pitch computation.
-    //   (b) anisotropic pixel pitch (pixel_pitch_x_mm and _y_mm both > 0).
-    //   (c) sensor_width_mm / sensor_height_mm (legacy default).
-    // In all cases we compute focal length in pixels along each axis and cache
-    // the principal point.
-    // ------------------------------------------------------------------
+    // Intrinsics. The pixel pitch comes from pixel_pitch_*_mm when both are
+    // > 0, otherwise from the sensor size. fov_x_deg > 0 then replaces the
+    // sensor width. The result is the focal length in pixels along each axis.
     focal_length_mm_ = config.focal_length_mm;
 
     double sensor_w_mm = config.sensor_width_mm;
@@ -114,10 +108,12 @@ void CameraModel::configure(const CameraConfig& config, double body_radius_km) {
 
     if (config.fov_x_deg > 0.0) {
         fov_x_rad_ = config.fov_x_deg * M_PI / 180.0;
-        // Re-derive sensor width from FOV so pixel pitch is consistent.
+        // Sensor width from the field of view, so the pitch agrees with it
         sensor_w_mm = 2.0 * focal_length_mm_ * std::tan(fov_x_rad_ / 2.0);
         pixel_pitch_x_mm_ = sensor_w_mm / std::max(1, nx_);
-        // Keep pixel_pitch_y aspect-proportional unless user supplied it.
+        // Square pixels unless pixel_pitch_y_mm is given. A pixel_pitch_y_mm
+        // given without pixel_pitch_x_mm is not used: the y pitch then stays at
+        // sensor_height_mm / ny from above.
         if (!(config.pixel_pitch_y_mm > 0.0)) {
             pixel_pitch_y_mm_ = pixel_pitch_x_mm_;  // assume square pixels
             sensor_h_mm = pixel_pitch_y_mm_ * ny_;
@@ -135,16 +131,14 @@ void CameraModel::configure(const CameraConfig& config, double body_radius_km) {
     f_x_px_ = focal_length_mm_ / pixel_pitch_x_mm_;
     f_y_px_ = focal_length_mm_ / pixel_pitch_y_mm_;
 
-    // Default principal point is at the gridline between the central pixels
-    // (nx/2, ny/2). This keeps legacy pinhole rays bit-identical with the old
-    // u = (2*(px+0.5)/nx - 1)*tan(fov/2) formulation: at px = nx/2-1 the ray
-    // direction is u = -1/nx * tan, and with the new formula (0.5 - nx/2)/f_x
-    // yields the same value because f_x = nx/(2*tan(fov/2)).
+    // Pixel px spans [px, px + 1], so the default principal point nx/2 is the
+    // image center. With it and f_x = nx / (2 tan(fov_x/2)), the pinhole ray of
+    // pixel px has x = (2 (px + 0.5)/nx - 1) tan(fov_x/2).
     cx_ = (config.cx < 0.0) ? 0.5 * nx_ : config.cx;
     cy_ = (config.cy < 0.0) ? 0.5 * ny_ : config.cy;
 
-    // Distortion coefficients (Brown-Conrady). Caching allows the hot path to
-    // short-circuit for pinhole cameras.
+    // Brown-Conrady coefficients. has_distortion_ lets ray generation skip the
+    // inversion for a pinhole camera.
     k1_ = config.k1; k2_ = config.k2; k3_ = config.k3;
     p1_ = config.p1; p2_ = config.p2;
     has_distortion_ = hasDistortion();
@@ -169,8 +163,8 @@ void CameraModel::configure(const CameraConfig& config, double body_radius_km) {
 
 void CameraModel::setAxesFromRotationMatrix(
         const std::array<std::array<double, 3>, 3>& R) {
-    // Columns of R_cam→world are the camera basis vectors expressed in world.
-    // Convention: camera +X = right, +Y = up, +Z = boresight (forward).
+    // The columns of R (camera to body-fixed) are the camera +X (right),
+    // +Y (up) and +Z (boresight) axes in the body-fixed frame
     right_   = { R[0][0], R[1][0], R[2][0] };
     up_      = { R[0][1], R[1][1], R[2][1] };
     forward_ = { R[0][2], R[1][2], R[2][2] };
@@ -180,8 +174,8 @@ void CameraModel::setAxesFromRotationMatrix(
 }
 
 void CameraModel::setAxesFromQuaternion(const std::array<double, 4>& q) {
-    // q = (w, x, y, z). Normalize and build the 3x3 rotation matrix, then
-    // delegate.
+    // Rotation matrix of the unit quaternion q = (w, x, y, z). A zero
+    // quaternion is taken as the identity.
     double w = q[0], x = q[1], y = q[2], z = q[3];
     double n = std::sqrt(w*w + x*x + y*y + z*z);
     if (n <= 0.0) { w = 1.0; x = y = z = 0.0; n = 1.0; }
@@ -197,8 +191,6 @@ void CameraModel::setAxesFromQuaternion(const std::array<double, 4>& q) {
 
 void CameraModel::undistortNormalized(double x_d, double y_d,
                                        double& x_u, double& y_u) const {
-    // 5-iteration fixed-point inversion of the Brown-Conrady forward model.
-    // Matches OpenCV's undistortPoints.
     x_u = x_d;
     y_u = y_d;
     for (int iter = 0; iter < 5; ++iter) {
@@ -208,8 +200,8 @@ void CameraModel::undistortNormalized(double x_d, double y_d,
         const double radial = 1.0 + k1_ * r2 + k2_ * r4 + k3_ * r6;
         const double dx_tan = 2.0 * p1_ * x_u * y_u + p2_ * (r2 + 2.0 * x_u * x_u);
         const double dy_tan = p1_ * (r2 + 2.0 * y_u * y_u) + 2.0 * p2_ * x_u * y_u;
-        // forward(x_u, y_u) = radial * (x_u, y_u) + (dx_tan, dy_tan) should equal (x_d, y_d)
-        // ⇒ solve for (x_u, y_u): (x_u, y_u) = ((x_d - dx_tan), (y_d - dy_tan)) / radial
+        // The forward model is (x_d, y_d) = radial (x_u, y_u) + (dx_tan, dy_tan).
+        // Solve it for (x_u, y_u) with radial and dx_tan, dy_tan from the last iterate.
         if (radial == 0.0) break;
         x_u = (x_d - dx_tan) / radial;
         y_u = (y_d - dy_tan) / radial;
@@ -225,7 +217,7 @@ bool CameraModel::configureFromSPICE(const CameraConfig& config, double et,
         return false;
     }
 
-    // --- Resolve instrument NAIF ID from name ---
+    // NAIF ID of the instrument
     SpiceInt inst_id = 0;
     SpiceBoolean found = SPICEFALSE;
     bodn2c_c(config.instrument_name.c_str(), &inst_id, &found);
@@ -237,7 +229,7 @@ bool CameraModel::configureFromSPICE(const CameraConfig& config, double et,
     }
     instrument_naif_id_ = static_cast<int>(inst_id);
 
-    // --- Query FOV geometry from IK ---
+    // Field-of-view shape, frame, boresight and boundary vectors from the IK
     constexpr SpiceInt ROOM = 10;
     SpiceChar shape[32];
     SpiceChar frame[64];
@@ -256,11 +248,12 @@ bool CameraModel::configureFromSPICE(const CameraConfig& config, double et,
     }
     instrument_frame_ = frame;
 
-    // --- Derive half-FOV along image x/y axes from corner bounds ---
-    // Bounds are unit vectors in the instrument frame, pointing to FOV corners.
-    // Project each onto (X_cam=(1,0,0)) and (Y_cam=(0,1,0)) and find max |angle|.
-    // For a RECTANGLE shape this gives the full half-FOV; other shapes fall back
-    // to circumscribing rectangle.
+    // Half-angle tangents along the instrument X and Y axes, as the largest
+    // |b_x/b_z| and |b_y/b_z| over the boundary vectors b. This assumes the
+    // boresight is near the instrument +Z axis. For RECTANGLE and POLYGON shapes
+    // the vectors are corners, giving the enclosing rectangle. For CIRCLE
+    // getfov_c returns one vector, so an axis it does not reach keeps its field
+    // of view from configure().
     double max_tan_x = 0.0, max_tan_y = 0.0;
     for (SpiceInt i = 0; i < n_bounds; ++i) {
         const double bx = bounds[i][0];
@@ -283,7 +276,8 @@ bool CameraModel::configureFromSPICE(const CameraConfig& config, double et,
     fov_x_deg_ = fov_x_rad_ * 180.0 / M_PI;
     fov_y_deg_ = fov_y_rad_ * 180.0 / M_PI;
 
-    // Re-derive pixel pitches from IK-provided FOV so intrinsics stay consistent.
+    // Pixel pitch and focal length in pixels from the IK field of view, at the
+    // focal length in mm from configure()
     if (fov_x_rad_ > 0.0 && focal_length_mm_ > 0.0) {
         const double sensor_w_mm = 2.0 * focal_length_mm_ * std::tan(fov_x_rad_ / 2.0);
         pixel_pitch_x_mm_ = sensor_w_mm / std::max(1, nx_);
@@ -295,7 +289,7 @@ bool CameraModel::configureFromSPICE(const CameraConfig& config, double et,
         f_y_px_ = focal_length_mm_ / pixel_pitch_y_mm_;
     }
 
-    // --- Per-frame orientation: R_inst→target at ET ---
+    // Rotation from the instrument frame to target_frame at et
     SpiceDouble rot[3][3];
     pxform_c(frame, target_frame.c_str(), et, rot);
     if (failed_c()) {
@@ -307,8 +301,8 @@ bool CameraModel::configureFromSPICE(const CameraConfig& config, double et,
         return false;
     }
 
-    // rot is row-major 3x3 rotating a vector from instrument frame to target
-    // frame. Apply to the instrument-frame axes (+X right, +Y up, boresight).
+    // v_target = rot v_instrument. The instrument +X, +Y and boresight become
+    // right, up and forward.
     auto apply = [&rot](const std::array<double, 3>& v) -> std::array<double, 3> {
         return {
             rot[0][0]*v[0] + rot[0][1]*v[1] + rot[0][2]*v[2],
@@ -328,23 +322,21 @@ bool CameraModel::configureFromSPICE(const CameraConfig& config, double et,
 }
 
 CameraModel::Ray CameraModel::generateRay(int px, int py) const {
-    // Delegates to the sub-pixel variant at the pixel center.
     return generateRaySubpixel(px, py, 0.0, 0.0);
 }
 
 CameraModel::Ray CameraModel::generateRaySubpixel(int px, int py,
                                                    double subpx, double subpy) const {
-    // Pixel coordinates including sub-pixel jitter. (subpx, subpy) in [-0.5, +0.5].
+    // Position on the sensor [pixels] from the left and top image edges
     const double x_px = px + 0.5 + subpx;
     const double y_px = py + 0.5 + subpy;
 
-    // Normalized sensor coordinates (distorted): y axis flipped so image +y
-    // corresponds to world +up (image top-left origin, FITS convention).
+    // Distorted normalized coordinates. Rows grow downward and up_ points up,
+    // so y changes sign.
     const double x_d = (x_px - cx_) / f_x_px_;
     const double y_d = -((y_px - cy_) / f_y_px_);
 
-    // Recover ideal (undistorted) normalized coords. Pinhole fast path skips
-    // the inversion loop entirely when no distortion is configured.
+    // Undistorted normalized coordinates (unchanged for a pinhole camera)
     double x_u, y_u;
     if (has_distortion_) {
         undistortNormalized(x_d, y_d, x_u, y_u);
@@ -353,8 +345,7 @@ CameraModel::Ray CameraModel::generateRaySubpixel(int px, int py,
         y_u = y_d;
     }
 
-    // World-space ray direction: dir = x_u * right + y_u * up + forward
-    // (camera frame: +Z boresight, +X right, +Y up).
+    // Body-fixed ray direction, forward + x_u right + y_u up, normalized
     std::array<double, 3> dir = {
         forward_[0] + x_u * right_[0] + y_u * up_[0],
         forward_[1] + x_u * right_[1] + y_u * up_[1],
