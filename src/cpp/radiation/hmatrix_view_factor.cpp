@@ -2972,7 +2972,8 @@ struct RayCandidate {
     float tfar;
 };
 
-// Runtime detection of AVX-512 support
+/// True if the CPU reports AVX-512F (CPUID leaf 7, EBX bit 16). Always false
+/// on other architectures. Used only to choose the ray packet width.
 static bool hasAVX512() {
 #if defined(__x86_64__) || defined(_M_X64)
     static bool detected = false;
@@ -3000,7 +3001,19 @@ static bool hasAVX512() {
 #endif
 }
 
-// AVX-512 16-wide ray packet visibility test
+/**
+ * @brief Occlusion test of candidates [start_idx, end_idx) in 16-ray Embree packets.
+ *
+ * Each ray starts at the candidate's origin and runs along its unit direction
+ * to tfar, in float32. A candidate is visible when its ray hits nothing.
+ * Unused packet slots are masked off.
+ *
+ * @param scene      Committed Embree scene
+ * @param candidates Pairs with origin, direction and tfar set (scene units)
+ * @param visible    Output flags, already sized to candidates.size()
+ * @param start_idx  First candidate tested
+ * @param end_idx    One past the last candidate tested
+ */
 static void batchedVisibilityTest16(
     RTCScene scene,
     const std::vector<RayCandidate>& candidates,
@@ -3081,7 +3094,7 @@ static void batchedVisibilityTest16(
     }
 }
 
-// AVX2 8-wide ray packet visibility test
+/// Same as batchedVisibilityTest16(), with 8-ray packets.
 static void batchedVisibilityTest8(
     RTCScene scene,
     const std::vector<RayCandidate>& candidates,
@@ -3162,8 +3175,16 @@ static void batchedVisibilityTest8(
     }
 }
 
-// Batched visibility test using Embree ray packets
-// Automatically selects AVX-512 (16-wide) or AVX2 (8-wide) based on CPU support
+/**
+ * @brief Occlusion test of every candidate in Embree ray packets.
+ *
+ * 16-ray packets are used when the CPU reports AVX-512F and 8-ray packets
+ * otherwise, including on non-x86 hosts.
+ *
+ * @param scene      Committed Embree scene
+ * @param candidates Pairs to test
+ * @param visible    Resized to candidates.size(). True where the segment is unobstructed.
+ */
 static void batchedVisibilityTest(
     RTCScene scene,
     const std::vector<RayCandidate>& candidates,
@@ -3200,12 +3221,14 @@ void HMatrixViewFactor::computeViewFactorBlock(
     sparse.n_cols = static_cast<int>(col_faces.size());
     sparse.row_ptrs.resize(sparse.n_rows + 1, 0);
 
-    // For small blocks, use the original single-ray approach (lower overhead)
-    // For larger blocks, use batched ray queries (better throughput)
-    constexpr size_t BATCH_THRESHOLD = 1000;  // Use batching for >1000 face pairs
+    // A block with fewer than BATCH_THRESHOLD face pairs is evaluated pair by
+    // pair through computeViewFactor(). A larger one gathers its candidates
+    // first and tests their occlusion rays together.
+    constexpr size_t BATCH_THRESHOLD = 1000;
 
     if (row_faces.size() * col_faces.size() < BATCH_THRESHOLD) {
-        // Original single-ray approach for small blocks
+        // One occlusion ray per pair. Entries are kept by the pair rule
+        // keepPairEntryF(), on the larger of F_ij and F_ji.
         std::vector<std::vector<std::pair<int, double>>> row_entries(sparse.n_rows);
 
         for (size_t i = 0; i < row_faces.size(); ++i) {
@@ -3245,10 +3268,10 @@ void HMatrixViewFactor::computeViewFactorBlock(
         return;
     }
 
-    // PHASE 1: Parallel geometric culling - gather candidates per row
+    // Step 1: geometric culling and the entry estimate, in parallel over rows
     std::vector<std::vector<RayCandidate>> row_candidates(row_faces.size());
 
-    // Conservative reserve: expect ~100-500 visible neighbors per face, not 25% of all faces
+    // Reserve at most 500 candidates per row
     const size_t reserve_per_row = std::min(static_cast<size_t>(500), col_faces.size());
 
     #pragma omp parallel for schedule(dynamic)
@@ -3275,7 +3298,7 @@ void HMatrixViewFactor::computeViewFactorBlock(
             double r = std::sqrt(r2);
             std::array<double, 3> r_hat = {{r_vec[0] / r, r_vec[1] / r, r_vec[2] / r}};
 
-            // Back-facing check
+            // The two faces must face each other
             double dot_i = dot(n_i, r_hat);
             double dot_j = dot(n_j, r_hat);
             if (dot_i <= 0.0 || dot_j >= 0.0) continue;
@@ -3283,17 +3306,18 @@ void HMatrixViewFactor::computeViewFactorBlock(
             double cos_i = dot_i;
             double cos_j = -dot_j;
 
-            // Grazing angle rejection, the SHARED cut (see computeViewFactorRow).
+            // Grazing cut kGrazingCosCut, the same in every entry generator and
+            // in the sparse builder
             if (cos_i < kGrazingCosCut || cos_j < kGrazingCosCut) continue;
 
-            // Distance-based culling
+            // M1 centroid estimate F_ij = A_j cos_i cos_j / (pi r^2)
+            // (Rezac and Zhao, 2020)
             double estimated_F = (A_j / M_PI) * (cos_i * cos_j) / r2;
-            // Pre-cull on the pair's strongest direction, and ONLY where M1 is
-            // the answer. In the near field it is not -- it is the estimator
-            // the refinement exists to replace -- and on a concave crease the
-            // centroid-to-centroid line can be grazing while the sub-triangles
-            // see each other perfectly well, so a near-zero M1 says nothing
-            // about the refined value. Near pairs therefore bypass this gate.
+            // Pre-cull before ray tracing: the pair rule keepPairEntryF() at a
+            // tenth of visibility_threshold. Near-field pairs are exempt, since
+            // M1 is not their estimator, and on a concave crease the centroid
+            // line can be grazing while the facets see each other.
+            // PTM_HMATRIX_PRECULL_LEGACY=1 applies the pre-cull to near pairs too.
             if (!keepPairEntryF(estimated_F, face_areas_[face_i], A_j,
                                 rad_config_.visibility_threshold * 0.1)) {
                 if (legacyPrecullRequested() ||
@@ -3301,13 +3325,13 @@ void HMatrixViewFactor::computeViewFactorBlock(
                 g_precull_near_bypassed++;
             }
 
-            // Passed all culling - add to batch
+            // Candidate for the occlusion test
             RayCandidate cand;
             cand.local_row = static_cast<int>(i);
             cand.local_col = static_cast<int>(j);
             cand.estimated_F = estimated_F;
-            // Refine near-field pairs, where the M1 centroid estimate overshoots
-            // (this is the source of Sum_j F_ij > 1).
+            // Near-field pairs take the area-to-area quadrature (M2). M1
+            // overestimates them and would push sum_j F_ij above 1.
             if (isNearFieldPair(face_i, face_j, r)) {
                 cand.estimated_F = computeViewFactorRefined(face_i, face_j);
             }
@@ -3319,7 +3343,7 @@ void HMatrixViewFactor::computeViewFactorBlock(
         }
     }
 
-    // Flatten candidates and build index map
+    // Concatenate the rows' candidates in row order
     std::vector<RayCandidate> all_candidates;
     size_t total_candidates = 0;
     for (const auto& rc : row_candidates) {
@@ -3333,11 +3357,13 @@ void HMatrixViewFactor::computeViewFactorBlock(
         }
     }
 
-    // PHASE 2: Batched visibility testing
+    // Step 2: occlusion test
     std::vector<bool> visible(all_candidates.size(), true);
 
     if (!all_candidates.empty()) {
-        // Separate candidates needing ray trace
+        // Only candidates with tfar >= 0.1 are traced. The others, including
+        // segments that visibilityRay() marked as touching (tfar < 0), count
+        // as visible.
         std::vector<RayCandidate> ray_candidates;
         std::vector<size_t> ray_indices;
         ray_candidates.reserve(all_candidates.size());
@@ -3352,7 +3378,8 @@ void HMatrixViewFactor::computeViewFactorBlock(
         if (!ray_candidates.empty()) {
             std::vector<bool> ray_visible;
             if (use_horizon_vis_ && horizon_.built()) {
-                // Heightfield-horizon occlusion (robust at grazing tangent).
+                // Heightfield-horizon occlusion in place of the Embree ray
+                // (PTM_HMATRIX_HORIZON_VIS=1)
                 ray_visible.assign(ray_candidates.size(), true);
                 for (size_t kk = 0; kk < ray_candidates.size(); ++kk)
                     ray_visible[kk] = !horizon_.occluded(
@@ -3368,7 +3395,8 @@ void HMatrixViewFactor::computeViewFactorBlock(
         }
     }
 
-    // PHASE 3: Build sparse matrix
+    // Step 3: visible entries with F_ij > visibility_threshold, as CSR. This
+    // floor is on the directed F_ij, not the pair rule of the pair-by-pair path.
     std::vector<std::vector<std::pair<int, double>>> row_entries(sparse.n_rows);
 
     for (size_t k = 0; k < all_candidates.size(); ++k) {
@@ -3402,30 +3430,41 @@ void HMatrixViewFactor::computeViewFactorBlock(
 }
 
 // ============================================================================
-// Randomized SVD Implementation
+// Randomized SVD
 // ============================================================================
-// Based on Halko, Martinsson, and Tropp (2011) "Finding structure with randomness"
-// Algorithm: Randomized range finder + standard SVD on smaller matrix
-//
-// For an m x n matrix A with target rank k:
-// 1. Draw random matrix Omega (n x (k+p)), where p is oversampling
-// 2. Form Y = A * Omega (m x (k+p))
-// 3. Power iteration: Y = A * (A^T * Y) repeated q times
-// 4. Compute QR: Y = Q * R, where Q is m x (k+p)
-// 5. Form B = Q^T * A (small matrix: (k+p) x n)
-// 6. Compute SVD of B: B = U_B * Sigma * V^T
-// 7. Final: U = Q * U_B
-//
-// Complexity: O(m*n*k) instead of O(m*n*min(m,n))
 
+/// Factors of A ~ U diag(sigma) V^T from computeRandomizedSVD().
 struct RandomizedSVDResult {
     Eigen::MatrixXd U;      // Left singular vectors (m x rank)
-    Eigen::VectorXd sigma;  // Singular values (rank)
+    Eigen::VectorXd sigma;  // Singular values, in decreasing order (rank)
     Eigen::MatrixXd V;      // Right singular vectors (n x rank)
-    int rank = 0;
-    bool success = false;
+    int rank = 0;           // Number of singular values returned
+    bool success = false;   // False only for an empty matrix
 };
 
+/**
+ * @brief Randomized SVD of a dense block (Halko et al., 2011).
+ *
+ * With k = min(target_rank + oversampling, m, n), a Gaussian test matrix Omega
+ * (n x k) gives Y = (A A^T)^q A Omega. Householder QR of Y gives an orthonormal
+ * basis Q (m x k), and the SVD of the small matrix B = Q^T A = U_B Sigma V^T
+ * gives U = Q U_B. The power steps are not re-orthonormalized (Halko et al.,
+ * 2011, Algorithm 4.3), so singular values below about mu^(1/(2q+1)) sigma_0
+ * are lost to round-off (their Remark 4.3), with mu the machine precision.
+ * At the default q = 2 that is about 7e-4 sigma_0, and a truncation tolerance
+ * near or below it is not met. The cost is O(m n k) against O(m n min(m, n))
+ * for a full SVD. If k >= min(m, n) - 1 the full Jacobi SVD is returned instead.
+ *
+ * @param A                 Block, m x n
+ * @param target_rank       Rank sought
+ * @param oversampling      Extra columns p of Omega
+ * @param power_iterations  Number q of power steps
+ * @return k singular triplets (min(m, n) from the full SVD), or success = false for an empty A.
+ * @note The Gaussian generator is one std::mt19937 per thread, seeded with 42
+ *       when the thread first calls this function. Its state carries over
+ *       between calls, so Omega for a block depends on which blocks the same
+ *       thread factored before it.
+ */
 static RandomizedSVDResult computeRandomizedSVD(
     const Eigen::MatrixXd& A,
     int target_rank,
@@ -3441,10 +3480,10 @@ static RandomizedSVDResult computeRandomizedSVD(
         return result;
     }
 
-    // Effective rank (with oversampling, but capped at matrix dimensions)
+    // Columns of Omega, target rank plus oversampling, at most min(m, n)
     int k = std::min(target_rank + oversampling, std::min(m, n));
 
-    // For very small matrices, fall back to exact SVD
+    // Nothing to gain from sampling: full SVD
     if (k >= std::min(m, n) - 1) {
         Eigen::JacobiSVD<Eigen::MatrixXd> svd(A, Eigen::ComputeThinU | Eigen::ComputeThinV);
         result.U = svd.matrixU();
@@ -3456,7 +3495,7 @@ static RandomizedSVDResult computeRandomizedSVD(
     }
 
     // Step 1: Draw random Gaussian matrix
-    static thread_local std::mt19937 gen(42);  // Fixed seed for reproducibility
+    static thread_local std::mt19937 gen(42);  // Seeded once per thread (see @note)
     std::normal_distribution<double> dist(0.0, 1.0);
 
     Eigen::MatrixXd Omega(n, k);
@@ -3469,10 +3508,9 @@ static RandomizedSVDResult computeRandomizedSVD(
     // Step 2: Form Y = A * Omega
     Eigen::MatrixXd Y = A * Omega;
 
-    // Step 3: Power iterations for improved accuracy
-    // Y = A * (A^T * Y), which emphasizes the dominant singular vectors
+    // Step 3: power steps Y = A (A^T Y), which weight the range of Y toward the
+    // dominant singular vectors
     for (int iter = 0; iter < power_iterations; ++iter) {
-        // Y = A * A^T * Y
         Eigen::MatrixXd Z = A.transpose() * Y;
         Y = A * Z;
     }
@@ -3507,7 +3545,7 @@ bool HMatrixViewFactor::tryCompressToLowRank(
     int m = sparse.n_rows;
     int n = sparse.n_cols;
 
-    // Convert sparse to dense Eigen matrix for SVD
+    // The SVD works on the dense form of the block
     Eigen::MatrixXd A = Eigen::MatrixXd::Zero(m, n);
     for (int i = 0; i < m; ++i) {
         for (int k = sparse.row_ptrs[i]; k < sparse.row_ptrs[i + 1]; ++k) {
@@ -3515,14 +3553,14 @@ bool HMatrixViewFactor::tryCompressToLowRank(
         }
     }
 
-    // Choose SVD method based on configuration
+    // SVD method from the configuration
     Eigen::MatrixXd U_full;
     Eigen::VectorXd sigma;
     Eigen::MatrixXd V_full;
 
     if (config_.svd_method == SVDMethod::Randomized) {
-        // Use randomized SVD for large matrices
-        // Target rank is max_svd_rank, but actual rank will be determined by tolerance
+        // Randomized SVD (the default svd_method) with target rank
+        // max_svd_rank. The rank kept is set by the tolerance below.
         auto rsvd = computeRandomizedSVD(
             A,
             config_.max_svd_rank,
@@ -3535,7 +3573,7 @@ bool HMatrixViewFactor::tryCompressToLowRank(
         sigma = std::move(rsvd.sigma);
         V_full = std::move(rsvd.V);
     } else {
-        // Use exact JacobiSVD
+        // Full Jacobi SVD
         Eigen::JacobiSVD<Eigen::MatrixXd> svd(A, Eigen::ComputeThinU | Eigen::ComputeThinV);
         U_full = svd.matrixU();
         sigma = svd.singularValues();
@@ -3544,7 +3582,7 @@ bool HMatrixViewFactor::tryCompressToLowRank(
 
     if (sigma.size() == 0 || sigma(0) < 1e-15) return false;
 
-    // Find truncation rank based on tolerance
+    // Truncation rank: the number of singular values above tolerance * sigma_0
     int rank = 0;
     double threshold = tolerance * sigma(0);
     for (int i = 0; i < sigma.size(); ++i) {
@@ -3555,10 +3593,10 @@ bool HMatrixViewFactor::tryCompressToLowRank(
 
     if (rank == 0) return false;
 
-    // Cap rank. When the cap binds, the stored block does NOT meet `tolerance`;
-    // record by how much instead of returning a quiet success. sigma(rank_cap)
-    // / sigma(0) is the relative size of the largest singular value thrown
-    // away, which is the tolerance actually delivered.
+    // The rank is capped at max_svd_rank. A capped block does not meet the
+    // tolerance, so each cap is counted and the worst sigma(rank)/sigma(0),
+    // the largest discarded singular value relative to the first, is kept
+    // for the build summary.
     g_svd_compress_calls++;
     const int rank_wanted = rank;
     rank = std::min(rank, config_.max_svd_rank);
@@ -3574,16 +3612,16 @@ bool HMatrixViewFactor::tryCompressToLowRank(
                !g_svd_rank_cap_worst_want.compare_exchange_weak(prev_want, rank_wanted)) {}
     }
 
-    // Check if low-rank is beneficial
+    // The low-rank form is kept only if it needs less than 90% of the memory
+    // of the sparse block
     size_t sparse_bytes = sparse.memoryBytes();
     size_t lowrank_bytes = (m + n) * rank * sizeof(double) + rank * sizeof(double);
 
     if (lowrank_bytes >= sparse_bytes * 0.9) {
-        // Not worth compressing
         return false;
     }
 
-    // Build low-rank approximation
+    // Truncated factors U, sigma, V
     lowrank.n_rows = m;
     lowrank.n_cols = n;
     lowrank.rank = rank;
@@ -3628,7 +3666,7 @@ void HMatrixViewFactor::computeViewFactorRow(
         double r = std::sqrt(r2);
         std::array<double, 3> r_hat = {{r_vec[0] / r, r_vec[1] / r, r_vec[2] / r}};
 
-        // Back-facing check
+        // The two faces must face each other
         double dot_i = dot(n_i, r_hat);
         double dot_j = dot(n_j, r_hat);
         if (dot_i <= 0.0 || dot_j >= 0.0) continue;
@@ -3636,13 +3674,11 @@ void HMatrixViewFactor::computeViewFactorRow(
         double cos_i = dot_i;
         double cos_j = -dot_j;
 
-        // Grazing angle rejection, the SHARED cut. It was 0.01 here and 1e-6
-        // on the sparse builder, so this builder deleted pairs the other one
-        // kept -- a disagreement about which entries exist, upstream of any
-        // disagreement about their values.
+        // Grazing cut kGrazingCosCut, the same as in the dense-block generator
+        // and the sparse builder, so that every path keeps the same entries
         if (cos_i < kGrazingCosCut || cos_j < kGrazingCosCut) continue;
 
-        // Distance-based culling
+        // M1 centroid estimate
         double estimated_F = (A_j / M_PI) * (cos_i * cos_j) / r2;
         // See computeViewFactorBlock: near pairs bypass the M1 pre-cull.
         if (!keepPairEntryF(estimated_F, face_areas_[face_i], A_j,
@@ -3652,17 +3688,16 @@ void HMatrixViewFactor::computeViewFactorRow(
             g_precull_near_bypassed++;
         }
 
-        // Passed all culling - add to batch
+        // Candidate for the occlusion test
         RayCandidate cand;
         cand.local_row = local_row;
         cand.local_col = static_cast<int>(j);
         cand.estimated_F = estimated_F;
         noteCrossPair(r, rad_config_.nearfield_window_factor *
                             (std::sqrt(face_areas_[face_i]) + std::sqrt(A_j)));
-        // Same near-field refinement the dense-block generator applies. Without
-        // it, whether a close pair got the M2 quadrature depended on which
-        // BLOCK the octree put it in -- ACA samples the matrix through THIS
-        // function, so a low-rank block was built from unrefined M1 entries.
+        // The same near-field refinement as the dense-block generator. ACA
+        // samples the matrix through this function, so without it a low-rank
+        // block would be built from M1 values on near pairs.
         if (isNearFieldPair(face_i, face_j, r)) {
             cand.estimated_F = computeViewFactorRefined(face_i, face_j);
         }
@@ -3675,10 +3710,11 @@ void HMatrixViewFactor::computeViewFactorRow(
 
     if (candidates.empty()) return;
 
-    // Batched visibility testing
+    // Occlusion test, always by Embree ray (the heightfield horizon is not
+    // used here even when enabled)
     std::vector<bool> visible(candidates.size(), true);
 
-    // Separate candidates needing ray trace
+    // Only candidates with tfar >= 0.1 are traced, as in computeViewFactorBlock()
     std::vector<RayCandidate> ray_candidates;
     std::vector<size_t> ray_indices;
     ray_candidates.reserve(candidates.size());
@@ -3699,7 +3735,7 @@ void HMatrixViewFactor::computeViewFactorRow(
         }
     }
 
-    // Write results
+    // Visible entries with F_ij > visibility_threshold (directed floor)
     for (size_t k = 0; k < candidates.size(); ++k) {
         if (visible[k] && candidates[k].estimated_F > rad_config_.visibility_threshold) {
             result[candidates[k].local_col] = candidates[k].estimated_F;
@@ -3739,7 +3775,7 @@ void HMatrixViewFactor::computeViewFactorColumn(
         double r = std::sqrt(r2);
         std::array<double, 3> r_hat = {{r_vec[0] / r, r_vec[1] / r, r_vec[2] / r}};
 
-        // Back-facing check
+        // The two faces must face each other
         double dot_i = dot(n_i, r_hat);
         double dot_j = dot(n_j, r_hat);
         if (dot_i <= 0.0 || dot_j >= 0.0) continue;
@@ -3747,13 +3783,10 @@ void HMatrixViewFactor::computeViewFactorColumn(
         double cos_i = dot_i;
         double cos_j = -dot_j;
 
-        // Grazing angle rejection, the SHARED cut. It was 0.01 here and 1e-6
-        // on the sparse builder, so this builder deleted pairs the other one
-        // kept -- a disagreement about which entries exist, upstream of any
-        // disagreement about their values.
+        // Grazing cut kGrazingCosCut, as in computeViewFactorRow()
         if (cos_i < kGrazingCosCut || cos_j < kGrazingCosCut) continue;
 
-        // Distance-based culling
+        // M1 centroid estimate
         double estimated_F = (A_j / M_PI) * (cos_i * cos_j) / r2;
         // See computeViewFactorBlock: near pairs bypass the M1 pre-cull.
         if (!keepPairEntryF(estimated_F, face_areas_[face_i], A_j,
@@ -3763,21 +3796,20 @@ void HMatrixViewFactor::computeViewFactorColumn(
             g_precull_near_bypassed++;
         }
 
-        // Passed all culling - add to batch
+        // Candidate for the occlusion test
         RayCandidate cand;
         cand.local_row = static_cast<int>(i);
         cand.local_col = local_col;
         cand.estimated_F = estimated_F;
         noteCrossPair(r, rad_config_.nearfield_window_factor *
                             (std::sqrt(face_areas_[face_i]) + std::sqrt(A_j)));
-        // See computeViewFactorRow: the same near-field refinement, for the same
-        // reason. F_ij is the ROW face's view factor either way, so the call
-        // takes (face_i, face_j) in that order here too.
+        // The same near-field refinement as computeViewFactorRow(). The entry
+        // is the row face's F_ij, so the call takes (face_i, face_j) in that order.
         if (isNearFieldPair(face_i, face_j, r)) {
             cand.estimated_F = computeViewFactorRefined(face_i, face_j);
         }
 
-        // Ray goes from face_i to face_j
+        // Ray from the lower face index to the higher (canonical order)
         setCanonicalVisibilityRay(face_i, face_j, r, cand);
 
 
@@ -3786,10 +3818,10 @@ void HMatrixViewFactor::computeViewFactorColumn(
 
     if (candidates.empty()) return;
 
-    // Batched visibility testing
+    // Occlusion test by Embree ray, as in computeViewFactorRow()
     std::vector<bool> visible(candidates.size(), true);
 
-    // Separate candidates needing ray trace
+    // Only candidates with tfar >= 0.1 are traced
     std::vector<RayCandidate> ray_candidates;
     std::vector<size_t> ray_indices;
     ray_candidates.reserve(candidates.size());
@@ -3810,7 +3842,7 @@ void HMatrixViewFactor::computeViewFactorColumn(
         }
     }
 
-    // Write results
+    // Visible entries with F_ij > visibility_threshold (directed floor)
     for (size_t k = 0; k < candidates.size(); ++k) {
         if (visible[k] && candidates[k].estimated_F > rad_config_.visibility_threshold) {
             result[candidates[k].local_row] = candidates[k].estimated_F;
@@ -3824,15 +3856,23 @@ bool HMatrixViewFactor::tryCompressToLowRankACA(
     LowRankBlock& lowrank,
     double tolerance) {
 
+    // Partially pivoted adaptive cross approximation (Bebendorf, 2000). Each
+    // step evaluates one row and one column of the block, subtracts the current
+    // approximation U V^T from both, and adds the rank-one term u v^T with
+    // v = residual row and u = residual column / pivot. Iteration stops when
+    // |pivot| < tolerance * F_norm_est, where F_norm_est is the larger of the
+    // first pivot and the largest |u| |v| so far, or at aca_max_rank.
     g_aca_attempts++;
 
     int m = static_cast<int>(row_faces.size());
     int n = static_cast<int>(col_faces.size());
 
-    // Skip ACA for very small blocks
+    // A block with a side below aca_min_block_size is not attempted. The
+    // caller treats false as an ACA failure (direct evaluation, subdivision
+    // or a zero block, by size).
     if (m < config_.aca_min_block_size || n < config_.aca_min_block_size) {
         g_aca_fail_small++;
-        return false;  // Fall back to SVD
+        return false;
     }
 
     int max_rank = std::min({config_.aca_max_rank, m, n});
@@ -3880,20 +3920,19 @@ bool HMatrixViewFactor::tryCompressToLowRankACA(
         }
 
         if (j_pivot < 0) {
-            // Robust ACA pivoting. The current row's residual is zero on all
-            // unused columns (e.g. a floor face that is fully occluded from this
-            // wall cluster, common with visibility-structured view-factor blocks).
-            // A naive ACA stops here and returns rank 0, after which the caller
-            // ZEROS the entire large admissible block -- discarding the
-            // floor<->wall IR coupling for every other face in it (the PSR-floor
-            // decoupling seen at >100k faces). Instead, skip to the next unused
-            // row and retry without consuming a rank term. Bounded by m skips.
+            // The residual row is zero on every unused column, as for a floor
+            // facet occluded from the whole column cluster. Stopping here at
+            // the first row would return rank 0 although other rows are nonzero,
+            // and the caller may then store the whole block as zeros, removing
+            // its infrared coupling (for a crater, floor to wall). The row is
+            // marked used and the next unused row is tried without adding a
+            // term, at most m times.
             used_rows[i_pivot] = true;
             int alt = -1;
             for (int i = 0; i < m; ++i) { if (!used_rows[i]) { alt = i; break; } }
-            if (alt < 0) break;   // every row exhausted -> genuinely empty block
+            if (alt < 0) break;   // every row tried: the residual is zero
             i_pivot = alt;
-            --k;                  // this sweep produced no rank-1 update
+            --k;                  // no rank-one term was added
             continue;
         }
 
@@ -3956,26 +3995,18 @@ bool HMatrixViewFactor::tryCompressToLowRankACA(
         return false;
     }
 
-    // Check if ACA provides compression benefit vs dense storage
-    // NOTE: We now ALWAYS accept the ACA result, even if rank is high.
-    // The fallback to full sparse computation uses O(n²) memory which can cause OOM
-    // with many threads. It's better to store a higher-rank approximation than to
-    // risk falling back to the memory-expensive full computation.
-    //
-    // For very high rank (>90% of min(m,n)), we could consider hierarchical subdivision,
-    // but that's handled by the caller based on the return value.
+    // The result is kept even at high rank, since direct evaluation of a large
+    // block needs O(m n) memory per thread. It is rejected only when it reached
+    // aca_max_rank and is no smaller than the dense block, so that the caller
+    // evaluates the block another way.
     size_t aca_bytes = (m + n) * rank * sizeof(double) + rank * sizeof(double);
     size_t dense_bytes = static_cast<size_t>(m) * n * sizeof(double);
     if (aca_bytes >= dense_bytes && rank >= config_.aca_max_rank) {
-        // ACA reached max rank and still doesn't compress well.
-        // Return false to signal caller should try subdivision instead.
-        // But ONLY if we hit max_rank - otherwise just keep the result.
         g_aca_fail_maxrank++;
         return false;
     }
 
-    // Assemble into LowRankBlock
-    // Store as U * V^T directly (sigma = ones vector)
+    // Stored as U V^T, with sigma a vector of ones
     lowrank.n_rows = m;
     lowrank.n_cols = n;
     lowrank.rank = rank;
@@ -3995,14 +4026,15 @@ bool HMatrixViewFactor::tryCompressToLowRankACA(
 // =========== End ACA Implementation ===========
 
 bool HMatrixViewFactor::isAdmissible(QuadtreeNode* row_node, QuadtreeNode* col_node) const {
-    // Standard admissibility condition:
-    // max(diam(X), diam(Y)) <= eta * dist(X, Y)
-    //
-    // We use eta = 0.8 (a common choice)
+    // Admissible when max(diam_row, diam_col) <= eta d, with eta = 0.8, diam
+    // the bounding-box diagonal of a cluster's face centers and d the distance
+    // between the two cluster centers. This is a center-distance form of the
+    // standard admissibility condition (Hackbusch, 1999), which uses the
+    // distance between the clusters themselves.
 
     const double eta = 0.8;
 
-    // Distance between cluster centers (2D)
+    // Distance between cluster centers in the x-y plane
     double dx = row_node->center[0] - col_node->center[0];
     double dy = row_node->center[1] - col_node->center[1];
     double dist = std::sqrt(dx * dx + dy * dy);
@@ -4012,17 +4044,13 @@ bool HMatrixViewFactor::isAdmissible(QuadtreeNode* row_node, QuadtreeNode* col_n
     return max_diam <= eta * dist;
 }
 
-// Octree version - uses 3D distance for better admissibility in crater geometry
 bool HMatrixViewFactor::isAdmissible(OctreeNode* row_node, OctreeNode* col_node) const {
-    // Standard admissibility condition:
-    // max(diam(X), diam(Y)) <= eta * dist(X, Y)
-    //
-    // We use eta = 0.8 (a common choice)
-    // The 3D distance is more accurate for crater geometry where Z matters
+    // The same condition as the quadtree version, with diameters and the
+    // center distance in three dimensions
 
     const double eta = 0.8;
 
-    // Distance between cluster centers (3D - includes Z component)
+    // Distance between cluster centers
     double dx = row_node->center[0] - col_node->center[0];
     double dy = row_node->center[1] - col_node->center[1];
     double dz = row_node->center[2] - col_node->center[2];
@@ -4034,8 +4062,8 @@ bool HMatrixViewFactor::isAdmissible(OctreeNode* row_node, OctreeNode* col_node)
 }
 
 double HMatrixViewFactor::computeViewFactor(int face_i, int face_j) const {
-    // Use centroid approximation (M1 method from Rezac & Zhao 2020)
-    // F_ij = (A_j / π) * (cos_i * cos_j) / r²
+    // M1 centroid estimate F_ij = A_j cos_i cos_j / (pi r^2) (Rezac and Zhao,
+    // 2020), replaced by the M2 quadrature for near-field pairs
 
     const auto& c_i = face_centers_[face_i];
     const auto& c_j = face_centers_[face_j];
@@ -4050,83 +4078,64 @@ double HMatrixViewFactor::computeViewFactor(int face_i, int face_j) const {
     double r = std::sqrt(r2);
     std::array<double, 3> r_hat = {{r_vec[0] / r, r_vec[1] / r, r_vec[2] / r}};
 
-    // SPATIAL CULLING OPTIMIZATION 1: Back-facing geometry check
-    // For face i to see face j:
-    //   - n_i must point toward j (dot(n_i, r_hat) > 0)
-    //   - n_j must point toward i (dot(n_j, -r_hat) > 0, i.e., dot(n_j, r_hat) < 0)
-    // This is a cheap geometric test that can eliminate many pairs without ray tracing.
-    double dot_i = dot(n_i, r_hat);  // positive if n_i points toward j
-    double dot_j = dot(n_j, r_hat);  // negative if n_j points toward i
+    // Face i must face j (n_i . r_hat > 0) and face j must face i
+    // (n_j . r_hat < 0)
+    double dot_i = dot(n_i, r_hat);
+    double dot_j = dot(n_j, r_hat);
 
-    // For mutual visibility, we need dot_i > 0 AND dot_j < 0
-    // If both normals point the same way relative to r_hat, faces are back-to-back
     if (dot_i <= 0.0 || dot_j >= 0.0) {
-        return 0.0;  // Back-facing or parallel - no visibility possible
+        return 0.0;  // back to back or edge-on
     }
 
-    double cos_i = dot_i;     // Already positive
-    double cos_j = -dot_j;    // Convert to positive (face j looking toward i)
+    double cos_i = dot_i;
+    double cos_j = -dot_j;
 
-    // SPATIAL CULLING OPTIMIZATION 2: Grazing angle rejection, the SHARED cut
-    // (see computeViewFactorRow for why it is no longer 0.01 here).
+    // Grazing cut kGrazingCosCut, shared with the other entry generators
     if (cos_i < kGrazingCosCut || cos_j < kGrazingCosCut) {
         return 0.0;
     }
 
-    // SPATIAL CULLING OPTIMIZATION 3: Distance-based contribution estimate
-    // Skip expensive ray trace if contribution would be negligible anyway
-    // F_ij ~ A_j * cos_i * cos_j / (π * r²)
-    // If this is below threshold, skip
+    // Pre-cull on the M1 estimate before the ray, as in computeViewFactorBlock()
     double estimated_F = (A_j / M_PI) * (cos_i * cos_j) / r2;
-    // See computeViewFactorBlock: near pairs bypass the M1 pre-cull.
     if (!keepPairEntryF(estimated_F, face_areas_[face_i], A_j,
                         rad_config_.visibility_threshold * 0.1)) {
         if (legacyPrecullRequested() || !isNearFieldPair(face_i, face_j, r)) {
-            return 0.0;  // M1 IS the estimator out here, and it is below the floor
+            return 0.0;  // far pair below the floor
         }
         g_precull_near_bypassed++;
     }
 
-    // Passed all culling tests - now do the expensive visibility check, in
-    // CANONICAL (min index first) order. Mutual visibility is symmetric;
-    // isVisible() is not exactly symmetric in its arguments, and letting the
-    // float32 traversal decide puts a direction-dependent zero into the matrix.
+    // Occlusion ray in canonical order (lower face index first). isVisible()
+    // is not symmetric in its arguments under rounding, and a float32
+    // traversal that answered differently from the two ends would store F_ij
+    // without F_ji.
     if (!isVisible(std::min(face_i, face_j), std::max(face_i, face_j))) return 0.0;
 
-    // M1 (centroid) estimate is a far-field approximation. In the near field
-    // (centers closer than a few face-widths) it overshoots, so refine with
-    // area-to-area quadrature.
+    // M1 is a far-field approximation and overestimates near pairs, which
+    // take the area-to-area quadrature instead
     if (isNearFieldPair(face_i, face_j, r)) {
         return computeViewFactorRefined(face_i, face_j);
     }
     return estimated_F;
 }
 
-// Fill a candidate's occlusion ray for the pair (face_i, face_j), issued in
-// CANONICAL order: always from the LOWER face index to the higher one,
-// whichever way the caller asked.
-//
-// Mutual visibility is a symmetric geometric relation. isVisible() and this ray
-// setup are not exactly symmetric in their arguments -- the origin is offset
-// from p1 and Embree's float32 traversal can answer differently from the two
-// ends of the same segment -- so a non-canonical query lets a rounding
-// difference decide whether F_ij exists while F_ji does not. The offsets
-// themselves are unchanged (0.1 percent of the distance or 0.5 m, whichever is
-// larger, capped at 10 percent of the distance; a segment shorter than 0.1 m
-// after both margins is assumed visible), and are the same arithmetic the
-// sparse builder uses.
-//
-// The optional normal lift (PTM_HMATRIX_RAY_LIFT, default 0 and therefore
-// inert) lifts along the ORIGIN face's normal, which under canonical ordering
-// is the lower-indexed face rather than the asking one.
+// The ray runs from the lower face index to the higher, whichever way the
+// caller asked, so the visibility of a pair cannot depend on direction. The
+// segment comes from radiation::visibilityRay(), shared with the sparse
+// builder. Its margin at each end is max(0.02 sqrt(2A), 8 float32 ulps of the
+// largest coordinate), capped at min(0.25 sqrt(2A), 0.4 r). A segment of at
+// most that float32 floor is marked touching (tfar < 0) and counts as visible.
+// PTM_VF_RAY_LEGACY=1 selects the older rule with a 0.5 m minimum margin. With
+// PTM_HMATRIX_RAY_LIFT > 0 (default 0) the origin is also lifted along the
+// normal of the origin face, the lower-indexed one, by that factor times
+// sqrt(2A).
 void HMatrixViewFactor::setCanonicalVisibilityRay(int face_i, int face_j, double /*r*/,
                                                   RayCandidate& cand) const {
     const int fa = std::min(face_i, face_j);
     const int fb = std::max(face_i, face_j);
 
-    // face_centers_ are already in SCENE coordinates here (build() subtracts
-    // the bbox-center shift when it fills them), so the shared kernel is handed
-    // a zero shift.
+    // face_centers_ are already in scene coordinates (build() subtracts the
+    // scene shift when it fills them), so the shift passed here is zero.
     const VisibilitySegment seg = visibilityRay(face_centers_[fa], face_centers_[fb],
                                                 face_areas_[fa], face_areas_[fb],
                                                 {{0.0, 0.0, 0.0}});
@@ -4145,42 +4154,27 @@ void HMatrixViewFactor::setCanonicalVisibilityRay(int face_i, int face_j, double
 }
 
 bool HMatrixViewFactor::isNearFieldPair(int fi, int fj, double r) const {
-    // The near/far switch, in one place for this builder and SHARED with the
-    // sparse one (radiation::isNearFieldPair, nearfield_quadrature.h). It used
-    // to be written out four times here -- in computeViewFactor, in
-    // computeViewFactorBlock, and (silently, by omission) NOT in
-    // computeViewFactorRow/Column, which is how the ACA cross generators came
-    // to skip the near field entirely.
+    // Near when r < w (sqrt(A_i) + sqrt(A_j)), w = nearfield_window_factor.
+    // The same switch as the sparse builder (radiation::isNearFieldPair), used
+    // by every entry generator here.
     return radiation::isNearFieldPair(r, face_areas_[fi], face_areas_[fj],
                                       rad_config_.nearfield_window_factor);
 }
 
 int HMatrixViewFactor::refinedQuadratureOrder(int fi, int fj) const {
-    // The H-matrix raises the quadrature order on pairs that are close relative
-    // to their own size -- m ~ 2 for adjacent pairs, growing as the pair closes
-    // -- and the configured order is the FLOOR under that, not a replacement
-    // for it. Measured on lunar_crater_80N (60 faces, 10,319 near pairs, vs a
-    // Richardson m = 8/16 double-area reference, 2026-08-23):
-    //
-    //   rule                            massW    worst pair   evals/pair
-    //   adaptive only (pre-2026-08-23) +0.734%       -8.33%          142
-    //   fixed m = 3 (sparse path's)    +2.899%      +31.75%           81
-    //   max(3, adaptive)  <- SHIPPED   +0.729%       +7.10%          191
-    //
-    // so pinning this path to the sparse path's fixed order -- the tidy "one
-    // key, one number" unification -- would have been a 4x mass-weighted
-    // accuracy REGRESSION on this builder, and is not what shipped. The key
-    // governs both paths as a floor: raise it and both get finer, and the
-    // H-matrix is never coarser than the sparse builder on the same pair.
-    //
-    // Both inputs are symmetric in (fi, fj), so the order is too.
+    // m = max(ceil(w d / r), nearfield_quadrature_order), clamped to
+    // [1, kMaxNearFieldQuadOrder], with d = sqrt(A_i) + sqrt(A_j) and w the
+    // near-field window factor. The adaptive term is 1 at the window edge and
+    // rises as the pair closes, to 10 for two adjacent equilateral facets at
+    // the default window factor 4. The configured order, the fixed order of
+    // the sparse builder, is a floor under it, not a replacement, so this
+    // builder never uses a lower order than the sparse builder on the same
+    // pair. The order is symmetric in (fi, fj).
     const double d = std::sqrt(face_areas_[fi]) + std::sqrt(face_areas_[fj]);
     auto rv = subtract(face_centers_[fj], face_centers_[fi]);
     const double r0 = std::sqrt(dot(rv, rv));
-    // The same length scale as the near/far window, so the order is 1 exactly
-    // at the window edge and rises as the pair closes. Tracking the configured
-    // window keeps "widen the window" from silently meaning "refine the newly
-    // included pairs at a different resolution than the ones already inside".
+    // w is the configured window, so widening the window refines the newly
+    // included pairs on the same scale as the others
     const double w = rad_config_.nearfield_window_factor;
     int m = (r0 > 1e-12) ? static_cast<int>(std::ceil(w * d / r0))
                          : radiation::kMaxNearFieldQuadOrder;
@@ -4193,28 +4187,15 @@ int HMatrixViewFactor::refinedQuadratureOrder(int fi, int fj) const {
 }
 
 double HMatrixViewFactor::computeViewFactorRefined(int fi, int fj) const {
-    // Near-field (M2) refinement of the M1 centroid estimate. The estimator is
-    // radiation::nearFieldPairIntegral() in nearfield_quadrature.h -- the SAME
-    // function the sparse builder calls, so the two paths can no longer drift
-    // apart. What this builder still chooses for itself is the order (above)
-    // and the occlusion ray (the callers batch theirs through Embree).
-    //
-    // What the shared kernel adds here, which the local copy did not have:
-    //
-    //  * the physical bound A_i F_ij <= min(A_i, A_j), with a counted, printed
-    //    tripwire. The local copy was UNBOUNDED, and this quadrature diverges
-    //    on a closing concave crease: measured on two unit triangles sharing an
-    //    edge, this builder's own adaptive order read F_ij = 4.59 at a 10
-    //    degree dihedral and 16.75 at 5 degrees, against references 0.84 and
-    //    0.93. Fabricated energy, which the downstream row-sum renormalization
-    //    would have absorbed silently by zeroing the face's sky view factor.
-    //  * bit-exact reciprocity. The pair is passed in canonical (min, max)
-    //    index order, so A_i F_ij and A_j F_ji come from the same summation in
-    //    the same sequence. The local copy summed in row-major order over face
-    //    i's samples, which is not the same sequence when the pair is asked the
-    //    other way round.
-    //  * the 1e-6 grazing cut, matching M1 and the sparse builder. The local
-    //    copy cut at exactly 0.
+    // Near-field (M2) value from radiation::nearFieldPairIntegral(), the
+    // estimator the sparse builder also uses. This builder chooses only the
+    // order (refinedQuadratureOrder) and, in its callers, the occlusion ray.
+    // The kernel returns g = A_i F_ij from the sub-triangle sample pairs, with
+    // the grazing cut kGrazingCosCut on each sample pair. g is clamped to
+    // min(A_i, A_j), and each clamp is counted and reported, since the
+    // quadrature diverges on a closing concave crease. The pair is passed in
+    // canonical order, so F_ij = g / A_i and F_ji = g / A_j come from the same
+    // sum.
     const int fa = std::min(fi, fj);
     const int fb = std::max(fi, fj);
     const auto& tri_a = mesh_->faces[fa];
@@ -4230,8 +4211,9 @@ double HMatrixViewFactor::computeViewFactorRefined(int fi, int fj) const {
 }
 
 bool HMatrixViewFactor::isVisible(int face_a, int face_b) const {
-    // ONE rule, shared with the sparse builder: radiation::visibilityRay().
-    // face_centers_ are already in scene coordinates (see build()).
+    // Segment from radiation::visibilityRay(), shared with the sparse builder.
+    // face_centers_ are already in scene coordinates (see build()). A touching
+    // pair (auto_visible) is visible without a ray.
     const VisibilitySegment seg = visibilityRay(face_centers_[face_a], face_centers_[face_b],
                                                 face_areas_[face_a], face_areas_[face_b],
                                                 {{0.0, 0.0, 0.0}});
@@ -4261,9 +4243,9 @@ bool HMatrixViewFactor::isVisible(int face_a, int face_b) const {
 
 namespace {
 
-// Every global row a root block writes, following hierarchical children.
-// Returns false if a descendant is disk-backed, whose row map lives in a file
-// and is not knowable here.
+/// Append every global row a root block writes, through hierarchical
+/// children. Returns false at a disk-backed block, although its row map is
+/// also kept in memory, so an out-of-core matrix always takes the atomic schedule.
 bool collectWrittenRows(const radiation::HMatrixBlock& blk, std::vector<int>& out) {
     if (const auto* hb = std::get_if<radiation::HierarchicalBlock>(&blk.data)) {
         bool ok = true;
@@ -4288,10 +4270,9 @@ void HMatrixViewFactor::prepareMatvecSchedule() const {
         return;
     }
 
-    // The negative control for the determinism fix, kept in the shipped binary
-    // so the control is runnable and not a claim about a binary that no longer
-    // exists. Restores the pre-2026-08-23 atomic schedule, whose results move
-    // in the last bits between two runs of the same binary.
+    // PTM_HMATRIX_MATVEC_ATOMIC=1 selects the atomic schedule, whose results
+    // differ in the last bits between two runs. It is a control for the
+    // reproducible schedules below, not a production setting.
     if (const char* atomic_env = std::getenv("PTM_HMATRIX_MATVEC_ATOMIC")) {
         if (std::string(atomic_env) == "1") {
             std::cout << "[hmatrix] WARNING: PTM_HMATRIX_MATVEC_ATOMIC=1 -- matvec uses "
@@ -4303,10 +4284,10 @@ void HMatrixViewFactor::prepareMatvecSchedule() const {
         }
     }
 
-    // Candidate grouping. The octree/quadtree builder lays root blocks out as a
-    // dense N x N grid, block_idx = i * N + j, and every block in grid row i
-    // writes exactly the rows of tree node i -- so grid rows are the natural
-    // groups. Anything else: try one group per block.
+    // Grouping. The tree builders lay the root blocks out as an N x N grid,
+    // block_idx = i N + j, and every block in grid row i writes the rows of
+    // tree node i, so a grid row is one group. Otherwise each block is its own
+    // group. Either grouping is used only if no row is written by two groups.
     const size_t N = static_cast<size_t>(std::llround(std::sqrt(static_cast<double>(nb))));
     const bool grid = (N * N == nb);
 
@@ -4358,12 +4339,9 @@ void HMatrixViewFactor::matvec(const std::vector<double>& x,
                                 std::vector<double>& y) const {
     y.assign(n_rows_, 0.0);
 
-    // Use mmap path if loaded via mmap. NOT given the deterministic schedule
-    // below: the selection threshold in radiation_exchange.cpp is set to 1e9
-    // faces, so this branch is unreachable in every shipped configuration, and
-    // an untested reordering of a dead production path buys nothing. If it is
-    // ever re-enabled, it needs the same treatment -- its accumulation is the
-    // same non-associative atomic.
+    // Memory-mapped matrix. It accumulates with omp atomic, so its results are
+    // not reproducible between runs. radiation_exchange.cpp loads by mmap only
+    // above 1e9 faces, so no current configuration reaches this branch.
     if (mmap_loaded_) {
         static bool warned = false;
         if (!warned) {
@@ -4381,10 +4359,9 @@ void HMatrixViewFactor::matvec(const std::vector<double>& x,
 
     prepareMatvecSchedule();
 
-    // Standard in-memory path. Each schedule below reaches a given y[i] from
-    // exactly one thread, in one fixed block order, so the sum is the same
-    // sum every run -- at any thread count, under any scheduling decision the
-    // runtime makes.
+    // In-memory matrix. Under RowGroups and PerBlock every y[i] is written by
+    // one thread, in a fixed block order, so the sum is the same in every run
+    // at any thread count.
     if (matvec_schedule_ == MatvecSchedule::RowGroups) {
         const size_t N = matvec_grid_dim_;
         #pragma omp parallel for schedule(dynamic)
@@ -4397,9 +4374,9 @@ void HMatrixViewFactor::matvec(const std::vector<double>& x,
         return;
     }
 
-    // PerBlock (verified: one block owns each row) and Legacy (unverified) run
-    // the same loop. Only PerBlock is reproducible, and prepareMatvecSchedule()
-    // has already said so for the other case.
+    // PerBlock (each row owned by one block) and Legacy (ownership not
+    // verified) run the same loop. Only PerBlock is reproducible.
+    // prepareMatvecSchedule() prints a warning when it selects Legacy.
     #pragma omp parallel for schedule(dynamic)
     for (size_t b = 0; b < root_blocks_.size(); ++b) {
         if (root_blocks_[b]) root_blocks_[b]->matvec(x.data(), y.data());
@@ -4476,9 +4453,8 @@ void HMatrixViewFactor::printStatistics() const {
 }
 
 void HMatrixViewFactor::printContentDigest() const {
-    // Provenance: two builds of the same commit on the same mesh at the same
-    // thread count must print the same digest. This is the only line in the log
-    // that can say so.
+    // Digest of the assembled matrix, for comparing two builds of the same
+    // mesh. PTM_HMATRIX_CONTENT_HASH=0 skips it.
     const char* hash_env = std::getenv("PTM_HMATRIX_CONTENT_HASH");
     if (hash_env && std::string(hash_env) == "0") {
         std::cout << "  Content digest: DISABLED by PTM_HMATRIX_CONTENT_HASH=0 "
@@ -4502,10 +4478,8 @@ void HMatrixViewFactor::printContentDigest() const {
 // ---------------------------------------------------------------------------
 namespace {
 
-// FNV-1a over raw bytes. Chosen because it is order-sensitive and trivially
-// auditable, not because it is cryptographic: the question this answers is
-// "did the same build produce the same matrix", and any collision-resistant
-// mixing does that.
+/// 64-bit FNV-1a over raw bytes (prime 1099511628211). Order-sensitive and
+/// simple to check, not cryptographic.
 inline void hashBytes(uint64_t& h, const void* p, size_t n) {
     const unsigned char* b = static_cast<const unsigned char*>(p);
     for (size_t i = 0; i < n; ++i) {
@@ -4525,8 +4499,9 @@ inline void hashIndices(uint64_t& h, const std::vector<int>& v) {
     if (!v.empty()) hashBytes(h, v.data(), v.size() * sizeof(int));
 }
 
-// Returns false if the block (or a descendant) is disk-backed, in which case
-// the digest is not computable from memory and the caller must say so.
+/// Hash a block's index maps, type and payload, through hierarchical children.
+/// Returns false if the block or a descendant is disk-backed, since its
+/// payload is not in memory.
 bool hashBlock(uint64_t& h, const radiation::HMatrixBlock& blk) {
     hashIndices(h, blk.row_indices);
     hashIndices(h, blk.col_indices);
@@ -4628,12 +4603,21 @@ std::array<double, 3> HMatrixViewFactor::cross(
 // Serialization Implementation
 // ============================================================================
 
-// Magic number and version for file format
-static constexpr uint32_t HMATRIX_MAGIC = 0x484D4154;  // "HMAT"
-// Version 2: Fixed sigma vector size type (int vs size_t mismatch)
+// File layout, all in host byte order: magic and version (uint32), n_rows,
+// n_cols and the number of root blocks (size_t), then for each root block a
+// bool presence flag and the block, then five size_t block counts (zero,
+// sparse, low-rank, dense, hierarchical) and the total number of stored
+// entries (size_t). A block is its row and column index vectors, a BlockType
+// byte and the payload of that type. std::vector lengths are size_t, Eigen
+// matrix and vector dimensions int.
+//
+// The magic is the ASCII codes of "HMAT" as one integer, so a little-endian
+// file begins with the bytes "TAMH".
+static constexpr uint32_t HMATRIX_MAGIC = 0x484D4154;
+// Version 2 stores Eigen vector lengths, sigma included, as int
 static constexpr uint32_t HMATRIX_VERSION = 2;
 
-// Block type enum for serialization
+// Block type tag in the file
 enum class BlockType : uint8_t {
     Zero = 0,
     Sparse = 1,
@@ -4642,7 +4626,7 @@ enum class BlockType : uint8_t {
     Hierarchical = 4
 };
 
-// Helper to write a vector of primitives
+/// Write a vector as its size_t length followed by the raw elements.
 template<typename T>
 static void writeVector(std::ostream& out, const std::vector<T>& vec) {
     size_t size = vec.size();
@@ -4652,7 +4636,7 @@ static void writeVector(std::ostream& out, const std::vector<T>& vec) {
     }
 }
 
-// Helper to read a vector of primitives
+/// Read a vector written by writeVector(). The stream state is not checked.
 template<typename T>
 static void readVector(std::istream& in, std::vector<T>& vec) {
     size_t size;
@@ -4663,7 +4647,7 @@ static void readVector(std::istream& in, std::vector<T>& vec) {
     }
 }
 
-// Helper to write Eigen matrix
+/// Write a matrix as int rows, int cols and the column-major elements.
 static void writeEigenMatrix(std::ostream& out, const Eigen::MatrixXd& mat) {
     int rows = static_cast<int>(mat.rows());
     int cols = static_cast<int>(mat.cols());
@@ -4674,7 +4658,7 @@ static void writeEigenMatrix(std::ostream& out, const Eigen::MatrixXd& mat) {
     }
 }
 
-// Helper to read Eigen matrix
+/// Read a matrix written by writeEigenMatrix().
 static void readEigenMatrix(std::istream& in, Eigen::MatrixXd& mat) {
     int rows, cols;
     in.read(reinterpret_cast<char*>(&rows), sizeof(rows));
@@ -4685,7 +4669,7 @@ static void readEigenMatrix(std::istream& in, Eigen::MatrixXd& mat) {
     }
 }
 
-// Helper to write Eigen vector
+/// Write a vector as its int length followed by the elements.
 static void writeEigenVector(std::ostream& out, const Eigen::VectorXd& vec) {
     int size = static_cast<int>(vec.size());
     out.write(reinterpret_cast<const char*>(&size), sizeof(size));
@@ -4694,7 +4678,7 @@ static void writeEigenVector(std::ostream& out, const Eigen::VectorXd& vec) {
     }
 }
 
-// Helper to read Eigen vector
+/// Read a vector written by writeEigenVector().
 static void readEigenVector(std::istream& in, Eigen::VectorXd& vec) {
     int size;
     in.read(reinterpret_cast<char*>(&size), sizeof(size));
@@ -4707,7 +4691,7 @@ static void readEigenVector(std::istream& in, Eigen::VectorXd& vec) {
 // Forward declaration for recursive write
 static void writeBlock(std::ostream& out, const HMatrixBlock& block);
 
-// Write individual block types
+// Payload writers, one per block type
 static void writeZeroBlock(std::ostream& out, const ZeroBlock& block) {
     out.write(reinterpret_cast<const char*>(&block.n_rows), sizeof(block.n_rows));
     out.write(reinterpret_cast<const char*>(&block.n_cols), sizeof(block.n_cols));
@@ -4756,6 +4740,8 @@ static void writeHierarchicalBlock(std::ostream& out, const HierarchicalBlock& b
     }
 }
 
+/// Write a block as its row and column index vectors, a BlockType byte and the
+/// payload of that type. Children of a hierarchical block are written recursively.
 static void writeBlock(std::ostream& out, const HMatrixBlock& block) {
     // Write row/col indices
     writeVector(out, block.row_indices);
@@ -4784,7 +4770,8 @@ static void writeBlock(std::ostream& out, const HMatrixBlock& block) {
         out.write(reinterpret_cast<const char*>(&type), sizeof(type));
         writeHierarchicalBlock(out, std::get<HierarchicalBlock>(block.data));
     } else if (std::holds_alternative<DiskBlock>(block.data)) {
-        // DiskBlock: reconstruct as SparseBlock from mmap data and write
+        // A disk-backed block is written as the zero, sparse or low-rank block
+        // it holds, read back through the out-of-core mapping
         const auto& disk = std::get<DiskBlock>(block.data);
 
         if (disk.block_type == 0) {
@@ -4796,17 +4783,18 @@ static void writeBlock(std::ostream& out, const HMatrixBlock& block) {
             zero.n_cols = disk.n_cols;
             writeZeroBlock(out, zero);
         } else if (disk.block_type == 1 && disk.mmap_base) {
-            // Sparse block - read from mmap
+            // Sparse block, read through the mapping
             type = BlockType::Sparse;
             out.write(reinterpret_cast<const char*>(&type), sizeof(type));
 
             const char* data_ptr = disk.mmap_base + disk.file_offset;
 
-            // Skip the indices stored in the disk file (we already wrote them above)
+            // Skip the row and column maps at the head of the disk record,
+            // written above from the parent block
             data_ptr += block.row_indices.size() * sizeof(int);
             data_ptr += block.col_indices.size() * sizeof(int);
 
-            // Read sparse block data from mmap
+            // Disk record order: row_ptrs, column indices, values
             SparseBlock sparse;
             sparse.n_rows = disk.n_rows;
             sparse.n_cols = disk.n_cols;
@@ -4824,7 +4812,7 @@ static void writeBlock(std::ostream& out, const HMatrixBlock& block) {
 
             writeSparseBlock(out, sparse);
         } else if (disk.block_type == 2 && disk.mmap_base) {
-            // LowRank block - read from mmap
+            // Low-rank block, read through the mapping
             type = BlockType::LowRank;
             out.write(reinterpret_cast<const char*>(&type), sizeof(type));
 
@@ -4852,7 +4840,8 @@ static void writeBlock(std::ostream& out, const HMatrixBlock& block) {
 
             writeLowRankBlock(out, lowrank);
         } else {
-            // Fallback: write as zero block if mmap not available
+            // Without the out-of-core mapping the payload cannot be read, and
+            // the block is written as a zero block, with no warning
             type = BlockType::Zero;
             out.write(reinterpret_cast<const char*>(&type), sizeof(type));
             ZeroBlock zero;
@@ -4926,6 +4915,8 @@ static HierarchicalBlock readHierarchicalBlock(std::istream& in) {
     return block;
 }
 
+/// Read a block written by writeBlock(), children included. Throws
+/// std::runtime_error on an unknown block type.
 static std::unique_ptr<HMatrixBlock> readBlock(std::istream& in) {
     auto block = std::make_unique<HMatrixBlock>();
 
@@ -4961,7 +4952,7 @@ static std::unique_ptr<HMatrixBlock> readBlock(std::istream& in) {
 }
 
 // ============================================================================
-// Out-of-core support - write blocks to disk during build to save RAM
+// Out-of-core storage: blocks written to a temporary file during the build
 // ============================================================================
 
 bool HMatrixViewFactor::initOutOfCore(const std::string& path) {
@@ -4978,10 +4969,10 @@ bool HMatrixViewFactor::initOutOfCore(const std::string& path) {
     out_of_core_size_ = 0;
 
 #ifdef __APPLE__
-    // macOS: bypass the unified buffer cache for streamed block writes.
-    // Without this, write() pages accumulate in the UBC (not counted as
-    // free+inactive by getAvailableMemory) and jetsam OOM-kills the build
-    // on large meshes. F_FULLFSYNC alone does not evict these pages.
+    // macOS: F_NOCACHE keeps the streamed block writes out of the unified
+    // buffer cache. Pages there are not counted as available by
+    // getAvailableMemory(), and on large meshes they can exhaust memory before
+    // the build ends. F_FULLFSYNC does not release them.
     fcntl(out_of_core_fd_, F_NOCACHE, 1);
     std::cout << "  Out-of-core storage enabled (direct/uncached I/O): "
               << out_of_core_file_ << std::endl;
@@ -5001,10 +4992,9 @@ void HMatrixViewFactor::finalizeOutOfCore() {
     out_of_core_size_ = lseek(out_of_core_fd_, 0, SEEK_END);
 
 #ifdef __APPLE__
-    // Restore normal caching for the read phase: repeated matvec reads during
-    // the radiosity solve benefit from the page cache, and these are clean,
-    // reclaimable pages (not the build-time write accumulation we guarded
-    // against in initOutOfCore).
+    // Caching is restored for the read phase. The repeated matvec reads of the
+    // radiosity solve benefit from it, and these pages are clean and
+    // reclaimable.
     fcntl(out_of_core_fd_, F_NOCACHE, 0);
 #endif
 
@@ -5017,7 +5007,7 @@ void HMatrixViewFactor::finalizeOutOfCore() {
             std::cerr << "Warning: Failed to mmap out-of-core file, will use read() instead" << std::endl;
             out_of_core_mmap_ = nullptr;
         } else {
-            // Advise kernel we'll access sequentially during matvec
+            // Sequential access hint for matvec
             madvise(out_of_core_mmap_, out_of_core_size_, MADV_SEQUENTIAL);
         }
     }
@@ -5059,12 +5049,8 @@ DiskBlock HMatrixViewFactor::writeBlockToDisk(
     disk.nnz = static_cast<int>(sparse.values.size());
     disk.rank = 0;
 
-    // Calculate total data size:
-    // - row_indices: n_rows * sizeof(int)
-    // - col_indices: n_cols * sizeof(int)
-    // - row_ptrs: (n_rows + 1) * sizeof(int)
-    // - col_indices (sparse): nnz * sizeof(int)
-    // - values: nnz * sizeof(double)
+    // Record: row map (n_rows int), column map (n_cols int), row_ptrs
+    // (n_rows + 1 int), column indices (nnz int), values (nnz double)
     size_t data_size =
         row_indices.size() * sizeof(int) +
         col_indices.size() * sizeof(int) +
@@ -5074,13 +5060,13 @@ DiskBlock HMatrixViewFactor::writeBlockToDisk(
 
     disk.data_size = static_cast<int64_t>(data_size);
 
-    // Write to file (thread-safe)
+    // Appended under out_of_core_mutex_. The return values of write() are not
+    // checked.
     {
         std::lock_guard<std::mutex> lock(out_of_core_mutex_);
 
         disk.file_offset = lseek(out_of_core_fd_, 0, SEEK_END);
 
-        // Write all data contiguously
         write(out_of_core_fd_, row_indices.data(), row_indices.size() * sizeof(int));
         write(out_of_core_fd_, col_indices.data(), col_indices.size() * sizeof(int));
         write(out_of_core_fd_, sparse.row_ptrs.data(), sparse.row_ptrs.size() * sizeof(int));
@@ -5103,12 +5089,9 @@ DiskBlock HMatrixViewFactor::writeBlockToDisk(
     disk.nnz = 0;
     disk.rank = lowrank.rank;
 
-    // Calculate total data size:
-    // - row_indices: n_rows * sizeof(int)
-    // - col_indices: n_cols * sizeof(int)
-    // - U: n_rows * rank * sizeof(double)
-    // - sigma: rank * sizeof(double)
-    // - V: n_cols * rank * sizeof(double)
+    // Record: row map (n_rows int), column map (n_cols int), U (n_rows x rank
+    // double), sigma (rank double), V (n_cols x rank double), matrices
+    // column-major as Eigen stores them
     size_t data_size =
         row_indices.size() * sizeof(int) +
         col_indices.size() * sizeof(int) +
@@ -5118,7 +5101,7 @@ DiskBlock HMatrixViewFactor::writeBlockToDisk(
 
     disk.data_size = static_cast<int64_t>(data_size);
 
-    // Write to file (thread-safe)
+    // Appended under out_of_core_mutex_, write() results not checked
     {
         std::lock_guard<std::mutex> lock(out_of_core_mutex_);
 
@@ -5137,8 +5120,8 @@ DiskBlock HMatrixViewFactor::writeBlockToDisk(
     return disk;
 }
 
-// DiskBlock::matvec - read data AND indices from disk and compute
-// This version reads indices from the mmap file to save RAM (memory-efficient out-of-core)
+// Reads the row and column maps and the payload of the record through the
+// out-of-core mapping and accumulates into y with omp atomic.
 void DiskBlock::matvec(const double* x, double* y) const {
     if (block_type == 0) return;  // Zero block
 
@@ -5149,7 +5132,7 @@ void DiskBlock::matvec(const double* x, double* y) const {
 
     const char* data_ptr = mmap_base + file_offset;
 
-    // Read indices from mmap file (instead of keeping in RAM)
+    // Row and column maps at the head of the record
     const int* row_indices = reinterpret_cast<const int*>(data_ptr);
     data_ptr += n_rows * sizeof(int);
 
@@ -5221,8 +5204,9 @@ bool HMatrixViewFactor::writeBinary(const std::string& filename) const {
         return false;
     }
 
-    // Use larger buffer for faster I/O
-    constexpr size_t BUFFER_SIZE = 16 * 1024 * 1024;  // 16 MB buffer
+    // 16 MiB stream buffer. Write errors are not checked, so the function
+    // returns true after a failed write.
+    constexpr size_t BUFFER_SIZE = 16 * 1024 * 1024;
     std::vector<char> buffer(BUFFER_SIZE);
     out.rdbuf()->pubsetbuf(buffer.data(), BUFFER_SIZE);
 
@@ -5266,7 +5250,7 @@ bool HMatrixViewFactor::writeBinary(const std::string& filename) const {
         }
         std::cout << " done" << std::endl;
 
-        // Write statistics for verification
+        // Block counts and total stored entries, read back by readBinary()
         out.write(reinterpret_cast<const char*>(&num_zero_blocks_), sizeof(num_zero_blocks_));
         out.write(reinterpret_cast<const char*>(&num_sparse_blocks_), sizeof(num_sparse_blocks_));
         out.write(reinterpret_cast<const char*>(&num_lowrank_blocks_), sizeof(num_lowrank_blocks_));
@@ -5386,7 +5370,10 @@ HMatrixViewFactor::HMatrixViewFactor(HMatrixViewFactor&& other) noexcept
     , mmap_blocks_(std::move(other.mmap_blocks_))
     , mmap_root_indices_(std::move(other.mmap_root_indices_))
 {
-    // Clear source to prevent double-free
+    // Members not listed above keep their defaults, among them the trees, the
+    // horizon field, the smoothed normals, the scene shift, the build thread
+    // count and the matvec schedule. The source gives up its file descriptors
+    // and mappings to this object.
     other.out_of_core_fd_ = -1;
     other.out_of_core_mmap_ = nullptr;
     other.mmap_fd_ = -1;
@@ -5456,8 +5443,11 @@ void HMatrixViewFactor::cleanupMmap() {
     mmap_root_indices_.clear();
 }
 
-// Helper function to scan through file and build block index
-// This reads just the structure (indices, types, sizes) without loading actual data
+// Indexes one serialized block at offset (index maps, type, dimensions and the
+// payload's file offset) without copying the payload, and advances offset past
+// it. Hierarchical children are indexed recursively after their parent.
+// Returns false on a truncated record or an unknown type. Fields are read in
+// place, at offsets that need not be aligned.
 bool HMatrixViewFactor::scanBlockForMmap(
     const char* data, size_t file_size, size_t& offset,
     size_t& out_block_idx)
@@ -5479,7 +5469,6 @@ bool HMatrixViewFactor::scanBlockForMmap(
     size_t block_start_offset = offset;
     MmapBlockInfo info;
 
-    // Read row_indices
     // Read row_indices
     MMAP_CHECK_BOUNDS(sizeof(size_t), "row_indices length");
     size_t num_row_indices = *reinterpret_cast<const size_t*>(data + offset);
@@ -5578,7 +5567,7 @@ bool HMatrixViewFactor::scanBlockForMmap(
                 offset += static_cast<size_t>(u_rows) * u_cols * sizeof(double);
             }
 
-            // Skip sigma vector (writeEigenVector uses int for size, not size_t!)
+            // Skip sigma (int length, as written by writeEigenVector)
             MMAP_CHECK_BOUNDS(sizeof(int), "LowRank sigma length");
             int sigma_size = *reinterpret_cast<const int*>(data + offset);
             offset += sizeof(int);
@@ -5650,7 +5639,8 @@ bool HMatrixViewFactor::scanBlockForMmap(
             size_t num_children = *reinterpret_cast<const size_t*>(data + offset);
             offset += sizeof(size_t);
 
-            // Add this block first (so children can reference it)
+            // The parent is indexed before its children, which append their
+            // indices to it
             out_block_idx = mmap_blocks_.size();
             mmap_blocks_.push_back(std::move(info));
 
@@ -5782,8 +5772,7 @@ bool HMatrixViewFactor::readBinaryMmap(const std::string& filename) {
         }
     }
 
-    // Read statistics from end of file
-    // Position should now be at the statistics section
+    // Block counts after the last root block, if present
     if (offset + 6 * sizeof(size_t) <= mmap_size_) {
         num_zero_blocks_ = *reinterpret_cast<const size_t*>(data + offset);
         offset += sizeof(size_t);
@@ -5813,7 +5802,8 @@ bool HMatrixViewFactor::readBinaryMmap(const std::string& filename) {
     return true;
 }
 
-// Perform matvec for a single mmap'd block
+// y += F_block x for one indexed block of the memory-mapped file, through its
+// children for a hierarchical block, with omp atomic accumulation
 void HMatrixViewFactor::matvecMmapBlock(size_t block_idx, const double* x, double* y) const {
     if (block_idx >= mmap_blocks_.size()) return;
 
@@ -5821,7 +5811,7 @@ void HMatrixViewFactor::matvecMmapBlock(size_t block_idx, const double* x, doubl
     const char* data_ptr = mmap_base_ + info.file_offset;
 
     switch (info.block_type) {
-        case 0: // Zero block - nothing to do
+        case 0: // Zero block: nothing to add
             break;
 
         case 1: { // Sparse block
@@ -5881,7 +5871,7 @@ void HMatrixViewFactor::matvecMmapBlock(size_t block_idx, const double* x, doubl
                 data_ptr += static_cast<size_t>(u_rows) * u_cols * sizeof(double);
             }
 
-            // Read sigma (writeEigenVector uses int for size, NOT size_t!)
+            // Read sigma (int length, as written by writeEigenVector)
             int sigma_size = *reinterpret_cast<const int*>(data_ptr);
             data_ptr += sizeof(int);
             const double* sigma_data = reinterpret_cast<const double*>(data_ptr);
@@ -5945,7 +5935,7 @@ void HMatrixViewFactor::matvecMmapBlock(size_t block_idx, const double* x, doubl
             break;
         }
 
-        case 4: // Hierarchical block - recurse to children
+        case 4: // Hierarchical block: recurse into the children
             for (size_t child_idx : info.child_indices) {
                 matvecMmapBlock(child_idx, x, y);
             }
