@@ -184,8 +184,8 @@ enum class MarginVerdict {
     Refuse,            ///< below the floor: give up this GPU rung
     WaiveSeparation,   ///< below the floor but above the hard floor, and the
                        ///< radiosity replica and thermal pool are on separate
-                       ///< dies, which is the mitigation the floor stands in for
-    WaiveHostRecord    ///< below even the hard floor, separated, and THIS host
+                       ///< devices, the mitigation the floor stands in for
+    WaiveHostRecord    ///< below even the hard floor, separated, and this host
                        ///< has already carried a replica this large
 };
 
@@ -197,8 +197,8 @@ enum class MarginVerdict {
  * on the same devices. With gpu.thin_margin_policy "refuse" a margin below
  * gpu.min_vram_margin_gib gives up the GPU rung. With "separate" (the default)
  * the rung is kept only when the replica and the thermal pool are on disjoint
- * devices, and the margin is at least hard_min_vram_margin_gib, or this host's
- * VRAM record shows it has already carried a replica this large.
+ * devices and, in addition, the margin is at least hard_min_vram_margin_gib or
+ * this host's VRAM record shows it has already carried a replica this large.
  *
  * The waiver requires separation_in_force, not separation that would apply:
  * the single-GPU rung cannot choose its device and a one-GPU host cannot split.
@@ -229,7 +229,7 @@ inline MarginVerdict judgeVramMargin(double margin_gib,
 }
 
 // ---------------------------------------------------------------------------
-// Placement: which dies the radiation and thermal pools may share
+// Placement: which devices the radiation and thermal pools may share
 // ---------------------------------------------------------------------------
 
 /// GPU plan of the thermal solver, published by the main program before the
@@ -300,14 +300,13 @@ inline std::vector<int> resolveDeviceIds(int devices,
  * Wedges on macOS with AMD GPUs occurred in a GPU thermal dispatch while a
  * radiosity CSR replica was resident on the same devices. Disjoint placement
  * removes that co-residency at the cost of fewer devices for each pool.
- * gpu.placement_policy selects the rule:
- *   - shared: never split.
- *   - disjoint: split whenever the thermal solver is on the GPU, the two device
- *     sets overlap and at least two devices exist, even if device ids are pinned.
- *   - auto: split only if, in addition, the margin is below
- *     gpu.placement_margin_gib, the driver is wedge-prone, and neither side
- *     pinned explicit device ids. With pinned ids it warns instead.
- * The decision is recorded in placementDecision().
+ * gpu.placement_policy selects the rule. With "shared" the pools are never
+ * split. With "disjoint" they are split whenever the thermal solver is on the
+ * GPU, the two device sets overlap and at least two devices exist, even if
+ * device ids are pinned. With "auto" they are split only if, in addition, the
+ * margin is below gpu.placement_margin_gib, the driver is wedge-prone, and
+ * neither side pinned explicit device ids. With pinned ids "auto" warns
+ * instead. The decision is recorded in placementDecision().
  *
  * @param rad_ids          Device ids the radiosity pool would use
  * @param n_enumerated     Number of enumerated (available) GPUs

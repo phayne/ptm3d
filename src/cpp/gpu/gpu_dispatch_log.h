@@ -3,8 +3,8 @@
  * @brief Optional one-line log of each GPU dispatch (PTM_LOG_GPU_DISPATCH=1).
  *
  * The GPU batch and pause settings are sized against how long one command
- * buffer may run (the macOS OpenCL runtime on AMD GPUs kills a client whose
- * command buffer runs longer than about 2-3 s). The thermal path times its own
+ * buffer may run (the macOS OpenCL runtime on AMD GPUs can kill a client
+ * whose command buffer runs for a few seconds). The thermal path times its own
  * sub-dispatches (PTM_LOG_SUBDISPATCH). This switch does the same for the
  * illumination (BVH) and radiosity paths and records how long each
  * inter-batch pause slept. Off by default.

@@ -105,6 +105,9 @@ public:
 
     /**
      * @brief Copy `count` elements from host memory into the buffer (blocking).
+     *
+     * @param host_data Source, at least count elements
+     * @param count     Elements to copy, <= size(). Larger counts throw std::runtime_error.
      */
     void copyFromHost(const T* host_data, size_t count) {
         if (count > count_) {
@@ -130,6 +133,9 @@ public:
 
     /**
      * @brief Copy the first `count` elements of the buffer into host memory (blocking).
+     *
+     * @param host_data Destination, at least count elements
+     * @param count     Elements to copy, <= size(). Larger counts throw std::runtime_error.
      */
     void copyToHost(T* host_data, size_t count) const {
         if (count > count_) {

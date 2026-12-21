@@ -4,8 +4,9 @@
  * @file machine_profile.h
  * @brief Per-host GPU limits: the thermal dispatch time budget, the calibrated dispatch profile and the VRAM record.
  *
- * The macOS OpenCL runtime on AMD GPUs kills a client (gpusKillClientExt)
- * whose command buffer runs longer than about 2-3 s. The GPU thermal solver
+ * The macOS OpenCL runtime on AMD GPUs can kill a client (gpusKillClientExt)
+ * whose command buffer runs for a few seconds (launches of about 5 s were
+ * killed, launches under 3 s ran). The GPU thermal solver
  * therefore splits its persistent kernel into launches of at most
  * max_timesteps_per_dispatch timesteps, sized so that one launch stays under
  * the budget of dispatchTargetSeconds().
@@ -36,8 +37,9 @@ namespace gpu {
 
 /// Default wall-clock budget for one GPU thermal kernel launch [s].
 ///
-/// The macOS OpenCL runtime on AMD GPUs kills a client whose command buffer
-/// runs longer than about 2-3 s. The adaptive self-chunk loop
+/// The macOS OpenCL runtime on AMD GPUs can kill a client whose command buffer
+/// runs for a few seconds (launches of about 5 s were killed, launches under
+/// 3 s ran). The adaptive self-chunk loop
 /// (enqueuePersistentSelfChunked in thermal_opencl.cpp) sizes each launch from
 /// the cost of the previous one and can overshoot by a few percent, so the
 /// default sits below that limit. Splitting changes launch boundaries only,
@@ -143,8 +145,8 @@ struct MachineProfile {
     // with the substep count, which is proportional to dt kappa / dz_min^2.
     // Zero on schema-1 profiles, which therefore never match.
     double      dz_min_probe            = 0.0;   // finest near-surface layer thickness [m]
-    double      dt_output_probe_s       = 0.0;   // largest timestep the calibrated run passed to the kernel [s]
-    double      kappa_probe             = 0.0;   // near-surface diffusivity kc / (rho cp(T_rep)) [m^2 s^-1]
+    double      dt_output_probe_s       = 0.0;   // timestep the ceiling was bound on [s]: max(equilibration, output) dt when auto-calibrated, --dt-output-s otherwise
+    double      kappa_probe             = 0.0;   // near-surface kc / (rho cp) [m^2 s^-1]: cp at the surface temperature when auto-calibrated, cp0 otherwise
     int         is_run_grid             = 0;     // 1 = calibrated on a representative run grid
 
     /// Profile for a host with no calibration (valid = false): 50 timesteps per
@@ -435,19 +437,20 @@ inline bool saveMachineProfile(const MachineProfile& p, const std::string& path 
 // ---------------------------------------------------------------------------
 
 /// True if a stored profile's grid matches the run grid closely enough to
-/// reuse its dispatch ceiling. Rules:
-///   - n_layers equal (the column solve length scales the cost linearly),
-///   - S = dt kappa / dz_min^2 within 25% of the stored value (S sets the
-///     substep count under the Fourier-number limit),
-///   - batch size within a factor of 2, if both are positive.
-/// A profile without schema-2 grid fields never matches. On a mismatch
-/// `reason` describes it.
+/// reuse its dispatch ceiling. n_layers must be equal, since the column solve
+/// length scales the cost linearly. S = dt kappa / dz_min^2 must be within 25%
+/// of the stored value, since S sets the substep count under the
+/// Fourier-number limit. The batch sizes must be within a factor of 2 if both
+/// are positive. A profile without schema-2 grid fields never matches.
 ///
 /// @param run_n_layers Layers per column
 /// @param run_dz_min   Thinnest near-surface layer [m]
 /// @param run_dt_s     Largest timestep the run passes to the kernel [s]
 /// @param run_kappa    Near-surface diffusivity [m^2 s^-1]
 /// @param run_batch    Faces per GPU batch
+/// @param stored       Profile to compare against
+/// @param reason       Receives a description of the first mismatch
+/// @return true if the grids match.
 inline bool gridMatchesProfile(int run_n_layers, double run_dz_min,
                                double run_dt_s, double run_kappa, int run_batch,
                                const MachineProfile& stored, std::string& reason) {

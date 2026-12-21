@@ -188,6 +188,7 @@ public:
      *
      * @param only_available If true, drop devices whose CL_DEVICE_AVAILABLE
      *        is false (busy, faulted, disabled).
+     * @return The devices, empty if no platform or device is found.
      */
     static std::vector<OpenCLDeviceInfo> enumerateGPUs(bool only_available = true) {
         std::vector<OpenCLDeviceInfo> result;
@@ -271,6 +272,7 @@ public:
      *
      * Used by the multi-GPU device pools.
      *
+     * @param handle Device from enumerateGPUs()
      * @return true if initialization succeeded.
      */
     bool initialize(const OpenCLDeviceInfo& handle) {
@@ -427,6 +429,10 @@ public:
 
     /**
      * @brief Compile an OpenCL program for this context's device.
+     *
+     * @param source  OpenCL C source text
+     * @param options Compiler options
+     * @return The built program.
      * @throws std::runtime_error with the build log if compilation fails
      */
     cl_program buildProgram(const std::string& source,
@@ -463,6 +469,11 @@ public:
 
     /**
      * @brief Read a kernel source file and compile it with buildProgram().
+     *
+     * @param filename Kernel source file
+     * @param options  Compiler options
+     * @return The built program.
+     * @throws std::runtime_error if the file cannot be opened or the build fails
      */
     cl_program buildProgramFromFile(const std::string& filename,
                                     const std::string& options = "") {
