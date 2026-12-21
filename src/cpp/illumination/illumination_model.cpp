@@ -6243,21 +6243,19 @@ double IlluminationModel::calculateSafeRayOffset(
     const std::array<double, 3>& face_center, 
     const std::array<double, 3>& /*face_normal*/) const 
 {
-    // Scale-aware offset in meters: robust across global meshes and DEM roughness.
-    // The radius MUST be measured in the same recentered frame the Embree/BVH scene
-    // lives in (scene_origin_offset_ is subtracted in initializeScene), exactly as the
-    // sibling estimate_tnear lambda in traceOccluded does. Using the raw selenocentric
-    // center here inflated the offset ~175x (1.74 m vs ~1 cm) on lunar meshes, lifting
-    // grazing-sun shadow rays ~3.5 m and lowering a 200 m-distant rim's apparent horizon
-    // by ~1 deg -> spurious illumination of permanently-shadowed crater floors.
+    // Offset in mesh-native units (meters on DEM meshes, km on icosphere meshes),
+    // the same rule as tnearForLocalOrigin. r is the distance from the scene origin
+    // (the bounding-box center subtracted in initializeScene), not from the body
+    // center. A body-centered r would make the offset about 1.7 m on a lunar DEM
+    // patch, enough to lift grazing shadow rays over nearby rims.
     const std::array<double, 3> c_local = {
         face_center[0] - (scene_has_offset_ ? scene_origin_offset_[0] : 0.0),
         face_center[1] - (scene_has_offset_ ? scene_origin_offset_[1] : 0.0),
         face_center[2] - (scene_has_offset_ ? scene_origin_offset_[2] : 0.0)
     };
-    const double r = vectorLength(c_local);                         // local radius [m]
-    const double ulp = std::numeric_limits<double>::epsilon() * r;  // machine epsilon scaled
-    const double scaled = std::max(1e-6 * r, 0.01);                 // 1 ppm of radius, min 1 cm
+    const double r = vectorLength(c_local);                         // distance from scene origin, native units
+    const double ulp = std::numeric_limits<double>::epsilon() * r;  // double spacing at r
+    const double scaled = std::max(1e-6 * r, 0.01);                 // 1e-6 r, at least 0.01 native units (1 cm or 10 m)
     return std::max(16.0 * ulp, scaled);
 }
 
@@ -6293,14 +6291,15 @@ bool IlluminationModel::raySphereIntersect(
     double& t1,
     double& t2) {
     
-    // Compute relative position of sphere to ray origin
+    // Roots t1 <= t2 of |o + t d - c|^2 = R^2. The quadratic's leading coefficient is
+    // taken as 1, so ray_direction must be a unit vector. A tangent ray (zero
+    // discriminant) counts as a miss. All lengths share one unit.
     std::array<double, 3> rel_pos = {{
         ray_origin[0] - sphere_center[0],
         ray_origin[1] - sphere_center[1],
         ray_origin[2] - sphere_center[2]
     }};
-    
-    // Ray-sphere intersection coefficients
+
     double b = 2.0 * (ray_direction[0] * rel_pos[0] + 
                      ray_direction[1] * rel_pos[1] + 
                      ray_direction[2] * rel_pos[2]);
@@ -6327,38 +6326,36 @@ void IlluminationModel::createCoordinateSystem(
     std::array<double, 3>& u,
     std::array<double, 3>& v) {
     
-    // Choose a suitable up vector for creating the basis
+    // u = up x direction, normalized, and v = direction x u. The basis is
+    // orthonormal only when direction is a unit vector. The reference axis is z,
+    // or y when direction is within about 26 deg of the z axis.
     std::array<double, 3> up = {0.0, 0.0, 1.0};
-    
-    // If direction is nearly parallel to up, use a different up vector
+
     if (std::abs(direction[2]) > 0.9) {
         up = {0.0, 1.0, 0.0};
     }
-    
-    // Implement cross product directly instead of calling member function
+
     u[0] = up[1] * direction[2] - up[2] * direction[1];
     u[1] = up[2] * direction[0] - up[0] * direction[2];
     u[2] = up[0] * direction[1] - up[1] * direction[0];
-    
-    // Normalize directly
+
     double len = std::sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]);
     if (len > constants::EPSILON) {
         u[0] /= len;
         u[1] /= len;
         u[2] /= len;
     }
-    
-    // Second cross product directly
+
     v[0] = direction[1] * u[2] - direction[2] * u[1];
     v[1] = direction[2] * u[0] - direction[0] * u[2];
     v[2] = direction[0] * u[1] - direction[1] * u[0];
 }
 
-// PTM-819: the direct-solar open-mesh body pre-check (calculateDirect*: the
-// forward ray from fc along d must hit the R_occ sphere at t > 0), applied to one
-// primary-disk direction. Same sphere, same criterion, same function; the caller
-// applies the same gate (mesh_is_open_ && R_occ > 0). Out of line on purpose: the
-// sweep below is sensitive to codegen under -ffast-math (see the REUSE note).
+// The open-mesh body test of the direct-solar paths, for one primary-disk
+// direction: blocked if the ray from fc along d hits the sphere of radius R_occ
+// about the body center at t > 0. fc is body-centered, mesh-native units. The
+// caller applies the open-mesh gate (mesh_is_open_ and R_occ > 0). Kept out of
+// line because inlining it changes the -ffast-math code of the sweep below.
 __attribute__((noinline))
 bool IlluminationModel::primaryRayHitsBodySphere(const std::array<double, 3>& fc,
                                                  const std::array<double, 3>& d) const {
@@ -6369,11 +6366,13 @@ bool IlluminationModel::primaryRayHitsBodySphere(const std::array<double, 3>& fc
     return tb1 > 0.0 || tb2 > 0.0;
 }
 
-// The same sphere as a cone: from fc, R_occ covers every direction whose zenith
-// angle exceeds pi - asin(R_occ/|fc|), which is exactly where the forward test
-// above hits. A disk of angular radius alpha centered at zenith angle gamma spans
-// [gamma - alpha, gamma + alpha]. Selects the faces the cull pass re-evaluates, and
-// decides the one case no ray can (probe underflow with the disk behind the body).
+// The same sphere as a cone. Seen from fc, the R_occ sphere covers every
+// direction whose angle from the local radial (zenith) exceeds
+// pi - asin(R_occ/|fc|), where the forward test above hits. A disk of angular
+// radius alpha centered at zenith angle gamma spans [gamma - alpha, gamma + alpha].
+// Returns 0 (clear of the body), 1 (straddling the limb) or 2 (wholly behind).
+// Selects the faces the cull pass re-evaluates, and decides the case no ray can
+// (probe underflow with the disk behind the body).
 __attribute__((noinline))
 int IlluminationModel::primaryDiskBodyOverlap(const std::array<double, 3>& fc,
                                               const std::array<double, 3>& d,
@@ -6392,9 +6391,10 @@ int IlluminationModel::primaryDiskBodyOverlap(const std::array<double, 3>& fc,
     return 1;
 }
 
-// Fills primary_body_class_ (0 clear, 1 straddling, 2 behind; see above) for
-// every face whose disk is not already wholly below its own horizon plane, at
-// the TRUE primary position. Returns the number of faces with class != 0.
+// Fills primary_body_class_ (0 clear, 1 straddling, 2 behind) at the true
+// primary position for every face whose disk is not wholly below its own horizon
+// plane. Other faces keep class 0. Returns the number of faces with class != 0.
+// primary_position is in km, face_centers in mesh-native units.
 size_t IlluminationModel::classifyPrimaryDiskBodyFaces(
     const std::vector<std::array<double, 3>>& face_centers,
     const std::vector<std::array<double, 3>>& face_normals,
@@ -6421,63 +6421,12 @@ size_t IlluminationModel::classifyPrimaryDiskBodyFaces(
     return n;
 }
 
-// ===========================================================================
-// fractional visibility of the PRIMARY's finite disk.
-//
-// Both primary-flux paths used to decide visibility with ONE ray to the disk
-// center and to zero the flux the instant cos(theta) <= 0. The primary is not a
-// point -- Jupiter's angular RADIUS from Europa is 5.98 deg, Earth's from the
-// Moon 0.95 deg -- so a crater rim sweeping across it switched a face between
-// 100 % and 0 % with a hard step, and a face whose normal fell 0.1 deg past the
-// primary's horizon lost all of it. The finite SOLAR disk already gets this
-// treatment (:3727 uses the identical `cos_inc0 <= -sin(disk_ang)` criterion);
-// this brings the primary paths level.
-//
-// The result is <cos theta> over the disk, eq. (8) of
-// docs/primary-reflected-flux-derivation.md, factored as
-//
-//     <cos theta> = A(h, alpha) * V_terrain
-//
-//   A         analytic horizon clip, ptm::disk::diskMeanCosAboveHorizon.
-//             EXACTLY cos(theta_0) when the whole disk is above the horizon, so
-//             the arithmetic for those faces is bit-identical to the old code.
-//   V_terrain cosine-weighted unoccluded fraction of the disk, from rays.
-//
-// Cost control (fast-path criterion, documented in the derivation note 7.3):
-//   * whole disk below the horizon        -> 0, NO rays;
-//   * no BVH at all                       -> analytic A, NO rays;
-//   * 5-ray probe (center + 4 rim points, above-horizon directions only)
-//     unanimous                           -> V_terrain = 1 or 0, no more rays;
-//   * probe split                         -> PRIMARY_DISK_SAMPLES rays; see
-//                                            primary_disk.h for the MEASURED
-//                                            quantization that fixes the count.
-//
-// AUDITED 2026-08-14, because the escalation is the single most expensive thing
-// the illumination phase does: under the default knobs the sampler at the
-// bottom of the loop is reachable ONLY with 0 < probes_clear < probes_up, i.e.
-// a genuinely SPLIT probe. Every other outcome -- disk below the horizon,
-// A <= 0, no BVH, probe underflow, probe unanimously clear, probe unanimously
-// blocked -- takes a `continue` above it. Fully-visible and fully-occluded
-// faces therefore cost 5 rays, never PRIMARY_DISK_SAMPLES. The one override is
-// PTM_PRIMARY_DISK_ALWAYS_SAMPLE=1, which disables the short-circuit on purpose
-// so that arm is a true upper bound on the fast path's error; it is off by
-// default, read once, and reported by the census. This function is also the
-// only place in the ENGINE that reads PRIMARY_DISK_SAMPLES -- the one other
-// reader anywhere is the standalone gate, tools/test_primary_disk.cpp.
-//
-// On a convex body (every icosphere) an above-horizon ray from an offset origin
-// almost always escapes, so global meshes pay 5 rays per face instead of 1 and
-// get the analytic horizon ramp for free. "Almost": measured on a Europa ico6
-// global, 76 of 144 epochs escalate exactly 0 faces and the rest escalate 1 to
-// 6 of 81,920 -- limb-grazing faces whose rim probes clip the body. Not zero,
-// but ~5e-5 of the mesh.
-//
-// Results land in the memo members and are consumed by BOTH batch functions:
-// visibility depends only on (mesh, primary position) -- not on the Sun -- and
-// the two batches are always called back to back with the same arguments
-// (:2223/:2251 and :3530/:3539), so one evaluation serves both. Both call sites
-// are outside every OpenMP region, so the memo needs no lock.
-// ===========================================================================
+// <cos theta> over the primary's finite disk for every face, A(h, alpha) V
+// (docs/primary-reflected-flux-derivation.md, section 7, Eq. 8). A is the
+// analytic horizon clip and V the cosine-weighted unoccluded fraction from rays.
+// Results are memoized in the primary_vis_* members and read by both batch
+// functions. The memo key includes the Sun position, which the ray budget uses.
+// Both callers run outside any OpenMP region, so the memo takes no lock.
 void IlluminationModel::updatePrimaryDiskVisibility(
     const std::vector<std::array<double, 3>>& face_centers,
     const std::vector<std::array<double, 3>>& face_normals,
@@ -6499,10 +6448,10 @@ void IlluminationModel::updatePrimaryDiskVisibility(
         return;                                   // memo hit
     }
 
-    // The memo key is published only AFTER the loop completes: if the loop
-    // throws, the next call must recompute rather than serve a half-filled
-    // array (the two batch callers catch and zero-fill, which would otherwise
-    // hide it).
+    // The memo key compares the face arrays by address, not content. It is
+    // cleared here and set only after the sweep completes, so a sweep that
+    // throws leaves no key and the next call recomputes rather than serving a
+    // half-filled array.
     primary_vis_key_centers_ = nullptr;
     primary_vis_key_normals_ = nullptr;
     primary_vis_key_n_       = static_cast<size_t>(-1);
@@ -6510,11 +6459,11 @@ void IlluminationModel::updatePrimaryDiskVisibility(
     primary_vis_dist_km_.assign(num_faces, 0.0);
     if (num_faces == 0) return;
 
-    // ---- temporal reuse of the terrain factor (primary_disk.h) -------------
-    // Everything in this block is geometry, never step counting: the lattice
-    // cell is computed from the primary's position alone, so two runs that
-    // reach the same epoch by different routes (one shot, chunked, warm
-    // started) take the same branch here.
+    // Temporal reuse of the terrain factor V (primary_disk.h). The primary's
+    // body-fixed position [km] is snapped to a cubic lattice of spacing
+    // f R_primary, and the lattice cell depends on that position alone. A single
+    // run, a chunked run and a warm-started run therefore take the same branch at
+    // the same epoch. The compiled default f = 0 turns reuse off.
     const double reuse_fraction = primaryDiskReuseFraction();
     const bool reuse_enabled = (reuse_fraction > 0.0) && (primary_radius_ > 0.0);
     std::array<double, 3> ray_primary_position = primary_position;
@@ -6529,12 +6478,10 @@ void IlluminationModel::updatePrimaryDiskVisibility(
         // The rays are cast at the lattice point, not at the true position.
         // That is what makes the cached V a function of the cell alone.
         ray_primary_position = { cellid[0] * cell, cellid[1] * cell, cellid[2] * cell };
-        // Diagnostic: snap exactly as usual but never serve the cache. Running
-        // a config with and without this must give BYTE-IDENTICAL output, and
-        // that equality IS the chunk-invariance property -- it says the cached
-        // V equals what any process would compute on entering the same cell,
-        // so where a run's chunk boundaries fall cannot matter. Without it the
-        // property is only an argument about the code.
+        // Diagnostic: snap as usual but never serve the cache. Output with and
+        // without it must be identical. That equality is the test that a cached V
+        // equals what any process computes on entering the same cell, so chunk
+        // boundaries cannot change results.
         static const bool verify_no_cache = [](){
             const char* e = std::getenv("PTM_PRIMARY_DISK_REUSE_VERIFY");
             const bool on = e && std::atoi(e) != 0;
@@ -6555,14 +6502,11 @@ void IlluminationModel::updatePrimaryDiskVisibility(
                      && primary_vis_terrain_normals_ == static_cast<const void*>(face_normals.data());
         if (!reuse_terrain) {
             primary_vis_cell_valid_ = false;   // published after the loop
-            // NEGATIVE sentinel = "not evaluated in this cell yet", which is a
-            // different statement from "evaluated, and nothing blocks it"
-            // (V = 1). Conflating the two was a real bug: a face whose TRUE
-            // horizon clip is <= 0 exits above the ray section, so the sweep
-            // that owns the cell never fills it in, and a later step in the
-            // same cell -- where the true position has drifted just enough to
-            // lift the disk -- would then read a 1 that no ray ever supported.
-            // Caught by PTM_PRIMARY_DISK_REUSE_VERIFY, not by inspection.
+            // A negative V means "not evaluated in this cell yet", which differs
+            // from V = 1 ("evaluated, nothing blocks it"). A face whose clip at
+            // the true position is <= 0 leaves before the rays, so its V stays
+            // unset. A later step in the same cell, with the disk risen, then
+            // evaluates it rather than reading a 1 no ray supports.
             primary_vis_terrain_.assign(num_faces, -1.0);
             primary_vis_cell_ = cellid;
         }
@@ -6571,26 +6515,30 @@ void IlluminationModel::updatePrimaryDiskVisibility(
         primary_vis_terrain_.clear();
     }
 
-    // Same |face_center| > 10000 unit discriminator the rest of this file uses
-    // (the mesh length-unit guard makes it visible and refuses the ambiguous cases at startup).
+    // Face centers more than 10,000 units from the body center are in meters,
+    // otherwise km, the rule of kmToNativeScale. The engine's mesh-unit check
+    // stops the run on an ambiguous mesh at startup. primary_position is in km.
     const bool centers_in_meters = (vectorLength(face_centers[0]) > 10000.0);
     const double km_to_native = centers_in_meters ? 1000.0 : 1.0;
 
+    // PTM_PRIMARY_DISK_ALWAYS_SAMPLE=1 turns off the ray budget and the probe
+    // short cuts, so every face with part of the disk above its horizon is
+    // sampled with PRIMARY_DISK_SAMPLES rays. A V cached by terrain reuse is
+    // still used. That run is the reference for the error of the short cuts.
     static const bool always_sample = [](){
         const char* e = std::getenv("PTM_PRIMARY_DISK_ALWAYS_SAMPLE");
         return e && std::atoi(e) != 0;
     }();
-    // Opt-in branch census. Without it there is no way to tell from a run's
-    // outputs whether the escalation path ever fired, and "it must have" is not
-    // evidence.
+    // Opt-in census of the branches taken and rays cast per epoch, the only
+    // record of whether the escalation path ran.
     static const bool report_stats = [](){
         const char* e = std::getenv("PTM_PRIMARY_DISK_STATS");
         return e && std::atoi(e) != 0;
     }();
-    // ---- per-face ray budget (primary_disk.h) ------------------------------
-    // OFF only by explicit opt-out or by the ALWAYS_SAMPLE upper-bound arm,
-    // which has to keep meaning "always sample" or it stops being an upper
-    // bound on the fast path's error.
+    // Per-face ray budget (primary_disk.h). Off with PTM_PRIMARY_DISK_BUDGET=0,
+    // with PTM_PRIMARY_DISK_ALWAYS_SAMPLE (the reference run, which samples
+    // every face), or when setPrimaryDiskBudget was never given a valid
+    // emissivity.
     static const bool budget_opt_out = [](){
         const char* e = std::getenv("PTM_PRIMARY_DISK_BUDGET");
         const bool off = e && std::atoi(e) == 0;
@@ -6611,10 +6559,10 @@ void IlluminationModel::updatePrimaryDiskVisibility(
     const double budget_eps_sigma  = primary_budget_eps_sigma_;
     const double budget_floor_flux = primary_budget_floor_flux_;
 
-    // PTM-819: the open-mesh body sphere culls primary-disk rays exactly as it
-    // culls the direct Sun. Without it an open patch has nothing below its own
-    // terrain, so a face tilted toward a primary that has set below the limb
-    // sees it through the body. Closed meshes: off (Embree self-occludes).
+    // On an open mesh the R_occ body sphere blocks primary-disk rays as it blocks
+    // the direct Sun. An open patch has no geometry below its own terrain, so
+    // without it a face tilted toward a primary below the limb would see the
+    // primary through the body. A closed mesh occludes itself in Embree.
     const bool body_cull = primary_disk_body_cull_ && mesh_is_open_
                         && body_radius_occ_native_ > 0.0;
     if (!primary_disk_body_cull_announced_) {
@@ -6635,37 +6583,26 @@ void IlluminationModel::updatePrimaryDiskVisibility(
     }
 
     size_t n_below = 0, n_full = 0, n_dark = 0, n_sampled = 0;
-    // Census of the ladder: one bucket per rung plus the "budget unreachable,
-    // kept PRIMARY_DISK_SAMPLES" bucket, and the actual ray count. Without the
-    // ray count the census cannot be checked against a stopwatch.
+    // Census of the ladder: one count per rung, the faces whose budget was
+    // unreachable at PRIMARY_DISK_SAMPLES, and the rays cast.
     std::array<size_t, ptm::disk::PRIMARY_DISK_NUM_TIERS> n_tier{};
     size_t n_capped = 0, n_rays = 0;
-    primary_disk_body_epoch_rays_ = 0;   // PTM-819: rays the body sphere blocked this epoch
-    // Horizon-clip accounting: faces whose analytic clip A is POSITIVE but which end
-    // at zero anyway, and why. On a closed convex mesh the limb legitimately
-    // blocks grazing rays, so this is not expected to be zero -- but it must be
-    // attributable to rays, never to a probe that simply missed the crescent.
+    primary_disk_body_epoch_rays_ = 0;   // rays the body sphere blocked this epoch
+    // Faces with A > 0 that end at zero, by cause. On a closed convex mesh the
+    // limb blocks grazing rays, so n_zero_by_rays need not be zero. A probe that
+    // misses the crescent entirely is counted separately as a probe underflow.
     size_t n_zero_by_rays = 0, n_probe_underflow = 0;
     size_t n_reused = 0;
 
     const uint32_t N_SAMP = ptm::disk::PRIMARY_DISK_SAMPLES;
 
-    // The face sweep is instantiated TWICE, on a compile-time REUSE flag, and
-    // dispatched once per call. That is not style: with reuse compiled out the
-    // loop body is character for character the pre-reuse code, so the compiler
-    // emits the same contractions and the same rounding. Carrying the flag as
-    // a runtime bool instead -- three loop-invariant branches and one extra
-    // captured variable, no arithmetic change whatsoever -- was enough to move
-    // illumination/primary_ir by ~1e-17 W/m^2 on 43 of 260 lunar output files
-    // under -ffast-math. Measured, twice, before this was written.
-    // PTM-819: CULL is a second compile-time flag, and it is never mixed into the
-    // main sweep. The main sweep (CULL = false) is the pre-fix loop exactly; a
-    // second, CULL = true pass then re-evaluates ONLY the faces whose disk reaches
-    // the body (primary_body_class_ != 0), with every probe and sample ray tested
-    // against R_occ. Measured: a runtime flag in the loop moved closed-mesh
-    // outputs by ~1 ulp, and a single CULL instantiation over every face moved
-    // untouched open-mesh faces by 1 ulp. Two passes keep every face the cull
-    // cannot touch bit-identical to the pre-fix engine by construction.
+    // The face sweep is a template on two compile-time flags, REUSE and CULL.
+    // Under -ffast-math a runtime flag in the loop changes the compiler's
+    // contractions and moves outputs by about one ulp, so each combination is
+    // its own instantiation. The main sweep runs with CULL off. A second sweep
+    // with CULL on re-evaluates only faces whose disk reaches the body
+    // (primary_body_class_ != 0), testing every probe and sample ray against
+    // R_occ, so faces the body cannot block keep the main sweep's values.
     auto sweep = [&](auto reuse_tag, auto cull_tag) {
     constexpr bool REUSE = decltype(reuse_tag)::value;
     constexpr bool CULL = decltype(cull_tag)::value;
@@ -6681,9 +6618,9 @@ void IlluminationModel::updatePrimaryDiskVisibility(
                     n_capped_l, n_rays_l, nt0, nt1, nt2, nt3, nt4, nt5)
     for (size_t i = 0; i < num_faces; ++i) {
         const auto& fn = face_normals[i];
-        if constexpr (CULL) {                                   // PTM-819 pass: flagged faces only;
-            if (primary_body_class_[i] == 0) continue;          // every dark exit below is a bare
-            primary_vis_mean_cos_[i] = 0.0;                     // continue, so clear pass 1's value
+        if constexpr (CULL) {                                   // Cull sweep: flagged faces only.
+            if (primary_body_class_[i] == 0) continue;          // Dark exits below write nothing,
+            primary_vis_mean_cos_[i] = 0.0;                     // so clear the main sweep's value
         }
 
         std::array<double, 3> fc_km = centers_in_meters
@@ -6708,9 +6645,8 @@ void IlluminationModel::updatePrimaryDiskVisibility(
         // Whole disk below the face's own horizon plane -> no flux, no rays.
         if (c0 <= -sin_alpha) { ++n_below_l; continue; }
 
-        // The horizon clip is closed-form and is ALWAYS evaluated at the true
-        // position -- reuse never freezes the primary's rise and set, only the
-        // terrain factor that multiplies it.
+        // The horizon clip is evaluated at the true position on every path.
+        // Reuse freezes only the terrain factor V, never the primary's rise and set.
         const double A = ptm::disk::diskMeanCosAboveHorizon(c0, alpha);
         if (A <= 0.0) { ++n_below_l; continue; }
 
@@ -6720,14 +6656,12 @@ void IlluminationModel::updatePrimaryDiskVisibility(
             continue;
         }
 
-        // ---- per-face ray budget (primary_disk.h) --------------------------
-        // F_full is what a FULLY VISIBLE disk delivers to this face: the same
-        // two photometric models the two batch functions apply downstream,
-        // evaluated at mean_cos = A, so the budget prices the exact quantity a
-        // visibility error moves. Calling them rather than restating them is
-        // deliberate -- a second copy of the Lambert sphere is how the primary/eclipse fallbacks
-        // happened. The reflected half is counted only when the run actually
-        // delivers it.
+        // Per-face ray budget. F_full [W m^-2] is the flux of the unoccluded
+        // disk at mean_cos = A, from the same two functions the batch paths use,
+        // so the budget prices the quantity a visibility error moves. The
+        // reflected term is included only when the run computes it. The rung is
+        // the cheapest whose worst visibility error keeps the face's temperature
+        // error within PRIMARY_DISK_TEMPERATURE_BUDGET_K above the deep-heat floor.
         uint32_t n_samp_face = N_SAMP;
         bool budget_unreachable = false;
         if (budget_on) {
@@ -6742,25 +6676,16 @@ void IlluminationModel::updatePrimaryDiskVisibility(
             budget_unreachable = (dv_allowed <
                 ptm::disk::PRIMARY_DISK_TIERS[ptm::disk::PRIMARY_DISK_NUM_TIERS-1]
                     .worst_visibility_error);
-            if constexpr (CULL) {                                   // PTM-819: the disk reaches
-                if (n_samp_face == 0)                               // the body, so the no-ray
-                    n_samp_face = ptm::disk::PRIMARY_DISK_PROBES;   // rung cannot apply: probe
+            if constexpr (CULL) {                                   // The disk reaches the body,
+                if (n_samp_face == 0)                               // so the no-ray rung cannot
+                    n_samp_face = ptm::disk::PRIMARY_DISK_PROBES;   // apply: probe at least
             }
             if (n_samp_face == 0) {
-                // This face could absorb dV = 1 -- the whole range -- inside the
-                // kelvin budget. There is nothing a ray could tell it that is
-                // worth the ray, so it takes the analytic clip and casts none,
-                // not even the probe. Bounded by construction: F_full here is
-                // small enough that all of it is worth < the budget.
-                //
-                // It does NOT write the reuse cache. V = 1 here is an
-                // affordability statement about THIS step's A, not a terrain
-                // measurement, and A is recomputed from the true primary
-                // position every step: a later step in the same lattice cell,
-                // with A grown enough to need rays, would otherwise read a 1
-                // that no ray supports. That is the exact bug the negative
-                // "not evaluated" sentinel exists to prevent
-                // (PTM_PRIMARY_DISK_REUSE_VERIFY caught it once already).
+                // The whole of F_full is within the budget, so no ray could
+                // change the result enough to matter. Take A and cast no ray,
+                // not even the probe.
+                // V = 1 here is not a terrain result, so it is not cached. A later
+                // step in the same cell with a larger A may need rays.
                 primary_vis_mean_cos_[i] = A;
                 ++n_full_l;
                 ++nt0;
@@ -6776,19 +6701,14 @@ void IlluminationModel::updatePrimaryDiskVisibility(
                     ++n_reused_l;
                     continue;
                 }
-                // Not evaluated in this cell yet -- fall through and evaluate
-                // it now, at the SAME snapped position the cell's first sweep
-                // would have used, and cache it. The value is therefore the
-                // same whenever it is first asked for, which is what makes the
-                // whole scheme independent of where a run's chunk boundaries
-                // fall.
+                // Not evaluated in this cell yet. Evaluate it now at the cell's
+                // snapped position and cache it, so V is the same whenever it is
+                // first needed and chunk boundaries cannot change it.
             }
         }
 
-        // The rays below are cast at ray_primary_position. With reuse compiled
-        // out that IS the true position and these four names alias the values
-        // already computed above, so no second evaluation of the same formula
-        // ever happens on the default path.
+        // Rays are cast toward ray_primary_position. Without reuse that is the
+        // true position, and these four values are the ones computed above.
         double ray_dist = dist;
         std::array<double, 3> ray_dir = dir;
         double ray_c0 = c0;
@@ -6818,17 +6738,16 @@ void IlluminationModel::updatePrimaryDiskVisibility(
             face_centers[i][1] + fn[1]*safe_offset - (scene_has_offset_ ? scene_origin_offset_[1] : 0.0),
             face_centers[i][2] + fn[2]*safe_offset - (scene_has_offset_ ? scene_origin_offset_[2] : 0.0)
         };
-        // Stop the ray at the primary's near surface, exactly as the single
-        // center ray did. Mesh-native units.
+        // The origin is lifted off the face along the normal by
+        // calculateSafeRayOffset and shifted into the scene's local frame.
+        // tfar is the distance to the primary's near surface along the center
+        // direction, in mesh-native units.
         const float tfar_dist = static_cast<float>((ray_dist - primary_radius_) * km_to_native);
 
-        // the probe basis is oriented to the HORIZON, not arbitrarily.
-        // u points along the horizon gradient, so probe (+1, 0) is the disk's
-        // HIGHEST point. With an arbitrary basis (createCoordinateSystem) all
-        // five probes can miss a thin above-horizon crescent, probes_up comes
-        // back 0, and the face is zeroed even though the analytic clip A says
-        // it is lit -- measured at 10851 of 1082503 A>0 face-steps on the
-        // Europa arm before this fix.
+        // Probe basis oriented to the horizon. u is the component of the normal
+        // perpendicular to the disk direction, so probe (+1, 0) is the disk's
+        // highest point. With an arbitrary basis all five probes can miss a thin
+        // crescent above the horizon and zero a face with A > 0.
         std::array<double, 3> u, v;
         {
             std::array<double, 3> up = { fn[0] - ray_c0*ray_dir[0],
@@ -6839,16 +6758,15 @@ void IlluminationModel::updatePrimaryDiskVisibility(
                 u = { up[0]/ul, up[1]/ul, up[2]/ul };
                 v = crossProduct(ray_dir, u);      // orthonormal: |dir x u| = 1
             } else {
-                // fn parallel to dir: no horizon gradient exists, and the disk
-                // is entirely above the horizon anyway (|c0| = 1), so any basis
-                // will do.
+                // fn parallel to dir (c0 = 1): the disk is wholly above the
+                // horizon and any basis serves.
                 createCoordinateSystem(ray_dir, u, v);
             }
         }
 
-        // Direction toward the disk point offset by (dx, dy) in units of the
-        // disk's angular radius. Same construction (and same sin(alpha) scale)
-        // as the solar-disk sampler at :3868.
+        // Unit direction toward the disk point at offset (dx, dy), in units of
+        // the disk's angular radius: dir + sin(alpha) (dx u + dy v), normalized.
+        // The solar-disk samplers use the same construction.
         auto disk_dir = [&](double dx, double dy) {
             std::array<double, 3> sd = {
                 ray_dir[0] + ray_sin_alpha*(dx*u[0] + dy*v[0]),
@@ -6860,23 +6778,13 @@ void IlluminationModel::updatePrimaryDiskVisibility(
             return sd;
         };
 
-        // Visibility only: the caller reads a boolean and never touches u/v/Ng/
-        // geomID, so this is an ANY-hit query, not a closest-hit one. It used
-        // rtcIntersect1, which computes and writes the full hit record and
-        // cannot stop at the first blocker; rtcOccluded1 is the query the rest
-        // of this file already uses for exactly this question (:1186-1190). The ray
-        // itself is unchanged field for field -- same origin, direction, tnear,
-        // tfar, mask -- and rtcInitOccludedArguments defaults flags to
-        // RTC_RAY_QUERY_FLAG_INCOHERENT, the same value :1188 sets explicitly,
-        // so this is a query-kernel swap and nothing else. Both kernels answer
-        // "is there a hit in [tnear, tfar]" from the same triangle intersector,
-        // and the scene is built RTC_SCENE_FLAG_ROBUST (:413), which is the
-        // mode in which Embree guarantees they agree. VERIFIED, not assumed:
-        // every output file byte-identical across the swap on the lunar
-        // polar patch, the Europa Pwyll patch and the Europa ico6 global (see
-        // the commit message for the digests).
+        // Any-hit visibility query: true if a triangle lies in [tnear, tfar]
+        // along sd. rtcOccluded1 marks a hit by setting tfar to -inf. tnear is a
+        // fixed 1e-4 in mesh-native units. rtcInitOccludedArguments leaves the
+        // query flags at RTC_RAY_QUERY_FLAG_INCOHERENT, as traceOccluded sets
+        // them. The cull sweep first tests the body sphere.
         auto occluded = [&](const std::array<double, 3>& sd) {
-            if constexpr (CULL) {                                   // PTM-819
+            if constexpr (CULL) {
                 if (primaryRayHitsBodySphere(face_centers[i], sd)) {
                     #pragma omp atomic
                     ++primary_disk_body_epoch_rays_;
@@ -6901,11 +6809,9 @@ void IlluminationModel::updatePrimaryDiskVisibility(
             return ray.tfar < 0.0f;                    // Embree's "occluded" flag
         };
 
-        // ---- cheap probe: center + 4 rim points, above-horizon only ---------
-        // The two cosine accumulators are the probe's own estimate of V, on the
-        // same weighting the escalation uses. They are pure additions: no
-        // control flow moved, and both short-circuits below still assign the
-        // literals 1.0 and 0.0, so a unanimous probe is unaffected.
+        // Probe: disk center and four rim points, above-horizon directions only.
+        // The two cosine sums give the probe's own estimate of V, with the
+        // weighting the sampler uses. A unanimous probe still sets V to 1 or 0.
         uint32_t probes_up = 0, probes_clear = 0;
         double probe_w_total = 0.0, probe_w_clear = 0.0;
         for (uint32_t k = 0; k < ptm::disk::PRIMARY_DISK_PROBES; ++k) {
@@ -6913,38 +6819,34 @@ void IlluminationModel::updatePrimaryDiskVisibility(
             ptm::disk::probeOffset(k, dx, dy);
             const std::array<double, 3> sd = disk_dir(dx, dy);
             const double pw = dotProduct(fn, sd);
-            if (pw <= 0.0) continue;                   // carries no flux anyway
+            if (pw <= 0.0) continue;                   // below the horizon: no flux
             ++probes_up;
             probe_w_total += pw;
             if (!occluded(sd)) { ++probes_clear; probe_w_clear += pw; }
         }
         n_rays_l += probes_up;
 
-        // Everything below is a SHORT-CIRCUIT of the sampler, so all of it is
-        // gated on !always_sample: PTM_PRIMARY_DISK_ALWAYS_SAMPLE has to mean
-        // "always sample", or the ALWAYS_SAMPLE arm is not an upper bound on
-        // the fast path's error.
-        if constexpr (CULL) {                                       // PTM-819: no probe up and
-            if (!always_sample && probes_up == 0                    // the disk wholly behind the
+        // Each branch below short-cuts the sampler and is skipped when
+        // PTM_PRIMARY_DISK_ALWAYS_SAMPLE is set.
+        if constexpr (CULL) {                                       // No probe above the horizon
+            if (!always_sample && probes_up == 0                    // and the disk wholly behind
                 && primary_body_class_[i] == 2) {
-                ++n_dark_l;                                         // body -> 0, not A
+                ++n_dark_l;                                         // the body: 0, not A
                 ++n_zero_by_rays_l;
-                // No reuse-cache write: this pass runs with REUSE off. A flagged face
-                // is re-evaluated by this pass every epoch it stays flagged, so the
-                // uncut cache value the main sweep left for it is never served.
+                // No cache write (this sweep runs with REUSE off). The cull sweep
+                // re-evaluates a flagged face at every epoch, so the main sweep's
+                // cached value is never served for it.
                 continue;
             }
         }
         if (!always_sample && probes_up == 0) {
-            // With the horizon-oriented basis this is confined to a sliver of
-            // width ~sin^3(alpha)/2 in cos(theta_0) at the very bottom of the
-            // band (5.6e-4 of 0.208 at Jupiter/Europa), where the probe rim
-            // sits at atan(sin alpha) rather than alpha and so falls just
-            // short of the true rim. A is essentially zero there. Keep the
-            // analytic value rather than discarding it -- "no probe above the
-            // horizon" is absence of terrain evidence, not evidence of
-            // blockage -- and say so once. It is NOT counted as n_below, so
-            // the census stays comparable with the geometric count.
+            // Probe underflow. With the horizon-oriented basis it occurs only in
+            // a sliver about sin^3(alpha)/2 wide in cos(theta_0) at the bottom of
+            // the partial band (5.6e-4 of 0.208 for Jupiter seen from Europa).
+            // There the probe rim lies at atan(sin alpha) from the center, short
+            // of the true rim at alpha, and A is nearly zero. No probe above the
+            // horizon is no evidence of blockage, so A is kept and a warning is
+            // printed once. Counted apart from n_below.
             warnPrimaryProbeUnderflowOnce();
             primary_vis_mean_cos_[i] = A;
             if constexpr (REUSE) primary_vis_terrain_[i] = 1.0;
@@ -6968,24 +6870,22 @@ void IlluminationModel::updatePrimaryDiskVisibility(
         }
         ++n_sampled_l;
 
-        // The probe is already paid for. A face whose budget covers the probe's
-        // own worst error stops here and spends nothing further -- this is the
-        // rung that most of a polar-site mesh lands on, and it is why the census's
-        // "sampled" count and its RAY count no longer move together.
+        // A face whose budget covers the probe's own worst error takes the
+        // probe's cosine-weighted fraction and casts no further rays. So the
+        // census's "sampled" face count and its ray count differ.
         if (n_samp_face == ptm::disk::PRIMARY_DISK_PROBES) {
             const double v_probe = (probe_w_total > 0.0)
                 ? (probe_w_clear / probe_w_total) : 0.0;
             if (v_probe <= 0.0) ++n_zero_by_rays_l;
-            // Not cached, for the same reason the no-ray rung is not: a probe
-            // fraction is only good enough for the rung that asked for it, and
-            // the cache is read by whatever rung comes next in the cell.
+            // Not cached. A probe fraction is accurate enough only for this
+            // rung, and a later step in the cell may need a finer one.
             primary_vis_mean_cos_[i] = A * v_probe;
             ++nt1;
             continue;
         }
-        // Census bucket is looked up in the ladder rather than hard-coded on
-        // the sample count, so editing the ladder cannot silently mislabel a
-        // rung. Rungs 0 and 1 are the two no-extra-ray sentinels handled above.
+        // The census rung is looked up in the ladder, not keyed on a literal
+        // sample count, so an edit to the ladder cannot mislabel a rung. Rungs 0
+        // and 1 are the no-ray and probe-only rungs handled above.
         {
             int rung = ptm::disk::PRIMARY_DISK_NUM_TIERS - 1;
             for (int t = 2; t < ptm::disk::PRIMARY_DISK_NUM_TIERS; ++t) {
@@ -7000,9 +6900,10 @@ void IlluminationModel::updatePrimaryDiskVisibility(
         }
         n_rays_l += n_samp_face;
 
-        // ---- escalate: cosine-weighted unoccluded fraction of the disk ------
-        // V is a RATIO over the same sample set, so the O(alpha^2) bias of
-        // sampling a projected disk cancels and V == 1 reproduces A exactly.
+        // Sampled V: cosine-weighted unoccluded fraction over Hammersley points
+        // mapped to the disk. V is a ratio over one sample set, so the O(alpha^2)
+        // bias of sampling a projected disk cancels and an unoccluded disk gives
+        // V = 1 and mean_cos = A.
         double w_total = 0.0, w_clear = 0.0;
         for (uint32_t k = 0; k < n_samp_face; ++k) {
             double su, sv;
@@ -7035,10 +6936,10 @@ void IlluminationModel::updatePrimaryDiskVisibility(
     if (reuse_enabled) sweep(std::true_type{}, std::false_type{});
     else               sweep(std::false_type{}, std::false_type{});
 
-    // PTM-819 pass: re-evaluate only the faces whose disk reaches the body cap,
-    // with the cull. Never cached (REUSE off): the class is a function of the
-    // true primary position. The census above stays the main sweep's; this
-    // pass reports on its own line.
+    // Cull sweep: re-evaluate, with the body sphere, only the faces whose disk
+    // reaches the body. It runs with REUSE off because the class depends on the
+    // true primary position. The census keeps the main sweep's counts, and this
+    // sweep reports on its own line.
     size_t n_body_faces = 0, n_body_pass_rays = 0;
     if (body_cull) {
         n_body_faces = classifyPrimaryDiskBodyFaces(face_centers, face_normals, primary_position,
@@ -7056,10 +6957,10 @@ void IlluminationModel::updatePrimaryDiskVisibility(
     }
     const size_t n_body_rays = primary_disk_body_epoch_rays_;
 
-    // PTM_LOG_PRIMARY_VIS_HASH=1 (test only): FNV-1a of the per-face primary-disk
-    // visibility arrays, one line per evaluated epoch -- the identity gate for
-    // any change to how these rays are traced (they feed primary IR and
-    // reflected light directly).
+    // PTM_LOG_PRIMARY_VIS_HASH=1 (test only): FNV-1a hash of the per-face
+    // primary-disk visibility arrays, one line per evaluated epoch. Equal hashes
+    // show that a change to the ray tracing left primary IR and reflected light
+    // unchanged.
     static const bool vis_hash = [](){
         const char* e = std::getenv("PTM_LOG_PRIMARY_VIS_HASH");
         return e && *e && std::strcmp(e, "0") != 0;
@@ -7098,9 +6999,8 @@ void IlluminationModel::updatePrimaryDiskVisibility(
                   << "; terrain factor " << (reuse_terrain ? "REUSED" : "recomputed")
                   << " for " << n_reused << " faces"
                   << std::endl;
-        // The ladder census. "budget" is the per-face rung; "rays" is what the
-        // epoch actually cast, probes included, which is the number a stopwatch
-        // can be checked against.
+        // The ladder census: faces per rung, and the rays cast this epoch,
+        // probes included.
         std::cerr << "[illumination] primary disk budget: ";
         if (!budget_on) {
             std::cerr << "OFF (" << (budget_opt_out ? "opt-out" : "no floor flux supplied")
@@ -7125,8 +7025,8 @@ void IlluminationModel::updatePrimaryDiskVisibility(
     primary_disk_body_culled_rays_ += n_body_rays;
 }
 
-// Rule 7: a caller that never armed the budget gets the pre-2026-08-16 cost,
-// which is a silent 34.5x ray bill if nothing says so.
+// Warns once that the ray budget was never armed, so every escalating face
+// casts PRIMARY_DISK_SAMPLES rays.
 void IlluminationModel::warnPrimaryBudgetUnconfiguredOnce() const {
     static std::once_flag once;
     std::call_once(once, [](){
@@ -7157,10 +7057,11 @@ void IlluminationModel::setPrimaryDiskBudget(double emissivity, double floor_flu
     }
 }
 
-// Reuse cell size as a fraction of the primary's angular radius. Compile-time
-// default from primary_disk.h; PTM_PRIMARY_DISK_REUSE_FRACTION overrides it for
-// the budget sweep. The override announces itself on first use -- a knob that
-// moves temperatures must never be silent (crew rule: every override warns).
+// Reuse cell size f as a fraction of the primary's radius. A lattice step of
+// f R_primary moves the primary's apparent direction by about f alpha, a fraction
+// f of its angular radius. The compiled default (primary_disk.h) is 0, reuse off.
+// PTM_PRIMARY_DISK_REUSE_FRACTION overrides it, with a warning on first use
+// because it changes results. Read once per process.
 double IlluminationModel::primaryDiskReuseFraction() {
     static const double f = [](){
         double value = ptm::disk::PRIMARY_DISK_REUSE_CELL_FRACTION;
@@ -7200,12 +7101,12 @@ void IlluminationModel::calculatePrimaryIRBatch(
     size_t num_faces = face_centers.size();
     ir_values.assign(num_faces, 0.0);
 
-    // Skip if primary is the sun
     if (primary_is_sun_) {
         return;
     }
 
-    // Get primary IR flux based on body
+    // The flux value is not used here. The chain only screens for an unknown
+    // primary, which gets 0 here and in calculatePrimaryHeating, with a warning.
     double primary_ir_flux = 0.0;
     if (primary_body_name_ == "EARTH") {
         primary_ir_flux = constants::EARTH_IR_FLUX;
@@ -7216,19 +7117,14 @@ void IlluminationModel::calculatePrimaryIRBatch(
     } else if (primary_body_name_ == "MARS") {
         primary_ir_flux = constants::MARS_IR_FLUX;
     } else {
-        // unknown primary body -> no IR flux. Behavior unchanged;
-        // the single-face path now agrees, and both say so.
         warnUnknownPrimaryOnce(primary_body_name_, "primary IR heating (batch)",
                                "contributing 0 W/m^2 for every face");
         return;
     }
     
-    // one evaluation of the finite disk's visibility, shared with
-    // calculatePrimaryReflectedBatch. Replaces the per-face center ray AND the
-    // hard cos_angle <= 0 cut that used to live in this loop.
+    // Finite-disk visibility, memoized and shared with calculatePrimaryReflectedBatch.
     updatePrimaryDiskVisibility(face_centers, face_normals, primary_position, sun_position);
 
-    // Process each face in parallel
     #pragma omp parallel for schedule(dynamic)
     for (size_t i = 0; i < num_faces; ++i) {
         const double mean_cos = primary_vis_mean_cos_[i];
@@ -7239,7 +7135,7 @@ void IlluminationModel::calculatePrimaryIRBatch(
     }
 }
 
-// Complete implementation of calculatePrimaryReflectedBatch with unit conversion fix
+// Argument order differs from calculatePrimaryIRBatch: Sun before primary.
 void IlluminationModel::calculatePrimaryReflectedBatch(
     const std::vector<std::array<double, 3>>& face_centers,
     const std::vector<std::array<double, 3>>& face_normals,
@@ -7250,14 +7146,13 @@ void IlluminationModel::calculatePrimaryReflectedBatch(
     size_t num_faces = face_centers.size();
     reflected_values.assign(num_faces, 0.0);
     
-    // Skip if primary is the sun
     if (primary_is_sun_) {
         return;
     }
-    
-    // The photometry is applied per face by calculatePrimaryReflectedLight.
-    // Same class as the primary/eclipse fallbacks: an unknown primary gets a
-    // substituted Bond albedo (UNCHANGED at 0.3), announced rather than silent.
+
+    // The photometry is applied per face by calculatePrimaryReflectedLight. Under
+    // the Lambert law an unknown primary gets a substituted Bond albedo of 0.3,
+    // with a warning.
     {
         double unused_albedo = 0.0;
         if (!knownPrimaryBondAlbedo(primary_body_name_, &unused_albedo) &&
@@ -7267,16 +7162,15 @@ void IlluminationModel::calculatePrimaryReflectedBatch(
         }
     }
 
-    // shared finite-disk visibility (memoized -- the IR batch that runs
-    // beside this one gets the same evaluation, not a second set of rays).
+    // Finite-disk visibility, memoized and shared with calculatePrimaryIRBatch,
+    // so the second of the two calls casts no rays.
     updatePrimaryDiskVisibility(face_centers, face_normals, primary_position, sun_position);
 
-    // Detect if face centers are in meters or kilometers (needed only to put
-    // the face center in km for the phase-angle geometry).
+    // Meters or km by the |face_center| > 10,000 rule. Needed only to put the
+    // face center in km for the direction to the primary.
     const bool centers_in_meters =
         (!face_centers.empty() && vectorLength(face_centers[0]) > 10000.0);
 
-    // Process each face in parallel
     #pragma omp parallel for schedule(dynamic)
     for (size_t i = 0; i < num_faces; ++i) {
         const double mean_cos = primary_vis_mean_cos_[i];
@@ -7307,62 +7201,48 @@ void IlluminationModel::calculatePrimaryReflectedBatch(
 }
 
 bool IlluminationModel::traceRaySingle(const Ray& ray) {
-    // Create vectors with a single ray
+    // Closest-hit query through traceRays, which returns the hit face index or -1.
     std::vector<std::array<double, 3>> origins = {ray.origin};
     std::vector<std::array<double, 3>> directions = {ray.direction};
-    
-    // Use existing ray tracing infrastructure to perform the intersection test
+
     std::vector<int> result = traceRays(origins, directions);
-    
-    // If the result indicates a hit (not -1), there was an intersection
+
     return !result.empty() && result[0] >= 0;
 }
 
-// `mean_cos` is <cos theta> over the primary's disk: the horizon clip
-// and the terrain-visible fraction are already folded in by
-// updatePrimaryDiskVisibility, and it equals the old dot(normal, primary_dir)
-// exactly whenever the whole disk is above the horizon and unoccluded.
+// mean_cos is <cos theta> over the primary's disk from updatePrimaryDiskVisibility,
+// with the horizon clip and the terrain-visible fraction folded in. For a disk
+// wholly above the horizon and unoccluded it equals cos(theta) at the disk center.
+// primary_distance is face to primary center [km]. Returns [W m^-2].
 double IlluminationModel::calculatePrimaryHeating(
     double mean_cos,
     double primary_distance) {
 
-    // If Primary is below the horizon or fully hidden, no heating
     if (mean_cos <= 0.0) {
         return 0.0;
     }
 
-    // Calculate the angular size of Primary as seen from Body
-    // Use the class member variable for primary radius instead of constant
+    // Angular radius alpha [rad] and solid angle Omega [sr] of the primary seen
+    // from the face.
     double primary_angular_radius = std::asin(primary_radius_ / primary_distance);
     double solid_angle = 2 * M_PI * (1.0 - std::cos(primary_angular_radius));
 
-    // view factor from a differential area to a sphere.
-    //
-    // The correct factor is F_dA->sphere = sin^2(alpha) * cos(theta), which for
-    // a sphere of uniform radiosity J gives E = J * F (by reciprocity,
-    // A_dA * F_dA->S = A_S * F_S->dA). Since Omega = 2*pi*(1 - cos alpha), that
-    // is Omega/pi to better than 0.3 % for alpha <= 6 deg (Jupiter from Europa,
-    // the largest primary disk PTM3D models).
-    //
-    // The old divisor was 4*pi, i.e. Omega/(4*pi) = the fraction of the FULL
-    // SPHERE of directions the primary covers. That is not an irradiance view
-    // factor, and it made every primary-IR flux 4x too low: Jupiter at the
-    // sub-Jovian Europa face read 0.037 W/m^2 instead of 0.150, and Earth at the
-    // sub-Earth lunar face 0.017 instead of 0.066.
-    //
-    // The IR flux constants this multiplies are EMITTER-SURFACE fluxes, which is
-    // what J has to be: JUPITER_IR_FLUX 13.8 = sigma*(124.5 K)^4 and
-    // EARTH_IR_FLUX 240 = sigma*(255 K)^4, both matching the body's effective
-    // temperature, not any at-target irradiance. (SATURN_IR_FLUX and
-    // MARS_IR_FLUX do NOT match their own stated temperatures -- see the primary-body constant-pair check;
-    // Titan/Enceladus/Phobos-class runs are affected by that, not by this fix.)
+    // E = J (Omega/pi) <cos theta> (docs/primary-reflected-flux-derivation.md,
+    // Eq. 8), with J the emitted flux at the primary's surface. The exact view
+    // factor from a differential area to a sphere is sin^2(alpha) cos(theta).
+    // Omega/pi = 2 (1 - cos alpha) exceeds sin^2(alpha) by a factor
+    // 2/(1 + cos alpha), less than 0.3% for alpha below 6.2 deg. Jupiter seen
+    // from Europa reaches about 6.05 deg. For Saturn seen from Enceladus (about
+    // 14 deg) the excess is 1.5%.
+    // Each *_IR_FLUX constant is such an emitter-surface flux, sigma T_eff^4,
+    // and checkPrimaryBodyConstants checks each (temperature, flux) pair at load.
     double view_factor = solid_angle / M_PI * mean_cos;
-    
-    // Use appropriate IR flux based on the primary body
+
     double primary_ir_flux = 0.0;
-    
+
     if (primary_is_sun_) {
-        // For Sun as primary, use solar constant scaled by distance
+        // Solar irradiance at the face's distance from the Sun, not an
+        // emitter-surface flux. No batch path reaches this branch.
         double dist_au = primary_distance / constants::KM_PER_AU;
         primary_ir_flux = constants::SOLAR_CONSTANT / (dist_au * dist_au);
     } 
@@ -7379,65 +7259,27 @@ double IlluminationModel::calculatePrimaryHeating(
         primary_ir_flux = constants::MARS_IR_FLUX;
     }
     else {
-        // unknown primary body.
-        //
-        // This used to fall through to primary_temp = 250 K and emit
-        // sigma*250^4 = 221 W/m^2 with no warning, while the batch path
-        // (calculatePrimaryIRBatch) returned 0.0 for the SAME body. Two paths,
-        // two answers, both silent. The four per-body branches that preceded
-        // the 250 K line -- JUPITER / EARTH / SATURN / MARS -- were dead: the
-        // if-chain above already claims all four, so nothing could reach them.
-        // That dead code is the only reason the 250 K default never produced a
-        // wrong number.
-        //
-        // Unified on the batch path's behavior (0.0), and now it warns.
+        // Unknown primary: 0, as in calculatePrimaryIRBatch, with a warning.
         warnUnknownPrimaryOnce(primary_body_name_, "primary IR heating",
                                "contributing 0 W/m^2, matching the batch path "
                                "(it used to silently assume 250 K here)");
         return 0.0;
     }
     
-    // Apply the appropriate IR flux, scaled by view factor
     return primary_ir_flux * view_factor;
 }
 
-// disk-integrated reflected irradiance from a LAMBERT SPHERE primary.
-//
-//     E = p * F * sin^2(alpha) * Phi_L(a) * <cos theta>
-//     p       = (2/3) * A_bond          (Lambert sphere: phase integral q = 3/2)
-//     Phi_L(a)= [sin a + (pi - a) cos a] / pi
-//
-// Full derivation, limits and the numerical check:
-// docs/primary-reflected-flux-derivation.md.
-//
-// What this replaces, and why the previous "the two errors cancel" note was
-// only half right. The old expression was
-//
-//     E_old = F * A_bond * [(1+cos a)/2] * (Omega/(4 pi)) * cos theta
-//           = F * (A_bond/4) * sin^2(alpha) * Phi_old(a) * cos theta
-//
-// The 1/4 in Omega/(4 pi) does belong to an ISOTROPIC re-radiator -- an
-// isotropic sphere has Phi == 1 and phase integral q = 4, so p_iso = A_bond/4.
-// But the code then multiplied that isotropic normalization by a NON-isotropic
-// phase function whose own phase integral is
-//
-//     q_old = 2 * Int_0^pi [(1+cos a)/2] sin a da = 2
-//
-// so the implied total reflected power was F*pi*R^2 * A_bond * (2/4), i.e.
-// EXACTLY HALF the sunlight the primary reflects. The pre-fix term was not just
-// mis-shaped in phase, it broke energy conservation by a factor 2, and at full
-// phase it was 8/3 = 2.667x low (ratio truth/old = (8/3) Phi_L/Phi_old, which
-// falls to 1.70 at quadrature and crosses 1 near a = 125 deg -- near NEW phase
-// the old code over-estimated). The declined blanket x4 of the primary IR view-factor fix would have
-// given 2x the correct total power; the radiosity and the phase function had to
-// be repaired together, which is what this does. With p = (2/3) A_bond and
-// Phi_L, q = 3/2 and the energy budget closes exactly.
-//
-// Model choice: a Lambert sphere, energy-consistent with the *_BOND_ALBEDO
-// constants. Jupiter's measured V-band geometric albedo (~0.52) would be 2.3x
-// brighter at full phase, but pairing it with A_bond = 0.343 implies q = 0.66,
-// which is not Jupiter's phase integral, and it is a V-band number applied to a
-// bolometric flux. A body-specific measured (p, Phi) pair is a separate ticket.
+// Disk-integrated reflected irradiance [W m^-2] from a Lambert-sphere primary:
+//     E = p F sin^2(alpha) Phi_L(a) <cos theta>
+// with F the solar flux at the primary, p = (2/3) A_bond (phase integral
+// q = 3/2), Phi_L(a) = [sin a + (pi - a) cos a]/pi and a the phase angle.
+// With this p and Phi_L the primary reflects A_bond of the sunlight it
+// intercepts. Derivation, limits and checks: docs/primary-reflected-flux-derivation.md.
+// An isotropic normalization (Omega/4pi) combined with a non-isotropic phase
+// function does not conserve energy. An observed V-band geometric albedo with
+// the Bond albedo constants would imply a phase integral the body does not have.
+// The Lambert law here and calculatePrimaryReflectedLightPhaseLaw repeat the
+// same geometry. A change to one must go into the other.
 double IlluminationModel::calculatePrimaryReflectedLight(
     double mean_cos,
     const std::array<double, 3>& primary_direction,
@@ -7446,25 +7288,19 @@ double IlluminationModel::calculatePrimaryReflectedLight(
     double primary_distance) {
 
     // illumination.primary_phase_function: any law other than the Lambert
-    // sphere is evaluated out of line, and the Lambert body below is the
-    // pre-existing code, unchanged. That split is load-bearing. Measured on
-    // the crater80N vfbuild arms (statistics/_raw/primary_reflected_sum.bin,
-    // which keeps doubles): routing the Lambert case through a shared photometry
-    // lookup and dispatcher, even with the other law out of line, moved 9,400
-    // of 12,800 faces by ~1 ulp under -ffast-math.
+    // sphere is evaluated out of line. Routing the Lambert case through a shared
+    // photometry dispatcher changes its -ffast-math code and moves results by
+    // about one ulp, so the Lambert arithmetic stays inline below.
     if (primary_phase_law_nonlambert_) {
         return calculatePrimaryReflectedLightPhaseLaw(mean_cos, primary_direction, sun_position,
                                                       primary_position, primary_distance);
     }
 
-    // If Primary is below the horizon or fully hidden, no reflection.
-    // mean_cos is <cos theta> over the disk; it equals the old
-    // dot(normal, primary_dir) for a fully visible disk.
     if (mean_cos <= 0.0) {
         return 0.0;
     }
 
-    // Get vector from Primary to Sun
+    // Positions are body-centered [km]. primary_to_sun points from the primary to the Sun.
     std::array<double, 3> primary_to_sun = {
         sun_position[0] - primary_position[0],
         sun_position[1] - primary_position[1],
@@ -7475,23 +7311,23 @@ double IlluminationModel::calculatePrimaryReflectedLight(
         return 0.0;
     }
 
-    // Normalize
     std::array<double, 3> sun_direction = {
         primary_to_sun[0] / sun_dist,
         primary_to_sun[1] / sun_dist,
         primary_to_sun[2] / sun_dist
     };
 
-    // Phase angle: Sun-primary-face angle. primary_direction points *toward*
-    // the primary, so -primary_direction is the primary->face direction.
-    // a = 0 is "full" primary (and, on the sub-primary hemisphere, local
-    // midnight); a = pi is "new".
+    // Phase angle a [rad]: the Sun-primary-face angle. primary_direction points
+    // from the face toward the primary, so -primary_direction points from the
+    // primary to the face. a = 0 is a full primary (local midnight near the
+    // sub-primary point) and a = pi a new one.
     double cos_phase = -dotProduct(sun_direction, primary_direction);
     cos_phase = std::max(-1.0, std::min(1.0, cos_phase));
     const double phase_angle = std::acos(cos_phase);
 
-    // Get Primary's albedo based on the current primary body. The same table
-    // is primaryPhotometry() below; this copy stays inline for the bytes.
+    // Bond albedo of the primary. primaryPhotometry() holds the same table
+    // through knownPrimaryBondAlbedo. This copy stays inline to keep the
+    // Lambert arithmetic unchanged under -ffast-math.
     double primary_albedo = 0.0;
 
     if (primary_body_name_ == "JUPITER") {
@@ -7507,21 +7343,18 @@ double IlluminationModel::calculatePrimaryReflectedLight(
         primary_albedo = constants::MARS_BOND_ALBEDO;
     }
     else {
-        // Same class as the batch path above: substituted value,
-        // UNCHANGED at 0.3, now announced.
+        // Unknown primary: Bond albedo 0.3, with a warning.
         warnUnknownPrimaryOnce(primary_body_name_, "primary reflected light",
                                "substituting a Bond albedo of 0.3");
-        primary_albedo = 0.3; // Default albedo for other bodies
+        primary_albedo = 0.3;
     }
 
-    // Angular radius of the primary seen from THIS FACE. The pre-fix code used
-    // vectorLength(primary_position), i.e. the BODY-CENTER distance, while the
-    // IR path next door used the face-relative one; that inconsistency was
-    // worth 0.5 % at Europa and 0.9 % on a lunar DEM patch.
+    // sin(alpha) from the face-to-primary distance, the same distance the IR
+    // path uses, not the body-center distance.
     double sin_angular_radius = primary_radius_ / primary_distance;
     if (sin_angular_radius > 1.0) sin_angular_radius = 1.0;
 
-    // Solar flux at the primary
+    // Solar flux at the primary [W m^-2], inverse square from SOLAR_CONSTANT at 1 AU.
     double sun_dist_au = sun_dist / constants::KM_PER_AU;
     double solar_flux_at_primary = constants::SOLAR_CONSTANT / (sun_dist_au * sun_dist_au);
 
@@ -7532,12 +7365,11 @@ double IlluminationModel::calculatePrimaryReflectedLight(
                                               mean_cos);
 }
 
-// The same geometry as calculatePrimaryReflectedLight, for a primary phase law
-// other than the Lambert sphere (primary_disk.h primaryReflectedIrradiance).
-// The geometry is deliberately a second copy (the Lambert body must stay
-// verbatim, see there); a fix to one copy must go into both.
-// scripts/test_earth_phase_function.py (E1) holds BOTH copies to an
-// independent SPICE evaluation, so a drift between them fails a test.
+// The geometry of calculatePrimaryReflectedLight for a phase law other than the
+// Lambert sphere (ptm::disk::primaryReflectedIrradiance). It is a second copy
+// because the Lambert arithmetic stays inline there. A change to one copy must
+// go into both. scripts/test_earth_phase_function.py checks both against an
+// independent SPICE evaluation.
 __attribute__((noinline))
 double IlluminationModel::calculatePrimaryReflectedLightPhaseLaw(
     double mean_cos,
@@ -7572,17 +7404,18 @@ double IlluminationModel::calculatePrimaryReflectedLightPhaseLaw(
 
 namespace {
 
-// >>> DEFAULT SWITCH <<<
-// The law `primary_phase_function: auto` (the default) gives EARTH: Earth's
-// measured phase curve. Every other primary is Lambert. Explicit "lambert"
-// reproduces engines before this default bit for bit, and is the kill switch
-// for any comparison across the change (docs/dev/validation-baselines.md).
-// Code follows this value automatically (provenance.txt records the resolved
-// law, and scripts/ptm_primary_flux_check.py reads it from there). Prose that
-// states the default and must change with it: docs/configuration.md and
-// docs/USER_GUIDE.md (the primary_phase_function rows),
-// docs/primary-reflected-flux-derivation.md section 8, docs/KNOWN_LIMITATIONS.md
-// item 15, docs/dev/validation-baselines.md, CHANGELOG.md.
+/**
+ * @brief Phase law that `primary_phase_function: auto` (the default) selects
+ *        when the primary is Earth.
+ *
+ * Every other primary resolves to "lambert". An explicit "lambert" gives the
+ * Lambert-sphere results for Earth as well. provenance.txt records the resolved
+ * law, and scripts/ptm_primary_flux_check.py reads it from there.
+ * @note The default is also stated in docs/configuration.md, docs/USER_GUIDE.md,
+ * docs/primary-reflected-flux-derivation.md (the earth_empirical section),
+ * docs/KNOWN_LIMITATIONS.md, docs/dev/validation-baselines.md and CHANGELOG.md.
+ * Change them together with this value.
+ */
 constexpr const char* kAutoPhaseFunctionForEarth = "earth_empirical";
 
 }  // namespace
@@ -7625,14 +7458,14 @@ std::string IlluminationModel::primaryPhaseFunctionRefusal() const {
 ptm::disk::PrimaryPhotometry IlluminationModel::primaryPhotometry() const {
     ptm::disk::PrimaryPhotometry ph;
     if (primaryPhaseFunctionResolved() == "earth_empirical") {
-        // The law carries its own normalization; no per-body albedo is used.
+        // The quadratic law carries its own normalization. No per-body albedo is used.
         ph.law = ptm::disk::PrimaryPhaseLaw::EarthEmpirical;
         for (int k = 0; k < 3; ++k) ph.c[k] = ptm::disk::EARTH_EMPIRICAL_PHASE_COEFFS[k];
-        ph.bond_albedo = ptm::disk::quadraticBondAlbedo(ph.c);   // 0.294, reported only
+        ph.bond_albedo = ptm::disk::quadraticBondAlbedo(ph.c);   // 0.294, for provenance only
         return ph;
     }
     if (!knownPrimaryBondAlbedo(primary_body_name_, &ph.bond_albedo)) {
-        ph.bond_albedo = 0.3;   // the substitution warned by both reflected paths
+        ph.bond_albedo = 0.3;   // unknown primary, warned by both reflected paths
     }
     return ph;
 }
@@ -7668,9 +7501,8 @@ std::string IlluminationModel::primaryPhaseFunctionProvenanceBlock() const {
     return o.str();
 }
 
-// Helper function to map body names to SPICE IDs
+// NAIF integer ID codes, as strings. Planets map to their planet-center codes (x99).
 std::string IlluminationModel::getSpiceIdForBody(const std::string& body_name) {
-    // Common SPICE IDs for solar system bodies
     static const std::map<std::string, std::string> spice_ids = {
         {"SUN", "10"},
         {"MERCURY", "199"},
@@ -7696,22 +7528,17 @@ std::string IlluminationModel::getSpiceIdForBody(const std::string& body_name) {
         return it->second;
     }
     
-    // Default to Europa if not found
-    // Replace debugPrint with std::cout since this is a static method
+    // An unknown name falls back to Europa's ID, with a warning on stdout.
     std::cout << "Warning: No SPICE ID found for body: " << body_name 
               << ". Using Europa's ID as default." << std::endl;
     return "502";
 }
 
-// Set planetary body from enum
 void IlluminationModel::setPlanetaryBody(thermal::PlanetaryBody body) {
-    // Get properties for this body to access meta-kernel info
     thermal::ThermophysicalProperties props = thermal::PlanetaryData::getProperties(body);
     
-    // Set meta-kernel from properties
     meta_kernel_filename_ = props.spice_metakernel;
 
-    // Set albedo from planetary properties for consistency
     setAlbedo(props.albedo);
     
     use_keplerian_ = false;  // Built-in bodies use SPICE
@@ -7764,18 +7591,14 @@ void IlluminationModel::setPlanetaryBody(thermal::PlanetaryBody body) {
             has_primary_body_ = false;
             break;
         default:
-            setTargetBody("EUROPA"); // Default
+            // CUSTOM and any other value are configured as Europa, with no warning.
+            setTargetBody("EUROPA");
             setPrimaryBody("JUPITER");
             has_primary_body_ = true;
             break;
     }
     
     refreshPrimaryPhaseLaw();   // primary_is_sun_ may have changed after setPrimaryBody
-
-    // Use standard cout since debugPrint is non-static
-    // std::cout << "Set planetary body to " << target_body_name_ 
-    //           << " with primary " << primary_body_name_
-    //           << " using meta-kernel " << meta_kernel_filename_ << std::endl;
 }
 
 void IlluminationModel::setGenericBody(const orbital::GenericBody& body) {
@@ -7783,21 +7606,17 @@ void IlluminationModel::setGenericBody(const orbital::GenericBody& body) {
     has_primary_body_ = false;  // Heliocentric bodies have no primary
     primary_is_sun_ = true;
 
-    // Set albedo from body properties
     setAlbedo(body.thermo.albedo);
 
-    // Always create BodyFixedFrame from spin state for generic bodies.
-    // HORIZONS SPK files don't include body-fixed frame data, so we need
-    // the spin state to rotate SPICE J2000 positions to body-fixed.
+    // HORIZONS SPK files carry no body-fixed frame, so the body-fixed frame of a
+    // generic body always comes from its spin state.
     body_fixed_frame_ = std::make_unique<orbital::BodyFixedFrame>(body.spin);
 
     if (body.ephemeris_source == orbital::GenericBody::KEPLERIAN) {
-        // Keplerian mode
         use_keplerian_ = true;
         keplerian_propagator_ = std::make_unique<orbital::KeplerianPropagator>(body.orbit);
 
-        // No SPICE frame or ID needed
-        target_body_frame_ = "J2000";  // Placeholder (not used in Keplerian mode)
+        target_body_frame_ = "J2000";  // not used in Keplerian mode
         target_body_id_ = "0";
 
         std::cout << "Configured generic body '" << body.name
@@ -7805,22 +7624,22 @@ void IlluminationModel::setGenericBody(const orbital::GenericBody& body) {
                   << " AU, e=" << body.orbit.eccentricity
                   << ", P_rot=" << body.spin.spin_period_s / 3600.0 << " h)" << std::endl;
     } else {
-        // SPICE mode with user-provided metakernel
+        // SPICE ephemeris from the user's metakernel.
         use_keplerian_ = false;
         meta_kernel_filename_ = body.spice_metakernel;
 
-        // Also create Keplerian propagator as fallback for times outside SPK coverage.
-        // Equilibration orbits can extend before the SPK start time.
+        // Keplerian fallback for times outside the SPK coverage. Equilibration
+        // orbits can start before the SPK does.
         keplerian_propagator_ = std::make_unique<orbital::KeplerianPropagator>(body.orbit);
 
-        // Use the NAIF body ID for SPICE queries (e.g. "2000269" for asteroid 269).
-        // SPICE doesn't recognize human-readable names for small bodies from SPK files.
+        // SPICE queries use the NAIF ID (e.g. "2000269" for asteroid 269), since
+        // SPK files give small bodies no name SPICE recognizes.
         if (!body.spice_body_id.empty()) {
             target_body_name_ = body.spice_body_id;
         }
 
-        // Use ecliptic J2000 frame for SPICE position queries.
-        // We then rotate to body-fixed using BodyFixedFrame (from spin state).
+        // Positions are queried in ECLIPJ2000 and rotated to the body-fixed frame
+        // by BodyFixedFrame.
         target_body_frame_ = "ECLIPJ2000";
 
         std::cout << "Configured generic body '" << body.name
@@ -7831,21 +7650,20 @@ void IlluminationModel::setGenericBody(const orbital::GenericBody& body) {
     refreshPrimaryPhaseLaw();
 }
 
+// Faces are split into chunks of chunk_size_ faces. Within a chunk, values are
+// stored face-major: index (face - chunk start) * time_steps + time step.
 void IlluminationModel::initializeChunkedStorage(size_t total_faces, int time_steps) {
     using_chunked_storage_ = true;
     
-    // Calculate number of chunks needed
     size_t num_chunks = (total_faces + chunk_size_ - 1) / chunk_size_;
     
-    // Initialize chunk vectors
     illumination_chunks_.resize(num_chunks);
     direct_solar_chunks_.resize(num_chunks);
     primary_reflected_chunks_.resize(num_chunks);
     primary_ir_chunks_.resize(num_chunks);
     
-    // Initialize each chunk
     for (size_t i = 0; i < num_chunks; i++) {
-        // Calculate size of this chunk
+        // The last chunk holds the remaining faces.
         size_t this_chunk_size = (i == num_chunks - 1) ? 
             (total_faces - i * chunk_size_) * time_steps : 
             chunk_size_ * time_steps;
@@ -7880,7 +7698,7 @@ bool IlluminationModel::takeChunkedSeries(size_t num_faces, int total_time_steps
         flat.reserve(total);
         for (auto& c : *chunks) {
             flat.insert(flat.end(), c.begin(), c.end());
-            std::vector<double>().swap(c);          // free as we go: lower peak RSS
+            std::vector<double>().swap(c);          // free each chunk once copied, to lower peak memory
         }
         *out = std::move(flat);
     };
@@ -7898,7 +7716,7 @@ void IlluminationModel::storeChunkedValue(std::vector<std::vector<double>>& chun
     size_t local_face_idx = face_idx % chunk_size_;
     size_t local_idx = local_face_idx * time_steps_ + time_idx;
     
-    // Bounds checking
+    // An out-of-range index is dropped. The message prints only in debug mode.
     if (chunk_idx >= chunks.size()) {
         debugPrint("Warning: chunk_idx out of bounds in storeChunkedValue: ", 
                   chunk_idx, " >= ", chunks.size());
@@ -7916,8 +7734,9 @@ void IlluminationModel::storeChunkedValue(std::vector<std::vector<double>>& chun
 
 double IlluminationModel::getChunkedValue(const std::vector<std::vector<double>>& chunks, 
                                          size_t face_idx, size_t time_idx) const {
+    // Returns 0, with no warning, without chunked storage or for an index past
+    // the end of a chunk. time_idx is not checked against time_steps.
     if (!using_chunked_storage_) {
-        // If we're not using chunked storage, this is an error
         return 0.0;
     }
     
@@ -7925,7 +7744,6 @@ double IlluminationModel::getChunkedValue(const std::vector<std::vector<double>>
     size_t local_face_idx = face_idx % chunk_size_;
     size_t local_idx = local_face_idx * time_steps_ + time_idx;
     
-    // Bounds checking
     if (chunk_idx >= chunks.size()) {
         return 0.0;
     }
@@ -7937,7 +7755,10 @@ double IlluminationModel::getChunkedValue(const std::vector<std::vector<double>>
     return chunks[chunk_idx][local_idx];
 }
 
-// Accessor methods implementation
+// Flux accessors [W m^-2] for one face and time step, from chunked or flat
+// storage (flat index face * time_steps + step). An index past the end of
+// the storage returns 0. time_idx is not checked against time_steps, so a
+// larger time index reads a later face's value.
 double IlluminationModel::getIlluminationValue(size_t face_idx, size_t time_idx) const {
     if (using_chunked_storage_) {
         return getChunkedValue(illumination_chunks_, face_idx, time_idx);
@@ -7988,7 +7809,6 @@ bool IlluminationModel::enableGPURayTracing(bool enable) {
     gpu_illum_requested_ = true;
 
     if (use_gpu_ray_tracer_ && gpu_ray_pool_ && gpu_ray_pool_->isReady()) {
-        // Already enabled
         return true;
     }
 
@@ -7997,7 +7817,10 @@ bool IlluminationModel::enableGPURayTracing(bool enable) {
 
 bool IlluminationModel::initializeGPURayTracer() {
     try {
-        // Resolve the device list from configureGPURayTracingDevices() state.
+        // Device list from configureGPURayTracingDevices(): explicit IDs (an
+        // invalid ID is skipped with a warning), else the first N devices, with
+        // N <= 0 meaning all. Any failure records a GPU fallback and leaves the
+        // CPU path in use.
         auto all_gpus = gpu::opencl::OpenCLContext::enumerateGPUs(/*only_available=*/true);
         std::vector<gpu::opencl::OpenCLDeviceInfo> selected;
         if (!gpu_device_ids_.empty()) {
@@ -8011,7 +7834,6 @@ bool IlluminationModel::initializeGPURayTracer() {
                 selected.push_back(all_gpus[id]);
             }
         } else if (gpu_devices_count_ <= 0) {
-            // 0 / "auto" → use all available GPUs.
             selected = all_gpus;
         } else if (gpu_devices_count_ == 1) {
             if (!all_gpus.empty()) selected.push_back(all_gpus.front());
@@ -8054,7 +7876,7 @@ bool IlluminationModel::initializeGPURayTracer() {
         }
 
         use_gpu_ray_tracer_ = true;
-        gpu_mesh_uploaded_ = false;  // Will upload mesh when needed
+        gpu_mesh_uploaded_ = false;  // initializeScene uploads the mesh, so it must run after this
         return true;
     } catch (const std::exception& e) {
         std::cerr << "Error initializing GPU ray tracer: " << e.what() << std::endl;
@@ -8078,15 +7900,7 @@ void IlluminationModel::configureGPURayTracingDevices(
 void IlluminationModel::uploadMeshToGPU() {
     if (!gpu_ray_pool_ || gpu_mesh_uploaded_) return;
 
-    // We need the mesh vertices and indices that were passed to initializeScene
-    // These need to be stored or re-extracted. For now, we'll use Embree's scene
-    // info to get geometry bounds and assume the mesh data is available.
-
-    // This function should be called after initializeScene() which has the mesh data.
-    // The mesh needs to be passed again or stored. For proper integration,
-    // we'll modify initializeScene to also handle GPU upload.
-
-    // For now, mark as not uploaded - actual upload happens in initializeScene
+    // Does nothing. The GPU mesh upload happens in initializeScene.
     gpu_mesh_uploaded_ = false;
 }
 
@@ -8108,12 +7922,13 @@ std::vector<uint8_t> IlluminationModel::traceOccludedGPU(
     const size_t n = origins.size();
     std::vector<uint8_t> blocked(n, 0);
 
+    // Unbounded shadow rays (tfar 1e30), with no self-skip or rise-epsilon filter.
+    // Falls back to the CPU path when the pool is not ready or the trace throws.
     if (!gpu_ray_pool_ || !gpu_ray_pool_->isReady() || n == 0) {
-        // Fall back to CPU
         return traceOccluded(origins, directions, false);
     }
 
-    // Apply scene origin offset if present (same as CPU path)
+    // Shift origins into the scene's local frame, as the CPU path does.
     std::vector<std::array<double, 3>> local_origins(n);
     for (size_t i = 0; i < n; ++i) {
         local_origins[i] = {
@@ -8123,7 +7938,7 @@ std::vector<uint8_t> IlluminationModel::traceOccludedGPU(
         };
     }
 
-    // Normalize directions (same as CPU path)
+    // Normalize directions in double, as the CPU path does.
     std::vector<std::array<double, 3>> norm_directions(n);
     for (size_t i = 0; i < n; ++i) {
         double dl = std::sqrt(directions[i][0] * directions[i][0] +
@@ -8137,8 +7952,8 @@ std::vector<uint8_t> IlluminationModel::traceOccludedGPU(
         };
     }
 
-    // Same float conversion and the same tnear rule as the CPU Embree path
-    // (tnearForLocalOrigin), so a GPU-traced ray tests the same interval.
+    // Same float32 conversion and tnear rule (tnearForLocalOrigin) as the CPU
+    // Embree path, so a GPU ray tests the same interval.
     std::vector<float> ox(n), oy(n), oz(n), dx(n), dy(n), dz(n), tmin(n);
     for (size_t i = 0; i < n; ++i) {
         ox[i] = static_cast<float>(local_origins[i][0]);
@@ -8149,7 +7964,7 @@ std::vector<uint8_t> IlluminationModel::traceOccludedGPU(
         dz[i] = static_cast<float>(norm_directions[i][2]);
         tmin[i] = tnearForLocalOrigin(local_origins[i]);
     }
-    // The pool serializes per-device internally; no outer mutex needed.
+    // The pool serializes work on each device, so no outer lock is needed.
     try {
         gpu_ray_pool_->traceShadowRaysEx(ox, oy, oz, dx, dy, dz, tmin,
                                          std::vector<float>(n, 1.0e30f),
@@ -8166,11 +7981,16 @@ std::vector<uint8_t> IlluminationModel::traceOccludedGPU(
 }
 
 namespace {
-// PTM_LOG_GPU_RAYHASH=1 (test only): FNV-1a over the bytes of every per-ray
-// input array of a batch and of the occlusion result, one line per batch.
-// Equal ray hashes + the same kernel => the same occlusion answers, which is
-// a stronger identity gate for host-side ray-preparation refactors than an
-// output digest (a changed ray bit reaches the output only at a tie).
+/**
+ * @brief Whether GPU ray-batch hashing is on (test only).
+ *
+ * Each GPU batch then logs FNV-1a hashes of its per-ray input arrays and of the
+ * occlusion result. With the same kernel, equal input hashes imply equal
+ * answers, so the hash detects a changed ray even when the output is unchanged
+ * (a changed ray bit reaches the output only at a tie).
+ *
+ * @return True when PTM_LOG_GPU_RAYHASH is set and not "0". Read once per process.
+ */
 bool gpuRayHashOn() {
     static const bool on = [] {
         const char* e = std::getenv("PTM_LOG_GPU_RAYHASH");
@@ -8178,6 +7998,12 @@ bool gpuRayHashOn() {
     }();
     return on;
 }
+/**
+ * @brief 64-bit FNV-1a hash of the bytes of a vector.
+ * @param v  Values, hashed as raw bytes in memory order
+ * @param h  Starting hash, by default the FNV offset basis
+ * @return Hash after the last byte of v.
+ */
 template <class T> uint64_t fnv1a(const std::vector<T>& v, uint64_t h = 1469598103934665603ULL) {
     const unsigned char* p = reinterpret_cast<const unsigned char*>(v.data());
     const size_t nb = v.size() * sizeof(T);
@@ -8226,7 +8052,7 @@ void IlluminationModel::traceOccludedBatchedGPU(const GPURayBatch& rays,
 //
 // This TU builds with -ffast-math, so the evaluation order of a 3-term sum is
 // the vectorizer's choice and depends on the loop around it. The serial ray
-// build of 655002b compiled the SAME source differently at its two call sites
+// build compiled the same source differently at its two call sites
 // (disassembly of ptm_thermal_sim at 655002b):
 //   center pass:  |d|^2 = fma(d0,d0,d1*d1) + d2*d2,  d.n = (d0n0 + d1n1) + d2n2
 //   disk pass:    |d|^2 = fma(d2,d2,d0*d0 + d1*d1),  d.n = fma(d2,n2, d0n0 + d1n1)
@@ -8242,29 +8068,60 @@ void IlluminationModel::traceOccludedBatchedGPU(const GPURayBatch& rays,
 // ---------------------------------------------------------------------------
 namespace {
 #pragma float_control(precise, on, push)
+/**
+ * @brief Inverse length from a squared length.
+ * @param s  Squared length, >= 0
+ * @return 1/sqrt(s), or 1 when s = 0, so a zero vector is left unscaled.
+ */
 inline double invLen(double s) {
     const double dl = std::sqrt(s);
     return (dl > 0.0) ? 1.0 / dl : 1.0;
 }
+/**
+ * @brief Squared length in the center-pass form fma(d0, d0, d1 d1) + d2 d2.
+ * @param d  Ray direction
+ * @return |d|^2.
+ */
 inline double normSqCenter(const std::array<double,3>& d) {
 #pragma clang fp contract(off) reassociate(off)
     return std::fma(d[0], d[0], d[1]*d[1]) + d[2]*d[2];
 }
+/**
+ * @brief Squared length in the disk-pass form fma(d2, d2, d0 d0 + d1 d1).
+ * @param d  Ray direction
+ * @return |d|^2.
+ */
 inline double normSqDisk(const std::array<double,3>& d) {
 #pragma clang fp contract(off) reassociate(off)
     return std::fma(d[2], d[2], d[0]*d[0] + d[1]*d[1]);
 }
-// Rise-epsilon dir.n of a center-pass ray.
+/**
+ * @brief Rise-epsilon d.n/|d| of a center-pass ray, in the center-pass form.
+ * @param d  Ray direction, not necessarily unit
+ * @param n  Unit face normal
+ * @return Cosine of the angle between d and n.
+ */
 inline double riseDirDotNCenter(const std::array<double,3>& d, const std::array<double,3>& n) {
 #pragma clang fp contract(off) reassociate(off)
     return ((d[0]*n[0] + d[1]*n[1]) + d[2]*n[2]) * invLen(normSqCenter(d));
 }
-// Rise-epsilon dir.n of a disk-pass ray.
+/**
+ * @brief Rise-epsilon d.n/|d| of a disk-pass ray, in the disk-pass form.
+ * @param d  Ray direction, not necessarily unit
+ * @param n  Unit face normal
+ * @return Cosine of the angle between d and n.
+ */
 inline double riseDirDotNDisk(const std::array<double,3>& d, const std::array<double,3>& n) {
 #pragma clang fp contract(off) reassociate(off)
     return std::fma(d[2], n[2], d[0]*n[0] + d[1]*n[1]) * invLen(normSqDisk(d));
 }
-// Origin of a disk-pass ray: ray_o + eps_d * d.
+/**
+ * @brief Origin of a disk-pass ray, ray_o + eps_d d, one fma per component.
+ * @param ray_o  Ray origin of the face [mesh-native units]
+ * @param d      Unit sample direction
+ * @param eps_d  Offset along d [mesh-native units]
+ * @return Sample-ray origin [mesh-native units].
+ */
 inline std::array<double,3> diskRayOrigin(const std::array<double,3>& ray_o,
                                           const std::array<double,3>& d, double eps_d) {
     return { std::fma(d[0], eps_d, ray_o[0]), std::fma(d[1], eps_d, ray_o[1]),
@@ -8279,12 +8136,13 @@ void IlluminationModel::GPURayBatch::set(size_t k,
                                          const std::array<double,3>& offset,
                                          float tmin_override, int32_t skip_prim,
                                          double dir_dot_n, double h_eps) {
-    // Identical arithmetic to traceOccluded / traceOccludedRiseEps: recenter
-    // in double, re-normalize the direction in double, then cast to float.
+    // The steps of traceOccluded and traceOccludedRiseEps: subtract the scene
+    // origin offset in double, normalize the direction in double, then cast to
+    // float32. A negative tmin_override selects the tnearForLocalOrigin rule.
     const std::array<double,3> o = { origin_world[0] - offset[0],
                                      origin_world[1] - offset[1],
                                      origin_world[2] - offset[2] };
-    const double inv = invLen(normSqCenter(dir));   // push()'s form (see above)
+    const double inv = invLen(normSqCenter(dir));   // the pinned center-pass form
     ox[k] = static_cast<float>(o[0]);
     oy[k] = static_cast<float>(o[1]);
     oz[k] = static_cast<float>(o[2]);
@@ -8302,16 +8160,17 @@ void IlluminationModel::releaseGpuDirectScratch() {
     if (gpu_ray_pool_) gpu_ray_pool_->releaseHostScratch();
 }
 
-// GPU mirror of calculateDirectSolarBatchWithFiniteDisk (the CPU batch path).
-// Every decision is made with the CPU path's arithmetic, in the CPU path's
-// order; only the occlusion queries go to the GPU, in two batched passes:
-//   pass A: the center ray of every face eligible for the fast path;
-//   pass B: the finite-disk samples of every face whose center ray was blocked
-//           or which was never eligible (below the horizon at center, eclipse).
-// Rise-epsilon (PTM_ILLUM_RISE_EPS, any h_eps) is mirrored in the kernel as a
-// per-hit filter: skip the source facet, skip hits rising less than h_eps out
-// of the source plane. Topological self-skip and RISE_EPS2 are NOT mirrored;
-// the dispatcher routes such runs to the CPU path (and says so).
+// GPU mirror of the legacy CPU batch path (calculateDirectSolarBatchLegacy).
+// Every decision uses the CPU path's arithmetic in the CPU path's order. Only
+// the occlusion queries go to the GPU, in two batched passes. Pass A traces the
+// center ray of every face eligible for the fast path. Pass B traces the
+// finite-disk samples of every face whose center ray was blocked or that was
+// not eligible (Sun center below the horizon, or the primary on the solar disk).
+// Rise-epsilon (PTM_ILLUM_RISE_EPS) is mirrored in the kernel as a per-hit
+// filter that skips the source facet and hits rising less than h_eps out of its
+// plane. runDirectSolarGPU sends topological self-skip, RISE_EPS2 and every
+// non-legacy solar_disk_scheme to the CPU path instead, with a warning.
+// sun_position and primary_position are body-centered [km]. Returns [W m^-2].
 void IlluminationModel::calculateDirectSolarBatchWithFiniteDiskGPU(
     const std::vector<std::array<double, 3>>& face_centers,
     const std::vector<std::array<double, 3>>& face_normals,
@@ -8338,12 +8197,14 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDiskGPU(
         scene_has_offset_ ? scene_origin_offset_[2] : 0.0
     };
 
+    // Per-face hash for the sample rotation and offsets, the same as the CPU path's.
     auto hash32 = [](uint32_t x) -> uint32_t {
         x ^= x >> 17; x *= 0xed5ad4bbU; x ^= x >> 11; x *= 0xac4c1b51U; x ^= x >> 15; x *= 0x31848babU; x ^= x >> 14;
         return x;
     };
     auto u01 = [&](uint32_t s) -> double { return (hash32(s) & 0xFFFFFFU) / double(0x1000000U); };
 
+    // With rise-epsilon the rays start at the face center with no offset.
     const bool rise = use_rise_eps_;
     const bool at_face = use_topo_selfskip_ || use_rise_eps_;
 
@@ -8358,7 +8219,9 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDiskGPU(
     std::vector<Prep>& P = S.prep;
     uint8_t* const state = S.state.data();
 
-    // ---- per-face preparation: the CPU path up to its first ray query ----
+    // Per-face preparation: the CPU path up to its first ray query. Faces with
+    // the whole solar disk below the horizon, behind the R_occ body sphere (open
+    // mesh) or below the precomputed horizon are finished here.
     #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < n; ++i) {
         const auto& fc = face_centers[i];
@@ -8403,6 +8266,8 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDiskGPU(
             }
         }
 
+        // Ray origin 2 eps along the normal and eps toward the Sun, with eps
+        // from calculateSafeRayOffset (mesh-native units), as in the CPU path.
         const double eps_base = calculateSafeRayOffset(fc, fn);
         const double eps_n = at_face ? 0.0 : 2.0 * eps_base;
         p.eps_d = at_face ? 0.0 : 1.0 * eps_base;
@@ -8412,7 +8277,9 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDiskGPU(
         p.eclipse_partial = (!primary_is_sun_) &&
             primaryDiskOverlap(p.ray_o, p.sun_dir, primary_pos_n, primary_radius_n, p.sun_dist_n, disk_ang);
 
-        // Rise-epsilon inputs, exactly as traceOccludedRiseEps derives them.
+        // Rise-epsilon inputs as traceOccludedRiseEps derives them: the unit
+        // normal and h_eps [native units], absolute or a multiple of the local
+        // edge length.
         p.fn_unit = fn;
         {
             const double nl = std::sqrt(fn[0]*fn[0] + fn[1]*fn[1] + fn[2]*fn[2]);
@@ -8425,7 +8292,9 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDiskGPU(
         state[i] = (p.cos_inc0 > 0.0 && !p.eclipse_partial) ? CENTER : DISK;
     }
 
-    // Fill ray k of B with the CPU path's per-mode query semantics.
+    // Fill ray k of B with the CPU path's query for the active mode. Rise-epsilon
+    // rays start at tnear 0, skip their own facet and carry d.n and h_eps.
+    // Other rays use the tnearForLocalOrigin rule and no filter.
     auto set_ray = [&](GPURayBatch& B, size_t k, size_t i, const std::array<double,3>& o,
                        const std::array<double,3>& d, bool disk_pass) {
         if (rise) {
@@ -8441,7 +8310,8 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDiskGPU(
     const auto ph_prep = phase_clock::now();
     phase_clock::time_point ph_a_built = ph_prep, ph_a_traced = ph_prep;
     size_t n_center = 0;
-    // ---- pass A: center rays ----
+    // Pass A: center rays. A clear center ray gives S cos(i0) at the face's
+    // distance from the Sun. A blocked one sends the face to pass B, as on the CPU.
     {
         std::vector<size_t>& idx = S.center_idx;
         idx.clear();
@@ -8466,18 +8336,18 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDiskGPU(
                     direct_solar_values[idx[k]] = solar_irr * p.cos_inc0;
                     state[idx[k]] = DONE;
                 } else {
-                    state[idx[k]] = DISK;   // blocked center ray -> finite-disk sampling (CPU semantics)
+                    state[idx[k]] = DISK;   // blocked center ray: sample the finite disk
                 }
             }
         }
     }
 
     const auto ph_a_done = phase_clock::now();
-    // ---- pass B: finite-disk samples ----
-    // Sample directions go to fixed per-face slots (upper bound N_i, known
-    // before sampling), then the kept rays are packed at prefix offsets, in
-    // the former face-then-sample order, so every ray and every sum is the
-    // same as when each face owned its own vector.
+    // Pass B: finite-disk samples. Each face gets baseN samples, or heavyN when
+    // the primary overlaps the solar disk. Directions are written to fixed
+    // per-face slots (N known before sampling), then the kept rays are packed at
+    // prefix offsets in face-then-sample order, so the rays and sums do not
+    // depend on the thread count.
     std::vector<size_t>& didx = S.disk_idx;
     didx.clear();
     for (size_t i = 0; i < n; ++i) if (state[i] == DISK) didx.push_back(i);
@@ -8524,7 +8394,7 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDiskGPU(
         uint32_t kept = 0;
         std::array<double, 3> u, v;
         createCoordinateSystem(p.sun_dir, u, v);
-        uint32_t seed = 0x9E3779B1u ^ uint32_t(i);   // PTM-779: same (index) seed as the CPU path
+        uint32_t seed = 0x9E3779B1u ^ uint32_t(i);   // same face-index seed as the CPU path
         double theta = u01(seed) * 2.0 * M_PI;
         std::array<double,3> ur, vr; rotateBasis(u, v, theta, ur, vr);
         double uoff = u01(seed ^ 0x85EBCA6Bu);
@@ -8542,6 +8412,8 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDiskGPU(
             double l = vectorLength(sd);
             if (l <= constants::EPSILON) continue;
             sd[0]/=l; sd[1]/=l; sd[2]/=l;
+            // A sample blocked by the primary sphere before the Sun is counted as
+            // attempted but not traced (eclipse).
             bool sskip = false;
             if (!primary_is_sun_) {
                 double t1, t2;
@@ -8560,6 +8432,7 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDiskGPU(
     }
     const auto ph_b_gen = phase_clock::now();
 
+    // Each sample ray starts eps_d further along its own direction.
     GPURayBatch& B = S.disk;
     S.ray_first.resize(nd + 1);
     {
@@ -8595,6 +8468,8 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDiskGPU(
             direct_solar_values[i] = enable_shadow_flux_ ? calculateShadowFlux(fc, fn, sun_pos_m) : 0.0;
             continue;
         }
+        // F = S (1/N_attempted) sum of cos(i) over unblocked samples, so eclipsed
+        // and terrain-blocked samples both count in N_attempted.
         const double* const slot = S.dirs.data() + 3 * S.slot_first[k];
         const size_t first = S.ray_first[k];
         double sum_cos = 0.0;
@@ -8617,13 +8492,16 @@ void IlluminationModel::calculateDirectSolarBatchWithFiniteDiskGPU(
 
 } // namespace ptm
 // ---------------------------------------------------------------------------
-// Passive-probe access for flux cubes. See the header for why these exist as
-// thin wrappers rather than as new physics.
+// Passive-probe access for flux cubes: thin wrappers over the engine's own ray
+// queries and primary-body photometry.
 // ---------------------------------------------------------------------------
 namespace ptm {
 
 bool IlluminationModel::probeOccluded(const std::array<double, 3>& origin,
                                       const std::array<double, 3>& direction) {
+    // Closest-hit query on the CPU Embree scene. With no scene it returns
+    // "not occluded" with a warning, unlike probeOccludedBatch, which returns
+    // all blocked. The caller must check for a scene first.
     if (!embree_scene_) {
         static bool warned = false;
         if (!warned) {
@@ -8642,11 +8520,12 @@ bool IlluminationModel::probeOccluded(const std::array<double, 3>& origin,
 
 bool IlluminationModel::probeBodySphereBlocks(const std::array<double, 3>& origin,
                                               const std::array<double, 3>& direction) const {
-    // Same sphere, same criterion as the direct-solar pre-check (calculateDirect*):
-    // a forward hit at t > 0 on R_occ, under the same open-mesh gate.
+    // The direct-solar body test: a forward hit at t > 0 on the R_occ sphere
+    // about the body center, on open meshes only. origin is body-centered,
+    // mesh-native units, and direction a unit vector.
     if (!(mesh_is_open_ && body_radius_occ_native_ > 0.0)) return false;
     if (origin[0]*direction[0] + origin[1]*direction[1] + origin[2]*direction[2] >= 0.0)
-        return false;   // a forward hit implies the ray heads toward the center
+        return false;   // a forward hit needs the ray to head toward the center
     const std::array<double, 3> body_center = {0.0, 0.0, 0.0};
     double tb1, tb2;
     if (!raySphereIntersect(origin, direction, body_center, body_radius_occ_native_, tb1, tb2))
@@ -8658,20 +8537,13 @@ void IlluminationModel::probeOccludedBatch(
         const std::vector<std::array<double, 3>>& origins,
         const std::vector<std::array<double, 3>>& directions,
         std::vector<uint8_t>& blocked) {
-    // ⛔ gpuRayPathReady(), not a hand-written condition. The previous spelling
-    // named gpu_mesh_uploaded_ directly, which is declared only under
-    // PTM_GPU_OPENCL -- it built green with the GPU on and broke the CPU-only
-    // build. It was also WRONG on the GPU build: it omitted gpu_ray_pool_, so a
-    // tracer flagged on with no pool passed this check, fell through
-    // traceOccluded -> traceOccludedGPU -> the CPU fallback -> no Embree scene,
-    // and returned an all-zero (NOT blocked) vector. That is precisely the
-    // fabricated clear sky this guard exists to prevent.
+    // With no Embree scene, traceOccluded traces rays only when
+    // gpuRayPathReady() and otherwise returns all clear. gpuRayPathReady() is
+    // used rather than GPU members, which exist only in GPU builds.
     if (!embree_scene_ && !gpuRayPathReady()) {
-        // Do NOT return "all clear". A passive probe reading an unbuilt scene as
-        // open sky would report a 0.0 m ceiling everywhere -- a perfect-looking,
-        // completely wrong field. Return ALL BLOCKED and say so once; the caller
-        // is expected to have refused before getting here (the pass requires a
-        // scene origin offset, which an unbuilt scene does not have).
+        // With no traced scene, return all blocked with a warning, never all
+        // clear, which would read as unshadowed terrain everywhere. The caller
+        // should stop before this point.
         static bool warned = false;
         if (!warned) {
             warned = true;
