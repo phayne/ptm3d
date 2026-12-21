@@ -4517,7 +4517,7 @@ struct CpuStateCheckpoint {
     /**
      * @brief Write the end-of-window checkpoint, or check the restore if none is written.
      *
-     * Fails if any facet refused the warm start, if any value of the output
+     * Fails if the warm start failed on any facet, if any value of the output
      * buffer (filled with NaN at begin()) was not written, or if the write fails.
      *
      * @return false, with a message, if the run must be treated as failed.
@@ -4673,14 +4673,15 @@ makeSpinupCensus(const thermal::Config& config) {
             ref_planet.day,
             config.getPropertyDouble("eq_target_K", 0.1),
             /*precision_floor_K=*/0.0,
-            /*seconds_per_cycle=*/0.0));   // not known here, and the report says so
+            /*seconds_per_cycle=*/0.0));   // not known here, so the report shows no wall-clock time
 }
 
 /**
  * @brief Spin-up census, or null with a message for a warm-started window.
  *
  * A warm start restores columns spun up in an earlier chunk, so the window has
- * no spin-up of its own to score. All three CPU drivers use this function.
+ * no spin-up of its own to score. The two CPU scalar drivers and the GPU
+ * persistent driver use this function.
  *
  * @param config              Thermal configuration
  * @param initial_state_file  thermal.initial_state_file, empty for a cold start
@@ -4886,7 +4887,8 @@ static void scoreSpinupCensusGpuBatch(thermal::EqSpinupCensus* census,
  * @param loc_column_face      Global facet index for the location column recorder, -1 for none
  * @param spinup_census        Spin-up census, or null
  * @return Surface temperature at each time [K]. Empty on empty input, NaN for a
- *         refused warm start, 200 K after an exception.
+ *         rejected warm start, 200 K after an exception or a wrong-size model
+ *         output.
  * @note fold_depth_map and spinup_census are set only by the two whole-mesh CPU
  * scalar drivers. The radiation-coupling re-thermal calls this function for a
  * subset of facets, and must neither add a second contribution to the
@@ -6253,7 +6255,7 @@ bool runThermalModelsForAllFacesStreamed(
  * @param eq_indirect_flux          Per-facet mean indirect flux for the equilibration steps [W m^-2], or empty
  * @param initial_state_file        thermal.initial_state_file, or empty
  * @param final_state_file          thermal.final_state_file, or empty
- * @return false if any facet failed or a check refused the run.
+ * @return false if any facet failed or a check stopped the run.
  */
 bool runThermalModelsForAllFaces(
     const std::string& thermal_output_dir,
@@ -6366,7 +6368,7 @@ bool runThermalModelsForAllFaces(
     // depends on the facet's H (generateAdaptiveGrid()). With a per-facet H map
     // the grids differ, and a checkpoint has one (n_faces, n_layers) shape. The
     // per-facet layer-count check would miss grids of equal size and different
-    // depths, so the combination is refused here.
+    // depths, so the combination stops the run here.
     if ((ckpt.want_in || ckpt.want_out) && planet &&
         !planet->face_H_overrides.empty() && config.ADAPTIVE_GRID) {
         std::cerr << "\n[Thermal] FATAL: a per-face H map is loaded ("
@@ -6618,8 +6620,10 @@ bool runThermalModelsForAllFaces(
  *
  * Applies with thermal.spinup_seed: legacy on a built-in body. By default that
  * seed takes T_eq = (<F>/(eps sigma))^(1/4) from the mean absorbed flux of the
- * first 10 steps and replaces T_eq < 40 K by 100 K, so a permanently shadowed
- * column starts near 100 K. With the variable set, each column is isothermal at
+ * first 10 steps, replaces T_eq < 40 K by 100 K, caps it at 400 K, and blends the
+ * column linearly in depth from T_eq at the surface to the bottom temperature of
+ * the reference profile. A permanently shadowed column therefore starts at 100 K
+ * at the surface and warmer below. With the variable set, each column is isothermal at
  * ((<F> + Qb)/(eps sigma))^(1/4), with <F> over the whole seed window, so a
  * never-lit column starts at the geothermal steady state. The mode is printed once.
  *
@@ -7117,8 +7121,8 @@ static size_t gpuFillSharedSeed(const GpuSharedSeedContext& c,
 // tridiagonal rows a, b, c, d are rebuilt by every substep before they are read.
 //
 // Requested by PTM_THERMAL_TIME_OUTER=1 (diagnostic, lateral conduction off) or by
-// thermal.lateral_conduction. Refused with streamed flux and with
-// thermal.batch_checkpoint, which assume the batch-outer order.
+// thermal.lateral_conduction. Not available with streamed flux or with
+// thermal.batch_checkpoint, which assume the batch-outer order (the run stops).
 // =============================================================================
 /// Lateral conduction settings, set in main() from the parsed configuration.
 struct LateralConductionConfig {
@@ -7157,9 +7161,9 @@ struct TimeOuterBatch {
 // uint64 n_faces, then float64 absorbed flux [W m^-2], step-major
 // [n_steps][n_faces]. n_steps must equal the run's total_time_steps, unless
 // PTM_FLUX_REPLAY_PERIODIC=1, which reads step t from row t % n_steps and requires
-// a uniform time grid. main() refuses it with radiation on, on the GPU and on the
-// scalar path, and the batch driver refuses it with streamed flux, so replayed and
-// composed forcing are never mixed.
+// a uniform time grid. The run stops if it is set with radiation on, on the GPU or on
+// the scalar path (checked in main()) or with streamed flux (checked in the batch
+// driver), so replayed and composed forcing are never mixed.
 /// Path in PTM_FLUX_REPLAY, or null.
 static const char* fluxReplayPath() {
     static const char* p = [] { const char* e = std::getenv("PTM_FLUX_REPLAY"); return (e && *e) ? e : nullptr; }();
@@ -7262,7 +7266,7 @@ static bool loadFluxReplay(const char* path, size_t n_faces, int total_time_step
 // stopping rule are those of the loop without Anderson, and so are the results.
 // Memory: three double buffers (raw sweep, f_prev, g_prev) of facets x span, and a
 // float32 history of 2 m x facets x span. For 5e5 facets, 1320 steps and m = 4 that
-// is about 38 GB.
+// is about 37 GB.
 // =============================================================================
 /// State of the Anderson iteration for one coupling loop.
 struct AndersonState {
