@@ -1,3 +1,8 @@
+/**
+ * @file thermal_model.cpp
+ * @brief Column heat conduction: material properties, grids, the scalar and
+ *        batch Crank-Nicolson solvers and their boundary conditions.
+ */
 #include "thermal_model.h"
 #include "../maps/spatial_map.h"
 #include "eigen_config.h"
@@ -23,12 +28,11 @@
 #define AVX2_ENABLED
 #endif
 
-// Fused multiply-add for the portable (non-AVX) batch kernels below. Where the
-// target has hardware FMA (every arm64, x86 with -mfma) this is std::fma, which
-// is what the legacy -ffast-math scalar loops compiled to there (measured
-// operation by operation, 2026-11-01). Without hardware FMA the legacy loops
-// could not contract, so the unfused form is kept rather than calling a slow
-// software fma that would also change those builds' results.
+// Fused multiply-add for the portable (non-AVX) batch kernels. With hardware
+// FMA (arm64, x86 with -mfma) this is std::fma, which is what the compiler
+// produced for the earlier scalar loops on those targets, so results are
+// unchanged. Without hardware FMA the unfused form is kept, since a software
+// fma is slow and would change results on those builds.
 #if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
 #define PTM_BATCH_FMA(a, b, c) std::fma((a), (b), (c))
 #else
@@ -49,13 +53,12 @@ static std::atomic<int> debug_face_counter{0};
 
 namespace thermal {
 
-// Thread-local memory pool for Thomas algorithm
+// Per-thread work arrays for the tridiagonal solve
 thread_local struct {
     std::vector<double> a_vec, b_vec, c_vec, d_vec;
-    size_t cached_capacity = 0;  // ADD THIS
-    
+    size_t cached_capacity = 0;
+
     void ensure_capacity(size_t n) {
-        // Only resize if size actually changed
         if (cached_capacity != n) {
             a_vec.resize(n);
             b_vec.resize(n);
@@ -81,16 +84,14 @@ inline bool cp_is_temperature_dependent(const Planet& planet) {
 void solveTridiagonal(double* a, double* b, double* c, double* d, int n);
 void solveTridiagonalOptimized(double* a, double* b, double* c, double* d, int n);
 
-// Optimized Profile methods
 void Profile::update_cp() {
     cp().resize(T().size());
     const size_t n = T().size();
 
     if (planet.cpCoeff.size() > 0) {
-        // Use Horner's method for efficient polynomial evaluation
-        // Original form: cp = cp0 + c0*T + c1*T^2 + c2*T^3 + ...
-        // Horner form: cp = cp0 + T*(c0 + T*(c1 + T*(c2 + ...)))
-        // This reduces 2N multiplications to N multiplications per element
+        // cp = c0 + c1 T + c2 T^2 + ... (Hayne et al., 2017, Eq. A6), evaluated
+        // by Horner's rule as c0 + T (c1 + T (c2 + ...)). planet.cp0 holds c0
+        // and cpCoeff holds c1, c2, ...
         const size_t deg = planet.cpCoeff.size();
         const double* coeffs = planet.cpCoeff.data();
         const double cp0_val = planet.cp0;
@@ -188,18 +189,14 @@ void Profile::update_cp() {
 }
 
 void Profile::update_k() {
-    // Hayne et al. (2017) thermal conductivity formula:
-    // K = Kc * (1 + chi * (T/350)^3) = Kc * (1 + R350 * T^3)
-    // where R350 = chi / 350^3
+    // k = kc (1 + chi (T/350)^3) = kc (1 + R350 T^3) (Hayne et al., 2017, Eq. A4)
     k().resize(T().size());
     const size_t n = T().size();
 
-    // Martinez & Siegler (2021) Eq. 10: k = (A1*rho-A2)*k_am(T) + (B1*rho-B2)*T^3.
-    // Scalar-only on purpose. k_am(T) is a 9-term Laurent polynomial; hand-
-    // vectorizing it would buy little here (this loop is ~10-64 layers) and
-    // would add a second numerical expression to keep in step with the OpenCL
-    // mirror. Taking the branch OUTSIDE the SIMD blocks also guarantees the
-    // Hayne path below is textually and bit-for-bit unchanged.
+    // Martinez and Siegler (2021), Eq. 10:
+    // k = (A1 rho - A2) k_am(T) + (B1 rho - B2) T^3. Evaluated in scalar code;
+    // columns have tens of layers, and a single expression is easier to keep
+    // consistent with the OpenCL version.
     if (cond_model == ConductivityModel::Martinez2021) {
         const auto& rho_v = rho();
         #pragma omp parallel for schedule(static) if(n > 1000 && !omp_in_parallel())
@@ -224,17 +221,13 @@ void Profile::update_k() {
             __m512d T_vec = _mm512_loadu_pd(&T()[i]);
             __m512d kc_vec = _mm512_loadu_pd(&kc()[i]);
 
-            // Calculate T^2 and then T^3
             __m512d T_squared = _mm512_mul_pd(T_vec, T_vec);
             __m512d T_cubed = _mm512_mul_pd(T_squared, T_vec);
 
-            // Calculate (1 + R350 * T^3)
             __m512d factor = _mm512_fmadd_pd(r350, T_cubed, one);
 
-            // Calculate kc * (1 + R350 * T^3)
             __m512d result = _mm512_mul_pd(kc_vec, factor);
 
-            // Store the result
             _mm512_storeu_pd(&k()[i], result);
         } else {
             // Handle remainder with scalar code
@@ -260,17 +253,13 @@ void Profile::update_k() {
             __m256d T_vec = _mm256_loadu_pd(&T()[i]);
             __m256d kc_vec = _mm256_loadu_pd(&kc()[i]);
 
-            // Calculate T^2 and then T^3
             __m256d T_squared = _mm256_mul_pd(T_vec, T_vec);
             __m256d T_cubed = _mm256_mul_pd(T_squared, T_vec);
 
-            // Calculate (1 + R350 * T^3)
             __m256d factor = _mm256_fmadd_pd(r350, T_cubed, one);
 
-            // Calculate kc * (1 + R350 * T^3)
             __m256d result = _mm256_mul_pd(kc_vec, factor);
 
-            // Store the result
             _mm256_storeu_pd(&k()[i], result);
         } else {
             // Handle remainder with scalar code
@@ -292,37 +281,38 @@ void Profile::update_k() {
 #endif
 }
 
-// Thomas algorithm for tridiagonal systems
-// a - lower diagonal (n elements)
-// b - main diagonal (n elements)
-// c - upper diagonal (n elements)
-// d - right-hand side (n elements, will be overwritten with solution)
+/**
+ * @brief Solve a tridiagonal system by the Thomas algorithm.
+ *
+ * No pivoting is done; the Crank-Nicolson matrix is diagonally dominant, for
+ * which this is stable.
+ *
+ * @param a  Sub-diagonal (a[0] unused)
+ * @param b  Main diagonal; overwritten
+ * @param c  Super-diagonal (c[n-1] unused)
+ * @param d  Right-hand side; overwritten with the solution
+ * @param n  Number of unknowns
+ */
 void solveTridiagonal(double* a, double* b, double* c, double* d, int n) {
-    // Forward sweep
+    // Forward elimination
     for (int i = 1; i < n; i++) {
         double m = a[i] / b[i-1];
         b[i] -= m * c[i-1];
         d[i] -= m * d[i-1];
     }
-    
+
     // Back substitution
     d[n-1] /= b[n-1];
     for (int i = n-2; i >= 0; i--) {
         d[i] = (d[i] - c[i] * d[i+1]) / b[i];
     }
-    
-    // Solution is now in d
 }
 
+// Calls solveTridiagonal(); kept as a separate name for existing callers
 void solveTridiagonalOptimized(double* a, double* b, double* c, double* d, int n) {
-    // The Thomas algorithm has strict sequential dependencies (each step depends on
-    // the previous step), so cache blocking provides no benefit. The simple algorithm
-    // is actually faster due to lower overhead and better branch prediction.
-    // Typical thermal profiles have 10-64 layers which fit entirely in L1 cache anyway.
     solveTridiagonal(a, b, c, d, n);
 }
 
-// Essential helper functions
 double R350(double chi) {
     return chi / pow3(350.0);
 }
@@ -352,15 +342,12 @@ std::vector<double> spatialGrid(double zs, int m, int n, int b) {
 }
 
 std::vector<double> generateStableGrid(double skin_depth, int m, int n, int b, bool verbose) {
-    std::vector<double> z(1, 0.0);      // initialize at zero
-    
-    // Set minimum layer thickness based on skin depth
-    double min_dz = std::max(0.001, skin_depth / 100.0);  // sensible minimum
-    
-    // Calculate initial thickness with safety factor
+    std::vector<double> z(1, 0.0);
+
+    // No layer thinner than 1 mm or 1% of the skin depth
+    double min_dz = std::max(0.001, skin_depth / 100.0);
     double dz0 = std::max(skin_depth / m, min_dz);
-    
-    // Only print if verbose is true
+
     if (verbose) {
         std::cout << "Creating spatial grid with:" << std::endl;
         std::cout << "  Skin depth: " << skin_depth << " m" << std::endl;
@@ -368,24 +355,16 @@ std::vector<double> generateStableGrid(double skin_depth, int m, int n, int b, b
         std::cout << "  Minimum allowed thickness: " << min_dz << " m" << std::endl;
     }
     
-    // Calculate maximum depth
+    // Each layer is (1 + 1/n) times thicker than the one above, to b skin depths
     double zmax = skin_depth * b;
     double current_dz = dz0;
-    
-    // Build grid with thickness safety checks
     while (z.back() < zmax) {
-        // Calculate next layer thickness with geometric increase
         double next_dz = current_dz * (1.0 + 1.0/n);
-        
-        // Enforce minimum thickness
         next_dz = std::max(next_dz, min_dz);
-        
-        // Add new layer
         z.push_back(z.back() + next_dz);
         current_dz = next_dz;
     }
-    
-    // Only print if verbose is true
+
     if (verbose) {
         std::cout << "Created grid with " << z.size() << " layers to depth " 
                   << z.back() << " m" << std::endl;
@@ -396,14 +375,13 @@ std::vector<double> generateStableGrid(double skin_depth, int m, int n, int b, b
 
 double T_radeq(const Planet& planet, double lat) {
     double solar_flux = planet.S * std::cos(lat);
-    // sqrt(sqrt(x)) is faster than pow(x, 0.25) and mathematically equivalent
+    // sqrt(sqrt(x)) is faster than pow(x, 0.25)
     double ratio = (1.0 - planet.albedo) * solar_flux / (SIGMA_SB * planet.emissivity);
     return std::sqrt(std::sqrt(ratio));
 }
 
 double T_eq(const Planet& planet, double lat) {
     double solar_flux = planet.S * std::cos(lat);
-    // sqrt(sqrt(x)) is faster than pow(x, 0.25) and mathematically equivalent
     double ratio = (1.0 - planet.albedo) * solar_flux / (SIGMA_SB * planet.emissivity);
     return std::sqrt(std::sqrt(ratio)) / std::sqrt(2.0);
 }
@@ -574,23 +552,19 @@ double Planet::getThermalInertia(double lon, double lat) const {
         }
     }
 
-    // Calculate default thermal inertia if no map or value not found
-    // Thermal inertia = sqrt(k * rho * cp)
-    double k = ks + 0.01 * pow3(80.0);  // Default conductivity at ~80K
-    double rho_val = rhos;  // Default density
-    double cp_val = cp0;    // Default heat capacity
+    // Fallback without a map value, sqrt(k rho cp). This function is not called
+    // by the engine, and the expression is not a physical estimate: the k term
+    // is about 5000 W m^-1 K^-1 and cp0 alone can be negative.
+    double k = ks + 0.01 * pow3(80.0);
+    double rho_val = rhos;
+    double cp_val = cp0;
 
     return std::sqrt(k * rho_val * cp_val);
 }
 
 double Planet::getAlbedoWithIncidence(double lon, double lat, double incidence_angle) const {
-    // Resolve the base normal-incidence albedo A0. If a spatially-varying map
-    // was loaded, its per-face value supersedes the body default. The Hayne
-    // et al. (2017) angular correction is *still* applied on top — the map
-    // describes A0(lon, lat); the (a, b) coefficients describe how A varies
-    // with solar zenith angle θ. Returning the bare map value would silently
-    // drop the high-θ correction, biasing high-latitude nighttime cooling.
-    double A0 = albedo;  // Body-default base albedo
+    // A0 from the map where one is loaded; the angular law applies in both cases
+    double A0 = albedo;
     if (using_albedo_map && albedo_map) {
         double map_value = albedo_map->getValue(lon, lat);
         if (map_value != albedo_map->getMissingValue()) {
@@ -600,67 +574,40 @@ double Planet::getAlbedoWithIncidence(double lon, double lat, double incidence_a
     return albedoWithIncidenceFromA0(A0, incidence_angle);
 }
 
-// Per-face variant: A0 supplied directly (e.g. from a loaded per-face albedo
-// vector), bypassing the internal spatial-map lookup. Applies the IDENTICAL
-// angular model as the (lon, lat) overload, so the CPU mesh flux path can
-// compose the incidence albedo on each face's OWN A0 (matching the GPU path)
-// without loading a lon/lat SpatialMap onto the thermal planet.
 double Planet::getAlbedoWithIncidence(double A0, double incidence_angle) const {
     return albedoWithIncidenceFromA0(A0, incidence_angle);
 }
 
-// Shared core: normal-incidence Bond albedo A0 + solar incidence angle ->
-// effective visible albedo. Factored out so both getAlbedoWithIncidence
-// overloads apply the EXACT same angular model (byte-identical to the
-// pre-refactor single-function path).
 double Planet::albedoWithIncidenceFromA0(double A0, double incidence_angle) const {
-    // Clamp incidence angle to [0, pi/2] - beyond pi/2 is not illuminated
+    // Incidence beyond pi/2 is not illuminated
     double theta = std::max(0.0, std::min(incidence_angle, M_PI / 2.0));
 
-    // Directional-hemispheric (Hapke) albedo branch (opt-in, gated). Returns the
-    // ANALYTIC closed form A_h(mu0) = 1 - gamma*H(mu0,w), which is guaranteed in
-    // [0, 1] for w in [0, 1] and mu0 in [0, 1] (unlike a numerical hemisphere
-    // integral of the bidirectional Hapke BRDF, which overshoots 1 at grazing
-    // incidence and violates energy conservation). Independent of the Hayne
-    // polynomial below, so the baseline path is untouched when the gate is off.
+    // Hapke directional-hemispheric albedo. The closed form lies in [0, 1] for
+    // all A0 and mu0, so it conserves energy at grazing incidence.
     if (use_hapke_albedo && hapke_albedo_w >= 0.0) {
-        // Per-face albedo scaling: anchor the Hapke directional curve to THIS
-        // face's Bond albedo A0 (looked up from the map above), not the body-
-        // average single-scattering w. gamma = (1-A0)/(1+2*A0) is the exact
-        // inverse of A_h(mu0=1)=A0, so A_h(1)=A0 per face; the gate flag
-        // (hapke_albedo_w >= 0) still selects the branch. This mirrors the GPU
-        // flux path (ptm_thermal_sim hapkeWFromA0 -> w -> gamma=sqrt(1-w)), so
-        // CPU==GPU on mapped faces. No-map runs (A0==body albedo everywhere)
-        // reduce to the former body-w result -> byte-identical.
+        // gamma such that A_h(mu0 = 1) = A0 for this facet; the GPU flux path
+        // uses the same relation
         double a0c = std::max(1e-6, std::min(1.0 - 1e-6, A0));
         double gamma = (1.0 - a0c) / (1.0 + 2.0 * a0c);
         double mu0 = std::cos(theta);            // theta already clamped to [0, pi/2]
         mu0 = std::max(0.0, std::min(1.0, mu0));
         double H = (1.0 + 2.0 * mu0) / (1.0 + 2.0 * mu0 * gamma);
         double A_h = 1.0 - gamma * H;
-        // Analytic guard: A_h(i) MUST be in [0, 1] for all i and all A0.
         assert(A_h >= -1e-9 && A_h <= 1.0 + 1e-9 &&
                "Hapke A_h(i) out of [0,1] — closed-form energy-conservation guard");
         return std::max(0.0, std::min(1.0, A_h));
     }
 
-    // Check if we have albedo coefficients
+    // A = A0 + a (theta/(pi/4))^3 + b (theta/(pi/2))^8 (Hayne et al., 2017, Eq. A8)
     if (albedoCoef.size() >= 2) {
         double a = albedoCoef[0];
         double b = albedoCoef[1];
-
-        // Normalized angles
-        double theta_norm_45 = theta / (M_PI / 4.0);  // theta / (pi/4)
-        double theta_norm_90 = theta / (M_PI / 2.0);  // theta / (pi/2)
-
-        // Compute albedo with incidence angle correction
+        double theta_norm_45 = theta / (M_PI / 4.0);
+        double theta_norm_90 = theta / (M_PI / 2.0);
         double A = A0 + a * std::pow(theta_norm_45, 3) + b * std::pow(theta_norm_90, 8);
-
-        // Clamp to valid range [0, 1]
         return std::max(0.0, std::min(1.0, A));
     }
 
-    // No coefficients available, return base albedo
     return A0;
 }
 
@@ -706,10 +653,7 @@ void Planet::setVectorProperty(const std::string& property_name, const std::vect
 Profile::Profile(const Planet& planet, double lat, const Config& config, bool verbose,
                  double H_override) {
     this->planet = planet;
-    // If a per-face H override was supplied, propagate it to the local copy of
-    // `planet` so that all downstream methods (init_T, update_k, batch grid
-    // sharing, etc.) see the right value. The depth-grid initialization below
-    // also uses H_face directly to avoid relying on this overwrite for clarity.
+    // A per-facet H replaces planet.H in this column's copy of the planet
     const double H_face = (H_override > 0.0) ? H_override : planet.H;
     this->planet.H = H_face;
     this->config = &config;
@@ -719,26 +663,23 @@ Profile::Profile(const Planet& planet, double lat, const Config& config, bool ve
     this->cond_model = config.conductivity_model;
     this->day = planet.day;
 
-    // Calculate a baseline κ for skin depth using a representative cp value
-    // The cp polynomial cp0 + c1*T + c2*T^2 + ... is evaluated at T=200K for a typical estimate
-    // This avoids using cp0 directly which may be negative (e.g., -3.6125 for Moon from Hayne et al. 2017)
+    // Surface skin depth for the non-adaptive grid. cp is evaluated at 200 K,
+    // since c0 alone can be negative (c0 = -3.6125 J kg^-1 K^-1 for the Moon);
+    // 600 J kg^-1 K^-1 is used if the polynomial gives less than 100.
     double cp_representative = planet.cp0;
-    double T_representative = 200.0;  // Representative temperature for cp estimate
+    double T_representative = 200.0;
     double T_power = T_representative;
     for (size_t j = 0; j < planet.cpCoeff.size(); ++j) {
         cp_representative += planet.cpCoeff[j] * T_power;
         T_power *= T_representative;
     }
-    // Ensure cp is positive and reasonable
-    if (cp_representative < 100.0) cp_representative = 600.0;  // Fallback to typical lunar regolith value
+    if (cp_representative < 100.0) cp_representative = 600.0;
 
     double kappa_ref = planet.ks / (planet.rhos * cp_representative);
     double skin_d    = skinDepth(planet.day, kappa_ref);
-    if (skin_d < 0.01) skin_d = 0.01; // minimum skin depth
+    if (skin_d < 0.01) skin_d = 0.01; // at least 1 cm
 
-    // Build spatial grid (adaptive or classic). Use this->planet (which has
-    // H_face applied) so per-face H affects the depth-grid layout, not just
-    // the rho/k initialization below.
+    // The grid is built from this->planet, so a per-facet H also shapes the grid
     std::vector<double> z_tmp;
     if (config.ADAPTIVE_GRID) {
         z_tmp = generateAdaptiveGrid(this->planet, config, verbose);
@@ -748,58 +689,20 @@ Profile::Profile(const Planet& planet, double lat, const Config& config, bool ve
     z().assign(z_tmp.begin(), z_tmp.end());
     nlayers = z().size();
 
-    // Derive layer thicknesses. dz is EXACTLY the depth grid's own spacing --
-    // there is deliberately no minimum-thickness clamp. That clamp was derived
-    // away rather than dropped; the reasoning is recorded here because the
-    // constant it replaced looked protective.
-    //
-    // WHAT THE OLD CLAMP DID. `dz()[i] = max(1e-3, z[i+1]-z[i])` floored dz
-    // WITHOUT touching z, so the two described different columns: the
-    // conduction stencil (d3z/g1/g2 below, surfTemp, botTemp) integrates dz,
-    // while the material model (kc/rho below) and every GPU path index z. The
-    // grid then stopped telescoping -- sum(dz) != z_max -- and the CPU stopped
-    // matching the GPU, which differences z directly and applies no floor
-    // (gpu/thermal_gpu.cpp:319, gpu/thermal_kernels.cl:361). Measured on the
-    // shipped asteroid quickstart: dz0 1.559x too thick, 11 layers affected,
-    // sum(dz) 2.50% deeper than z_max.
-    //
-    // WHY NO FLOOR IS NEEDED. The surface node is MASSLESS -- surfTemp solves
-    // the algebraic balance Qs + k0(T1-T0)/dz0 = eps*sigma*T0^4 with no
-    // rho*c*dz0 capacity -- so the radiative response time
-    // rho*c*dz0/(4*eps*sigma*T^3) does not bound the step at all. Of the
-    // constraints that remain:
-    //   * Surface Newton: its nonlinearity is the top-cell radiative Biot
-    //     number Bi = 4*eps*sigma*T^3*dz0/k0, the ratio of the radiative slope
-    //     to the conductive slope k0/dz0. Bi -> 0 as dz0 -> 0, so a THINNER
-    //     cell makes f more linear and the Newton converges in fewer
-    //     iterations. The old floor raised Bi by 1.56x on the asteroid
-    //     quickstart -- it made this strictly worse. tools/test_surface_newton
-    //     already sweeps dz0 down to 1e-4 m and passes.
-    //   * Tridiagonal conditioning: the CN matrix is a strictly diagonally
-    //     dominant M-matrix for every dz > 0 and cond ~ 1 + 4*kappa*dt/dz^2.
-    //     In float64 that needs dz ~ 1e-10 m to lose 1% -- seven orders below
-    //     the old floor. On the GPU the persistent kernel substeps to Fo<0.49,
-    //     which bounds its conditioning at ~2 independently of dz.
-    //   * float32 depth grid on the GPU: dz must stay above ~10 ulp of z_max,
-    //     i.e. ~1.2e-6 * z_max (about 0.11 um for this asteroid grid) -- four
-    //     orders below the old floor.
-    // What DOES bind is Crank-Nicolson's oscillatory error at the first
-    // interior node, governed by the top-cell Fourier number Fo0 =
-    // kappa*dt/dz0^2 (amplification (1-Fo0)/(1+Fo0), sign-alternating above
-    // 1). Substituting this file's own adaptive grid, dz0 = delta/m with
-    // delta = sqrt(2*kappa/omega), gives
-    //        Fo0 = pi * m^2 / (steps per rotation),
-    // in which kappa CANCELS IDENTICALLY. The binding constraint is therefore
-    // dimensionless and couples dt to m; no constant expressed in meters can
-    // control it, which is why the floor is gone rather than retuned. The
-    // resolution/substep pair is checked explicitly by
-    // warnIfTopCellFourierHigh() instead of being silently clamped here.
+    // Layer thicknesses are the exact differences of z, with no minimum, so
+    // that sum(dz) equals the grid depth and the CPU and GPU solvers see the
+    // same column. A thin top layer is harmless: the surface node has no heat
+    // capacity, and thinning it makes the surface balance more nearly linear.
+    // The resolution that does matter is the top-layer Fourier number, checked
+    // by warnIfTopCellFourierHigh().
     dz().resize(z().size() - 1);
     for (int i = 0; i < static_cast<int>(z().size()) - 1; i++) {
         dz()[i] = z()[i+1] - z()[i];
     }
 
-    // Grid coefficients for variable spacing
+    // Coefficients of the nonuniform second difference (Hayne et al., 2017,
+    // Eqs. A16-A18): p_i = 2 dz_i/d3z_i couples node i to i-1 and
+    // q_i = 2 dz_{i-1}/d3z_i couples it to i+1, for interior node i = j + 1.
     d3z().resize(dz().size() - 1);
     g1().resize(dz().size() - 1);
     g2().resize(dz().size() - 1);
@@ -809,10 +712,9 @@ Profile::Profile(const Planet& planet, double lat, const Config& config, bool ve
         g2()[i] = 2.0 * dz()[i]   / d3z()[i];
     }
 
-    // Initialize thermophysical properties vs. depth.
-    // Use the (possibly per-face overridden) H_face stratification scale so
-    // that low-H regolith profiles concentrate the conductivity/density
-    // transition near the surface and high-H profiles smear it deeper.
+    // Density and contact conductivity rise from surface to deep values with
+    // e-folding depth H (Hayne et al., 2017, Eqs. A2 and A5):
+    // f(z) = f_d - (f_d - f_s) exp(-z/H)
     kc().resize(nlayers);
     rho().resize(nlayers);
     for (int i = 0; i < nlayers; i++) {
@@ -822,7 +724,6 @@ Profile::Profile(const Planet& planet, double lat, const Config& config, bool ve
         rho()[i] = planet.rhod + (planet.rhos - planet.rhod) * df;
     }
 
-    // Initialize temperature, conductivities, cp, kappa
     init_T(planet, lat, verbose);
     update_k();
     update_cp();
@@ -835,78 +736,42 @@ Profile::Profile(const Planet& planet, double lat, const Config& config, bool ve
     }
 }
 
-// LATITUDE-BLIND BY CONTRACT, NOT BY OVERSIGHT -- and `lat` is deliberately
-// unused. Read this before "fixing" it.
-//
-// Every face gets T_avg = T_ss/sqrt(2) computed from the BODY's solar
-// constant, with no cos(lat) and no per-face flux. On the 623 Chimaera
-// grazing facets that is 178.021482 K at every face and every depth, against
-// 104-107 K from the seed that actually ships -- an E_0 of 72-74 K, and since
-// N = SF*ln(E_0/bar)/(-ln rho) that error sets the equilibration requirement.
-//
-// It is nevertheless CORRECT to leave the arithmetic alone, because this
-// column is not the operative initial condition on any default path. Under
-// thermal.spinup_seed: physical (the DEFAULT) it is overwritten before the
-// first step:
-//   * CPU scalar / streamed / per-location depth series -- Model::Model calls
-//     Profile::seedFromMeanFlux (see the seed block in that constructor),
-//   * CPU SIMD batch -- the per-face seed loop in ptm_thermal_sim.cpp,
-//   * GPU -- GpuSharedSeedContext fills the persistent solver's initial-T
-//     buffer from the same thermal::eqSeedColumn().
-// What survives here is thermal.spinup_seed: legacy, whose documented purpose
-// (config_parser.h) is "exactly what produced every result in this repository
-// before that date. Use it to reproduce an old baseline." Giving this function
-// the latitude it accepts would silently break that reproduction contract,
-// which is the only thing the mode exists to provide.
-//
-// The one way this column reaches a `physical` run is an empty forcing series;
-// Model::Model warns by name when that happens rather than substituting in
-// silence. `lat` is kept in the signature because Profile::Profile and the
-// public header pass it, and removing it is an API change with no caller that
-// wants the behavior.
+/**
+ * @brief Initial temperature profile used with thermal.spinup_seed: legacy.
+ *
+ * The surface starts at T_avg = T_max/sqrt(2), with T_max the subsolar
+ * radiative equilibrium temperature of the body. With depth the profile
+ * approaches T_avg plus the geothermal rise Qb z_max/k over the grid depth
+ * (at most 50 K), with an e-folding depth of one surface skin depth. The
+ * result does not depend on latitude: lat is accepted and ignored, so that
+ * legacy runs reproduce earlier results exactly. With the default
+ * spinup_seed: physical this profile is replaced before the first step.
+ */
 void Profile::init_T(const Planet& planet, double /*lat -- see above*/,
                      bool verbose) {
-    // Calculate radiative equilibrium temperature for peak insolation
-    // sqrt(sqrt(x)) is faster than pow(x, 0.25) and mathematically equivalent
+    // Subsolar radiative equilibrium temperature
     double ratio = (1.0 - planet.albedo) * planet.S / (SIGMA_SB * planet.emissivity);
     double T_max = std::sqrt(std::sqrt(ratio));
 
-    // Only print if verbose is true
     if (verbose) {
         std::cout << "Maximum radiative equilibrium temperature: " << T_max << "K" << std::endl;
     }
 
-    // Calculate average temperature (more realistic starting point)
-    // For a slowly rotating body like the Moon, average surface T ~ T_max / sqrt(2) for day side
-    double T_avg = T_max / std::sqrt(2.0);  // ~270 K for Moon
+    double T_avg = T_max / std::sqrt(2.0);  // about 270 K for the Moon
 
-    // Deep temperature: use Hayne et al. (2017) conductivity formula
-    // k_deep = kd * (1 + R350 * T^3) at T ~ T_avg
+    // Deep conductivity at T_avg under the selected law. Under Martinez and
+    // Siegler (2021) it depends on the deep density, not on kd.
     double T_deep_estimate = T_avg;
-    // Deep conductivity for the geothermal-gradient seed. Under Martinez the
-    // deep k depends on rho_d, not on kd (kd does not enter Eq. 10 at all), so
-    // using the Hayne expression here would seed a gradient inconsistent with
-    // the law actually being integrated.
     double k_deep = (cond_model == ConductivityModel::Martinez2021)
                         ? martinezK(T_deep_estimate, planet.rhod)
                         : planet.kd * (1.0 + R350_val * pow3(T_deep_estimate));
     double gradient = planet.Qb / k_deep;  // K/m
     double depth = z().back();
 
-    // Cap the max temperature increase to prevent runaway initialization
-    // For Moon: typical depths are a few meters, gradient ~ 1-3 K/m
-    //
-    // ⚠️ This 50 K cap is a LEGACY-SEED artifact and it is the last remaining
-    // upper bound on a temperature in this file. It survives the 2026-08-26
-    // ceiling removal (thermal_model.h) on purpose: init_T is reached only
-    // under `thermal.spinup_seed: legacy`, whose entire contract is to
-    // reproduce the pre-2026-08-11 initial condition bit for bit, and an
-    // INITIAL CONDITION is not a solution bound -- a correct solver forgets it
-    // within a spin-up. Removing it would silently change what "legacy" means.
-    // What was not acceptable was leaving it SILENT, so it now says when it
-    // binds. Zero shipped configs select the
-    // legacy seed.
-    double delta_T_geo = std::min(gradient * depth, 50.0);  // Max 50K geothermal increase
+    // The 50 K limit belongs to the legacy initial condition, which this
+    // function reproduces exactly. It bounds only the starting profile, not
+    // the solution, and a warning is printed when it applies.
+    double delta_T_geo = std::min(gradient * depth, 50.0);
     if (gradient * depth > 50.0) {
         static std::atomic<bool> announced{false};
         if (!announced.exchange(true)) {
@@ -922,7 +787,6 @@ void Profile::init_T(const Planet& planet, double /*lat -- see above*/,
     }
     double T_deep = T_avg + delta_T_geo;
 
-    // Only print if verbose
     if (verbose) {
         std::cout << "Initializing temperature profile:" << std::endl;
         std::cout << "  Surface average: " << T_avg << "K" << std::endl;
@@ -932,11 +796,9 @@ void Profile::init_T(const Planet& planet, double /*lat -- see above*/,
         std::cout << "  Deep temperature: " << T_deep << "K" << std::endl;
     }
 
-    // Initialize with depth-dependent profile
     T().resize(nlayers);
 
-    // Pre-calculate skin depth once for efficiency
-    // Use representative cp at T=200K instead of cp0 (which may be negative for polynomial form)
+    // Surface skin depth, with cp evaluated at 200 K as in the constructor
     double cp_for_skin = planet.cp0;
     double T_repr = 200.0;
     double T_pow = T_repr;
@@ -949,9 +811,7 @@ void Profile::init_T(const Planet& planet, double /*lat -- see above*/,
     double inv_skin_d = 1.0 / skin_d;  // Use reciprocal to avoid division in loop
 
     for (size_t i = 0; i < nlayers; i++) {
-        // Exponential blend from surface to deep temperature
-        // At surface (z=0): T = T_avg
-        // At depth >> skin_d: T approaches T_deep
+        // T_avg at the surface, approaching T_deep below one skin depth
         double blend = std::exp(-z()[i] * inv_skin_d);
         T()[i] = T_deep + (T_avg - T_deep) * blend;
     }
@@ -977,28 +837,15 @@ EqSeedResult Profile::seedFromMeanFlux(double mean_absorbed_flux, double Qb,
     T().resize(nlayers);
     const EqSeedResult r = eqSeedColumn(in, T().data());
 
-    // The constructor does this after init_T; a re-seed must leave the profile
-    // in the same state or the first step integrates k/cp/kappa from the OLD
-    // temperatures.
+    // Properties must follow the new temperatures before the first step
     update_k();
     update_cp();
     recomputeKappa();
     return r;
 }
 
-// Optimized, race-free, fully vectorized (AVX-512 / AVX2) implementation.
-// Features:
-//  - Optional fused temperature‑dependent material update (k, cp, kappa) each step
-//  - Tridiagonal implicit (Thomas) for small systems
-//  - Jacobi (T_old neighbors) large-system path (parallel + SIMD safe)
-//  - AVX-512 and AVX2 intrinsics; scalar fallback auto-vectorized with #pragma simd
-// Assumptions:
-//  - grid.kappa kept consistent externally or recomputed here if temperature dependent
-//  - cp polynomial coefficients in planet.cpCoeff (size 0 => constant cp0)
-//  - Conductivity k = kc + R350_val * T^3 (if R350_val != 0)
-//  - Arrays: grid.T, grid.k, grid.cp, grid.kappa, grid.kc, grid.rho, grid.g1, grid.g2 sized appropriately
-// PTM_SOLVER_EQFIX: nodes that the removed T_geo floor WOULD have raised.
-// Counted so the release is reported as a number, never assumed to be a no-op.
+// Under PTM_SOLVER_EQFIX: node updates that the geothermal floor would have
+// raised, and node updates tested, reported at the end of the run.
 static std::atomic<long long> g_tgeo_would_clamp{0};
 static std::atomic<long long> g_tgeo_tested{0};
 
@@ -1007,9 +854,8 @@ void noteTgeoRelease(long long would_clamp, long long tested) {
     if (tested)      g_tgeo_tested.fetch_add(tested, std::memory_order_relaxed);
 }
 
-// `t_geo_watch` is 0 unless PTM_SOLVER_EQFIX is on AND this face has Qb > 0,
-// so the gate-off path pays one compare against a register and touches no
-// atomics -- the loop above is unchanged and stays byte-identical.
+// t_geo_watch is 0 unless PTM_SOLVER_EQFIX is set and Qb > 0, so by default
+// this returns at once
 static inline void countTgeoRelease(const double* T, size_t n, double t_geo_watch) {
     if (t_geo_watch <= 0.0) return;
     long long below = 0;
@@ -1017,70 +863,35 @@ static inline void countTgeoRelease(const double* T, size_t n, double t_geo_watc
     noteTgeoRelease(below, static_cast<long long>(n));
 }
 
+/**
+ * Advance one column by dt. The surface and bottom nodes are set first from
+ * the boundary conditions at the start of the step. Properties k, cp and
+ * kappa are then refreshed at the current temperatures, and the interior
+ * nodes are advanced by Crank-Nicolson applied to
+ * rho cp dT/dt = d/dz (k dT/dz) (Hayne et al., 2017, Eqs. A13-A17).
+ * Finally every node is held at or above max(ABSOLUTE_ZERO_K, T_geo).
+ */
 void Profile::update_T(double dt, double Qs, double Qb) {
-    // 0) Boundary conditions (update boundary nodes T[0], T[n-1])
+    // Boundary nodes. The interior solve treats both as known values.
     surfTemp(*this, Qs);
-    // The bottom BC is applied UNCONDITIONALLY. It used to be guarded by
-    // `if (Qb != 0.0)`, which made Qb = 0 mean something no other path meant.
-    //
-    // WHAT THE GUARD DID. The interior Crank-Nicolson solve below runs
-    // i = 1..n_tot-2 and never touches node n-1; surfTemp and the tridiagonal
-    // assembly then CONSUME T[n-1] as a known value. So skipping botTemp does
-    // not give a zero-flux bottom -- it leaves the deepest node frozen at
-    // whatever the initial condition wrote and feeds it back in every step as a
-    // DIRICHLET reservoir. Measured on 623 Chimaera (CPU scalar, Qb = 0, 40
-    // rotations, 8082 steps): T[n-1] drift was 0.000000 K at every step.
-    //
-    // WHY UNCONDITIONAL RATHER THAN `Qb >= 0.0`. botTemp is the discrete
-    // Neumann condition T[n] = T[n-1] + Qb*dz/k; at Qb = 0 it collapses to
-    // T[n] = T[n-1], the insulated boundary, which is what Qb = 0 means
-    // physically. This is also textually what the GPU does -- the persistent
-    // kernel applies the same expression with no branch at all
-    // (gpu/thermal_kernels.cl:614-623) -- so an unconditional call closes a
-    // CPU/GPU divergence. A `Qb >= 0.0` guard would instead open a new one for
-    // Qb < 0 (the GPU would apply the BC and the CPU would not). Qb < 0 is
-    // unreachable in this engine today -- every assignment to planet.Qb is
-    // gated `> 0` or `>= 0` (ptm_thermal_sim.cpp:3551, 13235, 13421) and no
-    // shipped config carries a negative value -- so the two forms are
-    // equivalent on every current run and only the unconditional one stays
-    // equivalent if that ever changes.
-    //
-    // This is NOT a clamp: nothing is bounded, substituted or floored. The
-    // boundary condition is simply evaluated instead of skipped.
+    // The bottom condition is applied for every Qb. At Qb = 0 it gives an
+    // insulated bottom (last node equal to the one above); skipping it would hold the
+    // deepest node fixed at its initial value. The GPU solver applies it the
+    // same way.
     botTemp(*this, Qb);
 
-    // Geothermal-equilibrium floor (mirrors the GPU persistent kernel). In
-    // steady darkness the surface radiates the interior heat flux Qb, so no
-    // node can sustain a temperature below T_geo = (Qb/(eps*sigma))^0.25. The
-    // under-resolved CN substep at a sharp sunlit->shadow transition lets the
-    // upper column drift numerically below this physical floor; clamping the
-    // finalize loop at T_lo = max(CMB, T_geo) corrects only that sub-floor
-    // drift (real PSR floors converge to T_geo from above -> no-op). Per-face,
-    // physics-set, and a FLOOR only -- the arbitrary 500 K ceiling this
-    // note used to contrast itself against no longer exists (thermal_model.h).
-    //
-    // PTM_SOLVER_EQFIX removes it. The floor is not a correction, it is a
-    // Dirichlet pin: it holds layer 0 at the analytically exact
-    // (Qb/(eps*sigma))^0.25 and thereby MASKS the surface Newton's bias, and
-    // its pin on nodes 0/1 defeats the deviation form (measured: arrest onset
-    // j=1 with the floor on, none with it off). Only the absolute physical
-    // floor (the CMB) survives. Nodes that WOULD have been clamped are counted
-    // and reported rather than silently released.
+    // Geothermal floor. In steady darkness the surface radiates the interior
+    // heat flow, so no node can remain below T_geo = (Qb/(eps sigma))^(1/4).
+    // The floor removes numerical undershoot after a sharp sunlit-to-shadow
+    // transition, as in the GPU solver. PTM_SOLVER_EQFIX removes it, leaving
+    // only ABSOLUTE_ZERO_K, and counts the node updates it would have raised.
     const double sigma_sb = config ? config->sigma : ptm::kStefanBoltzmann;
     const double T_geo = (Qb > 0.0)
         ? std::sqrt(std::sqrt(Qb / (emissivity * sigma_sb))) : 0.0;
-    //
-    // Correction-3 rule: under the gate, a path carrying the floor removal
-    // WITHOUT the deviation form must refuse, because the two are one physical
-    // change. This path does NOT refuse, and the exemption is measured rather
-    // than argued: the deviation form's entire benefit is float32 quantization.
-    // In the reference measurement (r1_deviation_2026-08-10/arrest_arms2.json)
-    // the absolute and deviation forms agree to 6.2e-14 K in float64 -- the
-    // algebraic-identity noise floor -- while in float32 the deviation form
-    // recovers 0.0649 K of deficit and removes the arrest at j=1. This path
-    // stores T in double, so there is no arrest here for the deviation form to
-    // remove. The static_assert makes that precondition fail the BUILD rather
-    // than the physics if the state type is ever narrowed.
+    // Without the floor, a float32 column can stall short of equilibrium
+    // because small temperature changes round to zero. This path is float64
+    // and does not stall, which is why it may run under PTM_SOLVER_EQFIX when
+    // the float32 paths may not. The assertion keeps it float64.
     static_assert(std::is_same<
                       std::remove_reference<decltype(grid.T[0])>::type,
                       double>::value,
@@ -1099,19 +910,19 @@ void Profile::update_T(double dt, double Qs, double Qb) {
     if (n_tot < 3) return;            // need at least 1 interior node
     const size_t n_int = n_tot - 2;   // number of interior nodes
 
-    // 1) Optional fused temperature-dependent material refresh (k, cp, kappa)
+    // Refresh k, cp and kappa at the current temperatures (every step unless
+    // MATERIAL_UPDATE_INTERVAL > 1; the counter is shared by all columns on a thread)
     const int mat_interval = (config ? config->MATERIAL_UPDATE_INTERVAL : 1);
     static thread_local size_t s_material_step_counter = 0;
     const bool do_material_refresh = (mat_interval <= 1) || ((s_material_step_counter % mat_interval) == 0);
 
-    // Martinez & Siegler (2021) makes k temperature-dependent through the
-    // SOLID term, so it is temperature-dependent even when R350 == 0.
+    // Under Martinez and Siegler (2021) the solid term also depends on T, so
+    // k varies with temperature even when R350 = 0
     const bool martinez    = (cond_model == ConductivityModel::Martinez2021);
     const bool temp_dep_k  = martinez || (R350_val != 0.0);
     const bool temp_dep_cp = !planet.cpCoeff.empty();
 
-    // Martinez path: scalar, kept out of the SIMD block below so that block
-    // stays textually and bit-for-bit identical for the default Hayne law.
+    // Martinez and Siegler (2021) law, scalar
     if (martinez && do_material_refresh) {
         const size_t deg = planet.cpCoeff.size();
         for (size_t i = 0; i < n_tot; ++i) {
@@ -1266,7 +1077,7 @@ void Profile::update_T(double dt, double Qs, double Qb) {
     }
     ++s_material_step_counter;
 
-    // 2) Snapshot old temperatures (thread-local scratch)
+    // Temperatures at the start of the step, boundary nodes included
     alignas(64) static thread_local std::vector<double> T_old;
     static thread_local size_t cached_n = 0;
     if (cached_n != n_tot) {
@@ -1275,13 +1086,13 @@ void Profile::update_T(double dt, double Qs, double Qb) {
     }
     std::copy(grid.T.begin(), grid.T.end(), T_old.begin());
 
-    // Aliases (restrict to help vectorizer)
     double* __restrict Tptr         = grid.T.data();
     const double* __restrict kappa  = grid.kappa.data();
-    const double* __restrict g1p    = grid.g1.data();   // size n_int (coupling i-1->i)
-    const double* __restrict g2p    = grid.g2.data();   // size n_int (coupling i+1->i)
+    const double* __restrict g1p    = grid.g1.data();   // p_i, coupling to node i-1
+    const double* __restrict g2p    = grid.g2.data();   // q_i, coupling to node i+1
 
-    // 3) Decide solver path: implicit-for-all (Crank–Nicolson + Thomas) or fallback
+    // Crank-Nicolson with a tridiagonal solve unless IMPLICIT_ALL is off and
+    // the column exceeds THOMAS_LIMIT (default: always Crank-Nicolson)
     bool use_implicit = false;
     if (config) {
         if (config->IMPLICIT_ALL) {
@@ -1292,48 +1103,48 @@ void Profile::update_T(double dt, double Qs, double Qb) {
     }
 
     if (use_implicit) {
-        // Assemble tridiagonal CN system A x = d for interior nodes [1..n_tot-2]
-        // Using flux-based formulation: dT/dt = (1/(rho*cp)) * d/dz(k * dT/dz)
-        // This properly handles spatially-varying conductivity by using k at interfaces
         if (n_int == 0) return;
 
         memory_pool.ensure_capacity(n_int);
-        double* a = memory_pool.a();  // lower diag
-        double* b = memory_pool.b();  // main diag
-        double* c = memory_pool.c();  // upper diag
-        double* d = memory_pool.d();  // RHS (will be overwritten with solution)
+        double* a = memory_pool.a();  // sub-diagonal
+        double* b = memory_pool.b();  // main diagonal
+        double* c = memory_pool.c();  // super-diagonal
+        double* d = memory_pool.d();  // right-hand side, then the solution
 
         const double* __restrict kptr = grid.k.data();
         const double* __restrict rhoptr = grid.rho.data();
         const double* __restrict cpptr = grid.cp.data();
 
+        // Row for interior node i = j + 1. The flux divergence is
+        // alpha T[i-1] - (alpha + beta) T[i] + beta T[i+1], with
+        // alpha = p_i k[i-1] and beta = q_i k[i]: the conductance of each link
+        // is taken at its shallower node (Hayne et al., 2017, Eqs. A15-A17).
+        // Half of it is taken at the new time (matrix) and half at the old (d).
         #pragma omp simd
         for (size_t j = 0; j < n_int; ++j) {
-            const size_t i   = j + 1;       // interior node index in [1..n_tot-2]
-            const double g1v = g1p[i-1];    // coefficient for T[i-1] coupling
-            const double g2v = g2p[i-1];    // coefficient for T[i+1] coupling
+            const size_t i   = j + 1;
+            const double g1v = g1p[i-1];
+            const double g2v = g2p[i-1];
 
-            // Flux-based formulation: use k[i-1] for lower interface, k[i] for upper
-            // This matches heat1d and properly handles variable conductivity
-            const double alpha = g1v * kptr[i-1];  // conductivity-weighted lower coupling
-            const double beta  = g2v * kptr[i];    // conductivity-weighted upper coupling
+            const double alpha = g1v * kptr[i-1];
+            const double beta  = g2v * kptr[i];
             const double inv_rhocp = dt / (rhoptr[i] * cpptr[i]);
 
             a[j] = -0.5 * inv_rhocp * alpha;
             b[j] =  1.0 + 0.5 * inv_rhocp * (alpha + beta);
             c[j] = -0.5 * inv_rhocp * beta;
 
-            // RHS using old neighbors (Crank-Nicolson explicit part)
             d[j] = T_old[i] + 0.5 * inv_rhocp * (alpha * T_old[i-1] - (alpha + beta) * T_old[i] + beta * T_old[i+1]);
         }
 
-        // Fold boundary values into RHS and zero the corresponding coefficients
+        // The boundary nodes were set above and are held over the step, so
+        // their terms move to the right-hand side
         d[0]       -= a[0] * Tptr[0];
         d[n_int-1] -= c[n_int-1] * Tptr[n_tot - 1];
         a[0] = 0.0;
         c[n_int - 1] = 0.0;
 
-        // Light diagonal regularization to avoid accidental zero pivots
+        // Guard against a zero or non-finite pivot
         constexpr double eps = 1e-15;
         #pragma omp simd
         for (size_t j = 0; j < n_int; ++j) {
@@ -1342,17 +1153,15 @@ void Profile::update_T(double dt, double Qs, double Qb) {
             }
         }
 
-        // Solve (solution overwrites d)
         solveTridiagonalOptimized(a, b, c, d, static_cast<int>(n_int));
 
-        // Scatter back into interior nodes
         #pragma omp simd
         for (size_t j = 0; j < n_int; ++j) {
             Tptr[j + 1] = d[j];
         }
 
-        // NaN guard + the physical T_geo/CMB FLOOR. No upper bound: the
-        // temperature ceiling was removed 2026-08-26 (thermal_model.h).
+        // A non-finite node keeps its old value; every node is held at or
+        // above T_lo. There is no upper bound.
         #pragma omp parallel for schedule(static) if(n_tot > 1024)
         for (size_t i = 0; i < n_tot; ++i) {
             if (!std::isfinite(Tptr[i])) Tptr[i] = T_old[i];
@@ -1362,12 +1171,12 @@ void Profile::update_T(double dt, double Qs, double Qb) {
         return;
     }
 
-    // 4) Fallback paths:
-    //    - If small enough, use Thomas as before
-    //    - Else, do a single CN Jacobi-like sweep with SIMD (uses T_old neighbors)
-
+    // Reached only without a Config, or with IMPLICIT_ALL off and more than
+    // THOMAS_LIMIT interior nodes: Crank-Nicolson as above for up to
+    // THOMAS_MAX_SIZE nodes, else an
+    // explicit (forward Euler) step, which is stable only for
+    // dt < dz^2/(2 kappa) (see getTimeStep).
     if (n_int <= THOMAS_MAX_SIZE) {
-        // Small system fallback: Thomas algorithm with flux-based formulation
         memory_pool.ensure_capacity(n_int);
         double* a = memory_pool.a();
         double* b = memory_pool.b();
@@ -1417,9 +1226,7 @@ void Profile::update_T(double dt, double Qs, double Qb) {
         return;
     }
 
-    // Large system: SIMD-friendly single CN sweep (Jacobi update using T_old neighbors)
-    // Large system fallback: use flux-based explicit update (no SIMD for now to ensure correctness)
-    // The SIMD versions below use the old kappa-based formulation and need rewriting for flux-based
+    // Explicit step (Hayne et al., 2017, Eq. A17)
     const double* __restrict kptr = grid.k.data();
     const double* __restrict rhoptr = grid.rho.data();
     const double* __restrict cpptr = grid.cp.data();
@@ -1429,16 +1236,14 @@ void Profile::update_T(double dt, double Qs, double Qb) {
         const double g1v  = g1p[i-1];
         const double g2v  = g2p[i-1];
 
-        // Flux-based formulation
         const double alpha = g1v * kptr[i-1];
         const double beta  = g2v * kptr[i];
         const double inv_rhocp = dt / (rhoptr[i] * cpptr[i]);
 
-        // Explicit forward Euler with flux-based coefficients
         Tptr[i] = T_old[i] + inv_rhocp * (alpha * T_old[i-1] - (alpha + beta) * T_old[i] + beta * T_old[i+1]);
     }
 
-#if 0  // Disabled: SIMD paths need updating for flux-based formulation
+#if 0  // Disabled: uses kappa in place of the link conductances above
 #if defined(AVX512_ENABLED)
     {
         const size_t VS = 8;
@@ -1566,7 +1371,7 @@ void Profile::update_T(double dt, double Qs, double Qb) {
 #endif  // AVX512/AVX2/scalar
 #endif  // #if 0 - disabled SIMD paths
 
-    // NaN guard + the physical T_geo/CMB floor, as above. No upper bound.
+    // Non-finite values and lower bound, as above
     #pragma omp parallel for schedule(static) if(n_tot > 1024)
     for (size_t i = 0; i < n_tot; ++i) {
         if (!std::isfinite(Tptr[i])) Tptr[i] = T_old[i];
@@ -1575,8 +1380,7 @@ void Profile::update_T(double dt, double Qs, double Qb) {
     countTgeoRelease(Tptr, n_tot, T_geo_watch);
 }
 
-// See the declaration in thermal_model.h for why the three changes share one
-// gate. Announced once so a run's log records which solver it used.
+// Read once; a message in the run log records that the option is set
 bool solverEqFixEnabled() {
     static const bool on = [] {
         const char* e = std::getenv("PTM_SOLVER_EQFIX");
@@ -1593,20 +1397,12 @@ bool solverEqFixEnabled() {
     return on;
 }
 
-// Surface-BC certificate, accumulated PER THREAD.
-//
-// It records the per-run maximum achieved |f|/(4*eps*sigma*T^3), the mean
-// iteration count, and three exception counts: the step limiter's growth
-// branch (unreachable from the max(T_eq, T1) seed, so if it fires that premise
-// has broken and the iterate can be off by hundreds of K), the iteration cap,
-// and solves that only the round-off floor could terminate.
-//
-// Deliberately NOT atomics. The surface BC runs once per face per substep:
-// 3.8e8 solves on a 12,800-face lunation at hourly cadence. Two contended
-// relaxed fetch_adds per solve cost 8.5x the ENTIRE thermal phase -- measured
-// 2 s -> 17 s on crater80N, with the scalar surface solve itself costing
-// nothing measurable. Each thread owns its block; reportSurfaceNewtonStats()
-// sums them once, at the end.
+// Convergence summary of the surface balance: largest residual [K], mean
+// iterations, and counts of solves that hit the warming-step limiter, the
+// iteration cap or the round-off floor. Each thread keeps its own counts,
+// since the balance is solved once per facet per substep and shared atomic
+// counters measurably slowed the thermal phase. reportSurfaceNewtonStats()
+// adds them at the end of the run.
 namespace {
 struct SurfaceBCTally {
     long long solves = 0, iters = 0, ulp = 0, growth = 0, cap = 0;
@@ -1615,8 +1411,7 @@ struct SurfaceBCTally {
 std::mutex g_tally_mutex;
 std::vector<SurfaceBCTally*> g_tallies;
 
-// Deliberately never freed: the registry must outlive every worker thread, and
-// it is one 48-byte block per thread.
+// Never freed: the counts must outlive the worker threads (48 bytes per thread)
 SurfaceBCTally* newSurfaceBCTally() {
     auto* t = new SurfaceBCTally();
     std::lock_guard<std::mutex> lk(g_tally_mutex);
@@ -1627,8 +1422,7 @@ SurfaceBCTally* newSurfaceBCTally() {
 
 double surfaceBCTolK() {
     static const double tol = [] {
-        // Legacy name honored, with a warning, so an existing diagnostic script
-        // does not silently lose its override.
+        // The former name PTM_SOLVER_EQFIX_TOLK is still accepted, with a warning
         const char* legacy = std::getenv("PTM_SOLVER_EQFIX_TOLK");
         const char* e      = std::getenv("PTM_SURFACE_BC_TOLK");
         if ((!e || !*e) && legacy && *legacy) {
@@ -1680,10 +1474,8 @@ void reportSurfaceNewtonStats() {
     }
     const long long w = g_tgeo_would_clamp.load(std::memory_order_relaxed);
     const long long n = g_tgeo_tested.load(std::memory_order_relaxed);
-    // Printed through a LOCAL stream. std::cout arrives here carrying
-    // `std::fixed << std::setprecision(1)` from an earlier banner, which
-    // renders a 3e-13 K residual as "0.0" -- a run reporting a number that is
-    // not the number it measured, i.e. the unwatched side-channel archetype.
+    // Formatted in a local stream: std::cout may carry fixed, one-decimal
+    // formatting from earlier output, which would print a small residual as 0.0
     if (ns > 0) {
         std::ostringstream o;
         o << "[Thermal] surface-BC certificate: max achieved "
@@ -1734,56 +1526,28 @@ void surfTemp(Profile& p, double Qs) {
     const double dz0     = p.dz()[0];
     const double T1      = p.T()[1];
 
-    // The whole algorithm -- seed, relaxation, exit criterion, ulp floor and
-    // step limiter -- lives in solveSurfaceBC() (thermal_model.h) so that the
-    // CPU scalar path, the CPU SIMD batch path and the OpenCL kernel cannot
-    // drift apart again. See that header block for the derivation.
+    // Same solver as the batch path (see solveSurfaceBC in thermal_model.h)
     const SurfaceBCSolution s =
         solveSurfaceBC(Qs, T1, k0, dz0, epsilon, sigma, surfaceBCTolK());
     noteSurfaceBCSolution(s);
     p.T()[0] = s.T;
 }
 
-// ---------------------------------------------------------------------------
-// OUTPUT-EPOCH SURFACE TEMPERATURE (fix/frame-forcing-epoch)
-//
-// The surface node is MASSLESS: solveSurfaceBC() determines T[0] algebraically
-// from (Qs, T[1], k0, dz0). It is therefore not a state variable that is
-// carried across a step -- it is a DIAGNOSTIC of whatever epoch it was last
-// evaluated at. So a frame filed under output index t must report the surface
-// evaluated with the flux AT times[t] against the interior AT times[t]. That
-// is one of two independent properties of a frame; the other, that the
-// interior is the state at times[t], is what fix/output-time-alignment (PR #66)
-// established.
-//
-// Before this function existed every path reported, instead, whatever the last
-// substep it happened to take had left in T[0], whose flux epoch trails
-// times[t] by:
-//     CPU scalar        one substep      (surfFlux() at the substep START)
-//     CPU SIMD batch    half a substep   (flux sampled at the substep MIDPOINT)
-//     GPU persistent    a full OUTPUT interval  (one flux value is held across
-//                       the whole interval and the frame is stored before it)
-// Scored against a 32x-output-cadence reference run on the 80 N tutorial
-// crater at 118 output steps, the mean error over sunrise frames was 10.4 K,
-// 6.3 K and 188.7 K respectively.
-//
-// NON-MUTATING, deliberately. Writing the answer back into T[0] would change
-// k(T[0]) at the next substep on the GPU and CPU-batch paths -- both refresh
-// material properties BEFORE the surface solve -- and so would move the
-// trajectory. Then chunk-vs-single-shot equivalence and the byte-identity
-// baselines would both be in play for what is an OUTPUT defect. The
-// integration is left exactly as it was; only the reported number changes.
-//
-// The floor is the same one Profile::update_T applies to the column it stores,
-// so the reported number cannot sit below a floor the integrator enforces.
+// The surface node has no heat capacity, so its temperature is a function of
+// the absorbed flux and the column at a given instant rather than a carried
+// state. The value left in T[0] by the last substep belongs to that substep's
+// flux, which can lag the output time by up to a full output interval; the
+// error is largest at sunrise. The output value is therefore re-solved at the
+// output time.
+// It is not written back: on the batch and GPU paths k(T[0]) enters the next
+// step, so writing it would change the integration.
 double outputSurfaceTemp(const Profile& p, double Qs, double Qb) {
     const double sigma = p.config ? p.config->sigma : ptm::kStefanBoltzmann;
     const SurfaceBCSolution s = solveSurfaceBC(Qs, p.T()[1], p.k()[0], p.dz()[0],
                                                p.emissivity, sigma, surfaceBCTolK());
-    // A solve that gives up must be visible in the per-run certificate, the
-    // same as every other solve on this path.
     noteSurfaceBCSolution(s);
 
+    // Same lower bound as Profile::update_T()
     const double T_geo = (Qb > 0.0)
         ? std::sqrt(std::sqrt(Qb / (p.emissivity * sigma))) : 0.0;
     const double T_lo  = solverEqFixEnabled() ? ABSOLUTE_ZERO_K
@@ -1797,12 +1561,8 @@ double outputSurfaceTempBatch(const ThermalBatchSoA& batch, int face_idx, double
     const double T1 = batch.T[1 * THERMAL_BATCH_SIZE + f];
     const double rho0 = batch.rho[0 * THERMAL_BATCH_SIZE + f];
 
-    // k0 exactly as updateMaterialPropertiesBatchSIMD() would set it at the
-    // top of the next substep: from the column's CURRENT T[0]. Reading
-    // batch.k instead would use the value refreshed one substep ago. This runs
-    // once per face per OUTPUT step, not in an inner loop, so it can use the
-    // reference dispatch form that test_conductivity_model.cpp pins rather
-    // than a fourth hand-copy of the two laws.
+    // k0 at the current T[0], as the next substep would compute it; batch.k
+    // holds the value from one substep earlier
     const double k0 = conductivityK(batch.cond_model, T0,
                                     batch.kc[0 * THERMAL_BATCH_SIZE + f],
                                     rho0, batch.R350_val);
@@ -1811,9 +1571,8 @@ double outputSurfaceTempBatch(const ThermalBatchSoA& batch, int face_idx, double
                                          batch.emissivity[f], batch.sigma_sb,
                                          surfaceBCTolK());
     noteSurfaceBCSolution(s);
-    // PTM-846 (thermal.column_step: midpoint only; legacy is untouched): the stored layer 0 is the
-    // step's MIDPOINT surface, so k0 from it lags the frame epoch by half a substep -- an O(dt) error in
-    // the reported surface of an otherwise second-order step. Iterate k0 = k(T0) to self-consistency.
+    // With the midpoint step, layer 0 holds the midpoint surface, so k0 from it
+    // lags by half a step, a first-order error. Iterate k0 = k(T0) to convergence.
     if (batch.output_surface_self_consistent_k0) {
         for (int it = 0; it < 8; ++it) {
             const double k0i = conductivityK(batch.cond_model, s.T, batch.kc[f], rho0, batch.R350_val);
@@ -1826,14 +1585,8 @@ double outputSurfaceTempBatch(const ThermalBatchSoA& batch, int face_idx, double
         }
     }
 
-    // Same T_geo floor advanceTimestep() applies to the column it leaves
-    // behind, and NO upper clamp -- which is now true of the scalar flavor
-    // above as well, since the 500 K ceiling was removed 2026-08-26
-    // (thermal_model.h). Until then the two helpers deliberately mirrored
-    // DIFFERENT bounds because the paths they report for had different bounds;
-    // that divergence is what the clamp-path audit recorded, and it is
-    // gone. This path refuses to run under PTM_SOLVER_EQFIX, so there is no
-    // floor-release branch here.
+    // Same geothermal floor as advanceTimestep(). The batch path does not run
+    // under PTM_SOLVER_EQFIX, so the floor always applies here.
     const double qb = batch.Qb[f];
     if (qb > 0.0) {
         const double T_geo = std::sqrt(std::sqrt(qb / (batch.emissivity[f] * batch.sigma_sb)));
@@ -1843,10 +1596,9 @@ double outputSurfaceTempBatch(const ThermalBatchSoA& batch, int face_idx, double
 }
 
 void botTemp(Profile& p, double Qb) {
-    // Set bottom temperature using heat flux boundary condition.
-    // PTM-853: k of the bottom LINK, k_{N-2} -- the conductance the CN stencil gives that link
-    // (k at the shallower node), so the link conducts exactly Qb. k_{N-1} (before) admitted
-    // Qb k_{N-2}/k_{N-1} (energy ledger R_bot ~1e-3 on the Moon grid). heat1d's botTemp uses k[-2].
+    // dT/dz = Qb/k at the bottom (Hayne et al., 2017, Eq. A12). k is taken at
+    // the shallower node of the bottom link, the conductance the interior
+    // stencil gives that link, so the link carries exactly Qb.
     int n = p.T().size() - 1;
     double kb = p.k()[n-1];
     double dzb = p.dz()[n-1];
@@ -1854,9 +1606,10 @@ void botTemp(Profile& p, double Qb) {
     p.T()[n] = p.T()[n-1] + Qb * dzb / kb;
 }
 
-// getTimeStep with pow2 optimization
 double getTimeStep(const Profile& p, const Planet& planet, double day,
                    const Config& config, bool verbose) {
+    // Explicit stability limit, Fourier number below 0.5 in every layer
+    // (Hayne et al., 2017, Eq. A19)
     double max_fourier = 0.49;
     double dt_min = day;
     int critical_layer = -1;
