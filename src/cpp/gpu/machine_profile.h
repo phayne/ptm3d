@@ -2,44 +2,20 @@
 
 /**
  * @file machine_profile.h
- * @brief Per-host GPU dispatch profile (Phase R robustness, R1).
+ * @brief Per-host GPU limits: the thermal dispatch time budget, the calibrated dispatch profile and the VRAM record.
  *
- * A small, dependency-free JSON record written by `ptm_thermal_sim
- * --calibrate-gpu` and consumed by (a) the in-solver dispatch self-chunking
- * (R2, thermal_opencl.cpp) and (b) the wedge-safe runners (R3, python, which
- * parse the same file). The record captures the machine-specific limits that
- * the 07-16→07-20 crash taxonomy showed are the difference between a healthy
- * run and a macOS+AMD gpusKillClientExt command-buffer watchdog kill:
+ * The macOS OpenCL runtime on AMD GPUs kills a client (gpusKillClientExt)
+ * whose command buffer runs longer than about 2-3 s. The GPU thermal solver
+ * therefore splits its persistent kernel into launches of at most
+ * max_timesteps_per_dispatch timesteps, sized so that one launch stays under
+ * the budget of dispatchTargetSeconds().
  *
- *   - safe_dispatch_ceiling_s : max wall-clock a SINGLE clEnqueueNDRangeKernel
- *                               may take before the driver watchdog risk.
- *                               See dispatchTargetSeconds() below — the
- *                               older "~15-30 s launches survive" reading of
- *                               memory/gpu_hang_amd_macos.md was WRONG and cost
- *                               a run on 2026-08-16.
- *   - max_timesteps_per_dispatch : the derived ceiling the solver actually
- *                               enforces — the persistent kernel loops this
- *                               many timesteps per launch at most. Derived from
- *                               the measured per-timestep kernel cost so that
- *                               one launch stays under safe_dispatch_ceiling_s.
- *                               (This is the direct wedge dimension: the
- *                               yearlong wedge was 1560 timesteps in ONE
- *                               unbroken dispatch vs the proven-safe ~240.)
- *   - kernel_ms_per_step_per_batch, overhead_per_batch_s : the two terms of
- *                               the FIXED cost model ported from
- *                               scripts/run_yearlong_wedge_safe.py mode
- *                               calibrate (n_batches x per_batch + overhead).
- *   - recommended_batch_size : the proven-safe gpu_batch_size for this host.
- *
- * DESIGN RULE (Phase R family): "compute what you're about to do, check it's
- * sane, refuse loudly if not." When no profile exists the consumers fall back
- * to conservativeDefault() and WARN — they never silently assume this
- * machine's 384 GB / W6800X limits on a colleague's laptop.
- *
- * The file format is a flat JSON object of scalars; it is written by this
- * header and by scripts/ptm_machine_profile.py, and both parse it. Kept flat
- * and hand-serialized on purpose: no yaml-cpp / nlohmann dependency is pulled
- * into the GPU translation unit for one tiny record.
+ * `ptm_thermal_sim --calibrate-gpu` (or the in-run auto-calibration) measures
+ * the per-timestep kernel cost and writes the profile, a flat JSON object of
+ * scalars. It is read by loadMachineProfile() here and by
+ * scripts/ptm_run_guard.py. A host without a profile uses conservativeDefault()
+ * and is warned. The JSON is written and parsed by hand, so the GPU code needs
+ * no JSON library.
  */
 
 #include <algorithm>
@@ -58,73 +34,42 @@
 
 namespace gpu {
 
-/// Wall-clock budget for ONE clEnqueueNDRangeKernel of pure stepping, in
-/// seconds. Everything else in this header (and the calibrator) derives the
-/// enforced timestep ceiling from this number and the measured per-step cost.
+/// Default wall-clock budget for one GPU thermal kernel launch [s].
 ///
-/// 2.0 s, not the 25 s this file shipped with through 2026-08-16. The 25 s came
-/// from reading memory/gpu_hang_amd_macos.md as "~15-30 s launches survive
-/// repeatedly"; the surviving-run record on this host (macOS + AMD Radeon PRO
-/// W6800X Duo) says the driver's real patience is ~2-3 s:
+/// The macOS OpenCL runtime on AMD GPUs kills a client whose command buffer
+/// runs longer than about 2-3 s. The adaptive self-chunk loop
+/// (enqueuePersistentSelfChunked in thermal_opencl.cpp) sizes each launch from
+/// the cost of the previous one and can overshoot by a few percent, so the
+/// default sits below that limit. Splitting changes launch boundaries only,
+/// never computed values. A host with a more tolerant driver can raise the
+/// budget, or pin the step count with PTM_MAX_TIMESTEPS_PER_DISPATCH, which
+/// takes precedence over everything in this header.
 ///
-///   - 2026-08-16: `examples/europa_high_res.yaml` (ico7, 327,680 faces) was
-///     auto-calibrated to 2986 timesteps/dispatch under the 25 s target and
-///     dispatched all 600 equilibration steps in one ~5.0 s launch. The driver
-///     killed the client (`gpusKillClientExt`, SIGABRT). A ~5 s launch is not
-///     survivable here.
-///   - Every long production run that DID survive kept dispatches under ~2.5 s:
-///     the standing mitigation is `PTM_MAX_TIMESTEPS_PER_DISPATCH=50`, which is
-///     ~2.5 s at 509k faces, and the 2026-08-14 lunar run's single
-///     dispatches measured 2.0-2.9 s.
-///   - The historical wedge trio (2026-07-16..20) were all multi-thousand-step
-///     single dispatches (1560-8000 steps), i.e. tens of seconds.
-///
-/// This is a HOST-driver property, not a physics knob: the self-chunk split is
-/// numerically inert (same CN updates, same order — see thermal_opencl.cpp
-/// enqueuePersistentSelfChunked), and the measured cost of an extra chunk
-/// boundary on this host is ~0.24 ms (overhead_per_batch_s), so a 2 s budget
-/// costs ~0.012% wall time versus 25 s.
-///
-/// Escape hatch for a host with a more patient driver: set
-/// PTM_MAX_TIMESTEPS_PER_DISPATCH (honored ahead of everything here), or
-/// `--calibrate-gpu --safe-ceiling-s <s>` for the hand-run profile path.
-///
-/// 2026-11-04: the budget is now a run-time value, default 1.5 s (Paul). The
-/// adaptive self-chunk loop sizes each sub-dispatch FROM the previous one's
-/// measured cost, so it lands near the budget and overshoots by a few percent:
-/// at 2.0 s the production Moon3D setting (509k faces, batch 1280, 25
-/// equilibration orbits) logged 47 of 2,388 sub-dispatches above 2.0 s (max
-/// 2,052 ms). 1.5 s keeps every launch under ~1.6 s. The split is numerically
-/// inert, so the value changes dispatch boundaries only, never results.
-///
-/// Resolution, first match wins: env PTM_GPU_DISPATCH_TARGET_S, then
-/// config gpu.dispatch_target_s (pushed with setDispatchTargetSeconds at
-/// config time), then kDefaultDispatchTargetSeconds. Accepted range 0.1-10 s;
-/// anything else warns and is ignored. The resolved value and its source go
-/// to stdout once and to provenance.txt.
+/// Resolution, first match wins: environment PTM_GPU_DISPATCH_TARGET_S, then
+/// gpu.dispatch_target_s (passed in with setDispatchTargetSeconds()), then this
+/// default. Values outside 0.1-10 s warn and are ignored. The main program
+/// prints the resolved value and its source and writes both to provenance.txt.
 constexpr double kDefaultDispatchTargetSeconds = 1.5;
 
-/// The adaptive loop sizes each sub-dispatch to THIS fraction of the budget,
-/// so the budget is a ceiling rather than an aim point. Sizing from the
-/// previous chunk's cost cannot see the next chunk's cost rise as the column
-/// warms: measured on Moon3D 509k (25 equilibration orbits, 3,088 consecutive
-/// chunk pairs) the per-step cost rose at most x1.094 between chunks (once;
-/// otherwise <= x1.045). Aiming at 0.9 x budget leaves room for that
-/// (0.9 x 1.094 = 0.985). Dispatch boundaries only, never results.
+/// Fraction of the budget the adaptive loop aims each launch at, so the budget
+/// is a ceiling rather than a target. The per-step cost can rise by up to about
+/// 9% from one launch to the next as the column warms, and 0.9 x 1.094 < 1.
 constexpr double kDispatchSizingHeadroom = 0.9;
 
 namespace dispatch_target_detail {
+/// Resolved dispatch budget and where it came from.
 struct State {
     double config_value = -1.0;   // from gpu.dispatch_target_s (-1 = unset)
     double resolved = -1.0;
     std::string source;
 };
 inline State& state() { static State s; return s; }
+/// Accepted dispatch budget range [s].
 inline bool inRange(double v) { return v >= 0.1 && v <= 10.0; }
 }  // namespace dispatch_target_detail
 
-/// Config hook: call before the first GPU dispatch. Out-of-range values warn
-/// and are ignored (the default or the environment then applies).
+/// Set the budget from gpu.dispatch_target_s [s]. Call before the first GPU
+/// dispatch. Out-of-range values warn and are ignored.
 inline void setDispatchTargetSeconds(double v) {
     auto& st = dispatch_target_detail::state();
     if (!dispatch_target_detail::inRange(v)) {
@@ -136,8 +81,9 @@ inline void setDispatchTargetSeconds(double v) {
     st.resolved = -1.0;   // re-resolve on next use
 }
 
-/// The per-dispatch wall-clock budget [s] that every GPU thermal dispatch is
-/// sized against (adaptive self-chunking, profile re-derivation, calibrator).
+/// Per-launch wall-clock budget [s] that GPU thermal launches are sized
+/// against (adaptive self-chunking, profile re-derivation, calibration).
+/// Resolved on first use, see kDefaultDispatchTargetSeconds.
 inline double dispatchTargetSeconds() {
     auto& st = dispatch_target_detail::state();
     if (st.resolved > 0.0) return st.resolved;
@@ -162,11 +108,14 @@ inline double dispatchTargetSeconds() {
     return st.resolved;
 }
 
+/// Where the budget came from: "env PTM_GPU_DISPATCH_TARGET_S",
+/// "config gpu.dispatch_target_s" or "default".
 inline std::string dispatchTargetSource() {
     dispatchTargetSeconds();
     return dispatch_target_detail::state().source;
 }
 
+/// Calibrated GPU dispatch limits of one host, as stored in machine_profile.json.
 struct MachineProfile {
     int         schema_version          = 2;
     bool        valid                   = false;   // true only if loaded from a real file
@@ -176,40 +125,33 @@ struct MachineProfile {
     std::string created_utc             = "";
 
     // The enforced limits.
-    double      safe_dispatch_ceiling_s = kDefaultDispatchTargetSeconds;  // per launch (stored; enforced against dispatchTargetSeconds())
-    int         max_timesteps_per_dispatch = 50;   // the R2 self-chunking ceiling
+    double      safe_dispatch_ceiling_s = kDefaultDispatchTargetSeconds;  // budget at calibration [s] (launches use dispatchTargetSeconds())
+    int         max_timesteps_per_dispatch = 50;   // the self-chunking ceiling
     int         recommended_batch_size  = 8000;
 
-    // The measured cost-model terms (informational; used to (re)derive the
-    // ceiling and by the runner's launch-time consistency check).
+    // Cost model: one launch of n timesteps costs about n kernel_ms_per_step_per_batch
+    // [ms] plus overhead_per_batch_s [s]. Used to re-derive the ceiling and by
+    // the run guard's launch-time check.
     double      kernel_ms_per_step_per_batch = 0.0;
     double      overhead_per_batch_s    = 0.0;
     int         n_layers_probe          = 0;
     int         batch_size_probe        = 0;
 
-    // Representative-grid provenance (schema v2). Written by the in-run
-    // auto-calibrate path so a later run can decide whether a stored profile
-    // matches its production grid before reusing its dispatch ceiling instead
-    // of re-probing. The per-dispatch kernel cost is driven by n_layers and the
-    // von-Neumann substep count (substeps ∝ dt·kappa/dz_min²), so those are the
-    // grid fields we store and compare. Zero/false on schema-1 profiles ⇒ the
-    // grid is "unknown" ⇒ a mismatch ⇒ a safe re-calibrate (never a silent
-    // reuse of a ceiling measured for a different grid).
+    // Grid the profile was calibrated on (schema 2), compared by
+    // gridMatchesProfile() before a stored ceiling is reused. The kernel cost
+    // per timestep scales with n_layers and, under the Fourier-number limit,
+    // with the substep count, which is proportional to dt kappa / dz_min^2.
+    // Zero on schema-1 profiles, which therefore never match.
     double      dz_min_probe            = 0.0;   // finest near-surface layer thickness [m]
-    double      dt_output_probe_s       = 0.0;   // worst-case dt the ceiling was bound on [s]
-    double      kappa_probe             = 0.0;   // near-surface diffusivity kc/(rho·cp0) [m²/s]
+    double      dt_output_probe_s       = 0.0;   // largest timestep the calibrated run passed to the kernel [s]
+    double      kappa_probe             = 0.0;   // near-surface diffusivity kc / (rho cp(T_rep)) [m^2 s^-1]
     int         is_run_grid             = 0;     // 1 = calibrated on a representative run grid
 
-    /// A deliberately conservative profile for hosts with no calibration.
-    /// 50 timesteps/dispatch is the standing production mitigation on this host
-    /// (`PTM_MAX_TIMESTEPS_PER_DISPATCH=50`, ~2.5 s at 509k faces) — the largest
-    /// uncalibrated step count with a clean survival record here. It replaces
-    /// the old 300, which was only ever safe when the per-step cost was small:
-    /// at the 8.4 ms/step measured on Europa ico7 (327,680 faces) a 300-step
-    /// dispatch is 2.5 s, and at 509k lunar faces (~50 ms/step) it is 15 s —
-    /// i.e. the old "conservative" default was itself above the watchdog.
-    /// This value also bounds the auto-calibrate PROBE's own launches, which
-    /// run before any per-step cost is known.
+    /// Profile for a host with no calibration (valid = false): 50 timesteps per
+    /// launch, which keeps a launch on a large mesh within the macOS AMD limit
+    /// before any per-step cost is known. The same value is the first launch
+    /// size of each self-chunked session, and four times it caps a calibration
+    /// on a generic probe grid.
     static MachineProfile conservativeDefault() {
         MachineProfile p;
         p.valid = false;
@@ -231,9 +173,9 @@ inline std::string defaultProfilePath() {
     return std::string(home) + "/.ptm3d/machine_profile.json";
 }
 
-/// Extremely small tolerant reader for our own flat JSON: finds "key" then the
-/// next ':' then reads the token up to the next ',' or '}'. Handles quoted
-/// strings and bare numbers/booleans. Returns false if key absent.
+/// Minimal reader for the flat JSON written in this header: finds "key", then
+/// the next ':', then reads a quoted string (no escapes) or a bare token up to
+/// the next ',', '}' or line end. Returns false if the key is absent.
 inline bool jsonFind(const std::string& text, const std::string& key,
                      std::string& out) {
     const std::string needle = "\"" + key + "\"";
@@ -260,6 +202,8 @@ inline bool jsonFind(const std::string& text, const std::string& key,
     return true;
 }
 
+/// Typed readers on top of jsonFind(). Each leaves `v` unchanged and returns
+/// false if the key is absent or does not parse. getInt truncates a decimal.
 inline bool getDouble(const std::string& t, const std::string& k, double& v) {
     std::string s; if (!jsonFind(t, k, s)) return false;
     try { v = std::stod(s); return true; } catch (...) { return false; }
@@ -281,8 +225,9 @@ inline bool getLL(const std::string& t, const std::string& k, long long& v) {
     try { v = std::stoll(s); return true; } catch (...) { return false; }
 }
 
-/// mkdir -p the parent directory of `full`. Walks the components so a nested
-/// profile path works; EEXIST is ignored.
+/// Create the parent directories of `full`, ignoring any that exist. Each
+/// component is built as "/" + name, so a relative path is created from the
+/// filesystem root.
 inline void mkdirParents(const std::string& full) {
     size_t slash = full.find_last_of('/');
     if (slash == std::string::npos || slash == 0) return;
@@ -298,12 +243,14 @@ inline void mkdirParents(const std::string& full) {
     }
 }
 
+/// gethostname(), or "unknown-host".
 inline std::string hostName() {
     char buf[256] = {0};
     if (::gethostname(buf, sizeof(buf) - 1) != 0) return "unknown-host";
     return std::string(buf);
 }
 
+/// Current UTC time as YYYY-MM-DDTHH:MM:SSZ.
 inline std::string utcNow() {
     std::time_t t = std::time(nullptr);
     std::tm tm_utc{};
@@ -319,29 +266,23 @@ inline std::string utcNow() {
 
 }  // namespace machine_profile_detail
 
-/// Re-derive a loaded profile's dispatch ceiling against the CURRENT watchdog
-/// budget (dispatchTargetSeconds()) and downgrade it if the stored ceiling
-/// implies a launch longer than that budget.
+/// Lower a loaded profile's ceiling if it implies a launch longer than the
+/// current budget (dispatchTargetSeconds()).
 ///
-/// Why this exists: profiles written before 2026-08-16 were calibrated against
-/// a 25 s target and are on disk right now with ceilings up to 7523
-/// timesteps/dispatch (~25 s launches). Bumping the constant alone would leave
-/// every one of those caches live and the machine just as wedge-prone, because
-/// the reuse paths in ensureGpuCalibrated take the stored ceiling verbatim
-/// without re-probing. Re-deriving from the profile's own measured per-step
-/// cost repairs them in place, with no re-probe (the measurement is still good;
-/// only the budget it was divided into changed).
-///
-/// Only ever LOWERS the ceiling — a hand-written profile that asks for a
-/// stricter budget is left alone. Never silent: any downgrade warns once per
-/// path, per the Phase R fail-loud rule.
+/// The reuse paths in ensureGpuCalibrated (ptm_thermal_sim.cpp) take a stored
+/// ceiling as is, so a profile calibrated against a larger budget would
+/// otherwise stay in force. With a stored per-step cost the ceiling becomes
+/// floor(budget / cost), at least 1. Without one, a ceiling above the
+/// conservative default is clamped to it when the stored budget exceeds the
+/// current one. The ceiling is never raised. Each lowered ceiling is reported
+/// on stderr every time the profile is loaded.
 inline void enforceWatchdogCeiling(MachineProfile& mp, const std::string& path) {
     if (mp.max_timesteps_per_dispatch <= 0) return;
     const double budget_s = dispatchTargetSeconds();
     const double per_step_s = mp.kernel_ms_per_step_per_batch / 1000.0;
 
     if (per_step_s > 0.0) {
-        // Measured cost available: the honest test is the implied launch time.
+        // Stored per-step cost: test the implied launch time.
         const double implied_s = mp.max_timesteps_per_dispatch * per_step_s;
         if (implied_s <= budget_s) return;              // already within budget
         long derived = static_cast<long>(budget_s / per_step_s);
@@ -361,9 +302,8 @@ inline void enforceWatchdogCeiling(MachineProfile& mp, const std::string& path) 
         return;
     }
 
-    // No measured per-step cost (schema-1 / hand-written profile): we cannot
-    // re-derive, so fall back to the uncalibrated step ceiling if the stored
-    // budget is laxer than ours.
+    // No per-step cost (schema 1 or hand-written profile): fall back to the
+    // uncalibrated step ceiling if the stored budget is larger than the current one.
     if (mp.safe_dispatch_ceiling_s > budget_s) {
         const int cons = MachineProfile::conservativeDefault().max_timesteps_per_dispatch;
         if (mp.max_timesteps_per_dispatch > cons) {
@@ -381,8 +321,11 @@ inline void enforceWatchdogCeiling(MachineProfile& mp, const std::string& path) 
     }
 }
 
-/// Load the profile from `path` (or the resolved default path if empty).
-/// Returns true and fills `out` (with out.valid=true) on success.
+/// Load the profile from `path`, or from $PTM_MACHINE_PROFILE or
+/// $HOME/.ptm3d/machine_profile.json if `path` is empty. Missing keys keep
+/// their defaults. The ceiling is checked by enforceWatchdogCeiling().
+/// Returns true and fills `out` (with out.valid = true) on success. A profile
+/// with a non-positive ceiling is rejected with a warning.
 inline bool loadMachineProfile(MachineProfile& out, const std::string& path = "") {
     std::string p = path.empty() ? machine_profile_detail::defaultProfilePath() : path;
     if (p.empty()) return false;
@@ -406,21 +349,20 @@ inline bool loadMachineProfile(MachineProfile& out, const std::string& path = ""
     getDouble(text, "overhead_per_batch_s", mp.overhead_per_batch_s);
     getInt(text, "n_layers_probe", mp.n_layers_probe);
     getInt(text, "batch_size_probe", mp.batch_size_probe);
-    // Schema v2 grid-provenance fields (absent on v1 profiles → left at 0/false).
+    // Schema-2 grid fields (absent on schema-1 profiles, which keep 0).
     getDouble(text, "dz_min_probe", mp.dz_min_probe);
     getDouble(text, "dt_output_probe_s", mp.dt_output_probe_s);
     getDouble(text, "kappa_probe", mp.kappa_probe);
     getInt(text, "is_run_grid", mp.is_run_grid);
 
-    // A profile with a non-positive ceiling is corrupt; refuse it loudly.
+    // A non-positive ceiling means a corrupt profile.
     if (mp.max_timesteps_per_dispatch <= 0 || mp.safe_dispatch_ceiling_s <= 0.0) {
         std::cerr << "[machine-profile] WARNING: profile at " << p
                   << " has a non-positive dispatch ceiling; ignoring it and "
                      "using conservative defaults.\n";
         return false;
     }
-    // Stale-cache guard: a ceiling calibrated against an older, laxer
-    // per-dispatch budget must not survive a load. See enforceWatchdogCeiling.
+    // A ceiling calibrated against a larger budget must not survive a load.
     enforceWatchdogCeiling(mp, p);
 
     mp.valid = true;
@@ -429,8 +371,8 @@ inline bool loadMachineProfile(MachineProfile& out, const std::string& path = ""
     return true;
 }
 
-/// Load-or-default. On miss, returns conservativeDefault() and WARNS once so
-/// the fallback is never silent (Phase R design rule).
+/// loadMachineProfile(), or the default profile with a warning on stderr if
+/// none is usable.
 inline MachineProfile loadMachineProfileOrDefault(const std::string& path = "") {
     MachineProfile mp;
     if (loadMachineProfile(mp, path)) return mp;
@@ -444,8 +386,10 @@ inline MachineProfile loadMachineProfileOrDefault(const std::string& path = "") 
     return mp;
 }
 
-/// Serialize and write the profile (creates the parent directory). Returns
-/// false and warns on any failure.
+/// Write the profile as flat JSON to `path` (or the default path if empty),
+/// creating the parent directory. The source field is written as
+/// "calibrate-gpu". Returns false on any failure, with a warning for a path
+/// that cannot be resolved or opened. Strings are written without escaping.
 inline bool saveMachineProfile(const MachineProfile& p, const std::string& path = "") {
     std::string full = path.empty() ? machine_profile_detail::defaultProfilePath() : path;
     if (full.empty()) {
@@ -484,22 +428,26 @@ inline bool saveMachineProfile(const MachineProfile& p, const std::string& path 
 }
 
 // ---------------------------------------------------------------------------
-// Grid-keyed sidecar cache (auto-calibrate). Rather than overwrite one profile
-// file on every grid change (which makes alternating bodies/resolutions re-probe
-// every run), the auto path stores one small profile per representative grid in
-// <profile-dir>/calib_cache/ and, on load, reuses the first cached profile whose
-// grid matches the current run within tolerance.
+// Per-grid profile cache (auto-calibration). The auto path stores one profile
+// per representative grid in <profile dir>/calib_cache/ and reuses the first
+// cached profile whose grid matches the run, so runs that alternate between
+// grids do not re-calibrate each time.
 // ---------------------------------------------------------------------------
 
-/// True if a stored profile's grid matches the given run grid closely enough to
-/// reuse its dispatch ceiling without re-probing. Rules:
-///   - n_layers must match EXACTLY (it sets the Thomas-solve length linearly),
-///   - stability ratio S = dt·kappa/dz_min² within ±25% (S drives the substep
-///     count, which dominates per-dispatch cost; 25% is well inside the 4×
-///     safety headroom yet catches the 2–100× coarse-vs-fine-grid errors),
-///   - batch within a factor of 2 (per-step cost is ~flat above GPU saturation).
-/// Fills `reason` with a human-readable mismatch description when it returns
-/// false. A profile without v2 grid provenance never matches (safe re-calibrate).
+/// True if a stored profile's grid matches the run grid closely enough to
+/// reuse its dispatch ceiling. Rules:
+///   - n_layers equal (the column solve length scales the cost linearly),
+///   - S = dt kappa / dz_min^2 within 25% of the stored value (S sets the
+///     substep count under the Fourier-number limit),
+///   - batch size within a factor of 2, if both are positive.
+/// A profile without schema-2 grid fields never matches. On a mismatch
+/// `reason` describes it.
+///
+/// @param run_n_layers Layers per column
+/// @param run_dz_min   Thinnest near-surface layer [m]
+/// @param run_dt_s     Largest timestep the run passes to the kernel [s]
+/// @param run_kappa    Near-surface diffusivity [m^2 s^-1]
+/// @param run_batch    Faces per GPU batch
 inline bool gridMatchesProfile(int run_n_layers, double run_dz_min,
                                double run_dt_s, double run_kappa, int run_batch,
                                const MachineProfile& stored, std::string& reason) {
@@ -542,7 +490,7 @@ inline bool gridMatchesProfile(int run_n_layers, double run_dz_min,
     return true;
 }
 
-/// Directory holding the sidecar per-grid cache (beside the resolved profile).
+/// Directory of the per-grid cache, beside the resolved profile path.
 inline std::string calibCacheDir() {
     std::string base = machine_profile_detail::defaultProfilePath();
     if (base.empty()) return "";
@@ -552,8 +500,8 @@ inline std::string calibCacheDir() {
     return dir + "/calib_cache";
 }
 
-/// Deterministic per-grid cache file path (the SAME grid re-calibrates into the
-/// same file, so re-probing overwrites rather than accumulating stale entries).
+/// Cache file for a grid. The name is built from the grid values, so
+/// re-calibrating the same grid overwrites its file.
 inline std::string calibCacheFileForGrid(int n_layers, double dz_min,
                                          double dt_s, double kappa, int batch) {
     std::string dir = calibCacheDir();
@@ -565,8 +513,8 @@ inline std::string calibCacheFileForGrid(int n_layers, double dz_min,
     return dir + buf;
 }
 
-/// Scan the sidecar cache for a profile whose grid matches this run. Returns
-/// true and fills `out` + `matched_path` on the first match.
+/// Scan the cache for a profile whose grid matches this run (directory order).
+/// Returns true and fills `out` and `matched_path` on the first match.
 inline bool loadMatchingCachedProfile(int run_n_layers, double run_dz_min,
                                       double run_dt_s, double run_kappa,
                                       int run_batch, MachineProfile& out,
@@ -599,22 +547,14 @@ inline bool loadMatchingCachedProfile(int run_n_layers, double run_dz_min,
 // ---------------------------------------------------------------------------
 // Per-host VRAM record (schema 1)
 //
-// The dispatch profile above answers "how long may one kernel launch be here".
-// This one answers "how much device memory does this host have, and what is
-// the largest radiosity CSR replica it has ever committed successfully". Both
-// are host facts that a threshold should come from instead of a constant
-// written for one 32 GiB Navi21 die.
-//
-// It lives in its OWN file (<profile dir>/vram_profile.json), not in
-// machine_profile.json: that file is written by --calibrate-gpu and is keyed to
-// a representative grid, and a read-modify-write from an unrelated code path is
-// how a calibration record gets clobbered.
-//
-// Written after a SUCCESSFUL upload only. A refusal or a failed upload teaches
-// nothing about what this host can carry, and recording an attempt as if it had
-// succeeded would turn the file into a source of false confidence.
+// The device memory of this host and the largest radiosity CSR replica it has
+// carried, used by the VRAM-margin guardrail (gpu_guardrails.h). It is kept in
+// <profile dir>/vram_profile.json, separate from machine_profile.json, so that
+// updating it cannot overwrite a calibration. A replica is recorded only after
+// its upload succeeded.
 // ---------------------------------------------------------------------------
 
+/// Contents of vram_profile.json.
 struct VramProfile {
     int schema_version = 1;
     bool valid = false;
@@ -623,12 +563,13 @@ struct VramProfile {
     std::string vendor;
     std::string updated_utc;
     int n_devices = 0;                             ///< enumerated at last write
-    size_t vram_total_bytes = 0;                   ///< smallest device seen
-    size_t largest_committed_replica_bytes = 0;    ///< per device
-    long long committed_margin_bytes = 0;          ///< margin left by that commit
+    size_t vram_total_bytes = 0;                   ///< smallest device seen [bytes]
+    size_t largest_committed_replica_bytes = 0;    ///< per device [bytes]
+    long long committed_margin_bytes = 0;          ///< margin left by that commit [bytes]
     int committed_devices = 0;                     ///< devices that commit spanned
 };
 
+/// $PTM_VRAM_PROFILE, else vram_profile.json beside the machine profile.
 inline std::string vramProfilePath() {
     if (const char* env = std::getenv("PTM_VRAM_PROFILE")) {
         if (env[0] != '\0') return std::string(env);
@@ -641,6 +582,8 @@ inline std::string vramProfilePath() {
     return dir + "/vram_profile.json";
 }
 
+/// Read the VRAM record. Returns false if the file is missing or holds no
+/// JSON object. Missing keys keep their defaults.
 inline bool loadVramProfile(VramProfile& out) {
     const std::string p = vramProfilePath();
     if (p.empty()) return false;
@@ -668,16 +611,15 @@ inline bool loadVramProfile(VramProfile& out) {
     return true;
 }
 
+/// Write the VRAM record. Returns false on failure.
 inline bool saveVramProfile(const VramProfile& v) {
     const std::string p = vramProfilePath();
     if (p.empty()) return false;
     machine_profile_detail::mkdirParents(p);
-    // Write-then-rename: this file is updated by EVERY GPU run, so two
-    // concurrent runs can write it at once. A torn write would leave
-    // unparsable JSON and silently discard the host's whole history; rename(2)
-    // is atomic within a filesystem, so a reader sees either the old file or
-    // the new one. The temp name carries the pid so the two writers do not
-    // collide in the temp file either.
+    // Every GPU run updates this file, so two runs can write it at once. Write
+    // a temporary file named with the pid and rename(2) it into place, which is
+    // atomic within a filesystem, so a reader sees either the old or the new
+    // file, never a partial one.
     const std::string tmp = p + ".tmp." + std::to_string(static_cast<long>(::getpid()));
     std::ofstream f(tmp);
     if (!f.good()) return false;
@@ -703,9 +645,9 @@ inline bool saveVramProfile(const VramProfile& v) {
     return true;
 }
 
-/// Record what this host's smallest participating device has. Cheap and
-/// idempotent; only grows the record's knowledge (the device fields track the
-/// SMALLEST device seen, because that is the one every fit check is bound by).
+/// Record a device's memory size [bytes]. The device fields keep the smallest
+/// device seen, which bounds every fit check, and n_devices keeps the largest
+/// count seen.
 inline void noteVramDevice(size_t total_bytes, int n_devices,
                            const std::string& device_name,
                            const std::string& vendor) {
@@ -723,8 +665,8 @@ inline void noteVramDevice(size_t total_bytes, int n_devices,
     saveVramProfile(v);
 }
 
-/// Record a replica this host actually carried, with the margin it left.
-/// Only ever raises the high-water mark. Call AFTER the upload succeeded.
+/// Record a replica this host carried [bytes per device], with the margin it
+/// left [bytes]. Only raises the recorded maximum. Call after the upload succeeded.
 inline void noteCommittedReplica(size_t bytes_per_device,
                                  long long margin_bytes,
                                  int n_devices) {

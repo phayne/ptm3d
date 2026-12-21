@@ -1,12 +1,14 @@
-// gpu_dispatch_log.h -- PTM_LOG_GPU_DISPATCH=1: one line per GPU dispatch (test/ops only).
-//
-// The GPU wedge mitigations size pauses and batches around one budget: how
-// long a single command buffer runs (the macOS/AMD watchdog kills a queue
-// somewhere above ~2 s; memory gpu-dispatch-watchdog). The thermal path
-// already times its sub-dispatches (PTM_LOG_SUBDISPATCH); this switch does the
-// same for the illumination (BVH) and radiosity paths, and records how long
-// each inter-batch pause actually slept, so a pause can be priced and a
-// ramp-down judged from measurements. Off by default; costs nothing when off.
+/**
+ * @file gpu_dispatch_log.h
+ * @brief Optional one-line log of each GPU dispatch (PTM_LOG_GPU_DISPATCH=1).
+ *
+ * The GPU batch and pause settings are sized against how long one command
+ * buffer may run (the macOS OpenCL runtime on AMD GPUs kills a client whose
+ * command buffer runs longer than about 2-3 s). The thermal path times its own
+ * sub-dispatches (PTM_LOG_SUBDISPATCH). This switch does the same for the
+ * illumination (BVH) and radiosity paths and records how long each
+ * inter-batch pause slept. Off by default.
+ */
 #pragma once
 
 #include <cstdio>
@@ -16,6 +18,8 @@
 
 namespace gpu {
 
+/// True when PTM_LOG_GPU_DISPATCH is set to a nonempty value other than "0".
+/// Read once per process.
 inline bool gpuDispatchLogOn() {
     static const bool on = [] {
         const char* e = std::getenv("PTM_LOG_GPU_DISPATCH");
@@ -24,8 +28,8 @@ inline bool gpuDispatchLogOn() {
     return on;
 }
 
-// One whole line per call (a single fputs), so lines from concurrent devices
-// do not interleave mid-line.
+/// Write `line` to stderr with the prefix "[gpu-dispatch] ". The whole line
+/// goes out in one fputs, so lines from concurrent devices do not interleave.
 inline void gpuDispatchLog(const std::string& line) {
     const std::string s = "[gpu-dispatch] " + line + "\n";
     std::fputs(s.c_str(), stderr);

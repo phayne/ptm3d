@@ -2,10 +2,7 @@
 
 /**
  * @file opencl_config.h
- * @brief OpenCL backend configuration and initialization
- *
- * Provides OpenCL platform/device detection and context management.
- * Works on macOS with AMD GPUs, Linux, and Windows.
+ * @brief OpenCL device enumeration, context and queue setup, and error checks.
  */
 
 #ifdef PTM_GPU_OPENCL
@@ -33,7 +30,7 @@ namespace gpu {
 namespace opencl {
 
 /**
- * @brief OpenCL error code to string
+ * @brief Name of an OpenCL error code, or "Unknown OpenCL error".
  */
 inline const char* clErrorString(cl_int error) {
     switch (error) {
@@ -88,12 +85,13 @@ inline const char* clErrorString(cl_int error) {
 }
 
 /**
- * @brief OpenCL error checking macro
+ * @brief Check the cl_int result of an OpenCL call.
  *
- * Note: On macOS, throwing exceptions from shared libraries can cause SIGILL
- * (illegal instruction) when compiled with aggressive optimizations.
- * Define PTM_OPENCL_NO_THROW before including this header to use a non-throwing
- * version that only logs errors.
+ * By default a failure throws std::runtime_error with file, line and error
+ * name. With PTM_OPENCL_NO_THROW defined before this header is included, a
+ * failure is only logged to stderr and execution continues. On macOS an
+ * exception thrown out of a shared library built with aggressive optimization
+ * can end in SIGILL, which is why some translation units use the logging form.
  */
 #ifdef PTM_OPENCL_NO_THROW
 #define CL_CHECK(call)                                                      \
@@ -121,7 +119,7 @@ inline const char* clErrorString(cl_int error) {
 #endif
 
 /**
- * @brief OpenCL device information
+ * @brief Identity and limits of one OpenCL device. Memory sizes are in bytes.
  */
 struct OpenCLDeviceInfo {
     cl_device_id device_id = nullptr;
@@ -140,7 +138,10 @@ struct OpenCLDeviceInfo {
 };
 
 /**
- * @brief OpenCL context wrapper with automatic resource management
+ * @brief Owning, move-only OpenCL context and command queue for one device.
+ *
+ * The queue is created with profiling enabled. Initialization runs
+ * verifyBufferZeroing() once per device per process.
  */
 class OpenCLContext {
 public:
@@ -179,12 +180,11 @@ public:
     }
 
     /**
-     * @brief Enumerate all GPU devices across every OpenCL platform.
+     * @brief Enumerate the GPU devices of every OpenCL platform.
      *
-     * Returns a stable, deterministic list (platform-major, device-minor)
-     * suitable for indexing via `--gpu-device-ids`. The single-device
-     * `initialize(bool)` path below is left unchanged for byte-identical
-     * behavior at N=1.
+     * The list is ordered by platform, then by device within a platform, and
+     * is the list that --gpu-device-ids and the configured device ids index.
+     * The max_work_item_sizes field is not filled here.
      *
      * @param only_available If true, drop devices whose CL_DEVICE_AVAILABLE
      *        is false (busy, faulted, disabled).
@@ -199,9 +199,9 @@ public:
         if (clGetPlatformIDs(num_platforms, platforms.data(), nullptr) != CL_SUCCESS) {
             return result;
         }
-        // TEST-ONLY override: PTM_OPENCL_DEVICE_TYPE=cpu enumerates the OpenCL
-        // CPU device instead of GPUs, so the GPU code paths (host logic and
-        // kernels) can be exercised without touching a GPU. Never silent.
+        // Test override: PTM_OPENCL_DEVICE_TYPE=cpu enumerates the OpenCL CPU
+        // device instead of GPUs, so the GPU host logic and kernels run without
+        // a GPU. It warns once.
         cl_device_type dev_type = CL_DEVICE_TYPE_GPU;
         if (const char* e = std::getenv("PTM_OPENCL_DEVICE_TYPE")) {
             if (std::string(e) == "cpu") {
@@ -267,10 +267,9 @@ public:
     }
 
     /**
-     * @brief Initialize OpenCL context pinned to a specific enumerated device.
+     * @brief Create the context and queue on one device from enumerateGPUs().
      *
-     * Used by the multi-GPU device pool. The single-device default path
-     * (`initialize(bool)` below) is byte-identical to legacy behavior.
+     * Used by the multi-GPU device pools.
      *
      * @return true if initialization succeeded.
      */
@@ -303,14 +302,18 @@ public:
             return false;
         }
 
-        verifyBufferZeroing();   // PTM-1060: exits with a FATAL message if zeroing does not zero
+        verifyBufferZeroing();   // exits the process if this device does not zero buffers
         initialized_ = true;
         return true;
     }
 
     /**
-     * @brief Initialize OpenCL context with best available GPU
-     * @param prefer_gpu If true, prefer GPU over CPU devices
+     * @brief Create the context and queue on the first available device.
+     *
+     * Takes the first available GPU over all platforms. If there is none, or
+     * prefer_gpu is false, it takes the first available OpenCL CPU device.
+     *
+     * @param prefer_gpu If true, look for a GPU before a CPU device
      * @return true if initialization succeeded
      */
     bool initialize(bool prefer_gpu = true) {
@@ -417,13 +420,14 @@ public:
             return false;
         }
 
-        verifyBufferZeroing();   // PTM-1060: exits with a FATAL message if zeroing does not zero
+        verifyBufferZeroing();   // exits the process if this device does not zero buffers
         initialized_ = true;
         return true;
     }
 
     /**
-     * @brief Build program from source
+     * @brief Compile an OpenCL program for this context's device.
+     * @throws std::runtime_error with the build log if compilation fails
      */
     cl_program buildProgram(const std::string& source,
                            const std::string& options = "") {
@@ -458,7 +462,7 @@ public:
     }
 
     /**
-     * @brief Build program from file
+     * @brief Read a kernel source file and compile it with buildProgram().
      */
     cl_program buildProgramFromFile(const std::string& filename,
                                     const std::string& options = "") {
@@ -481,7 +485,7 @@ public:
     bool isGPU() const { return (device_info_.type & CL_DEVICE_TYPE_GPU) != 0; }
 
     /**
-     * @brief Wait for all queued commands to complete
+     * @brief Block until every command in the queue has completed.
      */
     void finish() {
         if (queue_) {
@@ -491,17 +495,16 @@ public:
 
 private:
     /**
-     * @brief Check, once per device and process, that a buffer can be set and zeroed (PTM-1060).
+     * @brief Check, once per device and process, that buffers can be set and zeroed.
      *
-     * On the AMD Radeon PRO W6800X under Apple OpenCL 1.2, clEnqueueFillBuffer returns
-     * CL_SUCCESS and leaves the buffer holding garbage (measured 2026-08-16 and again on
-     * 2026-12-04, when it corrupted the compensated thermal column's T_lo). The engine never
-     * calls it (scripts/check_no_fill_buffer.py); it zeroes buffers by creating them from host
-     * data (CL_MEM_COPY_HOST_PTR) or by a blocking clEnqueueWriteBuffer of host zeros. This
-     * check exercises both on a 16 KiB buffer: create it from a nonzero pattern, read the
-     * pattern back, overwrite it with zeros, and require every bit of the read-back to be zero.
-     * A driver that also mishandles these calls stops the run here, with a FATAL message,
-     * instead of returning wrong temperatures. Cost: three small transfers per device.
+     * Under the macOS OpenCL 1.2 runtime on AMD GPUs, clEnqueueFillBuffer can return
+     * CL_SUCCESS and leave the buffer holding garbage. The engine therefore never calls it
+     * (scripts/check_no_fill_buffer.py enforces this). It zeroes buffers by creating them from
+     * host data (CL_MEM_COPY_HOST_PTR) or by a blocking clEnqueueWriteBuffer of host zeros.
+     * This check exercises both on a 16 KiB buffer: create it from a nonzero pattern, read
+     * the pattern back, overwrite it with zeros, and require every bit of the read-back to be
+     * zero. On failure it prints a FATAL message and exits with status 1. Cost: three small
+     * transfers per device.
      */
     void verifyBufferZeroing() {
         static std::mutex mu;
@@ -511,7 +514,7 @@ private:
             if (verified.count(device_)) return;
         }
         constexpr size_t kN = 4096;
-        constexpr float kSeed = 12345.0f;   // the 2026-08-16 probe's seed value
+        constexpr float kSeed = 12345.0f;   // any nonzero pattern
         const size_t bytes = kN * sizeof(float);
         std::vector<float> host(kN, kSeed);
         std::vector<float> back(kN, 0.0f);
@@ -625,7 +628,7 @@ private:
 };
 
 /**
- * @brief Print OpenCL device information
+ * @brief Print the name, vendor, version, type, memory and limits of a device.
  */
 inline void printDeviceInfo(const OpenCLDeviceInfo& info, std::ostream& out = std::cout) {
     out << "OpenCL Device Information:\n";
