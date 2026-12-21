@@ -1,31 +1,33 @@
-// PTM-819 regression test: primary-disk (Earthshine) rays must take the same
-// open-mesh body-sphere cull (R_occ) as the direct Sun.
-//
-// Geometry (meters, Moon-sized body, site at the north pole, no occluder ring):
-//   - CORE: a flat 600 m plateau on the sphere R (open patch, so the analytic
-//     body pre-check is active and R_occ ~ R).
-//   - facet A: 20 m triangle 5 m above the plateau, tilted 10 deg toward +x.
-//   - facet B: same, tilted 3.1 deg toward +x (a grazing facet; see below).
-// Earth (radius 6371 km, 384,400 km away, angular radius ~0.95 deg) is placed
-// toward +x at a depression d below the local horizontal, one epoch per d:
-//   t0  d = -5.0  (whole disk ABOVE the limb): lit control. Must be BIT-IDENTICAL
-//                 with the cull on and off.
-//   t1  d = +3.0  (whole disk 2.05..3.95 deg BELOW the limb). Facets A and B are
-//                 tilted far enough to "see" it above their own planes, and the
-//                 tiny patch has no terrain beyond, so a bare Embree ray escapes.
-//                 PRE-FIX (cull off): Earth IR and reflected light leak in.
-//                 POST-FIX: exactly 0 on both facets.
-//   t2  d = +0.5  (disk straddles the limb, top 0.45 deg above): partial. With
-//                 the cull, 0 < flux < the uncut flux.
-// Facet B at t1 is priced by the per-face budget (armed with the Moon's own
-// emissivity/floor) at the NO-RAY rung (it could absorb the whole disk within
-// 0.163 K); the test checks that it IS that rung, so the rung-0 branch of the
-// fix is exercised, not just the ray branch.
-//
-// Arms: cull on (default) / off (illumination.primary_disk_body_cull: false).
-// The same source builds against a pre-fix engine (no setter): there the "on"
-// arm IS the pre-fix engine and fails t1. No SPICE, no GPU: positions come from
-// a precomputed file (removed on exit). Exit 0 = PASS, 1 = FAIL.
+/**
+ * @file test_primary_disk_body_cull.cpp
+ * @brief Test that infrared and reflected light from the primary's disk is culled by the body
+ *        sphere of an open mesh, as direct sunlight is.
+ *
+ * An open mesh has no terrain beyond its edges, so a ray toward a primary below the local
+ * horizon would escape and count the primary as visible. The body-sphere test (radius R_occ)
+ * removes that light. Geometry, in meters, on a Moon-sized sphere (R = 1737.4 km) near the north
+ * pole, with no occluder ring: a 600 m plateau on the sphere, facet A, a 20 m triangle 5 m above
+ * the sphere beyond the +x edge of the plateau, tilted 10 deg toward +x, and facet B, the
+ * same 100 m along +y and tilted 3.1 deg toward +x. Earth
+ * (radius 6371 km at 384,400 km, angular radius 0.95 deg) is toward +x at a depression d below
+ * the local horizontal, and the Sun is 30 deg up toward +y:
+ * t0 d = -5.0 deg, the whole disk above the horizon. Control: facet A is lit, and the result is
+ *    the same bit for bit with the cull on and off.
+ * t1 d = +3.0 deg, the whole disk 2.05-3.95 deg below the horizon. The disk is above the plane
+ *    of facet A and partly above that of facet B, so without the cull the rays escape. With the
+ *    cull both facets get exactly zero infrared and reflected flux.
+ * t2 d = +0.5 deg, the disk across the horizon (top 0.45 deg above). With the cull the flux on
+ *    facet A is positive and below the flux without it.
+ * At t1 facet B is checked to fall in the no-ray rung of the per-facet sampling budget (set with
+ * emissivity 0.95 and interior heat flow 0.018 W m^-2), so the cull is tested on that branch as
+ * well as on the ray branch.
+ *
+ * The test runs with the cull on (the default) and off (illumination.primary_disk_body_cull:
+ * false). If IlluminationModel has no setPrimaryDiskBodyCull, both runs use the engine's built-in
+ * behavior.
+ * No SPICE kernels and no GPU: positions come from a file written here and removed on exit.
+ * Pass: exit 0. Exit 1 on any failure.
+ */
 #include "illumination/illumination_model.h"
 #include "illumination/primary_disk.h"
 
@@ -50,8 +52,8 @@ constexpr double kR      = 1737400.0;      // body radius (m)
 constexpr double kAU_km  = 1.495978707e8;
 constexpr double kEarthD = 384400.0;       // km
 constexpr double kDeg    = M_PI / 180.0;
-constexpr double kEps    = 0.95;           // Moon emissivity (budget arming)
-constexpr double kQb     = 0.018;          // Moon deep-heat floor (budget arming)
+constexpr double kEps    = 0.95;           // emissivity for the sampling budget
+constexpr double kQb     = 0.018;          // interior heat flow for the sampling budget [W m^-2]
 
 int g_fail = 0;
 void check(bool ok, const std::string& what) {
@@ -61,7 +63,8 @@ void check(bool ok, const std::string& what) {
 
 V3 onSphere(double x, double y, double r) { return {x, y, std::sqrt(r * r - x * x - y * y)}; }
 
-// Tilted 20 m test facet centered at (x, y) 5 m above the plateau; returns its index.
+/// Add a 20 m triangle centered 5 m above the sphere at (x, y) [m], its normal tilted
+/// tilt_deg from +z toward +x, and return its facet index.
 int addFacet(std::vector<V3>& V, std::vector<F3>& F, double x, double y, double tilt_deg) {
     const double t = tilt_deg * kDeg;
     const V3 c = {x, y, std::sqrt(kR * kR - x * x - y * y) + 5.0};
@@ -78,6 +81,8 @@ int addFacet(std::vector<V3>& V, std::vector<F3>& F, double x, double y, double 
     return static_cast<int>(F.size()) - 1;
 }
 
+/// The plateau (4 x 4 cells of 150 m on the sphere, x and y from -300 to 300 m), then
+/// facets A and B.
 void buildCore(std::vector<V3>& V, std::vector<F3>& F, int& fa, int& fb) {
     const int n = 4;
     const double h = 150.0, x0 = -300.0;
@@ -93,6 +98,7 @@ void buildCore(std::vector<V3>& V, std::vector<F3>& F, int& fa, int& fb) {
     fb = addFacet(V, F, 330.0, 100.0, 3.1);
 }
 
+/// Facet centroid [km]
 V3 centroidKm(const std::vector<V3>& V, const F3& f) {
     V3 c{};
     for (int k = 0; k < 3; ++k) c[k] = (V[f[0]][k] + V[f[1]][k] + V[f[2]][k]) / 3000.0;
@@ -101,8 +107,9 @@ V3 centroidKm(const std::vector<V3>& V, const F3& f) {
 
 const std::vector<double> kDepressionDeg = {-5.0, 3.0, 0.5};
 
-// Earth toward +x at depression d below the horizontal at `site_km` (local up ~ +z
-// at the pole); the Sun 30 deg up toward +y, far from every Earth line of sight.
+/// Sun and Earth positions [km] for each depression: Earth toward +x at depression d below
+/// the horizontal at site_km (local up near +z at the pole), the Sun 30 deg up toward +y, far
+/// from every line of sight to Earth.
 std::vector<std::pair<V3, V3>> positions(const V3& site_km) {
     std::vector<std::pair<V3, V3>> out;
     for (double dd : kDepressionDeg) {
@@ -114,6 +121,7 @@ std::vector<std::pair<V3, V3>> positions(const V3& site_km) {
     return out;
 }
 
+/// Write the positions to a CSV file named with the process id and return its path.
 std::string writePositions(const std::vector<std::pair<V3, V3>>& sp) {
     const std::string path = "test_primary_disk_body_cull_positions_" +
                              std::to_string(static_cast<long>(getpid())) + ".csv";
@@ -133,7 +141,7 @@ template <typename T>
 struct HasCullSetter<T, std::void_t<decltype(std::declval<T&>().setPrimaryDiskBodyCull(true))>>
     : std::true_type {};
 
-// Sets the cull if this engine has the setter; returns false on a pre-fix engine.
+/// Set the cull if IlluminationModel has the setter. Returns false if it has none.
 template <typename M>
 bool setCull(M& m, bool on) {
     if constexpr (HasCullSetter<M>::value) {
@@ -145,8 +153,11 @@ bool setCull(M& m, bool on) {
     }
 }
 
+/// Infrared and reflected flux from the primary on facets A and B per frame [W m^-2], and
+/// whether facet B fell in the no-ray rung at t1.
 struct Arm { std::vector<double> ir_a, rf_a, ir_b, rf_b; bool ok = false; bool rung0_b = false; };
 
+/// Run the illumination model with Earth as primary, reflected light on, and the cull on or off.
 Arm runArm(bool cull, const std::string& pos, const std::vector<V3>& V, const std::vector<F3>& F,
            int fa, int fb) {
     IlluminationModel m(false);
@@ -167,7 +178,8 @@ Arm runArm(bool cull, const std::string& pos, const std::vector<V3>& V, const st
         r.ir_b.push_back(m.getPrimaryIRValue(fb, t));
         r.rf_b.push_back(m.getPrimaryReflectedValue(fb, t));
     }
-    // Facet B at t1: is the full-disk flux inside the no-ray rung's budget?
+    // Facet B at t1: the flux of the full disk above the facet plane, and the sampling rung
+    // whose visibility error the budget allows. Rung 0 traces no rays.
     {
         const auto sp = positions(centroidKm(V, F[fb]));
         const V3 fc = centroidKm(V, F[fb]);
@@ -196,8 +208,8 @@ int main() {
     std::vector<F3> F;
     int fa = -1, fb = -1;
     buildCore(V, F, fa, fb);
-    // The Earth geometry is referenced to facet A; facet B is 100 m away, a
-    // 1.5e-5 deg parallax at 384,400 km.
+    // The Earth geometry is referenced to facet A. Facet B is 100 m away, a
+    // parallax of 1.5e-5 deg at 384,400 km.
     const std::string pos = writePositions(positions(centroidKm(V, F[fa])));
     std::printf("test_primary_disk_body_cull: %zu core faces (open patch), Earth depressions -5 / +3 / +0.5 deg\n",
                 F.size());
@@ -221,12 +233,12 @@ int main() {
                 on.rf_a[0] - off.rf_a[0], on.ir_b[0] - off.ir_b[0], on.rf_b[0] - off.rf_b[0]);
     std::printf("    t0 exact (cross-build identity): on A IR %a refl %a B IR %a refl %a | off A refl %a\n",
                 on.ir_a[0], on.rf_a[0], on.ir_b[0], on.rf_b[0], off.rf_a[0]);
-    // t0: above the limb -> unchanged, bit for bit.
+    // t0: above the horizon, unchanged bit for bit
     check(off.ir_a[0] > 0.0 && off.rf_a[0] > 0.0, "t0 control: Earth above the limb lights facet A");
     check(on.ir_a[0] == off.ir_a[0] && on.rf_a[0] == off.rf_a[0] && on.ir_b[0] == off.ir_b[0] &&
               on.rf_b[0] == off.rf_b[0],
           "t0: Earth above the limb -> cull on == off, bit-identical (both facets, IR + reflected)");
-    // t1: whole disk below the limb.
+    // t1: whole disk below the horizon
     if (HasCullSetter<IlluminationModel>::value)
         check(off.ir_a[1] > 0.0 && off.ir_b[1] > 0.0,
               "t1 cull OFF reproduces the PTM-819 leak (Earth IR through the body on A and B)");
@@ -235,7 +247,7 @@ int main() {
     check(on.rung0_b, "t1: facet B is priced at the no-ray budget rung (the rung-0 branch is exercised)");
     check(on.ir_b[1] == 0.0 && on.rf_b[1] == 0.0,
           "t1: Earth wholly below the limb -> facet B (no-ray rung) gets exactly 0 IR and 0 reflected");
-    // t2: straddling the limb -> partial.
+    // t2: disk across the horizon, partly culled
     check(on.ir_a[2] > 0.0 && on.ir_a[2] < off.ir_a[2],
           "t2: disk straddles the limb -> 0 < IR(on) < IR(off) on facet A");
     std::printf("test_primary_disk_body_cull: %s (%d failure%s)\n", g_fail ? "FAILED" : "PASSED", g_fail,

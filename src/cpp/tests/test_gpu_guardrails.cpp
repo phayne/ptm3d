@@ -1,19 +1,25 @@
-// Standalone logic test for the GPU guardrail policy decisions.
-//
-// Build (no OpenCL, no CMake target needed -- the header is dependency-free):
-//   c++ -std=c++17 -I src/cpp src/cpp/tests/test_gpu_guardrails.cpp -o test_gpu_guardrails
-// Run ALL of these; each process can only exercise ONE platform-gate state,
-// because wedgeProneDriver() memoizes PTM_GPU_FORCE_WEDGE_PLATFORM on first use
-// (deliberately: the gate must not change under a run's feet):
-//   ./test_gpu_guardrails native
-//   PTM_GPU_FORCE_WEDGE_PLATFORM=1 ./test_gpu_guardrails wedgeprone
-//   PTM_GPU_FORCE_WEDGE_PLATFORM=0 ./test_gpu_guardrails notwedgeprone
-//
-// Why this exists: the enforcing branches are reachable on the project's
-// macOS+AMD host with a large view-factor matrix, but the ADVISORY branches
-// (below the floor on a platform where the wedge was never observed) are not
-// reachable there at all, and no other platform is available. Without this the
-// gating logic would ship exercised in one direction only.
+/**
+ * @file test_gpu_guardrails.cpp
+ * @brief Logic test of the GPU guardrail policy in gpu/gpu_guardrails.h.
+ *
+ * Checks vendor detection, when the VRAM-margin floor is enforced and when it only
+ * advises, the verdict for a thin margin under gpu.thin_margin_policy "separate"
+ * and "refuse", device placement of the radiation and thermal pools (shared,
+ * disjoint, auto), the revert of a placement the caller cannot honor, and the
+ * macOS power-settings advisory read from a test file. Both the enforcing branches
+ * (macOS with an AMD GPU) and the advisory branches (any other platform) are
+ * reached on any host through PTM_GPU_FORCE_WEDGE_PLATFORM.
+ *
+ * The test has no CMake target. Build it with
+ *   c++ -std=c++17 -I src/cpp src/cpp/tests/test_gpu_guardrails.cpp -o test_gpu_guardrails
+ * and run all three, since wedgeProneDriver() reads PTM_GPU_FORCE_WEDGE_PLATFORM
+ * once per process, so one process sees one platform state:
+ *   ./test_gpu_guardrails native
+ *   PTM_GPU_FORCE_WEDGE_PLATFORM=1 ./test_gpu_guardrails wedgeprone
+ *   PTM_GPU_FORCE_WEDGE_PLATFORM=0 ./test_gpu_guardrails notwedgeprone
+ * Run from a scratch directory, since the power-settings case writes two files
+ * there. Pass: every check passes in all three runs (exit 0).
+ */
 
 #include "gpu/gpu_guardrails.h"
 
@@ -26,11 +32,13 @@ namespace gg = gpu::guardrails;
 
 static int g_failures = 0;
 
+/// Print one check result and count a failure.
 static void check(const std::string& what, bool ok) {
     std::cout << (ok ? "PASS " : "FAIL ") << what << "\n";
     if (!ok) ++g_failures;
 }
 
+/// Set the process-wide Policy (margins in GiB) and clear the placement decision.
 static void resetPolicy(const std::string& placement, double placement_margin,
                         double min_margin, bool explicit_margin,
                         const std::string& thin_margin_policy = "separate",
@@ -46,6 +54,7 @@ static void resetPolicy(const std::string& placement, double placement_margin,
     d = gg::PlacementDecision();
 }
 
+/// Publish the thermal solver's GPU plan (device count, or explicit device ids).
 static void setThermalIntent(bool use_gpu, int devices, std::vector<int> ids) {
     gg::ThermalIntent& t = gg::thermalIntent();
     t.published = true;
@@ -62,14 +71,14 @@ int main(int argc, char** argv) {
     std::cout << "-- mode " << mode << ": wedgeProneDriver(AMD) = "
               << (gate_amd ? "true" : "false") << "\n";
 
-    // ---- vendor detection (independent of the platform gate) --------------
+    // Vendor detection, independent of the platform state
     check("vendorIsAmd recognizes the AMD OpenCL vendor string",
           gg::vendorIsAmd(amd));
     check("vendorIsAmd recognizes a bare ATI string", gg::vendorIsAmd("ATI"));
     check("vendorIsAmd rejects NVIDIA", !gg::vendorIsAmd(nvidia));
     check("vendorIsAmd rejects Intel", !gg::vendorIsAmd("Intel(R) Corporation"));
 
-    // ---- the VRAM-margin floor: enforce or advise -------------------------
+    // The VRAM-margin floor: enforced or advisory
     resetPolicy("auto", 4.0, 2.0, /*explicit=*/false);
     check("default floor enforces IFF the driver is wedge-prone",
           gg::enforceVramMargin(amd) == gate_amd);
@@ -80,19 +89,15 @@ int main(int argc, char** argv) {
     check("default floor on a non-AMD device follows the platform gate too",
           gg::enforceVramMargin(nvidia) == gg::wedgeProneDriver(nvidia));
 
-    // ---- thin-margin ORDERING: separate (default) vs refuse ---------------
-    // lunar polar site B's real geometry: the replica fits by +0.64 GiB against a 2.0
-    // GiB floor. Under the DEFAULT ("separate", Paul's ruling 2026-08-22) that
-    // site keeps the GPU radiosity rung behind disjoint dies at a derived
-    // +7-10 min/window; under the explicit "refuse" it loses the rung, which
-    // MEASURED 108.9 min/window against 31.4 on the GPU pool. These cases pin
-    // which verdict each ordering produces.
+    // Thin-margin policy, "separate" (default) and "refuse". The margin is
+    // 0.64 GiB against a 2.0 GiB floor and a 0.25 GiB hard floor. "separate"
+    // keeps the GPU radiosity rung when the radiation and thermal pools are on
+    // disjoint devices, "refuse" gives it up, so radiosity runs on the CPU.
     using V = gg::MarginVerdict;
     const double site_b_margin_gib = 0.64;
 
-    // The BUILT-IN default, before anything sets it. config_parser.h carries
-    // the same string; the generated engine-config table is what keeps those
-    // two honest (src/python/ptm/engine_defaults.py).
+    // The built-in defaults of Policy. config_parser.h and the generated table of
+    // engine defaults (src/python/ptm/engine_defaults.py) carry the same values.
     check("built-in default thin_margin_policy is 'separate'",
           gg::Policy().thin_margin_policy == "separate");
     check("built-in default hard floor is 0.25 GiB",
@@ -139,7 +144,7 @@ int main(int argc, char** argv) {
           gg::judgeVramMargin(site_b_margin_gib, false, false, amd)
               == (gate_amd ? V::Refuse : V::Advisory));
 
-    // ---- placement: shared / disjoint / auto ------------------------------
+    // Placement of the radiation and thermal pools: shared, disjoint, auto
     const std::vector<int> four = {0, 1, 2, 3};
 
     resetPolicy("shared", 4.0, 2.0, false);
@@ -222,7 +227,7 @@ int main(int argc, char** argv) {
                   && d.thermal_ids == std::vector<int>({1}));
     }
 
-    // ---- a decision the caller cannot honor must be undone ----------------
+    // A placement the caller cannot honor must be undone
     resetPolicy("disjoint", 4.0, 2.0, false);
     setThermalIntent(true, 4, {});
     {
@@ -246,9 +251,9 @@ int main(int argc, char** argv) {
               !gg::placementDecision().disjoint);
     }
 
-    // ---- power-settings advisory ------------------------------------------
+    // Power-settings advisory
     {
-        // Written to the CWD; the caller runs this from a scratch directory.
+        // Written to the working directory. Run the test from a scratch directory.
         const char* risky = "guardrails_test_pmset_risky.txt";
         const char* safe = "guardrails_test_pmset_safe.txt";
         FILE* f = std::fopen(risky, "w");

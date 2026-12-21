@@ -1,17 +1,21 @@
-// test_bvh_cache_key -- the GPU BVH disk cache must be keyed on content (PTM-800).
-//
-// The cache (illumination.bvh_cache_file, ON by default at
-// <output>/bvh_cache.bvh1) used to be accepted when the triangle COUNT
-// matched. A different mesh with the same face count then reused a BVH
-// bounding other triangles. This test drives BVHBuilder::contentKey / write /
-// read, the calls IlluminationModel makes, on synthetic meshes. No device.
-//
-// C1 control: the perturbed mesh has the same face count, so the old rule
-//    would have accepted the stale cache.
-// T1 same content -> hit, identical nodes.   T2 one vertex moved 1 mm -> miss.
-// T3 one triangle's indices rotated -> miss. T4 scene offset changed -> miss.
-// T5 leaf size changed -> miss.              T6 an old BVH1 file -> miss.
-// T7 a truncated file -> miss.               T8 a miss leaves the builder empty.
+/**
+ * @file test_bvh_cache_key.cpp
+ * @brief Test that the GPU BVH disk cache is accepted only for the mesh it was built from.
+ *
+ * The cache (illumination.bvh_cache_file, default <output>/bvh_cache.bvh1 in GPU
+ * illumination runs) is keyed on content, so a different mesh with the same face
+ * count must not reuse a BVH that bounds other triangles. The test calls
+ * BVHBuilder::contentKey, write and read, as IlluminationModel does, on a 40 x 40
+ * vertex grid. No OpenCL device is needed.
+ *
+ * Cases: C1 (control) the perturbed mesh has the same face count, so a test on the
+ * count alone would accept it. T1 same content: hit, identical nodes. T2 one vertex
+ * moved by 0.001 mesh units: miss. T3 one triangle's indices rotated: miss. T4 scene
+ * offset changed: miss. T5 leaf size changed: miss. T6 an unkeyed "BVH1" file: miss.
+ * T7 a truncated file: miss. T8 a miss leaves the builder empty.
+ * Pass: every case passes (exit 0). Exit 1 on any failure, 2 if the cache file
+ * cannot be written. Usage: test_bvh_cache_key [directory for scratch files].
+ */
 
 #include "bvh_opencl.h"
 
@@ -28,10 +32,12 @@ using T3 = std::array<uint32_t, 3>;
 
 namespace {
 int fails = 0;
+/// Print one case result and count a failure.
 void check(const char* name, bool ok, const std::string& detail = "") {
     std::printf("  [%s] %s%s%s\n", name, ok ? "PASS" : "FAIL", ok ? "" : "  ", ok ? "" : detail.c_str());
     fails += !ok;
 }
+/// n x n vertex grid with unit spacing and small fixed relief, two triangles per cell.
 void grid(int n, std::vector<V3>& v, std::vector<T3>& f) {
     v.clear(); f.clear();
     for (int j = 0; j < n; ++j)
@@ -43,6 +49,7 @@ void grid(int n, std::vector<V3>& v, std::vector<T3>& f) {
             f.push_back({a, b, c}); f.push_back({a, c, d});
         }
 }
+/// True if two BVHs have the same nodes, bit for bit, and the same triangle order.
 bool sameNodes(const BVHBuilder& x, const BVHBuilder& y) {
     if (x.numNodes() != y.numNodes() || x.triIndices() != y.triIndices()) return false;
     return std::memcmp(x.nodes().data(), y.nodes().data(), x.numNodes() * sizeof(BVHNode)) == 0;
@@ -64,7 +71,7 @@ int main(int argc, char** argv) {
     BVHBuilder hit;
     check("T1 same content hits", hit.read(path, key, f.size(), &why) && sameNodes(hit, built), why);
 
-    std::vector<V3> moved = v; moved[25 * 40 + 17][2] += 0.001f;  // same face count
+    std::vector<V3> moved = v; moved[25 * 40 + 17][2] += 0.001f;  // 0.001 units up, same face count
     check("C1 control: perturbed mesh has the same face count (old rule accepts)",
           moved.size() == v.size() && f.size() == built.numTriangles());
     const uint64_t key_moved = BVHBuilder::contentKey(moved, f, off, cfg);
@@ -85,7 +92,7 @@ int main(int argc, char** argv) {
     BVHBuilder c;
     check("T5 leaf size change misses", !c.read(path, BVHBuilder::contentKey(v, f, off, cfg2), f.size(), &why));
 
-    {   // the pre-PTM-800 format: magic "BVH1", no key, same counts
+    {   // the unkeyed format: magic "BVH1", no content key, same counts
         const std::string p1 = dir + "/test_bvh_cache_key_v1.bvh";
         std::ofstream o1(p1, std::ios::binary);
         const uint32_t magic = 0x31485642, nn = uint32_t(built.numNodes()),

@@ -1,35 +1,36 @@
-// PTM-1053 regression test: faces in eclipse must keep their own face id on the legacy disk path.
-//
-// Under illumination.solar_disk_scheme = chord | reference, faces whose solar disk the primary
-// overlaps (an eclipse) are handed to the legacy heavy sampler. Before the fix they were handed over
-// as a COMPACTED copy, and the legacy loop used the position in that copy where it needed the face
-// id: as the self-skip / rise-epsilon source primitive and as the sample-rotation seed. With the ray
-// starting at the face centroid (rise-epsilon or topological self-skip), the wrong source id meant a
-// face's own triangle was no longer excluded, and about half of the eclipse faces read 0.
-//
-// Geometry (meters; Moon-sized body; open patch at the north pole, local up ~ +z):
-//   - "back" faces first in the face list: a strip of facets tilted away from the Sun beyond the
-//     solar disk (culled before the eclipse test), so the eclipse faces are a proper SUBSET whose
-//     positions differ from their ids. This is what exposes the bug.
-//   - a vertical wall 30 m high facing away from the Sun, also early in the list, that casts a real
-//     terrain shadow on part of the plateau (a nonzero dark fraction that must be preserved).
-//   - a 600 m x 600 m plateau of 7200 facets.
-// The Sun is 10 deg above the horizon toward +y. Earth (angular radius ~0.95 deg) sits on the same
-// azimuth at elevation 10 deg + sep:
-//   t0  sep = 40 deg   no eclipse (control);
-//   t1  sep = 1.0 deg  partial: the Earth limb covers part of the solar disk;
-//   t2  sep = 0.8 deg  deeper partial.
-//
-// Checks, for each shadow-ray configuration (offset origin; rise-epsilon with the edge floor;
-// rise-epsilon with PTM_ILLUM_RISE_HABS=0; topological self-skip):
-//   A. eclipse frames: the chord-scheme run gives EVERY face the same direct flux, bit for bit, as
-//      the legacy-scheme run (the eclipse faces take the legacy path), so the lit fraction is equal;
-//   B. property: the legacy sampler on any subset of face ids (every third, a random 20 %, reversed,
-//      a single face) returns, per face, exactly the full call's value, on eclipse and non-eclipse
-//      frames. (B needs the face-id interface; a pre-fix engine has none and reports SKIP for B.)
-//   C. the sampler refuses compacted face arrays (a subset copy with ids 0..m-1), the misuse behind
-//      the bug, instead of computing with the wrong source triangles.
-// No SPICE, no GPU: positions come from a precomputed file (removed on exit). Exit 0 = PASS.
+/**
+ * @file test_eclipse_subset_face_ids.cpp
+ * @brief Test that facets in eclipse are computed with their own facet ids on the legacy disk path.
+ *
+ * Under illumination.solar_disk_scheme = chord or reference, facets whose solar disk the primary
+ * overlaps (an eclipse) are passed by facet id to the legacy sampler,
+ * calculateDirectSolarBatchLegacy. The id is the source triangle for self-skip and rise epsilon and
+ * the seed of the sample rotation, so a position in a compacted copy in its place would let a
+ * facet's shadow ray hit its own triangle.
+ *
+ * Geometry, in meters, on a Moon-sized sphere (R = 1737.4 km), an open patch at the north pole
+ * with local up near +z. First in the facet list are 400 small facets tilted 60 deg away from the
+ * Sun, so the whole solar disk is below their plane and they are culled before the eclipse test.
+ * The eclipse facets are then a proper subset whose list positions differ from their ids. Next is
+ * a wall 30 m high facing away from the Sun, which shadows part of the plateau. Last is a
+ * 600 m x 600 m plateau of 7200 facets. The Sun is 10 deg above the horizon toward +y. Earth, at
+ * 384,400 km with an angular radius of about 0.95 deg, is on the same azimuth at elevation
+ * 10 deg + sep: t0 sep = 40 deg (no eclipse, control), t1 sep = 1.0 deg (partial eclipse),
+ * t2 sep = 0.8 deg (deeper partial eclipse).
+ *
+ * Checks, for each shadow-ray configuration (offset origin, rise epsilon with the edge floor,
+ * rise epsilon with PTM_ILLUM_RISE_HABS=0, topological self-skip):
+ * A. On eclipse frames the chord-scheme run gives every facet the same direct flux, bit for bit,
+ *    as the legacy-scheme run, and the plateau is partly lit. On the control frame the wall
+ *    shadows part of the plateau and the rest is lit.
+ * B. The legacy sampler on a subset of facet ids (every third, a random 20%, reversed, a single
+ *    facet) returns the full call's value for every facet in the subset, bit for bit, and leaves
+ *    the others unchanged, on every frame.
+ * C. The sampler throws std::invalid_argument for compacted arrays (a 100-facet subset copy with
+ *    ids 0..99), whose size differs from the scene's facet count.
+ * B and C report SKIP if the public face-id interface is absent. No SPICE kernels and no GPU:
+ * positions come from a file written here and removed on exit. Pass: exit 0.
+ */
 #include "illumination/illumination_model.h"
 
 #include <algorithm>
@@ -66,16 +67,20 @@ void check(bool ok, const std::string& what) {
     if (!ok) ++g_fail;
 }
 
+/// Height of the sphere surface above (x, y) [m]
 double zOn(double x, double y) { return std::sqrt(kR * kR - x * x - y * y); }
 
+/// Back facets, then the wall, then the plateau, each triangle with its own vertices except on
+/// the plateau grid.
 void buildMesh(std::vector<V3>& V, std::vector<F3>& F) {
     auto tri = [&](const V3& a, const V3& b, const V3& c) {
         const int b0 = static_cast<int>(V.size());
         V.push_back(a); V.push_back(b); V.push_back(c);
         F.push_back({b0, b0 + 1, b0 + 2});
     };
-    // Back faces: 400 small facets at y ~ -600 m (behind the plateau, never in its sun line),
-    // normals tilted 60 deg from up toward -y, i.e. away from the Sun by more than the disk.
+    // Back facets: 400 small facets at y = -600 m, behind the plateau and never between it and
+    // the Sun, with normals tilted 60 deg from up toward -y. The Sun is then 140 deg from the
+    // normal, so the whole disk is below the facet plane.
     for (int k = 0; k < 400; ++k) {
         const double x = -390.0 + 2.0 * k, y = -600.0, z = zOn(x, y) + 2.0;
         const double t = 60.0 * kDeg;
@@ -105,6 +110,8 @@ void buildMesh(std::vector<V3>& V, std::vector<F3>& F) {
         }
 }
 
+/// Write the Sun and Earth positions of the three frames, body-fixed [km], to a CSV file named
+/// with the process id, and return its path.
 std::string writePositions() {
     const V3 site_km = {0.0, 0.0, kR / 1000.0};
     const std::string path = "test_eclipse_subset_face_ids_positions_" +
@@ -123,8 +130,11 @@ std::string writePositions() {
     return path;
 }
 
+/// One shadow-ray configuration: a label and the environment switches that select it.
 struct EnvArm { const char* name; std::vector<std::pair<const char*, const char*>> env; };
 
+/// Clear every shadow-ray switch, then set those of configuration a. IlluminationModel reads
+/// them when it builds its scene.
 void setArmEnv(const EnvArm& a) {
     for (const char* k : {"PTM_ILLUM_RISE_EPS", "PTM_ILLUM_RISE_HABS", "PTM_ILLUM_RISE_KEPS",
                           "PTM_ILLUM_TOPO_SELFSKIP", "PTM_ILLUM_RISE_EPS2"})
@@ -132,8 +142,8 @@ void setArmEnv(const EnvArm& a) {
     for (const auto& kv : a.env) setenv(kv.first, kv.second, 1);
 }
 
-// The face-id interface of the fixed engine (public, takes the real ids). A pre-fix engine has a
-// private, id-less overload, so this detection is false there and check B reports SKIP.
+/// True if IlluminationModel has the public calculateDirectSolarBatchLegacy overload that takes
+/// facet ids. Without it checks B and C report SKIP.
 template <typename T, typename = void>
 struct HasIdLegacy : std::false_type {};
 template <typename T>
@@ -165,6 +175,7 @@ V3 unitNormal(const std::vector<V3>& V, const F3& f) {
     return n;
 }
 
+/// Checks B and C on model m (built with the legacy scheme), with 9 disk samples.
 template <typename M>
 void subsetProperty(M& m, const std::vector<V3>& V, const std::vector<F3>& F, Run& r) {
     if constexpr (HasIdLegacy<M>::value) {
@@ -178,7 +189,7 @@ void subsetProperty(M& m, const std::vector<V3>& V, const std::vector<F3>& F, Ru
         { std::mt19937 g(12345); std::vector<size_t> s; for (size_t f = 0; f < n; ++f) if (g() % 5 == 0) s.push_back(f); subsets.push_back(s); }
         { std::vector<size_t> s(all.rbegin(), all.rend()); subsets.push_back(s); }
         subsets.push_back({n - 1});
-        // C: the misuse that caused PTM-1053 -- compacted arrays with ids 0..m-1 -- must be refused.
+        // C: compacted arrays with ids 0..m-1 must throw
         {
             std::vector<V3> cfc(fc.begin(), fc.begin() + 100), cfn(fn.begin(), fn.begin() + 100);
             std::vector<size_t> cid(100);
@@ -214,6 +225,8 @@ void subsetProperty(M& m, const std::vector<V3>& V, const std::vector<F3>& F, Ru
     }
 }
 
+/// Run the illumination model for all frames with one shadow-ray configuration and one solar
+/// disk scheme, and return the direct flux per frame and facet [W m^-2].
 Run runArm(const EnvArm& arm, const char* scheme, const std::string& pos, const std::vector<V3>& V,
            const std::vector<F3>& F, bool property) {
     setArmEnv(arm);
