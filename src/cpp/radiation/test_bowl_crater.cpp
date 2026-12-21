@@ -343,7 +343,7 @@ double analyticalFloorSkyViewFactor(double depth_to_diameter) {
  * F comes from the point-to-point kernel F_ij = A_j cos_i cos_j / (pi r^2) in
  * runBowlCraterTest(), for which A_i F_ij and A_j F_ji are the same product, so
  * they agree to rounding. The check guards the indexing and storage of
- * ViewFactorMatrix. It says nothing about the reciprocity of the production
+ * ViewFactorMatrix. It does not test the reciprocity of the production
  * view-factor builder (see test_vf_production).
  *
  * @param F               View-factor matrix

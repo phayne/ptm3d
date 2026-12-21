@@ -12,6 +12,10 @@
  * tools/vf_referee/test_vf_assembler_gate.py. The program prints what it does
  * not cover.
  *
+ * In the output, M1 is the centroid kernel F_ij = A_j cos_i cos_j / (pi r^2)
+ * and M2 the near-field quadrature (radiation::nearFieldPairIntegral). The
+ * arm-M verdict tags [M0] to [M3] are unrelated labels.
+ *
  * Arms on the sparse builder:
  *
  *   [I] Spherical cap of depth d and rim radius r. The terrain view factor is
@@ -34,7 +38,9 @@
  *       kernel is singular on the shared edge, and the error of a fixed-order
  *       area quadrature falls only as 1/m, so the arm checks a band on the
  *       ratio to the closed form, not an accuracy tolerance. It prints the
- *       refinement table. Arms I and D have no such pairs.
+ *       refinement table. In arms I and D the faces that share an edge are
+ *       coplanar (disks) or nearly so (cap), so they do not test this
+ *       singularity.
  *
  *   [W] Two triangles sharing an edge at a closing dihedral angle: the bound
  *       F_ij <= 1.
@@ -950,8 +956,10 @@ int main(int argc, char** argv) {
     // m = 1 to 4 (m = 3 is the default). The band accepts orders 2 and 3 and
     // rejects order 1 (no near-field treatment), a one-sided point-to-area rule
     // (0.82-0.95 here) and a factor-of-two error (2.37). The rule overestimates
-    // here because it samples a positive kernel that is singular on the shared
-    // edge only at finite r, so the lower edge sits slightly below the closed form.
+    // here. For sub-cells at the same position along the shared edge, the
+    // distance between their centroids is shorter than the typical distance
+    // between their points, so the kernel is sampled above its cell average.
+    // The lower edge therefore sits slightly below the closed form.
     double tol_touch_lo = 0.98, tol_touch_hi = 1.40;
     // [R1a] to [R3c] Reciprocity residuals, relative. M1 and the symmetric
     // M2 both make A_i F_ij = A_j F_ji an algebraic identity, so all three are
@@ -1401,10 +1409,11 @@ int main(int argc, char** argv) {
                      rn.worst_near, tol_recip_near, all_ok);
 
         // Print the worst near pair of the no-truncation matrix. With
-        // compression off both directions come from one call of the shared
-        // kernel, so a remaining asymmetry means one direction did not reach
-        // it. The M1 column shows which: a direction equal to its centroid
-        // estimate was not refined.
+        // compression off both directions are the same canonical-order
+        // evaluation of the shared kernel, so they are the same number, and a
+        // remaining asymmetry means one direction did not reach it. The M1
+        // column shows which: a direction equal to its centroid estimate was
+        // not refined.
         {
             size_t wi = 0, wj = 0;
             double worst = -1.0;
