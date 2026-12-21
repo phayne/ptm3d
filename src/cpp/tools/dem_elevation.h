@@ -64,6 +64,8 @@ inline std::string upperTrim(const std::string& in) {
  *
  * An empty name and M, METER, METERS give 1. KM, KILOMETER, KILOMETERS give 1000.
  * Case and surrounding white space are ignored.
+ * @param unit Unit name from the file metadata
+ * @return Meters per stored unit.
  * @throws DemElevationError for any other name.
  */
 inline double unitFactor(const std::string& unit) {

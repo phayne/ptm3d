@@ -395,6 +395,8 @@ public:
      * It is not the inverse of polarStereoToLatLon. Both branches give y the
      * opposite sign, and the south branch uses the north-pole radius
      * 2 R k0 tan(pi/4 - lat/2) in place of 2 R k0 tan(pi/4 + lat/2) (Snyder, 1987).
+     * @param lat, lon Latitude and longitude [deg]
+     * @param x, y     Output map coordinates [m]
      */
     void latLonToPolarStereo(double lat, double lon, double& x, double& y) {
         const auto& p = info_.polar_params;
@@ -428,6 +430,8 @@ public:
      *
      * Polar rasters go through latLonToPolarStereo and the inverse geotransform.
      * Any other raster is treated as geographic, with the geotransform in degrees.
+     * @param lat, lon Latitude and longitude [deg]
+     * @param px, py   Output pixel column and row
      * @return true if the pixel lies inside the raster.
      */
     bool latLonToPixel(double lat, double lon, int& px, int& py) {
@@ -462,6 +466,8 @@ public:
      * Reads one pixel per call. A stored value equal to NoData is returned
      * unchanged. Any other is converted as stored * scale + offset.
      * @param x, y Pixel column and row
+     * @return Height [m], or the raw NoData value for a NoData pixel, a pixel
+     *         outside the raster, or a failed read.
      */
     float getElevation(int x, int y) {
         if (x < 0 || x >= info_.width || y < 0 || y >= info_.height) {
@@ -1456,6 +1462,7 @@ public:
      *
      * Per vertex: double x y z [m], float nx ny nz, double latitude and longitude
      * [deg] and elevation [m]. Per face: a uchar count of 3 and three int indices.
+     * @param filename Output path
      * @return false if the file cannot be opened.
      */
     bool exportToPLY(const std::string& filename) {

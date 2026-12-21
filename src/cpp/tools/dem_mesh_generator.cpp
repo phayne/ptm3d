@@ -7,7 +7,10 @@
  * body_radius + height along its direction. Heights are stored value * scale +
  * offset [m] (dem_elevation.h). Vertices with no valid sample take the height of
  * the nearest vertex that has one. The DEM must be in geographic coordinates or
- * in a simple cylindrical projection with standard parallel 0.
+ * in a simple cylindrical projection with standard parallel 0. It should cover
+ * the globe. A point outside a regional map is clamped to the map edge
+ * (SpatialMap::getValue), so such vertices take edge heights and are not filled
+ * from neighbors.
  */
 #include "../mesh/mesh_utils.h"
 #include "../maps/spatial_map.h"
@@ -244,9 +247,11 @@ bool loadDEMToSpatialMap(SpatialMap& map, const std::string& filename,
                     return false;
                 }
                 
-                // Blocks start at multiples of the factor within the tile. Unless
-                // TILE_SIZE is a multiple of the factor, a block that crosses a
-                // tile edge is averaged over the part in one tile only.
+                // Blocks start at multiples of the factor within each tile, and a block
+                // goes to output cell (tile start + offset)/f rounded down. Unless
+                // TILE_SIZE is a multiple of the factor, the blocks of a later tile are
+                // offset from the output grid by up to f - 1 pixels, and the cell at a
+                // tile edge is written twice, keeping the later block.
                 for (int y = 0; y < tile_height; y += downsample_factor) {
                     for (int x = 0; x < tile_width; x += downsample_factor) {
                         int valid_count = 0;

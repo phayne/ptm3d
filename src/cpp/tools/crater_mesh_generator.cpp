@@ -203,8 +203,8 @@ bool generateCraterMesh(const CraterParams& params,
 
     // Move the crater center to the body surface, (R cos(lat), 0, R sin(lat)) at
     // longitude 0. The rim plane is tangent to the sphere there and is not curved.
-    // The mean vertex latitude then has the sign of the crater latitude, which
-    // MeshUtils::determineMeshHemisphere uses.
+    // The mean facet-center latitude, which MeshUtils::determineMeshHemisphere
+    // uses, then has the sign of the crater latitude.
 
     double center_x = params.body_radius * std::cos(lat_rad);
     double center_z = params.body_radius * std::sin(lat_rad);
