@@ -1,6 +1,6 @@
-/*
- * Europa Exosphere Physics Module - macOS Compatible Implementation
- * Fixes AVX2/AVX512 and Eigen issues for AppleClang
+/**
+ * @file exosphere_physics.cpp
+ * @brief Sublimation, ballistic transport matrices and products, and the per-face ice budget.
  */
 
 #include "exosphere_physics.h"
@@ -8,14 +8,14 @@
 #include <numeric>
 #include <chrono>
 #include <omp.h>
-// x86 only: clang's <immintrin.h> is an #error on any other target (arm64 /
-// Apple Silicon). Every use below is behind __AVX512F__ / __AVX2__, which are
-// never defined off x86, so non-x86 builds take the scalar branches.
+// x86 only: clang's <immintrin.h> is an error on any other target (arm64).
+// Every use below is behind __AVX512F__ or __AVX2__, which are never defined
+// off x86, so other builds take the scalar branches.
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#include <immintrin.h>  // For AVX2 intrinsics
+#include <immintrin.h>
 #endif
 
-// Check for AVX support at compile time
+// SIMD path of the per-face loops, chosen from the compiler's target flags
 #ifdef __AVX512F__
     #define USE_AVX512
 #elif defined(__AVX2__)
@@ -25,7 +25,6 @@
 namespace ptm {
 namespace exosphere {
 
-// VaporPressure vector operations - using scalar implementations on macOS
 void VaporPressure::calculateVaporPressureVector(const std::vector<double>& temperatures,
                                                 std::vector<double>& pressures) {
     pressures.resize(temperatures.size());
@@ -47,29 +46,32 @@ void VaporPressure::calculateSublimationFluxVector(const std::vector<double>& te
 }
 
 #ifdef AVX2_ENABLED
-// Simplified AVX2 for thermal velocity (basic arithmetic only)
 void VaporPressure::calculateThermalVelocityVectorAVX2(const double* temperatures,
                                                        double* velocities,
                                                        size_t count) {
-    const __m256d factor = _mm256_set1_pd(8.0 * constants::BOLTZMANN_K / 
+    // vbar = sqrt(8 k T / (pi m)) for four temperatures at a time
+    const __m256d factor = _mm256_set1_pd(8.0 * constants::BOLTZMANN_K /
                                           (M_PI * constants::WATER_MOLECULAR_MASS));
-    
+
     size_t i = 0;
-    // Process 4 elements at a time with AVX2
     for (; i + 3 < count; i += 4) {
         __m256d T = _mm256_loadu_pd(&temperatures[i]);
         __m256d v_th = _mm256_sqrt_pd(_mm256_mul_pd(factor, T));
         _mm256_storeu_pd(&velocities[i], v_th);
     }
-    
-    // Handle remaining elements
+
+    // Remainder, scalar
     for (; i < count; ++i) {
         velocities[i] = calculateThermalVelocity(temperatures[i]);
     }
 }
 #endif
 
-// BallisticTransport implementations
+// ---------------------------------------------------------------------------
+// BallisticTransport
+// ---------------------------------------------------------------------------
+
+// Rebuild thresholds of a stored matrix: 5% relative or 2 K absolute change
 BallisticTransport::BallisticTransport(double gravity, double radius, double escape_v)
     : gravity_(gravity), body_radius_(radius), escape_velocity_(escape_v),
       cache_valid_(false),
@@ -82,17 +84,17 @@ BallisticTransport::BallisticTransport(double gravity, double radius, double esc
 double BallisticTransport::calculateEscapeFraction(double temperature_K) const {
     if (temperature_K <= 0.0) return 0.0;
     
-    // Jeans escape parameter
-    double lambda = (escape_velocity_ * escape_velocity_ * constants::WATER_MOLECULAR_MASS) / 
+    // Jeans parameter lambda = v_esc^2 m / (2 k T)
+    double lambda = (escape_velocity_ * escape_velocity_ * constants::WATER_MOLECULAR_MASS) /
                    (2.0 * constants::BOLTZMANN_K * temperature_K);
-    
-    // Jeans escape flux approximation
+
     if (lambda > 50.0) {
-        return 0.0;  // Negligible escape
+        return 0.0;
     } else if (lambda < 2.0) {
-        return 0.5;  // Significant escape
+        return 0.5;
     } else {
-        // Chamberlain (1963) approximation
+        // Jeans flux (Chamberlain, 1963) over n v_esc:
+        // (1 + lambda) e^-lambda / (2 sqrt(pi lambda))
         double escape_rate = std::exp(-lambda) * (1.0 + lambda);
         double thermal_rate = 2.0 * std::sqrt(M_PI * lambda);
         return escape_rate / thermal_rate;
@@ -149,7 +151,7 @@ void BallisticTransport::buildTransportMatrixOptimized(
     
     size_t n_faces = face_centers.size();
     
-    // Pre-compute all pairwise distances if not cached
+    // Dense N x N great-circle distances. The matrix build below does not read them.
     if (!cache_valid_ || !use_cache) {
         distance_cache_.resize(n_faces);
         
@@ -174,12 +176,14 @@ void BallisticTransport::buildTransportMatrixOptimized(
         cache_valid_ = true;
     }
     
-    // Build transport matrix
     transport_matrix = buildTransportMatrix(face_centers, face_areas, temperatures);
 }
 
-// Constructor with initial ice distribution
-ExosphereModel::ExosphereModel(size_t num_faces) 
+// ---------------------------------------------------------------------------
+// ExosphereModel
+// ---------------------------------------------------------------------------
+
+ExosphereModel::ExosphereModel(size_t num_faces)
     : num_faces_(num_faces),
       transport_matrix_valid_(false),
       time_step_(3600.0),
@@ -188,14 +192,14 @@ ExosphereModel::ExosphereModel(size_t num_faces)
       total_mass_sublimated_(0.0),
       total_mass_deposited_(0.0),
       total_mass_escaped_(0.0),
-      initial_equatorial_thickness_(1e-4),  // ADD THIS - default 0.1mm
-      initial_polar_thickness_(1e-3) {      // ADD THIS - default 1mm
-    
+      initial_equatorial_thickness_(1e-4),  // [m]
+      initial_polar_thickness_(1e-3) {      // [m]
+
     state_ = std::make_shared<ExosphereState>(num_faces);
     transport_ = std::make_unique<BallisticTransport>();
-    
-    // Initialize with uniform ice distribution (1 mm thick layer everywhere)
-    const double initial_ice_thickness = 1e-3;  // 1 mm in meters
+
+    // Uniform 1 mm ice layer on every face
+    const double initial_ice_thickness = 1e-3;  // [m]
     const double initial_mass = initial_ice_thickness * constants::ICE_DENSITY;
     
     #ifdef USE_AVX512
@@ -206,7 +210,6 @@ ExosphereModel::ExosphereModel(size_t num_faces)
             _mm512_storeu_pd(&state_->accumulated_mass[i], ice_mass);
             _mm512_storeu_pd(&state_->ice_thickness[i], ice_thick);
         }
-        // Handle remainder
         for (; i < num_faces; ++i) {
             state_->accumulated_mass[i] = initial_mass;
             state_->ice_thickness[i] = initial_ice_thickness;
@@ -219,7 +222,6 @@ ExosphereModel::ExosphereModel(size_t num_faces)
             _mm256_storeu_pd(&state_->accumulated_mass[i], ice_mass);
             _mm256_storeu_pd(&state_->ice_thickness[i], ice_thick);
         }
-        // Handle remainder
         for (; i < num_faces; ++i) {
             state_->accumulated_mass[i] = initial_mass;
             state_->ice_thickness[i] = initial_ice_thickness;
@@ -232,7 +234,23 @@ ExosphereModel::ExosphereModel(size_t num_faces)
     #endif
 }
 
-// Vectorized helper function for vapor pressure calculation with ice check
+/**
+ * @brief Mean speed, vapor density and emission of n faces, eight at a time (AVX-512).
+ *
+ * Same quantities as the scalar loop in ExosphereModel::updateTemperatures():
+ * vbar = sqrt(8 k T / (pi m)), rho_v = P m / (k T) and E = rho_v vbar / 4 where
+ * the face holds ice, else 0. The vapor pressure is an input.
+ * @note Neither the vector loop nor its scalar remainder tests T <= 0, which
+ *       gives NaN where the scalar path of updateTemperatures() gives 0.
+ *
+ * @param temperatures      Surface temperature [K]
+ * @param accumulated_mass  Ice mass per area [kg m^-2]
+ * @param vapor_pressure    Vapor pressure [Pa], computed by the caller
+ * @param thermal_velocity  Mean speed [m s^-1] (output)
+ * @param vapor_density     Vapor mass density [kg m^-3] (output)
+ * @param emission_flux     Sublimation flux [kg m^-2 s^-1] (output)
+ * @param n                 Number of faces
+ */
 #ifdef USE_AVX512
 void updateEmissionWithIceCheckAVX512(
     const double* temperatures,
@@ -251,43 +269,37 @@ void updateEmissionWithIceCheckAVX512(
     
     size_t i = 0;
     for (; i + 8 <= n; i += 8) {
-        // Load data
         __m512d T = _mm512_loadu_pd(&temperatures[i]);
         __m512d mass = _mm512_loadu_pd(&accumulated_mass[i]);
-        
-        // Calculate vapor pressure (simplified - you'd call actual function)
-        __m512d P_vap = _mm512_loadu_pd(&vapor_pressure[i]); // Assume pre-calculated
-        
-        // Calculate thermal velocity: v_th = sqrt(8*k_B*T/(pi*m))
+
+        __m512d P_vap = _mm512_loadu_pd(&vapor_pressure[i]);
+
+        // vbar = sqrt(8 k T / (pi m))
         __m512d v_th_sq = _mm512_mul_pd(_mm512_set1_pd(8.0), k_B);
         v_th_sq = _mm512_mul_pd(v_th_sq, T);
         v_th_sq = _mm512_div_pd(v_th_sq, _mm512_mul_pd(pi_val, m_H2O));
         __m512d v_th = _mm512_sqrt_pd(v_th_sq);
-        
-        // Calculate vapor MASS density: rho = P*M/(R*T) = P/(k_B*T)*m_molecule
-        // Note: P/(k_B*T) gives number density, multiply by m_H2O to get mass density
+
+        // Mass density rho_v = (P / (k T)) m, equal to P M / (R T)
         __m512d rho_v = _mm512_mul_pd(_mm512_div_pd(P_vap, _mm512_mul_pd(k_B, T)), m_H2O);
-        
-        // Calculate theoretical emission: 0.25 * rho * v_th
+
+        // E = rho_v vbar / 4, set to 0 where the face holds no ice
         __m512d emission_theoretical = _mm512_mul_pd(quarter, _mm512_mul_pd(rho_v, v_th));
-        
-        // CRITICAL: Apply ice availability mask
+
         __mmask8 ice_available = _mm512_cmp_pd_mask(mass, zero, _CMP_GT_OQ);
         __m512d emission_actual = _mm512_mask_blend_pd(ice_available, zero, emission_theoretical);
-        
-        // Store results
+
         _mm512_storeu_pd(&thermal_velocity[i], v_th);
         _mm512_storeu_pd(&vapor_density[i], rho_v);
         _mm512_storeu_pd(&emission_flux[i], emission_actual);
     }
-    
-    // Handle remainder with scalar code
+
+    // Remainder, scalar
     for (; i < n; ++i) {
         double T = temperatures[i];
         thermal_velocity[i] = std::sqrt(8.0 * constants::BOLTZMANN_K * T /
                                        (M_PI * constants::WATER_MOLECULAR_MASS));
-        // FIXED: vapor_density is MASS density (kg/m³), not number density
-        // Using ideal gas law: ρ = P*M/(R*T) which equals P/(k_B*T)*m_molecule
+        // Mass density from the ideal gas law, rho_v = P M / (R T)
         vapor_density[i] = vapor_pressure[i] * constants::WATER_MOLAR_MASS /
                           (constants::GAS_CONSTANT_R * T);
 
@@ -297,6 +309,8 @@ void updateEmissionWithIceCheckAVX512(
 }
 #endif
 
+/// updateEmissionWithIceCheckAVX512() four faces at a time (AVX2). The same
+/// NaN at T <= 0 applies.
 #ifdef USE_AVX2
 void updateEmissionWithIceCheckAVX2(
     const double* temperatures,
@@ -315,43 +329,37 @@ void updateEmissionWithIceCheckAVX2(
     
     size_t i = 0;
     for (; i + 4 <= n; i += 4) {
-        // Load data
         __m256d T = _mm256_loadu_pd(&temperatures[i]);
         __m256d mass = _mm256_loadu_pd(&accumulated_mass[i]);
-        
-        // Calculate vapor pressure (simplified - assume pre-calculated)
+
         __m256d P_vap = _mm256_loadu_pd(&vapor_pressure[i]);
-        
-        // Calculate thermal velocity: v_th = sqrt(8*k_B*T/(pi*m))
+
+        // vbar = sqrt(8 k T / (pi m))
         __m256d v_th_sq = _mm256_mul_pd(_mm256_set1_pd(8.0), k_B);
         v_th_sq = _mm256_mul_pd(v_th_sq, T);
         v_th_sq = _mm256_div_pd(v_th_sq, _mm256_mul_pd(pi_val, m_H2O));
         __m256d v_th = _mm256_sqrt_pd(v_th_sq);
-        
-        // Calculate vapor MASS density: rho = P*M/(R*T) = P/(k_B*T)*m_molecule
-        // Note: P/(k_B*T) gives number density, multiply by m_H2O to get mass density
+
+        // Mass density rho_v = (P / (k T)) m, equal to P M / (R T)
         __m256d rho_v = _mm256_mul_pd(_mm256_div_pd(P_vap, _mm256_mul_pd(k_B, T)), m_H2O);
-        
-        // Calculate theoretical emission: 0.25 * rho * v_th
+
+        // E = rho_v vbar / 4, set to 0 where the face holds no ice
         __m256d emission_theoretical = _mm256_mul_pd(quarter, _mm256_mul_pd(rho_v, v_th));
-        
-        // CRITICAL: Apply ice availability mask
+
         __m256d ice_mask = _mm256_cmp_pd(mass, zero, _CMP_GT_OQ);
         __m256d emission_actual = _mm256_and_pd(emission_theoretical, ice_mask);
-        
-        // Store results
+
         _mm256_storeu_pd(&thermal_velocity[i], v_th);
         _mm256_storeu_pd(&vapor_density[i], rho_v);
         _mm256_storeu_pd(&emission_flux[i], emission_actual);
     }
-    
-    // Handle remainder with scalar code
+
+    // Remainder, scalar
     for (; i < n; ++i) {
         double T = temperatures[i];
         thermal_velocity[i] = std::sqrt(8.0 * constants::BOLTZMANN_K * T /
                                        (M_PI * constants::WATER_MOLECULAR_MASS));
-        // FIXED: vapor_density is MASS density (kg/m³), not number density
-        // Using ideal gas law: ρ = P*M/(R*T) which equals P/(k_B*T)*m_molecule
+        // Mass density from the ideal gas law, rho_v = P M / (R T)
         vapor_density[i] = vapor_pressure[i] * constants::WATER_MOLAR_MASS /
                           (constants::GAS_CONSTANT_R * T);
 
@@ -391,13 +399,12 @@ void ExosphereModel::updateTemperatures(const std::vector<double>& temperatures)
         throw std::runtime_error("Temperature array size mismatch");
     }
     
-    // First calculate vapor pressures (can use existing vectorized function)
     #pragma omp parallel for
     for (size_t i = 0; i < num_faces_; ++i) {
         state_->vapor_pressure[i] = VaporPressure::calculateVaporPressure(temperatures[i]);
     }
-    
-    // Use vectorized emission calculation with ice check
+
+    // Mean speed, vapor density and emission. Faces without ice do not emit.
     #ifdef USE_AVX512
         updateEmissionWithIceCheckAVX512(
             temperatures.data(),
@@ -419,17 +426,15 @@ void ExosphereModel::updateTemperatures(const std::vector<double>& temperatures)
             num_faces_
         );
     #else
-        // Scalar fallback with OpenMP
         #pragma omp parallel for
         for (size_t i = 0; i < num_faces_; ++i) {
             state_->thermal_velocity[i] = VaporPressure::calculateThermalVelocity(temperatures[i]);
             state_->vapor_density[i] = VaporPressure::calculateVaporDensity(
                 state_->vapor_pressure[i], temperatures[i]);
-            
-            // Theoretical emission flux
+
+            // Hertz-Knudsen flux E = rho_v vbar / 4 [kg m^-2 s^-1]
             double theoretical_emission = state_->vapor_density[i] * state_->thermal_velocity[i] / 4.0;
-            
-            // CRITICAL FIX: Check for available ice
+
             if (state_->accumulated_mass[i] > 0.0) {
                 state_->emission_flux[i] = theoretical_emission;
             } else {
@@ -438,19 +443,18 @@ void ExosphereModel::updateTemperatures(const std::vector<double>& temperatures)
         }
     #endif
     
-    // Calculate escape fluxes
+    // Escape flux for the budget. The transport applies its own escape share.
     #pragma omp parallel for
     for (size_t i = 0; i < num_faces_; ++i) {
         double escape_frac = transport_->calculateEscapeFraction(temperatures[i]);
         state_->escape_flux[i] = state_->emission_flux[i] * escape_frac;
     }
 
-    // Store temperatures for matrix-free transport in evolveTimeStep()
     last_temperatures_ = temperatures;
 
-    // Matrix-free transport is used in evolveTimeStep() — skip O(N²) matrix build.
-    // The full sparse matrix can exceed 100 GB for meshes with >100K faces.
-    // Matrix build can still be forced via EXO_USE_MATRIX=1 for small meshes.
+    // evolveTimeStep() uses the matrix-free product. A stored matrix holds every
+    // pair within the kernel cutoff, which grows as N^2, so it is built only
+    // with EXO_USE_MATRIX=1 (for small meshes).
     {
         bool use_matrix = false;
         if (const char* envp = std::getenv("EXO_USE_MATRIX")) {
@@ -461,36 +465,32 @@ void ExosphereModel::updateTemperatures(const std::vector<double>& temperatures)
         }
     }
 
-    // Check environment variable for which matrix build method to use
+    // Builder choice: smooth kernel by default (no shell binning), else the
+    // shell builders, cached unless EXO_NO_CACHE is nonzero
     bool use_cached = true;
     if (const char* envp = std::getenv("EXO_NO_CACHE")) {
         use_cached = (std::atoi(envp) == 0);
     }
 
-    // Check if smooth kernel is requested (no shell binning)
-    // Default: ON - smooth kernel avoids shell-binning artifacts
     bool use_smooth_kernel = true;
     if (const char* envp = std::getenv("EXO_USE_SMOOTH_KERNEL")) {
         use_smooth_kernel = (std::atoi(envp) != 0);
     }
 
-    // Check if adaptive rebuild is enabled (default: yes)
     bool use_adaptive = true;
     if (const char* envp = std::getenv("EXO_NO_ADAPTIVE")) {
         use_adaptive = (std::atoi(envp) == 0);
     }
 
-    // Only rebuild transport matrix if needed (adaptive) or forced
+    // Keep the stored matrix while the temperatures stay within the rebuild thresholds
     bool needs_rebuild = true;
     if (use_adaptive) {
         needs_rebuild = transport_->needsMatrixRebuild(temperatures);
         if (!needs_rebuild) {
-            // Skip rebuild, matrix is still valid from previous timestep
             return;
         }
     }
 
-    // Rebuild transport matrix using selected method
     if (use_smooth_kernel) {
         if (verbose_) {
             std::cout << "Building transport matrix (SMOOTH kernel)..." << std::flush;
@@ -508,7 +508,18 @@ void ExosphereModel::updateTemperatures(const std::vector<double>& temperatures)
     transport_matrix_valid_ = true;
 }
 
-// Vectorized mass update for time evolution
+/**
+ * @brief Explicit Euler update of the ice mass, eight faces at a time (AVX-512).
+ *
+ * m <- max(0, m + net_flux dt) and ice_thickness = m / ICE_DENSITY, as the
+ * scalar loop in ExosphereModel::evolveTimeStep().
+ *
+ * @param accumulated_mass  Ice mass per area [kg m^-2] (updated)
+ * @param ice_thickness     Ice thickness [m] (output)
+ * @param net_flux          Deposition minus emission [kg m^-2 s^-1]
+ * @param dt                Time step [s]
+ * @param n                 Number of faces
+ */
 #ifdef USE_AVX512
 void updateMassAVX512(
     double* accumulated_mass,
@@ -523,28 +534,23 @@ void updateMassAVX512(
     
     size_t i = 0;
     for (; i + 8 <= n; i += 8) {
-        // Load current mass and net flux
         __m512d mass = _mm512_loadu_pd(&accumulated_mass[i]);
         __m512d flux = _mm512_loadu_pd(&net_flux[i]);
         
-        // Calculate mass change: dm = net_flux * dt
         __m512d dm = _mm512_mul_pd(flux, dt_vec);
         
-        // Update mass: new_mass = old_mass + dm
         __m512d new_mass = _mm512_add_pd(mass, dm);
         
-        // Ensure non-negative (max with zero)
+        // Ice mass cannot go below 0
         new_mass = _mm512_max_pd(new_mass, zero);
         
-        // Calculate ice thickness
         __m512d thickness = _mm512_mul_pd(new_mass, ice_density_inv);
         
-        // Store results
         _mm512_storeu_pd(&accumulated_mass[i], new_mass);
         _mm512_storeu_pd(&ice_thickness[i], thickness);
     }
     
-    // Handle remainder
+    // Remainder, scalar
     for (; i < n; ++i) {
         double new_mass = accumulated_mass[i] + net_flux[i] * dt;
         accumulated_mass[i] = std::max(0.0, new_mass);
@@ -553,6 +559,7 @@ void updateMassAVX512(
 }
 #endif
 
+/// updateMassAVX512() four faces at a time (AVX2).
 #ifdef USE_AVX2
 void updateMassAVX2(
     double* accumulated_mass,
@@ -567,28 +574,23 @@ void updateMassAVX2(
     
     size_t i = 0;
     for (; i + 4 <= n; i += 4) {
-        // Load current mass and net flux
         __m256d mass = _mm256_loadu_pd(&accumulated_mass[i]);
         __m256d flux = _mm256_loadu_pd(&net_flux[i]);
         
-        // Calculate mass change: dm = net_flux * dt
         __m256d dm = _mm256_mul_pd(flux, dt_vec);
         
-        // Update mass: new_mass = old_mass + dm
         __m256d new_mass = _mm256_add_pd(mass, dm);
         
-        // Ensure non-negative (max with zero)
+        // Ice mass cannot go below 0
         new_mass = _mm256_max_pd(new_mass, zero);
         
-        // Calculate ice thickness
         __m256d thickness = _mm256_mul_pd(new_mass, ice_density_inv);
         
-        // Store results
         _mm256_storeu_pd(&accumulated_mass[i], new_mass);
         _mm256_storeu_pd(&ice_thickness[i], thickness);
     }
     
-    // Handle remainder
+    // Remainder, scalar
     for (; i < n; ++i) {
         double new_mass = accumulated_mass[i] + net_flux[i] * dt;
         accumulated_mass[i] = std::max(0.0, new_mass);
@@ -618,10 +620,8 @@ void ExosphereModel::updateTransportMatrix(bool force_rebuild) {
     }
 }
 
-// Vectorized latitude-dependent ice distribution
 void ExosphereModel::setLatitudinalIceDistribution(double equatorial_thickness, 
                                                    double polar_thickness) {
-    // Validate input parameters
     if (equatorial_thickness < 0.0 || polar_thickness < 0.0) {
         throw std::invalid_argument("Ice thickness values must be non-negative");
     }
@@ -630,22 +630,19 @@ void ExosphereModel::setLatitudinalIceDistribution(double equatorial_thickness,
         throw std::invalid_argument("At least one thickness value must be positive");
     }
     
-    // Ensure face coordinates (latitudes/longitudes) are calculated
     if (face_latitudes_.empty() || face_longitudes_.empty()) {
         calculateFaceCoordinates();
     }
     
-    // Calculate thickness difference for interpolation
+    // h(lat) = h_eq + (h_pole - h_eq) sin^2(lat)
     const double thickness_diff = polar_thickness - equatorial_thickness;
     
-    // Statistics tracking
     double min_thickness = std::numeric_limits<double>::max();
     double max_thickness = 0.0;
-    double total_mass_before = getTotalIceMass();  // Store previous mass if any
+    double total_mass_before = getTotalIceMass();
     
-    // Choose implementation based on available vectorization
 #ifdef __AVX512F__
-    // AVX512 implementation with transcendental functions
+    // AVX-512: sin in scalar (no vector sin without SVML), the rest in vectors
     {
         const __m512d eq_thick = _mm512_set1_pd(equatorial_thickness);
         const __m512d thick_diff = _mm512_set1_pd(thickness_diff);
@@ -655,47 +652,37 @@ void ExosphereModel::setLatitudinalIceDistribution(double equatorial_thickness,
         
         size_t i = 0;
         for (; i + 8 <= num_faces_; i += 8) {
-            // Load latitudes in degrees
             __m512d lat_deg = _mm512_loadu_pd(&face_latitudes_[i]);
             
-            // Convert to radians
             __m512d lat_rad = _mm512_mul_pd(lat_deg, pi_180);
             
-            // Calculate sin(latitude)
-            // Note: _mm512_sin_pd requires SVML or custom implementation
-            // For portability, we'll compute in scalar and load
             alignas(64) double sin_vals[8];
             for (int j = 0; j < 8; ++j) {
                 sin_vals[j] = std::sin(face_latitudes_[i + j] * M_PI / 180.0);
             }
             __m512d sin_lat = _mm512_load_pd(sin_vals);
             
-            // Calculate abs(sin(lat))^2
             __m512d abs_sin_lat = _mm512_abs_pd(sin_lat);
             __m512d sin_lat_sq = _mm512_mul_pd(abs_sin_lat, abs_sin_lat);
             
-            // Interpolate thickness: equatorial + diff * sin^2(lat)
             __m512d thickness = _mm512_fmadd_pd(thick_diff, sin_lat_sq, eq_thick);
             
-            // Calculate mass: thickness * ice_density
             __m512d mass = _mm512_mul_pd(thickness, ice_dens);
             
-            // Store results
             _mm512_storeu_pd(&state_->ice_thickness[i], thickness);
             _mm512_storeu_pd(&state_->accumulated_mass[i], mass);
             
-            // Update statistics (scalar for simplicity)
             for (int j = 0; j < 8 && (i + j) < num_faces_; ++j) {
                 min_thickness = std::min(min_thickness, state_->ice_thickness[i + j]);
                 max_thickness = std::max(max_thickness, state_->ice_thickness[i + j]);
             }
         }
         
-        // Handle remainder with scalar code
+        // Remainder, scalar
         for (; i < num_faces_; ++i) {
             double lat_rad = face_latitudes_[i] * M_PI / 180.0;
             double sin_lat = std::sin(lat_rad);
-            double sin_lat_sq = sin_lat * sin_lat;  // Already positive after squaring
+            double sin_lat_sq = sin_lat * sin_lat;
             
             double thickness = equatorial_thickness + thickness_diff * sin_lat_sq;
             state_->ice_thickness[i] = thickness;
@@ -706,19 +693,17 @@ void ExosphereModel::setLatitudinalIceDistribution(double equatorial_thickness,
         }
     }
 #elif defined(__AVX2__)
-    // AVX2 implementation (no native sin, so hybrid approach)
+    // AVX2: sin in scalar, four faces stored at a time
     {
         const __m256d ice_dens = _m256_set1_pd(constants::ICE_DENSITY);
         
         #pragma omp parallel for reduction(min:min_thickness) reduction(max:max_thickness)
         for (size_t i = 0; i < num_faces_; i += 4) {
-            // Process 4 faces at a time
             size_t batch_size = std::min(size_t(4), num_faces_ - i);
             
             alignas(32) double thickness_vals[4];
             alignas(32) double mass_vals[4];
             
-            // Calculate thickness for batch (scalar trig functions)
             for (size_t j = 0; j < batch_size; ++j) {
                 double lat_rad = face_latitudes_[i + j] * M_PI / 180.0;
                 double sin_lat = std::sin(lat_rad);
@@ -731,14 +716,12 @@ void ExosphereModel::setLatitudinalIceDistribution(double equatorial_thickness,
                 max_thickness = std::max(max_thickness, thickness_vals[j]);
             }
             
-            // Vectorized store
             if (batch_size == 4) {
                 __m256d thickness = _mm256_load_pd(thickness_vals);
                 __m256d mass = _mm256_load_pd(mass_vals);
                 _mm256_storeu_pd(&state_->ice_thickness[i], thickness);
                 _mm256_storeu_pd(&state_->accumulated_mass[i], mass);
             } else {
-                // Handle partial batch
                 for (size_t j = 0; j < batch_size; ++j) {
                     state_->ice_thickness[i + j] = thickness_vals[j];
                     state_->accumulated_mass[i + j] = mass_vals[j];
@@ -747,33 +730,26 @@ void ExosphereModel::setLatitudinalIceDistribution(double equatorial_thickness,
         }
     }
 #else
-    // Scalar implementation with OpenMP
     {
         #pragma omp parallel for reduction(min:min_thickness) reduction(max:max_thickness)
         for (size_t i = 0; i < num_faces_; ++i) {
-            // Convert latitude to radians
             double lat_rad = face_latitudes_[i] * M_PI / 180.0;
             
-            // Calculate latitude-dependent thickness
-            // Using sin^2(lat) for smooth transition from equator to pole
             double sin_lat = std::sin(lat_rad);
-            double sin_lat_sq = sin_lat * sin_lat;  // Always positive
+            double sin_lat_sq = sin_lat * sin_lat;
             
-            // Interpolate between equatorial and polar thickness
             double thickness = equatorial_thickness + thickness_diff * sin_lat_sq;
             
-            // Set ice thickness and accumulated mass
             state_->ice_thickness[i] = thickness;
             state_->accumulated_mass[i] = thickness * constants::ICE_DENSITY;
             
-            // Track statistics
             min_thickness = std::min(min_thickness, thickness);
             max_thickness = std::max(max_thickness, thickness);
         }
     }
 #endif
     
-    // Calculate distribution statistics
+    // Ice mass and mean thickness in three latitude zones: |lat| < 30, 30-60 and >= 60 deg
     double total_mass = 0.0;
     double equatorial_mass = 0.0;
     double mid_latitude_mass = 0.0;
@@ -787,7 +763,6 @@ void ExosphereModel::setLatitudinalIceDistribution(double equatorial_thickness,
     double mid_latitude_avg_thickness = 0.0;
     double polar_avg_thickness = 0.0;
     
-    // Analyze distribution by latitude zones
     #pragma omp parallel for reduction(+:total_mass,equatorial_mass,mid_latitude_mass,polar_mass,\
                                         equatorial_faces,mid_latitude_faces,polar_faces,\
                                         equatorial_avg_thickness,mid_latitude_avg_thickness,polar_avg_thickness)
@@ -798,24 +773,20 @@ void ExosphereModel::setLatitudinalIceDistribution(double equatorial_thickness,
         double abs_lat = std::abs(face_latitudes_[i]);
         
         if (abs_lat < 30.0) {
-            // Equatorial zone: |latitude| < 30°
             equatorial_mass += face_mass;
             equatorial_avg_thickness += state_->ice_thickness[i];
             equatorial_faces++;
         } else if (abs_lat < 60.0) {
-            // Mid-latitude zone: 30° <= |latitude| < 60°
             mid_latitude_mass += face_mass;
             mid_latitude_avg_thickness += state_->ice_thickness[i];
             mid_latitude_faces++;
         } else {
-            // Polar zone: |latitude| >= 60°
             polar_mass += face_mass;
             polar_avg_thickness += state_->ice_thickness[i];
             polar_faces++;
         }
     }
     
-    // Calculate averages
     if (equatorial_faces > 0) {
         equatorial_avg_thickness /= equatorial_faces;
     }
@@ -826,7 +797,7 @@ void ExosphereModel::setLatitudinalIceDistribution(double equatorial_thickness,
         polar_avg_thickness /= polar_faces;
     }
     
-    // Calculate hemisphere asymmetry
+    // Northern and southern ice mass. Faces at latitude 0 count as southern.
     double north_mass = 0.0;
     double south_mass = 0.0;
     
@@ -839,7 +810,6 @@ void ExosphereModel::setLatitudinalIceDistribution(double equatorial_thickness,
         }
     }
     
-    // Report distribution statistics
     std::cout << "\n========================================" << std::endl;
     std::cout << "Latitudinal Ice Distribution Initialized" << std::endl;
     std::cout << "========================================" << std::endl;
@@ -892,7 +862,7 @@ void ExosphereModel::setLatitudinalIceDistribution(double equatorial_thickness,
         std::cout << "  Mass change: " << (total_mass - total_mass_before) << " kg" << std::endl;
     }
     
-    // Convert to equivalent global layer thickness
+    // Thickness of a uniform global layer of the same mass, on a sphere of EUROPA_RADIUS
     double global_surface_area = 4.0 * M_PI * constants::EUROPA_RADIUS * constants::EUROPA_RADIUS;
     double equivalent_thickness = total_mass / (constants::ICE_DENSITY * global_surface_area);
     std::cout << "  Equivalent uniform thickness: " << std::fixed << std::setprecision(2) 
@@ -900,25 +870,22 @@ void ExosphereModel::setLatitudinalIceDistribution(double equatorial_thickness,
     
     std::cout << "========================================\n" << std::endl;
     
-    // Optional: Store distribution parameters for later reference
     initial_equatorial_thickness_ = equatorial_thickness;
     initial_polar_thickness_ = polar_thickness;
     
-    // Update global mass tracking
+    // Running totals start again from the new ice distribution
     total_mass_sublimated_ = 0.0;
     total_mass_deposited_ = 0.0;
     total_mass_escaped_ = 0.0;
 }
 
 void ExosphereModel::setInitialIceDistribution(const std::vector<double>& initial_mass) {
-    // Input validation
     if (initial_mass.size() != num_faces_) {
         throw std::invalid_argument(
             "Initial mass array size (" + std::to_string(initial_mass.size()) + 
             ") does not match number of faces (" + std::to_string(num_faces_) + ")");
     }
     
-    // Check for any negative values
     for (size_t i = 0; i < num_faces_; ++i) {
         if (initial_mass[i] < 0.0) {
             throw std::invalid_argument(
@@ -931,17 +898,14 @@ void ExosphereModel::setInitialIceDistribution(const std::vector<double>& initia
         }
     }
     
-    // Store previous total mass for comparison
     double total_mass_before = getTotalIceMass();
     
-    // Statistics variables
     double min_mass = std::numeric_limits<double>::max();
     double max_mass = 0.0;
     double total_mass_new = 0.0;
     size_t zero_mass_faces = 0;
     size_t nonzero_mass_faces = 0;
     
-    // Copy data with vectorization where possible
 #ifdef __AVX512F__
     {
         const __m512d ice_density_inv = _mm512_set1_pd(1.0 / constants::ICE_DENSITY);
@@ -949,22 +913,17 @@ void ExosphereModel::setInitialIceDistribution(const std::vector<double>& initia
         
         size_t i = 0;
         for (; i + 8 <= num_faces_; i += 8) {
-            // Load mass values
             __m512d mass = _mm512_loadu_pd(&initial_mass[i]);
             
-            // Calculate ice thickness = mass / density
             __m512d thickness = _mm512_mul_pd(mass, ice_density_inv);
             
-            // Store values
             _mm512_storeu_pd(&state_->accumulated_mass[i], mass);
             _mm512_storeu_pd(&state_->ice_thickness[i], thickness);
             
-            // Count zero/nonzero faces (using mask operations)
             __mmask8 zero_mask = _mm512_cmp_pd_mask(mass, zero, _CMP_EQ_OQ);
             zero_mass_faces += __builtin_popcount(zero_mask);
             nonzero_mass_faces += __builtin_popcount(~zero_mask & 0xFF);
             
-            // Update statistics (scalar for min/max)
             for (size_t j = 0; j < 8 && (i + j) < num_faces_; ++j) {
                 double m = initial_mass[i + j];
                 if (m > 0.0) {
@@ -975,7 +934,7 @@ void ExosphereModel::setInitialIceDistribution(const std::vector<double>& initia
             }
         }
         
-        // Handle remainder
+        // Remainder, scalar
         for (; i < num_faces_; ++i) {
             state_->accumulated_mass[i] = initial_mass[i];
             state_->ice_thickness[i] = initial_mass[i] / constants::ICE_DENSITY;
@@ -997,17 +956,13 @@ void ExosphereModel::setInitialIceDistribution(const std::vector<double>& initia
         
         size_t i = 0;
         for (; i + 4 <= num_faces_; i += 4) {
-            // Load mass values
             __m256d mass = _mm256_loadu_pd(&initial_mass[i]);
             
-            // Calculate ice thickness
             __m256d thickness = _mm256_mul_pd(mass, ice_density_inv);
             
-            // Store values
             _mm256_storeu_pd(&state_->accumulated_mass[i], mass);
             _mm256_storeu_pd(&state_->ice_thickness[i], thickness);
             
-            // Update statistics (scalar)
             for (size_t j = 0; j < 4 && (i + j) < num_faces_; ++j) {
                 double m = initial_mass[i + j];
                 if (m == 0.0) {
@@ -1021,7 +976,7 @@ void ExosphereModel::setInitialIceDistribution(const std::vector<double>& initia
             }
         }
         
-        // Handle remainder
+        // Remainder, scalar
         for (; i < num_faces_; ++i) {
             state_->accumulated_mass[i] = initial_mass[i];
             state_->ice_thickness[i] = initial_mass[i] / constants::ICE_DENSITY;
@@ -1037,16 +992,13 @@ void ExosphereModel::setInitialIceDistribution(const std::vector<double>& initia
         }
     }
 #else
-    // Scalar implementation with OpenMP
     {
         #pragma omp parallel for reduction(+:total_mass_new,zero_mass_faces,nonzero_mass_faces) \
                                 reduction(min:min_mass) reduction(max:max_mass)
         for (size_t i = 0; i < num_faces_; ++i) {
-            // Set mass and thickness
             state_->accumulated_mass[i] = initial_mass[i];
             state_->ice_thickness[i] = initial_mass[i] / constants::ICE_DENSITY;
             
-            // Update statistics
             if (initial_mass[i] == 0.0) {
                 zero_mass_faces++;
             } else {
@@ -1060,12 +1012,11 @@ void ExosphereModel::setInitialIceDistribution(const std::vector<double>& initia
     }
 #endif
     
-    // Calculate spatial distribution statistics
+    // Mean, standard deviation and median over the faces that hold ice
     double mean_mass = 0.0;
     double std_dev_mass = 0.0;
     double median_mass = 0.0;
     
-    // Calculate mean (only for non-zero faces)
     if (nonzero_mass_faces > 0) {
         double sum_nonzero = 0.0;
         for (size_t i = 0; i < num_faces_; ++i) {
@@ -1075,7 +1026,6 @@ void ExosphereModel::setInitialIceDistribution(const std::vector<double>& initia
         }
         mean_mass = sum_nonzero / nonzero_mass_faces;
         
-        // Calculate standard deviation
         double sum_sq_diff = 0.0;
         for (size_t i = 0; i < num_faces_; ++i) {
             if (initial_mass[i] > 0.0) {
@@ -1085,7 +1035,7 @@ void ExosphereModel::setInitialIceDistribution(const std::vector<double>& initia
         }
         std_dev_mass = std::sqrt(sum_sq_diff / nonzero_mass_faces);
         
-        // Calculate median (approximate for large arrays)
+        // Median: the value of rank n/2 (the upper middle value for even n)
         std::vector<double> nonzero_masses;
         nonzero_masses.reserve(nonzero_mass_faces);
         for (size_t i = 0; i < num_faces_; ++i) {
@@ -1102,7 +1052,7 @@ void ExosphereModel::setInitialIceDistribution(const std::vector<double>& initia
         }
     }
     
-    // If coordinates are available, calculate latitude distribution
+    // Mass in the three latitude zones, when latitudes have been computed
     double equatorial_mass = 0.0;
     double mid_latitude_mass = 0.0;
     double polar_mass = 0.0;
@@ -1123,13 +1073,11 @@ void ExosphereModel::setInitialIceDistribution(const std::vector<double>& initia
         }
     }
     
-    // Calculate ice thickness statistics
     double min_thickness = (min_mass == std::numeric_limits<double>::max()) ? 
                           0.0 : min_mass / constants::ICE_DENSITY;
     double max_thickness = max_mass / constants::ICE_DENSITY;
     double mean_thickness = mean_mass / constants::ICE_DENSITY;
     
-    // Report comprehensive statistics
     std::cout << "\n========================================" << std::endl;
     std::cout << "Initial Ice Distribution Set" << std::endl;
     std::cout << "========================================" << std::endl;
@@ -1187,13 +1135,12 @@ void ExosphereModel::setInitialIceDistribution(const std::vector<double>& initia
         std::cout << std::endl;
     }
     
-    // Calculate equivalent uniform thickness
+    // Thickness of a uniform global layer of the same mass, on a sphere of EUROPA_RADIUS
     double global_surface_area = 4.0 * M_PI * constants::EUROPA_RADIUS * constants::EUROPA_RADIUS;
     double equivalent_thickness = total_mass_new / (constants::ICE_DENSITY * global_surface_area);
     std::cout << "  Equivalent uniform thickness: " << std::fixed << std::setprecision(2) 
               << equivalent_thickness * 1e6 << " μm" << std::endl;
     
-    // Surface area coverage
     double ice_covered_area = 0.0;
     for (size_t i = 0; i < num_faces_; ++i) {
         if (initial_mass[i] > 0.0) {
@@ -1206,7 +1153,7 @@ void ExosphereModel::setInitialIceDistribution(const std::vector<double>& initia
     
     std::cout << "========================================\n" << std::endl;
     
-    // Reset mass tracking counters
+    // Running totals start again from the new ice distribution
     total_mass_sublimated_ = 0.0;
     total_mass_deposited_ = 0.0;
     total_mass_escaped_ = 0.0;
@@ -1227,12 +1174,11 @@ void ExosphereModel::setInitialIceDistribution(const std::string& filename) {
     while (std::getline(file, line)) {
         line_num++;
         
-        // Skip comments and empty lines
+        // Lines starting with # are comments
         if (line.empty() || line[0] == '#') {
             continue;
         }
         
-        // Parse the mass value
         try {
             double mass = std::stod(line);
             initial_mass.push_back(mass);
@@ -1241,14 +1187,12 @@ void ExosphereModel::setInitialIceDistribution(const std::string& filename) {
                                    " in file " + filename + ": " + e.what());
         }
         
-        // Check if we have too many values
         if (initial_mass.size() > num_faces_) {
             throw std::runtime_error("Too many values in ice distribution file. Expected " +
                                    std::to_string(num_faces_) + " but file has more.");
         }
     }
     
-    // Check if we have the right number of values
     if (initial_mass.size() != num_faces_) {
         throw std::runtime_error("Ice distribution file has " + 
                                std::to_string(initial_mass.size()) + 
@@ -1261,7 +1205,6 @@ void ExosphereModel::setInitialIceDistribution(const std::string& filename) {
     setInitialIceDistribution(initial_mass);
 }
 
-// Helper function to export current distribution to file
 void ExosphereModel::exportIceDistribution(const std::string& filename) const {
     std::ofstream file(filename);
     if (!file.is_open()) {
@@ -1283,18 +1226,17 @@ void ExosphereModel::exportIceDistribution(const std::string& filename) const {
 }
 
 void ExosphereModel::evolveTimeStep(double dt) {
-    // Build emission vector (total mass rate from each face)
+    // Emission of each face as mass per time, E_i A_i [kg s^-1]
     std::vector<double> emission_vec(num_faces_);
     for (size_t i = 0; i < num_faces_; ++i) {
         emission_vec[i] = state_->emission_flux[i] * face_areas_[i];
     }
 
-    // Use matrix-free transport product (O(N) memory, no sparse matrix needed)
     std::vector<double> deposition_vec;
     if (!last_temperatures_.empty()) {
         computeTransportProduct(last_temperatures_, emission_vec, deposition_vec);
     } else {
-        // Fallback: use pre-built transport matrix if temperatures not stored
+        // No temperatures stored yet: use the stored matrix
         if (!transport_matrix_valid_) {
             updateTransportMatrix();
         }
@@ -1305,14 +1247,14 @@ void ExosphereModel::evolveTimeStep(double dt) {
         for (size_t i = 0; i < num_faces_; ++i) deposition_vec[i] = dep(i);
     }
 
-    // Calculate net fluxes
+    // Deposition per area and net flux [kg m^-2 s^-1]
     #pragma omp parallel for
     for (size_t i = 0; i < num_faces_; ++i) {
         state_->deposition_flux[i] = deposition_vec[i] / face_areas_[i];
         state_->net_flux[i] = state_->deposition_flux[i] - state_->emission_flux[i];
     }
 
-    // Update accumulated mass using vectorized function
+    // Explicit Euler step of the ice mass, floored at 0
     #ifdef USE_AVX512
         updateMassAVX512(
             state_->accumulated_mass.data(),
@@ -1330,7 +1272,6 @@ void ExosphereModel::evolveTimeStep(double dt) {
             num_faces_
         );
     #else
-        // Scalar fallback with OpenMP
         #pragma omp parallel for
         for (size_t i = 0; i < num_faces_; ++i) {
             double new_mass = state_->accumulated_mass[i] + state_->net_flux[i] * dt;
@@ -1339,7 +1280,7 @@ void ExosphereModel::evolveTimeStep(double dt) {
         }
     #endif
 
-    // Calculate totals for mass balance checking
+    // Global rates for the budget [kg s^-1]
     double total_emission = 0.0;
     double total_deposition = 0.0;
     double total_escape = 0.0;
@@ -1351,12 +1292,13 @@ void ExosphereModel::evolveTimeStep(double dt) {
         total_escape += state_->escape_flux[i] * face_areas_[i];
     }
     
-    // Update global statistics
     total_mass_sublimated_ += total_emission * dt;
     total_mass_deposited_ += total_deposition * dt;
     total_mass_escaped_ += total_escape * dt;
     
-    // Verify mass conservation
+    // Budget check: emission = deposition + escape. Escape here is the
+    // per-face escape flux (calculateEscapeFraction). The transport removes its
+    // own escape share, so the two agree only where both are negligible.
     double balance_error = std::abs(total_emission - total_deposition - total_escape) / 
                           std::max(total_emission, 1e-20);
     
@@ -1380,7 +1322,7 @@ void ExosphereModel::solveSteadyState(int max_iterations, double tolerance) {
     
     updateTransportMatrix();
     
-    // Power iteration method
+    // f <- M^T f, starting from the emission flux. No source is added.
     Eigen::VectorXd flux_current(num_faces_);
     Eigen::VectorXd flux_next(num_faces_);
     
@@ -1413,28 +1355,23 @@ void ExosphereModel::solveSteadyState(int max_iterations, double tolerance) {
 void ExosphereModel::solveMatrixEquation(double dt) {
     updateTransportMatrix();
     
-    // FIXED: Properly handle sparse matrix operations
-    // Build A = I - dt*F^T using proper sparse operations
+    // Solves (I - dt M^T) m_new = m + dt E A, with M stored target row,
+    // source column
     
     size_t n = num_faces_;
     
-    // Create identity matrix
     Eigen::SparseMatrix<double> I(n, n);
     I.setIdentity();
     
-    // Create dt*F^T
     Eigen::SparseMatrix<double> dtFT = dt * transport_matrix_.transpose();
     
-    // Build A = I - dt*F^T (both are sparse, so this works)
     Eigen::SparseMatrix<double> A = I - dtFT;
     
-    // Right-hand side
     Eigen::VectorXd b(n);
     for (size_t i = 0; i < n; ++i) {
         b(i) = state_->accumulated_mass[i] + dt * state_->emission_flux[i] * face_areas_[i];
     }
     
-    // Solve using BiCGSTAB for better performance
     Eigen::BiCGSTAB<Eigen::SparseMatrix<double>> solver;
     solver.setMaxIterations(max_iterations_);
     solver.setTolerance(convergence_threshold_);
@@ -1453,7 +1390,6 @@ void ExosphereModel::solveMatrixEquation(double dt) {
         return;
     }
     
-    // Update state
     for (size_t i = 0; i < n; ++i) {
         state_->net_flux[i] = (m_new(i) - state_->accumulated_mass[i]) / dt / face_areas_[i];
         state_->accumulated_mass[i] = m_new(i);
@@ -1464,7 +1400,6 @@ void ExosphereModel::solveMatrixEquation(double dt) {
 }
 
 void ExosphereModel::solveImplicitEuler(double dt) {
-    // Implicit Euler: m^(n+1) = m^n + dt * F^T * emission^(n+1)
     solveMatrixEquation(dt);
 }
 
@@ -1505,7 +1440,6 @@ void ExosphereModel::calculateLatitudinalDistribution(std::vector<double>& lat_b
         lat_bins[i] = lat_min + (i + 0.5) * dlat;
     }
     
-    // Accumulate mass by latitude bin
     for (size_t i = 0; i < num_faces_; ++i) {
         int bin = static_cast<int>((face_latitudes_[i] - lat_min) / dlat);
         bin = std::max(0, std::min(n_bins - 1, bin));
@@ -1587,7 +1521,7 @@ void ExosphereModel::exportStatistics(const std::string& filename) const {
     file << "  Net mass change: " << (total_mass_deposited_ - total_mass_sublimated_) << " kg\n";
     file << "  Escape fraction: " << (total_mass_escaped_ / std::max(total_mass_sublimated_, 1e-20)) << "\n\n";
     
-    // Calculate regional statistics
+    // Ice mass in three latitude zones (|lat| > 60, 30-60, < 30 deg) and the thickest face
     double polar_mass = 0.0, equatorial_mass = 0.0, mid_lat_mass = 0.0;
     double max_thickness = 0.0;
     size_t max_thickness_face = 0;
@@ -1626,8 +1560,19 @@ void ExosphereModel::exportStatistics(const std::string& filename) const {
     std::cout << "Statistics exported to: " << filename << std::endl;
 }
 
-// Add a helper for radial normalization (Gauss-Legendre n=32)
 namespace {
+    /**
+     * @brief Integral of the kernel over the sphere, by 32-point Gauss-Legendre in angle.
+     *
+     * Returns pi R^2 sum_k w_k P(R t_k) sin(t_k), with the nodes mapped from
+     * [-1, 1] to t in [0, pi] and P as in transportProbabilityDensity. The area
+     * integral of P is 2 pi R^2 (pi/2) sum_k w_k P sin(t_k) = pi^2 R^2 sum, so the
+     * value is that integral divided by pi. Nodes with xi > 60 are skipped. Not
+     * called in the tree.
+     *
+     * @param T  Launch temperature [K]
+     * @return The sum above, or 1 for T <= 0 or a zero sum.
+     */
     inline double radialKernelNorm(double T) {
         if (T <= 0.0) return 1.0;
         constexpr int N = 32;
@@ -1651,9 +1596,8 @@ namespace {
         double sigma2 = constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS;
         if (sigma2 <= 0.0) return 1.0;
         double norm = 0.0;
-        // θ in [0,π]
         for (int k=0;k<N;++k) {
-            double t = 0.5*(x[k]+1.0)*M_PI;      // map [-1,1] -> [0,π]
+            double t = 0.5*(x[k]+1.0)*M_PI;      // [-1, 1] -> [0, pi]
             double d = R * t;
             double xi = constants::EUROPA_GRAVITY * d / (2.0 * sigma2);
             if (xi > 60.0) continue;
@@ -1661,15 +1605,14 @@ namespace {
                           (4.0 * sigma2 * sigma2);
             double K = pref * besselK0(xi);
             if (K <= 0.0) continue;
-            norm += w[k] * K * std::sin(t); // angular part
+            norm += w[k] * K * std::sin(t); // sin(t) of the area element
         }
-        // Multiply by 2πR^2 * 0.5*π (Jacobian of mapping) = π * R^2
+        // pi R^2, where the area element and the Jacobian pi/2 would give pi^2 R^2
         norm *= M_PI * constants::EUROPA_RADIUS * constants::EUROPA_RADIUS;
         return (norm > 0.0) ? norm : 1.0;
     }
 }
 
-// Replace body of BallisticTransport::buildTransportMatrix with optimized no-sort version
 Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrix(
     const std::vector<std::array<double, 3>>& face_centers,
     const std::vector<double>& face_areas,
@@ -1679,7 +1622,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrix(
     size_t n = face_centers.size();
     const double R = constants::EUROPA_RADIUS;
 
-    // Precompute unit centers
+    // Unit vectors of the face centers
     std::vector<std::array<double,3>> unit(n);
     for (size_t i=0;i<n;++i){
         double invr = 1.0 / std::sqrt(face_centers[i][0]*face_centers[i][0]+
@@ -1688,12 +1631,12 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrix(
         unit[i] = {face_centers[i][0]*invr, face_centers[i][1]*invr, face_centers[i][2]*invr};
     }
 
-    // Mean angular size
+    // Mean angular radius sqrt(A/pi)/R of the faces [rad]
     double mean_theta = 0.0;
     for (double A : face_areas) mean_theta += std::sqrt(std::max(A,0.0)/M_PI)/R;
     mean_theta /= std::max<size_t>(1, face_areas.size());
 
-    // Shell factor (env configurable)
+    // Shell width = EXO_SHELL_WIDTH_FACTOR (0.1-10, default 2.5) mean angular radii
     double shell_factor = 2.5;
     if (const char* envp = std::getenv("EXO_SHELL_WIDTH_FACTOR")) {
         double v = std::atof(envp);
@@ -1734,7 +1677,9 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrix(
                 continue;
             }
 
-            // Escape fraction (same approximation as before)
+            // f_esc = e^-lambda (1 + lambda) / (2 lambda), with lambda = (v_esc / v0)^2 and
+            // v0 = sqrt(2 k T / m), set to 0 for lambda >= 25 (T below about 178 K on
+            // Europa). This differs from calculateEscapeFraction().
             double vth = std::sqrt(2.0 * constants::BOLTZMANN_K * T_i / constants::WATER_MOLECULAR_MASS);
             double ratio = constants::EUROPA_ESCAPE_VELOCITY / vth;
             double escape_frac = 0.0;
@@ -1742,7 +1687,9 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrix(
                 escape_frac = std::exp(-ratio*ratio)*(1.0+ratio*ratio)/(2.0*ratio*ratio);
             }
 
-            // Self-cap integral (reuse existing small 6-pt)
+            // Self weight: P integrated over a spherical cap of the face's area,
+            // angular radius sqrt(A/(pi R^2)) capped at 0.25 rad, by 6-point
+            // Gauss-Legendre with the area element 2 pi R^2 sin(t) dt
             auto selfCap = [&](double T, double A){
                 if (T<=0.0||A<=0.0) return 0.0;
                 const int N=6;
@@ -1765,14 +1712,13 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrix(
             };
             double self_mass = selfCap(T_i, face_areas[i]);
 
-            // Reset shells
             std::fill(shell_disc_area.begin(), shell_disc_area.end(), 0.0);
             for (int s=0;s<max_shells;++s) shell_entries[s].clear();
             int used_shells = 0;
 
             const auto& ui = unit[i];
 
-            // Bin directly (no sort)
+            // Bin every other face by angle. The last shell takes everything beyond max_shells.
             for (size_t j=0;j<n;++j){
                 if (j==i) continue;
                 const auto& uj = unit[j];
@@ -1842,8 +1788,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrix(
     return M;
 }
 
-// NEW: Optimized transport matrix build using distance cache
-// This avoids repeated acos() computations by caching cos(theta) values
 Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixCached(
     const std::vector<std::array<double, 3>>& face_centers,
     const std::vector<double>& face_areas,
@@ -1855,7 +1799,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixCached(
 
     auto build_start = std::chrono::high_resolution_clock::now();
 
-    // Build distance cache if not already built or if size changed
+    // Pairwise cosines and angles, built once per face count
     if (!optimized_cache_built_ || !optimized_cache_.isValid() ||
         optimized_cache_.numFaces() != n) {
         std::cout << "Building optimized distance cache..." << std::endl;
@@ -1863,12 +1807,12 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixCached(
         optimized_cache_built_ = true;
     }
 
-    // Mean angular size for shell width
+    // Mean angular radius sqrt(A/pi)/R of the faces [rad]
     double mean_theta = 0.0;
     for (double A : face_areas) mean_theta += std::sqrt(std::max(A, 0.0) / M_PI) / R;
     mean_theta /= std::max<size_t>(1, face_areas.size());
 
-    // Shell factor (env configurable)
+    // Shell width = EXO_SHELL_WIDTH_FACTOR (0.1-10, default 2.5) mean angular radii
     double shell_factor = 2.5;
     if (const char* envp = std::getenv("EXO_SHELL_WIDTH_FACTOR")) {
         double v = std::atof(envp);
@@ -1882,7 +1826,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixCached(
         disable_ring_corr = (std::atoi(envp) != 0);
     }
 
-    // Kernel probability density function
+    // P(d) of transportProbabilityDensity, 0 above xi = 50
     auto p_density = [&](double d, double T) {
         if (d <= 0.0 || T <= 0.0) return 0.0;
         double sigma2 = constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS;
@@ -1892,7 +1836,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixCached(
         return (constants::EUROPA_GRAVITY * constants::EUROPA_GRAVITY * d / (4.0 * sigma4)) * besselK0(xi);
     };
 
-    // Self-cap integral using 6-point Gauss-Legendre
+    // Self weight: P over a spherical cap of the face's area (6-point Gauss-Legendre)
     auto selfCap = [&](double T, double A) {
         if (T <= 0.0 || A <= 0.0) return 0.0;
         constexpr int NG = 6;
@@ -1917,24 +1861,21 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixCached(
     std::vector<Eigen::Triplet<double>> triplets;
     triplets.reserve(n * 64);
 
-    // Kernel cutoff optimization: compute max effective theta for temperature range
-    // The kernel has xi = g*d/(2*sigma^2), and becomes negligible when xi > xi_cutoff
-    // This means theta_max = 2*sigma^2*xi_cutoff / (g*R)
-    // where sigma^2 = kT/m
-    // Physics: K0(xi=15) = 1e-7 * K0(1), capturing >99.99% of transport probability
-    double xi_cutoff = 15.0;  // Default: captures 99.99% of transport
+    // Pairs with xi = g d / (2 sigma^2) > xi_cutoff are dropped, so a source at T
+    // reaches theta_max = 2 sigma^2 xi_cutoff / (g R), sigma^2 = k T / m. At
+    // xi = 15, K0 is 2.3e-7 of K0(1), and the weight beyond it is 1.6e-5 of the total.
+    double xi_cutoff = 15.0;
     if (const char* envp = std::getenv("EXO_XI_CUTOFF")) {
         double v = std::atof(envp);
         if (v > 1.0 && v < 100.0) xi_cutoff = v;
     }
 
-    // Compute cutoff angles for min and max temperatures
+    // Cutoff angles at the coldest and hottest faces, for the log line
     double T_min = *std::min_element(temperatures.begin(), temperatures.end());
     double T_max = *std::max_element(temperatures.begin(), temperatures.end());
-    T_min = std::max(T_min, 10.0);  // Floor at 10K to avoid division issues
+    T_min = std::max(T_min, 10.0);  // [K]
     T_max = std::max(T_max, 10.0);
 
-    // For a given T, theta_max = 2*k*T*xi_cutoff / (m*g*R)
     auto compute_theta_cutoff = [&](double T) {
         double sigma2 = constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS;
         return 2.0 * sigma2 * xi_cutoff / (constants::EUROPA_GRAVITY * R);
@@ -1943,8 +1884,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixCached(
     double theta_cutoff_min = compute_theta_cutoff(T_min);
     double theta_cutoff_max = compute_theta_cutoff(T_max);
 
-    // Precompute cos(theta_cutoff) for fast lookup comparison
-    // Since cos is decreasing on [0,π], theta < theta_cutoff iff cos(theta) > cos(theta_cutoff)
     double cos_cutoff_min = std::cos(theta_cutoff_min);
     double cos_cutoff_max = std::cos(theta_cutoff_max);
 
@@ -1959,7 +1898,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixCached(
               << ", T=[" << T_min << ", " << T_max << "] K"
               << ", cutoff " << (use_cutoff ? "ENABLED" : "DISABLED") << std::endl;
 
-    // Statistics
     size_t total_acos_avoided = 0;
     size_t total_pairs = 0;
     size_t total_pairs_skipped = 0;
@@ -1981,7 +1919,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixCached(
                 continue;
             }
 
-            // Escape fraction
+            // f_esc as in buildTransportMatrix, 0 for lambda >= 25
             double vth = std::sqrt(2.0 * constants::BOLTZMANN_K * T_i / constants::WATER_MOLECULAR_MASS);
             double ratio = constants::EUROPA_ESCAPE_VELOCITY / vth;
             double escape_frac = 0.0;
@@ -1991,35 +1929,28 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixCached(
 
             double self_mass = selfCap(T_i, face_areas[i]);
 
-            // Compute per-source cutoff angle based on source temperature
-            // Higher T => larger thermal velocity => longer range transport
+            // Per-source cutoff. cos is decreasing on [0, pi], so theta <= theta_cutoff
+            // where cos(theta) >= cos(theta_cutoff).
             double theta_cutoff_i = compute_theta_cutoff(T_i);
             float cos_cutoff_i = static_cast<float>(std::cos(theta_cutoff_i));
 
-            // Reset shells
             std::fill(shell_disc_area.begin(), shell_disc_area.end(), 0.0);
             for (int s = 0; s < max_shells; ++s) shell_entries[s].clear();
             int used_shells = 0;
 
-            // Use cached theta values - O(1) lookup, NO acos() computation!
             for (size_t j = 0; j < n; ++j) {
                 if (j == i) continue;
                 total_pairs++;
 
                 double theta;
                 if (use_cutoff) {
-                    // CUTOFF OPTIMIZATION: Check cos(theta) first for early rejection
-                    // cos(theta) > cos(theta_cutoff) means theta < theta_cutoff (cos decreasing)
                     float cos_theta_ij = optimized_cache_.getCosTheta(i, j);
                     if (cos_theta_ij < cos_cutoff_i) {
-                        // Beyond cutoff - skip this pair
                         total_pairs_skipped++;
                         continue;
                     }
-                    // Use cached theta for faces that pass cutoff
                     theta = optimized_cache_.getThetaCached(i, j);
                 } else {
-                    // No cutoff - directly use cached theta
                     theta = optimized_cache_.getThetaCached(i, j);
                 }
                 total_acos_avoided++;
@@ -2031,7 +1962,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixCached(
                 if (s + 1 > used_shells) used_shells = s + 1;
             }
 
-            // Compute continuous shell areas
+            // Area of each shell on the sphere, 2 pi R^2 (cos theta_in - cos theta_out)
             for (int s = 0; s < used_shells; ++s) {
                 double theta_inner = s * dtheta_base;
                 double theta_outer = (s + 1) * dtheta_base;
@@ -2088,7 +2019,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixCached(
     auto build_end = std::chrono::high_resolution_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(build_end - build_start);
 
-    // Report statistics
     double skip_ratio = (total_pairs > 0) ?
         (100.0 * static_cast<double>(total_pairs_skipped) / static_cast<double>(total_pairs)) : 0.0;
     size_t pairs_evaluated = total_pairs - total_pairs_skipped;
@@ -2104,9 +2034,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixCached(
     return M;
 }
 
-// NEW: Spatially-indexed transport matrix build
-// Uses spatial index for O(N*k) complexity where k = average number of neighbors
-// This avoids the O(N²) neighbor iteration of the cached version
 Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixIndexed(
     const std::vector<std::array<double, 3>>& face_centers,
     const std::vector<double>& face_areas,
@@ -2118,28 +2045,28 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixIndexed(
 
     auto build_start = std::chrono::high_resolution_clock::now();
 
-    // Compute kernel cutoff parameters
-    double xi_cutoff = 15.0;  // Default: captures 99.99% of transport
+    // Pairs beyond xi_cutoff are dropped (see buildTransportMatrixCached)
+    double xi_cutoff = 15.0;
     if (const char* envp = std::getenv("EXO_XI_CUTOFF")) {
         double v = std::atof(envp);
         if (v > 1.0 && v < 100.0) xi_cutoff = v;
     }
 
-    // Compute max theta for spatial index query radius
+    // Cutoff angle of the hottest face, the spatial index query radius
     double T_max = *std::max_element(temperatures.begin(), temperatures.end());
     T_max = std::max(T_max, 10.0);
     double sigma2_max = constants::BOLTZMANN_K * T_max / constants::WATER_MOLECULAR_MASS;
     double theta_max_global = 2.0 * sigma2_max * xi_cutoff / (constants::EUROPA_GRAVITY * R);
     theta_max_global = std::min(theta_max_global, M_PI);
 
-    // Build spatial index if not already built or if size changed
+    // Spatial index, built once per face count with 10% margin on the radius
     if (!spatial_index_built_ || spatial_index_.numFaces() != n) {
         std::cout << "Building spatial index (max query radius: "
                   << (theta_max_global * 180.0 / M_PI) << " deg)..." << std::endl;
 
-        // Cell size should be smaller than typical query radius for efficiency
+        // Cells of a third of the query radius, between 2 and 10 deg
         double cell_size_deg = std::min(10.0, theta_max_global * 180.0 / M_PI / 3.0);
-        cell_size_deg = std::max(2.0, cell_size_deg);  // But not too small
+        cell_size_deg = std::max(2.0, cell_size_deg);
 
         spatial_index_.build(face_centers, cell_size_deg, theta_max_global * 1.1);
         spatial_index_query_radius_ = theta_max_global * 1.1;
@@ -2147,12 +2074,12 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixIndexed(
         spatial_index_.printStatistics();
     }
 
-    // Mean angular size for shell width
+    // Mean angular radius sqrt(A/pi)/R of the faces [rad]
     double mean_theta = 0.0;
     for (double A : face_areas) mean_theta += std::sqrt(std::max(A, 0.0) / M_PI) / R;
     mean_theta /= std::max<size_t>(1, face_areas.size());
 
-    // Shell factor
+    // Shell width = EXO_SHELL_WIDTH_FACTOR (0.1-10, default 2.5) mean angular radii
     double shell_factor = 2.5;
     if (const char* envp = std::getenv("EXO_SHELL_WIDTH_FACTOR")) {
         double v = std::atof(envp);
@@ -2166,7 +2093,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixIndexed(
         disable_ring_corr = (std::atoi(envp) != 0);
     }
 
-    // Kernel probability density function
+    // P(d) of transportProbabilityDensity, 0 above xi = 50
     auto p_density = [&](double d, double T) {
         if (d <= 0.0 || T <= 0.0) return 0.0;
         double sigma2 = constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS;
@@ -2176,13 +2103,13 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixIndexed(
         return (constants::EUROPA_GRAVITY * constants::EUROPA_GRAVITY * d / (4.0 * sigma4)) * besselK0(xi);
     };
 
-    // Compute theta cutoff for a given temperature
+    // theta_cutoff(T) = 2 sigma^2 xi_cutoff / (g R)
     auto compute_theta_cutoff = [&](double T) {
         double sigma2 = constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS;
         return 2.0 * sigma2 * xi_cutoff / (constants::EUROPA_GRAVITY * R);
     };
 
-    // Self-cap integral using 6-point Gauss-Legendre
+    // Self weight: P over a spherical cap of the face's area (6-point Gauss-Legendre)
     auto selfCap = [&](double T, double A) {
         if (T <= 0.0 || A <= 0.0) return 0.0;
         constexpr int NG = 6;
@@ -2210,7 +2137,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixIndexed(
     std::vector<Eigen::Triplet<double>> triplets;
     triplets.reserve(n * 64);
 
-    // Statistics
     size_t total_queries = 0;
     size_t total_neighbors_found = 0;
     size_t total_pairs_evaluated = 0;
@@ -2220,7 +2146,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixIndexed(
         std::vector<Eigen::Triplet<double>> local;
         local.reserve(8192);
 
-        // Thread-local neighbor results buffer
         std::vector<std::pair<size_t, float>> neighbors;
         neighbors.reserve(1024);
 
@@ -2236,12 +2161,11 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixIndexed(
                 continue;
             }
 
-            // Compute per-source cutoff
             double theta_cutoff_i = compute_theta_cutoff(T_i);
             theta_cutoff_i = std::min(theta_cutoff_i, M_PI);
             float cos_cutoff_i = static_cast<float>(std::cos(theta_cutoff_i));
 
-            // Escape fraction
+            // f_esc as in buildTransportMatrix, 0 for lambda >= 25
             double vth = std::sqrt(2.0 * constants::BOLTZMANN_K * T_i / constants::WATER_MOLECULAR_MASS);
             double ratio = constants::EUROPA_ESCAPE_VELOCITY / vth;
             double escape_frac = 0.0;
@@ -2251,21 +2175,18 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixIndexed(
 
             double self_mass = selfCap(T_i, face_areas[i]);
 
-            // Query spatial index for neighbors within cutoff
+            // Neighbors within the source's cutoff angle
             total_queries++;
             spatial_index_.queryNeighborsByCosTheta(i, cos_cutoff_i, neighbors);
             total_neighbors_found += neighbors.size();
 
-            // Reset shells
             std::fill(shell_disc_area.begin(), shell_disc_area.end(), 0.0);
             for (int s = 0; s < max_shells; ++s) shell_entries[s].clear();
             int used_shells = 0;
 
-            // Process neighbors (already filtered by spatial index)
             for (const auto& [j, cos_theta] : neighbors) {
                 total_pairs_evaluated++;
 
-                // Compute theta from cos_theta
                 double theta = std::acos(static_cast<double>(std::max(-1.0f, std::min(1.0f, cos_theta))));
 
                 int s = static_cast<int>(std::floor(theta / dtheta_base));
@@ -2275,7 +2196,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixIndexed(
                 if (s + 1 > used_shells) used_shells = s + 1;
             }
 
-            // Compute continuous shell areas
+            // Area of each shell on the sphere, 2 pi R^2 (cos theta_in - cos theta_out)
             for (int s = 0; s < used_shells; ++s) {
                 double theta_inner = s * dtheta_base;
                 double theta_outer = (s + 1) * dtheta_base;
@@ -2336,7 +2257,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixIndexed(
     auto build_end = std::chrono::high_resolution_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(build_end - build_start);
 
-    // Report statistics
     double avg_neighbors = (total_queries > 0) ?
         static_cast<double>(total_neighbors_found) / static_cast<double>(total_queries) : 0.0;
 
@@ -2350,20 +2270,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixIndexed(
     return M;
 }
 
-// NEW: Smooth kernel transport matrix - eliminates shell binning artifacts
-// This method evaluates the kernel directly for each face pair without any
-// discrete angular binning, avoiding the ring-density correction artifacts
-// that occur with shell-based methods.
-//
-// IMPORTANT: This version uses AREA-NORMALIZED weighting to eliminate
-// pentagon vertex artifacts. The key insight is that for equilibrium with
-// uniform emission flux, we need:
-//   Σ_i [M[j,i] * A_i] / A_j = 1  for all receiving faces j
-//
-// We achieve this by using normalized areas in the kernel integration:
-//   w_ji = p(d_ji, T_i) * (A_j / A_mean)
-// where A_mean is the mean face area. This ensures smaller faces don't
-// receive systematically less mass per unit area.
 Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
     const std::vector<std::array<double, 3>>& face_centers,
     const std::vector<double>& face_areas,
@@ -2375,28 +2281,28 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
 
     auto build_start = std::chrono::high_resolution_clock::now();
 
-    // Compute mean face area for normalization
+    // Mean face area [m^2], printed in the log line only
     double total_area = 0.0;
     for (size_t i = 0; i < n; ++i) {
         total_area += face_areas[i];
     }
     double mean_area = total_area / n;
 
-    // Compute kernel cutoff parameters
-    double xi_cutoff = 15.0;  // Default: captures 99.99% of transport
+    // Pairs beyond xi_cutoff are dropped (see buildTransportMatrixCached)
+    double xi_cutoff = 15.0;
     if (const char* envp = std::getenv("EXO_XI_CUTOFF")) {
         double v = std::atof(envp);
         if (v > 1.0 && v < 100.0) xi_cutoff = v;
     }
 
-    // Compute max theta for spatial index query radius
+    // Cutoff angle of the hottest face, the spatial index query radius
     double T_max = *std::max_element(temperatures.begin(), temperatures.end());
     T_max = std::max(T_max, 10.0);
     double sigma2_max = constants::BOLTZMANN_K * T_max / constants::WATER_MOLECULAR_MASS;
     double theta_max_global = 2.0 * sigma2_max * xi_cutoff / (constants::EUROPA_GRAVITY * R);
     theta_max_global = std::min(theta_max_global, M_PI);
 
-    // Build spatial index if not already built or if size changed
+    // Spatial index, built once per face count with 10% margin on the radius
     if (!spatial_index_built_ || spatial_index_.numFaces() != n) {
         std::cout << "Building spatial index for smooth kernel (max query radius: "
                   << (theta_max_global * 180.0 / M_PI) << " deg)..." << std::endl;
@@ -2409,9 +2315,8 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
         spatial_index_built_ = true;
     }
 
-    // Kernel probability density function - direct evaluation, no binning
-    // p(d, T) = (g²d / 4σ⁴) * K₀(gd / 2σ²)
-    // where σ² = kT/m
+    // P(d) = g^2 d / (4 sigma^4) K0(g d / (2 sigma^2)), sigma^2 = k T / m,
+    // evaluated at each pair (no angular shells)
     auto p_density = [&](double d, double T) -> double {
         if (d <= 0.0 || T <= 0.0) return 0.0;
         double sigma2 = constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS;
@@ -2421,15 +2326,14 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
         return (constants::EUROPA_GRAVITY * constants::EUROPA_GRAVITY * d / (4.0 * sigma4)) * besselK0(xi);
     };
 
-    // Compute theta cutoff for a given temperature
+    // theta_cutoff(T) = 2 sigma^2 xi_cutoff / (g R)
     auto compute_theta_cutoff = [&](double T) -> double {
         double sigma2 = constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS;
         return 2.0 * sigma2 * xi_cutoff / (constants::EUROPA_GRAVITY * R);
     };
 
-    // Self-deposition: integrate kernel over the source face itself
-    // Using 6-point Gauss-Legendre quadrature over a spherical cap
-    // NOTE: Use mean_area for self-deposition to maintain consistency
+    // Self weight: P integrated over a spherical cap of the source face's own
+    // area A, by 6-point Gauss-Legendre
     auto selfCap = [&](double T, double A) -> double {
         if (T <= 0.0 || A <= 0.0) return 0.0;
         constexpr int NG = 6;
@@ -2437,7 +2341,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
                                        0.2386191860831969,  0.6612093864662645,  0.9324695142031520};
         static const double wG[NG] = {0.1713244923791704, 0.3607615730481386, 0.4679139345726910,
                                       0.4679139345726910, 0.3607615730481386, 0.1713244923791704};
-        // Approximate face as spherical cap with equivalent area
+        // Cap of angular radius sqrt(A/(pi R^2)), the flat-disk radius, capped at 0.25 rad
         double theta_cap = std::sqrt(std::max(A, 0.0) / (M_PI * R * R));
         theta_cap = std::min(theta_cap, 0.25);
         double a = 0, b = theta_cap;
@@ -2447,7 +2351,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
             double d = R * t;
             double pd = p_density(d, T);
             double jac = 0.5 * (b - a);
-            // Differential area element on sphere: 2πR² sin(θ) dθ
+            // Area element on the sphere, 2 pi R^2 sin(t) dt
             integ += wG[k] * pd * (2.0 * M_PI * R * R * std::sin(t)) * jac;
         }
         return integ;
@@ -2460,7 +2364,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
     std::vector<Eigen::Triplet<double>> triplets;
     triplets.reserve(n * 64);
 
-    // Statistics
     size_t total_queries = 0;
     size_t total_neighbors_found = 0;
 
@@ -2469,11 +2372,9 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
         std::vector<Eigen::Triplet<double>> local;
         local.reserve(8192);
 
-        // Thread-local neighbor results buffer
         std::vector<std::pair<size_t, float>> neighbors;
         neighbors.reserve(1024);
 
-        // Buffer for raw weights before normalization
         std::vector<std::pair<int, double>> raw_weights;
         raw_weights.reserve(1024);
 
@@ -2485,12 +2386,11 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
                 continue;
             }
 
-            // Compute per-source cutoff angle
             double theta_cutoff_i = compute_theta_cutoff(T_i);
             theta_cutoff_i = std::min(theta_cutoff_i, M_PI);
             float cos_cutoff_i = static_cast<float>(std::cos(theta_cutoff_i));
 
-            // Escape fraction (Jeans escape)
+            // f_esc as in buildTransportMatrix, 0 for lambda >= 25
             double vth = std::sqrt(2.0 * constants::BOLTZMANN_K * T_i / constants::WATER_MOLECULAR_MASS);
             double ratio = constants::EUROPA_ESCAPE_VELOCITY / vth;
             double escape_frac = 0.0;
@@ -2498,35 +2398,26 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
                 escape_frac = std::exp(-ratio * ratio) * (1.0 + ratio * ratio) / (2.0 * ratio * ratio);
             }
 
-            // Self-deposition contribution (use actual area for self-cap calculation)
             double self_weight = selfCap(T_i, face_areas[i]);
 
-            // Query spatial index for neighbors within cutoff
+            // Neighbors within the source's cutoff angle
             total_queries++;
             spatial_index_.queryNeighborsByCosTheta(i, cos_cutoff_i, neighbors);
             total_neighbors_found += neighbors.size();
 
-            // Compute raw transport weights for each neighbor
-            // AREA-NORMALIZED: w_ji = p(d_ji, T_i) * (A_j / A_mean) * A_mean = p * A_j
-            // But we normalize each column, so we can just use p * A_j and the
-            // normalization will cancel out the A_mean factors.
-            //
-            // The key is that all faces use the same weighting scheme, so
-            // pentagon-adjacent faces (with smaller A_j) get proportionally
-            // smaller weights, but the column normalization ensures mass conservation.
+            // Raw weight P(d_ij) A_j of each neighbor. A smaller target face gets a
+            // proportionally smaller weight. The area bias this leaves in the row
+            // sums is corrected after assembly.
             raw_weights.clear();
             double sum_weights = self_weight;
 
             for (const auto& [j, cos_theta] : neighbors) {
-                // Compute great circle distance from cos(theta)
                 double theta = std::acos(static_cast<double>(std::max(-1.0f, std::min(1.0f, cos_theta))));
                 double d = R * theta;
 
-                // Direct kernel evaluation - the smooth kernel approach
                 double pd = p_density(d, T_i);
                 if (pd <= 0.0) continue;
 
-                // Weight = kernel value * face area (proper spherical integration)
                 double w = pd * face_areas[j];
                 if (w < threshold) continue;
 
@@ -2534,8 +2425,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
                 sum_weights += w;
             }
 
-            // Normalize to ensure mass conservation
-            // Total outgoing = (1 - escape_fraction)
+            // Column scaled to 1 - f_esc
             double target = 1.0 - escape_frac;
             if (sum_weights <= 0.0) {
                 local.emplace_back((int)i, (int)i, target);
@@ -2544,10 +2434,8 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
 
             double scale = target / sum_weights;
 
-            // Self-deposition (diagonal entry)
             local.emplace_back((int)i, (int)i, self_weight * scale);
 
-            // Off-diagonal entries (transport to other faces)
             for (const auto& [jidx, w] : raw_weights) {
                 local.emplace_back(jidx, (int)i, w * scale);
             }
@@ -2563,21 +2451,13 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
     M.setFromTriplets(triplets.begin(), triplets.end());
     M.makeCompressed();
 
-    // === AREA BIAS CORRECTION ===
-    // The issue is that row sums (incoming transport) are biased toward faces
-    // with larger areas. For equilibrium with uniform emission flux, we need:
-    //   Σ_i [M[j,i] * A_i] = A_j  for all j
-    //
-    // Currently we have M[j,i] = (p_ji * A_j) / norm_i, which gives
-    //   Σ_i [M[j,i] * A_i] = A_j * Σ_i [p_ji * A_i / norm_i]
-    //
-    // The bias comes from Σ_i [p_ji * A_i / norm_i] ≠ 1.
-    //
-    // We use an area-weighted Sinkhorn iteration that correctly targets:
-    // - Column sums = 1 - escape_fraction (mass conservation)
-    // - Area-weighted row sums: Σ_i[M[j,i] * A_i] = A_j (equilibrium)
+    // Area bias. A uniform emission flux deposits uniformly only if
+    // sum_i M_ji A_i = A_j for every j. With M_ji = P_ji A_j / norm_i the sum is
+    // A_j sum_i P_ji A_i / norm_i, and the factor after A_j differs from 1 on a
+    // nonuniform mesh. An area-weighted Sinkhorn iteration rescales rows toward
+    // sum_i M_ji A_i = A_j and columns toward sum_j M_ji = 1 - f_esc,i.
 
-    // Compute target column sums (mass conservation)
+    // Column targets 1 - f_esc
     std::vector<double> target_col_sums(n);
     for (size_t i = 0; i < n; ++i) {
         double vth = std::sqrt(2.0 * constants::BOLTZMANN_K * temperatures[i] / constants::WATER_MOLECULAR_MASS);
@@ -2589,7 +2469,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
         target_col_sums[i] = 1.0 - escape_frac;
     }
 
-    // Compute initial area-weighted row sums
     Eigen::VectorXd area_weighted_row_sum(n);
     area_weighted_row_sum.setZero();
     for (int k = 0; k < M.outerSize(); ++k) {
@@ -2598,7 +2477,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
         }
     }
 
-    // Compute bias factor for each face
+    // Spread of the bias sum_i M_ji A_i / A_j over all faces
     double max_bias = 0.0, min_bias = 1e10;
     for (size_t j = 0; j < n; ++j) {
         double bias = area_weighted_row_sum(j) / face_areas[j];
@@ -2608,7 +2487,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
 
     double bias_range = (max_bias - min_bias);
 
-    // Use 2% threshold - small biases don't significantly affect results
+    // Corrected only when the spread exceeds 0.02
     if (skip_sinkhorn_) {
         std::cout << "  Area bias range=" << std::fixed << std::setprecision(4)
                   << (bias_range * 100.0) << "% (Sinkhorn SKIPPED)" << std::endl;
@@ -2616,29 +2495,26 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
         std::cout << "  Area bias detected: range=" << std::fixed << std::setprecision(4)
                   << (bias_range * 100.0) << "%, applying area-weighted Sinkhorn..." << std::endl;
 
-        // Area-weighted Sinkhorn iteration using SINGLE PRECISION for speed
-        // Row target: Σ_i[M[j,i] * A_i] = A_j
-        // Column target: Σ_j[M[j,i]] = 1 - escape_i
+        // Sinkhorn scaling M_ji <- r_j M_ji c_i in float32. Row target
+        // sum_i M_ji A_i = A_j, column target sum_j M_ji = 1 - f_esc,i.
 
-        const int max_sinkhorn_iters = 50;   // Reduced from 100
-        const float sinkhorn_tol = 1e-4f;   // Relaxed tolerance for float
-        const float bias_target = 0.005f;   // Early exit when bias < 0.5%
+        const int max_sinkhorn_iters = 50;
+        const float sinkhorn_tol = 1e-4f;   // largest change of a scale factor
+        const float bias_target = 0.005f;   // stop when the bias spread is below this
 
-        // Use single precision for internal Sinkhorn computations
         std::vector<float> row_scale_f(n, 1.0f);
         std::vector<float> col_scale_f(n, 1.0f);
         std::vector<float> col_area_scale_f(n);
         std::vector<float> areas_f(n);
         std::vector<float> target_cols_f(n);
 
-        // Convert to float
         for (size_t i = 0; i < n; ++i) {
             areas_f[i] = static_cast<float>(face_areas[i]);
             target_cols_f[i] = static_cast<float>(target_col_sums[i]);
             col_area_scale_f[i] = col_scale_f[i] * areas_f[i];
         }
 
-        // Warm-start from cached scaling factors if available
+        // Start from the scale factors of the previous build when the size matches
         if (sinkhorn_cache_valid_ &&
             sinkhorn_row_scale_cache_.size() == n &&
             sinkhorn_col_scale_cache_.size() == n) {
@@ -2656,12 +2532,11 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
 
         int converged_iter = max_sinkhorn_iters;
 
-        // Pre-allocate sum arrays
         std::vector<float> current_aw_row_sums(n);
         std::vector<float> current_col_sums(n);
 
         for (int iter = 0; iter < max_sinkhorn_iters; ++iter) {
-            // Step 1: Scale rows for target area-weighted row sums
+            // Row step: r_j <- r_j A_j / sum_i r_j M_ji c_i A_i
             std::fill(current_aw_row_sums.begin(), current_aw_row_sums.end(), 0.0f);
 
             #pragma omp parallel
@@ -2684,7 +2559,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
                 }
             }
 
-            // Update row scales
             float row_err = 0.0f;
             #pragma omp parallel for reduction(max:row_err)
             for (size_t j = 0; j < n; ++j) {
@@ -2695,7 +2569,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
                 }
             }
 
-            // Step 2: Scale columns for target column sums
+            // Column step: c_i <- c_i (1 - f_esc,i) / sum_j r_j M_ji c_i
             std::fill(current_col_sums.begin(), current_col_sums.end(), 0.0f);
 
             #pragma omp parallel
@@ -2720,7 +2594,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
                 }
             }
 
-            // Update col scales
             float col_err = 0.0f;
             #pragma omp parallel for reduction(max:col_err)
             for (size_t i = 0; i < n; ++i) {
@@ -2732,9 +2605,9 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
                 }
             }
 
-            // Early termination check every 5 iterations based on actual bias
+            // Every 5 iterations, or when both scale changes are below tolerance,
+            // test the bias spread of the row sums of this iteration
             if ((iter + 1) % 5 == 0 || (row_err < sinkhorn_tol && col_err < sinkhorn_tol)) {
-                // Compute actual bias range
                 float max_b = 0.0f, min_b = 1e10f;
                 #pragma omp parallel for reduction(max:max_b) reduction(min:min_b)
                 for (size_t j = 0; j < n; ++j) {
@@ -2751,7 +2624,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
             }
         }
 
-        // Cache scaling factors (convert back to double)
+        // Keep the scale factors for the next build
         sinkhorn_row_scale_cache_.resize(n);
         sinkhorn_col_scale_cache_.resize(n);
         for (size_t i = 0; i < n; ++i) {
@@ -2762,7 +2635,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
 
         std::cout << "  Sinkhorn converged in " << converged_iter << " iterations" << std::endl;
 
-        // Apply scaling to matrix (use double precision for final values)
+        // Scaled entries in double precision. Entries at or below 1e-15 are dropped.
         std::vector<Eigen::Triplet<double>> scaled_triplets;
         scaled_triplets.reserve(M.nonZeros());
 
@@ -2784,7 +2657,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
     auto build_end = std::chrono::high_resolution_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(build_end - build_start);
 
-    // Report statistics
     double avg_neighbors = (total_queries > 0) ?
         static_cast<double>(total_neighbors_found) / static_cast<double>(total_queries) : 0.0;
 
@@ -2798,9 +2670,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
     return M;
 }
 
-// Matrix-free transport product: computes dep = M * emission without forming M.
-// Two-pass source-based iteration with thread-local accumulation.
-// Memory: O(N + N*threads) ≈ 90 MB for 1.3M faces, vs ~17 GB for full matrix.
 void BallisticTransport::computeTransportProduct(
     const std::vector<std::array<double, 3>>& face_centers,
     const std::vector<double>& face_areas,
@@ -2816,10 +2685,10 @@ void BallisticTransport::computeTransportProduct(
 
     auto start = std::chrono::high_resolution_clock::now();
 
-    // Kernel cutoff: K0(15) ≈ 6e-8, captures >99.9999% of kernel weight.
-    // Larger cutoff avoids visible sharp boundary at kernel edge.
-    // At T=135K on Europa: theta_max ≈ 52° (vs 28° at xi=8).
-    // Override with EXO_XI_CUTOFF env var.
+    // Kernel cutoff xi_cutoff = 15 (EXO_XI_CUTOFF), where K0 is 9.8e-8 and the
+    // weight beyond it is 1.6e-5 of the total. At 135 K on Europa it reaches
+    // 52 deg (28 deg at xi = 8). A smaller cutoff leaves a visible edge in the
+    // deposition around each source.
     double xi_cutoff = 15.0;
     if (const char* envp = std::getenv("EXO_XI_CUTOFF")) {
         double v = std::atof(envp);
@@ -2832,7 +2701,7 @@ void BallisticTransport::computeTransportProduct(
     double theta_max_global = 2.0 * sigma2_max * xi_cutoff / (constants::EUROPA_GRAVITY * R);
     theta_max_global = std::min(theta_max_global, M_PI);
 
-    // Build spatial index if needed (persists across calls via mutable member)
+    // Persistent spatial index, built on the first call for this face count
     if (!spatial_index_built_ || spatial_index_.numFaces() != n) {
         double cell_size_deg = std::min(10.0, theta_max_global * 180.0 / M_PI / 3.0);
         cell_size_deg = std::max(2.0, cell_size_deg);
@@ -2840,10 +2709,10 @@ void BallisticTransport::computeTransportProduct(
         spatial_index_query_radius_ = theta_max_global * 1.1;
         spatial_index_built_ = true;
     }
-    // The persistent index keeps the query radius of its FIRST build. A later
-    // call with hotter sources would have its kernel silently truncated at that
-    // radius. Opt-in callers get a call-local index instead; everyone else is
-    // warned (the sublimation path's behavior is unchanged here).
+    // The persistent index keeps the query radius of its first build. A later
+    // call with hotter sources would have its kernels truncated at that radius.
+    // Callers that set private_index_if_needed get a call-local index, the
+    // others a warning, and the persistent index is left unchanged.
     const SphericalSpatialIndex* index = &spatial_index_;
     SphericalSpatialIndex local_index;
     if (theta_max_global > spatial_index_query_radius_ * (1.0 + 1e-12)) {
@@ -2862,8 +2731,7 @@ void BallisticTransport::computeTransportProduct(
         }
     }
 
-    // Kernel probability density with precomputed sigma2 for the source temperature.
-    // Avoids redundant kT/m computation for each neighbor pair.
+    // P(d) with sigma^2 = k T / m of the source computed once per source
     auto p_density_fast = [&](double d, double sigma2, double sigma4) -> double {
         if (d <= 0.0) return 0.0;
         double xi = constants::EUROPA_GRAVITY * d / (2.0 * sigma2);
@@ -2871,7 +2739,7 @@ void BallisticTransport::computeTransportProduct(
         return (constants::EUROPA_GRAVITY * constants::EUROPA_GRAVITY * d / (4.0 * sigma4)) * besselK0(xi);
     };
 
-    // Fallback for selfCap which needs T-parameterized calls
+    // P(d, T), for the self weight
     auto p_density = [&](double d, double T) -> double {
         if (d <= 0.0 || T <= 0.0) return 0.0;
         double sigma2 = constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS;
@@ -2881,7 +2749,7 @@ void BallisticTransport::computeTransportProduct(
         return (constants::EUROPA_GRAVITY * constants::EUROPA_GRAVITY * d / (4.0 * sigma4)) * besselK0(xi);
     };
 
-    // Self-deposition via Gauss-Legendre quadrature over spherical cap
+    // Self weight: P over a spherical cap of the face's area (6-point Gauss-Legendre)
     auto selfCap = [&](double T, double A) -> double {
         if (T <= 0.0 || A <= 0.0) return 0.0;
         constexpr int NG = 6;
@@ -2903,11 +2771,9 @@ void BallisticTransport::computeTransportProduct(
         return integ;
     };
 
-    // === SINGLE-PASS transport scatter ===
-    // For each source: evaluate kernel weights for all neighbors within
-    // cutoff, normalize to conserve mass (minus escape), then scatter
-    // emission to neighbors. Row correction (calibration-based) handles
-    // per-face density variation (pentagon vs hexagon regions).
+    // One pass over sources. Each source computes its neighbor weights once,
+    // scales them to sum to 1 - f_esc with its self weight, and scatters both its
+    // emission and the calibration emission A_i.
 
     int num_threads = 1;
     #pragma omp parallel
@@ -2922,9 +2788,9 @@ void BallisticTransport::computeTransportProduct(
     }
     const bool want_cal = !options.raw || options.calibration_out != nullptr;
 
-    // Thread-local deposition + calibration arrays
-    // Calibration: scatter uniform unit flux (face_areas[i]) alongside actual emission
-    // to measure area bias for Sinkhorn-like row correction.
+    // Thread-local deposition and calibration arrays, n doubles each per thread.
+    // The calibration is the deposition of a uniform emission e_i = A_i, from
+    // which the row-bias correction below is computed.
     std::vector<std::vector<double>> thread_dep(num_threads, std::vector<double>(n, 0.0));
     std::vector<std::vector<double>> thread_cal(num_threads, std::vector<double>(n, 0.0));
 
@@ -2940,7 +2806,7 @@ void BallisticTransport::computeTransportProduct(
         std::vector<std::pair<size_t, float>> neighbors;
         neighbors.reserve(1024);
 
-        // Thread-local cache for neighbor weights (reused per source)
+        // Neighbor weights of the current source
         std::vector<std::pair<size_t, double>> cached_weights;
         cached_weights.reserve(65536);
 
@@ -2949,19 +2815,19 @@ void BallisticTransport::computeTransportProduct(
             if (mask && !(*mask)[i]) continue;
             double e_i = emission[i];
             double T_i = temperatures[i];
-            if (!want_cal && !(e_i > 0.0)) continue;  // raw, no calibration: nothing to scatter
+            if (!want_cal && !(e_i > 0.0)) continue;  // raw call, no calibration: nothing to do
 
-            // Skip faces with no physical temperature
+            // A source with T <= 0 is not launched. Its emission is counted as unscattered.
             if (T_i <= 0.0) {
                 if (e_i > 0.0) unscattered_total += e_i;
                 continue;
             }
 
-            // Precompute per-source thermal parameters
             double sigma2_i = constants::BOLTZMANN_K * T_i / constants::WATER_MOLECULAR_MASS;
             double sigma4_i = sigma2_i * sigma2_i;
 
-            // Escape fraction (Jeans escape) — reuse sigma2 for thermal velocity
+            // f_esc = e^-lambda (1 + lambda) / (2 lambda), lambda = (v_esc / v0)^2,
+            // v0 = sqrt(2 sigma^2), 0 for lambda >= 25 (as in buildTransportMatrix)
             double vth = std::sqrt(2.0 * sigma2_i);
             double ratio = constants::EUROPA_ESCAPE_VELOCITY / vth;
             double escape_frac = 0.0;
@@ -2971,13 +2837,13 @@ void BallisticTransport::computeTransportProduct(
 
             double self_weight = selfCap(T_i, face_areas[i]);
 
-            // Per-source angular cutoff
+            // Neighbors within the source's cutoff angle
             double theta_cutoff_i = std::min(2.0 * sigma2_i * xi_cutoff / (constants::EUROPA_GRAVITY * R), M_PI);
             float cos_cutoff_i = static_cast<float>(std::cos(theta_cutoff_i));
 
             index->queryNeighborsByCosTheta(i, cos_cutoff_i, neighbors);
 
-            // Phase 1: compute kernel weights and cache them
+            // Weights P(d) A_j taper(xi), dropped below the threshold
             cached_weights.clear();
 
             const double xi_taper_start = 0.8 * xi_cutoff;
@@ -2989,7 +2855,8 @@ void BallisticTransport::computeTransportProduct(
                 double pd = p_density_fast(d, sigma2_i, sigma4_i);
                 if (pd <= 0.0) continue;
 
-                // Smooth cosine taper near kernel cutoff to avoid circular disk artifacts
+                // Cosine taper from 1 at 0.8 xi_cutoff to 0 at xi_cutoff, so the kernel
+                // ends without a step
                 double xi = constants::EUROPA_GRAVITY * d / (2.0 * sigma2_i);
                 double taper = 1.0;
                 if (xi > xi_taper_start) {
@@ -3001,23 +2868,19 @@ void BallisticTransport::computeTransportProduct(
                 cached_weights.emplace_back(j, w);
             }
 
-            // Sum weights for normalization. Per-source normalization ensures
-            // each source scatters exactly (1 - escape_frac) total flux.
-            // The row correction (calibration-based) handles per-face density
-            // variation without introducing shell-boundary artifacts.
+            // Each source scatters 1 - f_esc of its emission. Differences in local
+            // face density are left to the row-bias correction below.
             double sum_weights = self_weight;
             for (const auto& [j_w, w] : cached_weights) {
                 sum_weights += w;
             }
 
-            // Normalization
             double target = 1.0 - escape_frac;
             double norm_i = (sum_weights > 0.0) ? target / sum_weights : 0.0;
 
-            // Calibration: uniform unit flux from every face (emission = face_area)
             double scaled_a = face_areas[i] * norm_i;
 
-            // Self-deposition (calibration always, actual only if emitting)
+            // Self term. The emission is scattered only if positive, the calibration always.
             if (want_cal) local_cal[i] += self_weight * scaled_a;
             if (e_i > 0.0) {
                 if (norm_i == 0.0) unscattered_total += e_i;
@@ -3026,14 +2889,12 @@ void BallisticTransport::computeTransportProduct(
                 local_dep[i] += self_weight * scaled_e;
                 total_scatter_ops++;
 
-                // Phase 2: scatter actual emission
                 for (const auto& [j, w] : cached_weights) {
                     local_dep[j] += w * scaled_e;
                     total_scatter_ops++;
                 }
             }
 
-            // Phase 2b: scatter calibration (always, for all faces with T > 0)
             if (want_cal) {
                 for (const auto& [j, w] : cached_weights) {
                     local_cal[j] += w * scaled_a;
@@ -3042,7 +2903,7 @@ void BallisticTransport::computeTransportProduct(
         }
     }
 
-    // Merge pass 1 thread-local results
+    // Sum the thread-local arrays
     std::vector<double> calibration(n, 0.0);
     deposition.assign(n, 0.0);
     for (int t = 0; t < num_threads; ++t) {
@@ -3072,10 +2933,10 @@ void BallisticTransport::computeTransportProduct(
             totals->jeans_escaped = jeans_escaped_total;
             totals->unscattered = unscattered_total;
         }
-        return;  // raw sums only; no log line (called many times)
+        return;  // raw sums only, and no log line
     }
 
-    // Pre-correction mass conservation
+    // Totals before the correction, used for the final mass fix
     double total_emission = 0.0, total_deposition = 0.0;
     #pragma omp parallel for reduction(+:total_emission,total_deposition)
     for (size_t i = 0; i < n; ++i) {
@@ -3083,20 +2944,17 @@ void BallisticTransport::computeTransportProduct(
         total_deposition += deposition[i];
     }
 
-    // === ROW-SUM BIAS CORRECTION ===
-    // The calibration vector cal[j] measures total deposition at face j for
-    // uniform emission. On a perfect mesh, cal[j] = area[j] * (1-escape).
-    // Pentagon-adjacent faces have different local face density than hexagon
-    // faces, causing systematic bias of ~20-30%. The correction factor
-    // bias[j] = area[j] / cal[j] directly corrects this mesh discretization
-    // error. This does NOT cancel the K0 kernel shape because cal[j] is a
-    // sum over all ~300K+ source faces — no single source dominates it.
+    // Row-bias correction. cal_j is the deposition at face j for a uniform
+    // emission flux. On an ideal mesh with uniform escape it is A_j (1 - f_esc).
+    // Where the local face density differs (around icosahedron vertices), the
+    // factor A_j / cal_j corrects it. cal_j sums over every source within reach
+    // of face j, so the correction depends on the mesh and the temperatures but
+    // does not remove the kernel's shape from a nonuniform emission.
     bool disable_bias_correction = false;
     if (const char* envp = std::getenv("EXO_DISABLE_BIAS_CORR")) {
         disable_bias_correction = (std::atoi(envp) != 0);
     }
 
-    // Compute per-face bias: expected (area) / actual (calibration) response
     std::vector<double> bias(n, 1.0);
     double max_bias = 0.0;
     #pragma omp parallel for reduction(max:max_bias)
@@ -3110,19 +2968,15 @@ void BallisticTransport::computeTransportProduct(
     double max_residual_bias = max_bias;
 
     if (!disable_bias_correction && max_bias > 0.01) {
-        // Apply raw bias correction — exact for uniform emission,
-        // first-order accurate for non-uniform emission
+        // Exact for a uniform emission flux, approximate otherwise
         #pragma omp parallel for
         for (size_t j = 0; j < n; ++j) {
             deposition[j] *= bias[j];
         }
-        max_residual_bias = 0.0;  // Exact correction for calibration case
+        max_residual_bias = 0.0;
     }
 
-    // === SPATIAL SMOOTHING (off by default) ===
-    // Radius from spatialSmoothingRadiusRad(): 0 unless EXO_DEP_SMOOTH_DEG opts
-    // in, and the same radius the sublimation/sputtering fields use, so
-    // net_flux = dep - sub stays at one resolution.
+    // Optional spatial smoothing, off by default (spatialSmoothingRadiusRad())
     const double smooth_radius = spatialSmoothingRadiusRad();
     const double smooth_radius_deg = smooth_radius * 180.0 / M_PI;
     if (smooth_radius > 0.0) {
@@ -3154,7 +3008,7 @@ void BallisticTransport::computeTransportProduct(
         deposition = std::move(dep_smooth);
     }
 
-    // Restore global mass conservation (after smoothing)
+    // Rescale to the total before correction, so the correction moves mass but does not create it
     double total_dep_corrected = 0.0;
     #pragma omp parallel for reduction(+:total_dep_corrected)
     for (size_t j = 0; j < n; ++j) {
@@ -3168,7 +3022,6 @@ void BallisticTransport::computeTransportProduct(
         }
     }
 
-    // Final conservation check
     double total_dep_final = 0.0;
     #pragma omp parallel for reduction(+:total_dep_final)
     for (size_t j = 0; j < n; ++j) {
@@ -3200,7 +3053,7 @@ double BallisticTransport::finalizeTransport(const std::vector<double>& face_are
                                              const std::vector<double>& raw,
                                              const std::vector<double>& calibration,
                                              std::vector<double>& deposition) {
-    // Must match the correction in computeTransportProduct exactly.
+    // Same steps as the correction in computeTransportProduct, without smoothing
     if (spatialSmoothingRadiusRad() > 0.0) {
         throw std::invalid_argument("finalizeTransport: the face-local refresh does not support "
                                     "EXO_DEP_SMOOTH_DEG spatial smoothing");
@@ -3233,7 +3086,6 @@ double BallisticTransport::finalizeTransport(const std::vector<double>& face_are
     return max_bias;
 }
 
-// ExosphereModel wrapper for matrix-free transport product
 void ExosphereModel::computeTransportProduct(
     const std::vector<double>& temperatures,
     const std::vector<double>& emission,
@@ -3246,11 +3098,13 @@ void ExosphereModel::computeTransportProduct(
 }
 
 // ---------------------------------------------------------------------------
-// fixed-temperature transport operator (see exosphere_physics.h).
-// The kernel, self-cap and escape formulas below are copies of the ones in
-// BallisticTransport::computeTransportProduct, kept separate on purpose: that
-// function is the legacy (--no-sputter-operator-cache) path and must keep its
-// exact code generation. test_sputter_operator checks the two against each other.
+// FixedKernelTransportOperator
+//
+// The kernel, self-cap and escape expressions below repeat those of
+// BallisticTransport::computeTransportProduct, which is the
+// --no-sputter-operator-cache path and is kept separate so that its compiled
+// code does not change. test_sputter_operator compares the two. Change both
+// together.
 // ---------------------------------------------------------------------------
 
 double FixedKernelTransportOperator::currentXiCutoff() {
@@ -3265,7 +3119,7 @@ double FixedKernelTransportOperator::currentXiCutoff() {
 inline double FixedKernelTransportOperator::kernelAt(float c) const {
     // Branch-free so the pair loops vectorize. The angle is FastAcos::evaluate
     // of the clamped float cosine, with the same table and arithmetic (at c = 1
-    // the last cell with frac = 1 gives tbl[M - 1] + (0 - tbl[M - 1]) = 0, as
+    // the last cell with frac = 1 gives tbl[A - 1] + (0 - tbl[A - 1]) = 0, as
     // FastAcos's early return does). Pairs below the cosine cutoff get 0.
     constexpr int A = kAcosCells;
     const double x = static_cast<double>(std::max(-1.0f, std::min(1.0f, c)));
@@ -3313,7 +3167,7 @@ void FixedKernelTransportOperator::build(const std::vector<std::array<double, 3>
         escape_frac_ = std::exp(-ratio * ratio) * (1.0 + ratio * ratio) / (2.0 * ratio * ratio);
     }
 
-    // Kernel p_density(d) * taper, as a function of the pair angle only.
+    // Kernel P(R theta) times the taper, as a function of the pair angle only
     const double xi_taper_start = 0.8 * xi_cutoff_;
     const double xi_taper_range = xi_cutoff_ - xi_taper_start;
     auto kernel_exact = [&](double theta) -> double {
@@ -3329,7 +3183,7 @@ void FixedKernelTransportOperator::build(const std::vector<std::array<double, 3>
         }
         return pd * taper;
     };
-    // Self-deposition: Gauss-Legendre quadrature over the face's spherical cap.
+    // Self weight: P over a spherical cap of the face's area (6-point Gauss-Legendre)
     auto self_cap = [&](double A) -> double {
         if (A <= 0.0) return 0.0;
         constexpr int NG = 6;
@@ -3352,13 +3206,13 @@ void FixedKernelTransportOperator::build(const std::vector<std::array<double, 3>
         return integ;
     };
 
-    // Table on a uniform angle grid over [0, pi] (FastAcos can return angles a
-    // little beyond the cutoff; those pairs are dropped by the cosine test).
+    // Table on a uniform angle grid over [0, pi], 2^18 cells. FastAcos can return
+    // angles a little beyond the cutoff, and the cosine test drops those pairs.
     constexpr size_t M = size_t(1) << 18;
     table_cells_ = static_cast<int>(M);
     inv_h_ = static_cast<double>(M) / M_PI;
     table_.assign(M + 1, 0.0);
-    // FastAcos's table, rebuilt with the identical formula (it is private there).
+    // FastAcos's table, rebuilt with the same formula (it is private there)
     acos_tbl_.resize(kAcosCells + 1);
     for (int i = 0; i <= kAcosCells; ++i) {
         const double x = -1.0 + 2.0 * i / kAcosCells;
@@ -3402,7 +3256,7 @@ void FixedKernelTransportOperator::build(const std::vector<std::array<double, 3>
     self_w_.resize(n);
     for (size_t i = 0; i < n; ++i) self_w_[i] = self_cap(area_[i]);
 
-    // Per-source normalization: each source scatters exactly (1 - escape).
+    // Normalization: each source scatters 1 - f_esc of its emission
     norm_.assign(n, 0.0);
     const double target = 1.0 - escape_frac_;
     #pragma omp parallel for schedule(dynamic, 64)
@@ -3427,7 +3281,7 @@ void FixedKernelTransportOperator::build(const std::vector<std::array<double, 3>
         norm_[i] = (sum > 0.0) ? target / sum : 0.0;
     }
 
-    // Calibration: the raw deposition of a uniform unit flux (e_i = area_i).
+    // Calibration: the raw deposition of a uniform emission flux (e_i = A_i)
     applyRaw(area_, nullptr, calibration_, nullptr);
     applications_ = 0;
     build_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -3440,7 +3294,7 @@ void FixedKernelTransportOperator::applyRaw(const std::vector<double>& emission,
         throw std::invalid_argument("FixedKernelTransportOperator::applyRaw: size mismatch");
     }
     ++applications_;
-    // Selected sources with a nonzero scaled emission, in index order.
+    // Selected sources with a nonzero scaled emission, in index order
     std::vector<size_t> idx;
     std::vector<float> sx, sy, sz;
     std::vector<double> s;
@@ -3467,13 +3321,13 @@ void FixedKernelTransportOperator::applyRaw(const std::vector<double>& emission,
         const float* X = sx.data(); const float* Y = sy.data(); const float* Z = sz.data();
         const double* S = s.data();
         const double thr = threshold_;
-        // Per TARGET: each output is a sum over sources in a fixed order, so the
-        // product does not depend on the thread count.
+        // Per target: each output is a sum over sources in a fixed order, so the
+        // product does not depend on the thread count
         #pragma omp parallel for schedule(static)
         for (size_t j = 0; j < n; ++j) {
             const float xj = ux_[j], yj = uy_[j], zj = uz_[j];
             const double aj = area_[j];
-            // Skip the target itself: its self term is the cap quadrature.
+            // The target itself is skipped. Its self term is the cap quadrature.
             const size_t split = static_cast<size_t>(std::lower_bound(idx.begin(), idx.end(), j) - idx.begin());
             const size_t resume = (split < m && idx[split] == j) ? split + 1 : split;
             double acc = 0.0;
@@ -3528,8 +3382,6 @@ const FixedKernelTransportOperator& ExosphereModel::fixedKernelOperator(double t
     return *fixed_op_;
 }
 
-// Smooth a scalar field using the spatial index built by computeTransportProduct().
-// Area-weighted averaging within smooth_radius_rad.
 void BallisticTransport::smoothField(
     const std::vector<double>& face_areas,
     const std::vector<double>& input,
@@ -3538,7 +3390,7 @@ void BallisticTransport::smoothField(
 {
     size_t n = input.size();
     if (!spatial_index_built_ || n == 0 || smooth_radius_rad <= 0.0) {
-        output = input;  // radius <= 0: smoothing off, exact no-op
+        output = input;  // smoothing off
         return;
     }
     if (smooth_radius_rad > spatial_index_query_radius_) {
@@ -3569,7 +3421,6 @@ void BallisticTransport::smoothField(
     }
 }
 
-// ExosphereModel wrapper for smoothField
 void ExosphereModel::smoothField(
     const std::vector<double>& input,
     std::vector<double>& output,
