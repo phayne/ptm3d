@@ -1000,7 +1000,13 @@ $$\chi(\cos\theta_{\text{sun}}, \cos\theta_e, \cos\psi; w) = \frac{\text{rough-s
 
 normalized so that its $\cos\theta_e$-weighted hemispherical mean is exactly 1 (pure angular
 redistribution, with the face still emitting $\varepsilon\sigma T^4$ in total). $\chi \to 1$
-everywhere as $w \to 0$, so a vanishing slope is the Lambertian case exactly. In polar craters
+everywhere as $w \to 0$, so a vanishing slope is the Lambertian case exactly. The radiance
+toward $\hat{d}$ is the mean over the Gaussian slope density $P(p,q)$ of
+$\sqrt{1+p^2+q^2}\thinspace\max(0, \hat{m}\cdot\hat{s})\thinspace\max(0, \hat{m}\cdot\hat{d})$, times the Smith
+masking function $G_1$. The factor $\sqrt{1+p^2+q^2}$ is the true area of a micro-facet per unit
+horizontal area, since $P\thinspace dp\thinspace dq$ counts horizontal area (Heitz, 2014, Eq. 64). With it, a rough
+surface at one temperature emits as a Lambertian surface, $\chi = 1$ in every direction
+(Heitz, 2014, Eq. 14), and `test_beam_chi_reference` checks this limit. In polar craters
 the effect redistributes emission from sunlit walls toward the shadowed floor in a way that
 depends on the direction of the Sun, which is the motivation for including it.
 
@@ -1101,6 +1107,10 @@ Beaming is not enabled in the following configurations.
   small-body surface.
 
 ### 8.5 Validated effect on temperatures (`sunlit_radcore_r50`)
+
+The values in this section were computed without the micro-facet area weight of §8.1. With it,
+on the same mesh, the summer maximum temperatures of the cold-trap faces are about 1 K warmer
+(median 1.15 K, at most 2.0 K) and sunlit temperatures change by 0.01 K (CHANGELOG.md).
 
 The table compares model temperatures without and with beaming against the Diviner data of
 Williams et al. (2019), on the 140,091-face lunar polar hybrid mesh at $w = 32.5°$, with an
@@ -1459,6 +1469,9 @@ IlluminationModel
   this module (`test_bowl_crater`).
 - Smith, B. G. (1967). Lunar surface roughness: shadowing and thermal emission. *Journal of
   Geophysical Research*, 72, 4059-4067. Anisotropic beamed emission (§8).
+- Heitz, E. (2014). Understanding the masking-shadowing function in microfacet-based BRDFs.
+  *Journal of Computer Graphics Techniques*, 3(2), 48-107. Micro-facet area distribution and
+  the projected-area identity used for $\chi$ (§8.1).
 - Bandfield, J. L., Hayne, P. O., Williams, J.-P., Greenhagen, B. T., & Paige, D. A. (2015). Lunar
   surface roughness derived from LRO Diviner Radiometer observations. *Icarus*, 248, 357-372.
   RMS sub-facet slope ~20°, the low end of the range in §8.3.

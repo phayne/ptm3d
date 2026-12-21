@@ -272,6 +272,16 @@ set_target_properties(test_beam_chi PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
+# Reference values of chi at w = 32.5 deg from an independent quadrature, and the
+# isothermal limit chi = 1 (header-only, like test_beam_chi).
+add_executable(test_beam_chi_reference test_beam_chi_reference.cpp)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(test_beam_chi_reference PRIVATE OpenMP::OpenMP_CXX)
+endif()
+set_target_properties(test_beam_chi_reference PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
 # Benchmark executable for H-matrix vs sparse comparison
 add_executable(benchmark_hmatrix benchmark_hmatrix.cpp)
 target_link_libraries(benchmark_hmatrix PRIVATE

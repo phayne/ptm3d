@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Beamed emission: micro-facets weighted by their true area (changes results with
+  `radiation.beaming: true`):** the directional emission factor chi of the Smith (1967) roughness
+  model averaged over the slope distribution without the factor sqrt(1 + p^2 + q^2), the true
+  area of a micro-facet per unit horizontal area. The slope distribution counts horizontal area,
+  so the steep micro-facets facing a low Sun were under-counted, and a rough surface at one
+  temperature emitted up to 7% less than a Lambertian surface at grazing angles. The integrand
+  now carries the factor (Heitz, 2014, Eqs. 14 and 64), and chi of an isothermal surface is 1 in
+  every direction. Toward a low Sun the excess of chi over 1 grows by about 13% (8 to 28% across
+  the wall-to-floor geometries checked). On a polar crater with beaming at 32.5° RMS slope (the
+  140,091-face lunar polar mesh of docs/radiation-exchange.md §8.5), the summer maximum
+  temperatures of the cold-trap faces rise by about 1 K (median 1.15 K, at most 2.0 K) and
+  sunlit surfaces are unchanged (0.01 K). Only runs with beaming enabled change. New test:
+  `test_beam_chi_reference`.
 - **H-matrix view-factor build on arm64 (crash fix):** on Apple silicon the in-engine H-matrix
   build stopped with `Unhandled exception: vector` on rough meshes. Two different structures in
   the radiation module shared the name `radiation::RayCandidate`, and the linker merged the
