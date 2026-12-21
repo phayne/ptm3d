@@ -1,10 +1,11 @@
 /**
  * @file radiation_exchange.cpp
- * @brief Radiative exchange between facets: the radiosity solvers (CPU and GPU),
- *        view-factor setup and corrections, facet selection, and Smith beaming.
+ * @brief Radiative exchange between facets: radiosity solvers, view factors and beaming.
  *
- * The radiosity B = E + rho F B is solved by Jacobi or Gauss-Seidel iteration
- * on the view-factor operator F. The two-band option solves a visible band
+ * The file holds the CPU and GPU radiosity solvers, the view-factor setup and
+ * corrections, facet selection, and Smith beaming. The radiosity
+ * B = E + rho F B is solved by Jacobi or Gauss-Seidel iteration on the
+ * view-factor operator F. The two-band option solves a visible band
  * (reflectance A) and an infrared band (reflectance 1 - eps) on the same F.
  */
 #include "radiation_exchange.h"
@@ -254,11 +255,13 @@ std::string poolBatchProvenance() {
 // ============================================================================
 // Per-iteration radiosity trace (diagnostic, enabled by PTM_RAD_ITER_TRACE=1)
 // ============================================================================
-// Each Jacobi sweep writes one stderr line with max|dB|, the absolute change the
-// GPU stopping test uses, and max|B|, whose ratio to max|dB| is the CPU stopping
-// test, so the two rules can be compared on one solve. PTM_RAD_ITER_TRACE_FULL=1
-// also disables the early exit, to show the decay past the normal stop. The GPU
-// counterpart is in RadiosityOpenCLSolver::solve.
+// Each Jacobi sweep writes one stderr line with max|dB| and max|B|. The CPU
+// and GPU solvers both stop when max|dB| / max|B| < convergence_tolerance
+// (the GPU with a float32 floor of 1e-6 on the tolerance, or an absolute
+// test under PTM_RAD_GPU_ABS_CRITERION), so the trace shows how close each
+// sweep is to the stop. PTM_RAD_ITER_TRACE_FULL=1 also disables the early
+// exit, to show the decay past the normal stop. The GPU counterpart is in
+// RadiosityOpenCLSolver::solve.
 // Atomic, since solveJacobi() may be called from several threads at once.
 static std::atomic<long> g_rad_trace_solve_id{0};
 
@@ -494,7 +497,6 @@ static void radIterTrace(const char* tag, long solve_id, int iter,
 // two routes are expected to agree bit for bit. PTM_RAD_GPU_FUSE_BANDS=0 selects
 // the separate route for comparison, with a message in the log.
 static bool gpuFuseBands() {
-
     static const bool on = []() {
         const char* e = std::getenv("PTM_RAD_GPU_FUSE_BANDS");
         if (!e) return true;
@@ -525,7 +527,7 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
     // PTM_RAD_EMISSIVITY sets one radiosity emissivity for every facet, and with
     // it the reflectivity 1 - eps below. The surface energy balance keeps the body
     // emissivity, so absorption, emission and scattering do not share one emissivity
-    // (Kirchhoff's law), and a warning says so.
+    // (Kirchhoff's law), and a warning is printed.
     if (const char* re = std::getenv("PTM_RAD_EMISSIVITY")) {
         double e = std::atof(re);
         if (e > 0.0 && e <= 1.0 && !emissivity_.empty()) {
@@ -773,11 +775,12 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
     // Row-sum correction of the operator (PTM_HMATRIX_ROWFIX). The file holds n
     // float64 reference row sums sum_j F_ij, for example from an offline Monte
     // Carlo calculation. The operator is wrapped as D F D with D diagonal, chosen
-    // so that the row sums d_i (F d)_i reach a target. A diagonal congruence
-    // keeps F symmetric. In damp mode (PTM_HMATRIX_ROWFIX_MODE, default) the target
-    // is min(stored_i, ref_i), so rows are only reduced. In full mode it is ref_i,
-    // capped at RCAP times the stored row sum, so rows may also grow. The row
-    // normalization below is then computed from the wrapped operator.
+    // so that the row sums d_i (F d)_i reach a target. Since D is diagonal,
+    // D F D keeps the reciprocity A_i F_ij = A_j F_ji of F. In damp mode
+    // (PTM_HMATRIX_ROWFIX_MODE, default) the target is min(stored_i, ref_i),
+    // so rows are only reduced. In full mode it is ref_i, capped at RCAP times
+    // the stored row sum, so rows may also grow. The row normalization below is
+    // then computed from the wrapped operator.
     if (const char* rf = std::getenv("PTM_HMATRIX_ROWFIX")) {
         std::ifstream tf(rf, std::ios::binary);
         std::vector<double> ref(n, 0.0);
@@ -1267,9 +1270,10 @@ void RadiositySolver::initGPU() {
     // resident. Its largest buffers (buf_flux_all and buf_output_temps in
     // thermal_opencl.cpp) take n_faces n_steps 4 bytes each. Below
     // gpu.placement_margin_gib (default 4 GiB) a warning is printed.
-    // Below gpu.min_vram_margin_gib a rung is refused, and gpu.placement_policy
-    // places the two pools on separate devices.
-
+    // Below gpu.min_vram_margin_gib, gpu::guardrails::judgeVramMargin() drops
+    // the GPU rung (radiosity runs on the CPU), keeps it when the two pools are
+    // on separate devices (gpu.placement_policy), or only prints an advisory,
+    // depending on the thin-margin policy and the vendor.
     auto warnIfThinMargin = [&](size_t global_mem, size_t n_dev) {
         const double advisory_gib =
             gpu::guardrails::policy().placement_margin_gib;
@@ -1613,7 +1617,6 @@ void RadiositySolver::initGPU() {
                 warnIfThinMargin(min_dev, gpu_pool_->numDevices());
                 releaseVfReplaceGpuOperator("CSR replicated to every pool device.");
                 return;  // pool active
-
             }
         }
         // Any pool failure continues to the single-GPU rung
@@ -1892,7 +1895,6 @@ std::vector<double> RadiositySolver::solveGPU(
 
     // The row normalization was applied on the device, inside the Jacobi
     // iteration and in indirect_flux_kernel, so it is not applied again here
-
     std::vector<double> indirect_flux(n);
     for (size_t i = 0; i < n; ++i) {
         indirect_flux[i] = static_cast<double>(indirect_f[i]);
@@ -2746,7 +2748,6 @@ FaceClassification FaceSelector::classify(
     // length n_equilibration_steps + n_output_steps, and a warm-started chunk
     // has no equilibration samples, so splitting a window would move facets out
     // of the exchange and zero their flux.
-
     const bool select_all =
         (config_.exchange_selection == RadiationConfig::ExchangeSelection::All);
     for (size_t i = 0; i < n; ++i) {
@@ -3200,7 +3201,8 @@ bool RadiationExchangeManager::computeViewFactorsOnly() {
         hmatrix_view_factors_->printContentDigest();
         // The H-matrix builder computes the scene shift again from the same
         // vertices. If the two differ, its occlusion rays missed the geometry
-        // and every pair was treated as visible, so the run stops.
+        // and every pair was treated as visible, so view-factor setup fails here
+        // (the function returns false).
         {
             const auto& hs = hmatrix_view_factors_->sceneOriginShift();
             for (int k = 0; k < 3; ++k) {
@@ -3278,8 +3280,7 @@ bool RadiationExchangeManager::prepare(
 
     // The receiver and emitter sets of beamed emission are chosen from shadow
     // fractions, so unlike the exchange set they depend on the window. Beaming
-    // is off by default, and a warning says so when it is on.
-
+    // is off by default, and a warning is printed when it is on.
     if (beamingRequested()) {
         std::cout << "  WARNING rms_slope_deg=" << config_.rms_slope_deg
                   << " > 0: the Smith beamed-emission receiver and emitter sets are"
@@ -3426,7 +3427,8 @@ bool RadiationExchangeManager::prepare(
         hmatrix_view_factors_->printContentDigest();
         // The H-matrix builder computes the scene shift again from the same
         // vertices. If the two differ, its occlusion rays missed the geometry
-        // and every pair was treated as visible, so the run stops.
+        // and every pair was treated as visible, so view-factor setup fails here
+        // (the function returns false).
         {
             const auto& hs = hmatrix_view_factors_->sceneOriginShift();
             for (int k = 0; k < 3; ++k) {
@@ -4264,7 +4266,6 @@ bool RadiationExchangeManager::auditBeamEnergy(
     }
 
     // Energy conservation per emitter, D_j <= F_sky,j
-
     size_t n_emit = 0, n_violate = 0;
     double worst_ratio = 0.0, maxD = 0.0, sumD = 0.0;
     bool have_fsky = (beam_fsky_.size() == n);
@@ -4604,7 +4605,6 @@ bool RadiationExchangeManager::loadViewFactors(const std::string& filename) {
 
         // A matrix whose size differs from the mesh is discarded
         size_t n_faces = mesh_->faces.size();
-
         size_t matrix_size = using_hmatrix_ ? hmatrix_view_factors_->numRows() : view_factors_.numRows();
 
         if (matrix_size != n_faces) {
