@@ -1,19 +1,19 @@
-// test_lateral_advisor -- the lateral-conduction advisor (thermal/lateral_advisor.h).
-//
-//   [1] D*(T) reproduces the Moon3D paper's quoted values for lunar surface regolith
-//       (Hayne et al., in revision, Section 2): ~0.9 mm sunlit, 6.5 mm at 110 K, ~2 cm at 70 K,
-//       ~4 cm at 50 K. Also pins the computed values, so a change in the formula or the inputs
-//       shows up here as a number, not as a changed sentence in a log.
-//   [2] The advisor's D* equals the engine's own ptm::lateral::conductionLength (the function
-//       the lateral edge-activation rule calls), so the two cannot drift apart.
-//   [3] D* decreases monotonically with temperature (40-400 K).
-//   [4] Verdicts on synthetic meshes: a Moon3D-like millimeter mesh -> RECOMMENDED; a
-//       Haworth-like 250 m mesh -> not needed; a 1 m shape-from-shading-like mesh -> not needed
-//       (with the rock caveat); a meter mesh with a 0.5%-area patch of 2 cm facets -> BORDERLINE;
-//       an empty mesh -> UNMEASURED (warns, never silent).
-//   [5] Formatting: the lateral-ON variants, and the silence key named in every block.
-//
-// Links libthermal only for [2]; everything else is the header under test.
+/**
+ * @file test_lateral_advisor.cpp
+ * @brief Tests of the lateral-conduction advisor (thermal/lateral_advisor.h).
+ *
+ * The program exits 0 only if every check passes. For lunar surface regolith, D* = 8 k / (pi h)
+ * rounds to 0.9 mm at 300 K, 6.5 mm at 110 K, 2 cm at 70 K and 4 cm at 50 K, and matches pinned
+ * values to a relative 1e-6. The advisor's D* equals ptm::lateral::conductionLength, the function
+ * of the edge-activation rule, to a relative 1e-12 from 30 to 420 K, and decreases strictly with
+ * temperature from 40 to 400 K. On synthetic flat meshes the verdict is RECOMMENDED for 2.5 mm
+ * facets, not needed for 250 m and 1 m facets (the 1 m case with the rock caveat), BORDERLINE for
+ * a 1 m mesh with 0.5% of its area in 2 cm facets, and UNMEASURED, with a message, for an empty
+ * mesh. A mesh in kilometers read with to_m = 1000 gives the verdict and median size of the same
+ * mesh in meters. The messages for lateral conduction switched on, the line prefix, and the
+ * configuration key that silences the advisor are checked by text. Only the conductionLength
+ * comparison needs libthermal.
+ */
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -26,12 +26,13 @@
 namespace la = ptm::lateral;
 
 static int g_fail = 0, g_pass = 0;
+/// Print and count one check.
 static void check(bool ok, const std::string& what) {
     std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
     (ok ? g_pass : g_fail)++;
 }
 
-// Moon, Hayne et al. 2017 Table A1, as planetary_properties.h getMoonProperties() sets it.
+/// Lunar surface regolith from Hayne et al. (2017), Table A1, as getMoonProperties() sets it.
 static la::SurfaceMaterial lunarRegolith() {
     la::SurfaceMaterial m;
     m.ks = 7.4e-4;
@@ -46,12 +47,13 @@ static la::SurfaceMaterial lunarRegolith() {
     return m;
 }
 
-// A flat square patch of side L tiled by right isosceles triangles with legs s
-// (mean edge = (2 + sqrt 2) s / 3 = 1.138 s), in meters.
+/// Flat triangle mesh: vertex coordinates and vertex indices per face.
 struct Grid {
     std::vector<std::array<double, 3>> V;
     std::vector<std::array<int, 3>> F;
 };
+/// Append a flat square patch of side L at x offset x0, tiled by right isosceles triangles with
+/// legs s, so the mean edge is (2 + sqrt 2) s / 3 = 1.138 s. Lengths in mesh units.
 static void addGrid(Grid& g, double L, double s, double x0 = 0.0) {
     const int n = static_cast<int>(std::lround(L / s));
     const int base = static_cast<int>(g.V.size());
@@ -65,12 +67,15 @@ static void addGrid(Grid& g, double L, double s, double x0 = 0.0) {
         }
 }
 
+/// True if |a - b| <= rel |b|.
 static bool near(double a, double b, double rel) { return std::fabs(a - b) <= rel * std::fabs(b); }
 
+/// Print the lines of an advisor message, indented.
 static void printBlock(const std::vector<std::string>& lines) {
     for (const auto& l : lines) std::printf("      %s\n", l.c_str());
 }
 
+/// Run all checks. Exit 0 if every check passes, 1 otherwise.
 int main() {
     const la::SurfaceMaterial moon = lunarRegolith();
 
@@ -85,8 +90,8 @@ int main() {
     check(std::lround(d70 * 1e2) == 2, "70 K rounds to the paper's 2 cm");
     check(std::lround(d50 * 1e2) == 4, "50 K rounds to the paper's 4 cm");
     check(d380 < d300 && d380 > 0.5e-3, "380 K (lunar noon) is below the 300 K value but still sub-millimeter-scale");
-    // Regression pins (independent float64 Python evaluation of the same formula and inputs,
-    // 2026-11-02): 0.8650237 mm, 6.528925 mm, 2.049285 cm, 4.353098 cm.
+    // Pinned values from an independent float64 evaluation of the same formula and inputs:
+    // 0.8650237 mm, 6.528925 mm, 2.049285 cm, 4.353098 cm
     check(near(d300, 8.650237e-4, 1e-6) && near(d110, 6.528925e-3, 1e-6) && near(d70, 2.049285e-2, 1e-6) &&
               near(d50, 4.353098e-2, 1e-6),
           "pinned values to 1e-6: 0.8650 mm (300 K), 6.5289 mm (110 K), 2.0493 cm (70 K), 4.3531 cm (50 K)");
@@ -111,7 +116,7 @@ int main() {
     std::printf("[4] verdicts on synthetic meshes\n");
     la::AdvisorContext off;
     {
-        Grid g; addGrid(g, 1.3, 2.2e-3);   // Moon3D-like: 1.3 m patch, ~2.5 mm mean edge
+        Grid g; addGrid(g, 1.3, 2.2e-3);   // 1.3 m patch, 2.5 mm mean edge
         const auto r = la::evaluateLateralAdvice(la::measureFacetSizes(g.V, g.F, 1.0), moon);
         std::printf("    Moon3D-like (1.3 m patch, %zu faces):\n", g.F.size());
         printBlock(la::formatLateralAdvice(r, moon, off));
@@ -119,14 +124,14 @@ int main() {
         check(r.frac_cold > 0.99 && r.frac_ice > 0.99, "every facet is below D*(110 K) and D*(50 K)");
     }
     {
-        Grid g; addGrid(g, 50000.0, 220.0);   // Haworth-like: 50 km, ~250 m facets
+        Grid g; addGrid(g, 50000.0, 220.0);   // 50 km patch, 250 m mean edge
         const auto r = la::evaluateLateralAdvice(la::measureFacetSizes(g.V, g.F, 1.0), moon);
         std::printf("    Haworth-like (50 km, %zu faces):\n", g.F.size());
         printBlock(la::formatLateralAdvice(r, moon, off));
         check(r.verdict == la::AdvisorVerdict::NotNeeded, "Haworth-like 250 m mesh -> not needed");
     }
     {
-        Grid g; addGrid(g, 300.0, 0.88);   // SfS-like: 300 m, ~1 m facets
+        Grid g; addGrid(g, 300.0, 0.88);   // 300 m patch, 1 m mean edge, as from shape from shading
         const auto r = la::evaluateLateralAdvice(la::measureFacetSizes(g.V, g.F, 1.0), moon);
         std::printf("    SfS-like (300 m, %zu faces):\n", g.F.size());
         const auto lines = la::formatLateralAdvice(r, moon, off);
@@ -137,8 +142,9 @@ int main() {
         check(rock, "the 1 m verdict carries the rock caveat (median facet < 100 D*(50 K))");
     }
     {
-        // 1 m facets over 20 m x 20 m, plus a 1.42 m x 1.42 m patch of 2 cm facets beside it
-        // (0.5% of the area): below D*(50 K), above 0.1%, below the 1% recommend line.
+        // 1 m facets over 20 m x 20 m, plus a 1.42 m x 1.42 m patch of 2 cm facets beside it. The
+        // patch is 0.5% of the area, with facets below D*(50 K): above the 0.1% borderline floor
+        // and below the 1% recommendation threshold.
         Grid g; addGrid(g, 20.0, 0.88); addGrid(g, 1.42, 0.0176, 25.0);
         const auto r = la::evaluateLateralAdvice(la::measureFacetSizes(g.V, g.F, 1.0), moon);
         std::printf("    mixed (1 m mesh with a 0.5%%-area patch of 2 cm facets, %zu faces):\n", g.F.size());
@@ -155,7 +161,7 @@ int main() {
               "empty mesh -> UNMEASURED, and it says so");
     }
     {
-        // Kilometer units: the same 250 m grid written in km must give the same answer at to_m = 1000.
+        // The same 250 m grid written in kilometers must give the same result with to_m = 1000
         Grid gm; addGrid(gm, 50000.0, 220.0);
         Grid gk; addGrid(gk, 50.0, 0.22);
         const auto rm = la::evaluateLateralAdvice(la::measureFacetSizes(gm.V, gm.F, 1.0), moon);
