@@ -491,38 +491,40 @@ static cl_int enqueuePersistentSelfChunked(cl_kernel kernel,
 // two equal.
 std::string getEmbeddedKernelSource() {
     return R"CL_SOURCE(
-// Embedded OpenCL kernel source for PTM thermal solver
+// OpenCL C kernels of the GPU thermal solver. One work item integrates one facet
+// column in float32. Node values are stored layer-major, value[layer * n_faces +
+// face], with layer 0 the surface. thermal_kernels.cl is a generated copy of
+// this text.
+//
+// MAX_LAYERS sizes the private column arrays. The host reads its value from this
+// text, and a column kernel launched with n_layers > MAX_LAYERS returns without
+// integrating.
 #define MAX_LAYERS 64
 
-// Stefan-Boltzmann. OpenCL cannot include constants/stefan_boltzmann.h, so this
-// literal is checked against ptm::kStefanBoltzmann by the static_assert below
-// getEmbeddedKernelSource(); the two cannot drift.
+// Stefan-Boltzmann constant [W m^-2 K^-4]. The host compares this literal with
+// ptm::kStefanBoltzmann when it builds the program. No kernel uses SIGMA. The
+// kernels take sigma as an argument.
 #ifndef SIGMA
 #define SIGMA 5.670374419e-8f
 #endif
 
-// --------------------------------------------------------------------------
-// Regolith conductivity laws. DEVICE MIRROR of
-// src/cpp/thermal/conductivity_model.h -- keep the two in step; both are
-// checked against the paper's published values by
-// src/cpp/tools/test_conductivity_model.cpp.
-//
-//   cond_model == 0 : Hayne et al. (2017)      k = kc*(1 + R350*T^3)   [DEFAULT]
-//   cond_model == 1 : Martinez & Siegler (2021) JGR Planets 126, e2021JE006829
-//                     Eq. 10: k = (A1*rho-A2)*k_am(T) + (B1*rho-B2)*T^3
-//                     Eq.  9: k_am(T) = Ac + Bc/T^4 + Cc/T^3 + Dc/T^2 + Ec/T
-//                                     + Fc*T + Gc*T^2 + Hc*T^3 + Ic*T^4
-//
-// `rho` is already a per-node buffer on this path (see the kernels below), so
-// Martinez needs NO new device buffer. The T floor of 2.7 K is PTM3D's own
-// ABSOLUTE_ZERO_K: Eq. 9 diverges negative as T -> 0 and the solver never lets
-// a node below the CMB, so the clamp is a domain restriction, not a fudge.
-// --------------------------------------------------------------------------
+// Regolith conductivity laws [W m^-1 K^-1], selected by cond_model:
+//   0  Hayne et al. (2017, Eq. A4): k = kc (1 + R350 T^3), the default
+//   1  Martinez and Siegler (2021, JGR Planets 126, e2021JE006829, Eq. 10):
+//      k = (A1 rho - A2) k_am(T) + (B1 rho - B2) T^3, with the amorphous
+//      endmember k_am(T) = Ac + Bc/T^4 + Cc/T^3 + Dc/T^2 + Ec/T
+//      + Fc T + Gc T^2 + Hc T^3 + Ic T^4 (Eq. 9)
+// Eq. 9 diverges as T -> 0, so it is evaluated at T >= 2.7 K, the solver's lower
+// bound on node temperature (ABSOLUTE_ZERO_K).
+// @note Same laws and coefficients as thermal/conductivity_model.h, in float32.
+//       Change both together.
 #define PTM_MARTINEZ_TMIN 2.7f
 
-// Eq. 9 without the domain clamp; callers pass t >= PTM_MARTINEZ_TMIN. Split
-// out so martinez_k does not re-clamp a value it has already clamped, in a
-// loop that runs per node, per substep, per timestep.
+/**
+ * @brief Martinez and Siegler (2021) Eq. 9, k_am(t), without the lower clamp.
+ * @param t  Temperature [K], >= PTM_MARTINEZ_TMIN
+ * @return k_am [W m^-1 K^-1]
+ */
 inline float martinez_kam_at_or_above(float t) {
     float it = 1.0f / t;
     float it2 = it * it;
@@ -542,6 +544,12 @@ inline float martinez_kam_at_or_above(float t) {
          + (-1.40021e-11f)* t4;
 }
 
+/**
+ * @brief Martinez and Siegler (2021) Eq. 10 conductivity.
+ * @param T    Temperature [K], clamped below at PTM_MARTINEZ_TMIN
+ * @param rho  Bulk density [kg m^-3]
+ * @return k [W m^-1 K^-1]
+ */
 inline float martinez_k(float T, float rho) {
     float t = fmax(T, PTM_MARTINEZ_TMIN);
     float a = 5.0821e-6f  * rho - 5.1e-3f;
@@ -549,27 +557,67 @@ inline float martinez_k(float T, float rho) {
     return a * martinez_kam_at_or_above(t) + b * (t * t * t);
 }
 
-// cond_model==0 reproduces the historical `kc * (1 + R350*T^3)` expression
-// exactly (same operations, same order), so the default path is unchanged.
+/**
+ * @brief Conductivity of one node under the selected law.
+ *
+ * The Hayne branch evaluates kc (1 + R350 T^3) with T^3 formed as T * T * T, so
+ * changing its operation order can change the last bit of default-law results.
+ *
+ * @param T           Temperature [K]
+ * @param kc          Contact conductivity [W m^-1 K^-1] (Hayne law only)
+ * @param rho         Bulk density [kg m^-3] (Martinez law only)
+ * @param R350        chi / 350^3 [K^-3] (Hayne law only)
+ * @param cond_model  0 = Hayne et al. (2017), 1 = Martinez and Siegler (2021)
+ * @return k [W m^-1 K^-1]
+ */
 inline float compute_k_model(float T, float kc, float rho, float R350, int cond_model) {
     if (cond_model == 1) return martinez_k(T, rho);
     float T3 = T * T * T;
     return kc * (1.0f + R350 * T3);
 }
 
+/**
+ * @brief Heat capacity polynomial cp(T) (Hayne et al., 2017, Eq. A6).
+ *
+ * cp = cp0 + c[0] T + c[1] T^2 + ..., evaluated by Horner's rule as
+ * cp0 + T (c[0] + T (c[1] + ...)).
+ *
+ * @param T          Temperature [K]
+ * @param cp0        Constant term [J kg^-1 K^-1]
+ * @param cp_coeffs  c[j], the coefficient of T^(j+1) [J kg^-1 K^-(j+2)]
+ * @param n_coeffs   Number of coefficients, 0 gives cp = cp0
+ * @return cp [J kg^-1 K^-1]. Each caller replaces a value <= 0 by
+ *         800 J kg^-1 K^-1, without a report.
+ */
 inline float compute_cp(float T, float cp0, __constant float* cp_coeffs, int n_coeffs) {
-    // Polynomial: cp = cp0 + T * (c0 + T * (c1 + T * (c2 + ...)))
-    // Horner form for coefficients: result = c[n-1]; then result = result*T + c[i] for i=n-2..0
-    // Final: cp = cp0 + T * result
     if (n_coeffs == 0) return cp0;
     float result = cp_coeffs[n_coeffs - 1];
     for (int i = n_coeffs - 2; i >= 0; --i) {
         result = result * T + cp_coeffs[i];
     }
-    // IMPORTANT: cp = cp0 + T * result, NOT cp0 * result!
     return cp0 + T * result;
 }
 
+/**
+ * @brief Conductivity, heat capacity and diffusivity of every node.
+ *
+ * One work item per node. kappa = k / (rho cp). The host creates this kernel
+ * but does not launch it.
+ *
+ * @param T            Temperature [K], n_layers x n_faces, layer-major
+ * @param k            Output conductivity [W m^-1 K^-1], same layout
+ * @param cp           Output heat capacity [J kg^-1 K^-1], same layout
+ * @param kappa        Output diffusivity [m^2 s^-1], same layout
+ * @param rho          Bulk density [kg m^-3], same layout
+ * @param kc           Contact conductivity [W m^-1 K^-1], same layout
+ * @param R350         chi / 350^3 [K^-3]
+ * @param cp_coeffs    Heat-capacity polynomial coefficients (compute_cp)
+ * @param n_cp_coeffs  Number of cp_coeffs
+ * @param cp0          Constant term of cp [J kg^-1 K^-1]
+ * @param n_faces      Facet columns, the layer stride
+ * @param n_layers     Nodes per column
+ * @param cond_model   0 = Hayne et al. (2017), 1 = Martinez and Siegler (2021)
+ */
 __kernel void materialUpdateKernel(
     __global const float* T,
     __global float* k,
@@ -602,6 +650,43 @@ __kernel void materialUpdateKernel(
     kappa[idx] = k_val / (rho_val * cp_val);
 }
 
+/**
+ * @brief One time step of dt for every column, as a single tridiagonal solve.
+ *
+ * Properties are evaluated at the start of the step. The surface node has heat
+ * capacity here. Absorbed flux and emission eps sigma T0^4 enter its row
+ * explicitly. Its diagonal gains 0.5 rad, with rad = 4 eps sigma T0^3 dz / k0.
+ * Interior rows are Crank-Nicolson as in persistentThermalKernel. The
+ * bottom row adds 0.5 Fo T_deep and the heat flow Qb to its right-hand side. This
+ * discretization differs from persistentThermalKernel, whose surface node is
+ * massless and solved by Newton iteration.
+ *
+ * @note A column in radiative equilibrium does not stay fixed under this
+ *       surface row. The diagonal term 0.5 rad has no matching right-hand-side
+ *       term and lacks the factor Fo, so with Q = eps sigma T0^4 and T1 = T0 the
+ *       step returns T0 / (1 + 0.5 rad). No current executable launches this kernel.
+ *
+ * @param T_global      Temperature [K], n_layers x n_faces, layer-major, updated
+ * @param k_global      Output conductivity at the start of the step [W m^-1 K^-1]
+ * @param cp_global     Output heat capacity at the start of the step [J kg^-1 K^-1]
+ * @param kappa_global  Output diffusivity at the start of the step [m^2 s^-1]
+ * @param rho           Bulk density [kg m^-3], layer-major
+ * @param kc            Contact conductivity [W m^-1 K^-1], layer-major
+ * @param flux          Absorbed surface flux [W m^-2], per face
+ * @param emissivity    Infrared emissivity, per face
+ * @param z             Node depths [m], n_layers, shared by every column
+ * @param T_deep        Temperature below the last node [K], per face
+ * @param Qb            Interior heat flow [W m^-2], per face
+ * @param R350          chi / 350^3 [K^-3]
+ * @param cp_coeffs     Heat-capacity polynomial coefficients (compute_cp)
+ * @param n_cp_coeffs   Number of cp_coeffs
+ * @param cp0           Constant term of cp [J kg^-1 K^-1]
+ * @param sigma         Stefan-Boltzmann constant [W m^-2 K^-4]
+ * @param dt            Time step [s]
+ * @param n_faces       Facet columns, the layer stride
+ * @param n_layers      Nodes per column, <= MAX_LAYERS
+ * @param cond_model    0 = Hayne et al. (2017), 1 = Martinez and Siegler (2021)
+ */
 __kernel void combinedThermalKernel(
     __global float* T_global,
     __global float* k_global,
@@ -637,7 +722,7 @@ __kernel void combinedThermalKernel(
     float c[MAX_LAYERS];
     float d[MAX_LAYERS];
 
-    // Load and compute material properties
+    // Properties at the start of the step
     for (int i = 0; i < n_layers; ++i) {
         int idx = i * n_faces + face;
         float T_val = T_global[idx];
@@ -656,7 +741,7 @@ __kernel void combinedThermalKernel(
     float T_bottom = T_deep[face];
     float Q_bottom = Qb[face];
 
-    // Surface layer
+    // Surface row (see the @note above)
     {
         float dz = z[1] - z[0];
         float dz2 = dz * dz;
@@ -674,17 +759,18 @@ __kernel void combinedThermalKernel(
              + dt * (Q_surf - Q_rad_old) / (rho_0 * cp_local[0] * dz);
     }
 
-    // Interior layers - flux-based formulation matching CPU code
+    // Interior Crank-Nicolson rows: the flux divergence of Hayne et al. (2017,
+    // Eqs. A16-A17), half at the old and half at the new time. g1 and g2 are the
+    // nonuniform-grid weights p and q of Eq. A18. Each link takes k at its
+    // shallower node, as in the CPU solvers.
     for (int i = 1; i < n_layers - 1; ++i) {
         float dz_minus = z[i] - z[i - 1];
         float dz_plus = z[i + 1] - z[i];
         float dz_avg = 0.5f * (dz_minus + dz_plus);
 
-        // Grid coefficients (matching CPU g1, g2 formulation)
         float g1 = 1.0f / (dz_minus * dz_avg);  // coupling to i-1
         float g2 = 1.0f / (dz_plus * dz_avg);   // coupling to i+1
 
-        // Flux-based: use k[i-1] for lower interface, k[i] for upper
         float alpha = g1 * k_local[i - 1];
         float beta = g2 * k_local[i];
         float inv_rhocp = dt / (rho[i * n_faces + face] * cp_local[i]);
@@ -693,14 +779,13 @@ __kernel void combinedThermalKernel(
         b[i] = 1.0f + 0.5f * inv_rhocp * (alpha + beta);
         c[i] = -0.5f * inv_rhocp * beta;
 
-        // RHS: Crank-Nicolson explicit part
         d[i] = T_local[i] + 0.5f * inv_rhocp * (
             alpha * T_local[i - 1]
             - (alpha + beta) * T_local[i]
             + beta * T_local[i + 1]);
     }
 
-    // Bottom layer
+    // Bottom row, with T_deep and Qb on the right-hand side
     {
         int i = n_layers - 1;
         int idx = i * n_faces + face;
@@ -722,7 +807,7 @@ __kernel void combinedThermalKernel(
         }
     }
 
-    // Thomas algorithm
+    // Thomas algorithm over the whole column
     for (int i = 1; i < n_layers; ++i) {
         float m = a[i] / b[i - 1];
         b[i] = b[i] - m * c[i - 1];
@@ -734,7 +819,6 @@ __kernel void combinedThermalKernel(
         T_local[i] = (d[i] - c[i] * T_local[i + 1]) / b[i];
     }
 
-    // Write back
     for (int i = 0; i < n_layers; ++i) {
         int idx = i * n_faces + face;
         T_global[idx] = T_local[i];
@@ -744,51 +828,48 @@ __kernel void combinedThermalKernel(
     }
 }
 
-// Persistent thermal kernel - processes ALL timesteps on GPU
-// Uses internal sub-stepping to maintain numerical stability when output dt is large
-// Surface energy balance Newton, shared by the trajectory solve and the
-// read-only output-frame solve of persistentThermalKernel (PTM-808). The body
-// is the kernel's former inline block, verbatim; see the kernel for the
-// specification it mirrors (the CPU solveSurfaceBC()).
+/**
+ * @brief Solve the surface energy balance for the massless surface node.
+ *
+ * Newton iteration on f(T) = Qs + k0 (T1 - T)/dz - eps sigma T^4 = 0 (Hayne et
+ * al., 2017, Eq. A7, with a two-point difference for the conductive flux). f is
+ * decreasing and concave for T > 0, and the seed max(T_eq, T1),
+ * T_eq = (Qs/(eps sigma))^(1/4), lies at or above the root, so the iterates
+ * fall monotonically to the root. At most 10 steps.
+ *
+ * @param Q_surf     Absorbed flux [W m^-2], >= 0
+ * @param T1         Temperature of the first interior node [K]
+ * @param k0         Conductivity at the surface node [W m^-1 K^-1]
+ * @param dz         Spacing between the surface and node 1 [m], > 0
+ * @param eps        Infrared emissivity
+ * @param sigma      Stefan-Boltzmann constant [W m^-2 K^-4]
+ * @param f_out      Residual f at the last tested iterate [W m^-2]
+ * @param h_rad_out  4 eps sigma T^3 at that iterate [W m^-2 K^-1]
+ * @param iter_out   Newton steps taken
+ * @return Surface temperature [K].
+ * @note Same algorithm and constants as the CPU solveSurfaceBC() in
+ *       thermal/thermal_model.h, in float32, except that tol_K is fixed here at
+ *       1e-4 K and the PTM_SURFACE_BC_TOLK override does not reach the kernel.
+ *       Change both together.
+ */
 inline float surface_newton(float Q_surf, float T1, float k0, float dz,
                             float eps, float sigma,
                             float* f_out, float* h_rad_out, int* iter_out) {
-    // Initial guess: the UPPER end of the root bracket.
-    //
-    // f(T) = Qs + k0*(T1 - T)/dz - eps*sigma*T^4 is strictly
-    // decreasing, and f(T_eq)*f(T1) <= 0 for T_eq = (Qs/(eps*sigma))^0.25
-    // (f(T_eq) = k0*(T1-T_eq)/dz, f(T1) = eps*sigma*(T_eq^4 - T1^4)),
-    // so the unique root is ALWAYS bracketed by [min(T_eq,T1), max(T_eq,T1)].
-    // Starting at the upper end also puts Newton on the side where the
-    // concave f (f'' = -12*eps*sigma*T^2 < 0) converges monotonically.
-    //
-    // PTM-115: starting at T_eq unconditionally when Qs > 0 is the
-    // defect. As Qs -> 0+, T_eq -> 0, while the step limiter below
-    // caps growth at 1.5x per iteration over max_iter=10 -> the
-    // iterate can travel at most 1.5^10 = 57.665x from the guess.
-    // Any face with 0 < Qs < eps*sigma*(T_root/57.665)^4 (~5e-7 W/m^2
-    // for a 100 K root) therefore returned an under-converged,
-    // spuriously COLD surface temperature, exactly 1.5^10 * T_eq.
-    // Sunlit faces have T_eq >= T1 and are bit-unchanged.
+    // Seed at the upper end of the bracket [min(T_eq, T1), max(T_eq, T1)]. The
+    // root lies in it because f(T_eq) = k0 (T1 - T_eq)/dz and
+    // f(T1) = eps sigma (T_eq^4 - T1^4) have opposite signs or vanish.
     float T_surf = T1;
     if (Q_surf > 0.0f) {
-        // Equilibrium temperature (sqrt(sqrt(x)) = x^0.25, more accurate)
         float x = Q_surf / (eps * sigma);
         float T_eq = native_sqrt(native_sqrt(x));
         if (T_eq > T_surf) T_surf = T_eq;
     }
 
-    // Exit when the RADIATIVELY NORMALIZED residual is small:
-    //   |f| <= max(tol_K*4*eps*sigma*T0^3, 2*|df|*FLT_EPSILON*T0)
-    // with omega = 1.0 and max_iter = 10.
-    //
-    // THE SECOND TERM IS LOAD-BEARING ON THIS PATH. In float32 the
-    // residual test's own round-off noise is 1.08e-4 K at 24 K on
-    // the moon3d grid -- i.e. AT tol_K -- so without the floor a
-    // fully converged iterate cannot certify convergence and spins
-    // to the iteration cap on essentially every cold face. The
-    // achieved residual is written out per face below so a run that
-    // is limited by that floor rather than by tol_K says so.
+    // Exit when |f| <= max(tol_K 4 eps sigma T0^3, 2 |df| FLT_EPSILON T0), with
+    // tol_K = 1e-4 K. In float32 the round-off in f near 24 K, divided by
+    // 4 eps sigma T0^3, is comparable to tol_K, so the second term accepts a
+    // residual at the round-off floor. The caller records the achieved residual
+    // in kelvin for every face.
     float f = 0.0f;
     float h_rad = 0.0f;
     int   iter = 0;
@@ -796,40 +877,30 @@ inline float surface_newton(float Q_surf, float T1, float k0, float dz,
         float T0 = T_surf;
         float T3 = T0 * T0 * T0;
 
-        // f = Qs + k*(T1 - T0)/dz - eps*sigma*T0^4
         f = Q_surf + k0 * (T1 - T0) / dz - eps * sigma * T3 * T0;
 
-        // df/dT0 = -k/dz - 4*eps*sigma*T0^3
         float df = -k0 / dz - 4.0f * eps * sigma * T3;
 
         if (fabs(df) < 1e-10f) df = -1e-10f;
 
         h_rad = 4.0f * eps * sigma * T3;
 
-        // MIN_ITER = 1: testing before the first step turns a
-        // Qb = 0 column into a continuum of accepted states of
-        // width tol_K, so it stops wherever it happens to be.
+        // Always take at least one Newton step. Testing before the first step
+        // would accept any seed within tol_K of the root, and a slowly drifting
+        // column with Qb = 0 would stop short by up to tol_K.
         if (iter > 0) {
             float tol_res = 1.0e-4f * h_rad;
             float tol_ulp = 2.0f * fabs(df) * FLT_EPSILON * T0;
             if (fabs(f) <= tol_res || fabs(f) <= tol_ulp) break;
         }
 
-        float dT_nr = f / df;   // relaxation omega = 1.0
+        float dT_nr = f / df;   // full Newton step (no relaxation)
 
-        // Robust-Newton step limiter (globalization, NOT an output
-        // clamp). For very cold, low-conductivity faces (PSR floors)
-        // df = -k/dz - 4 eps sigma T^3 -> 0 as both terms vanish, so
-        // an unguarded Newton step overshoots past the unique
-        // positive root of the monotonic f(T) into NEGATIVE T,
-        // collapsing the column. Capping the COOLING step at 0.5*T0
-        // keeps every iterate strictly positive. The GROWTH side is
-        // 4*T0 rather than 0.5*T0, which at 1.5x/iteration imposed a
-        // factor-57.7 ceiling over 10 iterations; that ceiling is
-        // unreachable from the max(T_eq, T1) seed, and widening it
-        // means the code does not silently depend on that premise.
-        // The final temperature is still set by physics (the root of
-        // f), not bounded to a fixed range.
+        // Step limits, not bounds on the result. A cooling step of at most
+        // 0.5 T0 keeps every iterate positive when round-off or the df floor
+        // above corrupts the step on a cold, poorly conducting surface. The
+        // warming limit of 4 T0 is never reached, because from the seed above
+        // the iterates only fall.
         float cool_cap   = 0.5f * T0;
         float growth_cap = 4.0f * T0;
         if (dT_nr >  cool_cap)   dT_nr =  cool_cap;
@@ -843,15 +914,34 @@ inline float surface_newton(float Q_surf, float T1, float k0, float dz,
 }
 
 #ifdef PTM_COLUMN_MIDPOINT
-// PTM-846 / PTM-855 (midpoint step only). The surface a frame reports: the
-// massless surface solved with flux Q against the interior node T1, with
-// k0 = k(T0) iterated to self-consistency. DEVICE MIRROR of the
-// output_surface_self_consistent_k0 branch of thermal::outputSurfaceTempBatch:
-// on the midpoint step the stored layer 0 (T0_stored, the k0 seed) is the
-// step's MIDPOINT surface, half a substep stale, so k0 taken from it is an
-// O(dt) error in an otherwise second-order step. The CPU stops at
-// |dT| < 1e-9 K in double; float32 stops at 2 ulp (or the CPU's 8 passes).
-// Every solve feeds the surface-BC certificate, as the legacy frame solve does.
+/**
+ * @brief Reported surface temperature on the midpoint step.
+ *
+ * The massless surface is solved with flux Q against node 1, and k0 = k(T0)
+ * is iterated to self-consistency. Under the midpoint step the stored layer 0 is
+ * the midpoint surface, half a substep away from the reported instant, so k0
+ * taken from it would add a first-order error to a second-order step. The
+ * iteration stops when T changes by at most 2 FLT_EPSILON T, or after 8 passes.
+ * Every solve updates the surface-balance diagnostics of the face.
+ *
+ * @param Q             Absorbed flux at the reported instant [W m^-2]
+ * @param T0_stored     Stored layer 0 [K], the seed for k0
+ * @param T1            Node 1 [K]
+ * @param kc0           Contact conductivity of the surface node [W m^-1 K^-1]
+ * @param rho0          Density of the surface node [kg m^-3]
+ * @param R350          chi / 350^3 [K^-3]
+ * @param cond_model    0 = Hayne et al. (2017), 1 = Martinez and Siegler (2021)
+ * @param dz0           Spacing between the surface and node 1 [m]
+ * @param eps           Infrared emissivity
+ * @param sigma         Stefan-Boltzmann constant [W m^-2 K^-4]
+ * @param surf_resid_K  Per-face maximum residual [K], updated
+ * @param surf_iters    Per-face maximum Newton steps, updated
+ * @param face          Index of this face
+ * @return Surface temperature [K], before the T_geo floor.
+ * @note The CPU twin is the output_surface_self_consistent_k0 branch of
+ *       thermal::outputSurfaceTempBatch, which stops at |dT| < 1e-9 K in
+ *       float64 or after 8 passes. Change both together.
+ */
 inline float midpoint_frame_surface(float Q, float T0_stored, float T1,
                                     float kc0, float rho0, float R350, int cond_model,
                                     float dz0, float eps, float sigma,
@@ -879,27 +969,31 @@ inline float midpoint_frame_surface(float Q, float T0_stored, float T1,
 #endif
 
 #ifdef PTM_COLUMN_COMPENSATED
-// --------------------------------------------------------------------------
-// PTM-1058 (thermal.gpu_column_precision: compensated). FLOAT32 STAGNATION.
-// The column state is float32 and every substep adds an increment to it. Deep
-// in the column that increment is a few 1e-6 K, below half the float32 spacing
-// of a 100-250 K temperature (ulp/2 = 3.8e-6 K at 64-128 K, 7.6e-6 K at
-// 128-256 K), so the add rounds it away: the node freezes, or (increments of
-// about one ulp) keeps a biased fraction of the change. The compensated program
-// holds each interior node as T_local + T_lo (two float32, the pair carrying
-// about 48 bits), forms the Crank-Nicolson right-hand side from neighbor
-// DIFFERENCES of both parts, solves for the INCREMENT and adds it with
-// comp_add. The scheme is the legacy (or midpoint) scheme exactly; only the
-// rounding of the state changes. The surface node is re-solved every substep
-// and carries no compensation.
-//
-// comp_add: (*hi, *lo) <- (*hi, *lo) + inc, Fast2Sum (Dekker 1971): exact when
-// |*hi| >= |inc + *lo|, which holds for a temperature (> T_geo, ~24 K) and its
-// per-substep change. The program is built with -cl-fast-relaxed-math, which
-// PERMITS reassociation; a compiler that folded y - (t - hi) to 0 would turn
-// this back into a plain float32 sum without a sound. compensationProbeKernel
-// below runs the SAME function at program build, and the host refuses to run
-// if the compensation did not survive (thermal_opencl.cpp, buildKernels).
+// Compensated column state (thermal.gpu_column_precision: compensated). Deep in
+// the column a substep changes T by a few 1e-6 K, below half the float32 spacing
+// of a 100-250 K temperature (3.8e-6 K at 64-128 K, 7.6e-6 K at 128-256 K), so a
+// plain float32 add loses all or part of the change. This program holds each
+// interior and bottom node as T_local + T_lo, a pair of float32 values, forms the
+// Crank-Nicolson right-hand side from neighbor differences of both parts, solves
+// for the increment and adds it with comp_add. The scheme is unchanged, only the
+// rounding of the state. The surface node is solved every substep and carries
+// no low part.
+
+/**
+ * @brief (*hi, *lo) <- (*hi, *lo) + inc by Fast2Sum (Dekker, 1971).
+ *
+ * The sum y = inc + *lo is rounded, with an error of at most half an ulp of y.
+ * The step from (*hi, y) to the new pair is then exact when |*hi| >= |y|, which
+ * holds for a temperature and its per-substep change. The program is built with
+ * -cl-fast-relaxed-math, which permits reassociation, and a compiler that folded
+ * y - (t - hi) to 0 would reduce this to a plain float32 sum.
+ * compensationProbeKernel runs this function when the program is built, and the
+ * host stops if the compensation is lost.
+ *
+ * @param hi   High part [K], updated
+ * @param lo   Low part [K], updated
+ * @param inc  Increment [K]
+ */
 inline void comp_add(float* hi, float* lo, float inc) {
     const float y = inc + *lo;
     const float t = *hi + y;
@@ -907,9 +1001,16 @@ inline void comp_add(float* hi, float* lo, float inc) {
     *hi = t;
 }
 
-// Build-time self-test of comp_add on this device, with this program's
-// options. out[0..1] = (hi, lo) after n adds of inc to 150 K; out[2] = the
-// plain float32 sum. The host checks hi + lo against the exact sum.
+/**
+ * @brief Self-test of comp_add on this device with this program's build options.
+ *
+ * Adds inc to 150 K n times, compensated and plain. One work item. The host
+ * compares out[0] + out[1] with the exact sum.
+ *
+ * @param out  Output, 3 floats: hi, lo, and the plain float32 sum [K]
+ * @param n    Number of additions
+ * @param inc  Increment [K]
+ */
 __kernel void compensationProbeKernel(__global float* out, int n, float inc) {
     if (get_global_id(0) != 0) return;
     float hi = 150.0f, lo = 0.0f, plain = 150.0f;
@@ -923,6 +1024,98 @@ __kernel void compensationProbeKernel(__global float* out, int n, float inc) {
 }
 #endif
 
+/**
+ * @brief Integrate every facet column over n_timesteps output steps in one launch.
+ *
+ * Each output step of dt_output is split into n_substeps equal substeps. A
+ * substep solves the massless surface node by Newton iteration (Hayne et al.,
+ * 2017, Eq. A7), sets the bottom node from the interior heat flow,
+ * dT/dz = Qb/k (Eq. A12), and advances nodes 1..N-2 by Crank-Nicolson, the
+ * implicit form of Eq. A17. Where Qb > 0, every node is then held at or above
+ * T_geo = (Qb/(eps sigma))^(1/4). Frame tg of output_temps is the surface at
+ * times[tg], the epoch of frame tg, held by the host. The program is built in
+ * three forms: legacy (default), -DPTM_COLUMN_MIDPOINT (implicit-midpoint column
+ * step) and -DPTM_COLUMN_COMPENSATED (state held as a float32 pair, with either
+ * step).
+ *
+ * The host may split a session of output steps into several launches. Each
+ * launch continues the column in T_global and indexes flux and frames from
+ * t_offset, and the substep count is fixed at t_offset = 0, so a split session
+ * gives the same result as one launch.
+ *
+ * Per-face arrays have n_faces entries. Column arrays are n_layers x n_faces,
+ * layer-major (index layer * n_faces + face). Frame arrays are n_session x
+ * n_faces, frame-major (index tg * n_faces + face).
+ *
+ * @param T_global           Column temperature [K], read at entry, written at exit
+ * @param k_global           Output conductivity of the last substep [W m^-1 K^-1]
+ * @param cp_global          Output heat capacity of the last substep [J kg^-1 K^-1]
+ * @param kappa_global       Output diffusivity of the last substep [m^2 s^-1]
+ * @param rho                Bulk density [kg m^-3], column array
+ * @param kc                 Contact conductivity [W m^-1 K^-1], column array
+ * @param flux_all           Absorbed surface flux at times[tg] [W m^-2], frame array
+ * @param output_temps       Output surface temperature at times[tg] [K], frame array
+ * @param emissivity         Infrared emissivity, per face
+ * @param z                  Node depths [m], n_layers, shared by every column
+ * @param T_deep             Not read by this kernel
+ * @param Qb                 Interior heat flow [W m^-2], per face
+ * @param R350               chi / 350^3 [K^-3]
+ * @param cp_coeffs          Heat-capacity polynomial coefficients (compute_cp)
+ * @param n_cp_coeffs        Number of cp_coeffs
+ * @param cp0                Constant term of cp [J kg^-1 K^-1]
+ * @param sigma              Stefan-Boltzmann constant [W m^-2 K^-4]
+ * @param dt_output          Output step [s]
+ * @param n_faces            Facet columns, the stride of every array
+ * @param n_layers           Nodes per column, <= MAX_LAYERS
+ * @param n_timesteps        Output steps integrated by this launch
+ * @param avg_E_accum        Sum over output steps of the sublimation rate E per
+ *                           node [molecules m^-2 s^-1] for the ice-stability
+ *                           depth (Schorghofer and Taylor, 2007), column array
+ * @param do_accumulate      Nonzero to add to avg_E_accum
+ * @param accum_start        First global output step added to avg_E_accum
+ * @param accum_end          One past the last
+ * @param t_offset           Global index of this launch's first output step
+ * @param n_substeps_frozen  Substep count per face, written at t_offset = 0 and
+ *                           read by the later launches of the session
+ * @param cond_model         0 = Hayne et al. (2017), 1 = Martinez and Siegler (2021)
+ * @param surf_resid_K       Per-face maximum surface-balance residual
+ *                           |f| / (4 eps sigma T^3) [K], updated
+ * @param surf_iters         Per-face maximum Newton steps, updated
+ * @param depth_sum          Sum of T at each map depth [K], n_depths x n_faces,
+ *                           depth-major, added to
+ * @param depth_max          Maximum of T at each map depth [K], same layout
+ * @param depth_min          Minimum of T at each map depth [K], same layout
+ * @param depth_j            Shallower bracketing node of each map depth, n_depths
+ * @param depth_w            Weight on node depth_j + 1, n_depths, in [0, 1]
+ * @param n_depths           Number of map depths
+ * @param do_depth_accum     Nonzero to add frames to the depth maps
+ * @param depth_accum_start  First global output step added to the depth maps
+ * @param depth_accum_end    One past the last
+ * @param n_session          Frames in flux_all
+ * @param flux_next          Flux one output step after the last frame [W m^-2],
+ *                           per face, read in flux_mode 1
+ * @param flux_mode          0 holds flux_all[tg] over step tg
+ *                           (thermal.gpu_flux_forcing: hold, which the CPU
+ *                           solvers do not use), placing the forcing half a step
+ *                           early relative to them. 1 and 2 interpolate linearly
+ *                           toward the next frame (the default). After the last
+ *                           frame, mode 1 interpolates toward flux_next and mode
+ *                           2 holds.
+ * @param substep_cap_hit    Per face, set to 1 when the floor on the legacy
+ *                           substep lengthened it beyond the Fo limit. Output only
+ * @param midpoint_passes    Midpoint re-linearizations per substep (2 = the
+ *                           scheme). Read only by the midpoint program
+ * @param midpoint_n_sub     Substeps per output step on the midpoint program,
+ *                           min(max(8, ceil(dt_output / (P/1024))), 200) for a
+ *                           solar day P, from the host
+ * @param T_lo_global        Low part of the column state [K], column array, read
+ *                           at entry and written at exit. Compensated program only
+ * @note The host sets arguments by hard-coded index (the kArg* constants in
+ *       thermal_opencl.cpp), so new arguments go at the end of the list.
+ * @note The depth-map sampling is the same as
+ *       thermal::depthmap::Accumulator::addColumn (thermal/depth_map_plan.h).
+ *       Change both together.
+ */
 __kernel void persistentThermalKernel(
     __global float* T_global,
     __global float* k_global,
@@ -941,101 +1134,35 @@ __kernel void persistentThermalKernel(
     int n_cp_coeffs,
     float cp0,
     float sigma,
-    float dt_output,  // OUTPUT timestep (may be large, e.g., hours)
+    float dt_output,  // output step [s]
     int n_faces,
     int n_layers,
     int n_timesteps,
-    // Schorghofer & Taylor (2007) ice-stability accumulator (optional).
-    // When do_accumulate != 0, ⟨E(T(z,t))⟩ is summed per face × layer
-    // for every output timestep in [accum_start, accum_end).
     __global float* avg_E_accum,
     int do_accumulate,
-    int accum_start,   // first GLOBAL output timestep at which to accumulate
-    int accum_end,     // one past last GLOBAL output timestep to accumulate
-    // Phase R (R2): global timestep offset for in-solver dispatch
-    // self-chunking. A logical session of N output timesteps may be split by
-    // the host into sub-dispatches [0,s),[s,2s),... with a clFinish between
-    // them to keep each command buffer under the machine watchdog ceiling.
-    // Each sub-dispatch runs a LOCAL loop t in [0,n_timesteps) but reads flux
-    // from / writes output to the GLOBAL slot (t_offset + t), continuing the
-    // T(z) profile it inherits in T_global. t_offset == 0 (the un-chunked
-    // case) makes every indexed expression textually identical to pre-R2.
+    int accum_start,   // first global output step added
+    int accum_end,     // one past the last
     int t_offset,
-    // Phase R (R2 fix, PORT-R2-01): per-face frozen von-Neumann substep count.
-    // Written on the first sub-dispatch of a session (t_offset==0), read on the
-    // rest, so a self-chunked session integrates with the SAME substep count as
-    // the un-chunked dispatch would. Re-derived at each cycle entry.
     __global int* n_substeps_frozen,
-    // Regolith conductivity law: 0 = Hayne 2017 (default), 1 = Martinez &
-    // Siegler 2021. Appended LAST on purpose so the hard-coded arg indices
-    // kArgNTimesteps(20) / kArgTOffset(25) above stay valid.
     int cond_model,
-    // Per-face surface-BC certificate: max over this session's substeps of the
-    // achieved |f| / (4 eps sigma T^3) [K] from the surface Newton. Appended
-    // after cond_model for the same reason cond_model was appended last.
     __global float* surf_resid_K,
-    // Companion: max Newton steps this face took in any substep. Without it the
-    // round-off floor's COST is invisible from outside the kernel -- the
-    // residual alone cannot distinguish "exited in 2 steps at the precision
-    // limit" from "spun to the 10-step cap and ended at the same place".
     __global int* surf_iters,
-    // Subsurface temperature-map accumulator (optional). DEVICE MIRROR of
-    // thermal::depthmap::Accumulator::addColumn (src/cpp/thermal/
-    // depth_map_plan.h) -- keep the two in step; the CPU-vs-GPU agreement gate
-    // is what holds them together, not inspection.
-    //
-    // Each buffer is n_depths x n_faces, depth-major, and every work item owns
-    // its own face column, so no atomics are required -- the same property the
-    // Schorghofer accumulator above relies on.
-    //
-    // The sample is taken at exactly the instant output_temps[tg] is stored,
-    // with node 0 replaced by the value stored there. Nothing else reproduces
-    // statistics/temperature_*.bin at z = 0: T_local[0] at any other point in
-    // the interval carries a different epoch's flux, and the T_geo floor is
-    // applied to the frame but not to the raw iterate.
-    __global float* depth_sum,        // running sum of T(z_d) over the window
+    __global float* depth_sum,        // sum of T at each map depth over the window
     __global float* depth_max,
     __global float* depth_min,
-    __global const int*   depth_j,    // lower bracketing node, per depth
+    __global const int*   depth_j,    // shallower bracketing node, per depth
     __global const float* depth_w,    // weight on node j+1, per depth
     int n_depths,
     int do_depth_accum,
-    int depth_accum_start,            // first GLOBAL output step to fold in
+    int depth_accum_start,            // first global output step added
     int depth_accum_end,              // one past the last
-    // PTM-808: surface forcing WITHIN an output interval. The CPU solvers
-    // interpolate the flux linearly across [times[tg], times[tg+1]] at each
-    // substep midpoint, alpha = (s + 0.5)/n_sub; this kernel held flux[tg]
-    // over the whole interval, which puts the forcing half an interval early
-    // on average and is what moved GPU T_max off the CPU's (MEASURED: up to
-    // 21.9 K on a 4990-face crater at 6 h cadence, 2026-11-03). Appended LAST so every
-    // hard-coded arg index above stays valid.
-    //   flux_mode 0: hold flux[tg] (pre-PTM-808, kept for reproduction only)
-    //   flux_mode 1: interpolate; the interval after the session's last frame
-    //                uses flux_next (the host supplies the next epoch's flux)
-    //   flux_mode 2: interpolate; no next frame exists, so the session's last
-    //                interval holds (the host says so once per run)
-    // Frame tg itself is unchanged in meaning: the surface re-solved with
-    // flux[tg] against the interior at times[tg], read-only.
     int n_session,                    // frames in flux_all (the session length)
     __global const float* flux_next,  // n_faces: flux one interval past the last frame
     int flux_mode,
-    // GPU watchdog substep cap (N_SUBSTEPS_MAX below): set to 1 for every face
-    // whose Fo-limited substep count the cap shortened, so the host can report
-    // it instead of the cap binding silently. Output only; no computed value
-    // reads it. Appended LAST, like every arg above.
     __global int* substep_cap_hit,
-    // PTM-846 (OPT-IN, thermal.column_step: midpoint). Read only when the
-    // program is built with -DPTM_COLUMN_MIDPOINT (the legacy program ignores
-    // both): the number of midpoint passes (2 = the scheme) and the host's
-    // substep count per output interval, n_sub = max(8, ceil(dt_out/(P/1024))),
-    // the CPU's rule, computed once on the host in double.
     int midpoint_passes,
     int midpoint_n_sub
 #ifdef PTM_COLUMN_COMPENSATED
-    // PTM-1058 (compensated program only; arg 45): the low float32 part of the
-    // column state, same layout as T_global. Read at entry, written at exit, so
-    // it persists across sub-dispatches, cycles and calls exactly as T_global
-    // does. A zero T_lo is an exactly representable state (no compensation).
     , __global float* T_lo_global
 #endif
     )
@@ -1055,14 +1182,13 @@ __kernel void persistentThermalKernel(
     float kc_local[MAX_LAYERS];
     float rho_local[MAX_LAYERS];
 #ifdef PTM_COLUMN_MIDPOINT
-    float Tn[MAX_LAYERS];   // PTM-846: start-of-step column (private, +MAX_LAYERS floats)
+    float Tn[MAX_LAYERS];   // start-of-step column T^n
 #endif
 #ifdef PTM_COLUMN_COMPENSATED
-    float T_lo[MAX_LAYERS];  // PTM-1058: low part of the state (T = T_local + T_lo)
-    float dT[MAX_LAYERS];    // PTM-1058: the solved per-substep increment
+    float T_lo[MAX_LAYERS];  // low part of the state, T = T_local + T_lo
+    float dT[MAX_LAYERS];    // solved increment of the substep
 #endif
 
-    // Load initial state
     for (int i = 0; i < n_layers; ++i) {
         int idx = i * n_faces + face;
         T_local[i] = T_global[idx];
@@ -1074,41 +1200,33 @@ __kernel void persistentThermalKernel(
     }
 
     float eps = emissivity[face];
-    float Q_bottom = Qb[face];  // Interior heat flux (W/m²)
+    float Q_bottom = Qb[face];  // interior heat flow [W m^-2]
 
-    // Geothermal-equilibrium temperature: the coldest a surface radiating
-    // against the interior heat flux Qb can sustain in steady darkness,
-    // T_geo = (Qb/(eps*sigma))^0.25 (all of Qb exits at the surface as
-    // radiation). Used as a physics-based low-side floor at the end of each
-    // substep; 0 (disabled) when Qb <= 0.
+    // Geothermal floor T_geo = (Qb/(eps sigma))^(1/4), the temperature at which a
+    // surface in steady darkness radiates the interior heat flow. Applied to
+    // every node at the end of each substep. 0 (no floor) when Qb <= 0.
     float T_geo = (Q_bottom > 0.0f)
         ? native_sqrt(native_sqrt(Q_bottom / (eps * sigma))) : 0.0f;
 
-    // Sub-step count per output interval. Phase R (R2 fix, PORT-R2-01): the
-    // von-Neumann count depends on the session-ENTRY T (kappa falls as the
-    // surface warms), so a self-chunked session MUST reuse one count across its
-    // sub-dispatches or the integration drifts (~0.02 K, ceiling-dependent =>
-    // fails bit-identity). Derive-and-FREEZE on the first sub-dispatch
-    // (t_offset==0), reuse on the rest. Because t_offset resets to 0 at each
-    // cycle's entry, each cycle re-derives from ITS entry T — identical to the
-    // pre-R2 single-dispatch-per-cycle behavior (this is what keeps multi-cycle
-    // unsplit==pre-R2). The frozen value is the INT; dt is recomputed from the
-    // SAME int below (bit-exact), never cached as a float.
+    // Substeps per output step. The count is set at the start of a session
+    // (t_offset = 0) and reused by its later launches, so a split session
+    // integrates as one launch would. The stored value is the integer, and dt
+    // is recomputed from it.
     int n_substeps;
 #ifdef PTM_COLUMN_MIDPOINT
-    // PTM-846: the midpoint step's substep count is the CPU rule, a pure
-    // function of dt_out and the body's day, so it is the same for every face
-    // and every cycle; the host computed it (and checked it against the
-    // watchdog cap and the P/384 accuracy guard) before the launch. The Fo
-    // count below does not apply: the scheme is unconditionally stable and its
-    // accuracy is set by dt/P, not by the top cell's Fourier number.
+    // Midpoint step: the host's count, a function of dt_output and the solar
+    // day only, the same for every face. The host stops with an error before a
+    // launch whose capped substep is longer than P/768. The Fo limit below does
+    // not apply, because the accuracy of this step is set by dt/P.
     n_substeps = midpoint_n_sub;
     if (t_offset == 0) n_substeps_frozen[face] = n_substeps;
 #else
     if (t_offset == 0) {
-        // Compute stable timestep based on von Neumann criterion (Fo < 0.5)
-        // Need to compute kappa first to get stable dt
-        // Use initial temperature to estimate kappa
+        // Legacy step: Fo = kappa dt / dz^2 <= 0.49, with the largest kappa and
+        // the smallest spacing of the column at the start of the session. The
+        // interior Crank-Nicolson rows are stable at any Fo. The limit sets the
+        // accuracy of the step, including the explicit coupling of the surface
+        // to node 1.
         float max_kappa = 0.0f;
         float min_dz2 = 1e10f;
         for (int i = 0; i < n_layers; ++i) {
@@ -1125,55 +1243,39 @@ __kernel void persistentThermalKernel(
             }
         }
 
-        // Stable dt: Fo = kappa * dt / dz^2 < 0.49
         float dt_stable = 0.49f * min_dz2 / max_kappa;
 
-        // Clamp dt_stable to reasonable range. The lower bound is the
-        // larger of:
-        //   - 1 second (legacy floor for fine-event resolution), and
-        //   - dt_output / N_SUBSTEPS_MAX, which caps per-output-step
-        //     substeps to a value that keeps the persistent kernel below
-        //     the macOS GPU-watchdog timeout (~5–10 s default).
-        // Without this second floor, very cold checkpoint states (24 K
-        // PSR floors) yield tiny cp(T), large kappa = k/(rho·cp), tiny
-        // dt_stable per the CFL criterion, and worst-case work-items
-        // accumulate enough substeps that the kernel never finishes
-        // within the watchdog window — causing the AMD driver to abort
-        // with gpusKillClientExt.
+        // The substep is at least max(1 s, dt_output / N_SUBSTEPS_MAX) and at
+        // most dt_output. The second floor bounds the work of one launch, which
+        // the macOS GPU watchdog terminates if it runs too long. A cold column
+        // has a small cp(T), hence a large kappa and a short Fo-limited substep.
         const int N_SUBSTEPS_MAX = 200;  // 432 s / step at dt_output = 86400 s
         float min_dt_stable = dt_output / (float)N_SUBSTEPS_MAX;
         if (min_dt_stable < 1.0f) min_dt_stable = 1.0f;
-        // Report, never bind silently: the floor (the watchdog cap, or the 1 s
-        // floor) lengthened this face's substep beyond what Fo < 0.49 asked.
-        // A comparison only; dt_stable is unchanged by it.
+        // Flag the face when either floor lengthened its substep beyond the Fo
+        // limit. The host reports the count.
         if (dt_stable < min_dt_stable) substep_cap_hit[face] = 1;
         dt_stable = fmax(min_dt_stable, fmin(dt_stable, dt_output));
 
-        // Number of sub-steps per output interval (capped above by the
-        // dt_stable floor)
+        // Nominally at most N_SUBSTEPS_MAX. Rounding of the float32 quotient
+        // can raise the ceiling by one.
         n_substeps = (int)ceil(dt_output / dt_stable);
-        n_substeps_frozen[face] = n_substeps;   // FREEZE for later sub-dispatches
+        n_substeps_frozen[face] = n_substeps;   // reused by the later launches
     } else {
-        n_substeps = n_substeps_frozen[face];    // reuse this session's frozen count
+        n_substeps = n_substeps_frozen[face];    // count set at t_offset = 0
     }
 #endif
-    float dt = dt_output / (float)n_substeps;  // Actual sub-step size (bit-exact)
+    float dt = dt_output / (float)n_substeps;  // substep [s]
 
-    // ROW 0 IS THE ONE FRAME STORED BEFORE ANY SOLVE: it is the initial
-    // condition, verbatim, surface node included. Every other frame reports
-    // the surface re-solved at its own epoch (see the note in the substep loop
-    // below), but two shipped gates assert this convention at index 0 --
-    // check_output_time_alignment.py's checkpoint and seed anchors, and the
-    // warm-start G1 gate -- and it is a convention question rather than a
-    // measurement one. Row 0 is only EXPORTED as output index 0 when there is
-    // no equilibration prefix; with a prefix it is an equilibration step
-    // nobody sees. Hoisted out of the loop so the loop carries no per-step
-    // branch for a case that fires once.
+    // Frame 0 is the initial condition, surface node included, stored before
+    // any solve and not re-solved at times[0]. Output-alignment tests assert
+    // this. On a warm start the CPU solvers re-solve it, so a chunked GPU series
+    // differs from the unchunked run at each seam frame (the host prints a
+    // warning). Under the midpoint step the stored node is the midpoint surface.
+    // Later frames are stored in substep 0 of their step (below).
     if (t_offset == 0 && n_timesteps > 0) {
         output_temps[face] = T_local[0];
-        // The depth product folds in the SAME frame, from the same column, at
-        // the same index. Row 0 is the only frame whose surface node is the
-        // stored one verbatim, so there is no override to apply here.
+        // Depth maps sample the same column, with the stored surface node
         if (do_depth_accum != 0 && 0 >= depth_accum_start && 0 < depth_accum_end) {
             for (int d = 0; d < n_depths; ++d) {
                 int   jd = depth_j[d];
@@ -1190,49 +1292,19 @@ __kernel void persistentThermalKernel(
         }
     }
 
-    // Process ALL output timesteps
     for (int t = 0; t < n_timesteps; ++t) {
-        int tg = t_offset + t;   // GLOBAL timestep (== t when un-chunked)
+        int tg = t_offset + t;   // global output step
 
-        // OUTPUT TIME ALIGNMENT. output_temps[tg] is the surface state AT
-        // times[tg] -- the same convention as the CPU paths
-        // (thermal_model.cpp Model::run, and the SIMD batch driver in
-        // ptm_thermal_sim.cpp), and the same convention the illumination
-        // frames written alongside it already use: direct_solar[f,tg] is the
-        // instantaneous flux at times[tg].
+        // Frame tg is the surface at times[tg], the convention of the CPU
+        // solvers and of the illumination frames. The interior T_local[1..] is
+        // the state at times[tg] until the interior solve of substep 0, so the
+        // frame is the surface balance with flux_all[tg] against it, stored in
+        // substep 0. The column after the last step of a launch is the end
+        // state written to T_global, not a frame. A chunked run therefore covers
+        // each epoch once.
         //
-        // So the state is stored BEFORE the interval is integrated, not after.
-        // Storing it after (which this kernel did until fix/output-time-
-        // alignment) put the state at times[tg+1] under index tg: at index 0
-        // the frame showed a column that had already absorbed a full output
-        // interval of flux[0] even though zero time has elapsed at times[0],
-        // and every later frame was one output step early with respect to its
-        // own epoch and its own illumination frame.
-        //
-        // The integration is UNCHANGED: this loop still advances n_timesteps
-        // intervals, so buf_T_ still ends on the state at times[t_offset +
-        // n_timesteps] and downloadAllTemps() still hands the chunk runner the
-        // same checkpoint it always did. Only the index the frame is filed
-        // under moves. The last interval's result is therefore no longer
-        // exported as a frame -- it is the checkpoint the NEXT chunk writes at
-        // its own index 0 -- so a chunked run still tiles the epochs exactly
-        // once, with no gap and no duplicate.
-        //
-        // FORCING EPOCH (fix/frame-forcing-epoch). The frame is NOT stored
-        // here. T_local[0] at this point is the surface the PREVIOUS interval
-        // solved at its last substep, i.e. it carries that substep's flux,
-        // not flux_all[tg]. The interior T_local[1..] IS the state at
-        // times[tg] and stays so through the surface solve, so the frame is
-        // stored a few lines into substep 0, from a surface energy balance
-        // solved with flux_all[tg] against that interior. In hold mode that
-        // solve is the trajectory's own substep-0 solve; when interpolating
-        // (PTM-808) it is a separate read-only solve, as on the CPU, whose
-        // frame re-evaluates the massless surface with flux[t+1] after the
-        // interval. Either way the frame's epoch convention is unchanged.
-
-        // Forcing at the two ends of this interval (PTM-808). Q_b == Q_a in
-        // hold mode, and on the session's last interval when no next frame
-        // exists.
+        // Q_a and Q_b are the fluxes at the two ends of step tg. They are equal
+        // in flux_mode 0 and on the session's last step in flux_mode 2.
         float Q_a = flux_all[tg * n_faces + face];
         float Q_b = Q_a;
         if (flux_mode != 0) {
@@ -1240,37 +1312,32 @@ __kernel void persistentThermalKernel(
             else if (flux_mode == 1) Q_b = flux_next[face];
         }
 
-        // Sub-stepping loop for numerical stability
         for (int substep = 0; substep < n_substeps; ++substep) {
-            // Substep forcing: the CPU's linear interpolation at the substep
-            // midpoint (ptm_thermal_sim.cpp, the SIMD main loop), in float.
+            // Flux interpolated linearly to the substep midpoint, as in the CPU
+            // SIMD driver (ptm_thermal_sim.cpp)
             float Q_surf = Q_a;
             if (flux_mode != 0) {
                 float alpha = ((float)substep + 0.5f) / (float)n_substeps;
                 Q_surf = (1.0f - alpha) * Q_a + alpha * Q_b;
             }
 #ifdef PTM_COLUMN_MIDPOINT
-            // ---- PTM-846: the implicit-midpoint column step (OPT-IN) ----------
-            // DEVICE MIRROR of ThermalBatchSoA::advanceTimestepMidpoint
-            // (src/cpp/thermal/thermal_model.cpp) -- keep the two in step; the
-            // GPU-vs-CPU gate at a matched substep count is what holds them
-            // together. Differences from the legacy body below, all deliberate:
-            //   * properties, surface and its slope beta are re-linearized at the
-            //     step midpoint (passes 1..midpoint_passes), rows always on T^n;
-            //   * the surface enters BOTH CN halves as T0_eff = T0L + beta
-            //     ((T1^n + T1^{n+1})/2 - T1L), via the row-1 patch;
-            //   * no post-Newton k0/cp0 refresh (the midpoint pass replaces it);
-            //   * the bottom BC is applied AFTER each solve, from the new
-            //     T_{N-2} and the pass's k_{N-2}, as on the CPU (the legacy GPU
-            //     body applies it before the solve, from the old T_{N-2});
-            //   * the frame is always a separate read-only solve with a
-            //     self-consistent k0 (midpoint_frame_surface).
+            // Implicit-midpoint column step (thermal.column_step: midpoint).
+            // Pass 0 linearizes at T^n. Each later pass re-evaluates properties,
+            // the surface and its slope beta = dT0/dT1 at the midpoint of the
+            // previous pass, and the rows are always built on T^n. The surface
+            // enters both Crank-Nicolson halves as
+            // T0_eff = T0L + beta ((T1^n + T1^{n+1})/2 - T1L) through a patch of
+            // row 1. The bottom condition is applied after each solve, from the
+            // new T[N-2]. Unlike the legacy step, k0 and cp0 are not refreshed
+            // after the surface solve, because the passes replace that refresh.
+            // The frame is always a separate solve with a self-consistent k0
+            // (midpoint_frame_surface).
+            // @note Same step as ThermalBatchSoA::advanceTimestepMidpoint
+            //       (thermal/thermal_model.cpp). Change both together.
             {
                 const float dz0 = z[1] - z[0];
 
-                // OUTPUT FRAME for index tg: flux_all[tg] against the interior
-                // AT times[tg] (T_local[1..] has not moved yet). See the legacy
-                // body's note for the epoch convention, which is unchanged.
+                // Frame tg: flux_all[tg] against the interior at times[tg]
                 if (substep == 0 && tg > 0) {
                     float T_fr = midpoint_frame_surface(Q_a, T_local[0], T_local[1],
                                                         kc_local[0], rho_local[0], R350,
@@ -1295,15 +1362,16 @@ __kernel void persistentThermalKernel(
                     }
                 }
 
-                // Private copy of the start-of-step column T^n (the rows are
-                // always built on it; the passes only move the linearization).
+                // Start-of-step column T^n. The rows are always built on it, and
+                // the passes move only the linearization point.
                 for (int i = 0; i < n_layers; ++i) Tn[i] = T_local[i];
 
                 const int nb = n_layers - 1;   // bottom node
                 const float dz_bottom = z[nb] - z[nb - 1];
                 for (int pass = 0; pass <= midpoint_passes; ++pass) {
-                    // Linearization state: T^n on pass 0; on pass p the midpoint
-                    // (T^n + T*)/2 of pass p-1, with layer 0 = that pass's T0_eff.
+                    // Linearization point: T^n on pass 0. On pass p, the midpoint
+                    // (T^n + T*)/2 of the result T* of pass p-1, with layer 0 that
+                    // pass's T0_eff.
                     if (pass > 0) {
                         for (int i = 1; i < n_layers; ++i)
                             T_local[i] = 0.5f * (Tn[i] + T_local[i]);
@@ -1339,14 +1407,14 @@ __kernel void persistentThermalKernel(
                     T_local[0] = T0L;
 
 #ifdef PTM_COLUMN_COMPENSATED
-                    // PTM-1058: the same rows in INCREMENT form. a, b, c are the
-                    // legacy coefficients; d is d - b T^n - a T^n_{i-1} - c T^n_{i+1}
-                    // (an exact rearrangement), built from neighbor differences
-                    // of the compensated T^n (Tn + T_lo), and the solve returns
-                    // the increment dT. Row 1 with the patch:
-                    //   d1 = ir alpha (T0L - T1) + ir beta (T2 - T1) - 2 a0 beta (T1 - T1L).
-                    // The bottom node is held at T^n_{N-1} through the solve
-                    // (zero increment), as the legacy fold holds it.
+                    // The same rows in increment form. a, b, c are unchanged, and
+                    // the right-hand side is d - b T^n_i - a T^n_{i-1} - c T^n_{i+1},
+                    // formed from neighbor differences of the compensated T^n
+                    // (Tn + T_lo). The solve returns the increment dT. Row 1 with
+                    // the patch, ir = dt / (rho cp):
+                    //   d1 = ir alpha (T0L - T1) + ir beta (T2 - T1) - 2 a0 beta (T1 - T1L)
+                    // The bottom node has zero increment through the solve, as in
+                    // the plain rows below.
                     {
                         float dz_minus = z[1] - z[0];
                         float dz_plus = z[2] - z[1];
@@ -1382,7 +1450,7 @@ __kernel void persistentThermalKernel(
                         const float dp = (Tn[i + 1] - Tn[i]) + (T_lo[i + 1] - T_lo[i]);
                         d[i] = inv_rhocp * (alpha * dm + beta * dp);
                     }
-                    c_coef[n_layers - 2] = 0.0f;   // bottom held: nothing to fold
+                    c_coef[n_layers - 2] = 0.0f;   // bottom increment is zero
                     for (int i = 2; i < n_layers - 1; ++i) {
                         float m = a[i] / b[i - 1];
                         b[i] = b[i] - m * c_coef[i - 1];
@@ -1397,8 +1465,8 @@ __kernel void persistentThermalKernel(
                     }
                     const float q_bottom = Q_bottom * dz_bottom / k_local[nb - 1];
                     if (pass == midpoint_passes) {
-                        // The step's result: compensated T^n + dT, and the bottom
-                        // BC from the new T_{N-2} with its rounding kept in T_lo.
+                        // Result of the step: compensated T^n + dT, then the bottom
+                        // condition from the new T[N-2], with its rounding kept in T_lo
                         for (int i = 1; i < n_layers - 1; ++i) {
                             T_local[i] = Tn[i];
                             comp_add(&T_local[i], &T_lo[i], dT[i]);
@@ -1407,15 +1475,15 @@ __kernel void persistentThermalKernel(
                         T_lo[nb] = T_lo[nb - 1];
                         comp_add(&T_local[nb], &T_lo[nb], q_bottom);
                     } else {
-                        // An intermediate pass only sets the next linearization
-                        // point; plain float32 is ample for that.
+                        // An intermediate pass sets only the next linearization
+                        // point, so plain float32 sums suffice
                         for (int i = 1; i < n_layers - 1; ++i) T_local[i] = Tn[i] + dT[i];
                         T_local[nb] = T_local[nb - 1] + q_bottom;
                     }
                     T_local[0] = T0L + beta_s * (0.5f * (Tn[1] + T_local[1]) - T1L);
 #else
-                    // Rows on T^n, surface held at T0L in both halves (the legacy
-                    // row expressions), then the row-1 patch that turns T0L into
+                    // Rows on T^n with the surface held at T0L in both halves, as in
+                    // the legacy step, then the row-1 patch that replaces T0L by
                     // T0_eff: b1 += a0 beta, d1 += -a0 beta (T1^n - 2 T1L).
                     {
                         float dz_minus = z[1] - z[0];
@@ -1453,8 +1521,8 @@ __kernel void persistentThermalKernel(
                             - (alpha + beta) * T_local[i]
                             + beta * T_local[i + 1]);
                     }
-                    // Bottom fold with the start-of-step bottom node (the CPU
-                    // folds T[N-1] as it stands when the rows are built).
+                    // Fold the start-of-step bottom node into the last interior
+                    // row, as the CPU does when it builds the rows
                     {
                         int last_int = n_layers - 2;
                         d[last_int] -= c_coef[last_int] * T_local[nb];
@@ -1472,28 +1540,27 @@ __kernel void persistentThermalKernel(
                             T_local[i] = (d[i] - c_coef[i] * T_local[i + 1]) / b[i];
                         }
                     }
-                    // Bottom BC after the solve (CPU applyBottomBCBatch): the
-                    // bottom link's k, k_{N-2} (PTM-853), at this pass's state.
+                    // Bottom condition after the solve, as in applyBottomBCBatch:
+                    // dT/dz = Qb/k with k of the bottom link, k[N-2], of this pass
                     T_local[nb] = T_local[nb - 1] + Q_bottom * dz_bottom / k_local[nb - 1];
-                    // Stored layer 0: the effective midpoint surface the column
-                    // was coupled to.
+                    // Layer 0 keeps the midpoint surface T0_eff
                     T_local[0] = T0L + beta_s * (0.5f * (Tn[1] + T_local[1]) - T1L);
 #endif  // PTM_COLUMN_COMPENSATED (midpoint rows)
                 }
 
                 for (int i = 0; i < n_layers; ++i) {
                     if (!isfinite(T_local[i])) {
-                        T_local[i] = 200.0f;  // last-resort recovery, should never fire
+                        T_local[i] = 200.0f;  // replaces a non-finite node, without a report
 #ifdef PTM_COLUMN_COMPENSATED
                         T_lo[i] = 0.0f;
 #endif
                     }
                 }
-                // Geothermal-equilibrium floor, as in the legacy body and the CPU.
+                // Geothermal floor, as in the legacy step and the CPU
                 if (T_geo > 0.0f) {
                     for (int i = 0; i < n_layers; ++i) {
 #ifdef PTM_COLUMN_COMPENSATED
-                        // The floor applies to the compensated value hi + lo.
+                        // The floor applies to the compensated value hi + lo
                         if (T_local[i] < T_geo || (T_local[i] == T_geo && T_lo[i] < 0.0f)) {
                             T_local[i] = T_geo;
                             T_lo[i] = 0.0f;
@@ -1504,40 +1571,32 @@ __kernel void persistentThermalKernel(
                     }
                 }
 #ifdef PTM_COLUMN_COMPENSATED
-                T_lo[0] = 0.0f;   // the stored surface is a float32 solve, not a sum
+                T_lo[0] = 0.0f;   // the surface is a float32 solve, not a sum
 #endif
             }
 #else
-            // Material properties (updated each sub-step)
+            // Legacy step. Properties at the start of the substep.
             for (int i = 0; i < n_layers; ++i) {
                 float T_val = T_local[i];
                 k_local[i] = compute_k_model(T_val, kc_local[i], rho_local[i], R350, cond_model);
                 cp_local[i] = compute_cp(T_val, cp0, cp_coeffs, n_cp_coeffs);
-                // Guard against invalid cp values (e.g., negative from polynomial at extreme T)
                 if (cp_local[i] <= 0.0f || !isfinite(cp_local[i])) {
-                    cp_local[i] = 800.0f;  // Fallback to reasonable value
+                    cp_local[i] = 800.0f;  // [J kg^-1 K^-1], without a report
                 }
                 kappa_local[i] = k_local[i] / (rho_local[i] * cp_local[i]);
             }
 
-            // Step 1: the surface energy balance.
-            //
-            // THIS IS THE SAME SPECIFICATION AS THE CPU solveSurfaceBC()
-            // (src/cpp/thermal/thermal_model.h), evaluated in float32. Seed,
-            // relaxation, exit criterion, ulp floor, step limiter and
-            // max_iter are identical; the derivation lives in that header and
-            // is not repeated here. A change to one MUST be made to the other.
-            // Energy balance at surface: Qs + k*(T1-T0)/dz = eps*sigma*T0^4
+            // Step 1: surface energy balance Qs + k0 (T1 - T0)/dz = eps sigma T0^4
+            // (surface_newton, the float32 twin of the CPU solveSurfaceBC)
             {
                 float dz = z[1] - z[0];
                 float k0 = k_local[0];
                 float T1 = T_local[1];
 
-                // The read-only frame solve (PTM-808, interpolating modes only):
-                // flux[tg] against the interior at times[tg], with the same
-                // materials, the same Newton and the same certificate as the
-                // trajectory solve. Hold mode does not need it, because there
-                // the trajectory's own substep-0 solve already uses flux[tg].
+                // Frame solve, flux_mode 1 and 2 only: flux_all[tg] against the
+                // interior at times[tg], with the same properties and Newton as
+                // the substep solve. It does not change the column. In flux_mode 0
+                // the substep-0 solve already uses flux_all[tg].
                 float T_frame = 0.0f;
                 if (flux_mode != 0 && substep == 0 && tg > 0) {
                     float f_fr = 0.0f, h_fr = 0.0f;
@@ -1553,12 +1612,9 @@ __kernel void persistentThermalKernel(
                 int   iter = 0;
                 float T_surf = surface_newton(Q_surf, T1, k0, dz, eps, sigma, &f, &h_rad, &iter);
 
-                // Per-face surface-BC certificate: the worst achieved
-                // |f| / (4 eps sigma T^3) [K] over every substep this face
-                // takes. Each work-item owns its own element, so there is no
-                // race. The host reduces it to a per-run maximum and prints it;
-                // that is what keeps the float32 round-off floor from binding
-                // silently.
+                // Largest residual |f| / (4 eps sigma T^3) [K] and Newton step
+                // count of this face. Each work item writes only its own face.
+                // The host reports the maximum over the run.
                 {
                     float resid = (h_rad > 0.0f) ? fabs(f) / h_rad : fabs(f);
                     if (resid > surf_resid_K[face]) surf_resid_K[face] = resid;
@@ -1570,25 +1626,16 @@ __kernel void persistentThermalKernel(
                 T_lo[0] = 0.0f;   // the surface is a float32 solve, not a sum
 #endif
 
-                // OUTPUT FRAME for index tg (fix/frame-forcing-epoch). Both
-                // epochs are right here and nowhere else in the interval: the
-                // frame value is the surface solved with flux_all[tg], the flux
-                // AT times[tg], against T_local[1] which is still the interior
-                // AT times[tg] (the Crank-Nicolson interior solve is below).
-                // In hold mode that is T_surf itself; when interpolating it is
-                // T_frame, because T_surf now carries the substep-midpoint flux.
-                // The T_geo floor is the one applied to the column at the end
-                // of every substep, so the reported number cannot sit under a
-                // floor the integrator enforces.
+                // Frame tg: the surface with flux_all[tg] against the interior
+                // at times[tg]. That is T_surf in flux_mode 0 and T_frame when
+                // the substep flux is interpolated. The frame is held at or above
+                // T_geo, the floor the column receives at the end of each substep.
                 if (substep == 0 && tg > 0) {
                     float T_fr   = (flux_mode != 0) ? T_frame : T_surf;
                     float T0_out = (T_geo > 0.0f) ? fmax(T_fr, T_geo) : T_fr;
                     output_temps[tg * n_faces + face] = T0_out;
-                    // Depth product, same instant, same column. Node 0 is
-                    // T0_out and not T_local[0]: the two differ by the T_geo
-                    // floor, and a z = 0 map that used the unfloored iterate
-                    // would fail to reproduce temperature_min.bin on exactly
-                    // the cold faces the floor exists for.
+                    // Depth maps at the same instant, with node 0 replaced by the
+                    // reported frame T0_out, so a map at z = 0 equals the frames
                     if (do_depth_accum != 0 && tg >= depth_accum_start &&
                         tg < depth_accum_end) {
                         for (int d = 0; d < n_depths; ++d) {
@@ -1606,10 +1653,10 @@ __kernel void persistentThermalKernel(
                     }
                 }
 
-                // CRITICAL: Recompute surface material properties using NEW surface temperature
-                // This matches CPU order: surfTemp() → material refresh → Thomas solve
-                // Without this, k_local[0] would use OLD T[0] and the coupling between
-                // layers 0 and 1 in the tridiagonal system would be wrong.
+                // Surface properties at the new surface temperature, before the
+                // rows are built. This is the order of the CPU Profile::update_T.
+                // ThermalBatchSoA::advanceTimestep keeps k0 from the start of
+                // the substep.
                 k_local[0] = compute_k_model(T_surf, kc_local[0], rho_local[0], R350, cond_model);
                 cp_local[0] = compute_cp(T_surf, cp0, cp_coeffs, n_cp_coeffs);
                 if (cp_local[0] <= 0.0f || !isfinite(cp_local[0])) {
@@ -1618,18 +1665,19 @@ __kernel void persistentThermalKernel(
                 kappa_local[0] = k_local[0] / (rho_local[0] * cp_local[0]);
             }
 
-            // Step 2: Apply bottom flux boundary condition (matches CPU botTemp)
-            // CPU does: T[n] = T[n-1] + Qb * dz / k_{n-1}
-            // This is applied BEFORE the interior solve, using OLD T[n-1]
-            // PTM-853: k of the bottom LINK, k_local[n-1] (the stencil's conductance for that link),
-            // so the link conducts exactly Qb; k_local[n] admitted Qb k_{n-1}/k_n.
+            // Step 2: bottom condition dT/dz = Qb/k (Hayne et al., 2017, Eq. A12),
+            // T[N-1] = T[N-2] + Qb dz / k[N-2], from T[N-2] before the interior
+            // solve, as in the CPU botTemp() of Profile::update_T. k is that of
+            // the bottom link, k[N-2], the conductance the interior rows give
+            // the link, so the link carries Qb at the start of the substep.
+            // ThermalBatchSoA::advanceTimestep applies the condition after the
+            // solve, from the new T[N-2].
             {
                 int n = n_layers - 1;
                 float dz_bottom = z[n] - z[n - 1];
                 float k_bottom = k_local[n - 1];
-                // Flux BC: ensures heat flux at bottom equals Qb (interior heat flux)
 #ifdef PTM_COLUMN_COMPENSATED
-                // PTM-1058: from the compensated T[n-1], keeping the add's rounding.
+                // From the compensated T[N-2], keeping the rounding of the add
                 T_local[n] = T_local[n - 1];
                 T_lo[n] = T_lo[n - 1];
                 comp_add(&T_local[n], &T_lo[n], Q_bottom * dz_bottom / k_bottom);
@@ -1638,24 +1686,22 @@ __kernel void persistentThermalKernel(
 #endif
             }
 
-            // Step 3: Interior diffusion using Crank-Nicolson (excluding surface and bottom)
-            // Build tridiagonal system for layers 1 to n_layers-2
-
-            // Layer 1 (next to surface) - surface T[0] is known from Newton-Raphson
-            // IMPORTANT: CPU code copies T AFTER surfTemp(), so T_old[0] = T_new[0]
-            // We must use T_local[0] (new surface temp) for BOTH explicit and implicit parts
-            int n_int = n_layers - 2;  // Interior node count (excluding surface and bottom)
+            // Step 3: Crank-Nicolson for the interior nodes 1..N-2 (the implicit
+            // form of Hayne et al., 2017, Eq. A17), with the surface and bottom
+            // nodes as known values.
+            // The new surface temperature enters both halves of row 1, as in the
+            // CPU solvers.
+            int n_int = n_layers - 2;  // interior nodes
 
 #ifdef PTM_COLUMN_COMPENSATED
-            // PTM-1058: the SAME rows in INCREMENT form. a, b, c are the legacy
-            // coefficients; the right-hand side is d - b T - a T_{i-1} - c T_{i+1}
-            // (an exact rearrangement of the legacy row), built from neighbor
-            // differences of the compensated state, so a sub-ulp change is not
-            // lost when it is formed. Row 1 (surface known in both halves):
-            //   d1 = ir alpha (T0 - T1) + ir beta (T2 - T1);
-            // rows i >= 2: d_i = ir (alpha (T_{i-1} - T_i) + beta (T_{i+1} - T_i)).
-            // The bottom node is already at its new BC value and is held through
-            // the solve (zero increment), exactly as the legacy fold holds it.
+            // The same rows in increment form. a, b, c are unchanged, and the
+            // right-hand side is d - b T_i - a T_{i-1} - c T_{i+1}, formed from
+            // neighbor differences of the compensated state so that a change
+            // below one ulp of T is kept. With ir = dt / (rho cp):
+            //   row 1:       d1 = ir alpha (T0 - T1) + ir beta (T2 - T1)
+            //   rows i >= 2: d_i = ir (alpha (T_{i-1} - T_i) + beta (T_{i+1} - T_i))
+            // The bottom node already holds its new value and has zero increment
+            // through the solve, as in the plain rows below.
             if (n_layers > 2) {
                 float dz_minus = z[1] - z[0];
                 float dz_plus = z[2] - z[1];
@@ -1688,7 +1734,7 @@ __kernel void persistentThermalKernel(
                 const float dp = (T_local[i + 1] - T_local[i]) + (T_lo[i + 1] - T_lo[i]);
                 d[i] = inv_rhocp * (alpha * dm + beta * dp);
             }
-            if (n_int > 0) c_coef[n_layers - 2] = 0.0f;   // bottom held: nothing to fold
+            if (n_int > 0) c_coef[n_layers - 2] = 0.0f;   // bottom increment is zero
             for (int i = 2; i < n_layers - 1; ++i) {
                 float m = a[i] / b[i - 1];
                 b[i] = b[i] - m * c_coef[i - 1];
@@ -1717,21 +1763,19 @@ __kernel void persistentThermalKernel(
                 float beta = g2 * k_local[1];
                 float inv_rhocp = dt / (rho_local[1] * cp_local[1]);
 
-                // a[1] couples to T[0] which is now known - move to RHS
+                // T0 is known, so its coupling moves to the right-hand side
                 a[1] = 0.0f;
                 b[1] = 1.0f + 0.5f * inv_rhocp * (alpha + beta);
                 c_coef[1] = -0.5f * inv_rhocp * beta;
 
-                // RHS: Matches CPU exactly - both explicit and implicit use NEW surface temp
-                // CPU does: d[0] = T_old[i] + 0.5*inv_rhocp*(alpha*T_old[i-1] - ...)
-                // then:     d[0] -= a[0] * Tptr[0]  which adds +0.5*inv_rhocp*alpha*Tptr[0]
-                // Since T_old[0] = Tptr[0] = T_new (surfTemp called before copy), total = inv_rhocp*alpha*T0_new
+                // The new T0 appears in both halves, hence inv_rhocp alpha T0
                 d[1] = T_local[1] + inv_rhocp * alpha * T_local[0]
                      - 0.5f * inv_rhocp * (alpha + beta) * T_local[1]
                      + 0.5f * inv_rhocp * beta * T_local[2];
             }
 
-            // Interior layers 2 to n_layers-2 (EXCLUDING bottom layer)
+            // Rows 2..N-2 (Crank-Nicolson form of Hayne et al., 2017, Eqs. A17
+            // and A18)
             for (int i = 2; i < n_layers - 1; ++i) {
                 float dz_minus = z[i] - z[i - 1];
                 float dz_plus = z[i + 1] - z[i];
@@ -1754,27 +1798,20 @@ __kernel void persistentThermalKernel(
                     + beta * T_local[i + 1]);
             }
 
-            // Fold bottom boundary into last interior node's RHS
-            // CPU does: d[n_int-1] -= c[n_int-1] * Tptr[n_tot - 1]
-            // Our last interior node is at layer n_layers-2
-            // T[n_layers-1] was set by flux BC above
+            // Fold the bottom node, already at its new value, into row N-2
             if (n_int > 0) {
-                int last_int = n_layers - 2;  // Last interior layer
+                int last_int = n_layers - 2;  // last interior node
                 d[last_int] -= c_coef[last_int] * T_local[n_layers - 1];
-                c_coef[last_int] = 0.0f;  // No longer couples upward
+                c_coef[last_int] = 0.0f;  // coupling to the bottom node is on the right-hand side
             }
 
-            // Thomas algorithm for interior only (layers 1 to n_layers-2)
-            // Layer 0 is already solved via Newton-Raphson
-            // Layer n_layers-1 is set by flux BC (computed from T[n_layers-2])
+            // Thomas algorithm on rows 1..N-2
             for (int i = 2; i < n_layers - 1; ++i) {
                 float m = a[i] / b[i - 1];
                 b[i] = b[i] - m * c_coef[i - 1];
                 d[i] = d[i] - m * d[i - 1];
             }
 
-            // Back substitution for interior only (layers 1 to n_layers-2)
-            // Start from last interior node, not the bottom boundary
             if (n_int > 0) {
                 int last_int = n_layers - 2;
                 T_local[last_int] = d[last_int] / b[last_int];
@@ -1782,45 +1819,29 @@ __kernel void persistentThermalKernel(
                     T_local[i] = (d[i] - c_coef[i] * T_local[i + 1]) / b[i];
                 }
             }
-
-            // Note: Bottom layer T[n_layers-1] was already set by flux BC before solve
-            // and remains unchanged during interior solve (not part of tridiagonal system)
 #endif  // PTM_COLUMN_COMPENSATED (legacy rows)
 
-            // NaN/Inf guard only (NOT a temperature clamp): the implicit
-            // Crank-Nicolson conduction update is unconditionally stable, so
-            // valid temperatures are left untouched and set by physics. This
-            // recovers solely from a non-finite value (e.g. a degenerate cell),
-            // which correct physics never produces, so the sim isn't corrupted.
+            // A non-finite node is replaced by 200 K. Finite values are not
+            // bounded above.
             for (int i = 0; i < n_layers; ++i) {
                 if (!isfinite(T_local[i])) {
-                    T_local[i] = 200.0f;  // last-resort recovery, should never fire
+                    T_local[i] = 200.0f;  // replaces a non-finite node, without a report
 #ifdef PTM_COLUMN_COMPENSATED
                     T_lo[i] = 0.0f;
 #endif
                 }
             }
 
-            // Geothermal-equilibrium floor (physics-based, NOT an arbitrary
-            // upper clamp; there is none anywhere in the engine as of
-            // 2026-08-26). The substep dt is fixed from the initial
-            // column and capped at N_SUBSTEPS_MAX for the GPU watchdog, so it
-            // under-resolves the ~minute surface skin response. At a sharp
-            // sunlit->shadow flux drop on a low-inertia face the upper column
-            // cools faster than the under-resolved conduction can resupply
-            // heat from below, drifting numerically below the physical night
-            // floor (recorded as spurious ~5-24 K minima on faces that are
-            // otherwise sunlit, Tavg~100 K). The interior heat flux Qb sets a
-            // hard lower bound: in steady darkness the surface radiates Qb, so
-            // no node can sustain a temperature below T_geo = (Qb/(eps*sigma))
-            // ^0.25 (~24 K here). Real PSR floors converge to T_geo from
-            // ABOVE, so this is a no-op for them; only the sub-floor numerical
-            // undershoot is corrected. Per-face and physics-set, so it does
-            // not bound results to a fixed range or perturb the bulk solution.
+            // Geothermal floor T_geo = (Qb/(eps sigma))^(1/4). In steady darkness
+            // the surface radiates the interior heat flow, so a steady column
+            // lies at or above T_geo. The floor removes numerical undershoot
+            // after a sharp sunlit-to-shadow transition, which the substep,
+            // fixed at the start of the session, does not resolve. A dark column
+            // approaches T_geo from above, so there the floor has no effect.
             if (T_geo > 0.0f) {
                 for (int i = 0; i < n_layers; ++i) {
 #ifdef PTM_COLUMN_COMPENSATED
-                    // The floor applies to the compensated value hi + lo.
+                    // The floor applies to the compensated value hi + lo
                     if (T_local[i] < T_geo || (T_local[i] == T_geo && T_lo[i] < 0.0f)) {
                         T_local[i] = T_geo;
                         T_lo[i] = 0.0f;
@@ -1831,34 +1852,24 @@ __kernel void persistentThermalKernel(
                 }
             }
 #endif  // PTM_COLUMN_MIDPOINT
-        }  // End of sub-stepping loop
+        }  // end of substep loop
 
-        // (The surface temperature for index tg was stored at the TOP of this
-        // loop, before the interval was integrated -- see the note there.)
-
-        // Schorghofer & Taylor (2007) sublimation-rate accumulator (optional).
-        // This one is deliberately left sampling the END of interval tg. It is
-        // not a per-step frame with an epoch to be aligned to: it is a
-        // quadrature of <E(z)> over the whole accumulation window, reduced to
-        // the per-face scalar in ice_depth.bin. Interval-end sampling makes it
-        // a right-rectangle rule over [accum_start, accum_end); moving it would
-        // only swap that for a left-rectangle rule and shift ice_depth.bin by
-        // one sample out of n_samples for no gain in correctness.
-        // Constants match src/cpp/ice/ice_table.cpp:
-        //   PT      = 611.657 Pa  (triple-point pressure)
-        //   L_MU/KB = 6139.06 K   (latent heat × molecular mass / Boltzmann)
-        //   1/TT    = 1/273.16 K
-        //   A       = 6.21e23     ((2π·KB·MU)^-0.5 prefactor)
-        // Each face owns its column → no atomics required.
+        // Sublimation-rate sum for the ice-stability depth (Schorghofer and
+        // Taylor, 2007). E = A p_v(T) / sqrt(T) [molecules m^-2 s^-1], with
+        // p_v = PT exp(-(L mu / k_B)(1/T - 1/TT)), PT = 611.657 Pa, TT = 273.16 K,
+        // L mu / k_B = 6139.06 K and A = (2 pi k_B mu)^(-1/2) = 6.21e23 in SI
+        // units. Nodes at or below 30 K are skipped. The column is sampled at
+        // the end of step tg, a right-rectangle rule over
+        // [accum_start, accum_end). Each work item writes only its own face.
+        // @note Same constants and sampling as the CPU iceAccumulateBatchColumn
+        //       (ptm_thermal_sim.cpp), including the flush to zero of a subnormal
+        //       exp() factor of p_v (below about 56 K). Change both together.
         if (do_accumulate != 0 && tg >= accum_start && tg < accum_end) {
 #ifdef PTM_COLUMN_MIDPOINT
-            // PTM-846 (CPU fix (c), iceAccumulateBatchColumn surf0): on the
-            // midpoint step the stored layer 0 is the last substep's MIDPOINT
-            // surface, half a substep before the interval end. Node 0 here is
-            // the surface AT the interval end instead: Q_b against the final
-            // interior, self-consistent k0, T_geo floor -- the value the next
-            // frame reports. (On the session's last interval in mode 2, Q_b is
-            // the held Q_a, the same hold the trajectory used.)
+            // Under the midpoint step the stored layer 0 is the midpoint surface
+            // of the last substep. Node 0 here is the surface at the end of the
+            // step instead, Q_b against the final interior with a self-consistent
+            // k0 and the T_geo floor, as the CPU passes through surf0.
             float ice_T0 = midpoint_frame_surface(Q_b, T_local[0], T_local[1],
                                                   kc_local[0], rho_local[0], R350,
                                                   cond_model, z[1] - z[0], eps, sigma,
@@ -1878,9 +1889,9 @@ __kernel void persistentThermalKernel(
                 }
             }
         }
-    }  // End of output timestep loop
+    }  // end of output step loop
 
-    // Write final state back
+    // End state of the launch, read by the next launch or the checkpoint
     for (int i = 0; i < n_layers; ++i) {
         int idx = i * n_faces + face;
         T_global[idx] = T_local[i];
