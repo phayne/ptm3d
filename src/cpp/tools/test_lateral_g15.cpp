@@ -1,18 +1,18 @@
 /**
  * @file test_lateral_g15.cpp
- * @brief Decay of a checkerboard temperature contrast on a lattice of lunar columns, a transient
- *        stress test of the coupling between vertical and lateral conduction.
+ * @brief Decay of a checkerboard contrast on a lattice of lunar columns.
  *
- * The time stepping is the engine's balanced split by default (Network::explicitIncrement as a
- * source to ThermalBatchSoA::advanceTimestepWithSource, then the backward-Euler correction
+ * This is a transient stress test of the coupling between vertical and lateral conduction. The time
+ * stepping is the engine's balanced split by default (Network::explicitIncrement as a source to
+ * ThermalBatchSoA::advanceTimestepWithSource, then the backward-Euler correction
  * Network::implicitBE), or with G15_SCHEME=monolithic the coupled solve Network::implicitCoupled,
  * which is the engine default. The lattice has 12 x 12 cells, 288 triangles. Every column starts at
  * T0 with Qb = 0 under the constant flux F = eps sigma T0^4, a steady state, and every capacitive
  * node then gets +dT/2 or -dT/2 by triangle orientation. The lattice is bipartite, so this is the
  * alternating mode, the stiffest lateral mode it has. The facet edge is a = 2.48 mm / sqrt(m), so
  * the lateral Fourier number tau kappa / a^2 scales with the multiplier m. The output step is
- * dt = P/360 = 7087 s with n_sub = ceil(dt/(day/768)) substeps, and the run lasts one lunation
- * (360 steps). The reference is the same scheme with substeps 64 times shorter.
+ * dt = P/360 = 7087 s with n_sub = ceil(dt/(day/768)) substeps, and the run lasts one lunation (360
+ * steps). The reference is the same scheme with substeps 64 times shorter.
  *
  * Cases: T0 = 40, 60 and 110 K, dT = 10, 30 and 100 K with T0 - dT/2 > 10 K, and m = 1, 3 and 10.
  * A case passes if all of these hold. After every substep no capacitive node lies more than 0.1 K
@@ -262,8 +262,8 @@ static void init(Sim& S, int nr, int nc, double a, double T0, double dT) {
     S.net.init(&S.L.adj, nullptr, S.hl, 1);
 }
 
-/// cp(T) [J kg^-1 K^-1] at each temperature in Tin, from the batch's own material law. The state
-/// of batch 0 is restored afterward.
+/// cp(T) [J kg^-1 K^-1] at each temperature in Tin, from the batch's own material law. T, k
+/// and cp of batch 0 are restored afterward. Its kappa keeps the last evaluated value.
 static void cpOf(Sim& S, const std::vector<double>& Tin, std::vector<double>& cp) {
     thermal::ThermalBatchSoA& b = S.batches[0];
     std::vector<double> saveT(b.T, b.T + S.nl * BS), saveK(b.k, b.k + S.nl * BS), saveC(b.cp, b.cp + S.nl * BS);

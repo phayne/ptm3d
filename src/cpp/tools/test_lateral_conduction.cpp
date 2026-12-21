@@ -43,6 +43,13 @@ struct Mesh { std::vector<double> v; std::vector<int64_t> f; };
  * right ones zig-zag. With jitter > 0 the interior points move by up to jitter a in x and
  * jitter a sqrt(3)/2 in y (x only on the top and bottom rows). The first and last columns do
  * not move, so makePeriodicX() can link them.
+ *
+ * @param nrows   Number of rows
+ * @param ncols   Cells per row (ncols + 1 points)
+ * @param a       Edge length [m]
+ * @param jitter  Largest point displacement as a fraction of a
+ * @param seed    Seed of the displacement generator
+ * @return The mesh.
  */
 static Mesh lattice(int nrows, int ncols, double a, double jitter = 0.0, unsigned seed = 1) {
     Mesh m;
@@ -80,6 +87,10 @@ static Mesh lattice(int nrows, int ncols, double a, double jitter = 0.0, unsigne
  * only the straight top and bottom boundaries stay adiabatic. d_half keeps each face's own
  * centroid-to-midpoint distance, which is the right value on both sides of the seam. An
  * unmatched row counts as a failure.
+ *
+ * @param m             Lattice from lattice()
+ * @param nrows, ncols  Its size
+ * @param A             Adjacency of m, linked in place
  */
 static void makePeriodicX(const Mesh& m, int nrows, int ncols, Adjacency& A) {
     auto rc = [&](int64_t v, int& r, int& c) { r = static_cast<int>(v / (ncols + 1)); c = static_cast<int>(v % (ncols + 1)); };
@@ -248,13 +259,24 @@ static double modeAmp(const std::vector<double>& T, const std::vector<double>& y
 }
 
 /**
- * @brief Decay rate of the mode cos(pi y/H) on a periodic lattice of height H [s^-1].
+ * @brief Decay rate of the mode cos(pi y/H) on a periodic lattice of height H.
  *
  * The lattice has nrows rows and 4 columns. The rate is -ln(A_n/A_0)/(nsteps dt), with A the
  * mode amplitude from modeAmp(). lam_h_out receives the Rayleigh quotient of the mode,
- * lambda_h = (x^T L x)/(x^T C x) [s^-1], the semi-discrete decay rate of the mesh.
- * amp_ratio_step receives A_1/A_0 after the first step. In a backward-Euler run the residual of
- * the first step is stored in g_last_be_residual. The scheme is g_scheme.
+ * lambda_h = (x^T L x)/(x^T C x) [s^-1], an estimate of the semi-discrete decay rate of the mode,
+ * exact if x is an eigenvector of the mesh operator. amp_ratio_step receives A_1/A_0 after the
+ * first step. In a backward-Euler run the residual of the first step is stored in
+ * g_last_be_residual. The scheme is g_scheme.
+ *
+ * @param nrows           Rows of the lattice
+ * @param H               Height of the lattice, half the wavelength of the mode [m]
+ * @param kval            Conductivity [W m^-1 K^-1]
+ * @param rcval           Volumetric heat capacity [J m^-3 K^-1]
+ * @param dt              Step [s]
+ * @param nsteps          Number of steps
+ * @param lam_h_out       Receives lambda_h [s^-1]
+ * @param amp_ratio_step  Receives A_1/A_0
+ * @return Decay rate [s^-1].
  */
 static double decayRate(int nrows, double H, double kval, double rcval, double dt, int nsteps, double* lam_h_out,
                         double* amp_ratio_step) {
@@ -333,7 +355,7 @@ static void testG10() {
         if (nrows == 16) CHECK(std::fabs(rel) <= 0.01, "G10s finest refinement %.3f%% > 1%%", 100 * rel);
     }
     // Time error: dt = 7087 s and dt/4 on the finest mesh, both schemes. The reference is the
-    // semi-discrete rate lambda_h of the same mesh, so the spatial error drops out.
+    // semi-discrete rate lambda_h of the same mesh, so the spatial error largely drops out.
     for (Scheme sc : {Scheme::BackwardEuler, Scheme::TRBDF2}) {
         g_scheme = sc;
         for (double dt : {7087.0, 7087.0 / 4.0}) {
@@ -365,6 +387,12 @@ static void testG10() {
  * TR-BDF2 at lambda dt = 1e-3 for 300 steps, so the time error is negligible and the result is
  * the spatial error. On a jittered lattice it includes the error of the two-point flux where the
  * line between centroids is not normal to the shared edge.
+ *
+ * @param nrows, ncols     Lattice size
+ * @param jitter           Point displacement as a fraction of the edge
+ * @param H, kval, rcval   As in decayRate()
+ * @param seed             Seed of the displacement generator
+ * @return rate/(kappa q^2) - 1.
  */
 static double spatialRate(int nrows, int ncols, double jitter, double H, double kval, double rcval, unsigned seed) {
     const double a = H / (nrows * std::sqrt(3.0) / 2.0);

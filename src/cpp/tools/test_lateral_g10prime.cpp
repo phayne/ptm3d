@@ -1,7 +1,6 @@
 /**
  * @file test_lateral_g10prime.cpp
- * @brief Periodically forced chain of columns with lateral conduction, against the exact periodic
- *        solution of the linearized semi-discrete system.
+ * @brief Driven response of a chain of columns with lateral conduction against the exact solution.
  *
  * The time stepping is the engine's. In the default balanced split each Crank-Nicolson substep
  * tau assembles the lateral network at the substep-start k, rho cp and T (Network::assemble), adds
@@ -103,14 +102,22 @@ static Chain makeChain(int N, double Lambda) {
 struct Result { cd surf, node3; };
 
 /**
- * @brief Exact periodic response of the linearized semi-discrete column to the forcing
- *        Re[F_hat e^{i omega t}] on the lateral mode (the steady response for omega = 0).
+ * @brief Exact response of the linearized semi-discrete column to a periodic surface forcing.
  *
+ * The forcing is Re[F_hat e^{i omega t}] on the lateral mode. omega = 0 gives the steady response.
  * Surface row: (4 eps sigma T0^3 + k0/dz0) T_0 - (k0/dz0) T_1 = F_hat. Interior rows:
  * -alpha T_{i-1} + (alpha + beta + rho cp (mu_i + i omega)) T_i - beta T_{i+1} = 0, with alpha and
  * beta the Crank-Nicolson link coefficients of batch b at T0. Bottom: T_{n-1} = T_{n-2}
  * (Qb = 0). Solved by complex Thomas elimination. mu holds the lateral eigenvalue per node
  * [s^-1], 0 for the lateral-off reference.
+ *
+ * @param b      Batch whose first face supplies the coefficients at T0
+ * @param mu     Lateral eigenvalue per node [s^-1]
+ * @param eps    Emissivity
+ * @param T0     Base temperature [K]
+ * @param omega  Forcing frequency [rad s^-1]
+ * @param F_hat  Complex forcing amplitude [W m^-2]
+ * @return Complex response at the surface and node 3 [K].
  */
 static Result reference(const thermal::ThermalBatchSoA& b, const std::vector<double>& mu, double eps, double T0,
                         double omega, cd F_hat) {
@@ -195,12 +202,17 @@ enum class Split { Balanced, StrangTRBDF2, StrangBE, MonolithicCN, MonolithicBE 
  *
  * The arm starts from uniform T0 and runs whole forcing periods: 30 e-folds of the slowest decay
  * rate lambda_v of the column without lateral conduction, or of min(mu) + lambda_v with it, rounded
- * up to whole periods (at least 3), then 2 more. The mode projection of the surface temperature (re-evaluated at
- * the forcing of the output time, as the driver outputs it) and of node 3 is sampled at every
- * step of the last two periods. Its Fourier coefficient at harmonic n (the mean for n = 0) gives
- * X. With G10P_ENGINE_DUMP=<dir> the arm instead runs G10P_ENGINE_STEPS output steps (360) from
- * T0 with no spin-up, writes chain.ply, flux.bin, harness_surface.bin and harness_final.bin to
- * dir for a comparison with ptm_thermal_sim on the same case, and exits.
+ * up to whole periods (at least 3), then 2 more. The mode projection of the surface temperature
+ * (re-evaluated at the forcing of the output time, as the driver outputs it) and of node 3 is
+ * sampled at every step of the last two periods. Its Fourier coefficient at harmonic n (the mean
+ * for n = 0) gives X. With G10P_ENGINE_DUMP=<dir> the arm instead runs G10P_ENGINE_STEPS output
+ * steps (360) from T0 with no spin-up, writes chain.ply, flux.bin, harness_surface.bin and
+ * harness_final.bin to dir for a comparison with ptm_thermal_sim on the same case, and exits.
+ *
+ * @param cs      Case
+ * @param split   Coupling of vertical and lateral conduction
+ * @param lat_on  Lateral conduction on or off
+ * @return Numerical and reference responses and run diagnostics.
  */
 static Arm runArm(const Case& cs, Split split, bool lat_on) {
     const int dtdiv = std::max(1, envInt("G10P_DTDIV", 1));

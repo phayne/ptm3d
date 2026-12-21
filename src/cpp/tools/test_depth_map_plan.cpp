@@ -1,17 +1,16 @@
 /**
  * @file test_depth_map_plan.cpp
- * @brief Tests of the depth-map plan (thermal/depth_map_plan.h): depth resolution, interpolation
- *        weights, the interpolation error budget, the accumulator and every refusal, with no mesh,
- *        solver or GPU.
+ * @brief Tests of the depth-map plan in thermal/depth_map_plan.h.
  *
- * Every refusal the header lists is triggered here, and its message must name the setting to
- * change. The interpolation is checked against hand-computed weights on a known grid and against
- * the damped-wave closed form, the form test_thermal_wave_depth uses to score the engine's
- * solution, so a disagreement about the value at a depth shows in one check and not the other. The
- * program exits 0 only if every check passes. Values are compared with == or to the stated
- * tolerance: 1e-15 m for residuals, 1e-15 for weights, 1e-12 K for an interpolated temperature,
- * 1e-13 K for an average, 1e-14 for a bias coefficient (1e-15 on a node), 0.5 MiB for the size
- * estimate.
+ * Depth resolution, interpolation weights, the interpolation error budget, the accumulator and
+ * every refusal are checked with no mesh, solver or GPU. Every refusal the header lists is
+ * triggered here, and its message must name the setting to change. The interpolation is checked
+ * against hand-computed weights on a known grid and against the damped-wave closed form, the form
+ * test_thermal_wave_depth uses to score the engine's solution, so a disagreement about the value at
+ * a depth shows in one check and not the other. The program exits 0 only if every check passes.
+ * Values are compared with == or to the stated tolerance: 1e-15 m for residuals, 1e-15 for weights,
+ * 1e-12 K for an interpolated temperature, 1e-13 K for an average, 1e-14 for a bias coefficient
+ * (1e-15 on a node), 0.5 MiB for the size estimate.
  */
 
 #include "../thermal/depth_map_plan.h"
@@ -357,7 +356,7 @@ int main() {
         check(acc.count[1] == 3u, "resetFace leaves the other face's count alone");
     }
 
-    // The size ceiling refuses a product that is too large
+    // A product above the size ceiling is refused
     {
         std::cout << "\n[G] the size guard refuses a product that is a disk event\n";
         Plan p;

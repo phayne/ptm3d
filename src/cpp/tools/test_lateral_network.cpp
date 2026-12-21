@@ -1,21 +1,21 @@
 /**
  * @file test_lateral_network.cpp
- * @brief Tests of ptm::lateral::Network, the all-layer lateral stages the engine runs, against the
- *        single-layer functions.
+ * @brief Tests of ptm::lateral::Network against the single-layer lateral functions.
  *
- * Links libthermal, the same OpenMP object code as ptm_thermal_sim. A jittered lattice of 28,800
- * faces (4 chunks of 8192 per layer, so chunk boundaries are crossed), 6 node layers, random fields,
- * 30% of the edges inactive, and 20 steps of tau = 3322 s, each an explicit increment and a
- * backward-Euler solve at rel_tol 1e-8. The program exits 0 only if every check passes. Results at
- * 1 and 8 threads must be equal in every value (compared with ==). Temperatures and last-step
- * increments must agree with the single-layer functions (explicitIncrement and backwardEulerStep
- * with Scheme::BackwardEuler) to 1e-9 K. They are not expected to be equal in every bit, because
- * libthermal is compiled with -ffast-math and the two loop shapes may be vectorized differently.
- * The conjugate-gradient iterations summed over layers must equal those of the single-layer path
- * on every step. A solve that cannot converge must be reported as capped and change no layer.
- * Energy closure |sum_i Q_i| / sum_i |Q_i| must be <= 1e-12 on every layer and step. implicitCoupled
- * on a mesh with a zero-area face must not cap and must match the column-by-column tridiagonal
- * solve to 1e-10 K. Exit 2 if a solve of the comparison runs caps.
+ * Network holds the all-layer lateral stages the engine runs. Links libthermal, the same OpenMP
+ * object code as ptm_thermal_sim. A jittered lattice of 28,800 faces (4 chunks of 8192 per layer,
+ * so chunk boundaries are crossed), 6 node layers, random fields, 30% of the edges inactive, and 20
+ * steps of tau = 3322 s, each an explicit increment and a backward-Euler solve at rel_tol 1e-8. The
+ * program exits 0 only if every check passes. Results at 1 and 8 threads must be equal in every
+ * value (compared with ==). Temperatures and last-step increments must agree with the single-layer
+ * functions (explicitIncrement and backwardEulerStep with Scheme::BackwardEuler) to 1e-9 K. They
+ * are not expected to be equal in every bit, because libthermal is compiled with -ffast-math and
+ * the two loop shapes may be vectorized differently. The conjugate-gradient iterations summed over
+ * layers must equal those of the single-layer path on every step. A solve that cannot converge must
+ * be reported as capped and change no layer. Energy closure |sum_i Q_i| / sum_i |Q_i| must be <=
+ * 1e-12 on every layer and step. implicitCoupled on a mesh with a zero-area face must not cap and
+ * must match the column-by-column tridiagonal solve to 1e-10 K. Exit 2 if a solve of the comparison
+ * runs caps.
  */
 #include <algorithm>
 #include <chrono>
@@ -89,7 +89,8 @@ int main() {
             act[3 * static_cast<int64_t>(j) + A.nbr_slot[s]] = a;
         }
     }
-    const double tau = 3322.0;   // the engine's Crank-Nicolson substep on the Moon, day / 768 [s]
+    // Upper limit day / 768 of the engine's Crank-Nicolson substep on the Moon.
+    const double tau = 3322.0;   // [s]
     const int nsteps = 20;
 
     // Reference: the single-layer functions, layer by layer
