@@ -1,4 +1,7 @@
-// lateral_conduction.cpp -- see lateral_conduction.h.
+/**
+ * @file lateral_conduction.cpp
+ * @brief Lateral heat conduction between neighboring facet columns.
+ */
 #include "lateral_conduction.h"
 
 #include <algorithm>
@@ -21,8 +24,8 @@ void assembleConductance(const Adjacency& adj, const uint8_t* edge_active,
             const int32_t j = adj.nbr[s];
             if (j < 0 || (edge_active && !edge_active[s])) continue;
             const int64_t sj = 3 * static_cast<int64_t>(j) + adj.nbr_slot[s];
-            // Written so both sides evaluate the SAME expression tree on swapped operands of a
-            // commutative +: G[s] == G[sj] bit-for-bit.
+            // Both slots of an edge evaluate the same expression with the operands of a
+            // commutative + swapped, so G[s] == G[sj] bit for bit.
             const double ri = adj.d_half[s] / k[i];
             const double rj = adj.d_half[sj] / k[j];
             const double rsum = (i < j) ? (ri + rj) : (rj + ri);
@@ -32,7 +35,8 @@ void assembleConductance(const Adjacency& adj, const uint8_t* edge_active,
 }
 
 namespace {
-// y = A x with A = C + dt L (rows of faces with no active edge reduce to C_i x_i)
+/// y = A x with A = C + dt L. diag holds C_i + dt sum_j G_ij. Rows of faces with no
+/// active edge reduce to C_i x_i.
 inline void applyA(const Adjacency& adj, const std::vector<double>& G, const std::vector<double>& diag,
                    double dt, const std::vector<double>& x, std::vector<double>& y) {
     const int64_t nf = adj.n_faces;
@@ -46,7 +50,8 @@ inline void applyA(const Adjacency& adj, const std::vector<double>& G, const std
         y[i] = acc;
     }
 }
-// Deterministic for ANY thread count: fixed 8192-element chunks, partials summed serially.
+// Dot products use fixed 8192-element chunks with the partials summed serially, so the
+// result is the same for any thread count.
 constexpr int64_t kChunk = 8192;
 inline double dot(const std::vector<double>& a, const std::vector<double>& b) {
     const int64_t n = static_cast<int64_t>(a.size());
@@ -66,7 +71,9 @@ inline double dot(const std::vector<double>& a, const std::vector<double>& b) {
 }  // namespace
 
 namespace {
-// Solve (C + theta L) x = rhs by Jacobi-PCG, x0 = x (in/out). Returns iterations, residual, capped.
+/// Solve (C + theta L) x = rhs by Jacobi-preconditioned conjugate gradients, starting
+/// from x (in/out). Adds the iterations to st, and sets st.capped and st.worst_face if
+/// the relative residual is still above opt.rel_tol (iteration cap or breakdown).
 void pcgSolve(const Adjacency& adj, const std::vector<double>& G, const std::vector<double>& C,
               double theta, const std::vector<double>& rhs, const SolverOptions& opt, Workspace& ws,
               std::vector<double>& x, StepStats& st) {
@@ -108,7 +115,7 @@ void pcgSolve(const Adjacency& adj, const std::vector<double>& G, const std::vec
     }
     st.iterations += it;
     st.rel_residual = std::max(st.rel_residual, rnorm / denom);
-    if (!(rnorm / denom <= opt.rel_tol)) {   // cap OR CG breakdown
+    if (!(rnorm / denom <= opt.rel_tol)) {   // iteration cap or CG breakdown
         st.capped = true;
         double worst = -1.0;
         for (int64_t i = 0; i < nf; ++i)
@@ -116,7 +123,8 @@ void pcgSolve(const Adjacency& adj, const std::vector<double>& G, const std::vec
     }
 }
 
-// Q_i = -w * sum_j G_ij (y_i - y_j): exactly antisymmetric pair fluxes (sum_i Q_i == 0 to round-off).
+/// Q_i = -w sum_j G_ij (y_i - y_j). The pair terms are antisymmetric, so sum_i Q_i = 0
+/// to round-off.
 void fluxForm(const Adjacency& adj, const std::vector<double>& G, double w, const std::vector<double>& y,
               std::vector<double>& Q) {
     const int64_t nf = adj.n_faces;
@@ -140,29 +148,30 @@ StepStats backwardEulerStep(const Adjacency& adj, const uint8_t* edge_active,
     assembleConductance(adj, edge_active, k, h, ws.G);
     ws.C.resize(nf); ws.diag.resize(nf); ws.b.resize(nf); ws.x.resize(nf);
     ws.r.resize(nf); ws.z.resize(nf); ws.p.resize(nf); ws.Ap.resize(nf);
-    std::vector<double>& Q = ws.b;   // b is free once a solve has consumed it
+    std::vector<double>& Q = ws.b;   // b is free once a solve has used it
     for (int64_t i = 0; i < nf; ++i) ws.C[i] = rhocp[i] * adj.area[i] * h;
     st.Fo_max = maxFourier(adj, ws.G, ws.C, dt);
 
-    // final[i] = base[i] + Qsum[i] / C[i], all updates in conservative (flux) form
+    // T_new[i] = base[i] + Qsum[i] / C[i], with every update in flux form
     std::vector<double> base(T, T + nf), Qsum(nf, 0.0);
-    // A capped (unconverged) iterate must NOT be applied. The flux-form update from it would
-    // still conserve energy, but it is T_old - (dt/C) L x: an explicit-like step on the error,
-    // amplified by ~dt*lambda_max (Fo_lat * degree, up to ~50 on Moon3D). Measured on the skewed
-    // 24x24 unit lattice with a 2-iteration cap: 1e24 K after 20 steps. T is left untouched and
-    // the caller must refuse the run (it is reported, never silently accepted).
+    // An unconverged iterate is not applied. T_old - (dt/C) L x is then an explicit step on
+    // the solver error, amplified by about dt lambda_max (the lateral Fourier number times the
+    // number of neighbors). T is left unchanged and st.capped tells the caller to stop.
     if (opt.scheme == Scheme::BackwardEuler) {
-        // (C + dt L) x = C T ;  T_new = T - dt C^-1 L x
+        // Solve (C + dt L) x = C T, then T_new = T - dt C^-1 L x
         for (int64_t i = 0; i < nf; ++i) { ws.b[i] = ws.C[i] * T[i]; ws.x[i] = T[i]; }
         pcgSolve(adj, ws.G, ws.C, dt, ws.b, opt, ws, ws.x, st);
         if (st.capped) return st;
         fluxForm(adj, ws.G, dt, ws.x, Q);
         for (int64_t i = 0; i < nf; ++i) Qsum[i] = Q[i];
     } else {
-        // TR-BDF2 (gamma = 2 - sqrt 2), L-stable, second order. Both stages in flux form:
-        //   TR  : (C + g dt/2 L) x1 = C T - g dt/2 L T ;  T1 = T - g dt/2 C^-1 L (T + x1)
-        //   BDF2: (C + w dt L) x2 = C (a T1 + b T)     ;  T_new = a T1 + b T - w dt C^-1 L x2
-        //   a = 1/(g(2-g)), b = -(1-g)^2/(g(2-g)), a + b = 1 (so a T1 + b T conserves), w = (1-g)/(2-g)
+        // TR-BDF2 with g = 2 - sqrt(2), L-stable and second order. Both stages are in flux form.
+        //   Trapezoidal stage to t + g dt: solve (C + g dt/2 L) x1 = C T - g dt/2 L T,
+        //   then T1 = T - g dt/2 C^-1 L (T + x1).
+        //   BDF2 stage to t + dt: solve (C + w dt L) x2 = C (a T1 + b T),
+        //   then T_new = a T1 + b T - w dt C^-1 L x2.
+        //   a = 1/(g(2-g)), b = -(1-g)^2/(g(2-g)), w = (1-g)/(2-g). a + b = 1, so the
+        //   combination a T1 + b T conserves energy.
         const double g = 2.0 - std::sqrt(2.0);
         const double a = 1.0 / (g * (2.0 - g)), bb = -(1.0 - g) * (1.0 - g) / (g * (2.0 - g));
         const double w = (1.0 - g) / (2.0 - g);
@@ -183,8 +192,8 @@ StepStats backwardEulerStep(const Adjacency& adj, const uint8_t* edge_active,
         pcgSolve(adj, ws.G, ws.C, w * dt, ws.b, opt, ws, ws.x, st);
         if (st.capped) return st;
         fluxForm(adj, ws.G, w * dt, ws.x, Q);
-        // Energy: sum C base = a sum C T1 + b sum C T0 = sum C T0 + a sum Q1; carry a*Q1 in Qsum so
-        // the accounting below sees the whole step's exchange.
+        // sum C base = a sum C T1 + b sum C T0 = sum C T0 + a sum Q1. The a Q1 term is added to
+        // the energy sums here so they cover the whole step.
         for (int64_t i = 0; i < nf; ++i) {
             Qsum[i] = Q[i];
             st.sum_abs_Q += std::fabs(a * Q1[i]);
@@ -273,9 +282,7 @@ std::vector<uint8_t> edgeActivation(const Adjacency& adj, const std::vector<doub
     return act;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Network (see the header for the arithmetic contract).
-// ---------------------------------------------------------------------------------------------
+// Network. The header states which single-layer expressions each kernel reproduces.
 void Network::init(const Adjacency* adj, const uint8_t* edge_active, std::vector<double> h, int n_threads) {
     adj_ = adj;
     act_ = edge_active;
@@ -370,7 +377,7 @@ Network::Stats Network::implicitBE(double* T, double tau, double rel_tol) {
     const int64_t nf = nf_, nc = nc_, nb = static_cast<int64_t>(L) * nc;
     auto U = [](int64_t v) { return static_cast<size_t>(v); };
     Stats st;
-    // Per-layer cap from Fo (== maxFourier + iterationCap, evaluated per layer).
+    // Iteration cap of each layer from its Fourier number (maxFourier and iterationCap, per layer)
     std::vector<int> cap(U(L));
     std::vector<double> fo(U(L), 0.0);
     for (int l = 0; l < L; ++l) {
@@ -386,7 +393,7 @@ Network::Stats Network::implicitBE(double* T, double tau, double rel_tol) {
         cap[U(l)] = iterationCap(f);
         st.fo_max = std::max(st.fo_max, f);
     }
-    // Setup: rhs = C T, x0 = T, diag = C + tau sum G.
+    // rhs = C T, x0 = T, diag = C + tau sum G
     #pragma omp parallel for num_threads(nt_) schedule(static)
     for (int64_t b = 0; b < nb; ++b) {
         const int64_t l = b / nc, c = b % nc, o = l * nf;
@@ -402,7 +409,7 @@ Network::Stats Network::implicitBE(double* T, double tau, double rel_tol) {
             diag_[U(o + i)] = C[i] + tau * gs;
         }
     }
-    // Ap = A x0, r = rhs - Ap; chunk partials of dot(rhs, rhs) and dot(r, r).
+    // Ap = A x0 and r = rhs - Ap, with chunk partials of dot(rhs, rhs) and dot(r, r)
     std::vector<double> pb(U(nb), 0.0);
     #pragma omp parallel for num_threads(nt_) schedule(static)
     for (int64_t b = 0; b < nb; ++b) {
@@ -439,7 +446,8 @@ Network::Stats Network::implicitBE(double* T, double tau, double rel_tol) {
         rnorm[U(l)] = std::sqrt(layerSum(part_, l));
         if (rnorm[U(l)] / denom[U(l)] > rel_tol) { run[U(l)] = 1; it[U(l)] = 1; ++n_run; }
     }
-    // z = r / diag (and p = z on the first pass), chunk partials of dot(r, z); running layers only.
+    // z = r / diag (and p = z on the first pass), with chunk partials of dot(r, z), on the
+    // layers still iterating
     auto zStep = [&](bool set_p) {
         #pragma omp parallel for num_threads(nt_) schedule(static)
         for (int64_t b = 0; b < nb; ++b) {
@@ -519,7 +527,7 @@ Network::Stats Network::implicitBE(double* T, double tau, double rel_tol) {
             const int64_t lo = c * kChunk, hi = std::min(nf, (c + 1) * kChunk);
             for (int64_t i = lo; i < hi; ++i) p_[U(o + i)] = z_[U(o + i)] + bt * p_[U(o + i)];
         }
-        for (int l = 0; l < L; ++l) {   // == the for (it = 1; it <= max_iter; ++it) loop + clamp
+        for (int l = 0; l < L; ++l) {   // iteration count and cap, as in pcgSolve
             if (!run[U(l)]) continue;
             if (++it[U(l)] > cap[U(l)]) { it[U(l)] = cap[U(l)]; run[U(l)] = 0; --n_run; }
         }
@@ -527,7 +535,7 @@ Network::Stats Network::implicitBE(double* T, double tau, double rel_tol) {
     for (int l = 0; l < L; ++l) {
         st.iterations += it[U(l)];
         const double rr = rnorm[U(l)] / denom[U(l)];
-        if (!(rr <= rel_tol) && !st.capped) {   // cap OR CG breakdown: report the first such layer
+        if (!(rr <= rel_tol) && !st.capped) {   // iteration cap or CG breakdown: report the first such layer
             st.capped = true;
             st.capped_layer = l;
             st.cap = cap[U(l)];
@@ -577,7 +585,7 @@ Network::Stats Network::implicitCoupled(const double* A, const double* B, const 
     const int64_t nf = nf_, nc = nc_;
     auto U = [](int64_t v) { return static_cast<size_t>(v); };
     Stats st;
-    // Fo (report + cap): max over layers and faces of tau sum G / C
+    // Fourier number for the log and the cap: max over layers and faces of tau sum G / C
     for (int l = 0; l < L; ++l) {
         const double* G = G_.data() + 3 * static_cast<int64_t>(l) * nf;
         const double* C = C_.data() + static_cast<int64_t>(l) * nf;
@@ -587,9 +595,9 @@ Network::Stats Network::implicitCoupled(const double* A, const double* B, const 
         }
     }
     const int cap = iterationCap(st.fo_max);
-    // scaled coefficients: s = C / tau; Ms x = s (a x[l-1] + b x[l] + c x[l+1]) + sum G (x_l - x_j)
-    // stored in the PCG work arrays: diag_ = s b + sum G ; rhs_ = s d ; Ap_ (reused) holds s a, z_ holds s c
-    // for the duration of the setup; the column preconditioner is built from them.
+    // Rows scaled by s = C / tau: Ms x = s (a x[l-1] + b x[l] + c x[l+1]) + sum_j G (x_l - x_j).
+    // sa and sc hold s a and s c, diag_ holds s b + sum G, and rhs_ holds s d. The column
+    // preconditioner uses sa, diag_ and sc.
     std::vector<double> sa(U(L) * U(nf)), sc(U(L) * U(nf));
     #pragma omp parallel for num_threads(nt_) schedule(static)
     for (int64_t c = 0; c < nc; ++c) {
@@ -598,23 +606,24 @@ Network::Stats Network::implicitCoupled(const double* A, const double* B, const 
             const int64_t o = static_cast<int64_t>(l) * nf;
             const double* G = G_.data() + 3 * o;
             for (int64_t i = lo; i < hi; ++i) {
-                // C <= 0 (a zero-area, never-coupled face): scaling by C/tau would zero the whole row and the
-                // Thomas preconditioner would divide by zero; such a row has no lateral term (G = 0), so it is
-                // kept unscaled -- an isolated column the preconditioner solves exactly.
+                // A face with C <= 0 (zero area) is never coupled, so its row has no lateral term.
+                // Scaling by C/tau would zero the row and the preconditioner would divide by zero.
+                // The row is left unscaled, an isolated column that the preconditioner solves exactly.
                 const double s = (C_[U(o + i)] > 0.0) ? C_[U(o + i)] / tau : 1.0;
                 const double gs = G[3 * i] + G[3 * i + 1] + G[3 * i + 2];
                 sa[U(o + i)] = s * A[o + i];
                 sc[U(o + i)] = s * Cc[o + i];
                 diag_[U(o + i)] = s * B[o + i] + gs;
                 rhs_[U(o + i)] = s * D[o + i];
-                x_[U(o + i)] = D[o + i] / B[o + i];   // x0: the column's own diagonal guess (refined below)
+                x_[U(o + i)] = D[o + i] / B[o + i];   // overwritten by the column solve below
             }
         }
     }
-    // x0 = the uncoupled column solve (vertical CN alone): Thomas per face on (A, B, Cc, D)
+    // x0 = the uncoupled column solve (vertical Crank-Nicolson alone), by the Thomas algorithm
+    // per face on (A, B, Cc, D)
     auto thomasColumn = [&](const double* a, const double* b, const double* cc, const double* r, double* x,
                             int64_t i, std::vector<double>& cp, std::vector<double>& dp) {
-        // a, b, cc, r, x: layer-major arrays; solves column i
+        // a, b, cc, r and x are layer-major arrays. Solves column i.
         double m = b[i];
         cp[0] = cc[i] / m;
         dp[0] = r[i] / m;
@@ -643,8 +652,8 @@ Network::Stats Network::implicitCoupled(const double* A, const double* B, const 
             for (int l = 0; l < L; ++l)
                 for (int64_t i = lo; i < hi; ++i) {
                     const size_t k = U(static_cast<int64_t>(l) * nf + i);
-                    x0_[k] = x_[k];                          // the Thomas guess, kept for the next correction
-                    if (use_corr) x_[k] += corr_[k];         // + the previous solve's lateral correction
+                    x0_[k] = x_[k];                          // column solve, kept for the next correction
+                    if (use_corr) x_[k] += corr_[k];         // plus the previous lateral correction
                 }
         }
     }
@@ -666,7 +675,7 @@ Network::Stats Network::implicitCoupled(const double* A, const double* B, const 
             }
         }
     };
-    // preconditioner: per column, the scaled tridiagonal with diag_ (includes sum G): z = P^-1 r
+    // Preconditioner z = P^-1 r: per column, the scaled tridiagonal with diag_ (which includes sum G)
     auto precond = [&](std::vector<double>& cp, std::vector<double>& dp, int64_t c) {
         const int64_t lo = c * kChunk, hi = std::min(nf, (c + 1) * kChunk);
         for (int64_t i = lo; i < hi; ++i) thomasColumn(sa.data(), diag_.data(), sc.data(), r_.data(), z_.data(), i, cp, dp);
@@ -680,7 +689,7 @@ Network::Stats Network::implicitCoupled(const double* A, const double* B, const 
     };
     auto sumParts = [&]() { double s = 0.0; for (int64_t c = 0; c < nc; ++c) s += part_[U(c)]; return s; };
     std::vector<double> pb(U(nc), 0.0);
-    // r0 = b - M x0 ; ||b||
+    // r0 = b - M x0 and ||b||
     #pragma omp parallel for num_threads(nt_) schedule(static)
     for (int64_t c = 0; c < nc; ++c) {
         applyM(x_, Ap_, c);
@@ -748,7 +757,7 @@ Network::Stats Network::implicitCoupled(const double* A, const double* B, const 
     }
     st.iterations = it;
     if (!(rnorm / denom <= rel_tol)) {
-        have_corr_ = false;                                  // never seed the next solve from an unconverged one
+        have_corr_ = false;                                  // an unconverged solve does not seed the next
         st.capped = true; st.capped_layer = -1; st.cap = cap; st.capped_iterations = it;
         st.capped_rel_residual = rnorm / denom; st.capped_fo = st.fo_max;
         double worst = -1.0;
@@ -756,7 +765,7 @@ Network::Stats Network::implicitCoupled(const double* A, const double* B, const 
             if (std::fabs(r_[U(k)]) > worst) { worst = std::fabs(r_[U(k)]); st.worst_face = k % nf; st.capped_layer = static_cast<int>(k / nf); }
         return st;
     }
-    // the converged lateral correction seeds the next solve's starting guess
+    // The converged lateral correction seeds the starting guess of the next solve
     #pragma omp parallel for num_threads(nt_) schedule(static)
     for (int64_t c = 0; c < nc; ++c) {
         const int64_t lo = c * kChunk, hi = std::min(nf, (c + 1) * kChunk);
@@ -764,8 +773,9 @@ Network::Stats Network::implicitCoupled(const double* A, const double* B, const 
             for (int64_t i = lo; i < hi; ++i) { const size_t k = U(static_cast<int64_t>(l) * nf + i); corr_[k] = x_[k] - x0_[k]; }
     }
     have_corr_ = true;
-    // exact-conservation finish: src = -(tau / C) sum_j G (x_i - x_j) (antisymmetric pair fluxes), then the
-    // exact column solve tridiag(T_out) = D + src. Closure = |sum C src| / sum |C src| per layer.
+    // Conservative finish: src = -(tau / C) sum_j G (x_i - x_j) from antisymmetric pair fluxes,
+    // then the exact column solve tridiag(T_out) = D + src. Closure = |sum C src| / sum |C src|
+    // per layer.
     std::vector<double> pq(U(L) * U(nc), 0.0), pa(U(L) * U(nc), 0.0);
     #pragma omp parallel num_threads(nt_)
     {

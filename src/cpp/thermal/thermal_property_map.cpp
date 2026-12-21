@@ -1,4 +1,7 @@
-// thermal_property_map.cpp — see thermal_property_map.h for the contract.
+/**
+ * @file thermal_property_map.cpp
+ * @brief Per-face maps of the regolith H parameter, read from H or thermal inertia files.
+ */
 
 #include "thermal_property_map.h"
 
@@ -13,8 +16,8 @@ namespace thermal {
 
 namespace {
 
-// cp(T) polynomial evaluation matching planetary_properties.h convention
-// (cp = cp0 + sum_j cpCoeff[j] * T^(j+1)).
+/// cp(T) = cp0 + sum_j cpCoeff[j] T^(j+1) [J kg^-1 K^-1]. Values below 100 are replaced by
+/// 600 J kg^-1 K^-1, as in lunar_property_map_generator.
 double cpAtT(const ThermophysicalProperties& props, double T) {
     double cp = props.cp0;
     double T_pow = T;
@@ -26,12 +29,11 @@ double cpAtT(const ThermophysicalProperties& props, double T) {
     return cp;
 }
 
-// Diurnal skin depth from H-derived effective k(z), rho(z) at T=273K.
-// Closed-form analytic depth average:
-//   <k>  = kd + (ks - kd) * H/(H + L)
-//   <rho>= rhod + (rhos - rhod) * H/(H + L)
-// Iterate a fixed-point on L = zs(<k>, <rho>, cp(273)) since L itself depends
-// on the average. Two iterations are sufficient.
+/// Diurnal skin depth zs = sqrt(kappa P / pi) [m] of a column with e-folding depth H_face,
+/// with kappa from the exp(-z/L)-weighted means over depth,
+/// <k> = kd + (ks - kd) H/(H + L) and <rho> = rhod + (rhos - rhod) H/(H + L), and cp at
+/// 273 K. The weight length L is zs itself, found by four fixed-point iterations from
+/// L = H. zs is held at or above 0.1 mm.
 double effectiveSkinDepth(const ThermophysicalProperties& body, double H_face) {
     const double cp273 = cpAtT(body, 273.0);
     auto avg_k   = [&](double L) { return body.kd  + (body.ks  - body.kd ) * H_face / (H_face + L); };
@@ -68,9 +70,6 @@ double depthWeightedTI(const ThermophysicalProperties& body, double H_face) {
     return (sum * dz / 3.0) / zs;
 }
 
-// ---------------------------------------------------------------------------
-// Internals
-// ---------------------------------------------------------------------------
 bool ThermalPropertyMap::readBinaryFloat32(const std::string& path,
                                            std::size_t expected_n,
                                            std::vector<float>& out) {
@@ -111,10 +110,10 @@ bool ThermalPropertyMap::readBinaryUInt8(const std::string& path,
 }
 
 void ThermalPropertyMap::invertTIToH(const ThermophysicalProperties& body) {
-    // For each face, find H such that depthWeightedTI(body, H) ≈ TI[f] via
-    // bisection on H ∈ [H_LO, H_HI]. The forward map TI(H) is monotone
-    // *decreasing* in H over this range (more diffusive surface layer ⇒
-    // lower bulk TI), confirmed by spot-checks at H = 0.001..1.0 m.
+    // Bisection on H in [kHLo, kHHi] [m] for depthWeightedTI(body, H) = TI, to within
+    // kTol [J m^-2 K^-1 s^-1/2]. TI(H) must be monotonic over the range. It decreases with
+    // H for lunar properties, since a thicker low-density layer lowers the bulk thermal
+    // inertia, and the direction is taken from the two endpoints.
     constexpr double kHLo = 1e-3;
     constexpr double kHHi = 1.0;
     constexpr double kTol = 1e-4;
@@ -126,14 +125,14 @@ void ThermalPropertyMap::invertTIToH(const ThermophysicalProperties& body) {
 
     int n_clamped = 0;
     for (size_t f = 0; f < H_.size(); ++f) {
-        const double TI_target = H_[f];   // currently storing TI; about to overwrite with H
+        const double TI_target = H_[f];   // H_ holds thermal inertia until overwritten here
         if (!std::isfinite(TI_target) || TI_target <= 0.0) {
             H_[f] = body.H;
             mask_[f] = 0;
             ++n_clamped;
             continue;
         }
-        // Out-of-range clamp
+        // A value outside the range of TI(H) takes the nearer end of the H range and is masked
         if ((decreasing && TI_target >= TI_at_lo) ||
             (!decreasing && TI_target <= TI_at_lo)) {
             H_[f] = kHLo;
@@ -156,7 +155,7 @@ void ThermalPropertyMap::invertTIToH(const ThermophysicalProperties& body) {
             const double TI_mid = depthWeightedTI(body, H_mid);
             if (std::abs(TI_mid - TI_target) < kTol) break;
             const bool target_above = (TI_target > TI_mid);
-            // If TI is decreasing in H, larger TI -> smaller H -> shrink hi to mid
+            // When TI decreases with H, a larger target needs a smaller H, so hi moves to mid
             if (decreasing == target_above) hi = H_mid;
             else                            lo = H_mid;
         }
@@ -168,9 +167,6 @@ void ThermalPropertyMap::invertTIToH(const ThermophysicalProperties& body) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Public loaders
-// ---------------------------------------------------------------------------
 std::optional<ThermalPropertyMap> ThermalPropertyMap::loadDefault(
     const std::string& body,
     int ico_level,
@@ -184,10 +180,8 @@ std::optional<ThermalPropertyMap> ThermalPropertyMap::loadDefault(
     const std::string fname  = prefix + body_lower + "_ico"
                              + std::to_string(ico_level) + ".bin";
 
-    // Accept either a "root" path (data/property_maps) or a directory that
-    // already ends with the body subdir (data/property_maps/moon). The latter
-    // is what the GUI's directory picker often saves when the user navigates
-    // into the body folder before clicking "Open".
+    // Accept either the root (data/property_maps) or the body directory
+    // (data/property_maps/moon). A directory picker often returns the latter.
     std::filesystem::path root(maps_root);
     std::filesystem::path path = root / body_lower / fname;
     if (!std::filesystem::exists(path)) {
@@ -218,16 +212,16 @@ std::optional<ThermalPropertyMap> ThermalPropertyMap::loadCustom(
         return std::nullopt;
     }
 
-    // Try to read sidecar mask (optional; defaults to all-valid)
+    // Optional mask, <path>.mask. Without one, every face is marked as sampled.
     const std::string mask_path = path + ".mask";
     std::vector<std::uint8_t> mask;
     bool had_sidecar = m.readBinaryUInt8(mask_path, expected_n_faces, mask);
     if (!had_sidecar) {
-        // Try the generator's mask file naming (mask_<body>_ico<N>.bin alongside)
+        // Mask named as the generator writes it, mask_<body>_ico<N>.bin beside the map
         std::filesystem::path p(path);
         std::string fname = p.filename().string();
         std::string body_part;
-        // strip leading "hpar_" or "ti273k_"
+        // Strip the "hpar_" or "ti273k_" prefix
         for (const std::string& pref : {"hpar_", "ti273k_"}) {
             if (fname.rfind(pref, 0) == 0) {
                 body_part = fname.substr(pref.size());
@@ -249,11 +243,9 @@ std::optional<ThermalPropertyMap> ThermalPropertyMap::loadCustom(
     m.source_mode_ = mode;
     m.source_path_ = path;
 
-    // For TI mode, invert each TI to H using body defaults. The caller can
-    // override the body via the helper below if needed (Moon hardcoded for now).
+    // The body defaults are the Moon's for any body. In thermal inertia mode they also
+    // set the forward model of the inversion.
     if (mode == Mode::THERMAL_INERTIA) {
-        // Load Moon defaults; v1 only supports Moon. Future: dispatch on body
-        // detected from the filename / config (already in .cpp tool).
         const ThermophysicalProperties body =
             PlanetaryData::getProperties(PlanetaryBody::MOON);
         m.body_defaults_ = body;
@@ -264,7 +256,7 @@ std::optional<ThermalPropertyMap> ThermalPropertyMap::loadCustom(
         m.body_defaults_set_ = true;
     }
 
-    // Sanity-check the H values: clamp insane values to defaults.
+    // Replace H values that are not finite, not positive or above 5 m by the body default
     int n_clamped = 0;
     for (std::size_t f = 0; f < m.H_.size(); ++f) {
         if (!std::isfinite(m.H_[f]) || m.H_[f] <= 0.0 || m.H_[f] > 5.0) {

@@ -1,26 +1,30 @@
+/**
+ * @file eigen_config.h
+ * @brief Includes Eigen/Dense with Eigen assertions off and one clang warning suppressed.
+ *
+ * @note Include this before any other Eigen header, so that EIGEN_NO_DEBUG takes effect.
+ */
 #ifndef PTM_THERMAL_EIGEN_CONFIG_H
 #define PTM_THERMAL_EIGEN_CONFIG_H
 
-// Define this before including any Eigen headers
 #ifndef EIGEN_NO_DEBUG
-#define EIGEN_NO_DEBUG // Disable Eigen assertions that might use infinity
+#define EIGEN_NO_DEBUG // disables Eigen assertions, some of which use infinity
 #endif
 
-// Define safe large values to use instead of infinity
+// Large finite values for use in place of infinity. Not used by any file.
 #define EIGEN_SAFE_INFINITY_FLOAT 1.0e30f
 #define EIGEN_SAFE_INFINITY_DOUBLE 1.0e30
 
-// Include this pragma to temporarily disable the specific warning
-// This is cleaner than trying to patch Eigen's functions
+// Eigen headers use infinity, which clang warns about when finite-math options
+// such as -ffast-math are on (-Wnan-infinity-disabled). The warning is suppressed
+// for the Eigen headers only.
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnan-infinity-disabled"
 #endif
 
-// Include Eigen core headers
 #include <Eigen/Dense>
 
-// Restore warning state after Eigen headers
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #endif

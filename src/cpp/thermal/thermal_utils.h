@@ -1,3 +1,11 @@
+/**
+ * @file thermal_utils.h
+ * @brief Factory for the adaptive time steppers.
+ *
+ * @note Not included by any file. It includes thermal_adaptive.h and
+ *       thermal_adaptive_optimized.h, which are not in the repository, so it does
+ *       not compile as it stands.
+ */
 #ifndef THERMAL_UTILS_H
 #define THERMAL_UTILS_H
 
@@ -10,30 +18,26 @@
 
 namespace thermal {
 
-// Configuration for adaptive thermal model
+/// Options of the adaptive stepper. Only use_optimized and show_performance change
+/// what createAdaptiveStepper() does. The others are printed or not read.
 struct AdaptiveConfig {
-    bool use_optimized = true;        // Use optimized implementation
-    bool use_wavelets = true;         // Use wavelet analysis
-    bool use_ml_predictor = true;     // Use ML time step prediction
-    bool enable_work_stealing = true; // Enable work stealing for parallel processing
-    int max_zones = 20;               // Maximum number of adaptive zones
-    double stability_factor = 0.95;   // Stability factor for time stepping
-    bool show_performance = false;    // Show performance metrics
-    int report_interval = 1000;       // Performance reporting interval
+    bool use_optimized = true;        // OptimizedAdaptiveStepper if true, else AdaptiveStepper
+    bool use_wavelets = true;         // printed only
+    bool use_ml_predictor = true;     // printed only
+    bool enable_work_stealing = true; // printed only
+    int max_zones = 20;               // printed only
+    double stability_factor = 0.95;   // not read
+    bool show_performance = false;    // print the configuration
+    int report_interval = 1000;       // not read
 };
 
-// Factory function to create appropriate adaptive stepper
+/// Adaptive stepper for profile, of the kind selected by config.use_optimized.
 std::unique_ptr<AdaptiveStepper> createAdaptiveStepper(
     const Profile& profile,
     const AdaptiveConfig& config = AdaptiveConfig()) {
     
     if (config.use_optimized) {
         auto stepper = std::make_unique<OptimizedAdaptiveStepper>(profile);
-        
-        // Configure the optimized stepper
-        // Note: These would be public methods you'd add to the class
-        // stepper->setMaxZones(config.max_zones);
-        // stepper->setStabilityFactor(config.stability_factor);
         
         if (config.show_performance) {
             std::cout << "Using OPTIMIZED adaptive thermal model with:" << std::endl;
@@ -52,7 +56,6 @@ std::unique_ptr<AdaptiveStepper> createAdaptiveStepper(
         
         return stepper;
     } else {
-        // Fall back to standard adaptive stepper
         if (config.show_performance) {
             std::cout << "Using STANDARD adaptive thermal model" << std::endl;
         }

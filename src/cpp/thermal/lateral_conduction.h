@@ -1,23 +1,27 @@
-// lateral_conduction.h -- the lateral (in-layer) conduction operator between facet
-// columns (lateral conduction). Formulation: the lateral-conduction design review (2026-10-18).
-//
-// For one depth node k of the column grid, on every included face i:
-//   C_i  = (rho c_p)_ik * A_i * h_k        h_k = column control-volume thickness of node k
-//   G_ij = l_ij * h_k / (d_i/k_i + d_j/k_j)  series two-point flux through the edge midpoint (R1)
-// and one BACKWARD-EULER step of length dt solves
-//   (C + dt L) x = C T_old,    L the graph Laplacian of G   (SPD M-matrix)
-// by Jacobi-preconditioned CG. The state is then advanced in FLUX FORM from the converged
-// iterate:
-//   Q_i = -dt * sum_j G_ij (x_i - x_j),   T_i += Q_i / C_i
-// G_ij == G_ji bit-for-bit and (x_i - x_j) == -(x_j - x_i) exactly, so sum_i Q_i == 0 to
-// round-off whatever the CG tolerance: energy conservation does not depend on convergence.
-// A capped solve (iteration limit reached before rel_tol) is NOT applied: T is left untouched,
-// StepStats.capped is set, and the caller must stop the run. (An unconverged iterate applied in
-// flux form conserves energy but is unstable -- see backwardEulerStep.)
-//
-// The surface node (massless, algebraic) and the bottom node (algebraic geothermal-flux BC)
-// are NOT lateral nodes: the caller passes interior nodes 1..n-2 only, and re-applies the
-// bottom BC after a lateral step (review R2).
+/**
+ * @file lateral_conduction.h
+ * @brief Lateral heat conduction between neighboring facet columns.
+ *
+ * For one depth node k of the column grid, face i has heat capacity
+ * C_i = (rho cp)_ik A_i h_k, with h_k the control-volume thickness of node k.
+ * Neighbors i and j exchange heat through the conductance
+ * G_ij = l_ij h_k / (d_i/k_i + d_j/k_j), a two-point flux in series through the
+ * midpoint of the shared edge of length l_ij, with d_i the distance from the
+ * centroid of face i to that midpoint. With L the graph Laplacian of G,
+ * backwardEulerStep() solves (C + dt L) x = C T_old (backward Euler) or the two
+ * stages of TR-BDF2 by Jacobi-preconditioned conjugate gradients. The thermal
+ * engine does not call it. It uses Network, whose lateral term is backward Euler,
+ * either solved together with the vertical Crank-Nicolson step (implicitCoupled,
+ * the default thermal.lateral_scheme: monolithic) or split from it
+ * (explicitIncrement and implicitBE, thermal.lateral_scheme: balanced). The
+ * temperature is then advanced in flux form, Q_i = -dt sum_j G_ij (x_i - x_j) and
+ * T_i += Q_i / C_i. G_ij = G_ji and the pair terms are antisymmetric, so
+ * sum_i Q_i = 0 to round-off at any solver tolerance.
+ *
+ * The surface node (no heat capacity) and the bottom node (interior heat flow
+ * condition) are not lateral nodes. The caller passes interior nodes 1..n-2 and
+ * re-applies the bottom condition after a lateral step.
+ */
 #pragma once
 #include <cstdint>
 #include <vector>
@@ -27,94 +31,134 @@
 namespace ptm {
 namespace lateral {
 
+/// Time integration of the lateral term. TR-BDF2 is L-stable and second order.
 enum class Scheme { BackwardEuler, TRBDF2 };
 
+/// Options for one lateral step.
 struct SolverOptions {
-    Scheme scheme = Scheme::TRBDF2;   // Review addendum 2026-10-18: TR-BDF2 at production dt; BE = documented fallback
+    Scheme scheme = Scheme::TRBDF2;   // default for backwardEulerStep(). BackwardEuler is first order
     double rel_tol = 1e-8;   // ||b - A x||_2 / ||b||_2, per linear solve
     int    max_iter = 2000;   // set per run with iterationCap(Fo_max)
 };
 
-// Review addendum: cap >= max(200, 50 sqrt(1 + 4 Fo_max)), Fo_max = max_i dt sum_j G_ij / C_i.
+/// Iteration cap of the conjugate-gradient solve, max(200, ceil(50 sqrt(1 + 4 Fo_max))),
+/// with Fo_max from maxFourier().
 int iterationCap(double Fo_max);
-// Fo_max of one node layer for step dt (what the cap and the log need).
+/// Largest lateral Fourier number of one node layer, max_i dt sum_j G_ij / C_i,
+/// for step dt [s]. Faces with C_i <= 0 are skipped.
 double maxFourier(const Adjacency& adj, const std::vector<double>& G, const std::vector<double>& C, double dt);
 
+/// Diagnostics of one lateral step.
 struct StepStats {
-    int    iterations = 0;
-    double rel_residual = 0.0;
-    bool   capped = false;          // hit max_iter before rel_tol
-    double sum_Q = 0.0;             // sum_i C_i dT_i  (J/m of node... energy units); ~0
-    double sum_abs_Q = 0.0;         // sum_i |C_i dT_i|
-    double max_abs_dT = 0.0;
+    int    iterations = 0;          // conjugate-gradient iterations, summed over stages
+    double rel_residual = 0.0;      // largest relative residual of the stages
+    bool   capped = false;          // a solve stopped above rel_tol (iteration cap or breakdown)
+    double sum_Q = 0.0;             // sum_i C_i dT_i, energy exchanged in total, zero to round-off
+    double sum_abs_Q = 0.0;         // sum_i |C_i dT_i|, the scale for sum_Q
+    double max_abs_dT = 0.0;        // largest temperature change [K]
     double Fo_max = 0.0;            // max_i dt sum_j G_ij / C_i for this step
-    int64_t worst_face = -1;        // face with the largest |residual| of the last solve (for the FATAL)
+    int64_t worst_face = -1;        // face with the largest |residual| when capped
 };
 
-struct Workspace {                  // reused across calls (no per-step allocation)
+struct Workspace {                  // reused across calls to avoid allocation per step
     std::vector<double> G, C, diag, b, x, r, z, p, Ap;
 };
 
-// Per-slot conductance for node thickness h: G[3i+e] = active ? l h / (d_i/k_i + d_j/k_j) : 0.
-// edge_active may be null (all coupled edges active). k: [n_faces] conductivity at this node.
+/// Conductance of each edge slot for node thickness h [m]:
+/// G[3i+e] = l h / (d_i/k_i + d_j/k_j) on an active edge, else 0. k is the
+/// conductivity of each face at this node [W m^-1 K^-1]. edge_active may be null
+/// (all coupled edges active). G[3i+e] and the matching slot of face j are equal bit
+/// for bit, which lateral energy conservation relies on.
 void assembleConductance(const Adjacency& adj, const uint8_t* edge_active,
                          const double* k, double h, std::vector<double>& G);
 
-// One lateral step of length dt on one depth node (TR-BDF2 default, or BE, per opt.scheme;
-// both in conservative flux form). On st.capped the caller must FATAL, naming step, layer,
-// st.iterations, st.rel_residual and st.worst_face. T, k, rhocp: [n_faces].
-// Faces with no active edge or zero capacity are left untouched.
+/**
+ * @brief One lateral step of length dt [s] on one depth node, in flux form.
+ *
+ * The scheme is opt.scheme (TR-BDF2 by default). Faces with no active edge or
+ * zero capacity are left unchanged.
+ *
+ * @param adj          Face adjacency
+ * @param edge_active  Active flag per edge slot, or null for all coupled edges
+ * @param T            Temperature per face [K], updated in place
+ * @param k            Conductivity per face [W m^-1 K^-1]
+ * @param rhocp        Volumetric heat capacity per face [J m^-3 K^-1]
+ * @param h            Node thickness [m]
+ * @param dt           Step [s]
+ * @param opt          Scheme and solver tolerance
+ * @param ws           Scratch space reused across calls
+ * @return Iterations, residual, energy sums and the capped flag.
+ *
+ * @note If st.capped is set, T is unchanged and the caller must stop the run.
+ *       An unconverged iterate applied in flux form still conserves energy, but
+ *       the update T_old - (dt/C) L x acts as an explicit step on the solver
+ *       error and grows without bound.
+ */
 StepStats backwardEulerStep(const Adjacency& adj, const uint8_t* edge_active,
                             double* T, const double* k, const double* rhocp,
                             double h, double dt, const SolverOptions& opt, Workspace& ws);
 
-// Balanced-split explicit stage (review ruling 2026-10-19): the lateral increment over tau at the
-// substep-start state, inc_i = tau * sum_j G_ij (T_j - T_i) / C_i with C_i = rc_i A_i h, added as a
-// source to the vertical CN step and removed again before the implicit BE correction. Faces with
-// zero capacity get 0. Returns sum_i C_i inc_i (should be round-off) in *sum_q and sum |C_i inc_i|
-// in *sum_abs_q; both deterministic for any thread count.
+/**
+ * @brief Explicit stage of the balanced split: the lateral increment over tau [s].
+ *
+ * inc_i = tau sum_j G_ij (T_j - T_i) / C_i [K], with C_i = rhocp_i A_i h, at the
+ * state at the start of the substep. The caller adds it as a source to the
+ * vertical Crank-Nicolson step and removes it again before the implicit
+ * backward-Euler correction. Faces with zero capacity get 0. Both sums are the
+ * same for any thread count.
+ *
+ * @param adj        Face adjacency
+ * @param G          Conductance per edge slot from assembleConductance() [W K^-1]
+ * @param T          Temperature per face [K]
+ * @param rhocp      Volumetric heat capacity per face [J m^-3 K^-1]
+ * @param h          Node thickness [m]
+ * @param tau        Substep [s]
+ * @param inc        Receives the increment per face [K]
+ * @param sum_q      Receives sum_i C_i inc_i, zero to round-off (may be null)
+ * @param sum_abs_q  Receives sum_i |C_i inc_i| (may be null)
+ */
 void explicitIncrement(const Adjacency& adj, const std::vector<double>& G, const double* T,
                        const double* rhocp, double h, double tau, double* inc,
                        double* sum_q, double* sum_abs_q);
 
-// D* = 8 k / (pi h_eff), h_eff = 4 eps sigma T^3 + sqrt(k rho c_p) sqrt(omega)
-// (Hayne et al. 2021, Methods E). Units: k W/m/K, rho kg/m^3, c_p J/kg/K, T K, omega rad/s.
+/// Lateral conduction length D* = 8 k / (pi h_eff) [m], with
+/// h_eff = 4 eps sigma T^3 + sqrt(k rho cp) sqrt(omega) [W m^-2 K^-1]
+/// (from Hayne et al., 2021, Methods E: the lateral flux into a disk of diameter D,
+/// 2 D k dT, equals the vertical loss h_eff dT pi D^2/4 at D = D*).
+/// k [W m^-1 K^-1], rho [kg m^-3], cp [J kg^-1 K^-1], T [K], omega the diurnal
+/// angular frequency [rad s^-1].
 double conductionLength(double k, double rho, double cp, double emissivity, double T, double omega);
 
-// Option-4 activation (review F3 ruling): edge (i,j) active iff
-//   min(l_i, l_j) < c * max(D*_i, D*_j)
-// with l the facet size (mean edge) and D* evaluated at each face's T_ref (the seed
-// cycle-mean). Returns [3*n_faces] 0/1, symmetric by construction. n_active_edges counts pairs.
+/// Edge activation: edge (i, j) is active if min(l_i, l_j) < c max(D*_i, D*_j),
+/// with l the facet size (mean edge length) and D* from conductionLength() at each
+/// face's reference temperature. Returns 0 or 1 per edge slot [3 n_faces]. The test
+/// is symmetric in i and j, so both slots of an edge agree. n_active_edges receives
+/// the number of active edges, each counted once.
 std::vector<uint8_t> edgeActivation(const Adjacency& adj, const std::vector<double>& Dstar,
                                     double c, int64_t* n_active_edges);
 
-// -----------------------------------------------------------------------------------------------
-// Network: the balanced-split lateral stages on ALL capacitive node layers at once (lateral conduction perf
-// fusion, 2026-10-21). The engine and the G10' harness both call this, so G10' measures the code
-// the engine runs.
-//
-// Arrays are layer-major, [layer * n_faces + face]. Every kernel is ONE parallel region over
-// (layer, 8192-face chunk) blocks instead of one region per layer per kernel (the per-layer form
-// cost 585 s wall / 6373 s sys on the n968 smoke, almost all OpenMP region overhead).
-//
-// ARITHMETIC CONTRACT: per layer, every value is computed by the same expression tree as the
-// single-layer functions above (assembleConductance, explicitIncrement, backwardEulerStep with
-// Scheme::BackwardEuler, iterationCap, maxFourier), and every reduction that feeds the state (the
-// PCG dot products) uses the same fixed 8192-element chunks, each summed in index order, chunk
-// partials summed serially in chunk order.
-//   - Thread count: results are BIT-IDENTICAL for any thread count (the per-block code does not
-//     depend on the thread; test_lateral_network N1).
-//   - Versus the single-layer path: equal to round-off, not bit-for-bit by construction, because
-//     libthermal is compiled with -ffast-math and the compiler may contract/reassociate the two
-//     loop shapes differently. Measured (test_lateral_network N2, 28,800 faces x 6 layers, 20
-//     steps): implicit-stage T bit-identical, explicit increment within 4.4e-16 K, identical PCG
-//     iteration counts; the n968 engine smoke's float32 outputs are byte-identical.
-//   - The closure DIAGNOSTIC (sum Q / sum |Q|) is chunked, so its last digits in the log differ
-//     from the serial face-order sum; it never feeds the state.
+/**
+ * @brief Balanced-split and coupled lateral stages on all capacitive node layers at once.
+ *
+ * Arrays are layer-major, [layer * n_faces + face]. Each kernel is one parallel
+ * region over blocks of (layer, 8192-face chunk), which avoids the overhead of
+ * one parallel region per layer.
+ *
+ * Per layer, every value is computed by the same expressions as the single-layer
+ * functions above (assembleConductance, explicitIncrement, backwardEulerStep with
+ * Scheme::BackwardEuler, iterationCap, maxFourier). Every reduction that feeds
+ * the state uses fixed 8192-element chunks, each summed in index order, with the
+ * chunk partials summed serially. Results are therefore the same bit for bit for
+ * any thread count (test_lateral_network N1). Against the single-layer functions
+ * they agree to round-off but not bit for bit, because libthermal is compiled with
+ * -ffast-math and the compiler may contract the two loop shapes differently. The
+ * energy closure diagnostic (sum Q / sum |Q|) is also chunked, so its last digits
+ * differ from a serial sum. It does not feed the state.
+ */
 class Network {
 public:
     struct Stats {
-        int     iterations = 0;          // PCG iterations summed over layers (the engine's log unit)
+        int     iterations = 0;          // PCG iterations summed over layers
         double  fo_max = 0.0;            // max over layers of max_i dt sum_j G_ij / C_i
         double  closure_worst = 0.0;     // max over layers of |sum_i Q_i| / sum_i |Q_i|
         bool    capped = false;          // some layer hit its iteration cap (or CG broke down)
@@ -126,35 +170,59 @@ public:
         double  capped_fo = 0.0;
     };
 
-    // adj and edge_active (may be null = every coupled edge) must outlive the network.
-    // h: [n_layers] control-volume thickness per node layer. n_threads <= 0 = OpenMP default.
+    /// Set up for adjacency adj and node thicknesses h [m], one per layer. adj and
+    /// edge_active (null: every coupled edge) must outlive the network.
+    /// n_threads <= 0 uses the OpenMP default.
     void init(const Adjacency* adj, const uint8_t* edge_active, std::vector<double> h, int n_threads);
     int     layers() const { return n_layers_; }
     int64_t faces() const { return nf_; }
 
-    // Conductances G (all layers) from K, and capacities C = RC * area * h. K, RC: [n_layers * nf]
-    // at the substep-start state. Both stages below use these.
+    /// Conductances G of all layers from K [W m^-1 K^-1], and capacities
+    /// C = RC area h from RC = rho cp [J m^-3 K^-1], both at the state at the start
+    /// of the substep. Must precede each of the stages below.
     void assemble(const double* K, const double* RC);
-    // Explicit stage: inc = tau * sum_j G_ij (T_j - T_i) / C_i (0 where C_i <= 0). Returns the
-    // worst per-layer closure |sum q| / sum |q| of the increment's energy (round-off).
+    /// Explicit stage: inc = tau sum_j G_ij (T_j - T_i) / C_i [K], 0 where C_i <= 0.
+    /// Returns the largest per-layer energy closure |sum q| / sum |q| (round-off).
     double explicitIncrement(const double* T, double tau, double* inc);
-    // Implicit stage: per layer, (C + tau L) x = C T by Jacobi-PCG (x0 = T, rel_tol, per-layer cap
-    // iterationCap(Fo_layer)), then T += Q / C with Q the flux form of x. On Stats.capped NOTHING
-    // is applied to any layer (T untouched): the caller must stop the run.
+    /// Implicit backward-Euler stage. Per layer, solves (C + tau L) x = C T by
+    /// Jacobi-preconditioned conjugate gradients from x = T, with cap
+    /// iterationCap(Fo) for that layer, then sets T += Q / C with Q the flux form of x.
+    /// @note If Stats.capped is set, no layer is changed and the caller must stop the run.
     Stats implicitBE(double* T, double tau, double rel_tol);
 
-    // MONOLITHIC substep (2026-10-21, after G15): the production vertical Crank-Nicolson rows and a
-    // BACKWARD-EULER lateral term solved as ONE coupled system -- no splitting:
-    //     a x[l-1] + b x[l] + c x[l+1] + (tau / C_l) sum_j G_lj (x_l - x_j) = d        (per face, layer l)
-    // A, B, Cc, D: [n_layers * nf] the row-normalized CN coefficients of the interior nodes, exactly as
-    // thermal::buildTridiagonalSystemBatch leaves them (surface and bottom values folded into d; A of the
-    // top row and Cc of the bottom row are 0). Rows scaled by C/tau make the operator symmetric positive
-    // definite (h g1 = 1/dz_lo, h g2 = 1/dz_hi on PTM's node grid), solved by CG with an exact per-column
-    // tridiagonal (Thomas) preconditioner. Then, for EXACT lateral energy conservation, the lateral flux of
-    // the converged iterate (antisymmetric: sums to 0 to round-off) is applied as a source and every column
-    // is solved exactly: T_out = tridiag^-1 (D + src). Steady states are exact; the BE lateral term is
-    // L-stable (no lateral overshoot at any Fo). assemble(K, RC) at the substep-start state must precede.
-    // On Stats.capped nothing is written to T_out.
+    /**
+     * @brief Vertical Crank-Nicolson and backward-Euler lateral conduction solved as one system.
+     *
+     * Per face and layer l the rows are
+     *
+     *     a x[l-1] + b x[l] + c x[l+1] + (tau / C_l) sum_j G_lj (x_l - x_j) = d
+     *
+     * with no operator splitting. A, B, Cc, D [n_layers * nf] are the row-normalized
+     * Crank-Nicolson coefficients of the interior nodes as
+     * thermal::buildTridiagonalSystemBatch leaves them: the surface and bottom values are
+     * folded into d, and A of the top row and Cc of the bottom row are 0. Scaling each
+     * row by C/tau makes the operator symmetric positive definite, because
+     * h p = 1/dz_up and h q = 1/dz_down, where p and q are the factors of
+     * Hayne et al. (2017, Eq. A18) (g1 and g2 in the code), dz_up and dz_down are the
+     * spacings to the shallower and deeper neighbor nodes, and h = (dz_up + dz_down)/2 is
+     * the node thickness used in C. Each off-diagonal is then -(area/2) K/dz, the same in
+     * both rows it couples. The system is solved by conjugate gradients with an exact tridiagonal
+     * (Thomas) solve of each column as preconditioner. The lateral flux of the
+     * converged iterate, antisymmetric and summing to zero to round-off, is then applied
+     * as a source and each column is solved exactly, T_out = tridiag^-1 (D + src), so
+     * lateral energy is conserved to round-off. The backward-Euler lateral term is
+     * L-stable, with no lateral overshoot at any Fourier number.
+     *
+     * @param A, B, Cc, D  Row-normalized Crank-Nicolson coefficients and right-hand side,
+     *                     n_layers * nf, layer-major
+     * @param tau          Substep [s]
+     * @param rel_tol      Relative residual tolerance of the solve
+     * @param T_out        Receives the new interior temperatures [K]
+     * @return Iteration, closure and capped diagnostics.
+     *
+     * @note assemble(K, RC) at the state at the start of the substep must precede this.
+     *       If Stats.capped is set, T_out is not written.
+     */
     Stats implicitCoupled(const double* A, const double* B, const double* Cc, const double* D,
                           double tau, double rel_tol, double* T_out);
 
@@ -167,9 +235,10 @@ private:
     std::vector<double> G_, C_;                     // [L * 3nf], [L * nf]
     std::vector<double> diag_, x_, r_, z_, p_, Ap_, rhs_;   // [L * nf]
     std::vector<double> part_;                      // [L * nc] chunk partials
-    // Review A10 (2): PCG starting guess = the uncoupled Thomas solve + the PREVIOUS converged solve's lateral
-    // correction (x_conv - x_thomas). Only the starting guess changes; tolerance and the exact-conservation finish do
-    // not. With zero coupling the finish re-solves every column from D alone, so T_out cannot depend on it.
+    // Starting guess of the coupled solve: the uncoupled column solve plus the lateral
+    // correction (x_converged - x_column) of the previous converged solve. It changes
+    // only where the iteration starts. With zero coupling the final column solve uses D
+    // alone, so T_out does not depend on it.
     std::vector<double> corr_, x0_;                 // [L * nf]
     bool have_corr_ = false;
 };
