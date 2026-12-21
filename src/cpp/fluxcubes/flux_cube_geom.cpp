@@ -1,38 +1,25 @@
-// flux_cube_geom.cpp -- ptm_flux_cube_geom
-// ---------------------------------------------------------------------------
-// One-time geometry build for the flux-cube product: place a regular grid of
-// virtual measurement cubes on a site's terrain and, for each of the six
-// oriented faces of each cube, ray-trace the cosine-weighted view-factor row
-// over the CORE mesh plus the sky and occluder-ring fractions.
-//
-// CPU only. No GPU, no OpenCL context, no GPU lock -- it is safe to run
-// concurrently with production GPU windows. The one scheduling rule is that it
-// must not overlap a view-factor ASSEMBLE step (those peak above 300 GB RSS);
-// this tool's own footprint is a few GB.
-//
-// WHY A SEPARATE BINARY
-// --------------------
-// The cache must be buildable before, or concurrently with, the GPU windows
-// that consume it; it must be independently testable; and the engine must never
-// build it inline, because a 7,542-row hemisphere sweep starting unannounced
-// inside a production window is the kind of surprise that ends campaigns. The
-// engine LOADS this file and refuses if the key does not match -- it never
-// rebuilds (the never-rebuild rule).
-//
-// ESTIMATOR
-// ---------
-// Rays are drawn cosine-weighted about each patch normal, so every ray carries
-// equal weight and
-//     F[c][p][j] = (rays hitting core face j) / N
-//     f_sky      = (rays escaping)            / N
-//     f_ring     = (rays hitting the ring)    / N
-// with F, f_sky and f_ring summing to exactly 1. For Lambertian emitters of
-// radiosity B_j the irradiance on the patch is exactly E = sum_j F[j] B_j.
-//
-// Ring hits are counted in their OWN channel and are never folded into sky: the
-// ring carries no thermal solution, so it has no radiosity to contribute, and
-// quietly calling it "sky" would delete a real IR source from the budget.
-// ---------------------------------------------------------------------------
+/**
+ * @file flux_cube_geom.cpp
+ * @brief Command-line tool ptm_flux_cube_geom: build the flux-cube geometry cache (.fcg).
+ *
+ * Cubes are placed on a square lattice around a site center, and optionally at
+ * named locations, at a set height above the core mesh along the site vertical
+ * U. For each of the six faces of each cube, N rays are drawn from the cube
+ * center with a cosine-weighted distribution about the face normal, so every
+ * ray carries equal weight and
+ *     F_j = (rays hitting core facet j) / N
+ *     f_sky = (rays escaping) / N,   f_ring = (rays hitting the ring) / N,
+ * which sum to 1. For Lambertian facets of radiosity B_j the irradiance on the
+ * patch is E = sum_j F_j B_j. Ring hits have their own channel and are not
+ * counted as sky: the ring has no thermal solution, so its radiation is
+ * missing from the product, and f_ring says how much is missing.
+ *
+ * The tool runs on the CPU (Embree and OpenMP). The engine reads the cache and
+ * stops with an error if the cache does not match the run. It never builds one.
+ *
+ * Usage: ptm_flux_cube_geom --core <ply> --out <file.fcg> [--ring <ply>]
+ * [options], with the options listed by --help.
+ */
 
 #include "flux_cube_format.h"
 #include "../mesh/mesh_utils.h"
@@ -84,13 +71,11 @@ inline Vec3 cross(const Vec3& a, const Vec3& b) {
 inline double norm(const Vec3& a) { return std::sqrt(dot(a, a)); }
 inline Vec3 unit(const Vec3& a) { const double n = norm(a); return n > 0 ? a * (1.0 / n) : a; }
 
-// Unit direction from geodetic-style lat/lon. ONE spelling, called by both the
-// site-frame construction and the named-location resolver. Writing the same
-// three trig lines in two places is not equivalent: the optimizer is free to
-// contract them differently at each site, and the two results then differ by an
-// ulp -- which showed up as a ~2e-11 m residue in a named location placed at the
-// site's own coordinates, breaking the grid-vs-named bit-identity check. Marked
-// noinline so both callers demonstrably execute the same instructions.
+// Unit vector of a planetocentric latitude and longitude [deg]. The site frame
+// and the named-location placement both call this one function, so a named
+// location at the site's own coordinates gets the same direction to the last
+// bit. noinline keeps the compiler from contracting the arithmetic differently
+// at the two call sites.
 __attribute__((noinline))
 Vec3 dirFromLatLon(double lat_deg, double lon_deg) {
     const double la = lat_deg * kPi / 180.0;
@@ -100,14 +85,14 @@ Vec3 dirFromLatLon(double lat_deg, double lon_deg) {
                      std::sin(la)));
 }
 
-// Equivalent edge of an equilateral triangle of the given area:
-// A = (sqrt(3)/4) e^2  =>  e = sqrt(4A/sqrt(3)). This is the definition the
-// site-relative height factor multiplies, and it is stated in the file header
-// so the number in a product can be re-derived.
+// Edge of the equilateral triangle of the given area: A = (sqrt(3)/4) e^2, so
+// e = sqrt(4 A / sqrt(3)). The height and edge factors multiply the median of
+// this length over the core facets near the site center.
 inline double equivalentEdge(double area) {
     return std::sqrt(4.0 * area / std::sqrt(3.0));
 }
 
+// FNV-1a 64-bit hash of a file's bytes, 0 if the file cannot be opened.
 uint64_t fnv1a64File(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return 0;
@@ -123,8 +108,8 @@ uint64_t fnv1a64File(const std::string& path) {
     return h;
 }
 
-// --- Sampling ------------------------------------------------------------
-// Radical inverse base 2 (van der Corput), the stratified base sequence.
+// Van der Corput radical inverse in base 2 of a 32-bit index: the bits are
+// reversed and scaled by 2^-32, giving a value in [0, 1).
 inline double radicalInverse2(uint32_t bits) {
     bits = (bits << 16u) | (bits >> 16u);
     bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
@@ -134,13 +119,9 @@ inline double radicalInverse2(uint32_t bits) {
     return static_cast<double>(bits) * 2.3283064365386963e-10;
 }
 
-// Shirley-Chiu concentric mapping of the unit square to the unit disk. Lower
-// distortion than the polar map, which is why the engine's own primary-disk
-// sampler uses it -- and why its worst-case error sits on the 45/135 degree
-// diagonal, which is exactly what the per-patch Cranley-Patterson rotation
-// below decorrelates. Without that rotation every one of the thousands of
-// patches on a regular lattice would reuse the identical point grain and the
-// flux map would carry a coherent stripe rather than white noise.
+// Shirley-Chiu concentric map of the unit square to the unit disk (Shirley and
+// Chiu, 1997), which distorts areas less than the polar map. A disk point
+// (dx, dy) lifted to z = sqrt(1 - dx^2 - dy^2) is a cosine-weighted direction.
 inline void concentricDisk(double u, double v, double& dx, double& dy) {
     const double a = 2.0 * u - 1.0, b = 2.0 * v - 1.0;
     if (a == 0.0 && b == 0.0) { dx = 0.0; dy = 0.0; return; }
@@ -151,6 +132,7 @@ inline void concentricDisk(double u, double v, double& dx, double& dy) {
     dy = r * std::sin(phi);
 }
 
+// Right-handed orthonormal frame (t, bt, n) about the unit normal n
 struct Frame { Vec3 t, bt, n; };
 Frame buildFrame(const Vec3& n) {
     Frame f;
@@ -161,6 +143,7 @@ Frame buildFrame(const Vec3& n) {
     return f;
 }
 
+// Command-line options. Lengths in meters, angles in degrees.
 struct Args {
     std::string core, ring, out;
     double center_lat = 0.0, center_lon = 0.0;
@@ -175,9 +158,9 @@ struct Args {
     std::string locations;        // CSV: name,lat_deg,lon_deg[,height_m[,edge_m]]
 };
 
-// A named location, resolved to the site frame by the same drop-ray path the
-// lattice uses -- deliberately the same path, so a named cube placed at a
-// lattice cube's own coordinates lands on bit-identical geometry.
+// A named location from the --locations file. It is placed by the same routine
+// as the lattice, so a named location at a lattice point's coordinates gives
+// the same cube to the last bit.
 struct NamedLoc {
     std::string name;
     double lat = 0.0, lon = 0.0;
@@ -185,6 +168,7 @@ struct NamedLoc {
     double edge_m = -1.0;     // <0 => use the cache-level edge
 };
 
+// Print the usage text.
 void usage() {
     std::printf(
 "ptm_flux_cube_geom -- build the flux-cube geometry cache (.fcg)\n\n"
@@ -211,6 +195,8 @@ void usage() {
 "                          are skipped; a malformed line is a hard error.\n");
 }
 
+// Parse the command line. False on an unknown option or a missing value, or
+// when --core or --out is not given.
 bool parseArgs(int argc, char** argv, Args& a) {
     for (int i = 1; i < argc; ++i) {
         const std::string s = argv[i];
@@ -237,10 +223,11 @@ bool parseArgs(int argc, char** argv, Args& a) {
     return !a.core.empty() && !a.out.empty();
 }
 
-// Parse the named-location CSV. A malformed line is a HARD ERROR, never a skip:
-// silently dropping a requested location would change the cube set between runs
-// of the same configuration, which is the same failure mode the lattice's
-// miss-is-fatal rule exists to prevent.
+// Read the named-location file, one name,lat_deg,lon_deg[,height_m[,edge_m]]
+// per line. Text after '#' and blank lines are skipped. A malformed line, an
+// empty name or one of kNameLen characters or more, a latitude outside
+// [-90, 90] or a repeated name is an error with the line number, so a requested
+// location is never dropped.
 bool parseLocations(const std::string& path, std::vector<NamedLoc>& out, std::string& err) {
     std::ifstream f(path);
     if (!f) { err = "cannot open --locations file '" + path + "'"; return false; }
@@ -248,7 +235,7 @@ bool parseLocations(const std::string& path, std::vector<NamedLoc>& out, std::st
     int lineno = 0;
     while (std::getline(f, line)) {
         ++lineno;
-        // strip comments and whitespace
+        // Strip comments and surrounding whitespace
         const size_t h = line.find('#');
         if (h != std::string::npos) line = line.substr(0, h);
         size_t b = line.find_first_not_of(" \t\r\n");
@@ -264,9 +251,7 @@ bool parseLocations(const std::string& path, std::vector<NamedLoc>& out, std::st
             size_t p1 = cur.find_last_not_of(" \t");
             tok.push_back(p0 == std::string::npos ? std::string() : cur.substr(p0, p1 - p0 + 1));
         }
-        // Header row, at ANY column count. Keying this on tok.size()==3 meant a
-        // header that also declared the optional height/edge columns was parsed
-        // as data and the run died on "could not parse a numeric field".
+        // A row whose first field is "name" is a header, whatever its number of fields
         if (!tok.empty() && tok[0] == "name") continue;
         if (tok.size() < 3 || tok.size() > 5) {
             err = path + ":" + std::to_string(lineno) +
@@ -306,6 +291,7 @@ bool parseLocations(const std::string& path, std::vector<NamedLoc>& out, std::st
     return true;
 }
 
+// Embree error callback: print the error to stderr.
 void embreeError(void*, RTCError code, const char* str) {
     std::cerr << "[flux_cube_geom] Embree error " << code << ": " << (str ? str : "") << "\n";
 }
@@ -333,11 +319,11 @@ int main(int argc, char** argv) {
                     named.size(), named.size() == 1 ? "y" : "ies");
     }
 
-    // ---------------------------------------------------------------- meshes
+    // Meshes
     ptm::MeshUtils core_utils;
-    // importTriangulatedMesh is the PLY entry point the engine itself uses for
-    // mesh.import_file (ptm_thermal_sim.cpp:14683). importMeshFromFile is the
-    // PTMTOPO binary loader and will reject a PLY.
+    // importTriangulatedMesh is the PLY reader the engine uses for
+    // mesh.import_file. importMeshFromFile reads the PTMTOPO binary format and
+    // rejects a PLY.
     std::shared_ptr<ptm::Mesh> core;
     if (core_utils.importTriangulatedMesh(args.core, 1.0)) core = core_utils.getMesh();
     if (!core || core->faces.empty()) {
@@ -372,8 +358,8 @@ int main(int argc, char** argv) {
         std::printf("ring mesh : NONE (f_ring will be 0 everywhere by construction)\n");
     }
 
-    // Face geometry: centroid, normal, area, and the geometry hash the engine's
-    // own view-factor gate uses, so the cache key is the same identity test.
+    // Facet centroid, normal turned away from the body center, and area, and the
+    // mesh-identity hash the engine compares with the cache
     std::vector<Vec3> fc(n_core_f), fn(n_core_f);
     std::vector<double> farea(n_core_f);
     double geomhash = 0.0;
@@ -387,7 +373,7 @@ int main(int argc, char** argv) {
         const double m = norm(n);
         farea[i] = 0.5 * m;
         Vec3 nn = (m > 0) ? n * (1.0 / m) : Vec3(0, 0, 1);
-        if (dot(nn, unit(fc[i])) < 0) nn = nn * -1.0;   // outward
+        if (dot(nn, unit(fc[i])) < 0) nn = nn * -1.0;   // away from the body center
         fn[i] = nn;
     }
     for (size_t i = 0; i < n_core_f; ++i)
@@ -395,10 +381,10 @@ int main(int argc, char** argv) {
     std::printf("geomhash  : %.10g   (matches the PTM_HMATRIX_VF_REPLACE mesh-identity test)\n",
                 geomhash);
 
-    // ------------------------------------------------------------- site frame
+    // Site frame
     Vec3 C;
     if (args.have_center) {
-        // Direction from lat/lon; radius resolved by the drop ray below.
+        // Direction from latitude and longitude. Heights come from the vertical rays below.
         C = dirFromLatLon(args.center_lat, args.center_lon);
     } else {
         Vec3 s(0, 0, 0);
@@ -409,11 +395,11 @@ int main(int argc, char** argv) {
         std::printf("center    : (not given) using core centroid direction "
                     "lat=%.6f lon=%.6f\n", args.center_lat, args.center_lon);
     }
-    // U = C, NOT unit(C): dirFromLatLon already normalized, and the centroid
-    // branch below normalizes its own average. Re-normalizing here divided by a
-    // |C| that differs from 1 by an ulp and put the site frame one bit away from
-    // the direction a named location computes from the same lat/lon.
-    const Vec3 U = C;                             // local vertical (plumb line)
+    // U = C with no second normalization: both branches above give a unit
+    // vector, and normalizing again can change U by an ulp, after which a named
+    // location at the site coordinates would differ from the origin cube.
+    // North is undefined within 0.1 deg of the spin axis.
+    const Vec3 U = C;                             // site vertical, the radial direction at the center
     const Vec3 zbody(0, 0, 1);
     const double zdotu = dot(zbody, U);
     if (std::fabs(zdotu) > std::cos(0.1 * kPi / 180.0)) {
@@ -423,12 +409,13 @@ int main(int argc, char** argv) {
         return 3;
     }
     const Vec3 N = unit(zbody - U * zdotu);       // local north
-    const Vec3 E = cross(N, U);                   // local east; (E,N,U) right-handed
+    const Vec3 E = cross(N, U);                   // local east, (E, N, U) right-handed
     std::printf("frame     : lat=%.6f lon=%.6f  |z.U|=%.6f (%.2f deg from pole)\n",
                 args.center_lat, args.center_lon, std::fabs(zdotu),
                 90.0 - std::acos(std::fabs(zdotu)) * 180.0 / kPi);
 
-    // Mean core radius, to give the drop rays a sane start altitude.
+    // Radii of the core facet centroids. The mean sets the frame origin and the
+    // relief sets the start height of the vertical placement rays.
     double r_mean = 0.0, r_max = 0.0, r_min = 1e300;
     for (size_t i = 0; i < n_core_f; ++i) {
         const double r = norm(fc[i]);
@@ -439,12 +426,11 @@ int main(int argc, char** argv) {
     std::printf("relief    : r_min=%.3f r_max=%.3f (relief %.3f m), r_mean=%.3f m\n",
                 r_min, r_max, relief, r_mean);
 
-    // --------------------------------------------- local facet length scale
-    // The site-relative height factor multiplies the MEDIAN EQUIVALENT EDGE of
-    // the CORE faces whose centroid falls inside the grid disk. Defined here,
-    // measured here, and written into the file -- never assumed from the
-    // mesh-wide statistics, which at a refined site are several times coarser
-    // than the terrain the cubes actually sit on.
+    // Local length scale: the median equivalent edge of the core facets whose
+    // centroids lie within the lattice radius of the center, at least 50 m,
+    // taken in the E-N plane. It is written to the cache. Mesh-wide
+    // statistics are not used, since a mesh refined near the site is finer
+    // there than on average.
     const Vec3 C_surf_guess = U * r_mean;
     const double kLocalScaleDisk =
         (args.radius_m >= 50.0) ? args.radius_m : 50.0;
@@ -453,11 +439,8 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < n_core_f; ++i) {
         const Vec3 d = fc[i] - C_surf_guess;
         const double de = dot(d, E), dn = dot(d, N);
-        // The local length scale is a property of the TERRAIN, not of the
-        // lattice, so it is measured over a sensible neighborhood even when the
-        // lattice is tiny or absent. Without the floor, --radius 0 (one origin
-        // cube) and --radius <0 (named locations only) sample an empty disk and
-        // the tool aborts with "no core faces inside the grid disk".
+        // The 50 m floor keeps the sample nonempty when the lattice is a single
+        // cube (--radius 0) or absent (--radius < 0)
         if (de * de + dn * dn <= kLocalScaleDisk * kLocalScaleDisk)
             local_edges.push_back(equivalentEdge(farea[i]));
     }
@@ -491,7 +474,7 @@ int main(int argc, char** argv) {
                     "fine mesh, but confirm it is what you meant -- --height-m overrides it.\n");
     }
 
-    // ----------------------------------------------------------- Embree scene
+    // Embree scene
     RTCDevice dev = rtcNewDevice("");
     if (!dev) { std::cerr << "FATAL: could not create Embree device\n"; return 3; }
     rtcSetDeviceErrorFunction(dev, embreeError, nullptr);
@@ -499,10 +482,10 @@ int main(int argc, char** argv) {
     rtcSetSceneFlags(scene, RTC_SCENE_FLAG_ROBUST);
     rtcSetSceneBuildQuality(scene, RTC_BUILD_QUALITY_HIGH);
 
-    // Recenter on the SITE, not the mesh bounding box: Embree's vertex buffer is
-    // float32, and at a selenocentric magnitude of 1.74e6 m that is a ~0.1 m
-    // quantum -- larger than the cube height itself. Referred to the site, the
-    // grid rim sits at 500 m where float32 resolves ~0.03 mm.
+    // Vertices are stored relative to the frame origin because Embree stores
+    // them in float32. At a body-centered distance of 1.74e6 m the float32
+    // spacing is 0.125 m, larger than a typical cube height. At 500 m from the
+    // origin it is 0.03 mm.
     const Vec3 org = U * r_mean;
     auto attachMesh = [&](const std::vector<std::array<double,3>>& V,
                           const std::vector<std::array<int,3>>& F) {
@@ -535,6 +518,7 @@ int main(int argc, char** argv) {
     if (geom_ring != 0xFFFFFFFFu) std::printf(", ring geomID=%u", geom_ring);
     std::printf(")\n");
 
+    // One ray in body-fixed coordinates. gid is RTC_INVALID_GEOMETRY_ID on a miss.
     auto castRay = [&](const Vec3& o, const Vec3& d, float tnear, float tfar,
                        unsigned& gid, unsigned& pid, float& thit) {
         RTCRayHit rh{};
@@ -553,7 +537,7 @@ int main(int argc, char** argv) {
         gid = rh.hit.geomID; pid = rh.hit.primID; thit = rh.ray.tfar;
     };
 
-    // ------------------------------------------------------------- placement
+    // Placement. Vertical rays start relief + 100 m above the frame origin.
     const int n_lat = static_cast<int>(std::floor(args.radius_m / args.spacing_m));
     std::vector<CubeRecord> cubes;
     std::vector<Vec3> centers;
@@ -561,11 +545,12 @@ int main(int argc, char** argv) {
     int n_miss = 0, n_ring_hit = 0;
     double max_tilt = 0.0;
 
-    // ONE placement routine for both the lattice and the named locations. That
-    // is deliberate and it is what the byte-identity discriminator tests: a
-    // named location given a lattice cube's own coordinates must produce a
-    // bit-identical cube, which can only hold if neither path has its own copy
-    // of the drop ray, the frame projection, or the slope/aspect arithmetic.
+    // One placement routine serves the lattice and the named locations, so a
+    // named location at a lattice point's coordinates gives the same cube to the
+    // last bit.
+    // A ray is dropped along -U from above the point (x, y) of the tangent plane.
+    // A miss or a hit on the ring is an error. The cube center is the hit point
+    // plus h_use along U.
     std::vector<std::string> names;
     const bool want_names = !named.empty();
     auto place = [&](double x, double y, double h_use, double e_use,
@@ -609,8 +594,8 @@ int main(int argc, char** argv) {
         return true;
     };
 
-    // radius < 0 means NO lattice at all -- named locations only. (radius == 0
-    // still yields the single origin cube, which is a different, useful thing.)
+    // radius < 0: no lattice, named locations only. radius == 0 gives the single
+    // origin cube.
     if (args.radius_m >= 0.0) {
         for (int i = -n_lat; i <= n_lat; ++i) {
             for (int j = -n_lat; j <= n_lat; ++j) {
@@ -628,23 +613,15 @@ int main(int argc, char** argv) {
     }
     const size_t n_lattice = cubes.size();
 
-    // --- named locations, appended after the lattice -----------------------
+    // Named locations, after the lattice
     for (const NamedLoc& L : named) {
-        // lat/lon -> the SITE frame, via the same basis the lattice uses. At the
-        // site's own lat/lon this yields exactly (0, 0), so a named location
-        // placed there reproduces the lattice origin cube bit for bit.
-        // dirFromLatLon already returns a unit vector and the site frame now
-        // takes U = C directly, so ONE call is the whole story on both paths.
-        // (An earlier version compensated by normalizing twice here to match a
-        // double-normalized U -- symptom-matching. The clean fix is to stop
-        // normalizing twice on the other side, which is what U = C does.)
+        // Offsets x = r_mean d.E and y = r_mean d.N project the point at the mean
+        // radius in direction d onto the site tangent plane. At the site's own
+        // coordinates they are zero to the last bit, which reproduces the origin cube.
         const Vec3 d = dirFromLatLon(L.lat, L.lon);
-        // Difference the DIRECTIONS first, then scale. The algebraically
-        // identical `d * r_mean - org` subtracts two ~1.7e6 m vectors to get a
-        // ~0 m result -- catastrophic cancellation that left a ~1e-11 m residue
-        // in the recorded offset even when the directions agreed exactly, and
-        // broke the grid-vs-named bit-identity check. Differencing first makes
-        // the site-center case exactly zero instead of nearly zero.
+        // The unit vectors are differenced before scaling. Scaling first would
+        // subtract two body-radius-sized vectors and leave a round-off residue
+        // where the offset should be zero.
         const Vec3 rel = (d - U) * r_mean;
         const double x = dot(rel, E), y = dot(rel, N);
         const double rr = std::sqrt(x * x + y * y);
@@ -676,7 +653,9 @@ int main(int argc, char** argv) {
                     names[k].c_str(), cubes[k].x_m, cubes[k].y_m,
                     cubes[k].face_id, cubes[k].height_achieved_m, cubes[k].edge_m);
 
-    // ---------------------------------------------------------- hemisphere sweep
+    // Hemisphere sweep. Each patch traces N rays from the cube center: half-row
+    // A takes the first N/2 and half-row B the rest. Rays longer than tfar count
+    // as sky.
     const std::array<Vec3, kNumFaces> face_normals = {
         U, U * -1.0, N, N * -1.0, E, E * -1.0
     };
@@ -703,9 +682,10 @@ int main(int argc, char** argv) {
         const Vec3&  o  = centers[ci];
         const Frame  fr = buildFrame(n);
 
-        // Per-patch Cranley-Patterson offsets. Deterministic in (seed, patch),
-        // so the cache is reproducible, but decorrelated between patches so the
-        // shared point grain cannot print a stripe across the lattice.
+        // Cranley-Patterson shifts (Cranley and Patterson, 1976), one pair per
+        // half-row. They depend only on (seed, patch), so the cache is
+        // reproducible, and differ between patches, so neighboring cubes do not
+        // share one sampling pattern, which would show as stripes in a flux map.
         std::mt19937_64 rng(args.seed * 0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(p) + 1ULL);
         std::uniform_real_distribution<double> uni(0.0, 1.0);
         const double cp_a[2] = {uni(rng), uni(rng)};   // half-row A
@@ -719,6 +699,8 @@ int main(int argc, char** argv) {
             const double* cp = half_a ? cp_a : cp_b;
             const uint32_t kk = half_a ? k : (k - N_half);
             const uint32_t nn = half_a ? N_half : (N_rays - N_half);
+            // 2-D Hammersley point ((k + 0.5)/n, radical inverse of k), shifted
+            // modulo 1, mapped to the disk and lifted to the hemisphere
             double u = (static_cast<double>(kk) + 0.5) / static_cast<double>(nn) + cp[0];
             double v = radicalInverse2(kk) + cp[1];
             u -= std::floor(u); v -= std::floor(v);
@@ -736,7 +718,7 @@ int main(int argc, char** argv) {
             else                                { if (half_a) ++ring_a; else ++ring_b; }
         }
 
-        // Combined row = A + B, normalized by the full ray count.
+        // Combined row A + B, divided by the full ray count
         std::map<int32_t, uint32_t> hits = hits_a;
         for (const auto& kv : hits_b) hits[kv.first] += kv.second;
 
@@ -750,8 +732,8 @@ int main(int argc, char** argv) {
             f_max = std::max(f_max, F);
             sumF += F;
         }
-        // Optional lossy truncation. Default 0 => this loop does nothing. When it
-        // is on, the dropped weight is measured and reported, never assumed small.
+        // Optional truncation (truncate_rel > 0). The dropped weight is added back
+        // in the closure residual.
         double dropped = 0.0;
         if (args.truncate_rel > 0.0) {
             const double cut = args.truncate_rel * f_max;
@@ -765,7 +747,7 @@ int main(int argc, char** argv) {
             sumF -= dropped;
         }
 
-        // Partners needed to reach half the terrain weight.
+        // Fewest partners whose entries reach half the stored row sum
         std::vector<float> vals;
         vals.reserve(row.size());
         for (const auto& e : row) vals.push_back(e.second);
@@ -773,15 +755,15 @@ int main(int argc, char** argv) {
         double acc = 0.0; uint32_t n50 = 0;
         for (float v : vals) { acc += v; ++n50; if (acc >= 0.5 * sumF) break; }
 
-        // Split-half total variation: 0.5 * sum_j |F_a[j] - F_b[j]|, each half-row
-        // normalized by its own ray count. This is the MC accuracy metric, and it
-        // bounds the flux disagreement directly: |E_a - E_b| <= TV * max_j B_j.
+        // Split-half total variation TV = 0.5 sum_j |F_a[j] - F_b[j]|, each
+        // half-row divided by its own ray count. For radiosities in [0, B_max],
+        // |E_a - E_b| <= (TV + |sum_j F_a[j] - sum_j F_b[j]| / 2) B_max.
         const double invA = 1.0 / static_cast<double>(N_half);
         const double invB = 1.0 / static_cast<double>(N_rays - N_half);
         double tv = 0.0;
         {
-            // Union of the two half-rows' keys; a face hit by only one half still
-            // contributes its full weight to the disagreement, which is the point.
+            // Over the union of both half-rows. A facet hit by one half only
+            // contributes its full weight.
             for (const auto& kv : hits) {
                 const auto ia = hits_a.find(kv.first);
                 const auto ib = hits_b.find(kv.first);
@@ -811,7 +793,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // --------------------------------------------------------------- reporting
+    // Report: median and 99th percentile of the patch statistics per face orientation
     std::printf("\n--- per face orientation (p50 / p99 / max) ---\n");
     std::printf("%-8s %10s %10s %10s %10s %10s %10s\n",
                 "face", "row_len", "f_sky", "f_ring", "f_max", "n50", "splithalf");
@@ -848,7 +830,8 @@ int main(int argc, char** argv) {
         return 3;
     }
 
-    // f_ring disclosure -- measured, never assumed zero.
+    // Largest f_ring. The ring has no radiosity, so a nonzero f_ring is
+    // radiation from the ring that the product leaves out.
     double fring_max = 0.0;
     for (const auto& pr : patches) fring_max = std::max(fring_max, static_cast<double>(pr.f_ring));
     std::printf("max f_ring over all patches: %.6f%s\n", fring_max,
@@ -857,7 +840,7 @@ int main(int argc, char** argv) {
                       "That IR source is missing from the product; report it."
                     : "   (grid sits inside the core, as intended)");
 
-    // ------------------------------------------------------------------ write
+    // Write the cache in the order of FcgHeader
     uint64_t total_nnz = 0;
     for (size_t p = 0; p < n_patch; ++p) {
         patches[p].row_offset = total_nnz;
@@ -921,9 +904,7 @@ int main(int argc, char** argv) {
         out.write(reinterpret_cast<const char*>(rows_v[p].data()),
                   static_cast<std::streamsize>(rows_v[p].size() * sizeof(float)));
     out.write(json, json_len);
-    // Names LAST, after the JSON: every reader written against the original
-    // layout parses everything before this at unchanged offsets and ignores
-    // the tail, so adding named locations did not break the format.
+    // Names last, after the JSON, so every other part keeps its offset
     if (want_names) {
         std::vector<char> nb(static_cast<size_t>(n_cubes) * kNameLen, 0);
         for (size_t k = 0; k < n_cubes && k < names.size(); ++k)

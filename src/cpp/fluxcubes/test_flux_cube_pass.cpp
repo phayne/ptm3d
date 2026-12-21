@@ -1,67 +1,39 @@
-// test_flux_cube_pass.cpp
-// ---------------------------------------------------------------------------
-// Unit test for the flux-cube post-solve pass, on SYNTHETIC geometry whose
-// answers are closed forms. No mesh, no Embree, no SPICE, no illumination
-// model -- the pass takes its ray casting and primary-body physics as
-// callbacks, so the test supplies deterministic ones and knows the truth.
-//
-// What each arm can falsify:
-//
-//  A. SEALED NADIR (one partner face, F = 1, no indirect flux)
-//       Q_terrain_ir  == eps*sigma*T^4          exactly
-//       Q_terrain_vis == A_src * Q_dir_face     exactly
-//     Falsifies the reconstruction wiring, the row dot, and the component
-//     assignment. This is the "905 W/m^2 under a lander" anchor from the design.
-//
-//  B. INDIRECT TERM. Same cell, now with a non-zero absorbed indirect flux:
-//       Q_terrain_ir == eps*sigma*T^4 + (1-eps)*(Q_ind_ir/eps)
-//     Falsifies dropping or mis-weighting the reflected part -- the term a
-//     naive implementation forgets, and the one that carries PSR heat.
-//
-//  C. SHADOW PROBE. A synthetic occluder blocks the four rim probes but not the
-//     center. V_sun must be 1/5 and the penumbral flag must be SET. An
-//     implementation that probes only the center reports V_sun = 1 and a clear
-//     flag, and this arm fails it.
-//
-//  D. DIRECT-SOLAR ORIENTATION. With the Sun along +U, the zenith face must see
-//     S*V_sun and the nadir face exactly 0. Falsifies a sign flip or a face
-//     mis-assignment that arm A cannot see (arm A has no direct beam).
-//
-//  E. CHUNKED WINDOW (positive control). A chunked run integrates one grid
-//     point past its export window (thermal.checkpoint_lookahead_steps: 1), so
-//     equilibration + output is one SHORT of total_time_steps. That window MUST
-//     run, and it must read the FIRST n_steps epochs after equilibration -- not
-//     the look-ahead step, and not an epoch window shifted by one. The fixture
-//     ramps T with absolute step so a shifted read gives a different number:
-//     10 K per step, against a 1e-9 K check.
-//     Before the fix this arm was refused outright, which is why flux cubes
-//     could not be produced for any chunked window.
-//
-//  J. TIME-AXIS REFUSAL (negative control). An output window that runs PAST the
-//     end of the integrated series -- equilibration_steps + n_steps >
-//     total_time_steps -- MUST still be refused. This is the case the check was
-//     written for: accepting it reads past the end of every series and cube
-//     rows silently stop lining up with time_steps.txt (the output-epoch drift defect
-//     class). Relaxing == to <= must not cost this refusal.
-//
-//  F. CACHE-KEY REFUSAL (negative control). A cache built for a different mesh
-//     MUST be refused, never rebuilt or applied anyway.
-//
-//  G. GRAY-PATH REFUSAL (negative control). Missing band-separated series MUST
-//     be refused rather than emitting zeros or a merged column.
-//
-//  L. MOVED NAMED LOCATION (negative controls plus positive controls). A
-//     location whose configured lat/lon, height_m or edge_m differs from the
-//     cache MUST be refused; the same coordinates, a 5 mm difference inside the
-//     1 cm tolerance, and a name-only entry MUST run. Before the fix the pass
-//     compared names only and accepted every case.
-//
-//  M. SHORT EPHEMERIS (negative controls). A Sun or primary-body series that
-//     ends before the window does MUST be refused. Before the fix the pass
-//     read the uncovered epochs as "no sun" and reported zero direct flux.
-//
-// Exit code = number of failures.
-// ---------------------------------------------------------------------------
+/**
+ * @file test_flux_cube_pass.cpp
+ * @brief Unit test of the flux-cube pass on synthetic geometry with closed-form answers.
+ *
+ * No mesh, Embree, SPICE or illumination model is used: the test passes its own
+ * occlusion function and a one-cube cache whose nadir face sees a single facet
+ * with F = 1 (a sealed cell). The arms, by the letters the program prints:
+ *
+ * A (sealed nadir, no indirect flux): terrain_ir = eps sigma T^4 and
+ * terrain_vis = A_src Q_dir, which tests the radiosity reconstruction, the row
+ * sum and the component order. With eps = 0.95 and T = 360 K, terrain_ir is
+ * 905 W m^-2.
+ * B (indirect term): terrain_ir = eps sigma T^4 + (1 - eps) Q_ir/eps, which
+ * fails if the reflected part is dropped or weighted wrongly.
+ * C (shadow probe): an occluder blocks the four rim probes and not the center,
+ * so V_sun = 1/5 and the penumbral flag is set. A center-only probe gives 1.
+ * D (orientation): with the Sun along +U the zenith face gets S V_sun and the
+ * nadir and north faces 0.
+ * E (chunked window): with one look-ahead step, equilibration plus output is
+ * one less than total_time_steps. The pass must run and read the first n_steps
+ * epochs after equilibration. T rises 10 K per absolute step, so a one-step
+ * shift fails the 1e-9 K check.
+ * J (time axis, must stop): an output window that ends past the integrated
+ * series.
+ * F, G, H, I (must stop): a cache for another mesh, missing band-separated
+ * series, no occlusion function, a facet with eps below the inversion limit.
+ * M (must stop): a Sun or primary ephemeris shorter than the window.
+ * L (named locations): a configured latitude, height_m or edge_m that differs
+ * from the cache must stop the pass. The same coordinates, a 5 mm shift inside
+ * the 1 cm tolerance, and a name-only entry must run.
+ * K (body sphere): with an open mesh and a Sun below the horizon behind the
+ * body, the east face must get 0 with the sphere test and S cos(5 deg) without.
+ * A Sun that clears the sphere must give the same output to the last bit either way.
+ *
+ * The exit code is the number of failures.
+ */
 
 #include "flux_cube_format.h"
 #include "flux_cube_pass.h"
@@ -84,8 +56,9 @@ namespace {
 
 constexpr double SIGMA = 5.670374419e-8;
 
-// Write a one-cube cache whose NADIR patch sees exactly one partner face with
-// F = 1 (a sealed cell) and whose other five faces are pure sky.
+// Write a one-cube cache whose nadir patch sees one partner facet with F = 1
+// (a sealed cell) and whose other five patches see only sky. The cube sits
+// height above the frame origin at 1e6 m along +x.
 std::string writeCache(const std::string& dir, int32_t partner_face,
                        double geomhash, uint64_t n_faces_core,
                        double height, double edge,
@@ -158,6 +131,7 @@ std::string writeCache(const std::string& dir, int32_t partner_face,
     return path;
 }
 
+// The parts of a .fcb file the arms check
 struct Fcb {
     FcbHeader h{};
     std::vector<double> flux;
@@ -165,6 +139,7 @@ struct Fcb {
     std::vector<uint8_t> penumbral;
 };
 
+// Read the header, flux, t_face and penumbral arrays of a .fcb file.
 bool readFcb(const std::string& path, Fcb& f) {
     std::ifstream i(path, std::ios::binary);
     if (!i) return false;
@@ -184,30 +159,29 @@ bool readFcb(const std::string& path, Fcb& f) {
     return static_cast<bool>(i);
 }
 
+// Flux [W m^-2] of one cube, face, component and output step
 double at(const Fcb& f, int cube, int face, int comp, int step) {
     return f.flux[((static_cast<size_t>(cube) * f.h.n_faces_per_cube + face) *
                    f.h.n_components + comp) * f.h.n_steps + step];
 }
 
-// ---- the run fixture -------------------------------------------------------
+// Synthetic run: NF facets, EQ equilibration and NS output steps, uniform
+// properties, and the ephemerides and occlusion function the arms set
 struct Fixture {
     static constexpr size_t NF = 4;      // synthetic mesh faces
     static constexpr int EQ = 3;         // equilibration steps
     static constexpr int NS = 2;         // output steps
-    static constexpr int TT = EQ + NS;   // integrated steps with NO look-ahead
-    // A chunked window integrates `lookahead` grid points past its export
-    // window so the checkpoint it hands the next chunk is the state at that
-    // chunk's FIRST epoch (thermal.checkpoint_lookahead_steps). Those points
-    // are integrated and never exported, so the series are sized to tt() while
-    // `times` stays NS long. Default 0 keeps every pre-existing arm unchanged.
+    static constexpr int TT = EQ + NS;   // integrated steps without look-ahead
+    // A chunked window integrates lookahead steps past its export window, so
+    // the checkpoint it passes on is the state at the next chunk's first epoch
+    // (thermal.checkpoint_lookahead_steps). Those steps are not exported: the
+    // series have tt() steps and times keeps NS. Default 0, no look-ahead.
     int lookahead = 0;
     int tt() const { return TT + lookahead; }
     int32_t partner = 2;
     double eps = 0.95, albedo = 0.20, T = 360.0;
-    // Temperature as a function of ABSOLUTE step: T + dT_per_step * t. Default
-    // 0 makes every step identical, which is what arms A-I assume. A non-zero
-    // value is what lets the chunked arm tell the right epoch window from a
-    // shifted one.
+    // Temperature at absolute step t: T + dT_per_step t. Arms A-I use 0, so all
+    // steps are equal. Arm E uses a nonzero value to detect a shifted window.
     double dT_per_step = 0.0;
     double tempAt(int t) const { return T + dT_per_step * static_cast<double>(t); }
     double q_dir_face = 0.0, q_ind_ir = 0.0, q_ind_vis = 0.0;
@@ -218,7 +192,7 @@ struct Fixture {
 
     std::vector<double> times{0.0, 21600.0};
     std::vector<std::string> tstr{"2028-08-03T22:21:00.000", "2028-08-04T04:21:00.000"};
-    std::vector<double> direct;                      // flat [f*TT + t]
+    std::vector<double> direct;                      // flat [f*tt() + t]
     std::vector<std::vector<double>> temps, isol, iir;
     std::vector<std::array<double, 3>> sunpos, pripos;
 
@@ -259,12 +233,12 @@ struct Fixture {
         in.primary_radius_km = 0.0;
         const double Sv = S;
         in.solar_const = [Sv](int) { return Sv; };
-        // No incidence-albedo function: A_src falls back to the Bond value, and
-        // the pass records that in the header rather than assuming it silently.
+        // No incidence-albedo function, so A_src is the Bond albedo (recorded
+        // in the JSON)
         const bool rim = block_rim_only, all = block_all;
-        // Origin x == the cube center x (1e6 + h) is the CENTER probe; the four
-        // rim probes are displaced in y/z. Blocking exactly the displaced ones
-        // is what makes arm C discriminate a 1-ray probe from a 5-ray one.
+        // The center probe lies on the x axis. The four rim probes are offset
+        // in y (E) and z (N), and in arm C only they are blocked, which tells a
+        // one-ray probe from a five-ray one.
         in.occluded = [rim, all](const std::array<double, 3>& o,
                                  const std::array<double, 3>&) {
             if (all) return true;
@@ -296,11 +270,11 @@ int main() {
     const std::string base = "output/flux_cubes/unit";
     const double GH = 12345.678;
 
-    // ---------------------------------------------------------------- ARM A
+    // Arm A
     {
         std::printf("\n--- ARM A: sealed nadir, no indirect flux ---\n");
         Fixture fx;
-        fx.q_dir_face = 500.0;   // the FACE under the cube is sunlit
+        fx.q_dir_face = 500.0;   // The facet under the cube is sunlit
         fx.build();
         const std::string dir = base + "/armA";
         const std::string cache = writeCache(dir, fx.partner, GH, Fixture::NF, 0.108, 0.108);
@@ -326,7 +300,7 @@ int main() {
         }
     }
 
-    // ---------------------------------------------------------------- ARM B
+    // Arm B
     {
         std::printf("\n--- ARM B: the reflected-IR term (1-eps)*Q_ind_ir/eps ---\n");
         Fixture fx;
@@ -360,7 +334,7 @@ int main() {
         }
     }
 
-    // ---------------------------------------------------------------- ARM C+D
+    // Arm C+D
     {
         std::printf("\n--- ARM C/D: 5-ray shadow probe, penumbral flag, and orientation ---\n");
         Fixture fx;
@@ -375,8 +349,8 @@ int main() {
         else {
             Fcb f;
             readFcb(dir + "/flux_cubes/flux_cubes.fcb", f);
-            // V_sun = 1 clear of 5 => zenith sees S/5; a center-only probe would
-            // report the full S and no penumbral flag.
+            // One clear probe of five: the zenith face gets S/5. A center-only
+            // probe would give S and no penumbral flag.
             check("zenith direct = V_sun*S, V_sun = 1/5", at(f, 0, kFaceZenith, kCompDirect, 0),
                   fx.S / 5.0, 1e-9, fails);
             check("nadir direct = 0 (Sun overhead)", at(f, 0, kFaceNadir, kCompDirect, 0),
@@ -390,12 +364,12 @@ int main() {
         }
     }
 
-    // ---------------------------------------------------------------- ARM E
+    // Arm E
     {
         std::printf("\n--- ARM E: chunked window (checkpoint look-ahead), MUST run ---\n");
         Fixture fx;
-        fx.lookahead = 1;         // the chunk integrates one unexported step
-        fx.dT_per_step = 10.0;    // T varies with ABSOLUTE step, so a shift shows
+        fx.lookahead = 1;         // One integrated step that is not exported
+        fx.dT_per_step = 10.0;    // T varies with absolute step, so a shift shows
         fx.build();
         const std::string dir = base + "/armE";
         const std::string cache = writeCache(dir, fx.partner, GH, Fixture::NF, 0.108, 0.108);
@@ -417,10 +391,9 @@ int main() {
                             "not be exported)\n", f.h.n_steps, Fixture::NS);
                 ++fails;
             } else {
-                // The exported epochs are the FIRST NS after equilibration:
-                // absolute steps EQ and EQ+1, never EQ+1 and EQ+2 (a shift into
-                // the look-ahead) and never EQ-1 and EQ (a shift back into
-                // equilibration).
+                // The exported epochs are absolute steps EQ and EQ+1, not EQ+1
+                // and EQ+2 (shifted into the look-ahead) or EQ-1 and EQ
+                // (shifted into equilibration)
                 for (int k = 0; k < Fixture::NS; ++k) {
                     const int t_abs = Fixture::EQ + k;
                     char label[80];
@@ -432,9 +405,8 @@ int main() {
                     check(label, at(f, 0, kFaceNadir, kCompTerrainIR, k),
                           fx.eps * SIGMA * std::pow(fx.tempAt(t_abs), 4), 1e-9, fails);
                 }
-                // Discrimination, stated rather than assumed: a one-step shift
-                // would move T_face[0] by dT_per_step, which is 1e10 times the
-                // 1e-9 tolerance above.
+                // A one-step shift would move T_face[0] by dT_per_step, 1e10
+                // times the tolerance
                 const double shifted = fx.tempAt(Fixture::EQ + 1);
                 std::printf("  (a one-step shift would report T_face[0] = %.3f K instead "
                             "of %.3f K -- so this arm discriminates)\n",
@@ -447,13 +419,12 @@ int main() {
         }
     }
 
-    // ------------------------------------------------------- NEGATIVE CONTROLS
+    // Negative controls: each input must stop the pass
     std::printf("\n--- NEGATIVE CONTROLS (each MUST be refused) ---\n");
     {
-        // The output window runs PAST the end of the integrated series. The
-        // fixture's series are sized to tt() = TT = 5, so accepting this would
-        // read absolute step 5 out of a stride-5 array -- the refusal is what
-        // stands between this input and an out-of-bounds read.
+        // Arm J: the output window runs past the end of the series. The series
+        // have tt() = 5 steps, so running would read absolute step 5, out of
+        // bounds.
         Fixture fx; fx.build();
         const std::string dir = base + "/armJ";
         const std::string cache = writeCache(dir, fx.partner, GH, Fixture::NF, 0.108, 0.108);
@@ -474,7 +445,7 @@ int main() {
         Fixture fx; fx.build();
         const std::string dir = base + "/armF";
         const std::string cache = writeCache(dir, fx.partner, GH, Fixture::NF, 0.108, 0.108);
-        auto in = fx.inputs(cache, dir, GH * 2.0);   // wrong mesh identity
+        auto in = fx.inputs(cache, dir, GH * 2.0);   // Wrong mesh identity
         std::string err;
         const bool ran = runFluxCubePass(in, err);
         std::printf("  %-46s %s\n", "F: cache built for a different mesh",
@@ -486,7 +457,7 @@ int main() {
         const std::string dir = base + "/armG";
         const std::string cache = writeCache(dir, fx.partner, GH, Fixture::NF, 0.108, 0.108);
         auto in = fx.inputs(cache, dir, GH);
-        in.indirect_ir_series = nullptr;             // the gray path
+        in.indirect_ir_series = nullptr;             // Gray solve, no band split
         std::string err;
         const bool ran = runFluxCubePass(in, err);
         std::printf("  %-46s %s\n", "G: gray path (no band-separated series)",
@@ -498,7 +469,7 @@ int main() {
         const std::string dir = base + "/armH";
         const std::string cache = writeCache(dir, fx.partner, GH, Fixture::NF, 0.108, 0.108);
         auto in = fx.inputs(cache, dir, GH);
-        in.occluded = nullptr;                       // no ray tracer
+        in.occluded = nullptr;                       // No ray tracer
         std::string err;
         const bool ran = runFluxCubePass(in, err);
         std::printf("  %-46s %s\n", "H: no ray-occlusion function",
@@ -506,7 +477,7 @@ int main() {
         if (ran) ++fails; else std::printf("      reason: %.140s\n", err.c_str());
     }
     {
-        Fixture fx; fx.eps = 1e-6; fx.build();       // eps below the guard
+        Fixture fx; fx.eps = 1e-6; fx.build();       // eps below the inversion limit
         const std::string dir = base + "/armI";
         const std::string cache = writeCache(dir, fx.partner, GH, Fixture::NF, 0.108, 0.108);
         auto in = fx.inputs(cache, dir, GH);
@@ -517,10 +488,10 @@ int main() {
         if (ran) ++fails; else std::printf("      reason: %.140s\n", err.c_str());
     }
 
-    // ---------------------------------------------------------------- ARM M
-    // Ephemeris shorter than the window (PTM-600). The Sun is overhead, so a
-    // pass that ran would report zero direct flux at the uncovered epoch and a
-    // nonzero value at the covered one; it must refuse instead.
+    // Arm M
+    // Ephemeris shorter than the window. With the Sun overhead, a pass that ran
+    // would give zero direct flux at an uncovered epoch. It must stop instead,
+    // with a message that names the ephemeris.
     {
         std::printf("\n--- ARM M: Sun / primary ephemeris shorter than the window ---\n");
         struct Case { const char* tag; int sun_len; bool sun_null; int pri_len; };
@@ -552,11 +523,11 @@ int main() {
         }
     }
 
-    // ---------------------------------------------------------------- ARM L
-    // Named location MOVED in the config without rebuilding the cache. The
-    // cache holds 'pad_A' at the site origin (lat 0, lon 0 in this frame, at
-    // 1e6 m from the body center). The name check alone accepts every arm
-    // below; only the position check separates them.
+    // Arm L
+    // A named location changed in the configuration without rebuilding the
+    // cache. The cache holds 'pad_A' at the site origin (lat 0, lon 0, 1e6 m from
+    // the body center). Every case passes the name check, so only the position
+    // and size checks separate them.
     //   L1  same coordinates, height and edge         -> must run
     //   L2  lat moved 1e-3 deg (17.45 m)              -> must be refused
     //   L3  moved 5 mm, inside the 1 cm tolerance     -> must run
@@ -610,13 +581,14 @@ int main() {
         }
     }
 
-    // ---------------------------------------------------------------- ARM K
-    // PTM-823: an open patch has nothing below its terrain. Here the mesh blocks
-    // nothing at all; the body sphere R sits 1000 m below the cube, so its cap
-    // edge is acos(R/r) = 2.56 deg below the horizontal. A Sun 5 deg below the
-    // horizontal (toward +E) is behind the body: with body_blocks the east face
-    // must get 0 (without it, S cos 5 deg: the leak). A Sun 1 deg below the
-    // horizontal clears the sphere and must be bit-identical with and without.
+    // Arm K
+    // Body sphere on an open mesh, which has nothing below its terrain. The
+    // mesh blocks nothing. The sphere radius R is 1000 m below the cube, so the
+    // sphere's edge is acos(R/r) = 2.56 deg below the horizontal. A Sun 5 deg
+    // below the horizontal (toward +E) is behind the body: with the sphere test
+    // the east face gets 0, and without it S cos(5 deg). A Sun 1 deg below the
+    // horizontal clears the sphere, and the output must be the same to the last
+    // bit with and without the test.
     {
         std::printf("\n--- ARM K: open-patch body sphere (PTM-823) ---\n");
         const double R = 1.0e6 - 1000.0;

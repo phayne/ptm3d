@@ -1,4 +1,8 @@
-// memory_mapped_io.cpp
+/**
+ * @file memory_mapped_io.cpp
+ * @brief Memory-mapped files and the windowed and whole-file writers and
+ *        readers of the illumination cache file.
+ */
 #include "memory_mapped_io.h"
 #include <iostream>
 #include <fstream>
@@ -13,12 +17,12 @@
 #include <omp.h>
 #endif
 
-// SIMD includes for optimized conversion
+// AVX for the double to float32 conversion
 #ifdef __AVX__
 #include <immintrin.h>
 #endif
 
-// Linux-specific for memory info
+// Free-memory queries
 #ifdef __linux__
 #include <sys/sysinfo.h>
 #elif defined(__APPLE__)
@@ -28,9 +32,7 @@
 
 namespace thermal {
 
-// ============================================================================
-// WindowedMemoryMappedFile Implementation
-// ============================================================================
+// WindowedMemoryMappedFile
 
 WindowedMemoryMappedFile::WindowedMemoryMappedFile()
     : total_size_(0)
@@ -134,7 +136,7 @@ bool WindowedMemoryMappedFile::open(const std::string& filename, size_t total_si
         // Pre-allocate disk space to avoid fragmentation
         #ifdef __linux__
         if (fallocate(fd_, 0, 0, total_size) == -1) {
-            // Non-critical, just a performance optimization
+            // A failure costs only performance
         }
         #endif
     }
@@ -158,7 +160,7 @@ void* WindowedMemoryMappedFile::mapWindow(size_t offset, size_t window_size) {
         return nullptr;
     }
     
-    // Ensure window doesn't exceed file size
+    // Clip the window at the end of the file
     window_size = std::min(window_size, total_size_ - offset);
     if (window_size == 0) {
         return nullptr;
@@ -183,8 +185,8 @@ void* WindowedMemoryMappedFile::mapWindow(size_t offset, size_t window_size) {
         return nullptr;
     }
 #else
-    // Unix/Linux implementation
-    // Align offset to page boundary
+    // POSIX: mmap needs a page-aligned file offset, so the mapping starts at
+    // the page boundary below offset
     size_t page_offset = offset % page_size_;
     size_t aligned_offset = offset - page_offset;
     size_t aligned_size = window_size + page_offset;
@@ -192,7 +194,7 @@ void* WindowedMemoryMappedFile::mapWindow(size_t offset, size_t window_size) {
     int prot = read_only_ ? PROT_READ : (PROT_READ | PROT_WRITE);
     int flags = MAP_SHARED;
     
-    // Try to use huge pages for large windows
+    // Huge pages for windows of 2 MiB or more, retried without them on failure
     #ifdef MAP_HUGETLB
     if (aligned_size >= (2 * 1024 * 1024)) {
         flags |= MAP_HUGETLB;
@@ -202,7 +204,6 @@ void* WindowedMemoryMappedFile::mapWindow(size_t offset, size_t window_size) {
     void* mapped = mmap(nullptr, aligned_size, prot, flags, fd_, aligned_offset);
     
     if (mapped == MAP_FAILED) {
-        // Retry without huge pages if that was the issue
         #ifdef MAP_HUGETLB
         flags &= ~MAP_HUGETLB;
         mapped = mmap(nullptr, aligned_size, prot, flags, fd_, aligned_offset);
@@ -218,14 +219,15 @@ void* WindowedMemoryMappedFile::mapWindow(size_t offset, size_t window_size) {
     
     // Advise kernel about access pattern
     if (madvise(mapped, aligned_size, MADV_SEQUENTIAL) == -1) {
-        // Non-critical, just a performance hint
+        // A failure costs only performance
     }
     
-    // Store the actual mapped region (for unmapping)
+    // The two stores below are overwritten: the members end up holding the
+    // requested offset, size and pointer. unmapWindow() and syncWindow()
+    // recover the page-aligned region from offset modulo the page size.
     current_window_data_ = mapped;
     current_window_size_ = aligned_size;
     
-    // But return the user-requested offset
     current_window_data_ = static_cast<char*>(mapped) + page_offset;
 #endif
     
@@ -243,7 +245,7 @@ void WindowedMemoryMappedFile::unmapWindow() {
 #ifdef _WIN32
     UnmapViewOfFile(current_window_data_);
 #else
-    // Need to unmap the aligned region
+    // Unmap the page-aligned region that mapWindow() created
     size_t page_offset = current_window_offset_ % page_size_;
     void* aligned_addr = static_cast<char*>(current_window_data_) - page_offset;
     size_t aligned_size = current_window_size_ + page_offset;
@@ -295,11 +297,8 @@ void WindowedMemoryMappedFile::close() {
     read_only_ = false;
 }
 
-// ============================================================================
-// Helper Functions
-// ============================================================================
-
-// Get available system memory
+/// Free memory [bytes]: free plus buffer RAM on Linux, free plus inactive
+/// pages on macOS, 4 GiB elsewhere or if the query fails.
 static size_t getAvailableSystemMemory() {
 #ifdef __linux__
     struct sysinfo info;
@@ -316,24 +315,22 @@ static size_t getAvailableSystemMemory() {
         return free_pages * page_size;
     }
 #endif
-    return 4ULL * 1024 * 1024 * 1024; // Default 4GB
+    return 4ULL * 1024 * 1024 * 1024;
 }
 
 void MemoryMappedConfig::optimizeForSystem() {
     size_t available_memory = getAvailableSystemMemory();
     
-    // Use at most 25% of available memory for window
+    // A quarter of the free memory, at most 2 GiB and at least 512 MiB
     size_t max_window = available_memory / 4;
     
-    // But cap at 2GB for safety
     max_window = std::min(max_window, size_t(2) * 1024 * 1024 * 1024);
     
-    // And ensure at least 512MB
     max_window = std::max(max_window, size_t(512) * 1024 * 1024);
     
     window_size_mb = max_window / (1024 * 1024);
     
-    // Auto-detect thread count
+    // 0 threads means all available
     if (num_threads == 0) {
 #ifdef _OPENMP
         num_threads = omp_get_max_threads();
@@ -343,16 +340,17 @@ void MemoryMappedConfig::optimizeForSystem() {
     }
 }
 
-// Fast float conversion with SIMD
+/// Convert count doubles to float32, four at a time with AVX where available.
+/// Both paths round to nearest.
 inline void convertDoublesToFloats(const double* src, float* dst, size_t count) {
 #ifdef __AVX__
-    size_t simd_count = count & ~3;  // Process 4 at a time
+    size_t simd_count = count & ~3;
     for (size_t i = 0; i < simd_count; i += 4) {
         __m256d d = _mm256_loadu_pd(&src[i]);
         __m128 f = _mm256_cvtpd_ps(d);
         _mm_storeu_ps(&dst[i], f);
     }
-    // Handle remaining elements
+    // Remainder of fewer than four values
     for (size_t i = simd_count; i < count; i++) {
         dst[i] = static_cast<float>(src[i]);
     }
@@ -363,9 +361,7 @@ inline void convertDoublesToFloats(const double* src, float* dst, size_t count) 
 #endif
 }
 
-// ============================================================================
-// Windowed Save Function
-// ============================================================================
+// Windowed writer and reader of the illumination cache file
 
 bool saveIlluminationMemoryMappedWindowed(
     const std::string& output_dir,
@@ -378,13 +374,13 @@ bool saveIlluminationMemoryMappedWindowed(
     
     auto start_time = std::chrono::high_resolution_clock::now();
     
-    // Copy and optimize config
+    // Copy the settings and choose a window size if none is given
     MemoryMappedConfig config = config_in;
     if (config.window_size_mb == 0) {
         config.optimizeForSystem();
     }
     
-    // Set up OpenMP if available
+    // omp_set_num_threads sets the thread count for the whole process
     int num_threads = config.num_threads;
 #ifdef _OPENMP
     if (num_threads == 0) {
@@ -395,7 +391,8 @@ bool saveIlluminationMemoryMappedWindowed(
     num_threads = 1;
 #endif
     
-    // Calculate layout
+    // Layout: Header, num_chunks ChunkHeader records, then per chunk three
+    // float32 blocks of chunk_faces x time_steps values each
     const size_t chunk_size = config.chunk_size;
     const size_t num_chunks = (num_faces + chunk_size - 1) / chunk_size;
     
@@ -455,9 +452,9 @@ bool saveIlluminationMemoryMappedWindowed(
         header->num_chunks = num_chunks;
         header->data_offset = header_size + chunk_headers_size;
         header->window_size_mb = config.window_size_mb;
-        header->checksum = 0; // Will be computed later
+        header->checksum = 0; // This writer computes no checksum
         
-        // Write chunk headers
+        // Chunk records. Block offsets count from the start of the data area.
         MappedIlluminationData::ChunkHeader* chunk_headers =
             reinterpret_cast<MappedIlluminationData::ChunkHeader*>(
                 base_ptr + sizeof(MappedIlluminationData::Header));
@@ -486,10 +483,10 @@ bool saveIlluminationMemoryMappedWindowed(
         mmap_file.syncWindow();
     }
     
-    // Process data in windows
+    // Data, one chunk at a time, each within one mapped window
     std::cout << "Converting and writing data using " << num_threads << " threads..." << std::endl;
     
-    // Temporary buffer for conversion (per thread)
+    // Per-thread conversion buffers
     std::vector<std::vector<float>> thread_buffers(num_threads);
     for (int i = 0; i < num_threads; i++) {
         thread_buffers[i].resize(chunk_size * time_steps);
@@ -509,18 +506,19 @@ bool saveIlluminationMemoryMappedWindowed(
         size_t chunk_faces = std::min(chunk_size, num_faces - chunk_start);
         size_t chunk_data_size = chunk_faces * time_steps * sizeof(float) * 3;
         
-        // Calculate where this chunk's data should go
+        // File offset of this chunk's data
         size_t chunk_file_offset = header_size + chunk_headers_size;
         for (size_t i = 0; i < chunk_idx; i++) {
             size_t prev_faces = std::min(chunk_size, num_faces - i * chunk_size);
             chunk_file_offset += prev_faces * time_steps * sizeof(float) * 3;
         }
         
-        // Check if we need to map a new window
+        // Map a new window starting at this chunk when the chunk does not fit
+        // in the current one. A chunk longer than a window is not handled.
         if (!current_window || chunk_file_offset >= current_window_end ||
             chunk_file_offset + chunk_data_size > current_window_end) {
             
-            // Sync and unmap current window
+            // Schedule write-back. mapWindow() then unmaps the old window.
             if (current_window) {
                 mmap_file.syncWindow();
             }
@@ -537,12 +535,12 @@ bool saveIlluminationMemoryMappedWindowed(
             }
         }
         
-        // Calculate pointer within current window
+        // Address of the chunk within the window
         size_t offset_in_window = chunk_file_offset - current_window_start;
         float* chunk_data_ptr = reinterpret_cast<float*>(
             static_cast<uint8_t*>(current_window) + offset_in_window);
         
-        // Convert and copy data for this chunk
+        // Each facet's series goes to the direct, reflected and infrared blocks
         #pragma omp parallel for schedule(static) num_threads(num_threads)
         for (size_t face = 0; face < chunk_faces; face++) {
             int thread_id = 0;
@@ -555,23 +553,22 @@ bool saveIlluminationMemoryMappedWindowed(
             size_t global_face = chunk_start + face;
             size_t src_offset = global_face * time_steps;
             
-            // Convert this face's data
             convertDoublesToFloats(&direct_solar_values[src_offset], 
                                  local_buffer, time_steps);
             
-            // Copy to file (direct solar)
+            // Direct solar block
             size_t dst_offset = face * time_steps;
             memcpy(&chunk_data_ptr[dst_offset], local_buffer, 
                    time_steps * sizeof(float));
             
-            // Convert and copy primary reflected
+            // Reflected block, chunk_faces x time_steps values further on
             convertDoublesToFloats(&primary_reflected_values[src_offset],
                                  local_buffer, time_steps);
             dst_offset += chunk_faces * time_steps;
             memcpy(&chunk_data_ptr[dst_offset], local_buffer,
                    time_steps * sizeof(float));
             
-            // Convert and copy primary IR
+            // Infrared block
             convertDoublesToFloats(&primary_ir_values[src_offset],
                                  local_buffer, time_steps);
             dst_offset += chunk_faces * time_steps;
@@ -579,7 +576,7 @@ bool saveIlluminationMemoryMappedWindowed(
                    time_steps * sizeof(float));
         }
         
-        // Update progress
+        // Progress bar
         size_t processed = chunks_processed.fetch_add(1) + 1;
         if (processed % progress_interval == 0 || processed == num_chunks) {
             float percent = 100.0f * processed / num_chunks;
@@ -596,14 +593,13 @@ bool saveIlluminationMemoryMappedWindowed(
         }
     }
     
-    // Final sync
+    // Write-back of the last window
     if (current_window) {
         mmap_file.syncWindow();
     }
     
     std::cout << std::endl;
     
-    // Close file
     mmap_file.close();
     
     auto end_time = std::chrono::high_resolution_clock::now();
@@ -616,10 +612,6 @@ bool saveIlluminationMemoryMappedWindowed(
     
     return true;
 }
-
-// ============================================================================
-// Windowed Load Function  
-// ============================================================================
 
 bool loadIlluminationMemoryMappedWindowed(
     const std::string& output_dir,
@@ -641,7 +633,7 @@ bool loadIlluminationMemoryMappedWindowed(
     
     size_t file_size = st.st_size;
     
-    // Copy and optimize config
+    // Copy the settings and choose a window size if none is given
     MemoryMappedConfig config = config_in;
     if (config.window_size_mb == 0) {
         config.optimizeForSystem();
@@ -649,14 +641,13 @@ bool loadIlluminationMemoryMappedWindowed(
     
     const size_t window_size = config.window_size_mb * 1024 * 1024;
     
-    // Open windowed memory-mapped file
     WindowedMemoryMappedFile mmap_file;
     if (!mmap_file.open(filename, file_size, true)) {
         std::cerr << "Failed to open windowed memory-mapped file for reading" << std::endl;
         return false;
     }
     
-    // Read header
+    // Header, with magic and version checks
     MappedIlluminationData::Header header;
     {
         void* window = mmap_file.mapWindow(0, std::min(window_size, file_size));
@@ -692,7 +683,7 @@ bool loadIlluminationMemoryMappedWindowed(
     std::cout << "  Chunks: " << header.num_chunks << std::endl;
     std::cout << "  Window size: " << config.window_size_mb << " MB" << std::endl;
     
-    // Read chunk headers
+    // Chunk records. They must lie within the first window.
     std::vector<MappedIlluminationData::ChunkHeader> chunk_headers(header.num_chunks);
     {
         size_t chunk_headers_offset = sizeof(MappedIlluminationData::Header);
@@ -710,7 +701,7 @@ bool loadIlluminationMemoryMappedWindowed(
                chunk_headers_size);
     }
     
-    // Read data in windows
+    // Data, one chunk at a time
     std::cout << "Loading data..." << std::endl;
     
     size_t current_window_start = 0;
@@ -720,11 +711,13 @@ bool loadIlluminationMemoryMappedWindowed(
     for (size_t chunk_idx = 0; chunk_idx < header.num_chunks; chunk_idx++) {
         const MappedIlluminationData::ChunkHeader& ch = chunk_headers[chunk_idx];
         
-        // Calculate file offset for this chunk's data
+        // Block offsets count from the start of the data area (windowed
+        // writer). Files from saveIlluminationMemoryMapped() count them from
+        // the chunk start and are misread here.
         size_t chunk_file_offset = header.data_offset + ch.data_offsets[0];
         size_t chunk_data_size = ch.data_sizes[0] + ch.data_sizes[1] + ch.data_sizes[2];
         
-        // Map new window if needed
+        // Map a new window starting at this chunk when it does not fit
         if (!current_window || chunk_file_offset >= current_window_end ||
             chunk_file_offset + chunk_data_size > current_window_end) {
             
@@ -739,7 +732,7 @@ bool loadIlluminationMemoryMappedWindowed(
             }
         }
         
-        // Read and convert data
+        // The three blocks of the chunk, each chunk_faces x time_steps floats
         size_t offset_in_window = chunk_file_offset - current_window_start;
         const float* chunk_data = reinterpret_cast<const float*>(
             static_cast<uint8_t*>(current_window) + offset_in_window);
@@ -748,7 +741,7 @@ bool loadIlluminationMemoryMappedWindowed(
         const float* reflected_src = chunk_data + ch.num_faces * time_steps;
         const float* ir_src = chunk_data + 2 * ch.num_faces * time_steps;
         
-        // Convert floats back to doubles
+        // float32 to double, back into face-major order
         #pragma omp parallel for schedule(static)
         for (size_t f = 0; f < ch.num_faces; f++) {
             size_t global_face = ch.start_face + f;
@@ -776,9 +769,7 @@ bool loadIlluminationMemoryMappedWindowed(
     return true;
 }
 
-// ============================================================================
-// Legacy MemoryMappedFile implementation
-// ============================================================================
+// MemoryMappedFile
 
 MemoryMappedFile::MemoryMappedFile()
     : data_(nullptr), size_(0)
@@ -877,9 +868,9 @@ bool MemoryMappedFile::open(const std::string& filename, size_t size, bool read_
     int prot = read_only ? PROT_READ : (PROT_READ | PROT_WRITE);
     int flags_mmap = MAP_SHARED;
     
-    // Use huge pages if available for better performance
+    // Huge pages for files of 2 MiB or more, retried without them on failure
     #ifdef MAP_HUGETLB
-    if (size >= (2 * 1024 * 1024)) {  // Use huge pages for files >= 2MB
+    if (size >= (2 * 1024 * 1024)) {
         flags_mmap |= MAP_HUGETLB;
     }
     #endif
@@ -887,7 +878,6 @@ bool MemoryMappedFile::open(const std::string& filename, size_t size, bool read_
     data_ = mmap(nullptr, size, prot, flags_mmap, fd_, 0);
     
     if (data_ == MAP_FAILED) {
-        // Retry without huge pages if that was the issue
         #ifdef MAP_HUGETLB
         flags_mmap &= ~MAP_HUGETLB;
         data_ = mmap(nullptr, size, prot, flags_mmap, fd_, 0);
@@ -905,7 +895,7 @@ bool MemoryMappedFile::open(const std::string& filename, size_t size, bool read_
     
     // Advise kernel about access pattern
     if (madvise(data_, size, MADV_SEQUENTIAL) == -1) {
-        // Non-critical, just a performance hint
+        // A failure costs only performance
     }
 #endif
     
@@ -953,10 +943,23 @@ bool MemoryMappedFile::sync() {
 #endif
 }
 
-// ============================================================================
-// Optimized Save Function Using Memory Mapping
-// ============================================================================
-
+/**
+ * @brief Write the illumination cache file through one mapping of the whole file.
+ *
+ * Same file and Header as saveIlluminationMemoryMappedWindowed(), with chunks
+ * written in parallel. Block offsets in the chunk records count from the start
+ * of each chunk. Also writes illumination_cache/metadata.txt, a plain-text
+ * summary. Not declared in memory_mapped_io.h.
+ *
+ * @param output_dir                Run output directory
+ * @param direct_solar_values       Direct solar flux [W m^-2], num_faces x time_steps, face-major
+ * @param primary_reflected_values  Reflected flux [W m^-2], same shape
+ * @param primary_ir_values         Thermal infrared flux [W m^-2], same shape
+ * @param num_faces                 Number of facets
+ * @param time_steps                Number of time steps
+ * @param num_threads               OpenMP threads, <= 0 for all available (process-wide)
+ * @return true on success.
+ */
 bool saveIlluminationMemoryMapped(
     const std::string& output_dir,
     const std::vector<double>& direct_solar_values,
@@ -968,19 +971,19 @@ bool saveIlluminationMemoryMapped(
     
     auto start_time = std::chrono::high_resolution_clock::now();
     
-    // Determine optimal chunk size based on system memory
+    // Facets per chunk: as many as fit in 8 MiB, a quarter of an assumed
+    // 32 MiB L3 cache, within 10,000 to 200,000. System memory is not queried.
     const size_t bytes_per_face = time_steps * sizeof(float) * 3;
-    size_t chunk_size = 200000;  // Default 200k faces per chunk
+    size_t chunk_size = 200000;
     
-    // Adjust based on L3 cache size (typically 8-64MB)
-    const size_t l3_cache_size = 32 * 1024 * 1024;  // Assume 32MB L3
-    const size_t optimal_chunk_bytes = l3_cache_size / 4;  // Use 1/4 of L3
+    const size_t l3_cache_size = 32 * 1024 * 1024;
+    const size_t optimal_chunk_bytes = l3_cache_size / 4;
     chunk_size = std::min(chunk_size, optimal_chunk_bytes / bytes_per_face);
-    chunk_size = std::max(chunk_size, size_t(10000));  // Minimum 10k faces
+    chunk_size = std::max(chunk_size, size_t(10000));
     
     const size_t num_chunks = (num_faces + chunk_size - 1) / chunk_size;
     
-    // Calculate total file size
+    // File size: Header, chunk records, three float32 blocks per chunk
     const size_t header_size = sizeof(MappedIlluminationData::Header);
     const size_t chunk_headers_size = num_chunks * sizeof(MappedIlluminationData::ChunkHeader);
     const size_t data_size = num_faces * time_steps * sizeof(float) * 3;
@@ -1007,7 +1010,6 @@ bool saveIlluminationMemoryMapped(
         return false;
     }
     
-    // Get pointer to mapped memory
     uint8_t* base_ptr = static_cast<uint8_t*>(mmap_file.data());
     
     // Write header
@@ -1030,7 +1032,8 @@ bool saveIlluminationMemoryMapped(
     // Pointer to data area
     float* data_ptr = reinterpret_cast<float*>(base_ptr + header->data_offset);
     
-    // Set up OpenMP threads
+    // Process-wide OpenMP thread count. This call is not guarded by
+    // _OPENMP, unlike the windowed writer.
     if (num_threads <= 0) {
         num_threads = omp_get_max_threads();
     }
@@ -1042,7 +1045,7 @@ bool saveIlluminationMemoryMapped(
     std::atomic<size_t> chunks_processed(0);
     std::atomic<uint64_t> checksum_accumulator(0);
     
-    // Process chunks in parallel
+    // Chunks in parallel. Each chunk computes its own offset and record.
     #pragma omp parallel for schedule(dynamic)
     for (size_t chunk_idx = 0; chunk_idx < num_chunks; chunk_idx++) {
         const size_t start_face = chunk_idx * chunk_size;
@@ -1050,7 +1053,7 @@ bool saveIlluminationMemoryMapped(
         const size_t chunk_faces = end_face - start_face;
         const size_t chunk_values = chunk_faces * time_steps;
         
-        // Calculate offsets for this chunk
+        // Offset of this chunk from the start of the data area [floats]
         size_t chunk_offset = 0;
         for (size_t i = 0; i < chunk_idx; i++) {
             size_t faces_in_chunk = std::min(chunk_size, num_faces - i * chunk_size);
@@ -1059,12 +1062,12 @@ bool saveIlluminationMemoryMapped(
         
         float* chunk_data = data_ptr + chunk_offset;
         
-        // Fill in chunk header
+        // Chunk record. Block offsets count from the start of this chunk.
         MappedIlluminationData::ChunkHeader& ch = chunk_headers[chunk_idx];
         ch.chunk_id = chunk_idx;
         ch.num_faces = chunk_faces;
         ch.start_face = start_face;
-        ch.compressed = 0;  // No compression for now
+        ch.compressed = 0;
         ch.data_offsets[0] = 0;
         ch.data_offsets[1] = chunk_values * sizeof(float);
         ch.data_offsets[2] = 2 * chunk_values * sizeof(float);
@@ -1072,13 +1075,13 @@ bool saveIlluminationMemoryMapped(
         ch.data_sizes[1] = chunk_values * sizeof(float);
         ch.data_sizes[2] = chunk_values * sizeof(float);
         
-        // Convert and copy data - optimized memory access pattern
+        // Direct, reflected and infrared blocks of this chunk
         float* direct_dst = chunk_data;
         float* reflected_dst = chunk_data + chunk_values;
         float* ir_dst = chunk_data + 2 * chunk_values;
         
-        // Process in blocks for better cache utilization
-        const size_t block_size = 64;  // Process 64 faces at a time
+        // 64 facets at a time
+        const size_t block_size = 64;
         
         for (size_t block_start = 0; block_start < chunk_faces; block_start += block_size) {
             const size_t block_end = std::min(block_start + block_size, chunk_faces);
@@ -1088,7 +1091,6 @@ bool saveIlluminationMemoryMapped(
                 const size_t src_offset = global_face * time_steps;
                 const size_t dst_offset = f * time_steps;
                 
-                // Use SIMD-optimized conversion
                 convertDoublesToFloats(
                     &direct_solar_values[src_offset],
                     &direct_dst[dst_offset],
@@ -1109,14 +1111,17 @@ bool saveIlluminationMemoryMapped(
             }
         }
         
-        // Simple checksum for data integrity
+        // XOR of the 64-bit words starting at every 16th float of the chunk.
+        // The chunk values are then summed, while loadIlluminationMemoryMapped()
+        // XORs one sequence over the whole data area, so the two agree in
+        // general only for a single chunk.
         uint64_t chunk_checksum = 0;
         for (size_t i = 0; i < chunk_values * 3; i += 16) {
             chunk_checksum ^= *reinterpret_cast<uint64_t*>(&chunk_data[i]);
         }
         checksum_accumulator.fetch_add(chunk_checksum);
         
-        // Update progress
+        // Progress bar
         size_t completed = chunks_processed.fetch_add(1) + 1;
         if (completed % std::max(size_t(1), num_chunks / 100) == 0 || completed == num_chunks) {
             #pragma omp critical
@@ -1138,7 +1143,7 @@ bool saveIlluminationMemoryMapped(
     
     std::cout << std::endl;
     
-    // Update header checksum
+    // Sum of the per-chunk checksums
     header->checksum = checksum_accumulator.load();
     
     // Sync to disk
@@ -1147,7 +1152,6 @@ bool saveIlluminationMemoryMapped(
         std::cerr << "Warning: Failed to sync memory-mapped file" << std::endl;
     }
     
-    // Close file
     mmap_file.close();
     
     auto end_time = std::chrono::high_resolution_clock::now();
@@ -1156,7 +1160,7 @@ bool saveIlluminationMemoryMapped(
     std::cout << "Memory-mapped save completed in " << duration.count() << " seconds" << std::endl;
     std::cout << "Output file: " << filename << std::endl;
     
-    // Also write a metadata file for easier reading
+    // Plain-text summary beside the cache file
     std::ofstream meta(output_dir + "/illumination_cache/metadata.txt");
     meta << "format: memory_mapped" << std::endl;
     meta << "version: " << MappedIlluminationData::VERSION << std::endl;
@@ -1171,10 +1175,21 @@ bool saveIlluminationMemoryMapped(
     return true;
 }
 
-// ============================================================================
-// Load Function Using Memory Mapping
-// ============================================================================
-
+/**
+ * @brief Read the illumination cache file through one mapping of the whole file.
+ *
+ * Chunk offsets are recomputed from the facet counts in the chunk records, so
+ * files from either writer are read. A checksum mismatch prints a warning
+ * only. Not declared in memory_mapped_io.h.
+ *
+ * @param output_dir                Run output directory
+ * @param direct_solar_values       Output: direct solar flux [W m^-2], face-major
+ * @param primary_reflected_values  Output: reflected flux [W m^-2]
+ * @param primary_ir_values         Output: thermal infrared flux [W m^-2]
+ * @param num_faces                 Output: number of facets
+ * @param time_steps                Output: number of time steps
+ * @return false if the file is missing or unreadable or its magic or version differs.
+ */
 bool loadIlluminationMemoryMapped(
     const std::string& output_dir,
     std::vector<double>& direct_solar_values,
@@ -1208,7 +1223,6 @@ bool loadIlluminationMemoryMapped(
         return false;
     }
     
-    // Read header
     const uint8_t* base_ptr = static_cast<const uint8_t*>(mmap_file.data());
     const MappedIlluminationData::Header* header = 
         reinterpret_cast<const MappedIlluminationData::Header*>(base_ptr);
@@ -1244,12 +1258,12 @@ bool loadIlluminationMemoryMapped(
         reinterpret_cast<const MappedIlluminationData::ChunkHeader*>(base_ptr + sizeof(MappedIlluminationData::Header));
     const float* data_ptr = reinterpret_cast<const float*>(base_ptr + header->data_offset);
     
-    // Load data in parallel
+    // Chunks in parallel. data_offsets in the records are not used.
     #pragma omp parallel for schedule(dynamic)
     for (size_t chunk_idx = 0; chunk_idx < header->num_chunks; chunk_idx++) {
         const MappedIlluminationData::ChunkHeader& ch = chunk_headers[chunk_idx];
         
-        // Calculate offset for this chunk's data
+        // Offset of this chunk from the start of the data area [floats]
         size_t chunk_offset = 0;
         for (size_t i = 0; i < chunk_idx; i++) {
             size_t faces_in_chunk = chunk_headers[i].num_faces;
@@ -1261,7 +1275,7 @@ bool loadIlluminationMemoryMapped(
         const float* reflected_src = chunk_data + ch.num_faces * time_steps;
         const float* ir_src = chunk_data + 2 * ch.num_faces * time_steps;
         
-        // Convert floats back to doubles
+        // float32 to double, back into face-major order
         for (size_t f = 0; f < ch.num_faces; f++) {
             size_t global_face = ch.start_face + f;
             size_t src_offset = f * time_steps;
@@ -1275,7 +1289,7 @@ bool loadIlluminationMemoryMapped(
         }
     }
     
-    // Verify checksum
+    // Checksum over the whole data area (see the writer for how the two differ)
     uint64_t computed_checksum = 0;
     for (size_t i = 0; i < header->num_faces * time_steps * 3; i += 16) {
         computed_checksum ^= *reinterpret_cast<const uint64_t*>(&data_ptr[i]);

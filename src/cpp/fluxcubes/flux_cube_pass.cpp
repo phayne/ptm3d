@@ -1,4 +1,8 @@
-// flux_cube_pass.cpp -- see flux_cube_pass.h for the design rationale.
+/**
+ * @file flux_cube_pass.cpp
+ * @brief Flux-cube pass: cache loading and checks, radiosity reconstruction,
+ *        cube fluxes per output step, and the .fcb and CSV writers.
+ */
 #include "flux_cube_pass.h"
 #include <cstdint>
 
@@ -49,6 +53,7 @@ inline double len3(const V3& a) { return std::sqrt(dot3(a, a)); }
 inline V3 unit3(const V3& a) { const double n = len3(a); return n > 0 ? mul(a, 1.0 / n) : a; }
 inline std::array<double, 3> arr(const V3& a) { return {a.x, a.y, a.z}; }
 
+// Contents of a .fcg geometry cache (flux_cube_format.h)
 struct Cache {
     FcgHeader h{};
     std::vector<CubeRecord> cubes;
@@ -59,6 +64,8 @@ struct Cache {
     std::vector<std::string> names;   // empty, or one per cube
 };
 
+// Read a .fcg file. False, with err set, on a wrong magic, version or face
+// count, or a truncated file.
 bool loadCache(const std::string& path, Cache& c, std::string& err) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { err = "cannot open flux-cube cache '" + path + "'"; return false; }
@@ -91,7 +98,7 @@ bool loadCache(const std::string& path, Cache& c, std::string& err) {
     c.json.resize(c.h.json_len);
     if (c.h.json_len) f.read(&c.json[0], c.h.json_len);
     if (!f) { err = "flux-cube cache '" + path + "' is truncated"; return false; }
-    // Names, if present, sit AFTER the JSON -- see flux_cube_format.h.
+    // The names block, if present, follows the JSON
     if (c.h.has_names) {
         std::vector<char> nb(static_cast<size_t>(c.h.n_cubes) * kNameLen, 0);
         f.read(nb.data(), static_cast<std::streamsize>(nb.size()));
@@ -109,12 +116,12 @@ bool loadCache(const std::string& path, Cache& c, std::string& err) {
     return true;
 }
 
-// Sample points on the primary body's disk as seen from `origin`. Returns unit
-// directions. With radius_km <= 0 the primary is a POINT source and this
-// returns the single center direction -- recorded in the header, not hidden.
-// EVERY argument here is in KILOMETERS -- origin, position and radius alike.
-// The returned directions are unit vectors and therefore frame-independent, so
-// they may be cast in the mesh frame without conversion.
+// Unit directions from origin_km to n_samples points on the primary body's
+// disk: a flat disk of radius radius_km, perpendicular to the line of sight at
+// the primary's distance. Only the center direction is returned when
+// radius_km <= 0, n_samples <= 1 or the origin is inside the primary. All
+// arguments are in km. The directions are unit vectors, so they can be traced
+// in the mesh frame whatever its length unit.
 void sampleDisk(const V3& origin_km, const V3& primary_pos_km, double radius_km,
                 int n_samples, std::vector<V3>& out) {
     out.clear();
@@ -126,11 +133,12 @@ void sampleDisk(const V3& origin_km, const V3& primary_pos_km, double radius_km,
         out.push_back(c);
         return;
     }
-    // Orthonormal basis spanning the disk.
+    // Orthonormal basis (t, b) of the disk plane
     const V3 a = (std::fabs(c.z) < 0.9) ? V3{0, 0, 1} : V3{1, 0, 0};
     const V3 t = unit3({a.y * c.z - a.z * c.y, a.z * c.x - a.x * c.z, a.x * c.y - a.y * c.x});
     const V3 b = {c.y * t.z - c.z * t.y, c.z * t.x - c.x * t.z, c.x * t.y - c.y * t.x};
-    // Sunflower (Vogel) spiral: equal-area, no clumping, deterministic.
+    // Vogel (sunflower) spiral: r = R sqrt((k + 0.5)/n) and golden-angle steps
+    // in azimuth, one point per equal-area ring
     const double golden = kPi * (3.0 - std::sqrt(5.0));
     out.reserve(n_samples);
     for (int k = 0; k < n_samples; ++k) {
@@ -142,14 +150,10 @@ void sampleDisk(const V3& origin_km, const V3& primary_pos_km, double radius_km,
     }
 }
 
-// Unoccluded fraction of the SOLAR DISK seen from `o`.
-//
-// The ladder used to live here. It now lives in
-// illumination/solar_disk_visibility.h, because the shadow-depth pass asks the
-// identical question from a point above the surface and two copies of it would
-// be the drift class of the primary/eclipse fallbacks. This is a thin V3 adapter over that one
-// spelling; `{0,0,0}` selects the historical disk basis, so the arithmetic is
-// unchanged.
+// Unoccluded fraction of the solar disk seen from o. An adapter over
+// ptm::disk::solarDiskVisibility (illumination/solar_disk_visibility.h), which
+// the shadow-depth pass also uses. {0, 0, 0} selects that function's default
+// disk basis.
 double solarDiskVisibility(const V3& o, const V3& s_hat, double alpha,
                            int samples,
                            const std::function<bool(const std::array<double,3>&,
@@ -163,7 +167,7 @@ double solarDiskVisibility(const V3& o, const V3& s_hat, double alpha,
 }  // namespace
 
 bool runFluxCubePass(const PassInputs& in, std::string& err) {
-    // ---------------------------------------------------------- preconditions
+    // Required inputs
     if (!in.occluded) {
         err = "flux cubes: no ray-occlusion function was supplied. Refusing to run: "
               "assuming every cube is unshadowed would silently fabricate direct solar "
@@ -186,10 +190,9 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
     Cache c;
     if (!loadCache(in.cache_file, c, err)) return false;
 
-    // ------------------------------------------------------------- cache key
-    // Refuse on mismatch and print the exact regeneration command. NEVER
-    // rebuild inline: a 7,542-row hemisphere sweep starting unannounced inside
-    // a production window is the kind of surprise that ends campaigns.
+    // Mesh identity. A mismatch stops the pass with the command that rebuilds
+    // the cache. The pass never builds a cache. geomhash_core is compared to a
+    // relative tolerance of 1e-3.
     const double gh_tol = 1e-3 * std::fabs(in.geomhash_core) + 1e-9;
     if (c.h.n_faces_core != in.n_faces_core ||
         std::fabs(c.h.geomhash_core - in.geomhash_core) > gh_tol) {
@@ -208,7 +211,7 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
         return false;
     }
 
-    // --- the configured names must actually be in the cache -----------------
+    // Every configured location name must be in the cache
     if (!in.expected_location_names.empty()) {
         std::vector<std::string> missing;
         for (const std::string& want : in.expected_location_names) {
@@ -237,13 +240,11 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
                       << "; all configured names are present, the extras come from the cache.\n";
     }
 
-    // --- ...and they must be where the config says they are -----------------
-    // A name match does not prove the location: moving a point in the YAML
-    // without rebuilding the cache keeps the name and silently returns the
-    // product for the OLD position. The site-frame offset is recomputed from
-    // the configured lat/lon with the geometry tool's own formula
-    // (flux_cube_geom.cpp, named-location placement): d = unit(lat/lon),
-    // rel = (d - U) * |frame_origin|, x = rel.E, y = rel.N.
+    // and at its configured position. A location moved in the configuration
+    // without rebuilding the cache keeps its name, so the offset is recomputed
+    // from the configured latitude and longitude with the geometry tool's
+    // formula: d = unit vector of (lat, lon), rel = (d - U) |frame_origin|,
+    // x = rel.E, y = rel.N.
     if (!in.expected_locations.empty()) {
         const V3 U0 = mk(c.h.frame_up), N0 = mk(c.h.frame_north), E0 = mk(c.h.frame_east);
         const double r_mean = len3(mk(c.h.frame_origin));
@@ -253,7 +254,7 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
             size_t k = c.names.size();
             for (size_t q = 0; q < c.names.size(); ++q)
                 if (c.names[q] == L.name) { k = q; break; }
-            if (k == c.names.size()) continue;            // reported by the name check above
+            if (k == c.names.size()) continue;            // Reported by the name check above
             const CubeRecord& cr = c.cubes[k];
             std::ostringstream why;
             if (L.has_lat_lon) {
@@ -272,10 +273,9 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
             } else {
                 ++n_unpositioned;
             }
-            // A run over caches at SEVERAL heights cannot match one configured
-            // height_m in every pass, so the sizes are compared only when the
-            // run reads a single cache (compare_location_size); otherwise a
-            // configured value is reported as not compared.
+            // Sizes are compared only when the run reads a single cache
+            // (compare_location_size). A cube edge of 0 means an older cache
+            // and the header edge applies.
             if (L.height_m > 0.0 || L.edge_m > 0.0) {
                 if (!in.compare_location_size) {
                     ++n_size_skipped;
@@ -329,7 +329,7 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
                          "compared.\n";
     }
 
-    // Minor 6: the ring identity, not just the core's.
+    // Occluder ring identity, checked when both hashes are known
     if (c.h.ring_hash != 0 && in.ring_hash != 0 && c.h.ring_hash != in.ring_hash) {
         std::ostringstream m;
         m << "flux cubes: the cache was built against a DIFFERENT occluder ring (cache hash "
@@ -350,39 +350,19 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
         return false;
     }
 
-    // ------------------------------------------------ time-axis assertions
+    // Time axis
     const int n_steps = static_cast<int>(in.times->size());
     if (static_cast<int>(in.time_strings->size()) != n_steps) {
         err = "flux cubes: times and time_strings disagree in length";
         return false;
     }
-    // ⛔ THE RELATION IS `<=`, NOT `==`, AND THAT IS NOT A LOOSENING.
-    // What this check exists to protect is the ABSOLUTE-step indexing below:
-    // every series read is at t = equilibration_steps + k for k in [0, n_steps),
-    // against arrays strided by total_time_steps (direct_solar) or sized to it
-    // (surface_temps, the indirect series, the ephemerides). The condition that
-    // keeps every one of those reads in range is
-    //     equilibration_steps + n_steps <= total_time_steps,
-    // and the `==` spelling was a stricter accident of the era before the
-    // checkpoint look-ahead existed. Loosening to `<=` cannot admit a read the
-    // `==` form forbade: under `==` the largest absolute index touched is
-    // total_time_steps - 1, and under `<=` it is equilibration_steps + n_steps
-    // - 1, which is no larger.
-    //
-    // A CHUNKED run sets thermal.checkpoint_lookahead_steps: 1, and
-    // ptm_thermal_sim.cpp:18284 then builds
-    //     total_time_steps = equilibration_steps + output_steps + look-ahead,
-    // while the exported epoch slice (the `times` handed here) is the contiguous
-    // range [equilibration_steps, equilibration_steps + time_steps) -- see the
-    // three export paths at ptm_thermal_sim.cpp:13719, 23559 and 23816, each of
-    // which slices contiguously and clamps at total_time_steps. So the engine
-    // GUARANTEES `<=` and produces `==` only when the look-ahead is zero.
-    // Requiring equality refused every chunked window: measured 118 + 59 != 178
-    // on a 2-chunk crater80N run. The same defect was fixed in
-    // shadow_depth_pass.cpp:137 first; this is the sibling it named.
-    //
-    // What must still hold, and what the absolute-step indexing below assumes,
-    // is that the exported epochs are the FIRST n_steps after equilibration.
+    // Every series is read at absolute step t = equilibration_steps + k,
+    // k = 0 .. n_steps - 1, so all reads are in range when
+    // equilibration_steps + n_steps <= total_time_steps. Equality does not hold
+    // for a chunked run, whose total_time_steps includes a checkpoint
+    // look-ahead step (thermal.checkpoint_lookahead_steps) that is integrated
+    // but not exported. The indexing assumes the exported epochs are the first
+    // n_steps after equilibration.
     if (in.equilibration_steps + n_steps > in.total_time_steps) {
         std::ostringstream m;
         m << "flux cubes: time-axis relation violated -- equilibration_steps ("
@@ -396,9 +376,8 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
     {
         const int extra = in.total_time_steps - in.equilibration_steps - n_steps;
         if (extra > 0) {
-            // Say it out loud. One extra step is the documented chunk
-            // look-ahead; more than one is a configuration this pass has never
-            // been shown correct for, and it must not pass in silence.
+            // One extra step is the chunk look-ahead. More than one is not a
+            // known configuration and gets a warning.
             std::cout << "[flux-cubes] time axis: " << in.equilibration_steps
                       << " equilibration + " << n_steps << " output = "
                       << (in.equilibration_steps + n_steps) << " of "
@@ -417,11 +396,9 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
             }
         }
     }
-    // ------------------------------------------------- ephemeris coverage
-    // Every epoch reads the Sun (and the primary, when there is one) at its
-    // absolute step. A series shorter than the window used to read as "no sun"
-    // past its end: zero direct flux, no message. The shadow-depth pass refuses
-    // the same input (shadow_depth_pass.cpp), and so does this one.
+    // Ephemeris coverage. The Sun and primary series are read at every
+    // absolute step, and a series that ends early would give zero flux with
+    // no error, so it stops the pass (as in the shadow-depth pass).
     {
         const size_t need = static_cast<size_t>(in.equilibration_steps + n_steps);
         if (!in.sun_positions || in.sun_positions->size() < need) {
@@ -456,7 +433,7 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
                          "measured spread " << spread << " s about dt = " << dt0 << " s.\n";
     }
 
-    // --------------------------------------------- reconstructibility guard
+    // Every facet must be within the limits of the radiosity inversion
     {
         std::string reason;
         if (!radiation::checkReconstructible(in.emissivity, in.bond_albedo, reason)) {
@@ -466,10 +443,8 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
         }
     }
 
-    // ------------------------------- the union of partner faces, gathered once
-    // B is reconstructed only for faces some patch actually looks at. On a
-    // 2.4 M-face mesh that is a small fraction, and it turns the per-step cost
-    // from "touch every face" into "touch what the product needs".
+    // B is reconstructed only for the facets some patch sees (the partners),
+    // usually a small part of the mesh. slot maps a facet index to its partner index.
     std::vector<int32_t> partners(c.cols.begin(), c.cols.end());
     std::sort(partners.begin(), partners.end());
     partners.erase(std::unique(partners.begin(), partners.end()), partners.end());
@@ -497,9 +472,8 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
                      "(no radius supplied); mean_cos is the single center direction. "
                      "Recorded in the file header.\n";
 
-    // ---------------------------------------------------------- flux storage
-    // [cube][face][component][step], float64: the dynamic range at a polar site
-    // runs 0.01 -> 1000 W/m^2 and the PSR end is the end that sizes a radiator.
+    // Flux [cube][face][component][step] [W m^-2], surface temperature of the
+    // facet below each cube [cube][step] [K], penumbral flag [cube][step]
     std::vector<double> flux(n_cubes * kNumFaces * kNumComponents * n_steps, 0.0);
     std::vector<double> t_face(n_cubes * n_steps, 0.0);
     std::vector<uint8_t> penumbral(n_cubes * n_steps, 0);
@@ -510,11 +484,10 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
     const V3 U = mk(c.h.frame_up), N = mk(c.h.frame_north), E = mk(c.h.frame_east);
     const std::array<V3, kNumFaces> fn = {U, mul(U, -1.0), N, mul(N, -1.0), E, mul(E, -1.0)};
 
-    // ---- PTM-823: the open-mesh body sphere -------------------------------
-    // Every sun and primary ray first takes the engine's direct-solar R_occ test
-    // (in.body_blocks), then the mesh. On an open patch a ray aimed below the
-    // limb that misses the terrain is otherwise counted as clear sky. When the
-    // sphere never blocks a ray the mesh misses, every result is unchanged.
+    // Body sphere for an open mesh. Every Sun and primary ray is tested against
+    // the sphere of radius R_occ (in.body_blocks) before the mesh. Without it, a
+    // ray aimed below the limb that misses the terrain of an open mesh counts as
+    // clear sky. Rays the sphere blocks are counted for the provenance record.
     const std::string stem_id = in.output_stem.empty() ? std::string("flux_cubes")
                                                        : in.output_stem;
     using OccFn = std::function<bool(const std::array<double, 3>&,
@@ -536,13 +509,15 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
     if (in.body_blocks) prov << std::setprecision(10) << in.body_sphere_radius << ")";
     prov << "\n";
 
-    // Pre-flight, per site (named location, else "lattice"): can the sphere block
-    // anything the mesh does not? From each cube, the sphere covers every
-    // direction more than dep = acos(R_occ/|x|) below the local horizontal (body
-    // radial). A ray at exactly that depression, at 72 azimuths, is cast against
-    // the MESH ONLY: an azimuth the mesh leaves open there is where a leak can
-    // happen. For the worst cube of each site the mesh horizon is also bisected
-    // per azimuth, so the record shows the margin, not just a flag.
+    // Horizon check, per site (a named location, else "lattice"): can the
+    // sphere block a ray that the mesh leaves open? Seen from a cube at distance
+    // |x| from the body center, the sphere covers every direction more than
+    // dep = acos(R_occ/|x|) below the local horizontal (normal to the body
+    // radial). Rays at that depression, at 72 azimuths, are traced against the
+    // mesh only, and an open azimuth is where the mesh alone would let a ray
+    // through. For the cube of each site with the most open azimuths, the mesh
+    // horizon is also found by bisection at each azimuth, so the record gives
+    // the margin.
     if (in.body_blocks && in.body_sphere_radius > 0.0) {
         const double R = in.body_sphere_radius;
         constexpr int kAz = 72;
@@ -565,7 +540,7 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
         for (long long cu = 0; cu < static_cast<long long>(n_cubes); ++cu) {
             const V3 xc = mk(c.cubes[cu].center);
             const double r = len3(xc);
-            if (!(r > R)) { dep[cu] = -1.0; continue; }   // inside the sphere: reported below
+            if (!(r > R)) { dep[cu] = -1.0; continue; }   // Inside the sphere, reported below
             V3 up, e1, e2; frameOf(xc, up, e1, e2);
             const double d = std::acos(R / r);
             dep[cu] = d;
@@ -614,9 +589,9 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
                     const double az = 2.0 * M_PI * a / kAz;
                     double h;
                     if (!in.occluded(arr(xc), arr(dirAt(up, e1, e2, az, -d)))) {
-                        h = -d;                                 // open at the cap edge: horizon below it
+                        h = -d;                                 // Open at the cap edge
                     } else {
-                        double lo = -d, hi = 60.0 / deg;        // lo blocked
+                        double lo = -d, hi = 60.0 / deg;        // lo blocked, at most 60 deg
                         if (in.occluded(arr(xc), arr(dirAt(up, e1, e2, az, hi)))) { h = hi; }
                         else {
                             for (int it = 0; it < 20; ++it) {
@@ -648,15 +623,12 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
                          "rays there are now blocked by the sphere (before PTM-823 they counted "
                          "as clear sky).\n";
     }
-    // PER-CUBE edge: a named location may override the cache-level value, so the
-    // shadow-probe spread must come from the cube, not the header. Falls back to
-    // the header for caches written before the field existed (it was a pad, so
-    // an old cache reads 0 there).
+    // The shadow-probe spread comes from each cube's edge, since a named
+    // location can set its own. A cube edge of 0 (older caches) uses the header.
     const double header_half_edge = 0.5 * c.h.edge_m;
-    // Disk sampling and the distance handed to the engine's primary-body
-    // functions are done in KM, because that is the unit those functions and
-    // primary_positions use. Ray DIRECTIONS are dimensionless, so they are
-    // valid in the mesh frame without conversion.
+    // Primary-disk sampling and the distance passed to the primary-body
+    // functions are in km, the unit of primary_positions. Ray directions are
+    // unit vectors and are traced in the mesh frame unchanged.
     const double to_km = in.mesh_to_km;
     size_t n_primary_lit = 0;
 
@@ -666,7 +638,9 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
         const int t = in.equilibration_steps + k;
         const double S_t = in.solar_const(t);
 
-        // ---- reconstruct the terrain radiosity for the partner faces
+        // Terrain radiosity of the partner facets (radiosity_reconstruction.h):
+        // B_ir = eps sigma T^4 + (1 - eps) Q_ir / eps,
+        // B_vis = A_src Q_dir + A Q_vis / (1 - A)
         #pragma omp parallel for schedule(static)
         for (long long i = 0; i < static_cast<long long>(n_part); ++i) {
             const size_t j = static_cast<size_t>(partners[i]);
@@ -681,7 +655,8 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
             B_vis[i] = radiation::reconstructBVis(a_src, q_dir, A, q_vis);
         }
 
-        // ---- sun direction for this epoch, same normalization as the sweep
+        // Sun direction from the body center. Its parallax across the site is
+        // neglected.
         V3 s_hat{0, 0, 0};
         bool have_sun = false;
         if (in.sun_positions && t < static_cast<int>(in.sun_positions->size())) {
@@ -689,7 +664,7 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
             const V3 v{sp[0], sp[1], sp[2]};
             if (len3(v) > 0) { s_hat = unit3(v); have_sun = true; }
         }
-        // Solar angular radius this epoch, from the actual Sun distance.
+        // Solar angular radius alpha = asin(R_sun / d_sun) at this epoch
         double solar_alpha = 0.0;
         if (have_sun && in.solar_radius_km > 0.0 && in.sun_positions
             && t < static_cast<int>(in.sun_positions->size())) {
@@ -713,31 +688,26 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
             t_face[static_cast<size_t>(cu) * n_steps + k] =
                 (*in.surface_temps)[cr.face_id][t];
 
-            // ---- direct solar: ONE probe per CUBE, not per face.
-            // Terrain occlusion is a property of the POINT; the normal enters
-            // only through max(0, n.s). A per-face shadow ray could return a
-            // rigid cube with one face lit and the opposite face shadowed --
-            // an answer with no physical referent.
+            // Direct solar. Shadowing is evaluated once per cube and shared by
+            // its six faces, which then differ only through max(0, n.s). Separate
+            // shadow rays per face could light one face of a cube and shadow the
+            // face opposite.
             double v_sun = 0.0;
             if (have_sun) {
-                // ANGULAR (finite solar disk) at the cube center, plus the
-                // SPATIAL spread over the cube's own extent. The two smear the
-                // shadow edge on comparable scales at this height and neither
-                // subsumes the other: the disk is ~0.045 m at a 10 m occluder,
-                // the cube is edge_m ~0.11 m. Averaging the disk fraction over
-                // the spatial probe points captures both.
+                // The visible fraction of the solar disk is averaged over the
+                // probe points: the cube center and, with 5 probes, four points
+                // at +-edge/2 along E and N. This combines the blur of a shadow
+                // edge by the solar disk with its spread over the cube.
                 const double he = (cr.edge_m > 0.0f) ? 0.5 * cr.edge_m : header_half_edge;
                 std::array<V3, 5> pts = {xc, xc, xc, xc, xc};
                 int n_pt = 1;
                 if (in.shadow_probe_rays >= 5) {
-                    // the physics review's falsifying test (PTM_FLUXCUBE_PROBE_AXIS=U): the
-                    // horizontal probe does NOT sample the cube's VERTICAL
-                    // extent, and at grazing sun -- winter is entirely
-                    // -4.3..+7.3 deg -- the unsampled +-edge/2 of HEIGHT maps to
-                    // 8-19x the horizontal extent along the shadow direction.
-                    // This arm displaces the same five points along U instead,
-                    // so the diff against the shipped product measures exactly
-                    // the sensitivity the default probe cannot see.
+                    // PTM_FLUXCUBE_PROBE_AXIS=U moves the rim points to +-edge/2
+                    // along U and E instead of E and N. The horizontal probe does
+                    // not sample the cube's height, and at Sun elevation e a
+                    // vertical offset moves the shadow line 1/tan(e) times as far
+                    // as the same horizontal offset, so this option measures the
+                    // sensitivity to the probe direction at low Sun.
                     static const bool probe_u = [] {
                         const char* e = std::getenv("PTM_FLUXCUBE_PROBE_AXIS");
                         return e && (e[0] == 'U' || e[0] == 'u');
@@ -759,21 +729,23 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
                     any_split = any_split || sp;
                 }
                 v_sun = acc / n_pt;
-                // Penumbral now means what it says: the disk was partially
-                // occluded, or the spatial probes disagreed.
+                // Penumbral: the disk was partly occluded at a probe point, or
+                // the probe points disagree
                 if (any_split || (v_sun > 0.0 && v_sun < 1.0))
                     penumbral[static_cast<size_t>(cu) * n_steps + k] = 1;
             }
 
-            // ---- primary body: sample the disk ONCE per cube, then every face
-            // reuses the clear directions. calculatePrimary*() take mean_cos,
-            // not a normal, which is exactly this decomposition.
+            // Primary body. The disk is sampled once per cube and every face
+            // reuses the unoccluded directions. mean_cos[face] is the sum of
+            // max(0, n.d) over the unoccluded samples divided by the number of
+            // samples, the argument the primary-body functions take in place of
+            // a normal.
             std::array<double, kNumFaces> mean_cos{};
             mean_cos.fill(0.0);
             double p_dist_km = 0.0;
             V3 p_hat{0, 0, 0};
             if (have_primary) {
-                const V3 xc_km = mul(xc, to_km);          // cube center in KM
+                const V3 xc_km = mul(xc, to_km);          // cube center [km]
                 std::vector<V3> dirs;
                 sampleDisk(xc_km, p_pos, in.primary_radius_km,
                            in.primary_disk_samples, dirs);
@@ -781,7 +753,7 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
                 p_hat = unit3(sub(p_pos, xc_km));
                 const double invK = 1.0 / static_cast<double>(dirs.size());
                 for (const V3& d : dirs) {
-                    // Directions are dimensionless: cast in the MESH frame.
+                    // Unit directions, traced in the mesh frame
                     if (occ(arr(xc), arr(d))) continue;
                     for (int fa = 0; fa < kNumFaces; ++fa)
                         mean_cos[fa] += std::max(0.0, dot3(fn[fa], d)) * invK;
@@ -833,11 +805,8 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
     }
     std::cout << "\n";
 
-    // Make a silent zero impossible. If the primary body is present in the
-    // ephemeris but NO cube ever sees it, that is either a real geometric fact
-    // (the primary is permanently below every horizon) or a units/frame slip --
-    // and the two must not look alike. At a lunar PSR the primary's IR is
-    // 12.8-38.8% of the floor flux, so a quiet zero here is a large error.
+    // A primary body that no cube sees at any epoch gives zero primary flux,
+    // which can be geometry or a units or frame error, so it gets a warning.
     if (in.primary_positions && !in.primary_positions->empty() && n_primary_lit == 0) {
         std::cerr << "  [flux-cubes] WARNING: the primary body is in the ephemeris but NO "
                      "cube saw it at ANY epoch, so primary_refl and primary_ir are "
@@ -848,16 +817,16 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
                   << (n_cubes * static_cast<size_t>(n_steps)) << " cube-epochs\n";
     }
 
-    // ----------------------------------------------------------------- write
+    // Output
     const std::string dir = in.output_dir + "/flux_cubes";
     const std::string stem = in.output_stem.empty() ? std::string("flux_cubes")
                                                     : in.output_stem;
     try { std::filesystem::create_directories(dir); }
     catch (const std::exception& e) { err = std::string("flux cubes: cannot create output dir: ") + e.what(); return false; }
 
-    // Site-level f_ring summary: the occluder ring carries NO thermal solution,
-    // so terrain IR here is CORE-ONLY and the ring's contribution is absent.
-    // Reported, never quietly folded into sky.
+    // f_ring summary. The occluder ring has no thermal solution, so the
+    // terrain components cover the core mesh only and the ring's share is
+    // reported, not counted as sky.
     double fring_max = 0.0, fring_sum = 0.0;
     for (const auto& p : c.patches) { fring_max = std::max<double>(fring_max, p.f_ring); fring_sum += p.f_ring; }
     const double fring_mean = n_patch ? fring_sum / n_patch : 0.0;
@@ -953,9 +922,7 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
             o.write(buf, sizeof(buf));
         }
         o.write(json.data(), static_cast<std::streamsize>(json.size()));
-        // Names LAST, after the JSON, exactly as in the .fcg: a reader written
-        // against the original .fcb layout parses everything before this at
-        // unchanged offsets and ignores the tail.
+        // Names last, after the JSON, as in the .fcg
         if (!c.names.empty()) {
             std::vector<char> nb(static_cast<size_t>(n_cubes) * kNameLen, 0);
             for (size_t k = 0; k < n_cubes && k < c.names.size(); ++k)
@@ -972,17 +939,17 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
                                                               : ("/csv_" + stem));
         try { std::filesystem::create_directories(cdir); }
         catch (const std::exception& e) { err = std::string("flux cubes: cannot create csv dir: ") + e.what(); return false; }
-        // A cap on the lattice fan-out must never drop a NAMED location: those
-        // were asked for explicitly by name, and silently omitting one would be
-        // the same class of failure as silently dropping a cube at placement.
+        // write_csv_max_cubes limits the number of CSV files. If the cache has
+        // any named location the limit is ignored and every cube is written, so
+        // no named location is left out.
         size_t n_write = (in.write_csv_max_cubes > 0)
             ? std::min<size_t>(n_cubes, static_cast<size_t>(in.write_csv_max_cubes)) : n_cubes;
         for (size_t k = 0; k < n_cubes; ++k)
             if (k < c.names.size() && !c.names[k].empty()) n_write = n_cubes;
         for (size_t cu = 0; cu < n_write; ++cu) {
             char nm[96];
-            // Outputs are keyed by NAME for named locations -- that is the point
-            // of naming them -- and by index for lattice cubes.
+            // Files are named by location name for named cubes and by index
+            // for lattice cubes
             if (cu < c.names.size() && !c.names[cu].empty())
                 std::snprintf(nm, sizeof(nm), "/cube_%s.csv", c.names[cu].c_str());
             else
@@ -1000,9 +967,7 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
               << "# face_id=" << cr.face_id << " slope_deg=" << cr.slope_deg
               << " aspect_deg=" << cr.aspect_deg << " area_m2=" << cr.area_m2
               << " elev_m=" << cr.elev_m << " height_m=" << cr.height_achieved_m
-              // PER-CUBE edge, not the cache-level one: a named location may
-              // override it, and printing the header value here reported 2.71 m
-              // for a cube that was actually built with 1.00 m.
+              // The cube's own edge, which a named location can set
               << " edge_m=" << ((cr.edge_m > 0.0f) ? static_cast<double>(cr.edge_m) : c.h.edge_m)
               << "\n"
               << "# frame: site-local ENU at " << c.h.center_lat_deg << ", "
@@ -1036,9 +1001,8 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
                   << (n_write < n_cubes ? "  (capped by write_csv_max_cubes)" : "") << "\n";
     }
 
-    // PTM-823 record: what the body sphere did in this pass, next to the run's
-    // other provenance. Kept OUT of the .fcb so a pass the sphere does not touch
-    // writes the same product file as before.
+    // Body-sphere record, appended to the run's provenance.txt rather than the
+    // .fcb, so the product file does not depend on it
     if (in.body_blocks) {
         prov << "flux_cube_body_cull_effect[" << stem_id << "]=" << n_body_blocked.load()
              << " cube ray(s) blocked by the body sphere\n";
