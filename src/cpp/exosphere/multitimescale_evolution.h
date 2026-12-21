@@ -1851,7 +1851,7 @@ public:
      * @param ice_state      Ice layer state
      * @param face_areas     Facet areas [m^2]
      * @param epoch_duration Length of one epoch [s]
-     * @param max_epochs     Epochs remaining in the run
+     * @param max_epochs     Largest step allowed [epochs]
      * @return Number of epochs, in [1, max_epochs].
      */
     int computeSafeEpochCount(const IceLayerState& ice_state,
@@ -1957,7 +1957,7 @@ public:
      * @param st             Ice layer state
      * @param face_areas     Facet areas [m^2]
      * @param epoch_duration Length of one epoch [s]
-     * @param max_epochs     Epochs remaining in the run
+     * @param max_epochs     Largest step allowed [epochs]
      * @return Number of epochs, in [1, max_epochs].
      */
     int computeSafeEpochCountLag(const IceLayerModel& ice_model, const IceLayerState& st,
