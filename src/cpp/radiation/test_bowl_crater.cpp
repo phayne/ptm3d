@@ -1,28 +1,32 @@
 /**
  * @file test_bowl_crater.cpp
- * @brief Validation tests for radiation exchange using bowl-shaped crater geometry
+ * @brief View-factor and radiosity checks on a spherical bowl-shaped crater.
  *
- * Based on Ingersoll, Svitek, & Murray (1992) "Stability of polar frosts in
- * spherical bowl-shaped craters on the Moon, Mercury, and Mars" Icarus 100, 40-47.
+ * The crater is a spherical cap of depth d and rim radius r = D/2, the geometry
+ * of Ingersoll, Svitek and Murray (1992), "Stability of polar frosts in
+ * spherical bowl-shaped craters on the Moon, Mercury, and Mars", Icarus 100,
+ * 40-47. Seen from any point on the inside of a sphere of radius R, an area A of
+ * the sphere has view factor A/(4 pi R^2). The cap has area 2 pi R d, so its
+ * terrain view factor is the same at every point of the cap,
+ * f = d/(2R) = d^2/(d^2 + r^2), and its sky view factor is 1 - f. At
+ * d/D = 0.2, f = 0.1379.
  *
- * The bowl-shaped crater is modeled as a spherical section (cap) with:
- * - Depth/diameter ratio (d/D) typically 0.2 for lunar simple craters
- * - The crater is placed at various latitudes to test permanent shadow conditions
+ * The view factors here come from the point-to-point kernel
+ * F_ij = A_j cos_i cos_j / (pi r_ij^2) between face centroids, without
+ * occlusion, since facing pairs inside a concave cap see each other. This
+ * program does not call radiation::ViewFactorCalculator. test_vf_production
+ * checks that builder against closed forms.
  *
- * Key validation targets:
- * 1. View factor reciprocity: A_i * F_ij = A_j * F_ji
- * 2. View factor closure: sum_j F_ij + F_i,sky = 1
- * 3. Energy conservation in radiosity solver
- * 4. Comparison with analytical solutions for spherical cavities
+ * Each case records three required verdicts: the terrain view factor of the
+ * floor face against f within 1%, reciprocity A_i F_ij = A_j F_ji within 5%,
+ * and the sky view factor of every face against 1 - f within 1%. A radiosity
+ * solve at a uniform 200 K and its energy balance are printed, not scored.
  *
- * GPU arm (GPU builds only): the GPU-vs-CPU radiosity comparison dispatches
- * OpenCL work, so it is OPT-IN through the environment variable PTM_TEST_GPU:
- *   unset, or 0/false/off/no  the arm is SKIPPED, and every case says so;
- *   1/true/on/yes             the arm runs, and a host with no usable OpenCL
- *                             device is then a FAILURE (the GPU test was asked
- *                             for and could not run);
- *   anything else             usage error, exit 2.
- * A CPU-only build has no GPU arm at all and ignores the variable.
+ * GPU builds add a GPU-vs-CPU radiosity comparison, controlled by the
+ * environment variable PTM_TEST_GPU. With 1, true, on or yes it runs, and a host
+ * without a usable OpenCL device fails. Unset, 0, false, off or no skip it and
+ * report the skip. Any other value is a usage error (exit 2). A CPU-only build
+ * has no GPU comparison and ignores the variable.
  */
 
 #include <algorithm>
@@ -47,7 +51,7 @@
 
 #ifdef PTM_GPU_OPENCL
 #include "../gpu/radiosity_opencl.h"
-#include "../constants/stefan_boltzmann.h"  // ptm::kStefanBoltzmann (the single definition)
+#include "../constants/stefan_boltzmann.h"  // ptm::kStefanBoltzmann
 #endif
 
 namespace radiation {
@@ -60,35 +64,24 @@ bool g_gpu_arm_requested = false;
 
 // Physical constants
 constexpr double PI = 3.14159265358979323846;
-constexpr double SIGMA_SB = ptm::kStefanBoltzmann;  // [W/m^2/K^4]
+constexpr double SIGMA_SB = ptm::kStefanBoltzmann;  // [W m^-2 K^-4]
 
 /**
- * @brief Running tally of the pass/fail verdicts, so main() can set the exit status.
+ * @brief Count of pass, fail and skip verdicts, from which main() sets the exit status.
  *
- * Every sub-test records its verdict here and main() returns nonzero if any of
- * them failed. Before this existed the program printed "FAILED" and still
- * returned 0, so a broken Ingersoll gate was invisible to CI, to rebuild.sh,
- * and to anyone running it from a shell.
- *
- * Per latitude case the recorded assertions are: the Ingersoll floor view
- * factor, reciprocity, closure, and -- where a device exists -- GPU vs CPU.
- *
- * A SKIPPED arm is counted separately and does NOT fail the run. The only arm
- * that can skip is the GPU-vs-CPU comparison on a host with no OpenCL device
- * (the GPU=ON portable CI runner is exactly that): a missing device is a fact
- * about the machine, not a radiation regression. An arm that initialized and
- * then produced a wrong answer -- or threw -- is a real failure and is recorded
- * as one.
+ * Each case records three required verdicts (floor view factor, reciprocity,
+ * closure) and, when PTM_TEST_GPU requests it, one GPU-vs-CPU verdict. A GPU
+ * comparison that was not requested is counted as skipped and does not fail
+ * the run. A requested GPU comparison that cannot initialize, throws, or
+ * disagrees with the CPU is a failure.
  */
 struct VerdictTally {
     int passed = 0;
     int failed = 0;
     int skipped = 0;
-    // Verdicts from arms that MUST run on every host. Counted separately from
-    // the total so that the optional GPU arm cannot pad it: if the completeness
-    // guard in main() scored checked(), then on a machine with a device the four
-    // GPU verdicts would exactly cover the loss of one mandatory assertion, and
-    // the guard would stay silent for the regression it exists to catch.
+    // Verdicts recorded through recordRequired(). main() checks this count, not
+    // checked(), so the optional GPU verdicts cannot make up for a required
+    // verdict that stopped running.
     int required = 0;
 
     void record(bool ok) {
@@ -107,19 +100,24 @@ struct VerdictTally {
 };
 
 /**
- * @brief Generate a bowl-shaped crater mesh as a spherical section
+ * @brief Spherical-cap crater mesh, open upward, with normals into the cavity.
  *
- * The crater is modeled as a spherical cap with the opening facing upward.
- * For a crater with depth d and diameter D:
- * - The sphere has radius R = (d^2 + (D/2)^2) / (2*d)
- * - The half-angle of the cap is theta = asin(D / (2*R))
+ * The rim lies in the plane z = 0 and the floor center at z = -d. The sphere
+ * through both has radius R = (d^2 + r^2)/(2d), with r = D/2, and its center is
+ * at z = R - d, above the floor. Vertex rings are spaced evenly in the polar
+ * angle theta, taken at the sphere center from the floor, out to the rim at
+ * theta_max = asin(r/R). Adjacent rings are joined by two triangles per quad,
+ * so the mesh has n_azimuth (2 n_rings - 1) faces. A nonzero latitude rotates
+ * the whole crater about the x axis.
  *
- * @param diameter Crater diameter [m]
- * @param depth_to_diameter Depth-to-diameter ratio (typically 0.2 for lunar craters)
- * @param n_rings Number of concentric rings for mesh subdivision
- * @param n_azimuth Number of azimuthal divisions per ring
- * @param latitude_deg Latitude of crater center [degrees]
- * @return Shared pointer to the generated mesh
+ * @param diameter          Crater diameter D [m]
+ * @param depth_to_diameter d/D, in (0, 0.5]. Above 0.5 the cap is more than a
+ *                          hemisphere and asin(r/R) does not give the rim angle.
+ *                          About 0.2 for fresh lunar simple craters.
+ * @param n_rings           Number of vertex rings from the floor to the rim
+ * @param n_azimuth         Vertices per ring
+ * @param latitude_deg      Rotation of the crater about the x axis [deg]
+ * @return The mesh, with vertices, faces, centroids and unit normals set.
  */
 std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
     double diameter,
@@ -130,88 +128,36 @@ std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
 {
     auto mesh = std::make_shared<ptm::Mesh>();
 
-    double d = depth_to_diameter * diameter;  // Crater depth
-    double r_rim = diameter / 2.0;            // Rim radius
+    double d = depth_to_diameter * diameter;  // crater depth [m]
+    double r_rim = diameter / 2.0;            // rim radius [m]
 
-    // Sphere radius from depth and diameter
-    // R = (d^2 + r_rim^2) / (2*d)
+    // Radius of the sphere through the rim and the floor center
     double R = (d * d + r_rim * r_rim) / (2.0 * d);
 
-    // Half-angle of the spherical cap
+    // Polar angle of the rim at the sphere center, from the floor direction (d <= r_rim)
     double theta_max = std::asin(r_rim / R);
 
-    // Center of the sphere (below the crater floor)
-    // The sphere center is at z = -(R - d) below the rim plane (z=0)
+    // Not used. The sphere center is at z = R - d, above the floor (z_center_correct below).
     double z_center = -(R - d);
 
-    // Generate vertices
-    // Ring 0 is the center (floor), ring n_rings is the rim
+    // Vertex 0 is the floor center. Rings 1 to n_rings follow, the last on the rim.
     std::vector<std::array<double, 3>> vertices;
     std::vector<std::array<int, 3>> faces;
 
-    // Center vertex (crater floor)
-    // The floor is at z = -d (below the rim which is at z=0)
-    // From sphere geometry: floor is at z_center + R (top of sphere minus depth)
-    // z_floor = z_center + R - offset... let's compute correctly
-    // The sphere has center at z_center = -(R - d)
-    // The floor (nadir of crater) is at the lowest point, where theta=0:
-    // z_floor = z_center + R = -(R - d) + R = d - wait, that's positive
-    // Actually for theta=0 (nadir), the point is at distance R from sphere center
-    // in the -z direction (since crater opens upward)
-    // z_floor = z_center + R*cos(pi) = z_center - R  <- no, we need cos(0) for nadir
-    //
-    // Let me reconsider: The crater is a spherical cap with opening facing +z
-    // Sphere center is below the floor at z_center = -(R - d)
-    // The floor (center of crater) is the point on the sphere closest to +z
-    // This is at z = z_center + R = -(R-d) + R = d
-    // But that's above the rim (z=0)! That's wrong.
-    //
-    // Actually, the crater opens UPWARD (toward sky), so the floor is the
-    // LOWEST point. The sphere center should be ABOVE the floor.
-    //
-    // Correct geometry:
-    // - Rim is at z = 0
-    // - Floor is at z = -d
-    // - Sphere center is at height z_center such that:
-    //   - Distance from center to rim = R (rim is on sphere)
-    //   - rim has coordinates (r_rim, 0)
-    //   - |z_center - 0| and r_rim satisfy: r_rim² + z_center² = R²
-    //   - Also, the floor at (0, -d) is on the sphere: z_center - (-d) = R
-    //   - So z_center = R - d
-    //
-    // Check: z_center = R - d, and R = (d² + r_rim²)/(2d)
-    // z_center = (d² + r_rim²)/(2d) - d = (d² + r_rim² - 2d²)/(2d) = (r_rim² - d²)/(2d)
-    //
-    // Distance from (z_center) to rim at (r_rim, 0):
-    // sqrt(r_rim² + z_center²) should = R
-    //
-    // Let's verify with d=0.2*D, D=1000, so d=200, r_rim=500:
-    // R = (200² + 500²)/(2*200) = (40000 + 250000)/400 = 290000/400 = 725
-    // z_center = R - d = 725 - 200 = 525
-    // Dist to rim: sqrt(500² + 525²) = sqrt(250000 + 275625) = sqrt(525625) = 725. Correct!
-    // Dist to floor at (0, -d): z_center - (-d) = 525 + 200 = 725 = R. Correct!
-    //
-    // So the sphere center is at z_center = R - d (ABOVE the floor)
-    // And the floor is at z = -d
-
-    // Corrected: floor is at z = -d
+    // Floor center, the lowest point of the cap
     vertices.push_back({{0.0, 0.0, -d}});
 
-    // Correct sphere center (above the floor)
+    // Sphere center, above the floor
     double z_center_correct = R - d;
 
-    // Generate rings from center to rim
-    // theta=0 is at the floor (nadir), theta=theta_max is at the rim
+    // Rings from the floor outward: theta = 0 is the floor and theta_max the rim
     for (int ring = 1; ring <= n_rings; ++ring) {
         double t = static_cast<double>(ring) / n_rings;
-        double theta = t * theta_max;  // Polar angle from nadir
+        double theta = t * theta_max;  // polar angle from the downward direction
 
-        // Point on sphere surface at angle theta from nadir
-        // The nadir direction is -z (pointing down from sphere center)
-        // At theta=0: point is at (0, 0, z_center - R) = (0, 0, -d) [floor]
-        // At theta=theta_max: point is at rim (z=0)
-        double r = R * std::sin(theta);  // Radial distance from axis
-        double z = z_center_correct - R * std::cos(theta);  // z decreases as theta increases from 0
+        // Point on the sphere at polar angle theta from the downward (-z) direction
+        double r = R * std::sin(theta);  // distance from the axis
+        double z = z_center_correct - R * std::cos(theta);  // rises from -d at theta = 0 to 0 at the rim
 
         for (int az = 0; az < n_azimuth; ++az) {
             double phi = 2.0 * PI * az / n_azimuth;
@@ -221,14 +167,13 @@ std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
         }
     }
 
-    // Generate faces
-    // Connect center to first ring
+    // Fan of triangles from the floor center to ring 1
     for (int az = 0; az < n_azimuth; ++az) {
         int next_az = (az + 1) % n_azimuth;
         faces.push_back({{0, 1 + az, 1 + next_az}});
     }
 
-    // Connect subsequent rings
+    // Two triangles per quad between each pair of adjacent rings
     for (int ring = 1; ring < n_rings; ++ring) {
         int ring_start = 1 + (ring - 1) * n_azimuth;
         int next_ring_start = 1 + ring * n_azimuth;
@@ -241,13 +186,12 @@ std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
             int v2 = next_ring_start + az;
             int v3 = next_ring_start + next_az;
 
-            // Two triangles per quad
             faces.push_back({{v0, v2, v1}});
             faces.push_back({{v1, v2, v3}});
         }
     }
 
-    // Apply latitude rotation if needed
+    // Rotate the crater about the x axis by the latitude
     if (std::abs(latitude_deg) > 1e-6) {
         double lat_rad = latitude_deg * PI / 180.0;
         double cos_lat = std::cos(lat_rad);
@@ -264,16 +208,14 @@ std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
     mesh->vertices = std::move(vertices);
     mesh->faces = std::move(faces);
 
-    // Compute face properties
+    // Face centroids, normals and angular positions
     mesh->face_centers.resize(mesh->faces.size());
     mesh->face_normals.resize(mesh->faces.size());
     mesh->latitudes.resize(mesh->faces.size());
     mesh->longitudes.resize(mesh->faces.size());
 
-    // Sphere center for normal orientation
-    // The sphere center is ABOVE the floor at z = R - d
+    // Sphere center, rotated with the vertices, for orienting the normals
     double z_center_sphere = R - d;
-    // After rotation, we need to track the sphere center
     std::array<double, 3> sphere_center = {{0.0, 0.0, z_center_sphere}};
     if (std::abs(latitude_deg) > 1e-6) {
         double lat_rad = latitude_deg * PI / 180.0;
@@ -291,7 +233,7 @@ std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
         const auto& v1 = mesh->vertices[f[1]];
         const auto& v2 = mesh->vertices[f[2]];
 
-        // Center
+        // Centroid
         mesh->face_centers[i] = {{
             (v0[0] + v1[0] + v2[0]) / 3.0,
             (v0[1] + v1[1] + v2[1]) / 3.0,
@@ -318,10 +260,8 @@ std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
             mesh->face_normals[i][2] /= len;
         }
 
-        // For a bowl crater (concave inside), normals should point TOWARD the sphere center
-        // This is the "inward" direction for the crater cavity.
-        // When two faces "see" each other inside the bowl, the normals point toward
-        // the sphere center, and the line of sight crosses the interior.
+        // Normals point toward the sphere center, into the cavity, so that two
+        // faces of the bowl that see each other have cos_i > 0 and cos_j > 0
         const auto& c = mesh->face_centers[i];
         std::array<double, 3> toward_center = {{
             sphere_center[0] - c[0],
@@ -332,14 +272,14 @@ std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
                      mesh->face_normals[i][1] * toward_center[1] +
                      mesh->face_normals[i][2] * toward_center[2];
 
-        // If normal points away from sphere center, flip it to point inward
+        // Flip a normal that points away from the sphere center
         if (dot < 0) {
             mesh->face_normals[i][0] = -mesh->face_normals[i][0];
             mesh->face_normals[i][1] = -mesh->face_normals[i][1];
             mesh->face_normals[i][2] = -mesh->face_normals[i][2];
         }
 
-        // Latitude/longitude from center position
+        // Angular position of the centroid about the rim center [deg]. Not used by these checks.
         double r_total = std::sqrt(c[0]*c[0] + c[1]*c[1] + c[2]*c[2]);
         mesh->latitudes[i] = std::asin(c[2] / std::max(r_total, 1e-10)) * 180.0 / PI;
         mesh->longitudes[i] = std::atan2(c[1], c[0]) * 180.0 / PI;
@@ -349,74 +289,69 @@ std::shared_ptr<ptm::Mesh> generateBowlCraterMesh(
 }
 
 /**
- * @brief Compute analytical view factor for spherical cavity floor-to-wall
+ * @brief Terrain (wall) view factor of the crater, f = 1 - F_sky.
  *
- * For a bowl-shaped crater (spherical section), we need to carefully consider
- * the geometry. The crater has:
- * - A circular opening (rim) at z = 0 with radius r_rim = D/2
- * - A floor at z = -d (depth)
- * - The surface follows a sphere of radius R
+ * From the floor center the rim opening is a parallel coaxial disk of radius r
+ * at distance d. The view factor from a differential area to such a disk is
+ * F_sky = sin^2(alpha) = r^2/(r^2 + d^2), with tan(alpha) = r/d
+ * (alpha = 68.2 deg at d/D = 0.2). For a spherical cap the same value holds at
+ * every point of the cap (see the file comment).
  *
- * For a small element dA at the floor center looking at the sky:
- * The opening subtends a solid angle, and the sky view factor is:
- * F_sky = sin²(α) where α is the half-angle to the rim from floor center
- *
- * For floor center at depth d, looking up at rim at radius r_rim:
- * tan(α) = r_rim / d
- * α = atan(r_rim / d) = atan(0.5 / d_over_D) = atan(0.5 / 0.2) = atan(2.5) ≈ 68.2°
- *
- * F_sky = sin²(α) where sin(α) = r_rim / sqrt(r_rim² + d²)
+ * @param depth_to_diameter d/D
+ * @return f = d^2/(d^2 + r^2), evaluated with D = 1.
  */
 double analyticalFloorToWallViewFactor(double depth_to_diameter) {
     double d_over_D = depth_to_diameter;
-    double r_rim = 0.5;  // Normalized by diameter (D=1)
-    double d = d_over_D;  // Also normalized by diameter
+    double r_rim = 0.5;  // rim radius with D = 1
+    double d = d_over_D;  // depth with D = 1
 
-    // Half-angle from floor center to rim edge
-    // sin(α) = r_rim / sqrt(r_rim² + d²)
+    // sin(alpha) = r / sqrt(r^2 + d^2)
     double dist_to_rim = std::sqrt(r_rim * r_rim + d * d);
     double sin_alpha = r_rim / dist_to_rim;
 
-    // Sky view factor = sin²(α)
-    // This is the standard formula for view factor from a differential area
-    // to a coaxial disk at distance d with radius r
     double F_sky = sin_alpha * sin_alpha;
 
-    // Wall view factor
     double F_wall = 1.0 - F_sky;
 
     return F_wall;
 }
 
 /**
- * @brief Compute sky view factor from floor center
+ * @brief Sky view factor of the crater, F_sky = r^2/(r^2 + d^2).
+ *
+ * The same at every point of a spherical cap (see
+ * analyticalFloorToWallViewFactor()).
+ *
+ * @param depth_to_diameter d/D
+ * @return F_sky, evaluated with D = 1.
  */
 double analyticalFloorSkyViewFactor(double depth_to_diameter) {
     double d_over_D = depth_to_diameter;
-    double r_rim = 0.5;  // Normalized by diameter
+    double r_rim = 0.5;  // rim radius with D = 1
     double d = d_over_D;
 
-    // sin(α) = r_rim / sqrt(r_rim² + d²)
+    // sin(alpha) = r / sqrt(r^2 + d^2)
     double dist_to_rim = std::sqrt(r_rim * r_rim + d * d);
     double sin_alpha = r_rim / dist_to_rim;
 
-    // Sky view factor = sin²(α)
     return sin_alpha * sin_alpha;
 }
 
 /**
- * @brief Test view factor reciprocity
- * Checks that A_i * F_ij = A_j * F_ji for all pairs
+ * @brief Check reciprocity A_i F_ij = A_j F_ji over the stored pairs.
  *
- * NOTE ON WHAT THIS DOES AND DOES NOT PROVE. This harness does not call the
- * production view-factor assembler: it fills F itself from the point-to-point
- * kernel F_ij = (A_j / pi) * cos_i * cos_j / r^2 (see runBowlCraterTest). For
- * that expression A_i * F_ij and A_j * F_ji are the same product of the same
- * factors, so reciprocity is an algebraic identity and the residual is at
- * floating-point rounding level. The check is kept because it is cheap and it
- * would still catch an indexing, transpose, or storage regression in
- * ViewFactorMatrix -- but it is NOT evidence that the production assembler is
- * reciprocal. Do not cite it as such.
+ * F comes from the point-to-point kernel F_ij = A_j cos_i cos_j / (pi r^2) in
+ * runBowlCraterTest(), for which A_i F_ij and A_j F_ji are the same product, so
+ * they agree to rounding. The check guards the indexing and storage of
+ * ViewFactorMatrix. It says nothing about the reciprocity of the production
+ * view-factor builder (see test_vf_production).
+ *
+ * @param F               View-factor matrix
+ * @param areas           Face areas [m^2]
+ * @param tolerance       Largest relative difference |A_i F_ij - A_j F_ji|
+ *                        divided by their mean (runBowlCraterTest passes 0.05)
+ * @param min_significant Pairs with both F_ij and F_ji below this are skipped
+ * @return True if no pair exceeds the tolerance.
  */
 bool testReciprocity(const ViewFactorMatrix& F,
                      const std::vector<double>& areas,
@@ -461,8 +396,8 @@ bool testReciprocity(const ViewFactorMatrix& F,
         }
     }
 
-    // Recompute the unconditional max relative residual across ALL significant
-    // pairs, so the validation log always carries a number for the methods paper.
+    // Maximum and mean residual over all significant pairs, printed whether or
+    // not the check fails
     double overall_max_err = 0.0;
     double overall_sum_err = 0.0;
     size_t overall_count = 0;
@@ -502,22 +437,19 @@ bool testReciprocity(const ViewFactorMatrix& F,
 }
 
 /**
- * @brief Test view factor closure (sum rule)
- * For each face: sum_j F_ij + F_i,sky = 1
+ * @brief Check the sky view factor of every face, 1 - sum_j F_ij, against a reference.
  *
- * The reference passed in must be the ANALYTIC sky view factor per face. For a
- * spherical bowl that reference is exact and uniform: every interior point of a
- * sphere sees a patch with view factor A_patch / (4 pi R^2), and the aperture is
- * radiatively equivalent to the complementary cap, so
- *     F_sky = 1 - f,   f = d^2 / (d^2 + r_rim^2)
- * for every face of the cap regardless of where it sits. Any per-face spread in
- * 1 - sum_j F_ij is therefore numerical view-factor error, which is exactly what
- * this test measures. (See the Ingersoll spherical-Lambert property; the same
- * identity is what makes analyticalFloorSkyViewFactor() a whole-cap value and
- * not just a floor-center value.)
+ * Closure means sum_j F_ij + F_sky,i = 1. For a spherical cap the exact sky view
+ * factor is 1 - f on every face (see the file comment), so any spread of
+ * 1 - sum_j F_ij across faces is discretization error of the view factors. The
+ * deviation is relative to the reference sky view factor. Its maximum and mean
+ * are printed whether or not the check fails.
  *
- * The max/mean deviation is printed unconditionally, so the log carries the
- * number whether or not the run trips the tolerance.
+ * @param F                 View-factor matrix
+ * @param expected_sky_view Reference sky view factor of each face, one per row of F
+ * @param tolerance         Largest relative deviation allowed
+ * @return True if every face is within the tolerance. False if the reference
+ *         does not have one entry per row.
  */
 bool testClosure(const ViewFactorMatrix& F,
                  const std::vector<double>& expected_sky_view,
@@ -525,9 +457,8 @@ bool testClosure(const ViewFactorMatrix& F,
     bool passed = true;
     auto row_sums = F.rowSums();
 
-    // A short reference vector would read out of bounds below and hand back a
-    // garbage verdict. Fail loudly instead: a mis-sized reference is a defect in
-    // the caller, and a gate that cannot be trusted must not report PASSED.
+    // A reference of the wrong length is an error in the caller. Fail rather
+    // than read past its end.
     if (expected_sky_view.size() != row_sums.size()) {
         std::cerr << "  Closure test cannot run: reference has "
                   << expected_sky_view.size() << " entries, matrix has "
@@ -585,9 +516,14 @@ bool testClosure(const ViewFactorMatrix& F,
 }
 
 /**
- * @brief Run complete validation test for bowl-shaped crater
+ * @brief Build one crater, compute its view factors and radiosity, and record the verdicts.
  *
- * @param tally Receives one verdict per assertion this case evaluates.
+ * @param diameter          Crater diameter D [m]
+ * @param depth_to_diameter d/D, in (0, 0.5]
+ * @param n_rings           Number of vertex rings from the floor to the rim
+ * @param n_azimuth         Vertices per ring
+ * @param latitude_deg      Rotation of the crater about the x axis [deg]
+ * @param tally             Receives one verdict per check this case evaluates
  */
 void runBowlCraterTest(double diameter,
                        double depth_to_diameter,
@@ -613,7 +549,7 @@ void runBowlCraterTest(double diameter,
     std::cout << "  Vertices: " << mesh->vertices.size() << std::endl;
     std::cout << "  Faces: " << mesh->faces.size() << std::endl;
 
-    // Debug: print some vertex positions to verify geometry
+    // Geometry, printed for inspection
     double d = depth_to_diameter * diameter;
     double r_rim = diameter / 2.0;
     double R = (d * d + r_rim * r_rim) / (2.0 * d);
@@ -630,7 +566,7 @@ void runBowlCraterTest(double diameter,
                   << mesh->vertices[rim_start][1] << ", " << mesh->vertices[rim_start][2] << ")" << std::endl;
     }
 
-    // Debug: check normal orientations
+    // First normals, printed for inspection
     std::cout << "\nNormal orientations (first 5 faces):" << std::endl;
     for (size_t i = 0; i < std::min(size_t(5), mesh->faces.size()); ++i) {
         std::cout << "  Face " << i << ": center=("
@@ -667,35 +603,27 @@ void runBowlCraterTest(double diameter,
     std::cout << "  F_floor_to_wall = " << F_wall_analytical << std::endl;
     std::cout << "  F_floor_to_sky  = " << F_sky_analytical << std::endl;
 
-    // Configure radiation exchange
+    // Only visibility_threshold is read below. No ViewFactorCalculator is built,
+    // so the other settings have no effect.
     RadiationConfig config;
     config.enabled = true;
     config.verbose = true;
     config.max_neighbors = 1000;
-    config.search_radius_factor = 20.0;  // Large enough to cover entire crater
+    config.search_radius_factor = 20.0;
     config.visibility_threshold = 1e-6;
-    // Decorative except for visibility_threshold: this test never constructs a
-    // ViewFactorCalculator (see below -- it fills F from its own inline analytic
-    // centroid kernel, no Embree), so neither the quadrature order nor the
-    // near-field window reaches any code. Kept only so the block still reads as
-    // the configuration the crater would be run under.
     config.nearfield_quadrature_order = 2;
-    config.nearfield_window_factor = 15.0;   // was adaptive_ns_threshold = 30
-
-    // Create view factor calculator (without Embree for this simple test)
-    // We'll compute view factors directly since the crater is a simple concave surface
-    // where all faces can see each other
+    config.nearfield_window_factor = 15.0;
 
     std::cout << "\nComputing view factors..." << std::endl;
 
-    // For this test, we compute view factors without ray tracing
-    // since the crater is fully concave - all faces can see all other faces
+    // Point-to-point view factors between face centroids, without ray tracing:
+    // in a concave cap every pair of faces that face each other is mutually visible
     std::vector<int> all_rows, all_cols;
     std::vector<double> all_vals;
 
     auto t_vf_start = std::chrono::high_resolution_clock::now();
 
-    // Debug counters
+    // Pair counts, printed below
     std::atomic<long long> total_pairs{0};
     std::atomic<long long> cos_rejected{0};
     std::atomic<long long> threshold_rejected{0};
@@ -733,13 +661,11 @@ void runBowlCraterTest(double diameter,
                 // Normalized direction
                 std::array<double, 3> r_hat = {{r_vec[0]/r_len, r_vec[1]/r_len, r_vec[2]/r_len}};
 
-                // Cosines
-                // cos_i: angle between n_i and direction toward j (should be positive if i "sees" j)
-                // cos_j: angle between n_j and direction toward i (should be positive if j "sees" i)
+                // Cosines between each normal and the line to the other face
                 double cos_i = n_i[0]*r_hat[0] + n_i[1]*r_hat[1] + n_i[2]*r_hat[2];
                 double cos_j = -(n_j[0]*r_hat[0] + n_j[1]*r_hat[1] + n_j[2]*r_hat[2]);
 
-                // Debug: print first pair that fails
+                // One pair of the equatorial case, printed for inspection
                 if (i == 0 && j == 1 && latitude_deg == 0.0) {
                     #pragma omp critical
                     {
@@ -753,13 +679,13 @@ void runBowlCraterTest(double diameter,
                     }
                 }
 
-                // Both must be positive (facing each other)
+                // Both positive: the faces face each other
                 if (cos_i <= 0 || cos_j <= 0) {
                     local_cos_rej++;
                     continue;
                 }
 
-                // View factor
+                // F_ij = A_j cos_i cos_j / (pi r^2)
                 double F_ij = (areas[j] / PI) * (cos_i * cos_j) / r2;
 
                 if (F_ij > config.visibility_threshold) {
@@ -805,7 +731,7 @@ void runBowlCraterTest(double diameter,
     // Compute row sums (terrain view factors)
     auto row_sums = F.rowSums();
 
-    // Find floor face (first face, at center)
+    // Face 0, a triangle of the fan around the floor center
     int floor_face = 0;
     double F_terrain_floor = row_sums[0];
     double F_sky_floor = 1.0 - F_terrain_floor;
@@ -819,24 +745,12 @@ void runBowlCraterTest(double diameter,
     double floor_error = std::abs(F_terrain_floor - F_wall_analytical) / F_wall_analytical;
     std::cout << "  Error: " << (floor_error * 100) << "%" << std::endl;
 
-    // --- Ingersoll floor view-factor gate ------------------------------------
-    // This number was computed and printed since the file was written (8178972,
-    // 2026-01-22) and never compared against anything, so the headline Ingersoll
-    // comparison could drift arbitrarily without the program noticing. It is now
-    // a verdict.
-    //
-    // WHICH quantity: the relative error of the FLOOR face's terrain view factor
-    // sum_j F_0j against the analytic spherical-cap value f = d^2/(d^2+r_rim^2).
-    // The denominator is f (~0.138 at d/D=0.2), not F_sky (~0.862), so the same
-    // absolute view-factor error reads (1-f)/f = 6.25x larger here than it does
-    // in the closure test below. Both are printed so the two cannot be confused.
-    //
-    // WHY 1%: the residual is the flat-triangle faceting of a curved cap, a
-    // known and understood discretization effect that shrinks as 1/sqrt(N) --
-    // not a defect in the assembler. At this mesh (20 rings x 36 azimuth) it
-    // sits near 0.49%, so 1% is roughly a factor of two of headroom: loose
-    // enough that faceting alone cannot trip it, tight enough that a real
-    // regression in the kernel, the areas, or the row sums will.
+    // Floor view factor: the relative error of face 0's terrain view factor
+    // sum_j F_0j against f = d^2/(d^2 + r^2). Relative to f (0.138 at d/D = 0.2)
+    // rather than to F_sky (0.862), the same absolute error reads
+    // (1 - f)/f = 6.25 times larger, and both are printed. The error comes from
+    // the flat facets and the centroid kernel. It is about 0.5% on the 20 x 36
+    // mesh, so the 1% tolerance leaves a factor of two.
     const double kIngersollFloorTolerance = 0.01;
     const double floor_error_vs_sky =
         std::abs(F_sky_floor - F_sky_analytical) / F_sky_analytical;
@@ -861,7 +775,7 @@ void runBowlCraterTest(double diameter,
                  " at rounding level. It guards ViewFactorMatrix indexing and"
                  " storage; it does not validate the production assembler."
               << std::endl;
-    // Debug: check a specific pair that fails
+    // One pair of the equatorial case, printed for inspection
     if (latitude_deg == 0.0) {
         int i = 36, j = 107;
         if (static_cast<size_t>(i) < mesh->faces.size() && static_cast<size_t>(j) < mesh->faces.size()) {
@@ -877,19 +791,9 @@ void runBowlCraterTest(double diameter,
     std::cout << "  Result: " << (reciprocity_passed ? "PASSED" : "FAILED") << std::endl;
     tally.recordRequired(reciprocity_passed);
 
-    // Expected sky view factor for every face.
-    //
-    // This array used to hold 0.5 * (1 + n_z), the sky view factor of a tilted
-    // plane on an OPEN plain. That is the wrong geometry for a bowl: it returns
-    // 1.0 at the crater floor, where the true value is F_sky = 1 - f = 0.862 at
-    // d/D = 0.2, a 16% error. It was never consumed -- testClosure() was defined
-    // and never called, in any commit, back to the file's first (8178972) -- so
-    // nothing ever noticed. Feeding the placeholder to a live gate would have
-    // failed the run for a defect in the reference, not in the code under test.
-    //
-    // The correct reference is exact and UNIFORM over a spherical cap: every
-    // interior point of a sphere sees the aperture with the same view factor.
-    // Both floor and rim faces must read analyticalFloorSkyViewFactor(d/D).
+    // Reference sky view factor 1 - f, the same for every face of the cap. The
+    // sky view factor of a tilted plane on open ground, (1 + n_z)/2, is the wrong
+    // reference here: it gives 1 at the floor instead of 0.862.
     std::vector<double> expected_sky_view(mesh->faces.size(), F_sky_analytical);
 
     // Statistics on sky view factors
@@ -908,29 +812,15 @@ void runBowlCraterTest(double diameter,
     std::cout << "  Avg: " << avg_sky << std::endl;
     std::cout << "  Analytic (uniform over the cap): " << F_sky_analytical << std::endl;
 
-    // --- Closure gate --------------------------------------------------------
-    // sum_j F_ij + F_i,sky = 1, checked per face against the analytic uniform
-    // cap value. Where the Ingersoll gate above scores ONE face (the floor),
-    // this scores all of them, so it is the check that sees a defect confined to
-    // the rim or to one ring.
-    //
-    // Same caveat as reciprocity: F here is the harness's own point-to-point
-    // kernel, not the production ViewFactorCalculator. What this gate scores is
-    // that kernel plus the mesh generator. It is a guard against a regression in
-    // either; it is not a validation of the production assembler.
-    //
-    // WHY 1%: same faceting argument as the Ingersoll gate, and the same 1% line
-    // Paul set for it. The peak per-face deviation at this mesh is about 0.31%
-    // (min 0.859417 / max 0.863588 vs analytic 0.862069), so the gate carries
-    // roughly 3x headroom over the known discretization error. Note this error
-    // is referenced to F_sky, so it reads 6.25x SMALLER than the same absolute
-    // view-factor error does in the Ingersoll gate above.
-    //
-    // The reported worst-face INDEX is not stable and is not meant to be: the
-    // outer ring's 72 faces are related by the mesh's azimuthal symmetry and
-    // carry the same deviation, so which one wins is decided by rounding and
-    // moves with the latitude rotation and with the compiler's ISA. The VALUE
-    // is what the gate scores, and it is identical across both.
+    // Closure: 1 - sum_j F_ij against 1 - f on every face. The floor check
+    // scores one face, this one scores all of them, so it sees a defect confined
+    // to the rim or to one ring. Like reciprocity it scores the inline kernel and
+    // the mesh generator, not the production view-factor builder. The largest
+    // deviation on the 20 x 36 mesh is about 0.31%, so the 1% tolerance leaves a
+    // factor of three. It is relative to F_sky, so it reads 6.25 times smaller
+    // than the same absolute error in the floor check. Faces related by the
+    // azimuthal symmetry of the mesh share the largest deviation, so the face
+    // index printed with it changes with rounding and with the latitude.
     const double kClosureTolerance = 0.01;
     std::cout << "\n--- Closure Test (sum_j F_ij + F_sky = 1) ---" << std::endl;
     bool closure_passed = testClosure(F, expected_sky_view, kClosureTolerance);
@@ -949,9 +839,9 @@ void runBowlCraterTest(double diameter,
     solver_config.use_acceleration = true;
     solver.setConfig(solver_config);
 
-    // Test with uniform temperature
-    std::vector<double> temperatures(mesh->faces.size(), 200.0);  // 200 K
-    std::vector<double> solar_flux(mesh->faces.size(), 0.0);      // No solar (shadow test)
+    // Uniform 200 K, no sunlight
+    std::vector<double> temperatures(mesh->faces.size(), 200.0);  // [K]
+    std::vector<double> solar_flux(mesh->faces.size(), 0.0);      // [W m^-2]
 
     auto t_rad_start = std::chrono::high_resolution_clock::now();
     auto indirect_flux = solver.solve(temperatures, solar_flux);
@@ -963,7 +853,7 @@ void runBowlCraterTest(double diameter,
     std::cout << "  Residual: " << solver.getLastResidual() << std::endl;
     std::cout << "  Converged: " << (solver.didConverge() ? "YES" : "NO") << std::endl;
 
-    // Check energy balance
+    // Energy balance, printed only
     auto balance = solver.checkEnergyBalance(temperatures, solar_flux, indirect_flux);
     std::cout << "\n--- Energy Balance ---" << std::endl;
     std::cout << "  Total emission: " << balance[0] << " W" << std::endl;
@@ -985,7 +875,7 @@ void runBowlCraterTest(double diameter,
     std::cout << "  Max: " << max_flux << " W/m^2" << std::endl;
     std::cout << "  Avg: " << avg_flux << " W/m^2" << std::endl;
 
-    // Expected thermal emission at 200 K
+    // Emitted flux eps sigma T^4 at 200 K, for comparison
     double expected_emission = 0.95 * SIGMA_SB * std::pow(200.0, 4);
     std::cout << "  Expected emission (200 K): " << expected_emission << " W/m^2" << std::endl;
 
@@ -994,7 +884,7 @@ void runBowlCraterTest(double diameter,
     std::cout << "\n--- GPU Radiosity Solver Test ---" << std::endl;
 
     if (!g_gpu_arm_requested) {
-        // Deliberately NOT the token "FAILED" (see the no-device branch below).
+        // The skip line must not contain FAILED, which the CI log check rejects anywhere
         std::cout << "  GPU vs CPU validation: SKIPPED (opt-in; set PTM_TEST_GPU=1 to run "
                      "the GPU arm)" << std::endl;
         tally.skip();
@@ -1012,9 +902,8 @@ void runBowlCraterTest(double diameter,
 
     std::cout << "  Initializing GPU solver..." << std::flush;
     if (!gpu_solver.initialize()) {
-        // The GPU arm was asked for (PTM_TEST_GPU=1) and cannot run: that is a
-        // failure, not a skip, or a request for GPU coverage could pass with
-        // none. Without the request this branch is never reached.
+        // The comparison was requested and cannot run. This is a failure, not a
+        // skip, so that a request for GPU coverage cannot pass with none.
         std::cout << " unavailable" << std::endl;
         std::cout << "  Note: no usable OpenCL device, or kernel compilation was rejected"
                   << " by the driver" << std::endl;
@@ -1030,7 +919,7 @@ void runBowlCraterTest(double diameter,
             gpu_solver.uploadViewFactors(F.values(), F.colIndices(), F.rowPointers());
             std::cout << " done" << std::endl;
 
-            // Convert emissivity to float
+            // Single-precision emissivity and reflectivity 1 - eps
             std::vector<float> emissivity_f(n_faces);
             std::vector<float> reflectivity_f(n_faces);
             for (size_t i = 0; i < n_faces; ++i) {
@@ -1078,6 +967,7 @@ void runBowlCraterTest(double diameter,
         std::cout << "    Avg difference: " << avg_diff << " W/m^2" << std::endl;
         std::cout << "    Relative error: " << (100.0 * max_diff / avg_flux) << "%" << std::endl;
 
+        // Pass if the largest per-face difference is below 1% of the mean CPU indirect flux
         bool gpu_passed = (max_diff < avg_flux * 0.01);
         if (gpu_passed) {
             std::cout << "  GPU vs CPU validation: PASSED (< 1% relative error)" << std::endl;
@@ -1086,8 +976,8 @@ void runBowlCraterTest(double diameter,
         }
         tally.record(gpu_passed);
         } catch (const std::exception& e) {
-            // The solver initialized, so a device exists: this is the GPU arm
-            // running and faulting, not an absent device. It is a failure.
+            // The solver initialized, so a device exists and the comparison
+            // itself failed
             std::cerr << "\n  GPU test error: " << e.what() << std::endl;
             std::cout << "  GPU vs CPU validation: FAILED (exception during the GPU arm)"
                       << std::endl;
@@ -1108,9 +998,9 @@ int main(int argc, char** argv) {
     std::cout << "║  Based on Ingersoll, Svitek, & Murray (1992)                  ║" << std::endl;
     std::cout << "╚═══════════════════════════════════════════════════════════════╝" << std::endl;
 
-    // Test parameters
-    double diameter = 1000.0;  // 1 km crater
-    double depth_to_diameter = 0.2;  // Typical for lunar simple craters
+    // Crater and mesh: 1 km diameter, d/D = 0.2, 20 x 36 (1,404 faces)
+    double diameter = 1000.0;  // [m]
+    double depth_to_diameter = 0.2;  // about 0.2 for fresh lunar simple craters
     int n_rings = 20;
     int n_azimuth = 36;
 
@@ -1119,19 +1009,14 @@ int main(int argc, char** argv) {
     const int n_cases =
         static_cast<int>(sizeof(latitudes_deg) / sizeof(latitudes_deg[0]));
 
-    // Assertions every latitude case must record, regardless of hardware:
-    // Ingersoll floor view factor, reciprocity, closure. These go through
-    // recordRequired() and are scored below against tally.required, NOT against
-    // tally.checked(): the GPU-vs-CPU arm is optional (it skips on a host with
-    // no device), and if it counted toward the total then on a machine WITH a
-    // device its four verdicts would exactly mask the loss of one mandatory
-    // assertion and the guard would never fire.
-    //
-    // These 12 are 3 distinct assertions repeated 4 times, not 12 independent
-    // ones. The latitude parameter rigidly rotates the mesh and the view-factor
-    // matrix is rotation-invariant, so all four cases produce bit-identical
-    // Ingersoll and closure numbers. Latitude varies the illumination and
-    // radiosity part of the case, not these gates.
+    // Required verdicts per case: floor view factor, reciprocity and closure.
+    // They are counted against tally.required, not tally.checked(), so the
+    // optional GPU verdicts (one per case) cannot stand in for a required
+    // verdict that stopped running. The latitude only rotates the crater, and
+    // with no sunlight in this test the view factors and the radiosity do not
+    // depend on it. The four cases give the same floor, closure and flux
+    // numbers to the printed precision, so the 12 verdicts are three checks
+    // repeated four times.
     const int n_assertions_per_case = 3;
 
 #ifdef PTM_GPU_OPENCL
@@ -1163,7 +1048,7 @@ int main(int argc, char** argv) {
                                            n_azimuth, latitudes_deg[c], tally);
     }
 
-    // Test with different depth/diameter ratios
+    // Analytic view factors for a range of d/D, printed only
     std::cout << "\n\n========== Depth/Diameter Ratio Study ==========" << std::endl;
     for (double dd : {0.1, 0.15, 0.2, 0.25, 0.3}) {
         double F_wall = radiation::test::analyticalFloorToWallViewFactor(dd);
@@ -1174,16 +1059,10 @@ int main(int argc, char** argv) {
 
     std::cout << "\nTest completed." << std::endl;
 
-    // ---- Verdict -------------------------------------------------------------
-    // Printed on ONE greppable line, and reflected in the exit status. CI greps
-    // for "[test_bowl_crater] PASS".
-    //
-    // The PASS line must not contain the substring "fail" in ANY case. Callers
-    // scan this output for failure words, and one of them
-    // (scripts/ptm_r2_acceptance.py, test C) upper-cases the whole stream before
-    // looking -- so a summary reading "0 failed" would report a green run as a
-    // failure. Say what passed and what skipped; do not name a zero count of
-    // failures.
+    // Verdict, on one line and in the exit status. CI looks for the line
+    // "[test_bowl_crater] PASS". Some callers scan the output for failure words
+    // without regard to case, so the PASS line must not contain "fail" in any
+    // case, not even as "0 failed". It states what passed and what was skipped.
     if (tally.required < n_assertions_per_case * n_cases) {
         std::cout << "[test_bowl_crater] FAIL: only " << tally.required
                   << " mandatory verdicts were recorded, expected "
