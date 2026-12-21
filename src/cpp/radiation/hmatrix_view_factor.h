@@ -317,8 +317,8 @@ struct HMatrixBlock {
  * can stop a block short of its tolerance in either method. Occlusion makes
  * the kernel discontinuous, so an admissible block need not be low rank. A
  * block whose clusters face away on average (canClustersSeeEachOther()) is
- * stored as zero, and so can some large blocks (see the counters build()
- * prints).
+ * stored as zero. Some large blocks can also be stored as zero (see the
+ * counters build() prints).
  */
 class HMatrixViewFactor {
 public:
