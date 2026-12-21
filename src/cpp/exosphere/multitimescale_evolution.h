@@ -1,30 +1,25 @@
-/*
- * Multi-Timescale Ice Evolution via Operator Splitting
+/**
+ * @file multitimescale_evolution.h
+ * @brief Evolution of the surface ice layer over geological time by splitting diurnal and slow processes.
  *
- * Enables simulation of ice redistribution over geological timescales (kyr to Myr)
- * by separating the fast diurnal dynamics from slow concentration evolution.
- *
- * Algorithm:
- * 1. Run one full diurnal cycle to compute time-averaged fluxes
- * 2. Use averaged fluxes to evolve non-ice concentration over many diurnal cycles (one "epoch")
- * 3. Repeat for desired number of epochs
- *
- * Key physics:
- * - Ice availability is continuous: sublimation scales with ice fraction (1 - nonice_concentration),
- *   or, in the exposed-area mode (--ice-fraction-from-albedo=hapke-intimate), with the exposed
- *   ice area fraction f(1 - nonice_concentration); see solveExposedAreaStep()
- * - Self-limiting depletion: as ice is consumed, sublimation rate decreases proportionally
- * - Analytical exponential evolution: d(nonice)/dt = A*(1-nonice) - B is solved exactly,
- *   enabling accurate super-stepping over many epochs without numerical error
- * - Each face reaches equilibrium where reduced sublimation balances incoming deposition
- *
- * Key approximations:
- * - Transport matrix is fixed (computed once at start)
- * - Deposition is constant within a step at the global scale (per source group) whose
- *   deposition equals what the kernel retains from the step's own emission
- *
- * References:
- * - Operator splitting: Strang (1968), LeVeque (2002)
+ * Fluxes are averaged over one full diurnal cycle, with the transport kernel and the
+ * temperatures of that cycle. The averages are then held fixed while the ice layer
+ * advances over an epoch of many diurnal cycles, or over a super-step of many epochs
+ * while the state changes slowly (computeSafeEpochCount()). Without the lag barrier the
+ * state of a facet is its non-ice volume fraction c, which follows
+ * dc/dt = A (1 - c) - B, with A the pure-ice loss rate and B the deposition rate,
+ * both divided by the pure-ice layer mass [s^-1]. Loss slows as a facet depletes, and
+ * dc/dt vanishes at c = 1 - B/A. Each step is solved in closed form for constant A and
+ * B, as are the exposed-area mode (--ice-fraction-from-albedo=hapke-intimate,
+ * solveExposedAreaStep()) and the lag barrier (solveLagFaceStep(),
+ * solveGardenFaceStep()). Deposition over a step is the cached transport output times
+ * a global scale per source group, solved so that the step deposits what the kernel
+ * retains of the step's own emission (MultiTimescaleEvolution::evolveEpoch()). The
+ * transport kernel stays fixed between full diurnal computations, which run on the first
+ * epoch, when the albedo coupling changes temperatures, and with the lag barrier when
+ * the emission pattern drifts (MultiTimescaleEvolution::lagSourcePatternDrift()). The
+ * split is sequential (first order). Strang (1968) and LeVeque (2002) give the
+ * background on operator splitting.
  */
 
 #ifndef MULTITIMESCALE_EVOLUTION_H
@@ -46,53 +41,61 @@
 namespace ptm {
 namespace exosphere {
 
-// Physical constants for timescale calculations
+/// Time scales and convergence defaults of the multi-timescale evolution.
 namespace timescale_constants {
-    // Europa diurnal period [seconds]
-    constexpr double EUROPA_DIURNAL_PERIOD = 3.5512 * 24.0 * 3600.0;  // 3.55 days
+    // Europa's rotation period, equal to its orbital period, 3.5512 d [s]
+    constexpr double EUROPA_DIURNAL_PERIOD = 3.5512 * 24.0 * 3600.0;
 
-    // Seconds per Earth year
+    // Julian year [s]
     constexpr double SECONDS_PER_YEAR = 365.25 * 24.0 * 3600.0;
 
-    // Default diurnal cycles per epoch (~ 1 Earth year)
+    // Default diurnal cycles per epoch, about 0.97 yr
     constexpr int DEFAULT_CYCLES_PER_EPOCH = 100;
 
-    // Minimum epochs between progress reports (1 = every epoch, updates are cheap)
+    // Epochs between progress reports. Not used.
     constexpr int PROGRESS_INTERVAL = 1;
 
-    // Convergence threshold for non-ice concentration change per epoch
-    constexpr double CONVERGENCE_THRESHOLD = 1e-6;  // dimensionless
+    // Convergence when the largest change of c in a step is below this
+    constexpr double CONVERGENCE_THRESHOLD = 1e-6;
 
-    // Flux imbalance threshold for mass balance convergence
-    constexpr double FLUX_CONVERGENCE_THRESHOLD = 0.01;  // 1% imbalance
+    // Convergence threshold on |emission - deposition| / emission (see evolveEpoch())
+    constexpr double FLUX_CONVERGENCE_THRESHOLD = 0.01;
 }
 
-/**
- * One closed-form step of the exposed-area ice ODE
- * (--ice-fraction-from-albedo=hapke-intimate).
- *
- * With ice volume fraction phi = 1 - nonice_concentration and exposed ice area
- * fraction f(phi) = phi / (phi + r (1 - phi)), r = D_ice / D_nonice:
- *   dphi/dt = B - A f(phi)
- * A = base emission / max ice mass, B = deposition / max ice mass [1/s].
- * Separable: dt = (r - (r-1) phi) dphi / (E - D phi), D = B (r - 1) + A, E = B r,
- * integrated in closed form (see t_of below; finite for any sign of D, so r < 1
- * is covered). The interior equilibrium is phi_eq = E / D (A f(phi_eq) = B) when
- * D > E; otherwise phi rises to 1. phi_end is found by bisection on the
- * monotone t(phi). For r = 1 this reduces to the legacy
- * exponential solution. phi is clamped at 1 (deposition overflow is ignored,
- * as in the legacy model).
- *
- * mean_f is the time-mean exposed fraction, so that base_emission * mean_f is
- * the mean emission over the step: int f dt, from whichever of the exact balance
- * (B t - dphi)/A or the closed-form int phi/(E - D phi) dphi is well conditioned
- * (the trapezoid rule when phi moves by < 1e-8).
- */
+/// End state and step-mean exposed fraction from solveExposedAreaStep().
 struct ExposedAreaStep {
-    double phi_end = 0.0;
-    double mean_f = 0.0;
+    double phi_end = 0.0;   // ice volume fraction at the end of the step
+    double mean_f = 0.0;    // time-mean exposed ice area fraction over the step
 };
 
+/**
+ * @brief Closed-form step of the ice volume fraction in the exposed-area mode.
+ *
+ * With ice volume fraction phi = 1 - c and exposed ice area fraction
+ * f(phi) = phi / (phi + r (1 - phi)), r = D_ice / D_nonice,
+ *
+ *     dphi/dt = B - A f(phi).
+ *
+ * The equation separates as dt = (r - (r - 1) phi) dphi / (E - D phi), with
+ * D = B (r - 1) + A and E = B r, and t(phi) is integrated in closed form for either
+ * sign of D (see t_of), so r < 1 is covered. An interior equilibrium phi_eq = E/D,
+ * where A f(phi_eq) = B, exists when D > E. Otherwise phi rises to 1. phi_end is
+ * found by bisection on the monotone t(phi). For r = 1 the step is the exponential
+ * solution of the linear mode. phi is capped at 1, and deposition beyond a pure-ice
+ * layer is not kept, as in the linear mode.
+ *
+ * mean_f is the time-mean exposed fraction, so that the base emission times mean_f is
+ * the mean emission over the step. It is int f dt / dt, taken from the balance
+ * (B t - dphi)/A or from the closed form int phi/(E - D phi) dphi, whichever is better
+ * conditioned, or from the trapezoid rule when phi moves by less than 1e-8.
+ *
+ * @param phi0 Ice volume fraction at the start, clamped to [0, 1]
+ * @param A    Pure-ice emission divided by the pure-ice layer mass [s^-1]
+ * @param B    Deposition divided by the pure-ice layer mass [s^-1]
+ * @param r    Grain-size ratio D_ice / D_nonice, > 0
+ * @param dt   Step length [s]
+ * @return phi at the end of the step and the step-mean exposed fraction.
+ */
 inline ExposedAreaStep solveExposedAreaStep(double phi0, double A, double B,
                                             double r, double dt) {
     ExposedAreaStep out;
@@ -104,7 +107,7 @@ inline ExposedAreaStep solveExposedAreaStep(double phi0, double A, double B,
     const double f0 = f_of(phi0);
     if (dt <= 0.0) { out.phi_end = phi0; out.mean_f = f0; return out; }
     if (A <= 1e-30) {
-        // No emission: pure deposition (linear), as in the legacy branch.
+        // No emission: phi grows linearly with deposition, as in the linear mode
         out.phi_end = std::min(1.0, phi0 + B * dt);
         out.mean_f = 0.5 * (f0 + f_of(out.phi_end));
         return out;
@@ -169,12 +172,11 @@ inline ExposedAreaStep solveExposedAreaStep(double phi0, double A, double B,
         lo = std::max(0.0, E / D); hi = phi0;
     }
 
-    // int f dt over [0, t] to phi: two exact, complementary forms.
-    //   balance: (B t - (phi - phi0)) / A   -- cancels when A f << B (deposition-
-    //            dominated growth, far from equilibrium);
-    //   direct:  f_integral(phi)            -- log-singular at phi_eq.
-    // Use the balance unless it loses more than 3 digits to cancellation; in that
-    // regime phi is far from phi_eq and the direct form is well conditioned.
+    // int f dt over [0, t], in two exact forms. The balance (B t - (phi - phi0)) / A
+    // cancels when A f << B (growth by deposition far from equilibrium). The direct form
+    // f_integral(phi) has a logarithmic singularity at phi_eq. The balance is used unless
+    // it loses more than 3 digits to cancellation, and then phi is far from phi_eq,
+    // where the direct form is well conditioned.
     auto exposure = [&](double p, double t) {
         const double dphi = p - phi0;
         const double bal = B * t - dphi;
@@ -199,9 +201,9 @@ inline ExposedAreaStep solveExposedAreaStep(double phi0, double A, double B,
 
     const double f1 = f_of(out.phi_end);
     const double f_lo = std::min(f0, f1), f_hi = std::max(f0, f1);
-    // When phi barely moves, its bisection-resolved change (~1e-16) cannot carry
-    // the integral; f is then constant to < r * 1e-8 and the trapezoid is exact
-    // to that order.
+    // When phi moves by less than 1e-8, its change from the bisection (resolved to
+    // about 1e-16) cannot carry the integral. f then changes by less than
+    // max(r, 1/r) 1e-8, and the trapezoid rule is accurate to that order.
     if (std::abs(out.phi_end - phi0) < 1e-8) {
         out.mean_f = 0.5 * (f0 + f1);
     } else {
@@ -210,39 +212,15 @@ inline ExposedAreaStep solveExposedAreaStep(double phi0, double A, double B,
     return out;
 }
 
-/**
- * One step of the lag-barrier face model (IceLayerModel::enableLagBarrier), with
- * deposition B held constant over the step (the super-step deposition solve handles B).
- *
- * Inputs [SI]: Js, Jp = pure-ice potential sublimation and gross sputter fluxes,
- * B = deposition [kg/(m² s)]; d0 [m], mf0 (frost veneer), M0 (substrate ice) [kg/m²];
- * f = exposed ice area fraction of the mixture; beta [m³/kg]; ell = l [m].
- *
- * Regimes (a = Js f, p = Jp f, u = 1 + d/l, E_S = a/u + p):
- *  V  veneer (m_f > 0): emission Js + Jp (unbarriered, whole face), dm_f/dt = B - Js - Jp.
- *  S  substrate (m_f = 0, B <= E_S): emission a/u (sublimation) + p (sputter); the net
- *     loss E_S - B comes out of the substrate and thickens the lag,
- *       dd/dt = beta (a/u + p - B).
- *     With q = p - B, g0 = a + q u0, eps = q/g0, s = u - u0 this separates to
- *       t(s) = l / (beta g0) [u0 L(s) + M(s)],  L = int_0^s dx/(1+eps x), M = int_0^s x dx/(1+eps x),
- *     and the sublimation emitted is int a/u dt = l a / (beta g0) L(s). For B = p = 0 this
- *     is d + d^2/(2l) = beta a t. The equilibrium u* = a/(B - p) (the physics review's
- *     d* = l (Js f / B - 1) for p = 0) is approached, never crossed.
- *  sliding (m_f = 0, E_S < B < Js + Jp): frost that lands sublimates again as fast as
- *     it arrives (Filippov: the face is frost-free a fraction lambda = (Jv - B)/(Jv - E_S)
- *     of the time); emission = B, d, m_f and the substrate are constant.
- *  V also when B >= Js + Jp at m_f = 0: the veneer grows.
- * The step is integrated exactly (no hold-d approximation): at most V -> (S | sliding),
- * and S -> depleted (substrate exhausted) -> (sliding | V).
- * sub_int, sput_int are the emitted masses over the step [kg/m²]; the substrate
- * change is booked from them, so the per-face inventory closes exactly.
- */
+/// End state, emitted masses and final regime from solveLagFaceStep().
 struct LagFaceStep {
-    double d_end = 0.0, mf_end = 0.0, M_end = 0.0;
-    double sub_int = 0.0, sput_int = 0.0;   // [kg/m²] over the step
-    int regime_end = 0;                     // 0 = S, 1 = sliding, 2 = veneer, 3 = no ice and no deposition
+    double d_end = 0.0, mf_end = 0.0, M_end = 0.0;   // lag [m], veneer and substrate ice [kg m^-2]
+    double sub_int = 0.0, sput_int = 0.0;   // sublimated and sputtered mass over the step [kg m^-2]
+    int regime_end = 0;                     // 0 = substrate, 1 = recycling, 2 = veneer, 3 = no ice and no deposition
 };
 
+/// L(s) = int_0^s dx/(1 + eps x) = ln(1 + eps s)/eps and M(s) = int_0^s x dx/(1 + eps x)
+/// = (s - L)/eps, with a four-term series where |eps s| < 1e-4.
 inline void lagLM(double eps, double s, double& L, double& M) {
     const double y = eps * s;
     if (std::abs(y) < 1e-4) {
@@ -254,6 +232,49 @@ inline void lagLM(double eps, double s, double& L, double& M) {
     }
 }
 
+/**
+ * @brief Closed-form step of one facet with the lag barrier, deposition B held constant.
+ *
+ * The deposition solve of MultiTimescaleEvolution::evolveEpoch() sets B. With
+ * a = Js f, p = Jp f, u = 1 + d/l and the substrate emission E_S = a/u + p, the facet
+ * is in one of three regimes.
+ *
+ * Veneer (m_f > 0): emission Js + Jp over the whole facet, not slowed by the lag, and
+ * dm_f/dt = B - Js - Jp. The regime also applies at m_f = 0 when B >= Js + Jp, and the
+ * veneer then grows.
+ *
+ * Substrate (m_f = 0, B <= E_S): sublimation a/u and sputtering p. The net loss
+ * E_S - B comes out of the substrate and thickens the lag, dd/dt = beta (a/u + p - B).
+ * With q = p - B, g0 = a + q u0, eps = q/g0 and s = u - u0 this separates to
+ *
+ *     t(s) = l / (beta g0) [u0 L(s) + M(s)],
+ *
+ * with L and M from lagLM(), and the sublimated mass is int a/u dt = l a / (beta g0) L(s).
+ * For B = p = 0 and d0 = 0 this gives d + d^2/(2 l) = beta a t. The equilibrium
+ * u* = a/(B - p), for p = 0 d* = l (Js f / B - 1), is approached but not crossed.
+ *
+ * Recycling (m_f = 0, E_S < B < Js + Jp): frost that lands sublimates again as fast as it
+ * arrives. As a Filippov sliding mode the facet is frost-free a fraction
+ * lambda = (Jv - B)/(Jv - E_S) of the time, Jv = Js + Jp, so the emission equals B, and
+ * d, m_f and the substrate stay constant.
+ *
+ * The step follows the regime changes within it, veneer to substrate or recycling, and
+ * substrate to depleted and then recycling or veneer, with d in closed form throughout.
+ * The substrate change is booked from the emitted masses, so the facet inventory
+ * closes to round-off.
+ *
+ * @param Js   Pure-ice sublimation flux [kg m^-2 s^-1]
+ * @param Jp   Pure-ice gross sputter flux [kg m^-2 s^-1]
+ * @param B    Deposition flux [kg m^-2 s^-1]
+ * @param d0   Lag thickness at the start [m]
+ * @param mf0  Frost veneer at the start [kg m^-2]
+ * @param M0   Substrate ice at the start [kg m^-2]
+ * @param f    Exposed ice area fraction of the mixture
+ * @param beta Lag growth per net ice loss [m^3 kg^-1]
+ * @param ell  Barrier length l [m]
+ * @param dt   Step length [s]
+ * @return End state, emitted masses and the final regime.
+ */
 inline LagFaceStep solveLagFaceStep(double Js, double Jp, double B, double d0, double mf0,
                                     double M0, double f, double beta, double ell, double dt) {
     LagFaceStep out;
@@ -261,7 +282,7 @@ inline LagFaceStep solveLagFaceStep(double Js, double Jp, double B, double d0, d
     const double Jv = Js + Jp;
     double sub = 0.0, sput = 0.0;
     int regime = 0;
-    // Veneer phase.
+    // Veneer phase, until the veneer is gone or the step ends
     if (mf > 0.0 && t_left > 0.0) {
         const double rate = B - Jv;
         const double tv = (rate < 0.0) ? mf / (-rate) : std::numeric_limits<double>::infinity();
@@ -282,7 +303,7 @@ inline LagFaceStep solveLagFaceStep(double Js, double Jp, double B, double d0, d
             const double net = ES - B;                 // >= 0
             const double g0 = u0 * net;                // a + (p - B) u0
             if (!(beta > 0.0) || !(g0 > 0.0)) {
-                // No lag can form (x_n = 0) or exact equilibrium: constant rates.
+                // No lag can form (x_n = 0), or exact equilibrium: constant rates
                 const double t_dep = (net > 0.0) ? M / net : std::numeric_limits<double>::infinity();
                 const double tau = std::min(t_dep, t_left);
                 sub += (a / u0) * tau;
@@ -305,7 +326,8 @@ inline LagFaceStep solveLagFaceStep(double Js, double Jp, double B, double d0, d
                 s_end = s_dep;
                 tau = t_dep;
             } else {
-                // Root of t(s) = t_left on (0, s_dep); t is increasing, convex-free; safeguarded Newton.
+                // Root of t(s) = t_left on (0, s_dep) by Newton iteration kept inside a
+                // bisection bracket. t increases with s.
                 double lo = 0.0, hi = s_dep;
                 if (eps < 0.0) hi = std::min(hi, -1.0 / eps);   // equilibrium, t -> infinity
                 const double rate0 = beta * net / ell;          // ds/dt at s = 0
@@ -322,11 +344,11 @@ inline LagFaceStep solveLagFaceStep(double Js, double Jp, double B, double d0, d
                 s_end = sv;
                 tau = t_left;
             }
-            // Sublimation emitted over the segment, two exact forms:
-            //   balance: l s / beta - (p - B) tau   (the lag grew by beta x the net loss);
-            //   direct:  l a / (beta g0) L(s)       (log-singular at the equilibrium u*).
-            // Use the balance unless it loses more than 3 digits to cancellation (then
-            // the face is far from u* and the direct form is well conditioned).
+            // Sublimated mass over the segment, in two exact forms. The balance is
+            // l s / beta - (p - B) tau, since the lag grew by beta times the net loss. The
+            // direct form l a / (beta g0) L(s) has a logarithmic singularity at u*. The balance is used
+            // unless it loses more than 3 digits to cancellation, and then the facet is far
+            // from u*, where the direct form is well conditioned.
             const double grown = ell * s_end / beta, other = (B - p) * tau;
             double sub_seg = grown + other;
             if (!(std::abs(sub_seg) > 1e-3 * std::max(std::abs(grown), std::abs(other)))) {
@@ -343,14 +365,14 @@ inline LagFaceStep solveLagFaceStep(double Js, double Jp, double B, double d0, d
             continue;
         }
         if (B < Jv) {
-            // Sliding (or no ice and B < Jv): emission = B, split by the frost-free fraction.
+            // Recycling (or no ice and B < Jv): emission = B, split by the frost-free fraction
             const double lam = (Jv - B) / (Jv - ES);
             sub += (lam * (a / u0) + (1.0 - lam) * Js) * t_left;
             sput += (lam * p + (1.0 - lam) * Jp) * t_left;
             regime = (B > 0.0 || ES > 0.0) ? 1 : 3;
             t_left = 0.0;
         } else {
-            // Deposition at or above the free-frost loss: the veneer grows.
+            // Deposition at or above the loss of free frost: the veneer grows
             sub += Js * t_left;
             sput += Jp * t_left;
             mf += (B - Jv) * t_left;
@@ -367,49 +389,68 @@ inline LagFaceStep solveLagFaceStep(double Js, double Jp, double B, double d0, d
     return out;
 }
 
-/**
- * Garden mode: one step of the lag face model with the sputter split and
- * micrometeoroid gardening, deposition B held constant (the physics review's formulation,
- * Paul's rulings 2026-09-24).
- *
- * Inputs: Js sublimation, Jw H2O-ejection, Jr radiolytic (O2 + H2, = 36/32 x O2)
- * pure-ice potentials [kg/(m² s)]; shield = false leaves the H2O ejection unbarriered
- * (with the radiolytic part); B deposition; d0 [m], mf0 (veneer), M0 (box ice) [kg/m²];
- * f exposed ice fraction of the box; beta = beta_c of the CURRENT box c [m³/kg];
- * ell = l [m]; vm = gardening rate v_m [m/s]; gv = rho_ice (1 - phi) v_m, the veneer
- * gardening rate [kg/(m² s)]; dt [s].
- *
- * With a = Js f, pw = Jw f, pr = Jr f, u = 1 + d/l, E_S = (a + pw)/u + pr:
- *  V   (m_f > 0): emission Js + Jw + Jr, dm_f/dt = B - Jv - gv; the gardened frost
- *      (gv) goes into the box ice; the lag under the veneer is untouched.
- *  S   (m_f = 0, B <= E_S): dd/dt = beta [(a + pw)/u + pr - B] - v_m 1(d > 0), the
- *      box loses E_S - B. This is the lag layer and diffusion barrier closed form with a -> a + pw and
- *      p -> pr - v_m/beta. d = 0 is absorbing when beta (a + pw + pr - B) <= v_m
- *      (Spencer criterion): the box then loses ice with no lag and its c rises.
- *  sliding (m_f = 0, E_S < B < Jv + gv): the face is frost-free a fraction
- *      lambda = (Jv + gv - B)/(Jv + gv - E_S) of the time (Filippov); emission
- *      lambda E_S + (1 - lambda) Jv, the box gains (1 - lambda) gv, and the lag is
- *      gardened at lambda v_m. lambda is held at its segment-start value (the lag
- *      moves by < 10% of l + d per step under the super-step bound); mass is exact
- *      for any lambda.
- *  V   also when B >= Jv + gv at m_f = 0 (the veneer grows).
- * Box non-ice: the caller moves (1 - phi)(d_end - d0) of non-ice volume from the box
- * to the lag (negative when the lag is gardened back), which keeps c fixed while
- * d > 0 and leaves the freed non-ice in the box while d = 0.
- */
-/** Garden-mode mass audit residual (kept out of line; see EvolutionStatistics::print). */
+/// Garden-mode audit residual, inventory change + net loss - entrained ice [kg]. Not
+/// inlined, so that -ffast-math cannot merge it into the residual of the lag barrier
+/// alone in EvolutionStatistics::print() and change that result.
 __attribute__((noinline)) inline double gardenAuditResidual(double inv, double inv0, double net, double entrained) {
     return (inv - inv0) + net - entrained;
 }
 
+/// End state, emitted masses and final regime from solveGardenFaceStep().
 struct GardenFaceStep {
-    double d_end = 0.0, mf_end = 0.0, M_end = 0.0;
-    double sub_int = 0.0, sputw_int = 0.0, sputr_int = 0.0;   // emitted [kg/m²]
-    double box_gain = 0.0;                                     // gardened veneer frost into the box [kg/m²]
-    int regime_end = 0;   // 0 substrate (lag or absorbing), 1 sliding, 2 veneer, 3 none
-    bool absorbing = false;  // ended in the Spencer-absorbing d = 0 state
+    double d_end = 0.0, mf_end = 0.0, M_end = 0.0;   // lag [m], veneer and box ice [kg m^-2]
+    double sub_int = 0.0, sputw_int = 0.0, sputr_int = 0.0;   // sublimated, H2O-ejected and radiolytic mass [kg m^-2]
+    double box_gain = 0.0;                                     // gardened veneer frost into the box [kg m^-2]
+    int regime_end = 0;   // 0 substrate (lag or absorbing), 1 recycling, 2 veneer, 3 none
+    bool absorbing = false;  // ended in the absorbing d = 0 state (Spencer criterion)
 };
 
+/**
+ * @brief Closed-form step of one facet in the garden mode, deposition B held constant.
+ *
+ * The garden mode adds the sputter split and micrometeoroid gardening to
+ * solveLagFaceStep(). With a = Js f, pw = Jw f, pr = Jr f, u = 1 + d/l and the
+ * substrate emission E_S = (a + pw)/u + pr (pw counts with pr when shield is false),
+ * the facet is in one of three regimes. Jv = Js + Jw + Jr.
+ *
+ * Veneer (m_f > 0): emission Jv, dm_f/dt = B - Jv - gv. The gardened frost gv goes
+ * into the box ice, and the lag under the veneer does not change. The regime also
+ * applies at m_f = 0 when B >= Jv + gv, and the veneer then grows.
+ *
+ * Substrate (m_f = 0, B <= E_S): dd/dt = beta [(a + pw)/u + pr - B] - v_m, the v_m term
+ * only while d > 0, and the box loses E_S - B. This is the closed form of
+ * solveLagFaceStep() with a -> a + pw and p -> pr - v_m/beta. d = 0 is absorbing when
+ * beta (a + pw + pr - B) <= v_m (the Spencer criterion). The box then loses ice
+ * without forming a lag, and its c rises.
+ *
+ * Recycling (m_f = 0, E_S < B < Jv + gv): the facet is frost-free a fraction
+ * lambda = (Jv + gv - B)/(Jv + gv - E_S) of the time (Filippov sliding mode), with
+ * emission lambda E_S + (1 - lambda) Jv. The box gains (1 - lambda) gv, and the lag is
+ * gardened at lambda v_m. lambda is held at its value at the start of the segment,
+ * since under the super-step bound the lag moves by less than 10% of l + d per step.
+ * Mass is conserved for any lambda.
+ *
+ * The caller moves (1 - phi)(d_end - d0) of non-ice volume from the box to the lag
+ * (a negative amount when the lag is gardened back). This holds c fixed while d > 0
+ * and leaves the freed non-ice grains in the box while d = 0.
+ *
+ * @param Js     Pure-ice sublimation flux [kg m^-2 s^-1]
+ * @param Jw     Pure-ice H2O ejection by sputtering [kg m^-2 s^-1]
+ * @param Jr     Pure-ice radiolytic O2 + H2 loss, 36/32 of the O2 mass [kg m^-2 s^-1]
+ * @param B      Deposition flux [kg m^-2 s^-1]
+ * @param d0     Lag thickness at the start [m]
+ * @param mf0    Frost veneer at the start [kg m^-2]
+ * @param M0     Box ice at the start [kg m^-2]
+ * @param f      Exposed ice area fraction of the box
+ * @param beta   Lag growth per net ice loss at the current box composition [m^3 kg^-1]
+ * @param ell    Barrier length l [m]
+ * @param vm     Gardening rate v_m [m s^-1]
+ * @param gv     Veneer gardening rate rho_ice (1 - phi_lag) v_m [kg m^-2 s^-1]
+ * @param dt     Step length [s]
+ * @param shield True if the lag slows the H2O ejection as it slows sublimation
+ * @return End state, emitted masses by kind, the box gain and the final regime.
+ * @note Throws std::logic_error after 16 regime changes in one step.
+ */
 inline GardenFaceStep solveGardenFaceStep(double Js, double Jw, double Jr, double B, double d0, double mf0,
                                           double M0, double f, double beta, double ell, double vm, double gv,
                                           double dt, bool shield = true) {
@@ -417,12 +458,12 @@ inline GardenFaceStep solveGardenFaceStep(double Js, double Jw, double Jr, doubl
     double d = std::max(0.0, d0), mf = std::max(0.0, mf0), M = std::max(0.0, M0), t_left = std::max(0.0, dt);
     const double Jv = Js + Jw + Jr, Vt = Jv + gv;
     const double inf = std::numeric_limits<double>::infinity();
-    // Set when a recycling segment ends where E_S = B: the next segment is the
-    // substrate regime at L = 0 (rounding must not send it back to recycling).
+    // Set when a recycling segment ends where E_S = B. The next segment is then the
+    // substrate regime with L = 0, so that rounding cannot send it back to recycling.
     bool force_S = false;
-    // Once the box runs dry within a step it stays dry for the rest of the step: frost
-    // gardened in meanwhile is held for the next step (otherwise the step would chatter
-    // between re-sublimating each speck of gardened frost and recycling).
+    // Once the box runs dry within a step it stays dry for the rest of the step, and
+    // frost gardened into it meanwhile waits for the next step. Otherwise the step would
+    // alternate between sublimating each small amount of gardened frost and recycling.
     bool dry = false;
     for (int phase = 0; phase < 16 && t_left > 0.0; ++phase) {
         if (mf > 0.0) {
@@ -484,7 +525,7 @@ inline GardenFaceStep solveGardenFaceStep(double Js, double Jw, double Jr, doubl
                 else { s_lim = s_zero; t_zero = t_of(s_zero); }
             }
             auto s_at = [&](double tt) {
-                // Root of t(s) = tt between 0 and s_lim; t is monotone in |s|.
+                // Root of t(s) = tt between 0 and s_lim by bisection. t is monotone in |s|.
                 double lo = 0.0, hi = std::isfinite(s_lim) ? s_lim : (beta * std::max(L, 0.0) / ell + 1.0) * tt;
                 if (!std::isfinite(s_lim)) { while (t_of(hi) < tt) hi *= 2.0; }
                 for (int it = 0; it < 200; ++it) {
@@ -496,7 +537,7 @@ inline GardenFaceStep solveGardenFaceStep(double Js, double Jw, double Jr, doubl
             };
             double tau = std::min(t_left, t_zero);
             double s_end = (tau == t_zero) ? 1.0 - u0 : s_at(tau);
-            // Ice lost over tau: (l s + v_m tau)/beta; the box may run out first.
+            // Ice lost over tau is (l s + v_m tau)/beta. The box may run out first.
             auto lost = [&](double sv, double tt) { return (ell * sv + vm * tt) / beta; };
             bool depleted = false;
             if (lost(s_end, tau) >= M) {
@@ -527,6 +568,9 @@ inline GardenFaceStep solveGardenFaceStep(double Js, double Jw, double Jr, doubl
             continue;
         }
         if (B < Vt) {
+            // Recycling: emission split by the frost-free fraction lambda. The lag is
+            // gardened at lambda v_m, and the segment ends where E_S reaches B (d = dc),
+            // which hands over to the substrate regime.
             const double lam = (Vt - B) / (Vt - ES);
             double tau = t_left, d_next = d;
             if (d > 0.0 && vm > 0.0 && lam > 0.0) {
@@ -553,6 +597,7 @@ inline GardenFaceStep solveGardenFaceStep(double Js, double Jw, double Jr, doubl
             t_left -= tau;
             continue;
         }
+        // Deposition at or above Jv + gv: the veneer grows
         out.sub_int += Js * t_left; out.sputw_int += Jw * t_left; out.sputr_int += Jr * t_left;
         mf += (B - Vt) * t_left;
         out.box_gain += gv * t_left; M += gv * t_left;
@@ -573,13 +618,27 @@ inline GardenFaceStep solveGardenFaceStep(double Js, double Jw, double Jr, doubl
 }
 
 /**
- * one garden face over dt in nsub substeps (see
- * MultiTimescaleConfig::garden_subcycle_kappa). Each substep is one
- * solveGardenFaceStep() call; between substeps the gardening entrainment of the box
- * growth ((1 - c0) rho dh of ice, c0 dh of non-ice) is added and the box composition
- * (c, f, beta) is recomputed, so a face whose box turns over within the step follows
- * its own time scale. Emission integrals are summed. N_end, M_end: the box after the
- * step INCLUDING the entrainment (the single call leaves that to the caller).
+ * @brief Garden-mode step of one facet over dt in nsub substeps.
+ *
+ * Each substep is one solveGardenFaceStep() call. Between substeps the entrainment of
+ * the growing box, (1 - c0) rho_ice dh of ice and c0 dh of non-ice volume, is added
+ * and the box composition (c, f, beta) is recomputed, so a facet whose box turns over
+ * within the step follows its own time scale (MultiTimescaleConfig::garden_subcycle_kappa).
+ * The emitted masses are summed. Unlike a single solveGardenFaceStep() call, whose
+ * caller adds the entrainment, N_end and M_end include it.
+ *
+ * @param m     Ice layer model (lag and gardening parameters)
+ * @param Js, Jw, Jr, B, d0, mf0, M0 As in solveGardenFaceStep()
+ * @param N0    Box non-ice volume at the start [m^3 m^-2]
+ * @param f0    Exposed ice area fraction of the box at the start
+ * @param beta0 Lag growth per net ice loss at the start [m^3 kg^-1]
+ * @param c0    Composition of the entrained column (c at t = 0)
+ * @param t0    Model time at the start, which sets the box depth [s]
+ * @param dt    Step length [s]
+ * @param nsub  Number of substeps, at least 1
+ * @param N_end Box non-ice volume at the end [m^3 m^-2] (output)
+ * @param M_end Box ice at the end [kg m^-2] (output)
+ * @return Summed emitted masses and the end state.
  */
 inline GardenFaceStep solveGardenFaceSubcycled(const IceLayerModel& m, double Js, double Jw, double Jr, double B,
                                                double d0, double mf0, double M0, double N0, double f0, double beta0,
@@ -611,13 +670,26 @@ inline GardenFaceStep solveGardenFaceSubcycled(const IceLayerModel& m, double Js
 }
 
 /**
- * substeps a frost-free face with box ice M needs over dt. Subcycling applies
- * only where the single call is step-size dependent: the box gardening entrains more
- * than kappa x M of ice within the step (S dt > kappa M, S = entrainment rate), which
- * the single call books after the step while the loss runs through it. Such a face gets
- * substeps of at most kappa x its turnover time M / max(|E_S - B|, S). A face that
- * merely drains within the step is left to the single call (its closed form handles the
- * depletion; its exposed fraction is held over the step, as before). 1 = single call.
+ * @brief Number of substeps a frost-free facet with box ice M needs over dt.
+ *
+ * Subcycling applies only where the single call depends on the step length: the box
+ * gardening entrains more than kappa M of ice within the step (S dt > kappa M, with S
+ * the entrainment rate), which the single call adds after the step while the loss runs
+ * through it. Such a facet gets substeps of at most kappa times its turnover time
+ * M / max(|E_S - B|, S). A facet that only drains within the step keeps the single
+ * call, whose closed form handles the depletion with the exposed fraction held over
+ * the step.
+ *
+ * @param kappa  Largest entrained fraction of the box ice per substep (0 = off)
+ * @param cap    Largest number of substeps
+ * @param M      Box ice [kg m^-2]
+ * @param mf     Frost veneer [kg m^-2]. A facet with a veneer is not subcycled.
+ * @param ES     Substrate emission [kg m^-2 s^-1]
+ * @param B      Deposition [kg m^-2 s^-1]
+ * @param S      Entrainment rate of ice [kg m^-2 s^-1]
+ * @param dt     Step length [s]
+ * @param capped Set to true when the cap limits the count (optional)
+ * @return Number of substeps, 1 for the single call.
  */
 inline int gardenSubcycleSubsteps(double kappa, int cap, double M, double mf, double ES, double B, double S,
                                   double dt, bool* capped = nullptr) {
@@ -629,15 +701,20 @@ inline int gardenSubcycleSubsteps(double kappa, int cap, double M, double mf, do
     const double n = std::ceil(dt * rate / (kappa * M));
     if (!(n > 1.0)) return 1;
     const double c = static_cast<double>(std::max(1, cap));
-    if (capped) *capped = n > c;   // the substeps would have been longer than kappa x tau
+    if (capped) *capped = n > c;   // the substeps are then longer than kappa tau
     return static_cast<int>(std::min<double>(n, c));
 }
 
 /**
- * Garden mode: instantaneous availabilities, the first instant of solveGardenFaceStep.
- * as: sublimation; apw, apr: the H2O-ejection and radiolytic parts; ap: the gross sputter
- * (w apw + (1 - w) apr, w = H2O share of the gross potential). Without a deposition value
- * the recycling regime cannot be identified and the plain rule is used.
+ * @brief Garden mode: availabilities at the first instant of solveGardenFaceStep().
+ *
+ * Each availability is the current emission divided by its pure-ice potential: as for
+ * sublimation, apw and apr for the H2O-ejection and radiolytic parts, and ap for the
+ * gross sputter, w apw + (1 - w) apr with w the H2O share of the gross potential.
+ * Without a deposition value (have_B false) the recycling regime cannot be identified
+ * and the substrate rule is used (veneer: 1, no box ice: 0, else f/(1 + d/l) for
+ * shielded parts and f for the others). Arguments are as in solveGardenFaceStep(),
+ * with Jp the gross sputter potential and M the box ice.
  */
 inline void gardenInstantAvailability(double Js, double Jp, double w, double B, bool have_B, double d,
                                       double mf, double M, double f, double ell, double gv, bool shield,
@@ -662,12 +739,13 @@ inline void gardenInstantAvailability(double Js, double Jp, double w, double B, 
 }
 
 /**
- * Lag barrier: the instantaneous availabilities (sublimation, sputter) of a face,
- * i.e. its current emission / pure-ice potential, matching the first instant of
- * solveLagFaceStep. Without a deposition value (have_B = false: before the first
- * step) the recycling regime cannot be identified and the plain rule is used
- * (veneer: 1, 1; no substrate ice: 0, 0; else f/(1 + d/l), f), which is
- * IceLayerModel::getSublimationAvailability / getSputterAvailability bit for bit.
+ * @brief Lag barrier: availabilities at the first instant of solveLagFaceStep().
+ *
+ * as and ap are the current sublimation and sputter emission divided by their pure-ice
+ * potentials. Without a deposition value (have_B false, before the first step) the
+ * recycling regime cannot be identified and the substrate rule is used (veneer: 1, 1,
+ * no substrate ice: 0, 0, else f/(1 + d/l), f), which equals
+ * IceLayerModel::getSublimationAvailability() and getSputterAvailability().
  */
 inline void lagInstantAvailability(double Js, double Jp, double B, bool have_B, double d, double mf,
                                    double M, double f, double ell, double& as, double& ap) {
@@ -687,60 +765,57 @@ inline void lagInstantAvailability(double Js, double Jp, double B, bool have_B, 
     as = ap = (B > 0.0) ? 1.0 : 0.0;
 }
 
-/**
- * Configuration for multi-timescale evolution
- */
+/// Settings of the multi-timescale evolution.
 struct MultiTimescaleConfig {
-    // Number of diurnal cycles per epoch
+    // Diurnal cycles per epoch
     int cycles_per_epoch = timescale_constants::DEFAULT_CYCLES_PER_EPOCH;
 
-    // Total number of epochs to simulate
-    int num_epochs = 1000;  // ~1000 years with default cycles_per_epoch
+    // Number of epochs, about 970 yr with the default cycles_per_epoch
+    int num_epochs = 1000;
 
-    // Export interval (epochs between VTU exports, 0 = final only)
+    // Epochs between VTU exports (0 = final only)
     int export_interval = 100;
 
-    // Progress reporting
     bool show_progress = true;
 
-    // Convergence threshold for early termination (max concentration change per epoch)
+    // Convergence when the largest change of c in a step is below this
     double convergence_threshold = timescale_constants::CONVERGENCE_THRESHOLD;
 
-    // Flux imbalance threshold for mass balance convergence
-    // Converges when |sublimation + sputtering - deposition| / (sublimation + sputtering) < threshold
+    // Flux-balance threshold: convergence also when
+    // |sublimation + sputtering - deposition| / (sublimation + sputtering) is below it
+    // and the largest change of c is below 1e-4 (see evolveEpoch())
     double flux_convergence_threshold = timescale_constants::FLUX_CONVERGENCE_THRESHOLD;
 
-    // deposition over a step follows the emission produced over that step
-    // (see MultiTimescaleEvolution::evolveEpoch). false reproduces the pre-fix
-    // operator splitting: deposition held at its start-of-step value while the
-    // sources follow the ice availability, and (linear availability mode) the
-    // trapezoid mean of the availability.
+    // true: deposition over a step follows the emission of that step
+    // (MultiTimescaleEvolution::evolveEpoch()). false: deposition is held at its
+    // start-of-step value while the sources follow the ice availability, and the linear
+    // mode uses the trapezoid mean of the availability. That mode does not conserve mass
+    // over a step, and it cannot be combined with the lag barrier.
     bool superstep_consistent_deposition = true;
 
-    // Upper bound on one super-step, in epochs (0 = none). Used for step-size
-    // refinement checks; the physical bound is computeSafeEpochCount().
+    // Upper bound on one super-step in epochs (0 = none), for step-size refinement
+    // checks. Otherwise computeSafeEpochCount() sets the step.
     int max_superstep_epochs = 0;
 
-    // garden-step subcycling. A frost-free face whose box gardening entrains
-    // more than kappa of its box ice within the step is integrated in substeps of at
-    // most kappa x its turnover time (tau = M / max(|E_S - B|, entrainment rate)), with
-    // the entrainment and the box composition (c, f, beta) updated between substeps.
-    // Without it the equilibrium of such a face depends on the super-step length (the
-    // entrainment is booked after the step while the loss runs through it).
-    // 0 = off (the pre-fix single call).
+    // Garden-step subcycling. A frost-free facet whose box gardening entrains more than
+    // kappa of its box ice within the step is integrated in substeps of at most kappa
+    // times its turnover time M / max(|E_S - B|, entrainment rate), with the entrainment
+    // and the box composition (c, f, beta) updated between substeps. Without it the
+    // equilibrium of such a facet depends on the super-step length, since the single
+    // call adds the entrainment after the step while the loss runs through it.
+    // 0 = off (single call). cap is the largest number of substeps.
     double garden_subcycle_kappa = 0.1;
     int garden_subcycle_cap = 1024;
 
-    // Constructor with defaults
     MultiTimescaleConfig() = default;
 
-    // Convenience: compute total simulation time
+    /// Simulated time num_epochs x cycles_per_epoch x the Europa day [yr].
     double totalTimeYears() const {
         double epoch_duration = cycles_per_epoch * timescale_constants::EUROPA_DIURNAL_PERIOD;
         return num_epochs * epoch_duration / timescale_constants::SECONDS_PER_YEAR;
     }
 
-    // Print configuration
+    /// Print the settings to standard output.
     void print() const {
         std::cout << "\n=== Multi-Timescale Evolution Configuration ===" << std::endl;
         std::cout << "  Cycles per epoch: " << cycles_per_epoch << std::endl;
@@ -763,111 +838,113 @@ struct MultiTimescaleConfig {
 };
 
 /**
- * Time-averaged flux data from diurnal cycle
- * These are the "slow" variables that drive long-term evolution
+ * @brief Diurnal means of the per-facet fluxes and the cached pure-ice potentials.
  *
- * Units documented for each field.
+ * The means are accumulated over one diurnal cycle. The cached potentials, with the
+ * current availabilities and deposition scales, drive the slow evolution between full
+ * diurnal computations.
  */
 struct DiurnalAverages {
-    // Current effective fluxes (diurnal averages)
-    std::vector<double> avg_sublimation_flux;   // Time-averaged emission [kg/(m²·s)]
-    std::vector<double> avg_deposition_flux;    // Time-averaged deposition [kg/(m²·s)]
-    std::vector<double> avg_sputtering_flux;    // Time-averaged sputtering [kg/(m²·s)]
-    std::vector<double> avg_net_flux;           // Time-averaged net change [kg/(m²·s)]
-    std::vector<double> avg_escape_flux;        // Time-averaged escape [kg/(m²·s)]
-    std::vector<double> avg_temperature;        // Time-averaged temperature [K]
+    // Diurnal means per facet, scaled by the availability
+    std::vector<double> avg_sublimation_flux;   // emission [kg m^-2 s^-1]
+    std::vector<double> avg_deposition_flux;    // deposition [kg m^-2 s^-1]
+    std::vector<double> avg_sputtering_flux;    // sputtering [kg m^-2 s^-1]
+    std::vector<double> avg_net_flux;           // deposition - emission - sputtering [kg m^-2 s^-1]
+    std::vector<double> avg_escape_flux;        // escape [kg m^-2 s^-1]
+    std::vector<double> avg_temperature;        // temperature [K]
 
-    // Time-averaged crystallization rate <k_cryst(T(t))> [s^-1].
-    // Distinct from k_cryst(<T>) because k_cryst is exponential in T; using
-    // <k_cryst(T)> avoids a Jensen's-inequality bias of many orders of
-    // magnitude near the crystallization knife-edge (~125 K). Populated only
-    // when the crystallization model is active; left at zero otherwise.
+    // Diurnal mean of the crystallization rate, <k_cryst(T(t))> [s^-1]. k_cryst is
+    // exponential in T, so k_cryst(<T>) would differ from it by orders of magnitude
+    // near the crystallization temperature (about 125 K) (Jensen's inequality). Filled
+    // only when the crystallization model is active, zero otherwise.
     std::vector<double> avg_crystallization_rate;
 
-    // Emission-weighted temperature T_w,i = sum_t Phi_i(t) T_i(t) / sum_t Phi_i(t) [K]
-    // (M1). The ballistic kernel's hop length scales with the temperature of
-    // the molecules actually launched (d_char = 2 k T / (m g)), and sublimation
-    // is exponential in T, so the launch-weighted temperature is far above the
-    // diurnal mean (146 K vs 117 K on the delivered ico6 product). Using
-    // avg_temperature for transport shortened every hop by ~1.25x. Same
-    // Jensen's-inequality correction as avg_crystallization_rate above.
-    // Faces with zero emission over the whole cycle launch nothing; for them
-    // the diurnal mean is used and counted in emission_weighted_fallback_count.
+    // Emission-weighted temperature T_w,i = sum_t Phi_i(t) T_i(t) / sum_t Phi_i(t) [K],
+    // the temperature the transport uses. The ballistic hop length scales with the
+    // temperature of the launched molecules (d_char = 2 k T / (m g)), and sublimation is
+    // exponential in T, so the launch temperature lies well above the diurnal mean.
+    // Facets with no emission over the cycle launch nothing. They take the diurnal mean
+    // and are counted in emission_weighted_fallback_count.
     std::vector<double> emission_weighted_temperature;
-    std::vector<double> emission_weight_sum;        // accumulator: sum_t Phi_i(t)
+    std::vector<double> emission_weight_sum;        // accumulator sum_t Phi_i(t)
     size_t emission_weighted_fallback_count = 0;
 
-    // Cached base fluxes (theoretical full-rate, normalized by ice fraction at cache time)
-    // evolveEpoch() uses these directly with analytical exponential evolution
-    std::vector<double> base_sublimation_flux;  // Full-rate sublimation [kg/(m²·s)]
-    std::vector<double> base_sputtering_flux;   // Full-rate sputtering [kg/(m²·s)]
-    std::vector<double> base_deposition_flux;   // Base deposition [kg/(m²·s)]
+    // Pure-ice potential fluxes at cache time, not scaled by the availability.
+    // evolveEpoch() multiplies them by the availability over the step.
+    std::vector<double> base_sublimation_flux;  // sublimation [kg m^-2 s^-1]
+    std::vector<double> base_sputtering_flux;   // sputtering [kg m^-2 s^-1]
+    std::vector<double> base_deposition_flux;   // deposition at cache time [kg m^-2 s^-1]
 
-    // Cache for ice availability (ice fraction) at last full diurnal computation
+    // Availability of each facet at cache time
     std::vector<double> cached_ice_availability;
 
-    // Peak values (for diagnostics)
-    std::vector<double> max_temperature;  // [K]
-    std::vector<double> min_temperature;  // [K]
+    // Diurnal extremes [K]
+    std::vector<double> max_temperature;
+    std::vector<double> min_temperature;
 
-    // Cache status
     bool cache_valid = false;
     int cache_epoch = -1;
 
-    // Total emission at cache time (for scaling deposition)
-    double total_base_emission = 0.0;  // [kg/s] (summed over all faces)
+    // Area-weighted emission at cache time, the source of base_deposition_flux [kg s^-1]
+    double total_base_emission = 0.0;
 
-    // sputter mass accounting. When sputter_transport is set,
-    // avg_sputtering_flux / base_sputtering_flux are the GROSS sputter removal,
-    // a fraction sputter_transport_share of it (the non-escaping H2O) enters the
-    // ballistic transport, and deposition is kept as two parts, each rescaled by
-    // the ratio of ITS OWN source (sublimation, sputter) to its cache-time value.
-    // When it is clear (sputtering off, or --sputter-legacy-escape-only), the
-    // original single (sublimation + sputtering) rescale runs unchanged.
+    // Sputter accounting (MultiTimescaleEvolution::setSputterPartition()). When
+    // sputter_transport is set, avg_sputtering_flux and base_sputtering_flux are the
+    // gross sputter removal, the share sputter_transport_share of it (the non-escaping
+    // H2O) enters the ballistic transport, and deposition is kept in two parts, each
+    // scaled by the ratio of its own source (sublimation or sputter) to its value at
+    // cache time. When it is clear (sputtering off, or --sputter-legacy-escape-only),
+    // one scale follows sublimation + sputtering.
     bool sputter_transport = false;
-    double sputter_transport_share = 0.0;   // of gross: non-escaping H2O -> transport
-    double sputter_escape_share = 0.0;      // of gross: escaping, all products
-    double sputter_reservoir_share = 0.0;   // of gross: non-escaping O2 + H2
-    std::vector<double> avg_deposition_sublimation_flux;  // [kg/(m²·s)] from sublimation
-    std::vector<double> avg_deposition_sputter_flux;      // [kg/(m²·s)] from sputtered H2O
+    double sputter_transport_share = 0.0;   // share of the gross: non-escaping H2O, transported
+    double sputter_escape_share = 0.0;      // share of the gross: escaping, all products
+    double sputter_reservoir_share = 0.0;   // share of the gross: non-escaping O2 + H2
+    std::vector<double> avg_deposition_sublimation_flux;  // deposition from sublimation [kg m^-2 s^-1]
+    std::vector<double> avg_deposition_sputter_flux;      // deposition from sputtered H2O [kg m^-2 s^-1]
     std::vector<double> base_deposition_sublimation_flux;
     std::vector<double> base_deposition_sputter_flux;
-    double total_base_sublimation = 0.0;  // [kg/s] sublimation source at cache time
-    double total_base_sputter = 0.0;      // [kg/s] GROSS sputter removal at cache time
+    double total_base_sublimation = 0.0;  // sublimation source at cache time [kg s^-1]
+    double total_base_sputter = 0.0;      // gross sputter removal at cache time [kg s^-1]
 
-    // Sputtering parameters. Per-face fate fractions of the gross sputter flux (diurnal means),
-    // set when the composition varies with temperature (current parameter set:
-    // tau(T) on the radiolytic part only). Empty = the global shares above.
+    // Per-facet fate fractions of the gross sputter flux (diurnal means), set when the
+    // composition varies with temperature (the current sputter parameter set has a
+    // temperature-dependent tau(T) on the radiolytic part). Empty means the global
+    // shares above apply.
     std::vector<double> sputter_face_transport_frac;
     std::vector<double> sputter_face_escape_frac;
     std::vector<double> sputter_face_reservoir_frac;
-    double total_base_sputter_transport = 0.0;  // [kg/s] sputter transport source at cache time
+    double total_base_sputter_transport = 0.0;  // sputter transport source at cache time [kg s^-1]
+    /// True when per-facet sputter fractions are set.
     bool perFaceSputter() const { return !sputter_face_transport_frac.empty(); }
+    /// Transported share of the gross sputter flux of facet i.
     double sputterTransportFrac(size_t i) const {
         return perFaceSputter() ? sputter_face_transport_frac[i] : sputter_transport_share;
     }
+    /// Escaping share of the gross sputter flux of facet i.
     double sputterEscapeFrac(size_t i) const {
         return perFaceSputter() ? sputter_face_escape_frac[i] : sputter_escape_share;
     }
+    /// Reservoir (non-escaping O2 + H2) share of the gross sputter flux of facet i.
     double sputterReservoirFrac(size_t i) const {
         return perFaceSputter() ? sputter_face_reservoir_frac[i] : sputter_reservoir_share;
     }
 
-    // Super-step deposition consistency. Deposition = base deposition x a global scale per source group
-    // (one group, total emission, without sputter transport; sublimation and
-    // sputter with it). The scales below are the CURRENT (start-of-step) values
-    // set by cacheBaseFluxesUnscaled() (1) and applyScaledFluxes(); evolveEpoch()
-    // replaces them over a step by the scales consistent with the step's
-    // emission. The base deposition totals (area-weighted, summed in face order)
-    // give each group's retention: deposited / emitted at cache time (sublimation:
-    // 1 - Jeans - unscattered fraction; sputter: the non-escaping H2O share).
+    // Deposition scales. Deposition is the base deposition times a global scale per
+    // source group: one group (the total emission) without sputter transport, and
+    // sublimation and sputter with it. These are the start-of-step values, set to 1 by
+    // cacheBaseFluxesUnscaled() and updated by applyScaledFluxes(). Over a step
+    // evolveEpoch() uses the scales consistent with the step's emission instead. The
+    // base deposition totals (area-weighted, summed in facet order) give the retention of
+    // each group, deposited / emitted at cache time (sublimation: 1 minus the Jeans and
+    // unscattered fractions, sputter: the non-escaping H2O share).
     double deposition_scale_total = 1.0;
     double deposition_scale_sub = 1.0;
     double deposition_scale_sput = 1.0;
-    double total_base_deposition = 0.0;      // [kg/s]
-    double total_base_deposition_sub = 0.0;  // [kg/s]
-    double total_base_deposition_sput = 0.0; // [kg/s]
+    double total_base_deposition = 0.0;      // [kg s^-1]
+    double total_base_deposition_sub = 0.0;  // [kg s^-1]
+    double total_base_deposition_sput = 0.0; // [kg s^-1]
 
+    /// Size the per-facet fields to num_faces.
     explicit DiurnalAverages(size_t num_faces) {
         avg_sublimation_flux.resize(num_faces, 0.0);
         avg_deposition_flux.resize(num_faces, 0.0);
@@ -894,6 +971,7 @@ struct DiurnalAverages {
         min_temperature.resize(num_faces, 1000.0);
     }
 
+    /// Zero the diurnal accumulators. The cached potentials and availabilities persist.
     void reset() {
         std::fill(avg_sublimation_flux.begin(), avg_sublimation_flux.end(), 0.0);
         std::fill(avg_deposition_flux.begin(), avg_deposition_flux.end(), 0.0);
@@ -907,10 +985,11 @@ struct DiurnalAverages {
         emission_weighted_fallback_count = 0;
         std::fill(max_temperature.begin(), max_temperature.end(), 0.0);
         std::fill(min_temperature.begin(), min_temperature.end(), 1000.0);
-        // Note: base_* and cached_* are NOT reset - they persist across epochs
+        // base_* and cached_* persist across epochs
     }
 
-    // Finalize averages after accumulation
+    /// Divide the accumulated sums by the number of timesteps and form the
+    /// emission-weighted temperature.
     void finalize(int num_timesteps) {
         double inv_n = 1.0 / static_cast<double>(num_timesteps);
         for (size_t i = 0; i < avg_sublimation_flux.size(); ++i) {
@@ -922,7 +1001,7 @@ struct DiurnalAverages {
             avg_temperature[i] *= inv_n;
             avg_crystallization_rate[i] *= inv_n;
         }
-        // Emission-weighted temperature (ratio of sums; no 1/n needed).
+        // Emission-weighted temperature, a ratio of sums, needs no 1/n
         size_t fallback = 0;
         for (size_t i = 0; i < emission_weighted_temperature.size(); ++i) {
             if (emission_weight_sum[i] > 0.0) {
@@ -935,19 +1014,22 @@ struct DiurnalAverages {
         emission_weighted_fallback_count = fallback;
     }
 
-    // Cache base (pure-ice potential) fluxes. On entry the avg_* fields have
-    // ALREADY been scaled by the per-face ice availability, and
-    // avg_deposition_flux comes from that scaled emission. The unscaled pure-ice
-    // potential fluxes are stored directly as base_* (no availability floor), so
-    // the exposure factor is applied dynamically and a face that holds no ice
-    // today resumes sublimating once deposition gives it ice. total_base_emission
-    // is the emission that produced base_deposition_flux, so the deposition scale
-    // is 1 at cache time.
-    //
-    // (This replaced cacheBaseFluxes(), which divided the pure-ice diurnal
-    // emission by the availability as though it were already scaled. That made
-    // the first-epoch rate the pure-ice rate for any initial composition and left
-    // deposition and sublimation out of step by the availability factor.)
+    /**
+     * @brief Cache the pure-ice potential fluxes and the deposition they produced.
+     *
+     * On entry the avg_* fields are already scaled by the per-facet availability, and
+     * avg_deposition_flux comes from that scaled emission. The pure-ice potentials are
+     * stored as base_* with no availability floor, so a facet with no ice now resumes
+     * sublimating once deposition gives it ice. total_base_emission is the emission
+     * that produced base_deposition_flux, so the deposition scale is 1 at cache time.
+     * The pure-ice potentials must not be divided by the availability, since they are
+     * not scaled by it.
+     *
+     * @param unscaled_sublimation Pure-ice sublimation per facet [kg m^-2 s^-1]
+     * @param unscaled_sputtering  Pure-ice sputtering per facet [kg m^-2 s^-1], may be empty
+     * @param ice_availability     Availability per facet at cache time
+     * @param face_areas           Facet areas [m^2]
+     */
     void cacheBaseFluxesUnscaled(const std::vector<double>& unscaled_sublimation,
                                  const std::vector<double>& unscaled_sputtering,
                                  const std::vector<double>& ice_availability,
@@ -986,21 +1068,27 @@ struct DiurnalAverages {
         cache_valid = true;
     }
 
-    // Apply ice fraction scaling to cached base fluxes (fast operation).
-    // Sets avg_* fields for diagnostics/export. evolveEpoch() uses base_* directly
-    // with analytical exponential evolution for the actual concentration update.
+    /**
+     * @brief Scale the cached potentials by the current availability and the deposition by the emission.
+     *
+     * Sets the avg_* fields for diagnostics and export, and the start-of-step
+     * deposition scales. evolveEpoch() advances the state from base_* and its own
+     * deposition solve.
+     *
+     * @param ice_availability Availability per facet
+     * @param face_areas       Facet areas [m^2]
+     */
     void applyScaledFluxes(const std::vector<double>& ice_availability,
                            const std::vector<double>& face_areas) {
         size_t n = avg_sublimation_flux.size();
 
         if (sputter_transport) {
-            // each deposition part follows the source that produced
-            // it. The old single (sublimation + sputtering) ratio let deposition
-            // exceed sublimation whenever the two sources lost ice availability
-            // at different rates (sublimation is equatorial, sputtering trailing).
-            // Face-order (deterministic) sums: an OpenMP reduction here made the
-            // deposition scale, and so every face's state, vary by an ulp with the
-            // thread count and run to run (flaked the super-step deposition equilibrium test).
+            // Each deposition part follows the source that produced it. A single
+            // (sublimation + sputtering) ratio lets deposition exceed sublimation when the
+            // two sources lose availability at different rates (sublimation is equatorial,
+            // sputtering trailing). The sums run in facet order, since an OpenMP reduction
+            // would make the deposition scale, and so every facet's state, vary by an ulp
+            // with the thread count.
             #pragma omp parallel for
             for (size_t i = 0; i < n; ++i) {
                 avg_sublimation_flux[i] = base_sublimation_flux[i] * ice_availability[i];
@@ -1014,7 +1102,7 @@ struct DiurnalAverages {
             const double scale_s = (total_base_sublimation > 1e-30) ? s_now / total_base_sublimation : 1.0;
             double scale_p = (total_base_sputter > 1e-30) ? p_now / total_base_sputter : 1.0;
             if (perFaceSputter()) {
-                // The sputter deposition follows ITS source, the per-face transported share.
+                // The sputter deposition follows its own source, the per-facet transported share
                 double c_now = 0.0;
                 for (size_t i = 0; i < n; ++i) {
                     c_now += avg_sputtering_flux[i] * sputter_face_transport_frac[i] * face_areas[i];
@@ -1033,7 +1121,7 @@ struct DiurnalAverages {
             return;
         }
 
-        // Pass 1: Compute scaled emission per face and global total (fused with reduction)
+        // Scaled emission per facet, then the area-weighted total in facet order
         double total_current_emission = 0.0;
 
         #pragma omp parallel for
@@ -1045,13 +1133,13 @@ struct DiurnalAverages {
             total_current_emission += (avg_sublimation_flux[i] + avg_sputtering_flux[i]) * face_areas[i];
         }
 
-        // Deposition scales with total emission (both now area-weighted [kg/s])
+        // Deposition scales with the total emission (both area-weighted [kg s^-1])
         double deposition_scale = (total_base_emission > 1e-30)
                                 ? total_current_emission / total_base_emission
                                 : 1.0;
         deposition_scale_total = deposition_scale;
 
-        // Pass 2: Apply deposition scaling and compute net flux
+        // Scaled deposition and net flux per facet
         #pragma omp parallel for
         for (size_t i = 0; i < n; ++i) {
             avg_deposition_flux[i] = base_deposition_flux[i] * deposition_scale;
@@ -1059,21 +1147,24 @@ struct DiurnalAverages {
         }
     }
 
-    // Lag barrier: sublimation and sputtering have separate availabilities (the
-    // barrier acts on sublimation only). The same bookkeeping as cacheBaseFluxesUnscaled /
-    // applyScaledFluxes, deliberately NOT shared with them: routing the legacy path
-    // through these functions changed its double-precision rounding under -ffast-math
-    // and broke the --no-lag-barrier byte identity (measured, 1 thread).
+    // Lag barrier: sublimation and sputter have separate availabilities, since the
+    // barrier slows sublimation (and in the garden mode the shielded H2O ejection). The
+    // bookkeeping is that of cacheBaseFluxesUnscaled() and applyScaledFluxes(), kept as
+    // separate functions because routing the path without the lag through shared code
+    // changes its rounding under -ffast-math.
     std::vector<double> cached_sub_availability;   // lag only: availabilities at cache time
     std::vector<double> cached_sput_availability;
 
-    // Garden mode: per-face composition of the gross sputter potential.
-    // w = H2O-ejection share; tw, ew = transported / escaping share of the H2O part;
-    // er = escaping share of the radiolytic part (the rest is atmospheric loss).
-    // Set by the integration from the diurnal fate accumulation (empty otherwise).
+    // Garden mode: per-facet composition of the gross sputter potential. w is the
+    // H2O-ejection share, tw and ew the transported and escaping shares of the H2O part,
+    // and er the escaping share of the radiolytic part (the rest goes to the atmospheric
+    // reservoir). Set by the integration from the diurnal fate accumulation, empty
+    // otherwise.
     std::vector<double> sput_w, sput_tw, sput_ew, sput_er;
+    /// True when the garden-mode sputter composition is set.
     bool hasSputterSplit() const { return !sput_w.empty(); }
 
+    /// cacheBaseFluxesUnscaled() with separate sublimation and sputter availabilities (lag barrier).
     void cacheBaseFluxesUnscaledLag(const std::vector<double>& unscaled_sublimation,
                                     const std::vector<double>& unscaled_sputtering,
                                     const std::vector<double>& avail_sub,
@@ -1089,7 +1180,8 @@ struct DiurnalAverages {
             base_deposition_flux[i] = avg_deposition_flux[i];
             const double es = base_sublimation_flux[i] * avail_sub[i] * face_areas[i];
             const double ep = base_sputtering_flux[i] * avail_sput[i] * face_areas[i];
-            // Equal availabilities (every face at t = 0): the legacy expression, bit for bit.
+            // Equal availabilities (every facet at t = 0) use the expression of
+            // cacheBaseFluxesUnscaled(), so the rounding matches it
             total_base_emission += (avail_sub[i] == avail_sput[i])
                 ? (base_sublimation_flux[i] + base_sputtering_flux[i]) * avail_sub[i] * face_areas[i]
                 : es + ep;
@@ -1118,6 +1210,7 @@ struct DiurnalAverages {
         cache_valid = true;
     }
 
+    /// applyScaledFluxes() with separate sublimation and sputter availabilities (lag barrier).
     void applyScaledFluxesLag(const std::vector<double>& avail_sub,
                               const std::vector<double>& avail_sput,
                               const std::vector<double>& face_areas) {
@@ -1167,11 +1260,10 @@ struct DiurnalAverages {
         }
     }
 
-    // Check if cache refresh is needed based on ice fraction changes.
-    // Uses emission-weighted mean change: a face that contributes 0.1% of global
-    // emission can deplete without triggering a global recomputation.
-    // With continuous ice fractions, changes are gradual, so refresh triggers
-    // less frequently than with the old binary model.
+    /// True if the cache is invalid, if the emission-weighted mean change of the
+    /// availability since cache time exceeds threshold, or if more than 5% of facets
+    /// changed by more than 0.01. With the emission weighting a facet that carries 0.1%
+    /// of the emission can deplete without a refresh. No caller in the program.
     bool needsRefresh(const std::vector<double>& ice_availability,
                       const std::vector<double>& face_areas,
                       double threshold) const {
@@ -1183,7 +1275,7 @@ struct DiurnalAverages {
 
         for (size_t i = 0; i < ice_availability.size(); ++i) {
             double delta = std::abs(ice_availability[i] - cached_ice_availability[i]);
-            // Weight by base emission contribution (area × flux)
+            // Weight by the pure-ice emission, flux times area
             double weight = (base_sublimation_flux[i] + base_sputtering_flux[i]) * face_areas[i];
             weighted_change += delta * weight;
             total_weight += weight;
@@ -1192,50 +1284,45 @@ struct DiurnalAverages {
 
         double mean_change = (total_weight > 1e-30) ? weighted_change / total_weight : 0.0;
 
-        // Refresh if emission-weighted mean change exceeds threshold
-        // OR if >5% of faces changed significantly (structural change)
+        // Refresh on the weighted mean change, or when more than 5% of facets changed
         return (mean_change > threshold) ||
                (faces_changed > static_cast<int>(0.05 * ice_availability.size()));
     }
 };
 
-/**
- * Statistics for long-term evolution tracking
- *
- * Units documented for each field.
- */
+/// Per-step and cumulative diagnostics of the multi-timescale evolution.
 struct EvolutionStatistics {
     int current_epoch = 0;
-    double elapsed_time_years = 0.0;  // [years]
+    double elapsed_time_years = 0.0;  // [yr]
 
-    // Global mass balance
-    double total_sublimated_mass = 0.0;    // [kg]
-    double total_deposited_mass = 0.0;     // [kg]
-    double total_sputtered_mass = 0.0;     // [kg]
-    double total_escaped_mass = 0.0;       // [kg]
+    // Global mass balance [kg]
+    double total_sublimated_mass = 0.0;
+    double total_deposited_mass = 0.0;
+    double total_sputtered_mass = 0.0;
+    double total_escaped_mass = 0.0;       // cumulative positive net loss (sublimated + sputtered - deposited)
 
-    // Non-ice concentration statistics
-    double max_nonice_concentration = 0.0;   // [dimensionless, 0-1]
-    double mean_nonice_concentration = 0.0;  // [dimensionless, 0-1]
-    size_t faces_with_ice = 0;               // count
-    size_t faces_depleted = 0;               // count (concentration = 1)
+    // Composition over all facets
+    double max_nonice_concentration = 0.0;   // largest c
+    double mean_nonice_concentration = 0.0;  // unweighted mean c
+    size_t faces_with_ice = 0;               // facets with ice (IceLayerModel::hasIce)
+    size_t faces_depleted = 0;               // facets without ice
 
-    // Convergence tracking
-    double max_concentration_change = 0.0;  // [dimensionless] max change this epoch
+    // Convergence
+    double max_concentration_change = 0.0;  // largest |change of c| in the last step (with the lag barrier, of the sublimation availability)
     bool converged = false;
 
-    // Mass balance rates (per epoch, for convergence diagnostics)
-    double sublimation_rate = 0.0;          // [kg/s] global sublimation rate this epoch
-    double deposition_rate = 0.0;           // [kg/s] global deposition rate this epoch
-    double sputtering_rate = 0.0;           // [kg/s] global sputtering rate this epoch
-    double net_mass_loss_rate = 0.0;        // [kg/s] net loss (sublim + sput - depos)
-    double flux_imbalance_fraction = 0.0;   // |net| / (sublim + sput), dimensionless
+    // Area-weighted rates over the last step [kg s^-1]
+    double sublimation_rate = 0.0;
+    double deposition_rate = 0.0;
+    double sputtering_rate = 0.0;
+    double net_mass_loss_rate = 0.0;        // sublimation + sputtering - deposition
+    double flux_imbalance_fraction = 0.0;   // |net| / (sublimation + sputtering)
 
-    // Sputter mass accounting: sputter fates (set only when the new accounting is active; then
-    // sputtering_rate is the GROSS removal). Rates are per step [kg/s]; the
-    // redeposited rate is the start-of-step deposition the step used, while
-    // sputtering_rate is averaged over the step's ice availability, so the two
-    // differ by the operator-splitting lag of a super-step.
+    // Sputter fates, set only with the sputter accounting (setSputterPartition()), when
+    // sputtering_rate is the gross removal. Rates are per step [kg s^-1]. In the legacy
+    // deposition mode the redeposited rate is the start-of-step deposition the step used,
+    // while sputtering_rate is averaged over the step's availability, so the two differ
+    // by the splitting lag of a super-step.
     bool sputter_partition_active = false;
     double sputter_redeposited_rate = 0.0;
     double sputter_escaped_rate = 0.0;
@@ -1244,27 +1331,27 @@ struct EvolutionStatistics {
     double total_sputter_redeposited_mass = 0.0;  // [kg]
     double total_sputter_escaped_mass = 0.0;      // [kg]
     double total_sputter_reservoir_mass = 0.0;    // [kg]
-    // Decomposition of the cumulative balance (new accounting only):
+    // Decomposition of the cumulative balance with the sputter accounting:
     // sublimated + sputtered - deposited = sputter escaped + reservoir
-    //   + sublimation Jeans escape - super-step lag.
-    // The lag is deposition in excess of the step-mean sources: a super-step
-    // holds deposition at its start-of-step value while sublimation and
-    // sputtering follow the step-mean ice availability.
+    //   + sublimation not redeposited (Jeans escape and unscattered loss) - super-step lag.
+    // In the legacy deposition mode the lag is deposition in excess of the step-mean
+    // sources, since deposition is held at its start-of-step value while the sources
+    // follow the step-mean availability. In the consistent mode it is the step audit
+    // residual.
     double total_sublimation_jeans_mass = 0.0;    // [kg]
     double total_superstep_lag_mass = 0.0;        // [kg]
 
-    // Super-step deposition: step conservation audit (all multiscale modes; it throws only in
-    // the consistent mode). Per step: deposited = retained emission, where each
-    // source group retains rho_k = kernel deposition / kernel source at cache time.
-    // Cumulative identity: sublimated + sputtered - deposited
-    //   = not_redeposited - step_residual.
+    // Step conservation audit, in every multi-timescale mode, throwing only in the
+    // consistent mode. Per step, deposited = retained emission, where each source group
+    // retains rho_k = kernel deposition / kernel source at cache time. Cumulative
+    // identity: sublimated + sputtered - deposited = not_redeposited - step_residual.
     bool superstep_consistent = false;
     double total_step_residual_mass = 0.0;     // [kg] deposited - retained emission
     double total_not_redeposited_mass = 0.0;   // [kg] emitted - retained (Jeans, unscattered, sputter escape + reservoir)
     double max_step_residual_rel = 0.0;        // max |residual| / emitted over steps
     double last_step_residual_rel = 0.0;
-    double total_layer_overflow_mass = 0.0;    // [kg] deposition onto pure-ice faces beyond the layer
-    double total_external_deposition_mass = 0.0;  // [kg] deposition with no cached source (synthetic only)
+    double total_layer_overflow_mass = 0.0;    // [kg] deposition onto pure-ice facets beyond the layer
+    double total_external_deposition_mass = 0.0;  // [kg] deposition with no cached source (synthetic setups only)
     double total_inventory_error_mass = 0.0;   // [kg] sum |state change - booked fluxes| (numerical)
     double max_inventory_error_rel = 0.0;      // per step, / emitted mass
     double last_step_scale_sub = 1.0, last_step_scale_sput = 0.0;
@@ -1272,37 +1359,38 @@ struct EvolutionStatistics {
     long long steps_evolved = 0;
     long long step_solver_evaluations = 0;
     int step_solver_max_iterations = 0;
-    // albedo step limiter (predictions do not change the state).
-    long long step_solver_slope_fallbacks = 0;  // FD slope outside [-1, 0): used -1
+    // Deposition solve (step_solver_*) and albedo step-limiter predictions, which do not change the state
+    long long step_solver_slope_fallbacks = 0;  // finite-difference slope outside [-1, 0), -1 used
     long long step_solver_loose = 0;            // accepted at |residual| <= 1e-8 after stagnation
     long long predictions = 0;
     long long prediction_evaluations = 0;
     long long steps_albedo_limited = 0;
 
-    // Lag-layer diffusion barrier (lag_active only when IceLayerModel::enableLagBarrier ran).
-    // The inventory is sum (substrate ice + frost veneer) x area; the global audit is
-    //   inventory_now - inventory_0 = -(sublimated + sputtered - deposited).
+    // Lag-layer diffusion barrier (lag_active only when IceLayerModel::enableLagBarrier()
+    // ran). The inventory is sum (substrate ice + frost veneer) x area, and the global
+    // audit is inventory_now - inventory_0 = -(sublimated + sputtered - deposited).
     bool lag_active = false;
     double lag_inventory_initial_mass = 0.0;   // [kg]
     double lag_inventory_mass = 0.0;           // [kg]
     double lag_veneer_mass = 0.0;              // [kg] sum m_f x area
     double lag_max_thickness = 0.0;            // [m]
     size_t lag_faces_over_warn = 0;            // faces with d above the warning thickness
-    size_t lag_regime_count[4] = {0, 0, 0, 0}; // last step: S, sliding, veneer, none
-    // Garden mode: ice brought in by the growing box; the audit becomes
-    //   inventory_now - inventory_0 = entrained - (sublimated + sputtered - deposited).
+    size_t lag_regime_count[4] = {0, 0, 0, 0}; // last step: substrate (with absorbing), recycling, veneer, none
+    // Garden mode: ice brought in by the growing box. The audit becomes
+    // inventory_now - inventory_0 = entrained - (sublimated + sputtered - deposited).
     double garden_entrained_mass = 0.0;        // [kg]
-    size_t garden_absorbing_faces = 0;         // last step: Spencer-absorbing d = 0 faces
-    // Garden-step subcycling (commits only; the evaluate/predict passes repeat it)
-    long long garden_subcycled_face_steps = 0; // face-steps integrated in substeps
-    int garden_subcycle_max = 0;               // most substeps in one face-step
-    long long garden_subcycle_capped = 0;      // face-steps that hit the substep cap
+    size_t garden_absorbing_faces = 0;         // last step: absorbing d = 0 facets (Spencer criterion)
+    // Garden-step subcycling, counted on the applied step only (not in the evaluation and prediction passes)
+    long long garden_subcycled_face_steps = 0; // facet steps integrated in substeps
+    int garden_subcycle_max = 0;               // most substeps in one facet step
+    long long garden_subcycle_capped = 0;      // facet steps that hit the substep cap
 
-    // Albedo coupling statistics
-    double max_albedo_change = 0.0;       // [dimensionless] max albedo change this epoch
-    double mean_albedo = 0.0;             // [dimensionless] mean albedo across all faces
-    int albedo_temp_refreshes = 0;        // count of temperature refreshes triggered by albedo
+    // Albedo coupling, set by the caller
+    double max_albedo_change = 0.0;       // largest albedo change in the step
+    double mean_albedo = 0.0;             // mean albedo over all facets
+    int albedo_temp_refreshes = 0;        // temperature refreshes caused by albedo changes
 
+    /// Print the statistics to standard output.
     void print() const {
         std::cout << "\n--- Evolution Statistics (Epoch " << current_epoch << ") ---" << std::endl;
         std::cout << "  Elapsed time: " << std::scientific << std::setprecision(3)
@@ -1355,9 +1443,9 @@ struct EvolutionStatistics {
             if (lag_active) {
                 const double net = total_sublimated_mass + total_sputtered_mass - total_deposited_mass;
                 double resid = (lag_inventory_mass - lag_inventory_initial_mass) + net;
-                // Garden mode: the entrained supply, in a separate non-inlined function so that
-                // -ffast-math cannot fuse it into the lag layer and diffusion barrier expression above (measured: a fused
-                // "- 0.0" moved the gardening-off audit line by an ulp).
+                // Garden mode: the entrained supply enters through a separate non-inlined
+                // function, so that -ffast-math cannot fuse it into the expression above and
+                // change the result without gardening by an ulp.
                 if (garden_entrained_mass > 0.0) {
                     resid = gardenAuditResidual(lag_inventory_mass, lag_inventory_initial_mass, net,
                                                 garden_entrained_mass);
@@ -1399,29 +1487,31 @@ struct EvolutionStatistics {
 };
 
 /**
- * Multi-timescale evolution controller
+ * @brief Operator splitting between the diurnal cycle and the slow evolution of the ice layer.
  *
- * Manages the operator splitting between fast diurnal dynamics
- * and slow non-ice concentration evolution.
+ * The caller accumulates one diurnal cycle of fluxes (accumulateDiurnalStep(),
+ * finalizeDiurnalAverages()), caches them as pure-ice potentials
+ * (cacheBaseFluxesUnscaled()), and then advances the ice state by epochs or super-steps
+ * (computeSafeEpochCount(), evolveEpoch()) until a full diurnal computation is needed
+ * again.
  */
 class MultiTimescaleEvolution {
 private:
     MultiTimescaleConfig config_;
     size_t num_faces_;
 
-    // Diurnal averages (computed once per epoch refresh)
+    // Diurnal means and cached potentials, renewed at each full diurnal computation
     std::unique_ptr<DiurnalAverages> diurnal_avg_;
 
-    // Evolution statistics
     EvolutionStatistics stats_;
 
-    // Concentration change rates for each face [1/s]
+    // dc/dt of each facet at the start of the last step [s^-1], zero with the lag barrier
     std::vector<double> concentration_change_rate_;
 
-    // Reusable buffer for ice availability queries (avoids per-epoch allocation)
+    // Reused buffer for the per-facet availability
     mutable std::vector<double> ice_availability_buf_;
 
-    // Per-face scratch for evolveEpoch()'s face-order sums.
+    // Per-facet scratch for the facet-order sums of evolveEpoch()
     struct StepBuffers {
         std::vector<double> emit_sub, emit_sput, dep_sub, dep_sput, deposition, overflow, inventory_err;
         std::vector<double> sput_transport, sput_escape, sput_reservoir;
@@ -1435,15 +1525,15 @@ private:
     };
     StepBuffers step_buffers_;
     bool predict_skip_solve_ = false;
-    std::vector<int> lag_regime_;      // lag barrier: regime at the end of the last step (see LagFaceStep)
+    std::vector<int> lag_regime_;      // lag barrier: regime at the end of the last step (see LagFaceStep, 4 = absorbing)
     std::vector<double> lag_change_;   // lag barrier: |change of sublimation availability| over the last step
     std::vector<double> garden_entrained_;  // garden mode: ice entrained by the box growth, last step [kg]
 
 public:
     /**
-     * Constructor
-     * @param num_faces Number of mesh faces
-     * @param config Multi-timescale configuration
+     * @brief Controller for num_faces facets.
+     * @param num_faces Number of mesh facets
+     * @param config    Multi-timescale settings
      */
     explicit MultiTimescaleEvolution(size_t num_faces,
                                       const MultiTimescaleConfig& config = MultiTimescaleConfig())
@@ -1454,14 +1544,16 @@ public:
     }
 
     /**
-     * Accumulate flux data from a single diurnal timestep
-     * Call this during the diurnal cycle simulation
+     * @brief Add one diurnal timestep to the accumulators.
      *
-     * @param emission_flux Current emission flux [kg/(m²·s)]
-     * @param deposition_flux Current deposition flux [kg/(m²·s)]
-     * @param sputtering_flux Current sputtering flux [kg/(m²·s)] (can be empty)
-     * @param escape_flux Current escape flux [kg/(m²·s)]
-     * @param temperatures Current surface temperatures [K]
+     * Call once per timestep of the diurnal cycle. The emission also weights the
+     * temperature for emission_weighted_temperature.
+     *
+     * @param emission_flux   Emission per facet [kg m^-2 s^-1]
+     * @param deposition_flux Deposition per facet [kg m^-2 s^-1]
+     * @param sputtering_flux Sputtering per facet [kg m^-2 s^-1], may be empty
+     * @param escape_flux     Escape per facet [kg m^-2 s^-1]
+     * @param temperatures    Surface temperature per facet [K]
      */
     void accumulateDiurnalStep(const std::vector<double>& emission_flux,
                                 const std::vector<double>& deposition_flux,
@@ -1490,23 +1582,20 @@ public:
     }
 
     /**
-     * Finalize diurnal averages after one complete diurnal cycle
-     * @param num_timesteps Number of timesteps in the diurnal cycle
+     * @brief Turn the accumulated sums into diurnal means.
+     * @param num_timesteps Number of timesteps accumulated
      */
     void finalizeDiurnalAverages(int num_timesteps) {
         diurnal_avg_->finalize(num_timesteps);
     }
 
     /**
-     * Accumulate per-face crystallization rate at one diurnal timestep.
+     * @brief Add the crystallization rate of one diurnal timestep.
      *
-     * Must be called once per diurnal timestep (and once per stride if
-     * subsampling is in use), exactly in lock-step with accumulateDiurnalStep,
-     * so that the averaging denominator matches. After the diurnal cycle
-     * completes, finalizeDiurnalAverages divides by the timestep count to
-     * yield <k_cryst(T(t))> per face.
+     * Call once for every accumulateDiurnalStep() call, so that both share the
+     * denominator of finalizeDiurnalAverages(), which gives <k_cryst(T(t))> per facet.
      *
-     * @param k_cryst_per_face Pre-computed k_cryst(T(t), porosity) [s^-1]
+     * @param k_cryst_per_face k_cryst(T(t), porosity) per facet [s^-1]
      */
     void accumulateCrystallizationRate(const std::vector<double>& k_cryst_per_face) {
         #pragma omp parallel for
@@ -1515,23 +1604,28 @@ public:
         }
     }
 
-    /**
-     * Reset diurnal accumulator for next epoch
-     */
+    /// Zero the diurnal accumulators for the next full diurnal computation.
     void resetDiurnalAccumulator() {
         diurnal_avg_->reset();
     }
 
-    /**
-     * Check if flux cache is valid
-     */
+    /// True once the pure-ice potentials have been cached.
     bool isCacheValid() const {
         return diurnal_avg_->cache_valid;
     }
 
     /**
-     * Cache the pure-ice potential base fluxes (all modes). The diurnal averages
-     * must already be scaled by the ice availability factor.
+     * @brief Cache the pure-ice potential fluxes (all modes).
+     *
+     * The diurnal means must already be scaled by the availability. With the lag
+     * barrier the sublimation and sputter availabilities are taken separately.
+     *
+     * @param ice_model            Ice layer model
+     * @param ice_state            Ice layer state
+     * @param unscaled_sublimation Pure-ice sublimation per facet [kg m^-2 s^-1]
+     * @param unscaled_sputtering  Pure-ice sputtering per facet [kg m^-2 s^-1], may be empty
+     * @param face_areas           Facet areas [m^2]
+     * @param epoch                Epoch of the cache
      */
     void cacheBaseFluxesUnscaled(const IceLayerModel& ice_model,
                                  const IceLayerState& ice_state,
@@ -1556,8 +1650,9 @@ public:
     }
 
     /**
-     * Apply scaled fluxes using cached base values
-     * Much faster than recomputing diurnal cycle
+     * @brief Set the diurnal means from the cached potentials and the current availabilities.
+     *
+     * Replaces a full diurnal computation between transport refreshes.
      */
     void applyScaledFluxes(const IceLayerModel& ice_model,
                            const IceLayerState& ice_state,
@@ -1569,7 +1664,6 @@ public:
             diurnal_avg_->applyScaledFluxesLag(as, ap, face_areas);
             return;
         }
-        // Compute current ice availability factors
         for (size_t i = 0; i < num_faces_; ++i) {
             ice_availability_buf_[i] = ice_model.getIceAvailabilityFactor(ice_state, i);
         }
@@ -1577,17 +1671,20 @@ public:
         diurnal_avg_->applyScaledFluxes(ice_availability_buf_, face_areas);
     }
 
-    /** Garden mode: veneer gardening rate rho_ice (1 - phi) v_m [kg/(m² s)]. */
+    /// Garden mode: veneer gardening rate rho_ice (1 - phi_lag) v_m [kg m^-2 s^-1], 0 without gardening.
     static double gardenVeneerRate(const IceLayerModel& m) {
         const auto& lc = m.getLagConfig();
         return lc.gardening ? layer_constants::ICE_DENSITY * (1.0 - lc.lag_porosity) * lc.gardening_rate : 0.0;
     }
 
     /**
-     * Garden mode: after the diurnal fate accumulation and the current availabilities,
-     * rewrite the per-face gross-sputter fate fractions (transport / escape / reservoir)
-     * for the CURRENT shielding, so that the transport source, the cache totals and the
-     * audits see the H2O and radiolytic parts in their current proportion.
+     * @brief Garden mode: set the per-facet fate fractions of the gross sputter flux for the current shielding.
+     *
+     * Uses the diurnal fate accumulation and the current availabilities, so that the
+     * transport source, the cache totals and the audits see the H2O and radiolytic
+     * parts in their current proportion.
+     *
+     * @param Js, Jp Pure-ice sublimation and gross sputter potentials per facet [kg m^-2 s^-1]
      */
     void setGardenSputterFractions(const IceLayerModel& ice_model, const IceLayerState& st,
                                    const std::vector<double>& Js, const std::vector<double>& Jp) {
@@ -1605,7 +1702,7 @@ public:
                                       have_B, st.lag_thickness[i], st.frost_veneer[i], st.substrate_ice[i],
                                       st.lag_exposed_fraction[i], ell, gv, lc.sputter_shield, as, apw, apr, ap);
             const double w = dv.sput_w[i];
-            // Shares of the current gross: H2O part w apw / ap, radiolytic (1 - w) apr / ap.
+            // Shares of the current gross: H2O part w apw / ap, radiolytic (1 - w) apr / ap
             const double hw = (ap > 0.0) ? w * apw / ap : w, hr = 1.0 - hw;
             dv.sputter_face_transport_frac[i] = hw * dv.sput_tw[i];
             dv.sputter_face_escape_frac[i] = hw * dv.sput_ew[i] + hr * dv.sput_er[i];
@@ -1614,12 +1711,8 @@ public:
         }
     }
 
-    /**
-     * Lag barrier: per-face instantaneous availabilities (lagInstantAvailability) for
-     * the pure-ice potentials Js, Jp, with the last step's deposition once a step has run.
-     */
-    // The lag model and its state go together; a lag-enabled model paired with a
-    // state that enableLagBarrier() did not initialize is a programming error.
+    /// True if the lag barrier is on. Throws std::logic_error if the model has the lag
+    /// barrier but the state was not initialized by enableLagBarrier().
     static bool lagOn(const IceLayerModel& ice_model, const IceLayerState& st) {
         if (!ice_model.usesLagBarrier()) return false;
         if (!st.hasLag()) {
@@ -1629,6 +1722,9 @@ public:
         return true;
     }
 
+    /// Lag barrier: per-facet availabilities at the current instant (lagInstantAvailability()
+    /// or gardenInstantAvailability()) for the pure-ice potentials Js, Jp, with the last
+    /// step's deposition once a step has run.
     void lagAvailabilities(const IceLayerModel& ice_model, const IceLayerState& st,
                            const std::vector<double>& Js, const std::vector<double>& Jp,
                            std::vector<double>& as, std::vector<double>& ap) const {
@@ -1660,11 +1756,13 @@ public:
     }
 
     /**
-     * Lag barrier: how far the emission PATTERN has moved since the transport was
-     * cached, as the total-variation distance between the normalized current and
-     * cached per-face emission (max over sublimation and sputtering; 0..1). A uniform
-     * decay is not a pattern change (the super-step deposition scale absorbs it); a change here is,
-     * and the cached deposition pattern no longer matches its sources.
+     * @brief Lag barrier: distance moved by the emission pattern since the transport was cached, 0-1.
+     *
+     * The total-variation distance between the normalized current and cached per-facet
+     * emission, the larger of the sublimation and sputter values. A uniform decay is not
+     * a pattern change, since the deposition scale absorbs it. A pattern change means
+     * the cached deposition pattern departs from its sources, and the caller recomputes
+     * the transport above LagBarrierConfig::source_refresh_tol.
      */
     double lagSourcePatternDrift(const IceLayerModel& ice_model, const IceLayerState& ice_state,
                                  const std::vector<double>& face_areas) const {
@@ -1693,22 +1791,15 @@ public:
     }
 
     /**
-     * Check if cache refresh is needed.
+     * @brief True only while the cache is empty.
      *
-     * The transport product depends on TEMPERATURE (kernel shape), not ice
-     * availability. Ice availability changes are handled cheaply by
-     * applyScaledFluxes(), which scales cached base fluxes. A full diurnal
-     * + transport recomputation (~200s for 1.3M faces) is only needed when:
-     *   (a) Cache is not yet valid (first epoch)
-     *   (b) Temperatures changed (albedo coupling — handled via force_cache_refresh
-     *       in the caller)
-     *
-     * Ice availability changes do NOT require transport recomputation.
-     *
-     * NOTE (M3): this returns true only while the cache is empty. There is no
-     * periodic or concentration-threshold refresh; the CLI refuses
-     * --cache-refresh and --no-analytical. Appendix D.7.4/D.7.6 describing an
-     * "adaptive cache refresh" is inaccurate (doc fix owed).
+     * The transport depends on temperature (the kernel shape), not on the
+     * availability, which applyScaledFluxes() applies to the cached potentials. The
+     * caller forces a full diurnal computation when the albedo coupling changes
+     * temperatures, and with the lag barrier when the emission pattern drifts
+     * (lagSourcePatternDrift()). There is no periodic or concentration-threshold
+     * refresh, and ptm_exosphere_main rejects --cache-refresh and --no-analytical. The
+     * arguments are not used.
      */
     bool needsCacheRefresh(const IceLayerModel& ice_model,
                            const IceLayerState& ice_state,
@@ -1716,31 +1807,26 @@ public:
                            int current_epoch) const {
         if (!diurnal_avg_->cache_valid) return true;
 
-        // Transport product depends on temperature, not ice availability.
-        // applyScaledFluxes() handles ice depletion correctly by scaling
-        // emission to 0 and reducing deposition proportionally.
-        // Temperature changes are signaled via force_cache_refresh from
-        // the albedo coupling logic in the caller.
         return false;
     }
 
     /**
-     * Compute the maximum number of epochs that can be safely super-stepped.
+     * @brief Number of epochs the state can be super-stepped with the cached fluxes.
      *
-     * Uses the emission-weighted criterion: faces are sorted by time-to-depletion,
-     * and we accumulate the weighted impact of each depletion until the cumulative
-     * emission-weighted change exceeds the cache refresh threshold (10%).
+     * Each facet gives an event: depletion (c reaches 1) for a facet losing ice, or a
+     * drop of c by 0.01 for a facet gaining ice (with c > 0.01), at the rate
+     * concentration_change_rate_ of the last step. The event weight is the facet's
+     * pure-ice emission times area (deposition for a gaining facet) as a fraction of the
+     * total pure-ice emission. Events are taken in time order, and the step ends at the
+     * event where the cumulative weight first exceeds 10%. Many low-weight depletions
+     * (cold facets with little emission) are passed, and the step stops before a
+     * high-weight one.
      *
-     * This allows jumping past many low-impact depletion events (cold polar faces
-     * with negligible emission) while stopping before a high-impact face depletes.
-     *
-     * Also limits step size to avoid overshooting concentration bounds.
-     *
-     * @param ice_state Current ice layer state
-     * @param face_areas Per-face areas [m²]
-     * @param epoch_duration Duration of one epoch [s]
-     * @param max_epochs Maximum epochs to step (remaining in simulation)
-     * @return Number of safe epochs [1, max_epochs]
+     * @param ice_state      Ice layer state
+     * @param face_areas     Facet areas [m^2]
+     * @param epoch_duration Length of one epoch [s]
+     * @param max_epochs     Epochs remaining in the run
+     * @return Number of epochs, in [1, max_epochs].
      */
     int computeSafeEpochCount(const IceLayerState& ice_state,
                               const std::vector<double>& face_areas,
@@ -1756,14 +1842,14 @@ public:
         }
 
         if (total_emission_weight < 1e-30) {
-            // No emission at all → safe to step to the end
+            // No emission: step to the end
             return max_epochs;
         }
 
-        // Build list of (time_to_event, emission_weight) for faces with significant rate changes
+        // (time to event, weight) for each facet with an event inside the window
         struct FaceEvent {
-            double time;      // Time until ice fraction changes significantly
-            double weight;    // Emission weight of this face
+            double time;      // time to the event [s]
+            double weight;    // emission (or deposition) times area [kg s^-1]
         };
         std::vector<FaceEvent> events;
         events.reserve(num_faces_);
@@ -1775,7 +1861,7 @@ public:
             double conc = ice_state.nonice_concentration[i];
 
             if (rate > 0.0) {
-                // Face losing ice → will deplete
+                // Facet losing ice: time to depletion
                 double room = layer_constants::MAX_NONICE_CONCENTRATION - conc;
                 if (room > 1e-10) {
                     double t = room / rate;
@@ -1786,10 +1872,8 @@ public:
                     }
                 }
             } else if (rate < 0.0) {
-                // Face gaining ice → ice fraction increasing
-                // Track when concentration drops enough to significantly change sublimation rate
+                // Facet gaining ice: time for c to drop by 0.01
                 if (conc > 0.01) {
-                    // Time for concentration to drop by 0.01 (1% ice fraction change)
                     double t = 0.01 / (-rate);
                     if (t > 0.0 && t < max_time) {
                         double w = (diurnal_avg_->base_deposition_flux[i]) * face_areas[i];
@@ -1800,50 +1884,48 @@ public:
         }
 
         if (events.empty()) {
-            // No events within the time window → safe to step all the way
+            // No event within the window: step to the end
             return max_epochs;
         }
 
-        // Sort events by time
         std::sort(events.begin(), events.end(),
                   [](const FaceEvent& a, const FaceEvent& b) { return a.time < b.time; });
 
-        // Walk through events, accumulating weighted change until threshold
+        // Accumulate the weights in time order up to 10% of the total
         double cumulative_weighted_change = 0.0;
-        double threshold = 0.1;  // 10% emission-weighted change
+        double threshold = 0.1;
         double safe_time = max_time;
 
         for (const auto& event : events) {
             cumulative_weighted_change += event.weight / total_emission_weight;
 
             if (cumulative_weighted_change > threshold) {
-                // This event pushes us over the threshold
                 safe_time = event.time;
                 break;
             }
 
-            // Also check: if >5% of faces changed, stop (structural change)
-            // (Approximate: count events so far)
         }
 
-        // Convert safe time to epoch count (conservative: floor)
+        // Whole epochs, rounded down
         int safe_epochs = static_cast<int>(safe_time / epoch_duration);
 
-        // Clamp to [1, max_epochs]
         safe_epochs = std::max(1, std::min(safe_epochs, max_epochs));
 
         return safe_epochs;
     }
 
     /**
-     * Lag barrier: the super-step bound. The face state no longer moves the
-     * concentration; the events are, per face, (a) the barrier factor 1/(1 + d/l)
-     * changing by 10% (d grows by 0.1 (l + d) at the current rate), weighted by the
-     * face's sublimation; (b) the substrate running out; (c) a veneer vanishing,
-     * weighted by (an upper bound on) the emission jump. As in computeSafeEpochCount, the step ends when
-     * the events passed carry 10% of the current emission. The per-face step is
-     * exact; this bounds the within-step change of the emission the super-step deposition
-     * deposition solve averages over, and of the pattern the cached transport holds.
+     * @brief Lag barrier: number of epochs in the next super-step.
+     *
+     * The composition does not change, so the events of a facet are (a) the barrier
+     * factor 1/(1 + d/l) changing by 10%, when d has grown by 0.1 (l + d) at the
+     * current rate, weighted by the facet's sublimation, (b) the substrate running out,
+     * weighted by its emission E_S, and (c) a veneer vanishing, weighted by an upper
+     * bound on the emission jump. As in computeSafeEpochCount() the step ends when the
+     * events passed carry 10% of the current emission. The facet step itself is exact,
+     * so this bound limits the change, within the step, of the emission that the
+     * deposition solve averages over and of the pattern the cached transport holds. The
+     * garden mode goes to computeSafeEpochCountGarden().
      */
     int computeSafeEpochCountLag(const IceLayerModel& ice_model, const IceLayerState& st,
                                  const std::vector<double>& face_areas, double epoch_duration,
@@ -1881,7 +1963,7 @@ public:
                 }
                 continue;
             }
-            if (!(M > 0.0) || !(ES > B)) continue;       // recycling, veneer growth or no ice: steady
+            if (!(M > 0.0) || !(ES > B)) continue;       // recycling, veneer growth or no ice: no event
             const double net = ES - B;
             const double t_dep = M / net;
             if (t_dep < max_time) events.push_back({t_dep, ES * face_areas[i]});
@@ -1904,11 +1986,14 @@ public:
     }
 
     /**
-     * Garden mode super-step bound, the same 10%-of-emission rule as
-     * computeSafeEpochCountLag with the garden ODE's rates: a 10% change of the
-     * barrier factor (growing or gardened lag), the lag gardened away, the box of an
-     * absorbing d = 0 face losing 10% of its ice (its c and albedo move), substrate
-     * exhaustion, a veneer vanishing (not recycling faces: their emission is B). Globally the box depth may grow by <= 10%.
+     * @brief Garden mode: number of epochs in the next super-step.
+     *
+     * The 10%-of-emission rule of computeSafeEpochCountLag() with the rates of the garden
+     * step. The events are a 10% change of the barrier factor (lag growing or gardened),
+     * the lag gardened away, the box of an absorbing d = 0 facet losing 10% of its ice
+     * (its c and albedo move), substrate exhaustion, and a veneer vanishing. Recycling
+     * facets give no event, since their emission is B. The box depth grows by at most
+     * 10% in one step: K99 t <= 0.21 h^2, since (1.1 h)^2 = 1.21 h^2.
      */
     int computeSafeEpochCountGarden(const IceLayerModel& ice_model, const IceLayerState& st,
                                     const std::vector<double>& face_areas, double epoch_duration,
@@ -1968,9 +2053,9 @@ public:
                     }
                 }
             }
-            // Recycling faces emit B whatever their lag; gardening their lag changes only the
-            // emission's split, and the hand-over to the substrate regime is continuous
-            // (E_S = B there). No event.
+            // Recycling facets emit B whatever their lag. Gardening their lag changes only
+            // the split of the emission, and the hand-over to the substrate regime is
+            // continuous (E_S = B there). No event.
         }
         if (!(total > 1e-30) || events.empty()) {
             return std::max(1, std::min(static_cast<int>(max_time / epoch_duration), max_epochs));
@@ -1982,6 +2067,7 @@ public:
             cum += e.weight / total;
             if (cum > 0.1) { safe_time = e.time; break; }
         }
+        // Optional diagnostic: the weight of the events passed, by kind
         if (std::getenv("PTM669_DEBUG_STEP")) {
             double wk[5] = {0, 0, 0, 0, 0};
             for (const auto& e : events) if (e.time <= safe_time) wk[e.kind] += e.weight / total;
@@ -1993,22 +2079,32 @@ public:
         return std::max(1, std::min(n, max_epochs));
     }
 
-    /**
-     * One face over one step with deposition held at B (super-step deposition helper).
-     * conc_before: non-ice concentration at the start; A, B [1/s] as in
-     * evolveEpoch(). mean_avail is the step-mean ice availability, so that
-     * base_emission * mean_avail is the step-mean emission.
-     */
+    /// End state of stepFace().
     struct FaceStep {
-        double nonice_new = 0.0;   // unclamped end-of-step concentration
-        double mean_avail = 0.0;   // step-mean availability
-        double net_rate = 0.0;     // d(nonice)/dt at the start [1/s]
+        double nonice_new = 0.0;   // c at the end of the step, not clamped
+        double mean_avail = 0.0;   // step-mean availability: base emission x mean_avail is the step-mean emission
+        double net_rate = 0.0;     // dc/dt at the start [s^-1]
     };
+    /**
+     * @brief Step of one facet's composition with deposition held at B (no lag barrier).
+     *
+     * In the exposed-area mode the step is solveExposedAreaStep(). In the linear mode
+     * dc/dt = A (1 - c) - B is solved in closed form.
+     *
+     * @param ice_model         Ice layer model (availability mode)
+     * @param conc_before       c at the start
+     * @param A                 Pure-ice emission divided by the pure-ice layer mass [s^-1]
+     * @param B                 Deposition divided by the pure-ice layer mass [s^-1]
+     * @param dt                Step length [s]
+     * @param exact_linear_mean Linear mode: true for the exact step-mean availability,
+     *                          false for the trapezoid of the end points (legacy deposition mode)
+     * @return End state, step-mean availability and the initial rate.
+     */
     FaceStep stepFace(const IceLayerModel& ice_model, double conc_before, double A, double B,
                       double dt, bool exact_linear_mean) const {
         FaceStep out;
         if (ice_model.usesExposedAreaFraction()) {
-            // Exposed-area mode: d(phi)/dt = B - A f(phi), solved in closed form.
+            // Exposed-area mode: d(phi)/dt = B - A f(phi), solved in closed form
             const double phi0 = 1.0 - conc_before;
             const ExposedAreaStep st =
                 solveExposedAreaStep(phi0, A, B, ice_model.getExposedAreaGrainRatio(), dt);
@@ -2018,14 +2114,13 @@ public:
             return out;
         }
         if (exact_linear_mean) {
-            // Well-conditioned closed form. With f = 1 - nonice, y = A t and
-            // rate0 = B - A f0 (df/dt at the start):
+            // Closed form with f = 1 - c, y = A t and rate0 = B - A f0, the df/dt at the start:
             //   f(t) - f0 = rate0 t phi1(y),               phi1(y) = (1 - e^-y) / y
             //   int_0^t f = t [f0 + rate0 t psi(y)],       psi(y) = (y - 1 + e^-y) / y^2
-            // The legacy form nonice_eq - (nonice_eq - c0) e^-y loses ulp(B/A) when a
-            // face barely emits (A t << 1, B/A >> 1: every cold receiving face), and
-            // its trapezoid mean is not the mean of an exponential. f is clamped at 1
-            // (pure ice; deposition beyond it overflows the layer).
+            // These stay accurate when a facet barely emits (A t << 1 and B/A >> 1, as on
+            // cold receiving facets), where c_eq - (c_eq - c0) e^-y carries a round-off of
+            // order ulp(B/A). f is capped at 1 (pure ice), and deposition beyond that
+            // overflows the layer.
             auto phi1 = [](double y) {
                 return (y < 1e-8) ? 1.0 - 0.5 * y : -std::expm1(-y) / y;
             };
@@ -2037,8 +2132,8 @@ public:
             const double rate0 = B - A * f0;
             double nonice_new;
             if (A > 1e-30 && B <= 2.0 * A) {
-                // |nonice_eq| <= 1: the legacy closed form is well conditioned; kept so
-                // that faces at (or near) equilibrium evolve bit for bit as before.
+                // |c_eq| <= 1, where c_eq - (c_eq - c0) e^-y is well conditioned. It is used
+                // here so that the end state matches the trapezoid mode bit for bit.
                 const double nonice_eq = 1.0 - B / A;
                 nonice_new = nonice_eq - (nonice_eq - conc_before) * std::exp(-A * dt);
             } else {
@@ -2048,10 +2143,10 @@ public:
             out.nonice_new = nonice_new;
             out.net_rate = A * (1.0 - conc_before) - B;
             if (rate0 == 0.0) {
-                // Exact equilibrium: f is constant; the trapezoid of the end points keeps
-                // such faces bit-identical to the legacy step. (An absolute |df| < 1e-8
-                // switch here made the step mean discontinuous in B on nearly depleted
-                // faces, f ~ 1e-6, and stalled the deposition solve; the albedo step-limit work.)
+                // Exact equilibrium: f is constant, and the trapezoid of the end points gives
+                // the same mean as the trapezoid mode. A threshold on |df| here would make the
+                // step mean discontinuous in B on nearly depleted facets and stall the
+                // deposition solve.
                 out.mean_avail = 0.5 * (f0 + f_end);
                 return out;
             }
@@ -2073,7 +2168,7 @@ public:
             double decay = std::exp(-A * dt);
             out.nonice_new = nonice_eq - (nonice_eq - conc_before) * decay;
         } else {
-            // No emission: pure deposition (linear)
+            // No emission: c falls linearly with deposition
             out.nonice_new = conc_before - B * dt;
         }
         double ice_frac_before = 1.0 - conc_before;
@@ -2084,47 +2179,47 @@ public:
     }
 
     /**
-     * Evolve non-ice concentration using analytical exponential solution
+     * @brief Advance the ice state over one step with deposition consistent with the step's emission.
      *
-     * Solves the ODE: d(nonice)/dt = A*(1-nonice) - B exactly, where
-     * A = base_emission/max_ice_mass (emission rate constant) and
-     * B = deposition/max_ice_mass (deposition rate). This provides
-     * accurate evolution over arbitrarily long super-steps.
+     * Without the lag barrier each facet follows dc/dt = A (1 - c) - B, with
+     * A = pure-ice emission / (h rho_ice) and B = deposition / (h rho_ice) [s^-1], solved
+     * in closed form for constant A and B (stepFace()). dc/dt vanishes at
+     * c_eq = 1 - B/A, where the reduced emission balances deposition. With the lag
+     * barrier the facet step is solveLagFaceStep() or solveGardenFaceStep().
      *
-     * Each face approaches equilibrium nonice_eq = 1 - B/A, where
-     * sublimation (reduced by ice fraction) balances deposition.
+     * Deposition is the transport kernel output at cache time times a global scale per
+     * source group (s_sub and s_sput, or one group without sputter transport), since the
+     * kernel is linear in its source and its pattern is fixed until the next full
+     * diurnal computation. Over the step B is held at the scale whose deposition equals
+     * what the kernel retains from the step's own emission,
      *
-     * Deposition over the step. Deposition is the transport kernel's
-     * output at cache time times a global scale per source group (s_sub, s_sput;
-     * one group without sputter transport), because the kernel is linear in its
-     * source and the pattern is fixed until the next full diurnal. Pre-fix, the
-     * scale was frozen at its start-of-step value while every face's emission
-     * followed its own availability trajectory, so a step deposited more than it
-     * emitted whenever availability fell (Europa uniform-hapke phase 0, sputtering
-     * off: +0.24% cumulative, 2.1e11 kg of ice from nothing; the lag halved with
-     * each halving of the step). Now B is held at the scale whose deposition equals what the
-     * kernel retains from the step's actual emission:
-     *     s_k * S_k,base = sum_i a_i E_k,i <f_i>(B(s))      for each group k,
-     * where <f_i> is the exact step-mean availability for that constant B. This
-     * is the implicit (self-consistent) coupling of the source and its deposition
-     * over the step; within the step the timing of deposition is approximated by
-     * its mean, so the pattern error is O(the step's change in emission), which
-     * computeSafeEpochCount() bounds, and it vanishes under step refinement
-     * (--max-superstep-epochs). (Temperatures and the albedo-coupling refresh are
-     * still evaluated only at step boundaries; that lag is what the albedo step limit handles, not this.)
-     * The mass balance is exact for every step:
-     *     deposited_k = rho_k * emitted_k,  rho_k = D_k,base / S_k,base
-     * (sublimation: 1 - Jeans - unscattered; sputter: non-escaping H2O share).
-     * The scalar system is solved by Newton on s (1-2 unknowns; finite-difference
-     * Jacobian; it is affine in s in the linear availability mode). All sums that
-     * feed the solve are taken in face order, so the result is reproducible.
-     * The step audit throws above 1e-6 relative. When the start-of-step scale is
-     * already consistent (constant availability), it is kept bit for bit.
+     *     s_k S_k,base = sum_i a_i E_k,i <f_i>(B(s))   for each group k,
      *
-     * @param ice_model Ice layer model
-     * @param ice_state Ice layer state (modified in place)
-     * @param face_areas Face areas [m²]
-     * @param epoch_duration Duration of one epoch [s] (may be multiple epochs for super-stepping)
+     * with a_i the facet area, E_k,i the pure-ice potential of group k and <f_i> the
+     * exact step-mean availability for that constant B. A scale held at its
+     * start-of-step value would deposit more than the step emits whenever the
+     * availability falls. Within the step the timing of deposition is replaced by its
+     * mean, so the error in the pattern is of the order of the step's change in
+     * emission, which computeSafeEpochCount() bounds and step refinement
+     * (--max-superstep-epochs) reduces. Temperatures and the albedo-coupling refresh are
+     * evaluated only at step boundaries. Every step closes its mass balance,
+     * deposited_k = rho_k emitted_k with rho_k = D_k,base / S_k,base (sublimation:
+     * 1 minus the Jeans and unscattered fractions, sputter: the non-escaping H2O share).
+     *
+     * The scales come from Newton iteration with a finite-difference Jacobian (one or
+     * two unknowns, affine in s in the linear mode). All sums that feed the solve run in
+     * facet order, so the result does not depend on the thread count. The step audit
+     * throws above 1e-6 relative. A start-of-step scale that is already consistent
+     * (constant availability) is kept unchanged. With superstep_consistent_deposition
+     * false the deposition is held at its start-of-step value instead.
+     *
+     * @param ice_model      Ice layer model
+     * @param ice_state      Ice layer state (modified)
+     * @param face_areas     Facet areas [m^2]
+     * @param epoch_duration Step length [s], one epoch or a super-step of several
+     * @note Throws std::runtime_error if the cached deposition exceeds what its source
+     *       can supply, or if the deposition solve or the step audit fails, and
+     *       std::logic_error for an unsupported combination of modes.
      */
     void evolveEpoch(const IceLayerModel& ice_model,
                      IceLayerState& ice_state,
@@ -2134,9 +2229,14 @@ public:
     }
 
     /**
-     * the non-ice concentrations evolveEpoch() WOULD produce over
-     * epoch_duration from the current state (same deposition solve and closed
-     * form), without changing the state or the statistics.
+     * @brief Composition that evolveEpoch() would produce over epoch_duration, without changing the state.
+     *
+     * Same deposition solve and closed forms as evolveEpoch(). The state and the
+     * statistics are left unchanged, apart from the prediction counters. With the lag
+     * barrier nonice_out is the unchanged composition (in the garden mode the predicted
+     * box composition) and lag_thickness_out, if given, the lag thickness at the end.
+     *
+     * @param solve_deposition false holds deposition at its start-of-step scale
      */
     void predictConcentrations(const IceLayerModel& ice_model,
                                const IceLayerState& ice_state,
@@ -2145,10 +2245,10 @@ public:
                                std::vector<double>& nonice_out,
                                bool solve_deposition = true,
                                std::vector<double>* lag_thickness_out = nullptr) {
-        // solve_deposition = false: hold deposition at its start-of-step
-        // scale instead of solving the step-consistent scale; ~7x cheaper, and
-        // adequate for the albedo step limiter, which only needs where the albedo
-        // is heading (the step itself is still solved).
+        // solve_deposition = false holds deposition at its start-of-step scale instead
+        // of solving for the consistent one. That is cheaper and enough for the albedo
+        // step limiter, which needs only the direction the albedo is moving (the applied
+        // step still solves it).
         predict_skip_solve_ = !solve_deposition;
         const EvolutionStatistics saved = stats_;
         nonice_out.resize(num_faces_);
@@ -2163,7 +2263,8 @@ public:
     }
 
 private:
-    // ---- Garden mode step pieces, kept out of evolveEpochImpl (see there). ----
+    // Garden-mode pieces of evolveEpochImpl(), kept in separate functions (see there)
+    /// solveGardenFaceStep() for facet i with deposition B over dt.
     GardenFaceStep gardenStepAt(const IceLayerModel& m, const IceLayerState& st, size_t i, double B,
                                 double dt) const {
         const DiurnalAverages& d = *diurnal_avg_;
@@ -2175,8 +2276,7 @@ private:
                                    st.lag_exposed_fraction[i], st.lag_beta[i], m.getLagBarrierLength(),
                                    lc.gardening ? lc.gardening_rate : 0.0, gardenVeneerRate(m), dt, lc.sputter_shield);
     }
-    // ---- garden-step subcycling --------------------------------------
-    // Number of substeps face i needs over dt (1 = the plain single call).
+    /// Number of substeps facet i needs over dt (gardenSubcycleSubsteps(), 1 = single call).
     int gardenSubcycleCount(const IceLayerModel& m, const IceLayerState& st, size_t i, double B,
                             double dt, bool* capped = nullptr) const {
         if (capped) *capped = false;
@@ -2196,6 +2296,7 @@ private:
         return gardenSubcycleSubsteps(config_.garden_subcycle_kappa, config_.garden_subcycle_cap,
                                       st.substrate_ice[i], st.frost_veneer[i], ES, B, S, dt, capped);
     }
+    /// solveGardenFaceSubcycled() for facet i.
     GardenFaceStep gardenStepSubcycled(const IceLayerModel& m, const IceLayerState& st, size_t i, double B,
                                        double dt, int nsub, double& N_end, double& M_end) const {
         const DiurnalAverages& dv = *diurnal_avg_;
@@ -2207,11 +2308,13 @@ private:
                                         st.box_c0[i], st.lag_time, dt, nsub, N_end, M_end);
     }
 
+    /// Deposition on facet i for the scales sc [kg m^-2 s^-1].
     double gardenDepAt(size_t i, const double* sc, bool two) const {
         const DiurnalAverages& d = *diurnal_avg_;
         return two ? d.base_deposition_sublimation_flux[i] * sc[0] + d.base_deposition_sputter_flux[i] * sc[1]
                    : d.base_deposition_flux[i] * sc[0];
     }
+    /// Step-mean emission per facet for the scales sc, into the step buffers [kg s^-1].
     __attribute__((noinline)) void gardenEvaluate(const IceLayerModel& ice_model, const IceLayerState& ice_state,
                                                   const std::vector<double>& face_areas, double epoch_duration,
                                                   const double* sc, bool two, bool per_face) {
@@ -2230,6 +2333,7 @@ private:
             step_buffers_.emit_sput[i] = g1 / epoch_duration * face_areas[i];
         }
     }
+    /// End-of-step box composition and lag thickness for the scales s, state unchanged.
     __attribute__((noinline)) void gardenPredict(const IceLayerModel& ice_model, const IceLayerState& ice_state,
                                                  double epoch_duration, const double* s, bool two,
                                                  std::vector<double>& c_out, std::vector<double>* d_out) const {
@@ -2239,9 +2343,9 @@ private:
             const double B = gardenDepAt(i, s, two);
             const int ns = gardenSubcycleCount(ice_model, ice_state, i, B, epoch_duration);
             if (ns > 1) {
-                // The subcycled face's predicted c includes the step's entrainment: that is
-                // its actual step. The single call below leaves it out as before;
-                // for those faces the entrainment is < kappa of their box ice.
+                // A subcycled facet's prediction includes the step's entrainment, as its
+                // applied step does. The single call below leaves it out, which for those
+                // facets is less than kappa of their box ice.
                 double Nx, Mx;
                 const GardenFaceStep sx = gardenStepSubcycled(ice_model, ice_state, i, B, epoch_duration, ns, Nx, Mx);
                 double c, fx, bx;
@@ -2257,6 +2361,7 @@ private:
             if (d_out) (*d_out)[i] = st.d_end;
         }
     }
+    /// Apply the garden step with the scales s to every facet and update the lag statistics.
     __attribute__((noinline)) void gardenApplyStep(const IceLayerModel& ice_model, IceLayerState& ice_state,
                                                    const std::vector<double>& face_areas, double epoch_duration,
                                                    const double* s, bool two, bool per_face, double& max_change) {
@@ -2286,9 +2391,9 @@ private:
                 const double avail_before = ice_model.getSublimationAvailability(ice_state, i);
                 const double inv_before = ice_state.substrate_ice[i] + ice_state.frost_veneer[i];
                 const double d_before = ice_state.lag_thickness[i];
-                // a face whose box turns over within the step is integrated in substeps
-                // (entrainment and box composition inside the step); every other face takes the
-                // single call exactly as before.
+                // A facet whose box turns over within the step is integrated in substeps,
+                // with the entrainment and box composition updated inside the step. Every
+                // other facet takes the single call.
                 bool capped = false;
                 const int ns = gardenSubcycleCount(ice_model, ice_state, i, deposition, epoch_duration, &capped);
                 double N_sub = 0.0, M_sub = 0.0;
@@ -2299,7 +2404,7 @@ private:
                 const double sput_int = st.sputw_int + st.sputr_int;
                 ice_state.lag_thickness[i] = st.d_end;
                 ice_state.frost_veneer[i] = st.mf_end;
-                // Box: non-ice moves between box and lag with the lag; gardening entrains
+                // Box: non-ice moves between box and lag as the lag changes, and gardening entrains
                 // column material at the t = 0 composition c_0 (external supply, booked).
                 const double c0 = ice_state.box_c0[i];
                 const double entrained = (1.0 - c0) * rho * dh;
@@ -2366,6 +2471,8 @@ private:
             for (int k = 0; k < 4; ++k) stats_.lag_regime_count[k] = rc[k];
     }
 
+    /// Shared body of evolveEpoch() and predictConcentrations(). With predict_only set
+    /// the end-of-step composition goes there and the state is not changed.
     void evolveEpochImpl(const IceLayerModel& ice_model,
                          IceLayerState& ice_state,
                          const std::vector<double>& face_areas,
@@ -2416,7 +2523,7 @@ private:
                        : d.base_deposition_flux[i] * sc[0];
         };
 
-        // Step-mean emission per group [kg/s] for deposition scales sc (face-order sums).
+        // Step-mean emission per group for the deposition scales sc [kg s^-1], summed in facet order
         auto evaluate = [&](const double* sc, double* G) {
             if (garden) {
                 gardenEvaluate(ice_model, ice_state, face_areas, epoch_duration, sc, two, per_face);
@@ -2476,8 +2583,8 @@ private:
             evaluate(s, G);
             residual(G, s, g);
             while (!converged_at(g, s)) {
-                // Stagnation: the scale no longer moves (a kink at the root). Accept
-                // when the residual is far inside the 1e-6 step audit, count it.
+                // Stagnation: the scale stops moving (a kink at the root). Accept when the
+                // residual is far inside the 1e-6 step audit, and count it.
                 if (iterations >= 8 && gnorm(g) <= 1e-8) {
                     ++stats_.step_solver_loose;
                     break;
@@ -2502,8 +2609,8 @@ private:
                 }
                 // g_k = G_k/S_k - s_k decreases in s_k with slope in [-1, 0) (more
                 // deposition, more ice, more emission, but never more than deposited).
-                // A finite difference across a kink in the per-face closed forms can
-                // violate that; fall back to the fixed-point slope -1 for that group.
+                // A finite difference across a kink in the per-facet closed forms can
+                // violate that. The group then falls back to the fixed-point slope -1.
                 for (int k = 0; k < 2; ++k) {
                     if (active[k] && !(J[k][k] < 0.0 && J[k][k] >= -1.0 - 1e-6)) {
                         J[k][k] = -1.0;
@@ -2517,7 +2624,7 @@ private:
                 }
                 const double dx0 = (-g[0] * J[1][1] + g[1] * J[0][1]) / det;
                 const double dx1 = (-g[1] * J[0][0] + g[0] * J[1][0]) / det;
-                // Damped update (g is monotone and nearly affine; damping only guards clamps).
+                // Damped update. g is monotone and nearly affine, so damping only guards the clamps at s = 0.
                 double lambda = 1.0, sn[2], Gn[2], gn[2];
                 for (int ls = 0; ; ++ls) {
                     sn[0] = active[0] ? std::max(0.0, s[0] + lambda * dx0) : s[0];
@@ -2559,8 +2666,8 @@ private:
         ++stats_.steps_evolved;
 
         if (garden) {
-            // Separate, non-inlined function: keeps the codegen (and so the -ffast-math
-            // rounding) of the lag layer and diffusion barrier lag branch below identical to 254bb03.
+            // A separate non-inlined function, so that the code generated for the lag
+            // branch below, and its -ffast-math rounding, do not depend on the garden step
             gardenApplyStep(ice_model, ice_state, face_areas, epoch_duration, s, two, per_face, max_change);
         } else if (lag) {
             if (lag_regime_.size() != num_faces_) lag_regime_.assign(num_faces_, 0);
@@ -2636,15 +2743,10 @@ private:
             double base_sput = d.base_sputtering_flux[i];
             double deposition = consistent ? dep_at(i, s) : d.avg_deposition_flux[i];
 
-            // Analytical exponential evolution:
-            // The ODE is: d(nonice)/dt = [base_emission * (1-nonice) - deposition] / max_ice_mass
-            // where sublimation/sputtering scale with ice fraction (1-nonice).
-            // Let A = (base_sublim + base_sput) / max_ice_mass  [emission rate constant]
-            //     B = deposition / max_ice_mass                  [deposition rate]
-            // ODE: d(nonice)/dt = A*(1-nonice) - B = A - B - A*nonice
-            // Solution: nonice(t) = nonice_eq - (nonice_eq - nonice_0) * exp(-A*t)
-            //   where nonice_eq = 1 - B/A  (equilibrium concentration)
-            // (Exposed-area mode: d(phi)/dt = B - A f(phi); see stepFace().)
+            // dc/dt = A (1 - c) - B with A = (base_sublim + base_sput) / (h rho_ice) and
+            // B = deposition / (h rho_ice) [s^-1]. For constant A and B
+            // c(t) = c_eq - (c_eq - c0) exp(-A t) with c_eq = 1 - B/A. stepFace() also
+            // covers the exposed-area mode, d(phi)/dt = B - A f(phi).
             double A = (base_sublim + base_sput) / max_ice_mass;
             double B = deposition / max_ice_mass;
 
@@ -2653,27 +2755,24 @@ private:
             const double eff_sublimation = base_sublim * st.mean_avail;
             const double eff_sputtering = base_sput * st.mean_avail;
 
-            // Accumulate area-weighted mass balance
+            // Area-weighted mass balance [kg s^-1]
             epoch_sublimated += eff_sublimation * face_areas[i];
             epoch_deposited += deposition * face_areas[i];
             epoch_sputtered += eff_sputtering * face_areas[i];
 
-            // Store concentration change rate (instantaneous, for super-step estimation)
+            // dc/dt at the start of the step, for computeSafeEpochCount()
             concentration_change_rate_[i] = st.net_rate;
 
-            // Clamp to valid range [0, 1]
             ice_state.nonice_concentration[i] = std::clamp(nonice_new, 0.0,
                 layer_constants::MAX_NONICE_CONCENTRATION);
 
-            // Update ice mass from concentration
             ice_model.updateIceMass(ice_state, i);
 
-            // Track cumulative fluxes
+            // Running totals per facet [kg m^-2]
             ice_state.cumulative_sublimated[i] += eff_sublimation * epoch_duration;
             ice_state.cumulative_sputtered[i] += eff_sputtering * epoch_duration;
             ice_state.cumulative_deposited[i] += deposition * epoch_duration;
 
-            // Track maximum change
             double change = std::abs(ice_state.nonice_concentration[i] - conc_before);
             max_change = std::max(max_change, change);
 
@@ -2701,10 +2800,10 @@ private:
         }
         }
 
-        // Face-order (reproducible) sums of the step.
-        // Gs, Gp, Ds, Dp [kg/s]; over, inv_err [kg] over the step.
+        // Facet-order (reproducible) sums of the step: Gs, Gp, Ds, Dp [kg s^-1], and
+        // over, inv_err [kg] over the step
         double Gs = 0.0, Gp = 0.0, Ds = 0.0, Dp = 0.0, over = 0.0, inv_err = 0.0;
-        double Gc = 0.0, Ge = 0.0, Gr = 0.0;  // per-face sputter fates [kg/s]
+        double Gc = 0.0, Ge = 0.0, Gr = 0.0;  // per-facet sputter fates [kg s^-1]
         if (per_face) {
             for (size_t i = 0; i < num_faces_; ++i) {
                 Gc += step_buffers_.sput_transport[i];
@@ -2720,9 +2819,9 @@ private:
             over += step_buffers_.overflow[i];
             inv_err += step_buffers_.inventory_err[i];
         }
-        if (consistent) {   // (the lag barrier requires it; see the top of this function)
-            // Stats from the reproducible sums (the OpenMP reductions above vary at
-            // ~1e-16 run to run).
+        if (consistent) {   // always true with the lag barrier (see the top of this function)
+            // Statistics from the facet-order sums, since the OpenMP reductions above vary
+            // at about 1e-16 from run to run
             epoch_sublimated = Gs;
             epoch_sputtered = Gp;
             epoch_deposited = Ds + Dp;
@@ -2734,9 +2833,9 @@ private:
         const double rho1 = active[1] ? D_base[1] / S_base[1] : 0.0;
         const double emitted = Gs + Gp;
         const double retained = two ? rho0 * Gs + rho1 * (per_face ? Gc : Gp) : rho0 * emitted;
-        // A group with deposition but no source at cache time (only in synthetic
-        // setups: the kernel conserves its source) is an external supply; it is
-        // reported separately and excluded from the audit, never silently.
+        // A group with deposition but no source at cache time is an external supply. It
+        // occurs only in synthetic setups, since the kernel conserves its source. It is
+        // reported with a warning and kept out of the audit.
         const double external = ((!active[0] && D_base[0] > 0.0) ? Ds : 0.0) +
                                 ((!active[1] && D_base[1] > 0.0) ? Dp : 0.0);
         if (external > 0.0 && stats_.total_external_deposition_mass == 0.0) {
@@ -2771,18 +2870,18 @@ private:
             throw std::runtime_error(m.str());
         }
 
-        // Update statistics
         stats_.max_concentration_change = max_change;
         stats_.total_sublimated_mass += epoch_sublimated * epoch_duration;
         stats_.total_deposited_mass += epoch_deposited * epoch_duration;
         stats_.total_sputtered_mass += epoch_sputtered * epoch_duration;
 
-        // Net surface mass loss = sublimation + sputtering - deposition. With the sputter mass accounting
-        // accounting this is escape + atmospheric reservoir (+ Jeans), minus the super-step lag.
+        // Net surface mass loss = sublimation + sputtering - deposition. With the sputter
+        // accounting this is escape + atmospheric reservoir + Jeans, minus the super-step
+        // lag. total_escaped_mass accumulates its positive part.
         double epoch_net_loss = epoch_sublimated + epoch_sputtered - epoch_deposited;
         stats_.total_escaped_mass += std::max(0.0, epoch_net_loss) * epoch_duration;
 
-        // Mass balance rates (for convergence diagnostics)
+        // Rates of the step, for the convergence test and diagnostics
         stats_.sublimation_rate = epoch_sublimated;
         stats_.deposition_rate = epoch_deposited;
         stats_.sputtering_rate = epoch_sputtered;
@@ -2794,8 +2893,9 @@ private:
             : 0.0;
 
         if (d.sputter_transport && consistent) {
-            // Deposition is the retained share of the step's own sources, so the
-            // Jeans term is (1 - rho_sub) x sublimated and the lag is the audit residual.
+            // Deposition is the retained share of the step's own sources, so the term not
+            // redeposited from sublimation is (1 - rho_sub) x sublimated and the lag is the
+            // audit residual.
             stats_.total_sublimation_jeans_mass += (1.0 - rho0) * Gs * epoch_duration;
             stats_.total_superstep_lag_mass += step_residual * epoch_duration;
             stats_.sputter_redeposited_rate = Dp;
@@ -2806,7 +2906,8 @@ private:
             stats_.total_sputter_escaped_mass += stats_.sputter_escaped_rate * epoch_duration;
             stats_.total_sputter_reservoir_mass += stats_.sputter_reservoir_rate * epoch_duration;
         } else if (d.sputter_transport) {
-            // Legacy (pre-fix) diagnostics, unchanged. Separate pass so the reductions above are untouched.
+            // Legacy deposition mode: the same diagnostics from the start-of-step
+            // deposition, in a separate pass that leaves the reductions above unchanged
             double dep_sput = 0.0, dep_sub = 0.0, s0 = 0.0;
             for (size_t i = 0; i < num_faces_; ++i) {
                 dep_sput += d.avg_deposition_sputter_flux[i] * face_areas[i];
@@ -2828,27 +2929,29 @@ private:
             stats_.total_sputter_reservoir_mass += stats_.sputter_reservoir_rate * epoch_duration;
         }
 
-        // Multi-criteria convergence:
-        // (a) Concentration change below threshold, OR
-        // (b) Flux imbalance small AND concentration change rate is low
+        // Converged when (a) the largest change of c is below convergence_threshold, or
+        // (b) the flux imbalance is below flux_convergence_threshold and the largest change
+        // of c is below 1e-4
         stats_.converged = (max_change < config_.convergence_threshold)
             || (stats_.flux_imbalance_fraction < config_.flux_convergence_threshold
                 && max_change < 1e-4);
     }
 
 public:
-    /**
-     * Deposition flux [kg/(m²·s)] that the last evolveEpoch() step used, per face
-     * (the step-consistent value; the start-of-step value in legacy mode).
-     */
+    /// Deposition per facet that the last evolveEpoch() step used [kg m^-2 s^-1]: the
+    /// step-consistent value, or the start-of-step value in the legacy mode.
     const std::vector<double>& getStepDepositionFlux() const { return step_buffers_.deposition; }
 
-    /** Lag barrier: regime of each face at the end of the last step (empty before the first). */
+    /// Lag barrier: regime of each facet at the end of the last step (0 substrate,
+    /// 1 recycling, 2 veneer, 3 none, 4 absorbing d = 0 in the garden mode). Empty before the first step.
     const std::vector<int>& getLagRegime() const { return lag_regime_; }
 
     /**
-     * Update statistics after epoch evolution
-     * @param epoch_count Number of epochs advanced (for super-stepping, default 1)
+     * @brief Update the epoch count, elapsed time and composition statistics after a step.
+     * @param ice_model      Ice layer model
+     * @param ice_state      Ice layer state
+     * @param epoch_duration Length of one epoch [s]
+     * @param epoch_count    Number of epochs advanced (more than 1 for a super-step)
      */
     void updateStatistics(const IceLayerModel& ice_model,
                           const IceLayerState& ice_state,
@@ -2878,20 +2981,19 @@ public:
         stats_.faces_depleted = depleted;
     }
 
-    /**
-     * Get current statistics
-     */
+    /// Current statistics.
     const EvolutionStatistics& getStatistics() const { return stats_; }
 
-    /**
-     * Get diurnal averages (for export/analysis)
-     */
+    /// Diurnal means and cached potentials, for export and analysis.
     const DiurnalAverages& getDiurnalAverages() const { return *diurnal_avg_; }
     DiurnalAverages& getMutableDiurnalAverages() { return *diurnal_avg_; }
 
     /**
-     * Activate the sputter mass accounting (call before the first
-     * epoch). Shares are fractions of the gross sputtered mass and must sum to 1.
+     * @brief Turn on the sputter accounting. Call before the first epoch.
+     *
+     * The shares are fractions of the gross sputtered mass: transported (non-escaping
+     * H2O), escaping, and reservoir (non-escaping O2 + H2). Throws
+     * std::invalid_argument unless all are >= 0 and they sum to 1 within 1e-12.
      */
     void setSputterPartition(double transport_share, double escape_share, double reservoir_share) {
         const double sum = transport_share + escape_share + reservoir_share;
@@ -2908,11 +3010,12 @@ public:
     }
 
     /**
-     * Global sputter mass audit of the CURRENT flux state [kg/s].
-     * gross = redeposited + escaped + reservoir must close to 1e-6 (the caller throws);
-     * redeposited is MEASURED from the deposition field (the kernel output after
-     * rescaling), not assumed. Also checks the sputter mass accounting (c) regression:
-     * deposition <= sublimation + sputter transport source.
+     * @brief Global sputter mass audit of the current flux state [kg s^-1].
+     *
+     * gross = redeposited + escaped + reservoir must close within 1e-6 relative (the
+     * caller checks and throws). redeposited is taken from the deposition field, the
+     * kernel output after rescaling. dep_excess_rel tests that deposition does not
+     * exceed sublimation plus the sputter transport source.
      */
     struct SputterAudit {
         double gross = 0.0, transport_source = 0.0, redeposited = 0.0, escaped = 0.0, reservoir = 0.0;
@@ -2954,22 +3057,17 @@ public:
         return a;
     }
 
-    /**
-     * Get configuration
-     */
+    /// Settings.
     const MultiTimescaleConfig& getConfig() const { return config_; }
+    /// Replace the settings.
     void setConfig(const MultiTimescaleConfig& config) { config_ = config; }
 
-    /**
-     * Get concentration change rate for a face [1/s]
-     */
+    /// dc/dt of a facet at the start of the last step [s^-1], 0 out of range.
     double getConcentrationChangeRate(size_t face_idx) const {
         return (face_idx < concentration_change_rate_.size()) ? concentration_change_rate_[face_idx] : 0.0;
     }
 
-    /**
-     * Print progress with visual progress bar
-     */
+    /// Print a one-line progress bar with the elapsed time, largest c and flux imbalance to standard error.
     void printProgress() const {
         if (!config_.show_progress) return;
 
@@ -2978,14 +3076,14 @@ public:
         double pct = 100.0 * epoch / total;
         double years = stats_.elapsed_time_years;
 
-        // Build progress bar (30 chars wide)
+        // Progress bar, 30 characters wide
         const int bar_width = 30;
         int filled = static_cast<int>(bar_width * epoch / total);
         std::string bar(filled, '=');
         if (filled < bar_width) bar += '>';
         bar.resize(bar_width, ' ');
 
-        // Format years nicely
+        // Elapsed time in hours, days, years, kyr or Myr
         std::string years_str;
         if (years < 1e-3) {
             years_str = std::to_string(static_cast<int>(years * 365.25 * 24)) + " hr";
@@ -3034,9 +3132,7 @@ public:
                   << "   " << std::flush;
     }
 
-    /**
-     * Reset evolution state for new simulation
-     */
+    /// Clear the accumulators, rates and statistics for a new run. The cached potentials persist.
     void reset() {
         diurnal_avg_->reset();
         std::fill(concentration_change_rate_.begin(), concentration_change_rate_.end(), 0.0);
