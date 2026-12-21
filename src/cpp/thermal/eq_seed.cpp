@@ -1,3 +1,7 @@
+/**
+ * @file eq_seed.cpp
+ * @brief Spin-up seed: lumped surface anchor, Kirchhoff depth profile and seasonal correction.
+ */
 #include "eq_seed.h"
 
 #include <algorithm>
@@ -14,6 +18,7 @@
 namespace thermal {
 
 namespace {
+// Lower case, with '_', '-' and spaces removed
 std::string normalizeKey(const std::string& s) {
     std::string v;
     v.reserve(s.size());
@@ -71,22 +76,19 @@ const char* eqSeedAnchorStatusName(EqSeedAnchorStatus s) {
     return "unknown";
 }
 
-// ===========================================================================
-// Real one-sided power spectrum, arbitrary length.
-//
-// A generic length is not optional here: a forcing series is however many
-// samples the run happens to have (118 = 2*59 on the shipped lunar crater,
-// 1440 on polar sites). Radix-2 when n is a power of two; Bluestein (chirp-z) over
-// the next power of two >= 2n-1 otherwise, so the cost is O(n log n) for every
-// n including primes. Plans are cached per thread, keyed on n, because every
-// face in a mesh shares the same n.
-// ===========================================================================
+// Power spectrum of a real series of any length. A forcing series has however
+// many samples the run provides, so n is general. A power of two uses radix-2;
+// any other n uses Bluestein's chirp-z algorithm with a radix-2 transform of
+// length >= 2n - 1, so the cost is O(n log n) for every n, including primes.
+// The plan is cached per thread for the last n, since all facets of a mesh
+// share it.
 namespace {
 
 using cplx = std::complex<double>;
 
+// In-place radix-2 FFT of length m (a power of two). The inverse is scaled by 1/m.
 void fftPow2(cplx* a, int m, bool inverse) {
-    // bit reversal
+    // Bit-reversal permutation
     for (int i = 1, j = 0; i < m; ++i) {
         int bit = m >> 1;
         for (; j & bit; bit >>= 1) j ^= bit;
@@ -113,14 +115,14 @@ void fftPow2(cplx* a, int m, bool inverse) {
     }
 }
 
-/// Bluestein plan: the chirp and the FFT of the kernel, both independent of the
-/// data, so they are built once per distinct n.
+// Bluestein plan: the chirp and the FFT of the kernel. Both depend only on n.
 struct BluesteinPlan {
     int n = 0, m = 0;
     std::vector<cplx> chirp;   // w[j] = exp(-i*pi*j^2/n), j < n
     std::vector<cplx> bfft;    // FFT of the kernel
 };
 
+// Plan for length n, rebuilt only when n changes on this thread
 const BluesteinPlan& bluesteinPlan(int n) {
     static thread_local BluesteinPlan plan;
     if (plan.n == n) return plan;
@@ -130,8 +132,8 @@ const BluesteinPlan& bluesteinPlan(int n) {
     plan.m = m;
     plan.chirp.assign(n, cplx(0.0, 0.0));
     for (int j = 0; j < n; ++j) {
-        // j*j can overflow for large n and, more importantly, loses precision
-        // in the angle. (j*j) mod 2n keeps both exact.
+        // exp(-i pi j^2/n) has period 2n in j^2, so j^2 is reduced mod 2n to
+        // avoid overflow and loss of precision in the angle
         const long long jj = (static_cast<long long>(j) * j) % (2LL * n);
         const double ang = -M_PI * static_cast<double>(jj) / static_cast<double>(n);
         plan.chirp[j] = cplx(std::cos(ang), std::sin(ang));
@@ -146,7 +148,7 @@ const BluesteinPlan& bluesteinPlan(int n) {
     return plan;
 }
 
-/// X[k] = sum_j x[j] * exp(-2*pi*i*j*k/n), k = 0..n-1.
+// Discrete Fourier transform X[k] = sum_j x[j] exp(-2 pi i j k/n), k = 0..n-1
 void dftAny(const double* x, std::size_t stride, int n, std::vector<cplx>& X) {
     X.assign(n, cplx(0.0, 0.0));
     if (n <= 0) return;
@@ -181,21 +183,18 @@ void eqSeedOneSidedPower(const double* x, std::size_t stride, int n,
         const cplx c = X[k] * inv;
         P_out[k] = 2.0 * std::norm(c);
     }
-    // A real series of EVEN length has an unpaired Nyquist bin: it is counted
-    // once, not twice, or the variance identity sum_{k>=1} P_k = var(x) fails.
+    // For even n the Nyquist bin has no mirror and is counted once, so that
+    // sum_{k>=1} P_k equals the variance
     if (n % 2 == 0) P_out[nb - 1] *= 0.5;
-    P_out[0] = 0.0;   // DC carries no information the anchor can use
+    P_out[0] = 0.0;   // the mean is not used
 }
 
-// ===========================================================================
-// Layered surface admittance.
-// ===========================================================================
+// Layered surface admittance
 namespace {
 
-/// tanh of a complex argument, guarded. For |Re(g*d)| >~ 20 the layer is
-/// electrically infinite and tanh saturates at +-1; evaluating std::tanh there
-/// overflows the intermediate exponentials for no gain. Deep cells on a real
-/// grid are routinely in that regime (z_max is tens of skin depths).
+// Complex tanh. For |Re(v)| > 20 the layer is thermally thick and tanh is +-1
+// to double precision. std::tanh there can overflow in its exponentials, and
+// deep layers often reach this range.
 cplx guardedTanh(const cplx& v) {
     const double re = v.real();
     if (re > 20.0)  return cplx(1.0, 0.0);
@@ -203,6 +202,7 @@ cplx guardedTanh(const cplx& v) {
     return std::tanh(v);
 }
 
+// cp(T) = cp0 + sum_j cp_coeff[j] T^(j+1) [J kg^-1 K^-1] (Hayne et al., 2017, Eq. A6)
 double heatCapacityAt(const EqSeedForcing& fc, double T) {
     double cp = fc.cp0;
     double Tp = T;
@@ -213,6 +213,7 @@ double heatCapacityAt(const EqSeedForcing& fc, double T) {
     return cp;
 }
 
+// k(T) at a node for the column's conductivity law [W m^-1 K^-1]
 double conductivityAt(const EqSeedInput& in, int node, double T) {
     if (in.cond == ConductivityModel::Martinez2021)
         return martinezK(T, in.rho ? in.rho[node] : 0.0);
@@ -222,11 +223,11 @@ double conductivityAt(const EqSeedInput& in, int node, double T) {
 }  // namespace
 
 double eqSeedKirchhoffGInv(double G, double R4) {
-    if (!(R4 > 0.0)) return G;                 // exact identity: the chi==0 arm
+    if (!(R4 > 0.0)) return G;                 // chi = 0: G(T) = T
     if (!(G > 0.0)) return G;
-    // f(T) = T + R4*T^4 - G is increasing and convex, and f(G) = R4*G^4 >= 0,
-    // so Newton started at T = G decreases monotonically onto the root. No
-    // bracketing, no step limiter, and it cannot overshoot below the root.
+    // f(T) = T + R4 T^4 - G is increasing and convex and f(G) = R4 G^4 >= 0,
+    // so Newton iteration from T = G decreases monotonically to the root
+    // without overshoot
     double T = G;
     for (int it = 0; it < 60; ++it) {
         const double T2 = T * T;
@@ -243,14 +244,12 @@ double eqSeedGammaEff(const EqSeedInput& in, const EqSeedForcing& fc,
                       double omega, double T_ref) {
     if (in.n < 2 || in.z == nullptr || !(omega > 0.0)) return -1.0;
     const double cp = heatCapacityAt(fc, T_ref);
-    if (!(cp > 0.0)) return -1.0;               // loud: caller turns this into a fallback
+    if (!(cp > 0.0)) return -1.0;               // the caller reports FallbackBadProperties
 
-    // Cell j spans nodes [j, j+1]. Properties are taken at the CELL CENTER, as
-    // the arithmetic mean of the two bounding nodes -- the second-order
-    // quadrature for the exponentially graded lunar column. (The conductive
-    // profile above uses the SHALLOWER node instead, matching the CN interface
-    // conductance it has to be consistent with; that choice is upwind by
-    // design and would bias Gamma_eff toward the surface value here.)
+    // Layer j spans nodes j and j+1. Its properties are the means of the two
+    // nodes, a second-order estimate at the layer center for a graded column.
+    // The conductive profile uses the shallower node instead, to match the
+    // solver's stencil, but here that would bias Gamma_eff toward the surface.
     const int ncell = in.n - 1;
     cplx Y(0.0, 0.0);
     bool have = false;
@@ -263,8 +262,8 @@ double eqSeedGammaEff(const EqSeedInput& in, const EqSeedForcing& fc,
         const double rho  = in.rho ? 0.5 * (in.rho[j] + in.rho[j + 1]) : 0.0;
         if (!(k > 0.0) || !(rho > 0.0)) continue;
         const cplx g  = std::sqrt(cplx(0.0, omega * rho * cp / k));
-        const cplx Yl = k * g;                    // = sqrt(i*omega*rho*cp*k)
-        if (!have) { Y = Yl; have = true; }       // semi-infinite termination
+        const cplx Yl = k * g;                    // = sqrt(i omega rho cp k)
+        if (!have) { Y = Yl; have = true; }       // deepest valid layer taken as semi-infinite
         const cplx t   = guardedTanh(g * d);
         const cplx num = Y + Yl * t;
         const cplx den = Yl + Y * t;
@@ -276,15 +275,12 @@ double eqSeedGammaEff(const EqSeedInput& in, const EqSeedForcing& fc,
     return std::isfinite(gam) ? gam : -1.0;
 }
 
-// ===========================================================================
-// The lumped-substrate anchor.
-// ===========================================================================
+// Lumped-substrate anchor
 namespace {
 
-/// Shared implementation. `u` carries the per-sample deviations T_i - T_d; when
-/// `warm_start` is true it is reused from the previous (G, T_d) property pass,
-/// which is what keeps the closure's cost at one full Newton solve plus a few
-/// cheap refinements rather than six full solves.
+// Implementation of eqSeedLumpedAnchor(). u holds the sample deviations
+// T_i - T_d. With warm_start, u and Td0 come from the previous (G, T_d) pass,
+// so later passes of the closure need only a few Newton steps.
 double lumpedAnchorImpl(const double* F, std::size_t stride, int n,
                         double Qb, double eps, double sigma, double G,
                         double* T_warm_out, double* T_cold_out, int* iters_out,
@@ -300,7 +296,7 @@ double lumpedAnchorImpl(const double* F, std::size_t stride, int n,
     double sumF = 0.0, sumTc = 0.0;
     for (int i = 0; i < n; ++i) {
         double Fi = F[static_cast<std::size_t>(i) * stride];
-        if (!(Fi >= 0.0)) Fi = 0.0;            // also catches NaN
+        if (!(Fi >= 0.0)) Fi = 0.0;            // negative or NaN
         sumF  += Fi;
         sumTc += std::sqrt(std::sqrt((Fi + Qb) / a));
     }
@@ -310,16 +306,16 @@ double lumpedAnchorImpl(const double* F, std::size_t stride, int n,
     if (T_cold_out) *T_cold_out = T_cold;
     if (!std::isfinite(T_warm)) return -1.0;
 
-    // Newton on the scalar T_d. The per-sample quartic is solved for the
-    // DEVIATION u_i = T_i - T_d:
-    //     f(u)  = a*(T_d+u)^4 + G*u - (F_i + Qb) = 0
-    //     f'(u) = 4*a*(T_d+u)^3 + G
-    // and the outer residual/derivative are
+    // Newton iteration on T_d. Each sample quartic is solved for the deviation
+    // u_i = T_i - T_d:
+    //     f(u)  = a (T_d + u)^4 + G u - (F_i + Qb) = 0
+    //     f'(u) = 4 a (T_d + u)^3 + G
+    // The outer residual and its derivative are
     //     g(T_d)  = <u_i>
-    //     g'(T_d) = -<h_i/(h_i+G)>,   h_i = 4*a*T_i^3
-    // Both vanish like 1/(h+G) as G -> inf, so the step g/g' stays O(1) and
-    // the warm limit is reached to machine precision instead of dividing 0/0.
-    // Solving for u (never T_i - T_d) is what keeps <u> free of cancellation.
+    //     g'(T_d) = -<h_i/(h_i + G)>,  h_i = 4 a T_i^3
+    // Both scale as 1/(h + G) for large G, so the step g/g' stays finite and
+    // the limit T_w is reached to machine precision. Computing u directly,
+    // not as T_i - T_d, keeps <u> free of cancellation.
     if (!warm_start || u.size() != static_cast<std::size_t>(n))
         u.assign(static_cast<std::size_t>(n), 0.0);
 
@@ -355,7 +351,7 @@ double lumpedAnchorImpl(const double* F, std::size_t stride, int n,
         }
         const double gres = sum_u * inv_n;
         const double dg   = -(sum_dg * inv_n);
-        if (!(dg < 0.0)) break;                 // degenerate; leave Td as is
+        if (!(dg < 0.0)) break;                 // degenerate: Td unchanged, not converged
         const double step = -gres / dg;         // = <u>/<h/(h+G)>
         Td += step;
         if (!(Td > 0.0)) Td = 0.0;
@@ -377,31 +373,27 @@ double eqSeedLumpedAnchor(const double* F, std::size_t stride, int n,
                             u, /*warm_start=*/false, /*Td0=*/0.0);
 }
 
-// ===========================================================================
-// The closure: pick G by variance match, then re-solve T_d, to a fixed point.
-// Returns the anchor temperature and fills the diagnostics in `r`. On any
-// fallback it returns `T_warm` and records WHY in r.anchor_status.
-// ===========================================================================
+// Closure of the anchor: G from the variance match, then T_d for that G,
+// iterated to a fixed point.
 namespace {
 
-/// (G, T_d) property passes. Gamma_eff and h = 4*eps*sigma*T_d^3 both depend on
-/// T_d, so the closure is a fixed point. It is iterated to a TOLERANCE, not to
-/// a fixed count -- `kAnchorPropertyMax` is the refusal limit, not the plan.
-/// The reference implementation converged in 4; measured here, 3-4 passes reach
-/// 1e-7 K on every lunar and asteroid face.
+// Gamma_eff and h = 4 eps sigma T_d^3 depend on T_d, so the (G, T_d) passes are
+// iterated until T_d changes by less than kAnchorPropertyTolK. Usually 3-4
+// passes. kAnchorPropertyMax is the limit before FallbackNotConverged.
 constexpr int    kAnchorPropertyMax   = 12;
-constexpr double kAnchorPropertyTolK  = 1e-7;
+constexpr double kAnchorPropertyTolK  = 1e-7;   // [K]
 
-/// The surface-temperature power spectrum the Kirchhoff depth profile needs to
-/// decay W(z), carried OUT of the anchor rather than recomputed. Recomputing it
-/// would mean a second transform and, worse, a second chance to disagree with
-/// the quadrature the anchor actually closed on.
+// Normalized surface-temperature spectrum from the converged anchor, passed to
+// the Kirchhoff depth profile so that both use the same samples
 struct KirchhoffWave {
-    std::vector<double> weight;    ///< Q_n / sum(Q), index = harmonic n, n >= 1
-    double omega1 = 0.0;           ///< fundamental; harmonic n decays at sqrt(n)
+    std::vector<double> weight;    ///< Q_n/sum(Q), indexed by bin n >= 1
+    double omega1 = 0.0;           ///< angular frequency of bin 1 [rad s^-1]
     bool   valid  = false;
 };
 
+// Lumped anchor T_d of one facet [K], with diagnostics in r and the spectrum
+// in wave. Where the closure does not apply it returns T_warm_fallback and
+// sets r.anchor_status to the reason.
 double anchorSolve(const EqSeedInput& in, double T_warm_fallback,
                    EqSeedResult& r, KirchhoffWave* wave) {
     const EqSeedForcing& fc = *in.forcing;
@@ -430,12 +422,9 @@ double anchorSolve(const EqSeedInput& in, double T_warm_fallback,
         return T_warm_fallback;
     }
 
-    // --- scan the series: swing, lit-sample count, finiteness, brackets -----
-    // The two brackets are computed HERE, before any gate, so they are on the
-    // series' own quadrature and are reported even on a fallback. Acceptance
-    // scaling needs T_w, T_c and the anchor on the SAME quadrature, and a
-    // fallback that reported T_c == T_w would silently make the bracket look
-    // like zero on exactly the faces worth auditing.
+    // Scan the series: range, lit samples, finiteness, and the limits T_w and
+    // T_c on the series' own samples. They are computed before any fallback
+    // test so they are reported for every facet.
     const std::size_t st = (fc.stride > 0) ? fc.stride : 1;
     double fmin = fc.flux[0], fmax = fc.flux[0];
     int n_lit = 0;
@@ -462,23 +451,17 @@ double anchorSolve(const EqSeedInput& in, double T_warm_fallback,
         r.T_cold = sumTc * inv_n;
     }
 
-    // ZERO SWING is exact, and it is held exactly: a flat F makes the cold and
-    // warm brackets coincide, so the anchor has nothing to add and the seed
-    // must stay bit-for-bit what it was. Bypassing here (rather than trusting
-    // the Newton to land on T_warm to the last ulp) is what makes that a
-    // guarantee instead of a measurement.
+    // Constant F: T_c = T_w, so the seed keeps T_w itself rather than a Newton
+    // result equal to it within round-off
     if (fmin == fmax) {
         r.anchor_status = EqSeedAnchorStatus::ZeroSwing;
         return T_warm_fallback;
     }
 
-    // --- INPUT-LIMITED: too few lit samples to know the forcing shape -------
-    // A face the Sun grazes for 1-3 samples has no resolved shape at all, so
-    // the variance the closure would match is quadrature noise. That is a
-    // QUADRATURE limit on the accuracy claim, and it is disclosed below as
-    // LumpedInputLimited -- but it is NOT by itself a reason to substitute
-    // T_w, which is measurably worse on that population. n_lit == 0 is not
-    // this case at all: an unlit face is flat-ish and the anchor is exact.
+    // Few lit samples: the forcing shape is not resolved, so the result is
+    // reported as LumpedInputLimited. T_w is used only below min_lit_samples,
+    // because T_w is worse on such facets. An unlit facet (n_lit = 0) is not
+    // in this case.
     const bool input_limited =
         (n_lit > 0 && n_lit < fc.input_limited_lit_samples);
     if (n_lit > 0 && n_lit < fc.min_lit_samples) {
@@ -486,7 +469,7 @@ double anchorSolve(const EqSeedInput& in, double T_warm_fallback,
         return T_warm_fallback;
     }
 
-    // --- the span has to be a cycle mean ------------------------------------
+    // The span must cover a cycle
     if (!(fc.span_s > 0.0)) {
         r.anchor_status = EqSeedAnchorStatus::FallbackShortSpan;
         return T_warm_fallback;
@@ -495,32 +478,25 @@ double anchorSolve(const EqSeedInput& in, double T_warm_fallback,
         r.anchor_status = EqSeedAnchorStatus::FallbackShortSpan;
         return T_warm_fallback;
     }
-    const double omega1 = 2.0 * M_PI / fc.span_s;   // bin spacing = fundamental
+    const double omega1 = 2.0 * M_PI / fc.span_s;   // angular frequency of bin 1
 
-    // --- forcing spectrum ---------------------------------------------------
+    // Forcing spectrum
     static thread_local std::vector<double> P;
     eqSeedOneSidedPower(fc.flux, st, fc.n_samples, P);
     const int nb = static_cast<int>(P.size());
     double S0 = 0.0;
     for (int k = 1; k < nb; ++k) S0 += P[k];
-    if (!(S0 > 0.0)) {                              // no resolved variance
+    if (!(S0 > 0.0)) {                              // no variance resolved
         r.anchor_status = EqSeedAnchorStatus::ZeroSwing;
         return T_warm_fallback;
     }
 
-    // --- TWO-TIMESCALE detection ---------------------------------------------
-    // Bin n is the physical frequency n*omega1. If the span covers N_cyc
-    // diurnal cycles, the diurnal fundamental IS bin N_cyc, and every bin below
-    // it is a LONGER period than a day -- seasonal. A single lumped G is being
-    // asked to cover two regimes at once there, because the describing function
-    // matches ONE variance.
-    //
-    // DETECTED ALWAYS, REFUSED ONLY ON REQUEST. Refusing means substituting
-    // T_w, and T_w is the estimator with the +45 K Jensen bias: measured on the
-    // 47 non-dark faces this fires on in the shipped 80N crater run, refusing
-    // costs 70.46 K median / 83.94 K max against a 384-lunation reference where
-    // the anchor costs 3.67 / 13.42. See
-    // thermal.seed_anchor_refuse_two_timescale.
+    // Two-timescale forcing. Bin n has angular frequency n omega1. If the span
+    // covers N diurnal cycles, the diurnal frequency is bin N and lower bins
+    // are longer periods. One G matches one variance, so it cannot represent
+    // both. The case is always reported but T_w is used only on request
+    // (refuse_two_timescale), because T_w is usually further from the cycle
+    // mean.
     bool two_timescale = false;
     if (fc.cycle_s > 0.0) {
         const int n_diurnal =
@@ -538,20 +514,16 @@ double anchorSolve(const EqSeedInput& in, double T_warm_fallback,
         }
     }
 
-    // --- the closure --------------------------------------------------------
+    // Closure. It starts from T_w of the series itself, not of the caller's
+    // mean flux, so it is consistent with the samples it analyzes.
     static thread_local std::vector<double> u_ws;
-    // Start from the SERIES' own warm bracket, not the caller's mean-flux one:
-    // the two are the same number whenever the caller averaged the same series,
-    // and where they are not, the closure has to be self-consistent with the
-    // quadrature it is about to analyze.
     double Td = r.T_warm;
     double G = 0.0, gam = 0.0;
     int iters = -1, pass = 0;
     bool closed = false;
-    // The plain substitution Td <- Phi(Td) converges only LINEARLY (9 passes to
-    // 1e-7 K on a lit lunar face). A scalar secant on the residual
-    // Phi(Td) - Td closes it in 3-4, and is safeguarded back to plain
-    // substitution whenever it would leave the physical bracket.
+    // Fixed-point substitution Td <- Phi(Td) converges linearly. A secant step
+    // on the residual Phi(Td) - Td converges faster and is replaced by plain
+    // substitution whenever it would leave [T_c, T_w].
     double Td_prev = 0.0, res_prev = 0.0;
     bool have_prev = false;
     for (pass = 0; pass < kAnchorPropertyMax; ++pass) {
@@ -588,7 +560,7 @@ double anchorSolve(const EqSeedInput& in, double T_warm_fallback,
             closed = true;
             break;
         }
-        double Td_next = Phi;                        // plain substitution
+        double Td_next = Phi;                        // fixed-point substitution
         if (have_prev) {
             const double dres = res - res_prev;
             if (dres != 0.0) {
@@ -609,20 +581,18 @@ double anchorSolve(const EqSeedInput& in, double T_warm_fallback,
     r.gamma_eff = gam;
     r.anchor_iterations = pass + 1;
 
-    // The truth is bracketed by the two limits BY CONSTRUCTION (G >= 0 finite),
-    // so an answer outside the bracket means the closure produced something the
-    // physics forbids. Refuse it rather than seed it.
+    // For finite G >= 0, T_d lies between T_c and T_w. A result outside that
+    // range is an error and is not used.
     const double lo = std::min(r.T_cold, r.T_warm) - 1e-6;
     const double hi = std::max(r.T_cold, r.T_warm) + 1e-6;
     if (!(Td >= lo && Td <= hi) || !std::isfinite(Td)) {
         r.anchor_status = EqSeedAnchorStatus::FallbackNotConverged;
         return T_warm_fallback;
     }
-    // --- the surface temperature spectrum, for the Kirchhoff depth profile ---
-    // Q_n = P_n / |h + Gamma sqrt(n omega) e^(i pi/4)|^2 is the half-space
-    // temperature response to this face's own forcing -- the same denominator
-    // the variance match above already forms, evaluated once more at the
-    // CONVERGED T_d so the profile and the anchor describe one column.
+    // Surface-temperature spectrum for the Kirchhoff depth profile.
+    // Q_n = P_n/|h + Gamma_eff sqrt(n omega) e^(i pi/4)|^2 is the half-space
+    // response to this facet's forcing, the denominator of the variance
+    // match, here at the converged T_d.
     if (wave != nullptr) {
         const double h_f = 4.0 * a * Td * Td * Td;
         wave->weight.assign(static_cast<std::size_t>(nb), 0.0);
@@ -655,10 +625,10 @@ double anchorSolve(const EqSeedInput& in, double T_warm_fallback,
 EqSeedResult eqSeedColumn(const EqSeedInput& in, double* T_out) {
     EqSeedResult r;
 
-    // --- surface anchor: eps*sigma*T0^4 = <F_abs> + Qb ----------------------
+    // Surface anchor T_w: eps sigma T0^4 = <F> + Qb
     double F  = in.mean_absorbed_flux;
     double Qb = in.Qb;
-    if (!(F  >= 0.0)) F  = 0.0;   // also catches NaN
+    if (!(F  >= 0.0)) F  = 0.0;   // negative or NaN
     if (!(Qb >= 0.0)) Qb = 0.0;
 
     const double denom = in.emissivity * in.sigma;
@@ -667,10 +637,8 @@ EqSeedResult eqSeedColumn(const EqSeedInput& in, double* T_out) {
     r.T_cold   = T0;
     r.T_anchor = T0;
 
-    // --- lit-face seed anchor -----------------------------------------------
-    // The line above is the WARM BRACKET, exact for <T^4> and biased +45 K in
-    // the mean on a lit lunar face. Where the caller supplies the face's own
-    // forcing series, replace it with the derived lumped-substrate anchor.
+    // With the facet's forcing series, replace T_w by the lumped anchor. T_w is
+    // exact for <T^4> but too warm for <T> on a lit facet.
     static thread_local KirchhoffWave wave;
     wave.valid = false;
     if (in.forcing != nullptr) {
@@ -687,22 +655,14 @@ EqSeedResult eqSeedColumn(const EqSeedInput& in, double* T_out) {
         r.anchor_status = EqSeedAnchorStatus::NoForcingSeries;
     }
 
-    // Lower guard only, and it is physics, not tuning: cp(T) is a polynomial
-    // fit (Moon cp0 = -3.6125, Europa cp = 7.49*T with cp0 = 0), so a 0 K node
-    // gives cp <= 0 and an infinite or negative diffusivity. Every other
-    // temperature site in the solver already floors at ABSOLUTE_ZERO_K; the
-    // seed did not. Reachable: a Qb = 0 body (rockox_generic-test.yaml) with a
-    // face whose mean absorbed flux is exactly 0.
+    // Lower bound only. cp(T) is a polynomial fit that is <= 0 near 0 K (for
+    // the Moon c0 = -3.6125), which would give an infinite or negative
+    // diffusivity. A body with Qb = 0 and a facet with zero mean flux reaches
+    // this. There is no upper bound, as on every solver path.
     if (!(T0 > ABSOLUTE_ZERO_K)) {
         T0 = ABSOLUTE_ZERO_K;
         r.clamped_low = true;
     }
-    // NO upper clamp. The old seeds clamped at 400 K; Mercury's subsolar
-    // CYCLE MEAN is ~468 K and its peak is 633 K, so that clamp was a silent
-    // 68-233 K substitution on a body the engine lets you select. A radiative
-    // equilibrium temperature is physical by construction, and as of
-    // 2026-08-26 no solver path bounds it from above either, so there is
-    // nothing left for the seed to warn about.
 
     r.T_surface = T0;
     r.T_deep    = T0;
@@ -715,39 +675,31 @@ EqSeedResult eqSeedColumn(const EqSeedInput& in, double* T_out) {
     }
     if (T_out) T_out[0] = T0;
 
-    // --- Kirchhoff (fourth-moment) depth profile ----------------------------
-    // Runs ONLY where the derived anchor ran: while the anchor is the warm
-    // bracket the correction below is identically zero (see the header note),
-    // so gating on the anchor is what makes the chi == 0 and zero-swing
-    // reductions exact by control flow rather than by arithmetic. Hayne only --
-    // Martinez2021 does not separate as k_c(z)*g(T), so the potential G does
-    // not exist for it.
+    // Kirchhoff depth profile (see eqSeedColumn() in the header). Used only
+    // when the lumped anchor was used, since with T_w the correction is zero,
+    // so the chi = 0 and constant-forcing cases take the plain profile below.
+    // Hayne law only: the Martinez law does not factor as k_c(z) g(T). There
+    // is no Qb > 0 condition, because with chi > 0 a column with Qb = 0 is
+    // not isothermal.
     const double R4 = 0.25 * in.R350;
-    // Note there is NO Qb > 0 condition. With chi > 0 and a diurnal swing the
-    // zero-basal-flux column is NOT isothermal: d<G>/dz = 0 makes <G> constant,
-    // so as the wave dies <T^4> falls toward <T>^4 and <T> must RISE to hold <G>
-    // fixed. That is the rectification of the wave by the temperature-dependent
-    // conductivity, and suppressing it would be a silent substitution on every
-    // Qb = 0 body. The docstring's "Qb <= 0 gives an isothermal column" is only
-    // true at chi == 0.
     if (R4 > 0.0 && in.cond == ConductivityModel::Hayne2017 &&
         eqSeedAnchorRan(r.anchor_status) && wave.valid && in.kc != nullptr &&
         in.rho != nullptr && in.forcing != nullptr) {
-        // W(0) = <T_0^4> - <T_0>^4, both moments on the anchor's own quadrature.
-        // The bracket check in anchorSolve guarantees T_anchor <= T_warm, so
-        // this is non-negative; the guard is for the degenerate equal case.
+        // W(0) = <T_0^4> - <T_0>^4 = T_w^4 - T_d^4, on the anchor's samples.
+        // anchorSolve() keeps T_d within 1e-6 K of [T_c, T_w], so W(0) is
+        // at most slightly negative, and is set to 0 then.
         const double Tw4 = r.T_warm * r.T_warm * r.T_warm * r.T_warm;
         const double Ta4 = T0 * T0 * T0 * T0;
         const double W0  = (Tw4 > Ta4) ? (Tw4 - Ta4) : 0.0;
-        const double dG0 = R4 * W0;              // G-space size of the correction
+        const double dG0 = R4 * W0;              // surface correction in G [K]
         r.kirchhoff_surface_offset = dG0;
 
         const double Gsurf = eqSeedKirchhoffG(T0, R4);
         const int    nb    = static_cast<int>(wave.weight.size());
         const double omega = wave.omega1;
 
-        double Rk   = 0.0;   // INT dz/k_c  -- k_c, not k(T)
-        double zeta = 0.0;   // INT dz/delta
+        double Rk   = 0.0;   // integral dz/k_c [m^2 K W^-1]
+        double zeta = 0.0;   // integral dz/delta
         double T    = T0;
         bool   stalled = false;
         for (int i = 1; i < in.n; ++i) {
@@ -755,8 +707,8 @@ EqSeedResult eqSeedColumn(const EqSeedInput& in, double* T_out) {
             const double kc_i = in.kc[i - 1];
             if (!stalled && kc_i > 0.0 && dz > 0.0) {
                 Rk += dz / kc_i;
-                // zeta accumulates on the LOCAL skin depth of the layered,
-                // temperature-dependent medium: delta = sqrt(2k/(rho cp omega)).
+                // Local skin depth delta = sqrt(2 k/(rho cp omega)) at the
+                // temperature of the node above
                 const double k_i   = hayneK(T, kc_i, in.R350);
                 const double cp_i  = heatCapacityAt(*in.forcing, T);
                 const double rho_i = in.rho[i - 1];
@@ -767,12 +719,11 @@ EqSeedResult eqSeedColumn(const EqSeedInput& in, double* T_out) {
                 }
             } else {
                 // A non-positive k_c or dz would give an infinite gradient.
-                // Hold the profile below, exactly as the plain branch does.
+                // Rk and zeta stop growing from here down.
                 stalled = true;
             }
-            // d(z): the surface variance propagated harmonic by harmonic.
-            // Harmonic n has skin depth delta/sqrt(n), so it attenuates as
-            // exp(-sqrt(n)*zeta) in amplitude and exp(-2 sqrt(n) zeta) in power.
+            // d(z) = W(z)/W(0). Bin n has skin depth delta/sqrt(n), so it decays
+            // as exp(-sqrt(n) zeta) in amplitude and exp(-2 sqrt(n) zeta) in variance.
             double d = 0.0;
             if (dG0 > 0.0) {
                 for (int k = 1; k < nb; ++k) {
@@ -791,10 +742,8 @@ EqSeedResult eqSeedColumn(const EqSeedInput& in, double* T_out) {
         return r;
     }
 
-    // --- conductive steady gradient: dT/dz = Qb / k(T, z) -------------------
-    // Forward integration with k evaluated at the SHALLOWER node, which is the
-    // same upwind choice the CN interface conductances make, so the seed is
-    // consistent with the stencil that will step it.
+    // Conductive profile dT/dz = Qb/k(T, z), integrated downward with k at the
+    // shallower node of each layer, as in the solver's Crank-Nicolson stencil
     double T = T0;
     for (int i = 1; i < in.n; ++i) {
         const double dz = in.z[i] - in.z[i - 1];
@@ -809,10 +758,9 @@ EqSeedResult eqSeedColumn(const EqSeedInput& in, double* T_out) {
         if (k > 0.0 && dz > 0.0) {
             T += Qb * dz / k;
         }
-        // k <= 0 (a Martinez density below 1004 kg/m^3, or a zero kc) would
-        // give an infinite gradient. Hold the profile instead of producing
-        // Inf; martinezDensityIsValid() is the caller's loud guard for that
-        // configuration.
+        // k <= 0 (Martinez law with density below 1004 kg m^-3, or kc = 0)
+        // would give an infinite gradient, so T is held. The caller checks the
+        // density with martinezDensityIsValid().
         if (T_out) T_out[i] = T;
     }
     r.T_deep = T;
@@ -825,11 +773,8 @@ double analyticSeedCyclesFromPeriods(double planet_day_s, double planet_year_s,
     const double raw = static_cast<double>(nyearseq) *
                        std::round(planet_year_s / planet_day_s);
     if (raw >= 1.0) return raw;
-    // year < day/2 -> round() gives 0 and the pre-conditioner would be silently
-    // switched off. One whole diurnal cycle is the shortest length for which
-    // "integrate the analytic clear-sky forcing" means anything, and it is said
-    // out loud rather than substituted quietly. Reachable today only for
-    // Mercury (2 years = 1 solar day) under thermal.spinup_seed: legacy.
+    // year < day/2: round() gives 0. One cycle is the shortest meaningful
+    // pre-conditioner, and the substitution is announced once.
     static std::atomic<bool> announced{false};
     if (!announced.exchange(true)) {
         std::cerr << "[eq-seed] NOTE: nyearseq=" << nyearseq << " x round(year/day) = "
@@ -851,9 +796,7 @@ double analyticSeedCycles(EqSeedMode mode, double explicit_cycles,
     return analyticSeedCyclesFromPeriods(planet_day_s, planet_year_s, nyearseq);
 }
 
-// ---------------------------------------------------------------------------
 // EqSeedRecorder
-// ---------------------------------------------------------------------------
 EqSeedRecorder& EqSeedRecorder::instance() {
     static EqSeedRecorder r;
     return r;
@@ -878,7 +821,7 @@ void EqSeedRecorder::reserve(std::size_t n_faces) {
 void EqSeedRecorder::record(std::size_t face, const EqSeedInput& in,
                             const EqSeedResult& res) {
     if (!enabled_) return;
-    if (face >= rows_.size()) return;   // reserve() was not called; drop, quietly
+    if (face >= rows_.size()) return;   // outside the reserved rows: not recorded
     Row& r   = rows_[face];
     r.mean_flux = in.mean_absorbed_flux;
     r.Qb        = in.Qb;
@@ -898,9 +841,9 @@ void EqSeedRecorder::record(std::size_t face, const EqSeedInput& in,
 
 void EqSeedRecorder::write(const std::string& tag) const {
     if (!enabled_ || rows_.empty()) return;
-    // PTM_DUMP_SEED_ALL=1: keep EVERY seeding pass (a coupled run seeds again in its
-    // re-thermal passes, and the default single file keeps only the last one), as
-    // <path>.<tag>.<pass>. Default (unset): one file at <path>, exactly as before.
+    // PTM_DUMP_SEED_ALL=1 keeps every seeding pass as <path>.<tag>.<pass>. A
+    // radiation-coupled run seeds again in later passes, and the single file
+    // at <path> keeps only the last.
     std::string out = path_;
     if (const char* all = std::getenv("PTM_DUMP_SEED_ALL"); all && all[0] == '1') {
         static int pass = 0;
@@ -934,13 +877,12 @@ void EqSeedRecorder::write(const std::string& tag) const {
               << std::endl;
 }
 
-// ===========================================================================
-// Two-timescale (seasonal) correction. See the header note on EqSeedSeasonal.
-// ===========================================================================
+// Seasonal correction (see EqSeedSeasonal in the header)
 namespace {
 
-/// Cycle-mean surface potential g = G(T_a) + R4*(T_w^4 - T_a^4) = T_a + R4*T_w^4
-/// of one phase series, from the same lumped anchor the seed itself uses.
+// Cycle-mean surface potential of one phase series,
+// g = G(T_a) + R4 (T_w^4 - T_a^4) = T_a + R4 T_w^4 [K], from the same lumped
+// anchor the seed uses
 double phasePotential(const EqSeedInput& in, const double* F, int n, double cycle_s) {
     EqSeedForcing fc = *in.forcing;
     fc.flux = F; fc.stride = 1; fc.n_samples = n;
@@ -959,8 +901,11 @@ double phasePotential(const EqSeedInput& in, const double* F, int n, double cycl
     return eqSeedKirchhoffG(Ta, R4) + R4 * (Tw * Tw * Tw * Tw - Ta * Ta * Ta * Ta);
 }
 
-/// G-space admittance Y0 of the layered column (Neumann bottom: Y = 0 below the last
-/// node) at angular frequency w, linearized about Tprof, and the depth transfer Phi.
+// Admittance Y0 in Kirchhoff form of the layered column at angular frequency
+// w, linearized about Tprof, with an insulated bottom (Y = 0 below the last
+// node), and the depth transfer Phi[j] of the surface potential to node j.
+// In Kirchhoff form the flux is k_c dG/dz, so the layer admittance is k_c g,
+// with g = sqrt(i w rho cp/k) as for temperature.
 void seasonalAdmittance(const EqSeedInput& in, double w, const std::vector<double>& Tprof,
                         cplx& Y0, std::vector<cplx>& Phi) {
     const int nz = in.n;
@@ -990,7 +935,8 @@ void seasonalAdmittance(const EqSeedInput& in, double w, const std::vector<doubl
     }
 }
 
-/// Solve A x = b in place (dense, partial pivoting). A is n x n row-major.
+// Solve A x = b by Gaussian elimination with partial pivoting. A is n x n,
+// row-major, and is overwritten. b is replaced by x. Returns false if singular.
 bool denseSolve(std::vector<double>& A, std::vector<double>& b, int n) {
     for (int c = 0; c < n; ++c) {
         int p = c;
@@ -1019,10 +965,12 @@ bool denseSolve(std::vector<double>& A, std::vector<double>& b, int n) {
 }  // namespace
 
 namespace {
+// Implementation of eqSeedSeasonalApply() and, when H_state_out is not null,
+// eqSeedSeasonalState()
 EqSeedSeasonalResult seasonalImpl(const EqSeedInput& in, const EqSeedResult& base,
                                   const EqSeedSeasonal& s, double* T_inout, double* H_state_out) {
     EqSeedSeasonalResult res;
-    if (H_state_out) T_inout = H_state_out;   // only the non-null check below reads it
+    if (H_state_out) T_inout = H_state_out;   // only for the null check below
     if (in.cond != ConductivityModel::Hayne2017) { res.why = "Martinez conductivity (no Kirchhoff potential)"; return res; }
     if (!in.forcing || !in.z || !in.kc || !in.rho || in.n < 2 || !T_inout) { res.why = "missing column inputs"; return res; }
     if (s.K < 4 || s.NS < 4 || !s.flux || !(s.period_s > 0.0) || !(s.cycle_s > 0.0)) { res.why = "no phase samples"; return res; }
@@ -1030,7 +978,9 @@ EqSeedSeasonalResult seasonalImpl(const EqSeedInput& in, const EqSeedResult& bas
     const double R4 = 0.25 * in.R350;
     double Qb = in.Qb; if (!(Qb >= 0.0)) Qb = 0.0;
 
-    // ---- phase series (absorbed, + per-phase indirect), potentials and conductances
+    // Phase series (absorbed plus per-phase indirect flux), potentials g_k and
+    // conductances H_k = dm/dg by a flux shift of 2% of (mean + Qb), at least
+    // 1e-3 W m^-2
     std::vector<double> S(static_cast<std::size_t>(K) * NS), buf(static_cast<std::size_t>(NS));
     for (int k = 0; k < K; ++k) {
         const double q = s.q_phase ? static_cast<double>(s.q_phase[k]) : 0.0;
@@ -1054,11 +1004,9 @@ EqSeedSeasonalResult seasonalImpl(const EqSeedInput& in, const EqSeedResult& bas
     std::vector<double> g(K), H(K);
     for (int k = 0; k < K; ++k) { g[k] = potShift(k, 0.0); H[k] = condAt(k, 0.0, g[k]); }
 
-    // PTM_SEED_SEASONAL_DC_ONLY=1 (DIAGNOSTIC, the F4 falsifying test of the spin-up study
-    // 2026-11-08): the state is the WHOLE-PERIOD mean surface potential only, <g_k> over the
-    // K phases, uniform in depth in G space -- no harmonic balance, no seasonal harmonics.
-    // It answers one question: does replacing the legacy partial-span seed mean with a
-    // whole-period mean remove the seasonally lit cold bias? Announced on first use.
+    // Diagnostic PTM_SEED_SEASONAL_DC_ONLY=1: the state is the mean of g_k over
+    // the K phases, uniform with depth, with no storage flux and no seasonal
+    // harmonics. Supported for the cached-state call only. Announced on first use.
     static const bool dc_only = [] {
         const char* e = std::getenv("PTM_SEED_SEASONAL_DC_ONLY");
         const bool on = e && e[0] == '1';
@@ -1079,7 +1027,7 @@ EqSeedSeasonalResult seasonalImpl(const EqSeedInput& in, const EqSeedResult& bas
         return res;
     }
 
-    // ---- G-space column about the annual-mean profile
+    // Admittances about the profile of the annual-mean potential
     std::vector<double> Rk(static_cast<std::size_t>(nz), 0.0), Tprof(static_cast<std::size_t>(nz));
     for (int j = 1; j < nz; ++j) {
         const double kc = in.kc[j - 1];
@@ -1097,7 +1045,7 @@ EqSeedSeasonalResult seasonalImpl(const EqSeedInput& in, const EqSeedResult& bas
     };
     double gm = 0.0; for (double v : g) gm += v; gm /= K;
     admit(gm);
-    // circulant C: (C x)_a = sum_b c[(a-b) mod K] x_b, c[m] = (1/K) sum_n Yhat_n e^{2 pi i n m / K}
+    // Circulant C: (C x)_a = sum_b c[(a-b) mod K] x_b, c[m] = (1/K) sum_n Y_n e^(2 pi i n m/K)
     std::vector<double> c(K, 0.0);
     for (int m = 0; m < K; ++m) {
         cplx acc(0.0, 0.0);
@@ -1114,7 +1062,9 @@ EqSeedSeasonalResult seasonalImpl(const EqSeedInput& in, const EqSeedResult& bas
             y[a] = v;
         }
     };
-    // linear solve (D + C) g_s = D g
+    // Linearized system (D + C) g_s = D g, with D = diag(H_k), from
+    // g_s,k = g_k - q_k/H_k. Then Newton passes on the exact
+    // r_k = g_s,k - g_qs,k(m_k - q_k), Jacobian I + D^-1 C.
     std::vector<double> A(static_cast<std::size_t>(K) * K), gs(K), q(K);
     for (int a = 0; a < K; ++a) {
         for (int b = 0; b < K; ++b) A[a * K + b] = c[((a - b) % K + K) % K] + (a == b ? H[a] : 0.0);
@@ -1137,7 +1087,7 @@ EqSeedSeasonalResult seasonalImpl(const EqSeedInput& in, const EqSeedResult& bas
     gm = 0.0; for (double v : gs) gm += v; gm /= K;
     admit(gm);
 
-    // ---- the base-independent seasonal state H(z), then (optionally) the correction
+    // Seasonal state H(z) at the seed epoch, then the correction of the seed
     std::vector<double> Hz(static_cast<std::size_t>(nz), gm);
     for (int n = 1; n <= nh; ++n) {
         cplx gh(0.0, 0.0);

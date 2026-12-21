@@ -1,3 +1,7 @@
+/**
+ * @file eq_certificate.cpp
+ * @brief Spin-up estimate and convergence certificate of the thermal columns.
+ */
 #include "eq_certificate.h"
 
 #include <algorithm>
@@ -13,10 +17,8 @@
 namespace thermal {
 
 bool eqCertificateEnabled() {
-    // DEFAULT ON. This is report-only -- it changes no solver state and the
-    // statistics files are byte-identical either way -- so the default is that
-    // every run tells the user what its spin-up bought. PTM_EQ_CERTIFICATE=0
-    // is the opt-out (for a byte-identical LOG, e.g. a log-diffing harness).
+    // On by default. It changes no solver state. Turning it off only removes
+    // the report from the log.
     static const bool on = [] {
         const char* e = std::getenv("PTM_EQ_CERTIFICATE");
         const bool off = (e && *e && std::strcmp(e, "0") == 0);
@@ -31,8 +33,8 @@ bool eqCertificateEnabled() {
 
 namespace {
 
-// Solve a tridiagonal system (Thomas). sub/diag/sup are n long; sub[0] and
-// sup[n-1] are ignored. Returns false on a zero pivot.
+// Solve a tridiagonal system by the Thomas algorithm. sub, diag and sup have n
+// values. sub[0] and sup[n-1] are not used. Returns false on a zero pivot.
 bool thomas(const std::vector<double>& sub, std::vector<double> diag,
             const std::vector<double>& sup, std::vector<double> rhs,
             std::vector<double>& out) {
@@ -53,19 +55,21 @@ bool thomas(const std::vector<double>& sub, std::vector<double> diag,
     return true;
 }
 
-// Build the symmetric conductance matrix G and the lumped capacity C for a
-// column with a Robin top and a Neumann bottom.
+// Build the symmetric conductance matrix G (sub, diag, sup) and the lumped
+// capacities C of a column with a linearized radiative loss at the surface and
+// an insulated bottom. Returns false if n < 3, an input is null, the grid is
+// not increasing or a capacity is not positive.
 bool buildGC(const double* z, const double* T, const double* k,
              const double* rho, const double* cp, int n,
              double eps, double sigma,
              std::vector<double>& sub, std::vector<double>& diag,
              std::vector<double>& sup, std::vector<double>& C) {
     if (n < 3 || !z || !T || !k || !rho || !cp) return false;
-    std::vector<double> g(n - 1, 0.0);   // interface conductances [W/m^2/K]
+    std::vector<double> g(n - 1, 0.0);   // link conductances [W m^-2 K^-1]
     for (int i = 0; i < n - 1; ++i) {
         const double dz = z[i + 1] - z[i];
         if (!(dz > 0.0)) return false;
-        g[i] = k[i] / dz;                // k at the SHALLOWER node
+        g[i] = k[i] / dz;                // k at the shallower node
     }
     sub.assign(n, 0.0); diag.assign(n, 0.0); sup.assign(n, 0.0); C.assign(n, 0.0);
 
@@ -96,9 +100,8 @@ double eqColumnTau1(const double* z, const double* T, const double* k,
     std::vector<double> sub, diag, sup, C;
     if (!buildGC(z, T, k, rho, cp, n, eps, sigma, sub, diag, sup, C)) return -1.0;
 
-    // Inverse iteration on G x = lambda C x: x <- G^{-1} (C x), normalized.
-    // Three iterations (measured rel. err. 6.2e-6). The slowest mode is close
-    // to uniform, so start there.
+    // Inverse iteration on G x = lambda C x: x <- G^-1 (C x), normalized.
+    // The slowest mode is close to uniform, so the iteration starts there.
     std::vector<double> x(n, 1.0), rhs(n), y;
     for (int it = 0; it < 3; ++it) {
         for (int i = 0; i < n; ++i) rhs[i] = C[i] * x[i];
@@ -131,12 +134,10 @@ EqSpinupResult eqEstimateSpinup(const EqSpinupInput& in) {
     if (!(r.tau1 > 0.0)) return r;
     r.tau1_cycles = r.tau1 / in.P;
 
-    // E0 -- the seed's own departure from the conductive steady profile it must
-    // develop, ANCHORED AT THE SEED'S OWN SURFACE. Anchoring instead at the
-    // global (Qb/(eps*sigma))^0.25 would charge a lit column ~250 K for
-    // insolation it legitimately carries, and hugely overestimate n_req. This
-    // measures the thing spin-up actually has to do: grow the interior
-    // gradient. Stated in the banner, because it IS an assumption.
+    // E0: largest departure of the seed from the conductive profile anchored at
+    // the seed's own surface temperature. Anchoring at the dark-surface
+    // temperature (Qb/(eps sigma))^(1/4) instead would count the insolation of
+    // a lit column as error.
     double Tref = in.T[0], e0 = 0.0;
     for (int i = 1; i < in.n; ++i) {
         const double dz = in.z[i] - in.z[i - 1];
@@ -149,7 +150,7 @@ EqSpinupResult eqEstimateSpinup(const EqSpinupInput& in) {
     if (in.precision_floor_K > 0.0 && in.target_K < in.precision_floor_K) {
         r.unreachable = true;
         r.valid = true;
-        return r;                       // deliberately NO cycle count
+        return r;                       // no cycle count reaches the target
     }
     r.n_req = (r.E0 > in.target_K)
             ? r.tau1_cycles * std::log(r.E0 / in.target_K)
@@ -167,9 +168,8 @@ void EqSpinupCensus::add(const EqSpinupResult& r, bool zero_forcing) {
     std::lock_guard<std::mutex> lk(m_);
     Bin& b = zero_forcing ? zero_ : forced_;
     ++b.n;
-    // A column the estimator could not score must be COUNTED, not dropped. A
-    // silently skipped face is how an estimate quietly becomes a sample of the
-    // faces that happened to work.
+    // Columns that could not be scored are counted, so the summary is not a
+    // sample of the columns that worked
     if (!r.valid) { ++b.invalid; return; }
     if (r.unreachable) { ++b.unreachable; return; }
     b.n_req.push_back(r.n_req);
@@ -178,6 +178,7 @@ void EqSpinupCensus::add(const EqSpinupResult& r, bool zero_forcing) {
 }
 
 namespace {
+// Nearest-rank percentile q (0-1) of v. Returns 0 for an empty v.
 double pct(std::vector<double> v, double q) {
     if (v.empty()) return 0.0;
     std::sort(v.begin(), v.end());
@@ -262,26 +263,12 @@ bool EqSpinupCensus::report(std::ostream& os, double n_configured) const {
     }
     const double worst = std::max(pct(zero_.n_req, 0.95), pct(forced_.n_req, 0.95));
     if (n_configured > 0.0 && worst > n_configured) {
-        // A WARNING, not a note. This banner CAUGHT the 2026-08-17 deep-column
-        // miss -- it printed "median 468.8, p95 500.4" against 60 integrated
-        // cycles, and the run's deep anchors came out +11 K / +14 K hot -- and
-        // it was read past because it was worded as a note among 30 lines of
-        // model exposition. The run still proceeds (this whole module is
-        // report-only and byte-identity depends on it staying that way), but
-        // the operator is told what the shortfall is WORTH, in kelvin, not
-        // just that one number is smaller than another.
-        //
-        // The residual is the seed's own departure decaying at the column's
-        // slowest mode: E(N) = E0 * exp(-N/tau1), the same single-mode model
-        // n_req inverts. It is a PREDICTION, and a ~1.9x-conservative one (see
-        // the calibration paragraph above), not a measurement.
-        //
-        // COMPUTED PER FACE, THEN ORDERED. E0 and tau1 are pushed together in
-        // add(), so index i is one face; pct() sorts each vector
-        // independently, and E0_median paired with tau1_median is a face that
-        // need not exist. It also answers the wrong question: the warning
-        // fires on the p95 of n_req, so a MEDIAN residual can come out below
-        // target and have the warning contradict itself in its own text.
+        // Too few cycles. The run continues, and the warning states the
+        // predicted residual E(N) = E0 exp(-N/tau1), the single-mode model
+        // that n_req inverts, with N and tau1 in cycles. The residual is
+        // computed per facet and then ranked. E0 and tau1 are added together
+        // in add(), so index i is one facet. Pairing the median E0 with the
+        // median tau1 would describe a facet that need not exist.
         auto residuals = [&](const Bin& b) {
             std::vector<double> r;
             const size_t m = std::min(b.E0.size(), b.tau1_cycles.size());
@@ -327,16 +314,11 @@ bool EqSpinupCensus::report(std::ostream& os, double n_configured) const {
              "      column depth (tau1 ~ z_max^1.75), so raising thermal_b "
              "WITHOUT raising the orbit count\n"
              "      makes the deep answer worse before it gets better. ***\n";
-        // WHERE IT GOES. The block itself goes to stderr, which is where every
-        // other warning in this engine goes and where a console that is not
-        // capturing stdout still shows it. The banner stream gets a ONE-LINE
-        // marker instead of a copy: production runs are launched as
-        // `> run.log 2>&1`, so emitting the full block to both put it in the
-        // log TWICE, which reads as a bug and trains the reader to skim it --
-        // the exact failure this promotion exists to undo.
+        // The full warning goes to stderr, with the other warnings. The summary
+        // stream gets one line pointing to it, so a log that captures both
+        // streams does not show the block twice.
         if (&os != &std::cerr) {
-            // Own formatting, like the seed-anchor census: a disclosure whose
-            // digits depend on ambient stream state is not a disclosure.
+            // A local stream, so the digits do not depend on the format state of os
             std::ostringstream m;
             m.setf(std::ios::fixed);
             m << "\n  *** WARNING: " << std::setprecision(1) << n_configured
@@ -355,9 +337,7 @@ bool EqSpinupCensus::report(std::ostream& os, double n_configured) const {
     return true;
 }
 
-// ===========================================================================
-// RETROSPECTIVE certificate
-// ===========================================================================
+// Convergence certificate
 
 bool eqInterfaceFlux(const double* z, const double* T, const double* k, int n,
                      double* q_out) {
@@ -365,7 +345,7 @@ bool eqInterfaceFlux(const double* z, const double* T, const double* k, int n,
     for (int j = 0; j < n - 1; ++j) {
         const double dz = z[j + 1] - z[j];
         if (!(dz > 0.0)) return false;
-        q_out[j] = k[j] * (T[j + 1] - T[j]) / dz;   // k at the SHALLOWER node
+        q_out[j] = k[j] * (T[j + 1] - T[j]) / dz;   // k at the shallower node
     }
     return true;
 }
@@ -374,9 +354,7 @@ double eqQbFromState(const double* z, const double* T, const double* k, int n) {
     if (n < 3 || !z || !T || !k) return -1.0;
     const double dz = z[n - 1] - z[n - 2];
     if (!(dz > 0.0)) return -1.0;
-    // botTemp(): T[n-1] = T[n-2] + Qb*dz/k[n-2], k of the bottom LINK (the shallower node), since
-    // PTM-853. A state written before PTM-853 (k[n-1] in the BC) reads back as Qb k[n-2]/k[n-1],
-    // ~1e-3 low on the Moon grid (see the header).
+    // botTemp(): T[n-1] = T[n-2] + Qb dz/k[n-2], k of the bottom link at its shallower node
     return k[n - 2] * (T[n - 1] - T[n - 2]) / dz;
 }
 
@@ -397,8 +375,8 @@ EqCut eqChooseCut(const double* z, int n, double delta_ref) {
     c.z_target = std::min(five, half);
     c.clamped  = (half < five);
 
-    // First interface at or below the target. Interfaces 0 .. n-2 exist;
-    // n-2 is the bottom-BC identity and is excluded by construction.
+    // First node at or below the target. Links 0..n-2 exist, and n-2 is
+    // excluded because its flux equals Qb in every state.
     int j = 0;
     while (j < n - 2 && z[j] < c.z_target) ++j;
     if (j > n - 3) j = n - 3;
@@ -421,8 +399,8 @@ const char* eqVerdictName(EqVerdict v) {
 
 namespace {
 
-// One bracket -> one verdict. E_lo/E_hi already carry BOTH uncertainties (the
-// un-averaged periodic part of the flux, and an unknown harmonic mean of h).
+// Verdict from an error bracket [e_lo, e_hi] that already includes both the
+// periodic part of the flux and an unknown harmonic mean of h
 EqVerdict verdictFromBracket(double e_lo, double e_hi, double target) {
     if (!(e_hi >= e_lo) || !std::isfinite(e_lo)) return EqVerdict::Indeterminate;
     if (std::isfinite(e_hi) && e_hi <= target)   return EqVerdict::Pass;
@@ -439,22 +417,18 @@ EqCertifyResult eqCertifyColumn(const EqCertifyInput& in) {
 
     const int n = in.n;
 
-    // ---- Qb: measured out of the state unless the caller insists -----------
+    // Qb from the state unless the caller gives one
     r.Qb_from_state = eqQbFromState(in.z, in.T, in.k, n);
     r.Qb_used = (in.Qb >= 0.0) ? in.Qb : r.Qb_from_state;
     if (!(r.Qb_used >= 0.0)) return r;
 
-    // ---- cut ---------------------------------------------------------------
-    // No fallback. Two defensible skin depths exist for the same column (the
-    // grid's own, and the state's surface kappa) and they differ by ~3x on a
-    // cold column, which moves the cut by twenty layers. Picking one silently
-    // would be a substitution the caller never sees, so an unset delta_ref is
-    // a refusal.
+    // Cut depth. delta_ref has no default (see eqGridSkinDepth()), so a column
+    // without one is not scored.
     if (!(in.delta_ref > 0.0)) return r;
     r.cut = eqChooseCut(in.z, n, in.delta_ref);
     if (r.cut.j < 1) return r;
 
-    // ---- the residual ------------------------------------------------------
+    // Flux residual at the cut
     if (in.qbar) {
         r.q_cut = in.qbar[r.cut.j];
     } else {
@@ -464,10 +438,8 @@ EqCertifyResult eqCertifyColumn(const EqCertifyInput& in) {
     }
     r.r_cut = r.q_cut - r.Qb_used;
 
-    // ---- capacity below the cut, and tau1 ----------------------------------
-    // Nodes strictly below the cut, EXCLUDING the bottom ghost node (n-1):
-    // that node is set algebraically by the bottom BC and carries no capacity
-    // in the solver, so counting it would inflate C_below.
+    // Heat capacity below the cut. The bottom node n-1 is excluded, because the
+    // bottom boundary condition sets it and it has no heat capacity in the solver.
     double C = 0.0;
     for (int i = r.cut.j + 1; i < n - 1; ++i) {
         const double dz_up   = in.z[i]     - in.z[i - 1];
@@ -476,13 +448,13 @@ EqCertifyResult eqCertifyColumn(const EqCertifyInput& in) {
     }
     r.C_below = C;
     if (!(C > 0.0)) return r;
-    r.dTdt_below = -r.r_cut / C;      // SIGN: C dTbar/dt = Qb - qbar = -r
+    r.dTdt_below = -r.r_cut / C;      // C dTbar/dt = Qb - qbar = -r
 
     r.tau1 = (in.tau1 > 0.0)
            ? in.tau1
            : eqColumnTau1(in.z, in.T, in.k, in.rho, in.cp, n, in.eps, in.sigma);
 
-    // ---- flux bracket ------------------------------------------------------
+    // Bracket on |r_c| from the provenance of the flux
     const double r_abs = std::abs(r.r_cut);
     double r_lo, r_hi;
     if (in.q_is_cycle_mean || in.no_periodic_forcing) {
@@ -495,10 +467,8 @@ EqCertifyResult eqCertifyColumn(const EqCertifyInput& in) {
         r_hi = std::numeric_limits<double>::infinity();
     }
 
-    // ---- the format's own floor --------------------------------------------
-    // A float32 checkpoint quantizes the two temperatures the cut gradient is
-    // built from, so |r_c| cannot be resolved below k*(ulp(T_j)+ulp(T_j+1))/dz
-    // no matter how well the run converged.
+    // A float32 checkpoint quantizes the two temperatures of the cut gradient,
+    // so |r_c| is not resolved below k (ulp(T_j) + ulp(T_j+1))/dz
     if (in.T_is_float32) {
         const int    j  = r.cut.j;
         const double dz = in.z[j + 1] - in.z[j];
@@ -509,7 +479,7 @@ EqCertifyResult eqCertifyColumn(const EqCertifyInput& in) {
         r.q_quant = in.k[j] * (ulp32(in.T[j]) + ulp32(in.T[j + 1])) / dz;
     }
 
-    // ---- observable 1: diurnal maximum -------------------------------------
+    // Diurnal maximum
     if (in.T_max > 0.0) {
         const double h = 4.0 * in.eps * in.sigma * in.T_max * in.T_max * in.T_max;
         if (h > 0.0) {
@@ -520,11 +490,7 @@ EqCertifyResult eqCertifyColumn(const EqCertifyInput& in) {
         }
     }
 
-    // ---- observable 1b: diurnal minimum ------------------------------------
-    // The same conversion at the OTHER end of the cycle, where the surface is
-    // radiatively slackest and therefore moves furthest per watt. This is the
-    // binding observable for cold-trap work and it is the one the design note
-    // left out; see the note on EqCertifyInput::T_min.
+    // Diurnal minimum, where h is smallest and the error largest
     if (in.T_min > 0.0) {
         const double h = 4.0 * in.eps * in.sigma * in.T_min * in.T_min * in.T_min;
         if (h > 0.0) {
@@ -534,13 +500,10 @@ EqCertifyResult eqCertifyColumn(const EqCertifyInput& in) {
         }
     }
 
-    // ---- observable 2: diurnal mean ----------------------------------------
-    // The harmonic cycle mean when the caller has it; otherwise the rigorous
-    // bracket h_lower <= h_harmonic <= h_upper. min(h) <= harmonic mean <=
-    // arithmetic mean <= max(h), so 4 eps sigma T_min^3 and 4 eps sigma T_max^3
-    // are both valid ends -- and the ARITHMETIC mean is never substituted for
-    // the harmonic one, because that error runs to 8.8x in the direction that
-    // hides the problem.
+    // Diurnal mean, with the harmonic cycle mean of h if given, otherwise the
+    // bracket h_lower <= h <= h_upper. min(h) <= harmonic mean <= max(h), so
+    // h at T_min and T_max are valid ends. The arithmetic mean of h is not
+    // used, because it understates the error.
     {
         double h_lo = 0.0, h_hi = 0.0;      // bounds ON h
         if (in.h_harmonic > 0.0) {
@@ -556,14 +519,8 @@ EqCertifyResult eqCertifyColumn(const EqCertifyInput& in) {
         }
     }
 
-    // ---- observable 3: deep products ---------------------------------------
-    // UNBIASED, not conservative: pointwise E_deep/dT_true is 0.91-1.09
-    // (median, six datasets) on freely relaxing columns. The former "2.1-3.8x
-    // high" note was measured on a 100 %-arrested population and read this
-    // estimator's arrest immunity as built-in margin -- a deep PASS carries
-    // NO margin of its own. A safe deep gate needs S = 2.0 held for K = 5
-    // consecutive cycles; see eq_certificate.h, "DEEP products". Reported so a
-    // deep-product consumer has a number; not used to pass anything.
+    // Deep layers: E_deep = |r_c| tau1/C_below. This estimates the deep error
+    // and has no safety margin, so a deep Pass is not a bound.
     if (r.tau1 > 0.0) {
         r.E_deep_lo = r_lo * r.tau1 / C;
         r.E_deep_hi = r_hi * r.tau1 / C;
@@ -574,9 +531,7 @@ EqCertifyResult eqCertifyColumn(const EqCertifyInput& in) {
     return r;
 }
 
-// ---------------------------------------------------------------------------
-// Census
-// ---------------------------------------------------------------------------
+// Certificate census
 
 EqCertifyCensus::EqCertifyCensus(double target_K, double P_ref_seconds)
     : target_K_(target_K), P_ref_(P_ref_seconds) {}
@@ -585,8 +540,7 @@ void EqCertifyCensus::add(const EqCertifyResult& r, bool zero_forcing) {
     std::lock_guard<std::mutex> lk(m_);
     Bin& b = zero_forcing ? zero_ : forced_;
     ++b.n;
-    // A column that could not be scored is COUNTED, never dropped -- the same
-    // rule as the prospective census, for the same reason.
+    // Columns that could not be scored are counted, as in EqSpinupCensus
     if (!r.valid) { ++b.invalid; return; }
     if (r.cut.clamped) ++b.cut_clamped;
     if (r.cut.shallow) ++b.cut_shallow;
@@ -647,11 +601,9 @@ void EqCertifyCensus::obsLine(std::ostream& os, const char* label, const Obs& o,
     }
     os << "   [target " << target_K << " K]\n";
     if (!o.E_lo_fail.empty()) {
-        // E is reported as the TOP of the bracket, so it is an upper bound by
-        // construction. A FAIL, though, is decided on the BOTTOM -- the whole
-        // measured un-averaged forcing subtracted -- so this line is the
-        // defensible number to quote for "how far short is it, at worst
-        // charitable".
+        // E above is the top of the bracket. A Fail is decided on the bottom,
+        // with the periodic flux bound removed, so that is the figure to quote
+        // for how far a failing facet is from the target.
         os << "        " << std::left << std::setw(22) << " of which FAIL:"
            << std::right << " E_lo (phase-stripped, the bar a FAIL clears) p50 "
            << std::scientific << std::setprecision(3)
