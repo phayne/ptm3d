@@ -230,7 +230,7 @@ struct EqCut {
  *
  * @param z          Node depths [m]
  * @param n          Number of nodes
- * @param delta_ref  Skin depth of the longest forcing period [m]
+ * @param delta_ref  Skin depth of the reference forcing period [m]
  * @return The cut, with j = -1 if n < 4, delta_ref <= 0 or z_max <= 0.
  */
 EqCut eqChooseCut(const double* z, int n, double delta_ref);

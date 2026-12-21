@@ -9,8 +9,10 @@
  * depth grid and the conductivity law. It is not taken over the configuration
  * file. On a built-in body (Moon, Europa, Mercury) the plain property keys of
  * the `thermophysical:` block (ks, kd, H, rhos, rhod, cp0, Qb, chi, albedo,
- * emissivity) are not read. Of those properties only albedo, emissivity, ks,
- * kd and H can be changed there, through their `*_override` keys. A hash of
+ * emissivity) are not read. Those properties change only through other keys
+ * of the block: the `*_override` keys (albedo, emissivity, ks, kd, H) and
+ * constant_thermal_inertia, which sets cp0 from the inertia and forces
+ * chi = 0, kd = ks and rhod = rhos. A hash of
  * the file would therefore separate runs that differ only in unread text and
  * could equate runs whose physics differs.
  *
