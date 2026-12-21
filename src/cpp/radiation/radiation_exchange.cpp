@@ -1,9 +1,19 @@
+/**
+ * @file radiation_exchange.cpp
+ * @brief Radiative exchange between facets: radiosity solvers, view factors and beaming.
+ *
+ * The file holds the CPU and GPU radiosity solvers, the view-factor setup and
+ * corrections, facet selection, and Smith beaming. The radiosity
+ * B = E + rho F B is solved by Jacobi or Gauss-Seidel iteration on the
+ * view-factor operator F. The two-band option solves a visible band
+ * (reflectance A) and an infrared band (reflectance 1 - eps) on the same F.
+ */
 #include "radiation_exchange.h"
 #include "smith_beaming.h"              // Smith (1967) anisotropic emission chi table
 #include "mc_view_factor.h"             // Monte Carlo view factor builder
 #include "../illumination/embree_isa_report.h"  // one-time Embree ISA banner
-#include "../mesh/face_orientation.h"     // shared surface-side rule (engine == mc_ref_pp)
-#include "../thermal/thermal_model.h"  // For ProgressBar
+#include "../mesh/face_orientation.h"     // surface-side rule shared with tools/vf_referee/mc_ref_pp
+#include "../thermal/thermal_model.h"  // ProgressBar
 #include "../gpu/gpu_guardrails.h"     // VRAM-margin + placement policy (no OpenCL dep)
 #include "../gpu/machine_profile.h"    // per-host VRAM record (no OpenCL dep)
 #include "../gpu/gpu_dispatch_log.h"   // PTM_LOG_GPU_DISPATCH (header-only, no OpenCL dep)
@@ -43,7 +53,9 @@
 namespace radiation {
 
 namespace {
+/// Bytes to GiB
 double gib(size_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0); }
+/// Byte count formatted as "x.xx GiB"
 std::string fmtGiB(size_t bytes) {
     std::ostringstream o;
     o << std::fixed << std::setprecision(2) << gib(bytes) << " GiB";
@@ -77,7 +89,8 @@ PoolBatchPlan planPoolBatchSize(const PoolBatchInputs& in) {
             p.batch = p.floor_batch;
         }
     } else {
-        // Budget.
+        // Host memory budget: the environment value, else a fraction of the
+        // available RAM above a reserve, else a fixed fallback
         if (in.env_budget_mb > 0) {
             p.budget_bytes = in.env_budget_mb * 1024ull * 1024ull;
             p.budget_source = "PTM_RAD_POOL_BATCH_BUDGET_MB";
@@ -116,14 +129,13 @@ PoolBatchPlan planPoolBatchSize(const PoolBatchInputs& in) {
             int nb = (N + max_b - 1) / max_b;
             bool split = false;
             if (nb == 1 && (N + 1) / 2 >= kPoolOverlapMinSteps) { nb = 2; split = true; }
-            // Shape (the ONLY place it is decided). `even` is the smallest batch that
-            // keeps nb batches, so it is <= max_b. Round it up to whole steps per
-            // device (steps are dealt round-robin and a batch waits for the device
-            // holding the extra step) when that keeps the count and the budget;
-            // otherwise stay uneven: an extra batch would cost every device a full
-            // inter-batch pause, and solveBatch rotates which device takes the
-            // remainder steps from batch to batch. Measured on a 1.8 M-face pool
-            // sweep: with 49 fixed on 4 devices, device 0 finished last in every batch.
+            // Batch shape. `even` is the smallest batch that keeps nb batches, so
+            // it is <= max_b. It is rounded up to whole steps per device when that
+            // keeps the batch count and the budget, since steps are dealt
+            // round-robin and a batch waits for the device holding the extra step.
+            // Otherwise the batch stays uneven. An extra batch would cost every
+            // device a full inter-batch pause, and solveBatch rotates which device
+            // takes the remainder steps from batch to batch.
             const int even = (N + nb - 1) / nb;
             int b = ((even + D - 1) / D) * D;
             bool per_device = true;
@@ -148,6 +160,7 @@ PoolBatchPlan planPoolBatchSize(const PoolBatchInputs& in) {
 }
 
 namespace {
+/// Pool batch decisions of this run, for poolBatchProvenance()
 struct PoolBatchRecord {
     int resolutions = 0, min_batch = 0, max_batch = 0, warnings = 0;
     std::string first, last;
@@ -164,8 +177,9 @@ int resolvePoolBatchSize(int configured, int n_steps, int n_devices,
     in.n_devices = std::max(1, n_devices);
     in.n_faces = n_faces;
     if (configured <= 0) {
-        // Upper bound keeps the MiB -> bytes product from wrapping size_t. A bad
-        // value is refused out loud, never turned into a quietly different answer.
+        // The upper bound keeps the MiB to bytes product from overflowing size_t.
+        // An invalid value is ignored with a warning, and the budget comes from
+        // host RAM.
         constexpr size_t kMaxBudgetMB = size_t{1} << 30;   // 1 PiB
         if (const char* b = std::getenv("PTM_RAD_POOL_BATCH_BUDGET_MB")) {
             const long long v = std::atoll(b);
@@ -239,28 +253,28 @@ std::string poolBatchProvenance() {
 }
 
 // ============================================================================
-// Per-iteration radiosity trace (diagnostic; off unless PTM_RAD_ITER_TRACE=1)
+// Per-iteration radiosity trace (diagnostic, enabled by PTM_RAD_ITER_TRACE=1)
 // ============================================================================
-// Emits one stderr line per Jacobi sweep with max|dB| (the ABSOLUTE movement,
-// which is what the GPU criterion tests) and max|B| (whose ratio is what the CPU
-// criterion tests), so the two stopping rules can be scored against each other on
-// the same solve. PTM_RAD_ITER_TRACE_FULL=1 also suppresses the early exit, so the
-// decay curve past the shipped stop is visible. The mirror on the GPU side lives
-// in gpu/radiosity_opencl.cpp (RadiosityOpenCLSolver::solve).
-// Atomic: solveJacobi() is documented as safe to call from several threads at once.
+// Each Jacobi sweep writes one stderr line with max|dB| and max|B|. The CPU
+// and GPU solvers both stop when max|dB| / max|B| < convergence_tolerance
+// (the GPU with a float32 floor of 1e-6 on the tolerance, or an absolute
+// test under PTM_RAD_GPU_ABS_CRITERION), so the trace shows how close each
+// sweep is to the stop. PTM_RAD_ITER_TRACE_FULL=1 also disables the early
+// exit, to show the decay past the normal stop. The GPU counterpart is in
+// RadiosityOpenCLSolver::solve.
+// Atomic, since solveJacobi() may be called from several threads at once.
 static std::atomic<long> g_rad_trace_solve_id{0};
 
-// Contention-immune cost accounting: total CSR traversals and total in-solver wall
-// time, summed over every radiosity solve in the process and reported once at exit.
-// Whole-run wall clock cannot separate the radiosity phase from illumination and
-// thermal on a shared machine; these two counters can. The unit is a TRAVERSAL of
-// the view-factor matrix, which is what the work actually costs: the fused CPU
-// two-band does one width-2 traversal per outer iteration, while the GPU two-band
-// runs the two bands as separate solves and so pays IR + visible.
+// Radiosity cost summed over every solve in the process and reported at exit:
+// view-factor matrix traversals, solves and in-solver wall time. Unlike the
+// whole-run wall clock, these separate the radiosity phase from illumination and
+// thermal work. The unit is one traversal of the view-factor matrix. The fused
+// two-band solves count one traversal per iteration for both bands.
 static std::atomic<long>   g_rad_sweeps{0};
 static std::atomic<long>   g_rad_solves{0};
 static std::atomic<double> g_rad_seconds{0.0};
 
+/// Add one solve's traversal count and wall time [s] to the process totals
 static void radAddSolveCost(int traversals, double seconds) {
     g_rad_sweeps.fetch_add(traversals, std::memory_order_relaxed);
     g_rad_solves.fetch_add(1, std::memory_order_relaxed);
@@ -270,12 +284,13 @@ static void radAddSolveCost(int traversals, double seconds) {
 }
 
 namespace {
+/// Prints the radiosity cost totals at program exit
 struct RadCostReporter {
     ~RadCostReporter() {
         const long solves = g_rad_solves.load();
-        // Separate gate from PTM_RAD_ITER_TRACE on purpose: the trace forces a
-        // convergence check every iteration, which CHANGES the sweep count being
-        // measured. PTM_RAD_COST_REPORT alone reports the shipped behavior.
+        // PTM_RAD_COST_REPORT is separate from PTM_RAD_ITER_TRACE because the
+        // trace checks convergence every iteration, which changes the traversal
+        // count. PTM_RAD_COST_REPORT alone reports the normal count.
         if (solves == 0 || (std::getenv("PTM_RAD_ITER_TRACE") == nullptr
                             && std::getenv("PTM_RAD_COST_REPORT") == nullptr)) return;
         const long sweeps = g_rad_sweeps.load();
@@ -293,35 +308,23 @@ static RadCostReporter g_rad_cost_reporter;
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// SparseVFOperator matvec kernels (CPU perf program, 2026-11-01).
+// SparseVFOperator CSR products
 //
-// The radiosity CSR product is the dominant cost of a CPU coupling sweep on a
-// referee operator (61% of a 509k Moon3D coupled iteration on the M5 Max, at
-// ~70 GB/s: latency-bound gathers, not memory bandwidth). Two changes:
+// Rows are summed independently, so the schedule(dynamic, 256) load balance
+// over rows of very different length does not change any result.
 //
-// 1. Scheduling. schedule(guided) -> schedule(dynamic, 256). Rows are reduced
-//    independently, so this cannot change a bit; measured 185 -> 128 ms per
-//    matvec2 on the 509k operator (guided's last chunks strand threads behind
-//    the 340k-nnz rows).
-//
-// 2. A canonical kernel (spmvCanonical()). The legacy loop leaves the order of
-//    each row's sum to the compiler (-ffast-math lets it split the reduction).
-//    On arm64 (AppleClang 21, -mcpu=apple-m1) matvec and matvec2 both compile
-//    to two interleaved partial sums -- even- and odd-indexed nnz, each a chain
-//    of fused multiply-adds from 0 -- added together, then one fused
-//    multiply-add for an odd last element (disassembly checked). The canonical
-//    kernel writes exactly that order out, with reassociation and contraction
-//    pinned, and reads the two matvec2 inputs from ONE interleaved array (one
-//    cache line per partner instead of two). Measured on the 509k operator:
-//    matvec2 182 -> 83 ms, matvec 111 -> 72 ms, 0 of 1.5 M results differing
-//    from the legacy kernel bitwise.
-//
-//    It is the default on arm64 only, where it reproduces the legacy result
-//    bit for bit. On x86 the legacy loop is vectorized differently (4-wide
-//    gathers, several partial sums), so the canonical order moves x86 results
-//    in the last bits: there it stays opt-in (PTM_SPMV_CANONICAL=1) until a
-//    tolerance is signed off. PTM_SPMV_CANONICAL=0 forces the legacy loop
-//    anywhere (for A/B comparisons).
+// Two kernels compute y = F x. The legacy loop leaves the order of each row sum
+// to the compiler, which -ffast-math allows to split. The canonical kernel fixes
+// the order: two interleaved partial sums over the even- and odd-indexed
+// nonzeros, each a chain of fused multiply-adds from 0, added together, then
+// one fused multiply-add for an odd last element. Reassociation and contraction
+// are pinned. This is the order the compiler produces for the legacy loop on
+// arm64, so there the two kernels agree bit for bit and the canonical kernel is
+// the default. On x86 the legacy loop is vectorized differently and the
+// canonical order changes the last bits, so there it runs only with
+// PTM_SPMV_CANONICAL=1. PTM_SPMV_CANONICAL=0 selects the legacy loop on any ISA.
+// matvec2 reads its two inputs from one interleaved array, one cache line per
+// column instead of two.
 // ---------------------------------------------------------------------------
 #if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
 #define PTM_SPMV_FMA(a, b, c) std::fma((a), (b), (c))
@@ -334,6 +337,7 @@ static constexpr bool kSpmvCanonicalDefault = true;
 static constexpr bool kSpmvCanonicalDefault = false;
 #endif
 
+/// Whether the canonical CSR kernel is used (ISA default or PTM_SPMV_CANONICAL)
 static bool spmvCanonical() {
     static const bool on = [] {
         bool v = kSpmvCanonicalDefault;
@@ -358,8 +362,19 @@ static bool spmvCanonical() {
 }
 
 namespace {
-// Y[i*W + j] = sum_k vals[k] * X[cols[k]*W + j], j < W, in the canonical order
-// described above. X and Y are interleaved n x W.
+/**
+ * @brief CSR product of W interleaved vectors in the canonical summation order.
+ *
+ * Y[i W + j] = sum_k vals[k] X[cols[k] W + j] over the nonzeros k of row i,
+ * for j < W.
+ *
+ * @param n     Number of rows
+ * @param ip    Row pointers, size n + 1
+ * @param cols  Column index per nonzero
+ * @param vals  View factor per nonzero
+ * @param X     Input, n x W interleaved
+ * @param Y     Output, n x W interleaved
+ */
 template <int W>
 void spmvCanonicalKernel(long n, const int64_t* __restrict ip, const int32_t* __restrict cols,
                          const float* __restrict vals, const double* __restrict X,
@@ -458,11 +473,13 @@ static bool radIterTraceEnabled() {
     return on;
 }
 
+/// PTM_RAD_ITER_TRACE_FULL is set: run every iteration, without the early exit
 static bool radIterTraceFull() {
     static const bool on = (std::getenv("PTM_RAD_ITER_TRACE_FULL") != nullptr);
     return on;
 }
 
+/// One trace line: absolute change, maximum radiosity and their ratio
 static void radIterTrace(const char* tag, long solve_id, int iter,
                          double max_change, double max_val) {
     if (!radIterTraceEnabled()) return;
@@ -473,15 +490,12 @@ static void radIterTrace(const char* tag, long solve_id, int iter,
 }
 
 #ifdef PTM_GPU_OPENCL
-// Fuse the two radiosity bands into one CSR traversal on the GPU (default ON).
-//
-// The band-separated solve runs the SAME matrix twice per timestep; the fused
-// route reads each row once and accumulates both bands, exactly as the CPU
-// solveTwoBandJacobiFused() has always done. Per band the arithmetic is
-// unchanged, so the two routes are expected to agree bit for bit -- the escape
-// hatch exists so that equivalence can be MEASURED (and so a future divergence
-// can be bisected without a rebuild), not because either answer is provisional.
-// Turning it off is announced: a quietly slower path is still a silent override.
+// Fuse the two radiosity bands into one CSR traversal on the GPU (default on).
+// The band-separated route traverses the same matrix twice per step. The fused
+// route reads each row once and accumulates both bands, as the CPU
+// solveTwoBandJacobiFused() does. The arithmetic per band is the same, so the
+// two routes are expected to agree bit for bit. PTM_RAD_GPU_FUSE_BANDS=0 selects
+// the separate route for comparison, with a message in the log.
 static bool gpuFuseBands() {
     static const bool on = []() {
         const char* e = std::getenv("PTM_RAD_GPU_FUSE_BANDS");
@@ -510,9 +524,10 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
     emissivity_ = emissivity;
     areas_ = areas;
 
-    // Optional radiation-emissivity override (PTM_RAD_EMISSIVITY) for consistency
-    // studies: forces the radiosity emissivity (and hence reflectivity = 1-eps below)
-    // to a single value, independent of the body/config-propagation path.
+    // PTM_RAD_EMISSIVITY sets one radiosity emissivity for every facet, and with
+    // it the reflectivity 1 - eps below. The surface energy balance keeps the body
+    // emissivity, so absorption, emission and scattering do not share one emissivity
+    // (Kirchhoff's law), and a warning is printed.
     if (const char* re = std::getenv("PTM_RAD_EMISSIVITY")) {
         double e = std::atof(re);
         if (e > 0.0 && e <= 1.0 && !emissivity_.empty()) {
@@ -534,11 +549,11 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
         reflectivity_[i] = 1.0 - emissivity_[i];
     }
 
-    // Albedo fix (PTM_SOLAR_ALBEDO): the reflected-SOLAR source should scatter the
-    // solar Bond albedo (~0.12), not the thermal reflectivity 1-eps (~0.05). When the
-    // env is set we fill a separate solar_reflectivity_ used only for the solar source
-    // (computeScatteredSolar + the solar_source term in solve); the thermal multiple-
-    // scattering rho*F*B keeps 1-eps. Unset => empty => byte-identical legacy behavior.
+    // PTM_SOLAR_ALBEDO sets the reflectance of the scattered-sunlight source to a
+    // Bond albedo A, held in solar_reflectivity_ (computeScatteredSolar and the
+    // solar source term of solve). The thermal multiple scattering rho F B keeps
+    // rho = 1 - eps. Without it solar_reflectivity_ stays empty, and sunlight is
+    // scattered with 1 - eps.
     if (const char* sa = std::getenv("PTM_SOLAR_ALBEDO")) {
         double a = std::atof(sa);
         if (a > 0.0 && a < 1.0) {
@@ -548,13 +563,12 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
         }
     }
 
-    // Band-separated (visible + thermal-IR) radiosity (PTM_RAD_TWO_BAND). See
-    // docs/two-band-radiosity-derivation.tex. OFF by default => the legacy single
-    // gray band runs, byte-identical to the committed behavior. When ON, the visible
-    // channel scatters/absorbs with the Bond albedo A (from PTM_SOLAR_ALBEDO above),
-    // the IR channel is unchanged, and their two absorbed indirect fluxes are summed.
-    // A Bond albedo is REQUIRED: if none was supplied we warn LOUDLY and fall back to
-    // gray rather than silently inventing one (there is no universal default albedo).
+    // PTM_RAD_TWO_BAND turns on band-separated radiosity from the environment
+    // (radiation.band_separated does it through enableTwoBand()). The visible
+    // band scatters with the Bond albedo A and absorbs 1 - A, the IR band scatters
+    // with 1 - eps and absorbs eps, and the two absorbed fluxes are summed
+    // (docs/radiation-exchange.md, section 3). It needs a Bond albedo. Without
+    // PTM_SOLAR_ALBEDO the gray solve runs, with a warning.
     if (const char* tb = std::getenv("PTM_RAD_TWO_BAND")) {
         if (tb[0] && tb[0] != '0') {
             if (solar_reflectivity_.empty()) {
@@ -572,20 +586,19 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
         }
     }
 
-    // Pre-allocate work arrays
     radiosity_.resize(n, 0.0);
     radiosity_new_.resize(n, 0.0);
     temp_vec_.resize(n, 0.0);
 
-    // View-factor row-sum overshoot per-partner corrected VF (full replacement). If PTM_HMATRIX_VF_REPLACE points
-    // at a symmetric CSR built from the occlusion-exact referee (tools/vf_referee/assemble_vf.py), REPLACE the
-    // stored H-matrix operator with it: fixes the near-field over-count AND the floor
-    // under-coupling in one reciprocal, ΣF<=1 matrix. Format: int32 n, float64 geomhash,
-    // int64 indptr[n+1], int64 nnz, int32 cols[nnz], float data[nnz]. FAIL-LOUD (abort) on any
-    // invariant violation (mesh-identity mismatch, rows>1, negatives) — a corrupt/mismatched
-    // correction must NEVER run silently (mirrors the Sinkhorn gate). Unset => byte-identical.
+    // PTM_HMATRIX_VF_REPLACE names a symmetric sparse view-factor matrix assembled
+    // offline (tools/vf_referee/assemble_vf.py) from occlusion-tested pairs. It
+    // replaces the operator built at construction. File layout: int32 n, float64
+    // geometry hash, int64 indptr[n + 1], int64 nnz, int32 cols[nnz],
+    // float32 data[nnz]. The run stops on a wrong face count, a geometry hash
+    // that does not match this mesh, a truncated file, a row sum above 1 + 1e-6 or
+    // an entry below -1e-9.
     if (const char* vfr = std::getenv("PTM_HMATRIX_VF_REPLACE")) {
-        // Mesh-identity hash from the face areas (matches assemble_vf.py GEOMHASH).
+        // Geometry hash sum_i (A_i + 1e-9 (i + 1) A_i), as in assemble_vf.py
         double meshHash = 0.0;
         for (size_t i = 0; i < n; ++i) meshHash += areas_[i] + static_cast<double>(i + 1) * areas_[i] * 1e-9;
         std::ifstream vf(vfr, std::ios::binary);
@@ -628,10 +641,9 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
             if (s > 1.0 + 1e-6) ++nover;
             maxrs = std::max(maxrs, s);
         }
-        // [VF-STATS] (Moon3D R1, C4): what the loaded operator IS -- size, sparsity,
-        // partners per face and the terrain/sky split -- in one line, for every run
-        // that loads a referee CSR. Statistics only; nothing below reads them.
-        // Same field order as tools/vf_referee/vf_stats.py banner().
+        // One log line describing the loaded matrix: size, sparsity, partners per
+        // face, and row sums sum_j F_ij with the sky fraction 1 - sum_j F_ij.
+        // Statistics only, in the field order of tools/vf_referee/vf_stats.py.
         {
             std::vector<double> rsum(static_cast<size_t>(nn)), cnt(static_cast<size_t>(nn));
             for (int32_t i = 0; i < nn; ++i) {
@@ -676,25 +688,13 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
                       << "must not run — re-assemble. Aborting.\n";
             std::exit(3);
         }
-        // Install the corrected CSR as the CPU SparseVFOperator -- ALWAYS, and
-        // whatever the run intends to do with it.
-        //
-        // ⛔ The route CANNOT be decided here. initCommon() runs from the
-        // CONSTRUCTOR; setConfig() has not happened yet, so config_ still holds
-        // RadiationConfig's defaults and config_.use_gpu is false no matter what
-        // the YAML says. A route chosen from it here reads a value that is never
-        // the user's -- measured 2026-08-16 on the real polar-site matrix, where a
-        // config with `radiation.use_gpu: true` and no environment override took
-        // the CPU branch and announced "ROUTE = CPU (radiation.use_gpu in the
-        // config)". That is worse than the env-var-only reachability it replaced,
-        // because it LOOKS like it honors the config.
-        //
-        // So the decision moved to initGPU(), which runs after setConfig() and is
-        // the one place that knows whether a GPU rung is even possible:
-        // promoteVfReplaceToGpuOperator() nominates THIS operator's own float32
-        // CSR for the upload. The CPU operator is never destroyed (and is not even
-        // copied), so the fallback when the GPU declines is the production CPU
-        // solver by construction rather than by repair.
+        // The matrix is always installed as the CPU SparseVFOperator. The CPU or
+        // GPU route cannot be chosen here: initCommon() runs from the constructor,
+        // before setConfig(), so config_.use_gpu still holds its default (false)
+        // whatever the configuration holds. initGPU() runs after setConfig() and
+        // chooses the route. promoteVfReplaceToGpuOperator() nominates this
+        // operator's float32 CSR for the upload. The CPU operator is kept, so a
+        // declined GPU route falls back to the CPU solver on the same matrix.
         {
             F_op_ = std::make_unique<SparseVFOperator>(static_cast<size_t>(nn),
                         std::move(indptr), std::move(cols), std::move(data));
@@ -707,15 +707,12 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
                          "SparseVFOperator; initGPU() promotes it to the GPU radiosity operator when "
                          "radiation.use_gpu is set, and names the route it took."
                       << std::endl;
-            // TRIPWIRE (diagnostic only -- changes no number). F_ptr_ is the
-            // constructor's ViewFactorMatrix and this replacement does NOT
-            // repoint it, so if the solver was built by the SPARSE constructor
-            // (a real .vf base rather than the H-matrix/empty-stub base every
-            // polar-site config uses) two different matrices are now live at once:
-            // F_op_ holds the corrected CSR, F_ptr_ still points at the
-            // uncorrected loaded one. Gauss-Seidel reads F_ptr_ ONLY, so the
-            // CPU route would silently solve the uncorrected matrix while the
-            // banner claims otherwise. Shout; do not guess a repair.
+            // F_ptr_, the ViewFactorMatrix of the sparse constructor, is not
+            // repointed by this replacement. If the solver was built from a
+            // sparse .vf file rather than an H-matrix or empty base, F_op_ holds
+            // the replacement and F_ptr_ the original. Gauss-Seidel reads F_ptr_
+            // only, so the CPU route would solve the original matrix. A warning
+            // is printed. Nothing is changed.
             if (F_ptr_ != nullptr) {
                 std::cerr << "  [PTM_HMATRIX_VF_REPLACE] WARNING: the solver also holds a "
                              "SEPARATE loaded view-factor matrix (" << F_ptr_->numNonZeros()
@@ -728,11 +725,10 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
                              "trusting it.\n";
             }
         }
-        // If a radiance-prune receipt sidecar sits next to the CSR, surface a
-        // one-line provenance summary (eps + max discarded flux). The CSR was
-        // pruned at ASSEMBLY time (assemble_vf.py); this just reports the
-        // trade that was accepted. Minimal line-based parse; absent or
-        // unparseable => silent (the CSR itself remains authoritative).
+        // A radiance-prune receipt next to the CSR (written by assemble_vf.py,
+        // which pruned small entries at assembly) is summarized in one log line:
+        // the threshold eps [W m^-2] and the largest discarded flux. A missing or
+        // unreadable receipt prints nothing.
         {
             const std::string rcpt = std::string(vfr) + ".prune_receipt.json";
             std::ifstream rf2(rcpt);
@@ -763,10 +759,11 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
         }
     }
 
-    // The H-matrix approximation is not the validated view-factor method. Say so,
-    // once, whenever it is the operator this run solves: an in-engine H-matrix
-    // build (radiation.use_hmatrix) or an H-matrix file. An H-matrix base that a
-    // PTM_HMATRIX_VF_REPLACE matrix replaced (the empty stub) is not solved.
+    // The H-matrix approximation is not the standard view-factor method. A
+    // warning is printed once when it is the operator this run solves, built in
+    // the engine (radiation.use_hmatrix) or read from an H-matrix file. An
+    // H-matrix base replaced by a PTM_HMATRIX_VF_REPLACE matrix (the empty stub)
+    // is not solved.
     if (use_hmatrix_ && !vf_replace_cpu_route_) {
         std::cerr << "\n*** WARNING: NON-STANDARD RADIATIVE EXCHANGE. This run solves the H-matrix\n"
                      "*** approximation of the view factors (radiation.use_hmatrix: true, or an\n"
@@ -775,16 +772,15 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
                      "*** sparse method; see docs/radiation-exchange.md section 5.\n" << std::endl;
     }
 
-    // View-factor row-sum overshoot row-sum correction (occlusion-aware referee). Install a symmetric
-    // diagonal-congruence wrapper D F D over F_op_ so the effective row sums match a
-    // reference (true occluded) row sum supplied via PTM_HMATRIX_ROWFIX (a raw file of
-    // n float64 = referee Sum_j F_ij per face, e.g. from an offline Monte Carlo referee).
-    //   PTM_HMATRIX_ROWFIX_MODE=damp (default): target_i = min(stored_i, ref_i) => reductions
-    //     only (fixes the near-field over-weight + the Sum F > 1 renorm runaway).
-    //   =full: target_i = ref_i => signed (also restores mild under-coupling).
-    // The wrapper preserves reciprocity and restores F_sky>0; the vf_row_norm_ block
-    // below then recomputes from the corrected operator (=> a no-op where target<=1).
-    // Unset => wrapper never installed => byte-identical.
+    // Row-sum correction of the operator (PTM_HMATRIX_ROWFIX). The file holds n
+    // float64 reference row sums sum_j F_ij, for example from an offline Monte
+    // Carlo calculation. The operator is wrapped as D F D with D diagonal, chosen
+    // so that the row sums d_i (F d)_i reach a target. Since D is diagonal,
+    // D F D keeps the reciprocity A_i F_ij = A_j F_ji of F. In damp mode
+    // (PTM_HMATRIX_ROWFIX_MODE, default) the target is min(stored_i, ref_i),
+    // so rows are only reduced. In full mode it is ref_i, capped at RCAP times
+    // the stored row sum, so rows may also grow. The row normalization below is
+    // then computed from the wrapped operator.
     if (const char* rf = std::getenv("PTM_HMATRIX_ROWFIX")) {
         std::ifstream tf(rf, std::ios::binary);
         std::vector<double> ref(n, 0.0);
@@ -802,11 +798,9 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
             const bool damp = !full;
             std::vector<double> ones(n, 1.0), stored(n, 0.0);
             F_op_->matvec(ones, stored);
-            // Targets. DAMP: reductions only (target=min(stored,ref)) -> a stable contraction.
-            // FULL: also RESTORE under-coupling (target=ref), but cap near-zero-stored rows at
-            // RCAP*stored (partial restoration) so d does not blow up as ~sqrt(ref/stored); the
-            // over-coupled rows still reduce to ref. target <= ref <= 1 ALWAYS (restoration never
-            // exceeds the referee truth).
+            // Targets. Damp: min(stored, ref). Full: ref, capped at RCAP stored so
+            // that d does not grow like sqrt(ref/stored) on rows with a small
+            // stored sum. In both modes target <= ref.
             const double RCAP  = std::getenv("PTM_HMATRIX_ROWFIX_RCAP")  ? std::atof(std::getenv("PTM_HMATRIX_ROWFIX_RCAP"))  : 4.0;
             const double DMAX  = std::getenv("PTM_HMATRIX_ROWFIX_DMAX")  ? std::atof(std::getenv("PTM_HMATRIX_ROWFIX_DMAX"))  : 4.0;
             const double RELAX = std::getenv("PTM_HMATRIX_ROWFIX_RELAX") ? std::atof(std::getenv("PTM_HMATRIX_ROWFIX_RELAX")) : (full ? 0.25 : 0.5);
@@ -818,15 +812,16 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
                 if (damp) {
                     target[i] = std::min(stored[i], t);
                 } else {
-                    double cap = RCAP * stored[i];        // partial-restoration cap for near-zero rows
+                    double cap = RCAP * stored[i];        // cap for rows with a small stored sum
                     if (t > cap) { t = cap; ++n_capped; }
                     target[i] = t;
                 }
             }
-            // Symmetric Sinkhorn: rowsum(D F D)_i = d_i (F d)_i -> target_i. Stabilizations (FULL):
-            // (a) negative-ACA-entry negative/zero guard (skip update where (F d)_i<=0), (b) under-relaxation,
-            // (c) clamp d in [DMIN, DMAX] to bound amplification (DMIN small so the over-count rows
-            // that need d~0.15 still reduce). The fail-loud gate below is the arbiter.
+            // Symmetric Sinkhorn iteration for d_i (F d)_i = target_i:
+            // d_i <- d_i (target_i / (d_i (F d)_i))^RELAX, with RELAX < 1 for
+            // under-relaxation. A row with (F d)_i <= 0, possible with negative
+            // low-rank entries of an H-matrix, is skipped, and d is clamped to
+            // [DMIN, DMAX]. Convergence is checked after the loop.
             std::vector<double> d(n, 1.0), Fd(n, 0.0);
             const int SINK_ITERS = full ? 300 : 50;
             const double DMIN = 1e-3;
@@ -835,7 +830,7 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
                 for (size_t i = 0; i < n; ++i) {
                     if (stored[i] <= 1e-12 || target[i] <= 0.0) { d[i] = 1.0; continue; }
                     double g = Fd[i];
-                    if (g <= 1e-30) continue;             // negative/zero row-sum guard (negative ACA entries)
+                    if (g <= 1e-30) continue;             // zero or negative (F d)_i
                     double rs = d[i] * g;
                     if (rs > 1e-30) d[i] *= std::pow(target[i] / rs, RELAX);
                     if (d[i] > DMAX) d[i] = DMAX; else if (d[i] < DMIN) d[i] = DMIN;
@@ -848,12 +843,11 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
                 if (std::fabs(d[i] - 1.0) > 1e-6) ++nfix;
                 if (!std::isfinite(d[i])) dfinite = false;
             }
-            // Fail-loud convergence GATE. The FULL-mode congruence can DIVERGE when it
-            // amplifies near-zero-stored rows (d_i>1 compounding via d_i d_j) or hits ACA
-            // far-field negative entries -> row sums blow up to ~1e19, mean<0. A
-            // diverged D would make the coupled solve produce garbage (observed 2026-07-19:
-            // FULL ran ~14h to T=4.8e9 K). NEVER install a diverged correction: abort so the
-            // caller must switch to DAMP or fix the inputs. Tolerance explicit + logged.
+            // Full mode can diverge, through d_i > 1 compounding as d_i d_j on rows
+            // with a small stored sum, or through negative far-field entries, and a
+            // diverged D makes the coupled solve meaningless. The run stops unless
+            // every d_i is finite and max_i |d_i (F d)_i - target_i| <= tol
+            // (PTM_HMATRIX_ROWFIX_TOL, default 1e-2).
             const char* tolEnv = std::getenv("PTM_HMATRIX_ROWFIX_TOL");
             const double tol = tolEnv ? std::atof(tolEnv) : 1e-2;
             if (!dfinite || !std::isfinite(maxres) || maxres > tol) {
@@ -882,11 +876,11 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
         }
     }
 
-    // View-factor row normalization (energy conservation / radiosity stability).
-    // Compute the row sums Σ_j F_ij once via a single F·1 matvec. The M1 point
-    // estimator overshoots in the near field, so on fine/concave meshes some rows
-    // sum to > 1, which makes the radiosity gain > 1 and the coupling diverge.
-    // Store 1/max(1, Σ_j F_ij) and apply it after every F·x in the solve.
+    // Row normalization w_i = 1/max(1, sum_j F_ij), from one product F 1, applied
+    // after every product F x in the solve (docs/radiation-exchange.md, section
+    // 4.5). The point estimator of the view factor overestimates in the near
+    // field, so on fine or concave meshes some rows sum to more than 1, the
+    // radiosity gain exceeds 1 and the iteration diverges.
     {
         std::vector<double> ones(n, 1.0), rowsum(n, 0.0);
         if (F_op_) F_op_->matvec(ones, rowsum);
@@ -905,9 +899,7 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
                   << ", mean=" << (n ? sum_rs / static_cast<double>(n) : 0.0)
                   << " (" << n_over << "/" << n
                   << " rows > 1 renormalized for energy conservation)" << std::endl;
-        // Optional diagnostic: dump per-face VF row sums for completeness checks
-        // (e.g. is the floor<->distant-wall coupling captured?). Set the env var
-        // PTM_DUMP_VF_ROWSUMS to a path. Format: uint32 n, then n float64.
+        // PTM_DUMP_VF_ROWSUMS=<path> writes the row sums: uint32 n, then n float64
         if (const char* dp = std::getenv("PTM_DUMP_VF_ROWSUMS")) {
             std::ofstream ro(dp, std::ios::binary);
             if (ro) {
@@ -922,10 +914,9 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
 }
 
 void RadiositySolver::setSolarAlbedo(const std::vector<double>& solar_albedo) {
-    // Per-face, time-updatable visible Bond albedo A_i (A2). Sourced from the SAME
-    // albedo the surface BC absorbs with (per-face angular/Hapke), so the reflected
-    // A_i·Q_solar the enclosure receives matches the (1-A_i)·Q_solar the BC absorbs
-    // and energy closes per face. Size must match the face count.
+    // The caller passes the albedo the surface boundary condition absorbs with,
+    // so the reflected A_i Q_solar and the absorbed (1 - A_i) Q_solar add up to
+    // Q_solar on every facet
     if (solar_albedo.size() != emissivity_.size()) {
         std::cerr << "  [RadiositySolver::setSolarAlbedo] WARNING: albedo size "
                   << solar_albedo.size() << " != face count " << emissivity_.size()
@@ -933,11 +924,10 @@ void RadiositySolver::setSolarAlbedo(const std::vector<double>& solar_albedo) {
         return;
     }
     solar_reflectivity_ = solar_albedo;
-    // No cache to invalidate (the visible solve is re-run each call). last_indirect_*
-    // are recomputed on the next solve().
+    // Nothing is cached. The visible band is solved again on every call.
 }
 
-// --- direct-beam (source) albedo, distinct from the diffuse operator ---
+// Direct-beam (source) albedo, separate from the diffuse albedo of the operator
 
 void RadiositySolver::setSolarSourceAlbedo(const std::vector<double>& source_albedo) {
     if (source_albedo.size() != emissivity_.size()) {
@@ -952,9 +942,8 @@ void RadiositySolver::setSolarSourceAlbedo(const std::vector<double>& source_alb
     checkSourceAlbedoGPURepresentable();
 }
 
-// By value: an lvalue caller pays the one copy it always did; a caller that is
-// done with its batch moves it in (no copy of ~0.7 GB per 1.8 M-face batch). A
-// rejected batch leaves the installed state untouched, as before.
+// Taken by value so that a caller finished with its batch can move it in. A
+// rejected batch leaves the installed state unchanged.
 void RadiositySolver::setSolarSourceAlbedoBatch(
     std::vector<std::vector<double>> source_albedo) {
     for (const auto& v : source_albedo) {
@@ -978,12 +967,11 @@ void RadiositySolver::clearSolarSourceAlbedo() {
     src_albedo_gpu_ok_ = true;
 }
 
-// The GPU kernel computes solar_source[i] = reflectivity[i] * solar_flux[i] with
-// reflectivity = the OPERATOR albedo A_op. A source albedo A_src != A_op is therefore
-// expressed by pre-scaling the uploaded flux by A_src/A_op, which is undefined where
-// A_op -> 0. Rather than silently dropping those faces' reflected sunlight (the exact
-// archetype of the two-band source-albedo defect), refuse the GPU two-band path and let the CPU
-// two-band solve -- which multiplies A_src in directly and needs no ratio -- run.
+// The GPU kernel forms solar_source[i] = reflectivity[i] solar_flux[i] with the
+// operator albedo A_op as reflectivity. A source albedo A_src different from A_op
+// is applied by scaling the uploaded flux by A_src/A_op, which is undefined as
+// A_op -> 0. If any facet has A_op < 1e-6, the GPU two-band path is disabled and
+// the CPU two-band solve, which multiplies by A_src directly, runs instead.
 void RadiositySolver::checkSourceAlbedoGPURepresentable() {
     src_albedo_gpu_ok_ = true;
     if (solar_albedo_source_.empty() && solar_albedo_source_batch_.empty()) return;
@@ -1007,7 +995,8 @@ void RadiositySolver::checkSourceAlbedoGPURepresentable() {
 }
 
 void RadiositySolver::enableTwoBand() {
-    // D1: config-driven activation (no env). Never invents an albedo — the archetype.
+    // Band separation needs a Bond albedo from setSolarAlbedo(). Without one the
+    // solve stays gray, with a warning.
     if (solar_reflectivity_.empty()) {
         std::cerr << "  [radiation.band_separated] WARNING: two-band requested via config but no "
                      "per-face Bond albedo was supplied (setSolarAlbedo); staying GRAY.\n";
@@ -1018,15 +1007,10 @@ void RadiositySolver::enableTwoBand() {
         std::cout << "  [radiation.band_separated] band-separated radiosity ACTIVE (config): "
                      "visible band absorbs 1-A_i, IR band absorbs eps_i; Q_ind = vis + ir.\n";
 #ifdef PTM_GPU_OPENCL
-        // Never substitute CPU for a GPU request silently. If the GPU solver was
-        // already initialized (initGPU ran) before two-band was enabled, the GPU
-        // two-band gate (two_band_gpu_ok_, set inside initGPU) never engaged, so
-        // every solve falls back to the CPU two-band path. Warn once so this perf
-        // substitution is visible. To engage the single-GPU two-band mirror,
-        // enable two-band BEFORE initGPU (source the per-face albedo before
-        // RadiationExchangeManager::prepare()); production radiosity is CPU-only
-        // for two-band until that ordering fix / the multi-GPU + H-matrix two-band
-        // mirror lands.
+        // two_band_gpu_ok_ is set in initGPU(). If initGPU() ran before this call,
+        // the GPU two-band path is not engaged and every solve runs the CPU
+        // two-band path, with a warning. To use the GPU, enable two-band (and set
+        // the albedo) before RadiationExchangeManager::prepare().
         if (use_gpu_ && !two_band_gpu_ok_) {
             std::cerr << "  [radiation.band_separated] WARNING: two-band was enabled AFTER GPU "
                          "initialization; the single-GPU two-band path is NOT engaged -> running "
@@ -1055,8 +1039,7 @@ RadiositySolver::RadiositySolver(const HMatrixViewFactor& H,
     initCommon(emissivity, areas);
 }
 
-// Default destructor in the .cpp where forward-declared GPU types are
-// fully visible.
+// Defined here, where the forward-declared GPU types are complete
 RadiositySolver::~RadiositySolver() = default;
 
 void RadiositySolver::initGPU() {
@@ -1071,46 +1054,28 @@ void RadiositySolver::initGPU() {
         if (config_.verbose) {
             std::cout << "[RadiositySolver] GPU not requested, using CPU path" << std::endl;
         }
-        // gpu_rung_reachable = FALSE: this function returns before the degrade
-        // ladder, so no rung is ever attempted from here and a forced GPU route
-        // would have no consumer. Promoting anyway used to change the run
-        // instead of doing nothing -- clearing use_hmatrix_ and pointing F_ptr_
-        // at the promoted matrix flipped the CPU solve from the fused two-band
-        // Jacobi to Gauss-Seidel, and the promoted copy stayed resident for the
-        // whole run with nothing reading it. An env var that cannot be honored
-        // must say so and change nothing.
+        // No GPU rung is tried on this path, so a replacement matrix is not
+        // promoted and the CPU solve is left as it is. Even a route forced by
+        // PTM_HMATRIX_VF_REPLACE_GPU is ignored here, with a message.
         promoteVfReplaceToGpuOperator(false);   // reports ROUTE = CPU
         return;
     }
 
-    // A PTM_HMATRIX_VF_REPLACE matrix is installed as a CPU operator at load time
-    // (initCommon runs before setConfig, so it cannot know the route). THIS is
-    // where the config is available, so this is where the route is chosen.
+    // The configuration is known here (initCommon ran before setConfig), so this
+    // is where the route of a PTM_HMATRIX_VF_REPLACE matrix is chosen
     promoteVfReplaceToGpuOperator(true);
 
-    // Reachability, stated once and unmissably. PTM_HMATRIX_VF_REPLACE without
-    // Two-band radiosity on the GPU (B1). The GPU path mirrors the CPU two-band by
-    // running the two verified gray kernels twice per solve (IR: solar=0, normal
-    // ε/1-ε; visible: temps=0, properties ε←1-A, ρ←A, source=A·Q) and summing —
-    // see solveGPU().
-    //
-    // The GPU Jacobi kernel now applies vf_row_norm_ INSIDE its iteration (the
-    // row_norm buffer uploaded below), exactly as the CPU Jacobi does, so both
-    // paths iterate the same operator ρ·(norm⊙F). A Σ_j F_ij > 1 row is therefore
-    // no longer a reason to refuse the GPU.
-    //
-    // What remains is the physics: Jacobi on B = S + ρ⊙(norm⊙F)B converges iff the
-    // iteration matrix has spectral radius < 1, and the row-sum bound on that is
-    //     gain = ρ_max · max_i (norm_i · Σ_j F_ij) = ρ_max · max_i min(Σ_j F_ij, 1).
-    // The row norm caps the second factor at 1, so the gate can only fire for a
-    // genuinely pathological enclosure — a perfect reflector (Bond albedo A ≥ 1 or
-    // emissivity ε ≤ 0), for which the radiosity series does not converge at all
-    // and no tolerance would make it. That is the check below; there is no ε-band
-    // on Σ_j F_ij, so it cannot disagree with the CSR loader's 1 + 1e-6 acceptance
-    // the way the old any_over test did (it vetoed a 509,337-face mesh over a
-    // single row 2.03e-9 above 1 — pure float32 accumulation noise).
+    // Two-band radiosity on the GPU solves the IR band (eps and 1 - eps, no solar
+    // source) and the visible band (absorptance 1 - A, reflectance A, source A Q,
+    // no emission) and sums the absorbed fluxes (solveGPUTwoBand). The GPU Jacobi
+    // kernel applies the row normalization w inside the iteration, as the CPU
+    // Jacobi does, so both iterate B = S + rho (w F) B. Jacobi converges if and
+    // only if the spectral radius of rho (w F) is below 1, and its row-sum bound
+    //     gain = rho_max max_i (w_i sum_j F_ij) = rho_max max_i min(sum_j F_ij, 1)
+    // is below 1 unless rho_max >= 1, a perfect reflector (A >= 1 or eps <= 0).
+    // Only that case declines the GPU here.
     if (two_band_) {
-        // Effective row sum after normalization; by construction ≤ 1.
+        // Largest row sum after normalization, <= 1
         const double sigma_eff = std::min(vf_row_sum_max_, 1.0);
         double rho_max = 0.0;
         for (double r : reflectivity_) rho_max = std::max(rho_max, r);          // IR: 1-ε
@@ -1132,12 +1097,11 @@ void RadiositySolver::initGPU() {
             releaseVfReplaceGpuOperator("GPU two-band declined this enclosure.");
             return;
         }
-        // Fall through to initialization below (multi-GPU pool first, then
-        // single-GPU); both rungs run the band-separated orchestration —
-        // solveBatch() for the pool, solveGPUTwoBand() for single-GPU.
+        // Continue to the multi-GPU pool, then the single GPU. Both run the two
+        // bands: solveBatch() for the pool, solveGPUTwoBand() for one GPU.
     }
 
-    // GPU solver works best with sparse view factors, not H-matrix
+    // The GPU solver needs a sparse view-factor matrix
     if (use_hmatrix_) {
         std::cerr << "Warning: GPU radiosity solver not supported with H-matrix; "
                   << "using CPU path\n";
@@ -1154,55 +1118,41 @@ void RadiositySolver::initGPU() {
     size_t n = emissivity_.size();
     size_t nnz = gpuCsrNumNonZeros();
 
-    // The multi-GPU pool handles both gray and two-band (2d): the per-device
-    // solvers do the IR + visible solve with per-band capture in solveBatch().
+    // The multi-GPU pool handles gray and two-band solves. The per-device solvers
+    // return the two bands separately to solveBatch().
     const bool want_pool = (config_.gpu_devices > 1)
                             || !config_.gpu_device_ids.empty();
 
-    // Device footprint. The single-GPU solver and every pool device each hold a
-    // FULL replica of the CSR. The 32-bit addressing wall is handled by
-    // the solver's chunked sub-buffers, so there is NO per-buffer nnz ceiling
-    // here (the old 100M-nnz "soft limit" is retired) -- the only question is
-    // whether the replica + working buffers fit a device's VRAM.
+    // Device footprint. The single GPU and every pool device each hold a full
+    // copy of the CSR. The solver splits it into sub-buffers for 32-bit
+    // addressing, so nnz has no limit per buffer. The copy and the working
+    // buffers must fit in the device memory.
     const size_t csr_bytes = nnz * sizeof(float)      // values (float on device)
                            + nnz * sizeof(int)        // column indices
                            + (n + 1) * sizeof(int);   // row pointers (int32 on device)
-    // Working set in units of one n-float buffer, counted rather than guessed --
-    // an under-stated footprint is how a fit check passes and the upload then
-    // fails on the device.
-    //   gray (15): radiosity, radiosity_new, F_B, temperatures, solar_flux,
-    //              emission, solar_source, indirect_flux, emissivity,
-    //              reflectivity, row_norm (11) + the 4-segment residual scratch.
-    //   two-band  (+7): radiosity_vis, radiosity_vis_new, F_B_vis,
-    //              emissivity_vis, reflectivity_vis, indirect_flux_vis, zeros.
-    // Rounded up by one for the partial-max buffers and driver slack.
+    // Working set in units of one n-float buffer. Gray: radiosity,
+    // radiosity_new, F_B, temperatures, solar_flux, emission, solar_source,
+    // indirect_flux, emissivity, reflectivity and row_norm (11), plus 4 for the
+    // residual scratch, plus 1 for the partial-max buffers and driver slack, 16 in
+    // all. Two-band adds radiosity_vis, radiosity_vis_new, F_B_vis,
+    // emissivity_vis, reflectivity_vis, indirect_flux_vis and zeros (7) and
+    // reserves 26.
     const size_t working_bytes = (two_band_ ? 26 : 16) * n * sizeof(float);
     const size_t needed_bytes = csr_bytes + working_bytes;
 
-    // Real VRAM-fit check (replaces the old fixed 50%-of-total folklore, which
-    // wrongly rejected multi-GB CSRs that fit comfortably): the replica must fit
-    // with a reserve for the driver + kernel scratch (15% of VRAM, min 2 GB).
+    // The copy must fit in device memory less a reserve for the driver and kernel
+    // scratch, max(15% of the device memory, 2 GiB)
     auto deviceReserve = [](size_t global_mem) -> size_t {
         return std::max<size_t>((global_mem / 100) * 15,
                                 static_cast<size_t>(2) * 1024 * 1024 * 1024);
     };
-    // Floor on the headroom this check is allowed to leave behind, in GiB:
-    // gpu.min_vram_margin_gib (default 2.0), overridable with
-    // PTM_GPU_MIN_VRAM_MARGIN_GIB. Resolved in ONE place (gpu_guardrails.h) so
-    // the engine cannot hold two opinions about the same number. 0 = the
-    // pre-2026-08-22 behavior, fit check only.
-    //
-    // Why this exists (2026-08-21 forensics): the reserve above is ONE lump that
-    // is silently shared with every other consumer of the same die -- above all
-    // the GPU thermal pool, which allocates its own per-device working set
-    // (~0.77 GiB at gpu_batch_size=100000, n_layers=23, 961 steps) on the very
-    // dies that hold the CSR replica, while the replica stays resident for the
-    // whole window. Nothing in either path knows about the other. lunar polar site B
-    // passed this check with 0.63 GiB of nominal margin -- less than the thermal
-    // solver's own ask -- and that promotion happened by accident: the view-factor
-    // divisor fix shrank the matrix 8.4% and carried it across the threshold
-    // from "refused, run radiosity on the CPU" to "accepted, 26.55 GiB on four
-    // dies". The floor makes that crossing a decision, not a side effect.
+    // Smallest margin [GiB] the fit may leave: gpu.min_vram_margin_gib (default
+    // 2.0) or PTM_GPU_MIN_VRAM_MARGIN_GIB, resolved in gpu_guardrails.h. 0 checks
+    // the fit only. The reserve above is shared with every other user of the
+    // device, in particular the GPU thermal pool, which allocates its own working
+    // set on the devices that hold the CSR copy while the copy stays resident.
+    // Neither path accounts for the other, so a thin margin is judged by the
+    // policy in gpu_guardrails.h rather than accepted.
     const double min_margin_gib = gpu::guardrails::minVramMarginGib();
     const size_t min_margin_bytes =
         (min_margin_gib > 0.0)
@@ -1215,8 +1165,8 @@ void RadiositySolver::initGPU() {
             static_cast<long long>(deviceReserve(global_mem));
         return avail - static_cast<long long>(needed_bytes);
     };
-    // Has THIS host already carried a replica at least this large? Measured,
-    // not assumed: the record is written only after a successful upload.
+    // Whether this host has already held a copy at least this large. The record
+    // is written only after a successful upload.
     bool host_carried_before = false;
     {
         gpu::VramProfile rec;
@@ -1233,21 +1183,16 @@ void RadiositySolver::initGPU() {
         if (min_margin_bytes == 0) return true;
         const long long margin = deviceMargin(global_mem);
         const double margin_gib = margin / (1024.0 * 1024.0 * 1024.0);
-        // The mitigation the floor stands in for, and whether it is ACTUALLY in
-        // force on this rung -- not whether it would be nice if it were. The
-        // placement decision is taken before this check in the pool path and is
-        // false on the single-GPU rung, which cannot choose its device.
+        // Whether the radiosity copy and the thermal pool are on separate
+        // devices on this rung. The pool path decides placement before this
+        // check. The single-GPU rung cannot choose its device.
         const bool separation_in_force =
             gpu::guardrails::placementDecision().disjoint;
         const auto verdict = gpu::guardrails::judgeVramMargin(
             margin_gib, separation_in_force, host_carried_before, vendor);
         if (verdict == gpu::guardrails::MarginVerdict::Pass) return true;
-        // Everything below is loud. A quiet downgrade is how a run ends up on a
-        // rung nobody chose; a quiet ENFORCEMENT on a platform where the failure
-        // was never observed is the same sin in the other direction; and a
-        // quiet WAIVER would be the worst of the three. Formatted on a LOCAL
-        // stream: see the gb() note below (std::cout arrives here
-        // carrying scientific/setprecision(1) from a progress banner).
+        // Every verdict other than Pass is logged, a refusal, a waiver or an
+        // advisory. The message is formatted on a local stream (see gb below).
         std::ostringstream msg;
         msg << std::fixed << std::setprecision(2)
             << "[Radiosity] VRAM-margin policy: replica would fit with "
@@ -1305,13 +1250,8 @@ void RadiositySolver::initGPU() {
             || verdict == gpu::guardrails::MarginVerdict::WaiveSeparation
             || verdict == gpu::guardrails::MarginVerdict::WaiveHostRecord;
     };
-    // GB, formatted on a LOCAL stream. std::cout arrives here carrying
-    // std::scientific << setprecision(1) from an earlier progress banner, which
-    // rendered the whole ACTIVE RUNG line as "2e+01 GB CSR+working on a 3e+01 GB
-    // device" -- the unwatched side-channel archetype (same fix as thermal_opencl.cpp's
-    // surface-BC certificate), on the one line whose job is to say exactly how
-    // much memory the run just committed. Never format these through the ambient
-    // std::cout state.
+    // Size in GiB, formatted on a local stream. std::cout may carry
+    // std::scientific and a precision of 1 from an earlier progress banner.
     auto gb = [](size_t b) -> std::string {
         std::ostringstream o;
         o << std::fixed << std::setprecision(2) << (b / (1024.0 * 1024.0 * 1024.0));
@@ -1325,17 +1265,15 @@ void RadiositySolver::initGPU() {
           << std::showpos << (b / (1024.0 * 1024.0 * 1024.0));
         return o.str();
     };
-    // Advisory, always on: the margin this check leaves is NOT free space, it is
-    // the budget every other consumer of the same die draws on. The one we can
-    // size is the GPU thermal pool, which allocates on these same dies while the
-    // replica stays resident: ~0.77 GiB/device at the polar-site production settings
-    // (gpu_batch_size=100000, n_layers=23, 961 steps -- thermal_opencl.cpp
-    // buf_flux_all + buf_output_temps dominate at n_faces*n_steps*4 B each).
-    // Below the placement threshold (gpu.placement_margin_gib, default 4 GiB)
-    // the thermal pool alone is a large fraction of what is left, so say so out
-    // loud rather than leaving it to be rediscovered from a power-off. This is
-    // advisory; gpu.min_vram_margin_gib is the knob that actually refuses and
-    // gpu.placement_policy is the one that separates the dies.
+    // Advisory, always on. The margin left by the fit is shared with the GPU
+    // thermal pool, which allocates on the same devices while the CSR copy stays
+    // resident. Its largest buffers (buf_flux_all and buf_output_temps in
+    // thermal_opencl.cpp) take n_faces n_steps 4 bytes each. Below
+    // gpu.placement_margin_gib (default 4 GiB) a warning is printed.
+    // Below gpu.min_vram_margin_gib, gpu::guardrails::judgeVramMargin() drops
+    // the GPU rung (radiosity runs on the CPU), keeps it when the two pools are
+    // on separate devices (gpu.placement_policy), or only prints an advisory,
+    // depending on the thin-margin policy and the vendor.
     auto warnIfThinMargin = [&](size_t global_mem, size_t n_dev) {
         const double advisory_gib =
             gpu::guardrails::policy().placement_margin_gib;
@@ -1355,11 +1293,11 @@ void RadiositySolver::initGPU() {
                "radiation.gpu_devices / thermal.gpu_devices.\n";
         std::cout << msg.str();
     };
-    // Per-host VRAM record. The thresholds above have defaults calibrated on
-    // one 32 GiB Navi21 die; this is where the engine learns what THIS host
-    // actually has and what it has actually carried, and says so once per run.
-    // See gpu/machine_profile.h -- the record is written after a successful
-    // upload only, never after a refusal.
+    // Per-host VRAM record (gpu/machine_profile.h): the device memory of this
+    // host and the largest CSR copy it has held, logged once per run. The
+    // record is written only after a successful upload. The default margin of
+    // 2 GiB suits 32 GiB devices, so a note is printed when it exceeds 10% of
+    // the device memory.
     bool host_vram_context_printed = false;
     auto noteHostVram = [&](size_t global_mem, int n_dev,
                             const std::string& name, const std::string& vendor) {
@@ -1400,9 +1338,8 @@ void RadiositySolver::initGPU() {
     gpu_config.convergence_tolerance = config_.convergence_tolerance;
     gpu_config.convergence_check_interval = config_.convergence_check_interval;
     gpu_config.verbose = config_.verbose;
-    // Two-band runs two solves per call with different sources; a cold start each
-    // solve keeps the visible band from warm-starting off the IR radiosity and makes
-    // the GPU result deterministic + comparable to the always-cold-started CPU path.
+    // Two-band solves start cold, so the visible band does not start from the IR
+    // radiosity and the result matches the CPU path, which always starts cold
     if (two_band_) gpu_config.warm_start = false;
 
     std::vector<float> emissivity_f(n);
@@ -1411,21 +1348,17 @@ void RadiositySolver::initGPU() {
         emissivity_f[i] = static_cast<float>(emissivity_[i]);
         reflectivity_f[i] = static_cast<float>(reflectivity_[i]);
     }
-    // The row normalization travels with the operator, not with the band
-    // properties: upload it once per device, alongside the CSR. All-ones (the
-    // common case) is the kernel's identity seed, so uploading it is a no-op
-    // bitwise — we upload unconditionally anyway so there is no second code
-    // path whose behavior depends on the mesh.
+    // The row normalization belongs to the operator, so it is uploaded once per
+    // device with the CSR. It is uploaded even when every w_i is 1, where it
+    // changes nothing, so that there is one code path for every mesh.
     std::vector<float> row_norm_f(n, 1.0f);
     for (size_t i = 0; i < n && i < vf_row_norm_.size(); ++i) {
         row_norm_f[i] = static_cast<float>(vf_row_norm_[i]);
     }
 
-    // Visible-band property pair (1-A, A), uploaded ONCE per device when band
-    // separation is on. The unfused route instead re-uploaded a property pair
-    // twice per timestep; giving the visible band its own device buffers is what
-    // lets one width-2 traversal serve both bands. Built here from the same
-    // solar_reflectivity_ the per-timestep code used, so the values are identical.
+    // Visible-band absorptance and reflectance (1 - A, A), uploaded once per
+    // device when band separation is on. With its own device buffers the
+    // visible band can share one width-2 traversal with the IR band.
     std::vector<float> vis_emiss_f, vis_refl_f;
     if (two_band_) {
         vis_emiss_f.resize(n);
@@ -1437,9 +1370,9 @@ void RadiositySolver::initGPU() {
         }
     }
 
-    // Single-GPU rung of the degrade ladder. Returns true if it engaged the GPU.
-    // Every failure is loud (never a silent drop to CPU); the CSR upload is
-    // wrapped because uploadViewFactors can throw (chunk/VRAM fail-loud).
+    // Single-GPU rung of the fallback sequence. Returns true if it engaged the
+    // GPU. Every failure is logged. uploadViewFactors can throw, so the upload
+    // is in a try block.
     auto try_single_gpu = [&]() -> bool {
         gpu_solver_ = std::make_unique<gpu::opencl::RadiosityOpenCLSolver>(n, gpu_config);
         if (!gpu_solver_->initialize()) {
@@ -1447,8 +1380,8 @@ void RadiositySolver::initGPU() {
             gpu_solver_.reset();
             return false;
         }
-        // Fault injection (test-only, fail-loud): force the single-GPU rung to
-        // fail so the degrade to CPU can be exercised deliberately.
+        // Test hook: PTM_RAD_FORCE_SINGLE_FAIL makes this rung fail, to exercise
+        // the fallback to the CPU
         if (std::getenv("PTM_RAD_FORCE_SINGLE_FAIL")) {
             std::cerr << "[Radiosity] PTM_RAD_FORCE_SINGLE_FAIL set: forcing single-GPU "
                          "rung failure (test); degrading to CPU radiosity.\n";
@@ -1459,8 +1392,7 @@ void RadiositySolver::initGPU() {
         const std::string dev_vendor = gpu_solver_->getDeviceInfo().vendor;
         noteHostVram(dev_mem, 1, gpu_solver_->getDeviceInfo().name, dev_vendor);
         if (!fitsDevice(dev_mem, dev_vendor)) {
-            // Say WHICH test rejected it. "does not fit" printed after a policy
-            // refusal is a false statement about the hardware.
+            // The message names the test that failed: the fit, or the margin policy
             std::cout << "[Radiosity] single-GPU: CSR replica + working "
                       << gb(needed_bytes) << " GB (values fp32, indices int32) "
                       << (deviceMargin(dev_mem) >= 0
@@ -1472,9 +1404,9 @@ void RadiositySolver::initGPU() {
             return false;
         }
         try {
-            // Two producers, one upload; see withGpuCsr(). VF_REPLACE arrays are
-            // float32 already (the device format) and go up by reference; a
-            // ViewFactorMatrix takes the uploader's fp64 overload, unchanged.
+            // withGpuCsr() supplies the CSR from either source. A
+            // PTM_HMATRIX_VF_REPLACE matrix is float32, the device format, and is
+            // passed by reference. A ViewFactorMatrix uses the float64 overload.
             withGpuCsr([&](const auto& vals, const auto& cols, const auto& rowptr) {
                 gpu_solver_->uploadViewFactors(vals, cols, rowptr);
             });
@@ -1488,8 +1420,7 @@ void RadiositySolver::initGPU() {
             gpu_solver_.reset();
             return false;
         }
-        // The upload SUCCEEDED, so this host demonstrably carries a replica
-        // this large. Record it (high-water mark only).
+        // Record the largest copy this host has held
         gpu::noteCommittedReplica(needed_bytes, deviceMargin(dev_mem), 1);
         use_gpu_ = true;
         if (two_band_) {
@@ -1509,24 +1440,21 @@ void RadiositySolver::initGPU() {
                   << " GB reserve); placement: "
                   << gpu::guardrails::placementDecision().summary << ".\n";
         warnIfThinMargin(dev_mem, 1);
-        // The matrix is resident on the device now, so the nomination has no
-        // remaining reader. Dropping it also clears F_ptr_, which is what keeps
-        // a mid-run CPU fallback on the production fused width-2 two-band
-        // Jacobi instead of Gauss-Seidel (`use_gs` keys on F_ptr_).
+        // The matrix is on the device, so the host nomination is dropped. This
+        // also clears F_ptr_, so a CPU fallback later in the run uses the fused
+        // two-band Jacobi rather than Gauss-Seidel (use_gs depends on F_ptr_).
         releaseVfReplaceGpuOperator("CSR uploaded to the device.");
         return true;
     };
 
-    // ---- Degrade ladder: multi-GPU pool -> single-GPU -> CPU ----
-    // Every downgrade warns (never silent) and the ACTIVE RUNG is always named.
+    // Fallback sequence: multi-GPU pool, then single GPU, then CPU. Each step
+    // down is logged, and the rung in use is named.
 
-    // Rung 1: multi-GPU pool (whenever gpu_devices > 1 / device_ids are set). It
-    // serves BOTH the gray and the band-separated solve -- solveBatch()'s pool
-    // worker runs the same band orchestration as solveGPUTwoBand, and the
-    // two_band_gpu_ok_ publication below covers it. On any failure we fall
-    // through to the single-GPU rung.
+    // Rung 1: multi-GPU pool, when gpu_devices > 1 or device ids are given. It
+    // serves the gray and the band-separated solve (solveBatch()). On any
+    // failure the single-GPU rung is tried.
     if (want_pool) {
-        // Resolve which physical devices to use (mirrors the thermal pool).
+        // Devices to use, chosen as for the thermal pool
         std::vector<gpu::opencl::OpenCLDeviceInfo> all_gpus =
             gpu::opencl::OpenCLContext::enumerateGPUs(true);
         std::vector<int> chosen_ids;
@@ -1548,13 +1476,12 @@ void RadiositySolver::initGPU() {
             for (int i = 0; i < n_req; ++i) chosen_ids.push_back(i);
         }
 
-        // ---- GPU placement policy (gpu.placement_policy) ------------------
-        // Evaluated BEFORE the fit check, because it changes WHICH devices are
-        // in the pool and the fit check is per-device. Both 2026-08 wedges died
-        // in a GPU thermal dispatch while this replica was resident on the same
-        // dies; when the margin is thin, `auto` hands the two pools disjoint
-        // device sets so that condition cannot arise. The main program applies
-        // the thermal half of the decision after prepare() returns.
+        // GPU placement policy (gpu.placement_policy). Evaluated before the fit
+        // check, since it changes which devices are in the pool. When the
+        // margin is thin, `auto` gives the radiosity and thermal pools separate
+        // devices, so a GPU thermal dispatch never runs on a device that holds
+        // the CSR copy. The main program applies the thermal half of the
+        // decision after prepare() returns.
         if (!chosen_ids.empty()) {
             size_t probe_mem = all_gpus[chosen_ids.front()].global_mem_size;
             std::string probe_vendor = all_gpus[chosen_ids.front()].vendor;
@@ -1570,9 +1497,9 @@ void RadiositySolver::initGPU() {
             chosen_ids = gpu::guardrails::decidePlacement(
                 chosen_ids, static_cast<int>(all_gpus.size()), probe_margin_gib,
                 probe_vendor, !config_.gpu_device_ids.empty());
-            // The pool needs >= 2 devices; below that this rung degrades to the
-            // single-GPU solver, which picks its own device and would leave the
-            // announced separation half-applied. Refuse to half-apply it.
+            // The pool needs at least 2 devices. With fewer, the single-GPU
+            // rung runs on a device it picks itself, so the separation could not
+            // be kept. The placement then reverts to shared.
             if (gpu::guardrails::placementDecision().disjoint
                 && chosen_ids.size() < 2) {
                 gpu::guardrails::revertPlacementToShared(
@@ -1591,7 +1518,7 @@ void RadiositySolver::initGPU() {
             std::cout << "[Radiosity] multi-GPU pool: only " << chosen.size()
                       << " device(s) selected; degrading to single-GPU.\n";
         }
-        // Real per-device fit: each device replicates the full CSR.
+        // Fit on the smallest device, since each device holds the full CSR
         size_t min_dev = pool_ok ? chosen.front().global_mem_size : 0;
         std::string min_dev_vendor = pool_ok ? chosen.front().vendor : std::string();
         if (pool_ok) {
@@ -1605,7 +1532,7 @@ void RadiositySolver::initGPU() {
                          chosen.front().name, min_dev_vendor);
             if (!fitsDevice(min_dev, min_dev_vendor)) {
                 pool_ok = false;
-                // Say WHICH test rejected it -- see the single-GPU twin below.
+                // Names the test that failed, as on the single-GPU rung
                 std::cout << "[Radiosity] multi-GPU pool: CSR replica " << gb(needed_bytes)
                           << " GB (values fp32, indices int32) "
                           << (deviceMargin(min_dev) >= 0
@@ -1617,8 +1544,8 @@ void RadiositySolver::initGPU() {
             }
         }
 
-        // Fault injection (test-only, fail-loud): force the multi-GPU pool rung
-        // to fail so the degrade to single-GPU can be exercised deliberately.
+        // Test hook: PTM_RAD_FORCE_POOL_FAIL makes the pool rung fail, to
+        // exercise the fallback to a single GPU
         if (pool_ok && std::getenv("PTM_RAD_FORCE_POOL_FAIL")) {
             std::cout << "[Radiosity] PTM_RAD_FORCE_POOL_FAIL set: forcing multi-GPU "
                          "pool failure (test); degrading to single-GPU.\n";
@@ -1636,7 +1563,7 @@ void RadiositySolver::initGPU() {
             solver_cfg.convergence_tolerance = config_.convergence_tolerance;
             solver_cfg.convergence_check_interval = config_.convergence_check_interval;
             solver_cfg.verbose = config_.verbose;
-            // Cross-batch warm-start has no meaning across devices — disable it.
+            // Steps go to different devices, so no warm start between batches
             solver_cfg.warm_start = false;
 
             gpu_pool_ = std::make_unique<gpu::opencl::RadiosityGPUDevicePool>(
@@ -1663,26 +1590,16 @@ void RadiositySolver::initGPU() {
                              "degrading to single-GPU.\n";
                 gpu_pool_.reset();
             } else {
-                // Upload succeeded on every pool device: record what this host
-                // demonstrably carried (high-water mark only, never a refusal).
+                // Record the largest copy this host has held
                 gpu::noteCommittedReplica(needed_bytes, deviceMargin(min_dev),
                                           static_cast<int>(gpu_pool_->numDevices()));
-                // The pool IS a GPU rung: publish it in the same state the
-                // single-GPU rung publishes. Without this use_gpu_ and
-                // two_band_gpu_ok_ stayed false while the pool ran, so
-                // isGPUTwoBand() reported "CPU" on an active GPU pool and the
-                // per-timestep solve() below fell to the CPU solver -- i.e.
-                // setting radiation.gpu_devices: 2 silently changed the solver
-                // path for every non-batch caller. gpu_solver_ stays null; the
-                // dispatch checks distinguish the two rungs.
+                // The pool sets the same flags as the single-GPU rung, so that
+                // isGPUTwoBand() and the per-step solve() see a GPU rung.
+                // gpu_solver_ stays null, which tells the two rungs apart.
                 use_gpu_ = true;
                 if (two_band_) two_band_gpu_ok_ = true;
-                // Advisory only: the dispatching caller resolves the real batch
-                // size per sweep with resolvePoolBatchSize(), which needs the
-                // timestep count this function does not have. Keep this as the
-                // configured value so the two cannot silently disagree -- the
-                // duplicated `4 * n_devices` formula that used to live here was
-                // a second source of truth for the same number.
+                // The configured value only. The batch size is resolved per sweep
+                // by resolvePoolBatchSize(), which needs the step count.
                 pool_batch_size_ = config_.gpu_batch_size;
                 std::cout << "[Radiosity] ACTIVE RUNG: multi-GPU pool, "
                           << gpu_pool_->numDevices() << " device(s); CSR replica "
@@ -1699,13 +1616,13 @@ void RadiositySolver::initGPU() {
                           << gpu::guardrails::placementDecision().summary << ".\n";
                 warnIfThinMargin(min_dev, gpu_pool_->numDevices());
                 releaseVfReplaceGpuOperator("CSR replicated to every pool device.");
-                return;  // pool active -- done
+                return;  // pool active
             }
         }
-        // Fall through: any pool failure degrades to the single-GPU rung.
+        // Any pool failure continues to the single-GPU rung
     }
 
-    // Rung 2: single-GPU. Rung 3 (CPU) is implicit when this returns false.
+    // Rung 2: single GPU. Rung 3, the CPU, runs when this returns false.
     if (!try_single_gpu()) {
         releaseVfReplaceGpuOperator("No GPU rung engaged.");
         std::cout << "[Radiosity] ACTIVE RUNG: CPU radiosity (no GPU rung available; "
@@ -1715,14 +1632,13 @@ void RadiositySolver::initGPU() {
 }
 
 void RadiositySolver::promoteVfReplaceToGpuOperator(bool gpu_rung_reachable) {
-    // Only for a PTM_HMATRIX_VF_REPLACE matrix sitting in a CPU SparseVFOperator.
+    // Only for a PTM_HMATRIX_VF_REPLACE matrix held in a CPU SparseVFOperator
     if (!vf_replace_cpu_route_ || vf_replace_gpu_route_) return;
     auto* sparse = dynamic_cast<SparseVFOperator*>(F_op_.get());
     if (!sparse) return;
 
-    // WHICH ROUTE: the config decides, because by the time initGPU() runs the
-    // config is actually populated. The environment overrides it in either
-    // direction; setting both is refused rather than guessed.
+    // The route follows radiation.use_gpu. PTM_HMATRIX_VF_REPLACE_GPU or
+    // PTM_HMATRIX_VF_REPLACE_CPU overrides it, and setting both stops the run.
     const char* force_gpu = std::getenv("PTM_HMATRIX_VF_REPLACE_GPU");
     const char* force_cpu = std::getenv("PTM_HMATRIX_VF_REPLACE_CPU");
     if (force_gpu && force_cpu) {
@@ -1736,11 +1652,9 @@ void RadiositySolver::promoteVfReplaceToGpuOperator(bool gpu_rung_reachable) {
                     : force_cpu ? "PTM_HMATRIX_VF_REPLACE_CPU forces it"
                                 : "radiation.use_gpu in the config";
     if (want_gpu && !gpu_rung_reachable) {
-        // The caller already knows no GPU rung will be attempted (initGPU()
-        // returns early when radiation.use_gpu is false). Honoring the forced
-        // route here would nominate a matrix nothing can consume AND change the
-        // CPU solve as a side effect. Refuse it in one coherent line rather
-        // than announcing ROUTE = GPU and quietly undoing it.
+        // initGPU() tries no GPU rung when radiation.use_gpu is false, so a
+        // forced GPU route has no consumer and would change the CPU solve. It
+        // is ignored, with a message.
         std::cout << "  [PTM_HMATRIX_VF_REPLACE] " << why << ", but radiation.use_gpu is false "
                      "so no GPU rung is attempted at all -- the forced GPU route CANNOT be "
                      "honored and is being IGNORED. Set radiation.use_gpu: true to reach a GPU "
@@ -1754,17 +1668,13 @@ void RadiositySolver::promoteVfReplaceToGpuOperator(bool gpu_rung_reachable) {
         return;
     }
 
-    // Nominate the operator's OWN CSR for upload -- no copy, no widening. The
-    // device stores CSR values as float32 and the SparseVFOperator already holds
-    // float32 (as does the .csr on disk), so the arrays are handed to
-    // uploadViewFactors() by reference. The SparseVFOperator KEEPS them and
-    // stays installed as F_op_, so nothing here can leave the run on a different
-    // CPU solver: if no rung takes it, releaseVfReplaceGpuOperator() drops the
-    // nomination and the run continues on the operator it already had.
-    //
-    // int32_t and int must be the same type for colIndices() to bind to the
-    // uploader's `const std::vector<int>&`. They are on every platform this
-    // builds on; assert it rather than let a hypothetical one fail obscurely.
+    // Nominate the operator's own CSR for upload. The device stores values as
+    // float32, as the SparseVFOperator does, so the arrays are passed to
+    // uploadViewFactors() by reference without a copy. The operator stays
+    // installed as F_op_. If no rung takes it, releaseVfReplaceGpuOperator()
+    // drops the nomination and the run continues on the CPU operator.
+    // The column indices bind to the uploader's std::vector<int>, so int32_t and
+    // int must be the same type.
     static_assert(std::is_same<int32_t, int>::value,
                   "GPU CSR upload binds SparseVFOperator's std::vector<int32_t> column "
                   "indices to std::vector<int>; these must be the same type.");
@@ -1772,7 +1682,7 @@ void RadiositySolver::promoteVfReplaceToGpuOperator(bool gpu_rung_reachable) {
     vf_replace_hmatrix_saved_ = use_hmatrix_;
     use_hmatrix_ = false;   // a sparse CSR is going to the device, not an H-matrix
     vf_replace_gpu_route_ = true;
-    vf_replace_cpu_route_ = false;   // no longer the ACTIVE route; the operator stays
+    vf_replace_cpu_route_ = false;   // not the active route, but the operator stays installed
 
     std::cout << "  [PTM_HMATRIX_VF_REPLACE] ROUTE = GPU (" << why << "): promoted the corrected "
                  "VF from '" << vf_replace_path_ << "' to the GPU radiosity operator ("
@@ -1785,7 +1695,7 @@ void RadiositySolver::promoteVfReplaceToGpuOperator(bool gpu_rung_reachable) {
 void RadiositySolver::releaseVfReplaceGpuOperator(const char* why) {
     if (!vf_replace_gpu_route_) return;
     F_ptr_ = nullptr;                  // keeps solveTwoBand on the fused Jacobi
-    vf_replace_gpu_src_ = nullptr;     // drop the nomination; the operator keeps its CSR
+    vf_replace_gpu_src_ = nullptr;     // drop the nomination, the operator keeps its CSR
     use_hmatrix_ = vf_replace_hmatrix_saved_;
     vf_replace_gpu_route_ = false;
     vf_replace_cpu_route_ = true;
@@ -1820,10 +1730,10 @@ SpectralRadiusEstimate RadiositySolver::estimateSpectralRadius(int max_iteration
     if (n == 0 || F_op_->numCols() != n) return est;   // not square: rho undefined
     if (max_iterations < 1) return est;
 
-    // Fixed-seed non-negative start. F is entrywise >= 0, so a non-negative
-    // start has a component on the Perron vector unless F itself annihilates
-    // it, which the ||F v|| == 0 exit below catches and reports as "not ok"
-    // rather than as rho = 0.
+    // Power iteration from a non-negative start with a fixed seed. F is
+    // entrywise >= 0, so a strictly positive start has a component on the
+    // Perron vector. If F v = 0 the estimate is reported as failed, not as
+    // rho = 0.
     std::mt19937_64 rng(seed);
     std::normal_distribution<double> gauss(0.0, 1.0);
     std::vector<double> v(n), w(n, 0.0);
@@ -1838,14 +1748,9 @@ SpectralRadiusEstimate RadiositySolver::estimateSpectralRadius(int max_iteration
     int it = 0;
     for (it = 1; it <= max_iterations; ++it) {
         F_op_->matvec(v, w);
-        // The solve NEVER applies raw F: solveJacobi (and every GPU/two-band
-        // sibling) multiplies each row of F*x by vf_row_norm_[i] =
-        // 1/max(1, sum_j F_ij) right after the matvec, so the operator the
-        // Picard loop actually experiences is diag(vf_row_norm_)*F. Iterating
-        // raw F would over-state rho on exactly the meshes the renormalization
-        // exists for -- rows summing above 1 -- and could report rho >= 1, and
-        // "not a contraction", on a mesh whose solve contracts perfectly well.
-        // This is a no-op wherever no row sums above 1 (vf_row_norm_ == 1).
+        // The solvers multiply row i of F x by w_i = 1/max(1, sum_j F_ij), so
+        // the operator they iterate is diag(w) F. Raw F would overstate rho on
+        // meshes with row sums above 1.
         for (size_t i = 0; i < n && i < vf_row_norm_.size(); ++i) w[i] *= vf_row_norm_[i];
         double wnorm = 0.0, rayleigh = 0.0;
         for (size_t i = 0; i < n; ++i) { rayleigh += v[i] * w[i]; wnorm += w[i] * w[i]; }
@@ -1877,17 +1782,15 @@ std::vector<double> RadiositySolver::solveGPUTwoBand(
     const std::vector<double>& temperatures,
     const std::vector<double>& solar_flux)
 {
-    // B1: band-separated radiosity on the GPU by reusing the verified gray kernels.
-    //   IR band      : normal properties (ε, 1-ε), solar = 0   -> Q_ind^ir = ε·(F·B_ir)
-    //   Visible band : properties (1-A, A), temps = 0, solar=Q -> Q_ind^vis = (1-A)·(F·B_vis)
-    // The row-norm is applied to the returned flux below (== 1 under the two-band GPU
-    // gate). The two solves cold-start (warm_start off), matching the CPU path.
+    // Band-separated radiosity on the GPU (docs/radiation-exchange.md, section 3)
+    //   IR band:      eps and 1 - eps, no solar source,   Q_ind^ir  = eps (w F B_ir)
+    //   Visible band: 1 - A and A, no emission, source A Q, Q_ind^vis = (1 - A) (w F B_vis)
+    // The row normalization w is applied on the device. Both bands start cold,
+    // as on the CPU.
     const size_t n = temperatures.size();
-    // The fused route needs only the per-timestep state (T and the effective
-    // flux); the band property pairs live on the device from initGPU. Only the
-    // legacy unfused route re-uploads them every timestep, so only it pays for
-    // building them -- five n-float vectors per timestep on a 2.4M-face mesh is
-    // 48 MB of host writes that the fused path has no use for.
+    // The fused route needs only T and the effective flux per step, since the
+    // band properties are on the device from initGPU(). Only the unfused route
+    // uploads the property pairs every step, so only it builds them.
     const bool fused = gpuFuseBands() && gpu_solver_->hasVisibleProperties();
     std::vector<float> emiss_f, refl_f, visE_f, visR_f, zeros_f;
     std::vector<float> temps_f(n), flux_f(n);
@@ -1895,10 +1798,10 @@ std::vector<double> RadiositySolver::solveGPUTwoBand(
         emiss_f.resize(n); refl_f.resize(n); visE_f.resize(n); visR_f.resize(n);
         zeros_f.assign(n, 0.0f);
     }
-    // the kernel forms solar_source = visR * flux, so a direct-beam source
-    // albedo A_src != the operator A is applied by uploading the EFFECTIVE flux
-    // Q_i * A_src_i / A_i. Reduces to Q_i exactly when no source albedo is installed
-    // (visSourceAlbedo returns solar_reflectivity_ -> ratio == 1 bitwise).
+    // The kernel forms solar_source = visR flux, so a direct-beam source albedo
+    // A_src different from the operator A is applied by uploading the effective
+    // flux Q_i A_src_i / A_i. Without a source albedo A_src = A and the flux is
+    // passed unchanged.
     const std::vector<double>& src_alb = visSourceAlbedoSingle();
     for (size_t i = 0; i < n; ++i) {
         const double A = (i < solar_reflectivity_.size()) ? solar_reflectivity_[i] : 0.0;
@@ -1917,27 +1820,26 @@ std::vector<double> RadiositySolver::solveGPUTwoBand(
     std::vector<float> ir_f, vis_f;
     long traversals = 0;
     if (fused) {
-        // FUSED: one width-2 traversal drives both bands while both iterate, and
-        // one final width-2 traversal produces both absorbed fluxes -- so the
-        // timestep costs max(iters_ir, iters_vis) + 1 traversals instead of
-        // (iters_ir + 1) + (iters_vis + 1). Per band the arithmetic, cold start,
-        // row-norm placement and stopping rule are unchanged.
+        // Fused: one width-2 traversal per iteration serves both bands, and one
+        // final width-2 traversal gives both absorbed fluxes, so a step costs
+        // max(iters_ir, iters_vis) + 1 traversals instead of
+        // (iters_ir + 1) + (iters_vis + 1). Each band keeps its own cold start,
+        // normalization and stopping test.
         gpu_solver_->solveTwoBandFused(temps_f, flux_f, ir_f, vis_f);
         last_iterations_ir_  = gpu_solver_->getLastIterationsIR();
         last_iterations_vis_ = gpu_solver_->getLastIterationsVis();
         traversals = gpu_solver_->getLastTraversals();
     } else {
-        // Legacy unfused route: two independent solves over the same matrix, with
-        // a property swap between them.
-        // IR band (normal properties already uploaded), no solar source.
+        // Unfused route: two solves over the same matrix, with the band
+        // properties swapped between them. IR band first, no solar source.
         gpu_solver_->solve(temps_f, zeros_f, ir_f);
         last_iterations_ir_ = gpu_solver_->getLastIterations();
         const long trav_ir = gpu_solver_->getLastTraversals();
 
-        // Visible band: swap to (1-A, A), no thermal emission (temps = 0), solar = Q.
+        // Visible band: properties (1 - A, A), no emission (T = 0), source from Q
         gpu_solver_->uploadFaceProperties(visE_f, visR_f);
         gpu_solver_->solve(zeros_f, flux_f, vis_f);
-        // Restore the thermal/IR properties for the next call.
+        // IR properties back for the next call
         gpu_solver_->uploadFaceProperties(emiss_f, refl_f);
         last_iterations_vis_ = gpu_solver_->getLastIterations();
         traversals = trav_ir + gpu_solver_->getLastTraversals();
@@ -1946,15 +1848,12 @@ std::vector<double> RadiositySolver::solveGPUTwoBand(
     last_iterations_ = gpu_solver_->getLastIterations();
     last_residual_   = gpu_solver_->getLastResidual();
     converged_       = gpu_solver_->didConverge();
-    // Traversals as DISPATCHED, not as inferred from iteration counts: every
-    // solve also pays a final matvec to turn the converged radiosity into flux,
-    // and the fused route shares traversals between the bands. Deriving this from
-    // the iteration counts undercounted the unfused route by 2 per timestep.
+    // Traversals as dispatched, which include the final product that turns the
+    // radiosity into flux and count shared fused traversals once
     last_csr_traversals_ = static_cast<int>(traversals);
 
-    // vf_row_norm_ is NOT re-applied here: indirect_flux_kernel already folded it
-    // into ir_f/vis_f on the device (uploadRowNorm). Multiplying again would square
-    // the correction on any Σ_j F_ij > 1 face.
+    // vf_row_norm_ is not applied here. indirect_flux_kernel applied it on the
+    // device, and a second factor would square it on rows with sum_j F_ij > 1.
     last_indirect_ir_.assign(n, 0.0);
     last_indirect_vis_.assign(n, 0.0);
     std::vector<double> indirect_flux(n, 0.0);
@@ -1970,15 +1869,14 @@ std::vector<double> RadiositySolver::solveGPU(
     const std::vector<double>& temperatures,
     const std::vector<double>& solar_flux)
 {
-    // Band-separated GPU solve when enabled (B1); otherwise the gray GPU path below.
-    // src_albedo_gpu_ok_ can veto it when A_src/A_op is not representable.
+    // Band-separated GPU solve when enabled, else the gray GPU solve below.
+    // src_albedo_gpu_ok_ is false when A_src/A_op cannot be formed on the GPU.
     if (two_band_gpu_ok_ && src_albedo_gpu_ok_) {
         return solveGPUTwoBand(temperatures, solar_flux);
     }
 
     size_t n = temperatures.size();
 
-    // Convert to float
     std::vector<float> temps_f(n);
     std::vector<float> flux_f(n);
     for (size_t i = 0; i < n; ++i) {
@@ -1986,20 +1884,17 @@ std::vector<double> RadiositySolver::solveGPU(
         flux_f[i] = static_cast<float>(solar_flux[i]);
     }
 
-    // Solve on GPU
     std::vector<float> indirect_f;
     gpu_solver_->solve(temps_f, flux_f, indirect_f);
 
-    // Get convergence info
     last_iterations_ = gpu_solver_->getLastIterations();
-    // Dispatched traversals, which is iterations + the final flux matvec.
+    // Dispatched traversals: the iterations plus the final flux product
     last_csr_traversals_ = static_cast<int>(gpu_solver_->getLastTraversals());
     last_residual_ = gpu_solver_->getLastResidual();
     converged_ = gpu_solver_->didConverge();
 
-    // Convert back to double. The view-factor row normalization (Σ_j F_ij ≤ 1) was
-    // applied on the device — inside the Jacobi iteration AND in
-    // indirect_flux_kernel — so it must NOT be applied a second time here.
+    // The row normalization was applied on the device, inside the Jacobi
+    // iteration and in indirect_flux_kernel, so it is not applied again here
     std::vector<double> indirect_flux(n);
     for (size_t i = 0; i < n; ++i) {
         indirect_flux[i] = static_cast<double>(indirect_f[i]);
@@ -2016,9 +1911,9 @@ std::vector<std::vector<double>> RadiositySolver::solveBatch(
     const size_t n_steps = temperatures_per_timestep.size();
     std::vector<std::vector<double>> indirect_per_timestep(n_steps);
 
-    // a per-timestep source albedo must be paired with the RIGHT timestep.
-    // If the batch override is present but mis-sized, refuse the pool (the serial
-    // fallback below re-installs the correct per-step vector on each solve()).
+    // A per-step source albedo must be paired with its step. If the batch of
+    // source albedos has the wrong length, the pool is not used, and the serial
+    // loop below installs each step's vector before its solve().
     const bool src_batch_ok =
         solar_albedo_source_batch_.empty()
         || solar_albedo_source_batch_.size() == n_steps;
@@ -2030,27 +1925,25 @@ std::vector<std::vector<double>> RadiositySolver::solveBatch(
                   << std::endl;
     }
 
-    // Single-device or CPU fallback: serial loop over solve(). Semantically
-    // identical to the caller running its own per-timestep loop.
+    // Single device or CPU: a serial loop over solve(), the same as a caller's
+    // own loop over steps
 #ifdef PTM_GPU_OPENCL
-    // A two-band source-albedo veto sends a POOL run down the serial path; that run still expects
-    // per-band batch output, so populate it here (legacy no-pool callers keep the
-    // exact old behavior -- band batches untouched).
+    // A pool run sent to the serial loop by the source-albedo checks still
+    // expects per-band batch output, so it is filled here. Callers without a
+    // pool get no per-band batch output.
     const bool ptm106_serial_veto =
         (gpu_pool_ != nullptr) && (!src_albedo_gpu_ok_ || !src_batch_ok);
     if (!gpu_pool_ || ptm106_serial_veto) {
 #else
     const bool ptm106_serial_veto = false;
 #endif
-        // Per-timestep source albedo (if any) must follow the timestep into solve(),
-        // which reads the single-vector slot. Save/restore so the caller's batch
-        // override survives the loop.
+        // solve() reads the single-vector source albedo, so each step's vector
+        // is placed there in turn. The caller's batch is restored afterward.
         std::vector<std::vector<double>> saved_batch;
         saved_batch.swap(solar_albedo_source_batch_);
         const std::vector<double> saved_single = solar_albedo_source_;
-        // Re-entrancy guard: solve() may route a single timestep back through
-        // the pool, and this loop calls solve(). The flag makes that impossible
-        // to turn into recursion regardless of how the veto conditions change.
+        // solve() may send a single step to the pool through solveBatch(), and
+        // this loop calls solve(). The guard prevents that recursion.
         BatchSerialGuard serial_guard(in_batch_serial_);
         if (ptm106_serial_veto && two_band_) {
             last_indirect_ir_batch_.assign(n_steps, {});
@@ -2073,22 +1966,19 @@ std::vector<std::vector<double>> RadiositySolver::solveBatch(
 #ifdef PTM_GPU_OPENCL
     }
 
-    // Multi-GPU dispatch: split the n_steps timesteps round-robin across
-    // pool devices. Timesteps are striped WHOLE (never split), so each device
-    // solves an independent set of timesteps against its full CSR replica -->
-    // the per-timestep result is identical to the single-GPU path.
+    // Multi-GPU dispatch: steps are dealt round-robin to the pool devices. Each
+    // step is solved whole by one device on its full CSR copy, so the result
+    // of a step is the same as on a single GPU.
     const auto pool_setup_t0 = std::chrono::steady_clock::now();
     const size_t n_dev = gpu_pool_->numDevices();
     const size_t n = emissivity_.size();
     const bool tb = two_band_;
 
-    // Two-band per-band batch storage (pool path). Pre-size to n_steps so the
-    // device workers write disjoint timestep slots without racing.
-    // Every [k] slot is n zeros before the devices start, as before -- so a step a
-    // failed worker never wrote still reads as zeros -- but filled in parallel: the
-    // serial n_steps x n zero-fill was ~0.2 s of the host gap per 1.8 M-face batch.
-    // Not in the workers: there it would lengthen each device's work and push back
-    // the finish its inter-batch pause is measured from.
+    // Per-band output of the pool, sized to n_steps so the device workers write
+    // separate slots. Every slot holds n zeros before the devices start, so a
+    // step a failed worker never wrote reads as zero. The fill is done here in
+    // parallel rather than in the workers, where it would delay each device's
+    // finish and with it the start of its inter-batch pause.
     if (tb) {
         last_indirect_ir_batch_.clear();
         last_indirect_vis_batch_.clear();
@@ -2104,9 +1994,8 @@ std::vector<std::vector<double>> RadiositySolver::solveBatch(
         last_indirect_vis_batch_.clear();
     }
 
-    // Two property sets, built once (read-only, shared across workers): IR uses
-    // (eps, 1-eps); visible uses (1-A, A) from the per-face Bond albedo. Mirrors
-    // solveGPUTwoBand exactly so the pool per-band == single-GPU per-band.
+    // Two property sets, built once and shared by the workers: IR (eps, 1 - eps)
+    // and visible (1 - A, A), as in solveGPUTwoBand()
     std::vector<float> emiss_f, refl_f, visE_f, visR_f;
     if (tb) {
         emiss_f.resize(n); refl_f.resize(n); visE_f.resize(n); visR_f.resize(n);
@@ -2119,26 +2008,22 @@ std::vector<std::vector<double>> RadiositySolver::solveBatch(
         }
     }
 
-    // Traversal accounting for PTM_RAD_COST_REPORT. Each worker charges the Jacobi
-    // iterations its OWN device actually ran, because the pool rung is the one path
-    // that never writes last_csr_traversals_ -- solve()'s one-step-batch route
-    // through here would otherwise report whatever the previous solve left behind.
+    // Traversal count for PTM_RAD_COST_REPORT, summed over the workers and stored
+    // in last_csr_traversals_ at the end
     std::atomic<long> pool_traversals{0};
 
     std::vector<std::future<bool>> futures;
     futures.reserve(n_dev);
 
-    // Round-robin assignment: timestep k goes to submit (k + rot) % n_dev, where rot
-    // advances once per pooled batch. When n_steps is not a multiple of n_dev the
-    // submits holding the extra steps therefore change from batch to batch; with a
-    // fixed k % n_dev the first device took every extra step of every batch (13 of 49
-    // per batch on 4 devices, last to finish in every batch on a 1.8 M-face sweep).
-    // Under an inter-batch pause each device's pause runs from its own finish, so its
-    // sweep time is its own work plus pauses: rotation evens that work out without
-    // adding a batch. Which device solves a timestep cannot change its result.
+    // Round-robin: step k goes to submit (k + rot) % n_dev, where rot advances by
+    // one per pooled batch. When n_steps is not a multiple of n_dev, the devices
+    // that take the extra steps change from batch to batch. Each device's
+    // inter-batch pause runs from its own finish, so this evens out the work
+    // over a sweep without adding a batch. Which device solves a step does not
+    // change its result.
     const size_t rot = pool_batch_rotation_++ % n_dev;
     for (size_t d = 0; d < n_dev; ++d) {
-        // Build the per-device list of timestep indices to process.
+        // Steps for device d
         std::vector<size_t> device_steps;
         for (size_t k = (n_dev - rot + d) % n_dev; k < n_steps; k += n_dev)
             device_steps.push_back(k);
@@ -2161,9 +2046,9 @@ std::vector<std::vector<double>> RadiositySolver::solveBatch(
                     for (size_t k : device_steps) {
                         const auto& temps_d = temperatures_per_timestep[k];
                         const auto& solar_d = solar_flux_per_timestep[k];
-                        // per-timestep direct-beam source albedo, applied by
-                        // pre-scaling the uploaded flux (the kernel forms
-                        // source = A_op * flux). No override -> ratio 1, bitwise legacy.
+                        // Per-step direct-beam source albedo, applied by scaling
+                        // the uploaded flux, since the kernel forms
+                        // source = A_op flux. Without one the flux is unchanged.
                         const std::vector<double>* src_alb =
                             !src_batch.empty() ? &src_batch[k]
                                                : (!src_single.empty() ? &src_single : nullptr);
@@ -2178,31 +2063,29 @@ std::vector<std::vector<double>> RadiositySolver::solveBatch(
                             solar_f[i] = static_cast<float>(q);
                         }
                         if (fuse && solver.hasVisibleProperties()) {
-                            // FUSED: one width-2 traversal per iteration while both
-                            // bands iterate, one final width-2 traversal for both
-                            // fluxes -- arithmetically identical per band to the
-                            // unfused sequence below, and identical to what
-                            // solveGPUTwoBand does on the single-GPU rung.
+                            // Fused: one width-2 traversal per iteration and one
+                            // final traversal for both fluxes, as in
+                            // solveGPUTwoBand() on the single-GPU rung
                             solver.solveTwoBandFused(temps_f, solar_f, ir_f, vis_f);
                             pool_traversals.fetch_add(solver.getLastTraversals(),
                                                       std::memory_order_relaxed);
                         } else {
-                            // IR band (device holds IR props), then visible, then
-                            // restore IR -- identical sequence to solveGPUTwoBand.
+                            // IR band, then visible, then the IR properties back,
+                            // as in solveGPUTwoBand()
                             solver.solve(temps_f, zeros_f, ir_f);
                             const long trav_ir = solver.getLastTraversals();
                             solver.uploadFaceProperties(visE_f, visR_f);
                             solver.solve(zeros_f, solar_f, vis_f);
                             solver.uploadFaceProperties(emiss_f, refl_f);
-                            // Two independent full solves per timestep, so they ADD.
+                            // Two full solves per step, so the counts add
                             pool_traversals.fetch_add(trav_ir + solver.getLastTraversals(),
                                                       std::memory_order_relaxed);
                         }
                         auto& out = indirect_per_timestep[k]; out.resize(n);
                         auto& obi = ir_batch[k];
                         auto& obv = vis_batch[k];
-                        // Row norm already applied on-device (uploadStaticData ->
-                        // uploadRowNorm); do not re-apply.
+                        // The row normalization was applied on the device
+                        // (uploadStaticData uploads it)
                         for (size_t i = 0; i < n; ++i) {
                             const double vir  = static_cast<double>(ir_f[i]);
                             const double vvis = static_cast<double>(vis_f[i]);
@@ -2231,7 +2114,7 @@ std::vector<std::vector<double>> RadiositySolver::solveBatch(
                                                   std::memory_order_relaxed);
                         auto& out = indirect_per_timestep[k];
                         out.resize(n);
-                        // Row norm already applied on-device; do not re-apply.
+                        // The row normalization was applied on the device
                         for (size_t i = 0; i < n; ++i) {
                             out[i] = static_cast<double>(indirect_f[i]);
                         }
@@ -2259,13 +2142,12 @@ std::vector<std::vector<double>> RadiositySolver::solveBatch(
                      "returned failure; results may be incomplete\n";
     }
 
-    // Aggregate convergence stats from any one solver — they are not strictly
-    // tracked across batches, but the caller uses these only for diagnostics.
-    last_iterations_ = 0;     // not aggregated; caller treats as advisory
+    // Iteration count and residual are not collected from the devices. Callers
+    // use them for diagnostics only.
+    last_iterations_ = 0;
     last_residual_ = 0.0;
     converged_ = all_ok;
-    // Traversals ARE aggregated (summed over devices and timesteps), so the cost
-    // report charges this batch's real work rather than the previous solve's.
+    // Traversals are summed over devices and steps
     last_csr_traversals_ = static_cast<int>(pool_traversals.load());
 
     return indirect_per_timestep;
@@ -2274,11 +2156,9 @@ std::vector<std::vector<double>> RadiositySolver::solveBatch(
 
 std::vector<double> RadiositySolver::solve(const std::vector<double>& temperatures,
                                             const std::vector<double>& solar_flux) {
-    // Cost accounting around the whole solve, whichever path it takes. Reported by
-    // RadCostReporter at exit under PTM_RAD_COST_REPORT (or PTM_RAD_ITER_TRACE);
-    // silent otherwise. Each path sets last_csr_traversals_ itself -- deriving it
-    // from the per-band iteration members here undercounted the GPU two-band by 2x,
-    // because that path leaves last_iterations_ir_/vis_ untouched.
+    // Wall time and traversals of this solve, whichever path it takes, added to
+    // the totals that RadCostReporter prints. Each path sets
+    // last_csr_traversals_ itself.
     struct CostScope {
         std::chrono::steady_clock::time_point t0;
         const RadiositySolver* self;
@@ -2292,36 +2172,32 @@ std::vector<double> RadiositySolver::solve(const std::vector<double>& temperatur
     } cost_scope(this);
 
 #ifdef PTM_GPU_OPENCL
-    // Use GPU path if available. Guard: if two-band was activated but the GPU
-    // two-band path is NOT engaged (e.g. band separation enabled AFTER initGPU, or
-    // a Σ>1 mesh), fall through to the CPU two-band solve rather than silently
-    // running the gray GPU kernel for a two-band request.
+    // Single GPU when available. A two-band solve whose GPU two-band path is not
+    // engaged (band separation enabled after initGPU(), a declined enclosure,
+    // or a source albedo the GPU cannot form) goes to the CPU two-band solve, not
+    // to the gray GPU solve.
     if (use_gpu_ && gpu_solver_
         && ((two_band_gpu_ok_ && src_albedo_gpu_ok_) || !two_band_)) {
         return solveGPU(temperatures, solar_flux);
     }
-    // Multi-GPU pool rung: there is no single gpu_solver_, so dispatch this one
-    // timestep as a one-step batch. The pool worker is arithmetically the same
-    // code as solveGPUTwoBand, so this keeps a per-timestep caller on the GPU
-    // instead of silently switching it to the float64 CPU solver just because
-    // radiation.gpu_devices > 1. The extra conditions are exactly those under
-    // which solveBatch takes its pool branch, and in_batch_serial_ makes the
-    // solve -> solveBatch -> serial -> solve cycle unreachable.
+    // Multi-GPU pool: there is no single gpu_solver_, so this step is solved as
+    // a one-step batch. The pool worker does the same arithmetic as
+    // solveGPUTwoBand(). The conditions are those under which solveBatch()
+    // takes its pool branch, and in_batch_serial_ prevents the cycle
+    // solve -> solveBatch -> serial loop -> solve.
     if (use_gpu_ && !gpu_solver_ && gpu_pool_ && !in_batch_serial_
         && src_albedo_gpu_ok_ && solar_albedo_source_batch_.empty()
         && (two_band_gpu_ok_ || !two_band_)) {
         auto out = solveBatch({temperatures}, {solar_flux});
         if (two_band_) {
-            // Republish the per-band results in the single-solve slots the
-            // two-band consumers read (lastIndirectIR/Visible).
+            // Per-band results into the single-solve slots (lastIndirectIR/Visible)
             if (!last_indirect_ir_batch_.empty())  last_indirect_ir_  = last_indirect_ir_batch_[0];
             if (!last_indirect_vis_batch_.empty()) last_indirect_vis_ = last_indirect_vis_batch_[0];
         }
         return out.empty() ? std::vector<double>(temperatures.size(), 0.0)
                            : std::move(out[0]);
     }
-    // A pool is up but this solve cannot use it: say so once rather than change
-    // solver path in silence.
+    // A pool is active but this solve cannot use it. Logged once.
     if (use_gpu_ && !gpu_solver_ && gpu_pool_ && !in_batch_serial_
         && !pool_single_fallback_warned_) {
         pool_single_fallback_warned_ = true;
@@ -2337,18 +2213,18 @@ std::vector<double> RadiositySolver::solve(const std::vector<double>& temperatur
 
     size_t n = temperatures.size();
 
-    // Band-separated (visible + thermal-IR) radiosity when requested. ON by
-    // default since the D2 flip (radiation_config.h: band_separated = true);
-    // set `radiation.band_separated: false` to recover the gray path below,
-    // which is byte-identical to pre-two-band behavior at A = 1 - eps.
+    // Band-separated radiosity, the default (radiation.band_separated: true).
+    // radiation.band_separated: false selects the gray solve below, which
+    // equals the two-band result when A = 1 - eps.
     if (two_band_) {
         return solveTwoBand(temperatures, solar_flux);
     }
 
-    // Compute thermal emission: E_i = ε_i σ T_i^4
+    // Thermal emission E_i = eps_i sigma T_i^4
     auto emission = computeThermalEmission(temperatures);
 
-    // Compute reflected solar source: ρ_solar_i Q_solar_i (Bond albedo if set, else 1-eps)
+    // Scattered-sunlight source rho_s,i Q_solar,i, with rho_s the Bond albedo if
+    // set, else 1 - eps
     std::vector<double> solar_source(n);
     const bool use_solar_alb = !solar_reflectivity_.empty();
     for (size_t i = 0; i < n; ++i) {
@@ -2356,27 +2232,23 @@ std::vector<double> RadiositySolver::solve(const std::vector<double>& temperatur
         solar_source[i] = rs * solar_flux[i];
     }
 
-    // Solve radiosity equation: B = E + ρ F B + ρ Q_solar
-    // Rearranged: (I - ρ F) B = E + ρ Q_solar
+    // Radiosity (I - rho w F) B = E + rho_s Q_solar. Gauss-Seidel needs row
+    // access, so an H-matrix operator, or use_acceleration off, uses Jacobi.
     std::vector<double> radiosity;
-    // Use Jacobi for H-matrix (no row access), Gauss-Seidel for sparse
     if (config_.use_acceleration && !use_hmatrix_) {
         radiosity = solveGaussSeidel(emission, solar_source, reflectivity_);
     } else {
         radiosity = solveJacobi(emission, solar_source, reflectivity_);
     }
 
-    // Compute absorbed indirect flux at each face
-    // Q_indirect_i = ε_i * Σ_j F_ij * B_j
+    // Absorbed indirect flux Q_indirect,i = eps_i w_i sum_j F_ij B_j, with the
+    // absorptivity equal to the emissivity (Kirchhoff's law)
     std::vector<double> indirect_flux(n, 0.0);
     std::vector<double> incoming(n, 0.0);
 
-    // incoming_i = Σ_j F_ij B_j  (renormalized so Σ_j F_ij ≤ 1)
     F_op_->matvec(radiosity, incoming);
 
     for (size_t i = 0; i < n; ++i) {
-        // Absorbed flux = emissivity * incoming radiosity
-        // (by Kirchhoff's law, absorptivity = emissivity)
         const double norm = (i < vf_row_norm_.size()) ? vf_row_norm_[i] : 1.0;
         indirect_flux[i] = emissivity_[i] * incoming[i] * norm;
     }
@@ -2385,44 +2257,39 @@ std::vector<double> RadiositySolver::solve(const std::vector<double>& temperatur
 }
 
 // ---------------------------------------------------------------------------
-// Band-separated (visible + thermal-IR) radiosity. docs/two-band-radiosity-
-// derivation.tex, Eqs (4)-(6):
-//   Visible:    (I - A F) B_vis = A Q_solar        (no emission source, T-indep)
-//               Q_ind^vis_i = (1 - A_i) Σ_j F_ij B_vis_j
-//   Thermal-IR: (I - R F) B_ir  = ε σ T^4,  R=1-ε  (the existing gray channel)
-//               Q_ind^ir_i  = ε_i     Σ_j F_ij B_ir_j
-//   Surface BC receives Q_ind = Q_ind^vis + Q_ind^ir (the direct (1-A)Q_solar term
-//   stays in the caller's BC, so there is no double counting).
-// Same F operator, same Jacobi/GS kernel, same vf_row_norm renormalization as the
-// gray path. Reduces EXACTLY to the gray solve when A = 1-ε (limiting check (ii)).
+// Band-separated radiosity (docs/radiation-exchange.md, section 3)
+//   Visible: (I - A F) B_vis = A Q_solar,   Q_ind^vis_i = (1 - A_i) sum_j F_ij B_vis_j
+//   IR:      (I - R F) B_ir  = eps sigma T^4, R = 1 - eps,
+//                                           Q_ind^ir_i  = eps_i sum_j F_ij B_ir_j
+// The surface boundary condition receives Q_ind = Q_ind^vis + Q_ind^ir. The
+// direct term (1 - A) Q_solar stays in the boundary condition, so it is not
+// counted twice. Both bands use the operator, solver and row normalization of
+// the gray solve, and the result equals the gray solve when A = 1 - eps.
 // ---------------------------------------------------------------------------
+
 std::vector<double> RadiositySolver::solveTwoBand(
     const std::vector<double>& temperatures,
     const std::vector<double>& solar_flux) {
     size_t n = temperatures.size();
     const std::vector<double> zero_source(n, 0.0);
 
-    // --- Solve both bands ---
-    //   IR:      (I - R F) B_ir  = E          (R = 1-eps, no solar source)
-    //   Visible: (I - A F) B_vis = A Q_solar  (A = solar_reflectivity_, no emission)
-    // vis_source (A_i Q_solar) is needed by both the solve and the identity below.
+    //   IR:      (I - R w F) B_ir  = E          (R = 1 - eps, no solar source)
+    //   Visible: (I - A w F) B_vis = A_src Q_solar (no emission)
     auto emission = computeThermalEmission(temperatures);
-    // the FIRST bounce scatters the collimated direct beam, so it uses the
-    // direct-beam albedo A_src (== the BC's A(theta) when the caller installs it);
-    // the operator/absorptivity below keep the diffuse Bond value. Falls back to
-    // solar_reflectivity_ when no source albedo was installed -> legacy path,
-    // byte-identical.
+    // The first bounce scatters the collimated direct beam, so the visible
+    // source uses the direct-beam albedo A_src (the boundary condition's A(theta)
+    // when the caller installs it). The operator and the absorptivity keep the
+    // diffuse Bond albedo A. Without a source albedo A_src = A.
     const std::vector<double>& src_alb = visSourceAlbedoSingle();
     std::vector<double> vis_source(n);
     for (size_t i = 0; i < n; ++i) {
         vis_source[i] = src_alb[i] * solar_flux[i];
     }
     std::vector<double> B_ir, B_vis;
-    // Gauss-Seidel is the effective solver ONLY when it can actually access rows
-    // (F_ptr_ set); the SparseVFOperator VF_REPLACE path has F_ptr_==null so GS
-    // falls back to Jacobi -- there we use the Tier-2 fused two-band Jacobi (one
-    // width-2 matvec per iteration + per-band freeze), byte-identical to two
-    // separate solveJacobi() calls but sharing the CSR traversal.
+    // Gauss-Seidel needs row access through F_ptr_. Without it (an H-matrix, or a
+    // PTM_HMATRIX_VF_REPLACE operator) the fused two-band Jacobi runs, which gives
+    // the result of two separate solveJacobi() calls with one shared traversal
+    // per iteration.
     const bool use_gs = config_.use_acceleration && !use_hmatrix_ && (F_ptr_ != nullptr);
     if (use_gs) {
         B_ir  = solveGaussSeidel(emission, zero_source, reflectivity_);
@@ -2430,14 +2297,12 @@ std::vector<double> RadiositySolver::solveTwoBand(
         const int trav_ir = last_csr_traversals_;
         B_vis = solveGaussSeidel(zero_source, vis_source, solar_reflectivity_);
         last_iterations_vis_ = last_iterations_;
-        // Two SEPARATE solves here (unlike the fused Jacobi below): they pay
-        // IR + visible traversals, not max().
+        // Two separate solves, so the traversals add
         last_csr_traversals_ = trav_ir + last_csr_traversals_;
     } else {
         solveTwoBandJacobiFused(emission, vis_source, B_ir, B_vis);
     }
-    // Per-band sweep counts. Logged once/process to
-    // avoid per-timestep spam; representative of the fused solve's band balance.
+    // Per-band sweep counts of the first solve, logged once per process
     static bool s_logged_band_sweeps = false;
     if (!s_logged_band_sweeps) {
         s_logged_band_sweeps = true;
@@ -2448,18 +2313,18 @@ std::vector<double> RadiositySolver::solveTwoBand(
                   << std::endl;
     }
 
-    // Opt-in retention of the converged OUTGOING radiosity, for the flux-cube
-    // reconstruction discriminator only (setRetainRadiosityB, default false).
-    // Off => one predicted branch and nothing else; the published numbers below
-    // are untouched either way.
+    // Keep the converged outgoing radiosity of both bands when
+    // setRetainRadiosityB() asked for it (default off). The results below do
+    // not depend on it.
     if (retain_radiosity_b_) {
         retained_b_ir_ = B_ir;
         retained_b_vis_ = B_vis;
     }
 
-    // Fixed-point identity (Tier 1 #2), applied to each converged band: the
-    // normalized incoming F·B·vf_row_norm = (B − E − source)/refl (avoids a second
-    // SpMV). Guard refl→0 (blackbody) with the last Jacobi normalized incoming.
+    // Absorbed flux of each band without a second product. The last iterate
+    // satisfies B = S + R (w F B'), so the normalized incoming flux of the
+    // previous iterate B' is w F B' = (B - S)/R (docs/radiation-exchange.md,
+    // section 6.4). Where R <= 1e-9 the stored last_jacobi_incoming_ is used.
     constexpr double REFL_GUARD = 1e-9;
     last_indirect_ir_.assign(n, 0.0);
     for (size_t i = 0; i < n; ++i) {
@@ -2475,11 +2340,10 @@ std::vector<double> RadiositySolver::solveTwoBand(
         const double inc_norm = (sr > REFL_GUARD)
             ? (B_vis[i] - vis_source[i]) / sr
             : ((i < last_jacobi_incoming_.size()) ? last_jacobi_incoming_[i] : 0.0);
-        // Absorb scattered visible with the visible absorptivity (1 - A_i).
+        // Visible absorptivity 1 - A_i
         last_indirect_vis_[i] = (1.0 - solar_reflectivity_[i]) * inc_norm;
     }
 
-    // --- Sum the two absorbed indirect fluxes ---
     std::vector<double> indirect_flux(n, 0.0);
     for (size_t i = 0; i < n; ++i) {
         indirect_flux[i] = last_indirect_vis_[i] + last_indirect_ir_[i];
@@ -2509,7 +2373,8 @@ std::vector<double> RadiositySolver::computeScatteredSolar(
 
     size_t n = solar_flux.size();
 
-    // First bounce: ρ_solar_i Q_solar_i leaves face i (Bond albedo if set, else 1-eps)
+    // First bounce: rho_s,i Q_solar,i leaves facet i, with rho_s the Bond albedo
+    // if set, else 1 - eps
     std::vector<double> scattered_source(n);
     const bool use_solar_alb = !solar_reflectivity_.empty();
     for (size_t i = 0; i < n; ++i) {
@@ -2517,11 +2382,11 @@ std::vector<double> RadiositySolver::computeScatteredSolar(
         scattered_source[i] = rs * solar_flux[i];
     }
 
-    // Received scattered solar: F^T * (ρ Q_solar)  (renormalized so Σ_j F_ij ≤ 1)
+    // Received at facet i: w_i sum_j F_ij rho_s,j Q_solar,j
     std::vector<double> received(n, 0.0);
     F_op_->matvec(scattered_source, received);
 
-    // Absorbed scattered solar
+    // Absorbed with the emissivity, as in the gray model
     std::vector<double> absorbed(n);
     for (size_t i = 0; i < n; ++i) {
         const double norm = (i < vf_row_norm_.size()) ? vf_row_norm_[i] : 1.0;
@@ -2536,13 +2401,12 @@ std::vector<double> RadiositySolver::solveJacobi(const std::vector<double>& emis
                                                   const std::vector<double>& scatter_refl) {
     size_t n = emission.size();
 
-    // Use local arrays instead of member arrays for thread safety
-    // This allows multiple threads to call solveJacobi concurrently
+    // Local arrays, so several threads may call solveJacobi at once
     std::vector<double> radiosity(n);
     std::vector<double> radiosity_new(n);
     std::vector<double> temp_vec(n);
 
-    // Initialize radiosity with emission + solar source
+    // B^(0) = E + S
     for (size_t i = 0; i < n; ++i) {
         radiosity[i] = emission[i] + solar_source[i];
     }
@@ -2555,10 +2419,10 @@ std::vector<double> RadiositySolver::solveJacobi(const std::vector<double>& emis
                         ? g_rad_trace_solve_id.fetch_add(1) + 1 : 0;
 
     for (int iter = 0; iter < config_.max_iterations; ++iter) {
-        // B_new = E + ρ Q_solar + ρ F B
-        // Note: matvec is internally parallelized over H-matrix blocks
+        // B^(k+1) = E + S + rho (w F B^(k)) (docs/radiation-exchange.md,
+        // section 6.1). F_op_->matvec is parallel internally.
         F_op_->matvec(radiosity, temp_vec);
-        // Renormalize Σ_j F_ij ≤ 1 so the radiosity gain ρ·Σ stays < 1 (stable).
+        // Row normalization w, so that rho w_i sum_j F_ij < 1
         for (size_t i = 0; i < n && i < vf_row_norm_.size(); ++i) {
             temp_vec[i] *= vf_row_norm_[i];
         }
@@ -2566,7 +2430,7 @@ std::vector<double> RadiositySolver::solveJacobi(const std::vector<double>& emis
         double max_change = 0.0;
         double max_val = 0.0;
 
-        // This loop is fast, no need to parallelize (would conflict with outer parallelism)
+        // Serial, since callers may already run solves in parallel
         for (size_t i = 0; i < n; ++i) {
             radiosity_new[i] = emission[i] + solar_source[i] + scatter_refl[i] * temp_vec[i];
 
@@ -2575,10 +2439,9 @@ std::vector<double> RadiositySolver::solveJacobi(const std::vector<double>& emis
             max_val = std::max(max_val, std::abs(radiosity_new[i]));
         }
 
-        // Swap buffers
         std::swap(radiosity, radiosity_new);
 
-        // Check convergence
+        // Stop when max_i |dB_i| / max_i |B_i| < convergence_tolerance
         double rel_residual = (max_val > 1e-10) ? max_change / max_val : max_change;
         local_residual = rel_residual;
         local_iterations = iter + 1;
@@ -2591,29 +2454,27 @@ std::vector<double> RadiositySolver::solveJacobi(const std::vector<double>& emis
         }
     }
 
-    // Update member variables (for diagnostics) - not thread-safe but only for reporting
+    // Diagnostics only. These writes are not thread-safe.
     last_residual_ = local_residual;
     last_iterations_ = local_iterations;
     last_csr_traversals_ = local_iterations;   // one matvec per iteration
     converged_ = local_converged;
-    // temp_vec holds F·B·vf_row_norm from the final iteration -- the normalized
-    // incoming. solveTwoBand uses the (B−E−source)/refl identity for this, and
-    // falls back to this array where refl→0 (see the header note).
+    // temp_vec holds w F B of the last iteration, the normalized incoming flux.
+    // solveTwoBand() uses it where the reflectance is near 0.
     last_jacobi_incoming_ = temp_vec;
 
     return radiosity;
 }
 
-// Tier 2: fused two-band Jacobi. Byte-identical to
-//   B_ir  = solveJacobi(emission,   0,          reflectivity_)
-//   B_vis = solveJacobi(0,          vis_source, solar_reflectivity_)
-// run separately -- same per-band init/update/normalization/convergence and the
-// same per-band sweep count -- but while BOTH bands are still iterating it drives
-// them through one width-2 matvec (matvec2), reading the CSR once for both. The
-// instant a band's rel-residual drops below tolerance it is FROZEN (its converged
-// radiosity is kept, its matvec skipped), so the slower band finishes on a single-
-// band matvec exactly as it would alone. Only the effective-Jacobi path uses this
-// (see solveTwoBand); the arithmetic here mirrors solveJacobi() line-for-line.
+// Fused two-band Jacobi (docs/radiation-exchange.md, section 6.3). Gives the
+// same result as the two separate solves
+//   B_ir  = solveJacobi(emission, 0,          reflectivity_)
+//   B_vis = solveJacobi(0,        vis_source, solar_reflectivity_)
+// with the same per-band start, update, normalization, stopping test and sweep
+// count. While both bands iterate, one width-2 product (matvec2) reads the CSR
+// once for both. A band whose relative change falls below the tolerance is held
+// fixed, and the other continues with single products. The arithmetic follows
+// solveJacobi() line for line, so a change to one must be made in both.
 void RadiositySolver::solveTwoBandJacobiFused(
     const std::vector<double>& emission,
     const std::vector<double>& vis_source,
@@ -2627,12 +2488,8 @@ void RadiositySolver::solveTwoBandJacobiFused(
     }
     bool conv_ir = false, conv_vis = false;
     int it_ir = 0, it_vis = 0;
-    // this path never wrote converged_ / last_residual_, so
-    // didConverge() and getLastResidual() reported whatever the previous solve (or
-    // the constructor) left behind. test_two_band_rownorm printed "JACOBI FAILED
-    // (unexpected)" on all 4 configs while the numbers were in fact correct to
-    // 1e-10, and production stats_.solver_residual was stale for the DEFAULT fused
-    // CPU two-band path. Track the per-band relative residual and publish both.
+    // Relative change of each band, published as converged_ and last_residual_
+    // after the loop
     double rel_ir  = std::numeric_limits<double>::max();
     double rel_vis = std::numeric_limits<double>::max();
     const double tol = config_.convergence_tolerance;
@@ -2677,21 +2534,18 @@ void RadiositySolver::solveTwoBandJacobiFused(
             if (rel < tol && !radIterTraceFull()) conv_vis = true;
         }
     }
-    // Dead-path fallback source for the #2 identity (refl→0 only): match
-    // solveJacobi()'s final-call state (the visible band was solved last).
+    // Incoming flux for the reflectance-near-0 fallback of solveTwoBand(). It is
+    // the visible band's, as after two separate solveJacobi() calls with the
+    // visible band last.
     last_jacobi_incoming_ = tv_vis;
     last_iterations_ir_  = it_ir;
     last_iterations_vis_ = it_vis;
-    last_iterations_     = it_vis;  // aggregate getter: last band solved, as before
-    // One shared width-2 traversal per outer iteration; the outer loop ran until the
-    // slower band converged, so that is max(it_ir, it_vis), not their sum.
+    last_iterations_     = it_vis;  // the band solved last in the separate-call order
+    // One traversal per outer iteration, until the slower band stops
     last_csr_traversals_ = std::max(it_ir, it_vis);
-    // a TWO-band solve has converged only when BOTH bands have, and its
-    // residual is the worse of the two. This is deliberately STRICTER than the
-    // "two separate solveJacobi calls" aggregate it otherwise mirrors -- that one
-    // would report only the visible band (the last call), hiding an unconverged IR
-    // band entirely. Diagnostic only: nothing branches on these (consumers are
-    // test_two_band_rownorm and stats_.solver_residual).
+    // The two-band solve has converged when both bands have, and its residual
+    // is the larger of the two. Two separate calls would report the visible band
+    // only. Diagnostic only (test_two_band_rownorm, stats_.solver_residual).
     converged_     = conv_ir && conv_vis;
     last_residual_ = std::max(rel_ir, rel_vis);
     B_ir  = std::move(r_ir);
@@ -2703,12 +2557,12 @@ std::vector<double> RadiositySolver::solveGaussSeidel(const std::vector<double>&
                                                        const std::vector<double>& scatter_refl) {
     size_t n = emission.size();
 
-    // Gauss-Seidel requires row access; fall back to Jacobi if not available
+    // Gauss-Seidel needs row access. Without F_ptr_ Jacobi runs.
     if (!F_ptr_) {
         return solveJacobi(emission, solar_source, scatter_refl);
     }
 
-    // Initialize radiosity with emission + solar source
+    // B^(0) = E + S
     radiosity_.assign(n, 0.0);
     for (size_t i = 0; i < n; ++i) {
         radiosity_[i] = emission[i] + solar_source[i];
@@ -2724,26 +2578,21 @@ std::vector<double> RadiositySolver::solveGaussSeidel(const std::vector<double>&
         double max_change = 0.0;
         double max_val = 0.0;
 
-        // Gauss-Seidel: update each row using latest values
+        // Each row uses the latest values, B_j of this sweep for j < i and of
+        // the previous sweep for j > i (docs/radiation-exchange.md, section 6.2)
         for (size_t i = 0; i < n; ++i) {
-            // Get row i of view factor matrix
             F_ptr_->getRow(static_cast<int>(i), cols, vals);
 
-            // Compute sum F_ij * B_j using latest B values
             double sum = 0.0;
             for (size_t k = 0; k < cols.size(); ++k) {
                 sum += vals[k] * radiosity_[cols[k]];
             }
 
-            // Renormalize Σ_j F_ij ≤ 1. The M1 estimator can
-            // overshoot to Σ_j F_ij > 1 on fine/concave meshes; without this the
-            // radiosity gain scatter_refl·Σ can exceed 1 and Gauss-Seidel diverges
-            // (severe in the two-band visible channel, A up to ~0.5 Europa/~0.9
-            // frost). Mirrors the Jacobi renormalization above (temp_vec *= norm),
-            // so the two kernels agree and ρ(A·F̂) < 1 holds for both bands.
+            // Row normalization w_i, as in solveJacobi(). Without it a row sum
+            // above 1 can make the gain rho_i sum_j F_ij exceed 1, most easily in
+            // the visible band of a bright surface, and the iteration diverges.
             if (i < vf_row_norm_.size()) sum *= vf_row_norm_[i];
 
-            // Update B_i
             double B_new = emission[i] + solar_source[i] + scatter_refl[i] * sum;
 
             double change = std::abs(B_new - radiosity_[i]);
@@ -2753,7 +2602,7 @@ std::vector<double> RadiositySolver::solveGaussSeidel(const std::vector<double>&
             radiosity_[i] = B_new;
         }
 
-        // Check convergence
+        // Same stopping test as solveJacobi()
         double rel_residual = (max_val > 1e-10) ? max_change / max_val : max_change;
         last_residual_ = rel_residual;
         last_iterations_ = iter + 1;
@@ -2800,8 +2649,8 @@ FaceSelector::FaceSelector(const std::shared_ptr<ptm::Mesh>& mesh,
                            const RadiationConfig& config)
     : mesh_(mesh), config_(config) {
 
-    // Use pre-computed face geometry from mesh if available
-    // PTM3D's MeshUtils ensures normals point outward (away from body center)
+    // Facet centers and normals from the mesh when present. MeshUtils orients
+    // those normals away from the body center.
     size_t n = mesh_->faces.size();
     face_normals_.resize(n);
     face_centers_.resize(n);
@@ -2810,14 +2659,13 @@ FaceSelector::FaceSelector(const std::shared_ptr<ptm::Mesh>& mesh,
                           mesh_->face_normals.size() == n);
 
     if (use_mesh_data) {
-        // Use pre-computed outward-oriented normals from mesh
         #pragma omp parallel for schedule(static)
         for (size_t i = 0; i < n; ++i) {
             face_centers_[i] = mesh_->face_centers[i];
             face_normals_[i] = mesh_->face_normals[i];
         }
     } else {
-        // Compute from scratch and ensure outward orientation
+        // Otherwise computed here, oriented away from the origin
         #pragma omp parallel for schedule(static)
         for (size_t i = 0; i < n; ++i) {
             const auto& face = mesh_->faces[i];
@@ -2825,14 +2673,13 @@ FaceSelector::FaceSelector(const std::shared_ptr<ptm::Mesh>& mesh,
             const auto& v1 = mesh_->vertices[face[1]];
             const auto& v2 = mesh_->vertices[face[2]];
 
-            // Center
             face_centers_[i] = {{
                 (v0[0] + v1[0] + v2[0]) / 3.0,
                 (v0[1] + v1[1] + v2[1]) / 3.0,
                 (v0[2] + v1[2] + v2[2]) / 3.0
             }};
 
-            // Normal (cross product of edges)
+            // Unit normal (v1 - v0) x (v2 - v0)
             std::array<double, 3> e1 = {{v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]}};
             std::array<double, 3> e2 = {{v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]}};
 
@@ -2851,8 +2698,7 @@ FaceSelector::FaceSelector(const std::shared_ptr<ptm::Mesh>& mesh,
                 face_normals_[i][2] /= len;
             }
 
-            // Ensure outward-pointing normals (away from body center at origin)
-            // PTM3D convention: normal · center > 0 means outward
+            // Outward means n . c > 0, with the body center at the origin
             const auto& c = face_centers_[i];
             double radial_dot = face_normals_[i][0] * c[0] +
                                 face_normals_[i][1] * c[1] +
@@ -2874,17 +2720,16 @@ FaceClassification FaceSelector::classify(
     FaceClassification result;
     result.resize(n);
 
-    // Always show progress messages for these potentially slow operations
-    // Start on new line since caller may have printed without newline
+    // Progress is always printed, on a new line, since the caller may have
+    // left the line open
     std::cout << std::endl;
     std::cout << "  Computing shadow fractions..." << std::flush;
 
-    // Compute shadow fractions
     result.shadow_fractions = computeShadowFractions(illumination_series);
 
     std::cout << " done" << std::endl;
 
-    // Extract minimum temperatures if provided
+    // Minimum temperature per facet, when temperatures are given
     if (!temperatures.empty() && temperatures.size() == n) {
         for (size_t i = 0; i < n; ++i) {
             if (!temperatures[i].empty()) {
@@ -2894,19 +2739,15 @@ FaceClassification FaceSelector::classify(
         }
     }
 
-    // which faces keep the indirect flux the radiosity solve computes.
-    //
-    // View factors and the radiosity solve itself cover ALL faces regardless of
-    // this classification; the set below is applied afterwards as a copy mask
-    // (computeIndirectFlux / computeIndirectFluxBatch). Filtering for thermal
-    // re-runs is a SEPARATE, downstream decision made on the computed indirect
-    // flux (the chunk-independent coupling_mode).
-    //
-    // The legacy Shadow gate is window-dependent: shadow_fractions comes from
-    // this run's own illumination series, whose length is
-    // n_equilibration_steps + n_output_steps, and a warm-started chunk has no
-    // equilibration samples. Splitting a window therefore reclassifies faces
-    // OUT of radiation exchange and zeroes their flux. Default is All.
+    // Facets that keep the indirect flux of the radiosity solve. View factors
+    // and the solve cover every facet. This set is applied afterward as a copy
+    // mask (computeIndirectFlux, computeIndirectFluxBatch). The choice of facets
+    // for a thermal re-run is made later, from the computed indirect flux
+    // (coupling_mode). The default is All. The Shadow selection depends on the
+    // window: shadow_fractions comes from this run's illumination series, of
+    // length n_equilibration_steps + n_output_steps, and a warm-started chunk
+    // has no equilibration samples, so splitting a window would move facets out
+    // of the exchange and zero their flux.
     const bool select_all =
         (config_.exchange_selection == RadiationConfig::ExchangeSelection::All);
     for (size_t i = 0; i < n; ++i) {
@@ -2916,7 +2757,7 @@ FaceClassification FaceSelector::classify(
 
     result.finalize();
 
-    // Never drop faces silently: say how many the legacy gate is zeroing.
+    // The Shadow selection reports how many facets it excludes
     if (!select_all && result.exchange_faces < result.total_faces) {
         std::cout << "  WARNING radiation.exchange_selection='shadow': "
                   << (result.total_faces - result.exchange_faces) << " / "
@@ -2941,7 +2782,7 @@ FaceClassification FaceSelector::classify(
 }
 
 FaceClassification FaceSelector::classifyGeometric() {
-    // Quick classification based on geometry only
+    // Without illumination every shadow fraction is 0
     std::vector<std::vector<double>> empty_illum;
     return classify(empty_illum);
 }
@@ -2959,7 +2800,7 @@ std::vector<double> FaceSelector::computeShadowFractions(
         if (i < illumination_series.size() && !illumination_series[i].empty()) {
             int shadow_count = 0;
             for (double flux : illumination_series[i]) {
-                if (flux < 1e-6) {  // Effectively zero flux = in shadow
+                if (flux < 1e-6) {  // in shadow [W m^-2]
                     shadow_count++;
                 }
             }
@@ -2975,7 +2816,7 @@ std::vector<double> FaceSelector::computeShadowFractions(
 // ============================================================================
 
 namespace {
-// Value of a flat string key in the assembler's provenance JSON ("key": "value"); "" if absent.
+/// Value of a flat string key ("key": "value") in the assembler's provenance JSON, or "" if absent
 std::string provString(const std::string& txt, const std::string& key) {
     const std::string pat = "\"" + key + "\"";
     size_t p = txt.find(pat);
@@ -2996,7 +2837,8 @@ void vfReplaceOrientationGate(const ptm::Mesh& mesh, bool illum_batch_path) {
     static bool done = false;
     if (done) return;
     done = true;
-    // The engine's own surface side for THIS run, from the shared definition.
+    // Surface side of every facet in this run, from the rule shared with the
+    // offline assembler (mesh/face_orientation.h)
     ptm::orient::FaceOrientation eng;
     if (illum_batch_path) {
         const bool want = ptm::orient::trueNormalsRequestedFromEnv() && !mesh.analytic_radial_normals;
@@ -3007,7 +2849,7 @@ void vfReplaceOrientationGate(const ptm::Mesh& mesh, bool illum_batch_path) {
         eng.sign.assign(eng.n_faces, 1);
         eng.digest = ptm::orient::signDigest(eng.sign);
     }
-    // What the CSR was traced with.
+    // Surface side the CSR was traced with, from its provenance file
     const std::string provPath = std::string(vfr) + ".provenance.json";
     std::string txt;
     { std::ifstream pf(provPath); if (pf) { std::ostringstream ss; ss << pf.rdbuf(); txt = ss.str(); } }
@@ -3015,8 +2857,8 @@ void vfReplaceOrientationGate(const ptm::Mesh& mesh, bool illum_batch_path) {
     std::string csrDigest = provString(txt, "orientation_digest");
     std::string basis;
     if (csrDigest.empty()) {
-        // Legacy CSR (no sidecar, or a pre-fix sweep): every referee before the shared surface-side rule traced
-        // the RAW winding, so its orientation is "keep every face".
+        // A CSR without an orientation digest was traced with the raw winding of
+        // every facet, so its digest is that of all signs +1
         std::vector<int8_t> ones(eng.n_faces, 1);
         csrDigest = ptm::orient::hex16(ptm::orient::signDigest(ones));
         basis = txt.empty() ? "no provenance sidecar -> legacy raw winding assumed"
@@ -3055,12 +2897,17 @@ void vfReplaceOrientationGate(const ptm::Mesh& mesh, bool illum_batch_path) {
     std::exit(3);
 }
 
-// A PTM_HMATRIX_VF_REPLACE matrix replaces the solver's operator but not the
-// ViewFactorMatrix a sparse (or Monte Carlo) build hands the solver, and
-// Gauss-Seidel reads that matrix. Building one in the engine under a
-// replacement would therefore solve the uncorrected matrix (see the tripwire in
-// RadiositySolver::initCommon). The replacement's base is the empty H-matrix
-// stub in radiation.view_factor_file; without it, stop.
+/**
+ * @brief Stop the run if PTM_HMATRIX_VF_REPLACE is set and a sparse matrix would be built here.
+ *
+ * The replacement matrix replaces the solver's operator but not the
+ * ViewFactorMatrix that a sparse or Monte Carlo build gives the solver, and
+ * Gauss-Seidel reads that matrix, so the run would solve the built matrix
+ * instead of the replacement (see RadiositySolver::initCommon). The base for a
+ * replacement is the empty H-matrix file in radiation.view_factor_file.
+ *
+ * @param where  Caller label for the message
+ */
 static void refuseInEngineSparseBaseUnderVfReplace(const char* where) {
     const char* vfr = std::getenv("PTM_HMATRIX_VF_REPLACE");
     if (!vfr) return;
@@ -3078,11 +2925,10 @@ RadiationExchangeManager::RadiationExchangeManager(
     const RadiationConfig& config)
     : mesh_(mesh), config_(config) {
 
-    // The view-factor method is what the configuration says, at every mesh size.
-    // The sparse matrix is the default; the H-matrix is used only when
-    // radiation.use_hmatrix is set or an H-matrix file is loaded. (A switch to the
-    // H-matrix above 100,000 faces used to live here. It changed the method of a
-    // run without being asked; it was removed.)
+    // The view-factor method follows the configuration at every mesh size. The
+    // sparse view-factor matrix is the default and the standard method. The
+    // H-matrix is used only when radiation.use_hmatrix is set or an H-matrix
+    // file is loaded.
 
     if (config_.verbose) {
         std::cout << "[RadiationExchangeManager] Config received:" << std::endl;
@@ -3097,10 +2943,10 @@ RadiationExchangeManager::RadiationExchangeManager(
     }
 
     size_t n = mesh_->faces.size();
-    emissivity_.assign(n, 0.95);  // Default emissivity
+    emissivity_.assign(n, 0.95);  // until setEmissivity()
     areas_.resize(n);
 
-    // Compute face areas
+    // Facet areas, |(v1 - v0) x (v2 - v0)| / 2 [m^2]
     #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < n; ++i) {
         const auto& face = mesh_->faces[i];
@@ -3127,15 +2973,10 @@ RadiationExchangeManager::~RadiationExchangeManager() {
 }
 
 // ---------------------------------------------------------------------------
-// What beaming cost this run, in seconds and in bytes.
-//
-// Paul's condition for making beaming standard on lunar polar configs was that
-// the computational cost be quantified first. A cost that is only ever measured
-// by differencing two whole runs is a cost nobody re-measures on a new mesh, so
-// the engine reports its own: the one-time chi table + pair build, the summed
-// per-timestep pass with its call count, and the pair-list footprint (the term
-// that scales with mesh size and decides whether beaming fits in host RAM).
-// Printed from the destructor so no exit path can skip it.
+// Cost of beaming in this run: the one-time chi table and pair build [s], the
+// summed per-step pass with its call count, the energy audit, and the size of
+// the pair list, which grows with the mesh and decides whether beaming fits in
+// host memory. Printed from the destructor, so every exit path reports it.
 // ---------------------------------------------------------------------------
 void RadiationExchangeManager::reportBeamCost() const {
     if (beam_pairs_.empty() && beam_flux_calls_ == 0 && beam_pair_build_s_ == 0.0) return;
@@ -3175,7 +3016,6 @@ void RadiationExchangeManager::cleanup() {
 bool RadiationExchangeManager::initializeScene() {
     if (scene_initialized_) return true;
 
-    // Create Embree device
     device_ = rtcNewDevice(nullptr);
     if (!device_) {
         std::cerr << "Error: Failed to create Embree device" << std::endl;
@@ -3183,7 +3023,6 @@ bool RadiationExchangeManager::initializeScene() {
     }
     ptm::reportEmbreeIsaOnce(static_cast<RTCDevice>(device_));
 
-    // Create scene
     scene_ = rtcNewScene(static_cast<RTCDevice>(device_));
     if (!scene_) {
         std::cerr << "Error: Failed to create Embree scene" << std::endl;
@@ -3194,23 +3033,18 @@ bool RadiationExchangeManager::initializeScene() {
     RTCScene rtc_scene = static_cast<RTCScene>(scene_);
     RTCDevice rtc_device = static_cast<RTCDevice>(device_);
 
-    // Create geometry
     RTCGeometry geom = rtcNewGeometry(rtc_device, RTC_GEOMETRY_TYPE_TRIANGLE);
 
-    // Set vertices
     size_t n_verts = mesh_->vertices.size();
     float* vertices = static_cast<float*>(
         rtcSetNewGeometryBuffer(geom, RTC_BUFFER_TYPE_VERTEX, 0,
                                 RTC_FORMAT_FLOAT3, 3 * sizeof(float), n_verts));
 
-    // Recenter to the mesh bounding-box center before float32 conversion. At
-    // planetary-scale absolute coordinates (e.g. lunar selenocentric, |Z|~1.7e6 m)
-    // a float32 ulp (~0.1 m) exceeds a meter-scale patch's features, collapsing
-    // Embree's BVH and making visibility ray tracing pathologically slow. The
-    // H-matrix builder (HMatrixViewFactor::build) computes the IDENTICAL shift
-    // from the same mesh_->vertices and applies it to its ray origins, so rays
-    // and scene share one small-coordinate space. View factors depend only on
-    // relative geometry, so the constant shift is exact.
+    // Vertices are shifted to the center of the mesh bounding box before the
+    // conversion to float32. At planetary coordinates (|z| about 1.7e6 m on the
+    // Moon) the float32 spacing is about 0.1 m, coarser than the features of a
+    // meter-scale patch, and the BVH degrades. View factors depend only on
+    // relative positions, so the shift changes nothing else.
     std::array<double,3> bbmin = {{ mesh_->vertices[0][0], mesh_->vertices[0][1], mesh_->vertices[0][2] }};
     std::array<double,3> bbmax = bbmin;
     for (size_t i = 1; i < n_verts; ++i) {
@@ -3224,11 +3058,8 @@ bool RadiationExchangeManager::initializeScene() {
         0.5 * (bbmin[1] + bbmax[1]),
         0.5 * (bbmin[2] + bbmax[2])
     }};
-    // Remembered, not recomputed downstream. Every builder that fires a ray
-    // into this scene has to translate its origins by exactly this vector, and
-    // "each builder computes the same shift from the same vertices" was the
-    // assumption under which the SPARSE builder spent a month firing every
-    // occlusion ray 1.7e6 m away from the geometry.
+    // Every builder that traces rays in this scene must shift its ray origins
+    // by this same vector, so it is stored and passed on
     scene_origin_shift_ = origin_shift;
     std::cout << "  Radiation Embree scene recentered by ("
               << origin_shift[0] << ", " << origin_shift[1] << ", " << origin_shift[2]
@@ -3240,7 +3071,6 @@ bool RadiationExchangeManager::initializeScene() {
         vertices[3 * i + 2] = static_cast<float>(mesh_->vertices[i][2] - origin_shift[2]);
     }
 
-    // Set indices
     size_t n_faces = mesh_->faces.size();
     unsigned int* indices = static_cast<unsigned int*>(
         rtcSetNewGeometryBuffer(geom, RTC_BUFFER_TYPE_INDEX, 0,
@@ -3257,8 +3087,7 @@ bool RadiationExchangeManager::initializeScene() {
     rtcReleaseGeometry(geom);
     rtcCommitScene(rtc_scene);
 
-    // Check for Embree errors after scene commit
-    // Large meshes can fail during BVH construction
+    // The BVH build of a large mesh can fail at commit
     RTCError err = rtcGetDeviceError(static_cast<RTCDevice>(device_));
     if (err != RTC_ERROR_NONE) {
         std::cerr << "Embree scene commit error (code " << err << ")" << std::endl;
@@ -3272,9 +3101,9 @@ bool RadiationExchangeManager::initializeScene() {
 }
 
 bool RadiationExchangeManager::computeViewFactorsOnly() {
-    // Compute view factors without face classification or solver setup.
-    // This is used for early computation before illumination data is available.
-    // The view factors can be saved to disk and loaded later during prepare().
+    // View factors only, without facet classification or solver setup, for use
+    // before illumination is available. The result can be saved and loaded
+    // later in prepare().
 
     if (!config_.enabled) {
         return false;
@@ -3284,20 +3113,20 @@ bool RadiationExchangeManager::computeViewFactorsOnly() {
     std::cout << "Computing view factors for " << n_faces << " faces..." << std::endl;
 
     if (n_faces > 1000000) {
-        size_t embree_estimate = n_faces * 80;
+        size_t embree_estimate = n_faces * 80;  // about 80 bytes per facet
         std::cout << "  Estimated Embree BVH: ~" << embree_estimate / (1024*1024) << " MB" << std::endl;
     }
 
-    // Initialize Embree scene
     if (!initializeScene()) {
         std::cerr << "Error: Failed to initialize scene for view factor computation" << std::endl;
         return false;
     }
 
-    // Method selection: Monte Carlo overrides other paths when enabled.
-    // MC was introduced because H-matrix build memory is infeasible on 4M+ meshes
-    // on this machine (killed by jetsam at ~250 GB RSS) and sparse-VF hits the
-    // max_neighbors cap for 99.5% of faces before reaching the energy target.
+    // View-factor method. The sparse view-factor matrix (ViewFactorCalculator)
+    // is the default and the standard method. radiation.use_hmatrix selects the
+    // H-matrix approximation, and use_monte_carlo_vf selects the Monte Carlo ray
+    // gather, which takes precedence over both. Neither alternative is the
+    // standard method.
     bool use_hmatrix = config_.use_hmatrix;
     const bool use_mc = config_.use_monte_carlo_vf;
     std::cout << "  [DEBUG] View factor method selection:" << std::endl;
@@ -3333,7 +3162,7 @@ bool RadiationExchangeManager::computeViewFactorsOnly() {
         hconfig.max_svd_rank = config_.hmatrix_max_rank;
         hconfig.verbose = config_.verbose;
 
-        // ACA configuration (Adaptive Cross Approximation - much faster)
+        // Low-rank compression by adaptive cross approximation (ACA) or SVD
         hconfig.compression_method = config_.use_aca ? CompressionMethod::ACA : CompressionMethod::SVD;
         hconfig.aca_tolerance = config_.aca_tolerance;
         hconfig.aca_max_rank = config_.aca_max_rank;
@@ -3341,14 +3170,9 @@ bool RadiationExchangeManager::computeViewFactorsOnly() {
         hconfig.hmatrix_threads = config_.hmatrix_threads;
 
         if (config_.use_aca) {
-            // Reset float formatting for this diagnostic. An upstream caller can
-            // leave std::cout in a std::fixed / low-precision state, which
-            // truncated the configured tolerance (e.g. 0.001) to a misleading
-            // "0.0" in the VF-build log. The value handed to the H-matrix builder
-            // (hconfig.aca_tolerance = config_.aca_tolerance, above) was always
-            // honored — proven: the compression ratio is identical whether the log
-            // shows "0.0" or "0.001". This is display-only (banner precision).
-            // Save/restore so downstream formatting is left unchanged.
+            // A caller may leave std::cout in fixed notation with a low
+            // precision, which would print a tolerance of 0.001 as 0.0. The format
+            // is reset for this line and restored afterward. Display only.
             const std::ios::fmtflags saved_fmt = std::cout.flags();
             const std::streamsize saved_prec = std::cout.precision();
             std::cout.unsetf(std::ios::floatfield);
@@ -3375,11 +3199,10 @@ bool RadiationExchangeManager::computeViewFactorsOnly() {
                   << " MB" << std::endl;
         std::cout << "  Compression ratio: " << hmatrix_view_factors_->compressionRatio() << "x" << std::endl;
         hmatrix_view_factors_->printContentDigest();
-        // The builder recomputes the mesh->scene translation from the same
-        // vertices this manager used. Same formula, two copies -- so CHECK,
-        // do not assume. A mismatch means every occlusion ray it fired missed
-        // the geometry, which reads as "nothing is occluded" and not as an
-        // error.
+        // The H-matrix builder computes the scene shift again from the same
+        // vertices. If the two differ, its occlusion rays missed the geometry
+        // and every pair was treated as visible, so view-factor setup fails here
+        // (the function returns false).
         {
             const auto& hs = hmatrix_view_factors_->sceneOriginShift();
             for (int k = 0; k < 3; ++k) {
@@ -3415,10 +3238,9 @@ bool RadiationExchangeManager::computeViewFactorsOnly() {
                   << " MB" << std::endl;
     }
 
-    // Note: We don't set view_factors_loaded_ = true here because we want
-    // prepare() to recognize these as freshly computed (for saving to disk).
-    // The solver is NOT created here - that happens in prepare() when
-    // illumination data and face classification are available.
+    // view_factors_loaded_ stays false, so prepare() treats these view factors
+    // as new and saves them. The solver is created in prepare(), once the
+    // illumination and the facet classification are known.
 
     return true;
 }
@@ -3433,27 +3255,22 @@ bool RadiationExchangeManager::prepare(
 
     size_t n_faces = mesh_->faces.size();
     if (n_faces > 1000000) {
-        // Additional info for very large meshes
-        size_t embree_estimate = n_faces * 80;  // ~80 bytes per face for BVH
+        size_t embree_estimate = n_faces * 80;  // about 80 bytes per facet for the BVH
         std::cout << "  Estimated Embree BVH: ~" << embree_estimate / (1024*1024) << " MB" << std::endl;
     }
 
-    // Initialize Embree scene
     if (!initializeScene()) {
         std::cerr << "Error: Failed to initialize scene for radiation exchange" << std::endl;
         is_active_ = false;
         return false;
     }
 
-    // Classify faces
     FaceSelector selector(mesh_, config_);
     classification_ = selector.classify(illumination_series);
 
-    // TRIPWIRE, not the user-facing message. ptm_thermal_sim zeroes the slope
-    // when the switch is off and announces it there, so this branch is
-    // unreachable from the shipped binary -- and that is the point: it fires only
-    // if some other caller builds a RadiationConfig with a slope and no switch,
-    // which is the one way a beaming run could happen without anyone asking.
+    // A slope without the beaming switch. ptm_thermal_sim sets the slope to 0
+    // when beaming is off and reports it, so this fires only for another caller
+    // that builds a RadiationConfig with a slope and no switch.
     if (config_.rms_slope_deg > 0.0 && !config_.beaming) {
         std::cerr << "  [beaming] TRIPWIRE: this RadiationConfig carries rms_slope_deg = "
                   << config_.rms_slope_deg << " deg with beaming = false. The slope is INERT "
@@ -3461,9 +3278,9 @@ bool RadiationExchangeManager::prepare(
                      "this config set the knob and not the switch." << std::endl;
     }
 
-    // the beamed-emission receiver/emitter sets are still shadow-fraction
-    // based and therefore window-dependent, even though the exchange set no longer
-    // is. Beaming is off by default; say so when it is on.
+    // The receiver and emitter sets of beamed emission are chosen from shadow
+    // fractions, so unlike the exchange set they depend on the window. Beaming
+    // is off by default, and a warning is printed when it is on.
     if (beamingRequested()) {
         std::cout << "  WARNING rms_slope_deg=" << config_.rms_slope_deg
                   << " > 0: the Smith beamed-emission receiver and emitter sets are"
@@ -3482,13 +3299,12 @@ bool RadiationExchangeManager::prepare(
         return false;
     }
 
-    // Check if view factors were pre-loaded from file
+    // View factors loaded from a file
     if (view_factors_loaded_) {
         if (config_.verbose) {
             std::cout << "Using pre-loaded view factors (skipping computation)" << std::endl;
         }
 
-        // Create radiosity solver with the loaded view factors
         if (using_hmatrix_) {
             solver_ = std::make_unique<RadiositySolver>(*hmatrix_view_factors_, emissivity_, areas_);
             if (config_.verbose) {
@@ -3509,13 +3325,11 @@ bool RadiationExchangeManager::prepare(
             }
         }
 
-        // CRITICAL: Set config and initialize GPU for loaded view factors
-        // Without this, GPU memory check is skipped and GPU crashes on large matrices
+        // setConfig() comes before initGPU(), which checks the device memory.
+        // The Bond albedo and band separation are also set before initGPU(),
+        // which decides whether the GPU runs the two bands.
         solver_->setConfig(config_);
-        // A2: apply the per-face Bond albedo (if set) before initGPU so the GPU
-        // path (once two-band-aware) sees it too.
         if (!solar_albedo_.empty()) solver_->setSolarAlbedo(solar_albedo_);
-        // D1: config-driven two-band activation (before initGPU so the GPU gate sees it).
         if (config_.band_separated) solver_->enableTwoBand();
         solver_->initGPU();
 
@@ -3524,16 +3338,10 @@ bool RadiationExchangeManager::prepare(
         return true;
     }
 
-    // Compute view factors for ALL faces, not just exchange faces.
-    // This is critical because:
-    // 1. Exchange faces (shadowed floor) need to RECEIVE radiation from illuminated walls
-    // 2. Illuminated wall faces are NOT exchange faces (they're well-lit)
-    // 3. For floor to receive radiation from wall, we need F_floor,wall which requires
-    //    computing view factors FROM floors TO walls (and walls back to floors)
-    // 4. The radiosity solver needs B_wall = ε*σ*T_wall^4 to propagate to floors
-    //
-    // Computing view factors for all faces ensures that warm illuminated surfaces
-    // can contribute thermal radiation to cold shadowed surfaces.
+    // View factors for every facet, not only the exchange facets. With a
+    // shadow-based exchange set the sunlit walls are not exchange facets, but
+    // the shadowed floors receive their radiation through F_floor,wall and the
+    // wall radiosity, so the walls must be in the solve.
     if (config_.verbose) {
         std::cout << "Computing view factors for ALL " << mesh_->faces.size()
                   << " faces (not just " << classification_.exchange_faces
@@ -3541,8 +3349,8 @@ bool RadiationExchangeManager::prepare(
         std::cout << "  This ensures illuminated walls can radiate to shadowed floors." << std::endl;
     }
 
-    // Method selection: Monte Carlo overrides when enabled. See
-    // computeViewFactorsOnly() for the rationale.
+    // Method selection as in computeViewFactorsOnly(). The sparse matrix is the
+    // default and the standard method.
     bool use_hmatrix = config_.use_hmatrix;
     const bool use_mc = config_.use_monte_carlo_vf;
     std::cout << "  [DEBUG] View factor method selection (prepare):" << std::endl;
@@ -3572,7 +3380,6 @@ bool RadiationExchangeManager::prepare(
     } else if (use_hmatrix) {
         std::cout << "Using H-matrix compression for view factors..." << std::endl;
 
-        // Create H-matrix configuration
         HMatrixConfig hconfig;
         hconfig.compression_tolerance = config_.hmatrix_tolerance;
         hconfig.max_tree_depth = config_.hmatrix_max_depth;
@@ -3580,7 +3387,7 @@ bool RadiationExchangeManager::prepare(
         hconfig.max_svd_rank = config_.hmatrix_max_rank;
         hconfig.verbose = config_.verbose;
 
-        // ACA configuration (Adaptive Cross Approximation - much faster)
+        // Low-rank compression by adaptive cross approximation (ACA) or SVD
         hconfig.compression_method = config_.use_aca ? CompressionMethod::ACA : CompressionMethod::SVD;
         hconfig.aca_tolerance = config_.aca_tolerance;
         hconfig.aca_max_rank = config_.aca_max_rank;
@@ -3588,14 +3395,9 @@ bool RadiationExchangeManager::prepare(
         hconfig.hmatrix_threads = config_.hmatrix_threads;
 
         if (config_.use_aca) {
-            // Reset float formatting for this diagnostic. An upstream caller can
-            // leave std::cout in a std::fixed / low-precision state, which
-            // truncated the configured tolerance (e.g. 0.001) to a misleading
-            // "0.0" in the VF-build log. The value handed to the H-matrix builder
-            // (hconfig.aca_tolerance = config_.aca_tolerance, above) was always
-            // honored — proven: the compression ratio is identical whether the log
-            // shows "0.0" or "0.001". This is display-only (banner precision).
-            // Save/restore so downstream formatting is left unchanged.
+            // A caller may leave std::cout in fixed notation with a low
+            // precision, which would print a tolerance of 0.001 as 0.0. The format
+            // is reset for this line and restored afterward. Display only.
             const std::ios::fmtflags saved_fmt = std::cout.flags();
             const std::streamsize saved_prec = std::cout.precision();
             std::cout.unsetf(std::ios::floatfield);
@@ -3615,21 +3417,18 @@ bool RadiationExchangeManager::prepare(
                                      config_,
                                      hconfig);
 
-        // Create radiosity solver with H-matrix
         solver_ = std::make_unique<RadiositySolver>(*hmatrix_view_factors_, emissivity_, areas_);
         using_hmatrix_ = true;
 
-        // Always show H-matrix summary (memory savings are important info)
         std::cout << "H-matrix view factors computed:" << std::endl;
         std::cout << "  Memory usage: " << hmatrix_view_factors_->memoryBytes() / (1024.0 * 1024.0)
                   << " MB" << std::endl;
         std::cout << "  Compression ratio: " << hmatrix_view_factors_->compressionRatio() << "x" << std::endl;
         hmatrix_view_factors_->printContentDigest();
-        // The builder recomputes the mesh->scene translation from the same
-        // vertices this manager used. Same formula, two copies -- so CHECK,
-        // do not assume. A mismatch means every occlusion ray it fired missed
-        // the geometry, which reads as "nothing is occluded" and not as an
-        // error.
+        // The H-matrix builder computes the scene shift again from the same
+        // vertices. If the two differ, its occlusion rays missed the geometry
+        // and every pair was treated as visible, so view-factor setup fails here
+        // (the function returns false).
         {
             const auto& hs = hmatrix_view_factors_->sceneOriginShift();
             for (int k = 0; k < 3; ++k) {
@@ -3648,7 +3447,7 @@ bool RadiationExchangeManager::prepare(
             hmatrix_view_factors_->printStatistics();
         }
     } else {
-        // Standard sparse view factor computation
+        // Sparse view-factor matrix, the standard method
         std::cout << "Using sparse view factor matrix..." << std::endl;
 
         ViewFactorCalculator calculator(mesh_,
@@ -3657,27 +3456,24 @@ bool RadiationExchangeManager::prepare(
                                         config_);
         calculator.setSceneOriginShift(scene_origin_shift_);
 
-        // Compute for ALL faces so that wall->floor radiation is captured
+        // Every facet, so wall to floor exchange is included
         view_factors_ = calculator.computeAll();
 
-        // Create radiosity solver
         solver_ = std::make_unique<RadiositySolver>(view_factors_, emissivity_, areas_);
         using_hmatrix_ = false;
 
-        // Always show sparse matrix summary
         std::cout << "Sparse view factors computed:" << std::endl;
         std::cout << "  Non-zeros: " << view_factors_.numNonZeros() << std::endl;
         std::cout << "  Memory usage: " << view_factors_.memoryUsage() / (1024.0 * 1024.0)
                   << " MB" << std::endl;
     }
 
+    // Albedo and band separation before initGPU(), as above
     solver_->setConfig(config_);
-    // A2: apply the per-face Bond albedo (if set) before initGPU.
     if (!solar_albedo_.empty()) solver_->setSolarAlbedo(solar_albedo_);
-    // D1: config-driven two-band activation (before initGPU so the GPU gate sees it).
     if (config_.band_separated) solver_->enableTwoBand();
 
-    // Initialize GPU solver if requested (must be after setConfig)
+    // GPU setup if requested, after setConfig()
     solver_->initGPU();
 
     is_active_ = true;
@@ -3687,10 +3483,8 @@ bool RadiationExchangeManager::prepare(
 }
 
 // ---------------------------------------------------------------------------
-// Smith (1967) anisotropic beamed-emission setup. ONE definition, reached from
-// both prepare() exits (pre-loaded view factors, and freshly computed ones): the
-// two used to carry duplicate copies of this block, which is how a switch grows
-// a path that honors it and a path that does not.
+// Smith (1967) beamed-emission setup, called from both exits of prepare()
+// (view factors loaded or computed)
 // ---------------------------------------------------------------------------
 void RadiationExchangeManager::activateBeaming() {
     if (!beamingRequested()) return;
@@ -3706,9 +3500,8 @@ void RadiationExchangeManager::activateBeaming() {
     beam_active_ = !beam_pairs_.empty();
     configureSolarBeaming();
 
-    // The banner. Beaming moves polar floor temperatures by several kelvin, so a
-    // reader of the log has to be able to see -- in one line, without knowing the
-    // key exists -- that this run is not Lambertian.
+    // Beaming can change the temperatures of shadowed floors by several kelvin,
+    // so the log states in one line that emission is not Lambertian
     std::ostringstream os;
     os << std::defaultfloat << std::setprecision(6);
     os << "  ============================================================\n"
@@ -3738,19 +3531,17 @@ int RadiationExchangeManager::gpuPoolDeviceCount() const {
 }
 
 void RadiationExchangeManager::setSolarAlbedo(const std::vector<double>& solar_albedo) {
-    // A2: store the per-face Bond albedo and forward to the solver if it exists.
-    // If called before prepare() (solver_ not yet created) it is applied at solver
-    // creation; if called per-timestep after prepare() it retargets immediately.
+    // Stored, and passed to the solver if it exists. Before prepare() it is
+    // applied when the solver is created. After prepare() it takes effect at once.
     solar_albedo_ = solar_albedo;
     if (solver_ && !solar_albedo_.empty()) {
         solver_->setSolarAlbedo(solar_albedo_);
     }
 }
 
-// Two-band source-albedo forwarders. Unlike setSolarAlbedo these are NOT cached across prepare():
-// the source albedo is a per-timestep quantity that only means anything once the
-// solver exists and the caller is inside the coupling loop. Silently dropping it
-// would reinstate the bug, so a missing solver WARNS.
+// Source-albedo forwarders. Unlike setSolarAlbedo() these are not stored for a
+// later solver, since the source albedo belongs to one step. A call before the
+// solver exists is dropped, with a warning.
 void RadiationExchangeManager::setSolarSourceAlbedo(const std::vector<double>& source_albedo) {
     if (!solver_) {
         static bool warned = false;
@@ -3815,22 +3606,19 @@ RadiationExchangeManager::computeIndirectFluxBatch(
 
     const bool do_beam = beam_active_ && (sun_dirs.size() == n_steps);
 
-    // Per-band batch (two-band pool path): the solver captured absorbed IR and
-    // visible per timestep. Map them to exchange faces, mirroring the summed
-    // mapping. NO beaming is applied to the bands (matches the single-GPU
-    // solveGPUTwoBand bands, which are pure radiosity). Empty on the gray path.
-    // Taken, not copied: this is their only reader.
+    // Per-band output of the two-band pool path, absorbed IR and visible per
+    // step, written back like the total. The beamed correction is added to the
+    // bands below as well. Empty on the gray path. Moved out of the solver,
+    // since this is the only reader.
     std::vector<std::vector<double>> ir_raw, vis_raw;
     solver_->takeIndirectBandBatches(ir_raw, vis_raw);
     const bool have_band_batch = (ir_raw.size() == n_steps && vis_raw.size() == n_steps);
 
-    // Install one solver result as a full-face destination. When every face is an
-    // exchange face and the result covers exactly the mesh, the solver's buffer is
-    // MOVED in; otherwise the destination is zero-filled and the classified subset
-    // copied -- the same bits the old zero-fill + writeBackFlux produced in both cases,
-    // without a 2 x n_steps x n copy on the thread the devices are waiting for.
-    // (writeBackFlux(&&) encodes the same move-vs-subset rule but needs dst already
-    // n-sized, i.e. the zero-fill this avoids.)
+    // One solver result into a full-size destination. When every facet is an
+    // exchange facet and the result covers the mesh, the buffer is moved.
+    // Otherwise the destination is zero-filled and the exchange subset copied.
+    // The result equals writeBackFlux() on a zero-filled destination, without
+    // filling a destination that is then replaced.
     auto install = [&](std::vector<double>& src, std::vector<double>& dst) {
         if (writeBackAll() && src.size() == n) { dst = std::move(src); return; }
         dst.assign(n, 0.0);
@@ -3848,17 +3636,17 @@ RadiationExchangeManager::computeIndirectFluxBatch(
         indirect_vis_batch_.clear();
     }
 
-    // Map back to all faces using the exchange-face index list (same as
-    // computeIndirectFlux). Update aggregate stats from the last timestep.
+    // Written back to all facets as in computeIndirectFlux(). The statistics
+    // are those of the last step.
     double sum = 0.0;
     double max_flux = 0.0;
-    // Captured before the loop moves the buffers out (the stats test below read it).
+    // Taken before the loop moves the buffers out
     const bool last_step_solved = !raw_per_step.empty() && !raw_per_step.back().empty();
     for (size_t k = 0; k < n_steps; ++k) {
         auto& flux = raw_per_step[k];
         const bool bands_k = have_band_batch && !ir_raw[k].empty() && !vis_raw[k].empty();
         if (flux.empty()) {
-            // Nothing solved for this step: zeros, as the pre-sized buffers held.
+            // No result for this step: zeros
             indirect_per_timestep[k].assign(n, 0.0);
             if (have_band_batch) {
                 indirect_ir_batch_[k].assign(n, 0.0);
@@ -3866,7 +3654,7 @@ RadiationExchangeManager::computeIndirectFluxBatch(
             }
             continue;
         }
-        // full write-back (see computeIndirectFlux).
+        // Full write-back, as in computeIndirectFlux()
         install(flux, indirect_per_timestep[k]);
         if (bands_k) {
             install(ir_raw[k],  indirect_ir_batch_[k]);
@@ -3875,18 +3663,15 @@ RadiationExchangeManager::computeIndirectFluxBatch(
             indirect_ir_batch_[k].assign(n, 0.0);
             indirect_vis_batch_[k].assign(n, 0.0);
         }
-        // Smith beamed-emission correction (per timestep, Sun-dependent). BEAM-05:
-        // the same delta is booked into the per-band arrays that were just written
-        // back, so the bands this run exports still sum to the total it couples.
+        // Smith beamed-emission correction, per step, since it depends on the
+        // Sun direction. The same change is added to the per-band arrays, so the
+        // exported bands still sum to the coupled total.
         if (do_beam) {
             const auto& s = sun_dirs[k];
             if (s[0] != 0.0 || s[1] != 0.0 || s[2] != 0.0) {
-                // Not just "the arrays are the right size": they are pre-sized by
-                // assign() and only FILLED when this step's raw band vectors were
-                // non-empty (the writeBackFlux guard above). Booking the beamed
-                // delta into an unfilled band would export a band that is nothing
-                // but the correction.
-                // bands_k, not ir_raw[k]: the raw buffers were just moved from.
+                // Bands only when this step's band vectors were filled. Otherwise
+                // a band would hold nothing but the correction. bands_k is tested,
+                // not ir_raw[k], since the raw buffers were moved from.
                 const bool bands = bands_k
                     && indirect_ir_batch_[k].size() == indirect_per_timestep[k].size()
                     && indirect_vis_batch_[k].size() == indirect_per_timestep[k].size();
@@ -3931,17 +3716,16 @@ std::vector<double> RadiationExchangeManager::computeIndirectFlux(
         return indirect_flux_;
     }
 
-    // Solve radiosity equation (isotropic/Lambertian thermal emission)
+    // Radiosity with Lambertian emission
     auto flux = solver_->solve(temperatures, solar_flux);
 
-    // write the solve's result back in FULL. `flux` is already indexed by
-    // global face id and covers every face; the legacy path copied only the
-    // classified subset and left the rest at 0, discarding computed flux.
-    // `flux` is ours, so the total path steals its buffer rather than copying.
+    // `flux` is indexed by facet and covers every facet. writeBackFlux() keeps
+    // all of it when every facet is an exchange facet (the default), and only
+    // the exchange subset otherwise. The buffer is moved, not copied.
     writeBackFlux(std::move(flux), indirect_flux_);
 
-    // C1: per-band absorbed indirect flux (reflected-solar vis / thermal-IR),
-    // mapped to all faces. Only populated when the solver ran two-band.
+    // Per-band absorbed indirect flux (scattered sunlight and thermal IR),
+    // filled only when the solver ran two bands
     if (solver_->isTwoBand()) {
         const auto& qvis = solver_->lastIndirectVisible();
         const auto& qir  = solver_->lastIndirectIR();
@@ -3954,10 +3738,10 @@ std::vector<double> RadiationExchangeManager::computeIndirectFlux(
         indirect_flux_ir_.clear();
     }
 
-    // Smith (1967) anisotropic beamed-emission correction (Sun-dependent).
-    // Redistributes each sunlit wall's fixed total emission toward the floor.
-    // BEAM-05: the delta is booked into the per-band arrays filled just above, so
-    // indirect_solar + indirect_ir keeps equaling the total the BC integrates.
+    // Smith (1967) beamed-emission correction, which depends on the Sun
+    // direction. It redistributes the fixed total emission of each sunlit wall
+    // toward the floor. The change is added to the per-band arrays as well, so
+    // their sum still equals the total the boundary condition receives.
     const bool sun_valid = (sun_dir[0] != 0.0 || sun_dir[1] != 0.0 || sun_dir[2] != 0.0);
     if (beam_active_ && sun_valid) {
         const bool bands = indirect_flux_ir_.size() == indirect_flux_.size()
@@ -3967,7 +3751,7 @@ std::vector<double> RadiationExchangeManager::computeIndirectFlux(
                       bands ? &indirect_flux_vis_ : nullptr);
     }
 
-    // Update statistics (after beaming so they reflect the corrected flux)
+    // Statistics after beaming, so they include the correction
     double sum = 0.0;
     double max_flux = 0.0;
     for (int idx : classification_.exchange_face_indices) {
@@ -3984,17 +3768,15 @@ std::vector<double> RadiationExchangeManager::computeIndirectFlux(
 }
 
 // ============================================================================
-// Smith (1967) anisotropic beamed thermal emission
-// The directional-emission math lives in smith_beaming.h (shared with the
-// standalone validator test_beam_chi.cpp).
+// Smith (1967) anisotropic beamed thermal emission. The directional emission
+// factor chi is computed in smith_beaming.h, shared with test_beam_chi.cpp.
 // ============================================================================
 
 void RadiationExchangeManager::buildChiTable() {
-    // 48 x 48 x 65 on the (cos_sun, cos_e, cos_phi) grid smith_beaming.h now uses.
-    // Measured on the real flux-weighted wall->floor pair distribution at
-    // w = 32.5 deg: this reads a flux-weighted mean chi within -0.12% of the exact
-    // expression (p95 pointwise 1.2%); the previous 24 x 24 x 33 on cos_psi was
-    // -3.8% (p95 24%). 150k floats, ~0.6 MB, built once per run.
+    // 48 x 48 x 65 on (cos_sun, cos_e, cos_phi), about 150,000 floats (0.6 MB),
+    // built once per run. Over the wall-to-floor pairs of a crater at
+    // w = 32.5 deg the flux-weighted mean chi from this table is within 0.12% of
+    // the direct expression, and within 1.2% pointwise at the 95th percentile.
     chi_ns_ = 48; chi_ne_ = 48; chi_npsi_ = 65;
     chi_table_ = smith::buildChiTable(chi_w_rad_, chi_ns_, chi_ne_, chi_npsi_);
     std::cout << "  Smith chi table: " << chi_ns_ << " x " << chi_ne_ << " x "
@@ -4009,20 +3791,12 @@ float RadiationExchangeManager::lookupChi(double cos_sun, double cos_e,
 }
 
 // ---------------------------------------------------------------------------
-// Per-emitter, per-timestep hoisting.
-//
-// cos_sun = n_j.s_hat, its chi-table axis, and the emitter's source terms
-// eps_j sigma T_j^4 (and the optional reflected-solar term) depend ONLY on the
-// emitter face and the timestep. The beam pass has ~10^8 pairs over ~10^5 faces,
-// so recomputing them per pair -- which is what the pass did through
-// 2026-08-25 -- repeats each one by a factor of ~10^3. Measured share of the
-// per-pair kernel: chi lookup 0.775 ns of 1.195 ns/pair, the T/emissivity
-// gathers a further 0.120 ns.
-//
-// Every expression below is copied verbatim from the per-pair code it replaces,
-// operand order included, so this is a pure common-subexpression lift: the
-// beamed flux is bit-identical, and that is checked by a byte comparison of the
-// run's outputs, not asserted.
+// Per-emitter terms of one step: cos_sun = n_j . s, its chi-table axis, the
+// emission eps_j sigma T_j^4 and the optional scattered-sunlight term. They
+// depend only on the emitter and the step, so they are computed once per
+// emitter rather than once per pair (a beam pass has of order 10^3 pairs per
+// emitter). The expressions keep the operand order of the per-pair form, so
+// the beamed flux is unchanged bit for bit.
 // ---------------------------------------------------------------------------
 void RadiationExchangeManager::fillEmitSteps(
         const std::vector<double>& temperatures,
@@ -4036,13 +3810,9 @@ void RadiationExchangeManager::fillEmitSteps(
     const size_t n_solar = solar_flux.size();
     const size_t n_temp = temperatures.size();
     const size_t n_eps = emissivity_.size();
-    // The per-pair code these records replace indexed temperatures[j] and
-    // emissivity_[j] with NO bounds check, so a short array there was undefined
-    // behavior. Bounds-checking and substituting zero would be safer but silent:
-    // every emitter past the end would contribute exactly zero beamed flux and
-    // nothing in the outputs would distinguish that from a correct run. The
-    // sibling inconsistency in buildBeamPairs() (two different view-factor
-    // matrices in one flux) is fatal for the same reason, so this one is too.
+    // temperatures and emissivity_ must cover every beam facet. A shorter array
+    // stops the run. Taking zero past its end would leave part of the mesh
+    // without a beamed correction and nothing in the output would show it.
     if (n_temp < nf || n_eps < nf) {
         std::cerr << "  [beaming] FATAL: " << nf << " beam faces, but temperatures["
                   << n_temp << "] / emissivity[" << n_eps << "]. Emitters past the end of "
@@ -4059,8 +3829,7 @@ void RadiationExchangeManager::fillEmitSteps(
         if (!e.ax.active) { e.Ej = 0.0; e.Sj = 0.0; continue; }
         const double Tj = temperatures[f];
         e.Ej = emissivity_[f] * SIGMA_SB * Tj * Tj * Tj * Tj;
-        // solar_flux is legitimately allowed to be shorter -- the per-pair code
-        // it replaces carried exactly this `bp.j < solar_flux.size()` test.
+        // solar_flux may be shorter. Facets past its end get no solar term.
         e.Sj = (beam_solar_ && f < n_solar) ? solar_albedo_beam_ * solar_flux[f] : 0.0;
     }
 }
@@ -4071,20 +3840,14 @@ void RadiationExchangeManager::buildBeamPairs() {
     beam_row_off_.clear();
     if (classification_.exchange_face_indices.empty()) return;
 
-    // Receivers = the shadowed-floor faces. This is deliberately NOT
-    // classification_.exchange_face_indices any more. That set is now every face
-    // by default, and the Smith beamed-emission correction is specifically a
-    // sunlit-wall -> shadowed-floor redistribution: widening the receiver set
-    // would both change the physics and make buildBeamPairs recompute view
-    // factors for the whole mesh. Identical to the old list when
-    // exchange_selection == Shadow.
-    //
-    // KNOWN RESIDUAL: this receiver set, and the shadow[j] >= 0.99
-    // emitter test below, are still measured over THIS window, so a beaming run
-    // (rms_slope_deg > 0) remains chunk-decomposition dependent. Beaming is off
-    // by default; the warning is emitted in prepare().
-    // No reserve hint: since the window-independent exchange selection the exchange list is the whole mesh, so it is
-    // no longer an estimate of the receiver count. Built once per run.
+    // Receivers are the shadowed floor facets, shadow fraction >=
+    // min_shadow_fraction, not classification_.exchange_face_indices, which
+    // holds every facet by default. The Smith correction moves emission from
+    // sunlit walls to shadowed floors, and a wider receiver set would change
+    // the physics and compute view factors for the whole mesh. With
+    // exchange_selection: shadow the two sets are the same. The receiver set
+    // and the emitter test shadow[j] >= 0.99 below depend on this run's window,
+    // so a beaming run depends on how it is split into chunks (prepare() warns).
     beam_receivers_.clear();
     for (size_t i = 0; i < classification_.shadow_fractions.size(); ++i) {
         if (classification_.shadow_fractions[i] >= config_.min_shadow_fraction) {
@@ -4094,14 +3857,11 @@ void RadiationExchangeManager::buildBeamPairs() {
     if (beam_receivers_.empty()) return;
     const std::vector<int>& receivers = beam_receivers_;
 
-    // ⛔ ONE MATRIX PER PHYSICAL ANSWER. When PTM_HMATRIX_VF_REPLACE installed an
-    // external referee CSR, the radiosity solves THAT matrix -- so the beamed
-    // delta must be weighted by THAT matrix's F_ij too. Building our own
-    // in-engine subset here (what this function did through 2026-08-24) mixes two
-    // different view-factor matrices into one flux, which is the view-factor divisor defect /
-    // VF-unification-stage-2 error class: every self-consistency check still
-    // passes because each half is internally consistent. Source the rows from the
-    // replacement, or refuse to run -- never quietly substitute.
+    // The beamed correction must use the view factors the radiosity solves.
+    // With PTM_HMATRIX_VF_REPLACE that is the replacement CSR, so its rows are
+    // read here. Building a separate subset would mix two matrices in one flux,
+    // and each half would still pass its own consistency checks. If the rows
+    // cannot be read, the run stops.
     const SparseVFOperator* vfr = nullptr;
     if (solver_ && solver_->vfReplaceActive()) {
         vfr = solver_->vfReplaceRows();
@@ -4118,12 +3878,10 @@ void RadiationExchangeManager::buildBeamPairs() {
         beam_vf_source_ = solver_->vfReplacePath();
     }
 
-    // Geometric VF + Embree visibility for receiver rows. Backend-independent
-    // (works for H-matrix runs where per-row matrix access is unavailable), and
-    // uses the same F formula and row-normalization as the radiosity. Skipped
-    // entirely when the referee CSR above supplies the rows: computing it would
-    // be both wrong (a second matrix) and, at production scale, the dominant cost
-    // of the whole pass.
+    // Otherwise the receiver rows are computed here (view factor formula and
+    // Embree visibility, with the row normalization of the radiosity). This
+    // works with any operator, including an H-matrix without row access. It is
+    // skipped when the replacement CSR supplies the rows.
     ViewFactorCalculator calc(mesh_, static_cast<RTCDevice>(device_),
                               static_cast<RTCScene>(scene_), config_);
     calc.setSceneOriginShift(scene_origin_shift_);
@@ -4133,7 +3891,7 @@ void RadiationExchangeManager::buildBeamPairs() {
         beam_vf_source_ = "in-engine ViewFactorCalculator::computeSubset";
     }
 
-    // Cache per-face mean normals (float) for the run-time beamed pass.
+    // Facet normals in float for the beamed pass of each step
     const auto& normals = calc.getFaceNormals();
     const auto& centers = calc.getFaceCenters();
     const auto& fareas  = calc.getFaceAreas();
@@ -4145,10 +3903,10 @@ void RadiationExchangeManager::buildBeamPairs() {
     }
     beam_area_.assign(fareas.begin(), fareas.end());
 
-    // Per-emitter sky view factor F_sky,j = 1 - Sum_i F_ji, for the Gate-2 energy
-    // audit. Available only from the referee CSR, which holds every row; the
-    // in-engine subset holds receiver rows only, and auditBeamEnergy() says so
-    // instead of assuming.
+    // Sky view factor of each emitter, F_sky,j = 1 - sum_i F_ji, for the energy
+    // audit. Only the replacement CSR holds every row. The subset computed here
+    // holds receiver rows only, and auditBeamEnergy() reports the check as not
+    // made.
     beam_fsky_.clear();
     if (vfr) {
         const auto& rp = vfr->rowPointers();
@@ -4163,28 +3921,27 @@ void RadiationExchangeManager::buildBeamPairs() {
         }
     }
 
-    // Gate 1 (optional, diagnostic): sample receivers and print the in-engine row
-    // sums beside the ones the beam pass is really using.
+    // Optional diagnostic: row sums of the beam pass beside those of the
+    // in-engine calculator, for a sample of receivers
     auditBeamViewFactorSource(calc, receivers, vfr);
 
     const auto& shadow = classification_.shadow_fractions;
     const double thresh = config_.beam_vf_threshold;
 
-    // One receiver's pairs, emitted in ascending column order. Shared verbatim by
-    // the counting pass and the filling pass so the two CANNOT disagree about
-    // which pairs qualify -- a count/fill mismatch here would silently truncate
-    // or pad the pair list.
-    // `cap` bounds the write: emitRow NEVER stores past out[cap-1], but it keeps
-    // counting, so the caller sees n != cap and can refuse. Without the bound a
-    // count/fill disagreement would corrupt the next receiver's slice (or the
-    // heap, on the last row) BEFORE the guard that is supposed to catch it ran.
+    // Pairs of one receiver i, in ascending column order. A pair (i, j) is kept
+    // when emitter j is not permanently shadowed (shadow < 0.99), the normalized
+    // view factor F_ij / max(1, sum_k F_ik) exceeds beam_vf_threshold, and the
+    // wall faces the floor (cos_e > 0). The counting and filling passes share
+    // this function, so they select the same pairs. Writes stop at out[cap - 1]
+    // but counting continues, so a mismatch is detected by the caller before
+    // any other receiver's slice is overwritten.
     auto emitRow = [&](int i, const std::vector<int>& cols,
                        const std::vector<double>& vals,
                        BeamPair* out, size_t cap) -> size_t {
         if (cols.empty()) return 0;
         double rowsum = 0.0;
         for (double v : vals) rowsum += v;
-        double rownorm = 1.0 / std::max(1.0, rowsum);   // matches radiosity vf_row_norm
+        double rownorm = 1.0 / std::max(1.0, rowsum);   // as vf_row_norm_ in the radiosity
         const auto& ci = centers[i];
         size_t n = 0;
         for (size_t m = 0; m < cols.size(); ++m) {
@@ -4201,7 +3958,7 @@ void RadiationExchangeManager::buildBeamPairs() {
             double dirx = dx * inv, diry = dy * inv, dirz = dz * inv;
             const auto& nj = normals[j];
             double cos_e = nj[0] * dirx + nj[1] * diry + nj[2] * dirz;
-            if (cos_e <= 0.0) continue;                 // wall not emitting toward floor
+            if (cos_e <= 0.0) continue;                 // wall faces away from the floor
             if (out && n < cap) {
                 BeamPair& bp = out[n];
                 bp.j = j;
@@ -4216,7 +3973,7 @@ void RadiationExchangeManager::buildBeamPairs() {
         return n;
     };
 
-    // Read one receiver's row from whichever matrix is in play.
+    // One receiver's row, from the replacement CSR or the computed subset
     auto loadRow = [&](int i, std::vector<int>& cols, std::vector<double>& vals) {
         if (vfr) {
             const auto& rp = vfr->rowPointers();
@@ -4230,13 +3987,10 @@ void RadiationExchangeManager::buildBeamPairs() {
         }
     };
 
-    // Count, then fill. The old single pass push_back()-ed into an unreserved
-    // vector, so a 5 GB pair list was grown by repeated realloc-and-copy (a
-    // ~1.5x transient peak on top of the final size) on ONE thread. Counting
-    // first makes the allocation exact and both passes parallel over receivers,
-    // and -- because each receiver writes only its own slice at a prefix-sum
-    // offset -- the resulting order is byte-for-byte the order the serial loop
-    // produced. MEASURED on the r50 chunk: 10.2 s -> see the [beam-cost] line.
+    // Count, then fill. Counting first sizes the pair list once (it can reach
+    // several GB) and lets both passes run in parallel over receivers. Each
+    // receiver writes only its own slice at a prefix-sum offset, so the order
+    // is the receiver order of a serial loop.
     const size_t nrecv = receivers.size();
     std::vector<size_t> counts(nrecv, 0);
     #pragma omp parallel
@@ -4252,7 +4006,7 @@ void RadiationExchangeManager::buildBeamPairs() {
     std::vector<size_t> offsets(nrecv + 1, 0);
     for (size_t r = 0; r < nrecv; ++r) offsets[r + 1] = offsets[r] + counts[r];
     beam_pairs_.resize(offsets[nrecv]);
-    long mismatch_row = -1;                // -1 = none; set once, read after the region
+    long mismatch_row = -1;                // -1 = none, set once, read after the region
     #pragma omp parallel
     {
         std::vector<int> cols;
@@ -4264,14 +4018,11 @@ void RadiationExchangeManager::buildBeamPairs() {
             const size_t n = emitRow(receivers[r], cols, vals,
                                      beam_pairs_.data() + offsets[r], counts[r]);
             if (n != counts[r]) {
-                // Should not happen -- same predicate, same inputs -- but the two
-                // passes are two separate inlinings of emitRow, and -ffast-math
-                // lets the compiler reassociate the `rowsum` accumulation
-                // differently in each; a 1-ULP rowsum shifts rownorm and can flip
-                // a pair sitting exactly on the Fhat <= threshold boundary. The
-                // write above is capacity-bounded, so this is detected with the
-                // pair list still intact, and made fatal after the region
-                // (exiting from inside a parallel region can deadlock the rest).
+                // Same predicate and inputs, but the two passes are separate
+                // inlinings of emitRow, and -ffast-math may sum rowsum in a
+                // different order in each. One ulp in rowsum can move a pair
+                // across the threshold. The run stops after the parallel region,
+                // since exiting inside it can deadlock.
                 #pragma omp critical
                 { if (mismatch_row < 0) mismatch_row = r; }
             }
@@ -4285,9 +4036,9 @@ void RadiationExchangeManager::buildBeamPairs() {
         std::exit(3);
     }
 
-    // CSR row index: receivers that produced at least one pair, in the same
-    // order. addBeamedFlux() walks these rows so it can accumulate a whole
-    // receiver in a register instead of paying an `omp atomic` per pair.
+    // Row index of the pair list: receivers with at least one pair, in order.
+    // addBeamedFlux() walks these rows and sums each receiver in a register
+    // rather than with an atomic add per pair.
     beam_row_face_.clear();
     beam_row_off_.clear();
     beam_row_face_.reserve(nrecv);
@@ -4307,13 +4058,11 @@ void RadiationExchangeManager::buildBeamPairs() {
 }
 
 // ---------------------------------------------------------------------------
-// Gate 1: which view-factor matrix did the beam pass actually read?
-//
-// This exists because the answer used to be "a different one from the
-// radiosity", and nothing in the run said so. It is diagnostic only: it changes
-// no number, and it is off unless PTM_BEAM_VF_AUDIT names a sample size.
-// Sampling is required at production scale -- computeSubset() over every
-// receiver of a 140k-face mesh is the cost this fix removed.
+// View-factor source audit of the beam pass. With PTM_BEAM_VF_AUDIT=<n>, the
+// row sums of the replacement CSR, which the beam pass reads, are compared with
+// those of the in-engine calculator on n sampled receivers. Diagnostic only.
+// It samples because computeSubset() over every receiver of a large mesh is
+// expensive.
 // ---------------------------------------------------------------------------
 void RadiationExchangeManager::auditBeamViewFactorSource(
         ViewFactorCalculator& calc, const std::vector<int>& receivers,
@@ -4328,7 +4077,7 @@ void RadiationExchangeManager::auditBeamViewFactorSource(
                   << std::endl;
         return;
     }
-    // Deterministic stride sample (no RNG: the audit must be reproducible).
+    // Fixed stride, so the sample is reproducible
     std::vector<int> sample;
     const size_t stride = std::max<size_t>(1, receivers.size() / static_cast<size_t>(nsample));
     for (size_t k = 0; k < receivers.size() && sample.size() < static_cast<size_t>(nsample);
@@ -4358,9 +4107,8 @@ void RadiationExchangeManager::auditBeamViewFactorSource(
              : rel[std::min(rel.size() - 1,
                             static_cast<size_t>(f * static_cast<double>(rel.size())))];
     };
-    // Build the line with our OWN stream state: an earlier progress bar leaves
-    // std::cout in `fixed << setprecision(1)`, which would round every number
-    // here to one decimal and silently make the gate unreadable.
+    // Formatted on a local stream. A progress bar may leave std::cout in fixed
+    // notation with one decimal.
     std::ostringstream os;
     os << std::defaultfloat << std::setprecision(6);
     os << "  [beam-vf-audit] " << sample.size() << " sampled receivers. "
@@ -4378,70 +4126,53 @@ void RadiationExchangeManager::auditBeamViewFactorSource(
 }
 
 // ---------------------------------------------------------------------------
-// Gate 2: chi closure and per-emitter energy admissibility, on ONE timestep.
-//
-// Beaming REDISTRIBUTES a wall's fixed eps*sigma*T^4: what the floor gains,
-// D_j = Sum_i F_ji (chi_ji - 1), has to come out of the wall's SKY share. Space
-// is a pure sink here (no face receives the sky term), so the redistribution
-// costs no other face anything -- but it is only physical while
-// D_j <= F_sky,j = 1 - Sum_i F_ji. That inequality is the energy-conservation
-// condition, and it is CHECKED, not assumed.
+// Energy audit of beaming, on one step: the flux-weighted distribution of chi,
+// and energy conservation per emitter. Beaming redistributes the fixed emission
+// eps sigma T^4 of a wall. The fraction the floor gains,
+// D_j = sum_i F_ji (chi_ji - 1), comes out of the wall's share to the sky,
+// which no facet receives, so it is physical only while
+// D_j <= F_sky,j = 1 - sum_i F_ji. Emitters that break this are counted and
+// reported.
 // ---------------------------------------------------------------------------
 bool RadiationExchangeManager::auditBeamEnergy(
         const std::array<double, 3>& sun_dir) const {
     if (beam_pairs_.empty()) return false;
     const size_t n = beam_normals_.size();
     if (beam_emit_.size() != n) {
-        // Cannot happen from addBeamedFlux(), which calls fillEmitSteps() first.
-        // Returning quietly would leave beam_audit_done_ false, so the audit
-        // would re-enter and bail on every timestep and the run would simply end
-        // with no [beam-gate2] line at all -- the one statement of this run's chi
-        // closure and energy admissibility, gone without a word.
+        // addBeamedFlux() calls fillEmitSteps() first, so this does not occur
+        // from there. The audit then reports that it could not run and returns
+        // true, so it is not retried on every step.
         std::cerr << "  [beam-gate2] ERROR: emitter state is " << beam_emit_.size()
                   << " long against " << n << " beam faces, so Gate 2 CANNOT RUN. This "
                      "run makes no statement about its chi closure or its energy "
                      "admissibility. Do not treat it as gated." << std::endl;
-        return true;   // consume the one shot; the complaint above is the report
+        return true;   // the audit is done, and the message above is its report
     }
     const float sx = static_cast<float>(sun_dir[0]);
     const float sy = static_cast<float>(sun_dir[1]);
     const float sz = static_cast<float>(sun_dir[2]);
 
-    // ---- weighted-chi histogram instead of a sorted copy of every active pair.
-    //
-    // This audit used to materialize TWO doubles per active pair (chi and its
-    // weight) and then std::sort an index over them, purely to read three
-    // weighted percentiles. On the r50 chunk that is ~152 M active pairs: 2.4 GB
-    // of transient host memory and a serial sort, MEASURED at 41-43 s per chunk
-    // -- the single largest item in the beaming cost table, and it bought three
-    // diagnostic numbers.
-    //
-    // The gate stays ALWAYS ON (it is the only place this run's chi closure and
-    // energy admissibility are ever stated). What changes is how the percentiles
-    // are obtained: one parallel pass accumulating a weighted histogram of chi,
-    // then percentiles by linear interpolation of the cumulative weight. chi is
-    // hard-bounded to [0, 4] by buildChiTable()'s clamp, so the bin range is
-    // exact rather than assumed, and a chi that genuinely escapes that range is
-    // counted and reported rather than silently folded into an end bin.
+    // Weighted percentiles of chi from a histogram filled in one parallel pass,
+    // interpolated in the cumulative weight. This avoids storing and sorting
+    // every active pair, which can be of order 10^8. smith::buildChiTable()
+    // clamps chi to [0, 4], so the bins cover the whole range. A chi outside it
+    // is counted and reported.
     constexpr int kNBins = 8192;                 // 4/8192 = 4.883e-4 in chi
     constexpr double kChiMax = 4.0;              // buildChiTable() clamps to [0,4]
     const double bin_w = kChiMax / kNBins;
 
     const int nthreads = omp_get_max_threads();
-    // The histogram is per-thread (8192 doubles = 64 KiB each) so the percentiles
-    // stay deterministic. D_j is NOT: it is one shared n-face array written with
-    // `omp atomic`, because per-thread copies of it would be nthreads x n x 8 B --
-    // 0.9 GB on a 2.4 M-face polar landing site at 48 threads, i.e. this audit would have
-    // swapped one multi-GB transient for another. The cost of D_j's summation
-    // order not being fixed is last-bit noise on a diagnostic printed to six
-    // significant figures.
+    // One histogram per thread (64 KiB each), so the percentiles are
+    // reproducible. D_j is one shared array with atomic adds, since per-thread
+    // copies would take nthreads n 8 bytes. Its summation order varies, which
+    // changes only the last bits of a diagnostic printed to six figures.
     std::vector<double> Dj(n, 0.0);
     std::vector<std::vector<double>> hist_t(nthreads);
     std::vector<double> wsum_t(nthreads, 0.0), wchi_t(nthreads, 0.0);
     std::vector<size_t> nact_t(nthreads, 0), nout_t(nthreads, 0);
     const size_t nrow = beam_row_face_.size();
-    // schedule(static) so the row->thread partition is fixed and the histogram
-    // reduction below is deterministic run to run.
+    // schedule(static) fixes the rows of each thread, so the histogram sum below
+    // is reproducible
     #pragma omp parallel
     {
         const int t = omp_get_thread_num();
@@ -4473,10 +4204,8 @@ bool RadiationExchangeManager::auditBeamEnergy(
                 const double w = e.Ej * static_cast<double>(bp.Fhat_ij);
                 ws += w;
                 wc += w * chi;
-                // chi == kChiMax exactly is IN range (buildChiTable clamps to it,
-                // and a float result within half an ULP of 4 rounds to exactly
-                // 4.0f -- which is precisely the saturated grazing-Sun regime this
-                // gate exists to police). Only chi > kChiMax is a real escape.
+                // chi = kChiMax is in range, the clamped value of a grazing Sun.
+                // Only chi > kChiMax is outside it.
                 int b = static_cast<int>(chi / bin_w);
                 if (b >= kNBins) { if (chi > kChiMax) ++no; b = kNBins - 1; }
                 else if (b < 0)  { ++no; b = 0; }
@@ -4505,14 +4234,11 @@ bool RadiationExchangeManager::auditBeamEnergy(
                      "saturated for those pairs; the chi table is not what this audit "
                      "assumes it is." << std::endl;
     }
-    // Weighted percentile from the cumulative histogram, interpolated inside the
-    // straddling bin. Bin width 4.883e-4 in chi; the interpolation makes the
-    // reported value considerably tighter than that on a smooth distribution.
-    // Every active pair carries weight w = eps_j sigma T_j^4 Fhat, so wsum is 0
-    // only if every sunlit emitter is at T = 0 (or zero emissivity). The old
-    // sorted path then returned the smallest observed chi; falling through to
-    // kChiMax here would print "p95 4" -- indistinguishable from a genuinely
-    // saturated table -- so the weightless case is reported as such instead.
+    // Weighted percentile from the cumulative histogram, interpolated within
+    // the bin (width 4.883e-4 in chi). Each active pair has weight
+    // w = eps_j sigma T_j^4 Fhat_ij, so wsum is 0 only if every sunlit emitter has
+    // T = 0 or zero emissivity. That case is reported as such, since a fall
+    // through to kChiMax would look like a saturated table.
     const bool have_weight = (wsum > 0.0);
     auto wpct = [&](double f) {
         const double target = f * wsum;
@@ -4539,7 +4265,7 @@ bool RadiationExchangeManager::auditBeamEnergy(
                    "pairs is zero, so there is no distribution to take percentiles of";
     }
 
-    // Per-emitter energy admissibility.
+    // Energy conservation per emitter, D_j <= F_sky,j
     size_t n_emit = 0, n_violate = 0;
     double worst_ratio = 0.0, maxD = 0.0, sumD = 0.0;
     bool have_fsky = (beam_fsky_.size() == n);
@@ -4600,7 +4326,7 @@ void RadiationExchangeManager::configureSolarBeaming() {
         double a = std::atof(sa);
         if (a > 0.0 && a < 1.0) solar_albedo_beam_ = a;
     }
-    if (beam_solar_ && solar_albedo_beam_ <= 0.0) solar_albedo_beam_ = 0.12;  // default Bond
+    if (beam_solar_ && solar_albedo_beam_ <= 0.0) solar_albedo_beam_ = 0.12;  // Bond albedo if PTM_SOLAR_ALBEDO is unset
     if (beam_solar_) {
         std::cout << "  [PTM_BEAM_SOLAR] beaming reflected solar (Bond albedo "
                   << solar_albedo_beam_ << ") toward the floor, in addition to thermal IR"
@@ -4614,13 +4340,12 @@ void RadiationExchangeManager::addBeamedFlux(const std::vector<double>& temperat
                                              std::vector<double>& flux,
                                              std::vector<double>* band_ir,
                                              std::vector<double>* band_vis) const {
-    // This is the ISOTHERMAL Smith-chi radiosity beaming. The anisothermal
-    // sub-facet hook (radiation/anisothermal_beaming.h aniso::enhancementBol) is
-    // DESIGNED but NOT wired here. HARD PREREQUISITE before wiring it (the physics review,
-    // 2026-07-05): first divide E_bol by a per-cos_sun closure table
-    // C(cos_sun) = int chi*E_bol cos dOmega / pi to close the ~+9%-at-grazing
-    // energy leak -- REQUIRED for energy balance. Do NOT re-fold E with chi's
-    // (m.s)(m.d) weight. See enhancementBol.
+    // Isothermal Smith beaming: each emitting wall has one temperature. The
+    // anisothermal sub-facet factor aniso::enhancementBol
+    // (radiation/anisothermal_beaming.h) is not used here. Before it is, E_bol
+    // must be divided by the closure C(cos_sun) = int chi E_bol cos dOmega / pi,
+    // without which energy is not conserved (about 9% excess at grazing Sun),
+    // and E must not be weighted again by the (m.s)(m.d) factor already in chi.
     if (beam_pairs_.empty()) return;
     using clk = std::chrono::steady_clock;
     const auto t_enter = clk::now();
@@ -4628,32 +4353,28 @@ void RadiationExchangeManager::addBeamedFlux(const std::vector<double>& temperat
     const float sy = static_cast<float>(sun_dir[1]);
     const float sz = static_cast<float>(sun_dir[2]);
 
-    // Everything that depends on the emitter and the timestep but NOT on the
-    // pair, computed once per face. Must precede the Gate-2 audit, which reads
-    // the same records so the audit and the pass cannot see different emitters.
+    // Terms that depend on the emitter and the step but not on the pair, once
+    // per facet. This must come before the energy audit, which reads the same
+    // records.
     fillEmitSteps(temperatures, solar_flux, sun_dir);
 
-    // Gate 2, once per run, on the first timestep that actually beams. It is the
-    // only place the chi closure and the energy admissibility of this run are
-    // ever stated. Timed separately so it is not charged to the per-timestep pass.
+    // Energy audit, once per run, on the first step with a sunlit emitter.
+    // Timed separately from the per-step pass.
     double audit_s = 0.0;
     if (!beam_audit_done_) {
-        // Only counts as done once a timestep actually had a sunlit emitter:
-        // otherwise the one shot would be spent on a nighttime step and the run
-        // would report nothing.
+        // auditBeamEnergy() returns false on a step without a sunlit emitter,
+        // so the audit is tried again on the next step
         const auto ta = clk::now();
         beam_audit_done_ = auditBeamEnergy(sun_dir);
         audit_s = std::chrono::duration<double>(clk::now() - ta).count();
         beam_audit_s_ += audit_s;
     }
 
-    // BEAM-05. The beamed delta is a real term in the flux the thermal BC
-    // integrates, so it belongs in the band split too -- otherwise the two
-    // exported bands stop adding up to the total they claim to decompose (33%
-    // relative on the r50 beaming smoke, measured 2026-08-25). The receivers'
-    // pre-beaming flux is snapshotted here and the delta is read back off the
-    // total AFTER the non-negativity clamp below, so the clamp is accounted for
-    // by construction instead of modeled.
+    // The beamed change is part of the flux the thermal boundary condition
+    // receives, so it is added to the band split too, and the two bands keep
+    // summing to the total. The receivers' flux before beaming is saved here, and
+    // the change is taken from the total after the non-negativity clamp below,
+    // so the bands include the clamp.
     const bool track_bands = (band_ir != nullptr && band_ir->size() == flux.size());
     if (band_ir && !track_bands && !beam_band_gap_warned_) {
         beam_band_gap_warned_ = true;
@@ -4670,40 +4391,24 @@ void RadiationExchangeManager::addBeamedFlux(const std::vector<double>& temperat
         for (size_t k = 0; k < beam_receivers_.size(); ++k) {
             pre[k] = flux[beam_receivers_[k]];
         }
-        // Only PTM_BEAM_SOLAR puts anything in the visible band; the default
-        // IR-only pass needs no second accumulator and no second n-face array.
+        // Only PTM_BEAM_SOLAR adds to the visible band. The default IR-only
+        // pass needs no second accumulator.
         if (beam_solar_ && band_vis && band_vis->size() == flux.size()) {
             dvis.assign(flux.size(), 0.0);
         }
     }
     const bool split_solar = !dvis.empty();
 
-    // Accumulate the signed (chi-1) corrections, then apply once per receiver so
-    // the result stays non-negative (absorbed flux).
-    //
-    // RECEIVER-MAJOR. buildBeamPairs() emits pairs receiver-major, so the pairs
-    // of one receiver are a contiguous CSR row: the whole row can be summed in a
-    // register and stored once, instead of one `omp atomic` per pair. The
-    // register is SEEDED FROM flux[i] and stored back, so the intended sequence
-    // of double additions applied to flux[i] is exactly the sequence the atomic
-    // path applied -- same values, same order. MEASURED: 35/35 output files
-    // byte-identical on the r50 beaming smoke, and 35/35 on the Lambertian one.
-    //
-    // ⚠️ That byte-identity is MEASURED ON THIS TOOLCHAIN, not guaranteed by the
-    // construction. The old `omp atomic` forced each addition onto memory in
-    // program order; this is a plain scalar reduction in a countable loop, which
-    // -ffast-math (CMakeLists.txt ~259) lets the compiler split into partial sums
-    // and a horizontal add. A compiler or flag change can therefore move the low
-    // bits with nothing in the suite objecting -- re-run the beaming-ON byte
-    // comparison after any toolchain bump, do not assume it.
-    //
-    // MEASURED cost of the atomic on the r50 chunk: 0.070 of 1.195 ns/pair.
-    //
-    // Solar opposition beaming (PTM_BEAM_SOLAR): the reflected-solar source
-    // (albedo * incident sunlight) leaving the sunlit wall has the same m.s facet
-    // structure as its IR emission, so the floor (backscatter) gets the same chi
-    // enhancement. Absorbed at the floor with eps_i (consistent with the radiosity's
-    // solar handling). Off by default => byte-identical IR-only beaming.
+    // Beamed correction at receiver i:
+    //     sum_j eps_i (E_j + S_j) Fhat_ij (chi_ij - 1),
+    // with E_j = eps_j sigma T_j^4 and S_j the optional scattered-sunlight term.
+    // Pairs are stored by receiver, so each receiver's row is summed in a
+    // register seeded with flux[i] and stored once, with no atomic add per pair.
+    // Under -ffast-math the compiler may split this sum into partial sums, so a
+    // compiler or flag change can alter the last bits of the beamed flux.
+    // With PTM_BEAM_SOLAR (off by default) the sunlight A Q scattered by a
+    // sunlit wall gets the same chi as its IR emission, since it leaves the same
+    // facets, and is absorbed at the floor with eps_i as in the gray radiosity.
     const size_t nrow = beam_row_face_.size();
     #pragma omp parallel for schedule(guided)
     for (long r = 0; r < static_cast<long>(nrow); ++r) {
@@ -4714,7 +4419,7 @@ void RadiationExchangeManager::addBeamedFlux(const std::vector<double>& temperat
         for (size_t k = beam_row_off_[r]; k < beam_row_off_[r + 1]; ++k) {
             const BeamPair& bp = beam_pairs_[k];
             const BeamEmitStep& e = beam_emit_[bp.j];
-            if (!e.ax.active) continue;   // wall mean in shadow this timestep -> no beaming
+            if (!e.ax.active) continue;   // emitter faces away from the Sun this step (cos_sun <= 0)
             double cos_psi = static_cast<double>(bp.dir_ji[0] * sx + bp.dir_ji[1] * sy
                                                  + bp.dir_ji[2] * sz);
             double chi = smith::evalChiAxis(chi_table_, chi_ns_, chi_ne_, chi_npsi_,
@@ -4724,8 +4429,7 @@ void RadiationExchangeManager::addBeamedFlux(const std::vector<double>& temperat
             if (delta == 0.0) continue;
             acc += eps_i * (e.Ej + e.Sj) * static_cast<double>(bp.Fhat_ij) * delta;
             if (split_solar) {
-                // The reflected-solar half of the same delta, so it can be booked
-                // to the VISIBLE band rather than to thermal IR.
+                // The scattered-sunlight part of the same change, for the visible band
                 acc_vis += eps_i * e.Sj * static_cast<double>(bp.Fhat_ij) * delta;
             }
         }
@@ -4733,10 +4437,8 @@ void RadiationExchangeManager::addBeamedFlux(const std::vector<double>& temperat
         if (split_solar) dvis[i] = acc_vis;
     }
 
-    // Keep absorbed indirect flux non-negative on the receiver set. The
-    // beam receiver list, not the (now all-faces) exchange list — only receivers
-    // can be driven negative by the beamed correction, and clamping the rest
-    // would silently touch faces this pass never wrote.
+    // Absorbed indirect flux is kept non-negative on the receivers, the only
+    // facets this pass changes
     size_t n_clamped = 0;
     for (size_t k = 0; k < beam_receivers_.size(); ++k) {
         const int i = beam_receivers_[k];
@@ -4744,11 +4446,7 @@ void RadiationExchangeManager::addBeamedFlux(const std::vector<double>& temperat
         if (raw < 0.0) {
             flux[i] = 0.0;
             ++n_clamped;
-            // BEAM-05 + non-negativity together. The total is now exactly 0, and
-            // both bands are absorbed fluxes that must stay >= 0, so the only
-            // split that is both closed and physical is 0 + 0. Booking the
-            // signed delta here instead would set band_ir = -band_vis: closed,
-            // but a negative absorbed IR flux in the exported product.
+            // The total is 0, and both bands must stay >= 0, so both are set to 0
             if (track_bands) {
                 (*band_ir)[i] = 0.0;
                 if (band_vis && band_vis->size() == flux.size()) (*band_vis)[i] = 0.0;
@@ -4756,9 +4454,8 @@ void RadiationExchangeManager::addBeamedFlux(const std::vector<double>& temperat
             continue;
         }
         if (!track_bands) continue;
-        // BEAM-05 book-keeping on the unclamped receivers: the delta this pass
-        // applied to the total, split into the band it came from, so
-        // band_ir + band_vis moves by exactly the same amount the total did.
+        // On the other receivers the change to the total goes to the band it
+        // came from, so band_ir + band_vis changes by the same amount
         const double d_app = raw - pre[k];
         if (d_app == 0.0) continue;
         const double d_vis = split_solar ? dvis[i] : 0.0;
@@ -4775,7 +4472,7 @@ void RadiationExchangeManager::addBeamedFlux(const std::vector<double>& temperat
                   << std::endl;
     }
 
-    // Charge this call to the per-timestep budget, less the one-shot audit.
+    // Time of this call, less the audit
     beam_flux_s_ += std::chrono::duration<double>(clk::now() - t_enter).count() - audit_s;
     ++beam_flux_calls_;
 }
@@ -4789,7 +4486,7 @@ void RadiationExchangeManager::setEmissivity(const std::vector<double>& emissivi
 }
 
 const std::vector<double>& RadiationExchangeManager::operativeEmissivity() const {
-    // Prefer the solver's copy: it is the one an override can have moved.
+    // The solver's copy, which PTM_RAD_EMISSIVITY may have changed
     static const std::vector<double> kEmpty;
     if (solver_) return solver_->operativeEmissivity();
     return emissivity_.empty() ? kEmpty : emissivity_;
@@ -4809,7 +4506,7 @@ SpectralRadiusEstimate RadiationExchangeManager::estimateVFSpectralRadius(
 }
 
 bool RadiationExchangeManager::loadViewFactors(const std::string& filename) {
-    // Try to detect file format from magic number
+    // File format from the leading uint32
     std::ifstream file(filename, std::ios::binary);
     if (!file.is_open()) {
         if (config_.verbose) {
@@ -4818,7 +4515,6 @@ bool RadiationExchangeManager::loadViewFactors(const std::string& filename) {
         return false;
     }
 
-    // Read magic number to detect format
     uint32_t magic = 0;
     file.read(reinterpret_cast<char*>(&magic), sizeof(magic));
     file.close();
@@ -4828,15 +4524,11 @@ bool RadiationExchangeManager::loadViewFactors(const std::string& filename) {
     // H-matrix format: magic = 0x484D4154 ("HMAT")
     // Sparse format: magic = 0x5646464D ("VFFM")
     if (magic == 0x484D4154) {
-        // H-matrix format
-        // For large meshes, use memory-mapped loading to avoid loading entire matrix into RAM.
-        //
-        // KNOWN BUG (2026-04): parallel matvec on a mmap-loaded H-matrix SIGSEGVs
-        // during the first radiosity iteration on >1M-face meshes. Root cause
-        // under investigation. Until it's fixed, auto-mmap is effectively
-        // disabled by raising the threshold far above any expected mesh size.
-        // Full-RAM load is safe and the matrix typically fits comfortably
-        // (probe: 1.57M faces → 2.1 GB .hmat ≪ 384 GB RAM).
+        // H-matrix. Memory-mapped loading is off in practice: the threshold of
+        // 10^9 facets is above any mesh, since the parallel product on a
+        // memory-mapped H-matrix crashes in the first radiosity iteration on
+        // meshes of more than a million facets. The whole matrix is loaded into
+        // RAM, where an H-matrix of 1.6 million facets takes about 2 GB.
         size_t n_faces = mesh_->faces.size();
         const size_t MMAP_THRESHOLD_FACES = 1'000'000'000;  // effectively off
 
@@ -4880,7 +4572,7 @@ bool RadiationExchangeManager::loadViewFactors(const std::string& filename) {
             std::cerr << "Error: Failed to load H-matrix view factors from: " << filename << std::endl;
         }
     } else if (magic == 0x5646464D) {
-        // Sparse format
+        // Sparse matrix
         if (config_.verbose) {
             std::cout << "Loading sparse view factors from: " << filename << std::endl;
         }
@@ -4911,7 +4603,7 @@ bool RadiationExchangeManager::loadViewFactors(const std::string& filename) {
     if (success) {
         view_factors_loaded_ = true;
 
-        // Verify matrix dimensions match mesh
+        // A matrix whose size differs from the mesh is discarded
         size_t n_faces = mesh_->faces.size();
         size_t matrix_size = using_hmatrix_ ? hmatrix_view_factors_->numRows() : view_factors_.numRows();
 
