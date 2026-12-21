@@ -274,8 +274,8 @@ static double sampledVisibleFraction(uint32_t N, double edge, double alpha) {
     return w_total > 0.0 ? w_clear / w_total : 0.0;
 }
 
-// Unweighted visible fraction from another point set, for comparison: which = 0
-// is a Fibonacci (sunflower) spiral, otherwise an equal-area polar grid.
+/// Unweighted visible fraction from another point set, for comparison: which = 0
+/// is a Fibonacci (sunflower) spiral, otherwise an equal-area polar grid.
 static double sampledVisibleFractionAlt(uint32_t N, double edge, int which) {
     double n_total = 0.0, n_clear = 0.0;
     const double GA = M_PI * (3.0 - std::sqrt(5.0));
@@ -305,7 +305,7 @@ static double sampledVisibleFractionAlt(uint32_t N, double edge, int which) {
     return n_total > 0.0 ? n_clear / n_total : 0.0;
 }
 
-// Exact visible fraction (acos e - e sqrt(1 - e^2))/pi of the unit disk with x >= e.
+/// Exact visible fraction (acos e - e sqrt(1 - e^2))/pi of the unit disk with x >= e.
 static double segmentFraction(double e) {
     if (e <= -1.0) return 1.0;
     if (e >=  1.0) return 0.0;
@@ -373,7 +373,7 @@ static void testHalfPlaneOccluder() {
         prev = v;
     }
     check(mono, "visible fraction monotone as the occluder retreats", mono ? 1 : 0, 1, 0);
-    // and no single step exceeds PRIMARY_DISK_WORST_VISIBILITY_ERROR
+    // No single step of the sweep may exceed PRIMARY_DISK_WORST_VISIBILITY_ERROR
     check(maxstep <= PRIMARY_DISK_WORST_VISIBILITY_ERROR,
           "largest single step in the sweep within the stated budget",
           maxstep, 0.0, PRIMARY_DISK_WORST_VISIBILITY_ERROR);
@@ -394,8 +394,8 @@ static void testHalfPlaneOccluder() {
 //     PRIMARY_DISK_SAMPLES.
 // ---------------------------------------------------------------------------
 
-// As sampledVisibleFraction, with the occluder edge at angle th [rad]: the disk
-// point (dx, dy) is clear when its projection on (cos th, sin th) is >= edge.
+/// As sampledVisibleFraction, with the occluder edge at angle th [rad]: the disk
+/// point (dx, dy) is clear when its projection on (cos th, sin th) is >= edge.
 static double sampledVisibleFractionRot(uint32_t N, double edge, double alpha,
                                         double th) {
     const double s = std::sin(alpha), ct = std::cos(th), st = std::sin(th);
@@ -412,9 +412,9 @@ static double sampledVisibleFractionRot(uint32_t N, double edge, double alpha,
     return w_total > 0.0 ? w_clear / w_total : 0.0;
 }
 
-// Visible fraction estimated from the 5-ray probe: the center and the four rim
-// points of probeOffset(), cosine weighted as updatePrimaryDiskVisibility
-// weights them, for a face whose normal points at the disk center.
+/// Visible fraction estimated from the 5-ray probe: the center and the four rim
+/// points of probeOffset(), cosine weighted as updatePrimaryDiskVisibility
+/// weights them, for a face whose normal points at the disk center.
 static double probeVisibleFraction(double edge, double alpha, double th) {
     const double s = std::sin(alpha), ct = std::cos(th), st = std::sin(th);
     double w_total = 0.0, w_clear = 0.0;
@@ -428,12 +428,12 @@ static double probeVisibleFraction(double edge, double alpha, double th) {
     return w_total > 0.0 ? w_clear / w_total : 0.0;
 }
 
-// Worst |estimate - analytic| for one rung over the edge sweep |e| <= 1.2 in
-// steps of 1/500 and over n_orient orientations. samples == PRIMARY_DISK_PROBES
-// selects the probe estimator. The no-ray rung (samples == 0) has no estimator
-// and is not passed here. Orientations cover a half turn, since the edge sweep
-// covers both signs, in steps of 180/n_orient deg. The step must divide 45 deg,
-// because the worst case lies on a diagonal of the Shirley-Chiu mapping.
+/// Worst |estimate - analytic| for one rung over the edge sweep |e| <= 1.2 in
+/// steps of 1/500 and over n_orient orientations. samples == PRIMARY_DISK_PROBES
+/// selects the probe estimator. The no-ray rung (samples == 0) has no estimator
+/// and is not passed here. Orientations cover a half turn, since the edge sweep
+/// covers both signs, in steps of 180/n_orient deg. The step must divide 45 deg,
+/// because the worst case lies on a diagonal of the Shirley-Chiu mapping.
 static double worstRungError(uint32_t samples, double alpha, int n_orient) {
     double worst = 0.0;
     for (int o = 0; o < n_orient; ++o) {
@@ -449,10 +449,10 @@ static double worstRungError(uint32_t samples, double alpha, int n_orient) {
     return worst;
 }
 
-// Temperature error [K] of a visibility error dv on the coldest face (V = 0):
-// ((q_floor + dv F_full)/(eps sigma))^(1/4) - (q_floor/(eps sigma))^(1/4), the
-// expression primaryDiskAllowedVisibilityError inverts. Fluxes in [W m^-2],
-// eps_sigma in [W m^-2 K^-4].
+/// Temperature error [K] of a visibility error dv on the coldest face (V = 0):
+/// ((q_floor + dv F_full)/(eps sigma))^(1/4) - (q_floor/(eps sigma))^(1/4), the
+/// expression primaryDiskAllowedVisibilityError inverts. Fluxes in [W m^-2],
+/// eps_sigma in [W m^-2 K^-4].
 static double dTforDV(double dv, double f_full, double q_floor, double eps_sigma) {
     return std::pow((q_floor + dv * f_full) / eps_sigma, 0.25)
          - std::pow(q_floor / eps_sigma, 0.25);
@@ -709,9 +709,9 @@ static void reportJupiterTable() {
 //    quadratic apparent-albedo form (illumination.primary_phase_function)
 // ---------------------------------------------------------------------------
 
-// Reference values from the fit that produced EARTH_EMPIRICAL_PHASE_COEFFS,
-// computed outside this code: phase [deg], A*(a), and E/G with G = F (R/d)^2
-// and E/G = (2/3) A*(a) Phi_L(a).
+/// Reference values from the fit that produced EARTH_EMPIRICAL_PHASE_COEFFS,
+/// computed outside this code: phase [deg], A*(a), and E/G with G = F (R/d)^2
+/// and E/G = (2/3) A*(a) Phi_L(a).
 struct EarthPhaseRow { double deg, astar, e_over_g; };
 static const EarthPhaseRow kEarthTable[] = {
     {   0.0, 0.3307364810549066, 0.22049098736993772 },
@@ -728,8 +728,8 @@ static const EarthPhaseRow kEarthTable[] = {
     { 180.0, 1.019796375224543, 2.6502276698704486e-17 },
 };
 
-// earth_empirical irradiance at phase a [rad] for solar flux F [W m^-2] and sin(alpha), <cos theta> = 1.
-// With the defaults it returns E/G.
+/// earth_empirical irradiance at phase a [rad] for solar flux F [W m^-2] and sin(alpha), <cos
+/// theta> = 1. With the defaults it returns E/G.
 static double earthE(double a, double F = 1.0, double sin_alpha = 1.0) {
     PrimaryPhotometry ph;
     ph.law = PrimaryPhaseLaw::EarthEmpirical;

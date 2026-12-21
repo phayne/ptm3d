@@ -1,11 +1,14 @@
 /**
  * @file test_occultation_f32.cpp
- * @brief Test of the float32 copy of the occultation light curve (occultation_f32.h) against the float64 definition (occultation.h).
+ * @brief Float32 occultation light curve (occultation_f32.h) against the float64 definition.
  *
  * The float32 copy is written for a GPU port of the thermal kernel, and this test runs both on the
- * CPU with no GPU, SPICE or mesh. Geometry: the Sun passes behind the occulter on a straight track
- * with impact parameter 0.25 a_j, at Europa/Jupiter and Moon/Earth scales, over one interval that
- * holds the body-center ingress. 400 faces cover the hemisphere toward +x. For the uniform and the
+ * CPU with no GPU, SPICE or mesh. The float64 definition is in occultation.h. Geometry: the Sun
+ * passes behind the occulter on a straight track with impact parameter 0.25 a_j, at Europa/Jupiter
+ * and Moon/Earth scales, over one interval that starts 0.3 dt before the body-center first contact
+ * for zero impact. The Europa interval (1600 s) holds the whole body-center ingress of about 90 s.
+ * The lunar interval (3600 s) holds its first contact and about 40 minutes of an ingress that lasts
+ * about 65 minutes. 400 faces cover the hemisphere toward +x. For the uniform and the
  * Neckel and Labs laws the test passes when |E32 - E64| < 1e-4 at 65 times per face, every face has
  * the same number of contacts in both and each contact time agrees within 0.1 s, and the correction
  * integral over each of 8 substeps agrees within 1e-4 of the face's eclipse deficit

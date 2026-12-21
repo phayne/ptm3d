@@ -1,36 +1,47 @@
 /**
  * @file test_state_io.cpp
- * @brief Test of the thermal-state checkpoint (PTMT) reader and writer (thermal/thermal_state_io.h) and of Model::restoreState and Model::captureState.
+ * @brief Tests of the PTMT thermal-state checkpoint and of Model state restore and capture.
  *
- * Runs on the CPU only. The groups, in the order of the code:
- *   - Round trip: a 37-face, 30-layer float32 block, layer-major (index l n_faces + f), reads back
- *     with bitwise equality, two writes give the same bytes, and the version 1 file is the 12-byte
- *     header plus 4 n_faces n_layers bytes.
- *   - Float32 rounding: against the float64 source, the only loss is one rounding at the write,
- *     |dT| <= (0.5 + 1e-12) |T| FLT_EPSILON, and widening back to float64 is exact.
- *   - Refusals of read() and write(): missing file, bad magic, wrong face or layer count, truncated
- *     body, short header, and a buffer whose size disagrees with the shape. Each returns false with a
- *     message.
- *   - Atomic write: a writer killed by SIGXFSZ part way (RLIMIT_FSIZE = 64 KiB, file 524,300 bytes)
- *     leaves the previous file with the same bytes and values and one temporary file. A write that
- *     fails with EFBIG returns false, leaves the destination unchanged and removes its temporary
- *     file. A destination in a missing directory is refused.
- *   - probe(): shape and length without knowing the shape, trailing bytes counted, and truncated,
- *     zero-face and missing files refused.
- *   - Trailer (version 2): every field reads back, the version 1 prefix is unchanged, a flipped bit
- *     in the body or the trailer, a zero-filled body, junk without the 'PTMX' magic and a truncated
- *     trailer are Malformed, a version 1 file is Absent, write() returns false for a z[] of the wrong length,
- *     a newer version (appended fields or the same size) reads as Ok with a message containing
- *     "NEWER", and the CRC32 does not depend on how the bytes are chunked.
- *   - checkRestore(): a matching hand-off passes with no warning, a different mesh, configuration,
- *     body, depth grid, thermal_b setting or season is refused by its own clause, a hand-off one
- *     output cadence stale warns, 1.5 cadences or an overlap is refused, a batch-completion partial
- *     is refused whatever allow_mismatch names, allow_mismatch downgrades only the clause it names,
- *     a version 1 file loads with at least 5 unverified quantities, and the coupling flags give
- *     their warnings.
- *   - Model::restoreState and captureState: a column is installed exactly, k, cp and kappa are finite
- *     with cp > 0, restore then capture returns the same floats, and wrong sizes or a null column
- *     are refused.
+ * The reader and writer are in thermal/thermal_state_io.h. Model::restoreState and
+ * Model::captureState are tested too. Runs on the CPU only. The checks run in the order of the
+ * code.
+ *
+ * Round trip. A 37-face, 30-layer float32 block, layer-major (index l n_faces + f), reads back with
+ * bitwise equality. Two writes give the same bytes, and the version 1 file is the 12-byte header
+ * plus 4 n_faces n_layers bytes.
+ *
+ * Float32 rounding. Against the float64 source, the only loss is one rounding at the write, |dT| <=
+ * (0.5 + 1e-12) |T| FLT_EPSILON, and widening back to float64 is exact.
+ *
+ * Refusals of read() and write(). A missing file, bad magic, wrong face or layer count, truncated
+ * body, short header, and a buffer whose size disagrees with the shape each return false with a
+ * message.
+ *
+ * Atomic write. A writer killed by SIGXFSZ part way (RLIMIT_FSIZE = 64 KiB, file 524,300 bytes)
+ * leaves the previous file with the same bytes and values and one temporary file. A write that
+ * fails with EFBIG returns false, leaves the destination unchanged and removes its temporary file.
+ * A destination in a missing directory is refused.
+ *
+ * probe(). Shape and length are read without knowing the shape, trailing bytes are counted, and
+ * truncated, zero-face and missing files are refused.
+ *
+ * Trailer (version 2). Every field reads back and the version 1 prefix is unchanged. A flipped bit
+ * in the body or the trailer, a zero-filled body, junk without the 'PTMX' magic and a truncated
+ * trailer are Malformed, and a version 1 file is Absent. write() returns false for a z[] of the
+ * wrong length. A newer version (appended fields or the same size) reads as Ok with a message
+ * containing "NEWER", and the CRC32 does not depend on how the bytes are chunked.
+ *
+ * checkRestore(). A matching hand-off passes with no warning. A different mesh, configuration,
+ * body, depth grid or thermal_b setting is refused by its own clause, and a warm start 165 days
+ * later by the epoch clause. A hand-off one output cadence stale warns, and 1.5 cadences or an
+ * overlap is refused. A batch-completion partial is refused whatever allow_mismatch names, and
+ * allow_mismatch downgrades only the clause it names. A version 1 file loads with at least 5
+ * unverified quantities, and the coupling flags give their warnings.
+ *
+ * Model::restoreState and captureState. A column is installed exactly, k, cp and kappa are finite
+ * with cp > 0, restore then capture returns the same floats, and wrong sizes or a null column are
+ * refused.
+ *
  * Passes when every check holds (exit 0), otherwise exit 1. Scratch files are written under /tmp.
  */
 
@@ -80,8 +91,8 @@ std::vector<char> readAllBytes(const std::string& p) {
                              std::istreambuf_iterator<char>());
 }
 
-// Paths in `dir` whose names start with `stem` and are longer than it, sorted.
-// Used to count the temporary files of the atomic write.
+/// Paths in `dir` whose names start with `stem` and are longer than it, sorted.
+/// Used to count the temporary files of the atomic write.
 std::vector<std::string> namesStartingWith(const std::string& dir,
                                            const std::string& stem) {
     std::vector<std::string> hits;

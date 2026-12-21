@@ -1,16 +1,17 @@
 /**
  * @file test_batch_checkpoint.cpp
- * @brief Test of the batch-completion partial (PTMB) format, identity guard and restart protocol (thermal/batch_checkpoint.h).
+ * @brief Tests of the batch-completion partial (PTMB) and its restart protocol.
  *
- * Runs with no mesh, solver or GPU, in a scratch directory under /tmp. A partial that loads when it
- * should not puts unsolved or foreign faces into a finished product, so each refusal is triggered on
- * its own and must name its cause in the message. Records are compared with memcmp: the surface
- * series is float64 like the solver's array, so a resumed run reproduces an uninterrupted one.
- * Groups: round trip (including a short last batch), refusals of read() and write(), one identity
- * field changed at a time (named by describeMismatch and changing hash()), the input digest,
- * coverage counting, size estimates, and the Session restart protocol (resume, manifest checks,
- * foreign and corrupt partials, size ceiling). Prints PASS and exits 0 when every check holds,
- * otherwise exit 1. Exit 2 if the scratch directory cannot be created.
+ * The format, identity guard and Session of thermal/batch_checkpoint.h are tested with no mesh,
+ * solver or GPU, in a scratch directory under /tmp. A partial that loads when it should not puts
+ * unsolved or foreign faces into a finished product, so each refusal is triggered on its own and
+ * must name its cause in the message. Records are compared with memcmp: the surface series is
+ * float64 like the solver's array, so a resumed run reproduces an uninterrupted one. Groups: round
+ * trip (including a short last batch), refusals of read() and write(), one identity field changed
+ * at a time (named by describeMismatch and changing hash()), the input digest, coverage counting,
+ * size estimates, and the Session restart protocol (resume, manifest checks, foreign and corrupt
+ * partials, size ceiling). Prints PASS and exits 0 when every check holds, otherwise exit 1. Exit 2
+ * if the scratch directory cannot be created.
  */
 
 #include "../thermal/batch_checkpoint.h"
@@ -43,8 +44,8 @@ void check(bool ok, const std::string& what) {
     }
 }
 
-// Check that read() returns false for `path` with a message that contains
-// `needle`, so a refusal for another cause cannot pass.
+/// Check that read() returns false for `path` with a message that contains
+/// `needle`, so a refusal for another cause cannot pass.
 void checkRefusedNaming(const std::string& path, const char* needle,
                         const std::string& what) {
     Identity id;
@@ -71,8 +72,8 @@ std::string g_dir;   // scratch directory
 /// Path of `name` in the scratch directory.
 std::string p(const std::string& name) { return g_dir + "/" + name; }
 
-// Identity with F faces, L layers, T output steps, D depths and batch size BS, all three sections
-// selected, and fixed distinct values in the other fields.
+/// Identity with F faces, L layers, T output steps, D depths and batch size BS, all three sections
+/// selected, and fixed distinct values in the other fields.
 Identity makeIdentity(std::uint32_t F, std::uint32_t L, std::uint32_t T,
                       std::uint32_t D, std::uint32_t BS) {
     Identity id;
@@ -99,8 +100,8 @@ Identity makeIdentity(std::uint32_t F, std::uint32_t L, std::uint32_t T,
     return id;
 }
 
-// Record of batch `batch_idx` with `batch_n` faces, input_digest 0xA5A50000 + batch_idx, and payload
-// values offset by `seed`.
+/// Record of batch `batch_idx` with `batch_n` faces, input_digest 0xA5A50000 + batch_idx, and
+/// payload values offset by `seed`.
 Record makeRecord(const Identity& id, std::uint32_t batch_idx,
                   std::uint32_t batch_n, unsigned seed) {
     Record r;
@@ -134,7 +135,7 @@ Record makeRecord(const Identity& id, std::uint32_t batch_idx,
     return r;
 }
 
-// True if two records have the same header fields and byte-equal payloads.
+/// True if two records have the same header fields and byte-equal payloads.
 bool sameRecord(const Record& a, const Record& b) {
     if (a.batch_idx != b.batch_idx || a.batch_n != b.batch_n ||
         a.input_digest != b.input_digest) return false;
@@ -162,7 +163,7 @@ bool sameRecord(const Record& a, const Record& b) {
     return true;
 }
 
-// Flip one byte at `off` in a copy of `src` written to `dst`.
+/// Flip one byte at `off` in a copy of `src` written to `dst`.
 void corruptByte(const std::string& src, const std::string& dst,
                  std::size_t off) {
     std::ifstream in(src, std::ios::binary);
@@ -174,7 +175,7 @@ void corruptByte(const std::string& src, const std::string& dst,
               static_cast<std::streamsize>(b.size()));
 }
 
-// Copy the first `keep` bytes of `src` to `dst`.
+/// Copy the first `keep` bytes of `src` to `dst`.
 void truncateCopy(const std::string& src, const std::string& dst,
                   std::size_t keep) {
     std::ifstream in(src, std::ios::binary);

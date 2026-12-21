@@ -1,11 +1,12 @@
 /**
  * @file test_occultation.cpp
- * @brief Test of the occultation of the Sun by the primary, resolved between frames (illumination/occultation.h, illumination.resolve_occultations).
+ * @brief Tests of the occultation of the Sun by the primary between frames.
  *
- * Closed forms and synthetic geometry are checked against independent numerical references, with
- * no SPICE, mesh or Embree. B is the hidden fraction of the solar disk's light, x the center
- * separation and rho the occulter radius, both in solar radii. Pass criteria, as the code applies
- * them:
+ * The model is in illumination/occultation.h and is the one behind
+ * illumination.resolve_occultations. Closed forms and synthetic geometry are checked against
+ * independent numerical references, with no SPICE, mesh or Embree. B is the hidden fraction of the
+ * solar disk's light, x the center separation and rho the occulter radius, both in solar radii.
+ * Pass criteria, as the code applies them:
  *   1. Uniform B in closed form (lens area / pi) against the ring integral: max difference < 1e-8 over
  *      4000 geometries with rho 0.2-150, B = rho^2 at x = 0 for rho = 0.5 within 1e-15, and B = 0 and
  *      B = 1 at the edges of the partial band.
@@ -72,8 +73,8 @@ struct Rng {
     }
 };
 
-// Reference B: midpoint polar grid (nr x nphi) over the unit disk, each cell weighted by law(mu) r,
-// counted when its center lies inside the occulting circle.
+/// Reference B: midpoint polar grid (nr x nphi) over the unit disk, each cell weighted by law(mu)
+/// r, counted when its center lies inside the occulting circle.
 static double hiddenGrid(double x, double rho, const sd::LimbLaw& law, int nr, int nphi) {
     double num = 0.0, den = 0.0;
     for (int i = 0; i < nr; ++i) {
@@ -162,8 +163,8 @@ static void test3_table() {
     check(tu.uniform() && tu(1.3, 1.5) == hiddenFractionUniform(1.3, 1.5), "uniform law: closed form, never tabulated", 0.0, 0.0);
 }
 
-// Silhouette radius of the spheroid along sky direction w (unit, perpendicular to the line of sight
-// v): largest s such that the line {s w + t v} meets the spheroid. Bisection on s.
+/// Silhouette radius of the spheroid along sky direction w (unit, perpendicular to the line of
+/// sight v): largest s such that the line {s w + t v} meets the spheroid. Bisection on s.
 static double silhouetteRadius(const OcculterFigure& f, const Vec3& v, const Vec3& w) {
     auto meets = [&](double s) {
         // quadratic in t for (p + t v)^T A (p + t v) = 1, A = diag in the pole frame
@@ -241,17 +242,17 @@ static void test4_oblate_limb() {
     }
 }
 
-// Sun position 7.8e8 km along the line of sight to the occulter, offset 4e6 km along the sky
-// direction w [km].
+/// Sun position 7.8e8 km along the line of sight to the occulter, offset 4e6 km along the sky
+/// direction w [km].
 static Vec3 add_sun(const Vec3& occ, const Vec3& w) {
     const double d = norm3(occ);
     const Vec3 v = scale3(occ, 1.0 / d);
     return {{v[0] * 7.8e8 + w[0] * 4.0e6, v[1] * 7.8e8 + w[1] * 4.0e6, v[2] * 7.8e8 + w[2] * 4.0e6}};
 }
 
-// Reference visible fraction: share of a uniform grid of sqrt(n) x sqrt(n) solar-disk directions,
-// seen from `face`, that miss the occulting sphere of radius Ro [km]. A ray is blocked when the sphere
-// center lies ahead of the face (b > 0) and the ray passes within Ro of it.
+/// Reference visible fraction: share of a uniform grid of sqrt(n) x sqrt(n) solar-disk directions,
+/// seen from `face`, that miss the occulting sphere of radius Ro [km]. A ray is blocked when the
+/// sphere center lies ahead of the face (b > 0) and the ray passes within Ro of it.
 static double visibleBySampling(const Vec3& face, const Vec3& sun, const Vec3& occ, double Rs, double Ro, int n) {
     const Vec3 u = sub3(sun, face);
     const double du = norm3(u);
@@ -300,8 +301,8 @@ static void test5_face_vs_sampling() {
     check(maxd < 2e-3, "max |E - E_sampled| through the ingress (2000^2 samples, Europa)", maxd, 2e-3);
 }
 
-// Track of K + 1 nodes over [t0, t1]: Sun on a circle of radius 1.5e8 km at rate w [rad s^-1] with
-// phase `phase`, occulter on a circle of radius d at 0.3 w, occulter radius 6371 km.
+/// Track of K + 1 nodes over [t0, t1]: Sun on a circle of radius 1.5e8 km at rate w [rad s^-1] with
+/// phase `phase`, occulter on a circle of radius d at 0.3 w, occulter radius 6371 km.
 static PositionTrack circleTrack(double t0, double t1, int K, double w, double d, double phase) {
     PositionTrack tr; tr.t0 = t0; tr.t1 = t1;
     for (int j = 0; j <= K; ++j) {
@@ -329,9 +330,9 @@ static void test6_track() {
     check(maxang < 1e-12, "max angular error of the interpolated Sun direction (rad), 23.6 h interval", maxang, 1e-12);
 }
 
-// Passage seen from the body center: the occulter is fixed at distance dOcc on +x, and the Sun is at
-// longitude v t and latitude b on a sphere of radius dSun. The Sun-occulter separation is then
-// acos(cos(v t) cos b) exactly, the reference used in test7_contacts.
+/// Passage seen from the body center: the occulter is fixed at distance dOcc on +x, and the Sun is
+/// at longitude v t and latitude b on a sphere of radius dSun. The Sun-occulter separation is then
+/// acos(cos(v t) cos b) exactly, the reference used in test7_contacts.
 static PositionTrack passageTrack(double t0, double t1, int K, double v, double b, double dSun, double dOcc, double Ro) {
     PositionTrack tr; tr.t0 = t0; tr.t1 = t1;
     for (int j = 0; j <= K; ++j) {

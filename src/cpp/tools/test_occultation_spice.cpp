@@ -1,6 +1,6 @@
 /**
  * @file test_occultation_spice.cpp
- * @brief Test of occultation contact times (occultation.h) against the SPICE occultation search gfoclt.
+ * @brief Occultation contact times (occultation.h) against the SPICE search gfoclt.
  *
  * Eclipses of the Sun by the Earth seen from the Moon (four events) and by Jupiter seen from Europa
  * (two events), observed from the body center. gfoclt treats both bodies as triaxial ellipsoids. The
@@ -73,8 +73,8 @@ static OcculterFigure figureAt(const char* primary, const char* target_frame, do
     return F;
 }
 
-// Occultation windows of the Sun by `primary` seen from `target` in [et0, et1], search step `step`
-// [s]: occtyp "ANY" gives [C1, C4], "FULL" gives [C2, C3].
+/// Occultation windows of the Sun by `primary` seen from `target` in [et0, et1], search step `step`
+/// [s]: occtyp "ANY" gives [C1, C4], "FULL" gives [C2, C3].
 static std::vector<std::pair<double, double>> gfWindows(const char* occtyp, const char* primary, const char* target,
                                                         double et0, double et1, double step) {
     SPICEDOUBLE_CELL(cnfine, 200);

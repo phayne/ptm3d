@@ -1,17 +1,18 @@
 /**
  * @file test_solar_disk_chord.cpp
- * @brief Test of the solar-disk area integrals of illumination.solar_disk_scheme: chord (illumination/solar_disk_chord.h).
+ * @brief Tests of the chord solar-disk integrals (illumination/solar_disk_chord.h).
  *
- * Each check is an absolute difference against its tolerance unless marked relative.
- * (1) The uniform disk above a horizontal edge y = p against the segment area
- * (acos p - p sqrt(1 - p^2))/pi, within 1e-12. (2) A fully visible disk above the face plane returns
- * A = cos(i) within 1e-12, uniform and with a linear limb-darkening law (u = 0.6), since the flux is
- * normalized by the disk mean. (3) A disk cut only by the face plane against
- * ptm::disk::diskMeanCosAboveHorizon at alpha = 0.00465 rad, within 2e-3 relative. (4) 20 random
- * three-knot edges with a tilted, clipped cosine field against a 3000 x 3000 midpoint grid, within
- * 2e-5, uniform and linear law. (5) The bolometric Neckel and Labs law: coefficients sum to 1 within
- * 1e-5, disk mean F/I = 0.82932 within 1e-4, full disk within 1e-12, and the sliver y > 0.97 against
- * the grid within 2e-6. Prints PASSED and exits 0 when every check holds, otherwise FAILED and exit 1.
+ * These are the integrals of illumination.solar_disk_scheme: chord. Each check is an absolute
+ * difference against its tolerance unless marked relative. (1) The uniform disk above a horizontal
+ * edge y = p against the segment area (acos p - p sqrt(1 - p^2))/pi, within 1e-12. (2) A fully
+ * visible disk above the face plane returns A = cos(i) within 1e-12, uniform and with a linear
+ * limb-darkening law (u = 0.6), since the flux is normalized by the disk mean. (3) A disk cut only
+ * by the face plane against ptm::disk::diskMeanCosAboveHorizon at alpha = 0.00465 rad, within 2e-3
+ * relative. (4) 20 random three-knot edges with a tilted, clipped cosine field against a 3000 x
+ * 3000 midpoint grid, within 2e-5, uniform and linear law. (5) The bolometric Neckel and Labs law:
+ * coefficients sum to 1 within 1e-5, disk mean F/I = 0.82932 within 1e-4, full disk within 1e-12,
+ * and the sliver y > 0.97 against the grid within 2e-6. Prints PASSED and exits 0 when every check
+ * holds, otherwise FAILED and exit 1.
  */
 #include "illumination/solar_disk_chord.h"
 #include "illumination/primary_disk.h"
@@ -105,8 +106,8 @@ int main() {
     check(std::fabs(nl.mean() - 0.82932) < 1e-4, "5. Neckel-Labs bolometric: F/I", nl.mean(), 0.82932, 1e-4);
     check(std::fabs(fullDiskFraction(0.31, 0.002, -0.001, nl) - 0.31) < 1e-12,
           "5. Neckel-Labs: full disk above plane returns cos(i)", fullDiskFraction(0.31, 0.002, -0.001, nl), 0.31, 1e-12);
-    {   // Thin sliver at the top limb (edge at y = 0.97). The ratio to the uniform value, about
-        // I(limb)/<I>, is printed and not checked.
+    {   // Thin sliver at the top limb (edge at y = 0.97). The ratio to the uniform value is the
+        // mean of I/<I> over the sliver (mu < 0.25), about 0.60. It is printed and not checked.
         const double xs[1] = {0}, ys[1] = {0.97};
         const double u = chordFraction(1, 0, 0, xs, ys, 1, +1), l = chordFraction(1, 0, 0, xs, ys, 1, +1, nl);
         const double want = brute(1, 0, 0, xs, ys, 1, +1, nl, 3000);
