@@ -1,24 +1,36 @@
-// Unit tests for the sputtering parameter set. Self-contained; exit
-// code 0 = all checks pass.
-//
-//  (1) e_H2O and T_launch both derive from the binding energy U (Sigmund-Thompson
-//      f(E) ~ E / (E + U)^3): closed forms against direct quadrature for several U;
-//      U = 0.055 eV gives 0.2354 and 683 K; E_esc matches the exosphere's v_esc.
-//  (2) tau(T) is continuous and strictly monotonic from 20 to 300 K, equals 1 at
-//      T_ref, has no cutoff, and applies to the radiolytic part only (the H2O part
-//      is temperature-independent). The legacy factor (control) has the 50 K
-//      cutoff and the 80 K cliff.
-//  (3) Renormalization: on a mesh with unequal face areas, pure ice at T_ref
-//      delivers the target total (2e27 H2O/s x m_H2O x rate_scale) to 1e-12; the
-//      legacy count normalization over a fixed 3.09e13 m^2 misses it (control).
-//  (4) Absolute ion map: the map sets pattern and total (molecules cm^-2 s^-1).
-//  (5) Ion-map plug-in: feeding the default weights (at any scale) reproduces the
-//      default per-face fluxes.
-//  (6) Fates: per face, gross = H2O + O2 + H2 = redeposited + escaped + O2 loss;
-//      O2 is 100% atmospheric loss, H2 100% escape.
-//  (7) End to end (ico3, --multiscale, sputtering with an absolute map): the run
-//      completes (the sputter and step audits throw otherwise) and the realized
-//      O2 production equals the per-face O2 of the diurnal mean.
+/**
+ * @file test_sputter_parameters.cpp
+ * @brief Unit tests for the sputtering parameter set (SputteringConfig, SputteringModel).
+ *
+ * Self-contained. The program exits with 0 when every check passes and with 1
+ * otherwise. Each check prints its value and its limit.
+ *  (1) The H2O escape fraction and the launch temperature both follow from the
+ *      binding energy U of the Sigmund-Thompson distribution f(E) ~ E/(E + U)^3
+ *      (Plainaki et al., 2010, Eq. 2): e_H2O = 1 - [E_esc/(E_esc + U)]^2 and
+ *      T_launch = <E | E < E_esc>/(2k). The closed forms match direct quadrature
+ *      for U = 0.02-0.3 eV. E_esc = m_H2O v_esc^2/2 = 0.3828 eV with the
+ *      exosphere's v_esc. U = 0.054 eV (the default) gives 0.2320 and 677 K,
+ *      U = 0.055 eV gives 0.2354 and 683 K.
+ *  (2) tau(T) = [1 + q0 exp(-E_a/kT)]/[1 + q0 exp(-E_a/kT_ref)] with q0 = 1000,
+ *      E_a = 0.06 eV and T_ref = 100 K (Cassidy et al., 2013, p. 71) equals 1 at
+ *      T_ref, is continuous and increasing from 20 to 300 K with no cutoff, and
+ *      scales only the radiolytic O2 + H2 part. The legacy factor (control) is 0
+ *      below 50 K and drops from 1 to 0.60 at 80 K.
+ *  (3) On a mesh with unequal facet areas, pure ice at T_ref delivers the target
+ *      2e27 H2O s^-1 x m_H2O x rate_scale to 1e-12. The legacy normalization by
+ *      facet count over a fixed 3.09e13 m^2 misses it (control).
+ *  (4) An absolute ion map [molecules cm^-2 s^-1] sets both the pattern and the total.
+ *  (5) An ion weight map equal to the default weights, at any scale, reproduces
+ *      the default per-facet fluxes. Maps of the wrong length or with negative
+ *      weights, and normalization without facet areas, throw.
+ *  (6) Per facet, gross = H2O + O2 + H2 = redeposited + escaped + atmospheric loss.
+ *      All O2 is atmospheric loss and all H2 escapes, and O2 : H2 = m_O2 : 2 m_H2.
+ *  (6b) The default pattern has no latitude term. A per-facet O2 map sets the
+ *      radiolytic part without tau(T) and leaves the gross unchanged.
+ *  (7) End to end (ico3, multiscale evolution, sputtering with an absolute ion
+ *      map): the run completes (the sputter and step audits throw otherwise),
+ *      and the logged target equals the map total x m_H2O.
+ */
 
 #include "exosphere_physics.h"
 #include "multitimescale_evolution.h"
@@ -47,7 +59,8 @@ namespace exo = ptm::exosphere;
 namespace fs = std::filesystem;
 namespace sc = ptm::exosphere::sputtering_constants;
 
-static int g_fail = 0, g_total = 0;
+static int g_fail = 0, g_total = 0;  // failed and total checks
+/// Count one check and print PASS or FAIL with its value and limit.
 static void check(bool ok, const std::string& name, double value = 0.0, double limit = 0.0) {
     ++g_total;
     if (!ok) ++g_fail;
@@ -55,6 +68,12 @@ static void check(bool ok, const std::string& name, double value = 0.0, double l
     std::fflush(stdout);
 }
 
+/**
+ * @brief Icosphere with the given number of subdivision levels (20 x 4^levels facets).
+ * @param levels Subdivision levels
+ * @param radius Sphere radius, in the caller's length unit
+ * @return Icosphere mesh with its vertices on the sphere.
+ */
 static ptm::Mesh make_icosphere(int levels, double radius) {
     const double t = (1.0 + std::sqrt(5.0)) / 2.0;
     std::vector<std::array<double, 3>> v = {
@@ -94,10 +113,12 @@ static ptm::Mesh make_icosphere(int levels, double radius) {
     return m;
 }
 
+/// Facet centroids, flat-triangle areas, and centroid latitude and longitude [deg].
 struct Geo {
     std::vector<std::array<double, 3>> centers;
     std::vector<double> areas, lat, lon;
 };
+/// Facet geometry of a mesh. Longitude is atan2(y, x), the convention of the engine.
 static Geo geometry(const ptm::Mesh& m) {
     Geo g;
     for (const auto& tri : m.faces) {
@@ -119,6 +140,7 @@ static Geo geometry(const ptm::Mesh& m) {
     return g;
 }
 
+/// Area-weighted sum sum_i x_i a_i (a flux per area becomes a rate).
 static double sumA(const std::vector<double>& x, const std::vector<double>& a) {
     double s = 0.0;
     for (size_t i = 0; i < x.size(); ++i) s += x[i] * a[i];
@@ -126,6 +148,7 @@ static double sumA(const std::vector<double>& x, const std::vector<double>& a) {
 }
 
 // ---------------------------------------------------------------------------
+/// (1) e_H2O and T_launch from U: closed forms against quadrature, defaults, legacy values.
 static void test_sigmund_thompson() {
     std::printf("\n(1) e_H2O and T_launch derive from U (Sigmund-Thompson)\n");
     const double Ee = exo::h2oEscapeEnergyEV();
@@ -133,7 +156,9 @@ static void test_sigmund_thompson() {
                            exo::constants::EUROPA_ESCAPE_VELOCITY / sc::JOULE_PER_EV;
     check(std::abs(Ee / Ee_phys - 1.0) < 1e-12, "E_esc uses the exosphere's v_esc and m_H2O (0.3828 eV)", Ee, 0.3828);
     for (double U : {0.02, 0.055, 0.1, 0.3}) {
-        // Direct quadrature of f(E) = E/(E+U)^3 on a mapped grid (E = U t/(1-t)).
+        // Midpoint quadrature of f(E) = E/(E + U)^3 on [0, inf), mapped to t in [0, 1)
+        // by E = U t/(1 - t). Escape fraction = share above E_esc, mean bound energy =
+        // first moment over [0, E_esc) divided by the zeroth.
         const int N = 400000;
         double tot = 0.0, above = 0.0, m1_bound = 0.0, m0_bound = 0.0;
         for (int k = 0; k < N; ++k) {
@@ -175,13 +200,15 @@ static void test_sigmund_thompson() {
           "legacy params keep the old 0.10 and 683 K", L.h2oEscapeFraction(), 0.1);
 }
 
+/// (2) tau(T): the Cassidy et al. (2013) law, continuity, monotonicity, radiolytic part only.
 static void test_tau() {
     std::printf("\n(2) tau(T): continuous, monotonic, radiolytic part only\n");
     exo::SputteringConfig c;
     check(std::abs(c.radiolyticFactor(c.radiolysis_reference_K) - 1.0) < 1e-15, "tau(T_ref) = 1",
           c.radiolyticFactor(c.radiolysis_reference_K), 1.0);
     {
-        // Cassidy et al. 2013 p. 71: Y(T) = Y(0) (1 + 1000 exp(-0.06 eV / kT)), independent evaluation.
+        // O2 yield law of Cassidy et al. (2013, p. 71), Y(T) = Y(0) (1 + 1000 exp(-0.06 eV/kT)),
+        // written out here with its own Boltzmann constant and normalized at 100 K.
         const double k = 8.617333262e-5;
         auto Y = [&](double T) { return 1.0 + 1000.0 * std::exp(-0.06 / (k * T)); };
         double worst = 0.0;
@@ -199,7 +226,8 @@ static void test_tau() {
     for (double T = 20.01; T <= 300.0; T += 0.01) {
         const double v = c.radiolyticFactor(T);
         mono = mono && (T < 40.0 ? v >= prev : v > prev);
-        // Continuity: relative step bounded by (E_a/k) dT / T^2 (+ rounding).
+        // d(ln tau)/dT = q0 e^(-E_a/kT) (E_a/kT^2)/(1 + q0 e^(-E_a/kT)) < E_a/(k T^2), so
+        // each relative step is below (E_a/k) dT/T^2, with 1% and 1e-12 for rounding.
         const double bound = (c.radiolysis_activation_eV / sc::BOLTZMANN_EV) * 0.01 / (T * T) * 1.01 + 1e-12;
         worst_jump = std::max(worst_jump, std::abs(v / prev - 1.0) / bound);
         prev = v;
@@ -208,7 +236,8 @@ static void test_tau() {
           c.radiolyticFactor(20.0), 0.0);
     check(worst_jump <= 1.0, "no jump: every 0.01 K step within the analytic derivative bound", worst_jump, 1.0);
 
-    // Radiolytic part only: H2O part independent of T; radiolytic part scales with tau.
+    // tau(T) acts on the radiolytic part only. The H2O part does not depend on T, and
+    // O2 + H2 scale with tau(130)/tau(90).
     const ptm::Mesh m = make_icosphere(2, 1560.8e3);
     const Geo g = geometry(m);
     const size_t n = g.areas.size();
@@ -227,13 +256,14 @@ static void test_tau() {
     }
     check(worst_h2o < 1e-15, "H2O yield is temperature-independent (90 K vs 130 K)", worst_h2o, 1e-15);
     check(worst_rad < 1e-13, "radiolytic O2 + H2 scales with tau(130)/tau(90)", worst_rad, 1e-13);
-    // 30 K: still sputtering (no cutoff).
+    // The current set has no low-temperature cutoff, so ice at 30 K is sputtered.
     exo::SputteringState cold(n);
     sm.computeSputteringRates(std::vector<double>(n, 30.0), g.areas, cold);
     check(sumA(cold.h2o_sputter_flux, g.areas) > 0.0, "30 K: H2O is still sputtered (no 50 K cutoff)",
           sumA(cold.h2o_sputter_flux, g.areas), 0.0);
 
-    // Legacy control: 0 below 50 K, 1 from 50-80 K, a cliff at 80 K.
+    // Legacy factor (control): 0 below 50 K, 1 from 50 to 80 K, then the normalized
+    // law, 0.60 at 80.1 K.
     exo::SputteringConfig L;
     L.legacy_params = true;
     L.applyLegacyParams();
@@ -247,6 +277,7 @@ static void test_tau() {
           "legacy (control): 0 below 50 K, 1.0 at 79.9 K, ~0.60 at 80.1 K (the cliff)", s81.sputtering_yield[0], 0.61);
 }
 
+/// (3) Area-weighted normalization of the ion weights delivers the target total.
 static void test_renormalization() {
     std::printf("\n(3) renormalization: pure ice at T_ref delivers the target total exactly\n");
     const ptm::Mesh m = make_icosphere(3, 1560.8e3);
@@ -275,7 +306,8 @@ static void test_renormalization() {
         wmean /= sm.meshArea();
         check(std::abs(wmean - 1.0) < 1e-12, "ion weight: area-weighted mean = 1", std::abs(wmean - 1.0), 1e-12);
     }
-    // Legacy control: count normalization over 3.09e13 m^2 does not give the target.
+    // Legacy normalization (control): weights with mean 1 over the facet count, total
+    // over a fixed 3.09e13 m^2, which misses the target on this mesh.
     exo::SputteringConfig L;
     L.legacy_params = true;
     L.applyLegacyParams();
@@ -289,6 +321,7 @@ static void test_renormalization() {
           got / target - 1.0, 1e-4);
 }
 
+/// (4) Absolute ion map: total = sum_i R_i a_i x 1e4 [s^-1], per-facet gross = R_i x 1e4 x m_H2O.
 static void test_absolute_map() {
     std::printf("\n(4) absolute ion map sets pattern and total\n");
     const ptm::Mesh m = make_icosphere(3, 1560.8e3);
@@ -312,6 +345,7 @@ static void test_absolute_map() {
     check(worst < 1e-14, "absolute map: per-face gross at T_ref = R x 1e4 x m_H2O", worst, 1e-14);
 }
 
+/// (5) An ion weight map equal to the default weights reproduces the default, and bad maps throw.
 static void test_plugin_reproduces_default() {
     std::printf("\n(5) ion-map plug-in fed the default weights reproduces the default\n");
     const ptm::Mesh m = make_icosphere(3, 1560.8e3);
@@ -364,6 +398,7 @@ static void test_plugin_reproduces_default() {
     check(threw, "the current set refuses to normalize without face areas");
 }
 
+/// (6) Product and fate closure per facet, at temperatures from 40 to 140 K.
 static void test_fates() {
     std::printf("\n(6) fates: O2 = atmospheric loss, H2 escapes, closure per face\n");
     const ptm::Mesh m = make_icosphere(2, 1560.8e3);
@@ -395,6 +430,7 @@ static void test_fates() {
           "global shares at T_ref sum to 1 (0.6912 / 0.2200 / 0.0888)", c.transportShare(), 0.6912);
 }
 
+/// (6b) Default pattern without a latitude term, and the per-facet O2 map.
 static void test_o2_map_and_polar() {
     std::printf("\n(6b) O2 map and the BASE pattern (no polar term)\n");
     const ptm::Mesh m = make_icosphere(3, 1560.8e3);
@@ -405,8 +441,9 @@ static void test_o2_map_and_polar() {
     {
         exo::SputteringModel sm(n, c);
         sm.initializeSpatialDistribution(g.centers, g.lat, g.lon, g.areas);
-        // Weight depends on longitude only: compare faces mirrored in latitude... use the
-        // closed form: w ~ f_lon(lon) exactly.
+        // With polar_enhancement = 1 the weight is proportional to the longitude factor
+        // f = w_min + (1 - w_min)(cos(W - 270 deg) + 1)/2, with west longitude W and
+        // w_min = 1/hemisphere_contrast, so w/f is the same on every facet.
         double worst = 0.0;
         const double wmin = 1.0 / c.hemisphere_contrast;
         double ratio0 = -1.0;
@@ -419,7 +456,8 @@ static void test_o2_map_and_polar() {
         }
         check(worst < 1e-12, "BASE weight = cosine 3:1 in longitude only (no latitude term)", worst, 1e-12);
     }
-    // O2 map: synthetic, 3% of the gross by radiolytic mass on average.
+    // Synthetic O2 map: 1-2% of the mean H2O-equivalent flux (cm^-2 s^-1) in molecules,
+    // about 3% of the gross by radiolytic mass, peaked at longitude 0.
     std::vector<double> O(n);
     const double mean_cm = sc::GLOBAL_H2O_RATE / 3.0467e13 / 1e4;
     for (size_t i = 0; i < n; ++i) O[i] = 0.01 * mean_cm * (1.0 + std::max(0.0, std::cos(g.lon[i] * M_PI / 180.0)));
@@ -460,7 +498,15 @@ static void test_o2_map_and_polar() {
 }
 
 // ---------------------------------------------------------------------------
-static const int kNt = 8;
+static const int kNt = 8;  // output times per diurnal cycle in the synthetic thermal run
+/**
+ * @brief Write a synthetic thermal run: kNt files temperature/temperature_NNNN.bin.
+ *
+ * Each file holds a uint32 facet count and float32 temperatures
+ * T = 150 - 70 |sin(lat)| + 8 cos(2 pi t/kNt + 0.37 f) [K] for facet f.
+ * @param dir   Directory of the synthetic thermal run
+ * @param mesh  Mesh, for the facet count and latitudes
+ */
 static void writeThermal(const fs::path& dir, const ptm::Mesh& mesh) {
     fs::create_directories(dir / "temperature");
     const size_t n = mesh.faces.size();
@@ -483,6 +529,7 @@ static void writeThermal(const fs::path& dir, const ptm::Mesh& mesh) {
     }
 }
 
+/// (7) Multiscale run with an absolute ion map: completes, and the logged target is the map total.
 static void test_end_to_end() {
     std::printf("\n(7) end to end: --multiscale, sputtering with an absolute ion map (ico3)\n");
     char tmpl[] = "/tmp/test_sputter_parameters_XXXXXX";
@@ -492,7 +539,8 @@ static void test_end_to_end() {
     const ptm::Mesh mesh = make_icosphere(3, 1560.8);
     writeThermal(root / "thermal", mesh);
     const size_t n = mesh.faces.size();
-    // Absolute map with a trailing-apex patch: 50x Cassidy's mean flux there.
+    // Absolute map: 5x the mean flux of the Cassidy et al. (2013) total, rising to 50x
+    // at atan2 longitude -90 deg (90 deg W in the model's west longitude, the leading apex).
     std::vector<double> R(n);
     const double mean_cm = sc::GLOBAL_H2O_RATE / 3.06e13 / 1e4;
     for (size_t f = 0; f < n; ++f) {
@@ -540,8 +588,8 @@ static void test_end_to_end() {
         ++lines;
     }
     check(lines >= 2, "realized-gross and O2 lines were logged", lines, 2);
-    // Target = the absolute map's own total, not Cassidy's.
-    // (The engine rescales the mesh to meters; recompute the map total with its areas.)
+    // The target is the absolute map's own total, not the Cassidy et al. (2013) one. The
+    // engine scales the km mesh to meters, so the map total uses the areas times 1000^2.
     const double m_scale = 1000.0;
     double map_total = 0.0;
     for (size_t f = 0; f < n; ++f) {
@@ -561,6 +609,7 @@ static void test_end_to_end() {
     fs::remove_all(root);
 }
 
+/// Run every group of checks. Exit code 0 when all pass, 1 otherwise.
 int main() {
     std::printf("=== test_sputter_parameters ===\n");
     test_sigmund_thompson();

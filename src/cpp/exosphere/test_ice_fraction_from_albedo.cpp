@@ -1,10 +1,20 @@
-// Unit tests for --ice-fraction-from-albedo=hapke-intimate (hapke_mixing.h,
-// the exposed-area ice layer and ODE, and the Hapke forward albedo model).
-// Self-contained; exit code 0 = all checks pass.
-//
-// Optional argument: path to a per-face Bond albedo .bin (size_t count +
-// double[count]); if given, the forward/initialization match is also checked on
-// every in-range value of that map.
+/**
+ * @file test_ice_fraction_from_albedo.cpp
+ * @brief Unit tests for --ice-fraction-from-albedo=hapke-intimate.
+ *
+ * They cover the Hapke mixture (hapke_mixing.h), the exposed-area ice layer and its ODE,
+ * and the forward model.
+ * The scattering model is the engine's closed form for isotropic scatterers,
+ * A_h(mu0) = 1 - gamma H(mu0) with gamma = sqrt(1 - w) and H(mu) = (1 + 2 mu)/(1 + 2 mu gamma)
+ * (Hapke, 2012), and the Bond albedo A_B(w) = 2 int_0^1 mu A_h(mu) dmu. Self-contained.
+ * The program exits with 0 when every check passes and with 1 otherwise. Checks 1-11
+ * below cover quadrature, the closed forms, inversion, the mixture, the area-volume
+ * relation, the forward model, availability, the exposed-area ODE, and the first
+ * epochs of the multiscale evolution.
+ *
+ * Optional argument: a per-facet Bond albedo map (.bin, uint64 count and float64
+ * values). If given, the forward model is also checked on every in-range value of it.
+ */
 
 #include "hapke_mixing.h"
 #include "composition_albedo.h"
@@ -21,32 +31,46 @@
 
 using namespace ptm::exosphere;
 
-static int g_fail = 0, g_total = 0;
+static int g_fail = 0, g_total = 0;  // failed and total checks
+/// Count one check and print PASS or FAIL with its value and limit.
 static void check(bool ok, const std::string& name, double value, double limit) {
     ++g_total;
     if (!ok) ++g_fail;
     std::printf("[%s] %-72s value=%.3e limit=%.1e\n", ok ? "PASS" : "FAIL", name.c_str(), value, limit);
 }
 
-// Literal copy of the engine's closed form (ptm_thermal_sim.cpp hapkeWFromA0 +
-// applyIncidenceAlbedo), kept verbatim so a change on either side is caught.
+// Copy of the engine's closed form (hapkeWFromA0 and applyIncidenceAlbedo in
+// ptm_thermal_sim.cpp, without the clamp of A0 to (0, 1)). Check 2 compares
+// hapke_mixing.h with this copy, so a change to the engine must be copied here.
+/// w with A_h(mu0 = 1, w) = A0: gamma = (1 - A0)/(1 + 2 A0), w = 1 - gamma^2.
 static double engineWFromA0(double A0) {
     const double gamma = (1.0 - A0) / (1.0 + 2.0 * A0);
     return 1.0 - gamma * gamma;
 }
+/// Directional-hemispheric albedo A_h(mu0) = 1 - gamma H(mu0), gamma = sqrt(1 - w).
 static double engineAh(double w, double mu0) {
     const double gamma = std::sqrt(std::max(0.0, 1.0 - w));
     const double H = (1.0 + 2.0 * mu0) / (1.0 + 2.0 * mu0 * gamma);
     return 1.0 - gamma * H;
 }
 
-// Legacy volume-fraction solution (multitimescale_evolution.h, pre-mode branch).
+/// Volume-fraction mode (r = 1): c(t) = c_eq - (c_eq - c0) exp(-A t), c_eq = 1 - B/A.
 static double legacyConc(double c0, double A, double B, double dt) {
     const double ceq = 1.0 - B / A;
     return ceq - (ceq - c0) * std::exp(-A * dt);
 }
 
-// RK4 reference for dphi/dt = B - A f(phi), clamped at phi = 1.
+/**
+ * @brief RK4 reference for dphi/dt = B - A f(phi), f = phi/(phi + r (1 - phi)), clamped at phi = 1.
+ * @param phi0    Initial ice volume fraction
+ * @param A       Loss coefficient [s^-1]
+ * @param B       Deposition coefficient [s^-1]
+ * @param r       Grain-size ratio D_ice/D_nonice
+ * @param dt      Step [s]
+ * @param nsteps  RK4 substeps
+ * @param phi_end Ice volume fraction at dt
+ * @param mean_f  Time-mean exposed fraction over dt
+ */
 static void rk4(double phi0, double A, double B, double r, double dt, int nsteps,
                 double& phi_end, double& mean_f) {
     auto f = [r](double p) { p = std::clamp(p, 0.0, 1.0); return p / (p + r * (1.0 - p)); };
@@ -63,8 +87,9 @@ static void rk4(double phi0, double A, double B, double r, double dt, int nsteps
     mean_f = integ / dt;
 }
 
+/// Run checks 1-11, and check 7 on the map given as argument. Exit code 0 when all pass.
 int main(int argc, char** argv) {
-    // 1. Gauss-Legendre 64 on [0,1]: exact for polynomials up to degree 127.
+    // 1. 64-point Gauss-Legendre on [0, 1] integrates polynomials up to degree 127 without error.
     {
         const auto& gl = hapke::gaussLegendre64();
         double err = 0.0;
@@ -76,7 +101,7 @@ int main(int argc, char** argv) {
         check(err < 1e-13, "GL64 integrates mu^k exactly (k <= 127)", err, 1e-13);
     }
 
-    // 2. A_h matches the engine closed form; A_h(1; w_engine(A0)) = A0.
+    // 2. A_h equals the engine's closed form, and A_h(1, w(A0)) = A0 for the engine's w(A0).
     {
         double err_ah = 0.0, err_inv = 0.0;
         for (double A0 = 0.02; A0 < 0.99; A0 += 0.01) {
@@ -90,7 +115,7 @@ int main(int argc, char** argv) {
         check(err_inv < 1e-14, "A_h(1; engine hapkeWFromA0(A0)) == A0 (engine closed-form inverse)", err_inv, 1e-14);
     }
 
-    // 3. Bond albedo: 64-point quadrature vs exact integral.
+    // 3. Bond albedo: 64-point quadrature against the exact integral.
     {
         double err = 0.0;
         for (double w = 0.0; w <= 0.999; w += 0.001) {
@@ -99,7 +124,8 @@ int main(int argc, char** argv) {
         check(err < 1e-12, "A_B(w): GL64 vs exact integral, w in [0, 0.999]", err, 1e-12);
     }
 
-    // 4. Inverse of A_B, isotropic and anisotropic (similarity relation).
+    // 4. Inverse of A_B, isotropic and anisotropic through the similarity relation
+    //    w* = w (1 - g)/(1 - w g).
     {
         double err_w = 0.0, err_A = 0.0;
         for (double w = 0.001; w <= 0.999; w += 0.007) {
@@ -113,14 +139,16 @@ int main(int argc, char** argv) {
         }
         check(err_w < 1e-10, "invert A_B: w -> A_B(w) -> w round trip", err_w, 1e-10);
         check(err_A < 1e-12, "endmember w from Bond albedo, g in {-0.3,0,0.3,0.6}", err_A, 1e-12);
-        // The Bond-anchored w is NOT the engine's normal-incidence-anchored w.
+        // The w that reproduces a Bond albedo differs from the engine's w, which reproduces
+        // the same value at normal incidence.
         const double w_bond = hapke::singleScatteringAlbedoFromBond(0.5, 0.0);
         const double w_eng = engineWFromA0(0.5);
         check(std::abs(w_bond - w_eng) > 1e-3, "Bond-anchored w differs from engine A_h(1)-anchored w (A=0.5)",
               std::abs(w_bond - w_eng), 1e-3);
     }
 
-    // 5. Mixture monotone in f; bisection inverts it; endpoints are the endmembers.
+    // 5. The mixture albedo increases with the ice fraction f, bisection inverts it, and
+    //    its endpoints are the endmember albedos. Values outside the range are clamped and flagged.
     {
         double min_slope = 1e300, err_inv = 0.0, err_end = 0.0;
         bool monotone = true;
@@ -155,7 +183,8 @@ int main(int argc, char** argv) {
         check(err_end < 1e-12, "mixture endpoints reproduce endmember Bond albedos", err_end, 1e-12);
     }
 
-    // 6. Area <-> volume fraction.
+    // 6. Exposed area fraction f = phi/(phi + r (1 - phi)) and its inverse
+    //    phi = f r/(f r + 1 - f), r = D_ice/D_nonice.
     {
         double err = 0.0;
         for (double r : {0.1, 1.0, 3.0, 10.0}) {
@@ -168,7 +197,8 @@ int main(int argc, char** argv) {
         check(std::abs(phi - 10.0 / 11.0) < 1e-15, "phi(f=0.5, r=10) = 10/11", std::abs(phi - 10.0 / 11.0), 1e-15);
     }
 
-    // 7. Forward model reproduces the map from the initialization (synthetic + optional real map).
+    // 7. The forward model reproduces the map from the initialization (synthetic and
+    //    optional real map). Clamped values are skipped.
     auto forward_gap = [](const std::vector<double>& A_map, double Ai, double An, double gi, double gn,
                           double r, size_t& n_used) {
         CompositionAlbedoConfig cfg;
@@ -198,7 +228,8 @@ int main(int argc, char** argv) {
         const double g2 = forward_gap(A, 0.90, 0.04, 0.5, -0.2, 3.0, n2);
         check(g1 < 1e-6 && n1 > 50000, "forward(c_init) == A_map, base parameters (100k synthetic)", g1, 1e-6);
         check(g2 < 1e-6 && n2 > 50000, "forward(c_init) == A_map, g != 0, r = 3 (100k synthetic)", g2, 1e-6);
-        // The legacy linear forward model does NOT reproduce the map (why hapke mode has its own).
+        // The linear albedo law does not reproduce the map from the same initialization,
+        // so hapke mode uses its own forward model.
         CompositionAlbedoMapper lin(CompositionAlbedoConfig(0.80, 0.012));
         const auto m = hapke::makeIntimateMixture(0.80, 0.0, 0.012, 0.0);
         const double f = m.invert(0.41);
@@ -218,7 +249,7 @@ int main(int argc, char** argv) {
               + " (" + std::to_string(used) + " faces)", gap, 1e-6);
     }
 
-    // 8. Ice layer availability: default is bitwise (1 - c); area mode gives f.
+    // 8. Ice availability: 1 - c in every bit by default, the exposed fraction f in area mode.
     {
         IceLayerModel model(3);
         IceLayerState st(3);
@@ -233,8 +264,8 @@ int main(int argc, char** argv) {
               std::abs(f1 - 0.5 / 5.5), 1e-15);
     }
 
-    // 9. Exposed-area ODE: r = 1 equals the legacy solution; r in {0.3, 0.5, 10} equals RK4,
-    //    including D = B (r - 1) + A = 0 (r = 0.5, B = 2A) and D < 0 (r = 0.5, B = 3A).
+    // 9. Exposed-area ODE: r = 1 gives the volume-fraction solution, and r = 0.3, 0.5, 10
+    //    match RK4, including D = B (r - 1) + A = 0 (r = 0.5, B = 2A) and D < 0 (r = 0.5, B = 3A).
     {
         double err_r1 = 0.0, err_rk_phi = 0.0, err_rk_f = 0.0;
         bool in_range = true;
@@ -263,9 +294,9 @@ int main(int argc, char** argv) {
               in_range ? 0.0 : 1.0, 0.0);
         check(err_rk_phi < 1e-7, "exposed-area ODE r in {0.3, 0.5, 10}: phi_end vs RK4", err_rk_phi, 1e-7);
         check(err_rk_f < 1e-7, "exposed-area ODE r in {0.3, 0.5, 10}: time-mean f vs RK4", err_rk_f, 1e-7);
-        // Conditioning: a 1e-14 relative change in deposition (transport-sum jitter)
-        // must not move the time-mean f by more than 1e-10 (the B t - dphi form alone
-        // gives 6e-10 on this grid, and float32-visible run-to-run jitter in smoke runs).
+        // Conditioning: a relative change of 1e-14 in deposition, the size of round-off in
+        // the transport sums, must move the time-mean f by less than 1e-10. The balance form
+        // (B t - dphi)/(A t) alone does not meet this on this grid.
         double worst = 0.0;
         for (double A : {1e-16, 1e-14, 1e-12, 3e-11, 1e-9})
         for (double bf : {0.01, 0.2, 0.9, 1.0, 1.5, 1e2, 1e4}) for (double phi0 : phis) for (double dt : dts)
@@ -276,7 +307,7 @@ int main(int argc, char** argv) {
                 worst = std::max(worst, std::abs(a.mean_f - b.mean_f));
             }
         check(worst < 1e-10, "exposed-area ODE: mean f well conditioned in deposition (dB/B = 1e-14)", worst, 1e-10);
-        // Reviewer's case: r = 0.5, B = 3A (D < 0) must GAIN ice, not wipe it.
+        // r = 0.5, B = 3A gives D < 0. The facet gains ice, and phi_end matches RK4.
         const auto sr = solveExposedAreaStep(0.5, 1e-12, 3e-12, 0.5, 1e6);
         double pr, fr;
         rk4(0.5, 1e-12, 3e-12, 0.5, 1e6, 20000, pr, fr);
@@ -284,10 +315,9 @@ int main(int argc, char** argv) {
               std::abs(sr.phi_end - pr), 1e-12);
     }
 
-    // 10. Owed row 1: the initial ice availability governs the first-epoch rate.
-    //     Diurnal averages are scaled by availability before caching; the cache
-    //     keeps the pure-ice potential. First-epoch sublimation must be
-    //     availability x pure (was: the pure-ice rate for any composition).
+    // 10. The initial ice availability sets the first-epoch rate. Diurnal averages are
+    //     scaled by availability before caching, and the cache keeps the pure-ice
+    //     potential, so first-epoch sublimation is availability x pure-ice potential.
     {
         const double P = 2.0e-9, area = 1.0e6, dt = 3.07e3;   // A dt ~ 1e-7: no depletion within the step
         for (double r : {0.0, 10.0}) {
@@ -314,9 +344,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 11. Owed row 7: a face that starts with NO ice (c = 1, f = 0) keeps its
-    //     pure-ice potential in the cache and, once deposition gives it ice,
-    //     develops nonzero sublimation.
+    // 11. A facet that starts with no ice (c = 1, f = 0) keeps its pure-ice potential in
+    //     the cache and starts to sublimate once deposition gives it ice.
     {
         const double P = 2.0e-9, dep = 1.0e-10, area = 1.0e6, epoch = 3.07e7;
         for (double r : {0.0, 10.0}) {
@@ -340,7 +369,7 @@ int main(int argc, char** argv) {
                   "f = 0 face with deposition gains ice and starts sublimating (" + m + " mode)",
                   sub2, 0.0);
             // It relaxes toward the equilibrium where exposed-ice sublimation balances deposition.
-            // relaxation time ~ M/P ~ 2e10 s; step well past it
+            // The relaxation time is about M/P = 2e10 s, and the 50 steps of 1e12 s run well past it.
             for (int k = 0; k < 50; ++k) evo.evolveEpoch(model, st, areas, 1.0e12);
             const double bal = evo.getStatistics().sublimation_rate / (dep * area);
             check(std::abs(bal - 1.0) < 1e-3, "... and reaches sublimation = deposition (" + m + " mode)",

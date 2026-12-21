@@ -1,22 +1,30 @@
-// Unit tests for the lag-layer diffusion barrier (multiscale). Self-contained;
-// exit code 0 = all checks pass.
-//
-//  (1) One face, no deposition, no sputtering: d + d^2/(2 l) = beta J0 f t to 1e-6,
-//      in one step, in many steps, and through the multiscale engine (super-steps).
-//  (2) With sputtering and deposition: solveLagFaceStep against an RK4 integration of
-//      dd/dt = beta (J0 f/(1 + d/l) + Jp f - B); the equilibrium d* = l (u* - 1),
-//      u* = J0 f / (B - Jp f), is approached and never crossed.
-//  (3) Frost veneer first, then the barrier: the veneer sublimates unbarriered at
-//      Js + Jp with d unchanged; once it is gone the barrier applies from d0.
-//      Deposition above Js + Jp grows the veneer and never removes lag. Recycling
-//      (E_S < B < Js + Jp): emission = B, state unchanged.
-//  (4) Global mass conservation (64-face synthetic system, two source groups):
-//      inventory change + (sublimated + sputtered - deposited) = 0 to rounding,
-//      every step passes the super-step deposition audit, lag forms on the hot faces and a veneer
-//      on the cold ones.
-//  (5) t = 0 invariance: at d = 0 the availabilities, the albedo, and the scaled
-//      fluxes and deposition are bit-identical to the legacy model.
-//  (6) Barrier length (Knudsen, Schorghofer 2008 eq. 3), and the lag albedo limits.
+/**
+ * @file test_lag_barrier.cpp
+ * @brief Unit tests for the lag-layer diffusion barrier of the multiscale evolution.
+ *
+ * Model under test (IceLayerModel::enableLagBarrier, solveLagFaceStep): ice lost from
+ * the mixture leaves a lag of thickness d with dd/dt = beta x (net ice loss), beta =
+ * x_n/[(1 - x_n) rho_ice (1 - phi_lag)] [m^3 kg^-1], and sublimation through the lag
+ * is J0 f/(1 + d/l) with the Knudsen length l (Schorghofer, 2008, Eq. 3). Self-contained.
+ * The program exits with 0 when every check passes and with 1 otherwise.
+ *  (1) One facet, no deposition, no sputtering: d + d^2/(2 l) = beta J0 f t to 1e-6,
+ *      in one step, in 1000 steps, and through the multiscale engine with super-steps.
+ *  (2) With sputtering and deposition, solveLagFaceStep matches an RK4 integration of
+ *      dd/dt = beta (J0 f/(1 + d/l) + Jp f - B) to 1e-8. The equilibrium d* = l (u* - 1),
+ *      u* = J0 f/(B - Jp f), is approached from below and not crossed.
+ *  (3) A frost veneer sublimates first, unbarriered at Js + Jp, with d unchanged. Once
+ *      it is gone the barrier applies from d0. Deposition above Js + Jp grows the
+ *      veneer and never removes lag. With E_S < B < Js + Jp the facet recycles:
+ *      emission = B and the state is unchanged. A thin substrate runs out within a step.
+ *  (4) Global mass conservation (64 facets, a hot and a cold group): inventory change
+ *      + (sublimated + sputtered - deposited) = 0 to 1e-12 of the inventory, every
+ *      step passes the super-step deposition audit, the hot facets form a lag and the
+ *      cold ones a veneer.
+ *  (5) At d = 0 the availabilities, the albedo, and the scaled fluxes and deposition
+ *      are identical, bit for bit, to those of the model without a lag.
+ *  (6) The default barrier length is l = [4 pi/(8 + pi)] [phi/(1 - phi)] r/tau = 4.23 um,
+ *      and the lag albedo A = A_lag + (A_mix - A_lag) exp(-d/delta) has the right limits.
+ */
 
 #include "multitimescale_evolution.h"
 #include "ice_layer_model.h"
@@ -33,7 +41,8 @@
 
 namespace exo = ptm::exosphere;
 
-static int g_fail = 0, g_total = 0;
+static int g_fail = 0, g_total = 0;  // failed and total checks
+/// Count one check and print PASS or FAIL with its value and limit.
 static void check(bool ok, const std::string& name, double value = 0.0, double limit = 0.0) {
     ++g_total;
     if (!ok) ++g_fail;
@@ -41,12 +50,29 @@ static void check(bool ok, const std::string& name, double value = 0.0, double l
     std::fflush(stdout);
 }
 
-static constexpr double kEpoch = 100.0 * exo::timescale_constants::EUROPA_DIURNAL_PERIOD;
-static const double kRhoIce = exo::layer_constants::ICE_DENSITY;
+static constexpr double kEpoch = 100.0 * exo::timescale_constants::EUROPA_DIURNAL_PERIOD;  // [s]
+static const double kRhoIce = exo::layer_constants::ICE_DENSITY;  // [kg m^-3]
 
+/// Lag growth per unit ice lost, beta = x_n/[(1 - x_n) rho_ice (1 - phi)] [m^3 kg^-1].
 static double betaOf(double xn, double phi) { return xn / ((1.0 - xn) * kRhoIce * (1.0 - phi)); }
 
-// RK4 reference for the substrate regime: y = (d, sub emitted).
+/**
+ * @brief RK4 reference for the substrate regime.
+ *
+ * Integrates dd/dt = beta (Js f/(1 + d/l) + Jp f - B) and the sublimated mass
+ * ds/dt = Js f/(1 + d/l) over time T in K equal steps.
+ * @param Js      Sublimation rate of exposed ice [kg m^-2 s^-1]
+ * @param Jp      Sputter rate [kg m^-2 s^-1]
+ * @param B       Deposition rate [kg m^-2 s^-1]
+ * @param f       Exposed ice fraction
+ * @param beta    Lag growth per unit ice lost [m^3 kg^-1]
+ * @param ell     Barrier length l [m]
+ * @param d0      Initial lag thickness [m]
+ * @param T       Duration [s]
+ * @param K       Number of RK4 steps
+ * @param d_out   Lag thickness at T [m]
+ * @param sub_out Sublimated mass over T [kg m^-2]
+ */
 static void rk4(double Js, double Jp, double B, double f, double beta, double ell, double d0, double T,
                 int K, double& d_out, double& sub_out) {
     auto rhs = [&](double d, double& dd, double& ds) {
@@ -70,6 +96,7 @@ static void rk4(double Js, double Jp, double B, double f, double beta, double el
 }
 
 // ---------------------------------------------------------------------------
+/// (1) One facet without deposition or sputtering against the closed form.
 static void test_analytic_one_face() {
     std::printf("\n(1) one face, no deposition: d + d^2/(2 l) = beta J0 f t\n");
     const double Js = 3e-10, f = 0.8, beta = betaOf(0.05, 0.6), ell = 4.23e-6, M = 45.0;
@@ -78,7 +105,7 @@ static void test_analytic_one_face() {
         const auto st = exo::solveLagFaceStep(Js, 0.0, 0.0, 0.0, 0.0, M, f, beta, ell, t);
         const double lhs = st.d_end + st.d_end * st.d_end / (2.0 * ell);
         worst = std::max(worst, std::abs(lhs / (beta * Js * f * t) - 1.0));
-        // Mass: the lag is beta x the ice lost.
+        // Mass: the lag thickness is beta times the ice lost.
         worst_mass = std::max(worst_mass, std::abs(beta * st.sub_int / st.d_end - 1.0));
     }
     check(worst < 1e-6, "one step: (d + d^2/2l) / (beta J0 f t) - 1, t = 1e3 .. 3e12 s", worst, 1e-6);
@@ -98,7 +125,8 @@ static void test_analytic_one_face() {
     check(std::abs(sub / (M - Mi) - 1.0) < 1e-9, "1000 steps: sublimated = ice lost",
           std::abs(sub / (M - Mi) - 1.0), 1e-9);
 
-    // Through the engine: one face, no deposition, engine super-steps (computeSafeEpochCountLag).
+    // Through the engine: one facet, no deposition, super-steps from computeSafeEpochCountLag.
+    // f and beta follow from the initial non-ice fraction c0.
     exo::IceLayerConfig cfg;
     exo::IceLayerModel model(1, cfg);
     model.setExposedAreaGrainRatio(10.0);
@@ -137,6 +165,7 @@ static void test_analytic_one_face() {
     check(state.nonice_concentration[0] == c0, "engine: the mixture's non-ice fraction stays at x_n (no void)");
 }
 
+/// (2) Closed form against RK4 with sputtering and deposition, and the equilibrium d*.
 static void test_rk4_reference() {
     std::printf("\n(2) sputtering + deposition: closed form vs RK4; equilibrium approached, not crossed\n");
     const double f = 0.7, beta = betaOf(0.10, 0.6), ell = 5e-6, M = 40.0;
@@ -159,7 +188,7 @@ static void test_rk4_reference() {
         check(std::abs((M - st.M_end) - booked) <= 1e-12 * M, std::string("substrate change = booked net loss: ") + c.tag,
               std::abs((M - st.M_end) - booked), 1e-12 * M);
     }
-    // Equilibrium: u* = a / (B - p).
+    // Equilibrium u* = a/(B - p) with a = Js f and p = 0 here, so d* = l (Js f/B - 1).
     const double Js = 2e-10, B = 1e-10;
     const double d_star = ell * (Js * f / B - 1.0);
     const auto st = exo::solveLagFaceStep(Js, 0.0, B, 0.0, 0.0, M, f, beta, ell, 1e16);
@@ -170,12 +199,13 @@ static void test_rk4_reference() {
           "at d*: steady (emission = deposition, d fixed)", std::abs(s2.d_end - d_star) / d_star, 1e-12);
 }
 
+/// (3) Veneer phase, then the barrier, deposition above the loss, recycling and depletion.
 static void test_veneer_then_barrier() {
     std::printf("\n(3) frost veneer first, then the barrier\n");
     const double Js = 2e-10, Jp = 1e-11, f = 0.6, beta = betaOf(0.08, 0.6), ell = 4e-6, M = 30.0;
     const double d0 = 2e-6, mf0 = 1e-2, Jv = Js + Jp, B = 0.2 * Jv;
     const double tv = mf0 / (Jv - B);
-    // Inside the veneer phase: unbarriered emission, d unchanged.
+    // The veneer lasts t_v = m_f0/(Js + Jp - B). Within it emission is unbarriered and d is unchanged.
     {
         const auto st = exo::solveLagFaceStep(Js, Jp, B, d0, mf0, M, f, beta, ell, 0.5 * tv);
         check(st.d_end == d0 && st.M_end == M, "veneer phase: lag and substrate untouched");
@@ -196,10 +226,11 @@ static void test_veneer_then_barrier() {
               std::abs(st.d_end - d_ref) / (d_ref - d0), 1e-7);
         check(std::abs(st.sub_int - (Js * tv + s_ref)) / st.sub_int < 1e-8,
               "sublimated = Js t_v (veneer) + barriered integral", std::abs(st.sub_int - (Js * tv + s_ref)) / st.sub_int, 1e-8);
-        // The barrier lowered the rate: mean sublimation after the veneer < unbarriered Js f.
+        // d grows from d0, so the mean sublimation rate after the veneer is at most the
+        // rate at d0, J0 f/(1 + d0/l).
         check(s_ref / (2.0 * tv) < Js * f / (1.0 + d0 / ell) * (1.0 + 1e-12), "barriered rate <= J0 f/(1 + d0/l)");
     }
-    // Deposition never removes lag; above Js + Jp the veneer grows.
+    // Deposition never removes lag. Above Js + Jp the veneer grows.
     {
         const double Bh = 3.0 * Jv, T = 1e9;
         const auto st = exo::solveLagFaceStep(Js, Jp, Bh, d0, 0.0, M, f, beta, ell, T);
@@ -221,7 +252,7 @@ static void test_veneer_then_barrier() {
         check(std::abs((Js * as + Jp * ap) / Bm - 1.0) < 1e-12, "recycling: instantaneous availability emits B",
               std::abs((Js * as + Jp * ap) / Bm - 1.0), 1e-12);
     }
-    // Depletion: a thin substrate runs out mid-step; then the face recycles what lands.
+    // Depletion: a thin substrate runs out within the step, then the facet recycles what lands.
     {
         const double Ms = 1e-3, Bs = 1e-12, T = 1e12;
         const auto st = exo::solveLagFaceStep(Js, Jp, Bs, 0.0, 0.0, Ms, f, beta, ell, T);
@@ -234,6 +265,7 @@ static void test_veneer_then_barrier() {
 }
 
 // ---------------------------------------------------------------------------
+/// Synthetic 64-facet system: ice layer model, its state, and the multiscale evolution.
 struct Sys {
     size_t n = 64;
     std::unique_ptr<exo::IceLayerModel> model;
@@ -242,6 +274,18 @@ struct Sys {
     std::vector<double> areas, sub, sput;
 };
 
+/**
+ * @brief Build the 64-facet system with cached diurnal averages.
+ *
+ * Facets 0-15 are hot (sublimation 2e-9 to 5e-9 kg m^-2 s^-1), the rest cold (1e-14).
+ * Sputtering is 2% of sublimation plus 3e-12. Sublimated mass is redeposited with
+ * 0.1% lost, and the transported sputter share with it, 5% on the hot group and 95%
+ * on the cold group. The sputter shares are those of the legacy parameter set
+ * (transport 0.765, escape 0.2208).
+ * @param lag Enable the lag barrier
+ * @param ell Barrier length l [m]
+ * @return The system, ready to evolve.
+ */
 static Sys makeSys(bool lag, double ell) {
     Sys s;
     exo::IceLayerConfig cfg;
@@ -291,6 +335,7 @@ static Sys makeSys(bool lag, double ell) {
     return s;
 }
 
+/// (4) Global mass conservation over 20,000 epochs, for l = 5 and 50 um.
 static void test_global_mass() {
     std::printf("\n(4) global mass conservation with lag and veneer (64 faces, two source groups)\n");
     for (double ell : {5e-6, 5e-5}) {
@@ -319,7 +364,7 @@ static void test_global_mass() {
               "inventory change + (sublimated + sputtered - deposited) = 0" + tag,
               std::abs(resid) / st.lag_inventory_initial_mass, 1e-12);
         check(std::abs(resid) <= 1e-9 * thr, "... relative to the throughput" + tag, std::abs(resid) / thr, 1e-9);
-        // Limit: rounding of the inventory (ulp of ~45 kg/m^2) against one step's flux.
+        // The limit is set by rounding of the inventory (about 45 kg m^-2) against one step's flux.
         check(st.max_inventory_error_rel <= 1e-9, "per-face inventory = booked fluxes (max per step)" + tag,
               st.max_inventory_error_rel, 1e-9);
         check(st.max_step_residual_rel <= 1e-6, "step audit: deposited = retained emission" + tag,
@@ -337,6 +382,7 @@ static void test_global_mass() {
     }
 }
 
+/// (5) At d = 0 the lag model reproduces the model without a lag in every bit.
 static void test_t0_invariance() {
     std::printf("\n(5) t = 0 invariance: lag at d = 0 == legacy, bit for bit\n");
     Sys a = makeSys(false, 5e-6), b = makeSys(true, 5e-6);
@@ -361,7 +407,8 @@ static void test_t0_invariance() {
           same(da.avg_deposition_flux, db.avg_deposition_flux) && da.total_base_emission == db.total_base_emission,
           "scaled fluxes, deposition and cache totals identical at t = 0");
 
-    // Albedo: hapke-intimate forward model at d = 0.
+    // Albedo at d = 0 with the hapke-intimate forward model: endmember Bond albedos
+    // 0.80 (ice) and 0.3814 (non-ice), isotropic, grain-size ratio 10.
     exo::CompositionAlbedoConfig ac;
     ac.hapke_intimate = true;
     ac.hapke_mixture = exo::hapke::makeIntimateMixture(0.80, 0.0, 0.3814289033, 0.0);
@@ -375,6 +422,7 @@ static void test_t0_invariance() {
     check(bad_a == 0, "albedo with lag at d = 0 == composition albedo (1001 concentrations)", bad_a, 0);
 }
 
+/// (6) Knudsen barrier length and the lag albedo limits.
 static void test_length_and_albedo() {
     std::printf("\n(6) barrier length and lag albedo\n");
     exo::LagBarrierConfig lc;
@@ -397,6 +445,7 @@ static void test_length_and_albedo() {
     check(std::abs(mapper.computeAlbedoWithLag(c, 1.0, 1e-5) - A_lag) < 1e-14, "thick lag -> A_lag");
 }
 
+/// Run every group of checks. Exit code 0 when all pass, 1 otherwise.
 int main() {
     test_analytic_one_face();
     test_rk4_reference();

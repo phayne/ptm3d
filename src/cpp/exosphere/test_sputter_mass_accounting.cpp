@@ -1,22 +1,29 @@
-// Unit tests for the sputter mass accounting and the transport-kernel
-// options it relies on. Self-contained; exit code 0 = all checks pass.
-//
-//  (1) Stoichiometry: radiolytic O2 : H2 mass ratio = m_O2 / (2 m_H2) (7.94, 8:1
-//      nominal); product fractions and fate shares each sum to 1. The legacy split
-//      (0.10 / 0.05, ratio 2) is kept only behind legacy_escape_only.
-//  (2) Per face: gross = H2O + O2 + H2 and gross = escaped + transported + reservoir.
-//  (3) Kernel: a bound population (Jeans escape off) deposits exactly its source,
-//      even at the 683 K sputter launch temperature; with Jeans on it would lose
-//      mass a second time. A hot call after a cold one reaches the antipode only
-//      with a call-local index (the persistent index keeps its first radius).
-//  (4) Deposition rescale (c): after availability changes that hit sublimation and
-//      sputtering differently, deposition <= sublimation + sputter transport source
-//      to 1e-6, and deposition from sublimation <= sublimation. The old single
-//      (sublimation + sputtering) rescale is run on the same case and shown to
-//      violate it.
-//  (5) End to end (ico3 synthetic body, --multiscale, sputtering, CPU): every audit
-//      line satisfies gross = redeposited + escaped + reservoir to 1e-6 and the
-//      cumulative decomposition in evolution_summary.txt closes.
+/**
+ * @file test_sputter_mass_accounting.cpp
+ * @brief Unit tests for the sputter mass accounting and the transport-kernel options it uses.
+ *
+ * Self-contained. The program exits with 0 when every check passes and with 1
+ * otherwise. Each check prints its value and its limit.
+ *  (1) Stoichiometry of 2 H2O -> 2 H2 + O2: the radiolytic O2 : H2 mass ratio is
+ *      m_O2/(2 m_H2) = 7.94 (8 nominal), the product fractions and the fate shares
+ *      each sum to 1, and the surface loss share is 1 - f_H2O (1 - e_H2O). The
+ *      legacy split (0.10 and 0.05, ratio 2) applies only with legacy_escape_only.
+ *      validate() and setSputterPartition() throw on out-of-range values.
+ *  (2) Per facet: gross = H2O + O2 + H2 = escaped + transported + reservoir. The
+ *      surface loses the whole gross, or 22.25% of it under legacy_escape_only.
+ *  (3) Kernel: a bound population (Jeans escape off) deposits all of its source, even
+ *      at a launch temperature of 683 K. Jeans escape on would remove the escaping
+ *      share a second time. A hot call after a cold one reaches the antipode only
+ *      with a call-local index, since the persistent index keeps its first radius.
+ *  (4) Deposition rescale: when sublimation and sputtering lose ice availability at
+ *      different rates, deposition stays below sublimation + transported sputter
+ *      source to 1e-6, and deposition from sublimation below sublimation. The legacy
+ *      single (sublimation + sputtering) rescale violates this on the same case.
+ *  (5) End to end (ico3 synthetic body, multiscale evolution, sputtering, CPU): every
+ *      audit line satisfies gross = redeposited + escaped + reservoir to 1e-6, and
+ *      the cumulative totals in evolution_summary.txt close to 2e-3, for the legacy
+ *      and the current parameter sets.
+ */
 
 #include "exosphere_physics.h"
 #include "multitimescale_evolution.h"
@@ -43,7 +50,8 @@
 namespace exo = ptm::exosphere;
 namespace fs = std::filesystem;
 
-static int g_fail = 0, g_total = 0;
+static int g_fail = 0, g_total = 0;  // failed and total checks
+/// Count one check and print PASS or FAIL with its value and limit.
 static void check(bool ok, const std::string& name, double value = 0.0, double limit = 0.0) {
     ++g_total;
     if (!ok) ++g_fail;
@@ -51,7 +59,14 @@ static void check(bool ok, const std::string& name, double value = 0.0, double l
     std::fflush(stdout);
 }
 
-// Same construction as test_multiscale_snapshot_time.cpp.
+/**
+ * @brief Icosphere with the given number of subdivision levels (20 x 4^levels facets).
+ *
+ * Same construction as in test_multiscale_snapshot_time.cpp.
+ * @param levels Subdivision levels
+ * @param radius Sphere radius, in the caller's length unit
+ * @return Icosphere mesh with its vertices on the sphere.
+ */
 static ptm::Mesh make_icosphere(int levels, double radius) {
     const double t = (1.0 + std::sqrt(5.0)) / 2.0;
     std::vector<std::array<double, 3>> v = {
@@ -91,10 +106,12 @@ static ptm::Mesh make_icosphere(int levels, double radius) {
     return m;
 }
 
+/// Facet centroids and areas.
 struct Geo {
     std::vector<std::array<double, 3>> centers;  // meters, on the sphere
     std::vector<double> areas;                   // m^2 (flat triangles)
 };
+/// Facet geometry of a mesh, with centroids moved radially to radius R [m].
 static Geo geometry(const ptm::Mesh& m, double R) {
     Geo g;
     for (const auto& tri : m.faces) {
@@ -116,6 +133,7 @@ static Geo geometry(const ptm::Mesh& m, double R) {
 }
 
 // ---------------------------------------------------------------------------
+/// (1) Stoichiometric split, share closure, legacy split, and parameter validation.
 static void test_stoichiometry() {
     std::printf("\n(1) stoichiometry and share closure\n");
     exo::SputteringConfig c;
@@ -131,14 +149,14 @@ static void test_stoichiometry() {
           "surface loss share = 1 - f_H2O (1 - e_H2O) (current set, at T_ref: 0.3119)",
           c.escapeShare() + c.reservoirShare(), 0.3119);
     {
-        exo::SputteringConfig lp;  // legacy sputtering parameter set (the pre-2026-09-23 defaults)
+        exo::SputteringConfig lp;  // legacy sputtering parameter set (--sputter-legacy-params)
         lp.legacy_params = true;
         lp.applyLegacyParams();
         check(std::abs(lp.escapeShare() + lp.reservoirShare() - (1.0 - 0.85 * 0.9)) < 1e-15,
               "legacy params: surface loss share = 1 - 0.85 x 0.9 = 0.235", lp.escapeShare() + lp.reservoirShare(), 0.235);
     }
     exo::SputteringConfig h = c;
-    h.h2o_fraction = 0.6;  // the H2O fraction is the parameter; O2/H2 follow
+    h.h2o_fraction = 0.6;  // the H2O fraction is the parameter, O2 and H2 follow
     check(std::abs(h.o2Fraction() / h.h2Fraction() / expect - 1.0) < 1e-12,
           "ratio stays stoichiometric when --sputter-h2o-fraction changes", h.o2Fraction() / h.h2Fraction(), expect);
 
@@ -164,13 +182,14 @@ static void test_stoichiometry() {
 }
 
 // ---------------------------------------------------------------------------
+/// (2) Per-facet product and fate closure, current accounting and legacy_escape_only.
 static void test_per_face_fates() {
     std::printf("\n(2) per-face product and fate closure\n");
     const ptm::Mesh m = make_icosphere(2, 1560.8e3);
     const Geo g = geometry(m, 1560.8e3);
     const size_t n = g.areas.size();
     std::vector<double> T(n);
-    for (size_t i = 0; i < n; ++i) T[i] = 60.0 + 80.0 * (i % 7) / 6.0;  // spans the 80 K yield threshold
+    for (size_t i = 0; i < n; ++i) T[i] = 60.0 + 80.0 * (i % 7) / 6.0;  // 60-140 K, across the legacy 80 K step
     for (int legacy = 0; legacy < 2; ++legacy) {
         exo::SputteringConfig c;
         c.legacy_escape_only = (legacy == 1);
@@ -198,7 +217,7 @@ static void test_per_face_fates() {
             check(std::abs(removal_total / gross_total - 1.0) < 1e-15,
                   "new: the surface loses the GROSS sputtered mass", removal_total / gross_total, 1.0);
         } else {
-            // Documents the defect the legacy flag reproduces.
+            // legacy_escape_only removes only the escaping share, so it does not conserve mass.
             check(std::abs(removal_total / gross_total - 0.2225) < 1e-12,
                   "legacy: the surface loses only 22.25% of gross (not mass-conserving)",
                   removal_total / gross_total, 0.2225);
@@ -207,6 +226,7 @@ static void test_per_face_fates() {
 }
 
 // ---------------------------------------------------------------------------
+/// (3) Transport kernel: a bound population with Jeans escape off, and the call-local index.
 static void test_kernel_bound_population() {
     std::printf("\n(3) transport kernel: bound population and call-local index\n");
     const double R = exo::constants::EUROPA_RADIUS;
@@ -239,7 +259,8 @@ static void test_kernel_bound_population() {
           "totals close: source = deposited + Jeans + unscattered",
           std::abs((t_on.deposited + t_on.jeans_escaped + t_on.unscattered) / t_on.source - 1.0), 1e-12);
 
-    // Persistent index built by a COLD call; then a hot point source.
+    // A cold call (110 K) builds the persistent index with a small search radius. A
+    // hot (683 K) point source at facet 0 then needs a range that reaches its antipode.
     size_t s = 0, anti = 0;
     double best = 2.0;
     for (size_t i = 0; i < n; ++i) {
@@ -272,8 +293,13 @@ static void test_kernel_bound_population() {
 }
 
 // ---------------------------------------------------------------------------
-// Two populations: sublimation on faces [0, n/2), sputtering on [n/2, n).
-// Deposition at cache time is a mass-conserving spread of each source.
+/**
+ * @brief (4) Deposition rescale follows its own source.
+ *
+ * Two populations: sublimation on facets [0, n/2), sputtering on [n/2, n). Deposition
+ * at cache time spreads each source uniformly and conserves its mass. Then the
+ * sublimating facets drop to availability 0.2 and the sputtered ones keep 1.
+ */
 static void test_deposition_rescale() {
     std::printf("\n(4) deposition rescale follows its own source (mass accounting, part c)\n");
     const size_t n = 200;
@@ -281,12 +307,12 @@ static void test_deposition_rescale() {
     std::vector<double> sub(n, 0.0), sput(n, 0.0);
     for (size_t i = 0; i < n / 2; ++i) sub[i] = 2.0e-9;
     for (size_t i = n / 2; i < n; ++i) sput[i] = 1.0e-9;
-    for (size_t i = 0; i < n / 2; ++i) avail1[i] = 0.2;  // sublimating faces lose ice; sputtered ones do not
+    for (size_t i = 0; i < n / 2; ++i) avail1[i] = 0.2;  // only the sublimating facets lose ice
     const double share = exo::SputteringConfig().transportShare();
     double S0 = 0, P0 = 0;
     for (size_t i = 0; i < n; ++i) { S0 += sub[i]; P0 += sput[i]; }
 
-    // New accounting.
+    // Current accounting: each deposition part is scaled by its own source.
     {
         exo::DiurnalAverages d(n);
         d.sputter_transport = true;
@@ -311,9 +337,9 @@ static void test_deposition_rescale() {
         check(excess <= 1e-6, "new: deposition <= sublimation + redeposited sputter source", excess, 1e-6);
         check(dep_sub <= s * (1.0 + 1e-6), "new: deposition from sublimation <= sublimation", dep_sub / s - 1.0, 1e-6);
     }
-    // Old single (sublimation + sputtering) rescale on the same case, where the
-    // sputtering term is the legacy escaping share and deposition is from
-    // sublimation alone: it must show the artifact (discriminating).
+    // Legacy single (sublimation + sputtering) rescale on the same case (control). The
+    // sputtering term is the legacy escaping share 0.2225 and deposition comes from
+    // sublimation alone, so deposition must exceed sublimation here.
     {
         const double esc = 0.2225;
         std::vector<double> sput_old(n);
@@ -334,7 +360,15 @@ static void test_deposition_rescale() {
 }
 
 // ---------------------------------------------------------------------------
-static const int kNt = 8;
+static const int kNt = 8;  // output times per diurnal cycle in the synthetic thermal run
+/**
+ * @brief Write a synthetic thermal run: kNt files temperature/temperature_NNNN.bin.
+ *
+ * Each file holds a uint32 facet count and float32 temperatures
+ * T = 150 - 70 |sin(lat)| + 8 cos(2 pi t/kNt + 0.37 f) [K] for facet f.
+ * @param dir   Directory of the synthetic thermal run
+ * @param mesh  Mesh, for the facet count and latitudes
+ */
 static void writeThermal(const fs::path& dir, const ptm::Mesh& mesh) {
     fs::create_directories(dir / "temperature");
     const size_t n = mesh.faces.size();
@@ -357,12 +391,17 @@ static void writeThermal(const fs::path& dir, const ptm::Mesh& mesh) {
     }
 }
 
+/// Number that follows key in text, or NaN when key is absent.
 static double summaryValue(const std::string& text, const std::string& key) {
     const size_t p = text.find(key);
     if (p == std::string::npos) return std::nan("");
     return std::stod(text.substr(p + key.size()));
 }
 
+/**
+ * @brief (5) Multiscale run with sputtering on an ico3 body: audit lines and cumulative closure.
+ * @param legacy_params Use the legacy parameter set (--sputter-legacy-params)
+ */
 static void test_end_to_end(bool legacy_params) {
     std::printf("\n(5) end to end: --multiscale with sputtering on a synthetic ico3 body (%s parameters)\n",
                 legacy_params ? "legacy" : "current");
@@ -382,7 +421,7 @@ static void test_end_to_end(bool legacy_params) {
     bool ok = integ->loadTemperatureData((root / "thermal").string(), kNt);
     integ->enableIceLayerModel(0.05);
     exo::SputteringConfig sc;
-    sc.rate_scale = 50.0;  // make sputtering comparable to sublimation on this small body
+    sc.rate_scale = 50.0;  // sputtering comparable to sublimation on this body
     if (legacy_params) {
         sc.legacy_params = true;
         sc.applyLegacyParams();
@@ -408,7 +447,7 @@ static void test_end_to_end(bool legacy_params) {
         ++lines;
     }
     check(lines >= 2, "audit lines were printed (full diurnal + snapshots)", lines, 2);
-    // Printed to 7 significant digits, so the parsed closure is limited by print rounding.
+    // The audit prints 7 significant digits, so the parsed closure holds to print rounding.
     check(worst < 1e-6, "every audit: gross = redeposited + escaped + reservoir", worst, 1e-6);
 
     std::ifstream in(root / "out" / "evolution_summary.txt");
@@ -426,7 +465,8 @@ static void test_end_to_end(bool legacy_params) {
     check(have, "evolution_summary.txt carries the sputter fates, Jeans and lag terms");
     if (have) {
         const double lhs = sub + spu - dep, rhs = esc + res + jea - lag;
-        // Summary values are printed to 4 significant digits.
+        // Summary values are printed to 4 significant digits, hence the 2e-3 tolerance.
+        // Mass balance: sublimated + sputtered - deposited = escaped + reservoir + Jeans - lag.
         check(std::abs(lhs - rhs) <= 2e-3 * (sub + spu), "cumulative: sublimated + sputtered - deposited = "
               "escaped + reservoir + Jeans - lag", std::abs(lhs - rhs) / (sub + spu), 2e-3);
         if (legacy_params) {
@@ -436,8 +476,8 @@ static void test_end_to_end(bool legacy_params) {
             check(std::abs((esc + res) / spu - lp.escapeShare() - lp.reservoirShare()) < 2e-3,
                   "cumulative sputter surface loss = 23.5% of gross", (esc + res) / spu, 0.235);
         } else {
-            // Current set: the composition follows tau(T) per face, so the realized share
-            // differs from the T_ref share; it must still close (above) and be a share.
+            // In the current set the composition follows tau(T) per facet, so the realized
+            // loss share differs from the T_ref share. It must still close and lie in (0, 1).
             check((esc + res) / spu > 0.0 && (esc + res) / spu < 1.0 && std::abs(red + esc + res - spu) <= 2e-3 * spu,
                   "cumulative: redeposited + escaped + atmospheric loss = gross (current set)",
                   std::abs(red + esc + res - spu) / spu, 2e-3);
@@ -446,6 +486,7 @@ static void test_end_to_end(bool legacy_params) {
     fs::remove_all(root);
 }
 
+/// Run every group of checks. Exit code 0 when all pass, 1 otherwise.
 int main() {
     std::printf("=== test_sputter_mass_accounting ===\n");
     test_stoichiometry();
