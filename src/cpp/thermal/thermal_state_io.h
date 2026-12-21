@@ -1,6 +1,35 @@
 /**
  * @file thermal_state_io.h
- * @brief Reader, writer and restore checks for thermal-state checkpoints (PTMT), shared by all solver paths.
+ * @brief Thermal-state checkpoint (PTMT) reader, writer and restore checks.
+ *
+ * Version 1 is a 12-byte header and a float32 layer-major temperature block.
+ * Versions 2 and 3 append a CRC-checked trailer that records the depth grid,
+ * epoch and run identity. The byte layout is documented at kMagic.
+ */
+
+#ifndef PTM_THERMAL_STATE_IO_H
+#define PTM_THERMAL_STATE_IO_H
+
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace thermal {
+namespace state_io {
+
+/**
+ * File layout, PTMT versions 1-3.
  *
  * Fields are written one at a time in native byte order (little-endian on
  * x86-64 and arm64), with no padding.
@@ -55,42 +84,7 @@
  * empty string means "not recorded". The w0 fields are reserved for the
  * surface swing <T^4> - <T>^4. The output-window surface series is not
  * available at the write on every solver path, so they are NaN on all paths.
- *
- * A version 1 file records only its shape. Two grids with the same layer count
- * load each other's columns, and the epoch is unknown. checkRestore() lists
- * each quantity such a file cannot confirm, and gridFingerprint() logs the
- * grid at the write and the restore.
- *
- * write() is atomic. It writes `<path>.tmp-<pid>` in the same directory,
- * fsyncs it and renames it onto `path`, so `path` never holds a partly
- * written file. The directory is not fsync'd, so after a
- * machine crash either complete file may remain. On macOS fsync() does not
- * flush the drive's write cache (F_FULLFSYNC does). A process killed between
- * the open and the rename leaves the temporary file behind. Its name does not
- * end in .bin, so the chunk runner's file patterns do not match it.
  */
-
-#ifndef PTM_THERMAL_STATE_IO_H
-#define PTM_THERMAL_STATE_IO_H
-
-#include <cerrno>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <fstream>
-#include <limits>
-#include <sstream>
-#include <string>
-#include <vector>
-
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-namespace thermal {
-namespace state_io {
-
 constexpr std::uint32_t kMagic = 0x50544D54u;          // 'PTMT' as a constant
 // Trailer magic, distinct from the file's, so that bytes past the body are
 // recognized as a trailer and not as unrelated appended data
@@ -406,7 +400,15 @@ inline std::vector<unsigned char> serializeTrailerPrefix(const Trailer& t) {
 }  // namespace detail
 
 /**
- * @brief Write a checkpoint atomically (see the file description).
+ * @brief Write a checkpoint atomically.
+ *
+ * write() is atomic. It writes `<path>.tmp-<pid>` in the same directory,
+ * fsyncs it and renames it onto `path`, so `path` never holds a partly
+ * written file. The directory is not fsync'd, so after a
+ * machine crash either complete file may remain. On macOS fsync() does not
+ * flush the drive's write cache (F_FULLFSYNC does). A process killed between
+ * the open and the rename leaves the temporary file behind. Its name does not
+ * end in .bin, so the chunk runner's file patterns do not match it.
  *
  * @param path      Destination file
  * @param n_faces   Faces
@@ -565,6 +567,9 @@ struct FileInfo {
  * tools/ptm_state_info.cpp. Bytes past the version 1 length are reported in
  * bytes_extra and not interpreted. readTrailer() interprets them.
  *
+ * @param path  Checkpoint file
+ * @param out   Shape and length
+ * @param err   Reason for a false return
  * @return False on a missing file, wrong magic, zero faces or layers, or a
  *         file shorter than its header requires.
  */
@@ -645,6 +650,7 @@ enum class TrailerStatus {
  * @param err   Reason for Malformed. Also set, with Ok returned, when the
  *              trailer version is newer than this build reads. The caller must
  *              print it in that case.
+ * @return Absent (version 1 file), Ok or Malformed.
  */
 inline TrailerStatus readTrailer(const std::string& path, Trailer& out,
                                  std::string& err) {
@@ -866,13 +872,18 @@ inline bool named(const std::vector<std::string>& allow, const char* key) {
  * Epoch, with gap = et_first - et_seconds: |gap| <= 1e-3 s passes (the states
  * tile). 0 < gap <= one output cadence warns (a hand-off written without
  * thermal.checkpoint_lookahead_steps: 1, one step stale). A larger positive
- * gap, or any positive gap when the run's cadence is unknown, refuses, since
+ * gap, or any positive gap when the run's cadence is unknown, is refused, since
  * the restored column never existed at this epoch. A
- * negative gap refuses as an overlap, since the run would integrate a span the
+ * negative gap is refused as an overlap, since the run would integrate a span the
  * column has already passed through.
  *
  * Flag bit 2 and a column from before coupling restored into a coupled run
  * give warnings.
+ *
+ * A version 1 file records only its shape. Two grids with the same layer count
+ * load each other's columns, and the epoch is unknown. checkRestore() lists
+ * each quantity such a file cannot confirm, and gridFingerprint() logs the
+ * grid at the write and the restore.
  *
  * @param t               Trailer, or null when there is none
  * @param status          readTrailer() result
@@ -1027,8 +1038,9 @@ inline void checkRestore(const Trailer* t, TrailerStatus status,
     // d = et_first - et_seconds is signed. |d| within the tolerance: the
     // states tile and the restore passes. 0 < d <= one output cadence: a
     // hand-off written with thermal.checkpoint_lookahead_steps of 0, one step
-    // stale, which warns. Larger d: the state never existed at this epoch,
-    // which refuses. d < 0: the windows overlap, which refuses with its own message.
+    // stale, which warns. Larger d: the state never existed at this epoch and
+    // is refused. d < 0: the windows overlap, and the restore is refused with
+    // its own message.
     if (std::isfinite(t->et_seconds) && std::isfinite(run.et_first)) {
         const double d = run.et_first - t->et_seconds;
         const double ad = std::fabs(d);

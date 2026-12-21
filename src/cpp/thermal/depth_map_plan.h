@@ -1,6 +1,6 @@
 /**
  * @file depth_map_plan.h
- * @brief Mapping of requested subsurface depths onto the solved depth grid, with its interpolation error budget.
+ * @brief Requested subsurface depths mapped onto the solved grid, with an error budget.
  *
  * Averaging commutes with linear interpolation in z, but max and min do not:
  * max_t[(1-w) T_j + w T_{j+1}] <= (1-w) max_t T_j + w max_t T_{j+1}, with a
@@ -83,22 +83,27 @@ struct Entry {
     // no skin depth was supplied.
     //
     // bias_inst_per_A is the error of the interpolated temperature at any
-    // instant. Summed over harmonics with their surface amplitudes, it bounds
-    // the interpolation error of a time series at this depth and, since
-    // |max f - max g| <= max |f - g|, of its max and min, within the wave model.
+    // instant. Summed over the tabulated harmonics with their surface
+    // amplitudes, it bounds the interpolation error carried by those harmonics
+    // in a time series at this depth and, since |max f - max g| <= max |f - g|,
+    // in its max and min, within the wave model. Harmonics above
+    // kBiasHarmonics are not included.
     // bias_max_per_A is the error of the max alone, smaller because pointwise
     // errors partly cancel at the peak. It is a scale, not a bound.
     //
-    // All harmonics are needed. Harmonic h has skin depth delta/sqrt(h), so the
-    // grid is coarser relative to it and its coefficient is larger. A
-    // radiatively forced surface temperature is far from a pure cosine, so the
-    // fundamental alone underestimates the error.
+    // The fundamental alone is not enough. Harmonic h has skin depth
+    // delta/sqrt(h), so the grid is coarser relative to it. Within about one
+    // skin depth of the surface its coefficient is larger than the
+    // fundamental's. Deeper, its faster decay makes it smaller. A radiatively
+    // forced surface temperature is far from a pure cosine, so near the
+    // surface the fundamental alone underestimates the error.
     std::vector<double> bias_max_per_A;
     std::vector<double> bias_inst_per_A;
 };
 
 // Harmonics in the per-depth error budget. Higher harmonics are not
-// tabulated, and the coefficients grow with h.
+// tabulated. Their coefficients exceed the fundamental's only within about
+// one skin depth of the surface, so the omission matters most there.
 constexpr int kBiasHarmonics = 4;
 
 /// Resolved depth map: one Entry per requested depth, in request order.
@@ -109,7 +114,9 @@ struct Plan {
     bool   snap_to_node  = true;
     double skin_depth_m  = 0.0;         // [m], 0 when not supplied (no error budget)
 
+    /// True when no depth is planned.
     bool   empty() const { return entries.empty(); }
+    /// Number of planned depths.
     size_t size()  const { return entries.size(); }
 };
 
@@ -181,6 +188,7 @@ inline void waveBias(double zeta1, double zeta2, double zeta_q, double w,
  * @param z_bottom_m   Depth of the deepest node [m]
  * @param product      What is refused, e.g. "a map"
  * @param where        Optional label for the location or file
+ * @return Message text.
  */
 inline std::string tooDeepRefusal(double requested_m, double z_bottom_m,
                                   const char* product,
@@ -197,12 +205,17 @@ inline std::string tooDeepRefusal(double requested_m, double z_bottom_m,
 }
 
 /**
- * @brief Size of the statistics product the plan will write [bytes].
+ * @brief Size of the statistics product the plan will write.
  *
  * Each depth and statistic is one file of a uint32 face count followed by one
  * float32 per face. With raw side files, each depth adds a sum file (uint32
  * count, then float64 per face) and a count file (uint32 count, then uint32
  * per face).
+ *
+ * @param plan      Resolved plan
+ * @param n_faces   Faces in the mesh
+ * @param with_raw  Include the raw sum and count files
+ * @return Size [bytes].
  */
 inline std::uint64_t estimateBytes(const Plan& plan, std::size_t n_faces,
                                    bool with_raw) {
@@ -226,6 +239,8 @@ inline std::uint64_t estimateBytes(const Plan& plan, std::size_t n_faces,
  * engine runs this before the illumination phase so such errors stop the run
  * early. buildPlan() calls it first.
  *
+ * @param req      Request
+ * @param refusal  Reason for a false return
  * @return True, with `refusal` empty, if the request passes or has no depths.
  */
 inline bool validateRequest(const Request& req, std::string& refusal) {
@@ -450,7 +465,7 @@ inline bool buildPlan(const Request& req,
 }
 
 /**
- * @brief Temperature at a planned depth from one face's column [K].
+ * @brief Temperature at a planned depth from one face's column.
  *
  * (1 - w) T[j] + w T[j+1], with node values returned unrounded when w is 0 or 1.
  *
@@ -458,6 +473,7 @@ inline bool buildPlan(const Request& req,
  * @param column  Node temperatures [K] of one face
  * @param stride  Elements between consecutive layers: 1 for a contiguous column,
  *                THERMAL_BATCH_SIZE for the SIMD batch's layer-major arrays
+ * @return Temperature [K].
  * @note The OpenCL thermal kernel (gpu/thermal_kernels.cl) implements the same
  *       interpolation. Change both together.
  */
@@ -615,6 +631,8 @@ struct Series {
      * @param n_layers_in  Layers per column, >= 2
      * @param max_bytes    Memory ceiling [bytes], 0 for none
      * @param refusal      Reason for a false return
+     * @return False with no site, no frame, fewer than two layers, no site on
+     *         a mesh face, or a size above max_bytes.
      */
     bool allocate(std::size_t n_faces, const std::vector<int>& faces_in,
                   std::size_t n_frames_in, std::size_t n_layers_in,
@@ -758,6 +776,13 @@ struct Series {
  * Records, per depth, the requested and resolved depths, the bracketing node
  * and weight, the output field and the predicted error budget per harmonic,
  * together with the native grid and the run context.
+ *
+ * @param plan                 Resolved plan
+ * @param grid_fingerprint     state_io::gridFingerprint() of the solved grid
+ * @param n_faces              Faces in the mesh
+ * @param accumulation_window  Description of the window
+ * @param solver_path          Solver that produced the map
+ * @return JSON text.
  */
 inline std::string toJson(const Plan& plan,
                           const std::string& grid_fingerprint,
