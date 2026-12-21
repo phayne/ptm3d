@@ -25421,9 +25421,9 @@ int main(int argc, char** argv) {
         // complete thermal_config, the mesh and the ET grid all exist. Every
         // checkpoint writer and reader (buildStateTrailer, runRestoreIdentity)
         // reads it, so the CPU and GPU paths identify a run the same way.
-        // This block must follow the last write to thermal_config, so
-        // that the hash covers settings such as the Hapke albedo law. A new
-        // setProperty call below this point must move this block with it.
+        // This block must follow the last setProperty call on thermal_config,
+        // so that the hash covers every setting (the Hapke albedo law among them).
+        // A setProperty call added below it must move this block down.
         {
             RunStateIdentity& id = g_run_state_identity;
 
@@ -26066,8 +26066,8 @@ int main(int argc, char** argv) {
         if (using_chunked_storage && use_streamed_thermal) {
             // The solver path of the streamed branch is disclosed here, from the
             // same memory_required_gb_est and STREAM_THRESHOLD_GB as the branch
-            // condition. The banner below says only that illumination is
-            // streamed. The integrator is the configured one.
+            // condition. The banner printed below names only the illumination
+            // streaming. The integrator is the configured one.
             ptm::ThermalSolverPath stream_path = ptm::ThermalSolverPath::Unset;
             {
                 std::ostringstream why;
@@ -26330,11 +26330,12 @@ int main(int argc, char** argv) {
 
         // surface_temps has total_time_steps entries per face on every path.
         // When the GPU solver runs in two phases, the equilibration slots
-        // (0 to equilibration_steps - 1) are zero-filled, since those
-        // temperatures are not copied back from the GPU. The export filter skips
-        // them (skip_equil_steps = equilibration_steps). total_time_steps and
-        // equilibration_steps set the stride of the illumination arrays and are
-        // not changed here.
+        // (0 to equilibration_steps - 1) hold the last equilibration pass under
+        // thermal.gpu_rethermal: seed_series (the default) and are zero-filled
+        // under resume, where they are not copied back from the GPU. The export
+        // filter skips them either way (skip_equil_steps = equilibration_steps).
+        // total_time_steps and equilibration_steps set the stride of the
+        // illumination arrays and are not changed here.
 
         // ========================================================================
         // Radiation exchange coupling (optional)
@@ -26886,11 +26887,12 @@ int main(int argc, char** argv) {
 
                 // ---- Internal equilibration-indirect pass: when it runs ----
                 // Here radiation is enabled, an operator is loaded and prepare()
-                // found exchanging faces. The pass runs when there is an
-                // equilibration phase, no warm start and no eq_indirect_flux_file,
-                // whatever the coupling mode, band count or operator sparsity. On a
-                // mesh with no exchange between faces it computes <q_ind> = 0,
-                // reports it and skips the re-solve.
+                // found exchanging faces. The pass runs when eq_indirect_source is
+                // auto or converged, no eq_indirect_flux_file is set, the run has
+                // both an equilibration phase and an output window, and it is not a
+                // warm start, whatever the coupling mode, band count or operator
+                // sparsity. On a mesh with no exchange between faces it computes
+                // <q_ind> = 0, reports it and skips the re-solve.
                 const bool eq_indirect_warm_start =
                     !sim_config.thermal.initial_state_file.empty();
                 const bool eq_indirect_two_phase_window =
@@ -27079,8 +27081,10 @@ int main(int argc, char** argv) {
 
                 // ---- PTM_RAD_SKIP_EQ_STEPS (on by default) ----
                 // Skip the radiosity sweep over the equilibration span. It is
-                // valid only on the two-phase GPU re-thermal path, together with
+                // valid only on the two-phase GPU re-thermal path under
+                // thermal.gpu_rethermal: resume, together with
                 // PTM_RAD_SELECT_OUTPUT_WINDOW (see radSkipEqStepsEnabled()).
+                // Under the default, seed_series, it turns itself off.
                 // Every branch below prints its decision. An explicit
                 // PTM_RAD_SKIP_EQ_STEPS=1 that cannot be honored stops the run,
                 // while the default turns itself off with a message.
