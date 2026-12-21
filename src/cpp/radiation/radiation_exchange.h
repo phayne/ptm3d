@@ -1,14 +1,15 @@
 /**
  * @file radiation_exchange.h
- * @brief Radiative exchange between facets: radiosity solver, face selection,
- *        GPU batching and beamed emission.
+ * @brief Radiative exchange between facets: radiosity solver and beamed emission.
  *
+ * The header also declares face selection and the GPU batch planning.
  * The radiosity B of each facet (emitted plus reflected flux) satisfies
  * B = E + R F B + S, with E the thermal emission, R the reflectance, F the
  * view-factor matrix and S the first scattering of direct sunlight. The flux
  * each facet absorbs from the others is returned to the thermal model as
- * indirect flux. The sparse view-factor matrix (view_factor.h) is the standard
- * operator F. See docs/radiation-exchange.md.
+ * indirect flux. By default F is the sparse view-factor matrix (view_factor.h),
+ * built in the engine or loaded from an offline assembly
+ * (PTM_HMATRIX_VF_REPLACE). See docs/radiation-exchange.md.
  */
 #pragma once
 
@@ -63,8 +64,8 @@ constexpr double SIGMA_SB = ptm::kStefanBoltzmann;
 // batches and stays within the budget. Else the batch stays uneven, since an
 // extra batch costs every device a pause, and RadiositySolver::solveBatch()
 // rotates which device takes the remainder.
-// The least batch is min(sweep, 4 devices). If the budget allows less, this
-// floor is used with a warning.
+// The smallest batch is min(sweep, 4 times the number of devices). If the
+// budget allows less, this floor is used with a warning.
 // PTM_RAD_POOL_BATCH_BUDGET_MB replaces the memory-derived budget. If the
 // memory query fails, a budget of kPoolFallbackBudgetMB is used with a warning.
 //
@@ -95,7 +96,7 @@ struct PoolBatchInputs {
 struct PoolBatchPlan {
     int    batch = 1;                 // time steps per dispatch
     int    n_dispatch = 1;            // dispatches for the sweep
-    int    floor_batch = 1;           // min(sweep, 4 devices)
+    int    floor_batch = 1;           // min(sweep, 4 x n_devices)
     size_t bytes_per_step = 0;        // host bytes per time step of a batch
     size_t budget_bytes = 0;          // automatic size only
     size_t reserve_bytes = 0;         // automatic size with a memory-derived budget only
@@ -273,7 +274,7 @@ RadCostTotals radCostTotals();
  * G <= D^-1. M is then bounded by a matrix similar to
  * eps F (I - (1 - eps) F)^-1, so for uniform eps the asymptotic rate of the
  * coupling iteration is at most eps rho(F) / (1 - (1 - eps) rho(F)), which
- * depends on the geometry alone.
+ * depends on eps and the geometry, not on temperature.
  */
 struct SpectralRadiusEstimate {
     bool   ok         = false;  // false if there is no operator or F is zero
@@ -293,7 +294,7 @@ struct SpectralRadiusEstimate {
  * (band_separated), the visible band solves (I - A F^) B_vis = A_src Q and
  * absorbs (1 - A) F^ B_vis, and the infrared band solves
  * (I - (1 - eps) F^) B_ir = E and absorbs eps F^ B_ir. The direct absorbed flux
- * (1 - A) Q is left to the surface boundary condition. Here
+ * (1 - A_src) Q is left to the surface boundary condition. Here
  * F^ = diag(1/max(1, sum_j F_ij)) F, which keeps every row sum at most 1.
  * See docs/radiation-exchange.md, sections 3 and 6.
  */
@@ -350,6 +351,8 @@ public:
      * @param max_iterations  Most iterations
      * @param rel_tol         Relative change of the Rayleigh quotient that ends the iteration
      * @param seed            Seed of the start vector
+     * @return Estimate of rho(F^), with ok = false if there is no square
+     *         operator, F is zero or max_iterations < 1.
      */
     SpectralRadiusEstimate estimateSpectralRadius(int max_iterations = 60,
                                                   double rel_tol = 1e-6,
@@ -381,6 +384,8 @@ public:
      * fraction A, absorbed fraction 1 - A). It may be set again before any
      * solve(). A vector whose size is not the face count is ignored with a
      * warning.
+     *
+     * @param solar_albedo  Bond albedo A per face, 0-1
      */
     void setSolarAlbedo(const std::vector<double>& solar_albedo);
 
@@ -395,6 +400,8 @@ public:
      * diffuse light between faces, which has no single incidence angle. Pass
      * the albedo the boundary condition used in the same step. With none set,
      * A_src = A.
+     *
+     * @param source_albedo  Albedo A_src per face for the direct beam, 0-1
      */
     void setSolarSourceAlbedo(const std::vector<double>& source_albedo);
 
@@ -470,7 +477,7 @@ public:
      *
      * @param gpu_rung_reachable  False when radiation.use_gpu is off, so no GPU
      *        solver could use the matrix. PTM_HMATRIX_VF_REPLACE_GPU is then
-     *        refused with a message and the CPU solve is used.
+     *        ignored with a message and the CPU solve is used.
      */
     void promoteVfReplaceToGpuOperator(bool gpu_rung_reachable);
     /// Withdraw the GPU offer. why is printed with the message.
@@ -704,6 +711,7 @@ public:
      * @param illumination_series  Direct flux per face and time step, [face][step] [W m^-2]
      * @param temperatures         Optional surface temperatures, [face][step] [K],
      *                             used only for min_temperatures
+     * @return Shadow fractions, minimum temperatures and the selected faces.
      */
     FaceClassification classify(
         const std::vector<std::vector<double>>& illumination_series,
@@ -766,10 +774,10 @@ struct BeamEmitStep {
 void vfReplaceOrientationGate(const ptm::Mesh& mesh, bool illum_batch_path);
 
 /**
- * @brief Radiative exchange for a mesh: view factors, face selection, radiosity
- *        solves and beamed emission.
+ * @brief Radiative exchange for a mesh, from view factors to absorbed indirect flux.
  *
- * Call initializeScene(), then prepare(), then computeIndirectFlux() or
+ * It builds the view factors, selects faces, runs the radiosity solves and adds
+ * beamed emission. Call initializeScene(), then prepare(), then computeIndirectFlux() or
  * computeIndirectFluxBatch() for each time step.
  */
 class RadiationExchangeManager {

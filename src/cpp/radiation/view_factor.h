@@ -1,6 +1,6 @@
 /**
  * @file view_factor.h
- * @brief Sparse view-factor matrix and its builder, the standard method.
+ * @brief Sparse view-factor matrix and its builder, the default method.
  *
  * F_ij is the fraction of the radiation leaving face i that arrives at face j.
  * Far pairs use the centroid formula F_ij = A_j cos_i cos_j / (pi r^2), and
@@ -208,6 +208,8 @@ public:
      *
      * @note A missing shift starts every ray far from the geometry, so nothing
      *       is occluded and every pair is visible.
+     *
+     * @param shift  Mesh bounding-box center subtracted from the scene vertices [m]
      */
     void setSceneOriginShift(const std::array<double, 3>& shift) {
         scene_origin_shift_ = shift;

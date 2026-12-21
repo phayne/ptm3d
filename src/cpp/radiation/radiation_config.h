@@ -2,12 +2,13 @@
  * @file radiation_config.h
  * @brief Settings of the radiative exchange module and the face classification.
  *
- * The view factors are built by one of three methods. The sparse view-factor
- * matrix (ViewFactorCalculator, view_factor.h) is the standard method and the
- * default. The H-matrix approximation (use_hmatrix) and the Monte Carlo
- * ray-gather builder (use_monte_carlo_vf) are used only when requested, and a
- * run that solves an H-matrix prints a warning that it is not the standard
- * method.
+ * The view factors form a sparse matrix. By default it is built in the engine
+ * (ViewFactorCalculator, view_factor.h). A sparse matrix assembled offline by
+ * ray tracing can be loaded in its place (PTM_HMATRIX_VF_REPLACE,
+ * docs/radiation-exchange.md, section 4.7). The H-matrix approximation
+ * (use_hmatrix) and the Monte Carlo builder (use_monte_carlo_vf) are used only
+ * when requested, and a run that solves an H-matrix prints a warning that it
+ * is not the validated sparse method.
  */
 #pragma once
 
@@ -68,7 +69,7 @@ struct RadiationConfig {
     // Sparse view-factor matrix: candidate partners and storage
     double visibility_threshold = 1e-8;  // pair stored if max(F_ij, F_ji) exceeds this
     int max_neighbors = 500;             // most partners kept per face
-    double search_radius_factor = 10.0;  // least search radius, in units of sqrt(mean face area)
+    double search_radius_factor = 10.0;  // smallest search radius, in units of sqrt(mean face area)
 
     // Partner selection of the sparse builder. Candidates are ranked by
     // A_j cos_i cos_j / r^2, and the strongest are kept until their sum reaches
@@ -78,7 +79,7 @@ struct RadiationConfig {
     // A_j |cos_i| |cos_j| / r^2 are kept.
     bool adaptive_neighbors = true;
     double captured_energy_target = 0.95; // fraction of the ranking sum to keep
-    int min_neighbors = 20;              // least partners kept per face
+    int min_neighbors = 20;              // fewest partners kept per face
 
     // Drop candidates before ranking when the average normal of either octree
     // leaf points away from the other leaf by more than 120 deg (cosine below
@@ -108,7 +109,7 @@ struct RadiationConfig {
     // the estimator (nearFieldPairIntegral). Valid range 1 to
     // kMaxConfigNearFieldQuadOrder. A value outside it stops the run at startup.
     // The sparse builder uses m as given. The H-matrix builder uses it as the
-    // least order and raises it on close pairs to
+    // lowest order and raises it on close pairs to
     // min(max(m, ceil(w d / r)), kMaxNearFieldQuadOrder), with
     // w = nearfield_window_factor, d = sqrt(A_i) + sqrt(A_j) and r the distance
     // between face centers.
@@ -177,11 +178,13 @@ struct RadiationConfig {
     bool hmatrix_subdivide_admissible = true;
 
     // Beamed thermal emission of a rough surface (Smith, 1967, smith_beaming.h).
-    // Both keys must be set for it to run. With either off, emission is
-    // Lambertian.
+    // It runs when beaming is true and rms_slope_deg > 0. A configuration file
+    // that sets rms_slope_deg > 0 with no beaming key turns it on, and one with
+    // beaming true and no positive slope stops at startup
+    // (docs/radiation-exchange.md, section 8.2).
     bool beaming = false;                // radiation.beaming
     double rms_slope_deg = 0.0;          // RMS micro-slope w [deg], about 20-37 for lunar regolith
-    double beam_vf_threshold = 1e-7;     // least renormalized view factor kept as a beam pair
+    double beam_vf_threshold = 1e-7;     // smallest renormalized view factor kept as a beam pair
 
     // Radiance-weighted pruning threshold [W m^-2]. Pruning is applied when a
     // matrix is assembled offline (assemble_vf.py). The simulation does not
@@ -191,7 +194,7 @@ struct RadiationConfig {
 
     int hmatrix_threads = 0;             // most threads for the H-matrix build, 0 for no limit
 
-    // Not read by the radiation code
+    // output_view_factors and output_indirect_flux are not read by the radiation code
     bool output_view_factors = false;
     bool output_indirect_flux = false;
     bool verbose = false;                // print progress and diagnostics
@@ -204,7 +207,7 @@ struct FaceClassification {
     std::vector<int> exchange_face_indices; // indices of those faces, set by finalize()
 
     std::vector<double> shadow_fractions;   // fraction of time in shadow, 0-1
-    std::vector<double> min_temperatures;   // least surface temperature [K]
+    std::vector<double> min_temperatures;   // lowest surface temperature [K]
 
     size_t total_faces = 0;
     size_t exchange_faces = 0;

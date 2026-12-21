@@ -4,9 +4,9 @@
  *
  * The statistical roughness model of Smith (1967). A surface with a Gaussian
  * distribution of micro-slopes does not emit isotropically. Its Sun-facing
- * micro-facets are the warmest, so thermal radiation is beamed toward the Sun. At a crater wall under a grazing Sun this
- * sends more of the wall's emission toward the floor than a Lambertian emitter
- * would. The factor
+ * micro-facets are the warmest, so thermal radiation is beamed toward the Sun.
+ * At a crater wall under a grazing Sun this sends more of the wall's emission
+ * toward the floor than a Lambertian emitter would. The factor
  *
  *     chi(cos_sun, cos_e, cos_psi, w) = (rough-surface radiance toward d) /
  *                                       (Lambertian radiance toward d)
