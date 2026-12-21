@@ -1,43 +1,46 @@
-// test_gpu_column_compensation.cpp -- PTM-1058: float32 stagnation of the GPU thermal column, and its fix.
-//
-// WHAT THIS RUNS. The GPU persistent thermal kernel's OWN SOURCE (src/cpp/gpu/thermal_kernels.cl, kept identical
-// to the embedded string the solver compiles by scripts/sync_cl_from_embedded.py --check, a CI step), compiled
-// here as C++ on the CPU under thin OpenCL shims. Six programs, from the one text:
-//   f32        the legacy float32 column (what every GPU run executes today)
-//   comp       -DPTM_COLUMN_COMPENSATED (thermal.gpu_column_precision: compensated)
-//   f64        the legacy column with `float` defined as `double`: the SAME scheme, substep count and forcing in
-//              double precision. The reference the CPU float64 solvers stand for.
-//   mid, mid_comp, mid_f64   the same three for the implicit-midpoint step (-DPTM_COLUMN_MIDPOINT, PTM-846).
-// The target is built with -fno-fast-math -ffp-contract=off: one IEEE rounding per operation, which is what the
-// device was measured to do on this column (a bitwise replica of a GPU run, 2026-12-04: 0.99999 of deep
-// node-facets identical; fused multiply-add emulation gave 0.87). No GPU is used; this is the CI form of the gate.
-// The real-device form is the same comparison run through the engine (the PTM-1058 validation kit).
-//
-// THE CASE (public, synthetic). Lunar regolith (the engine's Moon body and its own depth grid, deepened to ~2.5 m),
-// 32 columns under an idealized high-latitude forcing: absorbed flux Q = s(t) Qpk max(0, cos 2 pi t/P) + Qi with a
-// seasonal factor s(t) = 1 + 0.3 cos(2 pi t / Y + phi), Qpk from 2 to 1000 W/m^2. Columns start from the engine's
-// own GPU per-face seed (isothermal at ((<Q> + Qb)/(eps sigma))^1/4), are spun up for one year in double, and are
-// then integrated for THREE years at a 6 h output cadence (the coarse step of a multi-year history run). The deep
-// column is still relaxing from the seed, as it is after any finite spin-up: that slow secular change is what
-// float32 loses.
-//
-// GATES (exit 0 only if all PASS):
-//   G1 (the defect is real, and this test can see it): f32 freezes deep nodes (bit-identical over the final year
-//      while f64 moved) and its deep end state is biased against f64.
-//   G2 (the fix): comp vs f64, every node, end of every year: max |dT| <= 2e-3 K; f32's error is >= 20x larger.
-//   G3 (ice): S&T table depth (the engine's computeIceStabilityDepths, final-year <E>) comp vs f64 <= 0.1 mm.
-//   G4 (surface and shallow layers over a short window): first 30 days, comp vs f64 surface frames p99
-//      |dT| <= 1e-3 K and nodes above 0.1 m <= 1e-4 K (tol_K). The reference is f64: f32's own error is the
-//      quantity under study (it is printed for scale). The whole-window surface error against f64 is printed too.
-//   G5 (dispatch splitting is inert): one call of N output steps == N calls of 1 step, bitwise, comp program.
-//   G6 (restart): a PTMT v3 state file carries T_lo: write, read, continue == uninterrupted, bitwise. A v2 file
-//      (no T_lo) restarts from T rounded once: differs by a few ulp, and still matches f64 (no new stagnation).
-//   G7 (<E> sums): the float32 <E> accumulation of the comp run vs a double sum of the SAME samples; reported,
-//      and gated so that its effect on table depth stays <= 0.1 mm (decides whether the sums need compensation).
-//   G8 (midpoint step): mid_comp vs mid_f64 max |dT| <= 2e-3 K, mid's error >= 20x larger.
-//   G9 (primitive): the kernel's compensationProbeKernel (the build-time device self-test) passes on the CPU.
-//
-// Usage: test_gpu_column_compensation [--years N] [--faces N] [--quick]
+/**
+ * @file test_gpu_column_compensation.cpp
+ * @brief Float32 rounding of the GPU thermal column, and the compensated column, tested on the CPU.
+ *
+ * gpu/thermal_kernels.cl, the source of the GPU persistent thermal kernel (kept equal to
+ * the embedded copy the engine compiles, checked by scripts/sync_cl_from_embedded.py
+ * --check), is compiled here as C++ under thin OpenCL shims, six times: f32 (the
+ * float32 column, thermal.gpu_column_precision: float32), comp (PTM_COLUMN_COMPENSATED,
+ * the state held as T + T_lo in two float32 and each increment added with Fast2Sum,
+ * the default "compensated"), f64 (the f32 program with float defined as double, the
+ * reference), and mid, mid_comp and mid_f64, the same three with the implicit-midpoint
+ * step (PTM_COLUMN_MIDPOINT, thermal.column_step: midpoint). The target is built with
+ * -fno-fast-math -ffp-contract=off, so each operation rounds once, as on the device.
+ * No GPU is used.
+ *
+ * The case is synthetic: the engine's Moon column with b = 80 (about 2.5 m deep) and
+ * 32 faces (16 with --quick) under Q = s(t) Qpk max(0, cos(2 pi t/P)) + Qi, with
+ * s(t) = 1 + 0.3 cos(2 pi t/Y + phi) and Qpk from 2 to 1000 W m^-2. Columns start
+ * isothermal at ((<Q> + Qb)/(eps sigma))^(1/4), are spun up for one year in double,
+ * rounded to float32, and integrated for three years (two with --quick) at 6 h output
+ * steps. The deep column is still relaxing at that point, and float32 loses that slow
+ * change: increments below half an ulp of T are rounded away.
+ *
+ * The program exits 0 only if every check passes. In the order printed: (1) the
+ * defect is visible: at some node at z >= 1 m, at least 20% of the f32 node-facets
+ * that moved in f64 over the final year are unchanged bit for bit, and at some node
+ * at 0.5-1.5 m the median |f32 - f64| at the end is at least 0.005 K. (2) comp is within 2e-3 K of f64
+ * at every node at the end of every year, and f32's worst error is at least 20 times
+ * comp's. (3) The ice table depth (Schorghofer and Taylor, 2007, from the final-year
+ * mean sublimation rate <E>) of comp is within 0.1 mm of f64's, with at least 3 faces
+ * holding a table inside the column. (7) comp's float32 <E> sums give table depths
+ * within 0.1 mm of the same samples summed in double. (4) Over the first 30 days, comp
+ * surface frames are within 1e-3 K of f64 at the 99th percentile, and nodes at
+ * z <= 0.1 m within 1e-4 K. (5) One dispatch of n steps equals n one-step dispatches
+ * bit for bit (T, T_lo, frames). (6) A PTMT v3 state file round-trips T and T_lo, a
+ * restart from it equals the uninterrupted run bit for bit, and a restart with T_lo
+ * dropped (a v2 file) stays within 1e-4 K of the uninterrupted run and 2e-3 K of f64.
+ * (8) mid_comp is within 2e-3 K of mid_f64, and mid's worst error is at least 20
+ * times larger. (9) compensationProbeKernel adds 100000 increments of 3e-6 to 150 to
+ * within 1e-5 of the exact sum, while plain float32 stays at 150.
+ *
+ * Usage: test_gpu_column_compensation [--years N] [--faces N] [--quick]
+ */
 #include "../thermal/thermal_model.h"
 #include "../thermal/thermal_state_io.h"
 #include "../ice/ice_table.h"
@@ -54,7 +57,7 @@
 
 #include <unistd.h>
 
-// ---- OpenCL C -> C++ shims ------------------------------------------------------------------------------------
+// ---- OpenCL C -> C++ shims. get_global_id returns the face index set by PTM_RUN. ----------------------------
 #define __kernel
 #define __global
 #define __constant const
@@ -104,12 +107,13 @@ namespace k_mid_f64 { PTM_CL_MATH
 namespace {
 
 int g_fail = 0;
+/// Print PASS or FAIL with the check's description, and count a failure.
 void check(bool ok, const std::string& what) {
     std::printf("[test_gpu_column_compensation] %s  %s\n", ok ? "PASS" : "FAIL", what.c_str());
     if (!ok) ++g_fail;
 }
 
-// One program's device buffers, in the precision R that program computes in.
+/// One program's device buffers, in the precision R that program computes in.
 template <class R>
 struct Col {
     int nf = 0, nl = 0, ns = 0;       // faces, layers, session frames
@@ -119,9 +123,10 @@ struct Col {
     R R350 = 0, cp0 = 0, sigma = 0, dt_out = 0;
 };
 
+/// The column, the forcing and the starting state shared by every program.
 struct Setup {
     int nf = 32, nl = 0;
-    double dt_out = 21600.0;          // 6 h output cadence
+    double dt_out = 21600.0;          // output step [s], 6 h
     int steps_per_year = 0, spin_years = 1, years = 3;
     std::vector<double> z, rho, kc, cpc;
     double cp0 = 0, R350 = 0, sigma = 0, eps = 0, Qb = 0, P = 0, Y = 0;
@@ -130,6 +135,8 @@ struct Setup {
     std::vector<double> T0;           // [layer * nf + face], state at the start of the test window (double)
 };
 
+/// Buffers for one program, with inputs rounded to float32 first so that every
+/// program starts from the same values, and T from the shared start state.
 template <class R>
 Col<R> makeCol(const Setup& s, const std::vector<float>& flux, int nsession) {
     Col<R> c;
@@ -161,8 +168,9 @@ Col<R> makeCol(const Setup& s, const std::vector<float>& flux, int nsession) {
     return c;
 }
 
-// One dispatch of the persistent kernel over every face (the host's per-session flux_mode 2: interpolate inside
-// the session, hold on its last interval). midpoint args are ignored by the legacy programs.
+// One dispatch of the persistent kernel over every face, NT output steps from step TOFF, with flux_mode 2
+// (interpolate between frames, no next frame after the session's last). A0 and A1 bound the <E> window. NSUBM
+// is the midpoint substep count, ignored by the legacy programs. EXTRA passes T_lo to the compensated programs.
 #define PTM_RUN(NS, C, NT, TOFF, A0, A1, NSUBM, EXTRA)                                                           \
     do {                                                                                                         \
         _Pragma("omp parallel for schedule(static)")                                                             \
@@ -180,12 +188,15 @@ Col<R> makeCol(const Setup& s, const std::vector<float>& flux, int nsession) {
 #define PTM_NOEXTRA
 #define PTM_LO(C) , (C).Tlo.data()
 
-int midpointNSub(double dt_out, double P) {            // the host rule (thermal_opencl.cpp midpointGpuSubsteps)
+/// Midpoint substeps per output step: max(8, ceil(dt_out/(P/1024))), at most 200,
+/// the rule of midpointGpuSubsteps in gpu/thermal_opencl.cpp.
+int midpointNSub(double dt_out, double P) {
     const int n = std::max(8, static_cast<int>(std::ceil(dt_out / (P / 1024.0))));
     return std::min(n, 200);
 }
 
-// The kernel's <E> sample, evaluated exactly as the kernel does in float32 (for the double re-summation, G7).
+/// The kernel's sublimation-rate sample E(T) in float32, 0 at or below 30 K, for
+/// the double-precision re-summation of check (7).
 inline float sampleE(float Ti) {
     if (!(Ti > 30.0f)) return 0.0f;
     const float arg = -6139.06f * (1.0f / Ti - 1.0f / 273.16f);
@@ -193,6 +204,8 @@ inline float sampleE(float Ti) {
     return 6.21e23f * pv * (1.0f / std::sqrt(Ti));
 }
 
+/// Ice table depth of each face [m] from summed E samples (J0 = 3e-14 kg m^-2 s^-1,
+/// l = 75 um, capped at the column depth).
 std::vector<float> iceDepths(const Setup& s, const std::vector<double>& sumE, int nsamp) {
     ice::IceStabilityAccumulator acc;
     acc.allocate(s.nf, s.nl);
@@ -202,6 +215,7 @@ std::vector<float> iceDepths(const Setup& s, const std::vector<double>& sumE, in
     return ice::computeIceStabilityDepths(acc, 3.0e-14, 75.0e-6, -1.0, false);
 }
 
+/// Element of rank round(q (n - 1)) of the sorted values, without interpolation.
 template <class V> double quant(V v, double q) {
     if (v.empty()) return 0.0;
     std::sort(v.begin(), v.end());
@@ -210,6 +224,7 @@ template <class V> double quant(V v, double q) {
 
 }  // namespace
 
+/// Runs all six programs and the checks in the file header.
 int main(int argc, char** argv) {
     Setup s;
     for (int i = 1; i < argc; ++i) {
@@ -219,11 +234,11 @@ int main(int argc, char** argv) {
         else if (a == "--quick") { s.years = 2; s.nf = 16; }
     }
 
-    // ---- the engine's Moon column, deepened to ~2.5 m ----------------------------------------------------------
+    // ---- The engine's Moon column, deepened to about 2.5 m ---------------------------------------------------
     thermal::Planet planet("Moon");
     static thermal::Config config;
     config = thermal::Config();
-    config.b = 80;                     // deep column (default 15): bottom near 2.5 m on the Moon
+    config.b = 80;                     // depth in skin depths (default 15), about 2.5 m on the Moon
     thermal::Profile prof(planet, 0.0, config, /*verbose=*/false);
     s.nl = static_cast<int>(prof.nlayers);
     s.z.assign(prof.z().begin(), prof.z().begin() + s.nl);
@@ -249,9 +264,8 @@ int main(int argc, char** argv) {
     // ---- forcing (spin-up year + test window) ------------------------------------------------------------------
     const int nspin = s.spin_years * s.steps_per_year;
     const int nsteps = s.years * s.steps_per_year;
-    // Half the faces span the regimes (Qpk 2 .. 1000 W/m^2, log-spaced); the other half sample densely the narrow
-    // band (Qpk 70 .. 95 W/m^2) in which this column's ice table moves from ~0.1 m to below the column: the deep
-    // tables a multi-year history run is asked for.
+    // Half the faces span Qpk = 2-1000 W m^-2, log-spaced. The other half are spaced linearly over 70-95 W m^-2,
+    // where this column's ice table moves from about 0.1 m to below the column.
     const int nwide = (s.nf + 1) / 2;
     auto forcing = [&](int face, double t) {
         double Qpk;
@@ -281,7 +295,7 @@ int main(int argc, char** argv) {
                 static_cast<float>(forcing(f, (nspin + t) * s.dt_out));
     }
 
-    // ---- spin-up: the engine's GPU per-face seed, one year in double (f64 program) ---------------------------
+    // ---- Spin-up: isothermal seed ((<Q> + Qb)/(eps sigma))^(1/4), one year with the f64 program ---------------
     s.T0.assign(static_cast<std::size_t>(s.nf) * s.nl, 0.0);
     for (int f = 0; f < s.nf; ++f) {
         const double Teq = std::pow((qmean[f] + s.Qb) / (s.eps * s.sigma), 0.25);
@@ -292,12 +306,12 @@ int main(int argc, char** argv) {
         PTM_RUN(k_f64, sp, nspin, 0, 0, 0, 0, PTM_NOEXTRA);
         for (std::size_t i = 0; i < sp.T.size(); ++i) s.T0[i] = static_cast<double>(static_cast<float>(sp.T[i]));
     }
-    // The test starts from a float32 state (what a GPU run starts from), identical for every program.
+    // Every program starts from the same state, rounded to float32 as on the GPU.
 
-    const int a0 = nsteps - s.steps_per_year, a1 = nsteps;   // <E> window: the final year
+    const int a0 = nsteps - s.steps_per_year, a1 = nsteps;   // <E> window, the final year [steps]
     const int nsub_mid = midpointNSub(s.dt_out, s.P);
 
-    // ---- run each program step by step (one output step per dispatch: G5 shows this is inert) ----------------
+    // ---- Run each program one output step per dispatch (check 5 shows this changes nothing) ---------------
     const std::size_t N = static_cast<std::size_t>(s.nf) * s.nl;
     struct Yr { std::vector<double> T; };
     std::vector<std::vector<double>> y32(s.years + 1), ycomp(s.years + 1), y64(s.years + 1);
@@ -315,11 +329,11 @@ int main(int argc, char** argv) {
     Col<double> m64 = makeCol<double>(s, s.flux, nsteps);
     snap(c32, y32[0], false); snap(ccomp, ycomp[0], true); snap(c64, y64[0], false);
     snap(m32, ym32[0], false); snap(mcomp, ymcomp[0], true); snap(m64, ym64[0], false);
-    std::vector<double> sumE_dbl(N, 0.0);        // G7: the comp run's samples, summed in double
-    std::vector<float> Tcomp_half_T, Tcomp_half_lo;   // G6: the state halfway through
+    std::vector<double> sumE_dbl(N, 0.0);        // check 7: the comp run's samples, summed in double
+    std::vector<float> Tcomp_half_T, Tcomp_half_lo;   // check 6: the state halfway through
     std::vector<int> nsub_half;
     const int half = nsteps / 2;
-    const int nshort = std::min(nsteps, 120);           // G4: the first 30 days of the window
+    const int nshort = std::min(nsteps, 120);           // check 4: the first 30 days of the window
     std::vector<double> short32, shortc, short64;
     for (int t = 0; t < nsteps; ++t) {
         PTM_RUN(k_f32, c32, 1, t, a0, a1, 0, PTM_NOEXTRA);
@@ -339,7 +353,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- the table by depth ------------------------------------------------------------------------------------
+    // ---- Table by depth, and checks 1 and 2 ----------------------------------------------------------------
     const int Y = s.years;
     std::printf("\n  z [m]   frozen f32  frozen comp | drift/yr f64  f32   comp (final yr, median |dT|, K) | "
                 "end bias f32 p50 (p95|.|)   comp max|.|  [K]\n");
@@ -387,7 +401,7 @@ int main(int argc, char** argv) {
           "G2 compensated vs float64, every node, end of each year: max |dT| = " + std::to_string(worstc) +
               " K (<= 2e-3 K); float32 max |dT| = " + std::to_string(worst32) + " K (>= 20x)");
 
-    // ---- G3/G7 ice ---------------------------------------------------------------------------------------------
+    // ---- Ice table depth, checks 3 and 7 ----------------------------------------------------------------------
     std::vector<double> E32(c32.E.begin(), c32.E.end()), Ec(ccomp.E.begin(), ccomp.E.end());
     std::vector<double> E64(c64.E.begin(), c64.E.end());
     const int nsamp = a1 - a0;
@@ -417,15 +431,11 @@ int main(int argc, char** argv) {
           "difference " + std::to_string(relE) + ", table depth max |dz| = " + std::to_string(dze * 100) +
           " cm (<= 0.01 cm)");
 
-    // ---- G4 surface and shallow layers -------------------------------------------------------------------------
-    // Over a SHORT window (a validation-arm-length run) the compensated column must agree with the float64 column
-    // at the surface and in the shallow layers: the compensation changes only the rounding of the state. The
-    // reference is FLOAT64, not float32: float32's own error is the quantity under study, and over 30 days it has
-    // already drifted ~3 mK from float64 at z <= 0.1 m (reported below), so a comp-vs-float32 bound measures
-    // float32, not the fix. (The pre-2026-12-04 version gated comp vs float32 and was widened from 2e-3 to 5e-3 K
-    // after it failed at 3.3 mK; that failure was float32's drift.) Bounds: surface frames p99 <= 1e-3 K and
-    // shallow nodes <= 1e-4 K = tol_K, the surface-BC solve's own accuracy contract (the surface Newton exits at
-    // |f|/(4 eps sigma T^3) <= 1e-4 K), which drives these nodes; tighter than that is not a property of the scheme.
+    // ---- Check 4: surface and shallow layers over the first 30 days ----------------------------------------
+    // The compensation changes only the rounding of the state, so comp must agree with f64 at the surface and
+    // near it. The reference is f64 rather than f32, since f32 itself drifts from f64 (printed for scale).
+    // Criteria: surface frames p99 |dT| <= 1e-3 K, and nodes at z <= 0.1 m within 1e-4 K, the tolerance of the
+    // surface energy balance solve that drives them.
     {
         std::vector<double> ds, ds32;
         for (int t = 1; t < nshort; ++t)
@@ -450,7 +460,7 @@ int main(int argc, char** argv) {
         std::printf("[test_gpu_column_compensation] info  G4 for scale: float32 vs float64 over the same 30 d: "
                     "surface p99 %.2e K, max %.2e K; nodes z <= 0.1 m max %.2e K; comp vs float32 there %.2e K\n",
                     quant(ds32, 0.99), quant(ds32, 1.0), shallow32, shallow_c32);
-        // Reported, not gated: the surface over the whole window against the float64 reference.
+        // Printed only: surface frames over the whole window against f64
         std::vector<double> e32, ec;
         for (int t = 1; t < nsteps; ++t)
             for (int f = 0; f < s.nf; ++f) {
@@ -464,7 +474,7 @@ int main(int argc, char** argv) {
                     quant(ec, 1.0));
     }
 
-    // ---- G5 dispatch splitting ---------------------------------------------------------------------------------
+    // ---- Check 5: one dispatch of n5 steps against n5 one-step dispatches, comp program --------------------
     {
         Col<float> one = makeCol<float>(s, s.flux, nsteps);
         const int n5 = std::min(nsteps, 2 * s.steps_per_year / 3);
@@ -476,7 +486,7 @@ int main(int argc, char** argv) {
                         " one-step dispatches, bitwise (T, T_lo, frames), compensated program");
     }
 
-    // ---- G6 restart through a PTMT state file ------------------------------------------------------------------
+    // ---- Check 6: restart halfway through from a PTMT state file, v3 (with T_lo) and v2 (without) ----------
     {
         namespace sio = thermal::state_io;
         const std::string p3 = "/tmp/ptm1058_restart_v3_" + std::to_string(::getpid()) + ".ptmt";
@@ -500,7 +510,7 @@ int main(int argc, char** argv) {
                   rb2.T_lo.empty(),
               "G6a PTMT v3 round trip: T and T_lo bit-identical; a state without T_lo is still written as v2 " +
                   (err.empty() ? std::string() : "(" + err + ")"));
-        // continue the session from the restored state (same frozen substep count, as within one session)
+        // Continue from the restored state with the substep counts of the original run at that point
         auto resume = [&](const std::vector<float>& lo) {
             Col<float> r = makeCol<float>(s, s.flux, nsteps);
             r.T = back;
@@ -526,13 +536,13 @@ int main(int argc, char** argv) {
         std::remove(p2.c_str());
     }
 
-    // ---- G8 midpoint step --------------------------------------------------------------------------------------
+    // ---- Check 8: midpoint step ----------------------------------------------------------------------------
     check(worstmc <= 2e-3 && worstm32 >= 20.0 * worstmc,
           "G8 midpoint step (" + std::to_string(nsub_mid) + " substeps/step): compensated vs float64 max |dT| = " +
               std::to_string(worstmc) + " K (<= 2e-3); float32 midpoint max |dT| = " + std::to_string(worstm32) +
               " K (>= 20x)");
 
-    // ---- G9 the device self-test kernel, on the CPU ------------------------------------------------------------
+    // ---- Check 9: the kernel's compensation self-test, on the CPU -------------------------------------------
     {
         float out[3] = {0, 0, 0};
         clemu::gid = 0;
