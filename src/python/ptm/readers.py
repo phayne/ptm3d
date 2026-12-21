@@ -342,6 +342,11 @@ def read_body_positions(path):
     -------
     numpy.ndarray
         Structured array with a ``time`` field and one float field per column.
+
+    Raises
+    ------
+    ValueError
+        If the file has no data rows.
     """
     path = Path(path)
     with open(path, newline="") as handle:
@@ -376,6 +381,11 @@ def subsolar_latlon(positions, step=0):
     lat, lon : float
         Sub-solar latitude and longitude [deg], longitude in [-180, 180] as in
         ``mesh.ply``.
+
+    Raises
+    ------
+    ValueError
+        If the Sun vector at this step has zero length or contains NaN.
     """
     row = positions[int(step)]
     vec = np.array([row["sun_x"], row["sun_y"], row["sun_z"]], dtype=np.float64)

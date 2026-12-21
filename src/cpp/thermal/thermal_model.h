@@ -113,7 +113,7 @@ public:
         if (!enabled) return;
         this->current = current;
 
-        // Skip if we've already completed the progress bar
+        // Nothing more to print once the bar is complete
         if (completed) return;
 
         // Lazily start the wall-clock timer on first real update.
@@ -142,9 +142,8 @@ public:
             else std::cerr << " ";
         }
 
-        // Percentage + elapsed/ETA. ETA only meaningful once we have
-        // a few percent of progress; suppress it earlier to avoid
-        // garbage estimates.
+        // Percentage, elapsed time and ETA. The ETA is shown only after the
+        // first few percent, when it becomes meaningful.
         std::cerr << "] " << percentage << "%";
         if (started) {
             auto now = std::chrono::steady_clock::now();
@@ -195,7 +194,7 @@ constexpr double kSurfaceBCGrowthCap = 4.0;  // largest warming step, as a multi
 struct SurfaceBCSolution {
     double T            = 0.0;   // root of the surface energy balance [K]
     double residual_K   = 0.0;   // achieved |f| / (4*eps*sigma*T^3)   [K]
-    int    iterations   = 0;     // Newton steps actually taken
+    int    iterations   = 0;     // Newton steps taken
     bool   hit_iter_cap = false; // gave up at kSurfaceBCMaxIter
     bool   ulp_limited  = false; // exited on the round-off floor, not on tol_K
     bool   growth_capped = false;// the warming-step limiter fired
@@ -209,6 +208,8 @@ struct SurfaceBCSolution {
  * tolerance to separate surface-solver error from interior discretization
  * error. The Crank-Nicolson steady state does not depend on dt, so dt cannot
  * make that separation.
+ *
+ * @return Tolerance [K].
  */
 double surfaceBCTolK();
 
@@ -228,14 +229,16 @@ void noteSurfaceBCSolution(const SurfaceBCSolution& s);
  * two-point difference between the surface and the first interior node.
  * f is decreasing and concave, and the seed max(T_eq, T1), with
  * T_eq = (Qs/(eps sigma))^(1/4), lies at or above the root. Undamped Newton
- * iteration therefore converges monotonically from above.
+ * iteration therefore converges monotonically from above. A seed at the
+ * previous surface temperature can lie below the root after a sharp change in
+ * Qs, at sunrise or sunset, and the iteration then overshoots.
  *
- * Iteration stops when |f| / (4 eps sigma T^3) < tol_K, which is the
- * temperature error in kelvin on a steady column. In float32 the round-off in
- * f is comparable to tol_K at about 24 K, so the test also accepts a residual
- * at the round-off floor and reports it through ulp_limited. A sweep over five
- * decades of k0/dz0 and Qs = 0-5444 W m^-2 (tools/test_surface_newton.cpp)
- * gives a worst-case error of 1.8e-4 K.
+ * Iteration stops when |f| / (4 eps sigma T^3) <= tol_K, which is the
+ * temperature error in kelvin on a steady column. In the float32 OpenCL kernel
+ * the round-off in f is comparable to tol_K at about 24 K, so the test also
+ * accepts a residual at the round-off floor and reports it through
+ * ulp_limited. A sweep over five decades of k0/dz0 and Qs = 0-5444 W m^-2
+ * (tools/test_surface_newton.cpp) gives a worst-case error of 1.8e-4 K.
  *
  * @param Qs     Absorbed flux at the surface [W m^-2], >= 0
  * @param T1     Temperature of the first interior node [K]
@@ -342,8 +345,9 @@ double albedoVar(double A0, double a, double b, double i);
 /// Noon radiative equilibrium temperature [K] at latitude lat [rad] for zero
 /// solar declination: ((1 - A) S cos(lat) / (eps sigma))^(1/4).
 double T_radeq(const Planet& planet, double lat);
-/// Mean surface temperature estimate for a rapidly rotating body,
-/// T_radeq/sqrt(2) [K].
+/// T_radeq/sqrt(2) [K], a rough mean surface temperature at latitude lat [rad].
+/// At lat = 0 it is the temperature of an isothermal body (Hayne et al., 2017,
+/// Eq. A35). Not used by the current solvers.
 double T_eq(const Planet& planet, double lat);
 std::vector<double> heatCapacity(const Planet& planet, const std::vector<double>& T);
 std::vector<double> thermCond(const std::vector<double>& kc, const std::vector<double>& T, double R350);
@@ -362,14 +366,23 @@ void botTemp(Profile& p, double Qb);
  * @param p   Column at the output time
  * @param Qs  Absorbed flux at the output time [W m^-2]
  * @param Qb  Interior heat flow [W m^-2]
+ * @return Surface temperature [K].
  */
 double outputSurfaceTemp(const Profile& p, double Qs, double Qb);
 
 /**
  * @brief Largest stable explicit time step for the column [s].
  *
- * Returns the smallest 0.49 dz^2/kappa over the layers, and at most
+ * Returns the smallest 0.49 dz^2/kappa over the nodes below the surface, with
+ * dz the spacing below each node (above it for the bottom node), and at most
  * day/NPERDAY.
+ *
+ * @param p        Column
+ * @param planet   Body properties (not used)
+ * @param day      Solar day [s]
+ * @param config   Solver settings, of which only NPERDAY is used
+ * @param verbose  Print the critical layer
+ * @return Time step [s].
  */
 double getTimeStep(const Profile& p, const Planet& planet, double day,
                    const Config& config, bool verbose = false);
@@ -380,16 +393,18 @@ public:
     // Physical constants
     double sigma = SIGMA_SB;  // Stefan-Boltzmann constant [W m^-2 K^-4]
     double S0 = 1361.0;       // Solar constant at 1 AU [W m^-2]
-    double chi = 2.7;         // Radiative conductivity parameter (Mitchell and de Pater, 1994)
+    double chi = 2.7;         // Radiative conductivity parameter (form of Mitchell and de Pater, 1994, value from Hayne et al., 2017)
 
     // Numerical parameters
     double F = 0.5;           // Fourier mesh number, must be <= 0.5 for stability
     int m = 10;               // Number of layers in upper skin depth
     int n = 15;               // Layer growth factor (non-adaptive grid only)
-    // Depth of the bottom boundary, in diurnal skin depths. The radiative term
-    // in k roughly doubles the skin depth at depth, so b = 15 puts the bottom
-    // about nine e-folding depths down (about 45 cm on the Moon), where the
-    // diurnal amplitude is below 0.1 K.
+    // Depth of the bottom boundary, in diurnal skin depths of the surface
+    // layer (about 47 cm on the Moon for b = 15). The denser, more conductive
+    // deep regolith and the radiative term, which roughly doubles k at depth,
+    // lengthen the local skin depth, so the bottom lies about seven local
+    // e-folding depths down. There the diurnal amplitude is about 0.1 K at the
+    // lunar equator.
     int b = 15;
 
     // Adaptive grid controls
@@ -410,9 +425,11 @@ public:
     int NYEARSEQ = 1;         // Equilibration time [orbits]
     int NPERDAY = 24;         // Minimum number of time steps per diurnal cycle
     // Substeps per diurnal cycle for the Crank-Nicolson solver. The scheme is
-    // unconditionally stable, so these are set by accuracy instead: they keep
-    // the Fourier number of the top layer below about 1, which holds the
-    // oscillatory error to under about 1 K (tools/test_equilibration_dt.cpp).
+    // unconditionally stable, so these are set by accuracy. Against a
+    // fine-step reference the worst error is slightly under 1 K at 192 steps
+    // per day and about 0.2 K at 768 (tools/test_equilibration_dt.cpp). With
+    // m = 10 the top-layer Fourier number pi m^2 / N is about 1.6 and 0.4 at
+    // the grid's reference diffusivity, and larger where k(T) is larger.
     // 0 falls back to the explicit stability limit from getTimeStep().
     int EQUILIBRATION_STEPS_PER_DAY = 192;  // target steps-per-day in fastEquilibrate
     int MAIN_LOOP_STEPS_PER_DAY     = 768;  // target steps-per-day in Model::run main loop
@@ -540,10 +557,10 @@ public:
 /**
  * @brief Depth grid [m] for one column, adapted to its local skin depth.
  *
- * The top layer is delta/m thick (m >= 4), with delta = sqrt(2 kappa/omega)
- * the diurnal skin depth at the surface. Layers thicken downward by at most R_MAX per layer while keeping
- * at least MIN_LAYERS_DEEP_PER_SKIN layers per local skin depth, to a total
- * depth of b surface skin depths.
+ * The top layer is delta/max(m, 4) thick, with delta = sqrt(2 kappa/omega)
+ * the diurnal skin depth at the surface. Layers thicken downward by at most
+ * R_MAX per layer while keeping at least MIN_LAYERS_DEEP_PER_SKIN layers per
+ * local skin depth, to a total depth of b surface skin depths.
  */
 std::vector<double> generateAdaptiveGrid(const Planet& planet, const Config& config, bool verbose = false);
 
@@ -552,8 +569,12 @@ std::vector<double> generateAdaptiveGrid(const Planet& planet, const Config& con
  *
  * Crank-Nicolson is stable for any Fo0, but the amplification factor of the
  * shortest mode, about (1 - Fo0)/(1 + Fo0), is negative for Fo0 > 1, so a
- * sharp change in forcing then decays with oscillation. On the adaptive grid
- * Fo0 = pi m^2 / (steps per solar day), independent of material and body.
+ * sharp change in forcing then decays with oscillation. On the adaptive grid,
+ * dz_0 = delta/m (m >= 4 there), with delta computed from kappa_ref, the
+ * diffusivity for the contact conductivity and cp at 200 K. So
+ * Fo0 = (kappa_0/kappa_ref) pi m^2 / (steps per solar day). The ratio
+ * kappa_0/kappa_ref depends on the surface temperature (about 1.6-2.9 on the
+ * Moon), not on m or the body's skin depth.
  */
 double topCellFourierNumber(const Profile& profile, double dt);
 
@@ -562,7 +583,7 @@ double topCellFourierNumber(const Profile& profile, double dt);
  *
  * The CPU solvers use a fixed number of steps per day, so refining the grid
  * raises Fo0 as m^2. The GPU solver chooses its own substeps to keep Fo0 below
- * 0.49. This check only reports. It changes neither the grid nor the step.
+ * 0.49, subject to a cap on substeps per output step. This check only reports. It changes neither the grid nor the step.
  */
 void warnIfTopCellFourierHigh(const Profile& profile, double dt,
                               const char* context, double fo_warn = 1.0);
@@ -657,6 +678,7 @@ public:
      *
      * @param lon, lat          Location [deg]
      * @param incidence_angle   Solar incidence angle [rad]
+     * @return Bond albedo, 0-1.
      */
     double getAlbedoWithIncidence(double lon, double lat, double incidence_angle) const;
 
@@ -695,8 +717,8 @@ private:
         aligned_vector<double> z;     // Node depth [m]
         aligned_vector<double> dz;    // Spacing z[i+1] - z[i] [m]
         aligned_vector<double> d3z;   // dz[i+1]*dz[i]*(dz[i+1]+dz[i]) [m^3]
-        aligned_vector<double> g1;    // p_i = 2 dz[i+1]/d3z[i] (Hayne et al., 2017, Eq. A18) [m^-2]
-        aligned_vector<double> g2;    // q_i = 2 dz[i]/d3z[i] [m^-2]
+        aligned_vector<double> g1;    // g1[j] = 2 dz[j+1]/d3z[j] = p_i for interior node i = j + 1 (Hayne et al., 2017, Eq. A18) [m^-2]
+        aligned_vector<double> g2;    // g2[j] = 2 dz[j]/d3z[j] = q_i [m^-2]
         aligned_vector<double> kc;    // Contact (phonon) conductivity [W m^-1 K^-1]
         aligned_vector<double> rho;   // Density [kg m^-3]
         aligned_vector<double> T;     // Temperature [K]
@@ -804,7 +826,22 @@ public:
             const Config& config = Config(), bool verbose = false,
             double H_override = -1.0);
 
-    /// Initial temperature profile used with spinup_seed: legacy.
+    /**
+     * @brief Initial temperature profile used with thermal.spinup_seed: legacy.
+     *
+     * The surface starts at T_avg = T_max/sqrt(2), with T_max the subsolar
+     * radiative equilibrium temperature of the body. With depth the profile
+     * approaches T_avg plus the geothermal rise Qb z_max/k over the grid depth
+     * (at most 50 K), with an e-folding depth of one surface skin depth. The
+     * result does not depend on latitude, so that legacy runs reproduce
+     * earlier results. With the default spinup_seed: physical this profile is
+     * replaced before the first step whenever the column has a flux series.
+     * Without one it is used as is, and a warning is printed.
+     *
+     * @param planet   Body properties
+     * @param lat      Latitude [rad] (not used)
+     * @param verbose  Print the profile summary
+     */
     void init_T(const Planet& planet, double lat, bool verbose = false);
 
     /**
@@ -829,6 +866,13 @@ public:
     void update_k();
     /**
      * @brief Advance the column by one time step.
+     *
+     * The surface and bottom nodes are set first from the boundary conditions
+     * at the start of the step. Properties k, cp and kappa are then refreshed
+     * at the current temperatures, and the interior nodes are advanced by
+     * Crank-Nicolson applied to rho cp dT/dt = d/dz (k dT/dz) (Hayne et al.,
+     * 2017, Eqs. A13-A17). Finally every node is held at or above
+     * max(ABSOLUTE_ZERO_K, T_geo).
      *
      * @param dt  Time step [s]
      * @param Qs  Absorbed flux at the surface [W m^-2]
@@ -980,7 +1024,7 @@ protected:
     std::vector<double> flux_values;
     size_t flux_idx = 1;  // rolling index for monotonic time
 
-    // Store original flux epoch for diagnostics (after we shift times to start at 0)
+    // Not used by the current solvers (never set from 0)
     double flux_time_offset = 0.0;
 
     // Adaptive time step control
@@ -1098,9 +1142,10 @@ struct ThermalBatchSoA {
     /**
      * @brief Advance by one implicit-midpoint step (thermal.column_step: midpoint).
      *
-     * Each pass evaluates k and cp at the midpoint of the previous pass,
-     * re-solves the surface balance there, linearizes it and couples it
-     * implicitly to the top interior row, then re-solves the column. With
+     * The first pass evaluates k and cp at the start of the step, and each
+     * later pass at the midpoint of the previous pass. Every pass solves the
+     * surface balance with those properties, linearizes it and couples it
+     * implicitly to the top interior row, then solves the column. With
      * passes = 2 the step is second order in dt. passes = 0 and 1 are for
      * testing only. On return, layer 0 holds the midpoint surface temperature.
      *
@@ -1162,9 +1207,9 @@ void applyImplicitSurfaceCouplingBatch(ThermalBatchSoA& batch, double dt);
 /// Add to ledger_floor_J the energy the geothermal floor is about to add.
 void ledgerFloorInjection(ThermalBatchSoA& batch, const double* floor_T);
 
-/// Batch form of outputSurfaceTemp(): the surface temperature of facet
-/// face_idx at an output time with absorbed flux Qs [W m^-2] [K]. The column
-/// is not modified.
+/// Batch form of outputSurfaceTemp(): surface temperature [K] of facet
+/// face_idx at an output time, for absorbed flux Qs [W m^-2]. The column is
+/// not modified.
 double outputSurfaceTempBatch(const ThermalBatchSoA& batch, int face_idx, double Qs);
 
 } // namespace thermal

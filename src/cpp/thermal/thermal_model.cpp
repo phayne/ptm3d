@@ -532,7 +532,6 @@ double Planet::getAlbedo(double lon, double lat) const {
     if (using_albedo_map && albedo_map) {
         double map_value = albedo_map->getValue(lon, lat);
         
-        // If we got a valid value from the map, use it
         if (map_value != albedo_map->getMissingValue()) {
             return map_value;
         }
@@ -546,7 +545,6 @@ double Planet::getThermalInertia(double lon, double lat) const {
     if (using_thermal_inertia_map && thermal_inertia_map) {
         double map_value = thermal_inertia_map->getValue(lon, lat);
 
-        // If we got a valid value from the map, use it
         if (map_value != thermal_inertia_map->getMissingValue()) {
             return map_value;
         }
@@ -700,8 +698,9 @@ Profile::Profile(const Planet& planet, double lat, const Config& config, bool ve
     }
 
     // Coefficients of the nonuniform second difference (Hayne et al., 2017,
-    // Eqs. A16-A18): p_i = 2 dz_i/d3z_i couples node i to i-1 and
-    // q_i = 2 dz_{i-1}/d3z_i couples it to i+1, for interior node i = j + 1.
+    // Eq. A18). For interior node n = i + 1, g1[i] = 2 dz[i+1]/d3z[i] = p_n
+    // weights the link to the node above and g2[i] = 2 dz[i]/d3z[i] = q_n the
+    // link to the node below.
     d3z().resize(dz().size() - 1);
     g1().resize(dz().size() - 1);
     g2().resize(dz().size() - 1);
@@ -735,18 +734,7 @@ Profile::Profile(const Planet& planet, double lat, const Config& config, bool ve
     }
 }
 
-/**
- * @brief Initial temperature profile used with thermal.spinup_seed: legacy.
- *
- * The surface starts at T_avg = T_max/sqrt(2), with T_max the subsolar
- * radiative equilibrium temperature of the body. With depth the profile
- * approaches T_avg plus the geothermal rise Qb z_max/k over the grid depth
- * (at most 50 K), with an e-folding depth of one surface skin depth. The
- * result does not depend on latitude: lat is accepted and ignored, so that
- * legacy runs reproduce earlier results exactly. With the default
- * spinup_seed: physical this profile is replaced before the first step.
- */
-void Profile::init_T(const Planet& planet, double /*lat -- see above*/,
+void Profile::init_T(const Planet& planet, double /*lat*/,
                      bool verbose) {
     // Subsolar radiative equilibrium temperature
     double ratio = (1.0 - planet.albedo) * planet.S / (SIGMA_SB * planet.emissivity);
@@ -862,21 +850,13 @@ static inline void countTgeoRelease(const double* T, size_t n, double t_geo_watc
     noteTgeoRelease(below, static_cast<long long>(n));
 }
 
-/**
- * Advance one column by dt. The surface and bottom nodes are set first from
- * the boundary conditions at the start of the step. Properties k, cp and
- * kappa are then refreshed at the current temperatures, and the interior
- * nodes are advanced by Crank-Nicolson applied to
- * rho cp dT/dt = d/dz (k dT/dz) (Hayne et al., 2017, Eqs. A13-A17).
- * Finally every node is held at or above max(ABSOLUTE_ZERO_K, T_geo).
- */
 void Profile::update_T(double dt, double Qs, double Qb) {
     // Boundary nodes. The interior solve treats both as known values.
     surfTemp(*this, Qs);
     // The bottom condition is applied for every Qb. At Qb = 0 it gives an
     // insulated bottom, with the last node equal to the one above. Skipping it
-    // would hold the deepest node fixed at its initial value. The GPU solver applies it the
-    // same way.
+    // would hold the deepest node fixed at its initial value. The GPU solver
+    // applies it the same way.
     botTemp(*this, Qb);
 
     // Geothermal floor. In steady darkness the surface radiates the interior
@@ -887,10 +867,13 @@ void Profile::update_T(double dt, double Qs, double Qb) {
     const double sigma_sb = config ? config->sigma : ptm::kStefanBoltzmann;
     const double T_geo = (Qb > 0.0)
         ? std::sqrt(std::sqrt(Qb / (emissivity * sigma_sb))) : 0.0;
-    // Without the floor, a float32 column can stall short of equilibrium
-    // because small temperature changes round to zero. This path is float64
-    // and does not stall, which is why it may run under PTM_SOLVER_EQFIX when
-    // the float32 paths may not. The assertion keeps it float64.
+    // In float32, a column approaching equilibrium can stall short of it,
+    // because per-step changes below about 1e-6 K (at 25 K) round to zero.
+    // This path stores T in float64, where the same rounding occurs only below
+    // a few times 1e-15 K, so the floor can be released here. The GPU path is
+    // float32 and stops with an error under PTM_SOLVER_EQFIX. The CPU SIMD
+    // batch path is float64 but also stops, because it does not implement the
+    // release. The assertion keeps this path float64.
     static_assert(std::is_same<
                       std::remove_reference<decltype(grid.T[0])>::type,
                       double>::value,
@@ -949,7 +932,7 @@ void Profile::update_T(double dt, double Qs, double Qb) {
         __m512d cp0v = _mm512_set1_pd(planet.cp0);
         for (; i + VS <= n; i += VS) {
             __m512d Tvec  = _mm512_loadu_pd(&grid.T[i]);
-            // k(T) = kc * (1 + R350*T^3)  -- Hayne et al. (2017) formula
+            // k = kc (1 + R350 T^3) (Hayne et al., 2017, Eq. A4)
             if (temp_dep_k) {
                 __m512d kcvec = _mm512_loadu_pd(&grid.kc[i]);
                 __m512d t2    = _mm512_mul_pd(Tvec, Tvec);
@@ -1005,7 +988,7 @@ void Profile::update_T(double dt, double Qs, double Qb) {
         __m256d cp0v = _mm256_set1_pd(planet.cp0);
         for (; i + VS <= n; i += VS) {
             __m256d Tvec  = _mm256_loadu_pd(&grid.T[i]);
-            // k(T) = kc * (1 + R350*T^3)  -- Hayne et al. (2017) formula
+            // k = kc (1 + R350 T^3) (Hayne et al., 2017, Eq. A4)
             if (temp_dep_k) {
                 __m256d kcvec = _mm256_loadu_pd(&grid.kc[i]);
                 __m256d t2    = _mm256_mul_pd(Tvec, Tvec);
@@ -1607,8 +1590,9 @@ void botTemp(Profile& p, double Qb) {
 
 double getTimeStep(const Profile& p, const Planet& planet, double day,
                    const Config& config, bool verbose) {
-    // Explicit stability limit, Fourier number below 0.5 in every layer
-    // (Hayne et al., 2017, Eq. A19)
+    // Explicit stability limit kappa dt / dz^2 < 0.5 in every layer, with dz
+    // the spacing below the node. Hayne et al. (2017, Eq. A19) state the
+    // stricter dt (alpha + beta) / (rho cp) < 0.5.
     double max_fourier = 0.49;
     double dt_min = day;
     int critical_layer = -1;
