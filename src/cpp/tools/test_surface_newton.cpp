@@ -87,10 +87,11 @@ double reference_root(double Qs, double k0, double dz0, double T1,
  * max(T_eq, T1). This loop gives the "pre-fix" column and the residual attribution
  * table only. It does not model the solver in use.
  *
- * Arguments as for reference_root(), plus:
+ * @param Qs, k0, dz0, T1, eps, sigma  As for reference_root()
  * @param new_seed    Seed at max(T_eq, T1) rather than at T_eq
  * @param max_iter    Largest number of steps
  * @param relaxation  Factor applied to the Newton step
+ * @return Final iterate [K].
  */
 double newton_emulated(double Qs, double k0, double dz0, double T1,
                        double eps, double sigma, bool new_seed,
@@ -139,13 +140,14 @@ double newton_emulated(double Qs, double k0, double dz0, double T1,
  * the host what the float32 OpenCL solver computes. Keep in step with solveSurfaceBC
  * in thermal/thermal_model.h.
  *
- * Arguments as for reference_root(), plus:
+ * @param Qs_d, k0_d, dz0_d, T1_d, eps_d, sigma_d  As for reference_root(), converted to R
  * @param iters_out       Evaluations of f: steps + 1 when the test is met, 10 at the cap
  * @param capped_out      True if 10 steps ran without meeting the test
  * @param ulp_floor       Include the round-off term 2 |df| eps_mach T in the test
  * @param min_iter_guard  Skip the test on the first evaluation, as solveSurfaceBC does
  * @param omega           Relaxation factor of the Newton step
  * @param steps_out       Newton steps taken, the count solveSurfaceBC reports as iterations
+ * @return Final iterate, converted to double [K].
  */
 template <typename R>
 double newton_eqfix(double Qs_d, double k0_d, double dz0_d, double T1_d,
@@ -218,8 +220,9 @@ namespace { constexpr double kHistoricalMaxTempK = 500.0; }
  * each step. On a sharp flux transition the seed is far from the new root and five
  * steps do not close the gap. It is the "PREFIX" column of the transition table.
  *
- * Arguments as for reference_root(), plus:
+ * @param Qs, k0, dz0, T1, eps, sigma  As for reference_root()
  * @param T0_prev  Surface temperature from the previous step, used as the seed [K]
+ * @return Temperature after five steps [K].
  */
 double simd_batch_prefix(double Qs, double k0, double dz0, double T1,
                          double T0_prev, double eps, double sigma)
@@ -466,10 +469,11 @@ int main(int argc, char** argv)
     // ---- Relaxed columns ----------------------------------------------------
     // Three lunar columns with Qb = 0.018 W m^-2 are stepped at dt = 3600 s
     // until T[0] changes by less than 1e-13 K over 512 steps (at most 4e6
-    // steps). For each, |f|/|df| at the surface node is the Newton error, which
-    // does not depend on the grid. At Qs = 0 the steady surface temperature is
-    // (Qb/(eps sigma))^(1/4), and the offset of T[0] from it is the error of the
-    // interior discretization, printed only. Without PTM_SOLVER_EQFIX the
+    // steps). For each, |f|/|df| at the surface node is the error of the
+    // surface solve alone. Its bound tol_K does not depend on the grid, but its
+    // value scales as 1/A, which does. At Qs = 0 the steady surface temperature
+    // is (Qb/(eps sigma))^(1/4), and the offset of T[0] from it is the error of
+    // the interior discretization, printed only. Without PTM_SOLVER_EQFIX the
     // geothermal floor raises T[0] to that value whenever the solve lands below
     // it, so |f|/|df| is a criterion only under PTM_SOLVER_EQFIX.
     double newton_worst = -1.0;

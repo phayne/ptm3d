@@ -208,7 +208,7 @@ Run integrate(const Setup& su, double settle_K, int max_periods) {
 }
 
 /**
- * @brief Complex wavenumber of the discrete scheme for one cell [m^-1].
+ * @brief Complex wavenumber of the discrete scheme for one cell.
  *
  * lam_h = acosh(1 + i h^2/d_eff^2)/h with d_eff^2 = 2 kappa/w_eff and
  * w_eff = (2/dt) tan(omega_n dt/2), from the three-point Laplacian with
@@ -218,6 +218,7 @@ Run integrate(const Setup& su, double settle_K, int max_periods) {
  * @param kappa    Thermal diffusivity [m^2 s^-1]
  * @param omega_n  Angular frequency of the harmonic [rad s^-1]
  * @param dt       Time step [s]
+ * @return lam_h [m^-1]
  */
 cd lambdaDiscrete(double h, double kappa, double omega_n, double dt) {
     const double w_eff = (2.0 / dt) * std::tan(0.5 * omega_n * dt);
@@ -863,10 +864,11 @@ int main() {
                 mn = std::min(mn, v);
             }
             // Max and min select a value, so they must be equal bit for bit, and
-            // a wrong node or weight changes the last bit. Two S-term sums in a
-            // different order differ by at most (S-1) u sum|x|, with u = eps/2.
-            // Criterion: |sum difference| <= S eps |sum|, about 2.6e-8 K on a
-            // sum of 1.5e5 K at S = 768.
+            // a wrong node or weight changes the last bit. Each S-term sum lies
+            // within (S-1) u sum|x| of the exact sum (u = eps/2), so two orders
+            // differ by at most (S-1) eps sum|x|. Criterion: |sum difference| <=
+            // S eps |sum|, which covers that for positive temperatures, about
+            // 2.6e-8 K on a sum of 1.5e5 K at S = 768.
             const double reassoc = static_cast<double>(base.S) *
                                    std::numeric_limits<double>::epsilon() *
                                    std::fabs(sum);
