@@ -1,10 +1,18 @@
+/**
+ * @file ptm_thermal_sim.cpp
+ * @brief Driver of the PTM3D thermal model.
+ *
+ * Reads a configuration, builds the mesh and body, computes view factors and
+ * illumination over time, and runs the 1-D subsurface thermal columns coupled
+ * by radiative exchange, then writes statistics, maps and location products.
+ */
 #include "../mesh/mesh_utils.h"
 #include "../illumination/illumination_model.h"
 #include "../fluxcubes/flux_cube_pass.h"
 #include "../illumination/shadow_depth_pass.h"
 #include "../constants/constants.h"
-// Header-only, and deliberately NOT behind the GPU guard: the eq_extrapolation
-// knob has to be parsed and refused in CPU-only builds too.
+// Outside the GPU guard, so that thermal.eq_extrapolation is parsed and checked
+// in CPU-only builds too
 #include "../thermal/eq_extrapolation.h"
 #include <iostream>
 #include <string>
@@ -19,7 +27,7 @@
 #include "config.h"
 #include <cstdlib>
 #include <string>
-#include <SpiceUsr.h>  // Include SPICE functions
+#include <SpiceUsr.h>
 #include <functional>
 #include <atomic>
 #include <future>
@@ -30,7 +38,7 @@
 #include <cctype>
 #include <algorithm>
 
-// DEBUGGING INCLUDES
+// Crash handling and heartbeat
 #include <csignal>
 #include <execinfo.h>
 #include <cxxabi.h>
@@ -74,15 +82,15 @@
 #include "../gpu/thermal_gpu_pool.h"
 #endif
 
-// Per-host GPU dispatch profile (Phase R, R1). Dependency-free; safe to
-// include even in CPU-only builds (the calibration entry point is guarded by
-// PTM_GPU_OPENCL, but the profile record + loader are pure I/O).
+// Per-host GPU dispatch profile. The record and its loader have no OpenCL
+// dependency and are included in CPU-only builds. Only the calibration entry
+// point needs PTM_GPU_OPENCL.
 #include "../gpu/machine_profile.h"
 #include "../gpu/gpu_dispatch_log.h"
 #include <unistd.h>   // gethostname
 #include <ctime>
-// Added for the flux-cube code below: libstdc++ does not pull these in
-// transitively the way libc++ does, which cost a Linux-only CI failure.
+// Included explicitly because libstdc++, unlike libc++, does not include them
+// transitively
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -98,9 +106,17 @@
 #include "../constants/stefan_boltzmann.h"  // ptm::kStefanBoltzmann
 #endif
 
-// Before writing a per-step product, drop frames of the OTHER index width that
-// a previous run left in the same directory (see
-// ptm::removeOtherWidthFrames). Said out loud when it removes anything.
+/**
+ * @brief Remove per-step frames of the other index width left by an earlier run.
+ *
+ * Called before a per-step product is written, so that a directory never holds
+ * frames named with two index widths. Each removal is reported on stderr.
+ *
+ * @param output_dir  Output directory that holds one subdirectory per field
+ * @param fields      Field names (subdirectory and file prefix)
+ * @param n_frames    Number of frames this run writes, which sets the index width
+ * @param tag         Log prefix
+ */
 static void clearOtherWidthFrames(const std::string& output_dir,
                                   std::initializer_list<const char*> fields,
                                   long long n_frames, const char* tag) {
@@ -124,19 +140,24 @@ using namespace thermal;
 
 // ================= CRASH HANDLING UTILITIES =====================
 namespace {
-// Minimal backtrace printer
+/// Print the call stack of the current thread to stderr.
 void print_backtrace() {
     void* buf[128];
     int n = backtrace(buf, 128);
     backtrace_symbols_fd(buf, n, STDERR_FILENO);
 }
 
+/**
+ * @brief Fatal-signal handler: print the signal number and a backtrace, then exit.
+ * @param sig  Signal number. The exit status is 128 + sig.
+ */
 void on_signal(int sig) {
     std::cerr << "\n[FATAL] Caught signal " << sig << " — backtrace:\n";
     print_backtrace();
     std::_Exit(128 + sig);
 }
 
+/// std::terminate handler: report the active exception, print a backtrace, exit with status 1.
 void on_terminate() {
     if (auto ep = std::current_exception()) {
         try {
@@ -154,7 +175,7 @@ void on_terminate() {
     std::_Exit(1);
 }
 
-// RAII joiner for std::thread (C++17)
+/// std::thread that is joined when it goes out of scope.
 struct JoiningThread {
     std::thread t;
     template <class F>
@@ -165,7 +186,7 @@ struct JoiningThread {
     void join() { if (t.joinable()) t.join(); }
 };
 
-// OpenMP-safe barrier helper: only barrier if inside a parallel region
+/// OpenMP barrier that is a no-op outside a parallel region and in builds without OpenMP.
 #ifdef _OPENMP
 inline void barrier_if_parallel() {
     if (omp_in_parallel()) {
@@ -176,6 +197,7 @@ inline void barrier_if_parallel() {
 inline void barrier_if_parallel() {}
 #endif
 
+/// Installs the terminate and fatal-signal handlers at static initialization.
 struct CrashGuard {
     CrashGuard() {
         std::set_terminate(on_terminate);
@@ -189,13 +211,19 @@ struct CrashGuard {
 // ================================================================
 
 // ================= PLY ASCII FALLBACK LOADER (DTM meshes) =====================
-// Supports PLY files produced by dtm_to_ply_converter.cpp:
-//  format ascii 1.0
-//  element vertex N
-//    properties (at least x y z; may include nx ny nz latitude longitude elevation)
-//  element face M
-//    property list uchar int vertex_indices
-//  faces: "3 v0 v1 v2"
+/**
+ * @brief Read an ASCII PLY mesh of the kind written by dtm_to_ply_converter.
+ *
+ * The vertex element must have x, y and z properties. Other vertex properties
+ * are read and ignored. Faces are lists "3 v0 v1 v2". Faces with another vertex
+ * count are skipped, and the read fails if fewer than 90% of the declared faces
+ * are read as triangles. Normals are oriented away from the origin, and latitude and
+ * longitude are those of the facet center.
+ *
+ * @param filename  Path to the PLY file
+ * @param mesh_out  Set to the new mesh on success
+ * @return true if the file was read.
+ */
 static bool loadAsciiDTMPLY(
     const std::string& filename,
     std::shared_ptr<Mesh>& mesh_out)
@@ -346,7 +374,7 @@ static bool loadAsciiDTMPLY(
     mesh_out->vertices = std::move(vertices);
     mesh_out->faces    = std::move(faces);
 
-    // Compute face centers & normals and lat/lon
+    // Facet centers, normals, and planetocentric latitude and longitude [deg]
     const size_t F = mesh_out->faces.size();
     mesh_out->face_centers.resize(F);
     mesh_out->face_normals.resize(F);
@@ -376,7 +404,7 @@ static bool loadAsciiDTMPLY(
         };
         double L = std::sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]);
         if (L>0) { n[0]/=L; n[1]/=L; n[2]/=L; }
-        // outward
+        // Orient the normal away from the origin (the body center)
         double dot = c[0]*n[0]+c[1]*n[1]+c[2]*n[2];
         if (dot < 0) { n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2]; }
         mesh_out->face_normals[i] = n;
@@ -395,7 +423,17 @@ static bool loadAsciiDTMPLY(
     return true;
 }
 
-// Wrapper: try standard MeshUtils import; if it fails and file is .ply ASCII DTM, use fallback
+/**
+ * @brief Import a triangulated mesh, with the ASCII PLY reader as a fallback.
+ *
+ * MeshUtils::importTriangulatedMesh is tried first. If it fails and the file
+ * extension is .ply, loadAsciiDTMPLY() is tried and the vertices are scaled.
+ *
+ * @param filename      Mesh file
+ * @param mesh_out      Set to the mesh on success
+ * @param scale_factor  Factor applied to vertex coordinates
+ * @return true if either reader succeeded.
+ */
 static bool importMeshWithFallback(const std::string& filename,
                                    std::shared_ptr<Mesh>& mesh_out,
                                    double scale_factor = 1.0)
@@ -406,7 +444,7 @@ static bool importMeshWithFallback(const std::string& filename,
         return true;
     }
 
-    // fallback only for .ply
+    // The fallback reads only .ply files
     std::string ext;
     auto p = filename.find_last_of('.');
     if (p != std::string::npos) {
@@ -423,7 +461,8 @@ static bool importMeshWithFallback(const std::string& filename,
                     mesh_out->vertices[i][1] *= scale_factor;
                     mesh_out->vertices[i][2] *= scale_factor;
                 }
-                // recompute centers only (normals unchanged length-1)
+                // Uniform scaling leaves unit normals and latitude and longitude
+                // unchanged, so only the centers are recomputed
                 #pragma omp parallel for schedule(static)
                 for (size_t i = 0; i < mesh_out->faces.size(); ++i) {
                     const auto& f = mesh_out->faces[i];
@@ -445,33 +484,28 @@ static bool importMeshWithFallback(const std::string& filename,
 }
 // ================= END PLY ASCII FALLBACK LOADER =====================
 
-// Constants for albedo processing
+// Range accepted for an albedo value read from a map or per-facet file.
+// DEFAULT_ICE_ALBEDO is not used.
 namespace {
-    // Minimum physically plausible albedo for icy surfaces
-    // Ice has albedo typically 0.5+, but allowing down to 0.05 for "dirty" ice
     constexpr double MIN_VALID_ALBEDO = 0.01;
     
-    // Maximum physically plausible albedo (pure white ice/snow)
     constexpr double MAX_VALID_ALBEDO = 0.99;
     
-    // Default visible albedo if no valid value is found
     constexpr double DEFAULT_ICE_ALBEDO = 0.55;
 }
 
 // ---------------------------------------------------------------------------
-// Banner-precision class: format a small dimensionless number (an albedo, a Hayne
-// coefficient) through a LOCAL stream.
-//
-// std::cout arrives at the albedo banners already carrying
-// `std::fixed << std::setprecision(1)` left set by an earlier progress line
-// (the chunked-illumination "Extracting data: X.X%" report, and friends). Under
-// that state the Moon's A0 = 0.12 prints as "0.1", the Hayne et al. (2017)
-// coefficients a = 0.06 and b = 0.25 print as "0.1" and "0.2" -- three distinct
-// numbers rendered as two, and a run reporting values it did not use. That cost
-// a runner a bug chase on 2026-08-17 (it reads exactly like a hard-coded 0.1
-// albedo). Same archetype as the unwatched side channels and the conductivity-model banner at
-// the `std::ostringstream cmb` site further down: a local stream starts in the
-// default format and cannot inherit std::cout's state.
+/**
+ * @brief Format a number with sig significant digits in the default float format.
+ *
+ * A local stream is used because std::cout may still carry std::fixed and a
+ * precision of 1 from an earlier progress line, under which A0 = 0.12 and the
+ * albedo coefficients a = 0.06 and b = 0.25 would all print as 0.1 or 0.2.
+ *
+ * @param v    Value
+ * @param sig  Significant digits
+ * @return The formatted value.
+ */
 static inline std::string fmtSig(double v, int sig = 6) {
     std::ostringstream os;
     os << std::defaultfloat << std::setprecision(sig) << v;
@@ -479,62 +513,58 @@ static inline std::string fmtSig(double v, int sig = 6) {
 }
 
 // ---------------------------------------------------------------------------
-// Infrared absorptivity -- THE single definition, by Kirchhoff's law.
-//
-// A surface absorbs thermal infrared with exactly the efficiency it emits it,
-// so the infrared absorptivity is not a free constant: it IS the emissivity,
-// and the "IR albedo" is only ever 1 - emissivity. The same number therefore
-// has to appear in all three places:
-//   * here, absorbing the primary body's infrared (Earth-shine, Jupiter-shine);
-//   * in the surface boundary condition, emitting eps*sigma*T^4
-//     (thermal_model.cpp: `this->emissivity = planet.emissivity`);
-//   * in the radiosity solver, scattering rho = 1 - eps
-//     (radiation_exchange.cpp: `reflectivity_[i] = 1.0 - emissivity_[i]`).
-//
-// It used to be none of those. `DEFAULT_IR_ALBEDO = 0.1` was a bare constant
-// from which an "IR emissivity" of 1 - 0.1 = 0.90 was DERIVED -- the dependency
-// inverted -- while the callers that bypassed that override implied
-// 1 - 0.02 = 0.98, and the GPU path had used planet.emissivity all along. On
-// the Moon (emissivity 0.95, Hayne et al. 2017) the engine absorbed infrared as
-// though eps were 0.90 or 0.98 while emitting with 0.95 and scattering with
-// 0.95. Absorption and emission disagreed, and nothing said so.
-//
-// To move it, override the BODY's emissivity (thermophysical.emissivity_override,
-// which is echoed at startup) so all three move together. There is deliberately
-// no way to move this one alone, and recordIrAbsorptivity() below cross-checks
-// at runtime that nothing managed it anyway.
+/**
+ * @brief Infrared absorptivity of the surface, equal to its emissivity (Kirchhoff's law).
+ *
+ * The same value is the absorptivity for the primary body's infrared and the
+ * emissivity in eps sigma T^4 of the surface boundary condition, and 1 - eps
+ * is the reflectance in the radiosity solver. To change it, set
+ * thermophysical.emissivity_override, which moves all three together.
+ * reportKirchhoffConsistency() checks the three at the end of the run.
+ *
+ * @param planet  Body properties
+ * @return Infrared absorptivity, planet.emissivity.
+ */
 static inline double thermalIrEmissivity(const thermal::Planet& planet) {
     return planet.emissivity;
 }
 
-// Kirchhoff cross-check (gate G1). Every site that absorbs primary infrared
-// records the emissivity it actually used; reportKirchhoffConsistency() compares
-// the set against the emissivity the radiosity solver was given and the one the
-// surface BC emits with. Arranging the three to agree is not the same as knowing
-// they agree -- the CPU SIMD-batch path rebuilds its own Planet, and
-// PTM_RAD_EMISSIVITY can move the radiosity's copy on its own.
+// Emissivity used by each site that absorbs primary infrared, keyed by a site
+// tag, for the Kirchhoff check. The check is needed because the CPU SIMD-batch
+// path builds its own Planet, and PTM_RAD_EMISSIVITY changes the radiosity
+// solver's emissivity alone.
 static std::mutex               g_ir_eps_mutex;
 static std::map<std::string, double> g_ir_eps_used;   // site tag -> emissivity
 
+/**
+ * @brief Record the infrared absorptivity used at one absorption site.
+ * @param site  Site tag
+ * @param eps   Absorptivity used
+ */
 static void recordIrAbsorptivity(const char* site, double eps) {
     std::lock_guard<std::mutex> lk(g_ir_eps_mutex);
     g_ir_eps_used[site] = eps;
 }
 
-// The emissivity the radiosity solver operatively held, snapshotted while the
-// manager was alive so the end-of-run check can still see it. Empty when
-// radiation is off or the solver never initialized.
+// Per-facet emissivity held by the radiosity solver, copied while the solver
+// exists for the end-of-run check. Empty when radiation is off or the solver
+// was not initialized.
 static std::vector<double> g_radiosity_eps_snapshot;
 
-// Gate G1. Compare, for this run:
-//   * every emissivity an infrared-ABSORPTION site actually used;
-//   * the emissivity the surface BC EMITS with (planet.emissivity, which
-//     thermal_model.cpp copies verbatim into Model::emissivity);
-//   * the emissivity the radiosity solver operatively holds AFTER its own
-//     PTM_RAD_EMISSIVITY override, which is the one way the three can still
-//     come apart.
-// `radiosity_eps` is empty when radiation is off; the absorption/emission
-// identity is still checked. Returns false if the identity is broken.
+/**
+ * @brief Check that infrared absorption, emission and scattering use one emissivity.
+ *
+ * Compares every recorded absorption emissivity and the radiosity solver's
+ * per-facet emissivity (after any PTM_RAD_EMISSIVITY override) with the
+ * emissivity of the surface boundary condition. A mismatch is reported and
+ * fails the check unless PTM_ALLOW_KIRCHHOFF_VIOLATION is set. If no site
+ * recorded an absorption emissivity, a warning is printed and the check passes.
+ *
+ * @param emit_eps       Emissivity of the surface boundary condition
+ * @param radiosity_eps  Radiosity solver's per-facet emissivity, or null or empty
+ *                       when radiation is off (absorption and emission are still compared)
+ * @return false if the emissivities differ and no override is set.
+ */
 static bool reportKirchhoffConsistency(double emit_eps,
                                        const std::vector<double>* radiosity_eps) {
     std::lock_guard<std::mutex> lk(g_ir_eps_mutex);
@@ -542,11 +572,11 @@ static bool reportKirchhoffConsistency(double emit_eps,
         std::cerr << "[kirchhoff] WARNING: no infrared-absorption site reported an "
                      "emissivity this run, so the Kirchhoff identity could NOT be "
                      "checked. Do not quote this run as consistent." << std::endl;
-        return true;   // nothing absorbed IR; not a failure, but say so
+        return true;   // nothing absorbed infrared: warned, not a failure
     }
 
-    // Exact equality is the right test: every site reads the same double off the
-    // same Planet field, so any difference at all means a second source crept in.
+    // Exact equality: every site reads the same Planet field, so any difference
+    // means a second source of emissivity
     bool ok = true;
     std::ostringstream sites;
     for (const auto& kv : g_ir_eps_used) {
@@ -586,9 +616,8 @@ static bool reportKirchhoffConsistency(double emit_eps,
                       << "\n";
         }
         std::cerr << "  Energy is not conserved between absorption and emission.\n";
-        // Enforcement fails by DEFAULT, with an informed override -- a deliberate
-        // consistency study (that is what PTM_RAD_EMISSIVITY exists for) must
-        // still be possible, but only by saying so, and it stays in the log.
+        // A mismatch fails unless PTM_ALLOW_KIRCHHOFF_VIOLATION is set, which allows
+        // an intended inconsistency study (with PTM_RAD_EMISSIVITY) and is logged
         if (std::getenv("PTM_ALLOW_KIRCHHOFF_VIOLATION")) {
             std::cerr << "  PTM_ALLOW_KIRCHHOFF_VIOLATION is set: CONTINUING ANYWAY. This run "
                          "is a deliberate inconsistency study, NOT a physical result -- do not "
@@ -606,7 +635,7 @@ static bool reportKirchhoffConsistency(double emit_eps,
     return ok;
 }
 
-// Thread-safe output suppressor class
+/// Redirects std::cout to /dev/null while an instance is active. Not used.
 class OutputSuppressor {
 private:
     std::streambuf* original_buffer;
@@ -624,7 +653,7 @@ public:
         std::lock_guard<std::mutex> lock(mtx);
         if (!active) {
             if (ref_count == 0) {
-                // Only open the null stream once
+                // The null stream is shared by all instances
                 null_stream.open("/dev/null");
             }
             ref_count++;
@@ -656,15 +685,15 @@ std::ofstream OutputSuppressor::null_stream;
 int OutputSuppressor::ref_count = 0;
 std::mutex OutputSuppressor::mtx;
 
-// Thread-safe stderr progress bar class
+/// Text progress bar on stderr, safe to update from several threads. Not used.
 class StderrProgressBar {
 private:
     int total;
     int barWidth;
     std::string prefix;
     bool showProgress;
-    std::mutex mtx; // Add mutex for thread safety
-    int last_percentage; // Track last percentage to reduce updates
+    std::mutex mtx;
+    int last_percentage; // Last percentage drawn, to skip redraws
 
 public:
     StderrProgressBar(int total, const std::string& prefix, int barWidth, bool showProgress)
@@ -673,17 +702,14 @@ public:
     void update(int current) {
         if (!showProgress) return;
         
-        // Calculate current percentage
         int percentage = static_cast<int>((static_cast<float>(current) / total) * 100.0);
         
-        // Only update if percentage has changed to reduce mutex contention
+        // Redraw only when the percentage changes, checked again under the lock
         if (percentage == last_percentage && percentage != 100)
             return;
         
-        // Lock mutex for thread-safe stderr access
         std::lock_guard<std::mutex> lock(mtx);
         
-        // Only update if percentage has changed (double-check after lock)
         if (percentage != last_percentage || percentage == 100) {
             last_percentage = percentage;
             
@@ -704,7 +730,6 @@ public:
     void finish() {
         if (!showProgress) return;
         
-        // Lock mutex for thread-safe stderr access
         std::lock_guard<std::mutex> lock(mtx);
         
         std::cerr << "\r" << prefix << " [";
@@ -725,21 +750,7 @@ static bool writeLocationDepthCSV(const std::string& out_path,
                            const std::vector<std::string>& time_strings,
                            const std::vector<double>& depths_m,
                            const std::vector<std::vector<double>>& T_depths);
-// `grid_bottom_m`, when non-null, receives the depth of the DEEPEST SOLVED
-// node. Any requested depth below it is a Fourier's-law extrapolation, not a
-// solved value, and the caller is the only place that can say so.
-//
-// `face_idx` is this site's mesh face. It exists so the column is solved with
-// THIS face's H (planet.H_for_face) when a per-face H map is loaded; -1 means
-// "not a mesh face", which falls back to the scalar planet.H. `H_used`, when
-// non-null, receives the H the column was actually built with, so the caller
-// can report it instead of assuming.
-//
-// `seed_out`, when non-null, receives the spin-up seed's own EqSeedResult --
-// anchor status, brackets, quadrature, whether the Kirchhoff depth profile
-// ran. The caller is the only place that can census it, and until it did the
-// per-location path was the one solver entry point whose initial condition was
-// never reported at all.
+// Re-solves one location's column at the requested depths (documented at the definition)
 static std::vector<std::vector<double>> runThermalModelDepthSeries(
     const std::vector<double>& flux_values,
     const std::vector<double>& times,
@@ -753,9 +764,8 @@ static std::vector<std::vector<double>> runThermalModelDepthSeries(
     double* H_used = nullptr,
     thermal::EqSeedResult* seed_out = nullptr,
     bool* seed_applied_out = nullptr,
-    // Depths this SITE's own grid cannot reach. Never zero-filled silently:
-    // the caller refuses the run (Paul's ruling, 2026-09-07). Separate from the
-    // stage-B check because a per-face H map gives each site its own grid.
+    // Depths below this location's own grid, which a per-face H map can make
+    // shallower than the reference grid. The caller stops the run if any.
     int* n_too_deep_out = nullptr,
     double* first_too_deep_m = nullptr);
 static bool generateDepthProfilePlots(const std::string& csv_dir, const std::string& executable_path);
@@ -815,48 +825,37 @@ bool runThermalModel(const std::string&, const std::vector<double>&, const std::
 std::vector<double> runThermalModelForFace(const std::vector<double>&, const std::vector<double>&,
     double, const thermal::Config&, int);
     
-// Apply main()-forwarded thermophysical properties to a solver's local Planet
-// (defined below near the solver bodies; forward-declared for the per-face path
-// above the definition). See the definition for why this is needed.
+// Applies the configured thermophysical properties to a Planet (defined below)
 static void applyConfiguredThermo(thermal::Planet& planet, const thermal::Config& config);
 
-// The H the SHARED reference depth grid is built at, or -1 for "use planet.H".
-//
-// The CPU SIMD-batch solver and both GPU solvers put every face on ONE depth
-// grid and then give each face its own rho(z)/kc(z) from its own H. But the
-// grid is a function of H as well -- generateAdaptiveGrid() marches on
-// kappa(z), which carries exp(-z/H) -- so building it at the body-default
-// planet.H while the faces ran at a map's H made those paths disagree with the
-// per-face-grid CPU scalar path even for a UNIFORM map. Measured on the ico3
-// Moon at H = 0.03125 m: 23 layers vs the scalar path's 22, and 0.008 K.
-//
-// main() publishes the map's median H under "refgrid_H" so that every site that
-// derives this grid reads ONE number -- including CpuStateCheckpoint, which has
-// no Planet and must land on the same layer count or every cross-backend
-// restore fails its shape check. Absent the key (no per-face map loaded) this
-// returns -1.0, Profile falls back to planet.H, and nothing moves.
+/**
+ * @brief H at which the shared reference depth grid is built.
+ *
+ * The CPU SIMD-batch solver and the GPU solvers put every facet on one depth
+ * grid and give each facet its own rho(z) and kc(z) from its own H. The grid
+ * itself depends on H through kappa(z), so it is built at one H for all of
+ * them. When a per-facet H map is loaded, main() stores the median of the map
+ * under the property "refgrid_H". Every user of the grid, including
+ * CpuStateCheckpoint, reads it here, so all of them get the same layer count
+ * and checkpoints restore across solvers.
+ *
+ * @param config  Thermal configuration
+ * @return The H [m], or -1 when no map is loaded, in which case Profile uses planet.H.
+ */
 static inline double refGridHOverride(const thermal::Config& config) {
     return config.getPropertyDouble("refgrid_H", -1.0);
 }
 
 // ---------------------------------------------------------------------------
-// THE RUN'S OWN IDENTITY, for the PTMT v2 checkpoint trailer.
-// ---------------------------------------------------------------------------
-// ONE definition, filled by main() once the ET grid and the resolved Planet
-// both exist, and read by every checkpoint writer and reader in this file. The
-// alternative -- each write site deriving the epoch and the hashes for itself
-// -- is how the format got three inline copies of its own header.
-//
-// The depth grid is deliberately NOT here: it is per-solver (the GPU has
-// z_grid, CpuStateCheckpoint builds a reference Profile), and the two are
-// required to agree already or no cross-backend restore would pass its shape
-// check. Each writer supplies its own z[] and the trailer records what that
-// writer actually integrated on.
-//
-// `filled` is false on any path that never reaches main()'s grid construction
-// (--validate-config, the standalone tools). A writer that finds it false emits
-// a v1 file and SAYS SO, rather than banking a trailer full of sentinels that
-// a later restore would treat as "not recorded" without knowing why.
+/**
+ * @brief Identity of the run, written in the PTMT v2 checkpoint trailer.
+ *
+ * Filled once by main() when the ephemeris-time grid and the resolved Planet
+ * exist, and read by every checkpoint writer and reader in this file. The depth
+ * grid is not part of it: each writer supplies the grid it integrated on. On
+ * paths that never build the grid (--validate-config, standalone tools),
+ * `filled` stays false and writers emit a v1 file with a message.
+ */
 struct RunStateIdentity {
     bool   filled = false;
     double et_first         = std::numeric_limits<double>::quiet_NaN();
@@ -870,17 +869,21 @@ struct RunStateIdentity {
     std::string identity_text;      // the canonical rendering that was hashed
     bool   coupled_run = false;
     bool   coupling_select_dt_positive = false;
-    // thermal.state_restore_allow_mismatch. The whole restore POLICY lives
-    // here with the identity so the CPU and GPU paths cannot pick up different
-    // opt-out lists -- which is the class of divergence that made the format
-    // need one owner in the first place.
+    // thermal.state_restore_allow_mismatch, kept with the identity so that the
+    // CPU and GPU paths apply the same list of fields allowed to differ
     std::vector<std::string> allow_mismatch;
 };
 static RunStateIdentity g_run_state_identity;
 
-// Build the trailer a writer should attach, on THIS writer's depth grid.
-// Returns false when the run identity was never filled, in which case the
-// caller writes a v1 file and reports that it did.
+/**
+ * @brief Build the identity trailer for a checkpoint written on a given depth grid.
+ *
+ * @param z         Depths of the writer's grid [m]
+ * @param n_layers  Number of nodes in z
+ * @param out       Trailer to fill
+ * @return false when the run identity was not filled or no grid was given. The
+ *         caller then writes a v1 file and reports it.
+ */
 static bool buildStateTrailer(const double* z, std::size_t n_layers,
                               thermal::state_io::Trailer& out) {
     const RunStateIdentity& id = g_run_state_identity;
@@ -894,9 +897,7 @@ static bool buildStateTrailer(const double* z, std::size_t n_layers,
     out.grid_n           = id.grid_n;
     out.grid_b           = id.grid_b;
     out.mesh_geomhash    = id.mesh_geomhash;
-    // w0_* stay NaN. See the W(0) note at the top of thermal_state_io.h --
-    // this engine version does not measure it, and a field that is sometimes a
-    // measurement is worse than one that is never one.
+    // w0_* stay NaN: this version does not compute W(0) (see thermal_state_io.h)
     out.config_identity_hash = id.config_identity_hash;
     out.body_name        = id.body_name;
     out.engine_git_sha   = PTM_BUILD_GIT_SHA;
@@ -907,34 +908,46 @@ static bool buildStateTrailer(const double* z, std::size_t n_layers,
 }
 
 // ---------------------------------------------------------------------------
-// BATCH-COMPLETION CHECKPOINTING (plan phase 1D') -- the run's settings.
-// ---------------------------------------------------------------------------
-// One object, configured once from the parsed config, read by the solver
-// dispatch (which REFUSES the unsupported paths) and by the CPU SIMD-batch
-// driver (which is the one path that supports it in this version).
-//
-// ⛔ `entries` is load-bearing, not bookkeeping. The whole-mesh thermal driver
-// can be ENTERED MORE THAN ONCE in one process -- the depth-map accumulator's
-// resetFace() exists for exactly that reason ("this driver can be entered more
-// than once in a radiation-coupled run, and surface_temps is overwritten each
-// time"). A partial set that survived across two entries would let the SECOND
-// pass restore the FIRST pass's results and call the window finished. So a
-// second entry with batch checkpointing on is a FATAL refusal, not a silent
-// reuse.
+/**
+ * @brief Settings and session of batch-completion checkpointing (thermal.batch_checkpoint).
+ *
+ * Set once from the configuration. The solver dispatch stops on paths that do
+ * not support it, and the CPU SIMD-batch driver is the only path that does.
+ * @note The whole-mesh driver can be entered more than once in a
+ * radiation-coupled run. A second entry with checkpointing on is fatal
+ * (counted in `entries`), since the second pass would otherwise restore the
+ * first pass's partials as its own results.
+ */
 struct BatchCheckpointRun {
-    bool        requested = false;      // the config asked for it
-    std::string dir;                    // resolved partial directory
-    double      max_gib   = 64.0;
-    double      flush_mib = 0.0;        // 0 = derive (see Session::open)
+    bool        requested = false;      // set in the configuration
+    std::string dir;                    // resolved directory of the partials
+    double      max_gib   = 64.0;       // thermal.batch_checkpoint_max_gib [GiB]
+    double      flush_mib = 0.0;        // [MiB], 0 = derived (see Session::open)
     int         entries   = 0;          // whole-mesh driver entries so far
     thermal::batchckpt::Session session;
 };
 static BatchCheckpointRun g_batch_ckpt;
 
-// Build the identity every partial in this run shares. REFUSES when the run
-// identity was never filled: an unidentified partial set is precisely the thing
-// that must not exist, because nothing could later prove which computation it
-// belongs to.
+/**
+ * @brief Build the identity shared by every batch-checkpoint partial of this run.
+ *
+ * Fails when the run identity was not filled, since a partial that cannot be
+ * identified could later be restored into the wrong run.
+ *
+ * @param z                Depths of the solver's grid [m]
+ * @param n_layers         Number of nodes in z
+ * @param n_faces          Number of facets in the mesh
+ * @param n_time_steps     Number of output steps in the window
+ * @param n_depths         Number of depth-map depths
+ * @param batch_size       Facets per batch
+ * @param sections         Bit set of the sections each partial holds
+ * @param depth_plan_hash  Hash of the depth-map plan, 0 when no depth product is requested
+ * @param depth_win_start  First absolute output step of the depth-map window
+ * @param depth_win_end    End (exclusive) of the depth-map window
+ * @param out              Identity to fill
+ * @param err              Reason on failure
+ * @return true on success.
+ */
 static bool buildBatchCheckpointIdentity(const double* z, std::size_t n_layers,
                                          std::size_t n_faces,
                                          std::size_t n_time_steps,
@@ -960,9 +973,8 @@ static bool buildBatchCheckpointIdentity(const double* z, std::size_t n_layers,
     }
     out = thermal::batchckpt::Identity();
     out.z.assign(z, z + n_layers);
-    // The WINDOW'S FIRST epoch, not the last: with the cadence and the step
-    // count it pins the exact span the batch integrated, which is what a
-    // partial has to belong to.
+    // The first epoch of the window, which with the cadence and the step count
+    // fixes the span the batch integrated
     out.et_seconds       = id.et_first;
     out.output_cadence_s = id.output_cadence_s;
     out.refgrid_H        = id.refgrid_H;
@@ -985,7 +997,12 @@ static bool buildBatchCheckpointIdentity(const double* z, std::size_t n_layers,
     return true;
 }
 
-// The live side of the same comparison, for a restore.
+/**
+ * @brief Identity of the current run, compared with a checkpoint's trailer on restore.
+ * @param z         Depths of the restoring solver's grid [m], or null
+ * @param n_layers  Number of nodes in z
+ * @return The identity. Only the grid is set when the run identity was not filled.
+ */
 static thermal::state_io::Identity runRestoreIdentity(const double* z,
                                                       std::size_t n_layers) {
     const RunStateIdentity& id = g_run_state_identity;
@@ -1005,9 +1022,20 @@ static thermal::state_io::Identity runRestoreIdentity(const double* z,
     return out;
 }
 
-// Apply a restore verdict to a log stream and say what happens next. Returns
-// true when the run may continue. ONE renderer, so the GPU restore and the CPU
-// restore cannot report the same verdict differently.
+/**
+ * @brief Report the verdict of a checkpoint restore.
+ *
+ * Shared by the CPU and GPU restores so that both report a verdict the same way.
+ * A v1 file lists the quantities it cannot verify. A malformed trailer or a
+ * failed identity clause is fatal.
+ *
+ * @param tag          Log prefix
+ * @param path         Checkpoint file
+ * @param status       Trailer status
+ * @param trailer_err  Trailer message, if any
+ * @param v            Restore verdict
+ * @return true when the run may continue.
+ */
 static bool reportRestoreVerdict(const char* tag, const std::string& path,
                                  thermal::state_io::TrailerStatus status,
                                  const std::string& trailer_err,
@@ -1056,45 +1084,31 @@ static bool reportRestoreVerdict(const char* tag, const std::string& path,
 // ===========================================================================
 // SUBSURFACE TEMPERATURE MAP PRODUCT (output.map_depths_m)
 //
-// Run-scope, like g_spinup_census / g_aeff_win_* above, and for the same
-// reason: the accumulator has to be reachable from the thermal drivers, the
-// radiation-coupling re-thermal and the statistics writer, and threading it
-// through four already-enormous parameter lists would add more surface than it
-// removes.
-//
-// THREAD SAFETY. Every writer owns a disjoint set of GLOBAL faces -- a CPU
-// batch, a GPU device batch, or the re-thermal's selected-face list -- and the
-// accumulator is indexed by global face, so the writes never overlap and no
-// lock is needed. That is the same property the OpenCL kernel relies on when
-// it says "each face owns its column".
-//
-// COVERAGE IS CHECKED, NOT ASSUMED. `covered[f]` is set the first time a face
-// is folded in. The writer REFUSES to emit a depth product if any face is
-// still unset, because the alternative is a map with holes that reads as
-// 0 K or -inf and looks like physics.
+// The state is global to the run because the thermal drivers, the
+// radiation-coupling re-solve and the statistics writer all reach it. Each
+// writer owns a disjoint set of facets (a CPU batch, a GPU batch, or the
+// re-solve's selected facets) and the arrays are indexed by global facet, so no
+// lock is needed. `covered[f]` is set when facet f is folded in, and the
+// product is not written unless every facet is covered.
 // ===========================================================================
 namespace {
 
+/// State of the subsurface temperature map product for this run.
 struct DepthMapRun {
     thermal::depthmap::Request     request;
     thermal::depthmap::Plan        plan;
     thermal::depthmap::Accumulator acc;
     std::vector<std::uint8_t>      covered;
-    // The plan's weights in the layout the OpenCL kernel wants.
+    // The plan's node indices and weights in the layout of the OpenCL kernel
     std::vector<int>   node_j;
     std::vector<float> weight;
-    // Accumulation window, in ABSOLUTE output-step indices. This is the
-    // STATISTICS window, not the output window: matching it is what makes the
-    // z = 0 map reproduce statistics/temperature_*.bin instead of merely
-    // resembling it.
+    // Accumulation window [win_start, win_end) in absolute output steps. It is
+    // the statistics window, so the z = 0 map equals statistics/temperature_*.bin.
     int win_start = 0;
     int win_end   = 0;
-    // The number of output frames every face must contribute. Checked at the
-    // write, not assumed: a path that ADDS where it should REPLACE shows up
-    // here as a face counted twice, and nothing else in the product would.
-    // That is not hypothetical -- the whole-mesh GPU solver is entered twice
-    // on a radiation-coupled run, and the first version of this feature
-    // averaged both windows together.
+    // Output frames each facet must contribute, checked at the write. A facet
+    // counted twice shows a path that adds where it should replace (the
+    // whole-mesh driver runs twice in a radiation-coupled run).
     int expected_samples = 0;
     std::string solver_path = "(none)";
     std::string grid_fingerprint;
@@ -1105,9 +1119,9 @@ struct DepthMapRun {
     bool with_raw = false;
     // output.map_depths_per_step: the planned depths at every step of the
     // window, float32, [depth][window step][face], filled at the same call
-    // sites and from the same column as the accumulator. `step_covered`
-    // records every (window step, face) that was stored; the writer refuses
-    // anything short of all of them.
+    // sites and from the same column as the accumulator. `step_covered` marks
+    // each stored (window step, face), and the product is not written unless
+    // all are stored.
     bool per_step = false;
     int  frame_base = 0;           // absolute step of output frame 0
     std::vector<float>        step_frames;
@@ -1118,13 +1132,22 @@ struct DepthMapRun {
 
 static DepthMapRun g_depth_map;
 
+/// True when the depth-map product is active and its plan has entries.
 static inline bool depthMapOn() {
     return g_depth_map.active && !g_depth_map.plan.empty();
 }
 
-// Where one face's values at absolute step `t_abs` go in the per-step product,
-// or nullptr when it is off. Marks the (step, face) as stored. Each face is
-// owned by one thread, as for the accumulator, so no lock is needed.
+/**
+ * @brief Destination of one facet's depth values at one step in the per-step product.
+ *
+ * Marks the (step, facet) pair as stored. Each facet is written by one thread,
+ * so no lock is needed.
+ *
+ * @param face   Global facet index
+ * @param t_abs  Absolute output step, inside the window
+ * @return Pointer to the first depth, or nullptr when the per-step product is off.
+ *         Consecutive depths are depthMapStepStride() apart.
+ */
 static inline float* depthMapStepOut(std::size_t face, int t_abs) {
     if (!g_depth_map.per_step) return nullptr;
     const std::size_t k = static_cast<std::size_t>(t_abs - g_depth_map.win_start);
@@ -1133,23 +1156,33 @@ static inline float* depthMapStepOut(std::size_t face, int t_abs) {
     return &g_depth_map.step_frames[idx];
 }
 
-// Distance between consecutive depths of one (step, face) in step_frames.
+/// Distance between consecutive depths of one (step, facet) in step_frames.
 static inline std::size_t depthMapStepStride() {
     return static_cast<std::size_t>(g_depth_map.win_end - g_depth_map.win_start) *
            g_depth_map.n_faces;
 }
 
-// Resolve the request against the run's reference depth grid. Returns false and
-// fills `err` on any refusal; the caller aborts. Called EARLY (before the
-// illumination phase) so a bad depth list costs seconds, not hours.
-// STAGE A -- everything that does NOT need the depth grid, run before the
-// illumination phase so a misspelled statistic or a duplicated depth costs
-// seconds instead of hours. The grid-dependent clauses (too deep, file-name
-// collision after snapping, projected size) cannot run here: `thermal_config`
-// is not populated until roughly a thousand lines later, so a Profile built
-// now would be a DEFAULT MOON column regardless of what the run configures.
-// Building the plan here refused a legitimate 0.60 m request on a grid_b: 32
-// run against the default grid's 0.47 m bottom -- measured, not supposed.
+/**
+ * @brief Check a depth-map request before the illumination phase (stage A).
+ *
+ * Runs every check that does not need the depth grid, so that an error in the
+ * request is found early. The checks that need the grid (depth below the
+ * bottom node, file-name collisions after snapping, size) run in
+ * depthMapPrepare(), because the thermal configuration is not complete here
+ * and a grid built now would be the default one.
+ *
+ * @param depths_m      Requested depths [m]. Empty turns the product off.
+ * @param snap_to_node  Sample the nearest node instead of interpolating
+ * @param stat_names    Statistics to write, a subset of avg, max, min
+ * @param n_faces       Number of facets
+ * @param with_raw      Also write the raw sum and count files
+ * @param win_start     First absolute output step of the statistics window
+ * @param win_steps     Number of output steps in the window
+ * @param per_step      Also write the depths at every step (output.map_depths_per_step)
+ * @param frame_base    Absolute output step of output frame 0
+ * @param err           Reason on failure
+ * @return false on an invalid request. The caller stops the run.
+ */
 static bool depthMapValidateRequest(const std::vector<double>& depths_m,
                                     bool snap_to_node,
                                     const std::vector<std::string>& stat_names,
@@ -1165,7 +1198,7 @@ static bool depthMapValidateRequest(const std::vector<double>& depths_m,
                   "map_depths_m: [0.0, 0.01, 0.02, 0.05].";
             return false;
         }
-        return true;   // off, and byte-neutral
+        return true;   // product off, nothing changes
     }
 
     thermal::depthmap::Request req;
@@ -1196,18 +1229,25 @@ static bool depthMapValidateRequest(const std::vector<double>& depths_m,
     return true;
 }
 
-// STAGE B -- the grid-bound build. Called once `thermal_config` is populated
-// (the `thermal_config_populated` marker) and before the solve, so the plan is
-// resolved against the grid the solver will actually integrate.
+/**
+ * @brief Build the depth-map plan on the reference depth grid (stage B).
+ *
+ * Called after the thermal configuration is complete and before the solve, so
+ * the plan uses the grid the solvers integrate on. Allocates the accumulator
+ * and, for the per-step product, the frames, which are limited to 8 GiB.
+ *
+ * @param config  Thermal configuration
+ * @param err     Reason on failure
+ * @return false on failure. The caller stops the run.
+ */
 static bool depthMapPrepare(const thermal::Config& config, std::string& err) {
     if (!g_depth_map.requested) return true;
     const thermal::depthmap::Request& req = g_depth_map.request;
     const size_t n_faces  = g_depth_map.n_faces;
     const bool   with_raw = g_depth_map.with_raw;
 
-    // The reference grid, derived exactly as CpuStateCheckpoint and every
-    // solver derive it (including refgrid_H, so a per-face property map does
-    // not put the plan on a different grid from the solve).
+    // The reference grid, built as CpuStateCheckpoint and the solvers build it,
+    // including refgrid_H for a per-facet property map
     thermal::Planet ref_planet(config.getProperty("planet", "Moon"));
     applyConfiguredThermo(ref_planet, config);
     thermal::Profile ref_profile(ref_planet, 0.0, config, false,
@@ -1215,9 +1255,9 @@ static bool depthMapPrepare(const thermal::Config& config, std::string& err) {
     const auto& z = ref_profile.z();
     const int n_layers = static_cast<int>(ref_profile.nlayers);
 
-    // The SURFACE (lattice) diurnal skin depth, the same expression the
-    // equilibration seed uses. It is only an error-budget scale: it is reported
-    // in depth_map_z.json and never enters the product.
+    // Diurnal skin depth at the surface, with cp at 200 K (600 J kg^-1 K^-1 if
+    // that is below 100), as in the equilibration seed. Only a scale for the
+    // error budget reported in depth_map_z.json. It does not enter the product.
     double cp_for_skin = ref_planet.cp0;
     {
         double T_pow = 200.0;
@@ -1302,42 +1342,15 @@ static bool depthMapPrepare(const thermal::Config& config, std::string& err) {
 }
 
 // ---------------------------------------------------------------------------
-// The per-location depth series (locations/*_depths.csv) checked against the
-// run's own depth grid -- EARLY, at the same stage-B point the depth map uses,
-// so a request the engine cannot honor costs seconds instead of a whole solve.
-//
-// PAUL'S RULING, 2026-09-07: "Yes, refuse depths greater than the bottom model
-// grid layer." Before this, the CSV silently extrapolated below the deepest
-// solved node with Fourier's law (T = T_bottom + Qb*(z - z_bottom)/k_bottom)
-// and a warning, while the depth MAP refused (D9). Two depth products with two
-// policies, distinguishable only by a log line, is the silent-substitution
-// class; the ruling collapses them onto the map's rule. The refusal text itself
-// is thermal::depthmap::tooDeepRefusal(), shared with buildPlan, so the two can
-// no longer drift -- and so the key it names stays `thermal.thermal_b`.
-//
-// ⭐ WHY THE REFERENCE GRID IS ENOUGH, measured rather than assumed. The check
-// resolves the grid at refGridHOverride, and a per-face H map gives each face
-// its own grid -- so the obvious worry is a site whose bottom node is
-// SHALLOWER than the reference's, which this could not see. It cannot happen:
-// BOTH grid generators put the bottom at
-//     z_max = config.b * delta_0,   delta_0 = sqrt(2*kappa_0/omega),
-// and kappa_0 is ks/(rhos*cp) -- the z = 0 limit of the exponential
-// densification, where exp(-z/H) = 1 and H cancels identically
-// (thermal_model.cpp generateAdaptiveGrid, and generateStableGrid via
-// kappa_ref). H moves the NODE SPACING, never the bottom. Verified on the
-// engine: four sites at H = 0.037-0.115 m from a synthetic per-face map all
-// report "deepest SOLVED node at 0.4706 m", the reference value.
-//
-// ⚠️ So the per-site check at the export is a BACKSTOP THAT CANNOT FIRE TODAY,
-// and it is kept as one rather than cited as coverage. It would start earning
-// its place the moment a per-face ks / rhos / cp map exists, and it fails the
-// run instead of fabricating a column, which is the right failure either way.
-// The run's REFERENCE depth grid -- the one every face shares unless a per-face
-// H map is loaded -- derived exactly as depthMapPrepare and every solver derive
-// it. One copy, because stage B now has three consumers (the depth map, the
-// depth-CSV range check and the per-location column recorder) and three
-// hand-rolled copies of a five-line Planet/Profile construction is three places
-// for refGridHOverride to be forgotten.
+/**
+ * @brief Depths of the run's reference depth grid.
+ *
+ * Built as depthMapPrepare() and the solvers build it, including refgrid_H.
+ * Every facet shares this grid unless a per-facet H map is loaded.
+ *
+ * @param config  Thermal configuration
+ * @return Node depths [m], surface first.
+ */
 static std::vector<double> referenceDepthGrid(const thermal::Config& config) {
     thermal::Planet ref_planet(config.getProperty("planet", "Moon"));
     applyConfiguredThermo(ref_planet, config);
@@ -1348,32 +1361,36 @@ static std::vector<double> referenceDepthGrid(const thermal::Config& config) {
 }
 
 // ---------------------------------------------------------------------------
-// PRE-FLIGHT DEPTH-GRID AND DISCLOSURE BANNER.  REPORT-ONLY.
-//
-// Everything printed here was already computed at setup and then never shown.
-// A run's depth grid decided which physics it could represent -- and the log
-// said nothing about it: not the number of layers, not how deep the column
-// went, not the skin depth the grid was built on, and not that an ice-stability
-// depth can be the bottom of the domain rather than a measurement.
-//
-// A number chosen silently is worse than one chosen by hand, because nobody can
-// check it. So this prints the value AND where it came from, and every line is
-// written for a reader who does not already know what a skin depth is.
-//
-// It builds one reference column (the same Profile every solver and every
-// checkpoint derives) and writes to stdout. It changes nothing.
-// ---------------------------------------------------------------------------
-// The reference body every driver rebuilds for itself: Planet(config's
-// `planet`) with the config's thermophysical overrides applied. Four sites in
-// this file need only its periods or its name and were each open-coding the
-// same two lines; the pairing matters, because a Planet WITHOUT
-// applyConfiguredThermo carries body defaults and is the built-in-body property-override trap.
+/**
+ * @brief The configured body with the configured thermophysical properties applied.
+ *
+ * A Planet built from the body name alone carries the built-in defaults and
+ * misses any property set in the configuration, so the two steps go together.
+ *
+ * @param config  Thermal configuration
+ * @return The body.
+ */
 static thermal::Planet referenceBody(const thermal::Config& config) {
     thermal::Planet p(config.getProperty("planet", "Moon"));
     applyConfiguredThermo(p, config);
     return p;
 }
 
+/**
+ * @brief Print the depth grid and what it can resolve, before the run starts.
+ *
+ * Builds the reference column and reports the grid settings and where each
+ * came from, the number of layers, the bottom depth, the diurnal skin depth,
+ * and the column depth in skin depths of the day and, for a window of a
+ * quarter year or more, of the window and of the year. When ice stability is
+ * on, it explains that ice depths at the bottom of the column are censored.
+ * Nothing is changed.
+ *
+ * @param config                 Thermal configuration
+ * @param window_days            Length of the output window [d]
+ * @param ice_stability_on       thermal.compute_ice_stability is set
+ * @param ice_product_reachable  The selected solver path fills the ice-stability product
+ */
 static void printDepthGridPreflight(const thermal::Config& config,
                                     double window_days,
                                     bool ice_stability_on,
@@ -1388,17 +1405,12 @@ static void printDepthGridPreflight(const thermal::Config& config,
     const double delta_0 = thermal::eqGridSkinDepth(z.data(), n_layers, config.b);
     if (!(delta_0 > 0.0)) return;
 
-    // A LOCAL stream: std::cout arrives here carrying whatever fixed/precision
-    // state an earlier banner left on it, which is how a log comes to report
-    // numbers that are not the numbers the run used.
+    // A local stream, unaffected by format state left on std::cout
     std::ostringstream o;
     o << std::defaultfloat << std::setprecision(6);
 
-    // "Built in" vs "from the config": the three grid knobs carry struct
-    // defaults, and a config that never mentions them still gets a column of a
-    // definite depth. Saying which is which is the whole point of the banner.
-    // Equality with the default is the only signal available without adding a
-    // config key, so the wording claims exactly what it can prove.
+    // Equality with the built-in default is the only sign that a value was not
+    // set, so the label allows for a configuration that sets the default value
     auto provenance = [](int value, int builtin) {
         return (value == builtin)
             ? " [built-in default; the config either omits this key or sets the "
@@ -1414,10 +1426,7 @@ static void printDepthGridPreflight(const thermal::Config& config,
       << provenance(config.m, 10) << "\n"
       << "  thermal.thermal_n          : " << config.n
       << provenance(config.n, 15)
-      // thermal_n is read ONLY by generateStableGrid. Under the shipped
-      // ADAPTIVE_GRID it is inert, and a user who tunes it and sees nothing
-      // move has no way to find that out -- which is the silence this banner
-      // exists to break, reproduced inside the banner itself.
+      // thermal_n is read only by generateStableGrid, not by the default adaptive grid
       << (config.ADAPTIVE_GRID
               ? "\n                               (INERT: thermal_n is read only "
                 "by the legacy non-adaptive grid;\n"
@@ -1437,10 +1446,9 @@ static void printDepthGridPreflight(const thermal::Config& config,
       << "  Grid skin depth delta_0    : " << delta_0
       << " m   (= z_max / thermal_b)\n";
     if (!config.ADAPTIVE_GRID) {
-        // generateStableGrid grows layers until z exceeds b*delta and then adds
-        // one more, so z_max OVERSHOOTS b*delta by that last layer. z_max/b is
-        // then an upper bound on the true skin depth, not the skin depth -- and
-        // every meter figure derived from it below inherits the overshoot.
+        // generateStableGrid stops at the first node at or below b delta, so
+        // z_max exceeds b delta by up to one layer and z_max/b overestimates the
+        // skin depth
         o << "                               (thermal.ADAPTIVE_GRID is OFF: the "
              "legacy grid overshoots\n"
              "                                z_max = b*delta_0 by its last "
@@ -1467,19 +1475,11 @@ static void printDepthGridPreflight(const thermal::Config& config,
       << (day_s / 86400.0) << " d) -- this IS thermal_b, by construction\n"
       << std::defaultfloat << std::setprecision(6);
 
-    // The run's own window, when it is long enough for a seasonal wave to be
-    // the thing the user is asking about. A quarter of the body's orbital year
-    // is the threshold, and it is named rather than left implicit.
-    //
-    // ⛔ BOTH rows are printed, and that is deliberate. A skin depth is defined
-    // by the PERIOD of a wave, not by how long you looked at it, so the window
-    // row alone would flatter a run whose window is shorter than the seasonal
-    // wave it is trying to resolve (a 120-day lunar window reports ~1.7x more
-    // skin depths against `sqrt(120/29.5)` than against `sqrt(365/29.5)`, in
-    // the non-conservative direction). The window row answers "what is the
-    // longest period this window can contain"; the orbital-year row answers
-    // "how deep is this column against the seasonal wave itself". Neither
-    // alone is the whole answer, so neither is printed alone.
+    // Windows of at least a quarter of the orbital year get two rows: the
+    // window length, the longest period the window can contain, and the year,
+    // the period of the seasonal wave. Skin depth scales as sqrt(P), so the
+    // window row alone overstates the depth in skin depths when the window is
+    // shorter than a year.
     const double window_s = window_days * 86400.0;
     const bool   has_season = (year_s > 1.5 * day_s);
     if (has_season && window_s >= 0.25 * year_s && day_s > 0.0) {
@@ -1500,17 +1500,14 @@ static void printDepthGridPreflight(const thermal::Config& config,
              "the column is deep\n"
              "    enough for what you are asking.\n";
     } else if (!(day_s > 0.0) || !(year_s > 0.0)) {
-        // No usable period at all. Say so; the alternative is a branch that
-        // prints nothing and reads as "there is no seasonal issue here".
+        // No usable period. Printed, so that silence is not read as "no seasonal issue".
         o << "    (no seasonal row: this body's periods resolve to day = "
           << day_s << " s, year = " << year_s
           << " s, so no second period can be formed)\n";
     } else if (!has_season) {
-        // A synchronous satellite: Planet::year is its orbital period about its
-        // PRIMARY and equals its day, so the heliocentric seasonal cycle this
-        // engine would need is not in the property table at all. Printing
-        // nothing here would be indistinguishable from "this body has no
-        // season", which for an outer-planet moon is false.
+        // A synchronous satellite: Planet::year is the orbital period about its
+        // primary and equals its day. The heliocentric year is not in the
+        // property table, so no seasonal row can be formed.
         o << "    (no seasonal row: this body's `year` (" << std::fixed
           << std::setprecision(4) << (year_s / 86400.0)
           << " d) is not longer than its day (" << (day_s / 86400.0)
@@ -1582,10 +1579,7 @@ static void printDepthGridPreflight(const thermal::Config& config,
              "    squared, so deepening the grid without lengthening the "
              "spin-up makes this worse first.\n";
         if (!ice_product_reachable) {
-            // Said HERE and not only at the end of the run. The existing
-            // "[Ice stability] WARNING: requested but accumulator not ready"
-            // fires after the whole solve; a user who asked for the product
-            // deserves to learn it will not arrive before paying for the run.
+            // Reported before the solve as well as after it
             o << "    ⚠ BUT NOT ON THIS SOLVER PATH: the ice-stability "
                  "accumulator is filled by the GPU\n"
                  "      persistent solver and the CPU SIMD-batch solver only. "
@@ -1599,6 +1593,26 @@ static void printDepthGridPreflight(const thermal::Config& config,
     std::cout << o.str();
 }
 
+/**
+ * @brief Check the per-location depth series (output.depths_file) against the reference grid.
+ *
+ * Runs at stage B, with depthMapPrepare(), so that a depth below the deepest
+ * node stops the run before the solve, as it does for the depth map. The two
+ * share the message thermal::depthmap::tooDeepRefusal(). Depths are not
+ * extrapolated below the grid. Both grid generators put the bottom at
+ * b delta_0, with delta_0 from the surface diffusivity ks/(rhos cp), which does
+ * not depend on H. A per-facet H map therefore changes the node spacing but
+ * not the bottom, and the reference grid stands for every location. The
+ * per-location check at the export remains as a backstop for a future
+ * per-facet ks, rhos or cp map.
+ *
+ * @param config       Thermal configuration
+ * @param z            Reference grid depths [m]
+ * @param depths_m     Requested depths [m]
+ * @param depths_file  File the depths came from, for messages
+ * @param err          Reason on failure
+ * @return false if a depth is not finite, negative, or below the deepest node.
+ */
 static bool depthCsvValidateDepths(const thermal::Config& config,
                                    const std::vector<double>& z,
                                    const std::vector<double>& depths_m,
@@ -1641,11 +1655,8 @@ static bool depthCsvValidateDepths(const thermal::Config& config,
         }
     }
 
-    // Save and restore BOTH the field flags and the PRECISION. This runs at
-    // stage B, before the solver and every downstream diagnostic, so leaking
-    // setprecision(4) here would silently re-format every default-format number
-    // in the rest of the run's log. (The identical pattern at the export is
-    // harmless only because it runs last.)
+    // Restore the flags and the precision of std::cout, which the rest of the
+    // run's log uses
     {
         const std::ios::fmtflags cf = std::cout.flags();
         const std::streamsize    cp = std::cout.precision();
@@ -1661,33 +1672,23 @@ static bool depthCsvValidateDepths(const thermal::Config& config,
 }
 
 // ===========================================================================
-// PHASE 2H -- locations/*_depths.csv backed by the MESH SOLVER's own column.
+// LOCATION DEPTH SERIES FROM THE MESH SOLVE (locations/*_depths.csv)
 //
-// Before this, the CSV at a site and statistics/temperature_*.bin at the same
-// face came from two different integrations:
-// runThermalModelDepthSeries re-solved a standalone 1-D column with its own
-// seed repair window (seed_config.seed_forcing_steps), its own anchor census
-// and its own absorbed-flux composition -- its own comment says it is "NOT
-// IDENTICAL TO THE MESH-WIDE PATH". Nothing downstream could tell.
-//
-// The fix is to RECORD the located faces' columns during the whole-mesh solve
-// and write the CSV from those. Which solver ran therefore decides whether the
-// CSV is mesh-backed, and the run says which it got -- in the log AND in the
-// CSV's own header, so a file on disk carries its provenance.
-//
-// ⛔ THE SURFACE CONVENTION DIFFERS BY PATH and the recorder must honor the
-// path it is recording, not a favorite. The CPU SIMD-batch path publishes a
-// RE-EVALUATED surface node (thermal::outputSurfaceTempBatch) at every frame
-// but its own node 0 at frame 0; the CPU scalar path publishes model.T(i, 0)
-// itself. A CSV row at z = 0 that carries anything other than what THAT path's
-// surface product carries reintroduces, at z = 0, exactly the CSV-vs-map
-// disagreement this phase exists to remove.
+// The columns of the located facets are recorded during the whole-mesh solve,
+// so that the CSV and statistics/temperature_*.bin at the same facet come from
+// one integration. Otherwise runThermalModelDepthSeries() re-solves a
+// standalone 1-D column with its own seed and flux composition. The log and
+// the CSV header state which source was used.
+// The z = 0 row must carry the surface value of the recording path's own
+// surface product. The CPU SIMD-batch path writes a re-evaluated surface node
+// (thermal::outputSurfaceTempBatch) at every frame but node 0 at frame 0. The
+// CPU scalar path writes model.T(i, 0).
+// ===========================================================================
+/// Recorder of the located facets' columns during the whole-mesh solve.
 struct LocationColumnsRun {
     thermal::depthmap::Series series;
-    // The reference grid the recorder is sized for. The site -> face and
-    // site -> slot maps live in `series` (slot_of_face / face_of_slot); keeping
-    // a second copy here would be a second thing to keep in step, and the
-    // export resolves through series.slot(face) anyway.
+    // Reference grid the recorder is sized for. The facet-to-slot maps are in
+    // `series` (series.slot(face)).
     std::vector<double> z;
     std::string grid_fingerprint;
     std::string solver_path = "(none)";
@@ -1695,28 +1696,42 @@ struct LocationColumnsRun {
 };
 static LocationColumnsRun g_loc_columns;
 
+/// True while the per-location column recorder is active.
 static inline bool locationColumnsOn() { return g_loc_columns.active; }
 
-// -1 when this face is not a recorded site, which is the overwhelmingly common
-// case -- one integer load and a compare on the solver's hot path.
+/**
+ * @brief Recorder slot of a facet.
+ * @param face  Global facet index
+ * @return Slot index, or -1 when the facet is not a recorded location or the recorder is off.
+ */
 static inline int locationColumnSlot(std::size_t face) {
     return g_loc_columns.active ? g_loc_columns.series.slot(face) : -1;
 }
 
-// Name the path that is about to record. SEPARATE from the grid check below
-// because the CPU SCALAR path has no single reference grid to check -- it
-// builds one per face, and the recorder therefore verifies each face's z[]
-// elementwise as it records. Without this the provenance line in every CSV
-// from that path read "on the (none) path", which is a provenance line that
-// tells the reader nothing. Measured, not supposed: it is what the first
-// --no-simd-batch arm printed.
+/**
+ * @brief Name the solver path that records the location columns, for the CSV header.
+ *
+ * Separate from locationColumnsVerifyGrid() because the CPU scalar path builds
+ * one grid per facet and checks each facet's z[] as it records.
+ *
+ * @param path_name  Solver path name
+ */
 static inline void locationColumnsSetPath(const char* path_name) {
     if (locationColumnsOn()) g_loc_columns.solver_path = path_name;
 }
 
-// Called by each whole-mesh solver before it integrates, exactly as
-// depthMapVerifyGrid is. A recorder sized for a grid the solver did not build
-// would store columns whose z[] is not the one the export interpolates on.
+/**
+ * @brief Check that a whole-mesh solver's grid is the one the recorder was sized for.
+ *
+ * Called by each whole-mesh solver before it integrates, as depthMapVerifyGrid()
+ * is. On a mismatch the recorder is turned off and the depth CSVs fall back to
+ * the standalone 1-D solve, with a message.
+ *
+ * @param z          Solver grid depths [m]
+ * @param n_layers   Number of nodes
+ * @param path_name  Solver path name, used if locationColumnsSetPath() was not called
+ * @return false on a mismatch.
+ */
 static bool locationColumnsVerifyGrid(const double* z, std::size_t n_layers,
                                       const char* path_name) {
     if (!locationColumnsOn()) return true;
@@ -1736,19 +1751,30 @@ static bool locationColumnsVerifyGrid(const double* z, std::size_t n_layers,
         g_loc_columns.active = false;
         return false;
     }
-    // BACKSTOP ONLY. The authoritative label comes from
-    // locationColumnsSetPath(), which reads the same ptm::ThermalSolverPath the
-    // run's own "[thermal-solver] PATH:" banner is derived from -- so a CSV's
-    // provenance line and the banner cannot name different solvers. This
-    // internal name is used only when no disclosure has been made, and it
-    // matches the depth map's own solver_path field in depth_map_z.json.
+    // Used only when locationColumnsSetPath() was not called. That label is
+    // taken from the same ptm::ThermalSolverPath as the "[thermal-solver] PATH:"
+    // banner, and this one matches solver_path in depth_map_z.json.
     if (g_loc_columns.solver_path == "(none)")
         g_loc_columns.solver_path = path_name;
     return true;
 }
 
-// Stage B: resolve the sites to mesh faces and size the recorder. Runs beside
-// depthMapPrepare, on the same populated thermal_config, before the solve.
+/**
+ * @brief Map the locations to facets and size the column recorder (stage B).
+ *
+ * Runs with depthMapPrepare(), on the complete thermal configuration, before
+ * the solve. On a GPU run the recorder stays off, since the GPU persistent
+ * solver keeps no per-frame column, and the depth CSVs come from the
+ * standalone 1-D solve. The recorder is limited to 2 GiB.
+ *
+ * @param config            Thermal configuration
+ * @param z                 Reference grid depths [m]
+ * @param mesh              Mesh
+ * @param locations_file    Locations CSV (name, latitude, longitude)
+ * @param total_time_steps  Number of frames to record
+ * @param err               Reason on failure
+ * @return false if the recorder does not fit the limit. The caller stops the run.
+ */
 static bool locationColumnsPrepare(const thermal::Config& config,
                                    const std::vector<double>& z,
                                    const std::shared_ptr<Mesh>& mesh,
@@ -1758,12 +1784,8 @@ static bool locationColumnsPrepare(const thermal::Config& config,
     g_loc_columns = LocationColumnsRun{};
     if (!mesh || mesh->faces.empty() || total_time_steps <= 0) return true;
 
-    // Do not allocate for a solver that cannot record. The GPU persistent
-    // solver keeps no per-frame column, so on a GPU run this buffer would be
-    // filled with nothing, held for the whole integration -- up to the 2 GiB
-    // ceiling -- and thrown away, and its size check could refuse a run for a
-    // product it was never going to produce. Announced, because "the recorder
-    // is off" is a fact about the CSVs the user is about to get.
+    // The GPU persistent solver keeps no per-frame column, so nothing is
+    // allocated for it. The message tells the user where the CSVs come from.
     if (config.getPropertyBool("use_gpu_thermal", false)) {
         std::cout << "[location-columns] thermal.use_gpu is set, and the GPU "
                      "persistent solver keeps no per-frame T(z) column, so the "
@@ -1795,10 +1817,8 @@ static bool locationColumnsPrepare(const thermal::Config& config,
     }
     if (faces.empty()) return true;
 
-    // 2 GiB. Generous for a handful of sites and still refuses the request that
-    // is a disk event rather than a product: the ice-layer configs reach ~450
-    // layers, and 450 x 1440 frames x 8 B is 5 MiB per site, so this ceiling is
-    // ~370 site-runs of that shape.
+    // Limit 2 GiB, 8 bytes per value. 450 layers x 1440 frames is about 5 MiB
+    // per location.
     std::string refusal;
     if (!g_loc_columns.series.allocate(mesh->faces.size(), faces,
                                        static_cast<std::size_t>(total_time_steps),
@@ -1831,9 +1851,17 @@ static bool locationColumnsPrepare(const thermal::Config& config,
     return true;
 }
 
-// The grid the SOLVER built must be the grid the plan was built on. Anything
-// else means the plan's (j, w) index a different column from the one being
-// integrated -- a wrong-depth map that no output would betray.
+/**
+ * @brief Check that a solver's grid is the grid the depth-map plan was built on.
+ *
+ * Otherwise the plan's node indices and weights would address another column.
+ * On success the solver path is recorded for depth_map_z.json.
+ *
+ * @param z          Solver grid depths [m]
+ * @param n_layers   Number of nodes
+ * @param path_name  Solver path name
+ * @return false on a mismatch, which is fatal for the depth map.
+ */
 static bool depthMapVerifyGrid(const double* z, size_t n_layers,
                                const char* path_name) {
     if (!depthMapOn()) return true;
@@ -1861,105 +1889,65 @@ static bool depthMapVerifyGrid(const double* z, size_t n_layers,
 }
 
 // ---------------------------------------------------------------------------
-// CPU SCALAR PATH (plan phase 2D).
+// DEPTH MAP ON THE CPU SCALAR PATH
 //
-// This path builds a Profile -- and therefore a depth grid -- PER FACE
-// (thermal_model.cpp, generateAdaptiveGrid, called from Profile's constructor
-// with that face's own H). The rest of the engine puts every face on one
-// reference grid, which is what lets one set of (node, weight) pairs describe
-// the whole mesh.
+// This path builds a Profile, and so a depth grid, for each facet. The rest of
+// the engine puts every facet on one reference grid, which lets one set of
+// (node, weight) pairs describe the whole mesh. Without a per-facet property
+// map all per-facet grids are the reference grid, and each facet's grid is
+// compared with the plan's before its column is folded in.
 //
-// WHEN THOSE PER-FACE GRIDS ARE ALL THE SAME GRID, and they are whenever no
-// per-face property map is loaded, this path is not a special case at all: the
-// plan the reference grid produced is the plan every face would produce, and
-// the product is the SIMD-batch path's product computed one face at a time.
-// The engine used to refuse the whole path anyway. It now refuses only the
-// combination that is genuinely under-determined, and it VERIFIES the rest
-// rather than asserting it: every face's own grid is compared against the
-// plan's before its column is folded, so "the grids agree" is measured on the
-// grids and not inferred from the absence of a map.
-//
-// WHY THE PER-FACE-MAP COMBINATION IS STILL REFUSED, in full, because this is
-// the decision the phase existed to make:
-//
-//   With a per-face H map and an adaptive grid, face A and face B solve on
-//   different nodes. Snapping each face to ITS nearest node then samples a
-//   surface that undulates from facet to facet, and the file name -- which
-//   carries one depth -- could only be one facet's answer stamped on all of
-//   them. Turning snapping off does fix the NAME (every facet is interpolated
-//   to exactly the requested depth, so the resolved depth is single-valued
-//   again) but not the PRODUCT: statistics/depth_map_z.json carries one
-//   `native_z_m`, one `node_j`, one `weight_on_j_plus_1` and one interpolation
-//   error budget per depth, and on a per-face grid each of those is a
-//   distribution. Emitting one facet's numbers as the manifest for a map
-//   assembled from many is the same defect the depth product's own refusals
-//   exist to prevent -- physics over part of the area, something else over the
-//   rest, distinguishable only by a log line.
-//
-//   Shipping it properly means a per-face error budget: a manifest that
-//   reports the spread of the resolved depths and of the bias, not a single
-//   value. That is a different product from the one this schema describes, and
-//   inventing it silently under the existing schema version would be worse
-//   than refusing. So the refusal names the map, names both remedies, and says
-//   what the missing product would be.
+// With a per-facet H map and the adaptive grid, facets solve on different
+// nodes, and the depth map is not supported on this path. Snapping would put
+// one depth label on different depths. Interpolation would give each facet the
+// requested depth, but depth_map_z.json records one native_z_m, node_j,
+// weight_on_j_plus_1 and error budget per depth, which would then vary by facet.
 // ---------------------------------------------------------------------------
 
-// Does this run give every face the same depth grid? Decidable from the
-// configuration and the loaded property map, before any solving.
-//
-// The only per-face input to generateAdaptiveGrid is H (Profile's constructor
-// applies H_override to its own Planet copy, and kappa(z) carries exp(-z/H)),
-// so a run with no per-face H override puts every face on one grid. With
-// ADAPTIVE_GRID off the grid comes from generateStableGrid, whose inputs are
-// the surface skin depth and (m, n, b) -- none of which carry H -- so the
-// grids are uniform there whatever the map says.
-// ⛔ Takes the SAME vector the per-face loop reads, not a Planet. The streamed
-// driver's per-face H comes from its own `face_H_overrides` parameter; its
-// `planet` is used for the albedo model. Today's single caller derives one from
-// the other so they agree, but a guard that inspects a different object from
-// the one that varies the grid is a guard that can be right by luck.
-// (Found by code-review, 2026-09-07.)
-//
-// The ADAPTIVE_GRID clause is correct and, in THIS binary, unreachable: nothing
-// in main() or config_parser.cpp ever assigns Config::ADAPTIVE_GRID, so it is
-// always the `true` default and only the standalone tools override it. Kept
-// because the predicate is a statement about the grid builder, not about what
-// the YAML happens to expose today -- but nothing prints a message that depends
-// on it, because a message that cannot be printed cannot be checked.
+/**
+ * @brief Whether every facet of a CPU scalar run is solved on the same depth grid.
+ *
+ * The only per-facet input to generateAdaptiveGrid is H, so the grids are
+ * uniform without per-facet H values. generateStableGrid does not depend on H.
+ * The argument is the vector the per-facet loop reads, not a Planet, so that
+ * the test inspects the input that varies the grid. Config::ADAPTIVE_GRID is
+ * not set by the configuration parser, so the first clause is reached only
+ * from the standalone tools.
+ *
+ * @param face_H_overrides  Per-facet H [m], or null or empty for none
+ * @param config            Thermal configuration
+ * @return true if all facets share one grid.
+ */
 static bool scalarGridsAreUniform(const std::vector<double>* face_H_overrides,
                                   const thermal::Config& config) {
     if (!config.ADAPTIVE_GRID) return true;
     return !face_H_overrides || face_H_overrides->empty();
 }
 
-// Set by a solver thread when a face's own grid turns out not to be the grid
-// the plan was resolved against. Checked by the driver after the parallel loop
-// -- a thread cannot end the run, and a message printed from inside one and
-// then ignored is not a refusal.
+// Set by a solver thread when a facet's grid is not the plan's grid. The driver
+// checks it after the parallel loop (depthMapScalarGridCheckPassed), since a
+// thread cannot end the run.
 static std::atomic<bool> g_depth_scalar_grid_failed{false};
 static std::mutex g_depth_scalar_grid_mu;
 static std::string g_depth_scalar_grid_msg;
 
-// Fold one CPU-scalar face's whole T(z, t) history into the accumulator.
-//
-// `T` is the model's own matrix, rows = time steps (absolute, including the
-// spin-up prefix), columns = depth nodes, column-major -- so one face's column
-// at step i starts at &T(i, 0) and strides by T.outerStride(). Eigen's default
-// storage order is what makes that true, and the assertion below is what keeps
-// it true.
-//
-// NO SURFACE OVERRIDE, and that is a difference from the SIMD-batch path
-// rather than an omission. This path publishes T(i, 0) itself as the face's
-// surface temperature (see runThermalModelWithMatchedTimes), so node 0 IS the
-// number that reaches statistics/temperature_*.bin and a z = 0 map built on it
-// reproduces that file. The SIMD path publishes a re-evaluated surface node and
-// therefore has to pass one.
-//
-// Thread-safe by ownership: every writer touches only its own face's slots in
-// the accumulator, exactly as the batch and device paths do.
-// `z` is a raw pointer, not a vector reference: the solver's own grid lives in
-// a 64-byte-aligned allocator's vector, which is a DIFFERENT type from
-// std::vector<double> and will not bind to one.
+/**
+ * @brief Fold one CPU scalar facet's temperature history into the depth-map accumulator.
+ *
+ * T holds one row per absolute time step (spin-up included) and one column per
+ * node, in Eigen's column-major storage, so the column at step i starts at
+ * &T(i, 0) with stride T.outerStride(). The static_assert keeps that true.
+ * Node 0 is used as the surface value, because this path writes T(i, 0) to
+ * statistics/temperature_*.bin. The facet's contribution replaces any earlier
+ * one. Each thread writes only its own facet, so no lock is needed.
+ *
+ * @param face      Global facet index
+ * @param z         The facet's grid depths [m] (a raw pointer, since the solver's
+ *                  grid uses an aligned allocator)
+ * @param n_layers  Number of nodes
+ * @param T         Temperature history [K]
+ * @param n_steps   Number of rows of T
+ */
 static void depthMapFoldScalarFace(size_t face,
                                    const double* z, size_t n_layers,
                                    const Eigen::MatrixXd& T,
@@ -1970,11 +1958,8 @@ static void depthMapFoldScalarFace(size_t face,
     if (!depthMapOn()) return;
     if (g_depth_scalar_grid_failed.load(std::memory_order_relaxed)) return;
 
-    // The face's OWN grid against the plan's. Measured, not assumed: the
-    // uniformity test above is a statement about the inputs, and this is a
-    // statement about the grids themselves. A face whose grid has the same
-    // LENGTH at different depths is exactly what an input-level test cannot
-    // see, and it is the failure that would ship a wrong-depth map.
+    // Compare the facet's grid with the plan's node by node, which also catches
+    // a grid of the same length at other depths
     bool same = (n_layers == g_depth_map.plan.z.size());
     if (same) {
         for (size_t i = 0; i < n_layers; ++i) {
@@ -1999,12 +1984,8 @@ static void depthMapFoldScalarFace(size_t face,
         return;
     }
 
-    // REPLACE, not add, exactly as the SIMD-batch driver does before its first
-    // fold of a batch. Neither CPU scalar driver is re-entered today -- depth
-    // maps with radiation on a CPU solver are refused before the run starts --
-    // but the batch driver IS re-entered on that path, and the asymmetry would
-    // become a double-counted average the moment that refusal were relaxed.
-    // One face, once, so it costs nothing. (Found by code-review, 2026-09-07.)
+    // Replace, not add, as the SIMD-batch driver does, so that a re-entered
+    // driver does not count the facet twice
     g_depth_map.acc.resetFace(face);
 
     const int lo = std::max(0, g_depth_map.win_start);
@@ -2019,10 +2000,11 @@ static void depthMapFoldScalarFace(size_t face,
     g_depth_map.covered[face] = 1u;
 }
 
-// The driver-side half of the per-face grid check. A solver thread cannot end
-// the run, and a message printed from inside one and then ignored is not a
-// refusal -- it is the "message in a line nobody branches on" shape this
-// project has already shipped once. Returns false to fail the run.
+/**
+ * @brief Report a per-facet grid mismatch found by depthMapFoldScalarFace().
+ * @param path_name  Solver path name
+ * @return false if a mismatch was found. The caller stops the run.
+ */
 static bool depthMapScalarGridCheckPassed(const char* path_name) {
     if (!g_depth_scalar_grid_failed.load(std::memory_order_relaxed)) return true;
     std::string msg;
@@ -2036,17 +2018,25 @@ static bool depthMapScalarGridCheckPassed(const char* path_name) {
     return false;
 }
 
-// Fold one GPU batch's float32 accumulators into the run-scope (float64) one.
-// `replace` is for the radiation-coupling re-thermal, which re-integrates a
-// face and must REPLACE its contribution rather than add a second copy.
-//
-// PRECISION, stated rather than discovered: the device sums in float32, so the
-// depth AVERAGE carries the float32 running-sum error of the window -- bounded
-// by ~n*ulp(sum)/2, i.e. <= 0.01 K worst case over a 1440-step window at 400 K
-// and ~2e-4 K in practice. The MAX and MIN are exact selections and carry none.
-// The CPU SIMD path accumulates the same quantity in float64. That is the same
-// asymmetry the solvers themselves have, and it is what the CPU-vs-GPU
-// agreement figure in depth_map_z.json is for.
+/**
+ * @brief Add one GPU batch's depth-map accumulators to the run's accumulator.
+ *
+ * The device sums in float32, so the average carries the rounding error of a
+ * float32 running sum, of order 0.01 K at most over 1440 steps at 400 K. The
+ * maximum and minimum are exact. The CPU SIMD path sums in float64.
+ *
+ * @param bsum            Sums, [depth][batch facet]
+ * @param bmax            Maxima [K], same layout
+ * @param bmin            Minima [K], same layout
+ * @param batch_start     Index of the batch's first entry
+ * @param batch_n         Number of facets in the batch
+ * @param n_samples       Output steps folded into each facet
+ * @param global_face_of  Map from batch entry to global facet, or null for
+ *                        batch_start + b
+ * @param replace         Replace the facets' earlier contribution (the
+ *                        radiation-coupling re-solve) instead of adding to it
+ * @return false if the batch size or a facet index is inconsistent.
+ */
 static bool depthMapMergeBatch(const std::vector<float>& bsum,
                                const std::vector<float>& bmax,
                                const std::vector<float>& bmin,
@@ -2092,30 +2082,38 @@ static bool depthMapMergeBatch(const std::vector<float>& bsum,
     return true;
 }
 
-// How many output steps a kernel call covering local indices [lo, hi) will
-// actually fold in, given the call's own step count. Both GPU call sites use
-// this so neither can invent its own clamp.
+/**
+ * @brief Number of output steps of [lo, hi) that fall inside a kernel call.
+ *
+ * Shared by both GPU call sites so they clamp the same way.
+ *
+ * @param lo               First local step of the window
+ * @param hi               End (exclusive) of the window
+ * @param n_steps_in_call  Steps in the call
+ * @return max(0, min(n_steps_in_call, hi) - max(0, lo)).
+ */
 static inline int depthMapSamplesInCall(int lo, int hi, int n_steps_in_call) {
     const int a = std::max(0, lo);
     const int b = std::min(n_steps_in_call, hi);
     return (b > a) ? (b - a) : 0;
 }
 
-// Built-in-body property override rule-7 tripwire. applyConfiguredThermo() bumps this every time it
-// applies a user-configured scalar override to a solver-local Planet; main()
-// FAILS the run if an override was configured and this stayed at zero, so an
-// override can never again be announced in the log and then silently ignored.
+// Count of thermophysical overrides applied by applyConfiguredThermo(). main()
+// stops the run if an override was configured and the count is still zero,
+// so a configured override cannot go unused.
 static std::atomic<int> g_thermo_override_applied{0};
 
-// the SINGLE definition of "the user asked for a thermophysical
-// override". The forwarding block and the tripwire both call this, so a knob
-// added to one can never be missing from the other -- which is the failure mode
-// that would quietly re-open the built-in-body property override for the next property someone adds.
-// `geothermal_heat_flow` lives on SimulationConfig::thermal, not on
-// ThermophysicalParams, but it reaches the solvers through the SAME ovr_*
-// channel and must therefore arm the SAME tripwire. It is passed
-// explicitly rather than read from a global so the one definition still owns
-// the whole predicate.
+/**
+ * @brief Whether the configuration sets any thermophysical override.
+ *
+ * Used by both the forwarding of the overrides and the check that they were
+ * applied, so that a new override is added to both at once.
+ *
+ * @param tp                    Thermophysical parameters of the configuration
+ * @param geothermal_heat_flow  thermal.geothermal_heat_flow [W m^-2], which
+ *                              reaches the solvers by the same route
+ * @return true if any override is set.
+ */
 static bool thermoOverrideRequested(const ptm::SimulationConfig::ThermophysicalParams& tp,
                                     double geothermal_heat_flow) {
     return (tp.ks_override              > 0.0)
@@ -2127,13 +2125,18 @@ static bool thermoOverrideRequested(const ptm::SimulationConfig::ThermophysicalP
         || (geothermal_heat_flow        > 0.0);
 }
 
-// Parse a numeric CLI argument, or refuse the run naming the flag.
-//
-// The rest of this parser calls std::stod(argv[++i]) bare, so `--duration abc`
-// leaves main() through an uncaught std::invalid_argument and the operator sees
-// only `libc++abi: terminating`. New flags do not inherit that: a value that is
-// not a finite number, or that has trailing junk ("0.12kg"), stops the run with
-// a line that says which flag and what it received.
+/**
+ * @brief Parse a numeric command-line value.
+ *
+ * A value that is not a finite number, or has trailing characters, is
+ * reported with the flag's name. Other flags in main() call std::stod
+ * directly, where a bad value ends the program with an uncaught exception.
+ *
+ * @param flag  Flag name, for the message
+ * @param text  Value text
+ * @param out   Parsed value
+ * @return false on a bad value.
+ */
 static bool parseCliDouble(const std::string& flag, const char* text, double& out) {
     try {
         std::size_t consumed = 0;
@@ -2152,18 +2155,18 @@ static bool parseCliDouble(const std::string& flag, const char* text, double& ou
     return true;
 }
 
-// Heat capacity at temperature T for a body whose cp(T) is the
-// planetary_properties polynomial cp = cp0 + sum_j cpCoeff[j] * T^(j+1).
-//
-// This is the same evaluation, at the same 273 K reference, that the engine's
-// only other body-level thermal-inertia definition already uses
-// (thermal_property_map.cpp: cpAtT / depthWeightedTI, i.e. the TI(273 K) maps
-// of Hayne et al. 2017). It is duplicated rather than exported because that
-// one is file-local in an anonymous namespace; if either moves, they must move
-// together, and this comment is the contract.
-//
-// For every body with a constant heat capacity -- which is every generic body,
-// cpCoeff empty -- this returns cp0 exactly.
+/**
+ * @brief Heat capacity cp(T) = cp0 + sum_j cpCoeff[j] T^(j+1).
+ *
+ * The polynomial of thermal_property_map.cpp (cpAtT), without its replacement
+ * of values below 100 J kg^-1 K^-1 by 600. With cpCoeff empty, as for every
+ * generic body, the result is cp0.
+ * @note Keep in step with cpAtT in thermal_property_map.cpp.
+ *
+ * @param planet  Body properties
+ * @param T       Temperature [K]
+ * @return cp [J kg^-1 K^-1].
+ */
 static double heatCapacityAtT(const thermal::Planet& planet, double T) {
     double cp = planet.cp0;
     double T_pow = T;
@@ -2171,8 +2174,11 @@ static double heatCapacityAtT(const thermal::Planet& planet, double T) {
     return cp;
 }
 
-// Parse a comma-separated list of doubles ("" => empty). Shared by the
-// generic-body cpCoeff forwarding and the override cpCoeff forwarding.
+/**
+ * @brief Parse a comma-separated list of numbers.
+ * @param csv  The list. Empty items are skipped. A non-numeric item throws.
+ * @return The values, empty for an empty string.
+ */
 static std::vector<double> parseCsvDoubles(const std::string& csv) {
     std::vector<double> out;
     std::stringstream ss(csv);
@@ -2181,9 +2187,15 @@ static std::vector<double> parseCsvDoubles(const std::string& csv) {
     return out;
 }
 
-// Format a double for a Config property WITHOUT the 6-decimal truncation that
-// Config::setProperty(key, double) inflicts via std::to_string -- harmless for
-// 7.4e-4, silently zero for 1e-8.
+/**
+ * @brief Format a number with 17 significant digits for a Config property.
+ *
+ * Config::setProperty(key, double) uses std::to_string, which keeps six
+ * decimals and turns 1e-8 into zero.
+ *
+ * @param v  Value
+ * @return The text.
+ */
 static std::string fullPrecision(double v) {
     std::ostringstream os;
     os.precision(17);
@@ -2196,50 +2208,43 @@ bool runThermalModelsForAllFaces(const std::string&, const std::shared_ptr<Mesh>
     const std::vector<double>&, int, const thermal::Config&, double,
     std::vector<std::vector<double>>*, int, int, int,
     const thermal::Planet* = nullptr,
-    const std::vector<double>* face_Qb = nullptr,   // Per-face heat flow override
-    // Per-GLOBAL-face time-mean indirect flux added to the equilibration-phase
-    // absorbed flux only (absolute steps [0, equilibration_steps)). Empty =
-    // legacy. Same contract as the GPU and SIMD-batch solvers.
+    const std::vector<double>* face_Qb = nullptr,   // per-facet interior heat flow [W m^-2]
+    // Per-facet time-mean indirect flux [W m^-2] added to the absorbed flux of
+    // the equilibration steps [0, equilibration_steps) only. Empty adds nothing.
+    // Same meaning as in the GPU and SIMD-batch solvers.
     const std::vector<double>& eq_indirect_flux = {},
-    // thermal.initial_state_file / thermal.final_state_file.
-    // Empty = neither, and this driver is byte-identical to what it was.
+    // thermal.initial_state_file and thermal.final_state_file. Empty for none.
     const std::string& initial_state_file = "",
     const std::string& final_state_file   = "");
 
-// On-demand illumination accessor: (global face index, absolute timestep) ->
-// W/m^2, read straight from the chunked illumination store. Declared here
-// because the SIMD batch solver below takes an optional triple of these.
+// Flux [W m^-2] of a global facet at an absolute step, read from the chunked
+// illumination store
 using FluxFn = std::function<double(size_t,int)>;
 
-// Re-entry of the CPU SIMD-batch driver for the radiation-coupling re-thermal.
-// The coupled CPU run solved the whole mesh on this
-// integrator and then re-integrated every face carrying indirect flux on the
-// SCALAR one (Model::run), whose flux sampling lags by half a substep; the
-// selected faces moved by the two solvers' difference even at zero exchange
-// (0.26 K on Justitia). With a subset, the SAME driver re-integrates only the
-// batches that hold a selected face, from the SAME inputs as the whole-mesh
-// solve plus `extra_flux` on the selected faces:
-//   faces       global indices to re-integrate (the coupling selection)
-//   extra_flux  per-GLOBAL-face absorbed flux ADDED at every step, [f][t];
-//               read only for faces in `faces` (the time-varying indirect)
-// Batch-mates of a selected face are integrated too (the batch is the SIMD
-// unit) but are NOT products of this pass: the caller copies back only the
-// selected faces, and the location-column recorder skips the mates.
-// Report-only products -- spin-up / certificate / anchor censuses, the seed
-// recorder, the dark-face warm-seed dump -- are NOT emitted by a subset pass: they would
-// print whole-mesh-looking banners over a selection. Streamed mode is refused.
+/**
+ * @brief Facet subset for the radiation-coupling re-solve on the CPU SIMD-batch driver.
+ *
+ * The driver re-integrates only the batches that hold a selected facet, from
+ * the inputs of the whole-mesh solve plus `extra_flux` on the selected facets.
+ * Other facets in those batches are integrated too, since the batch is the
+ * SIMD unit, but are not copied back or recorded. The spin-up, certificate and
+ * anchor reports, the seed recorder and the dark-facet seed dump are not
+ * written by a subset pass. Streamed mode is not supported.
+ */
 struct SimdFaceSubset {
-    const std::vector<int>* faces = nullptr;
+    const std::vector<int>* faces = nullptr;     // global facets to re-integrate
+    // Absorbed flux [W m^-2] added at every step, [facet][step], read for the
+    // selected facets only (the time-varying indirect flux)
     const std::vector<std::vector<double>>* extra_flux = nullptr;
-    // when set, the end-of-window T(z) of every SELECTED face is written
-    // here (layer-major, layer * n_faces + face; sized by the driver on first use) and the
-    // face is marked in end_touched -- the CPU twin of the GPU re-thermal's hand-back, so a
-    // coupled run's checkpoint carries the coupled column instead of iteration 0's.
+    // When set, the end-of-window T(z) [K] of each selected facet is written
+    // here (layer * n_faces + face, sized by the driver) and the facet is marked
+    // in end_touched, as the GPU re-solve does, so that the checkpoint holds the
+    // coupled column
     std::vector<float>*   end_T       = nullptr;
     std::vector<uint8_t>* end_touched = nullptr;
 };
 
-// SIMD batch thermal solver (SIMD-over-pixels)
+// CPU SIMD-batch thermal solver, vectorized over facets (defined below)
 bool runThermalModelsForAllFacesBatchSoA(
     const std::string& thermal_output_dir,
     const std::shared_ptr<Mesh>& mesh,
@@ -2256,80 +2261,39 @@ bool runThermalModelsForAllFacesBatchSoA(
     int thermal_threads,
     const std::vector<double>* face_Qb = nullptr,
     const std::vector<double>* face_H_overrides = nullptr,
-    // Per-GLOBAL-face time-mean indirect flux <q_ind>[f] (W/m^2) ADDED to the
-    // EQUILIBRATION-phase absorbed flux only, i.e. to absolute steps
-    // [0, equilibration_steps). Empty (default) = legacy: equilibration sees
-    // no indirect term. Same contract as the GPU persistent solver's
-    // eq_indirect_flux argument.
+    // Per-facet time-mean indirect flux [W m^-2] added to the absorbed flux of
+    // the equilibration steps [0, equilibration_steps) only. Empty adds nothing.
     const std::vector<double>& eq_indirect_flux = {},
     // thermal.initial_state_file / thermal.final_state_file.
     const std::string& initial_state_file = "",
     const std::string& final_state_file   = "",
-    // STREAMED MODE. Supply all three and leave direct_solar_values /
-    // primary_reflected_values / primary_ir_values EMPTY: the solver then
-    // marshals one BATCH-sized (8 faces x total_time_steps) flux tile at a time
-    // straight out of the chunked illumination store instead of materializing
-    // the face x timestep arrays. Same solver, same composer, same seed --
-    // only where the forcing comes from changes. Supplying some but not all
-    // three is fatal, not silently array mode.
+    // Streamed mode: give all three and leave the three flux arrays empty. The
+    // solver then reads one batch (8 facets x total_time_steps) at a time from
+    // the chunked illumination store. Giving some but not all three is fatal.
     FluxFn get_direct    = FluxFn(),
     FluxFn get_reflected = FluxFn(),
     FluxFn get_ir        = FluxFn(),
     // Radiation-coupling re-thermal of a face subset.
     const SimdFaceSubset* subset = nullptr,
-    // Schorghofer & Taylor (2007) ice-stability accumulator (PTM-405): the
-    // CPU port of the GPU persistent kernel's <E(z)> quadrature (see
-    // iceAccumulateBatchColumn). nullptr = off, and then not one substep or
-    // output differs. ice_accum_end is the ABSOLUTE output step that ends the
-    // accumulation window, i.e. the export end (total_time_steps minus the
-    // checkpoint look-ahead); < 0 = total_time_steps. A whole-mesh pass
-    // (re)allocates it; a subset pass needs it already filled by the whole-mesh
-    // pass over the same window and REPLACES the selected faces' sums with
-    // those of its coupled integration (PTM-629; the GPU re-thermal does the same).
+    // Ice-stability accumulator (Schorghofer and Taylor, 2007), the CPU form of
+    // the GPU kernel's <E(z)> quadrature (iceAccumulateBatchColumn). Null for
+    // off. ice_accum_end is the absolute output step that ends the window
+    // (total_time_steps minus the checkpoint look-ahead), < 0 for
+    // total_time_steps. A whole-mesh pass allocates it. A subset pass needs it
+    // filled by the whole-mesh pass and replaces the selected facets' sums, as
+    // the GPU re-solve does.
     ice::IceStabilityAccumulator* ice_acc = nullptr,
     int ice_accum_end = -1);
 
-// Apply the Hayne et al. (2017) incidence-angle correction to a base
-// normal-incidence Bond albedo A0. Composes:
-//
-//     A(θ) = A0 + a·(θ/(π/4))^3 + b·(θ/(π/2))^8
-//
-// where θ is the solar incidence angle. cos_theta is recovered from the
-// direct flux via cos(θ) = direct / S_solar (clamped to [0,1]). When the
-// body has no albedoCoef (e.g., Europa), the base albedo is returned
-// unchanged. Used by both CPU and GPU thermal flux pipelines so per-face
-// map values from a spatial albedo map still receive the angular
-// correction (otherwise high-θ faces are biased ~kelvin-warm in
-// nighttime cooling because too much daytime flux is absorbed).
-//
-// Directional-hemispheric (Hapke) branch: opt-in via use_hapke (default
-// false → byte-identical to the pre-Hapke Hayne-only path). When on, the
-// analytic closed form A_h(mu0) = 1 - gamma*H(mu0,w) supersedes the Hayne
-// polynomial entirely — this is the SAME closed form as
-// Planet::getAlbedoWithIncidence() (thermal_model.cpp:579-589), replicated
-// here because the GPU flux build runs host-side per-timestep and cannot
-// call a Planet method inside the hot OpenMP loop cheaply. Guaranteed in
-// [0,1] for w in [0,1], mu0 in [0,1].
-//
-// Noon-notch residual fix (2026-07-30): the Hapke branch is now CONTINUOUS at cos_theta>=1,
-// matching the CPU reference Planet::getAlbedoWithIncidence (thermal_model.cpp:
-// 579-589), which clamps mu0 to [0,1] and ALWAYS evaluates A_h in the Hapke
-// branch. The old `cos_theta>=1 -> return A0` short-circuit returned the
-// PER-FACE A0, but A_h(mu0->1) is anchored to the BODY-average A0 by the
-// config-gate w — so for any face whose local albedo != the body A0 it was a
-// step discontinuity. The GPU Hapke sawtooth Fix A pushed cos_theta to 1.00002 at the diurnal
-// insolation peak, firing that branch for exactly one output step per cycle and
-// spiking the absorbed flux (measured +70 W/m^2 on a dark face) into the
-// multi-K noon notch the GPU flux path showed but the CPU never did. Evaluating
-// A_h at mu0=1 removes the discontinuity and makes the GPU flux albedo match the
-// CPU reference. Hayne branch is already continuous there (theta=0 -> A0), so it
-// is unchanged.
-//
-// Per-face albedo scaling (2026-07-30): the caller now passes a PER-FACE w
-// (hapkeWFromA0 on that face's map albedo), so A_h(mu0=1;w_face) == that face's
-// A0 by construction. This makes the PTM_LEGACY_ALBEDO_NORMAL_A0 hatch VESTIGIAL
-// — the continuous branch already returns the per-face A0 at normal incidence,
-// so the hatch changes nothing (kept only as a labeled no-op / documentation).
+/**
+ * @brief Whether PTM_LEGACY_ALBEDO_NORMAL_A0 is set.
+ *
+ * Under it, applyIncidenceAlbedo() returns A0 at cos(theta) >= 1 on the Hapke
+ * branch. Since hapke_w is computed per facet from that facet's A0, A_h(1) = A0
+ * and the option changes nothing. A message is printed when it is set.
+ *
+ * @return true when the variable is set and not "0".
+ */
 static inline bool legacyAlbedoNormalA0() {
     static bool legacy = []() {
         const char* e = std::getenv("PTM_LEGACY_ALBEDO_NORMAL_A0");
@@ -2344,13 +2308,17 @@ static inline bool legacyAlbedoNormalA0() {
     return legacy;
 }
 
-// Per-face Hapke single-scattering albedo w from a normal-incidence Bond albedo
-// A0, in EXACT CLOSED FORM (the inverse of A_h(mu0=1;w) = (1-gamma)/(1+2*gamma)
-// = A0, with gamma = sqrt(1-w)): gamma = (1-A0)/(1+2*A0), w = 1 - gamma^2. This
-// replaces the body-level bisection and lets every face carry its OWN w so the
-// Hapke directional curve is anchored to that face's map albedo (not the body
-// average). Well-posed for A0 in [0.05,0.5] (w in ~[0.25,0.94]); A0 clamped to
-// (0,1) so gamma stays real and w in [0,1] even for a degenerate map value.
+/**
+ * @brief Single-scattering albedo w for which the Hapke albedo at normal incidence equals A0.
+ *
+ * With gamma = sqrt(1 - w), A_h(mu0 = 1) = (1 - gamma)/(1 + 2 gamma). Setting it
+ * to A0 gives gamma = (1 - A0)/(1 + 2 A0) and w = 1 - gamma^2. Computed per
+ * facet, so the angular curve of each facet passes through its own A0. A0 in
+ * [0.05, 0.5] gives w of about 0.25 to 0.94.
+ *
+ * @param A0  Normal-incidence Bond albedo, limited to [1e-6, 1 - 1e-6]
+ * @return w in [0, 1].
+ */
 static inline double hapkeWFromA0(double A0) {
     if (A0 <= 0.0) A0 = 1e-6;
     if (A0 >= 1.0) A0 = 1.0 - 1e-6;   // A0 -> 1 => gamma -> 0 => w -> 1
@@ -2361,6 +2329,29 @@ static inline double hapkeWFromA0(double A0) {
     return w;
 }
 
+/**
+ * @brief Visible albedo at the solar incidence of one facet and step.
+ *
+ * The incidence is recovered as cos(theta) = direct_flux / solar_constant.
+ * The default law is A(theta) = A0 + a (theta/(pi/4))^3 + b (theta/(pi/2))^8
+ * (Hayne et al., 2017, Eq. A8), which gives A0 when a = b = 0. With use_hapke,
+ * the directional-hemispheric albedo A_h(mu0) = 1 - gamma H(mu0), with
+ * H(mu0) = (1 + 2 mu0)/(1 + 2 mu0 gamma), gamma = sqrt(1 - w) and mu0 limited
+ * to [0, 1], replaces the polynomial. Results are limited to [0, 1]. Used by
+ * the CPU and GPU flux preparation, so that values from an albedo map get the
+ * angular law too.
+ * @note The Hapke branch is the closed form of
+ * Planet::getAlbedoWithIncidence() in thermal_model.cpp. Change both together.
+ *
+ * @param A0              Normal-incidence Bond albedo
+ * @param direct_flux     Direct solar flux on the facet [W m^-2]
+ * @param solar_constant  Solar irradiance at the body for this step [W m^-2]
+ * @param a_coef          Coefficient a of Eq. A8
+ * @param b_coef          Coefficient b of Eq. A8
+ * @param use_hapke       Use the Hapke branch
+ * @param hapke_w         Single-scattering albedo w for the Hapke branch, < 0 for none
+ * @return Albedo in [0, 1]. A0 when the facet is unlit or solar_constant <= 0.
+ */
 static inline double applyIncidenceAlbedo(double A0,
                                           double direct_flux,
                                           double solar_constant,
@@ -2371,10 +2362,8 @@ static inline double applyIncidenceAlbedo(double A0,
     if (solar_constant <= 0.0 || direct_flux <= 0.0) return A0;
     double cos_theta = direct_flux / solar_constant;
     if (use_hapke && hapke_w >= 0.0) {
-        // Analytic directional-hemispheric albedo A_h(mu0) = 1 - gamma*H(mu0,w).
-        // clamp mu0 to [0,1] and evaluate A_h here for ALL cos_theta
-        // (continuous with the CPU reference). The legacy escape hatch restores
-        // the old per-face-A0 short-circuit at cos_theta>=1.
+        // A_h is evaluated for every cos(theta), with mu0 limited to [0, 1], so
+        // that it is continuous at normal incidence as in the CPU reference
         if (legacyAlbedoNormalA0() && cos_theta >= 1.0) return A0;
         double mu0 = cos_theta;
         if (mu0 > 1.0) mu0 = 1.0;
@@ -2398,23 +2387,18 @@ static inline double applyIncidenceAlbedo(double A0,
     return A;
 }
 
-// ---- Fix A: instantaneous heliocentric solar constant --------
-// applyIncidenceAlbedo() and the CPU incidence block recover the solar incidence
-// as cos(theta) = direct_flux / S. direct_solar was formed by the illumination
-// model as S_inst * <cos>, with S_inst = SOLAR_CONSTANT / dist_au^2
-// (illumination_model.cpp:3812). Recovering with a FIXED planet.S (the 1-AU
-// value) makes cos_theta exceed 1 whenever the instantaneous insolation exceeds
-// planet.S (perihelion + near-normal incidence), pinning the albedo to A0 across
-// a super-solar-constant plateau; under the Hapke branch that plateau edge is a
-// C1 (derivative) kink in absorbed flux which the GPU coarse time-integrator
-// amplifies into a non-physical diurnal sawtooth. Feeding the per-
-// timestep S_inst makes cos_theta <= 1 by construction so the plateau/kink never
-// forms. g_solar_irr_per_step is filled ONCE in main() from the sun positions;
-// left EMPTY (or env PTM_LEGACY_FIXED_SOLARCONST=1) every site falls back to the
-// fixed planet.S == the legacy path (byte-identical). Read-only during the
-// thermal dispatch (safe under the OpenMP flux-prep loops).
-static std::vector<double> g_solar_irr_per_step;   // per-timestep S_inst (W/m^2)
+// ---- Instantaneous solar irradiance ----------------------------------------
+// The incidence is recovered as cos(theta) = direct_flux / S. The illumination
+// model forms the direct flux with S_inst = SOLAR_CONSTANT / d_au^2, so S must
+// be S_inst of the same step. With the fixed planet.S (at 1 AU), cos(theta)
+// exceeds 1 when S_inst > planet.S, the albedo stays at A0 over that interval,
+// and on the Hapke branch the absorbed flux has a kink that the GPU time
+// integration turns into a diurnal sawtooth. main() fills the table once from
+// the Sun positions. It is read-only during the thermal solve. When it is
+// empty or PTM_LEGACY_FIXED_SOLARCONST is set, planet.S is used.
+static std::vector<double> g_solar_irr_per_step;   // S_inst per step [W m^-2]
 
+/// True when PTM_LEGACY_FIXED_SOLARCONST is set and not "0".
 static inline bool legacyFixedSolarConst() {
     static bool legacy = []() {
         const char* e = std::getenv("PTM_LEGACY_FIXED_SOLARCONST");
@@ -2423,57 +2407,62 @@ static inline bool legacyFixedSolarConst() {
     return legacy;
 }
 
-// Instantaneous solar constant for ABSOLUTE timestep t; falls back to `fixed`
-// (planet.S, the legacy 1-AU value) when the per-step table is unset/short.
+/**
+ * @brief Solar irradiance at the body for one step.
+ * @param t      Absolute step
+ * @param fixed  Fallback, planet.S [W m^-2]
+ * @return S_inst [W m^-2], or `fixed` when the table does not cover t.
+ */
 static inline double solarConstForStep(int t, double fixed) {
     if (t >= 0 && static_cast<size_t>(t) < g_solar_irr_per_step.size())
         return g_solar_irr_per_step[t];
     return fixed;
 }
 
-// ---- observable effective surface albedo -----------------
-// The BC's operative visible albedo A(theta) was computed per face per timestep and
-// then thrown away, so no external energy-closure audit could reconstruct it -- an
-// auditor had to treat it as a free parameter (that is what made the Moon incidence-albedo default
-// investigation and the physics review's 11.4% closure residual un-decidable). Accumulate the
-// flux-weighted mean per face here, at the ONE place the BC actually decides it,
-// and write it beside the other statistics.
-//   A_eff,f = sum_t A_f(t) Q_f(t) / sum_t Q_f(t)     (Q = direct solar, W/m^2)
-// Faces that never see the Sun have sum_t Q = 0 and are written as NaN (they have
-// no operative direct-beam albedo -- writing A0 there would invent a number).
+// ---- Effective surface albedo ----------------------------------------------
+// The visible albedo A(theta) used by the boundary condition is accumulated per
+// facet as a flux-weighted mean and written with the statistics, so that an
+// energy balance can be checked from the outputs:
+//   A_eff,f = sum_t A_f(t) Q_f(t) / sum_t Q_f(t)   (Q the direct solar flux)
+// Facets that are never lit have sum_t Q = 0 and are written as NaN.
 static std::vector<double> g_eff_albedo_num;   // sum_t A*Q per face
 static std::vector<double> g_eff_albedo_den;   // sum_t Q   per face
 static bool g_eff_albedo_valid = false;
 
-// ---- Accumulation WINDOW --------------------------------
-// Every other statistics/*.bin is reduced over the INTEGRATION window
-// [stats_start_step, stats_start_step + stats_steps). The albedo accumulators
-// originally swept the whole flux table -- equilibration steps included -- so
-// effective_albedo.bin described a different window from every file next to it.
-// Measured on lunar_crater_80N (coupled, Hayne): global flux-weighted A_eff over
-// eq+output was 0.5433 at 4 equilibration orbits and 0.5297 at 1, against 0.5269
-// for the integration window in both -- so the file's value drifted with a knob
-// that cannot change it, and injected -3.09 pp (4 orbits) / -0.53 pp (1 orbit) of
-// spurious residual into an area-weighted closure audit that used it. With the
-// window aligned, A_eff is identical at 1 and 4 orbits (max per-face difference
-// 1.1e-6, below the run's own ET-round-trip floor of 5e-5 in the direct beam).
-// Both the BC-side accumulator (below)
-// and the radiosity source-side accumulator (the two-band source-albedo self-check, in the
-// coupling loop) now reduce over exactly this window, so the file is window-
-// consistent AND the self-check still compares like with like.
-// Set once in main() from the SAME helper the statistics export uses; never a
-// second copy of the recipe.
+// ---- Accumulation window ---------------------------------------------------
+// The albedo accumulators, like every other statistics/*.bin, are reduced over
+// the integration window [stats_start_step, stats_start_step + stats_steps),
+// not over the spin-up. The boundary-condition accumulator and the radiosity
+// source accumulator (the two-band source-albedo check in the coupling loop)
+// use this window, so the check compares like with like. Set once in main()
+// from computeIntegrationWindow(), which the statistics export uses as well.
 static int  g_aeff_win_start = 0;
 static int  g_aeff_win_steps = 0;
 static bool g_aeff_win_set   = false;
 
-// The integration (statistics) window, in ABSOLUTE step indices. Extracted from
-// the statistics-export site so the albedo accumulators can be told the window
-// BEFORE the thermal solve without a second copy of the recipe (the per-step source-albedo update
-// class: two spellings of one formula, agreeing today, drifting later). The
-// export site now calls this same function; its printed banner is unchanged.
+/// Integration (statistics) window in absolute steps: [start, start + steps).
 struct IntegrationWindow { int start = 0; int steps = 0; };
 
+/**
+ * @brief Integration (statistics) window of the run, in absolute steps.
+ *
+ * The window lies in the output segment after the equilibration steps, so day
+ * counts are converted at the output cadence. The run's mean cadence,
+ * total_time_steps / total_simulation_days, is used only when the output
+ * cadence is not known, since it mixes in the equilibration cadence and would
+ * shorten the window when the two differ. The window is limited to the run.
+ *
+ * @param equilibration_steps           Number of equilibration steps
+ * @param total_time_steps              Number of steps in the run
+ * @param output_steps_per_day          Output cadence [d^-1], <= 0 if unknown
+ * @param total_simulation_days         Length of the run [d]
+ * @param integration_days              Length of the window [d], <= 0 for output_days
+ * @param output_days                   Length of the output segment [d]
+ * @param integration_steps_cli         Window length in steps from the command line, > 0 to use
+ * @param integration_offset_steps_cli  Offset in steps from the command line, >= 0 to use
+ * @param integration_offset_days       Offset of the window after the equilibration steps [d]
+ * @return The window, at least one step.
+ */
 static IntegrationWindow computeIntegrationWindow(int equilibration_steps,
                                                   int total_time_steps,
                                                   double output_steps_per_day,
@@ -2483,19 +2472,7 @@ static IntegrationWindow computeIntegrationWindow(int equilibration_steps,
                                                   int integration_steps_cli,
                                                   int integration_offset_steps_cli,
                                                   double integration_offset_days) {
-    // Direct-solar-maximum fix: the integration (statistics) window lives entirely in the
-    // post-equilibration OUTPUT segment, which is sampled at the OUTPUT cadence.
-    // The blended full-run cadence total_time_steps/total_simulation_days mixes
-    // the (possibly coarse) equilibration cadence with the fine output cadence,
-    // so converting integration/offset DAYS -> steps with it under-counts the
-    // window for any decoupled-cadence run (equilibration_steps_per_day or
-    // eq_samples_per_diurnal_cycle set). That silently reduced the statistics
-    // _max/_min/_avg window below the written output frames: e.g. Moon3D 240 eq
-    // (4.06/day) + 360 out (12.19/day) gave 29.53*(600/88.59)=200 stats steps
-    // instead of 29.53*12.19=360, so direct_solar_max.bin was a max over only
-    // output frames [0,200) and under-reported the true per-frame max (which
-    // peaks near frame 215) for ~23% of faces. Use the output cadence; falls
-    // back to the blended cadence only if the output cadence is unavailable.
+    // Output cadence, or the mean cadence of the run when it is not known
     const double integ_steps_per_day = (output_steps_per_day > 0.0)
         ? output_steps_per_day
         : (total_simulation_days > 0.0
@@ -2522,70 +2499,84 @@ static IntegrationWindow computeIntegrationWindow(int equilibration_steps,
     return w;
 }
 
+/**
+ * @brief Set the window of the effective-albedo accumulators.
+ * @param start_step  First absolute step
+ * @param n_steps     Number of steps
+ */
 static void setEffectiveAlbedoWindow(int start_step, int n_steps) {
     g_aeff_win_start = start_step;
     g_aeff_win_steps = n_steps;
     g_aeff_win_set   = true;
 }
 
-// Cap on the number of leading forcing steps the EQUILIBRATION SEED averages
-// over. 0 (default) = the whole flux table, which is the historical behavior.
-//
-// The checkpoint look-ahead (thermal.checkpoint_lookahead_steps) appends grid
-// points that are integrated but neither exported nor reduced. Without this
-// cap they would also land in the seed's <F_abs>, so a run's INITIAL CONDITION
-// would depend on a checkpointing option -- measured at 0.014 K mean /
-// 0.71 K max on an 80 N lunar crater, which is enough to break the
-// one-chunk-equals-single-shot invariant. Set once in main().
+// Number of leading forcing steps the equilibration seed averages over, 0 for
+// the whole flux table. The checkpoint look-ahead
+// (thermal.checkpoint_lookahead_steps) appends steps that are integrated but
+// not exported or reduced. Excluding them keeps the initial condition
+// independent of checkpointing, so that a chunked run equals a single run.
+// Set once in main().
 static int g_seed_forcing_cap = 0;
 
+/**
+ * @brief Number of leading forcing steps the equilibration seed averages over.
+ * @param total_time_steps  Steps in the flux table
+ * @return min(g_seed_forcing_cap, total_time_steps), or total_time_steps when no cap is set.
+ */
 static inline int seedForcingSteps(int total_time_steps) {
     return (g_seed_forcing_cap > 0)
         ? std::min(g_seed_forcing_cap, total_time_steps)
         : total_time_steps;
 }
 
-// ---- thermal.seed_window (2026-11-03) ---------------------------------------
-// eq_span: the spin-up seed reads EXACTLY the forcing the equilibration steps
-// integrate -- samples [0, equilibration_steps) of the composed absorbed table
-// (direct + reflected + IR + the eq indirect those steps carry), on the eq
-// cadence -- and the lumped anchor runs whether or not radiation is on.
-//
-// WHY (measured in the 2026-11-03 physics review of the seed):
-//   * the radiation-coupled stand-down substituted T_w with the plain profile on
-//     every first coupled solve and on every chunk-0 eq-indirect re-solve (where
-//     the output-window series is sub-cycle and goes inert, PTM-802): +3..+7 K
-//     T_min on lit faces, +15..+46 K at 0.47 m after 2 cycles;
-//   * the seed was built from the OUTPUT window while the eq steps integrate the
-//     PRE-window eq span, so the seed anchored on forcing the column never sees;
-//   * the whole-table window labeled hourly output samples with the eq cadence
-//     on decoupled-cadence runs (documented at the CPU scalar seed repair).
-// legacy: the pre-change windows, byte-identical by control flow.
+// ---- thermal.seed_window ---------------------------------------------------
+// eq_span: the spin-up seed reads the forcing that the equilibration steps
+// integrate, samples [0, equilibration_steps) of the composed absorbed flux
+// (direct, reflected, infrared and the equilibration indirect flux), on the
+// equilibration cadence, and the lumped anchor runs whether or not radiation is
+// on. The output window would anchor the seed on forcing the column does not
+// see during equilibration. legacy: the whole flux table, and the plain profile
+// for T_w where radiation is on. auto (the default): legacy, switched to eq_span
+// for the rest of the run when the output-window seed is inert (a window
+// shorter than a cycle, as in the first chunk of a chunked run).
 static bool g_seed_eq_span = false;   // seed_window: eq_span, resolved once in main()
 static bool g_seed_window_auto = false;   // seed_window: auto, resolved once in main()
-// auto: set by runEqIndirectPass when this run's output-window series seed is inert
-// (sub-cycle window, i.e. chunk 0 of a chunked run) and kept for the REST of the run, so
-// the eq-indirect re-solve AND every later CPU re-thermal seed take the eq span instead of
-// the warm-bracket fallback (a re-thermal that re-seeds warm undoes the re-solve).
+// auto: set by runEqIndirectPass when the output-window seed is inert, and kept
+// for the rest of the run, so that the equilibration-indirect re-solve and every
+// later CPU re-solve seed from the equilibration span. A re-solve that re-seeds
+// from the warm fallback would undo the equilibration-indirect re-solve.
 static bool g_seed_eq_span_auto_active = false;
+/// True when the seed reads the equilibration span (eq_span, or auto once switched).
 static inline bool seedEqSpanNow() { return g_seed_eq_span || g_seed_eq_span_auto_active; }
+/// What thermal.seed_window resolved to and did, for provenance.txt.
 struct SeedWindowRecord {
     std::string mode = "legacy", source = "default", effect = "not evaluated";
     bool warned_fallback = false;
 };
 static SeedWindowRecord g_seed_window_record;
-// PTM-806: what the sub-cycle eq-indirect estimate did on this run (provenance.txt).
+// What the sub-cycle equilibration-indirect estimate did on this run (provenance.txt)
 static std::string g_eqi_subcycle_effect = "not evaluated";
-// PTM-808: the GPU thermal kernel's within-interval forcing (provenance.txt).
+// thermal.gpu_flux_forcing: the GPU kernel's forcing within an output interval (provenance.txt)
 static std::string g_gpu_flux_forcing = "interpolate (default)";
-// PTM-812: GPU coupling re-thermal start mode (seed_series = the CPU's method).
+// thermal.gpu_rethermal: start of the GPU coupling re-solve (seed_series is the CPU method)
 static bool g_gpu_rethermal_seed_series = true;
 static std::string g_gpu_rethermal_record = "seed_series (default)";
 
-/// Can THIS run seed from its eq span? True when eq_span is selected, the run
-/// has >= 2 eq steps on a uniform cadence, and they cover >= 0.9 of a cycle
-/// (the anchor's own short-span gate). On false, `why` says why; the caller
-/// then takes the legacy window and the fallback is WARNED once and recorded.
+/**
+ * @brief Whether the seed can read the equilibration span on this run.
+ *
+ * Requires the eq_span window to be in effect, at least two equilibration
+ * steps on a uniform cadence (relative tolerance 1e-6), and a span of at least
+ * 0.9 cycle, the anchor's own lower limit. Otherwise the caller uses the legacy
+ * window, and noteSeedWindow() warns once and records why.
+ *
+ * @param equilibration_steps  Number of equilibration steps
+ * @param times                Step times [s]
+ * @param cycle_s              Length of the diurnal cycle [s], <= 0 to skip the span test
+ * @param dt_out               Equilibration step [s] on success, else 0
+ * @param why                  Reason on failure
+ * @return true if the span can be used.
+ */
 static bool seedEqSpanUsable(int equilibration_steps, const std::vector<double>& times,
                              double cycle_s, double& dt_out, std::string& why) {
     dt_out = 0.0;
@@ -2613,27 +2604,32 @@ static bool seedEqSpanUsable(int equilibration_steps, const std::vector<double>&
 }
 
 // ---- thermal.seed_seasonal (two-timescale seed, thermal/eq_seed.h) --------------
-// Phase pre-pass (illumination at K*NS epochs over the seasonal period), composition
-// into absorbed flux with the run's own albedo law, an optional per-phase indirect
-// estimate (coupled runs, eq-indirect re-solve), and the per-column correction that
-// every seed path applies after eqSeedColumn. One set of data for every path, so the
-// CPU and GPU seeds stay identical.
+/**
+ * @brief Data of the seasonal seed, shared by every seed path.
+ *
+ * Holds the illumination at K x NS epochs over the seasonal period, its
+ * composition into absorbed flux with the run's albedo law, an optional
+ * per-phase indirect flux (coupled runs, equilibration-indirect re-solve), and
+ * the cached per-facet seasonal state. Every seed path applies the correction
+ * after eqSeedColumn from this one set of data, so the CPU and GPU seeds agree.
+ */
 struct SeasonalSeedData {
     bool active = false, composed = false;
     std::string mode = "off", source = "default", effect = "not evaluated";
     int K = 0, NS = 0;
     double period_s = 0.0, cycle_s = 0.0, tau_seed_s = 0.0;
-    std::vector<double> ets, S_inst;        // phase epochs and their instantaneous solar constant
+    std::vector<double> ets, S_inst;        // phase epochs [s] and solar irradiance [W m^-2]
     size_t n_faces = 0;
+    // Fluxes [W m^-2], indexed [f*K*NS + i] per epoch or [f*K + k] per phase
     std::vector<float> D;                   // [f*K*NS + i] incident direct (freed after composition)
-    std::vector<float> Rbar, IRbar;         // [f*K + k] phase-mean Earthshine reflected / IR
+    std::vector<float> Rbar, IRbar;         // [f*K + k] phase-mean primary-body reflected and IR
     std::vector<float> A;                   // [f*K*NS + i] composed absorbed flux (no indirect)
     std::vector<float> Dbar;                // [f*K + k] phase-mean incident direct
     std::vector<float> q;                   // [f*K + k] per-phase indirect estimate (empty = none)
     std::string q_source = "none (first solve, or radiation off)";
-    double min_correction_K = 0.5;
-    // Per-face seasonal STATE H(z) (G space), computed once per indirect state and reused
-    // by every re-seed of the face; invalidated when the per-phase indirect arrives.
+    double min_correction_K = 0.5;          // smaller corrections are not applied [K]
+    // Per-facet seasonal state H(z) (G space), computed once per indirect state and
+    // reused by every re-seed of the facet. Invalidated when the per-phase indirect arrives.
     int n_layers = 0;
     std::vector<float> H;
     std::vector<uint8_t> H_valid;
@@ -2644,9 +2640,19 @@ struct SeasonalSeedData {
 };
 static SeasonalSeedData g_seasonal;
 
-/// Correct one seed column in place (no-op when the seasonal seed is inactive). The face's
-/// seasonal state is computed once (per indirect state) and cached; a re-seed only subtracts
-/// its own base potential. Faces whose correction is below min_correction_K are left alone.
+/**
+ * @brief Apply the seasonal correction to one seed column.
+ *
+ * Does nothing when the seasonal seed is inactive. The facet's seasonal state
+ * is computed once per indirect state and cached, and a re-seed subtracts only
+ * its own base potential. Corrections below min_correction_K are not applied.
+ * Failures are counted, and the first reason is kept for the report.
+ *
+ * @param global_f  Global facet index
+ * @param in        Seed input of the column
+ * @param base      Result of eqSeedColumn for the column
+ * @param T_col     Seed temperatures [K], corrected in place
+ */
 static void applySeasonalSeed(size_t global_f, const thermal::EqSeedInput& in,
                               const thermal::EqSeedResult& base, double* T_col) {
     if (!g_seasonal.active || !g_seasonal.composed || global_f >= g_seasonal.n_faces) return;
@@ -2668,7 +2674,7 @@ static void applySeasonalSeed(size_t global_f, const thermal::EqSeedInput& in,
     std::vector<double> Hd(static_cast<size_t>(nz));
     float* Hf = g_seasonal.H.data() + global_f * static_cast<size_t>(nz);
     if (!g_seasonal.H_valid[global_f]) {
-        if (g_seasonal.A.empty()) {   // series already released: cannot (re)compute
+        if (g_seasonal.A.empty()) {   // series already released, state cannot be computed
             ++g_seasonal.refused;
             std::lock_guard<std::mutex> lk(g_seasonal.why_mtx);
             if (g_seasonal.first_refusal.empty()) g_seasonal.first_refusal = "phase series released before the state";
@@ -2701,8 +2707,14 @@ static void applySeasonalSeed(size_t global_f, const thermal::EqSeedInput& in,
     if (g_seasonal.first_refusal.empty()) g_seasonal.first_refusal = r.why;
 }
 
-/// Release the phase series once every face holds its FINAL state (radiation off, or the
-/// per-phase indirect has been installed). Called after each whole-mesh solve.
+/**
+ * @brief Free the phase series once every facet holds its final seasonal state.
+ *
+ * The state is final when radiation is off or the per-phase indirect flux is
+ * installed. Called after each whole-mesh solve.
+ *
+ * @param radiation_on  Radiative exchange is on
+ */
 static void maybeReleaseSeasonalSeries(bool radiation_on) {
     if (!g_seasonal.composed || g_seasonal.A.empty()) return;
     if (radiation_on && g_seasonal.q.empty()) return;
@@ -2713,10 +2725,18 @@ static void maybeReleaseSeasonalSeries(bool radiation_on) {
               << " face states cached)." << std::endl;
 }
 
-/// Record (and announce once) what the seed window did on a whole-mesh seed.
+/**
+ * @brief Record what the seed window did on a whole-mesh seed, and warn once on a fallback.
+ * @param used                 The equilibration span was used
+ * @param equilibration_steps  Number of equilibration steps
+ * @param dt_s                 Equilibration step [s]
+ * @param cycle_s              Length of the diurnal cycle [s]
+ * @param why                  Reason the span was not used
+ * @param path                 Solver path name
+ */
 static void noteSeedWindow(bool used, int equilibration_steps, double dt_s, double cycle_s,
                            const std::string& why, const char* path) {
-    if (!seedEqSpanNow()) return;   // legacy (or auto outside its one case): effect fixed at resolution
+    if (!seedEqSpanNow()) return;   // legacy, or auto not switched: recorded at resolution
     if (g_seed_window_record.effect.rfind("inert", 0) == 0) return;   // warm-started chunk
     if (used) {
         std::ostringstream o;
@@ -2738,36 +2758,44 @@ static void noteSeedWindow(bool used, int equilibration_steps, double dt_s, doub
     }
 }
 
-// True when ABSOLUTE timestep t belongs to the integration window. Before the
-// window is published (it is derived after the step counts are known) nothing
-// accumulates: a silent "accumulate everything" default is exactly the eq+output
-// contamination this condition exists to remove, so refuse rather than guess --
-// writeEffectiveAlbedo() warns loudly if that ever happens.
+/**
+ * @brief Whether an absolute step lies in the integration window of the albedo accumulators.
+ *
+ * False for every step until the window is set, so that nothing outside it is
+ * accumulated. writeEffectiveAlbedo() warns if the window was never set.
+ *
+ * @param t  Absolute step
+ * @return true inside the window.
+ */
 static inline bool aeffStepInWindow(int t) {
     return g_aeff_win_set && t >= g_aeff_win_start
                           && t <  g_aeff_win_start + g_aeff_win_steps;
 }
 
-// ---- the same accumulation on the GPU thermal path --------
-// The CPU accumulates A_eff inside calculateAbsorbedFlux, which the GPU solver
-// never calls -- it builds its absorbed flux in prepare_flux() instead (two copies:
-// the multi-GPU batch worker and the single-GPU serial loop). Every production
-// lunar/Europa run is GPU, so both effective_albedo.bin and the two-band source-albedo self-check
-// were absent exactly where they matter.
-//
-// This is deliberately a SEPARATE read-only pass rather than a hook inside
-// prepare_flux: prepare_flux is parallel over TIMESTEPS, so per-face accumulation
-// there would be a data race (or need atomics on the hot path), and any edit inside
-// it risks perturbing the flux array the solver integrates. Here nothing is written
-// except the two accumulators, the recipe is character-for-character prepare_flux's
-// (same applyIncidenceAlbedo, same per-face w, same solarConstForStep), and the loop
-// is parallel over FACES so face f is touched by exactly one thread.
-//
-// Called once per whole-mesh GPU thermal solve, before the batch dispatch, so it
-// covers the single-GPU serial path and the multi-GPU pool path identically and
-// exactly once. The selected-face re-thermal deliberately does NOT accumulate: it
-// re-integrates a SUBSET with the same albedos, so accumulating there would
-// double-weight those faces.
+// ---- Effective albedo on the GPU thermal path ------------------------------
+/**
+ * @brief Accumulate the effective albedo for a GPU thermal solve.
+ *
+ * The CPU accumulates A_eff in calculateAbsorbedFlux, which the GPU path does
+ * not call. This is a separate read-only pass over the facets with the albedo
+ * computation of prepare_flux (applyIncidenceAlbedo, per-facet w,
+ * solarConstForStep). prepare_flux runs in parallel over steps, where per-facet
+ * sums would race. Called once per whole-mesh GPU solve, before the batches,
+ * for the single-GPU and multi-GPU paths. The selected-facet re-solve does not
+ * accumulate, since it would count those facets twice.
+ * @note Keep the albedo computation in step with prepare_flux.
+ *
+ * @param n_faces              Number of facets
+ * @param total_time_steps     Steps per facet in direct_solar_values
+ * @param direct_solar_values  Direct solar flux [W m^-2], [facet][step]
+ * @param face_albedos         Normal-incidence albedo per facet
+ * @param face_w               Hapke w per facet, or empty
+ * @param use_incidence        Apply the angular albedo law
+ * @param use_hapke            Use the Hapke branch
+ * @param a_coef               Coefficient a of Eq. A8
+ * @param b_coef               Coefficient b of Eq. A8
+ * @param S_solar              Fallback solar irradiance, planet.S [W m^-2]
+ */
 static void accumulateEffectiveAlbedoGPU(size_t n_faces,
                                          int total_time_steps,
                                          const std::vector<double>& direct_solar_values,
@@ -2818,37 +2846,34 @@ static void accumulateEffectiveAlbedoGPU(size_t n_faces,
     g_eff_albedo_valid = true;
 }
 
-// Two-band source-albedo self-check. The whole claim of the fix is one identity:
-//   the albedo the radiosity SCATTERS the direct beam with
-//     == the albedo the surface BC did NOT absorb with.
-// Both sides are now computed, so verify rather than assert by eye: the coupling
-// loop accumulates its installed source albedo with the SAME flux weighting the BC
-// uses above, and the two per-face vectors are differenced at the end of the run.
-// A wrong recipe (Hayne where the BC runs Hapke, planet.S where the BC uses the
-// per-step S_inst, a stale per-face A0) shows up here as a large residual instead
-// of as a plausible-looking temperature shift nobody can falsify.
-static std::vector<double> g_src_albedo_num;   // sum_t A_src*Q per face
+// Two-band source-albedo check: the albedo with which the radiosity scatters the
+// direct beam must equal the albedo with which the surface boundary condition
+// did not absorb it. The coupling loop accumulates its source albedo with the
+// same flux weighting as the boundary condition, and the two per-facet means
+// are compared at the end of the run. A wrong source albedo (the Hayne law
+// where the boundary condition uses Hapke, planet.S instead of S_inst, a stale
+// A0) shows as a large difference.
+static std::vector<double> g_src_albedo_num;   // sum_t A_src Q per facet
 static std::vector<double> g_src_albedo_den;
 static bool g_src_albedo_valid = false;
-// Set by the coupling loop when the two-band source-albedo source override is actually ACTIVE
-// (two-band + incidence-dependent BC + no legacy hatch). Without it the report
-// below cannot tell "this run has no identity to verify" (radiation off, gray
-// radiosity, constant albedo, legacy hatch -- each of which prints its own
-// banner) from "the identity exists and the check silently did not run", which
-// is precisely the GPU defect this file's C1 change fixes.
+// Set by the coupling loop when the source-albedo override is active (two-band
+// radiosity, incidence-dependent albedo, PTM_LEGACY_RADIOSITY_STATIC_ALBEDO
+// unset). It tells a run with nothing to check from a run where the check
+// could not run.
 static bool g_ptm106_expected = false;
 
+/**
+ * @brief Compare the radiosity source albedo with the boundary-condition albedo per facet.
+ *
+ * Prints the largest difference over facets lit in the window and warns above
+ * 1e-9. When the override is active but either accumulator is empty, a warning
+ * is printed that the check did not run.
+ */
 static void reportSourceAlbedoConsistency() {
-    // Rule 7: a self-check that cannot run must SAY SO. This used to return in
-    // silence, which is how the whole check went missing on the GPU thermal path
-    // for every production run: g_eff_albedo_valid was set
-    // only inside the CPU calculateAbsorbedFlux, so a GPU run printed nothing at
-    // all and looked exactly like a run where the check had passed.
     if (!g_src_albedo_valid || !g_eff_albedo_valid) {
-        // Nothing to verify when the two-band source-albedo override was never active (radiation
-        // off, gray radiosity, no incidence-dependent albedo, legacy hatch): the
-        // source IS the operator by construction, and each of those paths already
-        // announces which albedo feeds the radiosity.
+        // Nothing to check when the override was not active (radiation off, gray
+        // radiosity, constant albedo, or the legacy option). Each of those paths
+        // reports which albedo feeds the radiosity.
         if (!g_ptm106_expected) return;
         std::cerr << "  [radiation.albedo] WARNING: source-vs-BC albedo self-check SKIPPED "
                      "although the source override IS active -- "
@@ -2897,12 +2922,17 @@ static void reportSourceAlbedoConsistency() {
     std::cout.precision(pr);
 }
 
-// Write statistics/effective_albedo.bin (uint32 n + float32[n]) and report the
-// global flux-weighted scalar. Returns false if there is nothing to write.
+/**
+ * @brief Write statistics/effective_albedo.bin and report the global flux-weighted albedo.
+ *
+ * The file holds uint32 n followed by float32[n], NaN for facets never lit in
+ * the window. A warning is printed when nothing can be written.
+ *
+ * @param output_dir  Output directory
+ * @return false if the file was not written.
+ */
 static bool writeEffectiveAlbedo(const std::string& output_dir) {
     if (!g_eff_albedo_valid || g_eff_albedo_den.empty()) {
-        // Rule 7: an output the caller asked for that silently does not appear is
-        // indistinguishable from one that appeared and read zero. Say which.
         std::cerr << "WARNING: statistics/effective_albedo.bin NOT written -- the per-face "
                      "effective-albedo accumulator was never filled (no thermal flux path "
                      "published it; streamed thermal storage does not). Any energy-closure "
@@ -2940,10 +2970,8 @@ static bool writeEffectiveAlbedo(const std::string& output_dir) {
                       << " for the effective-albedo output." << std::endl;
             return false;
         }
-        // SAME on-disk convention as every other statistics/*.bin: uint32 face
-        // count, then float32[n]. Writing float64 here would silently mis-parse in
-        // every existing reader (scripts/ptm_analyze, the GUI) at exactly half the
-        // face count -- the unread-config-key class.
+        // The layout of every statistics/*.bin, uint32 facet count then
+        // float32[n], which the readers expect
         const uint32_t n32 = static_cast<uint32_t>(n);
         out.write(reinterpret_cast<const char*>(&n32), sizeof(n32));
         std::vector<float> a_eff_f(n);
@@ -2976,14 +3004,18 @@ static bool writeEffectiveAlbedo(const std::string& output_dir) {
     }
 }
 
-// ---- radiosity visible-band SOURCE albedo -------------------
-// The surface BC absorbs (1 - A(theta)) Q with the incidence-dependent Hayne/Hapke
-// albedo, so the enclosure must receive A(theta) Q. Before this fix the two-band
-// radiosity built its visible source from the STATIC base albedo A0 instead (0.12
-// on the Moon vs ~0.6 at 80N grazing incidence), so (A(theta) - A0) Q of reflected
-// sunlight left the budget entirely rather than reaching the shadowed floors.
-// DEFAULT = FIXED. PTM_LEGACY_RADIOSITY_STATIC_ALBEDO=1 restores the pre-fix source
-// for A/B work; it is announced loudly because it reinstates a known energy leak.
+// ---- Visible source albedo of the radiosity --------------------------------
+/**
+ * @brief Whether PTM_LEGACY_RADIOSITY_STATIC_ALBEDO is set.
+ *
+ * The surface absorbs (1 - A(theta)) Q with the incidence-dependent albedo, so
+ * the enclosure receives A(theta) Q. With the variable set, the two-band
+ * visible source uses the normal-incidence albedo A0 instead, and
+ * (A(theta) - A0) Q of reflected sunlight is lost from the energy budget. A
+ * warning is printed. For comparisons only.
+ *
+ * @return true when the variable is set and not "0".
+ */
 static inline bool legacyRadiosityStaticAlbedo() {
     static bool legacy = []() {
         const char* e = std::getenv("PTM_LEGACY_RADIOSITY_STATIC_ALBEDO");
@@ -2999,12 +3031,16 @@ static inline bool legacyRadiosityStaticAlbedo() {
     return legacy;
 }
 
-// PTM-975. A GPU solve that carries the ice-stability accumulator and did not
-// complete (a kernel dispatch, the accumulator buffer or a device-to-host read
-// failed; the solver only logs those) leaves that batch's <E(z)> sums at zero,
-// and the depth solve reads zero as "ice stable at the surface": the most
-// visible class, in the worst direction. There is no correct value to fall
-// back to, so the run stops. _Exit: this runs on pool worker threads.
+/**
+ * @brief Stop the run when a GPU solve with the ice-stability accumulator did not complete.
+ *
+ * A failed dispatch, buffer or read-back leaves the batch's <E(z)> sums at
+ * zero, which the depth solve would read as ice stable at the surface. There
+ * is no correct value to substitute. std::_Exit is used because this runs on
+ * pool worker threads.
+ *
+ * @param where  Name of the step that failed, for the message
+ */
 [[noreturn]] [[maybe_unused]] static void iceAccumulatorFatal(const std::string& where) {
     std::cerr << "[Ice stability] FATAL: " << where << " did not complete (see the "
                  "[GPU Thermal] error above); its ice-stability sums were not read back "
@@ -3013,26 +3049,20 @@ static inline bool legacyRadiosityStaticAlbedo() {
     std::_Exit(1);
 }
 
-// ---- Tri-state env gate --------------------------------------------------
-// Named for the radiation gates it was written for, but nothing about it is
-// radiation-specific, so it is the shared spelling rule for every boolean
-// environment override in this file (the SPICE coverage check's
-// PTM_SPICE_COVERAGE_STRICT is the second user).
-//
-// A gate that ships default ON keeps its environment variable as a KILL
-// SWITCH, and the three states are not interchangeable: "unset" means the
-// engine chose this, "=1" means the operator asked for it, and only the second
-// may turn an unsatisfiable request into a hard refusal. Collapsing the first
-// two would make every run on an unsupported path fatal; collapsing them the
-// other way would let an explicit request be silently downgraded.
-//   +1 = explicitly requested   0 = unset (engine default)   -1 = explicitly off
-//
-// The spelling matters more than it used to. Under the old opt-in gates
-// "anything that is not 0 means on" was harmless: a stray value merely turned
-// an experiment on. Now a +1 makes an unsatisfiable path FATAL, so reading
-// PTM_RAD_SKIP_EQ_STEPS=false as "the operator demands the skip" would abort a
-// run whose author was trying to disable it. Only the documented falsey and
-// truthy spellings are accepted; anything else is FATAL rather than guessed at.
+// ---- Three-state environment flag -------------------------------------------
+/**
+ * @brief Read a boolean environment override in three states.
+ *
+ * Used by PTM_RAD_SKIP_EQ_STEPS, PTM_RAD_SELECT_OUTPUT_WINDOW, PTM_RHO_ADVISORY
+ * and PTM_SPICE_COVERAGE_STRICT. A default-on option keeps its variable as a
+ * switch to turn it off, and only an explicit request may turn an
+ * unsatisfiable request into a fatal error, so "unset" and "on" are kept
+ * apart. Only 1/true/on/yes and 0/false/off/no are accepted (any case). Any
+ * other value ends the program.
+ *
+ * @param name  Variable name
+ * @return +1 when set on, -1 when set off, 0 when unset or empty.
+ */
 static inline int envTristateFlag(const char* name) {
     const char* e = std::getenv(name);
     if (!e || e[0] == '\0') return 0;
@@ -3047,75 +3077,60 @@ static inline int envTristateFlag(const char* name) {
     std::exit(1);
 }
 
-// ---- PTM_RAD_SKIP_EQ_STEPS: skip the radiosity sweep over EQUILIBRATION ------
-// DEFAULT ON since 2026-08-15 (Paul's ruling); PTM_RAD_SKIP_EQ_STEPS=0 is the
-// kill switch that restores the whole-span sweep.
-// The coupling loop's radiosity sweep runs t = 0 .. total_time_steps, so on a
-// two-phase run it solves the enclosure at every EQUILIBRATION step as well as
-// every output step -- 3000 of 3020 steps on a production chunk, at the same
-// cost per step. On the GPU re-thermal path those steps feed nothing:
-//   * the whole-mesh GPU solver records surface_temps only over the output
-//     window, so surface_temps[f][t] == 0 for t < equilibration_steps and the
-//     IR band is being solved against a 0 K enclosure;
-//   * runThermalForSelectedFaces_GPU reads indirect_flux_series only at
-//     [equilibration_steps, total_time_steps) (both the output-window flux and
-//     the optional PTM_EQ_WITH_INDIRECT phase map index into that span);
-//   * every estimator and export that reduces indirect_flux_series /
-//     indirect_solar_series / indirect_ir_series uses out_lo =
-//     equilibration_steps or the (narrower) statistics window.
-// The ONE remaining consumer of the equilibration span is the per-face
-// max-indirect that drives face SELECTION, which is reduced over ALL t. That
-// consumer is itself fixed by PTM_RAD_SELECT_OUTPUT_WINDOW, also default ON,
-// and with the two together the skip is byte-identical (verified 22/22 files on
-// the 509k lunar flagship: arm D, skip+window, vs arm C, window alone). The
-// number of faces whose indirect maximum lands in that span is still reported
-// every iteration, so the pair is measured rather than assumed.
-// NOT SOUND on the CPU selected-faces re-thermal: that path re-integrates the
-// whole span from a combined flux that carries indirect_flux_series at every
-// equilibration step. It is therefore armed only on the paths where it is
-// sound; on the others an EXPLICIT PTM_RAD_SKIP_EQ_STEPS=1 is refused (a
-// request that cannot be honored must fail, not be downgraded) while the
-// default-on gate stands down with a printed reason.
+// ---- PTM_RAD_SKIP_EQ_STEPS: skip the radiosity sweep over the equilibration steps ----
+// The coupling loop's radiosity sweep runs over every step, equilibration
+// included. On the GPU two-phase path the whole-mesh solver records surface
+// temperatures over the output window only, so the equilibration steps would
+// be solved against a 0 K surface. With the GPU re-solve in resume mode, and
+// the face selection limited to the output window (PTM_RAD_SELECT_OUTPUT_WINDOW),
+// those steps feed nothing.
+// The variable is on unless set to 0, but the skip is used only on a GPU
+// two-phase run with thermal.gpu_rethermal: resume and no location export. On
+// any other path (CPU re-solve, single cadence, the default seed_series
+// re-solve, location export) the equilibration span is used, and the skip
+// stands down with a message, or is fatal when PTM_RAD_SKIP_EQ_STEPS=1 was set.
+/// True unless PTM_RAD_SKIP_EQ_STEPS is set off.
 static inline bool radSkipEqStepsEnabled() {
     static bool on = (envTristateFlag("PTM_RAD_SKIP_EQ_STEPS") >= 0);
     return on;
 }
+/// True when PTM_RAD_SKIP_EQ_STEPS is set on explicitly.
 static inline bool radSkipEqStepsForced() {
     static bool forced = (envTristateFlag("PTM_RAD_SKIP_EQ_STEPS") > 0);
     return forced;
 }
 
 // ---- PTM_RAD_SELECT_OUTPUT_WINDOW -------------------------------------------
-// DEFAULT ON since 2026-08-15 (Paul's ruling); PTM_RAD_SELECT_OUTPUT_WINDOW=0
-// is the kill switch that restores the pre-2026-08-15 whole-span reduction.
-// The coupling loop's face selector reduces max_t indirect_flux_series[f][t]
-// over ALL t and feeds it to a linearized OUTPUT-WINDOW temperature response,
-// dF -> pred_dT = (1-A) dF / (4 eps sigma T^3). On a two-phase run the
-// equilibration part of that maximum was computed against surface_temps == 0
-// (the whole-mesh GPU solver records only the output window), so it is the
-// reflected-sunlight band alone against a 0 K enclosure -- not an indirect flux
-// the output window will ever see. Measured on the 509k lunar flagship it is
-// the LARGER of the two on 35.5% of faces, where it pins dF at 0 and freezes
-// faces whose output-window indirect is still rising: 395 frozen at sweep 5
-// against 155 when the selector looks only at the output window.
-// Restricting the reduction to [equilibration_steps, total) is therefore a FIX,
-// not a knob. It IS a results change -- it re-thermals faces the pre-2026-08-15
-// selector froze -- and it costs nothing measurable.
+// The coupling loop's facet selection takes max_t of the indirect flux and
+// predicts the output-window response pred_dT = (1 - A) dF / (4 eps sigma T^3).
+// On the GPU two-phase path the equilibration part of that maximum is computed
+// against a 0 K surface, so it is not a flux the output window sees. The
+// maximum is then taken over [equilibration_steps, total) only. The variable
+// is on unless set to 0, but the restriction applies only on a GPU two-phase
+// run whose re-solve is not seed_series, or when the variable is set to 1.
+// On other paths the equilibration span carries real temperatures and is kept.
+/// True unless PTM_RAD_SELECT_OUTPUT_WINDOW is set off.
 static inline bool radSelectOutputWindowEnabled() {
     static bool on = (envTristateFlag("PTM_RAD_SELECT_OUTPUT_WINDOW") >= 0);
     return on;
 }
 
-// Two-phase detection: the equilibration phase is sampled at a different
-// cadence from the output phase, so the GPU thermal solvers run it as a
-// separate solver call at eq_dt and record surface temperatures over the
-// OUTPUT window only. When it is FALSE the whole span is one cadence, the
-// solvers record every step, and the rad-coupling re-thermal reads the flux
-// arrays from t=0 -- which is exactly what makes PTM_RAD_SKIP_EQ_STEPS unsound
-// there. This predicate had three identical spellings (the whole-mesh
-// persistent solver, the selected-faces re-thermal, and now the skip gate that
-// DEPENDS on the other two); two copies agreeing today and drifting later is
-// the per-step source-albedo update class of defect, so there is one.
+/**
+ * @brief Whether the run is two-phase: equilibration and output at different cadences.
+ *
+ * On a two-phase run the GPU solvers run the equilibration as a separate call
+ * at eq_dt and record surface temperatures over the output window only. On a
+ * single-cadence run the solvers record every step, and the coupling re-solve
+ * reads the flux from t = 0. Shared by the whole-mesh GPU solver, the
+ * selected-facet re-solve and the PTM_RAD_SKIP_EQ_STEPS check.
+ *
+ * @param times                Step times [s]
+ * @param equilibration_steps  Number of equilibration steps
+ * @param total_time_steps     Number of steps
+ * @param eq_dt_out            Equilibration step [s], if not null
+ * @param out_dt_out           Output step [s], if not null
+ * @return true if both phases exist and their steps differ by more than 1e-3 s.
+ */
 static bool rethermalTwoPhase(const std::vector<double>& times,
                               int equilibration_steps, int total_time_steps,
                               float* eq_dt_out = nullptr,
@@ -3138,11 +3153,9 @@ static bool rethermalTwoPhase(const std::vector<double>& times,
             std::abs(eq_dt - out_dt) > 1e-3f);
 }
 
-// GPU persistent kernel thermal solver
-// equilibration_steps: number of steps in the equilibration phase (0 = all steps
-// are output). When > 0 and the eq phase has a different dt from the output phase,
-// the solver runs in two passes: equilibration cycles with eq_dt, then one output
-// cycle with output_dt.
+// GPU persistent-kernel thermal solver (defined below). When the equilibration
+// step differs from the output step, it runs the equilibration cycles at eq_dt
+// and then one output cycle at output_dt.
 bool runThermalModelsForAllFaces_GPU_Persistent(
     const std::shared_ptr<Mesh>& mesh,
     const std::vector<double>& direct_solar_values,
@@ -3156,112 +3169,78 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
     std::vector<std::vector<double>>* surface_temps_out,
     const std::vector<double>* face_Qb = nullptr,
     const std::vector<double>* face_H_overrides = nullptr,
-    // Optional Schorghofer & Taylor (2007) accumulator. When non-null,
-    // ⟨E(T(z,t))⟩ per face × native depth node is filled over the
-    // post-equilibration output window. Must be preallocated to
-    // n_faces × n_layers via IceStabilityAccumulator::allocate(); the
-    // function fills sum_E and z, and sets n_samples to output_steps.
+    // Ice-stability accumulator (Schorghofer and Taylor, 2007), or null. <E(T(z,t))>
+    // per facet and node over the output window. Allocated by the caller
+    // (n_faces x n_layers). The solver fills sum_E and z and sets n_samples.
     ice::IceStabilityAccumulator* ice_acc = nullptr,
-    // Optional thermal-state checkpoint paths used by the chunked-run
-    // orchestrator. When initial_state_file is non-empty, the per-face
-    // T(z) profile is loaded from that file BEFORE each batch's GPU
-    // kernel runs. When final_state_file is non-empty, the per-face
-    // T(z) profile is dumped to that file AFTER all batches finish.
-    // Format: uint32 magic 'PTMT' (0x50544D54), uint32 n_faces, uint32
-    // n_layers, then n_layers*n_faces float32 (layer-major SoA, the
-    // GPU buf_T_ native layout).
+    // Thermal-state checkpoints of a chunked run. The state is read from
+    // initial_state_file before each batch and written to final_state_file
+    // after all batches, in the PTMT format of thermal_state_io.h (layer-major,
+    // the layout of the GPU buffer). Empty for none.
     const std::string& initial_state_file = "",
     const std::string& final_state_file   = "",
-    // When non-null, the per-face T(z) state AT THE END OF THE
-    // EQUILIBRATION PHASE (before the output cycle starts) is COPIED
-    // INTO this vector — layer-major SoA matching ThermalOpenCLSolver::buf_T_,
-    // size n_layers × n_faces. The rad-coupling iter loop uses this so
-    // re-thermal can upload exactly iter-0's post-eq state, skip its own
-    // eq phase entirely, and run only the output cycle with the updated
-    // (indirect-augmented) flux BC. This avoids re-running eq from a
-    // cold-start in every rad iter, which numerically diverges from
-    // iter-0's converged state. In single-phase configs (eq_dt == out_dt,
-    // which includes EVERY warm-start chunk) there is no separate eq phase,
-    // so the buffer is filled immediately BEFORE the output cycle — the state
-    // that cycle actually starts from. (It previously was not filled at all on
-    // that path, despite this comment claiming otherwise.)
+    // When not null, receives T(z) [K] of every facet at the end of the
+    // equilibration (layer-major, n_layers x n_faces). The coupling re-solve
+    // starts from it and runs only the output cycle with the updated flux. On a
+    // single-phase run, which includes every warm-started chunk, it holds the
+    // state at the start of the output cycle.
     std::vector<float>* post_eq_T_out = nullptr,
-    // Multi-GPU controls (see config_parser.h thermal.gpu_*).
-    //   gpu_devices == 1 (default) AND gpu_device_ids empty → legacy
-    //     single-device path, byte-identical to pre-multi-GPU behavior.
-    //   gpu_devices == 0 / "auto" → use every enumerated GPU.
-    //   gpu_device_ids non-empty → use exactly those device indices.
-    //   gpu_batch_size = 0 keeps the legacy 6 GB / 500 K-face cap.
+    // Multi-GPU settings (thermal.gpu_* in config_parser.h). gpu_devices = 1
+    // with no gpu_device_ids is the single-device path, 0 uses every GPU, and
+    // gpu_device_ids selects devices. gpu_batch_size = 0 sizes batches from a
+    // 6 GB memory limit, at most 500,000 facets.
     int gpu_devices = 1,
     const std::vector<int>& gpu_device_ids = {},
     size_t gpu_batch_size = 0,
     int gpu_inter_batch_pause_ms = 0,
-    // Per-GLOBAL-face time-mean indirect flux <q_ind>[f] (W/m^2) ADDED to the
-    // EQUILIBRATION-phase absorbed flux only (deep radiation-coupling, pass 2).
-    // Empty (default) = legacy: equilibration sees no indirect term. Indexed by
-    // global face id, matching prepare_flux's global_f = batch_start + f.
+    // Per-facet time-mean indirect flux [W m^-2] added to the absorbed flux of
+    // the equilibration steps only, indexed by global facet. Empty adds nothing.
     const std::vector<double>& eq_indirect_flux = {});
 
-// GPU thermal solver for selected faces with pre-combined flux arrays
-// Used in radiation-thermal coupling iterations where flux includes indirect radiation
-//
-// shared_thermal_pool: optional pre-built ThermalGPUDevicePool*. When the
-// caller passes one (typed as void* to keep this declaration GPU-build
-// agnostic), the function uses it instead of constructing a fresh pool.
-// Hoisting the pool above the radiation-coupling iter loop eliminates the
-// per-iter OpenCL context create/destroy churn that wedged the macOS+AMD
-// driver during long re-thermal runs (kernel hang → SMC -108 forced reset).
-// Pass nullptr to keep the legacy build-pool-per-call behavior.
+// GPU thermal re-solve of selected facets in the radiation-coupling iterations
+// (defined below). shared_thermal_pool, when not null, is a
+// ThermalGPUDevicePool built once above the coupling loop (void* keeps this
+// declaration free of OpenCL types), so that OpenCL contexts are not created
+// and destroyed in every iteration. Null builds a pool per call.
 bool runThermalForSelectedFaces_GPU(
     const std::shared_ptr<Mesh>& mesh,
     const std::vector<int>& face_indices,
-    // Raw illumination flux arrays (face-major: f * total_time_steps + t).
-    // Same source data iter-0 uses — re-thermal applies Hayne + IR
-    // multiplier internally, identical to iter-0's prepare_flux.
+    // Illumination flux [W m^-2], facet-major (f * total_time_steps + t), the
+    // arrays of the first solve, composed as in prepare_flux
     const std::vector<double>& direct_solar_values,
     const std::vector<double>& primary_reflected_values,
     const std::vector<double>& primary_ir_values,
-    // Per-face per-timestep indirect flux from the radiation-coupling
-    // module (already ε-scaled by RadiositySolver). Added on top of
-    // iter-0's flux composition; produces the only physical difference
-    // between iter-0 and rad-coupling iter N.
+    // Absorbed indirect flux per facet and step [W m^-2] from the radiosity
+    // solver (already multiplied by the emissivity), added to the composed flux
     const std::vector<std::vector<double>>& indirect_flux_series,
-    // iter-0's POST-EQUILIBRATION T(z) state per face — same starting
-    // point iter-0 used for its output cycle. Layer-major SoA matching
-    // ThermalOpenCLSolver::buf_T_ (size n_layers × n_faces). When sized
-    // for the mesh, re-thermal uploads this and SKIPS its own eq phase.
+    // T(z) [K] at the end of the first solve's equilibration (layer-major,
+    // n_layers x n_faces). When sized for the mesh, the re-solve starts from it
+    // and skips its own equilibration.
     const std::vector<float>& post_eq_T_state,
     const std::vector<double>& times,
     int total_time_steps,
     int equilibration_steps,
     const thermal::Config& config,
     std::vector<std::vector<double>>& surface_temps,
-    // Per-GLOBAL-face visible Bond albedo A0 (per-face albedo scaling). The
-    // re-thermal composes Hayne on this per-face A0 and derives the per-face
-    // Hapke single-scattering w from it (hapkeWFromA0), matching iter-0's flux
-    // build instead of the body-average albedo. Indexed by global face id.
+    // Normal-incidence Bond albedo per global facet, to which the angular law
+    // is applied and from which the Hapke w is derived (hapkeWFromA0), as in
+    // the first solve
     const std::vector<double>& face_albedos,
-    // Multi-GPU dispatch knobs (mirrors the all-faces path). Defaults preserve
-    // legacy single-GPU serial-batches behavior.
+    // Multi-GPU settings, as for the whole-mesh solver. The defaults run one GPU.
     int gpu_devices = 1,
     const std::vector<int>& gpu_device_ids = {},
     int gpu_inter_batch_pause_ms = 0,
     void* shared_thermal_pool = nullptr,
-    // Optional POST-COUPLING state hand-back. When non-null,
-    // the T(z) column AT THE END of this call's output cycle is written into
-    // final_T_inout (layer-major, GLOBAL face indexing, size n_layers ×
-    // n_faces) for every face this call re-thermal'd, and the corresponding
-    // final_T_touched[global_f] byte is set to 1. The chunked-run orchestrator
-    // uses it to archive the coupled end-of-window state instead of iter-0's
-    // un-coupled one. Faces never re-thermal'd keep iter-0's column, which is
-    // correct for them — indirect did not move their temperature.
+    // When not null, T(z) [K] at the end of the output cycle of every re-solved
+    // facet is written to final_T_inout (layer-major, global facets,
+    // n_layers x n_faces) and final_T_touched[f] is set to 1, so that the
+    // checkpoint holds the coupled state. Other facets keep the first solve's column.
     std::vector<float>* final_T_inout = nullptr,
     std::vector<uint8_t>* final_T_touched = nullptr,
-    // Ice-stability accumulator filled by the whole-mesh solve (PTM-629). When
-    // non-null, every re-thermal'd face's <E(z)> sums are REPLACED with those of
-    // this call's coupled output cycle, over the same window and sample count as
-    // the whole-mesh solve, so ice_depth.bin describes the same integration as
-    // the face's temperatures. Faces not re-thermal'd keep their sums.
+    // Ice-stability accumulator filled by the whole-mesh solve, or null. The
+    // sums of every re-solved facet are replaced with those of this call's
+    // output cycle, over the same window, so that ice_depth.bin and the
+    // temperatures come from one integration.
     ice::IceStabilityAccumulator* ice_acc = nullptr);
 
 void saveCheckpoint(const std::string&, const std::vector<size_t>&,
@@ -3271,24 +3250,28 @@ bool addThermalDataToVTK(const std::string&, const std::shared_ptr<Mesh>&,
     const std::vector<std::vector<double>>&, const std::vector<double>&);
 
 // ---------------------------------------------------------------------------
-// Heartbeat: single-line "where are we right now" file in <output_dir>.
-// Rewritten before each long-running phase with explicit fsync(). Survives
-// hard kernel hangs where stdout/stderr buffers never reach disk — the
-// macOS+AMD OpenCL driver has wedged the box badly enough during multi-hour
-// rad-coupling runs that the unified log captured nothing pre-reboot. The
-// heartbeat is small enough that open-write-fsync-close is cheap (~ms) yet
-// pinpoints the in-flight phase after the box comes back up. Best-effort;
-// silently ignores I/O errors.
+// Heartbeat: a one-line file in the output directory naming the current phase.
+// Rewritten with fsync before each long phase, so that it reaches the disk
+// when a GPU driver hang prevents stdout and stderr from doing so. I/O errors
+// are ignored.
 // ---------------------------------------------------------------------------
 namespace {
 std::string g_heartbeat_dir;
 std::mutex  g_heartbeat_mtx;
 
+/**
+ * @brief Set the directory of the heartbeat file. Empty turns the heartbeat off.
+ * @param dir  Output directory
+ */
 void setHeartbeatDir(const std::string& dir) {
     std::lock_guard<std::mutex> lk(g_heartbeat_mtx);
     g_heartbeat_dir = dir;
 }
 
+/**
+ * @brief Overwrite heartbeat.txt with a UTC time stamp and a message, then fsync.
+ * @param msg  Name of the phase that starts
+ */
 void writeHeartbeat(const std::string& msg) {
     std::string dir;
     {
@@ -3315,12 +3298,9 @@ void writeHeartbeat(const std::string& msg) {
 }
 }  // namespace
 
-// FluxFn is declared above runThermalModelsForAllFacesBatchSoA, which also
-// takes an optional triple of them (streamed mode).
-// No default arguments: `planet` (the angular albedo model) and
-// `eq_indirect_flux` are exactly the two inputs this path used to drop on the
-// floor, and a defaulted-away argument is how they went missing in the first
-// place. The single caller passes all of them explicitly.
+// CPU scalar solver with flux streamed from the chunked illumination store
+// (defined below). It has no default arguments for `planet` (the angular albedo
+// law) and `eq_indirect_flux`, so that a caller cannot leave them out.
 bool runThermalModelsForAllFacesStreamed(
     const std::shared_ptr<Mesh>& mesh,
     const std::vector<double>& times,
@@ -3337,7 +3317,7 @@ bool runThermalModelsForAllFacesStreamed(
     const thermal::Planet* planet,
     int equilibration_steps,
     const std::vector<double>& eq_indirect_flux,
-    // thermal.initial_state_file / thermal.final_state_file.
+    // thermal.initial_state_file and thermal.final_state_file. Empty for none.
     const std::string& initial_state_file = "",
     const std::string& final_state_file   = "");
 
@@ -3349,12 +3329,17 @@ void fixOutOfRangeAlbedos(
 std::string calculateAdjustedStartTime(const std::string& iso_time, double days_offset);
 
 /**
- * @brief Rotate mesh vertices so mesh center moves to (target_lat, target_lon).
+ * @brief Rotate the mesh about the body center to move its center to a given latitude and longitude.
  *
- * Uses Rodrigues' rotation formula. After rotating vertices, recomputes
- * face_centers, face_normals, latitudes, and longitudes from scratch.
- * View factors depend only on relative geometry (preserved by rotation),
- * so pre-computed VFs remain valid.
+ * The mesh center is the mean of the vertices. The rotation about the axis
+ * src x tgt (Rodrigues' formula) is applied to every vertex, and the facet
+ * centers, normals, latitudes and longitudes are recomputed. View factors
+ * depend only on relative geometry, so view factors computed before the
+ * rotation remain valid.
+ *
+ * @param mesh            Mesh, rotated in place
+ * @param target_lat_deg  Target latitude of the mesh center [deg]
+ * @param target_lon_deg  Target longitude [deg], or <= -900 to keep the current one
  */
 static void rotateMeshToLatLon(std::shared_ptr<ptm::Mesh>& mesh,
                                 double target_lat_deg,
@@ -3406,7 +3391,7 @@ static void rotateMeshToLatLon(std::shared_ptr<ptm::Mesh>& mesh,
     }};
     double axis_len = std::sqrt(axis[0]*axis[0] + axis[1]*axis[1] + axis[2]*axis[2]);
     if (axis_len < 1e-12) {
-        // src and tgt are anti-parallel — pick any perpendicular axis
+        // src and tgt are anti-parallel: any perpendicular axis serves
         axis = {{ -src[1], src[0], 0.0 }};
         axis_len = std::sqrt(axis[0]*axis[0] + axis[1]*axis[1]);
         if (axis_len < 1e-12) { axis = {{0, 0, 1}}; axis_len = 1.0; }
@@ -3467,7 +3452,7 @@ static void rotateMeshToLatLon(std::shared_ptr<ptm::Mesh>& mesh,
         }};
         double L = std::sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
         if (L > 0) { n[0]/=L; n[1]/=L; n[2]/=L; }
-        // Ensure outward-pointing normals (dot with center vector > 0)
+        // Orient the normal away from the body center
         double dot_cn = c[0]*n[0] + c[1]*n[1] + c[2]*n[2];
         if (dot_cn < 0) { n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2]; }
         mesh->face_normals[i] = n;
@@ -3477,7 +3462,7 @@ static void rotateMeshToLatLon(std::shared_ptr<ptm::Mesh>& mesh,
         mesh->longitudes[i] = std::atan2(c[1], c[0]) * RAD_TO_DEG;
     }
 
-    // 5. Verify
+    // 5. Report the new center
     cx = cy = cz = 0;
     for (const auto& v : mesh->vertices) { cx += v[0]; cy += v[1]; cz += v[2]; }
     cx /= N; cy /= N; cz /= N;
@@ -3489,6 +3474,7 @@ static void rotateMeshToLatLon(std::shared_ptr<ptm::Mesh>& mesh,
 
 // ================= FUNCTION DEFINITIONS =====================
 
+/// Redirects std::cout to a discarded string stream between redirect() and restore().
 class StdoutRedirector {
 private:
     std::streambuf* original_buffer;
@@ -3514,66 +3500,77 @@ public:
     }
     
     ~StdoutRedirector() {
-        restore(); // Always restore on destruction
+        restore();
     }
 }; 
 
-// thermal::Config::NYEARSEQ as main() sets it. Named because the CPU analytic
-// pre-conditioner length is reported in the pre-flight banner and computed by
-// the SIMD equilibrator, and the two must not drift apart.
+// thermal::Config::NYEARSEQ as main() sets it, named so that the pre-flight
+// banner and the SIMD equilibrator use the same value
 static constexpr int kCpuAnalyticSeedYears = 2;
 
-// Length of the CPU paths' analytic clear-sky pre-conditioner, in diurnal
-// cycles, for a body with a real seasonal year (Moon 24, Europa 2, Mercury 2).
-// SINGLE SOURCE: the SIMD equilibrator sizes its seed with this and the
-// pre-flight banner reports it with this, so the reported length cannot drift
-// away from the integrated one. Generic bodies do NOT use it on the SIMD path
-// (an asteroid's year is ~10^4 rotations); see the "using_generic_body" branch
-// in runThermalModelsForAllFacesBatchSoA.
-//
-// Must stay identical to thermal::analyticSeedCycles (eq_seed.cpp), including
-// the floor below.
+/**
+ * @brief Length of the CPU paths' analytic clear-sky pre-conditioner, in diurnal cycles.
+ *
+ * nyearseq round(year/day), at least one cycle, from
+ * thermal::analyticSeedCyclesFromPeriods, which thermal::analyticSeedCycles
+ * also calls. With nyearseq = 2 this is 24 cycles for the Moon and 2 for Europa
+ * and Mercury. The SIMD equilibrator and the pre-flight banner both use it.
+ * Generic bodies do not use it on the SIMD path (see the using_generic_body
+ * branch of runThermalModelsForAllFacesBatchSoA).
+ *
+ * @param planet    Body properties
+ * @param nyearseq  Number of years (thermal::Config::NYEARSEQ)
+ * @return Number of cycles, 0 when the body does not rotate.
+ */
 static double cpuAnalyticSeedCycles(const thermal::Planet& planet, int nyearseq) {
     if (!(planet.day > 0.0)) return 0.0;
     return thermal::analyticSeedCyclesFromPeriods(planet.day, planet.year, nyearseq);
 }
 
+/**
+ * @brief Length of the body's solar (synodic) day in Earth days.
+ *
+ * planet.day is the solar day in seconds (planetary_properties.h). The banner
+ * and the equilibration window take the diurnal cycle from here.
+ *
+ * @param planet  Body properties
+ * @return planet.day / 86400 [d].
+ */
 double getSynodicDayFromPlanet(const thermal::Planet& planet) {
-    // planet.day is the SOLAR (synodic) day in seconds -- see the field comment
-    // in planetary_properties.h. This is the one place the banner and the
-    // equilibration window get their "Earth days per diurnal cycle" from, so
-    // reading it as anything else (a sidereal rotation, say) propagates
-    // everywhere at once.
     return planet.day / (24.0 * 3600.0);
 }
 
+/**
+ * @brief Read a per-facet albedo file.
+ *
+ * The file holds a size_t count n followed by n float64 values, in native
+ * byte order. The file size must equal sizeof(size_t) + 8 n.
+ *
+ * @param filename  File path
+ * @return The values, or an empty vector on any error (reported on stderr).
+ */
 std::vector<double> importAlbedoMapFromFile(const std::string& filename) {
     try {
-        // Check if file exists
         if (!std::filesystem::exists(filename)) {
             std::cerr << "File does not exist: " << filename << std::endl;
             return {};
         }
         
-        // Get file size for validation
         std::uintmax_t fileSize = std::filesystem::file_size(filename);
         if (fileSize < sizeof(size_t)) {
             std::cerr << "File too small to be valid: " << filename << std::endl;
             return {};
         }
         
-        // Open file with explicit error checking
         std::ifstream file(filename, std::ios::binary);
         if (!file) {
             std::cerr << "Failed to open file for reading: " << filename << std::endl;
             return {};
         }
         
-        // Read the number of elements
         size_t num_faces = 0;
         file.read(reinterpret_cast<char*>(&num_faces), sizeof(num_faces));
         
-        // Validate num_faces against file size
         size_t expected_size = sizeof(size_t) + num_faces * sizeof(double);
         if (expected_size != fileSize) {
             std::cerr << "File size mismatch. Expected: " << expected_size 
@@ -3581,10 +3578,8 @@ std::vector<double> importAlbedoMapFromFile(const std::string& filename) {
             return {};
         }
         
-        // Allocate memory for albedo values
         std::vector<double> albedos(num_faces);
         
-        // Read all albedo values
         file.read(reinterpret_cast<char*>(albedos.data()), num_faces * sizeof(double));
         
         // Check if read succeeded
