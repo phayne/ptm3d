@@ -1,16 +1,19 @@
-// test_primary_disk -- standalone gate for the primary-body
-// flux geometry in src/cpp/illumination/primary_disk.h.
-//
-// Everything here runs on the CPU in well under a second and needs no SPICE,
-// no mesh and no Embree: it exercises the closed forms directly against
-// numerical truth, so a failure localizes to the physics and not to the
-// plumbing. The engine-level arms live in the session report.
-//
-// Build:  cmake --build build --target test_primary_disk
-// Run:    ./build/bin/test_primary_disk
-// Exit:   0 = all checks pass, 1 = at least one failed.
-//
-// Derivation and symbols: docs/primary-reflected-flux-derivation.md
+/**
+ * @file test_primary_disk.cpp
+ * @brief Test of the primary-body disk geometry and photometry in illumination/primary_disk.h.
+ *
+ * Closed forms are checked against numerical integration on the CPU, with no SPICE, mesh or Embree.
+ * Sections: (1) the Lambert-sphere phase function against the lune integral, (2) the phase integral
+ * and energy closure, (3) the horizon-clipped mean cosine over the disk, (4) the sampled terrain
+ * visibility of a half-plane occluder, (4c) the per-face sample ladder and its temperature budget,
+ * (4b) the error of reusing the terrain factor within a lattice cell, (5) a printed table of
+ * Jupiter-shine at Europa, and (6) the earth_empirical phase law and its Lambert limit. Each check
+ * states its tolerance where it is made. Exit 0 when every check passes, 1 otherwise. Derivation and
+ * symbols: docs/primary-reflected-flux-derivation.md.
+ *
+ * Build: cmake --build build --target test_primary_disk
+ * Run:   ./build/bin/test_primary_disk
+ */
 
 #include "../illumination/primary_disk.h"
 
@@ -23,6 +26,7 @@ using namespace ptm::disk;
 
 static int g_failures = 0;
 
+/// Print one result with its value, reference and tolerance, and count a failure.
 static void check(bool ok, const std::string& what, double got, double want,
                   double tol) {
     if (!ok) ++g_failures;
@@ -30,17 +34,20 @@ static void check(bool ok, const std::string& what, double got, double want,
                 ok ? "PASS" : "FAIL", what.c_str(), got, want, tol);
 }
 
+/// Check |got - want| <= tol.
 static void checkClose(const std::string& what, double got, double want,
                        double tol) {
     check(std::fabs(got - want) <= tol, what, got, want, tol);
 }
 
 // ---------------------------------------------------------------------------
-// 1. Lambert-sphere phase function vs the lune integral it summarizes.
+// 1. Lambert-sphere phase function against the lune integral
 //
-//    E*d^2/(A F) = Int_{lit and visible} (cos i / pi) cos e dA  over the unit
-//    sphere.  The closed form says this equals (2/3) Phi_L(a).
+//    E d^2/(A F) = Int_{lit and visible} (cos i / pi) cos e dA over the unit
+//    sphere, which equals (2/3) Phi_L(a) for a Lambert sphere.
 // ---------------------------------------------------------------------------
+
+/// Lune integral at phase a [rad] by the midpoint rule on an n x 2n grid in (theta, phi).
 static double luneIntegral(double a, int n) {
     const double ox = 0.0, oy = 0.0, oz = 1.0;             // observer direction
     const double sx = std::sin(a), sy = 0.0, sz = std::cos(a);  // sun direction
@@ -60,6 +67,7 @@ static double luneIntegral(double a, int n) {
     return acc;
 }
 
+/// 1. Phi_L against the lune integral at ten phases, its values at 0, pi/2 and pi, and monotonicity.
 static void testPhaseFunction() {
     std::printf("\n1. Lambert-sphere phase function vs direct lune integral\n");
     const double degs[] = {0, 15, 30, 45, 60, 90, 120, 135, 150, 170};
@@ -70,15 +78,15 @@ static void testPhaseFunction() {
         const double rel = std::fabs(num - closed) / std::max(1e-12, closed);
         char buf[64];
         std::snprintf(buf, sizeof buf, "phase %5.1f deg, relative error", d);
-        // 700x1400 quadrature: 1e-4 is loose for the smooth part and honest for
-        // the terminator kink near 170 deg.
+        // Relative tolerance 2e-3, for the 700 x 1400 midpoint grid across the
+        // terminator, where the integrand has a kink
         check(rel <= 2e-3, buf, rel, 0.0, 2e-3);
     }
     checkClose("Phi_L(0)   = 1 (full)",       lambertSpherePhase(0.0),        1.0,        1e-12);
     checkClose("Phi_L(pi/2)= 1/pi",           lambertSpherePhase(M_PI / 2),   1.0 / M_PI, 1e-12);
     checkClose("Phi_L(pi)  = 0 (new)",        lambertSpherePhase(M_PI),       0.0,        1e-12);
 
-    // monotone decreasing on [0, pi]
+    // Non-increasing on [0, pi] at 2001 points, with 1e-15 slack
     bool mono = true;
     double prev = lambertSpherePhase(0.0);
     for (int k = 1; k <= 2000; ++k) {
@@ -90,8 +98,10 @@ static void testPhaseFunction() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Phase integral and energy closure.
+// 2. Phase integral and energy closure
 // ---------------------------------------------------------------------------
+
+/// 2. q = 3/2 and conservation of the reflected power, against the control law (1 + cos a)/2.
 static void testEnergyClosure() {
     std::printf("\n2. Phase integral and energy closure\n");
     const int N = 200000;
@@ -104,8 +114,9 @@ static void testEnergyClosure() {
     checkClose("phase integral q (Lambert) = 3/2", q, 1.5, 1e-6);
     checkClose("phase integral q of the pre-fix (1+cos a)/2", q_old, 2.0, 1e-6);
 
-    // Total power radiated by the fixed model, integrated over a sphere at
-    // distance d, must equal A_bond * F * pi * R^2.
+    // Irradiance integrated over a sphere of radius d around Jupiter seen from
+    // Europa (A = 0.343, F = 50.26 W m^-2) equals the reflected power
+    // A_bond F pi R^2, relative tolerance 1e-4
     const double A = 0.343, F = 50.26, R = 69911.0, d = 671100.0;
     double total = 0.0;
     for (int k = 0; k < N; ++k) {
@@ -116,7 +127,8 @@ static void testEnergyClosure() {
     const double want = A * F * M_PI * R * R;
     checkClose("emitted power / A*F*pi*R^2 (fixed)", total / want, 1.0, 1e-4);
 
-    // Same integral for the pre-fix expression: exactly half.
+    // Control: the law F A (1 + cos a)/2 Omega/(4 pi), Omega = 2 pi (1 - cos alpha),
+    // radiates 1/(1 + cos alpha) of that power
     double total_old = 0.0;
     for (int k = 0; k < N; ++k) {
         const double a = (k + 0.5) * M_PI / N;
@@ -125,22 +137,24 @@ static void testEnergyClosure() {
                        * (2.0 * M_PI * (1.0 - std::cos(alpha))) / (4.0 * M_PI);
         total_old += E * d * d * 2.0 * M_PI * std::sin(a) * (M_PI / N);
     }
-    // Exactly 1/2 in the small-angle limit; the residual 2/(1+cos alpha) is the
-    // Omega/(4 pi) vs sin^2(alpha)/4 difference, +0.27 % at Jupiter/Europa.
+    // That is 1/2 in the small-angle limit. The factor 2/(1 + cos alpha) is the
+    // ratio of Omega/(4 pi) to sin^2(alpha)/4, 1.0027 for Jupiter seen from Europa.
     const double alpha_J = std::asin(R / d);
     checkClose("emitted power / A*F*pi*R^2 (PRE-FIX) = 1/2 * 2/(1+cos a)",
                total_old / want, 0.5 * 2.0 / (1.0 + std::cos(alpha_J)), 1e-4);
 }
 
 // ---------------------------------------------------------------------------
-// 3. Horizon-clipped mean cosine: closed form vs 2-D numerical integration of
-//    max(sin(h + x), 0) over the disk, and the seam/monotonicity properties.
+// 3. Horizon-clipped mean cosine: closed form against a 2-D numerical mean
+//    of max(sin(h + alpha x), 0) over the disk, continuity and monotonicity
 // ---------------------------------------------------------------------------
+
+/// Numerical mean of max(cos theta, 0) over a disk of angular radius alpha [rad] centered at altitude h [rad].
 static double meanCosNumeric(double h, double alpha, int n) {
-    // average of max(cos theta, 0) over the disk of angular radius alpha whose
-    // center sits at altitude h; theta measured from the face normal, so
-    // cos theta = sin(altitude) and the altitude of a disk point offset by
-    // (x, y) is h + x to first order in the (small) disk radius.
+    // theta is the angle from the face normal, so cos theta = sin(altitude),
+    // and a disk point at offset (x, y), in units of alpha, has altitude
+    // h + alpha x to first order in alpha. Each of the n columns in x carries
+    // about n sqrt(1 - x^2) equal samples, so the mean is weighted by area.
     double acc = 0.0;
     long cnt = 0;
     for (int i = 0; i < n; ++i) {
@@ -156,6 +170,7 @@ static double meanCosNumeric(double h, double alpha, int n) {
     return cnt ? acc / cnt : 0.0;
 }
 
+/// 3. g(t) values and monotonicity, closed form against meanCosNumeric, and the ramp across h = +-alpha.
 static void testHorizonMeanCos() {
     std::printf("\n3. Horizon-clipped <cos theta>\n");
 
@@ -163,7 +178,7 @@ static void testHorizonMeanCos() {
     checkClose("g( 0) = 2/(3 pi)",       horizonMeanG( 0.0), 2.0 / (3 * M_PI),  1e-12);
     checkClose("g(+1) = 1",              horizonMeanG( 1.0), 1.0,               1e-12);
 
-    // g monotone non-decreasing
+    // g non-decreasing on [-1, 1] at 4001 points, with 1e-15 slack
     bool mono = true;
     double prev = -1.0;
     for (int k = 0; k <= 4000; ++k) {
@@ -178,7 +193,7 @@ static void testHorizonMeanCos() {
     for (double alpha : alphas) {
         double worst = 0.0;
         for (int k = -40; k <= 40; ++k) {
-            const double h = alpha * (k / 40.0) * 1.2;      // sweep past both seams
+            const double h = alpha * (k / 40.0) * 1.2;      // past both ends of the band
             const double got = diskMeanCosAboveHorizon(std::sin(h), alpha);
             const double num = meanCosNumeric(h, alpha, 400);
             worst = std::max(worst, std::fabs(got - num));
@@ -187,13 +202,14 @@ static void testHorizonMeanCos() {
         std::snprintf(buf, sizeof buf,
                       "alpha=%.3f deg: max |closed - numeric| / alpha",
                       alpha * 180.0 / M_PI);
-        // O(alpha^2) truncation of the linearization, expressed as a fraction
-        // of alpha (the scale of <cos> inside the band).
+        // Tolerance 2e-2 alpha, for the O(alpha^2) error of the linearization.
+        // alpha is the scale of <cos> inside the band. 81 altitudes over
+        // |h| <= 1.2 alpha, grid n = 400.
         check(worst / alpha <= 2.0e-2, buf, worst / alpha, 0.0, 2.0e-2);
     }
 
-    // Continuity at BOTH seams and monotonicity of the whole ramp: the defect
-    // at issue is a STEP, so the fix has to be shown not to reintroduce one.
+    // Continuity at both ends of the band (h = -alpha and h = +alpha) and
+    // monotonicity of the ramp over |h| <= 1.5 alpha in M = 200,000 steps
     for (double alpha : alphas) {
         double maxstep = 0.0;
         bool ramp_mono = true;
@@ -209,25 +225,38 @@ static void testHorizonMeanCos() {
         char buf[96];
         std::snprintf(buf, sizeof buf, "alpha=%.3f deg: largest step in <cos> ramp",
                       alpha * 180.0 / M_PI);
-        // 3*alpha swept in M steps: a continuous ramp gives ~3*alpha/M.
+        // A continuous ramp moves by at most about 3 alpha/M per step, so a step
+        // larger than 1e-4 alpha is a discontinuity
         check(maxstep <= 1e-4 * alpha, buf, maxstep / alpha, 0.0, 1e-4);
         std::snprintf(buf, sizeof buf, "alpha=%.3f deg: ramp monotone",
                       alpha * 180.0 / M_PI);
         check(ramp_mono, buf, ramp_mono ? 1 : 0, 1, 0);
     }
 
-    // The pre-fix behavior, for contrast: a step of sin(alpha) at h = 0.
+    // For scale, printed only: sin(alpha), the mean cosine of the fully visible
+    // disk at h = alpha
     std::printf("     (pre-fix step at the horizon was %.4g in <cos theta>, "
                 "i.e. the FULL flux)\n", std::sin(alphas[0]));
 }
 
 // ---------------------------------------------------------------------------
-// 4. Terrain sampling: half-plane occluder.  Replicates the sampler in
-//    updatePrimaryDiskVisibility exactly (same Hammersley + concentric mapping,
-//    same cosine weighting) and compares to the analytic circular-segment area.
+// 4. Terrain sampling with a half-plane occluder, against the analytic
+//    circular-segment area
 // ---------------------------------------------------------------------------
+
+/**
+ * @brief Cosine-weighted visible fraction of the disk from N samples, occluder edge along y.
+ *
+ * Same Hammersley points (no rotation), concentric mapping, ray direction normalize(z + sin(alpha)
+ * (dx, dy, 0)) and cosine weighting as IlluminationModel::updatePrimaryDiskVisibility, for a face
+ * whose normal points at the disk center (+z). A sample is clear when dx >= edge.
+ *
+ * @param N      Sample count
+ * @param edge   Occluder edge position in disk radii
+ * @param alpha  Angular radius of the disk [rad]
+ * @return Visible fraction in [0, 1].
+ */
 static double sampledVisibleFraction(uint32_t N, double edge, double alpha) {
-    // Face normal == disk center direction (+z); disk offsets in x, y.
     double w_total = 0.0, w_clear = 0.0;
     const double s = std::sin(alpha);
     for (uint32_t k = 0; k < N; ++k) {
@@ -235,7 +264,7 @@ static double sampledVisibleFraction(uint32_t N, double edge, double alpha) {
         hammersley(k, N, 0.0, 0.0, u, v);
         double dx, dy;
         squareToConcentricDisk(u, v, dx, dy);
-        // direction = normalize(z + s*(dx, dy, 0)); its cosine with z:
+        // Cosine with z of the direction normalize(z + s (dx, dy, 0))
         const double len = std::sqrt(1.0 + s * s * (dx * dx + dy * dy));
         const double w = 1.0 / len;
         if (w <= 0.0) continue;
@@ -245,9 +274,8 @@ static double sampledVisibleFraction(uint32_t N, double edge, double alpha) {
     return w_total > 0.0 ? w_clear / w_total : 0.0;
 }
 
-// Alternative point sets, so the claim "other generators are no better" in
-// primary_disk.h is reproducible from this binary instead of from a scratch
-// script. Fibonacci (sunflower) spiral and an equal-area polar grid.
+// Unweighted visible fraction from another point set, for comparison: which = 0
+// is a Fibonacci (sunflower) spiral, otherwise an equal-area polar grid.
 static double sampledVisibleFractionAlt(uint32_t N, double edge, int which) {
     double n_total = 0.0, n_clear = 0.0;
     const double GA = M_PI * (3.0 - std::sqrt(5.0));
@@ -277,17 +305,19 @@ static double sampledVisibleFractionAlt(uint32_t N, double edge, int which) {
     return n_total > 0.0 ? n_clear / n_total : 0.0;
 }
 
+// Exact visible fraction (acos e - e sqrt(1 - e^2))/pi of the unit disk with x >= e.
 static double segmentFraction(double e) {
     if (e <= -1.0) return 1.0;
     if (e >=  1.0) return 0.0;
     return (std::acos(e) - e * std::sqrt(1.0 - e * e)) / M_PI;
 }
 
+/// 4. Sampled visibility of a half-plane occluder: half disk, worst error over the sweep, steps.
 static void testHalfPlaneOccluder() {
     std::printf("\n4. Terrain sampling: half-plane occluder (finite-disk core claim)\n");
     const double alpha = 5.978 * M_PI / 180.0;
 
-    // (a) an occluder that hides exactly half the disk must give ~50 %.
+    // (a) An occluder that hides half the disk gives 0.5 within 1/N
     for (uint32_t N : {16u, 32u, 64u, 128u, 256u, 512u}) {
         const double got = sampledVisibleFraction(N, 0.0, alpha);
         char buf[96];
@@ -295,12 +325,9 @@ static void testHalfPlaneOccluder() {
         check(std::fabs(got - 0.5) <= 1.0 / double(N), buf, got, 0.5, 1.0 / double(N));
     }
 
-    // (b) worst-case error over the whole sweep, per sample count. This is the
-    //     number that justifies PRIMARY_DISK_SAMPLES. The criterion is NOT a
-    //     fixed "< 1 % of full flux" any more: it is the accuracy budget
-    //     PRIMARY_DISK_WORST_VISIBILITY_ERROR that primary_disk.h states and
-    //     converts to kelvin at the coldest lunar face. Changing N without
-    //     re-deriving that budget fails here.
+    // (b) Worst error over the edge sweep e = k/500, |e| <= 1.2, printed for
+    //     each N. At N = PRIMARY_DISK_SAMPLES it must not exceed
+    //     PRIMARY_DISK_WORST_VISIBILITY_ERROR, so the two constants change together.
     std::printf("     worst |sampled - analytic| over edge in [-1.2, 1.2]:\n");
     for (uint32_t N : {16u, 32u, 64u, 128u, 256u, 512u}) {
         double worst = 0.0;
@@ -319,8 +346,8 @@ static void testHalfPlaneOccluder() {
         }
     }
 
-    // (b2) the same sweep for two other point sets, at the chosen N. If either
-    //      were materially better this would say so.
+    // (b2) The same sweep for two other point sets at PRIMARY_DISK_SAMPLES,
+    //      printed for comparison and not checked
     for (int which = 0; which < 2; ++which) {
         double worst = 0.0;
         for (int k = -600; k <= 600; ++k) {
@@ -333,7 +360,8 @@ static void testHalfPlaneOccluder() {
                     which == 0 ? "Fibonacci spiral" : "equal-area polar grid");
     }
 
-    // (c) monotone, no step, as the occluder sweeps off the disk.
+    // (c) As the edge moves from +1.3 to -1.3 in steps of 1/500, the visible
+    //     fraction never decreases (1e-12 slack)
     double prev = -1.0, maxstep = 0.0;
     bool mono = true;
     for (int k = 650; k >= -650; --k) {                 // edge from +1.3 to -1.3
@@ -345,9 +373,7 @@ static void testHalfPlaneOccluder() {
         prev = v;
     }
     check(mono, "visible fraction monotone as the occluder retreats", mono ? 1 : 0, 1, 0);
-    // Same criterion as the quantization: no residual discontinuity worth more
-    // than the stated visibility budget. The pre-fix center ray stepped the
-    // FULL 1.0000.
+    // and no single step exceeds PRIMARY_DISK_WORST_VISIBILITY_ERROR
     check(maxstep <= PRIMARY_DISK_WORST_VISIBILITY_ERROR,
           "largest single step in the sweep within the stated budget",
           maxstep, 0.0, PRIMARY_DISK_WORST_VISIBILITY_ERROR);
@@ -355,30 +381,21 @@ static void testHalfPlaneOccluder() {
 }
 
 // ---------------------------------------------------------------------------
-// 4c. PER-FACE ray budget: the ladder, and the kelvin it is tied to.
+// 4c. Per-face sample ladder (PRIMARY_DISK_TIERS) and its temperature budget
 //
-// The N = 128 gate above asks one question -- "does the ONE sample count meet
-// the ONE budget at the ONE worst face". The ladder asks it of every rung, and
-// it has to be at least as hard to weaken, or the per-face rule is a way of
-// buying speed with an unexamined constant. Three things are gated here:
-//
-//   (b) every rung's TABULATED worst error is >= what this binary MEASURES for
-//       it, on the x-aligned sweep AND on a sweep over occluder ORIENTATION.
-//       Lowering a tabulated error to buy fewer rays fails here immediately.
-//       Orientation is not decoration: the 5-probe rung has five points and no
-//       rotational symmetry, so an edge at 45 deg is a different question from
-//       an edge at 0 deg, and the low-discrepancy sets are not symmetric either.
-//   (d) the CLOSURE: pushing each rung's tabulated error back through the exact
-//       dT expression, at the flux that made the selector choose that rung,
-//       must land inside PRIMARY_DISK_TEMPERATURE_BUDGET_K. This is what makes
-//       N_f a function of the budget rather than of taste.
-//   (e) the CALIBRATION IDENTITY: on the Moon at the measured peak primary flux
-//       the per-face rule must return the inherited global constant. If the two
-//       disagree, one of them is wrong and this says which.
+// (b) Each rung's tabulated error is at least the worst error of a half-plane
+//     sweep over edge position and over 180 edge orientations. Orientation
+//     matters because the 5-ray probe and the low-discrepancy sets have no
+//     rotational symmetry.
+// (d) Closure: the tabulated error of the rung the selector picks, converted
+//     to kelvin at the flux that chose it, stays within
+//     PRIMARY_DISK_TEMPERATURE_BUDGET_K.
+// (e) On the Moon at the peak primary flux, the per-face rule keeps
+//     PRIMARY_DISK_SAMPLES.
 // ---------------------------------------------------------------------------
 
-// Half-plane occluder with an arbitrary in-plane orientation: the disk point
-// (dx, dy) is CLEAR when its projection on (cos th, sin th) is >= edge.
+// As sampledVisibleFraction, with the occluder edge at angle th [rad]: the disk
+// point (dx, dy) is clear when its projection on (cos th, sin th) is >= edge.
 static double sampledVisibleFractionRot(uint32_t N, double edge, double alpha,
                                         double th) {
     const double s = std::sin(alpha), ct = std::cos(th), st = std::sin(th);
@@ -395,9 +412,9 @@ static double sampledVisibleFractionRot(uint32_t N, double edge, double alpha,
     return w_total > 0.0 ? w_clear / w_total : 0.0;
 }
 
-// The engine's 5-ray probe, read as an ESTIMATE of V rather than as a yes/no:
-// center plus the four rim points of probeOffset(), cosine weighted exactly as
-// updatePrimaryDiskVisibility now accumulates them.
+// Visible fraction estimated from the 5-ray probe: the center and the four rim
+// points of probeOffset(), cosine weighted as updatePrimaryDiskVisibility
+// weights them, for a face whose normal points at the disk center.
 static double probeVisibleFraction(double edge, double alpha, double th) {
     const double s = std::sin(alpha), ct = std::cos(th), st = std::sin(th);
     double w_total = 0.0, w_clear = 0.0;
@@ -411,14 +428,12 @@ static double probeVisibleFraction(double edge, double alpha, double th) {
     return w_total > 0.0 ? w_clear / w_total : 0.0;
 }
 
-// Worst |estimate - analytic| for one rung, over edge and (optionally) over
-// occluder orientation. `samples == PRIMARY_DISK_PROBES` selects the probe
-// estimator; `samples == 0` is the no-ray rung and has no estimator at all.
-// Orientations run over a HALF turn, because the edge sweep already covers both
-// signs, and the step has to divide 45 deg: the worst case is on the diagonal
-// of Shirley-Chiu's concentric mapping every single time, and a sweep that
-// steps past 45 and 135 deg reports a comfortable number that is not true.
-// 1 deg steps, verified converged against 0.25 deg and 0.0625 deg.
+// Worst |estimate - analytic| for one rung over the edge sweep |e| <= 1.2 in
+// steps of 1/500 and over n_orient orientations. samples == PRIMARY_DISK_PROBES
+// selects the probe estimator. The no-ray rung (samples == 0) has no estimator
+// and is not passed here. Orientations cover a half turn, since the edge sweep
+// covers both signs, in steps of 180/n_orient deg. The step must divide 45 deg,
+// because the worst case lies on a diagonal of the Shirley-Chiu mapping.
 static double worstRungError(uint32_t samples, double alpha, int n_orient) {
     double worst = 0.0;
     for (int o = 0; o < n_orient; ++o) {
@@ -434,25 +449,27 @@ static double worstRungError(uint32_t samples, double alpha, int n_orient) {
     return worst;
 }
 
-// The exact temperature error a visibility error dV buys at the cold end,
-// V = 0. Same expression primary_disk.h inverts.
+// Temperature error [K] of a visibility error dv on the coldest face (V = 0):
+// ((q_floor + dv F_full)/(eps sigma))^(1/4) - (q_floor/(eps sigma))^(1/4), the
+// expression primaryDiskAllowedVisibilityError inverts. Fluxes in [W m^-2],
+// eps_sigma in [W m^-2 K^-4].
 static double dTforDV(double dv, double f_full, double q_floor, double eps_sigma) {
     return std::pow((q_floor + dv * f_full) / eps_sigma, 0.25)
          - std::pow(q_floor / eps_sigma, 0.25);
 }
 
+/// 4c. Ladder order, tabulated errors, the Moon calibration face, closure and selector limits.
 static void testPerFaceBudget() {
     std::printf("\n4c. Per-face ray budget (PRIMARY_DISK_TIERS)\n");
 
-    // The budget itself is Paul's, 2026-08-14, and it is the only free
-    // parameter in the whole ladder. Pin it: raising it is a decision, not an
-    // edit, and it has to break something visible.
+    // The temperature budget is the one free parameter of the ladder. It is
+    // pinned at 0.163 K, so a change to it fails here.
     check(std::fabs(PRIMARY_DISK_TEMPERATURE_BUDGET_K - 0.163) < 1e-12,
           "kelvin budget is the accepted 0.163 K worst face",
           PRIMARY_DISK_TEMPERATURE_BUDGET_K, 0.163, 1e-12);
 
-    // (a) the selector takes the FIRST rung that fits, so the table has to be
-    //     sorted both ways or it silently returns the wrong rung.
+    // (a) The selector takes the first rung that fits, so the table must be
+    //     sorted by increasing sample count and decreasing error
     bool sorted = true;
     for (int t = 1; t < PRIMARY_DISK_NUM_TIERS; ++t) {
         if (!(PRIMARY_DISK_TIERS[t].samples > PRIMARY_DISK_TIERS[t-1].samples)) sorted = false;
@@ -464,7 +481,7 @@ static void testPerFaceBudget() {
           "top rung is PRIMARY_DISK_SAMPLES",
           PRIMARY_DISK_TIERS[PRIMARY_DISK_NUM_TIERS-1].samples, PRIMARY_DISK_SAMPLES, 0);
 
-    // (b) every tabulated error against measurement, at 1 deg over a half turn.
+    // (b) Each tabulated error against the sweep, at 1 deg steps over a half turn
     const double alpha = 5.978 * M_PI / 180.0;
     std::printf("     tabulated vs MEASURED worst |dV| (x-aligned; over orientation):\n");
     std::printf("       %-6s %-11s %-13s %-13s\n", "N", "tabulated", "x-aligned", "any orientation");
@@ -490,10 +507,10 @@ static void testPerFaceBudget() {
               PRIMARY_DISK_TIERS[t].worst_visibility_error, w_any, 0.0);
     }
 
-    // (f) the two standards, side by side, because one of them is inherited and
-    //     wrong and this is where anyone re-deriving the budget will look.
-    //     Printed rather than asserted -- whether PRIMARY_DISK_SAMPLES should
-    //     move is Paul's call, not this gate's.
+    // (f) Printed, not checked: PRIMARY_DISK_WORST_VISIBILITY_ERROR (edge along
+    //     x only) against the worst error over orientation at N = 128, the
+    //     corresponding temperature error on the coldest lunar face, the worst
+    //     error at N = 512, and the fit 0.49 N^-0.65 at N = 64.
     std::printf("     INHERITED vs CORRECTED at the cap: "
                 "PRIMARY_DISK_WORST_VISIBILITY_ERROR = %.4f (x-aligned sweep only), "
                 "measured over orientation = %.4f, ratio %.2fx.\n",
@@ -508,11 +525,10 @@ static void testPerFaceBudget() {
                 "%.4f -- optimistic\n", 0.49 * std::pow(64.0, -0.65),
                 worstRungError(64, alpha, 180));
 
-    // (e) the ladder must never demote the face the cap was chosen for. On the
-    //     Moon (eps 0.95, Qb 0.018 -> T_floor 24.043 K) at the measured peak
-    //     primary flux of 0.087 W/m^2 -- 0.046 IR + 0.041 reflected over
-    //     48 lunar polar frames -- the strict V = 0 rule is STRICTER than the
-    //     inherited constant, so that face keeps every ray it has today.
+    // (e) On the Moon (eps = 0.95, Qb = 0.018 W m^-2, T_floor = 24.04 K) at the
+    //     peak primary flux 0.087 W m^-2 on a cold polar face, the allowed
+    //     error is below PRIMARY_DISK_WORST_VISIBILITY_ERROR, so that face keeps
+    //     PRIMARY_DISK_SAMPLES.
     const double sigma = 5.670374419e-8;
     const double es_moon = 0.95 * sigma, qb_moon = 0.018;
     const double dv_moon = primaryDiskAllowedVisibilityError(0.087, qb_moon, es_moon);
@@ -526,11 +542,12 @@ static void testPerFaceBudget() {
           "so the calibration face keeps PRIMARY_DISK_SAMPLES",
           primaryDiskSamplesForAllowedError(dv_moon), PRIMARY_DISK_SAMPLES, 0);
 
-    // (d) CLOSURE. Sweep the full-disk flux a face can see, from nothing to the
-    //     Jupiter-at-Europa peak, and check the rung the selector picks keeps
-    //     its own tabulated error inside the budget. This is the check that
-    //     ties N_f to kelvin; it fails if a rung is ever selected above its
-    //     price.
+    // (d) Closure. The full-disk flux runs over 401 log-spaced values from
+    //     1e-4 fmax to fmax, for the Moon (eps 0.95, Qb 0.018, fmax 0.087) and
+    //     Europa (eps 0.90, Qb 0.030, fmax 0.280), fluxes in [W m^-2]. The
+    //     temperature error of each selected rung's tabulated error must stay
+    //     within PRIMARY_DISK_TEMPERATURE_BUDGET_K + 1e-9 K, with at least one
+    //     point scored.
     std::printf("     closure: selected rung vs budget over the flux range\n");
     std::printf("       %-12s %-10s %-9s %-10s %-10s\n",
                 "F_full W/m2", "dV allow", "rung", "worst dT", "budget");
@@ -545,14 +562,14 @@ static void testPerFaceBudget() {
             const double f = b.fmax * std::pow(10.0, -4.0 + 4.0 * k / 400.0);
             const double dv = primaryDiskAllowedVisibilityError(f, b.qb, es);
             const uint32_t N = primaryDiskSamplesForAllowedError(dv);
-            // the tabulated error of the rung actually selected
+            // Tabulated error of the selected rung
             double e_rung = PRIMARY_DISK_WORST_VISIBILITY_ERROR;
             for (int t = 0; t < PRIMARY_DISK_NUM_TIERS; ++t)
                 if (PRIMARY_DISK_TIERS[t].samples == N)
                     e_rung = PRIMARY_DISK_TIERS[t].worst_visibility_error;
-            // A rung is only ever selected because its error FITS dv, except at
-            // the cap, where the budget is knowingly unreachable and the
-            // behavior is the inherited one. Score the reachable range.
+            // A rung is selected only when its error fits dv, except at the
+            // cap, where no rung meets the budget and PRIMARY_DISK_SAMPLES is
+            // used. Only points where the selected rung fits are scored.
             if (e_rung > dv) continue;
             ++n_pts;
             worst_over = std::max(worst_over, dTforDV(e_rung, f, b.qb, es));
@@ -568,7 +585,8 @@ static void testPerFaceBudget() {
               PRIMARY_DISK_TEMPERATURE_BUDGET_K);
     }
 
-    // (c) monotonicity of the selector: more allowance can never buy more rays.
+    // (c) The selector never returns more samples for a larger allowed error
+    //     (2001 values in [0, 1])
     bool mono = true;
     uint32_t prev = PRIMARY_DISK_SAMPLES;
     for (int k = 0; k <= 2000; ++k) {
@@ -579,9 +597,9 @@ static void testPerFaceBudget() {
     check(mono, "selector monotone: more allowed error, never more rays",
           mono ? 1 : 0, 1, 0);
 
-    // A zero-flux face must cost nothing, and a disarmed budget (floor 0) must
-    // fall back to the inherited count on every face -- the two ends of the
-    // rule, both of which the engine relies on.
+    // The two ends of the rule: a face with no primary flux gets 0 samples, and
+    // with no interior heat flow (T_floor = 0) no rung fits, so the face gets
+    // PRIMARY_DISK_SAMPLES.
     check(primaryDiskSamplesForAllowedError(
               primaryDiskAllowedVisibilityError(0.0, qb_moon, es_moon)) == 0,
           "a face with no primary flux casts no primary rays",
@@ -596,25 +614,18 @@ static void testPerFaceBudget() {
 }
 
 // ---------------------------------------------------------------------------
-// 4b. Temporal reuse of the terrain factor: the SAME budget, applied to the
-//     other approximation in this path.
+// 4b. Reuse of the terrain-visible fraction within a lattice cell
 //
-// PRIMARY_DISK_REUSE_CELL_FRACTION snaps the primary's position to a lattice of
-// spacing f * R_primary, which is a lattice of f * alpha in apparent ANGLE, and
-// reuses the terrain-visible fraction until the lattice cell changes. The disk
-// therefore sits up to sqrt(3)/2 * f * alpha -- i.e. 0.866 * f disk RADII --
-// away from where the terrain actually is. Note the bound does not depend on
-// how many timesteps the value is reused for: it is set by the cell, not by
-// the dwell, which is the whole reason the value is snapped to the cell rather
-// than cached from whichever step happened to enter it first.
-//
-// Against the half-plane occluder above, the induced visibility error is
-// |V(e) - V(e +- 0.866 f)|, worst ~ (2/pi) * 0.866 * f. This gate holds it to
-// the same PRIMARY_DISK_WORST_VISIBILITY_ERROR that fixes PRIMARY_DISK_SAMPLES,
-// because a kelvin spent here is the same kelvin. Raising the constant past
-// what that budget allows fails HERE, loudly, instead of silently shifting
-// every lunar and Europa temperature.
+// PRIMARY_DISK_REUSE_CELL_FRACTION f snaps the primary's body-fixed position to
+// the nearest point of a cubic lattice of spacing f R_primary, about f alpha in
+// apparent angle, and reuses the terrain-visible fraction within the cell. The
+// disk is then up to sqrt(3)/2 f = 0.866 f disk radii from its true position,
+// however long the value is reused. For the half-plane occluder the error is
+// |V(e) - V(e +- 0.866 f)|, at most about (2/pi) 0.866 f. It is held to
+// PRIMARY_DISK_WORST_VISIBILITY_ERROR, the budget of PRIMARY_DISK_SAMPLES.
 // ---------------------------------------------------------------------------
+
+/// 4b. Worst visibility error of the lattice snap for several f (printed) and at the compiled default (checked).
 static void testTerrainReuseBudget() {
     std::printf("\n4b. Temporal reuse of the terrain factor "
                 "(PRIMARY_DISK_REUSE_CELL_FRACTION)\n");
@@ -638,12 +649,10 @@ static void testTerrainReuseBudget() {
                     f == PRIMARY_DISK_REUSE_CELL_FRACTION ? "   <-- compiled-in default" : "");
     }
 
-    // The measured end-to-end cost, for whoever raises the constant. These are
-    // EMPIRICAL worst-face numbers over whole runs, not the worst case above,
-    // and they are 20-60x smaller because no real face is a straight edge
-    // cutting the disk in half at the coldest temperature on the mesh. Both
-    // standards are printed on purpose: the worst case is what the N budget was
-    // set against, so it is what this gate enforces.
+    // Printed for reference: worst face-frame temperature changes and ray
+    // savings from whole runs, which are smaller than the half-plane worst
+    // case. The check below uses the half-plane worst case, against which the
+    // sample count was set.
     std::printf("     measured worst face-frame |dT| and PRIMARY RAYS REMOVED\n"
                 "     (2026-08-15; Moon polar 100.6 M face-frames at the 1.0 h\n"
                 "     production cadence, Europa Pwyll DEM 1.36 M at 1.78 h):\n");
@@ -671,8 +680,10 @@ static void testTerrainReuseBudget() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Jupiter-shine at Europa: before/after table.
+// 5. Jupiter-shine at Europa (printed only)
 // ---------------------------------------------------------------------------
+
+/// 5. Reflected flux at Europa's sub-Jovian point by phase, for the Lambert sphere and the control law of section 2.
 static void reportJupiterTable() {
     std::printf("\n5. Jupiter-shine at Europa's sub-Jovian point (cos theta = 1)\n");
     const double S0 = 1361.0, aJ = 5.2038, R = 69911.0, d = 671100.0, A = 0.343;
@@ -695,12 +706,12 @@ static void reportJupiterTable() {
 
 // ---------------------------------------------------------------------------
 // 6. Primary phase laws: earth_empirical, and the Lambert limit of the
-//    quadratic apparent-albedo form (illumination.primary_phase_function).
+//    quadratic apparent-albedo form (illumination.primary_phase_function)
 // ---------------------------------------------------------------------------
 
-// Reference table from the fit that produced EARTH_EMPIRICAL_PHASE_COEFFS
-// (numpy, independent of this code): phase [deg], A*(a), E/G with
-// G = F (R/d)^2 and E/G = (2/3) A*(a) Phi_L(a).
+// Reference values from the fit that produced EARTH_EMPIRICAL_PHASE_COEFFS,
+// computed outside this code: phase [deg], A*(a), and E/G with G = F (R/d)^2
+// and E/G = (2/3) A*(a) Phi_L(a).
 struct EarthPhaseRow { double deg, astar, e_over_g; };
 static const EarthPhaseRow kEarthTable[] = {
     {   0.0, 0.3307364810549066, 0.22049098736993772 },
@@ -717,6 +728,8 @@ static const EarthPhaseRow kEarthTable[] = {
     { 180.0, 1.019796375224543, 2.6502276698704486e-17 },
 };
 
+// earth_empirical irradiance at phase a [rad] for solar flux F [W m^-2] and sin(alpha), <cos theta> = 1.
+// With the defaults it returns E/G.
 static double earthE(double a, double F = 1.0, double sin_alpha = 1.0) {
     PrimaryPhotometry ph;
     ph.law = PrimaryPhaseLaw::EarthEmpirical;
@@ -724,11 +737,12 @@ static double earthE(double a, double F = 1.0, double sin_alpha = 1.0) {
     return primaryReflectedIrradiance(ph, F, sin_alpha, a, 1.0);
 }
 
+/// 6. Tabulated values, albedos, energy, Lambert limit, limits and clamping, scaling and synodic mean.
 static void testPrimaryPhaseLaws() {
     std::printf("\n6. Primary phase laws (earth_empirical; Lambert limit)\n");
     const double* c = EARTH_EMPIRICAL_PHASE_COEFFS;
 
-    // 6a. Tabulated values.
+    // 6a. A*(a) and E/G at the 12 tabulated phases within 1e-12
     double worst_a = 0.0, worst_e = 0.0;
     for (const auto& r : kEarthTable) {
         const double a = r.deg * M_PI / 180.0;
@@ -738,8 +752,9 @@ static void testPrimaryPhaseLaws() {
     check(worst_a <= 1e-12, "A*(a) at 12 tabulated phases, max |diff|", worst_a, 0.0, 1e-12);
     check(worst_e <= 1e-12, "E/G at 12 tabulated phases, max |diff|", worst_e, 0.0, 1e-12);
 
-    // 6b. Bond albedo from the numerically integrated phase curve (composite
-    //     Simpson, N = 20000): (4/3) Int A* Phi_L sin a da, and the closed form.
+    // 6b. Bond albedo (4/3) Int_0^pi A* Phi_L sin a da by composite Simpson,
+    //     N = 20000: 0.2940 within 1e-4, and the closed form within 1e-9.
+    //     p = 0.2205 within 1e-4, q = A_B/p = 1.3334 within 1e-3.
     const int N = 20000;
     const double h = M_PI / N;
     double s = 0.0;
@@ -758,7 +773,7 @@ static void testPrimaryPhaseLaws() {
                quadraticBondAlbedo(c) / quadraticGeometricAlbedo(c), 1.3334, 1e-3);
 
     // Energy: irradiance integrated over a sphere of radius d returns
-    // A_B F pi R^2, the power the primary reflects.
+    // A_B F pi R^2, the power the primary reflects, relative tolerance 1e-6
     {
         const double F = 1361.0, R = 6371.0, d = 384400.0;
         const int M = 200000;
@@ -771,8 +786,9 @@ static void testPrimaryPhaseLaws() {
                    total / (quadraticBondAlbedo(c) * F * M_PI * R * R), 1.0, 1e-6);
     }
 
-    // 6c. Lambert limit: c = (A, 0, 0) is the Lambert sphere bit for bit, and
-    //     the Lambert branch of the dispatcher is the existing call bit for bit.
+    // 6c. Lambert limit: c = (A, 0, 0) gives lambertSphereIrradiance with
+    //     bitwise equality at 2001 phases, and so does the Lambert branch of
+    //     primaryReflectedIrradiance
     {
         const double A = 0.306, F = 1361.0, sa = 6371.0 / 384400.0;
         const double cl[3] = {A, 0.0, 0.0};
@@ -793,7 +809,7 @@ static void testPrimaryPhaseLaws() {
         checkClose("Bond albedo of c=(A_B,0,0) is A_B", quadraticBondAlbedo(cl), A, 1e-15);
     }
 
-    // 6d. Limits, continuity, sign, monotonicity, clamping.
+    // 6d. Sign, monotonicity, continuity, end values and clamping
     {
         const int K = 2000;
         bool nonneg = true, mono = true;
@@ -807,8 +823,8 @@ static void testPrimaryPhaseLaws() {
         }
         check(nonneg, "E >= 0 on [0, pi] (2000 points)", nonneg, 1, 0);
         check(mono, "E non-increasing on [0, pi] (2000 points)", mono, 1, 0);
-        // Largest slope of E/G is ~0.25 per radian, so a step of pi/2000 moves
-        // it by < 4e-4; a discontinuity would show as a much larger jump.
+        // The largest slope of E/G is about 0.17 per radian, so a step of pi/2000
+        // moves it by less than 3e-4. A jump above 5e-4 is a discontinuity.
         check(max_jump <= 5e-4, "E continuous: max step at pi/2000", max_jump, 0.0, 5e-4);
         checkClose("E(pi) = 0 (new Earth)", earthE(M_PI), 0.0, 1e-15);
         checkClose("E(0)/G = p = 0.2205 (full Earth)", earthE(0.0), 0.2205, 1e-4);
@@ -824,7 +840,7 @@ static void testPrimaryPhaseLaws() {
     }
 
     // 6e. Scaling with heliocentric distance (F = S0/r^2) and with the
-    //     face-primary distance (sin^2 alpha = (R/d)^2).
+    //     face-primary distance (sin^2 alpha = (R/d)^2), within 1e-13
     {
         const double a = 1.1, S0 = 1361.0, R = 6371.0;
         const double e1 = earthE(a, S0 / (0.983 * 0.983), R / 363300.0);
@@ -834,7 +850,9 @@ static void testPrimaryPhaseLaws() {
         checkClose("E(r2,d2)/E(r1,d1) = (r1/r2)^2 (d1/d2)^2", e2 / e1, want, 1e-13);
     }
 
-    // 6f. Synodic mean (phase uniform 0-180 deg), new / old, against the fit.
+    // 6f. Mean over phase (uniform in 0-180 deg, 18001 points) of
+    //     earth_empirical over Lambert with A = 0.306, against the ratio from
+    //     the fit, within 1e-6
     {
         const int M = 18000;
         double sn = 0.0, so = 0.0;

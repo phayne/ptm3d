@@ -1,18 +1,17 @@
-// test_batch_checkpoint -- the format, the identity guard and the refusal
-// surface of thermal/batch_checkpoint.h, with no mesh, no solver and no GPU.
-//
-// WHY EVERY REFUSAL GETS ITS OWN ARM. A partial that loads when it should not
-// restores un-solved or wrong-run faces into a finished product, and nothing
-// downstream can tell. That is the post-equilibration hand-off zero-column runaway's failure mode,
-// and the only defense is that each refusal has actually been FIRED here.
-//
-// WHY THE ROUND TRIP IS BYTE-EXACT AND NOT "CLOSE". The surface series is
-// float64 on the wire because the solver's own array is float64: a partial that
-// quantized it would make a resumed run differ from an uninterrupted one in the
-// last bits of every statistic, and the acceptance test for this whole feature
-// is BYTE identity. So the round trip is compared with memcmp, not a tolerance.
-//
-// Build: part of the standalone C++ test set (no ctest, no pytest).
+/**
+ * @file test_batch_checkpoint.cpp
+ * @brief Test of the batch-completion partial (PTMB) format, identity guard and restart protocol (thermal/batch_checkpoint.h).
+ *
+ * Runs with no mesh, solver or GPU, in a scratch directory under /tmp. A partial that loads when it
+ * should not puts unsolved or foreign faces into a finished product, so each refusal is triggered on
+ * its own and must name its cause in the message. Records are compared with memcmp: the surface
+ * series is float64 like the solver's array, so a resumed run reproduces an uninterrupted one.
+ * Groups: round trip (including a short last batch), refusals of read() and write(), one identity
+ * field changed at a time (named by describeMismatch and changing hash()), the input digest,
+ * coverage counting, size estimates, and the Session restart protocol (resume, manifest checks,
+ * foreign and corrupt partials, size ceiling). Prints PASS and exits 0 when every check holds,
+ * otherwise exit 1. Exit 2 if the scratch directory cannot be created.
+ */
 
 #include "../thermal/batch_checkpoint.h"
 
@@ -33,6 +32,7 @@ namespace {
 int g_checks = 0;
 int g_failed = 0;
 
+/// Count one check and print it as ok or FAIL.
 void check(bool ok, const std::string& what) {
     ++g_checks;
     if (!ok) {
@@ -43,8 +43,8 @@ void check(bool ok, const std::string& what) {
     }
 }
 
-// A refusal arm: the read must fail AND the message must name the reason, so a
-// refusal that fires for the wrong cause cannot pass as the right one.
+// Check that read() returns false for `path` with a message that contains
+// `needle`, so a refusal for another cause cannot pass.
 void checkRefusedNaming(const std::string& path, const char* needle,
                         const std::string& what) {
     Identity id;
@@ -66,10 +66,13 @@ void checkRefusedNaming(const std::string& path, const char* needle,
     std::cout << "  ok    " << what << "\n";
 }
 
-std::string g_dir;
+std::string g_dir;   // scratch directory
 
+/// Path of `name` in the scratch directory.
 std::string p(const std::string& name) { return g_dir + "/" + name; }
 
+// Identity with F faces, L layers, T output steps, D depths and batch size BS, all three sections
+// selected, and fixed distinct values in the other fields.
 Identity makeIdentity(std::uint32_t F, std::uint32_t L, std::uint32_t T,
                       std::uint32_t D, std::uint32_t BS) {
     Identity id;
@@ -96,15 +99,16 @@ Identity makeIdentity(std::uint32_t F, std::uint32_t L, std::uint32_t T,
     return id;
 }
 
+// Record of batch `batch_idx` with `batch_n` faces, input_digest 0xA5A50000 + batch_idx, and payload
+// values offset by `seed`.
 Record makeRecord(const Identity& id, std::uint32_t batch_idx,
                   std::uint32_t batch_n, unsigned seed) {
     Record r;
     r.batch_idx = batch_idx;
     r.batch_n   = batch_n;
     r.input_digest = 0xA5A50000u + batch_idx;
-    // Only the SELECTED sections are populated. A record that carries a
-    // deselected section is itself a refusal (see serialize()), so the fixture
-    // must respect the same rule the engine does.
+    // Only the selected sections are filled, since serialize() returns false for
+    // a record that carries an unselected one
     if (id.sections & part::kSurfaceSeries) {
         r.surface.resize(static_cast<std::size_t>(batch_n) * id.n_time_steps);
         for (std::size_t i = 0; i < r.surface.size(); ++i)
@@ -130,6 +134,7 @@ Record makeRecord(const Identity& id, std::uint32_t batch_idx,
     return r;
 }
 
+// True if two records have the same header fields and byte-equal payloads.
 bool sameRecord(const Record& a, const Record& b) {
     if (a.batch_idx != b.batch_idx || a.batch_n != b.batch_n ||
         a.input_digest != b.input_digest) return false;
@@ -169,6 +174,7 @@ void corruptByte(const std::string& src, const std::string& dst,
               static_cast<std::streamsize>(b.size()));
 }
 
+// Copy the first `keep` bytes of `src` to `dst`.
 void truncateCopy(const std::string& src, const std::string& dst,
                   std::size_t keep) {
     std::ifstream in(src, std::ios::binary);
@@ -181,6 +187,7 @@ void truncateCopy(const std::string& src, const std::string& dst,
 }
 
 // ===========================================================================
+/// Identity and three records read back equal, and a short last batch keeps batch_n = 4.
 void testRoundTrip() {
     std::cout << "\n[round trip] a partial reads back byte-exact\n";
     const Identity id = makeIdentity(/*F=*/40, /*L=*/5, /*T=*/7, /*D=*/3,
@@ -204,8 +211,8 @@ void testRoundTrip() {
         all = sameRecord(recs[i], recs2[i]);
     check(all, "every record round-trips BYTE-exact (memcmp, not a tolerance)");
 
-    // The last batch of a mesh is short. It must survive as a short record --
-    // padding it to batch_size would bank faces that do not exist.
+    // The last batch of a mesh is short and must stay short. Padding it to
+    // batch_size would bank faces that do not exist.
     Identity idS = makeIdentity(/*F=*/20, 5, 7, 3, 8);
     std::vector<Record> shortRecs;
     shortRecs.push_back(makeRecord(idS, 2, 4, 7));   // 20 = 8 + 8 + 4
@@ -221,6 +228,7 @@ void testRoundTrip() {
 }
 
 // ===========================================================================
+/// Each refusal of read() and write(), triggered on its own.
 void testRefusals() {
     std::cout << "\n[refusals] every one is fired, and names its cause\n";
     const Identity id = makeIdentity(40, 5, 7, 3, 8);
@@ -233,7 +241,7 @@ void testRefusals() {
         return;
     }
 
-    // 1. Not a PTMB at all.
+    // 1. A file that starts with the PTMT magic
     {
         std::ofstream o(p("notptmb.bin"), std::ios::binary);
         const std::uint32_t ptmt = 0x50544D54u;   // a real PTMT magic
@@ -244,13 +252,13 @@ void testRefusals() {
     checkRefusedNaming(p("notptmb.bin"), "not a PTMB",
                        "a PTMT state offered as a partial is refused at the MAGIC");
 
-    // 2. A wrong version is refused rather than parsed hopefully.
+    // 2. Version field (offset 4) corrupted
     corruptByte(p("good.ptmb"), p("badver.ptmb"), 4);
     checkRefusedNaming(p("badver.ptmb"), "PTMB version",
                        "an unknown PTMB version is refused, not guessed at");
 
-    // 3. Corrupt the BODY. Length and magic both still pass; only the CRC
-    //    catches it. This is the OneDrive placeholder class.
+    // 3. A byte 64 from the end flipped: length, magic and identity still
+    //    pass and only the CRC32 catches it, as with a cloud-storage placeholder
     {
         struct stat st{};
         ::stat(p("good.ptmb").c_str(), &st);
@@ -261,7 +269,7 @@ void testRefusals() {
                        "a corrupt body is caught by the CRC (length and magic "
                        "both pass)");
 
-    // 4. Truncated: the layout accounts for more bytes than exist.
+    // 4. The last 32 bytes removed: the layout needs more bytes than exist
     {
         struct stat st{};
         ::stat(p("good.ptmb").c_str(), &st);
@@ -271,8 +279,8 @@ void testRefusals() {
     checkRefusedNaming(p("trunc.ptmb"), "truncated",
                        "a truncated partial is refused");
 
-    // 5. A file with EXTRA trailing bytes -- the length rule is exact both
-    //    ways, because trailing slack is how a half-overwritten file looks.
+    // 5. 16 extra bytes at the end: the length must match the layout exactly,
+    //    since trailing bytes are how a partly overwritten file looks
     {
         std::ifstream in(p("good.ptmb"), std::ios::binary);
         std::vector<unsigned char> b((std::istreambuf_iterator<char>(in)),
@@ -286,9 +294,9 @@ void testRefusals() {
                        "a partial with trailing slack is refused, not read to "
                        "the layout's length");
 
-    // 5b. A corrupt record COUNT must be refused BEFORE it is allocated for.
-    //     One flipped byte here made read() default-construct 4.29e9 Records
-    //     (~690 GB) and hang, in place of the documented CRC32 refusal.
+    // 5b. n_records = 0xFFFFFFFF. n_records is not in the identity hash and the
+    //     CRC is checked last, so read() must bound the count by the file size
+    //     before it allocates records.
     {
         std::ifstream in(p("good.ptmb"), std::ios::binary);
         std::vector<unsigned char> b((std::istreambuf_iterator<char>(in)),
@@ -304,16 +312,17 @@ void testRefusals() {
                        "a corrupt record COUNT is refused before allocating "
                        "for it");
 
-    // 6. Doctored identity: flip a byte inside z[] so the file's own
-    //    run-identity fold no longer matches its fields. THIS is the arm that
-    //    catches a hand-edited partial claiming to belong to another run.
+    // 6. A byte of the identity block flipped (offset headerBytes - 40, inside
+    //    engine_git_sha), so the stored run_identity differs from the hash of
+    //    the fields. This catches an edited partial that claims another run.
     corruptByte(p("good.ptmb"), p("badident.ptmb"),
                 detail::headerBytes(5) - 40);
     checkRefusedNaming(p("badident.ptmb"), "internally inconsistent",
                        "a doctored identity field is caught by the file's own "
                        "identity fold");
 
-    // 7. A mis-sized payload never reaches the disk.
+    // 7. A surface buffer one value short: write() returns false before any
+    //    file is created
     {
         Identity bad = makeIdentity(40, 5, 7, 3, 8);
         std::vector<Record> r;
@@ -328,7 +337,7 @@ void testRefusals() {
               "and no file was left behind at that path");
     }
 
-    // 8. batch_n larger than batch_size is a lie about the mesh partition.
+    // 8. batch_n larger than batch_size
     {
         Identity bad = makeIdentity(40, 5, 7, 3, 8);
         std::vector<Record> r;
@@ -340,9 +349,9 @@ void testRefusals() {
               "batch_n > batch_size is refused: " + e);
     }
 
-    // 8b. A record carrying a section the identity did not select. The write
-    //     would drop it silently and the resume would read zeros, with the
-    //     file's own length and checksum both agreeing -- so it is refused.
+    // 8b. A record that carries a section the identity does not select. Writing
+    //     it would drop the data and a resume would read zeros, with length and
+    //     CRC both consistent, so it is refused.
     {
         Identity bad = makeIdentity(40, 5, 7, 3, 8);
         bad.sections = part::kSurfaceSeries;      // no column, no depth
@@ -355,7 +364,7 @@ void testRefusals() {
               "a payload for a DESELECTED section is refused, not dropped: " + e);
     }
 
-    // 9. An identity whose z[] disagrees with its own n_layers.
+    // 9. An identity whose z[] has 4 nodes for n_layers = 5
     {
         Identity bad = makeIdentity(40, 5, 7, 3, 8);
         bad.z.resize(4);
@@ -369,12 +378,13 @@ void testRefusals() {
 }
 
 // ===========================================================================
+/// Each identity field changed on its own is named by describeMismatch and changes hash().
 void testIdentityGuard() {
     std::cout << "\n[identity] a partial from another run does not load into "
                  "this one\n";
     const Identity a = makeIdentity(40, 5, 7, 3, 8);
 
-    // Each clause on its own, so a refusal cannot pass for the wrong reason.
+    // One field changed per case, so a mismatch cannot pass for another reason
     struct Case { const char* name; const char* field; Identity id; };
     std::vector<Case> cases;
     { Identity b = a; b.z[2] += 1e-12;
@@ -399,10 +409,10 @@ void testIdentityGuard() {
       cases.push_back({"a different batch size", "batch_size", b}); }
     { Identity b = a; b.sections = part::kSurfaceSeries;
       cases.push_back({"a different section set", "sections", b}); }
-    // ⭐ The depth product's own identity. n_depths alone is not enough: two
-    // requests of the SAME LENGTH resolving onto different nodes are different
-    // products, and neither config_identity_hash nor the input digest moves
-    // with them. Without these clauses a resume could merge two of them.
+    // Identity of the depth product. Two depth lists of the same length are
+    // different products, and neither config_identity_hash nor the input
+    // digest changes with them, so depth_plan_hash and the accumulation window
+    // are part of the identity.
     { Identity b = a; b.depth_plan_hash = 0x1234ull;
       cases.push_back({"a different depth list of the same length",
                        "depth_plan_hash", b}); }
@@ -425,6 +435,7 @@ void testIdentityGuard() {
 }
 
 // ===========================================================================
+/// inputDigest: deterministic, sensitive to each input, blind to padding lanes past batch_n.
 void testInputDigest() {
     std::cout << "\n[input digest] the partial is keyed by the BYTES its batch "
                  "integrated\n";
@@ -441,7 +452,8 @@ void testInputDigest() {
                             qb.data()),
           "the digest is deterministic");
 
-    // The discriminating cases: each input moved on its own.
+    // Each input changed on its own: T = 6 steps, batch_n = 4 of 8 lanes,
+    // 3 layers
     {
         std::vector<double> f2 = flux;
         f2[3 * BSZ + 1] += 1e-12;         // one timestep, one face
@@ -458,8 +470,8 @@ void testInputDigest() {
                   != d0,
               "a one-ulp change in the seeded initial column changes the digest");
     }
-    // The seed's own padding lanes are excluded for the same reason as the
-    // flux's: they are whatever the previous batch left behind.
+    // Seed-column lanes past batch_n are not digested, since they hold values
+    // left by the previous batch
     {
         std::vector<double> s2 = seed;
         for (std::size_t l = 0; l < L; ++l) s2[l * BSZ + BN] = -9999.0;
@@ -474,9 +486,8 @@ void testInputDigest() {
                           q2.data()) != d0,
               "a change in the per-face interior heat flux changes the digest");
     }
-    // Faces BEYOND batch_n are padding in the SIMD lanes and must NOT be
-    // digested: they hold whatever the previous batch left, so including them
-    // would make a valid resume fail at random.
+    // Flux lanes past batch_n are SIMD padding and are not digested, since they
+    // hold values left by the previous batch and would make a valid resume fail
     {
         std::vector<double> f2 = flux;
         for (std::size_t t = 0; t < T; ++t)
@@ -485,14 +496,14 @@ void testInputDigest() {
                   == d0,
               "the padding lanes past batch_n are NOT digested");
     }
-    // No Qb map at all is a different run from a Qb map of zeros, and the
-    // digest must not silently equate them.
+    // Omitting the Qb map gives a different digest from supplying one
     check(inputDigest(flux.data(), BSZ, T, BN, seed.data(), BSZ, L, nullptr)
               != d0,
           "omitting the Qb map is not the same digest as supplying one");
 }
 
 // ===========================================================================
+/// Coverage counts faces from validated records, reports duplicates and flags conflicting digests.
 void testCoverage() {
     std::cout << "\n[coverage] completeness is COMPUTED from the files, never "
                  "claimed\n";
@@ -518,9 +529,9 @@ void testCoverage() {
     check(!cov.has(3), "a batch that was never banked is not claimed");
     check(cov.duplicates.empty(), "no spurious duplicate reports");
 
-    // A crash tail: the same batch banked twice with the SAME digest is
-    // tolerated and reported. With DIFFERENT digests it is a hard conflict --
-    // two different integrations of the same faces.
+    // A batch banked twice with the same digest (a flush repeated across a
+    // crash) is reported as a duplicate and counted once. With different
+    // digests it is flagged as two integrations of the same faces.
     Coverage cov2;
     cov2.add("a.ptmb", id, f1);
     cov2.add("a-again.ptmb", id, f1);
@@ -541,8 +552,8 @@ void testCoverage() {
                   std::string::npos,
           "two DIFFERENT integrations of one batch are flagged loudly");
 
-    // The completeness test is against n_faces, not against a file count --
-    // 3 files is the same number of files whether they cover the mesh or not.
+    // Completeness compares faces with n_faces, not a file count: three files
+    // covering 16 of 20 faces are not complete
     Coverage cov4;
     cov4.add("a.ptmb", id, f1);
     cov4.add("b.ptmb", id, f2);
@@ -552,16 +563,17 @@ void testCoverage() {
 }
 
 // ===========================================================================
+/// bytesPerFace, estimateBytes and humanBytes for a large mesh.
 void testSizing() {
     std::cout << "\n[sizing] the disclosure is arithmetic, not a guess\n";
-    // The lunar polar production shape the plan sizes against.
+    // 2,397,890 faces, 23 layers, 1440 output steps, surface series and column
     Identity id = makeIdentity(/*F=*/2397890, /*L=*/23, /*T=*/1440, /*D=*/0,
                                /*BS=*/8);
     id.sections = part::kSurfaceSeries | part::kFinalColumn;
     check(bytesPerFace(id) == 1440ull * 8 + 23ull * 4,
           "bytes per face = series + column");
     const std::uint64_t total = estimateBytes(id);
-    // 11612 B/face * 2,397,890 faces
+    // 1440 x 8 + 23 x 4 = 11612 bytes per face, about 25.9 GiB in all
     check(total == 11612ull * 2397890ull, "the total is exact, not rounded");
     check(total > 25ull * 1024 * 1024 * 1024,
           "a production window's partial set is > 25 GiB -- the plan's "
@@ -578,11 +590,12 @@ void testSizing() {
 }
 
 // ===========================================================================
-// The restart protocol. This is the arm set that stands behind the crash-resume
-// claim: a session opened over a half-written partial set must restore exactly
-// the banked batches, refuse anything it cannot verify, and end with every face
-// covered exactly once.
+// The restart protocol. A session opened over a partly written partial set must
+// restore the banked batches, reject what it cannot verify, and finish with
+// every face covered once.
 // ===========================================================================
+
+/// Session: a run that stops after 2 of 3 batches, its resume, manifest checks, foreign and corrupt partials, the size ceiling.
 void testSession() {
     std::cout << "\n[session] the restart protocol: scan, verify, skip, "
                  "complete\n";
@@ -592,23 +605,23 @@ void testSession() {
     std::ostringstream log;
     std::string err;
 
-    // --- pass 1: a run that dies after banking 2 of 3 batches --------------
+    // --- Pass 1: a run that stops after banking 2 of 3 batches -------------
     {
         Session s;
         check(s.open(dir, id, /*max_gib=*/64.0, /*flush_mib=*/0.0, log, err),
               "a fresh session opens on an empty directory: " + err);
         check(s.restoredBatches() == 0, "nothing is restored on a fresh start");
-        s.setFlushBytes(1);   // flush every stage, i.e. the finest crash grain
+        s.setFlushBytes(1);   // flush after every staged batch
         check(s.stage(Record(makeRecord(id, 0, 8, 1)), err),
               "batch 0 banks: " + err);
         check(s.stage(Record(makeRecord(id, 1, 8, 2)), err),
               "batch 1 banks: " + err);
-        // batch 2 never banked -- the process "dies" here.
+        // Batch 2 is never banked
         check(!s.finish(log, err) && err.find("INCOMPLETE") != std::string::npos,
               "finishing with a coverage hole REFUSES and says so: " + err);
     }
 
-    // --- pass 2: the resume ------------------------------------------------
+    // --- Pass 2: the resume --------------------------------------------------
     {
         Session s;
         check(s.open(dir, id, 64.0, /*flush_mib=*/0.0, log, err),
@@ -637,10 +650,9 @@ void testSession() {
               "coverage is now complete across TWO processes: " + err);
     }
 
-    // --- the manifest that lies -------------------------------------------
+    // --- A manifest that names a missing partial ----------------------------
     {
-        // Name a partial that is not there. This is the "doctored manifest"
-        // case: the index claims a batch is banked that nothing can verify.
+        // The index names a file that nothing can verify, so open() returns false
         std::ifstream in(dir + "/manifest.json");
         std::string body((std::istreambuf_iterator<char>(in)),
                          std::istreambuf_iterator<char>());
@@ -658,7 +670,9 @@ void testSession() {
               "resume, and names the file: " + err);
     }
 
-    // --- a manifest that is merely BEHIND is a crash tail, not a failure ---
+    // --- An empty manifest beside valid partials -----------------------------
+    // This is a crash between a flush and the manifest rewrite. The partials on
+    // disk are the authority, and the difference is logged as a crash tail.
     {
         std::ofstream out(dir + "/manifest.json");
         out << "{\n  \"schema\": \"ptm3d-batch-partial-manifest/1\",\n"
@@ -674,7 +688,7 @@ void testSession() {
               "the disagreement is REPORTED, not swallowed");
     }
 
-    // --- a partial from a different run ------------------------------------
+    // --- A partial from another run (epoch one day later) ------------------
     {
         Identity other = id;
         other.et_seconds += 86400.0;    // a different epoch, same everything else
@@ -692,10 +706,11 @@ void testSession() {
         ::unlink((dir + "/part_g0500_s000000.ptmb").c_str());
     }
 
-    // --- a corrupt partial -------------------------------------------------
+    // --- A corrupt partial -----------------------------------------------------
     {
-        // Restore a sane manifest first, so the refusal below is attributable
-        // to the corruption and not to the index.
+        // First check that the directory opens cleanly, so the refusal below
+        // comes from the corruption and not from the manifest. open() does not
+        // rewrite the manifest, which is still the empty one written above.
         Session fix;
         std::ostringstream lg;
         check(fix.open(dir, id, 64.0, /*flush_mib=*/0.0, lg, err),
@@ -715,7 +730,7 @@ void testSession() {
             const std::string victim = dir + "/" + names[0];
             struct stat st{};
             ::stat(victim.c_str(), &st);
-            corruptByte(victim, victim + ".bak", 0);   // read into a copy
+            corruptByte(victim, victim + ".bak", 0);   // a copy, removed below without use
             corruptByte(victim, victim,
                         static_cast<std::size_t>(st.st_size) - 40);
             ::unlink((victim + ".bak").c_str());
@@ -728,7 +743,7 @@ void testSession() {
         }
     }
 
-    // --- the size ceiling --------------------------------------------------
+    // --- Size ceiling: 25.9 GiB projected against max_gib = 1, then 0 (no ceiling)
     {
         Identity big = makeIdentity(/*F=*/2397890, 23, 1440, 0, 8);
         big.sections = part::kSurfaceSeries | part::kFinalColumn;
