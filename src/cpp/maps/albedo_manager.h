@@ -98,8 +98,9 @@ public:
      * @brief Default Bond albedo of a body.
      *
      * Moon 0.12, Europa 0.5 and Mercury 0.07 match planetary_properties.h. Mars
-     * 0.25, Enceladus 0.81, Titan 0.22 and Ceres 0.09 are set here only. Any other
-     * name gives 0.1.
+     * 0.25, Enceladus 0.81, Titan 0.22 and Ceres 0.09 are set here only, with no
+     * cited source. Ceres 0.09 is close to its geometric albedo. Its Bond albedo is
+     * about 0.04 (Li et al., 2019). Any other name gives 0.1.
      *
      * @param body_name  Body name, any case
      */

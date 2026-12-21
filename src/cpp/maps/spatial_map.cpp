@@ -197,7 +197,8 @@ bool SpatialMap::loadFromFITS(const std::string& filename) {
         // FITS stores the first row first, and with CDELT2 > 0 that row is at lat_min.
         // The rows are reversed so that row 0 is at lat_max, as getValue() expects.
         // With CDELT2 < 0, header.lat_min (the first row) exceeds header.lat_max and
-        // the rows are not reversed, which leaves the map upside down in getValue().
+        // the rows are not reversed. normalizeCoordinates() then clamps every latitude
+        // to lat_max_, so getValue() returns the first FITS row at every latitude.
         bool fits_lat_flipped = (header.lat_min < header.lat_max); // CDELT2 > 0
         
         if (fits_lat_flipped) {

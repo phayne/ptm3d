@@ -47,7 +47,7 @@ struct FaceOrientation {
     size_t n_reversed = 0;        // faces with sign -1
     size_t inconsistent = 0;      // same-direction edge pairs (winding_majority only)
     bool fell_back = false;       // winding_majority asked for, radial_per_face used
-    uint64_t digest = 0;          // FNV-1a 64 over n_faces bytes (1 = keep, 0 = reverse)
+    uint64_t digest = 0;          // signDigest() over n_faces bytes (1 = keep, 0 = reverse)
 };
 
 /// True if PTM_ILLUM_TRUE_NORMALS starts with 1, t, T, y or Y, the parsing used by
@@ -58,7 +58,9 @@ inline bool trueNormalsRequestedFromEnv() {
     return false;
 }
 
-/// FNV-1a 64-bit hash of the signs, one byte per facet (1 keep, 0 reverse).
+/// 64-bit FNV-1a hash of the signs, one byte per facet (1 keep, 0 reverse), with offset basis
+/// 1469598103934665603 instead of the standard 14695981039346656037. Digests stored in matrix
+/// provenance files use this value, so it must not change.
 inline uint64_t signDigest(const std::vector<int8_t>& s) {
     uint64_t h = 1469598103934665603ULL;
     for (int8_t v : s) { h ^= static_cast<uint64_t>(v > 0 ? 1 : 0); h *= 1099511628211ULL; }

@@ -58,6 +58,11 @@ public:
      *        CDELT = range / size, and the fill value as MISSING.
      *
      * data[0] is written as the first pixel, which FITS readers place at lat_min.
+     *
+     * @param filename  Output path
+     * @param data      width * height values, written from data[0]
+     * @param header    Size, bounds [deg] and fill value
+     * @return False on a CFITSIO error. See getLastError().
      */
     bool write(const std::string& filename, const std::vector<double>& data, 
               const FITSHeader& header);
@@ -71,7 +76,9 @@ public:
      * Without these keywords, or if both ranges are under 1 deg, the map is taken as
      * global: longitude 0 to 360, latitude -90 to 90.
      *
-     * @param fptr  Open CFITSIO file (fitsfile*)
+     * @param fptr    Open CFITSIO file (fitsfile*)
+     * @param header  Holds the image size on entry, receives the bounds [deg]
+     * @return False only if the keywords are missing and the image size is not set.
      */
     bool readWCS(void* fptr, FITSHeader& header);
     /// Read width * height pixels as doubles, undefined pixels set to header.missing_value.

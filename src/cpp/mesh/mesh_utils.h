@@ -108,6 +108,7 @@ public:
      * The current mesh is kept if the file cannot be read. Facet normals are then
      * turned outward with ensureOutwardNormals().
      *
+     * @param filename  Path of the PTMTOPO file
      * @return False if the file could not be read.
      */
     bool loadTopographicMesh(const std::string& filename);
@@ -123,6 +124,9 @@ public:
      * name, else the one file containing the body name and _topo_res<N>.bin, else the
      * one file ending in _topo_res<N>.bin.
      *
+     * @param directory   Search directory
+     * @param resolution  Icosphere level N
+     * @param body_name   Body name, any case
      * @return True if a file was found and loaded.
      */
     bool checkForTopographicMesh(const std::string& directory, int resolution, const std::string& body_name);
@@ -167,6 +171,7 @@ public:
      * loading. With PTM_USE_VTK_READER, .vtk, .vtu and .vtp files are read through
      * the VTK library first.
      *
+     * @param filename  Path of the mesh file
      * @return False if the file cannot be opened or holds no triangles.
      */
     bool loadMeshFromFile(const std::string& filename);
@@ -177,7 +182,9 @@ public:
      * A second call with the same file name does nothing. The scale is applied after
      * the facet centroids were computed, and they are not recomputed.
      *
+     * @param filename      Path of the mesh file
      * @param scale_factor  Factor applied to every vertex coordinate
+     * @return False if the file cannot be loaded.
      */
     bool importTriangulatedMesh(const std::string& filename, double scale_factor = 1.0);
     
@@ -200,6 +207,15 @@ public:
      * Each value array holds time_steps values per facet, facet-major
      * (index f * time_steps + t). One scalar field per quantity and time step is
      * written. Missing entries are written as 0.
+     *
+     * @param filename  Output path
+     * @param mesh      Mesh to write
+     * @param illumination_values, primary_reflected_values, primary_ir_values  Fluxes
+     *        [W m^-2], time_steps values per facet, facet-major
+     * @param times         Not used
+     * @param time_strings  Not used
+     * @param time_steps    Number of time steps
+     * @return False if the file cannot be opened or an exception is thrown.
      */
     bool exportIlluminationToVTK(
         const std::string& filename,
@@ -256,7 +272,7 @@ private:
     int getMidpoint(int a, int b, 
                     std::vector<std::array<double, 3>>& vertices, 
                     std::map<std::pair<int, int>, int>& cache);
-    // Planetocentric latitude and longitude in (-180, 180] of every facet centroid [deg]
+    // Planetocentric latitude and east longitude in [-180, 180] of every facet centroid [deg]
     void mapFacesToLatLon();
     // True if the mean facet latitude is >= 0. Printed only, not used for orientation.
     bool determineMeshHemisphere();

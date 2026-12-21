@@ -24,8 +24,8 @@ struct ReferenceSite {
 
 // Lunar reference sites, planetocentric latitude and east longitude [deg]. Bond
 // albedo of the maria about 0.07-0.09, of the highlands about 0.15-0.17.
-// Aristarchus is not a bright site: it is smaller than a pixel of a 1 deg map and
-// samples dark there.
+// Aristarchus is not a bright site: the crater (about 40 km across) spans little more than one
+// pixel of a 1 deg map (about 30 km), and the map value there mixes in the dark surroundings.
 const ReferenceSite kMoonDark[] = {
     {28.0, 17.5, "Mare Serenitatis"},
     {32.8, 344.4, "Mare Imbrium"},

@@ -57,6 +57,11 @@ public:
      * column is marked missing, and missing edge columns are then filled by linear
      * interpolation across the longitude seam.
      *
+     * @param data  width * height values, row 0 at lat_max
+     * @param width, height  Size [pixels]
+     * @param lon_min, lon_max, lat_min, lat_max  Bounds [deg]
+     * @param proj  Projection label, stored but not used in sampling
+     * @param missing_val  Value marking pixels with no data
      * @return Always true.
      */
     bool initializeFromData(
@@ -73,10 +78,12 @@ public:
     /**
      * @brief Load a map from a FITS image with FITSReader.
      *
-     * The rows are reversed so that row 0 is at lat_max, and the bounds are those of
+     * For CDELT2 > 0 the rows are reversed so that row 0 is at lat_max (CDELT2 < 0 is
+     * not handled, see the implementation), and the bounds are those of
      * FITSReader::readWCS(). Edge columns of a periodic map are repaired as in
      * initializeFromData().
      *
+     * @param filename  Path of the file
      * @return False on a read error. See getLastError().
      */
     bool loadFromFITS(const std::string& filename);
@@ -86,9 +93,13 @@ public:
     /**
      * @brief Write the map as a FITS image with FITSReader::write().
      *
-     * Row 0 (lat_max) is written as the first FITS row, which FITS readers place at
-     * lat_min, so other software sees the map upside down. loadFromFITS() reverses
-     * the rows again and reads the file back correctly.
+     * Row 0 (lat_max) is written as the first FITS row, which the WCS written with it
+     * places at lat_min. The file is therefore upside down for any reader,
+     * loadFromFITS() included: it reverses the rows once more, so the northern row of
+     * the original map ends up at lat_min.
+     *
+     * @param filename  Path of the file
+     * @return False on an invalid map or a write error. See getLastError().
      */
     bool saveToFITS(const std::string& filename) const;
     /**
@@ -96,6 +107,9 @@ public:
      *
      * The latitude written for row y is lat_min + (lat_max - lat_min) y / (height - 1),
      * the reverse of the storage order, in which row 0 is at lat_max.
+     *
+     * @param filename  Path of the file
+     * @return False on an invalid map or a write error. See getLastError().
      */
     bool saveToCSV(const std::string& filename) const;
     
@@ -108,6 +122,8 @@ public:
      * latitude y = (lat_max - lat) (H - 1) / (lat_max - lat_min), clamped, so row 0 is
      * sampled at lat_max and row H - 1 at lat_min.
      *
+     * @param lon  Longitude [deg], in the convention of the map bounds
+     * @param lat  Latitude [deg]
      * @return The interpolated value, or the missing value for an invalid map.
      */
     double getValue(double lon, double lat) const;

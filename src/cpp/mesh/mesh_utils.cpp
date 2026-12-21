@@ -595,7 +595,7 @@ bool ptm::MeshUtils::loadTopographicMesh(const std::string& filename) {
     }
     ensureOutwardNormals();
     
-    // Make sure we have lat/lon coordinates
+    // Facet latitudes and longitudes, if not already set
     if (mesh_->latitudes.empty() || mesh_->longitudes.empty()) {
         mapFacesToLatLon();
     }
@@ -1274,7 +1274,7 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
             // Ignore other OBJ elements (vt, vn, etc.)
         }
 
-        // Check if we have valid data
+        // An OBJ file with no vertices or no faces is an error
         if (vertices.empty() || faces.empty()) {
             std::cerr << "Error: No valid vertices or faces found in OBJ file" << std::endl;
             return false;
@@ -1517,7 +1517,7 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
             }
         }
         
-        // Resize faces array if we skipped some non-triangular faces
+        // Drop the slots left by faces that were not triangles
         if (valid_faces < face_element->count) {
             mesh_->faces.resize(valid_faces);
         }
