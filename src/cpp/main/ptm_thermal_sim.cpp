@@ -25422,8 +25422,9 @@ int main(int argc, char** argv) {
         // checkpoint writer and reader (buildStateTrailer, runRestoreIdentity)
         // reads it, so the CPU and GPU paths identify a run the same way.
         // This block must follow the last setProperty call on thermal_config,
-        // so that the hash covers every setting (the Hapke albedo law among them).
-        // A setProperty call added below it must move this block down.
+        // so that the settings the hash covers (thermal/state_identity.h, the
+        // Hapke albedo law among them) are final. A setProperty call added
+        // below it must move this block down.
         {
             RunStateIdentity& id = g_run_state_identity;
 
