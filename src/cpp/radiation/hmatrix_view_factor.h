@@ -311,10 +311,14 @@ struct HMatrixBlock {
  * Entry (i, j) is the view factor F_ij from face i to face j, from the
  * centroid formula A_j cos_i cos_j / (pi r^2) with Embree occlusion rays, and
  * from area-to-area quadrature for pairs in the near field
- * (nearfield_quadrature.h). Low-rank blocks approximate these entries to the
- * tolerances of HMatrixConfig. A rank cap can stop a block short of its
- * tolerance, and some large blocks can be stored as zero (see the counters
- * build() prints).
+ * (nearfield_quadrature.h). ACA blocks are built until a stopping test on
+ * sampled rows and columns is met, which does not bound their error. SVD
+ * blocks keep the singular values above a fraction of the largest. A rank cap
+ * can stop a block short of its tolerance in either method. Occlusion makes
+ * the kernel discontinuous, so an admissible block need not be low rank. A
+ * block whose clusters face away on average (canClustersSeeEachOther()) is
+ * stored as zero, and so can some large blocks (see the counters build()
+ * prints).
  */
 class HMatrixViewFactor {
 public:
@@ -339,8 +343,15 @@ public:
                const RadiationConfig& rad_config,
                const HMatrixConfig& hmat_config);
 
-    /// y = F x, with y resized to numRows(). The sum order does not depend
-    /// on the thread count when the root blocks own disjoint rows (see MatvecSchedule).
+    /**
+     * @brief Matrix-vector product y = F x.
+     *
+     * The sum order does not depend on the thread count when the root blocks
+     * own disjoint rows (see MatvecSchedule).
+     *
+     * @param x  Vector of length numCols()
+     * @param y  Receives F x, resized to numRows()
+     */
     void matvec(const std::vector<double>& x, std::vector<double>& y) const;
 
     size_t numRows() const { return n_rows_; }
@@ -354,6 +365,8 @@ public:
      * for a run whose matrix is replaced at run time (PTM_HMATRIX_VF_REPLACE).
      * ptm_thermal_sim loads a matrix file that exists and reads without error,
      * so it does not rebuild over it.
+     *
+     * @param n  Number of faces, the number of rows and of columns
      */
     void setEmptyDimensions(size_t n) {
         n_rows_ = n; n_cols_ = n;
@@ -417,6 +430,9 @@ public:
      * Call after build(), which supplies the mesh, scene and settings. Cost is
      * O(n^2) rays and memory, so it is meant for tests on small meshes.
      *
+     * @param out  Receives F row-major, resized to n_faces^2 and filled with
+     *             zeros first
+     *
      * @note Building with min_block_size >= n_faces is not equivalent. That
      *       block still goes through tryCompressToLowRank(), whose rank cap
      *       (max_svd_rank) can leave it short of the tolerance and with
@@ -424,13 +440,28 @@ public:
      */
     void computeDenseReference(std::vector<double>& out);
 
-    /// Write the matrix to a binary file. Returns true on success.
+    /**
+     * @brief Write the matrix to a binary file.
+     * @param filename  Output path
+     * @return false if the file cannot be opened, else true. Write errors are
+     *         not detected.
+     */
     bool writeBinary(const std::string& filename) const;
-    /// Read a matrix written by writeBinary() into memory.
+    /**
+     * @brief Read a matrix written by writeBinary() into memory.
+     * @param filename  Matrix file
+     * @return false if the file cannot be opened or is not a matrix file of
+     *         this version.
+     */
     bool readBinary(const std::string& filename);
 
-    /// Map a matrix file into memory and read blocks from it during matvec().
+    /**
+     * @brief Map a matrix file and read its blocks from the mapping during matvec().
+     * @param filename  Matrix file written by writeBinary()
+     * @return false if the file cannot be mapped or indexed.
+     */
     bool readBinaryMmap(const std::string& filename);
+    /// True after a successful readBinaryMmap().
     bool isMemoryMapped() const { return mmap_loaded_; }
 
     /// Unmaps and closes any mapped or out-of-core file.
@@ -601,7 +632,8 @@ private:
     // Normals of the local best-fit plane (computeSmoothedNormals()) for the
     // cosines of the view factor, in place of the facet normals. Used only when
     // PTM_HMATRIX_SMOOTH_NORMALS is set to a nonzero value, with radius
-    // PTM_HMATRIX_SMOOTH_RADIUS [m] (default 300 m).
+    // PTM_HMATRIX_SMOOTH_RADIUS [m] (default 300 m). This changes the view
+    // factors from those of the facet geometry.
     std::vector<std::array<double, 3>> smoothed_normals_;
     bool use_smoothed_normals_ = false;
     void computeSmoothedNormals(double radius);

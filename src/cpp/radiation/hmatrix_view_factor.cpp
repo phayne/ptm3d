@@ -908,8 +908,9 @@ void HMatrixViewFactor::build(const std::shared_ptr<ptm::Mesh>& mesh,
     // Optional best-fit-plane normals for the view-factor cosines
     // (PTM_HMATRIX_SMOOTH_NORMALS, radius PTM_HMATRIX_SMOOTH_RADIUS, default 300 m).
     // On a fine rough mesh the facet normals tilt away from the mean surface,
-    // and grazing pairs, such as a crater floor and a distant rim, can get a
-    // zero cosine from one of them.
+    // so a grazing pair can get a zero cosine from one of them. The plane
+    // normals change the view factors from those of the facet geometry. The
+    // sparse view-factor builder uses facet normals.
     {
         const char* sn = std::getenv("PTM_HMATRIX_SMOOTH_NORMALS");
         use_smoothed_normals_ = (sn && std::atoi(sn) != 0);
