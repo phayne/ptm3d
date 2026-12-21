@@ -57,8 +57,8 @@ public:
 
     /// Upload the mesh to every healthy device. A device whose upload throws
     /// is dropped and the call returns false. BVHRayTracer::uploadMesh reports
-    /// an OpenCL error without throwing, so that device stays in the pool and
-    /// its first trace throws.
+    /// an OpenCL error without throwing, so that device stays in the pool (see
+    /// BVHRayTracer::uploadMesh for what its next trace does).
     bool uploadMesh(const std::vector<std::array<double, 3>>& vertices,
                     const std::vector<std::array<int, 3>>& indices);
     bool uploadMesh(const std::vector<std::array<float, 3>>& vertices,
@@ -70,7 +70,8 @@ public:
     bool uploadBVH(const BVHBuilder& bvh);
 
     /// True if at least one healthy device has an initialized tracer. Mesh and
-    /// BVH upload are not checked: a device without them throws on its first trace.
+    /// BVH upload are not checked. A device that never received them throws on
+    /// its first trace.
     bool isReady() const noexcept;
 
     /// Number of healthy devices.

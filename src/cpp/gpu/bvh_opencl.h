@@ -77,8 +77,9 @@ public:
      * @brief Build the tree, replacing any previous one.
      *
      * @param vertices Vertex positions (float32)
-     * @param indices  Vertex indices of each triangle. The triangle index is
-     *                 the facet ID reported by the shadow kernel.
+     * @param indices  Vertex indices of each triangle. The position of a triangle
+     *                 in this list is its facet index, the index that
+     *                 ray_skip_prim of traceShadowRaysEx refers to.
      * @param config   Build parameters
      */
     void build(const std::vector<std::array<float, 3>>& vertices,
@@ -107,7 +108,11 @@ public:
      * count is not enough: a tree built for other vertices bounds other
      * triangles, and traversal would then miss real occluders.
      *
+     * @param vertices     Vertex positions (float32), as passed to build()
+     * @param indices      Vertex indices of each triangle
+     * @param config       Build parameters (verbose is not hashed)
      * @param scene_offset Origin offset of the frame of the vertices (hashed only)
+     * @return The 64-bit key.
      */
     static uint64_t contentKey(const std::vector<std::array<float, 3>>& vertices,
                                const std::vector<std::array<uint32_t, 3>>& indices,
@@ -115,21 +120,31 @@ public:
                                const BVHConfig& config);
 
     /**
-     * @brief Write the tree to a cache file. Returns false on any write error.
+     * @brief Write the tree to a cache file.
      *
      * Layout, in native byte order: the magic "BVH2" (uint32), the content
      * key (uint64, see contentKey), the node, triangle and index counts
      * (uint32 each), the BVHNode array (40 bytes per node), then the
      * tri_indices array (uint32).
+     *
+     * @param filename    Cache file path
+     * @param content_key Key from contentKey(), stored after the magic
+     * @return false on any write error.
      */
     bool write(const std::string& filename, uint64_t content_key) const;
 
     /**
      * @brief Read a cached tree only if it was built from the same content.
      *
-     * Returns false and leaves this builder empty when the file is missing,
-     * is not a cache file, is the unkeyed "BVH1" format, carries a different
-     * content key or triangle count, or is truncated. `why` names the reason.
+     * The builder is left empty when the file is missing, is not a cache
+     * file, is the unkeyed "BVH1" format, carries a different content key or
+     * triangle count, or is truncated. `why` names the reason.
+     *
+     * @param filename           Cache file path
+     * @param expected_key       Key from contentKey() for the current content
+     * @param expected_triangles Triangle count of the current mesh
+     * @param why                Receives the reason for a rejection, may be null
+     * @return true if the tree was read.
      */
     bool read(const std::string& filename, uint64_t expected_key,
               size_t expected_triangles, std::string* why);
@@ -202,6 +217,9 @@ public:
      * @brief Same as initialize(), on the given device.
      *
      * BVHGPUPool uses this to place one tracer on each device.
+     *
+     * @param device_handle Device from OpenCLContext::enumerateGPUs()
+     * @return true if the context and the kernel build succeeded
      */
     bool initialize(const OpenCLDeviceInfo& device_handle);
 
@@ -212,8 +230,13 @@ public:
      * @brief Copy the triangle vertices to the device.
      *
      * Call once per mesh, after initialize(). An OpenCL error is printed and
-     * ends the upload without an exception and without marking the mesh as
-     * uploaded, so the next trace throws.
+     * ends the upload without an exception. The mesh is marked uploaded only by
+     * a complete upload and the mark is not cleared when an upload starts, so a
+     * failed first upload makes the next trace throw, but a failed later upload
+     * leaves the tracer reporting ready with released buffers.
+     *
+     * @param vertices Vertex positions (float32), in the frame of the rays
+     * @param indices  Vertex indices of each triangle
      */
     void uploadMesh(const std::vector<std::array<float, 3>>& vertices,
                     const std::vector<std::array<uint32_t, 3>>& indices);
@@ -227,8 +250,10 @@ public:
      *
      * Node bounds, children and leaf ranges go to one array per field, and
      * the leaf triangle list to one uint32 array. Throws if the tracer is not
-     * initialized or the tree is empty. An OpenCL error is printed and ends
-     * the upload without an exception, as in uploadMesh.
+     * initialized or the tree is empty. An OpenCL error is printed and ends the
+     * upload without an exception, with the same consequences as in uploadMesh.
+     *
+     * @param bvh Tree built by BVHBuilder from the same indices
      */
     void uploadBVH(const BVHBuilder& bvh);
 
@@ -255,6 +280,10 @@ public:
      *
      * A hit beyond ray_tmax[i] does not block ray i. For a target at
      * distance d, pass tmax slightly below d. The near limit is kLegacyTmin.
+     *
+     * @param ray_org_x,ray_org_y,ray_org_z,ray_dir_x,ray_dir_y,ray_dir_z As in the overload above
+     * @param ray_tmax     Far limit of each ray
+     * @param occluded_out Resized to the ray count. 1 if blocked, 0 if not.
      */
     void traceShadowRays(const std::vector<float>& ray_org_x,
                          const std::vector<float>& ray_org_y,
@@ -276,6 +305,8 @@ public:
      * limit, and riseEpsOcclusionFilter applies the same two rejections
      * (in float64 there, float32 here).
      *
+     * @param ray_org_x,ray_org_y,ray_org_z,ray_dir_x,ray_dir_y,ray_dir_z Ray
+     *        origins and directions, as in traceShadowRays
      * @param ray_tmin      Near limit of each ray, 0 for rays that start on their facet
      * @param ray_tmax      Far limit of each ray
      * @param ray_skip_prim Triangle (facet) index to ignore, -1 for none
@@ -300,11 +331,15 @@ public:
                            std::vector<uint8_t>& occluded_out);
 
     /**
-     * @brief Pointer form of traceShadowRaysEx for num_rays rays.
+     * @brief Pointer form of traceShadowRaysEx for n rays.
      *
-     * Results go to occluded_out[0, num_rays). The vector form calls this one.
+     * Results go to occluded_out[0, n). The vector form calls this one.
      * BVHGPUPool passes each device a sub-range of the caller's arrays, so a
      * slice is never copied.
+     *
+     * @param n Number of rays. Every array holds at least n entries.
+     * @param ray_org_x,ray_org_y,ray_org_z,ray_dir_x,ray_dir_y,ray_dir_z As in the vector form.
+     * @param ray_tmin,ray_tmax,ray_skip_prim,ray_dir_dot_n,ray_h_eps,occluded_out As in the vector form.
      */
     void traceShadowRaysEx(size_t n,
                            const float* ray_org_x, const float* ray_org_y,
@@ -314,14 +349,17 @@ public:
                            const int32_t* ray_skip_prim, const float* ray_dir_dot_n,
                            const float* ray_h_eps, uint8_t* occluded_out);
 
-    /// Near limit [m] of the traceShadowRays overloads, which take no per-ray
-    /// near limit. IlluminationModel traces through traceShadowRaysEx.
+    /// Near limit of the traceShadowRays overloads, which take no per-ray near
+    /// limit, in mesh units (1 mm for a mesh in meters, 1 m for a mesh in km).
+    /// IlluminationModel traces through traceShadowRaysEx.
     static constexpr float kLegacyTmin = 0.001f;
 
     /**
      * @brief Trace array-of-structs float64 rays, rounded to float32.
      *
-     * directions must have the same size as origins (not checked here).
+     * @param origins      Ray origins (float64)
+     * @param directions   Ray directions (float64), same size as origins (not checked)
+     * @param occluded_out Resized to the ray count
      */
     void traceShadowRays(const std::vector<std::array<double, 3>>& origins,
                          const std::vector<std::array<double, 3>>& directions,
