@@ -1,3 +1,8 @@
+/**
+ * @file kepler_propagator.cpp
+ * @brief Two-body orbit propagation: Kepler's equation and the rotation to the
+ *        J2000 ecliptic.
+ */
 #include "kepler_propagator.h"
 #include <stdexcept>
 #include <string>
@@ -26,21 +31,17 @@ KeplerianPropagator::KeplerianPropagator(const OrbitalElements& elements)
 }
 
 void KeplerianPropagator::precomputeRotationMatrix() {
-    // Convert angles to radians
     const double Omega = elements_.lon_ascending_node_deg * M_PI / 180.0;
     const double i = elements_.inclination_deg * M_PI / 180.0;
     const double omega = elements_.arg_perihelion_deg * M_PI / 180.0;
 
-    // Precompute trig
     const double cO = std::cos(Omega), sO = std::sin(Omega);
     const double ci = std::cos(i),     si = std::sin(i);
     const double cw = std::cos(omega), sw = std::sin(omega);
 
-    // Rotation matrix: orbital plane (x=perihelion, y=90deg ahead) → ecliptic J2000
-    // This is the standard Rz(-Omega) * Rx(-i) * Rz(-omega) composition.
-    // Column 0: direction of perihelion in ecliptic
-    // Column 1: 90 degrees ahead of perihelion in ecliptic
-    // Column 2: orbit normal in ecliptic
+    // R = Rz(Omega) Rx(i) Rz(omega). Its columns, in the ecliptic frame, are
+    // the direction of perihelion, the direction 90 deg ahead of it in the
+    // direction of motion, and the orbit normal.
     rotation_matrix_[0][0] =  cO * cw - sO * sw * ci;
     rotation_matrix_[0][1] = -cO * sw - sO * cw * ci;
     rotation_matrix_[0][2] =  sO * si;
@@ -55,20 +56,19 @@ void KeplerianPropagator::precomputeRotationMatrix() {
 }
 
 double KeplerianPropagator::solveKeplerEquation(double M, double e) const {
-    // Normalize M to [0, 2*pi)
+    // Reduce M to [0, 2 pi)
     M = std::fmod(M, 2.0 * M_PI);
     if (M < 0.0) M += 2.0 * M_PI;
 
-    // Initial guess: E = M for small e, Markley's starter for larger e
+    // Starting value: E = M for e <= 0.1, otherwise the second-order
+    // expansion E = M + e sin M + (e^2/2) sin 2M
     double E = M;
     if (e > 0.1) {
-        // Better initial guess for moderate eccentricity
         E = M + e * std::sin(M) * (1.0 + e * std::cos(M));
     }
 
-    // Newton-Raphson iteration
-    // f(E) = E - e*sin(E) - M = 0
-    // f'(E) = 1 - e*cos(E)
+    // Halley's method on f(E) = E - e sin E - M, with f' = 1 - e cos E and
+    // f'' = e sin E. Each step is dE = -f / (f' - f f'' / (2 f')).
     constexpr int MAX_ITER = 30;
     constexpr double TOL = 1.0e-15;
 
@@ -78,7 +78,6 @@ double KeplerianPropagator::solveKeplerEquation(double M, double e) const {
         double f = E - e * sinE - M;
         double fp = 1.0 - e * cosE;
 
-        // Halley's method for faster convergence
         double fpp = e * sinE;
         double dE = -f / (fp - 0.5 * f * fpp / fp);
 
@@ -89,12 +88,12 @@ double KeplerianPropagator::solveKeplerEquation(double M, double e) const {
         }
     }
 
-    // If we get here, convergence failed (should not happen for e < 1)
+    // No convergence after MAX_ITER steps. The last iterate is returned without a warning.
     return E;
 }
 
 double KeplerianPropagator::eccentricToTrueAnomaly(double E, double e) const {
-    // tan(f/2) = sqrt((1+e)/(1-e)) * tan(E/2)
+    // tan(f/2) = sqrt((1 + e)/(1 - e)) tan(E/2), with atan2 for the quadrant
     double half_f = std::atan2(
         std::sqrt(1.0 + e) * std::sin(E / 2.0),
         std::sqrt(1.0 - e) * std::cos(E / 2.0)
@@ -128,20 +127,17 @@ double KeplerianPropagator::getHeliocentricDistanceAU(double t_seconds) const {
 }
 
 std::array<double, 3> KeplerianPropagator::getPosition(double t_seconds) const {
-    // Step 1: Compute mean anomaly at time t
     double M = meanAnomalyAtTime(t_seconds);
 
-    // Step 2: Solve Kepler's equation for eccentric anomaly
     double E = solveKeplerEquation(M, elements_.eccentricity);
 
-    // Step 3: Position in orbital plane
+    // Position in the orbital plane, x toward perihelion
     double r = radiusFromEccentricAnomaly(E);
     double f = eccentricToTrueAnomaly(E, elements_.eccentricity);
     double x_orb = r * std::cos(f);
     double y_orb = r * std::sin(f);
-    // z_orb = 0 (in-plane)
 
-    // Step 4: Rotate to ecliptic J2000 using precomputed matrix
+    // Rotate to the J2000 ecliptic. z in the orbital plane is 0, so column 2 is not needed.
     std::array<double, 3> pos;
     pos[0] = rotation_matrix_[0][0] * x_orb + rotation_matrix_[0][1] * y_orb;
     pos[1] = rotation_matrix_[1][0] * x_orb + rotation_matrix_[1][1] * y_orb;

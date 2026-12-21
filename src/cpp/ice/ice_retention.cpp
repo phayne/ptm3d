@@ -1,4 +1,8 @@
-// ice_retention.cpp - Ice retention criterion (see ice_retention.h).
+/**
+ * @file ice_retention.cpp
+ * @brief Ice retention criterion: column material, retreat integral, products
+ *        and their records (see ice_retention.h).
+ */
 
 #include "ice_retention.h"
 #include "ice_table.h"
@@ -22,10 +26,11 @@ namespace {
 constexpr double MU = kWaterMoleculeMassKg;
 const double kNaN = std::numeric_limits<double>::quiet_NaN();
 
+/// True if v is finite and > 0
 bool finitePositive(double v) { return std::isfinite(v) && v > 0.0; }
 
-// Seconds -> Gyr as float32; a lifetime beyond the float range is written as
-// FLT_MAX and counted (it is "longer than any age of interest", not a number).
+/// Lifetime t_s [s] in Gyr as float32. A value beyond the float range is written
+/// as FLT_MAX and counted in n_beyond.
 float lifetimeGyr(double t_s, long long& n_beyond) {
     const double g = t_s / kSecondsPerGyr;
     if (!(g <= static_cast<double>(FLT_MAX))) { ++n_beyond; return FLT_MAX; }
@@ -67,10 +72,9 @@ std::string validateIceRetentionParams(const IceRetentionParams& p) {
     if (p.inventory == IceInventory::WeightFraction &&
         !(std::isfinite(p.weight_fraction) && p.weight_fraction > 0.0 && p.weight_fraction < 1.0))
         e << "ice_weight_fraction must be in (0, 1) (got " << p.weight_fraction << "). ";
-    // The density profile runs monotonically from rho_surface to rho_deep, and
-    // the ice a weight fraction needs, relative to the pore space, grows with
-    // rho; so the two end values bound every depth of every column, whatever
-    // its H.
+    // rho(z) lies between rho_surface and rho_deep, and the ice a weight
+    // fraction needs grows with rho while the pore space shrinks. Checking the
+    // two end values therefore covers every depth of every column, whatever its H.
     if (e.str().empty() && p.inventory == IceInventory::WeightFraction) {
         for (double rho : {p.rho_surface_kgm3, p.rho_deep_kgm3}) {
             const double need = p.weight_fraction / (1.0 - p.weight_fraction) * rho;
@@ -151,11 +155,9 @@ IceColumnProfile makeIceColumnFromFunctions(const std::vector<double>& z_nodes,
 IceColumnProfile makeIceColumn(const IceRetentionParams& p,
                                const std::vector<double>& z_nodes,
                                double H_face, std::string* err) {
-    // Initial inventory m(z), from the porosity of the thermal model's own
-    // density profile:
-    //   pore filling     m = rho_ice phi(z),         phi = 1 - rho(z)/rho_g
-    //   weight fraction  m = w / (1 - w) rho(z)      (must fit in the pores)
-    // Transport length: constant ell (the overburden upgrade replaces this).
+    // Initial inventory from the thermal model's density profile, with
+    // phi = 1 - rho(z)/rho_g: pore filling m = rho_ice phi(z), weight fraction
+    // m = w/(1 - w) rho(z), which must fit in the pores. ell is constant.
     const double H = H_face;
     auto rho = [&](double z) {
         return p.rho_deep_kgm3 + (p.rho_surface_kgm3 - p.rho_deep_kgm3) * std::exp(-z / H);
@@ -168,8 +170,7 @@ IceColumnProfile makeIceColumn(const IceRetentionParams& p,
         m_of_z = [&](double z) { return p.weight_fraction / (1.0 - p.weight_fraction) * rho(z); };
     const double ell = p.hop_length_m;
     IceColumnProfile c = makeIceColumnFromFunctions(z_nodes, m_of_z, [ell](double) { return ell; });
-    // Physical admissibility, at every sub-step: positive porosity, and a
-    // weight fraction that fits in the pore space.
+    // At every sub-step the porosity must lie in (0, 1) and the ice must fit in the pores
     for (size_t k = 0; k < c.m_cell.size(); ++k) {
         const double zm = 0.5 * (c.zq[k] + c.zq[k + 1]);
         const double ph = phi(zm);
@@ -192,10 +193,10 @@ IceColumnProfile makeIceColumn(const IceRetentionParams& p,
 }
 
 namespace {
-// phi1(u) = int_0^1 e^{-u s} ds = (1 - e^{-u}) / u and
-// phi2(u) = int_0^1 s e^{-u s} ds = (1 - (1 + u) e^{-u}) / u^2, with their
-// Taylor series where the closed forms cancel (|u| < 0.1: ten terms, error
-// below 1e-16 relative).
+/// phi1(u) = int_0^1 e^{-u s} ds = (1 - e^{-u})/u and
+/// phi2(u) = int_0^1 s e^{-u s} ds = (1 - (1 + u) e^{-u})/u^2. For |u| < 0.1,
+/// where the closed forms lose digits to cancellation, twelve terms of their
+/// Taylor series are summed (truncation error far below double precision).
 inline void expIntegralWeights(double u, double& phi1, double& phi2) {
     if (std::fabs(u) < 0.1) {
         double term = 1.0;            // (-u)^n / n!
@@ -221,7 +222,7 @@ IceRetentionFace solveIceRetentionColumn(const std::vector<double>& z,
     const int n = static_cast<int>(z.size());
     const int S = kRetentionSubsteps;
     for (int j = 0; j < n; ++j) {
-        if (!std::isfinite(E[j]) || E[j] < 0.0) {     // no value: never a class
+        if (!std::isfinite(E[j]) || E[j] < 0.0) {     // No value, not a class
             r.z_tau_m = kNaN; r.layer = -1; r.cls = kNotEvaluated;
             r.t_top_s = r.t_column_s = r.exposed_loss_m = kNaN;
             return r;
@@ -230,15 +231,14 @@ IceRetentionFace solveIceRetentionColumn(const std::vector<double>& z,
     const double tau_s = p.age_gyr * kSecondsPerGyr;
     r.exposed_loss_m = MU * E[0] * tau_s / p.ice_density_kgm3;
 
-    // On sub-step k (x = z - zq[k] in [0, h]) the integrand of (4) is
+    // On sub-step k, with x = z - zq[k] in [0, h], the integrand of (4) is
     //   g(x) = (A + B x) exp(-(l_k + c x)),
-    // with A = m_k (1 + 2 Lambda_k) / mu, B = 2 m_k (Lambda_{k+1} - Lambda_k) / (h mu)
-    // (Lambda is linear on the sub-step: ell is constant there), l = ln <E>
-    // linear between nodes with slope c. Its integral is exact:
+    // with A = m_k (1 + 2 Lambda_k) / mu and B = 2 m_k (Lambda_{k+1} - Lambda_k) / (h mu).
+    // Lambda is linear on the sub-step because ell is constant there, and
+    // l = ln <E> is linear between nodes with slope c. The integral is
     //   I(x) = exp(-l_k) [A x phi1(c x) + B x^2 phi2(c x)].
-    // (The trapezoid rule, used here at first, overestimates the integral of
-    // an exponential by about (c h)^2 / 12: 1 to 4% where <E> falls by orders
-    // of magnitude between the first two nodes.)
+    // A trapezoid rule would overestimate it by about (c h)^2 / 12 where <E>
+    // falls by orders of magnitude between the first two nodes.
     const size_t k_top = static_cast<size_t>(S / 2);   // zq index of the bottom of layer 0
     double t = 0.0;
     bool found = false;
@@ -262,7 +262,8 @@ IceRetentionFace solveIceRetentionColumn(const std::vector<double>& z,
             const double dt = I(h);
             if (!found && t + dt >= tau_s) {
                 // Root of t + I(x) = tau on [0, h]. I increases strictly
-                // (g > 0): Newton, kept inside a shrinking bracket.
+                // (g > 0), so Newton steps are kept inside a shrinking bracket,
+                // with bisection when a step leaves it.
                 const double d = tau_s - t;
                 double lo = 0.0, hi = h;
                 const double g0 = ea * A;
@@ -304,6 +305,7 @@ IceRetentionFace solveIceRetentionColumn(const std::vector<double>& z,
 
 namespace {
 
+/// Empty if z has n_layers >= 2 strictly increasing nodes starting at 0, otherwise the reason
 std::string checkGrid(const std::vector<double>& z, int n_layers) {
     if (static_cast<int>(z.size()) != n_layers || n_layers < 2)
         return "the depth grid has " + std::to_string(z.size()) + " nodes for " +
@@ -314,6 +316,9 @@ std::string checkGrid(const std::vector<double>& z, int n_layers) {
     return "";
 }
 
+/// computeIceRetention() for float or double sums. Columns share one profile
+/// unless a per-face H differs from the scalar H. Each thread keeps the last
+/// such profile and rebuilds it only when H changes.
 template <class T>
 IceRetentionResult computeImpl(const T* sum_E, int F, int L, long long n_samples,
                                const std::vector<double>& z, const IceRetentionParams& p,
@@ -418,6 +423,7 @@ IceRetentionResult computeImpl(const T* sum_E, int F, int L, long long n_samples
     return r;
 }
 
+/// v formatted with printf format f
 std::string fmt(double v, const char* f = "%.6g") {
     char b[64]; std::snprintf(b, sizeof b, f, v); return b;
 }
@@ -505,7 +511,7 @@ bool writeIceRetentionProducts(const std::string& dir, const IceRetentionResult&
         os.write(reinterpret_cast<const char*>(&N), sizeof N);
         os.write(reinterpret_cast<const char*>(v.data()), v.size() * sizeof(float));
         if (!os.good()) { if (err) *err = std::string("write failed: ") + dir + "/" + name; return false; }
-        // The checksum of the bytes on disk: the header, then the values.
+        // Checksum of the bytes on disk: the count, then the values
         sums.emplace_back(name, crc32(v.data(), v.size() * sizeof(float), crc32(&N, sizeof N)));
         return true;
     };
@@ -573,8 +579,8 @@ bool writeIceProductRecord(const std::string& path, const IceProductRecord& rec)
     std::ofstream os(path);
     if (!os) return false;
     os.precision(17);
-    // The two legacy lines first: a reader that stops at the first
-    // non-numeric value still gets them.
+    // The two flux-criterion lines come first, so a reader that stops at the
+    // first non-numeric value still finds them.
     os << "flux_threshold_kgm2s " << rec.flux_threshold_kgm2s << "\n"
        << "grain_hop_length_m " << rec.hop_length_m << "\n"
        << "flux_product " << (rec.flux_requested ? 1 : 0) << "\n";
@@ -603,8 +609,8 @@ bool readIceProductRecord(const std::string& path, IceProductRecord& rec) {
     std::map<std::string, std::string> kv;
     std::string line;
     while (std::getline(is, line)) {
-        // "key value", the value running to the end of the line (a body name
-        // may contain spaces).
+        // "key value", the value running to the end of the line, since a body
+        // name may contain spaces
         const size_t a = line.find_first_not_of(" \t");
         if (a == std::string::npos) continue;
         const size_t b = line.find_first_of(" \t", a);
@@ -640,8 +646,7 @@ bool readIceProductRecord(const std::string& path, IceProductRecord& rec) {
     rec.per_face_H = rec.has_retention && pfh != 0.0;
     if (kv.count("body")) p.body = kv["body"];
     if (kv.count("grain_density_source")) p.grain_density_source = kv["grain_density_source"];
-    // A record written before the retention criterion existed describes the
-    // flux product only.
+    // A record with no criterion line describes the flux product only
     rec.criterion_recorded = kv.count("criterion") > 0;
     rec.criterion = rec.criterion_recorded ? kv["criterion"] : std::string("flux");
     if (!rec.criterion_recorded) rec.flux_requested = true;

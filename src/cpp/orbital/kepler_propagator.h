@@ -1,3 +1,7 @@
+/**
+ * @file kepler_propagator.h
+ * @brief Two-body Keplerian orbit propagation from osculating elements.
+ */
 #ifndef KEPLER_PROPAGATOR_H
 #define KEPLER_PROPAGATOR_H
 
@@ -7,39 +11,51 @@
 
 namespace orbital {
 
-// Two-body Keplerian orbit propagator.
-// Computes position of a body in the ecliptic J2000 frame given
-// orbital elements and time since epoch.
+/**
+ * @brief Two-body orbit propagator.
+ *
+ * The mean anomaly M = M0 + n t advances at the mean motion n. Kepler's
+ * equation M = E - e sin E gives the eccentric anomaly E, from which the radius
+ * r = a (1 - e cos E) and the true anomaly f follow. The in-plane position
+ * (r cos f, r sin f) is rotated into the J2000 ecliptic frame by Omega, i and
+ * omega. Positions are relative to the central body. Time t is in seconds
+ * from the element epoch.
+ */
 class KeplerianPropagator {
 public:
+    /**
+     * @brief Store the elements and precompute the mean motion and rotation.
+     * @param elements  Orbital elements, with 0 <= e < 1 and a > 0
+     * @throws std::invalid_argument if e or a is out of range.
+     */
     explicit KeplerianPropagator(const OrbitalElements& elements);
 
-    // Get position in ecliptic J2000 frame (km) at time t seconds from epoch
+    /// Position relative to the central body, J2000 ecliptic [km], t_seconds [s] from the epoch
     std::array<double, 3> getPosition(double t_seconds) const;
 
-    // Get heliocentric distance in AU at time t seconds from epoch
+    /// Distance from the central body [AU] (heliocentric when the Sun is central)
     double getHeliocentricDistanceAU(double t_seconds) const;
 
-    // Get true anomaly (radians) at time t seconds from epoch
+    /// True anomaly f [rad], in [0, 2 pi]
     double getTrueAnomaly(double t_seconds) const;
 
-    // Get orbital radius (km) at time t seconds from epoch
+    /// Distance from the central body r = a (1 - e cos E) [km]
     double getOrbitalRadius(double t_seconds) const;
 
-    // Get orbital period (seconds)
+    /// Orbital period [s]
     double getOrbitalPeriod() const { return elements_.orbitalPeriod(); }
 
-    // Access elements
+    /// Orbital elements
     const OrbitalElements& elements() const { return elements_; }
 
-    // Convert Julian date to seconds from epoch
+    /// Seconds from the element epoch at Julian date jd (both on the TDB scale)
     double jdToSecondsFromEpoch(double jd) const {
         return (jd - elements_.epoch_jd) * 86400.0;
     }
 
-    // Convert ephemeris time (seconds past J2000) to seconds from our epoch
+    /// Seconds from the element epoch at ephemeris time et [s past J2000 TDB]
     double etToSecondsFromEpoch(double et) const {
-        // ET is seconds past J2000.0 (JD 2451545.0)
+        // J2000 is JD 2451545.0 (TDB)
         double jd = 2451545.0 + et / 86400.0;
         return jdToSecondsFromEpoch(jd);
     }
@@ -47,30 +63,39 @@ public:
 private:
     OrbitalElements elements_;
 
-    // Mean motion (rad/s)
+    // Mean motion n [rad s^-1]
     double mean_motion_;
 
-    // Semi-major axis (km)
+    // Semi-major axis a [km]
     double a_km_;
 
-    // Precomputed rotation matrix: orbital plane → ecliptic J2000
-    // R = Rz(-Omega) * Rx(-i) * Rz(-omega)
+    // Rotation from the orbital plane (x toward perihelion) to the J2000
+    // ecliptic, R = Rz(Omega) Rx(i) Rz(omega) as rotations of the vector
     std::array<std::array<double, 3>, 3> rotation_matrix_;
 
-    // Precompute the rotation matrix from orbital elements
+    /// Fill rotation_matrix_ from Omega, i and omega
     void precomputeRotationMatrix();
 
-    // Solve Kepler's equation M = E - e*sin(E) for eccentric anomaly E.
-    // Uses Newton-Raphson iteration.
+    /**
+     * @brief Solve Kepler's equation M = E - e sin E for the eccentric anomaly E.
+     *
+     * Halley's method from the starting value E = M (e <= 0.1) or
+     * E = M + e sin M (1 + e cos M), the expansion of E to second order in e.
+     * Iteration stops when the step is below 1e-15 rad, or after 30 steps.
+     *
+     * @param M  Mean anomaly [rad], any value (reduced to [0, 2 pi))
+     * @param e  Eccentricity, 0 <= e < 1
+     * @return Eccentric anomaly E [rad].
+     */
     double solveKeplerEquation(double M, double e) const;
 
-    // Convert eccentric anomaly to true anomaly
+    /// True anomaly from tan(f/2) = sqrt((1 + e)/(1 - e)) tan(E/2) [rad]
     double eccentricToTrueAnomaly(double E, double e) const;
 
-    // Compute orbital radius from eccentric anomaly
+    /// r = a (1 - e cos E) [km]
     double radiusFromEccentricAnomaly(double E) const;
 
-    // Compute mean anomaly at time t (seconds from epoch)
+    /// M = M0 + n t [rad], not reduced to [0, 2 pi)
     double meanAnomalyAtTime(double t_seconds) const;
 };
 

@@ -1,4 +1,7 @@
-// ice_table.cpp - Implementation of ice stability depth solver
+/**
+ * @file ice_table.cpp
+ * @brief Ice-stability depth solvers and the sublimation flux of bare ice.
+ */
 
 #include "ice_table.h"
 #include <cmath>
@@ -12,16 +15,17 @@
 namespace ice {
 
 namespace {
-    // Physical constants (matching Python implementation)
-    constexpr double MU  = kWaterMoleculeMassKg;  // kg (water molecule mass)
-    constexpr double KB  = 1.38e-23;      // J/K Boltzmann
-    constexpr double TT  = 273.16;        // K triple-point temp
-    constexpr double PT  = 611.657;       // Pa triple-point pressure
-    constexpr double L   = 2.834e6;       // J/kg enthalpy of sublimation
-    constexpr double A   = 6.21e23;       // Pre-factor ( (2*pi*kb*mu)^-0.5 )
+    // Constants of computeIceDepths, the same as in ptm_ice/ice_table_vectorized.py
+    constexpr double MU  = kWaterMoleculeMassKg;  // Mass of a water molecule [kg]
+    constexpr double KB  = 1.38e-23;      // Boltzmann constant [J K^-1], rounded
+    constexpr double TT  = 273.16;        // Triple-point temperature [K]
+    constexpr double PT  = 611.657;       // Triple-point pressure [Pa]
+    constexpr double L   = 2.834e6;       // Latent heat of sublimation [J kg^-1]
+    constexpr double A   = 6.21e23;       // (2 pi k_B mu)^(-1/2) [kg^-1 m^-1 s K^1/2]
 
+    /// Saturation vapor pressure of water ice [Pa] at T [K]
     inline double water_psat(double T) {
-        // pv = PT * exp(-L*MU/KB * (1/T - 1/TT))
+        // Clausius-Clapeyron at constant L, L mu / k_B = 6140.3 K [Pa]
         return PT * std::exp(-L * MU / KB * (1.0 / T - 1.0 / TT));
     }
 }
@@ -47,7 +51,8 @@ int computeIceDepthsRaw(const double* Tavg,
 
     const double nanv = std::numeric_limits<double>::quiet_NaN();
 
-    // Parallel loop (OpenMP optional)
+    // Newton iteration on f(z) = 2 z J0 / (mu l) - E(T(z)), whose root is
+    // mu l E / (2 z) = J0. The OpenMP and serial loops are the same.
     #ifdef _OPENMP
     if(use_openmp) {
         #pragma omp parallel for schedule(static)
@@ -64,14 +69,13 @@ int computeIceDepthsRaw(const double* Tavg,
             int iter = 0;
             double dz = delta * 10.0;
             while(std::fabs(dz) > delta && iter < max_iter) {
-                // Temperature at depth
+                // T(z) = Tavg + (Tmax - Tavg) exp(-z/zs) + (Q/k) z
                 double T = Ta + dT * std::exp(-z / zs) + (Q / k) * z;
-                // Guard against non-physical T
                 if(!(T > 0.0) || std::isnan(T)) { z = nanv; break; }
                 double pv = water_psat(T);
                 double f  = 2.0 * z * J0 / (MU * l) - A * pv * std::pow(T, -0.5);
-                double F4 = -dT / zs * std::exp(-z / zs) + Q / k; // dTdz
-                double F3 = L * MU / KB * std::pow(T, -2.0) * pv * F4; // dpdz
+                double F4 = -dT / zs * std::exp(-z / zs) + Q / k; // dT/dz
+                double F3 = L * MU / KB * std::pow(T, -2.0) * pv * F4; // dp_v/dz
                 double fp = 2.0 * J0 / (MU * l)
                           - A * std::pow(T, -0.5) * F3
                           - 0.5 * pv * A * std::pow(T, -1.5) * F4;
@@ -83,7 +87,7 @@ int computeIceDepthsRaw(const double* Tavg,
                 ++iter;
             }
             if(std::fabs(dz) > delta) {
-                z = nanv; // did not converge
+                z = nanv; // no convergence in max_iter steps
             }
             depths_out[i] = z;
             if(iterations_out) iterations_out[i] = iter;
@@ -92,7 +96,7 @@ int computeIceDepthsRaw(const double* Tavg,
     }
     #endif
 
-    // Serial fallback
+    // Serial loop, as above
     for(std::size_t i = 0; i < N; ++i) {
         double Ta = Tavg[i];
         double Tx = Tmax[i];
@@ -160,9 +164,6 @@ std::vector<double> computeIceDepths(const std::vector<double>& Tavg,
     return depths;
 }
 
-// ---------------------------------------------------------------------------
-// Schorghofer & Taylor (2007) depth-resolved ice-stability solver
-// ---------------------------------------------------------------------------
 std::vector<float>
 computeIceStabilityDepths(const IceStabilityAccumulator& acc,
                           double J0_kgm2s,
@@ -176,46 +177,38 @@ computeIceStabilityDepths(const IceStabilityAccumulator& acc,
     const int F = acc.n_faces;
     const int L = acc.n_layers;
     const double inv_N = 1.0 / static_cast<double>(acc.n_samples);
-    const double prefactor = 0.5 * MU * l_m / J0_kgm2s;  // J(z) = μℓ⟨E⟩/(2z) ⇒ z* = (μℓ/2J₀)·⟨E⟩
+    const double prefactor = 0.5 * MU * l_m / J0_kgm2s;  // J(z) = J0 at z = (mu l / (2 J0)) <E(z)>
     const double z_cap = (z_max_m > 0.0) ? z_max_m : acc.z.back();
     out.assign(static_cast<std::size_t>(F), 0.0f);
 
     auto solve_face = [&](int f) {
-        // Build ⟨E(z_i)⟩ on the fly; layer-major access.
-        // Walk from surface down: stability depth is the smallest z such
-        // that z ≥ μℓ⟨E(z)⟩ / (2 J₀).  Since ⟨E⟩ falls off rapidly with
-        // depth (T decreases) and z grows monotonically, the function
-        //     g(z) = z − (μℓ/2J₀)·⟨E(z)⟩
-        // is monotonically increasing. We bracket between successive
-        // layers and refine with log-linear interpolation in ⟨E⟩.
+        // The depth is the smallest z with g(z) = z - (mu l / (2 J0)) <E(z)> >= 0.
+        // Nodes are walked from the surface down and the first node with
+        // g >= 0 brackets the crossing with the node above it. g is not
+        // monotonic where the mean temperature rises with depth, and then only
+        // this first crossing is found.
 
-        // Surface criterion: exposed ice is stable when its time-mean free
-        // sublimation, μ⟨E(0)⟩, is at most J₀. (The S&T overburden flux below
-        // diverges as z → 0 and cannot decide this; testing only ⟨E(0)⟩ == 0
-        // filed every other surface-stable face at a spurious z₁/512.)
+        // Surface test: exposed ice is stable when mu <E(0)> <= J0. The
+        // overburden flux diverges as z -> 0 and cannot decide the surface.
         double E0 = acc.sum_E[0 * F + f] * inv_N;
         if (!(E0 > 0.0) || MU * E0 <= J0_kgm2s) { out[f] = 0.0f; return; }
-        double rhs0 = prefactor * E0;          // required depth to balance flux at z=0+
+        double rhs0 = prefactor * E0;          // Depth that balances the surface rate
         if (rhs0 <= acc.z[0]) {
             out[f] = static_cast<float>(acc.z[0]);
             return;
         }
-        // Walk down layers
         for (int i = 1; i < L; ++i) {
             double Ei = acc.sum_E[static_cast<std::size_t>(i) * F + f] * inv_N;
             double rhs_i = (Ei > 0.0) ? prefactor * Ei : 0.0;
-            // crossing condition: at i, z_i ≥ rhs_i (i.e. g(z_i) ≥ 0)
+            // g(z_i) >= 0
             if (acc.z[i] >= rhs_i) {
-                // crossed between i-1 and i. Log-linear interpolate ⟨E⟩
-                // (i.e. linear in log) and use bisection-style refinement.
+                // Crossing between nodes i-1 and i. log <E> is linear in z there.
                 double zlo = acc.z[i-1], zhi = acc.z[i];
                 double Elo = acc.sum_E[static_cast<std::size_t>(i-1) * F + f] * inv_N;
                 double Ehi = Ei;
-                // 8 bisection iterations is plenty given E falls off
-                // exponentially with z.
+                // 8 bisections leave an interval of 1/256 of the node spacing
                 for (int k = 0; k < 8; ++k) {
                     double zmid = 0.5 * (zlo + zhi);
-                    // log-linear interp of E
                     double t = (zmid - acc.z[i-1]) / std::max(1e-30, acc.z[i] - acc.z[i-1]);
                     double logE_lo = std::log(std::max(1e-300, Elo));
                     double logE_hi = std::log(std::max(1e-300, Ehi));
@@ -232,7 +225,7 @@ computeIceStabilityDepths(const IceStabilityAccumulator& acc,
                 return;
             }
         }
-        // ⟨E⟩ never falls low enough → ice unstable to the bottom of the model
+        // No crossing in the column: not stable within it
         out[f] = static_cast<float>(z_cap);
     };
 
@@ -249,17 +242,16 @@ computeIceStabilityDepths(const IceStabilityAccumulator& acc,
 
 double sublimationMassFlux(double T_K) {
     if (!(T_K > 0.0)) return 0.0;
-    // E = A · psat(T) / sqrt(T) with psat = PT exp(-(Lμ/k)(1/T - 1/TT)). The
-    // accumulators (GPU kernel, CPU iceAccumulateBatchColumn) hard-code
-    // Lμ/k = 6139.06 K; the legacy constants above give 6140.3 K. This follows
-    // the accumulators, because ⟨E⟩ comes from them.
+    // mu E = mu A p_v / sqrt(T). The accumulators (GPU kernel and CPU
+    // iceAccumulateBatchColumn) use L mu / k_B = 6139.06 K, and the constants
+    // above give 6140.3 K. This function follows the accumulators, the source of <E>.
     return MU * A * PT * std::exp(-6139.06 * (1.0 / T_K - 1.0 / TT)) / std::sqrt(T_K);
 }
 
 double surfaceStabilityTemperature(double J0_kgm2s) {
     if (!(J0_kgm2s > 0.0) || !std::isfinite(J0_kgm2s))
         return std::numeric_limits<double>::quiet_NaN();
-    double lo = 10.0, hi = 400.0;           // mass flux is monotonic in T
+    double lo = 10.0, hi = 400.0;           // mu E increases with T
     for (int k = 0; k < 200; ++k) {
         const double mid = 0.5 * (lo + hi);
         if (sublimationMassFlux(mid) < J0_kgm2s) lo = mid; else hi = mid;
@@ -268,8 +260,8 @@ double surfaceStabilityTemperature(double J0_kgm2s) {
 }
 
 std::string iceThresholdSummary(double J0_kgm2s) {
-    const double per_gyr = J0_kgm2s * kSecondsPerGyr;          // kg m^-2 Gyr^-1
-    const double thick_m = per_gyr / kIceDensity;               // m of ice per Gyr
+    const double per_gyr = J0_kgm2s * kSecondsPerGyr;          // [kg m^-2 Gyr^-1]
+    const double thick_m = per_gyr / kIceDensity;               // Ice thickness per Gyr [m]
     char buf[256];
     if (thick_m >= 1.0)
         std::snprintf(buf, sizeof buf, "J0 = %.3g kg m^-2 s^-1 = %.3g kg m^-2 Gyr^-1 "

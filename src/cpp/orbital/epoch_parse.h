@@ -1,32 +1,24 @@
 #ifndef ORBITAL_EPOCH_PARSE_H
 #define ORBITAL_EPOCH_PARSE_H
 
-// Epoch strings for `generic_body.orbit.epoch` and `generic_body.spin.epoch`.
-// Both keys were parsed and then dropped, so every generic
-// body ran with its Kepler mean anomaly and its prime meridian both referred
-// to J2000 whatever the config said.
-//
-// ACCEPTED FORMS, all read on the TDB time scale (the scale SPICE ET and every
-// JPL osculating-element epoch use):
-//   "2000-01-01T12:00:00"         calendar date and time; ":SS", ":SS.fff" and
-//   "2000-01-01 12:00:00"         the whole time-of-day are optional, and a
-//   "2000-01-01"                  space may stand in for the 'T'
-//   "2000-01-01T12:00:00 TDB"     an explicit TDB suffix (same meaning)
-//   "JD 2451545.0", "JD2451545",  a Julian date (TDB), which must lie in
-//   "2451545.0"                   [1e6, 1e7); "2026" or "20260924" are refused
-// Every other form is REFUSED, not guessed. In particular a "UTC" / "Z" suffix
-// is refused: UTC and TDB differ by 64.184 s at J2000 (69.184 s in 2026),
-// which for a 5-hour spin is 1.3 deg of rotational phase -- enough that
-// "close enough" is exactly the silent substitution this rule forbids.
-//
-// Why TDB for a bare calendar string: every shipped config and the HORIZONS
-// body-config writer spell J2000 as '2000-01-01T12:00:00', and J2000 is
-// 2000-01-01 12:00:00 TDB (JD 2451545.0 exactly). Reading that string as UTC
-// would move every existing Keplerian run by 64 s. Read as TDB, it resolves
-// to exactly JD 2451545.0 and the run is byte-identical to before.
-//
-// The Gregorian-calendar conversion is Fliegel & Van Flandern (1968), exact in
-// integer arithmetic for any date after -4713-11-24.
+/**
+ * @file epoch_parse.h
+ * @brief Parse the epoch strings of generic_body.orbit.epoch and
+ *        generic_body.spin.epoch into Julian dates on the TDB scale.
+ *
+ * Every value is read on the TDB scale, the scale of SPICE ephemeris time and
+ * of JPL osculating-element epochs. Accepted forms are a calendar date and time
+ * "2000-01-01T12:00:00", in which a space may replace the 'T' and the seconds,
+ * their fraction or the whole time of day may be left out, the same with a
+ * " TDB" suffix, and a Julian date "JD 2451545.0", "JD2451545" or "2451545.0"
+ * in [1e6, 1e7). Every other form is an error, including a UTC, UT, TT, TAI or
+ * Z suffix. UTC and TDB differ by 64.184 s at J2000 and 69.184 s in 2026, which
+ * is 1.3 deg of rotation for a 5 h spin period. A calendar string without a
+ * suffix is TDB, so '2000-01-01T12:00:00' gives J2000, JD 2451545.0.
+ *
+ * The Gregorian calendar date is converted with the algorithm of Fliegel and
+ * Van Flandern (1968), in integer arithmetic.
+ */
 
 #include <cctype>
 #include <cstddef>
@@ -36,10 +28,11 @@
 
 namespace orbital {
 
-constexpr double kJ2000JulianDate = 2451545.0;
+constexpr double kJ2000JulianDate = 2451545.0;  // J2000.0, Julian date (TDB)
 
 namespace epoch_detail {
 
+/// s without leading and trailing white space
 inline std::string trim(const std::string& s) {
     size_t a = 0, b = s.size();
     while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
@@ -47,13 +40,14 @@ inline std::string trim(const std::string& s) {
     return s.substr(a, b - a);
 }
 
+/// True if s is nonempty and every character is a decimal digit
 inline bool allDigits(const std::string& s) {
     if (s.empty()) return false;
     for (char c : s) if (!std::isdigit(static_cast<unsigned char>(c))) return false;
     return true;
 }
 
-// Strict decimal: digits, at most one '.', nothing else.
+/// Read s as a decimal number of digits and at most one '.', with no sign or exponent
 inline bool parseDecimal(const std::string& s, double& out) {
     if (s.empty()) return false;
     int dots = 0, digits = 0;
@@ -67,9 +61,10 @@ inline bool parseDecimal(const std::string& s, double& out) {
     return true;
 }
 
-// Julian Day Number of the Gregorian date at 12:00 (Fliegel & Van Flandern).
+/// Julian Day Number of a Gregorian date, the Julian date at 12:00 that day
+/// (Fliegel and Van Flandern, 1968)
 inline long long julianDayNumber(long long y, long long m, long long d) {
-    const long long a = (m - 14) / 12;   // C++ truncates toward zero, as F&VF assume
+    const long long a = (m - 14) / 12;   // Truncating division, as the algorithm requires
     return (1461 * (y + 4800 + a)) / 4
          + (367 * (m - 2 - 12 * a)) / 12
          - (3 * ((y + 4900 + a) / 100)) / 4
@@ -78,14 +73,19 @@ inline long long julianDayNumber(long long y, long long m, long long d) {
 
 }  // namespace epoch_detail
 
-// Parse `text` into a Julian date on the TDB scale. Returns false with `err`
-// naming what was wrong; never substitutes a default.
+/**
+ * @brief Parse an epoch string into a Julian date on the TDB scale.
+ * @param text  Epoch in one of the forms listed in the file header
+ * @param jd    Set to the Julian date (TDB) on success
+ * @param err   Set to a description of the problem on failure
+ * @return True on success. On failure no default is substituted.
+ */
 inline bool parseEpochJdTdb(const std::string& text, double& jd, std::string& err) {
     using namespace epoch_detail;
     std::string s = trim(text);
     if (s.empty()) { err = "empty epoch string"; return false; }
 
-    // Optional explicit scale suffix. TDB is accepted; anything else refused.
+    // An optional time-scale suffix. TDB is accepted and other scales are errors.
     auto endsWithWord = [&](const char* w) {
         const std::string word(w);
         if (s.size() < word.size()) return false;
@@ -103,7 +103,7 @@ inline bool parseEpochJdTdb(const std::string& text, double& jd, std::string& er
         return false;
     }
 
-    // Julian date forms.
+    // Julian date forms
     {
         std::string t = s;
         bool had_jd = false;
@@ -113,10 +113,9 @@ inline bool parseEpochJdTdb(const std::string& text, double& jd, std::string& er
         }
         double v = 0.0;
         if (parseDecimal(t, v)) {
-            // A number is a JD only inside [1e6, 1e7) -- years -1975 to +22666.
-            // Outside it, it is something else written as a number: "2026" is
-            // a year, "20260924" a compact YYYYMMDD. Refusing both beats
-            // reading them as JD 2026 or a date 50,000 years from now.
+            // A number is a Julian date only in [1e6, 1e7), years -1975 to
+            // 22666. Outside that range it is more likely a year ("2026") or a
+            // compact YYYYMMDD date ("20260924"), so it is an error.
             if (!(v >= 1.0e6 && v < 1.0e7)) {
                 err = "epoch '" + text + "' is a number outside the Julian-date range "
                       "[1e6, 1e7) (years -1975 to 22666); write 'JD <number>' with a "
@@ -132,7 +131,7 @@ inline bool parseEpochJdTdb(const std::string& text, double& jd, std::string& er
         }
     }
 
-    // Calendar form YYYY-MM-DD[(T| )HH:MM[:SS[.fff]]].
+    // Calendar form YYYY-MM-DD[(T| )HH:MM[:SS[.fff]]]. A leap second (SS = 60) is accepted.
     std::string date = s, tod;
     const size_t sep = s.find_first_of("T ");
     if (sep != std::string::npos) { date = s.substr(0, sep); tod = trim(s.substr(sep + 1)); }
@@ -176,7 +175,7 @@ inline bool parseEpochJdTdb(const std::string& text, double& jd, std::string& er
         }
     }
     const double jdn = static_cast<double>(julianDayNumber(Y, M, D));
-    // JDN is the Julian date at 12:00; 2000-01-01T12:00:00 -> 2451545.0 exactly.
+    // The JDN is the Julian date at 12:00, so 2000-01-01T12:00:00 gives 2451545.0
     jd = jdn + ((hh - 12.0) * 3600.0 + mm * 60.0 + ss) / 86400.0;
     return true;
 }

@@ -1,3 +1,8 @@
+/**
+ * @file generic_body.h
+ * @brief Definition of a generic body: shape, orbit, spin, thermophysical
+ *        properties and ephemeris source.
+ */
 #ifndef GENERIC_BODY_H
 #define GENERIC_BODY_H
 
@@ -9,59 +14,64 @@
 
 namespace orbital {
 
-// High-level container that bundles all information needed to define
-// a generic planetary body for thermal simulation.
+/// Everything that defines a generic body for a thermal simulation
 struct GenericBody {
     std::string name = "CustomBody";
 
-    // Shape
     BodyShape shape;
 
-    // Orbit (heliocentric)
+    // Orbit about the Sun by default (see OrbitalElements::gm_central)
     OrbitalElements orbit;
 
-    // Rotation state
     SpinState spin;
 
-    // Thermophysical properties (reuses existing struct)
+    // Thermophysical properties. day, year, rAU and S are set by updateDerivedProperties().
     thermal::ThermophysicalProperties thermo;
 
-    // Ephemeris source
+    // Ephemeris from the orbital elements (KEPLERIAN) or from SPICE kernels
     enum EphemerisSource { KEPLERIAN, SPICE };
     EphemerisSource ephemeris_source = KEPLERIAN;
-    std::string spice_metakernel;   // Used when ephemeris_source == SPICE
+    std::string spice_metakernel;   // Required when ephemeris_source == SPICE
     std::string spice_body_id;      // NAIF ID for SPICE queries (e.g. "2000269")
 
-    // Populate ThermophysicalProperties derived fields from orbital/spin data
+    /**
+     * @brief Set thermo.day, year, rAU and S from the orbit and spin.
+     *
+     * The solar day is P_syn = 1 / |1/P_sid - 1/P_orb|, or P_sid when the two
+     * periods differ by 1 s or less or either is not positive. S = 1361 W m^-2 / a^2, with a the
+     * semi-major axis in AU. Copies the SPICE metakernel path when one is used.
+     */
     void updateDerivedProperties() {
-        // Rotation period → synodic day
         double sidereal_day_s = spin.spin_period_s;
         double orbital_period_s = orbit.orbitalPeriod();
 
-        // Synodic day = 1 / |1/P_sid - 1/P_orb|
+        // Solar day for prograde rotation, 1 / |1/P_sid - 1/P_orb|
         if (sidereal_day_s > 0.0 && orbital_period_s > 0.0 &&
             std::abs(sidereal_day_s - orbital_period_s) > 1.0) {
             thermo.day = 1.0 / std::abs(1.0 / sidereal_day_s - 1.0 / orbital_period_s);
         } else {
-            thermo.day = sidereal_day_s;  // Synchronous or very close
+            thermo.day = sidereal_day_s;  // Synchronous rotation, or a period not set
         }
 
         thermo.year = orbital_period_s;
-        thermo.rAU = orbit.semi_major_axis_au;  // Mean distance
+        thermo.rAU = orbit.semi_major_axis_au;  // Semi-major axis [AU]
 
-        // Solar constant at mean distance
-        constexpr double SOLAR_CONSTANT_1AU = 1361.0;  // W/m^2
+        // Solar irradiance at the semi-major axis
+        constexpr double SOLAR_CONSTANT_1AU = 1361.0;  // [W m^-2]
         if (thermo.rAU > 0.0) {
             thermo.S = SOLAR_CONSTANT_1AU / (thermo.rAU * thermo.rAU);
         }
 
-        // Set SPICE metakernel if using SPICE
         if (ephemeris_source == SPICE && !spice_metakernel.empty()) {
             thermo.spice_metakernel = spice_metakernel;
         }
     }
 
-    // Validate that all required fields are populated
+    /**
+     * @brief Check the name, shape, orbit, spin, albedo, emissivity and SPICE settings.
+     * @param error_msg  Set to the first problem found
+     * @return True if every check passes.
+     */
     bool validate(std::string& error_msg) const {
         if (name.empty()) {
             error_msg = "Body name is empty";
@@ -98,7 +108,7 @@ struct GenericBody {
         return true;
     }
 
-    // Create default thermophysical properties for a rocky asteroid
+    /// Default generic body: a stony asteroid of radius 50 km at a = 2.5 AU with a 6 h spin
     static GenericBody defaultRockyAsteroid() {
         GenericBody body;
         body.name = "RockyAsteroid";
@@ -111,7 +121,7 @@ struct GenericBody {
 
         body.spin.spin_period_s = 6.0 * 3600.0;  // 6 hours
         body.spin.pole_ra_deg = 0.0;
-        body.spin.pole_dec_deg = 90.0;  // Pole perpendicular to ecliptic
+        body.spin.pole_dec_deg = 90.0;  // Pole along the J2000 Earth pole, not the ecliptic pole
 
         body.thermo.albedo = 0.1;
         body.thermo.emissivity = 0.95;
