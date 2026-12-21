@@ -1,7 +1,6 @@
 /**
  * @file dump_thermal_grid.cpp
- * @brief Print the depth grid and layer properties that thermal::Profile builds
- *        for one column, as CSV.
+ * @brief Print as CSV the depth grid and layer properties thermal::Profile builds for one column.
  *
  * The arrays come from the engine's own constructors (thermal::Planet(body) and
  * thermal::Profile), so the grid can be audited without reconstructing z, kc and

@@ -164,6 +164,9 @@ std::vector<double> parseCsv(const std::string& s) {
  *
  * --help prints the usage and exits with 0. Any other error exits with 2.
  * At least one file must be named, and --b must be positive.
+ *
+ * @param argc, argv Command line
+ * @return The options.
  */
 Options parseArgs(int argc, char** argv) {
     Options o;

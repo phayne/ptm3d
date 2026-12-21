@@ -1,12 +1,12 @@
 /**
  * @file ptm_merge_chunks.cpp
- * @brief Merge the per-chunk statistics of a chunked run into the statistics of
- *        the whole window.
+ * @brief Merge the per-chunk statistics of a chunked run into those of the whole window.
  *
  * Maxima and minima are combined per facet, and averages are recomputed from
- * the summed per-facet sums and counts, so the result equals that of one run
- * over the whole window up to the order of floating-point summation. The ice
- * products are solved again from the summed sublimation-rate accumulator.
+ * the summed per-facet sums and counts, so the result is the statistics of
+ * all the chunks' samples taken together, up to the order of floating-point
+ * summation. The ice products are solved again from the summed
+ * sublimation-rate accumulator.
  *
  * Files read from each chunk directory (native byte order):
  *   statistics/<name>_{max,min}.bin       uint32 N, then N float32
@@ -301,6 +301,10 @@ std::vector<std::string> discover_depth_fields(const fs::path& chunk_dir) {
  * written as statistics/<name>.bin, the scalar field the Python readers expect
  * (STATISTICS_FIELDS entries with 'scalar': True).
  *
+ * @param name       Field name, such as shadow_lit_frac
+ * @param chunk_dirs Chunk directories, in order
+ * @param outdir     Output directory
+ * @param expected_N Number of facets every file must hold
  * @return True if the field is absent from chunk 0 or merged. False if a later
  *         chunk lacks it, or on a read or write error.
  */
@@ -409,6 +413,11 @@ bool clear_stale_ice_products(const fs::path& outdir) {
  * engine keeps them) are solved. Both products are computed before the output
  * directory is changed.
  *
+ * @param chunk_dirs Chunk directories, in order
+ * @param outdir     Output directory
+ * @param expected_N Number of facets every file must hold
+ * @param cli        Ice options from the command line, which override the
+ *                   recorded criterion
  * @return False on any missing file, disagreement or solver error.
  */
 bool merge_ice_stability_impl(const std::vector<fs::path>& chunk_dirs,

@@ -1,7 +1,6 @@
 /**
  * @file map_processor.cpp
- * @brief Command-line utility to resample, describe, or convert to CSV a FITS map
- *        read through ptm::SpatialMap.
+ * @brief Resample, describe, or convert to CSV a FITS map read through ptm::SpatialMap.
  */
 #include "../maps/spatial_map.h"
 #include <iostream>

@@ -1,7 +1,6 @@
 /**
  * @file albedo_map_generator.cpp
- * @brief Per-facet albedo files for icosphere meshes, sampled from a global
- *        albedo map in FITS format.
+ * @brief Per-facet albedo files for icosphere meshes from a global FITS albedo map.
  *
  * For each mesh resolution N from min_res to max_res, the albedo at every facet
  * center is interpolated bilinearly from the map. Facets left without a value
@@ -39,11 +38,12 @@ namespace {
 }
 
 /**
- * @brief Longitude margin for a mesh of a given resolution [deg].
+ * @brief Longitude margin for a mesh of a given resolution.
  *
  * 2.5 times 360/(5 4^N), limited to 0.5-5 deg. Not called in this program.
  *
  * @param resolution Icosphere subdivision level N
+ * @return Margin [deg].
  */
 double calculateLongitudeBuffer(int resolution) {
     double base_triangle_size = 360.0 / (std::pow(4, resolution) * 5);
@@ -89,7 +89,6 @@ std::vector<double> importAlbedoMapFromFile(const std::string& filename);
 bool validateFITSFile(const std::string& filename) {
     std::cout << "Validating FITS file: " << filename << std::endl;
     
-    // Check if file exists and is readable
     if (!std::filesystem::exists(filename)) {
         std::cerr << "Error: FITS file does not exist: " << filename << std::endl;
         return false;
@@ -139,7 +138,6 @@ bool directLoadFITSToSpatialMap(SpatialMap& map, const std::string& filename) {
     fitsfile* fptr = nullptr;
     int status = 0;
     
-    // Open the FITS file
     fits_open_file(&fptr, filename.c_str(), READONLY, &status);
     if (status) {
         char error_msg[80];
@@ -148,7 +146,6 @@ bool directLoadFITSToSpatialMap(SpatialMap& map, const std::string& filename) {
         return false;
     }
     
-    // Get image dimensions
     long naxes[2] = {0, 0};
     int naxis = 0;
     fits_get_img_dim(fptr, &naxis, &status);
@@ -217,10 +214,8 @@ bool directLoadFITSToSpatialMap(SpatialMap& map, const std::string& filename) {
     std::cout << "  Longitude: " << lon_min << " to " << lon_max << " degrees" << std::endl;
     std::cout << "  Latitude: " << lat_min << " to " << lat_max << " degrees" << std::endl;
     
-    // Allocate memory for image data
     std::vector<float> image_data(width * height);
     
-    // Read the image data
     long fpixel[2] = {1, 1};  // FITS uses 1-based indexing
     int anynul = 0;
     float nullval = 0;
@@ -245,13 +240,11 @@ bool directLoadFITSToSpatialMap(SpatialMap& map, const std::string& filename) {
             return false;
         }
         
-        // Convert double to float
         for (size_t i = 0; i < double_data.size(); i++) {
             image_data[i] = static_cast<float>(double_data[i]);
         }
     }
     
-    // Close the FITS file
     fits_close_file(fptr, &status);
     
     // Check for NaN or invalid values and calculate statistics
@@ -296,8 +289,7 @@ bool directLoadFITSToSpatialMap(SpatialMap& map, const std::string& filename) {
 }
 
 /**
- * @brief Check the FITS structure with CFITSIO, then load it with
- *        SpatialMap::loadFromFITS.
+ * @brief Check the FITS structure with CFITSIO, then load it with SpatialMap::loadFromFITS.
  *
  * The primary HDU must be a 2-D image. Exceptions are caught and reported.
  *
@@ -473,7 +465,6 @@ int main(int argc, char** argv) {
     std::cout << "Map resolution: " << albedo_map.getWidth() << "x" << albedo_map.getHeight() << std::endl;
     std::cout << "Value range: " << albedo_map.getMin() << " to " << albedo_map.getMax() << std::endl;
     
-    // Process each resolution level
     for (int resolution = min_resolution; resolution <= max_resolution; resolution++) {
         std::cout << "\nGenerating mesh for resolution " << resolution << "..." << std::endl;
         
@@ -648,7 +639,7 @@ int main(int argc, char** argv) {
             if (face_albedos[f] == 0.0 || std::isnan(face_albedos[f]) || 
                 std::isinf(face_albedos[f]) || face_albedos[f] < 0.0) {
                 
-                face_albedos[f] = MIN_SAFE_ALBEDO;  // Use minimal safe value
+                face_albedos[f] = MIN_SAFE_ALBEDO;
                 numerical_issues_fixed++;
             }
             
@@ -741,13 +732,13 @@ int main(int argc, char** argv) {
 }
 
 /**
- * @brief Replace albedos outside [0.01, 0.99] by an inverse-distance mean of
- *        nearby in-range facets.
+ * @brief Replace out-of-range albedos by an inverse-distance mean of nearby facets.
  *
- * For each such facet the in-range facets within 30 deg are found, with
- * distance sqrt(dlat^2 + dlon^2) [deg] (dlon wrapped, not scaled by cos(lat)).
- * The 12 nearest are averaged with weights 1/(d + 0.001). A facet with no
- * in-range facet within 30 deg keeps its value.
+ * The in-range interval is [0.01, 0.99]. For each facet outside it, the
+ * in-range facets within 30 deg are found, with distance sqrt(dlat^2 + dlon^2)
+ * [deg] (dlon wrapped, not scaled by cos(lat)). The 12 nearest are averaged
+ * with weights 1/(d + 0.001). A facet with no in-range facet within 30 deg
+ * keeps its value.
  *
  * @param face_albedos Per-facet albedos, modified in place
  * @param mesh         Mesh giving the facet latitudes and longitudes [deg]

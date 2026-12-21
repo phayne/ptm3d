@@ -1,7 +1,6 @@
 /**
  * @file lunar_property_map_generator.cpp
- * @brief Per-facet maps of the regolith H parameter and the thermal inertia at
- *        273 K on icosphere meshes, from a 128 pixel-per-degree H raster.
+ * @brief Per-facet maps of H and of its depth-weighted thermal inertia from the lunar H raster.
  *
  * Each facet takes the mean of the valid raster pixels in a box around its
  * center. Its thermal inertia follows from H through depthWeightedTI(). Facets
@@ -17,8 +16,9 @@
  *
  * Outputs for each icosphere level N, in mesh facet order and host byte order:
  *   <out>/hpar_<body>_ico<N>.bin     float32 per facet, H [m]
- *   <out>/ti273k_<body>_ico<N>.bin   float32 per facet, thermal inertia
- *                                    [J m^-2 K^-1 s^-1/2]
+ *   <out>/ti273k_<body>_ico<N>.bin   float32 per facet, depthWeightedTI(H)
+ *                                    [J m^-2 K^-1 s^-1/2], not I273K of
+ *                                    Hayne et al. (2017, Eq. 4)
  *   <out>/mask_<body>_ico<N>.bin     uint8 per facet, 1 = from the raster,
  *                                    0 = default H
  *
@@ -217,14 +217,15 @@ struct HRaster {
 };
 
 /**
- * @brief Heat capacity cp(T) = cp0 + sum_j cpCoeff[j] T^(j+1) [J kg^-1 K^-1]
- *        (Hayne et al., 2017, Eq. A6).
+ * @brief Heat capacity cp(T) [J kg^-1 K^-1].
  *
+ * cp(T) = cp0 + sum_j cpCoeff[j] T^(j+1) (Hayne et al., 2017, Eq. A6).
  * Values below 100 are replaced by 600 J kg^-1 K^-1, as in the Profile
  * constructor of the thermal model.
  *
  * @param props Body properties holding cp0 and cpCoeff
  * @param T     Temperature [K]
+ * @return Heat capacity [J kg^-1 K^-1], at least 100.
  */
 double cpAtT(const thermal::ThermophysicalProperties& props, double T) {
     double cp = props.cp0;
@@ -246,8 +247,7 @@ struct EffectiveProps {
 };
 
 /**
- * @brief Diurnal skin depth and depth-averaged properties of a column with
- *        e-folding depth H_face.
+ * @brief Diurnal skin depth and depth-averaged properties for an e-folding depth H_face.
  *
  * k(z) = kd + (ks - kd) exp(-z/H) and rho(z) = rhod + (rhos - rhod) exp(-z/H)
  * (Hayne et al., 2017, Eqs. A2 and A5) are averaged over depth with weight
@@ -258,6 +258,8 @@ struct EffectiveProps {
  *
  * @param body   Body properties (ks, kd, rhos, rhod, cp polynomial, day [s])
  * @param H_face H parameter [m], > 0
+ * @return k_eff [W m^-1 K^-1], rho_eff [kg m^-3], cp at 273 K [J kg^-1 K^-1]
+ *         and zs [m].
  * @note thermal_property_map.cpp has the same computation for inverting
  *       thermal inertia to H. Change both together.
  */
@@ -287,7 +289,7 @@ EffectiveProps effectiveProps(const thermal::ThermophysicalProperties& body, dou
 }
 
 /**
- * @brief Depth-weighted thermal inertia at 273 K [J m^-2 K^-1 s^-1/2].
+ * @brief Depth-weighted thermal inertia with cp at 273 K.
  *
  * <I> = (1/zs) integral from 0 to 10 zs of I(z) exp(-z/zs) dz, with
  * I(z) = sqrt(k(z) rho(z) cp(273 K)) and zs from effectiveProps(), by
@@ -296,6 +298,7 @@ EffectiveProps effectiveProps(const thermal::ThermophysicalProperties& body, dou
  *
  * @param body   Body properties
  * @param H_face H parameter [m], > 0
+ * @return Thermal inertia [J m^-2 K^-1 s^-1/2].
  * @note thermal_property_map.cpp has the same function. Change both together.
  */
 double depthWeightedTI(const thermal::ThermophysicalProperties& body, double H_face) {
@@ -342,11 +345,13 @@ void usage(const char* prog) {
 }
 
 /**
- * @brief Parse the command line into a.
+ * @brief Parse the command line into the options.
  *
  * --help prints the usage and exits with 0. An option missing its value exits
  * with 1.
  *
+ * @param argc, argv Command line
+ * @param a          Options, filled in
  * @return False on an unknown option, a malformed --all-levels, or when
  *         --input or a level is missing.
  */
@@ -419,7 +424,8 @@ int main(int argc, char** argv) {
 
         ptm::MeshUtils mu;
         mu.setBodyRadius(body.body_radius_km);
-        mu.setMeshResolution(level);    // builds the mesh and the facet latitudes and longitudes [deg]
+        // Builds the mesh and the facet latitudes and longitudes [deg]
+        mu.setMeshResolution(level);
         auto mesh = mu.getMesh();
         const size_t n = mesh->faces.size();
         std::cout << "  faces: " << n << "\n";
