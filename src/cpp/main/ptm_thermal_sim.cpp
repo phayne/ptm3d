@@ -21980,11 +21980,11 @@ int main(int argc, char** argv) {
 
         // Directional-hemispherical (Hapke) albedo, off by default (on with
         // thermophysical.albedo_model: hapke or incidence_angle_albedo: true).
-        // The single-scattering albedo w is albedo_hapke_w, or, when that is
-        // negative, the value for which
-        // A_h(mu0 = 1) = 1 - 3 gamma/(1 + 2 gamma) = A0, gamma = sqrt(1 - w)
-        // (hapkeWFromA0). The body-level w sets only the flag and the message.
-        // At each flux site the per-face w from that facet's albedo is used.
+        // At each flux site w is taken from that facet's albedo A0 by
+        // hapkeWFromA0, which solves
+        // A_h(mu0 = 1) = 1 - 3 gamma/(1 + 2 gamma) = A0, gamma = sqrt(1 - w).
+        // The body-level w below (albedo_hapke_w, or hapkeWFromA0 of the body A0
+        // when it is negative) only switches the law on and is printed.
         if (tp.albedo_hapke) {
             double w = tp.albedo_hapke_w;
             if (w < 0.0) {
@@ -22285,11 +22285,11 @@ int main(int argc, char** argv) {
             scale_line << ", mesh read as " << mesh_length_unit << ")";
             std::cout << scale_line.str() << std::endl;
 
-            // The Smith model describes sub-facet roughness at millimeters to
-            // centimeters (docs/radiation-exchange.md, section 8.4). A mesh
-            // whose finest 5% of facets are below 5 cm resolves that roughness
-            // itself, so beaming would count it twice and the run stops. Below
-            // 1 m a warning is printed.
+            // Beaming represents roughness the mesh does not resolve, which is
+            // thermally isolated at millimeters to centimeters
+            // (docs/radiation-exchange.md, section 8.4). A mesh whose finest 5% of
+            // facets are below 5 cm resolves that roughness itself, so beaming
+            // would count it twice and the run stops. Below 1 m a warning is printed.
             constexpr double kBeamRefuseBelowM = 0.05;
             constexpr double kBeamWarnBelowM   = 1.0;
             if (fs.p05_m < kBeamRefuseBelowM) {
@@ -22820,9 +22820,9 @@ int main(int argc, char** argv) {
     }
     illumination_model->setAlbedo(default_visible_albedo);
     // The kernel directory is not set again here. initialize_spice() resolved
-    // it (setKernelsPath, then $PTM_SPICE_KERNELS, then SPICE_KERNELS_DIR), and
-    // setting SPICE_KERNELS_DIR afterwards would discard a $PTM_SPICE_KERNELS
-    // override.
+    // it (setKernelsPath, then $PTM_SPICE_KERNELS, then $PTM_DATA_ROOT/kernels,
+    // then SPICE_KERNELS_DIR), and setting SPICE_KERNELS_DIR afterwards would
+    // discard an earlier choice.
     if (!using_generic_body) {
         illumination_model->setIncludePrimaryReflection(include_primary_reflection);
     }
@@ -23018,8 +23018,8 @@ int main(int argc, char** argv) {
         requested_integ_offset_days = integration_offset_days;
     }
 
-    // Post-equilibration days needed to cover BOTH output and integration windows
-    // We simulate at least max(output_days, integ_offset + integ_days) after equilibration.
+    // Days after equilibration needed to cover both the output and the
+    // integration windows, max(output_days, integ_offset + integ_days)
     const double post_eq_days_needed = std::max(output_days, requested_integ_offset_days + requested_integ_days);
 
     // Final total simulated span (equilibration + max(output, integration))
@@ -23332,7 +23332,7 @@ int main(int argc, char** argv) {
             }
             if (th.use_gpu) {
 #ifdef PTM_GPU_OPENCL
-                // Selects the -DPTM_COLUMN_MIDPOINT program; set before any GPU solver is built.
+                // Selects the -DPTM_COLUMN_MIDPOINT program. Set before any GPU solver is built.
                 gpu::opencl::setColumnStepMidpoint(th.column_step_passes, planet.day);
                 // An out-of-range cadence stops the run here, before illumination or any GPU work. The solver
                 // checks every launch, but the equilibration prefix would run first. The cadences are the
@@ -23474,7 +23474,7 @@ int main(int argc, char** argv) {
 #ifdef PTM_GPU_OPENCL
             // Program selection: every GPU thermal solve of this run (the main solve and any GPU re-thermal).
             gpu::opencl::setColumnCompensated(true);
-            // Announced for a GPU thermal run or an explicit request; a CPU run with the default
+            // Announced for a GPU thermal run or an explicit request. A CPU run with the default
             // has nothing to announce (its column is float64).
             if (sim_config.thermal.use_gpu || explicit_mode)
                 std::cerr << "[GPU Thermal] PTM-1058: thermal.gpu_column_precision = compensated"
@@ -23918,8 +23918,9 @@ int main(int argc, char** argv) {
                                   "/_thermal_state/partial")
                                : sim_config.thermal.batch_checkpoint_dir;
         // A checkpoint directory that contains final_state_file stops the run.
-        // The two file kinds have different magic numbers, but the partial
-        // sweep and a cleanup would each take the other's file for their own.
+        // The file kinds have different magic numbers, but the partial sweep
+        // would see the state as a stray file and a cleanup would take it for a
+        // partial.
         if (!sim_config.thermal.final_state_file.empty() &&
             sim_config.thermal.final_state_file.rfind(g_batch_ckpt.dir, 0) == 0) {
             std::cerr << "\nFATAL: thermal.batch_checkpoint_dir ('"
@@ -24003,7 +24004,7 @@ int main(int argc, char** argv) {
     // run would sit next to this run's outputs, and a reader would take it for
     // this run's product: a flux-criterion depth read as the retention depth
     // after criterion: flux, or after a failed retention evaluation. Every ice
-    // file is removed now, before the run, and the log says which.
+    // file is removed now, before the run, and the files removed are logged.
     {
         const std::string stats_dir = output_dir + "/statistics";
         if (sim_config.thermal.compute_ice_stability) {
@@ -24185,7 +24186,7 @@ int main(int argc, char** argv) {
 
     // ---- seasonal seed: phase pre-pass (thermal.seed_seasonal) -------------------
     // K phases over the seasonal period ending at the output-window start, one diurnal
-    // cycle each, NS samples. Same illumination model, same scene, same call; the main
+    // cycle each, NS samples. Same illumination model, same scene, same call. The main
     // grid is restored right after, so the run's own illumination is untouched.
     if (g_seasonal.active) {
         if (!positions_file.empty()) {
@@ -24327,7 +24328,7 @@ int main(int argc, char** argv) {
     // area divided by the cold-trap area gives an upper-bound estimate of how much
     // the cold-trap area is overstated (thermal/cadence_advisor.h, docs/thermal-model.md).
     std::vector<int> cad_n_lit;          // per core face, output frames with direct solar > 1 W/m^2
-    std::vector<double> cad_area;        // per core face (mesh units^2; only fractions are used)
+    std::vector<double> cad_area;        // per core face, mesh units^2 (only fractions are used)
     bool cad_ran = false;
     int cad_max_lit = 1;                 // indicator frame count: 1, or 1-2 when dt_out < theta/omega
     if (sim_config.illumination.cadence_advisor) {
@@ -24550,7 +24551,7 @@ int main(int argc, char** argv) {
                   << std::endl;
     }
 
-    // If using chunked storage, extract the data now (SKIP if we plan to stream)
+    // With chunked storage, extract the data now, unless the solve will stream it
     if (using_chunked_storage && !use_streamed_thermal) {
         std::cout << "Detected chunked storage. Extracting illumination data..." << std::endl;
         
@@ -24647,11 +24648,11 @@ int main(int argc, char** argv) {
 
     // Location-export check before the thermal solve. The location exports at
     // the end of main() read the flat arrays or the chunk store, and which one is
-    // live was decided above. If neither can serve them, the exports would use a
-    // flux of zero and stop the run. Stopping there would follow a long solve,
-    // and scripts/run_chunked_simulation.py treats a nonzero exit as a retryable
-    // chunk failure and clears the chunk directory. The same test is made here,
-    // before anything has been computed.
+    // live was decided above. If neither can serve them, the exports could only
+    // compose a flux of zero, so they stop the run. Stopping there would follow a
+    // long solve, and scripts/run_chunked_simulation.py treats a nonzero exit as a
+    // retryable chunk failure and clears the chunk directory. The same test is made
+    // here, before anything has been computed.
     if (export_locations && !locations_file.empty()) {
         const size_t loc_expect_early =
             num_faces * static_cast<size_t>(total_time_steps);
