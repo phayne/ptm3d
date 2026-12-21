@@ -6301,7 +6301,7 @@ bool IlluminationModel::raySphereIntersect(
         ray_origin[2] - sphere_center[2]
     }};
 
-    double b = 2.0 * (ray_direction[0] * rel_pos[0] +
+    double b = 2.0 * (ray_direction[0] * rel_pos[0] + 
                      ray_direction[1] * rel_pos[1] + 
                      ray_direction[2] * rel_pos[2]);
     
@@ -6422,23 +6422,12 @@ size_t IlluminationModel::classifyPrimaryDiskBodyFaces(
     return n;
 }
 
-// <cos theta> over the primary's finite disk for every face, factored as
-// A(h, alpha) V (docs/primary-reflected-flux-derivation.md, section 7, Eq. 8).
-// A is the analytic horizon clip (ptm::disk::diskMeanCosAboveHorizon), equal to
-// cos(theta_0) at the disk center when the whole disk is above the horizon. V is
-// the cosine-weighted unoccluded fraction of the disk, from rays.
-// Per face, in order: disk wholly below the horizon gives 0 with no rays. No BVH
-// gives A. The per-face ray budget may accept A with no rays. With terrain reuse
-// on, a V cached for the current lattice cell is used. A 5-ray probe (center and
-// four rim points) that is unanimous gives V = 1 or 0. For a split probe, V is
-// the probe's own fraction or a sampled fraction, as the budget allows, with at
-// most PRIMARY_DISK_SAMPLES rays.
-// PTM_PRIMARY_DISK_ALWAYS_SAMPLE=1 disables every short cut, so that run is an
-// upper bound on the error of the short cuts.
+// <cos theta> over the primary's finite disk for every face, A(h, alpha) V
+// (docs/primary-reflected-flux-derivation.md, section 7, Eq. 8). A is the
+// analytic horizon clip and V the cosine-weighted unoccluded fraction from rays.
 // Results are memoized in the primary_vis_* members and read by both batch
-// functions. The memo key includes the Sun position because the ray budget
-// prices the reflected flux, which depends on the Sun. Both callers run outside
-// any OpenMP region, so the memo takes no lock.
+// functions. The memo key includes the Sun position, which the ray budget uses.
+// Both callers run outside any OpenMP region, so the memo takes no lock.
 void IlluminationModel::updatePrimaryDiskVisibility(
     const std::vector<std::array<double, 3>>& face_centers,
     const std::vector<std::array<double, 3>>& face_normals,
@@ -6529,10 +6518,14 @@ void IlluminationModel::updatePrimaryDiskVisibility(
 
     // Face centers more than 10,000 units from the body center are in meters,
     // otherwise km, the rule of kmToNativeScale. The engine's mesh-unit check
-    // refuses ambiguous meshes at startup. primary_position is in km.
+    // stops the run on an ambiguous mesh at startup. primary_position is in km.
     const bool centers_in_meters = (vectorLength(face_centers[0]) > 10000.0);
     const double km_to_native = centers_in_meters ? 1000.0 : 1.0;
 
+    // PTM_PRIMARY_DISK_ALWAYS_SAMPLE=1 turns off the ray budget and the probe
+    // short cuts, so every face with part of the disk above its horizon is
+    // sampled with PRIMARY_DISK_SAMPLES rays. A V cached by terrain reuse is
+    // still used. That run is the reference for the error of the short cuts.
     static const bool always_sample = [](){
         const char* e = std::getenv("PTM_PRIMARY_DISK_ALWAYS_SAMPLE");
         return e && std::atoi(e) != 0;
@@ -6544,8 +6537,8 @@ void IlluminationModel::updatePrimaryDiskVisibility(
         return e && std::atoi(e) != 0;
     }();
     // Per-face ray budget (primary_disk.h). Off with PTM_PRIMARY_DISK_BUDGET=0,
-    // with PTM_PRIMARY_DISK_ALWAYS_SAMPLE (which must sample every face to stay
-    // an upper bound), or when setPrimaryDiskBudget was never given a valid
+    // with PTM_PRIMARY_DISK_ALWAYS_SAMPLE (the reference run, which samples
+    // every face), or when setPrimaryDiskBudget was never given a valid
     // emissivity.
     static const bool budget_opt_out = [](){
         const char* e = std::getenv("PTM_PRIMARY_DISK_BUDGET");
@@ -6755,7 +6748,7 @@ void IlluminationModel::updatePrimaryDiskVisibility(
         // Probe basis oriented to the horizon. u is the component of the normal
         // perpendicular to the disk direction, so probe (+1, 0) is the disk's
         // highest point. With an arbitrary basis all five probes can miss a thin
-        // crescent above the horizon and zero a face that A says is lit.
+        // crescent above the horizon and zero a face with A > 0.
         std::array<double, 3> u, v;
         {
             std::array<double, 3> up = { fn[0] - ray_c0*ray_dir[0],
@@ -7239,8 +7232,9 @@ double IlluminationModel::calculatePrimaryHeating(
     // Eq. 8), with J the emitted flux at the primary's surface. The exact view
     // factor from a differential area to a sphere is sin^2(alpha) cos(theta).
     // Omega/pi = 2 (1 - cos alpha) exceeds sin^2(alpha) by a factor
-    // 2/(1 + cos alpha), less than 0.3% for alpha <= 6 deg (Jupiter from Europa,
-    // the largest primary disk modeled).
+    // 2/(1 + cos alpha), less than 0.3% for alpha below 6.2 deg. Jupiter seen
+    // from Europa reaches about 6.05 deg. For Saturn seen from Enceladus (about
+    // 14 deg) the excess is 1.5%.
     // Each *_IR_FLUX constant is such an emitter-surface flux, sigma T_eff^4,
     // and checkPrimaryBodyConstants checks each (temperature, flux) pair at load.
     double view_factor = solid_angle / M_PI * mean_cos;
@@ -7741,7 +7735,8 @@ void IlluminationModel::storeChunkedValue(std::vector<std::vector<double>>& chun
 
 double IlluminationModel::getChunkedValue(const std::vector<std::vector<double>>& chunks, 
                                          size_t face_idx, size_t time_idx) const {
-    // Returns 0, with no warning, without chunked storage or for an index out of range.
+    // Returns 0, with no warning, without chunked storage or for an index past
+    // the end of a chunk. time_idx is not checked against time_steps.
     if (!using_chunked_storage_) {
         return 0.0;
     }
@@ -7762,7 +7757,9 @@ double IlluminationModel::getChunkedValue(const std::vector<std::vector<double>>
 }
 
 // Flux accessors [W m^-2] for one face and time step, from chunked or flat
-// storage (flat index face * time_steps + step). Out of range returns 0.
+// storage (flat index face * time_steps + step). An index past the end of
+// the storage returns 0. time_idx is not checked against time_steps, so a
+// larger time index reads a later face's value.
 double IlluminationModel::getIlluminationValue(size_t face_idx, size_t time_idx) const {
     if (using_chunked_storage_) {
         return getChunkedValue(illumination_chunks_, face_idx, time_idx);
@@ -7986,12 +7983,14 @@ std::vector<uint8_t> IlluminationModel::traceOccludedGPU(
 
 namespace {
 /**
- * @brief True when PTM_LOG_GPU_RAYHASH is set and not "0" (test only). Read once.
+ * @brief Whether GPU ray-batch hashing is on (test only).
  *
  * Each GPU batch then logs FNV-1a hashes of its per-ray input arrays and of the
  * occlusion result. With the same kernel, equal input hashes imply equal
  * answers, so the hash detects a changed ray even when the output is unchanged
  * (a changed ray bit reaches the output only at a tie).
+ *
+ * @return True when PTM_LOG_GPU_RAYHASH is set and not "0". Read once per process.
  */
 bool gpuRayHashOn() {
     static const bool on = [] {
@@ -8000,7 +7999,12 @@ bool gpuRayHashOn() {
     }();
     return on;
 }
-/// 64-bit FNV-1a hash of the bytes of v, continuing from h (default: the FNV offset basis).
+/**
+ * @brief 64-bit FNV-1a hash of the bytes of a vector.
+ * @param v  Values, hashed as raw bytes in memory order
+ * @param h  Starting hash, by default the FNV offset basis
+ * @return Hash after the last byte of v.
+ */
 template <class T> uint64_t fnv1a(const std::vector<T>& v, uint64_t h = 1469598103934665603ULL) {
     const unsigned char* p = reinterpret_cast<const unsigned char*>(v.data());
     const size_t nb = v.size() * sizeof(T);
@@ -8049,7 +8053,7 @@ void IlluminationModel::traceOccludedBatchedGPU(const GPURayBatch& rays,
 //
 // This TU builds with -ffast-math, so the evaluation order of a 3-term sum is
 // the vectorizer's choice and depends on the loop around it. The serial ray
-// build of 655002b compiled the SAME source differently at its two call sites
+// build compiled the same source differently at its two call sites
 // (disassembly of ptm_thermal_sim at 655002b):
 //   center pass:  |d|^2 = fma(d0,d0,d1*d1) + d2*d2,  d.n = (d0n0 + d1n1) + d2n2
 //   disk pass:    |d|^2 = fma(d2,d2,d0*d0 + d1*d1),  d.n = fma(d2,n2, d0n0 + d1n1)
@@ -8065,32 +8069,60 @@ void IlluminationModel::traceOccludedBatchedGPU(const GPURayBatch& rays,
 // ---------------------------------------------------------------------------
 namespace {
 #pragma float_control(precise, on, push)
-/// 1/sqrt(s), or 1 when s = 0, so a zero vector is left unscaled.
+/**
+ * @brief Inverse length from a squared length.
+ * @param s  Squared length, >= 0
+ * @return 1/sqrt(s), or 1 when s = 0, so a zero vector is left unscaled.
+ */
 inline double invLen(double s) {
     const double dl = std::sqrt(s);
     return (dl > 0.0) ? 1.0 / dl : 1.0;
 }
-/// |d|^2 in the center-pass form fma(d0, d0, d1 d1) + d2 d2.
+/**
+ * @brief Squared length in the center-pass form fma(d0, d0, d1 d1) + d2 d2.
+ * @param d  Ray direction
+ * @return |d|^2.
+ */
 inline double normSqCenter(const std::array<double,3>& d) {
 #pragma clang fp contract(off) reassociate(off)
     return std::fma(d[0], d[0], d[1]*d[1]) + d[2]*d[2];
 }
-/// |d|^2 in the disk-pass form fma(d2, d2, d0 d0 + d1 d1).
+/**
+ * @brief Squared length in the disk-pass form fma(d2, d2, d0 d0 + d1 d1).
+ * @param d  Ray direction
+ * @return |d|^2.
+ */
 inline double normSqDisk(const std::array<double,3>& d) {
 #pragma clang fp contract(off) reassociate(off)
     return std::fma(d[2], d[2], d[0]*d[0] + d[1]*d[1]);
 }
-/// Rise-epsilon d.n / |d| of a center-pass ray, n the unit face normal.
+/**
+ * @brief Rise-epsilon d.n/|d| of a center-pass ray, in the center-pass form.
+ * @param d  Ray direction, not necessarily unit
+ * @param n  Unit face normal
+ * @return Cosine of the angle between d and n.
+ */
 inline double riseDirDotNCenter(const std::array<double,3>& d, const std::array<double,3>& n) {
 #pragma clang fp contract(off) reassociate(off)
     return ((d[0]*n[0] + d[1]*n[1]) + d[2]*n[2]) * invLen(normSqCenter(d));
 }
-/// Rise-epsilon d.n / |d| of a disk-pass ray, n the unit face normal.
+/**
+ * @brief Rise-epsilon d.n/|d| of a disk-pass ray, in the disk-pass form.
+ * @param d  Ray direction, not necessarily unit
+ * @param n  Unit face normal
+ * @return Cosine of the angle between d and n.
+ */
 inline double riseDirDotNDisk(const std::array<double,3>& d, const std::array<double,3>& n) {
 #pragma clang fp contract(off) reassociate(off)
     return std::fma(d[2], n[2], d[0]*n[0] + d[1]*n[1]) * invLen(normSqDisk(d));
 }
-/// Origin of a disk-pass ray, ray_o + eps_d d, in mesh-native units.
+/**
+ * @brief Origin of a disk-pass ray, ray_o + eps_d d, one fma per component.
+ * @param ray_o  Ray origin of the face [mesh-native units]
+ * @param d      Unit sample direction
+ * @param eps_d  Offset along d [mesh-native units]
+ * @return Sample-ray origin [mesh-native units].
+ */
 inline std::array<double,3> diskRayOrigin(const std::array<double,3>& ray_o,
                                           const std::array<double,3>& d, double eps_d) {
     return { std::fma(d[0], eps_d, ray_o[0]), std::fma(d[1], eps_d, ray_o[1]),
@@ -8470,7 +8502,7 @@ bool IlluminationModel::probeOccluded(const std::array<double, 3>& origin,
                                       const std::array<double, 3>& direction) {
     // Closest-hit query on the CPU Embree scene. With no scene it returns
     // "not occluded" with a warning, unlike probeOccludedBatch, which returns
-    // all blocked. The caller must refuse in that case.
+    // all blocked. The caller must check for a scene first.
     if (!embree_scene_) {
         static bool warned = false;
         if (!warned) {
@@ -8512,7 +8544,7 @@ void IlluminationModel::probeOccludedBatch(
     if (!embree_scene_ && !gpuRayPathReady()) {
         // With no traced scene, return all blocked with a warning, never all
         // clear, which would read as unshadowed terrain everywhere. The caller
-        // should refuse before this point.
+        // should stop before this point.
         static bool warned = false;
         if (!warned) {
             warned = true;
