@@ -1,23 +1,18 @@
 /**
- * DTM to PLY Converter with Delaunay Triangulation
+ * @file dtm_to_ply_delaunay.cpp
+ * @brief DTM raster to a body-fixed PLY mesh by Delaunay triangulation in the map plane.
  *
- * This version uses true 2D Delaunay triangulation on projected coordinates,
- * with edge length filtering to handle variable-density point clouds.
- * Solves the disconnected triangle problem that occurs with adaptive radial thinning.
- *
- * Ported into the PTM3D tree from the standalone heat3d/dtm working directory
- * (source md5 878b9e95c456a535e6abcf9a98a6bd27). NO ARITHMETIC CHANGED: the
- * output PLY is byte-identical to the pre-port binary on both a full-raster and
- * an ROI conversion. The differences are all disclosure or refusal:
- *
- *   - <unordered_set> is now included explicitly (it was reached transitively).
- *   - --south-pole-coords warns that it is a no-op (see below).
- *   - an unrecognized or incomplete argument warns instead of being dropped.
- *   - a zero-face mesh is REFUSED (exit 2) instead of written as a ~360-byte
- *     PLY under a "Success!" message.
- *   - the sliver percentage no longer divides by zero faces.
- *
- * See docs/dem-to-mesh-workflow.md for the full port record.
+ * Each sampled pixel becomes a vertex at radius body_radius + height in the
+ * body-fixed frame. The points are triangulated in the raster's own map
+ * coordinates (CDT library), which joins a point set of varying density without
+ * gaps, and triangles with an edge longer than a threshold are then dropped. In
+ * region-of-interest mode the points within a radius of a center are kept and
+ * thinned at random with distance. A quality-control pass removes boundary
+ * slivers, orients the faces consistently away from the body center, and fills
+ * small holes. Heights follow the rule in dem_elevation.h. Geographic,
+ * equirectangular and polar stereographic rasters are read, with the spherical
+ * forms of the projections (Snyder, 1987). Options and the output format are
+ * described in docs/dem-to-mesh-workflow.md.
  */
 
 #include <iostream>
@@ -49,61 +44,61 @@
 // scripts/build_lola_ring.py)
 #include "dem_elevation_gdal.h"
 
-// Constants for lunar calculations
-const double MOON_RADIUS = 1737400.0; // meters
+const double MOON_RADIUS = 1737400.0; // Default body radius, the Moon [m]
 const double DEG_TO_RAD = M_PI / 180.0;
 const double RAD_TO_DEG = 180.0 / M_PI;
 
-// Structure for 3D vertices
+/// Mesh vertex.
 struct Vertex {
-    double x, y, z;        // Cartesian coordinates
-    double lat, lon;       // Geographic coordinates
-    double elevation;      // Elevation value
-    float nx, ny, nz;      // Normal vector
-    int grid_x, grid_y;    // Original grid position
-    double proj_x, proj_y; // 2D projected coordinates for Delaunay triangulation (meters)
+    double x, y, z;        // Body-fixed position [m]
+    double lat, lon;       // Latitude and longitude [deg]
+    double elevation;      // Height above the body radius [m]
+    float nx, ny, nz;      // Unit vertex normal
+    int grid_x, grid_y;    // Pixel column and row (-1 for a vertex added by hole filling)
+    double proj_x, proj_y; // Map coordinates for the triangulation, CRS units (m if projected, deg if geographic)
     size_t index;          // Vertex index in array
 };
 
-// Structure for mesh faces
+/// Mesh triangle.
 struct Face {
     uint32_t v1, v2, v3;   // Vertex indices
-    double lat, lon;       // Face center coordinates
+    double lat, lon;       // Arithmetic mean of the vertex latitudes and longitudes [deg]
 };
 
-// Structure for polar stereographic projection parameters
+/// Spherical polar stereographic projection read from the raster's CRS.
 struct PolarStereoParams {
     bool is_polar_stereo = false;
     bool is_south_pole = false;
-    double central_meridian = 0.0;
-    double false_easting = 0.0;
-    double false_northing = 0.0;
-    double scale_factor = 1.0;
-    double semi_major = MOON_RADIUS;
+    double central_meridian = 0.0;  // [deg]
+    double false_easting = 0.0;     // [m]
+    double false_northing = 0.0;    // [m]
+    double scale_factor = 1.0;      // Scale factor k0 at the pole
+    double semi_major = MOON_RADIUS;  // Sphere radius [m]
 };
 
-// Structure for projected coordinate system parameters
+/// Projection of the raster as read from its CRS.
 struct ProjectionInfo {
     bool is_projected = false;
     bool is_polar_stereo = false;
     bool is_equirectangular = false;
-    double body_radius = MOON_RADIUS;
-    double lat_origin = 0.0;
-    double lon_origin = 0.0;
-    double std_parallel = 0.0;
+    double body_radius = MOON_RADIUS;  // Semi-major axis of a projected CRS, else the default [m]
+    double lat_origin = 0.0;    // [deg]
+    double lon_origin = 0.0;    // Central meridian [deg]
+    double std_parallel = 0.0;  // Latitude of true scale [deg]
 };
 
-// DTM Reader class
+/// Band 1 of a DTM: projection, bounds, and pixel heights in meters.
 class DTMReader {
 public:
+    /// Raster size, bounds [deg], NoData value and projection.
     struct DTMInfo {
         int width, height;
         double lon_min, lon_max;
         double lat_min, lat_max;
-        double pixel_size_lon, pixel_size_lat;
-        float nodata_value;
-        double min_elevation, max_elevation;
-        int valid_pixels;
+        double pixel_size_lon, pixel_size_lat;  // Not set
+        float nodata_value;                      // Declared NoData value, or -9999
+        double min_elevation, max_elevation;    // Not set
+        int valid_pixels;                        // Not set
         PolarStereoParams polar_params;
         ProjectionInfo proj_info;
     };
@@ -119,6 +114,15 @@ private:
     double raster_offset_;  // meters added to every height (dem_elevation.h rule)
     ptm::dem::BandElevationMetadata elev_meta_;  // scale/offset/unit as the file gives them
 
+    /**
+     * @brief Inverse spherical equirectangular projection.
+     *
+     * lon = lon0 + x / (R cos(lat_ts)), lat = lat0 + y / R, in radians converted to
+     * degrees. False easting and northing are not applied. Longitude is wrapped
+     * to [-180, 180] deg.
+     * @param x, y     Map coordinates [m]
+     * @param lat, lon Output latitude and longitude [deg]
+     */
     void equirectangularToLatLon(double x, double y, double& lat, double& lon) {
         const auto& p = info_.proj_info;
         double cos_lat_ts = cos(p.std_parallel * DEG_TO_RAD);
@@ -128,6 +132,17 @@ private:
         while (lon < -180.0) lon += 360.0;
     }
 
+    /**
+     * @brief Inverse spherical polar stereographic projection.
+     *
+     * With rho the distance from the pole in the map plane, the angular distance
+     * from the pole is c = 2 atan(rho / (2 R k0)). The pole is chosen by the sign
+     * of the CRS latitude of origin and k0 is the CRS scale factor. In the WKT1
+     * form a latitude of origin other than +-90 deg is the latitude of true
+     * scale, which is not used here.
+     * @param x, y     Map coordinates [m]
+     * @param lat, lon Output latitude and longitude [deg], longitude in [-180, 180]
+     */
     void polarStereoToLatLon(double x, double y, double& lat, double& lon) {
         const auto& p = info_.polar_params;
 
@@ -142,30 +157,24 @@ private:
             return;
         }
 
-        // Polar stereographic inverse formulas
         if (p.is_south_pole) {
-            // South pole inverse transformation
-            // lat = 2 * atan(rho / (2*R)) - 90°
+            // lat = c - 90 deg
             double c = 2.0 * atan(rho / (2.0 * p.semi_major * p.scale_factor));
             lat = c * RAD_TO_DEG - 90.0;
             
-            // For standard south polar stereographic with prime meridian "up":
-            // - Positive n_prime (north/up) corresponds to 0° longitude direction
-            // - Positive e_prime (east/right) corresponds to 90°E longitude direction
-            // - Negative n_prime (south/down) corresponds to 180° longitude direction
-            // - Negative e_prime (west/left) corresponds to 270°E longitude direction
-            // Therefore: lon = atan2(e_prime, n_prime)
+            // The central meridian points up (+y) from the south pole and 90 deg
+            // east of it points right (+x), so lon = lon0 + atan2(x, y)
             lon = p.central_meridian + atan2(e_prime, n_prime) * RAD_TO_DEG;
         } else {
-            // North pole inverse transformation
+            // lat = 90 deg - c
             double c = 2.0 * atan(rho / (2.0 * p.semi_major * p.scale_factor));
             lat = 90.0 - c * RAD_TO_DEG;
             
-            // For north pole, the orientation is different
+            // From the north pole the central meridian points down (-y) and
+            // 90 deg east of it right (+x), so lon = lon0 + atan2(x, -y)
             lon = p.central_meridian + atan2(e_prime, -n_prime) * RAD_TO_DEG;
         }
         
-        // Normalize longitude to [-180, 180]
         while (lon < -180.0) lon += 360.0;
         while (lon > 180.0) lon -= 360.0;
     }
@@ -177,6 +186,7 @@ public:
         CPLSetConfigOption("PROJ_IGNORE_CELESTIAL_BODY", "YES");
     }
     
+    /// Exchange the map x and y coordinates before inverting a polar stereographic projection.
     void setSwapAxes(bool swap) {
         swap_axes_ = swap;
     }
@@ -190,6 +200,16 @@ public:
         }
     }
     
+    /**
+     * @brief Open a raster, detect its projection, read NoData and height metadata.
+     *
+     * The body radius is the semi-major axis of a projected CRS. Equirectangular
+     * (also named Equidistant_Cylindrical) and Polar_Stereographic projections are
+     * recognized. Any other projected CRS gives no latitude or longitude.
+     * @param filename    Raster path, any format GDAL reads
+     * @param skip_bounds Do not compute the bounds (region-of-interest mode)
+     * @return false if the file cannot be opened or its PDS label contradicts itself.
+     */
     bool load(const std::string& filename, bool skip_bounds = false) {
         dataset_ = (GDALDataset*)GDALOpen(filename.c_str(), GA_ReadOnly);
         if (!dataset_) {
@@ -208,7 +228,6 @@ public:
             OGRSpatialReference srs;
             srs.importFromWkt(&wkt);
 
-            // Check if projected
             if (srs.IsProjected()) {
                 info_.proj_info.is_projected = true;
                 info_.proj_info.body_radius = srs.GetSemiMajor(nullptr);
@@ -253,10 +272,10 @@ public:
             std::cout << "No NoData value declared in GeoTIFF (using default: -9999)\n";
         }
 
-        // Scale, offset and unit as the file gives them (e.g. a PDS label's
-        // SCALING_FACTOR / OFFSET / UNIT). GDAL does NOT apply them to RasterIO
-        // reads. They are turned into meters by resolveElevation() once the body
-        // radius is known, because a radius-sized offset is relative to it.
+        // Scale, offset and unit as the file gives them (for example a PDS
+        // label's SCALING_FACTOR, OFFSET and UNIT). GDAL does not apply them to
+        // RasterIO reads. resolveElevation() converts them to meters once the body
+        // radius is known, since a radius-sized offset is taken relative to it.
         try {
             elev_meta_ = ptm::dem::readBandElevationMetadata(dataset_, band_);
         } catch (const ptm::dem::DemElevationError& e) {
@@ -269,7 +288,7 @@ public:
             calculateBounds();
         } else {
             std::cout << "Skipping bounds calculation (ROI mode)\n";
-            // Set dummy bounds
+            // Placeholder bounds, not used in this mode
             info_.lat_min = -90.0;
             info_.lat_max = 90.0;
             info_.lon_min = -180.0;
@@ -279,9 +298,16 @@ public:
         return true;
     }
     
+    /**
+     * @brief Latitude and longitude bounds of the raster [deg].
+     *
+     * Polar stereographic: the extremes over pixel corners sampled every
+     * max(1000, min(width, height)/20) pixels. Equirectangular: the four raster
+     * corners. Geographic: the geotransform. Another projected CRS leaves the
+     * bounds unset.
+     */
     void calculateBounds() {
         if (info_.proj_info.is_projected) {
-            // Projected coordinate system - convert corners to lat/lon
             double x_min = geotransform_[0];
             double x_max = geotransform_[0] + info_.width * geotransform_[1];
             double y_max = geotransform_[3];
@@ -290,13 +316,11 @@ public:
             double lat1, lon1, lat2, lon2, lat3, lon3, lat4, lon4;
 
             if (info_.polar_params.is_polar_stereo) {
-                // Sample multiple points for polar stereographic
                 info_.lon_min = 180.0;
                 info_.lon_max = -180.0;
                 info_.lat_min = 90.0;
                 info_.lat_max = -90.0;
 
-                // Use very coarse sampling for large files to speed up loading
                 int sample_step = std::max(1000, std::min(info_.width, info_.height) / 20);
 
                 for (int y = 0; y < info_.height; y += sample_step) {
@@ -311,7 +335,6 @@ public:
                     }
                 }
             } else if (info_.proj_info.is_equirectangular) {
-                // Convert corners for equirectangular
                 equirectangularToLatLon(x_min, y_min, lat1, lon1);
                 equirectangularToLatLon(x_max, y_min, lat2, lon2);
                 equirectangularToLatLon(x_min, y_max, lat3, lon3);
@@ -323,7 +346,6 @@ public:
                 info_.lon_max = std::max({lon1, lon2, lon3, lon4});
             }
         } else {
-            // Unprojected geographic coordinates
             info_.lon_min = geotransform_[0];
             info_.lon_max = geotransform_[0] + info_.width * geotransform_[1];
             info_.lat_max = geotransform_[3];
@@ -335,6 +357,15 @@ public:
         std::cout << "  Latitude: " << info_.lat_min << "° to " << info_.lat_max << "°\n";
     }
     
+    /**
+     * @brief Latitude and longitude of the upper-left corner of a pixel.
+     *
+     * The corner, not the center, of the pixel is used, through the full affine
+     * geotransform.
+     * @param px, py   Pixel column and row
+     * @param lat, lon Output latitude and longitude [deg]
+     * @return false for a projected CRS other than polar stereographic or equirectangular.
+     */
     bool pixelToLatLon(int px, int py, double& lat, double& lon) {
         double proj_x = geotransform_[0] + px * geotransform_[1] + py * geotransform_[2];
         double proj_y = geotransform_[3] + px * geotransform_[4] + py * geotransform_[5];
@@ -349,18 +380,24 @@ public:
             } else if (info_.proj_info.is_equirectangular) {
                 equirectangularToLatLon(proj_x, proj_y, lat, lon);
             } else {
-                // Unknown projected system
                 return false;
             }
         } else {
-            // Unprojected geographic coordinates
             lon = proj_x;
             lat = proj_y;
         }
         return true;
     }
 
-    // Convert from lat/lon to polar stereographic (x,y)
+    /**
+     * @brief Forward polar stereographic projection. Not called.
+     *
+     * It is not the inverse of polarStereoToLatLon. Both branches give y the
+     * opposite sign, and the south branch uses the north-pole radius
+     * 2 R k0 tan(pi/4 - lat/2) in place of 2 R k0 tan(pi/4 + lat/2) (Snyder, 1987).
+     * @param lat, lon Latitude and longitude [deg]
+     * @param x, y     Output map coordinates [m]
+     */
     void latLonToPolarStereo(double lat, double lon, double& x, double& y) {
         const auto& p = info_.polar_params;
         
@@ -369,8 +406,6 @@ public:
         double central_meridian_rad = p.central_meridian * DEG_TO_RAD;
         
         if (p.is_south_pole) {
-            // South polar stereographic projection
-            // Using the standard USGS/IAU formulation
             double t = tan(M_PI/4.0 + lat_rad/2.0);
             double rho = 2.0 * p.semi_major * p.scale_factor / t;
             
@@ -378,7 +413,6 @@ public:
             x = rho * sin(lambda);
             y = -rho * cos(lambda);
         } else {
-            // North polar stereographic
             double t = tan(M_PI/4.0 - lat_rad/2.0);
             double rho = 2.0 * p.semi_major * p.scale_factor * t;
             
@@ -387,26 +421,30 @@ public:
             y = rho * cos(lambda);
         }
         
-        // Apply false easting and northing
         x += p.false_easting;
         y += p.false_northing;
     }
 
-    // Convert lat/lon to pixel coordinates
+    /**
+     * @brief Pixel nearest to a latitude and longitude. Not called.
+     *
+     * Polar rasters go through latLonToPolarStereo and the inverse geotransform.
+     * Any other raster is treated as geographic, with the geotransform in degrees.
+     * @param lat, lon Latitude and longitude [deg]
+     * @param px, py   Output pixel column and row
+     * @return true if the pixel lies inside the raster.
+     */
     bool latLonToPixel(double lat, double lon, int& px, int& py) {
         if (info_.polar_params.is_polar_stereo) {
-            // Convert lat/lon to projected coordinates
             double x, y;
             latLonToPolarStereo(lat, lon, x, y);
             
-            // Convert projected coordinates to pixel using inverse geotransform
             double det = geotransform_[1] * geotransform_[5] - geotransform_[2] * geotransform_[4];
             if (fabs(det) < 1e-10) {
-                // Simplified case when GT[2] and GT[4] are 0
+                // Singular geotransform: the axis-aligned form is used
                 px = (int)((x - geotransform_[0]) / geotransform_[1] + 0.5);
                 py = (int)((y - geotransform_[3]) / geotransform_[5] + 0.5);
             } else {
-                // General case
                 double dx = x - geotransform_[0];
                 double dy = y - geotransform_[3];
                 px = (int)((dx * geotransform_[5] - dy * geotransform_[2]) / det + 0.5);
@@ -415,7 +453,6 @@ public:
             
             return (px >= 0 && px < info_.width && py >= 0 && py < info_.height);
         } else {
-            // Simple equirectangular case
             px = (int)((lon - geotransform_[0]) / geotransform_[1] + 0.5);
             py = (int)((lat - geotransform_[3]) / geotransform_[5] + 0.5);
             
@@ -423,6 +460,15 @@ public:
         }
     }
     
+    /**
+     * @brief Height of one pixel [m], or the NoData value.
+     *
+     * Reads one pixel per call. A stored value equal to NoData is returned
+     * unchanged. Any other is converted as stored * scale + offset.
+     * @param x, y Pixel column and row
+     * @return Height [m], or the raw NoData value for a NoData pixel, a pixel
+     *         outside the raster, or a failed read.
+     */
     float getElevation(int x, int y) {
         if (x < 0 || x >= info_.width || y < 0 || y >= info_.height) {
             return info_.nodata_value;
@@ -433,17 +479,19 @@ public:
         if (err != CE_None) {
             return info_.nodata_value;
         }
-        // Apply scale and offset from raster metadata (e.g., PDS SCALING_FACTOR)
-        // This converts raw DN to physical elevation units (meters)
         if (value != info_.nodata_value) {
             value = static_cast<float>(value * raster_scale_ + raster_offset_);
         }
         return value;
     }
     
-    // Fix the stored-value -> meters transform (dem_elevation.h). Prints the
-    // one line saying what was used and where it came from; throws
-    // ptm::dem::DemElevationError when the file cannot be read without a choice.
+    /**
+     * @brief Set the stored-value to meters conversion (dem_elevation.h) and print it.
+     * @param user_scale  Scale from the command line [m per stored unit], if given
+     * @param user_offset Offset from the command line [m], if given
+     * @param body_radius Body radius [m]
+     * @throws ptm::dem::DemElevationError when the file cannot be read without a user value.
+     */
     void resolveElevation(std::optional<double> user_scale, std::optional<double> user_offset,
                           double body_radius) {
         auto t = ptm::dem::resolve(elev_meta_.scale, elev_meta_.offset, elev_meta_.unit,
@@ -456,49 +504,50 @@ public:
 
     const DTMInfo& getInfo() const { return info_; }
 
-    // Get geotransform array for coordinate conversion
+    /// GDAL geotransform: x = gt[0] + col gt[1] + row gt[2], y = gt[3] + col gt[4] + row gt[5].
     const double* getGeoTransform() const { return geotransform_; }
 };
 
-// Mesh Generator with proximity-based triangulation
+/// Point sampling, Delaunay triangulation, quality control and PLY output for a DTM.
 class MeshGenerator {
 private:
     DTMReader& dtm_reader_;
     std::vector<Vertex> vertices_;
     std::vector<Face> faces_;
     double body_radius_;
-    bool use_south_pole_coords_;  // Flag for south pole coordinate corrections
+    bool use_south_pole_coords_;  // Set by --south-pole-coords, never read
     
-    // ROI parameters
+    // Region of interest
     bool use_roi_;
-    double roi_center_lat_;
-    double roi_center_lon_;
-    double roi_radius_km_;
-    int roi_max_points_;
+    double roi_center_lat_;  // [deg]
+    double roi_center_lon_;  // [deg]
+    double roi_radius_km_;   // Points farther than this are dropped [km]
+    int roi_max_points_;     // Point budget for thinning, 0 for none
     double roi_core_frac_;  // Fraction of ROI radius kept at full resolution
 
-    // Edge length threshold for Delaunay triangulation (0 = auto-compute)
+    // Longest triangle edge kept, in CRS units. NaN: automatic, 0: no filtering.
     double max_edge_m_;
 
     // Density falloff exponent (1.0 = linear, 2.0 = quadratic, 0.5 = sqrt)
     double density_exp_;
 
-    // Random number generator for probabilistic sampling
+    // Generator for the random thinning, seeded with 42 so that runs repeat
     std::mt19937 rng_;
     std::uniform_real_distribution<double> uniform_dist_;
 
-    // QC sweep parameters
+    // Quality control
     bool qc_enabled_ = true;
-    double qc_sliver_angle_ = 5.0;       // degrees
-    int qc_max_hole_edges_ = 20;          // max boundary loop size to fill
+    double qc_sliver_angle_ = 5.0;       // Boundary triangles with a smaller angle are removed [deg]
+    int qc_max_hole_edges_ = 20;          // Largest boundary loop filled, 0 for none
 
-    // Edge adjacency types for QC sweep
+    // Undirected edge (smaller vertex index first) and the faces that share it
     using EdgeKey = std::pair<uint32_t, uint32_t>;
     struct EdgeKeyHash {
         size_t operator()(const EdgeKey& e) const {
             return std::hash<uint64_t>()((uint64_t)e.first << 32 | e.second);
         }
     };
+    // count > 2 marks a non-manifold edge. Only the first two faces are kept.
     struct EdgeData {
         size_t face[2];
         uint8_t count = 0;
@@ -513,6 +562,7 @@ private:
         return a < b ? EdgeKey{a, b} : EdgeKey{b, a};
     }
 
+    /// Map from each edge to the faces that use it.
     EdgeFaceMap buildEdgeToFaceMap() const {
         EdgeFaceMap efm;
         efm.reserve(faces_.size() * 3 / 2);
@@ -525,7 +575,7 @@ private:
         return efm;
     }
 
-    // Returns +1 if the face traverses edge (a,b) as a->b, -1 if b->a, 0 if edge not in face
+    /// +1 if the face traverses edge (a, b) as a to b, -1 if as b to a, 0 if the edge is not in the face.
     static int edgeDirection(const Face& f, uint32_t a, uint32_t b) {
         if (f.v1 == a && f.v2 == b) return +1;
         if (f.v2 == a && f.v3 == b) return +1;
@@ -536,7 +586,7 @@ private:
         return 0;
     }
 
-    // Compute 3D face area (half the cross product magnitude)
+    /// Face area |(b - a) x (c - a)| / 2 [m^2].
     double faceArea(const Face& f) const {
         const Vertex& a = vertices_[f.v1];
         const Vertex& b = vertices_[f.v2];
@@ -549,6 +599,15 @@ private:
         return 0.5 * std::sqrt(cx * cx + cy * cy + cz * cz);
     }
 
+    /**
+     * @brief Remove degenerate triangles and boundary slivers.
+     *
+     * A triangle with a repeated vertex is removed. A triangle whose smallest angle
+     * in the map plane is below min_angle_deg is removed if it has a boundary
+     * edge. Interior slivers are kept, since removing them would open holes. A
+     * second pass handles slivers exposed by the first.
+     * @param min_angle_deg Smallest accepted angle [deg]
+     */
     void removeSliverTriangles(double min_angle_deg) {
         std::cout << "QC sweep: removing slivers (min_angle < "
                   << std::fixed << std::setprecision(1) << min_angle_deg << ")...\n";
@@ -569,7 +628,6 @@ private:
                 }
                 double min_a = computeMinAngle(vertices_[f.v1], vertices_[f.v2], vertices_[f.v3]);
                 if (min_a < min_angle_deg) {
-                    // Check if this is a boundary sliver (has at least one boundary edge)
                     bool is_boundary = false;
                     EdgeKey edges[3] = {
                         makeEdgeKey(f.v1, f.v2),
@@ -592,7 +650,6 @@ private:
 
             if (removed_this_pass == 0) break;
 
-            // Compact faces
             std::vector<Face> new_faces;
             new_faces.reserve(faces_.size() - removed_this_pass);
             for (size_t fi = 0; fi < faces_.size(); ++fi) {
@@ -606,6 +663,18 @@ private:
         std::cout << "  Faces: " << faces_before << " -> " << faces_.size() << "\n";
     }
 
+    /**
+     * @brief Give each connected component a consistent winding, with normals away from the body center.
+     *
+     * The seed of a component is the largest face among the next 10,000 unvisited
+     * faces. It is flipped if (b - a) x (c - a) has a negative dot product with its
+     * centroid, the body center being at the origin. A breadth-first walk across
+     * manifold edges then flips each neighbor that traverses the shared edge in
+     * the same direction as the current face.
+     * @note The seed window can pick a face of another component. The component
+     * of the passed-over face is then skipped if none of its faces comes later in
+     * the face list, and keeps the winding the triangulation gave it.
+     */
     void fixNormalOrientation() {
         std::cout << "QC sweep: fixing normal orientation (BFS flood-fill)...\n";
         EdgeFaceMap efm = buildEdgeToFaceMap();
@@ -617,11 +686,9 @@ private:
         for (size_t seed = 0; seed < faces_.size(); ++seed) {
             if (visited[seed]) continue;
 
-            // Find the largest-area unvisited face in this component as seed
-            // (Do a quick scan from the current seed forward)
+            // Largest unvisited face in a bounded window, to keep the scan O(N)
             size_t best_seed = seed;
             double best_area = faceArea(faces_[seed]);
-            // Scan a bounded window to find a better seed without O(N^2)
             size_t scan_limit = std::min(seed + 10000, faces_.size());
             for (size_t si = seed + 1; si < scan_limit; ++si) {
                 if (!visited[si]) {
@@ -630,7 +697,7 @@ private:
                 }
             }
 
-            // Orient seed using dot-product-with-centroid heuristic
+            // Orient the seed so that its normal points away from the origin
             {
                 Face& sf = faces_[best_seed];
                 const Vertex& a = vertices_[sf.v1];
@@ -650,7 +717,6 @@ private:
                 }
             }
 
-            // BFS from seed
             std::queue<size_t> bfs;
             visited[best_seed] = true;
             bfs.push(best_seed);
@@ -670,17 +736,15 @@ private:
                     auto it = efm.find(ek);
                     if (it == efm.end()) continue;
                     const EdgeData& ed = it->second;
-                    if (ed.count != 2) continue; // skip boundary or non-manifold
+                    if (ed.count != 2) continue; // boundary or non-manifold edge
 
                     size_t neighbor = (ed.face[0] == fi) ? ed.face[1] : ed.face[0];
                     if (visited[neighbor]) continue;
 
-                    // Check winding consistency: current face traverses ea->eb
-                    // Neighbor should traverse eb->ea for consistent orientation
+                    // Consistent winding: the neighbor traverses the edge as eb to ea
                     int cur_dir = edgeDirection(faces_[fi], ea, eb);
                     int nbr_dir = edgeDirection(faces_[neighbor], ea, eb);
                     if (cur_dir != 0 && nbr_dir != 0 && cur_dir == nbr_dir) {
-                        // Same direction = inconsistent; flip neighbor
                         std::swap(faces_[neighbor].v2, faces_[neighbor].v3);
                         num_flipped++;
                     }
@@ -695,31 +759,33 @@ private:
                   << num_flipped << " faces\n";
     }
 
+    /**
+     * @brief Fill boundary loops of at most max_loop_edges edges.
+     *
+     * Each boundary edge is followed opposite to the direction of its one face,
+     * so a fill triangle continues the winding of its neighbors. A loop of 3
+     * edges becomes one triangle. A longer loop becomes a fan around a new vertex
+     * at the mean position, latitude, longitude and height of the loop's vertices.
+     * The outer boundary of the mesh is filled too if it is short enough.
+     * @param max_loop_edges Largest loop filled, 0 or less for none
+     */
     void fillSmallHoles(int max_loop_edges) {
         if (max_loop_edges <= 0) return;
         std::cout << "QC sweep: filling small holes (max loop size: " << max_loop_edges << " edges)...\n";
 
         EdgeFaceMap efm = buildEdgeToFaceMap();
 
-        // Collect boundary edges (count == 1) with their directed orientation
-        // For a boundary edge, the single adjacent face gives us the correct winding
-        // Store as directed edges: for boundary edge (a,b) with face f,
-        // store the direction that the face does NOT traverse (the "open" side)
+        // Boundary edges (count == 1), directed opposite to their face.
+        // boundary_adj is not used.
         std::unordered_map<uint32_t, std::vector<uint32_t>> boundary_adj;
-        // Also store directed boundary edges for loop tracing
         std::unordered_map<uint32_t, std::vector<uint32_t>> boundary_next;
 
         for (auto& [ek, ed] : efm) {
             if (ed.count != 1) continue;
-            // This is a boundary edge
             const Face& f = faces_[ed.face[0]];
-            // Find the directed traversal of this edge in the face
             int dir = edgeDirection(f, ek.first, ek.second);
-            // The boundary loop goes in the opposite direction of the face winding
-            // (the "free" side of the edge)
             uint32_t from, to;
             if (dir > 0) {
-                // Face goes first->second, boundary loop goes second->first
                 from = ek.second;
                 to = ek.first;
             } else {
@@ -729,7 +795,7 @@ private:
             boundary_next[from].push_back(to);
         }
 
-        // Trace boundary loops
+        // Trace loops, following the first next vertex not already on the loop
         std::unordered_set<uint32_t> used_starts;
         size_t holes_filled = 0;
         size_t holes_skipped = 0;
@@ -739,7 +805,6 @@ private:
         for (auto& [start, _] : boundary_next) {
             if (used_starts.count(start)) continue;
 
-            // Try to trace a loop from this vertex
             std::vector<uint32_t> loop;
             loop.push_back(start);
             uint32_t current = start;
@@ -749,7 +814,6 @@ private:
                 auto it = boundary_next.find(current);
                 if (it == boundary_next.end() || it->second.empty()) break;
 
-                // Pick the first unused neighbor
                 uint32_t next = UINT32_MAX;
                 for (uint32_t n : it->second) {
                     if (n == start && loop.size() >= 3) {
@@ -757,7 +821,6 @@ private:
                         found_loop = true;
                         break;
                     }
-                    // Don't revisit intermediate vertices
                     bool in_loop = false;
                     for (size_t li = 1; li < loop.size(); ++li) {
                         if (loop[li] == n) { in_loop = true; break; }
@@ -774,7 +837,6 @@ private:
 
             if (!found_loop) continue;
 
-            // Mark all vertices in this loop as used
             for (uint32_t v : loop) used_starts.insert(v);
 
             int loop_size = (int)loop.size();
@@ -784,7 +846,6 @@ private:
             }
 
             if (loop_size == 3) {
-                // Simple triangle fill
                 Face nf;
                 nf.v1 = loop[0];
                 nf.v2 = loop[1];
@@ -797,7 +858,6 @@ private:
                 faces_.push_back(nf);
                 faces_added++;
             } else {
-                // Fan triangulation from centroid
                 Vertex centroid = {};
                 for (uint32_t vi : loop) {
                     const Vertex& v = vertices_[vi];
@@ -847,6 +907,7 @@ private:
         }
     }
 
+    /// Remove slivers, orient the faces, then fill small holes, as configured.
     void runQualityControlSweep() {
         std::cout << "\n--- Mesh Quality Control Sweep ---\n";
         if (qc_sliver_angle_ > 0) {
@@ -859,35 +920,30 @@ private:
         std::cout << "--- QC sweep complete ---\n";
     }
 
-    // Compute minimum angle in a triangle (in degrees)
+    /// Smallest interior angle of a triangle in the map plane [deg], 0 at a zero-length edge.
     double computeMinAngle(const Vertex& a, const Vertex& b, const Vertex& c) {
-        // Use projected 2D coordinates for angle computation
-        // Vector AB and AC
         double abx = b.proj_x - a.proj_x;
         double aby = b.proj_y - a.proj_y;
         double acx = c.proj_x - a.proj_x;
         double acy = c.proj_y - a.proj_y;
 
-        // Vector BA and BC
         double bax = a.proj_x - b.proj_x;
         double bay = a.proj_y - b.proj_y;
         double bcx = c.proj_x - b.proj_x;
         double bcy = c.proj_y - b.proj_y;
 
-        // Vector CA and CB
         double cax = a.proj_x - c.proj_x;
         double cay = a.proj_y - c.proj_y;
         double cbx = b.proj_x - c.proj_x;
         double cby = b.proj_y - c.proj_y;
 
-        // Compute angles using dot product: cos(angle) = (u·v) / (|u||v|)
+        // cos(angle) = (u . v) / (|u| |v|), clamped to [-1, 1] against round-off
         auto angle_between = [](double ux, double uy, double vx, double vy) -> double {
             double dot = ux * vx + uy * vy;
             double mag_u = std::sqrt(ux * ux + uy * uy);
             double mag_v = std::sqrt(vx * vx + vy * vy);
             if (mag_u < 1e-12 || mag_v < 1e-12) return 0.0;
             double cos_angle = dot / (mag_u * mag_v);
-            // Clamp to [-1, 1] to handle numerical errors
             cos_angle = std::max(-1.0, std::min(1.0, cos_angle));
             return std::acos(cos_angle) * RAD_TO_DEG;
         };
@@ -899,26 +955,25 @@ private:
         return std::min({angle_a, angle_b, angle_c});
     }
     
+    /**
+     * @brief Body-fixed position of a point at a height above the sphere of radius body_radius_.
+     *
+     * +X points through (0 N, 0 E), +Y through (0 N, 90 E), +Z through the north pole.
+     * @param lat, lon Latitude and longitude [deg]
+     * @param elev     Height above the sphere [m]
+     * @param x, y, z  Output position [m]
+     */
     void latLonToCartesian(double lat, double lon, double elev, double& x, double& y, double& z) {
         double lat_rad = lat * DEG_TO_RAD;
         double lon_rad = lon * DEG_TO_RAD;
         double r = body_radius_ + elev;
         
-        // Standard SPICE lunar body-fixed coordinate system:
-        // +X: through 0°N, 0°E (prime meridian at equator)
-        // +Y: through 0°N, 90°E
-        // +Z: through north pole (90°N)
-        // 
-        // This is the standard spherical to Cartesian conversion:
         x = r * cos(lat_rad) * cos(lon_rad);
         y = r * cos(lat_rad) * sin(lon_rad);
         z = r * sin(lat_rad);
-        
-        // At south pole (lat = -90°):
-        // - z = r * sin(-90°) = -r (correctly negative)
-        // - x and y approach 0 as lat approaches ±90°
     }
     
+    /// Great-circle distance [km] between points [deg] on a sphere of radius [m], by the haversine formula.
     double geodesicDistance(double lat1, double lon1, double lat2, double lon2, double radius) {
         double dlat = (lat2 - lat1) * DEG_TO_RAD;
         double dlon = (lon2 - lon1) * DEG_TO_RAD;
@@ -926,9 +981,10 @@ private:
                    cos(lat1 * DEG_TO_RAD) * cos(lat2 * DEG_TO_RAD) *
                    sin(dlon/2) * sin(dlon/2);
         double c = 2 * atan2(sqrt(a), sqrt(1-a));
-        return radius * c / 1000.0;  // Return in km
+        return radius * c / 1000.0;  // [km]
     }
     
+    /// Unit normal (b - a) x (c - a) / |(b - a) x (c - a)| of a triangle, right-handed in its vertex order.
     void calculateNormal(const Vertex& a, const Vertex& b, const Vertex& c, 
                         float& nx, float& ny, float& nz) {
         double ux = b.x - a.x;
@@ -951,24 +1007,28 @@ private:
         }
     }
     
-    // Build triangulation using Delaunay algorithm with edge length filtering
-    // Edge filtering is optional: set max_edge_m <= 0 to disable
+    /**
+     * @brief Delaunay triangulation of the vertices in the map plane, with edge filtering.
+     *
+     * Triangles with an edge longer than max_edge_m, and triangles of area below
+     * 1e-6 (area^2 < 1e-12), both in the CRS units, are dropped. The kept
+     * triangles have the vertex order the triangulation gave them.
+     * @param max_edge_m Longest edge kept [CRS units], 0 or less for no filtering
+     */
     void buildDelaunayTriangulation(double max_edge_m) {
         if (vertices_.size() < 3) return;
 
         std::cout << "Building Delaunay triangulation (" << vertices_.size() << " points)...\n";
 
-        // Build CDT point vector from vertices' 2D projections
         std::vector<CDT::V2d<double>> points;
         points.reserve(vertices_.size());
         for (const auto& v : vertices_) {
             points.push_back(CDT::V2d<double>(v.proj_x, v.proj_y));
         }
 
-        // Compute Delaunay triangulation
         CDT::Triangulation<double> cdt;
         cdt.insertVertices(points);
-        cdt.eraseSuperTriangle();  // Remove infinite bounding triangle
+        cdt.eraseSuperTriangle();  // Remove the triangles that use the enclosing super-triangle
 
         std::cout << "  Delaunay produced " << cdt.triangles.size() << " triangles\n";
 
@@ -979,19 +1039,17 @@ private:
             std::cout << "  Edge filtering: DISABLED (keeping all triangles)\n";
         }
 
-        // Process triangles
         faces_.clear();
         faces_.reserve(cdt.triangles.size());
         int filtered_edge = 0;
         int filtered_degenerate = 0;
 
-        // Statistics for triangle quality
+        // Triangle quality statistics, for the log
         int slivers_10 = 0;  // min angle < 10°
         int slivers_20 = 0;  // min angle < 20°
         double min_angle_seen = 180.0;
         double max_edge_seen = 0.0;
 
-        // Lambda for squared edge length calculation (fast, no sqrt)
         auto edge_len_sq = [](const Vertex& p, const Vertex& q) {
             double dx = p.proj_x - q.proj_x;
             double dy = p.proj_y - q.proj_y;
@@ -999,7 +1057,7 @@ private:
         };
 
         double threshold_sq = max_edge_m * max_edge_m;
-        const double DEGENERATE_AREA_SQ = 1e-12;  // Skip truly degenerate triangles
+        const double DEGENERATE_AREA_SQ = 1e-12;  // Threshold on area^2 [CRS units^4]
 
         for (const auto& tri : cdt.triangles) {
             size_t i0 = static_cast<size_t>(tri.vertices[0]);
@@ -1010,12 +1068,10 @@ private:
             const Vertex& b = vertices_[i1];
             const Vertex& c = vertices_[i2];
 
-            // Check all edge lengths
             double d_ab_sq = edge_len_sq(a, b);
             double d_bc_sq = edge_len_sq(b, c);
             double d_ca_sq = edge_len_sq(c, a);
 
-            // Check edge length threshold (if enabled)
             if (use_edge_filter) {
                 if (d_ab_sq > threshold_sq || d_bc_sq > threshold_sq || d_ca_sq > threshold_sq) {
                     filtered_edge++;
@@ -1023,8 +1079,7 @@ private:
                 }
             }
 
-            // Skip degenerate triangles (near-zero area)
-            // Area² = 0.25 * |AB × AC|² using 2D cross product
+            // area^2 = |AB x AC|^2 / 4 in the plane
             double abx = b.proj_x - a.proj_x, aby = b.proj_y - a.proj_y;
             double acx = c.proj_x - a.proj_x, acy = c.proj_y - a.proj_y;
             double cross = abx * acy - aby * acx;
@@ -1034,7 +1089,6 @@ private:
                 continue;
             }
 
-            // Track statistics for kept triangles only
             double max_edge_this = std::sqrt(std::max({d_ab_sq, d_bc_sq, d_ca_sq}));
             max_edge_seen = std::max(max_edge_seen, max_edge_this);
             double min_angle = computeMinAngle(a, b, c);
@@ -1042,13 +1096,12 @@ private:
             if (min_angle < 10.0) slivers_10++;
             if (min_angle < 20.0) slivers_20++;
 
-            // Add face with proper normal orientation
             Face f;
             f.v1 = i0;
             f.v2 = i1;
             f.v3 = i2;
 
-            // Normal orientation is fixed globally by QC sweep (BFS flood-fill)
+            // Orientation is set by fixNormalOrientation when quality control is on
 
             f.lat = (a.lat + b.lat + c.lat) / 3.0;
             f.lon = (a.lon + b.lon + c.lon) / 3.0;
@@ -1066,8 +1119,7 @@ private:
         std::cout << "  Triangle quality: min_angle=" << std::fixed << std::setprecision(1)
                   << min_angle_seen << "°, max_edge=" << std::setprecision(0) << max_edge_seen << "m\n";
         if (faces_.empty()) {
-            // Every candidate triangle was filtered. Reporting "nan%" here
-            // buries the one line that matters at the one moment it matters.
+            // Every triangle was filtered. No percentage, which would divide by zero.
             std::cout << "  Slivers: no triangles survived filtering\n";
         } else {
             std::cout << "  Slivers: " << slivers_10 << " triangles <10°, "
@@ -1103,6 +1155,21 @@ public:
         roi_core_frac_ = core_frac;
     }
     
+    /**
+     * @brief Sample the raster, triangulate, run quality control and compute vertex normals.
+     *
+     * Every downsample_factor-th pixel in each direction is a candidate. In ROI
+     * mode a point farther than roi_radius_km from the center is dropped. With a
+     * point budget, a point is kept with probability 1 / (1 + beta d^p)^2, where
+     * d is the distance beyond the core normalized by the ring width,
+     * (dist - r_core)/(r_roi - r_core), and p = density_exp. Points in the core
+     * (r_core = roi_core_frac r_roi) are all kept. If the core alone exceeds the
+     * budget, there is no core and d = dist / r_roi. beta is found by bisection so
+     * that the expected count, estimated on a coarser pixel grid, is within the
+     * budget. Pixels with NoData are skipped.
+     * @param downsample_factor Pixel stride, at least 1
+     * @return true.
+     */
     bool generateMesh(int downsample_factor) {
         const auto& info = dtm_reader_.getInfo();
         if (downsample_factor < 1) downsample_factor = 1;
@@ -1110,8 +1177,6 @@ public:
         vertices_.clear();
         faces_.clear();
         
-        // Progressive ROI sampling: density decreases with distance from ROI center
-        // Uses probabilistic sampling for smooth density transitions
         double beta = 0.0;
         double core_radius_km = 0.0;
         int anchor_x = -1, anchor_y = -1;
@@ -1120,14 +1185,14 @@ public:
 
         if (use_roi_ && roi_max_points_ > 0) {
             std::cout << "Finding ROI center pixel (coarse search)...\n";
-            // Find pixel coordinates of ROI center using coarse sampling
+            // A pixel near the ROI center, coarse search. It is printed only.
             int search_step = std::max(100, std::max(info.width, info.height) / 200);
             for (int y = 0; y < info.height && anchor_x < 0; y += search_step) {
                 for (int x = 0; x < info.width; x += search_step) {
                     double lat, lon;
                     if (!dtm_reader_.pixelToLatLon(x, y, lat, lon)) continue;
                     double d_km = geodesicDistance(roi_center_lat_, roi_center_lon_, lat, lon, body_radius_);
-                    if (d_km < roi_radius_km_ * 0.5) {  // Within ROI vicinity
+                    if (d_km < roi_radius_km_ * 0.5) {
                         anchor_x = x;
                         anchor_y = y;
                         break;
@@ -1144,10 +1209,9 @@ public:
 
             core_radius_km = roi_radius_km_ * roi_core_frac_;
 
-            // Check if core alone exceeds budget - if so, thin entire domain
+            // Estimates use every estimate_sample-th pixel, scaled to the downsample stride
             int estimate_sample = std::max(5, std::min(info.width, info.height) / 1000);
 
-            // Quick estimate of core points
             int core_estimate = 0;
             for (int y = 0; y < info.height; y += estimate_sample) {
                 for (int x = 0; x < info.width; x += estimate_sample) {
@@ -1165,12 +1229,11 @@ public:
                 std::cout << "  Core alone (" << core_estimate << " pts) exceeds budget - thinning entire ROI\n";
             }
 
-            // Lambda to estimate kept points for a given beta using probabilistic model
+            // Expected number of kept points for a given beta
             auto estimate_kept = [&](double beta_val) -> int {
                 double expected_kept = 0.0;
                 int total_in_roi = 0;
 
-                // Sample a subset of the ROI to estimate
                 for (int y = 0; y < info.height; y += estimate_sample) {
                     for (int x = 0; x < info.width; x += estimate_sample) {
                         double lat, lon;
@@ -1180,16 +1243,14 @@ public:
 
                         total_in_roi++;
 
-                        // Calculate normalized distance for density
                         double norm_dist = thin_entire_domain ?
                             (d_km / roi_radius_km_) :
                             ((d_km - core_radius_km) / (roi_radius_km_ - core_radius_km));
 
-                        // Calculate keep probability (continuous, not discrete stride)
                         double keep_prob = 1.0;
                         if (thin_entire_domain || d_km > core_radius_km) {
                             if (norm_dist > 0) {
-                                // Density falls off as 1 / (1 + beta * norm_dist^p)^2
+                                // Keep probability 1 / (1 + beta d^p)^2
                                 double density_factor = 1.0 + beta_val * std::pow(norm_dist, p_exp);
                                 keep_prob = 1.0 / (density_factor * density_factor);
                             }
@@ -1199,7 +1260,6 @@ public:
                     }
                 }
 
-                // Scale up: we sampled every estimate_sample pixels, actual collection is every downsample_factor
                 if (total_in_roi == 0) return 0;
                 double scale = (double)(estimate_sample * estimate_sample) / (double)(downsample_factor * downsample_factor);
                 return (int)(expected_kept * scale);
@@ -1207,11 +1267,13 @@ public:
 
             std::cout << "Computing adaptive beta parameter (binary search)...\n";
 
-            // Binary search for optimal beta
+            // Double beta from 1 until the estimate is within the budget (or beta
+            // exceeds 1e6), then bisect until the bracket is 1e-4 of its lower end.
+            // beta is the smallest value found within the budget, or the last upper
+            // bound if none is.
             double beta_lo = 0.0;
             double beta_hi = 1.0;
 
-            // Find upper bound
             int kept_at_zero = estimate_kept(0.0);
             std::cout << "  Points with beta=0: " << kept_at_zero << "\n";
 
@@ -1222,7 +1284,6 @@ public:
                 beta_hi *= 2.0;
             }
 
-            // Binary search
             beta = beta_hi;
             for (int iter = 0; iter < 40; ++iter) {
                 double beta_mid = 0.5 * (beta_lo + beta_hi);
@@ -1250,7 +1311,6 @@ public:
             std::cout << "  Estimated points: " << estimate_kept(beta) << " / " << roi_max_points_ << "\n";
         }
 
-        // Collect vertices with progressive sampling
         std::cout << "Collecting vertices...\n";
         int processed = 0;
         int skipped_nodata = 0;
@@ -1264,7 +1324,6 @@ public:
                 double lat, lon;
                 if (!dtm_reader_.pixelToLatLon(x, y, lat, lon)) continue;
 
-                // ROI filtering with progressive stride
                 if (use_roi_) {
                     double d_km = geodesicDistance(roi_center_lat_, roi_center_lon_, lat, lon, body_radius_);
                     if (d_km > roi_radius_km_) {
@@ -1272,8 +1331,7 @@ public:
                         continue;
                     }
 
-                    // Apply probabilistic thinning if max_points is set
-                    // This gives smooth density transitions instead of discrete bands
+                    // Random thinning, which varies the density smoothly with distance
                     if (roi_max_points_ > 0) {
                         double norm_dist = thin_entire_domain ?
                             (d_km / roi_radius_km_) :
@@ -1282,13 +1340,11 @@ public:
                         double keep_prob = 1.0;
                         if (thin_entire_domain || d_km > core_radius_km) {
                             if (norm_dist > 0) {
-                                // Density falls off as 1 / (1 + beta * norm_dist^p)^2
                                 double density_factor = 1.0 + beta * std::pow(norm_dist, p_exp);
                                 keep_prob = 1.0 / (density_factor * density_factor);
                             }
                         }
 
-                        // Probabilistic sampling: keep point with probability keep_prob
                         if (uniform_dist_(rng_) >= keep_prob) {
                             skipped_stride++;
                             continue;
@@ -1298,9 +1354,10 @@ public:
 
                 float elev = dtm_reader_.getElevation(x, y);
 
-                // NoData handling: skip non-finite values, values matching
-                // the declared NoData (with tolerance for float round-trip),
-                // and extreme values near ±FLT_MAX (common SOCET Set fill)
+                // Missing: non-finite, magnitude above 1e37 (fill near +-FLT_MAX,
+                // as SOCET SET writes), or within a relative 1e-5 of the NoData
+                // value. getElevation returns NoData pixels unconverted, so the
+                // last test finds them after scale and offset.
                 bool is_nodata = !std::isfinite(elev) || std::abs(elev) > 1e37f;
                 if (!is_nodata) {
                     float diff = std::abs(elev - info.nodata_value);
@@ -1322,8 +1379,7 @@ public:
                 v.nx = v.ny = v.nz = 0.0f;
                 v.grid_x = x;
                 v.grid_y = y;
-                // Compute projected coordinates for Delaunay triangulation
-                // Uses the DTM's native coordinate reference system (meters for projected CRS)
+                // Map coordinates of the pixel's upper-left corner, for the triangulation
                 const double* gt = dtm_reader_.getGeoTransform();
                 v.proj_x = gt[0] + x * gt[1] + y * gt[2];
                 v.proj_y = gt[3] + x * gt[4] + y * gt[5];
@@ -1342,21 +1398,20 @@ public:
             }
         }
 
-        // Compute edge threshold for Delaunay triangulation
-        // NaN = auto-compute, 0 = disable filtering, >0 = use specified value
+        // Edge threshold. NaN: automatic, 0: no filtering, > 0: as given.
         double edge_threshold = max_edge_m_;
         if (std::isnan(edge_threshold)) {
-            // Auto-compute based on pixel size and density at ROI boundary
+            // 3 x pixel size x downsample x (1 + beta). At the ROI edge the keep
+            // probability is 1 / (1 + beta)^2, so the point spacing there is about
+            // (1 + beta) times the base spacing.
             const double* gt = dtm_reader_.getGeoTransform();
-            double pixel_size_m = std::abs(gt[1]);  // meters per pixel
+            double pixel_size_m = std::abs(gt[1]);  // [CRS units per pixel]
 
-            // At ROI boundary, density factor = 1 + beta, so spacing ~ sqrt(density_factor^2) * base_spacing
             double max_density_factor = 1.0;
             if (use_roi_ && roi_max_points_ > 0 && beta > 0) {
-                max_density_factor = 1.0 + beta;  // At normalized distance = 1.0
+                max_density_factor = 1.0 + beta;
             }
 
-            // Allow edges up to 3x the expected point spacing at boundary
             edge_threshold = pixel_size_m * downsample_factor * max_density_factor * 3.0;
             std::cout << "Auto-computed edge threshold: " << edge_threshold << " m "
                       << "(pixel=" << pixel_size_m << "m, max_density_factor=" << max_density_factor << ")\n";
@@ -1366,15 +1421,14 @@ public:
             std::cout << "Edge threshold: " << edge_threshold << " m (user-specified)\n";
         }
 
-        // Build Delaunay triangulation with edge filtering
         buildDelaunayTriangulation(edge_threshold);
 
-        // Post-processing quality control sweep
         if (qc_enabled_) {
             runQualityControlSweep();
         }
 
-        // Calculate vertex normals (sized after QC, which may add vertices)
+        // Vertex normal: the normalized sum of the unit normals of the faces that
+        // use the vertex. Sized after quality control, which may add vertices.
         std::vector<float> accx(vertices_.size(), 0), accy(vertices_.size(), 0), accz(vertices_.size(), 0);
         for (const auto& f : faces_) {
             const Vertex& a = vertices_[f.v1];
@@ -1403,6 +1457,14 @@ public:
     size_t vertexCount() const { return vertices_.size(); }
     size_t faceCount() const { return faces_.size(); }
 
+    /**
+     * @brief Write the mesh as a binary little-endian PLY file.
+     *
+     * Per vertex: double x y z [m], float nx ny nz, double latitude and longitude
+     * [deg] and elevation [m]. Per face: a uchar count of 3 and three int indices.
+     * @param filename Output path
+     * @return false if the file cannot be opened.
+     */
     bool exportToPLY(const std::string& filename) {
         std::cout << "Exporting mesh to PLY: " << filename << "\n";
         std::cout << "  Vertices: " << vertices_.size() << "\n";
@@ -1414,7 +1476,6 @@ public:
             return false;
         }
         
-        // Write PLY header
         file << "ply\n";
         file << "format binary_little_endian 1.0\n";
         file << "comment DTM to PLY with Delaunay triangulation for PTM3D\n";
@@ -1432,7 +1493,6 @@ public:
         file << "property list uchar int vertex_indices\n";
         file << "end_header\n";
         
-        // Write vertices (double xyz, float normals, double lat/lon/elev)
         for (const auto& v : vertices_) {
             double coords[3] = {v.x, v.y, v.z};
             file.write(reinterpret_cast<const char*>(coords), sizeof(coords));
@@ -1442,7 +1502,6 @@ public:
             file.write(reinterpret_cast<const char*>(geo), sizeof(geo));
         }
         
-        // Write faces (count + 3 vertex indices only)
         for (const auto& f : faces_) {
             unsigned char count = 3;
             file.write(reinterpret_cast<const char*>(&count), sizeof(count));
@@ -1460,7 +1519,15 @@ public:
     }
 };
 
-// Main function
+/**
+ * @brief Convert a DTM raster to a PLY mesh.
+ *
+ * Options are listed in the usage text and in docs/dem-to-mesh-workflow.md.
+ * Without --body-radius the radius is the semi-major axis of a projected CRS,
+ * else 1737400 m.
+ * @return 0 when a mesh with at least one face is written, 1 on an input, height
+ *         or write error, 2 when the mesh is empty (no file is written).
+ */
 int main(int argc, char* argv[]) {
     if (argc < 3) {
         std::cout << "Usage: " << argv[0] << " input.tif output.ply [options]\n";
@@ -1511,7 +1578,7 @@ int main(int argc, char* argv[]) {
     double roi_radius_km = 0;
     int roi_max_points = 0;
     double roi_core_frac = 0.15;
-    double density_exp = 2.0;  // Density falloff exponent
+    double density_exp = 2.0;  // Density falloff exponent, at least 0.1
     double max_edge_m = std::numeric_limits<double>::quiet_NaN();  // NaN = auto-compute
     bool swap_axes = false;
     bool south_pole_coords = false;
@@ -1519,7 +1586,6 @@ int main(int argc, char* argv[]) {
     double qc_sliver_angle = 5.0;
     int qc_max_hole = 20;
     
-    // Parse command line arguments
     for (int i = 3; i < argc; ++i) {
         std::string arg = argv[i];
         
@@ -1550,7 +1616,7 @@ int main(int argc, char* argv[]) {
             if (roi_core_frac > 1.0) roi_core_frac = 1.0;
         } else if (arg == "--density-exp" && i + 1 < argc) {
             density_exp = std::atof(argv[++i]);
-            if (density_exp < 0.1) density_exp = 0.1;  // Prevent too small values
+            if (density_exp < 0.1) density_exp = 0.1;
         } else if (arg == "--max-edge" && i + 1 < argc) {
             max_edge_m = std::atof(argv[++i]);
             if (max_edge_m < 0) max_edge_m = 0;  // Negative means disable (same as 0)
@@ -1561,10 +1627,8 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--qc-max-hole" && i + 1 < argc) {
             qc_max_hole = std::atoi(argv[++i]);
         } else {
-            // Unrecognized token, or a known flag missing its value. Either way
-            // the request cannot be honored as written, so say so rather than
-            // dropping it silently -- a typo used to change the mesh with no
-            // trace in the log.
+            // An unknown token, or a known flag without its value, is reported
+            // and skipped.
             std::cerr << "WARNING: ignoring unrecognized or incomplete argument: "
                       << arg << "\n";
         }
@@ -1574,8 +1638,8 @@ int main(int argc, char* argv[]) {
     std::cout << "   DTM to PLY Converter with Delaunay Triangulation\n";
     std::cout << "==============================================\n";
 
-    // --south-pole-coords is parsed and stored but never read by the mesh
-    // generator: it is a no-op. Say so instead of silently ignoring it.
+    // --south-pole-coords is stored but never read, so it has no effect. A
+    // warning is printed.
     if (south_pole_coords) {
         std::cerr << "WARNING: --south-pole-coords is accepted but NOT IMPLEMENTED "
                      "(it is a no-op).\n"
@@ -1583,16 +1647,16 @@ int main(int argc, char* argv[]) {
                      "         For a polar-stereographic axis swap, use --swap-axes.\n";
     }
 
-    // Create DTM reader and load GeoTIFF
     DTMReader dtm_reader;
-    dtm_reader.setSwapAxes(swap_axes);  // Apply axis swap setting
+    dtm_reader.setSwapAxes(swap_axes);
 
     std::cout << "Loading GeoTIFF: " << input_path << std::endl;
     if (!dtm_reader.load(input_path, use_roi)) {
         return 1;
     }
 
-    // Auto-detect body radius from GeoTIFF CRS if not explicitly set
+    // Without --body-radius, take the reader's radius: the semi-major axis of a
+    // projected CRS, else MOON_RADIUS. The message is printed in both cases.
     if (!body_radius_set) {
         double gdal_radius = dtm_reader.getInfo().proj_info.body_radius;
         if (gdal_radius > 0) {
@@ -1601,7 +1665,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // Stored value -> height in meters, now that the body radius is known.
+    // Stored value to height in meters, now that the body radius is known
     try {
         dtm_reader.resolveElevation(user_elev_scale, user_elev_offset, body_radius);
     } catch (const ptm::dem::DemElevationError& e) {
@@ -1610,9 +1674,8 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Create mesh generator (after load so body radius is resolved)
     MeshGenerator generator(dtm_reader, body_radius);
-    generator.setSouthPoleCoords(south_pole_coords);  // Apply south pole coordinate system
+    generator.setSouthPoleCoords(south_pole_coords);  // Stored only, no effect
     generator.setMaxEdge(max_edge_m);
     generator.setDensityExp(density_exp);
     generator.setQCEnabled(qc_enabled);
@@ -1623,18 +1686,15 @@ int main(int argc, char* argv[]) {
         generator.setROI(roi_center_lat, roi_center_lon, roi_radius_km, roi_max_points, roi_core_frac);
     }
     
-    // Generate mesh
     if (!generator.generateMesh(downsample_factor)) {
         std::cerr << "Error: Mesh generation failed\n";
         return 1;
     }
 
-    // Refuse to write an empty mesh. Reaching zero faces here is always a
-    // request that could not be honored -- an ROI center off the raster, an
-    // ROI radius smaller than a pixel, a --max-edge below the point spacing,
-    // or an all-NoData region. Writing the file anyway and printing "Success!"
-    // hands the caller a ~360-byte PLY that loads cleanly and simulates
-    // nothing, and callers (the GUI included) key on the exit code.
+    // An empty mesh means the request could not be met: an ROI center off the
+    // raster, an ROI radius below a pixel, a --max-edge below the point spacing,
+    // or an all-NoData region. No file is written and the exit code is 2, since
+    // callers such as the GUI test the exit code.
     if (generator.faceCount() == 0 || generator.vertexCount() == 0) {
         std::cerr << "\nERROR: the mesh is empty ("
                   << generator.vertexCount() << " vertices, "
@@ -1652,7 +1712,6 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
-    // Export to PLY
     if (!generator.exportToPLY(output_path)) {
         return 1;
     }

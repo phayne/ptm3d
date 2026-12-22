@@ -1,10 +1,19 @@
-// Checks src/cpp/tools/dem_elevation.h against scripts/dem_elevation_cases.tsv,
-// the same table src/python/tests/test_dem_elevation_rule.py runs through
-// scripts/dem_elevation.py. No GDAL needed.
-//
-//   ./build/bin/test_dem_elevation [dem_elevation_cases.tsv [dem_elevation_pds_cases.tsv]]
-//
-// Exit 0 when every case matches, 1 otherwise.
+/**
+ * @file test_dem_elevation.cpp
+ * @brief Test of the DEM elevation rule (dem_elevation.h) against the shared case tables.
+ *
+ * Runs ptm::dem::resolve on every row of scripts/dem_elevation_cases.tsv and
+ * ptm::dem::pdsNumberFromJson on every row of scripts/dem_elevation_pds_cases.tsv,
+ * the tables src/python/tests/test_dem_elevation_rule.py runs through
+ * scripts/dem_elevation.py. A case passes when an expected error is thrown, or
+ * when the scale and offset (or the keyword value) agree with the table to a
+ * relative tolerance of 1e-9 (absolute 1e-9 below magnitude 1). No GDAL is needed.
+ *
+ *   ./build/bin/test_dem_elevation [dem_elevation_cases.tsv [dem_elevation_pds_cases.tsv]]
+ *
+ * Exit 0 when every case passes. Exit 1 on any failure, a malformed row, a
+ * missing table, or a table with no cases.
+ */
 #include "dem_elevation.h"
 
 #include <cmath>
@@ -23,14 +32,23 @@
 #endif
 
 namespace {
+/// A table cell as a number, or std::nullopt for "-" (absent).
 std::optional<double> opt(const std::string& s) {
     if (s == "-") return std::nullopt;
     return std::stod(s);
 }
+/// a equals b within 1e-9 max(1, |b|).
 bool close(double a, double b) { return std::abs(a - b) <= 1e-9 * std::max(1.0, std::abs(b)); }
 }  // namespace
 
+/**
+ * @brief Run both case tables and print one line per case and a summary.
+ * @param argc, argv Optional paths to the rule table and the PDS keyword table
+ * @return 0 if every case passes, 1 otherwise.
+ */
 int main(int argc, char** argv) {
+    // Rule cases: name, meta_scale, meta_offset, meta_unit, is_integer,
+    // user_scale, user_offset, body_radius_m, expect (OK or ERROR), scale, offset.
     const std::string path = argc > 1 ? argv[1] : PTM_DEM_ELEVATION_CASES;
     std::ifstream in(path);
     if (!in) {
