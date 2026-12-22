@@ -28728,11 +28728,11 @@ int main(int argc, char** argv) {
                                      "  Those faces' depth maps would still hold"
                                      " iteration 0's uncoupled values while their"
                                      " statistics/temperature_*.bin holds the coupled"
-                                     " ones -- a disagreement nothing downstream could"
-                                     " see.\n"
-                                     "  Refusing to write. Re-run with"
-                                     " thermal.use_gpu: true (the GPU re-thermal DOES"
-                                     " carry it), or drop output.map_depths_m.\n";
+                                     " ones. Nothing downstream would see the"
+                                     " disagreement.\n"
+                                     "  Refusing to write. The GPU re-thermal, which"
+                                     " does carry it, failed (see the message above). Correct"
+                                     " the cause it names, or drop output.map_depths_m.\n";
                         return 1;
                     }
                     // CPU re-run on the SIMD-batch integrator. The whole mesh was solved
