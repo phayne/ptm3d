@@ -1,3 +1,7 @@
+/**
+ * @file albedo_registration_check.cpp
+ * @brief Lunar albedo map registration check (see albedo_registration_check.h).
+ */
 #include "albedo_registration_check.h"
 
 #include <algorithm>
@@ -14,15 +18,14 @@ constexpr double kPi = 3.14159265358979323846;
 
 struct ReferenceSite {
     double lat_deg;
-    double lon_deg;  // east longitude, IAU
+    double lon_deg;  // east longitude [deg], IAU_MOON frame
     const char* name;
 };
 
-// Lunar reference sites, IAU_MOON. Bond albedo from the same LRO-heritage
-// mapping the shipped map is derived from: maria ~0.07-0.09, highlands ~0.15-0.17.
-//
-// Aristarchus is deliberately NOT used as a bright anchor: it is sub-pixel at the
-// map's 1 deg/pixel sampling and reads dark, which would produce a false alarm.
+// Lunar reference sites, planetocentric latitude and east longitude [deg]. Bond
+// albedo of the maria about 0.07-0.09, of the highlands about 0.15-0.17.
+// Aristarchus is not a bright site: the crater (about 40 km across) spans little more than one
+// pixel of a 1 deg map (about 30 km), and the map value there mixes in the dark surroundings.
 const ReferenceSite kMoonDark[] = {
     {28.0, 17.5, "Mare Serenitatis"},
     {32.8, 344.4, "Mare Imbrium"},
@@ -38,19 +41,15 @@ const ReferenceSite kMoonBright[] = {
     {-43.3, 348.8, "Tycho ejecta"},
 };
 
-// Latitude axis: the bright/dark contrast alone detects a latitude flip only
-// weakly (measured +0.0141 against a +0.02 gate — 0.006 of headroom). Every
-// kMoonDark site is in the NORTHERN hemisphere, so reflecting those same sites
-// across the equator at unchanged longitude gives southern highlands: dark north,
-// bright south. A latitude flip swaps them, turning a measured +0.0546 into
-// -0.0546 — a clean sign change with an order of magnitude more margin.
-//
-// The northern half of that pair is exactly kMoonDark, so only the mirrors need
-// their own queries; the "north" mean IS the dark mean.
+// Latitude test: the bright - dark contrast detects a latitude flip only weakly
+// (about +0.014 against the 0.02 threshold). Every kMoonDark site is in the
+// northern hemisphere, and its reflection across the equator at the same longitude
+// lies in highlands, so the reflections are brighter by about 0.05 on a registered
+// map. A latitude flip reverses the sign. The northern mean is the dark mean, so
+// only the reflections need their own samples.
 
-// The sampled albedos ARE the evidence in this message, so format them
-// explicitly rather than inheriting whatever precision the ambient stream
-// happens to be carrying (which rounded them to "0.2" and "-0.0" in testing).
+// Fixed-point format for the sampled albedos in the messages, independent of the
+// stream's current precision
 std::string fmt(double v, int digits = 4) {
     std::ostringstream os;
     os << std::fixed << std::setprecision(digits) << v;
@@ -65,14 +64,15 @@ void unitVector(double lat_deg, double lon_deg, double v[3]) {
     v[2] = std::sin(la);
 }
 
-/// One query point and the albedo the mesh actually carries there.
+/// Albedo of the facet nearest to one query point.
 struct Sample {
     double albedo = 0.0;
     bool resolved = false;  ///< a face center lay within the separation tolerance
 };
 
-/// Nearest-face lookup for every query point in a SINGLE pass over the faces
-/// (which may number millions), rather than one full sweep per query.
+/// Albedo of the nearest facet (largest cosine of the angular separation) for every
+/// query point, in one pass over the facets. A query is resolved if that facet lies
+/// within kMaxAnchorSeparationDeg.
 std::vector<Sample> sampleQueries(const std::vector<double>& q_lat,
                                   const std::vector<double>& q_lon,
                                   const std::vector<double>& lat,
@@ -109,7 +109,7 @@ std::vector<Sample> sampleQueries(const std::vector<double>& q_lat,
     return out;
 }
 
-/// Mean over the resolved samples in [begin, end); `n` receives how many counted.
+/// Mean over the resolved samples with index in [begin, end). n receives their number.
 double meanResolved(const std::vector<Sample>& s, size_t begin, size_t end, int& n) {
     double sum = 0.0;
     n = 0;
@@ -132,25 +132,22 @@ AlbedoRegistrationReport checkAlbedoMapRegistration(
     const std::string& source_label) {
     AlbedoRegistrationReport report;
 
-    // Normalize here rather than at each call site: the config value arrives in
-    // whatever case the YAML used, and the surrounding code already repeats this
-    // proper-casing half a dozen times. Doing it inside the check means a caller
-    // cannot silently disable the guard by passing "moon".
+    // Capitalize the body name here, so that "moon" or "MOON" from a configuration
+    // is checked as well
     std::string body = body_name;
     if (!body.empty()) {
         std::transform(body.begin(), body.end(), body.begin(), ::tolower);
         body[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(body[0])));
     }
 
-    // Only bodies with a published dark/bright signature can be checked. Every
-    // other body (Europa, Mars, generic asteroids) returns silently.
+    // Only the Moon has reference sites. Other bodies return with no output.
     if (body != "Moon") {
         return report;
     }
 
     const size_t n = face_albedos.size();
     if (n == 0 || face_lat_deg.size() < n || face_lon_deg.size() < n) {
-        return report;  // no per-face geometry: nothing defensible to check
+        return report;  // no per-facet coordinates
     }
 
     const size_t n_dark = sizeof(kMoonDark) / sizeof(kMoonDark[0]);
@@ -180,13 +177,12 @@ AlbedoRegistrationReport checkAlbedoMapRegistration(
     const double dark_mean = meanResolved(s, 0, o_bright, dark_n);
     const double bright_mean = meanResolved(s, o_bright, o_south, bright_n);
     const double south_mean = meanResolved(s, o_south, s.size(), south_n);
-    // The northern half of the latitude pair is exactly the dark set.
+    // The northern sites of the latitude test are the dark sites
     const double north_mean = dark_mean;
     const int north_n = dark_n;
 
-    // A regional mesh does not contain the reference sites. Decline to judge
-    // rather than reporting a false positive off whatever face happens to be
-    // nearest to a point the mesh does not cover.
+    // A regional mesh does not cover the sites. No verdict, rather than one from
+    // facets far from them.
     if (dark_n < kMinResolvedAnchors || bright_n < kMinResolvedAnchors) {
         return report;
     }
@@ -200,7 +196,7 @@ AlbedoRegistrationReport checkAlbedoMapRegistration(
 
     const bool contrast_bad = (report.contrast < kMinAlbedoContrast);
 
-    // The latitude test needs both hemispheres resolved to mean anything.
+    // The latitude test needs sites resolved in both hemispheres
     const bool ns_usable = (north_n >= kMinResolvedAnchors && south_n >= kMinResolvedAnchors);
     report.ns_applicable = ns_usable;
     report.north_mare_mean = north_mean;
@@ -212,13 +208,11 @@ AlbedoRegistrationReport checkAlbedoMapRegistration(
     report.suspect = contrast_bad || lat_bad;
 
     if (report.suspect) {
-        // Deliberately NOT attributing an axis here. Measured on real fixtures, a
-        // pure longitude roll also drives the north/south statistic negative
-        // (-0.0185), and a pure latitude flip lands just under the contrast gate
-        // (+0.0187) — so neither statistic alone identifies the axis, and naming
-        // one would be a guess dressed as a diagnosis. Attribution belongs in
-        // verify_moon_albedo_registration.py, which has the source FITS and can
-        // score all four candidate transforms against it.
+        // The message names no axis: a longitude roll also makes the latitude
+        // statistic negative (about -0.019), and a latitude flip leaves the contrast
+        // slightly below the threshold (about +0.019), so neither statistic identifies
+        // the axis alone. scripts/verify_moon_albedo_registration.py compares the
+        // map with the source FITS under each candidate transform and does.
         std::cerr
             << "\n*** WARNING: lunar albedo map looks MISREGISTERED ***\n"
             << "    source: " << source_label << "\n"

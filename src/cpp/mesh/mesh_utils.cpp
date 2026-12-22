@@ -1,3 +1,8 @@
+/**
+ * @file mesh_utils.cpp
+ * @brief Mesh generation, mesh file readers and writers, and per-facet geometry
+ *        (see mesh_utils.h).
+ */
 #include "mesh_utils.h"
 #include <iostream>
 #include <cmath>
@@ -8,8 +13,8 @@
 #include <sstream>
 #include <iomanip>
 #include <limits>
-#include <filesystem>  // std::filesystem::path etc. (used below); libstdc++
-                       // does not pull this in transitively the way libc++ does
+#include <filesystem>  // std::filesystem, used below. libstdc++ does not
+                       // include it through other headers as libc++ does
 #include "../constants/constants.h"
 #include "../constants/numeric_constants.h"  // Direct include for RAD_TO_DEG
 #include "../thermal/thermal_model.h"
@@ -145,7 +150,6 @@ std::shared_ptr<ptm::Mesh> ptm::MeshUtils::importMeshFromFile(
     }
 }
 
-// Also add the complementary exportMeshToFile function
 void ptm::MeshUtils::exportMeshToFile(
     const std::string& filename,
     const std::shared_ptr<ptm::Mesh>& mesh,
@@ -208,11 +212,11 @@ void ptm::MeshUtils::exportMeshToFile(
 namespace constants = ptm_thermal::constants;
 
 namespace {
-    // Local fallback constants in case the includes don't work
+    // Not used
     const double PI = 3.14159265358979323846;
     const double RAD_TO_DEG_LOCAL = 180.0 / PI;
 
-    // Add this function to determine system endianness
+    // True on a little-endian host
     bool is_little_endian() {
         const uint16_t value = 0x0001;
         return *reinterpret_cast<const uint8_t*>(&value) == 0x01;
@@ -267,7 +271,8 @@ namespace {
         }
     }
     
-    // Read a value of the specified PLY type
+    // Read one value of a PLY scalar type as a double, swapping bytes when the file and
+    // host byte orders differ
     double readPLYPropertyValue(std::ifstream& file, PLYPropertyType type, bool is_little_endian_file) {
         switch (type) {
             case PLYPropertyType::CHAR: {
@@ -382,25 +387,17 @@ std::shared_ptr<Mesh> MeshUtils::getMesh() const {
 }
 
 void MeshUtils::setupMesh() {
-    // Defensive: a prior failed loadTopographicMesh used to null mesh_; if
-    // any other path leaves mesh_ unset, allocate a fresh one rather than
-    // dereferencing null below.
     if (!mesh_) {
         mesh_ = std::make_shared<Mesh>();
     }
     // Create an icosphere mesh for the body
     createIcosphereMesh(resolution_, *mesh_);
     
-    // Calculate face centers and normals
-    // For standard mesh, we don't need auto-orientation as normals are already correct
+    // The icosahedron is wound outward, so the winding normals need no orientation step
     calculateFaceProperties(false);
 
-    // For icosphere meshes (smooth spheres), replace geometric triangle normals
-    // with radial normals (normalized face center direction). The geometric normal
-    // of a triangle on a discretized sphere differs systematically from the true
-    // surface normal, with pentagon-adjacent faces having a larger deviation than
-    // hexagonal faces. This creates a ~0.5 K temperature bias at icosahedral
-    // pentagon vertices. Using radial normals eliminates this artifact.
+    // Replace the winding normals by the radial direction of each centroid, the
+    // sphere normal (see the header)
     std::cout << "Using radial normals for icosphere mesh (smooth sphere)" << std::endl;
     #pragma omp parallel for
     for (size_t i = 0; i < mesh_->face_centers.size(); i++) {
@@ -410,11 +407,7 @@ void MeshUtils::setupMesh() {
             mesh_->face_normals[i] = {{c[0]/r, c[1]/r, c[2]/r}};
         }
     }
-    // Record that the winding normals were deliberately discarded here, so that
-    // downstream consumers (notably the PTM_ILLUM_TRUE_NORMALS illumination
-    // override) do not silently recompute and reinstate them -- which would undo
-    // this pentagon-bias fix. This is an exact record of the substitution, not a
-    // mesh-type heuristic.
+    // Tells consumers that recompute winding normals (PTM_ILLUM_TRUE_NORMALS) to keep these
     mesh_->analytic_radial_normals = true;
 
     // Map faces to lat/lon coordinates
@@ -425,11 +418,11 @@ void MeshUtils::setupMesh() {
 }
 
 void MeshUtils::createIcosphereMesh(int resolution, Mesh& mesh) {
-    // Start with icosahedron vertices
+    // The 12 vertices of the icosahedron, (0, +-1, +-t) and its cyclic permutations
+    // with t the golden ratio, normalized to the unit sphere
     const double t = (1.0 + std::sqrt(5.0)) / 2.0;
     const double norm = std::sqrt(1.0 + t * t);
     
-    // Create the 12 vertices of the icosahedron
     std::vector<std::array<double, 3>> vertices = {
         {-1.0/norm, t/norm, 0},
         {1.0/norm, t/norm, 0},
@@ -445,7 +438,7 @@ void MeshUtils::createIcosphereMesh(int resolution, Mesh& mesh) {
         {-t/norm, 0, 1.0/norm}
     };
     
-    // Define the 20 triangular faces of the icosahedron
+    // The 20 faces, wound counterclockwise seen from outside
     std::vector<std::array<int, 3>> faces = {
         {0, 11, 5}, {0, 5, 1}, {0, 1, 7}, {0, 7, 10}, {0, 10, 11},
         {1, 5, 9}, {5, 11, 4}, {11, 10, 2}, {10, 7, 6}, {7, 1, 8},
@@ -453,7 +446,8 @@ void MeshUtils::createIcosphereMesh(int resolution, Mesh& mesh) {
         {4, 9, 5}, {2, 4, 11}, {6, 2, 10}, {8, 6, 7}, {9, 8, 1}
     };
     
-    // Refine mesh by subdivision
+    // Each subdivision splits every triangle into four at its edge midpoints, projected
+    // onto the unit sphere, so the mesh has 20 * 4^resolution faces
     for (int i = 0; i < resolution; i++) {
         std::vector<std::array<int, 3>> new_faces;
         std::map<std::pair<int, int>, int> midpoint_cache;
@@ -463,12 +457,11 @@ void MeshUtils::createIcosphereMesh(int resolution, Mesh& mesh) {
             int b = face[1];
             int c = face[2];
             
-            // Get midpoints
             int ab = getMidpoint(a, b, vertices, midpoint_cache);
             int bc = getMidpoint(b, c, vertices, midpoint_cache);
             int ca = getMidpoint(c, a, vertices, midpoint_cache);
             
-            // Create 4 new triangles
+            // Same winding as the parent
             new_faces.push_back({a, ab, ca});
             new_faces.push_back({b, bc, ab});
             new_faces.push_back({c, ca, bc});
@@ -478,7 +471,7 @@ void MeshUtils::createIcosphereMesh(int resolution, Mesh& mesh) {
         faces = new_faces;
     }
     
-    // Scale vertices to body radius (use runtime value if set, else compile-time default)
+    // Scale to the body radius [km]: setBodyRadius() if set, else constants::BODY_RADIUS
     const double radius = (body_radius_km_ > 0.0) ? body_radius_km_ : constants::BODY_RADIUS;
     for (auto& v : vertices) {
         double scale = radius / std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
@@ -490,12 +483,8 @@ void MeshUtils::createIcosphereMesh(int resolution, Mesh& mesh) {
     // Store the results in the mesh
     mesh.vertices = std::move(vertices);
     mesh.faces = std::move(faces);
-    // The geometry has just been replaced, so any earlier analytic-radial-normal
-    // substitution no longer describes it. Clearing here keeps the flag meaning
-    // exactly "the CURRENT face_normals were analytically substituted for the
-    // CURRENT vertices". Without this, createEllipsoidMesh -- which builds a unit
-    // icosphere here and then moves every vertex onto the ellipsoid -- would
-    // inherit a stale `true` from a preceding setupMesh() call.
+    // New geometry: the flag set by an earlier setupMesh() would not describe it.
+    // createEllipsoidMesh depends on this.
     mesh.analytic_radial_normals = false;
 }
 
@@ -504,20 +493,16 @@ void MeshUtils::setBodyRadius(double radius_km) {
 }
 
 void MeshUtils::createEllipsoidMesh(int resolution, double a_km, double b_km, double c_km) {
-    // Generate a unit icosphere then scale by direction-dependent ellipsoidal radius.
-    // a_km, b_km, c_km are the semi-axes along X, Y, Z respectively.
     Mesh& mesh = *mesh_;
 
-    // Build unit icosphere (vertices on unit sphere)
-    // Temporarily set body_radius_km_ to 0 so createIcosphereMesh uses
-    // the unit normalization then we'll scale ourselves.
+    // Unit icosphere: the body radius is set to 1 for this call and restored
     double saved_radius = body_radius_km_;
     body_radius_km_ = 1.0;  // Unit sphere
     createIcosphereMesh(resolution, mesh);
     body_radius_km_ = saved_radius;
 
-    // Now vertices are on a unit sphere. Scale each vertex by the
-    // direction-dependent ellipsoidal radius: (a*nx, b*ny, c*nz)
+    // Unit vector u -> (a u_x, b u_y, c u_z), a point of the ellipsoid. The vertex
+    // does not stay on its original radial line unless a = b = c.
     for (auto& v : mesh.vertices) {
         double r = std::sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
         if (r > 0.0) {
@@ -530,18 +515,11 @@ void MeshUtils::createEllipsoidMesh(int resolution, double a_km, double b_km, do
         }
     }
 
-    // Recompute face properties for the ellipsoidal geometry.
-    // The vertices have just moved, but the face COUNT has not -- and
-    // calculateFaceProperties' skip-cache keys only on array size, so without
-    // clearing it short-circuits ("already calculated, skipping recalculation")
-    // and every face_center / face_normal is retained from the UNDISPLACED
-    // sphere that the caller's earlier setupMesh() left behind. Measured on a
-    // 7/5/3 km ellipsoid at resolution 4: all 5120 face centers off by up to
-    // 2.279 km (mean 1.592 km), normals off by up to 23.88 deg, and the derived
-    // face latitudes off by up to 23.57 deg (mean 11.91 deg). Same trap, same
-    // remedy as tools/dem_mesh_generator.cpp. Face AREAS are unaffected:
-    // getFaceArea() derives them from the vertices on demand and never reads
-    // these arrays.
+    // The vertices moved but the face count did not. calculateFaceProperties skips
+    // the work when the arrays already have one entry per face, so they are cleared
+    // first, or the centroids and normals of a sphere built by an earlier setupMesh()
+    // would remain (test_ellipsoid_mesh checks this). Areas are computed from the
+    // vertices on demand and are not affected.
     mesh.face_normals.clear();
     mesh.face_centers.clear();
     calculateFaceProperties(false);
@@ -566,16 +544,12 @@ void MeshUtils::ensureOutwardNormals() {
         const auto& center = mesh_->face_centers[i];
         auto& normal = mesh_->face_normals[i];
         
-        // For a mesh centered at the origin, the face center vector
-        // should point in the same general direction as the normal
-        // (both should point outward from the center)
+        // With the body center at the origin an outward normal has c . n >= 0
         double dot = center[0] * normal[0] + 
                      center[1] * normal[1] + 
                      center[2] * normal[2];
         
-        // If dot product is negative, the normal points inward
         if (dot < 0) {
-            // Flip the normal
             normal[0] = -normal[0];
             normal[1] = -normal[1];
             normal[2] = -normal[2];
@@ -589,18 +563,15 @@ void MeshUtils::ensureOutwardNormals() {
                   << "% of faces)" << std::endl;
     }
     
-    // Mark that normals have been oriented
+    // Read by calculateFaceProperties(true) to skip recomputation
     mesh_->setProperty("normals_auto_oriented", "true");
 }
 
-// Updated loadTopographicMesh function using the robust method:
 bool ptm::MeshUtils::loadTopographicMesh(const std::string& filename) {
     std::cout << "Loading topographic mesh from: " << filename << std::endl;
 
-    // Load into a local first; only commit to mesh_ on success so that a
-    // partial-read failure (e.g. truncated lat/lon arrays) does not destroy
-    // the existing mesh_ and leave the object in a half-broken state. The
-    // fallback path in setupMesh() then has a valid mesh_ to repopulate.
+    // Read into a local, so that a short file leaves mesh_ as it was for the
+    // caller's fallback to setupMesh()
     auto loaded = importMeshFromFile(filename, vertex_elevations_);
 
     if (!loaded) {
@@ -618,15 +589,13 @@ bool ptm::MeshUtils::loadTopographicMesh(const std::string& filename) {
         resolution_ = 0;
     }
     
-    // For topographic meshes, ensure we have valid face properties.
-    // The topo binary file stores pre-computed normals and centers, so
-    // this only fires if they're somehow missing.
+    // The file stores normals and centroids. They are computed here only if absent.
     if (mesh_->face_normals.empty() || mesh_->face_centers.empty()) {
         calculateFaceProperties(false);
     }
     ensureOutwardNormals();
     
-    // Make sure we have lat/lon coordinates
+    // Facet latitudes and longitudes, if not already set
     if (mesh_->latitudes.empty() || mesh_->longitudes.empty()) {
         mapFacesToLatLon();
     }
@@ -690,9 +659,9 @@ bool ptm::MeshUtils::checkForTopographicMesh(const std::string& directory, int r
     }
 
     const std::string res_str = std::to_string(resolution);
-    // Modern (2026-04) layout: <dir>/<body>/topo_<body>_ico<N>.bin
+    // Current layout: <dir>/<body>/topo_<body>_ico<N>.bin
     const std::string ico_suffix = std::string("_ico") + res_str + ".bin";
-    // Legacy layout (kept for back-compat): <dir>/<Body>_Topo_res<N>.bin
+    // Older layout: <dir>/<Body>_Topo_res<N>.bin
     const std::string suffix_exact = std::string("_Topo_res") + res_str + ".bin";
 
     // Normalize body name variants
@@ -706,9 +675,9 @@ bool ptm::MeshUtils::checkForTopographicMesh(const std::string& directory, int r
     }
 
     // Direct candidates (fast path), in priority order:
-    //   1) <dir>/<body>/topo_<body>_ico<N>.bin       (modern, body subdir)
-    //   2) <dir>/topo_<body>_ico<N>.bin              (modern, flat)
-    //   3) <dir>/<Body>_Topo_res<N>.bin              (legacy)
+    //   1) <dir>/<body>/topo_<body>_ico<N>.bin       (current, body subdirectory)
+    //   2) <dir>/topo_<body>_ico<N>.bin              (current, flat)
+    //   3) <dir>/<Body>_Topo_res<N>.bin              (older, four capitalizations)
     std::vector<fs::path> direct_candidates = {
         dir / bn_lower / ("topo_" + bn_lower + ico_suffix),
         dir / ("topo_" + bn_lower + ico_suffix),
@@ -726,10 +695,10 @@ bool ptm::MeshUtils::checkForTopographicMesh(const std::string& directory, int r
         }
     }
 
-    // Directory scan with relaxed matching:
-    // 1) exact case-insensitive equality (Moon_Topo_res6.bin)
-    // 2) contains both "<body>" and "_topo_res<res>.bin" (allow separators)
-    // 3) if unique file matches "_topo_res<res>.bin", accept it as last resort
+    // Directory scan, case-insensitive:
+    // 1) equal to <body>_topo_res<N>.bin
+    // 2) else the only file containing both <body> and _topo_res<N>.bin
+    // 3) else, if no file contains <body>, the only file ending in _topo_res<N>.bin
     if (found.empty() && fs::exists(dir, ec)) {
         const std::string target_eq = to_lower(bn_lower + suffix_exact);
         const std::string target_suffix = to_lower(std::string("_topo_res") + res_str + ".bin");
@@ -808,27 +777,24 @@ void ptm::MeshUtils::normalizeVector(std::array<double, 3>& vec) {
 int ptm::MeshUtils::getMidpoint(int a, int b, 
                           std::vector<std::array<double, 3>>& vertices, 
                           std::map<std::pair<int, int>, int>& cache) {
-    // Ensure consistent order
+    // Key on the ordered pair, so both faces sharing the edge get one vertex
     if (b < a) std::swap(a, b);
     
-    // Check if we've already calculated this midpoint
     auto key = std::make_pair(a, b);
     auto it = cache.find(key);
     if (it != cache.end()) {
         return it->second;
     }
     
-    // Calculate midpoint
     std::array<double, 3> midpoint = {
         (vertices[a][0] + vertices[b][0]) * 0.5,
         (vertices[a][1] + vertices[b][1]) * 0.5,
         (vertices[a][2] + vertices[b][2]) * 0.5
     };
     
-    // Normalize to unit sphere
+    // Project onto the unit sphere
     normalizeVector(midpoint);
     
-    // Add new vertex
     int idx = vertices.size();
     vertices.push_back(midpoint);
     cache[key] = idx;
@@ -844,7 +810,7 @@ void ptm::MeshUtils::mapFacesToLatLon() {
         const auto& center = mesh_->face_centers[i];
         double r = std::sqrt(center[0] * center[0] + center[1] * center[1] + center[2] * center[2]);
         
-        // Simpler implementation
+        // Planetocentric latitude, east longitude in [-180, 180]
         double lat = std::asin(center[2] / r) * constants::RAD_TO_DEG;
         double lon = std::atan2(center[1], center[0]) * constants::RAD_TO_DEG;
         
@@ -876,8 +842,7 @@ bool ptm::MeshUtils::determineMeshHemisphere() {
         }
     }
     
-    // Return true for north hemisphere (positive average latitude)
-    // Return false for south hemisphere (negative average latitude)
+    // True if the mean latitude is >= 0
     bool is_north = true;
     
     if (valid_points > 0) {
@@ -894,10 +859,9 @@ bool ptm::MeshUtils::determineMeshHemisphere() {
     return is_north;
 }
 
-// Add a flag to handle hemisphere detection
 void ptm::MeshUtils::calculateFaceProperties(bool auto_orient_normals) {
 
-    // Check if face properties have already been calculated
+    // Arrays already sized to the face count are taken as current
     bool already_calculated = (!mesh_->face_normals.empty() && 
                             !mesh_->face_centers.empty() &&
                             mesh_->face_normals.size() == mesh_->faces.size() &&
@@ -915,15 +879,14 @@ void ptm::MeshUtils::calculateFaceProperties(bool auto_orient_normals) {
         return;
     }
 
-    // From here on the normals are recomputed from the vertex winding, so any
-    // earlier analytic radial substitution no longer describes them. (The two
-    // early returns above deliberately leave the flag alone: they change nothing.)
+    // The normals are recomputed from the winding below and are not radial afterward.
+    // The early returns above change nothing and leave the flag as it is.
     mesh_->analytic_radial_normals = false;
 
     mesh_->face_normals.resize(mesh_->faces.size());
     mesh_->face_centers.resize(mesh_->faces.size());
     
-    // Compute face centers and normals once
+    // Centroid and unit winding normal (v2 - v1) x (v3 - v1)
     #pragma omp parallel for
     for (size_t i = 0; i < mesh_->faces.size(); i++) {
         const auto& face = mesh_->faces[i];
@@ -931,14 +894,12 @@ void ptm::MeshUtils::calculateFaceProperties(bool auto_orient_normals) {
         const auto& v2 = mesh_->vertices[face[1]];
         const auto& v3 = mesh_->vertices[face[2]];
         
-        // Face center
         mesh_->face_centers[i] = {{
             (v1[0] + v2[0] + v3[0]) / 3.0,
             (v1[1] + v2[1] + v3[1]) / 3.0,
             (v1[2] + v2[2] + v3[2]) / 3.0
         }};
         
-        // Face normal
         std::array<double, 3> e1 = {{v2[0] - v1[0], v2[1] - v1[1], v2[2] - v1[2]}};
         std::array<double, 3> e2 = {{v3[0] - v1[0], v3[1] - v1[1], v3[2] - v1[2]}};
         std::array<double, 3> n = {{
@@ -950,28 +911,23 @@ void ptm::MeshUtils::calculateFaceProperties(bool auto_orient_normals) {
         mesh_->face_normals[i] = n;
     }
     
-    // Auto-orient normals to point outward from the mesh center
-    // This uses the robust dot product method: if (center · normal) < 0, flip the normal
+    // Reverse every normal with c . n < 0 (body center at the origin)
     if (auto_orient_normals) {
-        // Determine hemisphere for informational purposes only
+        // Printed only
         bool is_north_hemisphere = determineMeshHemisphere();
         std::cout << "Mesh hemisphere detection: "
                   << (is_north_hemisphere ? "Northern" : "Southern") << " hemisphere" << std::endl;
 
-        // Use robust outward-pointing normal check for all faces
         int flipped_count = 0;
         #pragma omp parallel for reduction(+:flipped_count)
         for (size_t i = 0; i < mesh_->face_normals.size(); i++) {
             const auto& center = mesh_->face_centers[i];
             auto& normal = mesh_->face_normals[i];
 
-            // For a mesh on a planetary surface, the face center vector (from origin)
-            // should point in the same general direction as the outward-pointing normal
             double dot = center[0] * normal[0] +
                          center[1] * normal[1] +
                          center[2] * normal[2];
 
-            // If dot product is negative, the normal points inward - flip it
             if (dot < 0) {
                 normal[0] = -normal[0];
                 normal[1] = -normal[1];
@@ -1055,11 +1011,8 @@ bool ptm::MeshUtils::exportMeshToVTK(const std::string& filename) const {
 }
 
 bool ptm::MeshUtils::importTriangulatedMesh(const std::string& filename, double scale_factor) {
-    /* 
-    std::cout << "Importing pre-triangulated mesh from: " << filename << std::endl;
-    */
     
-    // Check if this mesh has already been imported
+    // A mesh already loaded from this file is kept
     if (mesh_ && !mesh_->vertices.empty() && mesh_->getProperty("source_file") == filename) {
         std::cout << "Mesh from " << filename << " already imported, skipping re-import" << std::endl;
         return true;
@@ -1080,7 +1033,6 @@ bool ptm::MeshUtils::importTriangulatedMesh(const std::string& filename, double 
             vertex[1] *= scale_factor;
             vertex[2] *= scale_factor;
         }
-        //std::cout << "Applied scale factor of " << scale_factor << " to mesh" << std::endl;
     }
     
     // Set a property to indicate this is a custom mesh
@@ -1089,21 +1041,16 @@ bool ptm::MeshUtils::importTriangulatedMesh(const std::string& filename, double 
     // Set the source file property
     mesh_->setProperty("source_file", filename);
     
-    // Calculate face properties only if not already done
+    // loadMeshFromFile() has already computed them, before the scaling above
     if (mesh_->face_normals.empty() || mesh_->face_centers.empty()) {
         calculateFaceProperties(true);
     } else {
-        //std::cout << "Face properties already calculated, skipping recalculation" << std::endl;
     }
     // Map faces to lat/lon coordinates if not already done
     if (mesh_->latitudes.empty() || mesh_->longitudes.empty()) {
         mapFacesToLatLon();
     }
     
-    /*
-    std::cout << "Successfully imported mesh with " << mesh_->vertices.size() << " vertices and " 
-              << mesh_->faces.size() << " faces" << std::endl;
-    */
     
     return true;
 }
@@ -1181,7 +1128,7 @@ bool ptm::MeshUtils::exportIlluminationToVTK(
                 vtk << illum_value << "\n";
             }
             
-            // Primary reflected - ADD THIS
+            // Primary reflected
             vtk << "SCALARS primary_reflected_" << t << " float 1\n";
             vtk << "LOOKUP_TABLE default\n";
             for (size_t f = 0; f < mesh->faces.size(); f++) {
@@ -1217,7 +1164,7 @@ bool ptm::MeshUtils::exportIlluminationToVTK(
 }
 
 bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
-    std::ifstream file(filename, std::ios::binary);  // OPEN IN BINARY (works for ASCII too)
+    std::ifstream file(filename, std::ios::binary);  // binary mode, which also reads ASCII files
     if (!file.is_open()) {
         std::cerr << "Error: Could not open file: " << filename << std::endl;
         return false;
@@ -1232,7 +1179,7 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
     std::transform(file_extension.begin(), file_extension.end(), file_extension.begin(), ::tolower);
 
 #ifdef PTM_USE_VTK_READER
-    // Try robust VTK reader first (replicates PyVista)
+    // Read through the VTK library first, as PyVista does
     if (file_extension == "vtk" || file_extension == "vtu" || file_extension == "vtp") {
         std::cout << "Loading VTK file (VTK reader): " << filename << std::endl;
         std::vector<std::array<double,3>> vtx;
@@ -1284,7 +1231,7 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
                 vertices.push_back({x, y, z});
             }
             else if (type == "f") {
-                // Face data - handle basic face definitions (vertices only)
+                // Face: three corners. Only the vertex indices are used.
                 std::string v1_str, v2_str, v3_str;
                 int v1, v2, v3;
 
@@ -1327,7 +1274,7 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
             // Ignore other OBJ elements (vt, vn, etc.)
         }
 
-        // Check if we have valid data
+        // An OBJ file with no vertices or no faces is an error
         if (vertices.empty() || faces.empty()) {
             std::cerr << "Error: No valid vertices or faces found in OBJ file" << std::endl;
             return false;
@@ -1341,11 +1288,8 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
                   << mesh_->faces.size() << " faces from OBJ file" << std::endl;
     }
     else if (file_extension == "ply") {
-        /*
-        std::cout << "Loading PLY file: " << filename << std::endl;
-        */
         
-        // Variables for PLY parsing
+        // Header: format, then elements with their properties, up to end_header
         std::string format = "ascii";  // Default format
         bool is_binary = false;
         std::vector<PLYElement> elements;
@@ -1477,7 +1421,7 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
                 mesh_->vertices[i] = {coords[0], coords[1], coords[2]};
             }
         } else {
-            // ASCII format - existing code
+            // ASCII format
             for (int i = 0; i < vertex_element->count; i++) {
                 if (!std::getline(file, line) || line.empty()) {
                     std::cerr << "Error: Unexpected end of file while reading vertices" << std::endl;
@@ -1541,7 +1485,7 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
                 }
             }
         } else {
-            // ASCII format - existing code
+            // ASCII format. The vertex list must be the first property of a face line.
             for (int i = 0; i < face_element->count; i++) {
                 if (!std::getline(file, line) || line.empty()) {
                     std::cerr << "Error: Unexpected end of file while reading faces" << std::endl;
@@ -1573,7 +1517,7 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
             }
         }
         
-        // Resize faces array if we skipped some non-triangular faces
+        // Drop the slots left by faces that were not triangles
         if (valid_faces < face_element->count) {
             mesh_->faces.resize(valid_faces);
         }
@@ -1670,7 +1614,7 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
                     }
                     std::getline(file, line); // consume EOL
                 } else {
-                    // BINARY POINTS (float or double, big-endian by spec but in practice may vary)
+                    // Binary POINTS, float or double, big-endian as the legacy VTK format specifies
                     const bool host_le = is_le();
                     const size_t comps = static_cast<size_t>(point_count) * 3;
                     if (type == "float") {
@@ -1682,7 +1626,7 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
                         }
                         for (size_t i = 0; i < comps; ++i) {
                             uint32_t w = buf[i];
-                            // legacy expects big-endian; swap on little-endian hosts
+                            // Big-endian data: swap on a little-endian host
                             if (host_le) w = bswap32(w);
                             float fv;
                             std::memcpy(&fv, &w, sizeof(float));
@@ -1744,10 +1688,8 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
                             if (!(cs >> v0 >> v1 >> v2)) { ascii_ok = false; break; }
                             faces_ascii.push_back({v0, v1, v2});
                         } else {
-                            // skip rest of indices for non-tri cells
+                            // Cells that are not triangles are read and skipped
                             for (int j=0;j<nverts;++j) { int dummy; if (!(cs >> dummy)) { ascii_ok = false; break; } }
-                            // triangulate simple fan if we want; for now, skip non-tri to keep behavior consistent
-                            // ascii_ok = false; break;
                         }
                     }
                     if (ascii_ok && !faces_ascii.empty()) {
@@ -1759,7 +1701,8 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
                     file.seekg(save_pos);
                 }
 
-                // Binary parsing fallback: try big-endian 32-bit, then little 32-bit, then big 64-bit, then little 64-bit
+                // Binary: try 32-bit big-endian, 32-bit little-endian, 64-bit big-endian, then
+                // 64-bit little-endian. A cell with more than 1024 vertices rejects a layout.
                 auto parse_cells_binary = [&](bool swap_bytes, bool use64)->bool {
                     std::vector<std::array<int,3>> out;
                     out.reserve(cell_count);
@@ -1828,7 +1771,7 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
                 return false;
             }
             else if (section == "CELL_TYPES") {
-                // Skip types; triangles expected
+                // Cell types are read and not used
                 int count;
                 if (!(iss >> count)) {
                     std::cerr << "Error: Failed to parse CELL_TYPES header: " << header << std::endl;
@@ -1880,12 +1823,8 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
         return false;
     }
     
-    /*
-    std::cout << "Loaded mesh with " << mesh_->vertices.size() << " vertices and " 
-              << mesh_->faces.size() << " faces from " << filename << std::endl;
-    */
     
-    // Update face normals, centers, etc.
+    // Centroids, outward normals, latitudes and longitudes
     calculateFaceProperties(true);
     mapFacesToLatLon();
     
@@ -1893,16 +1832,14 @@ bool ptm::MeshUtils::loadMeshFromFile(const std::string& filename) {
 }
 
 std::pair<double, double> ptm::MeshUtils::latLonFromCartesian(double x, double y, double z) const {
-    // Calculate radius
+    // Planetocentric latitude and east longitude [deg]
     double radius = std::sqrt(x*x + y*y + z*z);
     
-    // Calculate latitude (declination) in radians, then convert to degrees
     double lat = std::asin(z / radius) * constants::RAD_TO_DEG;
     
-    // Calculate longitude in radians, then convert to degrees
     double lon = std::atan2(y, x) * constants::RAD_TO_DEG;
     
-    // Adjust longitude to [0, 360) range
+    // Longitude in [0, 360), unlike mapFacesToLatLon
     if (lon < 0) {
         lon += 360.0;
     }
@@ -1914,7 +1851,7 @@ double ptm::MeshUtils::getFaceArea(int face_idx) const {
     if (!mesh_ || face_idx < 0 || static_cast<size_t>(face_idx) >= mesh_->faces.size())
         return 0.0;
 
-    // Prefer geometric area from vertices if available
+    // Half the magnitude of (v1 - v0) x (v2 - v0)
     if (!mesh_->vertices.empty()) {
         const auto& f = mesh_->faces[face_idx];
         const auto& v0 = mesh_->vertices[f[0]];
@@ -1932,8 +1869,8 @@ double ptm::MeshUtils::getFaceArea(int face_idx) const {
         return 0.5 * mag;
     }
 
-    // Fallback: estimate from spherical cap if only centers are known (very rough)
-    // Assume roughly equal-area tessellation on a sphere of unit radius
+    // Without vertices: the unit sphere divided equally among the faces, a rough value
+    // in units that need not match the mesh
     if (!mesh_->face_centers.empty()) {
         const double total_area = 4.0 * M_PI;
         return total_area / static_cast<double>(mesh_->face_centers.size());
@@ -1943,8 +1880,8 @@ double ptm::MeshUtils::getFaceArea(int face_idx) const {
 }
 
 bool ptm::MeshUtils::importDEMData(const std::string& filename, bool /*createMesh*/, double /*radius*/) {
-    // Minimal stub to satisfy linkage; full DEM->mesh path is handled by dedicated tools.
-    // Viewshed workflows should load triangulated meshes (PLY/OBJ/VTK) instead.
+    // Not implemented. DEMs are converted to meshes by separate tools, and the viewshed
+    // code loads triangulated meshes (PLY, OBJ, VTK) instead.
     std::cerr << "MeshUtils::importDEMData not implemented in this build for: " << filename
               << " (use a triangulated mesh file: .ply/.obj/.vtu)\n";
     return false;
@@ -1954,7 +1891,7 @@ bool ptm::MeshUtils::importDEMData(const std::string& filename, bool /*createMes
 #ifdef PTM_USE_VTK_READER
 namespace ptm {
 
-// Convert vtkPolyData to local mesh buffers (triangulated, cleaned)
+// Clean and triangulate a vtkPolyData and copy its points and triangles
 static bool vtkToMesh(vtkPolyData* poly,
                       std::vector<std::array<double,3>>& outVerts,
                       std::vector<std::array<int,3>>& outFaces)
@@ -2019,7 +1956,7 @@ static bool vtkToMesh(vtkPolyData* poly,
     return !outFaces.empty();
 }
 
-// Read .vtk/.vtu/.vtp via VTK (mirrors PyVista path)
+// Read a .vtk, .vtu or .vtp file through the VTK library, as PyVista does
 static bool loadMeshFromVTKWithVTK(const std::string& filename,
                                    std::vector<std::array<double,3>>& vertices,
                                    std::vector<std::array<int,3>>& faces)

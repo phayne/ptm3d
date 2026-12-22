@@ -1,26 +1,25 @@
 #pragma once
-// ONE definition of "which side of each face is the surface", shared by
-// the engine and the mc_ref_pp view-factor referee, so the two can never disagree again.
-//
-// Background: the Moon3D 509k crater mesh is consistently wound INTO the Moon. The
-// engine orients faces outward for illumination, but mc_ref_pp traced along the raw winding, so
-// the paper's v4 view-factor matrix described the crater's UNDERSIDE. Nothing caught it: the
-// CSR's mesh-identity hash is built from face areas, which do not depend on the winding.
-//
-// The two rules are the engine's own (illumination_model.cpp):
-//   radial_per_face   (default)  flip a face iff dot(center, n_winding) < 0
-//                                (illumination_model.cpp radial-flip block; also MeshUtils
-//                                ensureOutwardNormals / auto_orient_normals).
-//   winding_majority  (env PTM_ILLUM_TRUE_NORMALS=1)  keep the winding, with ONE global sign
-//                                per edge-connected component chosen by a radial-outward
-//                                majority vote; refused (falls back to radial_per_face) when
-//                                more than 1% of faces' worth of manifold half-edges are
-//                                inconsistent (illumination_model.cpp PTM-Class1 block). The
-//                                union-find, the half-edge consistency count and the vote are
-//                                reproduced here verbatim.
-// The result is a per-face sign relative to the RAW winding (+1 keep, -1 reverse) and an FNV-1a
-// digest of it, which mc_ref_pp records in its STATS, the assembler copies into the CSR
-// provenance, and the engine compares against its own before it accepts a CSR.
+/**
+ * @file face_orientation.h
+ * @brief Which side of each facet is the surface, shared by the engine and the
+ *        offline view-factor tool mc_ref_pp.
+ *
+ * A mesh may be wound into the body. A view-factor matrix traced along the raw
+ * winding then describes the underside of the terrain, and the matrix's mesh
+ * hash (built from facet areas) cannot detect it. Both programs therefore take
+ * the facet sides from this header.
+ *
+ * The two rules are those of the illumination model:
+ * radial_per_face (default) reverses a facet when c . n < 0, with c the facet
+ * centroid and n the winding normal, as MeshUtils::ensureOutwardNormals does.
+ * winding_majority (environment PTM_ILLUM_TRUE_NORMALS) keeps the winding and
+ * chooses one sign per edge-connected component by a majority vote of c . n >= 0.
+ * It falls back to radial_per_face when the number of edges traversed in the same
+ * direction by two facets exceeds 1% of the facet count.
+ *
+ * @note The union-find, the edge consistency count and the vote are copies of the
+ *       code in IlluminationModel. Change both together.
+ */
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -33,37 +32,56 @@
 
 namespace ptm { namespace orient {
 
+/**
+ * @brief Facet sides relative to the raw winding, and their digest.
+ *
+ * The digest is recorded by mc_ref_pp, copied into the provenance of the
+ * assembled matrix, and compared with the engine's own digest before the engine
+ * uses a matrix supplied through PTM_HMATRIX_VF_REPLACE.
+ */
 struct FaceOrientation {
-    std::string rule;             // rule actually applied: "radial_per_face" | "winding_majority"
-    std::string rule_requested;   // what the environment asked for
+    std::string rule;             // rule applied: "radial_per_face" or "winding_majority"
+    std::string rule_requested;   // rule asked for by the caller
     std::vector<int8_t> sign;     // +1 keep raw winding, -1 reverse it
     size_t n_faces = 0;
     size_t n_reversed = 0;        // faces with sign -1
-    size_t inconsistent = 0;      // same-direction manifold half-edges (winding_majority only)
-    bool fell_back = false;       // winding_majority requested but refused (> 1% inconsistent)
-    uint64_t digest = 0;          // FNV-1a 64 over n_faces bytes (1 = keep, 0 = reverse)
+    size_t inconsistent = 0;      // same-direction edge pairs (winding_majority only)
+    bool fell_back = false;       // winding_majority asked for, radial_per_face used
+    uint64_t digest = 0;          // signDigest() over n_faces bytes (1 = keep, 0 = reverse)
 };
 
-// Same parsing as illumination_model.cpp (PTM_ILLUM_TRUE_NORMALS: 1/t/T/y/Y = on).
+/// True if PTM_ILLUM_TRUE_NORMALS starts with 1, t, T, y or Y, the parsing used by
+/// the illumination model.
 inline bool trueNormalsRequestedFromEnv() {
     if (const char* tn = std::getenv("PTM_ILLUM_TRUE_NORMALS"))
         return tn[0]=='1'||tn[0]=='t'||tn[0]=='T'||tn[0]=='y'||tn[0]=='Y';
     return false;
 }
 
+/// 64-bit FNV-1a hash of the signs, one byte per facet (1 keep, 0 reverse), with offset basis
+/// 1469598103934665603 instead of the standard 14695981039346656037. Digests stored in matrix
+/// provenance files use this value, so it must not change.
 inline uint64_t signDigest(const std::vector<int8_t>& s) {
     uint64_t h = 1469598103934665603ULL;
     for (int8_t v : s) { h ^= static_cast<uint64_t>(v > 0 ? 1 : 0); h *= 1099511628211ULL; }
     return h;
 }
 
+/// The value as 16 lowercase hexadecimal digits.
 inline std::string hex16(uint64_t v) {
     char b[17]; std::snprintf(b, sizeof(b), "%016llx", static_cast<unsigned long long>(v));
     return std::string(b);
 }
 
-// V: vertex positions in the body-centered frame the engine uses (the radial test needs the
-// body center at the origin). F: triangles (any container of 3 ints).
+/**
+ * @brief Side of every facet under the radial_per_face or winding_majority rule.
+ *
+ * @param V  Vertex positions in the body-centered frame. The radial test needs the
+ *           body center at the origin.
+ * @param F  Triangles, each indexable as F[i][0..2]
+ * @param want_winding_majority  Ask for winding_majority, else radial_per_face
+ * @return Per-facet signs relative to the raw winding, the rule used and the digest.
+ */
 template <class VArr, class FArr>
 FaceOrientation computeFaceOrientation(const VArr& V, const FArr& F, bool want_winding_majority) {
     FaceOrientation r;
@@ -71,6 +89,7 @@ FaceOrientation computeFaceOrientation(const VArr& V, const FArr& F, bool want_w
     r.n_faces = nfc;
     r.rule_requested = want_winding_majority ? "winding_majority" : "radial_per_face";
     r.sign.assign(nfc, 1);
+    // Centroid and unit winding normal (v1 - v0) x (v2 - v0) of every facet
     std::vector<std::array<double,3>> nwv(nfc), ctr(nfc);
     for (size_t i = 0; i < nfc; ++i) {
         const auto& a = V[F[i][0]]; const auto& b = V[F[i][1]]; const auto& c = V[F[i][2]];
@@ -89,6 +108,9 @@ FaceOrientation computeFaceOrientation(const VArr& V, const FArr& F, bool want_w
         for (size_t i = 0; i < nfc; ++i) parent[i] = static_cast<int>(i);
         auto uf_find = [&parent](int x){ while (parent[x]!=x){ parent[x]=parent[parent[x]]; x=parent[x]; } return x; };
         auto uf_union = [&](int a,int b){ int ra=uf_find(a), rb=uf_find(b); if (ra!=rb) parent[ra]=rb; };
+        // Join facets that share an edge into components. Two facets with a
+        // consistent winding traverse their shared edge in opposite directions.
+        // For an edge with more than two facets each is compared with the last.
         std::unordered_map<uint64_t,std::pair<int,int>> emap;
         emap.reserve(nfc*3);
         size_t inconsistent = 0;
@@ -111,9 +133,10 @@ FaceOrientation computeFaceOrientation(const VArr& V, const FArr& F, bool want_w
         }
         r.inconsistent = inconsistent;
         if (inconsistent > nfc / 100) {
-            r.fell_back = true;            // the engine refuses TRUE normals here -> radial flip
+            r.fell_back = true;            // the illumination model also uses the radial flip here
             use_majority = false;
         } else {
+            // One sign per component, by majority vote of c . n >= 0
             std::unordered_map<int,long> vote;
             for (size_t i = 0; i < nfc; ++i) {
                 const auto& c = ctr[i];
@@ -124,6 +147,7 @@ FaceOrientation computeFaceOrientation(const VArr& V, const FArr& F, bool want_w
                 r.sign[i] = (vote[uf_find(static_cast<int>(i))] >= 0) ? 1 : -1;
         }
     }
+    // radial_per_face: reverse every facet whose winding normal points toward the origin
     if (!use_majority) {
         for (size_t i = 0; i < nfc; ++i) {
             const auto& c = ctr[i];
