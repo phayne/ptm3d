@@ -238,7 +238,7 @@ void warnUnreadThermophysicalKeys(const YAML::Node& thermo) {
          << " key(s) under `thermophysical:` are read by nothing and have NO effect: ";
     for (size_t i = 0; i < dead.size(); ++i)
         line << (i ? ", " : "") << dead[i];
-    line << " -- editing them changes no result. Named properties are honored only under "
+    line << ". Editing them changes no result. Named properties are honored only under "
             "`generic_body.surface:`; on a built-in body use the `*_override` keys. "
             "See docs/KNOWN_LIMITATIONS.md.";
     std::cerr << line.str() << std::endl;
@@ -308,7 +308,7 @@ void warnUnreadGenericBodyKeys(const YAML::Node& gb) {
     line << "[config] WARNING: " << dead.size()
          << " key(s) under `generic_body:` are read by nothing and have NO effect: ";
     for (size_t i = 0; i < dead.size(); ++i) line << (i ? ", " : "") << dead[i];
-    line << " -- editing them changes no result (misspelled? see "
+    line << ". Editing them changes no result (misspelled? see "
             "examples/quickstart_asteroid_diurnal.yaml for the key set).";
     std::cerr << line.str() << std::endl;
 }
@@ -373,7 +373,7 @@ void warnUnreadFluxCubeKeys(const YAML::Node& fc) {
     line << "[config] WARNING: " << dead.size()
          << " key(s) under `flux_cubes:` are read by nothing and have NO effect: ";
     for (size_t i = 0; i < dead.size(); ++i) line << (i ? ", " : "") << dead[i];
-    line << " -- editing them changes no result. See docs/flux-cubes.md.";
+    line << ". Editing them changes no result. See docs/flux-cubes.md.";
     std::cerr << line.str() << std::endl;
 }
 
@@ -411,7 +411,7 @@ void warnUnreadShadowDepthKeys(const YAML::Node& sd) {
     line << "[config] WARNING: " << dead.size()
          << " key(s) under `shadow_depth:` are read by nothing and have NO effect: ";
     for (size_t i = 0; i < dead.size(); ++i) line << (i ? ", " : "") << dead[i];
-    line << " -- editing them changes no result.";
+    line << ". Editing them changes no result.";
     std::cerr << line.str() << std::endl;
 }
 
@@ -479,10 +479,10 @@ void requireYamlSequence(const YAML::Node& node,
 // device would therefore select every GPU next to gpu_devices: 0, a load that
 // can hang some GPU drivers.
 const char* const kDeviceIdsConsequence =
-    "the device list would be EMPTY, and an empty list is not 'no devices' -- "
-    "it means NO EXPLICIT PIN, so the run falls back to `gpu_devices` (1 = the "
+    "the device list would be EMPTY, and an empty list is not 'no devices'. "
+    "It means NO EXPLICIT PIN, so the run falls back to `gpu_devices` (1 = the "
     "first enumerated GPU, 0/auto = EVERY enumerated GPU). A scalar meant to "
-    "pin one card therefore drops the pin instead of honoring it, silently, "
+    "pin one card would drop the pin with no message, "
     "and beside `gpu_devices: 0` it selects every card on the machine";
 
 } // namespace
@@ -713,7 +713,7 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                 for (const char* k : {"safety", "r_cap"}) {
                     if (ex[k]) {
                         std::cerr << "Warning: thermal.eq_extrapolation." << k
-                                  << " is no longer a knob and is IGNORED; the value is now "
+                                  << " is not a setting and is IGNORED. The value is "
                                      "an internal constant (safety 3.0, r_cap 0.9995).\n";
                     }
                 }
@@ -987,7 +987,7 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                 throw std::runtime_error(
                     "flux_cubes: BOTH `cache_file` and `cache_files` are set. They are "
                     "the single-cache and multi-height spellings of the same input and "
-                    "only one can be honored; picking one silently would make the other "
+                    "only one can be honored. Using one would make the other "
                     "look like it was read. Use `cache_files:` (a list) for one or more "
                     "heights, or `cache_file:` for exactly one.");
             }
@@ -1103,8 +1103,8 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                 config.radiation.beaming = true;
                 std::cerr << "[config] NOTE: radiation.rms_slope_deg = "
                           << config.radiation.rms_slope_deg << " > 0 with no radiation.beaming "
-                             "key. This is the pre-2026-08-25 implicit switch, so beaming is "
-                             "ON for this run. Add 'beaming: true' to the config to state the "
+                             "key, so beaming is ON for this run (a positive slope alone turns "
+                             "it on). Add 'beaming: true' to the config to state the "
                              "intent explicitly." << std::endl;
             }
             // Radiance-weighted view-factor pruning threshold [W m^-2], 0 = off.
@@ -1186,9 +1186,9 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                     requireYamlSequence(shape["semi_axes_km"],
                                         "generic_body.shape.semi_axes_km",
                                         "three semi-axes a, b, c in kilometers",
-                                        "the body would silently keep its DEFAULT "
-                                        "shape -- the axes in this file would not be "
-                                        "applied to anything",
+                                        "the body would keep its DEFAULT "
+                                        "shape with no message, and the axes in this file "
+                                        "would not be applied to anything",
                                         "shape:\n        semi_axes_km: [1.2, 1.0, 0.9]");
                     if (shape["semi_axes_km"].size() != 3) {
                         std::ostringstream os;
@@ -1914,8 +1914,8 @@ bool ConfigParser::generateTemplate(const std::string& filename) {
     out << "                                      # The block is equilibration_orbits / cycles long, so\n";
     out << "                                      # the INTEGRATED spin-up stays equilibration_orbits and\n";
     out << "                                      # only the flux RAM and illumination cost fall (by N).\n";
-    out << "                                      # Unset = 1. Before 2026-08-11 the default was 2 and\n";
-    out << "                                      # the integrated total was cycles x orbits.\n";
+    out << "                                      # Unset = 1. Otherwise >= 1. CPU runs use one replay\n";
+    out << "                                      # of the full block, with a notice.\n";
     out << "  # eq_extrapolation:                  # Pass-stride RRE on the equilibration state. DEFAULT OFF.\n";
     out << "  #   method: off                      #   off | rre\n";
     out << "  #   order_p: 4                       #   3 or 4; needs equilibration_cycles >= order_p + 1\n";
@@ -1977,8 +1977,8 @@ bool ConfigParser::generateTemplate(const std::string& filename) {
     out << "  location_data: \"\"                   # Custom location data\n";
     out << "  skip_time_series: false             # Skip per-step binary files (saves disk; statistics still computed)\n";
     out << "  write_raw_stats: false              # Write merge-friendly raw stats (statistics/_raw/*.bin) for chunked runs\n";
-    out << "  map_depths_m: []                    # Mesh-wide temperature maps AT DEPTH (m). [] = off (byte-neutral)\n";
-    out << "  map_depth_snap_to_node: true        # Snap each depth to the nearest grid node (off-node interpolation costs ~0.195 K at A=160 K)\n";
+    out << "  map_depths_m: []                    # Mesh-wide temperature maps AT DEPTH (m). [] = off\n";
+    out << "  map_depth_snap_to_node: true        # Snap each depth to the nearest grid node (false = interpolate linearly between nodes)\n";
     out << "  map_depth_stats: [avg, max, min]    # Which statistics to write per depth\n";
     out << "  skip_mesh: false                    # Skip writing mesh.ply (used by chunked workflow on chunks 1+)\n\n";
 
@@ -2074,8 +2074,8 @@ bool ConfigParser::validate(const SimulationConfig& config) {
         }
         if (config.thermal.lateral_conduction &&
             !(config.thermal.lateral_cg_rel_tol > 0.0 && config.thermal.lateral_cg_rel_tol <= 1e-8)) {
-            std::cerr << "Error: thermal.lateral_cg_rel_tol must be in (0, 1e-8] (Fermi: unconverged lateral "
-                         "solves are FATAL, and 1e-8 is the ceiling); got "
+            std::cerr << "Error: thermal.lateral_cg_rel_tol must be in (0, 1e-8] (an unconverged lateral "
+                         "solve stops the run, and 1e-8 is the loosest tolerance allowed); got "
                       << config.thermal.lateral_cg_rel_tol << std::endl;
             valid = false;
         }
@@ -2156,11 +2156,11 @@ bool ConfigParser::validate(const SimulationConfig& config) {
         if (ex.method == "rre") {
             if (ex.order_p < 3) {
                 std::cerr << "Error: thermal.eq_extrapolation.order_p must be >= 3; got "
-                          << ex.order_p << ". order_p=2 is not merely weak, it is HARMFUL "
-                             "(measured 54.82 K worst-column error vs 31.88 K for plain "
-                             "2-pass cycling): the seed sits outside the linear regime and a "
-                             "degree-1 annihilator cannot remove it. Refusing rather than "
-                             "silently raising it." << std::endl;
+                          << ex.order_p << ". order_p=2 makes the worst-column error "
+                             "larger than plain 2-pass cycling: "
+                             "the seed sits outside the linear regime and a "
+                             "degree-1 annihilator cannot remove it. The value is not "
+                             "raised automatically." << std::endl;
                 valid = false;
             }
             if (ex.tol_K <= 0.0) {

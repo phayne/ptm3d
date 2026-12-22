@@ -202,8 +202,8 @@ void applyConfigFile(Options& o) {
     if (root["generic_body"]) {
         refuse("this config uses a `generic_body:` block. Its property mapping "
                "lives in ptm_thermal_sim's applyConfiguredThermo and is not "
-               "mirrored here; a second-best copy of it would be exactly the "
-               "kind of silent substitution this tool exists to avoid. Pass "
+               "repeated here, so this tool cannot derive the run's "
+               "properties from the config. Pass "
                "--ks= --kd= --rhos= --rhod= --cp0= --H= --day= --eps= --chi= "
                "explicitly (the same overrides dump_thermal_grid takes).");
     }
@@ -231,11 +231,11 @@ void applyConfigFile(Options& o) {
         if (th["geothermal_heat_flow"]) {
             const double v = th["geothermal_heat_flow"].as<double>();
             std::cout << "[config] thermal.geothermal_heat_flow = " << v
-                      << " W/m^2 -- NOT used. Qb is read out of the state's own\n"
-                         "         bottom boundary condition and the two are "
-                         "compared below (: this key was inert on\n"
-                         "         every solver entry point for the whole moon3d "
-                         "campaign).\n";
+                      << " W/m^2 is NOT used by this\n"
+                         "         audit. Qb is read out of the state's own "
+                         "bottom boundary\n"
+                         "         condition and the two are compared "
+                         "below.\n";
         }
     }
 
@@ -244,7 +244,7 @@ void applyConfigFile(Options& o) {
         if (tp["constant_thermal_inertia"] &&
             tp["constant_thermal_inertia"].as<double>() > 0.0)
             refuse("this config uses constant_thermal_inertia > 0, which "
-                   "silently zeroes chi and collapses kd->ks / rhod->rhos "
+                   "sets chi to 0 and collapses kd->ks / rhod->rhos "
                    "inside the engine . Reproducing that here "
                    "would duplicate the rule; pass the resulting properties "
                    "explicitly instead.");

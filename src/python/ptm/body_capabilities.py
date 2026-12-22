@@ -125,8 +125,8 @@ def capability_for(body):
         if lowered == name.lower():
             return BODY_CAPABILITIES[name]
     raise KeyError(
-        f"{body!r} is not an implemented body; the engine refuses it at config "
-        f"parse. Implemented: {', '.join(IMPLEMENTED_BODIES)}. Use a "
+        f"{body!r} is not an implemented body, and the engine rejects it when it "
+        f"parses the config. Implemented: {', '.join(IMPLEMENTED_BODIES)}. Use a "
         f"generic_body: block for anything else.")
 
 
@@ -372,9 +372,9 @@ def _eval_cxx_number(expr, symbols):
     for node in ast.walk(tree):
         if not isinstance(node, _ALLOWED_NODES):
             raise ValueError(
-                f"{_HEADER}: cannot evaluate {expr!r} -- it contains "
-                f"{type(node).__name__}, which this parser deliberately "
-                f"refuses rather than guess at")
+                f"{_HEADER}: cannot evaluate {expr!r}: it contains "
+                f"{type(node).__name__}, which this parser does not "
+                f"evaluate")
         if isinstance(node, ast.Name) and node.id not in symbols:
             raise ValueError(
                 f"{_HEADER}: {expr!r} refers to {node.id!r}, which is not a "
@@ -554,7 +554,7 @@ def parse_generic_body_defaults(repo_root):
     missing = [f for f in GENERIC_SURFACE_FIELDS if f not in out]
     if missing:
         raise ValueError(
-            f"{_GENERIC}: defaultRockyAsteroid() no longer assigns "
+            f"{_GENERIC}: defaultRockyAsteroid() does not assign "
             f"{', '.join(missing)}; the card would seed an incomplete surface")
     return out
 
@@ -596,7 +596,7 @@ def parse_body_capabilities(repo_root):
     if listed is None:
         raise ValueError(
             f"{_HEADER}: no kImplementedBodies initializer; the parse would "
-            f"silently report that the engine implements nothing")
+            f"report that the engine implements nothing")
     bodies = tuple(name for name in re.findall(r'"([^"]+)"', listed.group(1)))
     if not bodies:
         raise ValueError(f"{_HEADER}: kImplementedBodies is empty")
@@ -635,9 +635,9 @@ def parse_body_capabilities(repo_root):
     prefix = re.search(r'\("(topo_)"\s*\+\s*bn_lower\s*\+\s*ico_suffix\)', mesh)
     if not (ico and legacy and prefix):
         raise ValueError(
-            f"{_MESH}: checkForTopographicMesh no longer builds its candidate "
-            f"names from the literals this parser reads; the topography "
-            f"patterns would be silently wrong")
+            f"{_MESH}: checkForTopographicMesh does not build its candidate "
+            f"names from the literals this parser reads, so the topography "
+            f"patterns would be wrong")
     topo = (
         "{body}/" + prefix.group(1) + "{body}" + ico.group(1) + "{res}.bin",
         prefix.group(1) + "{body}" + ico.group(1) + "{res}.bin",

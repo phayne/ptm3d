@@ -129,8 +129,8 @@ def _build_parser():
 
     sweep = sub.add_parser(
         "sweep", help="run a grid of simulations from one base config",
-        description="Run a parameter grid. Serial by default: there is one "
-                    "GPU. Resumable: re-running skips points that finished. "
+        description="Run a parameter grid. Serial by default, because engine "
+                    "processes that share a GPU can hang it. Resumable: re-running skips points that finished. "
                     "Reading a finished sweep needs no engine.",
         epilog="thermal inertia is TWO parameters, and they are different physics:\n"
                "  thermal_inertia            ks = TI^2/(rhos*cp(273 K)), kd scaled\n"
@@ -139,8 +139,8 @@ def _build_parser():
                "  constant_thermal_inertia   cp = TI^2/(ks*rhos), chi=0, kd=ks,\n"
                "                             rhod=rhos; TI exactly constant in\n"
                "                             temperature AND depth. Any engine.\n"
-               "  They give measurably different diurnal amplitudes on the same\n"
-               "  config. Pick one deliberately; you cannot sweep both at once,\n"
+               "  They give different diurnal amplitudes on the same\n"
+               "  config. Choose one: you cannot sweep both at once,\n"
                "  and neither is a default.\n"
                "\n"
                "examples:\n"
@@ -845,7 +845,7 @@ def _print_info(run):
     corroborated = prov["mesh_units_corroborated_by"]
     how = (f"consistent with the {corroborated} radius under this unit"
            if corroborated
-           else "from face-center magnitude alone -- NOT corroborated")
+           else "from face-center magnitude alone, NOT corroborated")
     print(f"mesh units   {unit} ({how})")
     print(f"mesh radius  {prov['mesh_median_radius_m'] / 1e3:.4g} km (median "
           f"|face center|)")
@@ -1028,7 +1028,7 @@ def _do_gpu_selfcheck(args):
                   else paths.find_engine_executable(
                       "ptm_gpu_selfcheck", search_roots=[root] if root else []))
     if executable is None or not Path(executable).exists():
-        print("ptm gpu-selfcheck: SKIP -- ptm_gpu_selfcheck not found. It is built "
+        print("ptm gpu-selfcheck: SKIP (ptm_gpu_selfcheck not found). It is built "
               "only in a GPU build (-DPTM_ENABLE_GPU=ON -DGPU_BACKEND=OPENCL, target "
               "ptm_gpu_selfcheck); set PTM_BUILD_DIR or pass --exe. Nothing was "
               "checked.", file=sys.stderr)

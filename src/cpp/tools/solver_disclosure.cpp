@@ -165,7 +165,7 @@ void discloseThermalSolverPath(ThermalSolverPath path,
             << "[thermal-solver]         getter in front of it. It composes absorbed flux through\n"
             << "[thermal-solver]         the same AbsorbedFluxComposer and loops the same integrator\n"
             << "[thermal-solver]         (runThermalModelWithMatchedTimes), and its output is\n"
-            << "[thermal-solver]         BYTE-IDENTICAL to a --no-simd-batch run of the same config.\n";
+            << "[thermal-solver]         identical, bit for bit, to a --no-simd-batch run of the same config.\n";
         if (simd_batch_requested) {
             // Not produced by the engine's dispatch. Kept for the reason given
             // in thermalSolverCaveats().
@@ -181,17 +181,17 @@ void discloseThermalSolverPath(ThermalSolverPath path,
         // Crossing the memory threshold changes the source of the flux, not the integrator
         std::cout
             << "[thermal-solver] NOTE:   the illumination is streamed, the SOLVER is NOT\n"
-            << "[thermal-solver]         substituted. This is runThermalModelsForAllFacesBatchSoA --\n"
+            << "[thermal-solver]         substituted. This is runThermalModelsForAllFacesBatchSoA,\n"
             << "[thermal-solver]         the same SIMD batch integrator, seed, surface BC and\n"
-            << "[thermal-solver]         bottom BC a non-streamed default run uses -- reading its\n"
+            << "[thermal-solver]         bottom BC a non-streamed default run uses. It reads its\n"
             << "[thermal-solver]         forcing from one 8-face x N-step tile per batch, composed\n"
             << "[thermal-solver]         on demand through the same AbsorbedFluxComposer, instead\n"
-            << "[thermal-solver]         of from a materialized face x timestep array. Identical by\n"
-            << "[thermal-solver]         construction; measured byte-identical (whole run directory)\n"
-            << "[thermal-solver]         to the non-streamed run on two configs -- the 12,800-face\n"
-            << "[thermal-solver]         80N crater and a 81,920-face lunar ico6. To check it here,\n"
-            << "[thermal-solver]         re-run with PTM_RAM_ILLUM_MAX_GB above the estimate above\n"
-            << "[thermal-solver]         and diff the output directories.\n";
+            << "[thermal-solver]         of from a materialized face x timestep array. Only the\n"
+            << "[thermal-solver]         source of the forcing differs, so every file of the run\n"
+            << "[thermal-solver]         directory is identical, bit for bit, to the file the\n"
+            << "[thermal-solver]         non-streamed run writes. To check it here, re-run with\n"
+            << "[thermal-solver]         PTM_RAM_ILLUM_MAX_GB above the estimate above and diff\n"
+            << "[thermal-solver]         the output directories.\n";
     }
     // Printed for every path, from the function the provenance key uses
     std::cout << "[thermal-solver] CAVEATS: "
@@ -215,7 +215,7 @@ void discloseRethermalPath(RethermalPath path, const std::string& detail) {
     r.rethermal        = path;
     r.rethermal_detail = detail;
     std::cout << "[thermal-solver] RE-THERMAL (radiation coupling): "
-              << rethermalPathId(path) << " -- " << detail << std::endl;
+              << rethermalPathId(path) << ": " << detail << std::endl;
 }
 
 ThermalSolverPath   recordedThermalSolverPath()   { return record().path; }
