@@ -23118,7 +23118,7 @@ int main(int argc, char** argv) {
             : g_seed_window_auto
                 ? "auto: legacy window (eq_span is used only by an eq-indirect re-solve whose "
                   "output-window series seed would be inert; none was)"
-                : "legacy window (the whole forcing table)";
+                : "legacy window (pre-2026-11-03 behavior)";
         if (!sim_config.thermal.initial_state_file.empty())
             g_seed_window_record.effect =
                 "inert: warm-started chunk (the column comes from the checkpoint; "
@@ -29612,7 +29612,7 @@ int main(int argc, char** argv) {
                      << "gpu_dispatch_target_source=" << gpu::dispatchTargetSource() << "\n";
             // Whether primary-disk rays were tested against the body sphere
             prov_out << "primary_disk_body_cull="
-                     << (illumination_model->primaryDiskBodyCull() ? "on" : "off (primary-disk rays not tested against the body sphere)")
+                     << (illumination_model->primaryDiskBodyCull() ? "on" : "off (pre-PTM-819 behavior)")
                      << "\nprimary_disk_body_cull_effect=";
             if (!(illumination_model->primaryRadiusKm() > 0.0))
                 prov_out << "not used: no primary body";
