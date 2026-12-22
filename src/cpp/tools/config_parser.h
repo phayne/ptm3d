@@ -214,8 +214,8 @@ struct SimulationConfig {
         std::string final_state_file   = "";
 
         // Per-field opt-out for the PTMT v2 identity guards
-        // (thermal/thermal_state_io.h checkRestore). Each entry NAMES one
-        // clause and downgrades it from a refusal to a loud warning:
+        // (thermal/thermal_state_io.h checkRestore). Each entry names one
+        // clause and turns its refusal into a warning:
         //   depth_grid  mesh  config  body  grid_m  grid_n  grid_b
         //   refgrid_H   epoch
         // No key turns off every guard at once, and the batch-completion
@@ -839,14 +839,16 @@ struct SimulationConfig {
         // history columns. Mixing beta = the loop relaxation (PTM_RAD_COUPLING_RELAX,
         // default 1). Tikhonov regularization is relative to the largest diagonal
         // entry of the normal matrix. The mixed flux is clipped at 0. A growing
-        // residual restarts the history, and after two restarts plain Picard is used.
+        // residual restarts the history, and the third restart switches to plain Picard.
         // Converged when the Picard residual in kelvin,
         // max |G(x) - x| / (4 eps sigma T^3) < coupling_temp_threshold, and one further plain sweep moves
         // no surface temperature by more than coupling_temp_threshold (the quoted number).
-        // m = 0 runs the Anderson bookkeeping with the legacy mixing and legacy stopping (byte-identity gate).
-        // Minimum coupling sweeps before the max-temperature exit may fire (review addendum 6: a warm-started run needs
-        // >= 2 post-seed changes, i.e. >= 3 logged, so its contraction rate can be estimated without the cold-referenced
-        // change 1). 0 = no minimum (default; byte-identical).
+        // m = 0 keeps the bookkeeping but takes the relaxed fixed-point step and the stopping tests of
+        // the loop without Anderson.
+        // min_coupling_iterations: the Anderson, max-temperature and face-fraction exits wait until this
+        // many coupling sweeps. The exit taken when no facet needs a re-run does not wait. A warm-started
+        // run needs >= 3 sweeps: the change of sweep 1 is taken from the temperatures before the first
+        // coupled sweep, and the contraction-rate estimate needs two changes after it. 0 = no minimum (default).
         int    min_coupling_iterations = 0;
         bool   anderson_acceleration = false;
         int    anderson_depth        = 4;

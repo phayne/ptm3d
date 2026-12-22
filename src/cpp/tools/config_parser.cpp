@@ -760,9 +760,9 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
             config.thermal.final_state_file   = getWithDefault(thermal, "final_state_file",   config.thermal.final_state_file);
             // Per-field opt-out for the PTMT v2 restore guards. A scalar is
             // accepted as a one-element list so `epoch` and `[epoch]` mean the
-            // same thing; anything that is neither is a REFUSAL, not a silent
-            // empty list, because an ignored safety opt-out reads exactly like
-            // an honored one.
+            // same thing, and a null value means no opt-outs. Any other node
+            // type, a map for example, is an error, since an opt-out that is
+            // dropped cannot be told from one that is applied.
             if (thermal["state_restore_allow_mismatch"]) {
                 config.thermal.state_restore_allow_mismatch.clear();
                 if (thermal["state_restore_allow_mismatch"].IsSequence()) {
