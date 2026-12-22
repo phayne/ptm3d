@@ -2107,7 +2107,7 @@ void ThermalOpenCLSolver::buildKernels() {
                          "T_geo floor to be released, but the GPU persistent "
                          "kernel applies it unconditionally, every substep.\n"
                          "  A GPU run would keep the floor while the log "
-                         "reports it released, with no warning of the "
+                         "reports it released, and nothing would flag the "
                          "difference.\n"
                          "  (The surface-Newton criterion is not the cause: this "
                          "kernel solves the surface balance to the same "
