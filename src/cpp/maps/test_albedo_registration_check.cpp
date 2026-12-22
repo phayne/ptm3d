@@ -160,8 +160,8 @@ int main() {
     {
         struct Site { double lat, lon; const char* name; };
         const Site sites[] = {
-            {-88.1, 6.3, "A3GT-like south polar site"},
-            {-85.0, 30.0, "moon3d-like polar crater"},
+            {-88.1, 6.3, "south polar site"},
+            {-85.0, 30.0, "polar crater"},
             {0.0, 90.0, "equatorial nearside patch"},
         };
         for (const Site& s : sites) {
