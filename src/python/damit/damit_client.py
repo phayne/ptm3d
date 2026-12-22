@@ -1,3 +1,16 @@
+"""Client for the DAMIT database of asteroid shape models.
+
+DAMIT (Durech et al., 2010) has no query API, so this client reads its
+browse pages to find a model, then fetches the model's ``shape.txt`` from the
+link on its page and ``spin.txt`` from the generated-files URL. The shape is
+a closed triangle mesh in the model's own frame, and the spin state gives the
+pole, the sidereal period and the rotational phase that orient it.
+
+References
+----------
+Durech, J., Sidorin, V., and Kaasalainen, M. (2010). DAMIT: a database of
+asteroid models. Astronomy and Astrophysics, 513, A46.
+"""
 from __future__ import annotations
 
 """
@@ -25,44 +38,63 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-# DAMIT uses two domains interchangeably
+# DAMIT main site and mirror
 DAMIT_BASE_URL = "https://damit.cuni.cz"
 DAMIT_MIRROR_URL = "https://astro.troja.mff.cuni.cz/projects/damit"
 
 
 @dataclass
 class DAMITSpinParams:
-    """Spin parameters from a DAMIT model (the first two lines of spin.txt).
+    """Spin state of a DAMIT model, from the first two lines of spin.txt.
 
-    ``epoch_jd`` and ``phi0_deg`` are DAMIT's t0 and phi0. ``phi0_deg`` is
-    None when the model gave no phase, and ``epoch_jd`` then keeps its J2000
-    default. See :mod:`damit.rotation` for the convention.
+    See :mod:`damit.rotation` for the convention.
+
+    Attributes
+    ----------
+    lambda_ecl_deg, beta_ecl_deg : float
+        Ecliptic longitude and latitude of the pole [deg].
+    period_hours : float
+        Sidereal rotation period [h].
+    epoch_jd : float
+        Epoch t0, Julian date. Stays at the default 2451545.0 (J2000) when
+        the model gives no phase.
+    phi0_deg : float or None
+        Rotation angle at t0 [deg], None when the model gives no phase.
     """
-    lambda_ecl_deg: float = 0.0   # Ecliptic longitude of pole (deg)
-    beta_ecl_deg: float = 0.0     # Ecliptic latitude of pole (deg)
-    period_hours: float = 0.0     # Sidereal rotation period (hours)
-    epoch_jd: float = 2451545.0   # Reference epoch t0 (JD)
-    phi0_deg: Optional[float] = None  # Rotation angle at t0 (deg)
+    lambda_ecl_deg: float = 0.0
+    beta_ecl_deg: float = 0.0
+    period_hours: float = 0.0
+    epoch_jd: float = 2451545.0
+    phi0_deg: Optional[float] = None
 
     @property
     def has_phase(self) -> bool:
+        """True when the model gives t0 and phi0."""
         return self.phi0_deg is not None
 
     @property
     def pole_ra_deg(self) -> float:
-        """Equatorial J2000 right ascension of the pole (deg)."""
+        """Right ascension of the pole, equatorial J2000 [deg]."""
         from .rotation import generic_body_spin
         return generic_body_spin(self.lambda_ecl_deg, self.beta_ecl_deg, 0.0)["pole_ra_deg"]
 
     @property
     def pole_dec_deg(self) -> float:
-        """Equatorial J2000 declination of the pole (deg)."""
+        """Declination of the pole, equatorial J2000 [deg]."""
         from .rotation import generic_body_spin
         return generic_body_spin(self.lambda_ecl_deg, self.beta_ecl_deg, 0.0)["pole_dec_deg"]
 
     def generic_body_spin(self) -> dict:
-        """The ``generic_body.spin`` keys for this model: period, pole and,
-        when the model has a phase, ``prime_meridian_deg`` and ``epoch``."""
+        """``generic_body.spin`` keys for this model.
+
+        See :func:`damit.rotation.generic_body_spin`. ``prime_meridian_deg``
+        and ``epoch`` are included only when the model has a phase.
+
+        Returns
+        -------
+        dict
+            The spin keys.
+        """
         from .rotation import generic_body_spin
         if not self.has_phase:
             return generic_body_spin(self.lambda_ecl_deg, self.beta_ecl_deg,
@@ -73,27 +105,58 @@ class DAMITSpinParams:
 
 @dataclass
 class DAMITShapeModel:
-    """A shape model from DAMIT."""
+    """Shape model and spin state of one DAMIT asteroid.
+
+    Attributes
+    ----------
+    damit_id : int
+        DAMIT asteroid ID.
+    asteroid_number : int
+        IAU asteroid number, set by :meth:`DAMITClient.get_model_by_number`.
+    asteroid_name : str
+        Asteroid name, set by :meth:`DAMITClient.get_model_by_number`.
+    vertices : list of list of float
+        Vertex coordinates [x, y, z] in the model frame, as in shape.txt.
+    faces : list of list of int
+        Triangles as 0-based vertex indices, in the order of shape.txt.
+    spin : DAMITSpinParams
+        Spin state.
+    is_scaled : bool
+        Intended to mark coordinates in km. Not set by this client.
+    quality_flag : int
+        Not set by this client.
+    """
     damit_id: int = 0
     asteroid_number: int = 0
     asteroid_name: str = ""
     vertices: list[list[float]] = field(default_factory=list)  # [[x,y,z], ...]
     faces: list[list[int]] = field(default_factory=list)       # [[v1,v2,v3], ...] 0-indexed
     spin: DAMITSpinParams = field(default_factory=DAMITSpinParams)
-    is_scaled: bool = False  # True if coordinates are in km
+    is_scaled: bool = False
     quality_flag: int = 0
 
     @property
     def num_vertices(self) -> int:
+        """Number of vertices."""
         return len(self.vertices)
 
     @property
     def num_faces(self) -> int:
+        """Number of triangles."""
         return len(self.faces)
 
 
 class DAMITClient:
-    """Client for downloading DAMIT asteroid shape models."""
+    """Client for downloading DAMIT asteroid shape models.
+
+    Parameters
+    ----------
+    timeout : int, optional
+        Time limit of each HTTP request [s], default 30.
+    verify_ssl : bool, optional
+        Verify the server's TLS certificate, default True. False disables
+        both the certificate and the host-name checks.
+    """
 
     def __init__(self, timeout: int = 30, verify_ssl: bool = True):
         self.timeout = timeout
@@ -104,7 +167,11 @@ class DAMITClient:
             self._ssl_context.verify_mode = ssl.CERT_NONE
 
     def _fetch(self, url: str) -> str:
-        """Fetch text content from a URL."""
+        """GET a URL and return the body as UTF-8 text.
+
+        Raises RuntimeError on any URLError (including HTTPError), with the
+        original exception as ``__cause__``.
+        """
         logger.debug("Fetching: %s", url)
         req = urllib.request.Request(url)
         req.add_header("User-Agent", "PTM3D-DAMITClient/1.0")
@@ -122,7 +189,12 @@ class DAMITClient:
             raise RuntimeError(f"Failed to fetch {url}: {e}") from e
 
     def _parse_browse_page(self, html: str) -> list[dict]:
-        """Parse asteroid entries from a DAMIT browse page HTML."""
+        """Asteroid entries of a browse page as dicts.
+
+        Each link ``/asteroids/view/<id>`` followed by ``(<number>) <name>``
+        gives one entry with keys ``damit_id``, ``number`` and ``name``. A
+        repeated ID is kept once.
+        """
         pattern = re.compile(
             r'/asteroids/view/(\d+).*?'
             r'\((\d+)\)\s*(\w[^<]*)',
@@ -143,11 +215,11 @@ class DAMITClient:
         return results
 
     def _browse_page(self, page: int) -> list[dict]:
-        """Fetch a single paginated browse page and return parsed entries.
+        """Entries of one browse page, from the main site or the mirror.
 
-        Returns an empty list if the page does not exist (HTTP 404, past the
-        last page). Raises RuntimeError if neither the site nor its mirror
-        answers, so that a server failure is not read as "no model".
+        Returns an empty list on HTTP 404 (past the last page). Raises
+        RuntimeError when neither site returns the page, so that a server
+        failure is not read as an absent model.
         """
         errors = []
         for url in (f"{DAMIT_BASE_URL}/projects/damit/asteroids/browse/page:{page}",
@@ -163,30 +235,31 @@ class DAMITClient:
             f"not be completed: {'; '.join(errors)}")
 
     def search_asteroid(self, query: str) -> list[dict]:
-        """
-        Search DAMIT for an asteroid by name or number.
+        """Search DAMIT for an asteroid by number or name.
 
-        Uses paginated browse pages (sorted by asteroid number) to find
-        the correct entry, since the DAMIT search parameter is unreliable.
+        The browse pages list asteroids in order of number, about 15 per page.
+        Page 1 is searched by number and by name. A number not found there is
+        located by bisection over the pages (:meth:`_search_by_page`). A name
+        alone is matched against page 1 only.
 
         Parameters
         ----------
         query : str
-            Asteroid name (e.g. "Vesta") or number (e.g. "4").
+            Asteroid number or name, e.g. ``"4"``, ``"4 Vesta"`` or
+            ``"Vesta"``. Trailing semicolons are ignored.
 
         Returns
         -------
-        list[dict]
-            List of matches with keys: damit_id, number, name.
-            Results are filtered to match the query by number or name.
-            An empty list means DAMIT answered and has no such model.
+        list of dict
+            Matches with keys ``damit_id``, ``number`` and ``name``. An empty
+            list means DAMIT answered and has no matching model.
 
         Raises
         ------
         RuntimeError
             If a browse page could not be fetched (network or server error).
         """
-        # Clean query: strip trailing semicolons (HORIZONS convention)
+        # Trailing semicolons come from Horizons small-body commands
         clean = query.strip().rstrip(";").strip()
 
         # Extract asteroid number from the query.  Handles formats:
@@ -211,10 +284,8 @@ class DAMITClient:
         if filtered:
             return filtered
 
-        # --- Paginated search for higher-numbered asteroids ---
-        # Browse pages are sorted by asteroid number, ~15 entries per page.
-        # Not every asteroid has a DAMIT model, so page numbers don't map
-        # exactly to asteroid numbers. Use binary search.
+        # Higher numbers: not every asteroid has a model, so the page of a
+        # number is not known in advance and is found by bisection
         if query_number is not None and query_number > 15:
             result = self._search_by_page(query_number, name_words, q_lower)
             if result:
@@ -232,7 +303,13 @@ class DAMITClient:
         q_lower: str,
         name_words: list[str],
     ) -> list[dict]:
-        """Filter browse page entries against query number and name."""
+        """Entries matching the query number, else the query name.
+
+        With a number, entries with that number are returned if any exist.
+        Otherwise an entry matches when its name contains the query or is
+        contained in it, or contains any word of three or more letters from
+        the query.
+        """
         if query_number is not None:
             exact = [r for r in entries if r["number"] == query_number]
             if exact:
@@ -254,13 +331,20 @@ class DAMITClient:
         name_words: list[str],
         q_lower: str,
     ) -> list[dict]:
-        """Binary search through paginated browse to find an asteroid by number."""
+        """Find an asteroid number by bisection over the browse pages.
+
+        Returns the entries with ``target_number``, or an empty list when the
+        number falls between two listed numbers on a page (no model) or is
+        not found. ``name_words`` and ``q_lower`` are not used.
+        """
         per_page = 15
-        # Initial guess: not all asteroids are in DAMIT, so the actual page
-        # is lower than target_number / per_page.  Start at ~60% density estimate.
+        # Every earlier page holds 15 smaller numbers, so the page of a number is
+        # at most 1 + (target_number - 1) / 15. target_number // 12 is at or above
+        # that page except for a few numbers below 50, which the doubling covers
         lo, hi = 1, max(2, target_number // (per_page - 3))
 
-        # Probe the upper bound to make sure it's high enough
+        # Raise the upper bound, doubling up to three times, until its page
+        # reaches the target number
         for _ in range(3):
             entries = self._browse_page(hi)
             if not entries:
@@ -270,13 +354,13 @@ class DAMITClient:
             max_num = max(r["number"] for r in entries)
             if max_num >= target_number:
                 break
-            # Double the upper bound
+            # Not far enough: double
             lo = hi
             hi = hi * 2
 
         # Binary search
         best_entries: list[dict] = []
-        for _ in range(12):  # At most ~12 iterations for 4000 pages
+        for _ in range(12):  # 2^12 = 4096 pages
             if lo > hi:
                 break
             mid = (lo + hi) // 2
@@ -298,8 +382,7 @@ class DAMITClient:
             elif target_number > max_num:
                 lo = mid + 1
             else:
-                # target_number is within the range but not present —
-                # this asteroid is not in DAMIT
+                # Within this page's range but not listed: no model
                 logger.info(
                     "Asteroid %d not in DAMIT (page %d has %d..%d)",
                     target_number, mid, min_num, max_num,
@@ -309,14 +392,23 @@ class DAMITClient:
         return best_entries
 
     def _get_model_links(self, damit_id: int) -> dict:
-        """Scrape the asteroid view page / AJAX endpoint for file links.
+        """Download links of the first model listed for an asteroid.
 
-        Returns a dict with optional keys ``shape_txt_url``,
-        ``spin_txt_url``, ``shape_obj_url``, and ``model_id``.
+        Reads the related-models fragment, or the asteroid page if that
+        fails. ``model_id`` is the first ``asteroid_models/view/<id>`` link,
+        ``shape_txt_url`` the stored ``shape.txt`` link, and ``spin_txt_url``
+        and ``shape_obj_url`` are the generated-files URLs of that model.
+
+        Returns
+        -------
+        dict
+            Any of the keys ``model_id``, ``shape_txt_url``,
+            ``spin_txt_url`` and ``shape_obj_url``. Empty if neither page
+            could be fetched.
         """
         links: dict = {}
 
-        # Try the AJAX endpoint first (lighter than the full view page)
+        # The related-models fragment first, as it is smaller than the page
         ajax_url = (
             f"{DAMIT_BASE_URL}/projects/damit/asteroid_models/related"
             f"?showAsteroidColumn=0&showStoredFileColumn=1"
@@ -359,36 +451,37 @@ class DAMITClient:
         return links
 
     def get_model(self, damit_id: int) -> DAMITShapeModel:
-        """
-        Download a shape model and spin parameters for a DAMIT entry.
+        """Download the shape and spin state of a DAMIT asteroid's first model.
+
+        A shape or spin file that cannot be fetched is logged as a warning
+        and leaves the corresponding fields at their defaults.
 
         Parameters
         ----------
         damit_id : int
-            DAMIT asteroid database ID (from search results).
+            DAMIT asteroid ID, from :meth:`search_asteroid`.
 
         Returns
         -------
         DAMITShapeModel
-            Shape model with vertices, faces, and spin parameters.
+            Vertices, faces and spin state.
         """
         model = DAMITShapeModel(damit_id=damit_id)
 
-        # Scrape the view page for actual download URLs
+        # Download URLs from the asteroid's pages
         links = self._get_model_links(damit_id)
 
         # --- Download shape ---
         shape_text = None
 
-        # 1. Try the stored-file link parsed from the view page
+        # shape.txt from the stored-file link
         if "shape_txt_url" in links:
             try:
                 shape_text = self._fetch(links["shape_txt_url"])
             except RuntimeError:
                 pass
 
-        # 2. Fallback: try the generated OBJ and convert
-        #    (not needed if shape.txt worked, but acts as backup)
+        # The generated shape.obj link (shape_obj_url) is not used
 
         if shape_text:
             self._parse_shape(shape_text, model)
@@ -398,7 +491,7 @@ class DAMITClient:
         # --- Download spin parameters ---
         spin_loaded = False
 
-        # 1. Try the generated-files URL
+        # spin.txt from the generated-files URL
         if "spin_txt_url" in links:
             try:
                 spin_text = self._fetch(links["spin_txt_url"])
@@ -413,18 +506,24 @@ class DAMITClient:
         return model
 
     def get_model_by_number(self, asteroid_number: int) -> Optional[DAMITShapeModel]:
-        """
-        Download a shape model by asteroid catalog number.
+        """Download the model of an asteroid given its IAU number.
 
         Parameters
         ----------
         asteroid_number : int
-            IAU asteroid number (e.g. 4 for Vesta).
+            IAU asteroid number, e.g. 4 for Vesta.
 
         Returns
         -------
         DAMITShapeModel or None
-            Shape model if found, None otherwise.
+            The model of the entry with this number. If no entry has it, the
+            model of the first search result. None if the search returns
+            nothing.
+
+        Raises
+        ------
+        RuntimeError
+            If a browse page could not be fetched.
         """
         results = self.search_asteroid(str(asteroid_number))
 
@@ -446,19 +545,18 @@ class DAMITClient:
         return None
 
     def _parse_shape(self, text: str, model: DAMITShapeModel) -> None:
-        """
-        Parse DAMIT shape.txt format.
+        """Read DAMIT shape.txt into ``model.vertices`` and ``model.faces``.
 
-        Format:
-          Line 1: num_vertices num_faces
-          Lines 2..nv+1: x y z  (vertex coordinates)
-          Lines nv+2..end: v1 v2 v3  (face indices, 1-based)
+        The first line holds the numbers of vertices and triangles, nv and nf.
+        The next nv lines hold x y z, and the next nf lines three 1-based
+        vertex indices, stored 0-based in the order given. Blank lines are
+        skipped, and lines with fewer than three values are dropped.
         """
         lines = [l.strip() for l in text.strip().split("\n") if l.strip()]
         if not lines:
             return
 
-        # First line: counts
+        # Header: nv nf
         parts = lines[0].split()
         if len(parts) < 2:
             logger.warning("Invalid shape header: %s", lines[0])
@@ -474,7 +572,7 @@ class DAMITClient:
             if len(coords) >= 3:
                 vertices.append([float(coords[0]), float(coords[1]), float(coords[2])])
 
-        # Read faces (convert from 1-based to 0-based)
+        # Triangles, 1-based in the file, 0-based here
         faces = []
         for i in range(nv + 1, min(nv + nf + 1, len(lines))):
             indices = lines[i].split()
@@ -490,13 +588,16 @@ class DAMITClient:
         )
 
     def _parse_spin(self, text: str, model: DAMITShapeModel) -> None:
-        """
-        Parse DAMIT spin.txt format.
+        """Read DAMIT spin.txt into ``model.spin``.
 
-        As documented by DAMIT: the first line is lambda, beta (degrees) and
-        the sidereal period P (hours), the second is the epoch t0 (Julian
-        date) and the rotation angle phi0 (degrees) at t0, and a third line,
-        if present, holds light-scattering parameters.
+        The first line is lambda and beta [deg] and the sidereal period P [h],
+        the second the epoch t0 (Julian date) and the rotation angle phi0
+        [deg] at t0. A third line, if present, holds light-scattering
+        parameters and is not read. Lines starting with ``#`` are skipped.
+        The pole line is the first with lambda in [0, 360], beta in
+        [-90, 90] and P > 0. The phase is kept only if t0 is between 2.0e6
+        and 3.0e6 and phi0 is finite. Values after phi0 are ignored with a
+        warning, and a missing phase is logged as a warning.
         """
         lines = [l.strip() for l in text.strip().split("\n")
                  if l.strip() and not l.strip().startswith("#")]
@@ -510,7 +611,7 @@ class DAMITClient:
                     bet = float(parts[1])
                     period = float(parts[2])
 
-                    # Validate ranges
+                    # A valid pole and period
                     if 0 <= lam <= 360 and -90 <= bet <= 90 and period > 0:
                         model.spin.lambda_ecl_deg = lam
                         model.spin.beta_ecl_deg = bet

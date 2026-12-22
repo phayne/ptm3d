@@ -1,58 +1,59 @@
-"""DAMIT rotation state expressed as PTM3D ``generic_body.spin`` keys.
+"""DAMIT spin state expressed as PTM3D ``generic_body.spin`` keys.
 
-DAMIT documents the orientation of a model at time t as
+DAMIT gives a model's orientation by an ecliptic pole (lambda, beta), a
+sidereal period P, an epoch t0 and the rotation angle phi0 at t0 (Kaasalainen
+et al., 2001, Durech et al., 2010). PTM3D gives a generic body's orientation
+by an equatorial pole, ``prime_meridian_deg`` and ``spin.epoch``. The
+functions here convert the first to the second so that the vertices of the
+DAMIT shape file are body-fixed coordinates of the PTM3D frame, with no
+rotation of the mesh.
 
-    r_ecl = R_z(lambda) R_y(90 deg - beta) R_z(phi0 + 2 pi (t - t0) / P) r_ast
+References
+----------
+Kaasalainen, M., Torppa, J., and Muinonen, K. (2001). Optimization methods
+for asteroid lightcurve inversion II. The complete inverse problem. Icarus,
+153, 37-51.
 
-where r_ast is a vector in the frame of the shape file, r_ecl the same vector
-in the J2000 ecliptic frame, (lambda, beta) the ecliptic pole, P the sidereal
-period, t0 the reference epoch (a Julian date) and phi0 the rotation angle at
-t0. R_i(theta) rotates a vector anticlockwise by theta about axis i. The light
-curves DAMIT fits are given at light-time-corrected epochs, so t is the time at
-the asteroid. DAMIT does not name the time scale of t0. It is used here as a
-TDB Julian date, the scale of ``generic_body.spin.epoch``. Models with a YORP
-term carry it in the DAMIT database, not in spin.txt, and it is not included.
-
-PTM3D builds the body-fixed frame of a generic body (src/cpp/orbital/
-body_fixed_frame.cpp) from the pole P_hat, a reference axis e1 and the angle W:
-
-    e1 = the J2000 vernal equinox (ecliptic +x) projected onto the plane
-         normal to the pole, or ecliptic +y when |x . P_hat| > 0.9
-    e2 = P_hat x e1
-    x_body = cos W e1 + sin W e2,  z_body = P_hat
-    W(t) = prime_meridian_deg + 360 (t - spin.epoch) / P
-
-The DAMIT axes at phase phi are the same construction with a different
-reference axis. R_z(lambda) R_y(90 deg - beta) carries +z to the pole and +x to
-
-    u = (sin beta cos lambda, sin beta sin lambda, -cos beta),
-
-so x_ast = cos phi u + sin phi (P_hat x u). Both frames are right-handed with
-the same third axis, so they coincide when W = phi + delta, where delta is the
-angle about the pole from e1 to u. The shape file then needs no rotation, and
-
-    spin.epoch         = t0
-    prime_meridian_deg = phi0 + delta
+Durech, J., Sidorin, V., and Kaasalainen, M. (2010). DAMIT: a database of
+asteroid models. Astronomy and Astrophysics, 513, A46.
 """
 from __future__ import annotations
 
 import math
 
-#: Obliquity the engine uses to rotate pole_ra_deg/pole_dec_deg back to the
-#: ecliptic (orbital::SpinState::OBLIQUITY_J2000_RAD, the ECLIPJ2000 value of
-#: SPICE). Converting the DAMIT pole with the same value makes the round trip
-#: exact.
+#: Obliquity [deg] the engine uses to rotate pole_ra_deg and pole_dec_deg to
+#: the ecliptic (orbital::SpinState::OBLIQUITY_J2000_RAD, the ECLIPJ2000 value
+#: of SPICE). Converting the DAMIT pole with the same value makes the round
+#: trip exact.
 ENGINE_OBLIQUITY_DEG = 23.4392911
 
 
 def _unit_pole(lambda_deg: float, beta_deg: float) -> tuple[float, float, float]:
+    """Unit vector of the ecliptic direction (lambda, beta), both in [deg]."""
     lam, bet = math.radians(lambda_deg), math.radians(beta_deg)
     return (math.cos(bet) * math.cos(lam), math.cos(bet) * math.sin(lam), math.sin(bet))
 
 
 def phase_offset_deg(lambda_deg: float, beta_deg: float) -> float:
-    """Angle delta (degrees) about the pole from the PTM3D reference axis e1
-    to the DAMIT zero-phase axis u, for the ecliptic pole (lambda, beta)."""
+    """Angle about the pole from the PTM3D reference axis to DAMIT's zero-phase axis.
+
+    The engine's reference axis e1 is the J2000 ecliptic +x axis (the vernal
+    equinox) projected onto the plane normal to the unit pole n, or ecliptic
+    +y when |x . n| > 0.9, the rule of orbital/body_fixed_frame.cpp. DAMIT's
+    rotation R_z(lambda) R_y(90 deg - beta) carries +x to
+    u = (sin beta cos lambda, sin beta sin lambda, -cos beta). The result is
+    delta = atan2(u . e2, u . e1) with e2 = n x e1.
+
+    Parameters
+    ----------
+    lambda_deg, beta_deg : float
+        Ecliptic longitude and latitude of the pole [deg].
+
+    Returns
+    -------
+    float
+        delta [deg], in [-180, 180].
+    """
     p = _unit_pole(lambda_deg, beta_deg)
     lam, bet = math.radians(lambda_deg), math.radians(beta_deg)
     u = (math.sin(bet) * math.cos(lam), math.sin(bet) * math.sin(lam), -math.cos(bet))
@@ -72,13 +73,46 @@ def phase_offset_deg(lambda_deg: float, beta_deg: float) -> float:
 
 def generic_body_spin(lambda_deg: float, beta_deg: float, period_hours: float,
                       jd0: float | None = None, phi0_deg: float | None = None) -> dict:
-    """The ``generic_body.spin`` keys for a DAMIT spin state.
+    """``generic_body.spin`` keys for a DAMIT spin state.
 
-    Returns ``period_hours``, ``pole_ra_deg`` and ``pole_dec_deg``, and, when
-    both ``jd0`` and ``phi0_deg`` are given, ``prime_meridian_deg`` and
-    ``epoch`` (a string ``'JD <t0>'``). Without a phase the last two are
-    omitted. The period is written to the precision DAMIT gives, because the
-    phase at a date far from t0 depends on it.
+    DAMIT gives the orientation at time t as
+    r_ecl = R_z(lambda) R_y(90 deg - beta) R_z(phi0 + 2 pi (t - t0) / P) r_ast,
+    where r_ast is a vector in the frame of the shape file, r_ecl the same
+    vector in the J2000 ecliptic frame, and R_i(theta) rotates a vector
+    counterclockwise by theta about axis i (Durech et al., 2010). The engine
+    sets x_body = cos W e1 + sin W e2 and z_body = n (the unit pole), with
+    W(t) = prime_meridian_deg + 360 (t - spin.epoch) / P. The DAMIT axes are
+    the same construction with reference axis u in place of e1, so the two
+    frames coincide when spin.epoch = t0 and
+    prime_meridian_deg = phi0 + delta (:func:`phase_offset_deg`). The pole
+    is converted to equatorial coordinates with ``ENGINE_OBLIQUITY_DEG``.
+
+    Parameters
+    ----------
+    lambda_deg, beta_deg : float
+        Ecliptic longitude and latitude of the pole [deg].
+    period_hours : float
+        Sidereal rotation period [h], written unrounded because the phase
+        far from t0 depends on every digit.
+    jd0 : float, optional
+        Epoch t0, Julian date. It is written as a TDB Julian date, the scale
+        of ``spin.epoch``. DAMIT does not state the scale of t0, and its
+        epochs refer to light-time corrected observations, the time at the
+        asteroid.
+    phi0_deg : float, optional
+        Rotation angle phi0 at t0 [deg].
+
+    Returns
+    -------
+    dict
+        ``period_hours``, ``pole_ra_deg`` and ``pole_dec_deg`` [deg]. When both
+        ``jd0`` and ``phi0_deg`` are given, also ``prime_meridian_deg`` [deg]
+        in [0, 360) and ``epoch`` as the string ``"JD <t0>"`` with six
+        decimals.
+
+    Notes
+    -----
+    A change of the rotation rate (YORP) is not represented.
     """
     from horizons.horizons_client import ecliptic_pole_to_equatorial
 

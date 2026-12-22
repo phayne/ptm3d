@@ -1,3 +1,10 @@
+"""SPICE meta-kernels for SPK files downloaded from Horizons.
+
+Writes the text meta-kernel (``.tm``) that ``generic_body.spice_metakernel``
+names. It loads the NAIF generic kernels from the shared kernels directory and
+then the body's own SPK. Long paths are split into continued strings so that
+SPICE does not truncate them.
+"""
 from __future__ import annotations
 
 """
@@ -15,16 +22,11 @@ logger = logging.getLogger(__name__)
 
 
 def _default_kernels_base_dir() -> str:
-    """Resolve the shared SPICE kernels directory (lsk/pck/spk/fk) the same
-    way the C++ engine resolves data paths: honor $PTM_DATA_ROOT when set
-    (config_parser.cpp's PTM_DATA_ROOT contract, PTM_DATA_ROOT points AT the
-    data directory), else fall back to <repo>/data/kernels.
+    """Shared SPICE kernels directory (with lsk/, pck/, spk/ below it).
 
-    This is NOT the metakernel's own output directory (a body's cache dir
-    under data/horizons_cache/bodies/<body>/) -- pointing PATH_VALUES at the
-    body directory was the generic-body metakernel resolution's companion bug: KERNELS_TO_LOAD entries like
-    $KERNELS/lsk/naif0012.tls then look for a lsk/ subdirectory inside the
-    body's own cache dir, where it never exists.
+    ``$PTM_DATA_ROOT/kernels`` when the environment variable is set (it names
+    the data directory, as for the engine), else ``<repo>/data/kernels``. It
+    is not the body's own cache directory, which has no lsk/ or pck/.
     """
     env_root = os.environ.get("PTM_DATA_ROOT")
     if env_root:
@@ -33,35 +35,42 @@ def _default_kernels_base_dir() -> str:
     repo_root = Path(__file__).resolve().parents[3]
     return str(repo_root / "data" / "kernels")
 
-# Standard generic kernels (shipped with CSPICE or widely available)
+# NAIF generic kernels, relative to the kernels directory
 DEFAULT_GENERIC_KERNELS = [
     "lsk/naif0012.tls",       # Leap seconds
     "pck/pck00011.tpc",       # Planetary constants
     "spk/de440s.bsp",         # Planetary ephemeris (compact)
 ]
 
-# SPICE truncates any single quoted kernel-pool string token (a path in
-# KERNELS_TO_LOAD, or a directory in PATH_VALUES) once it grows long enough.
-# The empirical hard limit for a single value string is ~99 characters; a
-# truncated path then fails furnsh with NOSUCHFILE/FILEREADFAILED.  SPICE
-# concatenates consecutive quoted strings when the earlier one ends with the
-# continuation marker '+', so long paths must be split across continuation
-# strings.  Keep each emitted string comfortably below the limit.
+# SPICE truncates a long string value in a text kernel, and furnsh then fails
+# on the truncated path. In KERNELS_TO_LOAD and PATH_VALUES, furnsh joins a
+# string that ends with the continuation marker '+' to the next one, so long
+# paths are written as several strings of at most _SPICE_MAX_STR_LEN
+# characters.
 _SPICE_STR_CONTINUATION = "+"
-_SPICE_MAX_STR_LEN = 78  # safe per-string budget, well under SPICE's ~99 cap
+_SPICE_MAX_STR_LEN = 78  # characters per string, including the marker
 
 
 def _continued_string_lines(value: str, indent: str) -> str:
-    """Emit a kernel-pool string value, splitting long paths with '+'.
+    """Kernel-pool string value as one or more quoted, continued strings.
 
-    Returns one or more indented, single-quoted strings.  When ``value`` is
-    too long for a single SPICE string token it is broken into chunks joined
-    by the SPICE continuation marker ('+') so furnsh reassembles the full
-    path.  This is robust to arbitrary path lengths (deep OneDrive paths,
-    spaces, parentheses).
+    A value of up to ``_SPICE_MAX_STR_LEN`` characters is written as one
+    string. A longer one is cut into pieces of ``_SPICE_MAX_STR_LEN - 1``
+    characters, each but the last ending in ``+`` and a comma.
+
+    Parameters
+    ----------
+    value : str
+        Path or other string value.
+    indent : str
+        Leading white space of each line.
+
+    Returns
+    -------
+    str
+        The lines, joined by newlines, without a trailing comma.
     """
-    # Budget for path characters per chunk: the chunk plus a trailing '+'
-    # continuation marker must stay under the per-string limit.
+    # Each piece plus its '+' marker fits in _SPICE_MAX_STR_LEN
     chunk_len = _SPICE_MAX_STR_LEN - len(_SPICE_STR_CONTINUATION)
     if len(value) <= _SPICE_MAX_STR_LEN:
         return f"{indent}'{value}'"
@@ -77,19 +86,17 @@ def _continued_string_lines(value: str, indent: str) -> str:
 
 
 class SPKGenerator:
-    """Generate SPICE meta-kernels for HORIZONS-downloaded SPK files."""
+    """Writer of SPICE meta-kernels for SPK files from Horizons.
+
+    Parameters
+    ----------
+    kernels_base_dir : str, optional
+        Directory holding the generic kernels in lsk/, pck/ and spk/. Empty
+        (the default) selects the shared kernels directory: ``kernels`` under
+        ``$PTM_DATA_ROOT``, else ``data/kernels`` in the repository.
+    """
 
     def __init__(self, kernels_base_dir: str = ""):
-        """
-        Parameters
-        ----------
-        kernels_base_dir : str
-            Base directory where standard SPICE kernels (lsk/pck/spk/fk) are
-            stored. If empty (the default), resolves to the shared
-            data/kernels directory -- see _default_kernels_base_dir() --
-            NOT the metakernel's own output directory (the generic-body metakernel resolution's companion
-            bug). Callers that pass a directory explicitly are unaffected.
-        """
         self.kernels_base_dir = kernels_base_dir or _default_kernels_base_dir()
 
     def create_metakernel(
@@ -99,45 +106,47 @@ class SPKGenerator:
         body_name: str = "",
         additional_kernels: Optional[List[str]] = None,
     ) -> str:
-        """
-        Write a SPICE meta-kernel (.tm) file.
+        """Write a meta-kernel that loads the generic kernels and the body SPK.
+
+        PATH_SYMBOLS ``KERNELS`` (the kernels directory) and ``BODY`` (the
+        directory of the body SPK) keep each KERNELS_TO_LOAD entry short. The
+        kernels are naif0012.tls, pck00011.tpc, de440s.bsp, then
+        ``additional_kernels``, then the body SPK last. SPICE gives the most
+        recently loaded SPK precedence.
 
         Parameters
         ----------
         output_path : str
-            Path to write the .tm file.
+            Meta-kernel file to write. Its directory is created if needed.
         body_spk_path : str
-            Path to the body-specific SPK file (from HORIZONS).
-        body_name : str
-            Body name for the comment header.
-        additional_kernels : list[str], optional
-            Additional kernel paths to include.
+            SPK file of the body.
+        body_name : str, optional
+            Body name for the comment block, default empty ("Unknown").
+        additional_kernels : list of str, optional
+            Further kernels. A relative path is taken relative to the
+            kernels directory.
 
         Returns
         -------
         str
-            Path to the written meta-kernel.
+            ``output_path``.
         """
         kernels = list(DEFAULT_GENERIC_KERNELS)
 
         if additional_kernels:
             kernels.extend(additional_kernels)
 
-        # Determine the KERNELS PATH_VALUE from the kernels base dir.
+        # KERNELS path value: the kernels directory, else the directory of the
+        # meta-kernel
         if self.kernels_base_dir:
             kernels_dir = os.path.abspath(self.kernels_base_dir)
         else:
             # Use the directory containing the meta-kernel as the base.
             kernels_dir = os.path.dirname(os.path.abspath(output_path))
 
-        # The body SPK is always last (highest priority).  It lives at an
-        # absolute path whose length frequently exceeds the per-string limit
-        # SPICE imposes on a single KERNELS_TO_LOAD token, which would
-        # truncate the path and make furnsh fail with NOSUCHFILE.  Reference
-        # it through a dedicated BODY PATH_SYMBOL so the token written into
-        # KERNELS_TO_LOAD stays short ('$BODY/<basename>').  The directory
-        # itself (the BODY path value) may still be long, so it is emitted
-        # with '+' continuation below.
+        # The body SPK is loaded last, so it takes precedence. It is listed as
+        # $BODY/<file name>, and the BODY path value, which can be long, is
+        # written with continuation strings.
         body_spk_abs = os.path.abspath(body_spk_path)
         body_dir = os.path.dirname(body_spk_abs)
         body_spk_name = os.path.basename(body_spk_abs)
@@ -159,8 +168,7 @@ class SPKGenerator:
 
         kernels_str = "\n".join(kernel_lines)
 
-        # PATH_VALUES entries are split with '+' continuation when long so the
-        # deep OneDrive directory paths are not truncated by SPICE.
+        # Long PATH_VALUES entries are split into continued strings
         kernels_dir_str = _continued_string_lines(kernels_dir, "                   ")
         body_dir_str = _continued_string_lines(body_dir, "                   ")
 
@@ -204,11 +212,27 @@ KPL/MK
         output_path: str,
         body_name: str = "",
     ) -> str:
-        """
-        Write a minimal meta-kernel with only leapseconds (for Keplerian mode).
+        """Write a meta-kernel that loads only the leapseconds kernel.
 
-        This is sufficient for str2et_c() time conversion without needing
-        full ephemeris data.
+        The leapseconds kernel is all that UTC to ephemeris time conversion
+        (str2et) needs, as in a run with Keplerian orbits.
+
+        Parameters
+        ----------
+        output_path : str
+            Meta-kernel file to write. Its directory is created if needed.
+        body_name : str, optional
+            Body name for the comment block, default empty ("Unknown").
+
+        Returns
+        -------
+        str
+            ``output_path``.
+
+        Notes
+        -----
+        The PATH_VALUES entry is written as a single string, so a kernels
+        directory path longer than SPICE's string limit is truncated.
         """
         if self.kernels_base_dir:
             path_values = os.path.abspath(self.kernels_base_dir)
