@@ -1045,7 +1045,7 @@ int main() {
 
         std::printf("[%s]  s=%.3f  A=%.3f   GS gain A*s=%.3f %s\n",
                     c.tag, c.s, c.A, c.A * c.s,
-                    (c.A * c.s >= 1.0 ? "(>=1 -> GS must DIVERGE)" : "(<1)"));
+                    (c.A * c.s >= 1.0 ? "(>=1: diverges without the row norm)" : "(<1)"));
 
         Result gs  = runOne(F, areas, emiss, solar, T, /*gauss_seidel=*/true);
         Result jac = runOne(F, areas, emiss, solar, T, /*gauss_seidel=*/false);

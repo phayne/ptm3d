@@ -1337,10 +1337,10 @@ int main(int argc, char** argv) {
     if (!inj.active()) {
         std::cout << "\n=== ARM H: the H-MATRIX builder, same geometry, same closed forms ===\n";
         std::cout << "  radiation.use_hmatrix selects a SECOND in-engine view-factor\n"
-                  << "  builder, and ptm_thermal_sim also switches to it on its own once\n"
-                  << "  the sparse matrix would not fit in memory -- so which estimator a\n"
-                  << "  production run used has been decided by a memory threshold, with\n"
-                  << "  no gate on the other side of it. Its near-field kernel is the\n"
+                  << "  builder. The method follows the configuration at every mesh\n"
+                  << "  size: ptm_thermal_sim does not switch to the H-matrix when the\n"
+                  << "  sparse matrix is large.\n"
+                  << "  Its near-field kernel is the\n"
                   << "  radiation::nearFieldPairIntegral() the sparse builder calls, with\n"
                   << "  the bound A_i F_ij <= min(A_i, A_j), canonical pair ordering and\n"
                   << "  the 1e-6 grazing cut. These arms check its closed forms, its\n"
@@ -1732,9 +1732,9 @@ int main(int argc, char** argv) {
               << "    kernel, its closure and its agreement with the sparse builder, but\n"
               << "    its ACA low-rank compression is scored only by the printed\n"
               << "    far-field reciprocity residual, not by a verdict.\n";
-    std::cout << "  * fault injection does not reach arm H: the hooks perturb the dense\n"
-              << "    matrix runProductionVF returns, so arm H is SKIPPED under\n"
-              << "    PTM_VFGATE_INJECT_*, not silently passed.\n";
+    std::cout << "  * fault injection does not reach arms H, U and M: the hooks perturb\n"
+              << "    the dense matrix runProductionVF returns, so those arms are SKIPPED\n"
+              << "    under PTM_VFGATE_INJECT_*, not passed.\n";
     std::cout << "  * the GPU BVH visibility path (benchmark_gpu_visibility): the\n"
               << "    calculator above uses Embree on the CPU in every configuration.\n";
     std::cout << "  * the radiosity SOLVE. This program scores geometry only.\n";
