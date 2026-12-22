@@ -80,14 +80,14 @@ inline void reportEmbreeIsaOnce(RTCDevice device) {
         std::cerr
             << "[Embree] WARNING: this CPU has AVX but this Embree has no AVX kernels.\n"
             << "         Ray traversal is running SSE2 BVH4 and is ~83 % of the\n"
-            << "         illumination phase. A multi-ISA build of the SAME Embree\n"
-            << "         version measured -7.0 % on the illumination phase of this\n"
-            << "         project's calib120 arm (18 paired repeats, 18/18 same sign,\n"
-            << "         2026-08-15). This is the Homebrew embree default.\n"
-            << "         Speed only -- but NOT result-neutral: on a lunar polar DEM\n"
-            << "         patch the ISA swap moved 75 of 260 output files, worst\n"
-            << "         face-frame |dT| 0.0091 K, because grazing occlusion verdicts\n"
-            << "         differ between ISA kernels. See INSTALL.md,\n"
+            << "         illumination phase. A multi-ISA build of the same Embree\n"
+            << "         version saves about 7 % of the illumination phase.\n"
+            << "         Package-manager builds, Homebrew's included, are usually SSE2-only.\n"
+            << "         The ISA also changes results slightly: grazing occlusion\n"
+            << "         verdicts differ between ISA kernels, so temperatures\n"
+            << "         on grazing-sun faces can differ by hundredths of a\n"
+            << "         kelvin.\n"
+            << "         For a multi-ISA build, see INSTALL.md,\n"
             << "         \"Embree ISA (performance)\"." << std::endl;
     } else if (cpu_has_avx512 && !ray16) {
         std::cerr << "[Embree] NOTE: this CPU has AVX-512 but this Embree has no"

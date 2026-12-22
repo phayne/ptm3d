@@ -226,8 +226,8 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
             for (const std::string& s2 : missing) m << " '" << s2 << "'";
             m << ". The cache is built by ptm_flux_cube_geom --locations, so editing the YAML "
                  "does not move a cube. Rebuild the cache with the current location list, or "
-                 "remove the entries. Refusing rather than returning a product that silently "
-                 "describes the PREVIOUS set of locations.";
+                 "remove the entries. Refusing rather than returning a product that "
+                 "describes the earlier set of locations.";
             err = m.str();
             return false;
         }
@@ -613,16 +613,16 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
                 line << (g_open[g] == 0 ? " -> no leak band found: the sphere should block nothing the mesh misses"
                                         : " -> LEAK BAND: the sphere culls rays the mesh leaves open");
             }
-            std::cout << "[flux-cubes] body sphere (PTM-823) " << stem_id << " site '" << gname[g]
+            std::cout << "[flux-cubes] body sphere " << stem_id << " site '" << gname[g]
                       << "': " << line.str() << "\n";
             prov << "flux_cube_horizon_vs_cap[" << stem_id << "][" << gname[g] << "]="
                  << line.str() << "\n";
         }
         if (total_open > 0)
-            std::cerr << "  [flux-cubes] NOTE (PTM-823): " << total_open << " cube(s) see the "
-                         "body-sphere cap through a gap in the mesh horizon; their sun/primary "
-                         "rays there are now blocked by the sphere (before PTM-823 they counted "
-                         "as clear sky).\n";
+            std::cerr << "  [flux-cubes] NOTE: " << total_open << " cube(s) see the "
+                         "body-sphere cap through a gap in the mesh horizon. Their sun and primary "
+                         "rays there are blocked by the sphere, not counted "
+                         "as clear sky.\n";
     }
     // The shadow-probe spread comes from each cube's edge, since a named
     // location can set its own. A cube edge of 0 (older caches) uses the header.
@@ -1007,14 +1007,14 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
     if (in.body_blocks) {
         prov << "flux_cube_body_cull_effect[" << stem_id << "]=" << n_body_blocked.load()
              << " cube ray(s) blocked by the body sphere\n";
-        std::cout << "[flux-cubes] body sphere (PTM-823) " << stem_id << ": "
+        std::cout << "[flux-cubes] body sphere " << stem_id << ": "
                   << n_body_blocked.load() << " cube ray(s) blocked by the body sphere\n";
     }
     {
         const std::string pp = in.output_dir + "/provenance.txt";
         std::ofstream pv(pp, std::ios::app);
         if (pv) pv << prov.str();
-        else std::cerr << "  [flux-cubes] WARNING: cannot append the PTM-823 body-sphere record to "
+        else std::cerr << "  [flux-cubes] WARNING: cannot append the body-sphere record to "
                        << pp << "; this run's directory will not say whether the sphere was "
                           "applied to the cube rays.\n";
     }

@@ -418,7 +418,7 @@ void SputteringModel::printConfig() const {
         return;
     }
     const bool legacy = config_.legacyParams();
-    std::cout << "  Parameter set: " << (legacy ? "LEGACY (--sputter-legacy-params; pre-2026-09-23)"
+    std::cout << "  Parameter set: " << (legacy ? "LEGACY (--sputter-legacy-params)"
                                                 : "current (citations in sputtering_model.h)") << std::endl;
     std::cout << "  Rate scale factor: " << config_.rate_scale << std::endl;
     if (!legacy && hasIonMap()) {
