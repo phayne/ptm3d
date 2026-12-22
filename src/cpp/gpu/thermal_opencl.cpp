@@ -2418,7 +2418,7 @@ bool ThermalOpenCLSolver::setColumnStepArgs(float dt_output) {
         const double near = std::nearbyint(r);
         if (first && near >= kMidpointMinSubstepsGpu && std::fabs(r - near) <= 1e-6 * near) {
             std::cerr << "[column-step][GPU] WARNING: dt_out / (P/1024) = " << std::setprecision(17)
-                      << r << " is within 1e-6 of an integer; the substep count " << n_rule
+                      << r << " is within a relative 1e-6 of an integer; the substep count " << n_rule
                       << " may differ by one from the CPU's (fast-math rounding, float dt_out). "
                          "Compare the two logs' n_sub before a GPU-vs-CPU parity claim.\n"
                       << std::setprecision(6);
