@@ -15208,10 +15208,10 @@ bool runThermalForSelectedFaces_GPU(
         // iteration 0 comes from the indirect flux alone. Under seed_series the
         // re-seed below replaces it.
         if (post_eq_T_state.size() != n_layers * n_faces_total) {
-            std::cerr << "[Re-thermal] WARNING: post_eq_T_state size "
+            std::cerr << "[Re-thermal] FATAL: post_eq_T_state size "
                       << post_eq_T_state.size() << " != n_layers * n_faces "
                       << (n_layers * n_faces_total)
-                      << ": the post-equilibration state of coupling iteration 0 does not match this mesh and grid. The GPU re-thermal pass stops and the coupling falls back to the CPU re-thermal."
+                      << " — cannot proceed without iter-0's post-eq state."
                       << std::endl;
             return false;
         }
@@ -15633,11 +15633,11 @@ bool runThermalForSelectedFaces_GPU(
         }
         // The ice-stability sums replaced above have the same split
         if (ice_acc && kReThermalWarmupSkip > 0) {
-            std::cerr << "\n[Ice stability] WARNING: PTM_RETHERMAL_WARMUP_SKIP="
-                      << kReThermalWarmupSkip << " keeps iteration 0's uncoupled"
+            std::cerr << "\n[Ice stability] FATAL: PTM_RETHERMAL_WARMUP_SKIP="
+                      << kReThermalWarmupSkip << " keeps iteration 0's UN-COUPLED"
                          " surface temperature for the first output step(s), but the"
                          " ice-stability sums are taken from the coupled re-thermal at"
-                         " every step. The GPU re-thermal pass stops and the coupling falls back to the CPU re-thermal. To keep the GPU path, unset PTM_RETHERMAL_WARMUP_SKIP (the shipped"
+                         " every step. Unset PTM_RETHERMAL_WARMUP_SKIP (the shipped"
                          " default is 0), or drop thermal.compute_ice_stability.\n";
             return false;
         }
