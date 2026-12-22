@@ -259,7 +259,7 @@ int main() {
     // three values fail, three values parse in order
     std::cout << "\n[4] generic_body.shape.semi_axes_km\n";
     refuses("generic_body:\n  shape:\n    semi_axes_km: 1.2\n",
-            {"must be a YAML LIST", "keep its DEFAULT", "(1.2)"},
+            {"must be a YAML LIST", "keep its default", "(1.2)"},
             "a scalar semi-axis is refused");
     refuses("generic_body:\n  shape:\n    semi_axes_km: [1.2, 1.0]\n",
             {"exactly THREE", "lists 2"},
