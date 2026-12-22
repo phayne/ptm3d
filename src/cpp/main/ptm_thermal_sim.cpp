@@ -26371,7 +26371,7 @@ int main(int argc, char** argv) {
                                      " 'Using provided albedo map' / 'Failed to load explicit"
                                      " albedo_map' line above), the surface boundary condition"
                                      " and the radiosity source albedo are DIFFERENT fields in"
-                                     " this run. See ." << std::endl;
+                                     " this run." << std::endl;
                     } else {
                         std::cout << "  Albedo map loading disabled (use_albedo_map: false):"
                                      " radiation coupling uses the uniform albedo "
@@ -26405,7 +26405,7 @@ int main(int argc, char** argv) {
                               << fmt_albedo(default_visible_albedo)
                               << " (difference " << std::scientific << std::setprecision(3)
                               << std::abs(planet.albedo - default_visible_albedo)
-                              << std::defaultfloat << "). See ." << std::endl;
+                              << std::defaultfloat << ")." << std::endl;
                 }
 
                 // Warn when no per-face map was found, since the radiosity then runs
