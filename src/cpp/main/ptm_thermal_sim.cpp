@@ -31771,7 +31771,7 @@ int main(int argc, char** argv) {
                                       << depths_m.size()
                                       << " requested depths are below this site's bottom "
                                          "node. The grid bottom is set by the surface "
-                                         "thermal properties, the rotation period and "
+                                         "thermal properties, the length of the day and "
                                          "thermal.thermal_b, not by a per-face H map."
                                          "\n  The mesh-wide statistics in this output "
                                          "directory are complete and unaffected; no "
