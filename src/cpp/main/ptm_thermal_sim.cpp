@@ -15633,11 +15633,11 @@ bool runThermalForSelectedFaces_GPU(
         }
         // The ice-stability sums replaced above have the same split
         if (ice_acc && kReThermalWarmupSkip > 0) {
-            std::cerr << "\n[Ice stability] FATAL: PTM_RETHERMAL_WARMUP_SKIP="
+            std::cerr << "\n[Ice stability] WARNING: PTM_RETHERMAL_WARMUP_SKIP="
                       << kReThermalWarmupSkip << " keeps iteration 0's uncoupled"
                          " surface temperature for the first output step(s), but the"
                          " ice-stability sums are taken from the coupled re-thermal at"
-                         " every step. Unset PTM_RETHERMAL_WARMUP_SKIP (the shipped"
+                         " every step. The GPU re-thermal pass stops and the coupling falls back to the CPU re-thermal. To keep the GPU path, unset PTM_RETHERMAL_WARMUP_SKIP (the shipped"
                          " default is 0), or drop thermal.compute_ice_stability.\n";
             return false;
         }
