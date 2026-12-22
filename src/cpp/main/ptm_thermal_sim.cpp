@@ -21487,7 +21487,7 @@ int main(int argc, char** argv) {
     // PHASE 4b: Generic body construction (if configured)
     // ========================================================================
     bool using_generic_body = false;
-    double chi_override = -1.0;  // Radiative conductivity chi (-1 = use default 2.7)
+    double chi_override = -1.0;  // Radiative conductivity parameter chi (< 0: default 2.7)
     orbital::GenericBody generic_body;
 
     if (sim_config.generic_body.isConfigured()) {
@@ -21501,8 +21501,9 @@ int main(int argc, char** argv) {
                 auto bodyConfig = bodyParser.loadFromYAML(gb.config_file);
                 const auto& loaded = bodyConfig.generic_body;
 
-                // Use loaded values as defaults; main config / CLI overrides win
-                // (sentinel -1.0 or empty string means "not set")
+                // A loaded value fills a field only where the main config and the
+                // command line left it unset (negative sentinel, empty string, or
+                // ephemeris_source "auto")
                 auto& dst = sim_config.generic_body;
                 if (dst.shape_type.empty()) dst.shape_type = loaded.shape_type;
                 if (dst.radius_km < 0) dst.radius_km = loaded.radius_km;
@@ -21521,7 +21522,7 @@ int main(int argc, char** argv) {
                 if (dst.spin_period_hours < 0) dst.spin_period_hours = loaded.spin_period_hours;
                 if (dst.pole_ra_deg < 0) dst.pole_ra_deg = loaded.pole_ra_deg;
                 if (dst.pole_dec_deg < 0) dst.pole_dec_deg = loaded.pole_dec_deg;
-                // these two were never merged either.
+                // Any prime meridian angle is valid, so a flag marks it as set
                 if (!dst.prime_meridian_set && loaded.prime_meridian_set) {
                     dst.prime_meridian_deg = loaded.prime_meridian_deg;
                     dst.prime_meridian_set = true;
@@ -21549,9 +21550,9 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Default missing orbital/spin parameters to sensible values.
-        // This handles the common case where the user provides SMA but omits
-        // eccentricity etc. — defaults to a circular equatorial orbit.
+        // When a semi-major axis is given, missing orbital elements default to a
+        // circular orbit in the reference plane with epoch J2000. A missing spin
+        // period defaults to 6 h.
         {
             auto& dst = sim_config.generic_body;
             if (dst.semi_major_axis_au > 0) {
@@ -21577,10 +21578,10 @@ int main(int argc, char** argv) {
         generic_body.name = cfg.name.empty() ? "CustomBody" : cfg.name;
 
         // --- Shape ---
-        // Every branch below used to fall through to SPHERICAL in silence:
-        // an unknown type, `ellipsoidal` without three axes, `custom_mesh`
-        // without a mesh_file (the generic-body epochs audit). An unknown type is a
-        // typo and is refused; the two incomplete ones are said out loud.
+        // An unknown shape type stops the run. An ellipsoid without three
+        // positive semi-axes, or a custom mesh without a mesh file, is built as
+        // a sphere of radius_km with a warning. When mesh.import_file is also
+        // set, that file is the mesh loaded.
         if (!cfg.shape_type.empty() && cfg.shape_type != "spherical" &&
             cfg.shape_type != "ellipsoidal" && cfg.shape_type != "custom_mesh") {
             std::cerr << "FATAL: generic_body.shape.type = '" << cfg.shape_type
@@ -21634,10 +21635,9 @@ int main(int argc, char** argv) {
         }
 
         // --- Epochs ---
-        // orbit.epoch and spin.epoch were parsed and dropped until 2026-09-24:
-        // M0 was applied at J2000 and the prime meridian was referred to J2000
-        // whatever the file said. Both are TDB (orbital/epoch_parse.h); an
-        // unreadable epoch is FATAL rather than quietly J2000.
+        // The mean anomaly applies at orbit.epoch and the prime meridian at
+        // spin.epoch. Both epochs are TDB (orbital/epoch_parse.h) and default to
+        // J2000. An epoch that cannot be parsed stops the run.
         {
             auto parseOrDie = [](const std::string& text, const char* key, double& jd) {
                 std::string err;
@@ -21692,8 +21692,9 @@ int main(int argc, char** argv) {
         generic_body.spin.prime_meridian_deg = cfg.prime_meridian_deg;
 
         // --- Thermophysical properties ---
-        // Start from reasonable rocky asteroid defaults, then apply any
-        // explicit overrides from generic_body.surface in the config YAML.
+        // Start from the rocky-asteroid defaults
+        // (GenericBody::defaultRockyAsteroid), then apply the values set under
+        // generic_body.surface.
         {
             auto defaults = orbital::GenericBody::defaultRockyAsteroid();
             generic_body.thermo = defaults.thermo;
@@ -21713,10 +21714,9 @@ int main(int argc, char** argv) {
         generic_body.thermo.body_radius_km = generic_body.shape.meanRadiusKm();
 
         // --- Ephemeris source ---
-        // Anything but "spice" has always resolved to Keplerian, so a typo
-        // ("SPICE", "horizons") ran a two-body orbit without a word. Refused
-        // now; and "auto" -- the default -- is Keplerian too, which a config
-        // that also names a metakernel will not expect (the generic-body epochs audit).
+        // Only keplerian, spice and auto are accepted. auto, the default,
+        // resolves to a Keplerian orbit, so a metakernel configured with it is
+        // not used and a warning is printed.
         if (cfg.ephemeris_source != "spice" && cfg.ephemeris_source != "keplerian" &&
             cfg.ephemeris_source != "auto") {
             std::cerr << "FATAL: generic_body.ephemeris_source = '" << cfg.ephemeris_source
@@ -21737,7 +21737,8 @@ int main(int argc, char** argv) {
             generic_body.ephemeris_source = orbital::GenericBody::KEPLERIAN;
         }
 
-        // Compute derived thermophysical properties (synodic day, S, year)
+        // Synodic day, orbital period, and solar flux S = 1361 W m^-2 / a^2 at
+        // the mean distance a [AU]
         generic_body.updateDerivedProperties();
 
         // Validate
@@ -21783,61 +21784,31 @@ int main(int argc, char** argv) {
     }
 
     // ========================================================================
-    // PHASE 4b': --thermal-inertia  ->  ks / kd on the RESOLVED body
+    // PHASE 4b': --thermal-inertia sets ks and kd on the resolved body
     // ========================================================================
-    // Thermal inertia is not a stored property of this engine. The primaries
-    // are ks / kd / rhos / rhod / cp0 / chi, which is very likely why 126 CLI
-    // flags existed and none of them set TI. Rather than define a new
-    // inversion, this resolves the flag onto the SAME two knobs every existing
-    // thermal-inertia sweep in the tree already turns -- ks_override and
-    // kd_override -- so the request inherits, unchanged, the built-in-body property override forwarding
-    // to every solver, the martinez2021 composition guard, and the rule-7
-    // tripwire that fails a run whose override no solver applied.
+    // The requested thermal inertia TI = sqrt(ks rhos cp(273 K)) at the
+    // surface is reached through the conductivity alone:
+    // ks = TI^2 / (rhos cp(273 K)), and kd is scaled by the same factor, so the
+    // kd/ks depth contrast is kept. Density and heat capacity are unchanged.
+    // k is varied rather than cp because regolith k spans orders of magnitude
+    // with porosity while cp is known to within a factor of two. The values go
+    // through ks_override and kd_override, so they reach every solver by the
+    // same path as an explicit override.
     //
-    // THE CONVENTION, and where it comes from. Three places (two now research)
-    // already map a thermal-inertia NUMBER onto properties this way:
-    //   a flyby campaign driver          ti_to_ks(ti) = ti^2 / (rhos * cp0),
-    //                                    "TI is set PHYSICALLY via ks"
-    //   a Diviner sensitivity sweep      ks_override and kd_override scaled by
-    //                                    the same factor, "TI ~ sqrt(k)"
-    //   examples/quickstart_asteroid_diurnal{,_ti200_check}.yaml
-    //                                    ks,kd x4 shipped as "TI: 100 -> 200"
-    // So: TI = sqrt(ks * rhos * cp) at the SURFACE, with the densities and the
-    // heat capacity held fixed and the conductivity carrying the whole change;
-    // kd moves by the same FACTOR as ks, so the kd/ks depth contrast the body
-    // was configured with survives instead of being flattened. That factor rule
-    // is divval's ("depth-profile-preserving"), and it is a no-op on the
-    // asteroid quickstarts, where ks == kd already.
-    //
-    // Varying k rather than cp is not a free choice: cp of a silicate regolith
-    // is known to within a factor well under two, while k spans four orders of
-    // magnitude with porosity and contact area. It is also the only reading
-    // under which the flag reproduces the two-point sweep the repository ships
-    // as a tutorial.
-    //
-    // cp IS EVALUATED AT 273 K, by the same polynomial and at the same
-    // reference temperature as the engine's only other body-level thermal-
-    // inertia definition (thermal_property_map.cpp: cpAtT / depthWeightedTI --
-    // the TI(273 K) maps of Hayne et al. 2017). On a body whose cp is constant,
-    // i.e. every generic body, cp(273) == cp0 exactly and this reduces to the
-    // EMA/quickstart formula with no residual. On the Moon it is the only
-    // workable choice: `cp0` there is the CONSTANT TERM of the cp polynomial
-    // and equals -3.6125 J/kg/K, so sqrt(ks*rhos*cp0) is not a real number.
-    //
-    // WHAT THIS FLAG DOES NOT DO. It does not make thermal inertia constant in
-    // temperature or in depth. chi (k's T^3 term) and the cp(T) polynomial are
-    // left alone, so on a body that has them the delivered TI moves with
-    // temperature about the requested value, and the requested number is a
-    // nominal surface TI at 273 K. `--constant-thermal-inertia` is the knob for
-    // the other reading -- exactly constant, at the cost of collapsing cp(T),
-    // chi and the two-layer profile -- and the banner below names it.
+    // cp is the cp(T) polynomial at 273 K, the reference temperature of the
+    // thermal-inertia maps (thermal_property_map.cpp, depthWeightedTI). For a
+    // body with constant cp this is cp0. For the Moon cp0 is the constant term
+    // of the polynomial (-3.6125 J kg^-1 K^-1) and cannot be used alone.
+    // chi and cp(T) are left unchanged, so the delivered TI varies with
+    // temperature about the requested value. thermophysical.constant_thermal_inertia
+    // holds TI constant in temperature and depth instead.
     // ========================================================================
     if (cli_thermal_inertia > 0.0) {
         auto& tpw = sim_config.thermophysical;
 
-        // Rule 7: two knobs that both claim to set thermal inertia cannot both
-        // be honored, and picking one silently is how a sweep measures the
-        // wrong axis for a week. Refuse, and name the choice.
+        // The flag conflicts with constant_thermal_inertia, with an explicit
+        // ks or kd override, and with a per-face thermal-inertia map. Each
+        // conflict stops the run and names the choice.
         if (tpw.constant_thermal_inertia > 0.0) {
             std::cerr << "\nFATAL: --thermal-inertia " << cli_thermal_inertia
                       << " and constant_thermal_inertia "
@@ -21911,8 +21882,9 @@ int main(int argc, char** argv) {
                   << "  kd " << kd_b << " -> " << kd_new
                   << " W/m/K  (same factor: kd/ks depth contrast preserved)"
                   << std::endl;
-        // chi does not live on Planet: it is thermal::Config::chi, resolved at
-        // the forwarding site as (chi_override >= 0 ? chi_override : 2.7).
+        // chi is not a Planet member. It is thermal::Config::chi, set where the
+        // properties are forwarded to the solvers, as chi_override when >= 0,
+        // else 2.7.
         const double chi_eff = (chi_override >= 0.0) ? chi_override : 2.7;
         const bool cp_varies  = !planet.cpCoeff.empty();
         const bool chi_active = (chi_eff > 0.0);
@@ -21931,19 +21903,16 @@ int main(int argc, char** argv) {
     }
 
     // ========================================================================
-    // PHASE 4c: Constant thermal inertia mode
+    // PHASE 4c: Property overrides and constant thermal inertia mode
     // ========================================================================
-    // Optional scalar property overrides (sensitivity sweeps). Applied to the
-    // finalized Planet (Moon/SPICE path included) BEFORE the constant-TI block
-    // and BEFORE illumination albedo sync (~line 8814), so albedo flows to
-    // face_albedos / radiosity reflectance and ks/kd feed the constant-TI cp.
-    // Sentinel <0 leaves the body default untouched -> baseline runs unchanged.
-    //
-    // these banners describe the REQUEST, not the outcome. What the
-    // solver ends up using is echoed separately by applyConfiguredThermo()
-    // ("[Thermo override] applied at solver: ..."), and a run that requests an
-    // override no solver ever applies is FAILED at the tripwire below. Do not
-    // reword these back into a claim of success.
+    // Scalar property overrides from thermophysical.*_override, applied to the
+    // resolved Planet of every body. They come before the constant-TI block,
+    // so ks feeds its cp, and before the facet albedos and radiosity
+    // reflectance are set from planet.albedo. A negative value (0 or less for
+    // emissivity, ks, kd and H) leaves the body value unchanged.
+    // The messages report the request. applyConfiguredThermo() reports what
+    // each solver applied ("[Thermo override] applied at solver"), and a run
+    // with an override no solver applied fails at a later check.
     // ========================================================================
     {
         const auto& tp = sim_config.thermophysical;
@@ -21968,21 +21937,15 @@ int main(int argc, char** argv) {
             planet.kd = tp.kd_override;
         }
         if (tp.H_override > 0.0) {
-            // fmtSig, NOT bare `<<`. std::cout arrives here already carrying
-            // `std::fixed << std::setprecision(1)` from an earlier progress
-            // banner, under which H = 0.06 m renders as "0.1" -- a run
-            // reporting a number it did not use (the same the unwatched side-channel
-            // archetype fmtSig exists for; the albedo-map rule-7 warning
-            // further down still prints 0.06 as "0.1" today -- observed in this
-            // branch's own ico6 log, reported to the ledger 2026-08-17, and NOT
-            // fixed here because it is not this key's line).
+            // Printed with fmtSig because std::cout may still carry
+            // std::fixed and setprecision(1) from an earlier message, which
+            // would print H = 0.06 m as 0.1.
             std::cout << "Property override (requested): H " << fmtSig(planet.H)
                       << " -> " << fmtSig(tp.H_override) << " m" << std::endl;
             planet.H = tp.H_override;
 
-            // Rule 7, case 1: constant_thermal_inertia collapses kd -> ks and
-            // rhod -> rhos below, which makes exp(-z/H) multiply zero. H is
-            // then EXACTLY inert and an H sweep would return N identical runs.
+            // constant_thermal_inertia sets kd = ks and rhod = rhos below, so
+            // the exp(-z/H) term multiplies zero and H has no effect. Warn.
             if (tp.constant_thermal_inertia > 0.0) {
                 std::cerr << "WARNING: thermophysical.H_override = "
                           << fmtSig(tp.H_override) << " m is set together with "
@@ -21995,11 +21958,9 @@ int main(int argc, char** argv) {
                              "sweep under constant_thermal_inertia measures nothing."
                           << std::endl;
             }
-            // Rule 7, case 2: a per-face H map out-ranks this scalar on every
-            // face it covers, exactly as a per-face albedo map out-ranks
-            // albedo_override. The map is loaded further down (see the
-            // [property-map] block); say so here rather than let an H sweep
-            // flatline against a map the user forgot was configured.
+            // A per-face H map, loaded later ([property-map]), takes
+            // precedence over this value on every facet it covers, as a
+            // per-face albedo map does over albedo_override. Warn.
             if (!h_parameter_map_file.empty() || !thermal_inertia_map_file.empty()
                 || use_default_property_map) {
                 std::cerr << "WARNING: thermophysical.H_override = "
@@ -22018,15 +21979,13 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Directional-hemispheric (Hapke) albedo gate. Opt-in; default OFF ->
-        // untouched baseline. When on, the single-scattering albedo w is taken
-        // from config (albedo_hapke_w) or derived from the body Bond albedo A0
-        // so the hemispherically-averaged A_h reproduces A0 at normal incidence
-        // (A_h(mu0=1) = 1 - gamma*3/(1+2*gamma) = A0). That inverse is exact in
-        // closed form (hapkeWFromA0), so the 60-step bisection is gone. This
-        // BODY-level w now only sets the gate flag and the log line: per-face w
-        // (hapkeWFromA0 on each face's map albedo) supersedes it at every flux
-        // site, anchoring each face's Hapke curve to its OWN albedo.
+        // Directional-hemispherical (Hapke) albedo, off by default (on with
+        // thermophysical.albedo_model: hapke or incidence_angle_albedo: true).
+        // At each flux site w is taken from that facet's albedo A0 by
+        // hapkeWFromA0, which solves
+        // A_h(mu0 = 1) = 1 - 3 gamma/(1 + 2 gamma) = A0, gamma = sqrt(1 - w).
+        // The body-level w below (albedo_hapke_w, or hapkeWFromA0 of the body A0
+        // when it is negative) only switches the law on and is printed.
         if (tp.albedo_hapke) {
             double w = tp.albedo_hapke_w;
             if (w < 0.0) {
@@ -22044,18 +22003,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    // When thermophysical.constant_thermal_inertia > 0, override properties
-    // so that TI = sqrt(k * rho * cp) is constant in temperature AND depth:
-    //   chi = 0       (k = ks, constant in T)
-    //   cpCoeff = {}  (cp = cp0, constant in T)
-    //   cp0 = TI^2 / (ks * rhos)
-    //   kd  = ks      (collapse the regolith two-layer profile)
-    //   rhod = rhos   (so k(z) and rho(z) are uniform with depth)
-    // Without the kd/rhod override, the per-layer interpolation
-    //   k(z)   = kd  + (ks  - kd ) * exp(-z/H)
-    //   rho(z) = rhod + (rhos - rhod) * exp(-z/H)
-    // (see ~line 3410) leaves TI(z) varying from `constant_ti` at z=0 to
-    // sqrt(kd * rhod * cp_const) at z >> H, defeating the user's intent.
+    // With thermophysical.constant_thermal_inertia > 0, TI = sqrt(k rho cp)
+    // is made constant in temperature and depth: chi = 0 and cpCoeff empty
+    // (k and cp independent of T), cp0 = TI^2 / (ks rhos), kd = ks and
+    // rhod = rhos. Without the last two, kc(z) = kd - (kd - ks) exp(-z/H) and
+    // rho(z) = rhod - (rhod - rhos) exp(-z/H) (Hayne et al., 2017, Eqs. A2 and
+    // A5) would take TI from the requested value at the surface to
+    // sqrt(kd rhod cp0) at depth.
     // ========================================================================
     double constant_ti = sim_config.thermophysical.constant_thermal_inertia;
     if (constant_ti > 0) {
@@ -22068,9 +22022,7 @@ int main(int argc, char** argv) {
             planet.cp0 = cp_const;
             planet.cpCoeff.clear();  // No T-dependent cp
             chi_override = 0.0;      // No radiative conductivity
-            // Force depth-invariance: deep == surface for k and rho so the
-            // regolith profile collapses and TI(z) = constant_ti at every
-            // depth, not just z=0.
+            // Uniform k and rho with depth, so TI(z) = constant_ti at every depth
             planet.kd = ks_val;
             planet.rhod = rhos_val;
             std::cout << "Constant thermal inertia mode: TI = " << constant_ti
@@ -22085,8 +22037,7 @@ int main(int argc, char** argv) {
                           << std::endl;
             }
         } else {
-            // Rule 7: this used to fall through silently, leaving the run at the
-            // body defaults while the user believed a constant TI was in force.
+            // cp cannot be derived without ks > 0 and rhos > 0, so the run stops
             std::cerr << "\nFATAL: thermophysical.constant_thermal_inertia = " << constant_ti
                       << " requires ks > 0 and rhos > 0 to derive cp = TI^2/(ks*rhos),\n"
                       << "  but the resolved body has ks = " << ks_val
@@ -22125,9 +22076,7 @@ int main(int argc, char** argv) {
     ptm::MeshUtils meshUtils;
     std::shared_ptr<Mesh> fallback_mesh;
     bool using_fallback_mesh = false;
-    // Hoisted out of the procedural branch below so the provenance record can
-    // say whether the topographic mesh was actually LOADED, not merely asked
-    // for -- `use_topographic: true` silently falls back to a plain icosphere.
+    // True when a topographic mesh was loaded, for the provenance record
     bool topo_loaded = false;
 
     // Set body radius for procedural mesh generation
@@ -22191,11 +22140,6 @@ int main(int argc, char** argv) {
             }
         } else {
             auto imported_mesh = meshUtils.getMesh();
-            /*
-            std::cout << "Successfully imported mesh with "
-                      << imported_mesh->vertices.size() << " vertices and "
-                      << imported_mesh->faces.size()    << " faces" << std::endl;
-            */
 
             if (mesh_scale_factor != 1.0) {
                 std::cout << "Applied scale factor: " << mesh_scale_factor << std::endl;
@@ -22205,10 +22149,9 @@ int main(int argc, char** argv) {
             }
         }
 
-        // a REQUESTED mesh import that fails is FATAL. Never silently substitute
-        // a default icosphere for a specified import_file -- that runs the simulation on
-        // the wrong geometry without warning. (The legitimate procedural-icosphere path is
-        // the `else` branch below, taken only when no import_file is given.)
+        // A requested import that fails stops the run, since an icosphere in its
+        // place would be the wrong geometry. The procedural icosphere (else
+        // branch) is used only when no import file is given.
         if (!using_fallback_mesh && (!meshUtils.getMesh() || meshUtils.getMesh()->faces.empty())) {
             std::cerr << "FATAL: Failed to load mesh from file '" << mesh_file
                       << "'. Refusing to substitute a default icosphere for a requested "
@@ -22229,9 +22172,8 @@ int main(int argc, char** argv) {
             topo_loaded = meshUtils.checkForTopographicMesh(
                 topo_dir, mesh_resolution, sim_config.time.body);
             if (!topo_loaded) {
-                // Fail loud rather than silently substituting a smooth sphere:
-                // a topography-requested run on the wrong geometry is a wasted
-                // (and misleading) simulation. Name the fix.
+                // A missing topography grid stops the run rather than using a
+                // smooth sphere in its place
                 std::string body_lc = sim_config.time.body;
                 for (auto& c : body_lc) c = std::tolower(c);
                 std::cerr << "ERROR: mesh.use_topographic is set, but no topography grid for "
@@ -22264,7 +22206,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Resolve final mesh pointer:
+    // Mesh in use: the fallback PLY load or the MeshUtils mesh
     std::shared_ptr<Mesh> mesh = using_fallback_mesh ? fallback_mesh : meshUtils.getMesh();
 
     if (!mesh || mesh->faces.empty()) {
@@ -22276,26 +22218,20 @@ int main(int argc, char** argv) {
         mesh->setProperty("is_custom_mesh", "true");
         mesh->setProperty("source_file", mesh_file);
     }
-    /*
-    std::cout << "Final mesh in use: "
-              << mesh->vertices.size() << " vertices, "
-              << mesh->faces.size()    << " faces"
-              << (using_fallback_mesh ? " (fallback loader)" : "") << std::endl;
-    */
 
     if (!validateMesh(mesh)) {
         std::cerr << "Warning: Final mesh validation failed; proceeding anyway." << std::endl;
     }
     
-    // Validate the mesh
+    // An invalid mesh stops the run
     if (!validateMesh(mesh)) {
         std::cerr << "Mesh validation failed. Exiting." << std::endl;
         return 1;
     }
 
-    // state the inferred mesh length unit (and the body radius that
-    // does or does not corroborate it), and refuse to run when the inference
-    // is a coin flip. See inspectMeshLengthUnit for the three fatal cases.
+    // Infer the mesh length unit (meters or kilometers) and check it against
+    // the body radius. An inference that cannot decide stops the run
+    // (inspectMeshLengthUnit lists the cases).
     std::string mesh_length_unit = "unknown";
     double mesh_median_radius = 0.0;
     bool mesh_units_corroborated = false;
@@ -22308,11 +22244,9 @@ int main(int argc, char** argv) {
         mesh_median_radius = units.median;
         mesh_units_corroborated = units.corroborated;
         if (units.fatal) {
-            // Do NOT recommend mesh.scale_factor here. It scales the vertices
-            // and leaves face_centers/face_areas/face_normals at the loader's
-            // values, which is precisely the internal inconsistency
-            // case 0 above refuses -- so the advice would send the operator
-            // straight back into this same FATAL, one case earlier.
+            // mesh.scale_factor is not offered as the fix. It scales the
+            // vertices but not the face centers, areas and normals, an
+            // inconsistency that inspectMeshLengthUnit also rejects.
             std::cerr << "FATAL [mesh-units]: " << units.message << "\n"
                       << "  Refusing to run. Rescale the mesh FILE so its face centers "
                          "are unambiguously meters or kilometers (regenerate it, or "
@@ -22327,21 +22261,14 @@ int main(int argc, char** argv) {
         }
     }
 
-    // radiation.beaming vs the scale of the mesh it would be applied to.
-    // See measureFacetScale above for the rule and where its thresholds come
-    // from. Checked HERE because this is the first point where both the mesh
-    // and its length unit are known, and before any expensive work.
-    //
-    // Costs nothing on a run that does not ask for beaming: the whole block is
-    // behind `rad_beaming`, so no mesh is traversed and no output changes for
-    // every config that leaves the switch off (which is all of them today).
+    // radiation.beaming against the facet scale of the mesh (measureFacetScale).
+    // Checked here, where the mesh and its length unit are first known and
+    // before any expensive work. The block runs only when beaming is on.
     if (rad_beaming) {
         const FacetScaleReport fs = measureFacetScale(mesh, mesh_length_unit == "meters");
         if (!fs.measured) {
-            // NOT a refusal, and not silence either. "This mesh is at the
-            // roughness scale" and "I could not measure this mesh" are
-            // different statements; conflating them would refuse beaming for a
-            // reason about this code rather than about the mesh.
+            // A facet scale that could not be determined gives a warning, not a
+            // stop, since the failure is not a property of the mesh
             std::cerr << "[beaming] WARNING: could not measure the facet scale of "
                          "this mesh (" << mesh->faces.size() << " faces, "
                       << mesh->vertices.size() << " vertices), so the "
@@ -22359,6 +22286,11 @@ int main(int argc, char** argv) {
             scale_line << ", mesh read as " << mesh_length_unit << ")";
             std::cout << scale_line.str() << std::endl;
 
+            // Beaming represents roughness the mesh does not resolve, which is
+            // thermally isolated at millimeters to centimeters
+            // (docs/radiation-exchange.md, section 8.4). A mesh whose finest 5% of
+            // facets are below 5 cm resolves that roughness itself, so beaming
+            // would count it twice and the run stops. Below 1 m a warning is printed.
             constexpr double kBeamRefuseBelowM = 0.05;
             constexpr double kBeamWarnBelowM   = 1.0;
             if (fs.p05_m < kBeamRefuseBelowM) {
@@ -22395,13 +22327,13 @@ int main(int argc, char** argv) {
     }
 
     // ------------------------------------------------------------------------
-    // Lateral-conduction advisor (thermal.lateral_advisor, default on). LOG ONLY:
-    // it changes no setting and no output. Compares the facet sizes with the
-    // critical length D*(T) = 8k/(pi h) of this run's surface material and says
-    // whether thermal.lateral_conduction is recommended. Here because the mesh,
-    // its length unit and the resolved surface material (`planet`, generic-body
-    // values, overrides, the constant-TI collapse, chi) are all final, and no
-    // expensive work has started. See thermal/lateral_advisor.h.
+    // Lateral-conduction advisor (thermal.lateral_advisor, default on). It
+    // prints advice and changes no setting or output. It compares the facet
+    // sizes with the critical length D*(T) = 8 k / (pi h) of the surface
+    // material and states whether thermal.lateral_conduction is recommended
+    // (thermal/lateral_advisor.h). It runs here because the mesh, its length
+    // unit and the surface properties after all overrides are final, and no
+    // expensive work has started.
     std::string lat_advisor_verdict = !run_thermal_mesh ? "not run (no thermal run)"
                                     : !sim_config.thermal.lateral_advisor ? "silenced" : "not run";
     double lat_advisor_dstar_cold = 0.0, lat_advisor_frac_cold = 0.0;
@@ -22414,15 +22346,16 @@ int main(int argc, char** argv) {
         mat.cpCoeff = planet.cpCoeff;
         mat.emissivity = planet.emissivity;
         mat.day_s = planet.day;
-        mat.chi = (chi_override >= 0.0) ? chi_override : 2.7;   // the forwarding site's resolution
+        mat.chi = (chi_override >= 0.0) ? chi_override : 2.7;   // same default as the solvers get
         mat.R350 = thermal::R350(mat.chi);
         bool law_ok = thermal::parseConductivityModel(
             sim_config.thermophysical.conductivity_model, mat.model);
-        // A local patch (median |face center| below the unit discriminator, no body
-        // radius to confirm it) is read as KILOMETERS by the unit heuristic, but the
-        // lateral network uses the raw vertex coordinates as meters. The advisor is
-        // about that network, so an UNCORROBORATED kilometer verdict is read as meters,
-        // and the other reading is stated rather than hidden.
+        // A local patch (small median |face center|, no body radius to confirm
+        // it) is read as kilometers by the unit inference, but the lateral
+        // network uses the vertex coordinates as meters. The advisor describes
+        // that network, so a kilometer reading the body radius does not confirm
+        // is taken as meters, and a note gives the verdict under the other
+        // reading when it differs.
         const bool km_confirmed = (mesh_length_unit == "kilometers") && mesh_units_corroborated;
         const double to_m = km_confirmed ? 1000.0 : 1.0;
         la::AdvisorContext ctx;
@@ -22469,15 +22402,10 @@ int main(int argc, char** argv) {
     // ========================================================================
     // Run provenance
     // ========================================================================
-    // Until this existed, metadata.txt was the ONLY thing the engine wrote
-    // about a run, and it named no version, no commit, no checksum, no body,
-    // no mesh unit and no configuration -- so which binary produced a given
-    // output directory was not answerable from the directory. Written HERE, at
-    // the first point where every recorded field is known and before any of
-    // the expensive work, so that a run which dies in the solver still leaves
-    // a record of what it was.
-    //
-    // Two new files, no existing format touched. See tools/run_provenance.h.
+    // provenance.txt and config_used.yaml (tools/run_provenance.h) record the
+    // engine version, executable checksum, command line, body, mesh and
+    // configuration. They are written here, where every field is known and
+    // before the expensive work, so a run that fails later still leaves them.
     {
         ptm::RunProvenance prov;
         prov.output_dir  = output_dir;
@@ -22502,8 +22430,8 @@ int main(int argc, char** argv) {
 #endif
         // The values main() hands to the solver (g_lateral is filled from the same fields).
         prov.lateral_conduction    = sim_config.thermal.lateral_conduction;
-        // The scheme that RUNS: the solver takes anything but "monolithic" as balanced
-        // (g_lateral.monolithic below), so record that, and the config's spelling when it differs.
+        // The scheme that runs: the solver treats any value but "monolithic" as balanced
+        // (g_lateral.monolithic below). The config value is added when it differs.
         prov.lateral_scheme = (sim_config.thermal.lateral_scheme == "monolithic") ? "monolithic" : "balanced";
         if (sim_config.thermal.lateral_scheme != prov.lateral_scheme)
             prov.lateral_scheme += " (config value '" + sim_config.thermal.lateral_scheme + "')";
@@ -22520,16 +22448,13 @@ int main(int argc, char** argv) {
     // ----------------------------------------------------------------------
     // Per-face thermophysical-property map (optional)
     //
-    // Three trigger conditions, in priority order:
-    //   1. h_parameter_map     -> custom per-face H file (binary float32)
-    //   2. thermal_inertia_map -> custom per-face TI file (binary float32);
-    //                              loader inverts to effective H per face
-    //   3. use_default_property_map -> auto-discover bundled icosphere map
-    //                                   <property_maps_directory>/<body>/...
-    //
-    // The loaded H values land in planet.face_H_overrides; from there the
-    // thermal solver uses them via Planet::H_for_face() (single-face) and the
-    // batch path (per-face refresh of kc/rho in copyGridFromProfile).
+    // Sources in order of precedence: h_parameter_map (per-face H, float32),
+    // thermal_inertia_map (per-face TI, float32, inverted to H per face by the
+    // loader), and use_default_property_map (the bundled icosphere map under
+    // <property_maps_directory>/<body>/). The H values go to
+    // planet.face_H_overrides, read by Planet::H_for_face() on the scalar path
+    // and by the per-face kc and rho refresh of the batch path
+    // (copyGridFromProfile).
     // ----------------------------------------------------------------------
     {
         const size_t n_faces_for_map = mesh->faces.size();
@@ -22587,10 +22512,8 @@ int main(int argc, char** argv) {
         }
 
         if (tpm && tpm->H_values().empty()) {
-            // Every consumer below dereferences this vector -- min_element,
-            // max_element and the median all read past the end on an empty
-            // load, and planet.face_H_overrides would be an empty map that
-            // H_for_face() silently treats as "no map". Refuse instead.
+            // An empty map stops the run. The range and median below read its
+            // elements, and H_for_face() would treat an empty override as no map.
             std::cerr << "\n[property-map] FATAL: " << source_label
                       << " loaded with ZERO faces. Refusing rather than running "
                          "with a per-face map that covers nothing.\n";
@@ -22608,20 +22531,13 @@ int main(int argc, char** argv) {
                       << "  H[range]=" << H_lo << ".." << H_hi
                       << " m\n";
 
-            // The ONE H the shared reference depth grid is built at, published
-            // here so the CPU SIMD-batch solver, both GPU solvers and
-            // CpuStateCheckpoint all derive the SAME grid (see
-            // refGridHOverride). Before this, those paths gave each face its own
-            // rho(z)/kc(z) from the map but built the grid at the body-default
-            // planet.H, so even a UNIFORM map disagreed with the per-face-grid
-            // CPU scalar path -- 23 layers vs 22, 0.008 K, on the ico3 Moon at
-            // H = 0.03125 m.
-            //
-            // The median, not the mean: it is the value an actual face has, it
-            // is insensitive to the default-filled tail that `fraction_default`
-            // counts, and for a uniform map it IS that map's H, which is what
-            // makes uniform-map == scalar H_override an exact identity rather
-            // than an approximation.
+            // The CPU SIMD-batch solver, both GPU solvers and CpuStateCheckpoint
+            // share one reference depth grid, built at the H published here
+            // (refGridHOverride). Each facet still gets its own rho(z) and kc(z)
+            // from its own H. The median is used because it is the H of an
+            // actual facet, it ignores the default-filled tail, and for a
+            // uniform map it equals the map's H, so a uniform map gives the
+            // same grid as the scalar H_override.
             std::vector<double> H_sorted = tpm->H_values();
             const size_t mid = H_sorted.size() / 2;
             std::nth_element(H_sorted.begin(), H_sorted.begin() + mid, H_sorted.end());
@@ -22669,15 +22585,12 @@ int main(int argc, char** argv) {
     }
 
     // ========================================================================
-    // Resolve view_factor_file to an absolute path.
+    // Resolve view_factor_file to an absolute path
     //
-    // The GUI and CLI both pass this value as a raw string, which may be a
-    // relative path (e.g. "data/vf/amundsen.vfm"). Relative paths resolved
-    // against the subprocess cwd silently broke the cache when the GUI launched
-    // the binary from a cwd that didn't have the target subdirectory. Resolve
-    // once here so every downstream save/load uses an unambiguous absolute path.
-    // Preference order: relative to the YAML config file's directory (if any),
-    // else relative to the current working directory.
+    // A relative path is taken relative to the directory of the config file,
+    // or to the current directory when there is no config file, so every
+    // later save and load uses the same file whatever directory the process
+    // was started in.
     // ========================================================================
     if (!rad_view_factor_file.empty()) {
         std::filesystem::path vf_path(rad_view_factor_file);
@@ -22700,16 +22613,13 @@ int main(int argc, char** argv) {
     }
 
     // ========================================================================
-    // EARLY VIEW FACTOR COMPUTATION (if radiation exchange enabled)
+    // Early view-factor computation
     //
-    // IMPORTANT: Compute view factors BEFORE illumination to avoid OOM.
-    // View factor computation needs lots of working memory (for large meshes,
-    // H-matrix block building can use 2-4 GB per thread). The illumination
-    // arrays for large meshes can use 60+ GB. By computing view factors first:
-    //   1. Full system RAM is available for working memory
-    //   2. View factors are saved to disk immediately after computation
-    //   3. Working memory is freed before illumination starts
-    //   4. Later, only the compressed view factor file needs to be loaded
+    // With radiation exchange on and a view-factor file named but not yet on
+    // disk, the view factors are computed before illumination. The build then
+    // has the full memory for its working arrays, writes the file, and frees
+    // that memory before the large illumination arrays are allocated. Later
+    // stages load the file.
     // ========================================================================
     bool view_factors_precomputed = false;
     if (enable_radiation_exchange && !rad_view_factor_file.empty()) {
@@ -22730,7 +22640,7 @@ int main(int argc, char** argv) {
             early_rad_config.use_gpu = rad_use_gpu;
             early_rad_config.verbose = rad_verbose;
 
-            // ACA configuration (Adaptive Cross Approximation - much faster)
+            // Adaptive cross approximation (ACA) settings of the H-matrix builder
             early_rad_config.use_aca = rad_use_aca;
             early_rad_config.aca_tolerance = rad_aca_tolerance;
             early_rad_config.aca_max_rank = rad_aca_max_rank;
@@ -22756,28 +22666,29 @@ int main(int argc, char** argv) {
                 early_rad_config.adaptive_neighbors = false;  // Use fixed if override specified
             }
 
-            // a VF_REPLACE CSR must be traced on the side this run illuminates (once).
+            // A PTM_HMATRIX_VF_REPLACE matrix must be traced for the side of the
+            // surface this run illuminates (checked once per process)
             radiation::vfReplaceOrientationGate(*mesh, use_batch_processing);
             // Create temporary radiation exchange manager for view factor computation
             radiation::RadiationExchangeManager early_rad_manager(mesh, early_rad_config);
             early_rad_manager.setEmissivity(planet.emissivity);
 
-            // For early computation, we don't have illumination data yet.
-            // Use computeViewFactorsOnly() which doesn't need illumination.
-            // The face classification will be done later when illumination is available.
+            // No illumination exists yet, so only the view factors are computed
+            // (computeViewFactorsOnly). Facets are classified later, once the
+            // illumination is known.
             std::cout << "Computing view factors for " << mesh->faces.size() << " faces..." << std::endl;
 
             bool vf_success = early_rad_manager.computeViewFactorsOnly();
 
             if (vf_success) {
-                // Ensure parent directory exists before writing (silent-failure guard).
+                // Create the parent directory before writing
                 std::error_code mkdir_ec;
                 std::filesystem::create_directories(
                     std::filesystem::path(rad_view_factor_file).parent_path(), mkdir_ec);
 
-                // Save view factors to disk immediately and honor the return value.
-                // Note: Check getHMatrixViewFactors() directly: the operator that was built
-                // decides the file format, whatever the flags said.
+                // Save the view factors now. The operator that was built (H-matrix
+                // or sparse matrix) decides the file format, whatever the flags
+                // requested.
                 bool wrote = false;
                 if (early_rad_manager.getHMatrixViewFactors()) {
                     wrote = early_rad_manager.getHMatrixViewFactors()->writeBinary(rad_view_factor_file);
@@ -22790,8 +22701,8 @@ int main(int argc, char** argv) {
                 } else {
                     std::cerr << "ERROR: Failed to save view factors to: " << rad_view_factor_file
                               << " (check path, permissions, disk space)" << std::endl;
-                    // Don't mark precomputed so the later phase will rebuild instead of
-                    // trying to load a non-existent file.
+                    // Not marked as precomputed, so the coupling stage rebuilds the
+                    // view factors instead of loading a missing file
                 }
             } else {
                 std::cerr << "Warning: Early view factor computation failed." << std::endl;
@@ -22800,8 +22711,8 @@ int main(int argc, char** argv) {
 
             std::cout << "=================================================\n" << std::endl;
 
-            // The early_rad_manager goes out of scope here, freeing all working memory
-            // before the illumination model allocates its large arrays.
+            // early_rad_manager goes out of scope here, which frees its working
+            // memory before the illumination arrays are allocated
         } else {
             std::cout << "View factor file exists: " << rad_view_factor_file << std::endl;
             std::cout << "Will load during radiation coupling phase." << std::endl;
@@ -22827,8 +22738,8 @@ int main(int argc, char** argv) {
             illumination_model->setIncludePrimaryReflection(false);
         }
     } else if (planet.name != "Custom") {
-        // Standard built-in body path
-        // Determine body enum from name
+        // Built-in body: the illumination model uses the same body as the planet.
+        // A name not listed here falls back to Europa.
         thermal::PlanetaryBody body_enum = thermal::PlanetaryBody::EUROPA; // Default
 
         if (planet.name == "Moon") body_enum = thermal::PlanetaryBody::MOON;
@@ -22839,14 +22750,13 @@ int main(int argc, char** argv) {
         else if (planet.name == "Mars") body_enum = thermal::PlanetaryBody::MARS;
         else if (planet.name == "Ceres") body_enum = thermal::PlanetaryBody::CERES;
 
-        // Set the illumination model to use the same body
         illumination_model->setPlanetaryBody(body_enum);
     }
 
     // Phase law of the primary's reflected light (illumination.primary_phase_function).
     // Checked here, once the primary is known and before SPICE or any illumination
-    // work: earth_empirical is Earth's measured curve and is refused for any other
-    // primary unless the config forces it.
+    // work. earth_empirical is Earth's observed phase curve, and for any other
+    // primary it stops the run unless primary_phase_function_force_any_primary is set.
     {
         const auto& il = sim_config.illumination;
         if (!illumination_model->setPrimaryPhaseFunction(il.primary_phase_function,
@@ -22890,18 +22800,18 @@ int main(int argc, char** argv) {
     double default_visible_albedo = using_generic_body
         ? planet.albedo
         : illumination_model->getAlbedo();
-    // Ensure we're using the planet's albedo, not a hardcoded value
+    // The planet albedo, after all overrides, takes precedence over the
+    // illumination model's body albedo
     if (std::abs(default_visible_albedo - planet.albedo) > 0.001) {
         std::cout << "Warning: Mismatch between illumination albedo (" << fmtSig(default_visible_albedo)
                 << ") and planet albedo (" << fmtSig(planet.albedo)
                 << "). Using planet value." << std::endl;
         default_visible_albedo = planet.albedo;
     }
-    // Load SPICE kernels for the CONFIGURED body/metakernel. This must run after
-    // setPlanetaryBody()/setGenericBody() above so the correct per-body metakernel
-    // (e.g. moon.tm, not the europa.tm default) is furnsh'd. A failure here (missing
-    // or unresolved kernels) is fatal: without an ephemeris the absolute epoch and
-    // Sun/primary positions cannot be computed. Do not proceed with rc=0.
+    // Load the SPICE kernels of the configured body. This follows
+    // setPlanetaryBody() or setGenericBody(), so the metakernel of that body
+    // (moon.tm rather than the europa.tm default) is loaded. A failure stops the
+    // run, since the epoch and the Sun and primary positions need an ephemeris.
     if (!illumination_model->initialize_spice(verbose)) {
         std::cerr << "\nFATAL: SPICE initialization failed for body '" << planet.name << "'.\n"
                   << "  Cannot resolve the absolute epoch/ephemeris without SPICE kernels.\n"
@@ -22910,29 +22820,24 @@ int main(int argc, char** argv) {
         return 1;
     }
     illumination_model->setAlbedo(default_visible_albedo);
-    // Do NOT pin the kernel directory to the compiled-in SPICE_KERNELS_DIR here.
-    // initialize_spice() above already resolved it (explicit setKernelsPath, then
-    // $PTM_SPICE_KERNELS, then SPICE_KERNELS_DIR); overwriting it afterwards
-    // discarded any $PTM_SPICE_KERNELS override for every later use of the
-    // directory (the generic-body metakernel fix).
+    // The kernel directory is not set again here. initialize_spice() resolved
+    // it (setKernelsPath, then $PTM_SPICE_KERNELS, then $PTM_DATA_ROOT/kernels,
+    // then SPICE_KERNELS_DIR), and setting SPICE_KERNELS_DIR afterwards would
+    // discard an earlier choice.
     if (!using_generic_body) {
         illumination_model->setIncludePrimaryReflection(include_primary_reflection);
     }
-    // PTM-819: primary-disk rays take the open-mesh body-sphere cull (default on).
+    // Body-sphere cull of primary-disk rays on open meshes
+    // (illumination.primary_disk_body_cull, default on)
     illumination_model->setPrimaryDiskBodyCull(sim_config.illumination.primary_disk_body_cull);
 
-    // Per-face primary-disk ray budget (primary_disk.h). The pair handed over is
-    // the SAME pair the thermal solver's own floor comes from -- the banner at
-    // the top of the thermal setup prints T_geo = (Qb/(eps*sigma))^0.25 from
-    // these two -- so the temperature the budget prices against is the
-    // temperature the field actually floors at, not a constant chosen here.
-    // planet.* is final by this point: every property-map, generic-body and
-    // command-line override has already been applied above (the early radiation
-    // manager reads planet.emissivity a few lines earlier).
+    // Per-face primary-disk ray budget (primary_disk.h). It is set against the
+    // geothermal floor T_geo = (Qb/(eps sigma))^(1/4) of the thermal solver,
+    // from the same emissivity and Qb, which are final at this point.
     illumination_model->setPrimaryDiskBudget(planet.emissivity, planet.Qb);
 
-    // Direct-solar disk rule (illumination.solar_disk_scheme). An unknown name is fatal: a typo must
-    // not silently run the legacy rule.
+    // Direct-solar disk rule (illumination.solar_disk_scheme). An unknown name
+    // stops the run rather than running the legacy rule.
     if (!illumination_model->setSolarDiskScheme(sim_config.illumination.solar_disk_scheme)) {
         std::cerr << "[config] FATAL: illumination.solar_disk_scheme = '"
                   << sim_config.illumination.solar_disk_scheme
@@ -22990,8 +22895,8 @@ int main(int argc, char** argv) {
             sim_config.illumination.gpu_device_ids,
             sim_config.illumination.gpu_inter_batch_pause_ms);
 
-        // BVH disk cache: explicit path wins; otherwise auto-derive from output dir.
-        // "off" disables caching entirely.
+        // BVH disk cache: illumination.bvh_cache_file, else
+        // <output.directory>/bvh_cache.bvh1. "off" disables the cache.
         std::string bvh_cache = sim_config.illumination.bvh_cache_file;
         if (bvh_cache.empty()) {
             bvh_cache = sim_config.output.directory + "/bvh_cache.bvh1";
@@ -23021,13 +22926,10 @@ int main(int argc, char** argv) {
     }
     double synodic_day = getSynodicDayFromPlanet(planet);
 
-    // When loading a thermal-state checkpoint (chunked-run workflow),
-    // the previous chunk's final T(z) is already equilibrated — we
-    // disable equilibration entirely so the chunk's flux/time vectors
-    // span only the requested output window. Without this, the
-    // chunk's `total_time_steps` would still include the full
-    // equilibration prefix, the GPU would integrate over all of it,
-    // and the per-chunk stats would mix in equilibration samples.
+    // A run started from a thermal-state checkpoint (thermal.initial_state_file,
+    // the chunked-run workflow) continues from an equilibrated T(z), so
+    // equilibration is turned off. The flux and time arrays then span only the
+    // output window, and the statistics contain no equilibration samples.
     if (!sim_config.thermal.initial_state_file.empty() &&
         equilibration_orbits > 0.0) {
         std::cout << "[chunked] thermal.initial_state_file is set; "
@@ -23036,13 +22938,12 @@ int main(int argc, char** argv) {
         equilibration_orbits = 0.0;
     }
 
-    // ---- Equilibration length: configured == integrated ---------------------
-    // thermal.equilibration_orbits is the INTEGRATED number of diurnal cycles
-    // of real, ephemeris-driven spin-up. thermal.equilibration_cycles is the
-    // number of replays used to reach it (GPU persistent solver only), so the
-    // assembled forcing block is orbits/passes and passes*block == orbits at
-    // every pass count. See kDefaultEquilibrationPasses for the full note and
-    // the before/after measurements.
+    // ---- Equilibration length: configured equals integrated ----------------
+    // thermal.equilibration_orbits is the integrated number of diurnal cycles of
+    // ephemeris-driven spin-up. thermal.equilibration_cycles is the number of
+    // replays that make it up (GPU persistent solver only), so the forcing
+    // block is orbits/cycles long and the integrated length is the configured
+    // one for any number of replays (kDefaultEquilibrationPasses).
     std::string eq_passes_source;
     const int   eq_passes_requested = resolveEquilibrationPassesValue(
         sim_config.thermal.equilibration_cycles, nullptr, &eq_passes_source);
@@ -23057,11 +22958,10 @@ int main(int argc, char** argv) {
     // the block length, the notices and the banner cannot disagree about what
     // the configured length was.
     const double eq_orbits_configured = std::max(0.0, equilibration_orbits);
-    // Only the GPU persistent solver has a pass loop. The CPU scalar and SIMD
-    // equilibrators integrate their forcing block exactly once, so on those
-    // paths the SAME integrated length is delivered by one block of the full
-    // configured size. That is a larger flux array, not a different spin-up —
-    // warn (it costs RAM and illumination time) but never change the length.
+    // Only the GPU persistent solver replays the block. The CPU scalar and SIMD
+    // equilibrators integrate their block once, so on those paths one block of
+    // the full configured length is used. The spin-up length is the same, the
+    // flux array is larger, and a notice is printed.
     int eq_passes_effective = eq_passes_requested;
     if (!eq_gpu_thermal && eq_passes_requested > 1) {
         std::cout << "[Equilibration] NOTE: equilibration_cycles="
@@ -23093,7 +22993,7 @@ int main(int argc, char** argv) {
                      "equilibration_orbits that is a multiple of "
                      "equilibration_cycles.\n";
     }
-    // Calculate equilibration period using the correct synodic day.
+    // Length of one equilibration forcing block [days]
     double equilibration_days = eq_block_cycles * synodic_day;
 
     // The output (export) window is the user-requested duration
@@ -23119,17 +23019,17 @@ int main(int argc, char** argv) {
         requested_integ_offset_days = integration_offset_days;
     }
 
-    // Post-equilibration days needed to cover BOTH output and integration windows
-    // We simulate at least max(output_days, integ_offset + integ_days) after equilibration.
+    // Days after equilibration needed to cover both the output and the
+    // integration windows, max(output_days, integ_offset + integ_days)
     const double post_eq_days_needed = std::max(output_days, requested_integ_offset_days + requested_integ_days);
 
     // Final total simulated span (equilibration + max(output, integration))
     double total_simulation_days = equilibration_days + post_eq_days_needed;
 
     // ---- Spin-up seed, resolved ONCE for every solver path ------------------
-    // Precedence: PTM_SPINUP_SEED env > thermal.spinup_seed > "physical".
-    // An unparseable value is FATAL: the seed is worth 46.7 K on a permanently
-    // shadowed column, so it must never be chosen for the user by a fallback.
+    // Precedence: PTM_SPINUP_SEED, then thermal.spinup_seed, then "physical".
+    // An unrecognized value stops the run, since the seed can change a
+    // permanently shadowed column by tens of kelvin.
     thermal::EqSeedMode resolved_seed_mode = thermal::EqSeedMode::Physical;
     {
         std::string seed_str = sim_config.thermal.spinup_seed;
@@ -23151,10 +23051,10 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    // ---- Seed ANCHOR, resolved ONCE for every solver path -------------------
-    // Precedence: PTM_SEED_ANCHOR env > thermal.seed_anchor > "lumped".
-    // Unparseable is FATAL for the same reason the mode is: the anchor is
-    // worth +45 K on the lit population, so a typo must not pick one for you.
+    // ---- Seed anchor, resolved once for every solver path -------------------
+    // Precedence: PTM_SEED_ANCHOR, then thermal.seed_anchor, then "lumped".
+    // An unrecognized value stops the run, since the anchor can change lit
+    // facets by tens of kelvin.
     thermal::EqSeedAnchor resolved_seed_anchor = thermal::EqSeedAnchor::Lumped;
     {
         std::string a_str = sim_config.thermal.seed_anchor;
@@ -23176,9 +23076,10 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    // ---- Seed WINDOW (thermal.seed_window), resolved ONCE for every path ---
-    // Precedence: PTM_SEED_WINDOW env > --seed-window > thermal.seed_window >
-    // "eq_span". Unparseable is FATAL (this executable never calls validate()).
+    // ---- Seed window (thermal.seed_window), resolved once for every path ---
+    // Precedence: PTM_SEED_WINDOW, then --seed-window, then thermal.seed_window,
+    // then "auto". An unrecognized value stops the run (this executable does
+    // not call ConfigParser::validate()).
     {
         std::string w = sim_config.thermal.seed_window;
         std::string w_src = sim_config.thermal.seed_window_source;
@@ -23197,8 +23098,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (resolved_seed_mode == thermal::EqSeedMode::Legacy && w != "legacy") {
-            // spinup_seed: legacy restores each path's pre-2026-08-11 seed, which
-            // has no forcing window to choose; say so instead of claiming eq_span.
+            // Under spinup_seed: legacy each path keeps its legacy seed, which has
+            // no forcing window, so the window is recorded as legacy
             if (w_src != "default")
                 std::cerr << "[eq-seed] WARNING: thermal.seed_window: " << w << " has no effect under "
                              "thermal.spinup_seed: legacy (the legacy seeds are kept verbatim)."
@@ -23247,15 +23148,16 @@ int main(int argc, char** argv) {
         const bool is_moon = (planet.name == "Moon");
         g_seasonal.mode = m; g_seasonal.source = m_src; g_seasonal.K = K; g_seasonal.NS = NS;
         g_seasonal.min_correction_K = sim_config.thermal.seed_seasonal_min_correction_K;
-        // auto gate (physics review): the Moon, an OUTPUT span under half an eclipse year (a
-        // year-long window already seeds on the annual mean and measured no better), not
-        // warm-started. Spans in between are unmeasured, so off.
+        // auto turns the correction on for the Moon when the output span is under half an
+        // eclipse year and the run is not warm-started. A year-long window already seeds on
+        // the annual mean, and spans in between are untested, so auto leaves them off.
         const double span_days = (sim_config.thermal.seed_seasonal_window_days > 0.0)
             ? sim_config.thermal.seed_seasonal_window_days : sim_config.time.duration_days;
         const bool short_span = span_days < 0.5 * 346.62;
         g_seasonal.active = (m == "on") || (m == "auto" && is_moon && short_span);
-        // The Moon's seasons follow the Sun's latitude in the body frame: the ECLIPSE year
-        // (node-to-node), 346.62 d, not the 365.25-d calendar year. Other bodies: their year.
+        // The Moon's seasons follow the Sun's latitude in the body frame, so their period is
+        // the eclipse year (node to node), 346.62 d, not the calendar year. Other bodies use
+        // their orbital year.
         g_seasonal.period_s = is_moon ? 346.62 * 86400.0 : planet.year;
         g_seasonal.cycle_s = planet.day;
         if (!g_seasonal.active) {
@@ -23279,9 +23181,9 @@ int main(int argc, char** argv) {
                       << "-day seasonal period; the seed moves to the column's seasonal storage state. "
                          "Reproduce earlier outputs with thermal.seed_seasonal: off." << std::endl;
         }
-        // ALWAYS printed (both seed knobs, value and source), so a run whose seed differs from
-        // what its config author expected -- e.g. an archived config re-run under newer defaults --
-        // says so on the first screen of its log, not only in provenance.txt.
+        // Always printed, with the value and source of both seed settings, so a run whose seed
+        // differs from what its config author expected (an archived config under newer
+        // defaults) shows it at the start of the log as well as in provenance.txt.
         std::cerr << "[eq-seed] spin-up seed: seed_window=" << g_seed_window_record.mode << " ("
                   << g_seed_window_record.source << "), seed_seasonal=" << m << " (" << m_src << ") -> "
                   << (g_seasonal.active ? "seasonal correction ON" : g_seasonal.effect)
@@ -23348,9 +23250,9 @@ int main(int argc, char** argv) {
                       << sim_config.thermal.lateral_scheme << "'" << std::endl;
             return 1;
         }
-        // PTM-789: the lateral network takes the raw vertex coordinates as meters. On a mesh the
-        // body radius confirms is in KILOMETERS its capacities would be 1e6 too small (lateral
-        // diffusion 1e6 too fast) and the activation rule would compare km with m.
+        // The lateral network takes the vertex coordinates as meters. On a mesh in kilometers
+        // (confirmed by the body radius) its heat capacities would be 10^6 too small, lateral
+        // diffusion 10^6 too fast, and the activation rule would compare kilometers with meters.
         if (mesh_length_unit == "kilometers" && mesh_units_corroborated) {
             std::cerr << "[lateral] FATAL: thermal.lateral_conduction on a mesh in KILOMETERS (confirmed by the "
                          "body radius). The lateral network reads vertex coordinates as meters, so its heat "
@@ -23383,9 +23285,10 @@ int main(int argc, char** argv) {
                   << "; PCG rel tol " << g_lateral.cg_rel_tol << " (unconverged = FATAL). Time-outer driver."
                   << std::endl;
     }
-    // ---- PTM-846: thermal.column_step (opt-in) and PTM_ENERGY_LEDGER (diagnostic) ----------------------
-    // Both are wired into the CPU SIMD batch-outer driver only. Every other path is refused here, so a
-    // request is never silently dropped (this executable does not call ConfigParser::validate()).
+    // ---- thermal.column_step (opt-in) and PTM_ENERGY_LEDGER (diagnostic) ------------------------------
+    // Both are implemented in the CPU SIMD batch-outer driver, and the midpoint step also in the GPU
+    // persistent kernel. A request on any other path stops the run here, since this executable does not
+    // call ConfigParser::validate().
     {
         const auto& th = sim_config.thermal;
         const bool time_outer_env = std::getenv("PTM_THERMAL_TIME_OUTER") && std::getenv("PTM_THERMAL_TIME_OUTER")[0] == '1';
@@ -23396,8 +23299,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (th.column_step == "midpoint") {
-            // The GPU persistent kernel has the midpoint step (PTM-846 port, -DPTM_COLUMN_MIDPOINT program);
-            // the scalar, time-outer/lateral and radiation-coupled refusals apply to both paths.
+            // The GPU persistent kernel has the midpoint step (-DPTM_COLUMN_MIDPOINT program). The checks
+            // for the scalar path, the time-outer driver and radiation coupling apply to both paths.
             const char* why = (!simd && !th.use_gpu) ? "the CPU scalar path (use_simd_batch: false)"
                             : th.lateral_conduction ? "thermal.lateral_conduction (time-outer driver)"
                             : time_outer_env ? "PTM_THERMAL_TIME_OUTER=1 (time-outer driver)"
@@ -23410,10 +23313,9 @@ int main(int argc, char** argv) {
                              "running the legacy step under a midpoint label." << std::endl;
                 return 1;
             }
-            // The scheme IS 2 passes (M2). It is not the fixed point of the pass iteration: Fermi's flash toy
-            // (0 -> 916 W/m^2 inside one frame) has M3/M4 WORSE than M2 (surface 0.121 vs 0.075 K, interior
-            // 1.57 vs 0.96 K), because M2's error cancellation is what makes it second order. More passes are
-            // therefore refused, not offered as "more accurate". 0 and 1 remain as labeled diagnostics.
+            // The midpoint scheme is defined as two passes. Its error cancellation is what makes it second
+            // order, so more passes, which converge toward the fixed point of the pass iteration, are less
+            // accurate at a sudden flux step and stop the run. 0 and 1 pass remain as diagnostics.
             if (th.column_step_passes < 0 || th.column_step_passes > 2) {
                 std::cerr << "[column-step] FATAL: thermal.column_step_passes = " << th.column_step_passes
                           << ". The midpoint scheme is DEFINED as 2 passes; 0 and 1 are diagnostics. 3 or more "
@@ -23431,11 +23333,12 @@ int main(int argc, char** argv) {
             }
             if (th.use_gpu) {
 #ifdef PTM_GPU_OPENCL
-                // Selects the -DPTM_COLUMN_MIDPOINT program; set before any GPU solver is built.
+                // Selects the -DPTM_COLUMN_MIDPOINT program. Set before any GPU solver is built.
                 gpu::opencl::setColumnStepMidpoint(th.column_step_passes, planet.day);
-                // Refuse an out-of-range cadence HERE, before illumination or any GPU work (Fermi M1): the
-                // solver re-checks every launch, but the equilibration prefix would run first. The cadences
-                // are the nominal ones from the config (window: duration / timesteps; prefix: P / samples).
+                // An out-of-range cadence stops the run here, before illumination or any GPU work. The solver
+                // checks every launch, but the equilibration prefix would run first. The cadences are the
+                // nominal ones from the config: duration/timesteps for the output window, P/samples for the
+                // equilibration prefix.
                 {
                     std::vector<std::pair<const char*, double>> cad;
                     if (sim_config.time.timesteps > 0)
@@ -23462,9 +23365,9 @@ int main(int argc, char** argv) {
 #endif
             }
             if (!th.initial_state_file.empty() || !th.final_state_file.empty()) {
-                // Fermi nit (c): the chunk-seam gate has not been run on the midpoint step. The stored layer 0
-                // (and so a checkpoint's surface node, and an exported row 0 with no prefix) is the step's
-                // MIDPOINT surface, half a substep before the epoch.
+                // Chunked-run equivalence has not been tested on the midpoint step. The stored layer 0, and
+                // so the surface node of a checkpoint and an exported row 0 without a prefix, is the
+                // midpoint surface temperature, half a substep before the epoch.
                 std::cerr << "[column-step] WARNING: thermal.column_step: midpoint with a warm start or checkpoint ("
                           << (th.initial_state_file.empty() ? "" : "initial_state_file")
                           << (!th.initial_state_file.empty() && !th.final_state_file.empty() ? " + " : "")
@@ -23539,7 +23442,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     g_eqi_subcycle_effect = "not a sub-cycle output window (or no internal eq-indirect pass)";
-    {   // PTM-808: GPU within-interval forcing. Env beats config; anything else is FATAL.
+    {   // GPU forcing within an output interval: PTM_GPU_FLUX_FORCING, then thermal.gpu_flux_forcing
+        // (default interpolate). Any other value stops the run.
         std::string mode = sim_config.thermal.gpu_flux_forcing, src = "thermal.gpu_flux_forcing";
         if (const char* e = std::getenv("PTM_GPU_FLUX_FORCING")) {
             if (e[0] != '\0') { mode = e; src = "PTM_GPU_FLUX_FORCING"; }
@@ -23559,7 +23463,7 @@ int main(int argc, char** argv) {
                          " from the CPU path. Use only to reproduce archived GPU products.\n";
         }
     }
-    {   // PTM-1058: GPU column precision. compensated (default) | float32; anything else is FATAL.
+    {   // GPU column precision: compensated (default) or float32. Any other value stops the run.
         const std::string& mode = sim_config.thermal.gpu_column_precision;
         const bool explicit_mode = sim_config.thermal.gpu_column_precision_explicit;
         if (mode != "float32" && mode != "compensated") {
@@ -23571,7 +23475,7 @@ int main(int argc, char** argv) {
 #ifdef PTM_GPU_OPENCL
             // Program selection: every GPU thermal solve of this run (the main solve and any GPU re-thermal).
             gpu::opencl::setColumnCompensated(true);
-            // Announced for a GPU thermal run or an explicit request; a CPU run with the default
+            // Announced for a GPU thermal run or an explicit request. A CPU run with the default
             // has nothing to announce (its column is float64).
             if (sim_config.thermal.use_gpu || explicit_mode)
                 std::cerr << "[GPU Thermal] PTM-1058: thermal.gpu_column_precision = compensated"
@@ -23582,8 +23486,8 @@ int main(int argc, char** argv) {
                               "is the CPU's float64 column and this setting applies only to a GPU re-thermal, if any.")
                           << std::endl;
 #else
-            // The default is inert in a build without OpenCL (the CPU column is float64); an explicit
-            // request is refused, since it cannot be honored.
+            // Without OpenCL the default has no effect (the CPU column is float64), and an explicit
+            // request stops the run, since it cannot be applied.
             if (explicit_mode) {
                 std::cerr << "FATAL: thermal.gpu_column_precision = compensated, but this build has no OpenCL GPU "
                              "path (the CPU column is float64 and needs no compensation). Remove the key.\n";
@@ -23592,7 +23496,8 @@ int main(int argc, char** argv) {
 #endif
         }
     }
-    {   // PTM-812: GPU re-thermal start mode. Env beats config; anything else is FATAL.
+    {   // GPU re-thermal start mode: PTM_GPU_RETHERMAL, then thermal.gpu_rethermal (default
+        // seed_series). Any other value stops the run.
         std::string mode = sim_config.thermal.gpu_rethermal, src = "thermal.gpu_rethermal";
         if (const char* e = std::getenv("PTM_GPU_RETHERMAL")) {
             if (e[0] != '\0') { mode = e; src = "PTM_GPU_RETHERMAL"; }
@@ -23613,8 +23518,8 @@ int main(int argc, char** argv) {
     }
     if (sim_config.thermal.seed_indirect != "off" && !sim_config.radiation.enabled
             && sim_config.thermal.seed_indirect_source != "default") {
-        // Never silent (make-silence-impossible): with radiation off there is no
-        // indirect flux and no eq-indirect pass, so the option cannot act.
+        // With radiation off there is no indirect flux and no eq-indirect pass,
+        // so the option has no effect and a warning is printed
         std::cerr << "[eq-seed] WARNING: thermal.seed_indirect: "
                   << sim_config.thermal.seed_indirect << " has NO effect: radiation is off,"
                      " so there is no indirect flux to seed with." << std::endl;
@@ -23627,14 +23532,12 @@ int main(int argc, char** argv) {
     config.seed_window_eq_span  = g_seed_eq_span;
     config.analytic_seed_cycles = resolved_analytic_cycles_cfg;
 
-    // Log the calculation for verification
+    // Equilibration banner
     std::cout << "\n========== Thermal Equilibration Configuration ==========" << std::endl;
     std::cout << "Body: " << planet.name << std::endl;
     std::cout << "Synodic day (solar day): " << synodic_day << " Earth days" << std::endl;
-    // Equilibration length, stated so the configured number, the integrated
-    // number and the forcing block can be read off one banner on EVERY solver
-    // path. Before 2026-08-11 this printed only equilibration_orbits, which on
-    // the GPU was half of what the run actually integrated.
+    // The configured and integrated numbers of cycles and the forcing block,
+    // printed on every solver path
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "Equilibration (configured): " << eq_orbits_configured
               << " day/night cycles  (thermal.equilibration_orbits)" << std::endl;
@@ -23663,16 +23566,16 @@ int main(int argc, char** argv) {
                         " pre-conditioner)")
               << std::endl;
     if (!eq_gpu_thermal) {
-        // The CPU scalar and SIMD equilibrators can additionally run an
-        // analytic clear-sky pre-conditioner that equilibration_orbits does not
-        // count and the GPU path does not have. It is OFF by default now; print
-        // its length whenever it is on, because it dominates the real prefix on
-        // short lunar configs and it OVERWRITES the per-face seed.
-        // The two CPU paths do NOT agree on its length for a generic body: the
-        // SIMD batch path uses the equilibration window (ptm_thermal_sim.cpp,
-        // "using_generic_body" branch) while the scalar Model::run always uses
-        // NYEARSEQ * round(year/day), which for an asteroid is thousands of
-        // rotations. Report whichever this run will take.
+        // The CPU scalar and SIMD equilibrators can also run an analytic
+        // clear-sky pre-conditioner that equilibration_orbits does not count
+        // and the GPU path does not have. It is off by default
+        // (thermal.analytic_seed_cycles < 0 with spinup_seed: physical). Its
+        // length is printed whenever it is on, since it can dominate the
+        // spin-up on short lunar runs and it replaces the per-face seed.
+        // Under spinup_seed: legacy the two CPU paths differ for a generic
+        // body: the SIMD batch path uses the equilibration window, while the
+        // scalar Model::run uses NYEARSEQ round(year/day) cycles, thousands of
+        // rotations for an asteroid. The length printed is the one this run takes.
         const bool simd_path = config.getPropertyBool("use_simd_batch", true);
         double seed_cycles = resolved_analytic_cycles;
         if (resolved_analytic_cycles_cfg < 0.0 && simd_path && using_generic_body
@@ -23717,24 +23620,20 @@ int main(int argc, char** argv) {
                   << " (simulation.start_time_offset_seconds)" << std::endl;
     }
 
-    // Decoupled equilibration / output cadences.
+    // Separate equilibration and output cadences
     //
-    // The OUTPUT cadence is derived from the user-requested (timesteps, duration_days)
-    // and controls the sampling density of the output window.
-    //
-    // The EQUILIBRATION cadence defaults to the output cadence (legacy behavior) but
-    // can be overridden via sim_config.thermal.equilibration_steps_per_day (or the
-    // --equilibration-steps-per-day CLI flag). Using a coarser cadence during
-    // equilibration dramatically reduces illumination-array size and ray-tracing cost
-    // when the output cadence is very fine (e.g., 1-min for camera simulations).
+    // The output cadence follows from timesteps and duration_days. The
+    // equilibration cadence equals it unless thermal.equilibration_steps_per_day
+    // (--equilibration-steps-per-day) or
+    // thermal.equilibration_samples_per_diurnal_cycle is set. A coarser
+    // equilibration cadence reduces the illumination array and the ray-tracing
+    // cost when the output cadence is fine.
     const double output_steps_per_day = (output_days > 0.0 && time_steps > 0)
         ? (static_cast<double>(time_steps) / output_days)
         : 0.0;
 
-    // Determine equilibration cadence using priority:
-    //   1. explicit steps_per_day > 0
-    //   2. accuracy-based auto-compute from samples_per_diurnal_cycle > 0
-    //   3. legacy (match output cadence)
+    // Precedence: steps_per_day > 0, then samples_per_diurnal_cycle > 0, then
+    // the output cadence
     double eq_steps_per_day = output_steps_per_day;
     std::string eq_cadence_source = "legacy (matches output cadence)";
     bool user_set_eq_cadence = false;
@@ -23751,11 +23650,11 @@ int main(int argc, char** argv) {
         user_set_eq_cadence = true;
     }
 
-    // Note: GPU thermal solver now supports two-phase execution with different dt
-    // for equilibration vs output. No fallback needed — the solver is called twice
-    // with equilibration_steps passed to split the flux array.
+    // The GPU thermal solver runs equilibration and output as two phases, each
+    // with its own dt, split at equilibration_steps
 
-    // Guard: fast-rotator warning (less than 12 samples per diurnal cycle during eq).
+    // Warn when an explicitly set equilibration cadence gives fewer than 12
+    // samples per diurnal cycle
     if (user_set_eq_cadence) {
         double samples_per_diurnal = eq_steps_per_day * synodic_day;
         if (samples_per_diurnal < 12.0) {
@@ -23771,18 +23670,16 @@ int main(int argc, char** argv) {
     int equilibration_steps = (equilibration_days > 0.0 && eq_steps_per_day > 0.0)
         ? static_cast<int>(std::llround(eq_steps_per_day * equilibration_days))
         : 0;
-    // Simulated (integrated) output steps. `output_steps_simulated` is what the
-    // ET grid, the flux tables and the solver see; `output_steps` is the
-    // half-open sampling count the OUTPUT cadence is defined by. They differ
-    // only by the checkpoint look-ahead (below).
+    // output_steps is the half-open sampling count that defines the output
+    // cadence. output_steps_simulated, used by the ET grid, the flux tables and
+    // the solver, differs from it only by the checkpoint look-ahead (below).
     int output_steps = static_cast<int>(std::llround(output_steps_per_day * post_eq_days_needed));
 
-    // Checkpoint handoff look-ahead (thermal.checkpoint_lookahead_steps /
-    // --checkpoint-lookahead-steps). See config_parser.h for the rationale:
-    // it makes final_state_file the state at the NEXT window's first epoch
-    // instead of the state at the last exported frame, which is what lets a
-    // chunked run tile the single-shot epoch grid without duplicating a sample
-    // at every seam.
+    // Checkpoint look-ahead (thermal.checkpoint_lookahead_steps,
+    // --checkpoint-lookahead-steps, config_parser.h). final_state_file then
+    // holds the state at the first epoch of the next window rather than at the
+    // last exported frame, so a chunked run tiles the single-shot epoch grid
+    // without a duplicate sample at each seam.
     if (checkpoint_lookahead_steps < 0) {
         std::cerr << "ERROR: checkpoint_lookahead_steps = "
                   << checkpoint_lookahead_steps
@@ -23792,8 +23689,8 @@ int main(int argc, char** argv) {
     }
     if (checkpoint_lookahead_steps > 0 &&
         sim_config.thermal.final_state_file.empty()) {
-        // The look-ahead exists only to place a checkpoint. Without one it is
-        // pure cost, so say so rather than silently burning the steps.
+        // The look-ahead only places a checkpoint, so without one it is extra
+        // cost and a warning is printed
         std::cerr << "WARNING: checkpoint_lookahead_steps = "
                   << checkpoint_lookahead_steps
                   << " but thermal.final_state_file is empty; the extra step(s)"
@@ -23819,10 +23716,10 @@ int main(int argc, char** argv) {
         ? (equilibration_steps + output_steps)
         : 0;
 
-    // For sanity, output_steps_expected should match user time_steps (modulo rounding)
+    // Output step count after rounding, compared with timesteps below
     int output_steps_expected = static_cast<int>(std::llround(output_steps_per_day * output_days));
 
-    // Verify the calculation
+    // Step-count summary
     std::cout << "Time step calculation:" << std::endl;
     std::cout << "  Requested output time steps: " << time_steps << std::endl;
     std::cout << "  Output window (days): " << output_days << std::endl;
@@ -23856,7 +23753,7 @@ int main(int argc, char** argv) {
     // Sanity check
     if (equilibration_steps < 0 || total_time_steps < 1) {
         std::cerr << "ERROR: Invalid time step configuration! Check parameters." << std::endl;
-        // Fallback to original behavior (legacy uniform cadence)
+        // Fall back to the output cadence for both phases
         total_simulation_days = equilibration_days + output_days;
         total_time_steps = std::max(1, time_steps + static_cast<int>(
             std::llround(output_steps_per_day * equilibration_days)));
@@ -23864,9 +23761,9 @@ int main(int argc, char** argv) {
         eq_steps_per_day = output_steps_per_day;
         user_set_eq_cadence = false;
         if (checkpoint_lookahead_steps > 0) {
-            // The fallback rebuilds the step counts from scratch and has no
-            // room for the look-ahead. Refuse rather than hand back a
-            // checkpoint at the wrong epoch.
+            // The fallback rebuilds the step counts and has no room for the
+            // look-ahead, so the run stops rather than write a checkpoint at
+            // the wrong epoch
             std::cerr << "ERROR: checkpoint_lookahead_steps > 0 cannot be honored"
                          " on the legacy fallback cadence; fix the time-step"
                          " configuration instead.\n";
@@ -23874,11 +23771,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Publish the integration (statistics) window NOW, before any flux table is
-    // built, so the effective-albedo accumulators on both the CPU and the GPU
-    // thermal paths reduce over exactly the window every other statistics/*.bin
-    // uses. Same helper the statistics export calls below;
-    // the export cross-checks the two and warns if they ever disagree.
+    // The integration (statistics) window is published now, before any flux
+    // table is built, so the effective-albedo accumulators of the CPU and GPU
+    // thermal paths reduce over the same window as every other
+    // statistics/*.bin. The statistics export uses the same helper and warns
+    // if the two disagree.
     {
         // The reducible window ends where the EXPORT window ends: the
         // checkpoint look-ahead's extra step is integrated but has no frame,
@@ -23893,9 +23790,9 @@ int main(int argc, char** argv) {
         setEffectiveAlbedoWindow(aeff_iw.start, aeff_iw.steps);
 
         // ---- Subsurface temperature map product (output.map_depths_m) ----
-        // Resolved HERE, at the same window and before the illumination phase,
-        // so a bad depth list costs seconds instead of hours -- and so the depth
-        // maps reduce over exactly the window every other statistics/*.bin uses.
+        // Resolved here, over the same window and before the illumination
+        // phase, so a bad depth list fails in seconds and the depth maps reduce
+        // over the same window as every other statistics/*.bin.
         if (sim_config.output.map_depths_m.empty() &&
             sim_config.output.map_depths_per_step) {
             std::cerr << "\n[depth-map] FATAL: output.map_depths_per_step is true "
@@ -23905,16 +23802,11 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (!sim_config.output.map_depths_m.empty()) {
-            // The paths this engine can carry the accumulator through, checked
-            // before anything expensive runs. Each refusal names the fix.
-            // ⛔ READ `config`, NOT `thermal_config`. Both flags are set on the
-            // CLI/parse config early (use_gpu_thermal at the YAML fan-out and
-            // at --use-gpu-thermal; use_simd_batch at --no-simd-batch) and are
-            // only COPIED onto thermal_config ~1000 lines below this point.
-            // Reading thermal_config here returned the DEFAULTS on every run --
-            // which refused every GPU run with radiation on, i.e. the exact
-            // production case, while passing every gate that did not have both.
-            // Caught by the N=1/2/4 depth-on probe, not by inspection.
+            // Solver paths that carry the depth accumulator, checked before any
+            // expensive work. Each failure names the fix. The flags are read from
+            // config, not thermal_config: they are set on config when the YAML
+            // and command line are read and copied to thermal_config only later,
+            // so thermal_config still holds the defaults here.
             const bool gpu_thermal_cfg =
                 config.getPropertyBool("use_gpu_thermal", false);
             const bool simd_batch_cfg =
@@ -23936,27 +23828,16 @@ int main(int argc, char** argv) {
                              "statistics and would never be written.\n";
                 return 1;
             }
-            // Plan phase 2D. The CPU scalar solver builds a Profile per face,
-            // so its depth grids differ from face to face EXACTLY when a
-            // per-face H map is LOADED -- H is the only per-face input to
-            // generateAdaptiveGrid. Without one the grids are identical and the
-            // reference plan describes every face, which is why this is no
-            // longer a blanket refusal.
-            //
-            // ⛔ `planet.face_H_overrides`, NOT the three configuration keys.
-            // A map can be configured and not load -- `use_default_property_map`
-            // on a DEM mesh prints "not an icosphere ... custom map required"
-            // and leaves the overrides EMPTY, and a bad custom path warns and
-            // falls back to one body-default H. Keying on the keys refused
-            // those runs for a reason the same log had just contradicted, one
-            // screen earlier. Both gates now read the same fact: the loaded
-            // map. (Found by code-review, 2026-09-07.)
-            //
-            // The authoritative check is still at the path entry
-            // (refuseDepthMapOnPath), and every face's own grid is compared
-            // against the plan's before it is folded in. THIS one is the
-            // courtesy that saves the illumination phase; the map is loaded
-            // ~880 lines above, so the same predicate is available here.
+            // The CPU scalar solver builds a Profile per facet, so its depth
+            // grids differ between facets when, and only when, a per-face H map
+            // is loaded (H is the only per-face input to generateAdaptiveGrid).
+            // Without a map the reference plan describes every facet. The test
+            // reads planet.face_H_overrides, the map as loaded, not the
+            // configuration keys, since a configured map can fail to load and
+            // fall back to the body H. The check at the path entry
+            // (refuseDepthMapOnPath), and the comparison of each facet's grid
+            // with the plan before it is added, still apply. This one only
+            // fails early, before the illumination phase.
             const bool perface_map_loaded = !planet.face_H_overrides.empty();
             if (!simd_batch_cfg && perface_map_loaded) {
                 std::cerr << "\n[depth-map] FATAL: output.map_depths_m is set, this "
@@ -24025,11 +23906,10 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- batch-completion checkpointing (plan 1D'), stage A ----------------
-    // Resolve the switch and the directory here, beside the depth-map request,
-    // because this is the scope that knows the output directory. The capability
-    // gate (which solver paths support it) lives at the dispatch, and the
-    // session itself is opened by the driver against the real depth grid.
+    // ---- Batch-completion checkpointing (thermal.batch_checkpoint) ----------
+    // The switch and the directory are resolved here, where the output
+    // directory is known. Which solver paths support it is checked at the
+    // dispatch, and the driver opens the session against the actual depth grid.
     g_batch_ckpt.requested = sim_config.thermal.batch_checkpoint;
     g_batch_ckpt.max_gib   = sim_config.thermal.batch_checkpoint_max_gib;
     g_batch_ckpt.flush_mib = sim_config.thermal.batch_checkpoint_flush_mib;
@@ -24038,9 +23918,10 @@ int main(int argc, char** argv) {
                                ? (sim_config.output.directory +
                                   "/_thermal_state/partial")
                                : sim_config.thermal.batch_checkpoint_dir;
-        // A partial directory that is also the final-state path would let a
-        // partial and a state share a name. They cannot -- different magic --
-        // but the confusion is not worth the one line it costs to refuse.
+        // A checkpoint directory that contains final_state_file stops the run.
+        // The file kinds have different magic numbers, but the partial sweep
+        // would see the state as a stray file and a cleanup would take it for a
+        // partial.
         if (!sim_config.thermal.final_state_file.empty() &&
             sim_config.thermal.final_state_file.rfind(g_batch_ckpt.dir, 0) == 0) {
             std::cerr << "\nFATAL: thermal.batch_checkpoint_dir ('"
@@ -24055,19 +23936,19 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- Ice stability: solver-path capability gate (PTM-405) ---------------
-    // The accumulator is carried by the GPU persistent solver and the CPU
-    // SIMD-batch driver (array and streamed). Every other combination used to
-    // run the whole window and exit 0 with no ice_depth.bin; it is refused
-    // HERE, before illumination, naming the fix. Read `config`, not
-    // `thermal_config` (see the depth-map gate above for why).
+    // ---- Ice stability: solver-path check -----------------------------------
+    // The ice accumulator is carried by the GPU persistent solver and the CPU
+    // SIMD-batch driver (array and streamed). Any other combination would write
+    // no ice_depth.bin, so it stops the run here, before illumination, with the
+    // fix named. The flags are read from config, not thermal_config (see the
+    // depth-map check above).
     if (sim_config.thermal.compute_ice_stability && !run_thermal_mesh) {
         std::cerr << "[Ice stability] WARNING: thermal.compute_ice_stability is set but this run "
                      "does not solve the thermal model (thermal.run_thermal_mesh is false), so NO "
                      "ice_depth.bin will be written." << std::endl;
     }
     if (sim_config.thermal.compute_ice_stability && run_thermal_mesh && !compute_statistics) {
-        // The ice product is written from the statistics block; without it the run
+        // The ice product is written from the statistics block. Without it the run
         // would integrate the accumulator, write nothing, and exit 0.
         std::cerr << "\n[Ice stability] FATAL: thermal.compute_ice_stability is set but statistics "
                      "are disabled (--no-statistics / thermal.compute_statistics: false); "
@@ -24104,8 +23985,8 @@ int main(int argc, char** argv) {
             why = "thermal.ice_stability.criterion must be 'retention' (default) or 'flux' "
                   "(legacy), not '" + isp.criterion + "'";
         if (why.empty() && isp.criterion == "retention") {
-            // Exact for every depth and every per-face H: the bounds of the
-            // density profile decide porosity and pore capacity.
+            // The check holds for every depth and every per-face H, since the
+            // bounds of the density profile set the porosity and pore capacity
             const ice::IceRetentionParams rp =
                 iceRetentionParamsFor(isp, planet, retentionBodyOf(sim_config), &why);
             if (why.empty()) why = ice::validateIceRetentionParams(rp);
@@ -24124,7 +24005,7 @@ int main(int argc, char** argv) {
     // run would sit next to this run's outputs, and a reader would take it for
     // this run's product: a flux-criterion depth read as the retention depth
     // after criterion: flux, or after a failed retention evaluation. Every ice
-    // file is removed now, before the run, and the log says which.
+    // file is removed now, before the run, and the files removed are logged.
     {
         const std::string stats_dir = output_dir + "/statistics";
         if (sim_config.thermal.compute_ice_stability) {
@@ -24154,42 +24035,29 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Build the ET grid: equilibration block followed by output block, both
-    // half-open. This is passed to the illumination model via
-    // setExternalTimeGrid() so that ray-tracing + SPICE position queries happen
-    // only at these sampled times.
-    //
-    // The grid is built HERE, and always, because this is the only scope that
-    // knows the equilibration/output split. Until 2026-08-12 it was installed
-    // only for a decoupled equilibration cadence, and the default path fell
-    // back to IlluminationModel's single uniform grid
-    //   et_step = (et_end - et_start) / (time_steps - 1)
-    // over the COMBINED equilibration+output span. That set the OUTPUT cadence
-    // by dividing a span that includes the equilibration prefix, so every run
-    // with equilibration got (a) a cadence stretched by N_tot/(N_tot-1) and
-    // (b) output frame 0 displaced from the nominal start time by
-    // equilibration_days*86400/(N_tot-1) -- 2 h on a 236-step / 29.5-d-eq lunar
-    // crater run. Because N_tot depends on the length of the run, two chunks of
-    // the same simulation got DIFFERENT cadences and their epoch grids did not
-    // tile: max misalignment 14,438 s at 2 chunks, plus a duplicated epoch at
-    // every seam. See docs/chunked-run-equivalence.md.
+    // ET grid: the equilibration block followed by the output block, both
+    // half-open. It is passed to the illumination model (setExternalTimeGrid),
+    // so ray tracing and SPICE queries run only at these times. It is built
+    // here, for every run, since only this scope knows the equilibration and
+    // output split. IlluminationModel's single uniform grid over the combined
+    // span, et_step = (et_end - et_start)/(N - 1), would set the output cadence
+    // from a span that includes the equilibration prefix, move output frame 0
+    // off the start time, and give chunks of one run epoch grids that do not
+    // tile (docs/chunked-run-equivalence.md).
     std::vector<double> external_ets;
     if (total_time_steps > 0) {
         external_ets.reserve(total_time_steps);
-        // Anchor on the USER's start_time, not on adjustedStartTime. The latter
-        // is a round-trip through et2utc_c(..., "ISOC", 0, ...), which is
-        // whole-second precision, so it carries up to 0.5 s of quantization
-        // into every epoch of the run -- including output frame 0, which is
-        // supposed to BE the requested start.
+        // Anchored on start_time, not adjustedStartTime. The latter passes
+        // through et2utc_c(..., "ISOC", 0, ...) at whole-second precision and
+        // would shift every epoch, output frame 0 included, by up to 0.5 s.
         const double et_out_start =
             illumination_model->convertTimeToET(start_time) + start_time_offset_s;
         const double out_seconds = post_eq_days_needed * ptm_thermal::constants::SECONDS_PER_DAY;
 
-        // Equilibration block: equilibration_steps samples ending exactly one
-        // cadence BEFORE the nominal start, i.e. half-open over
-        // [et_out_start - eq_days, et_out_start). Anchoring it at its END (not
-        // its start) makes the equilibration -> output seam exactly one
-        // equilibration cadence, and puts output frame 0 exactly at the
+        // Equilibration block: equilibration_steps samples, half-open over
+        // [et_out_start - eq_days, et_out_start), the last one cadence before
+        // the start. Anchoring the block at its end makes the seam to the
+        // output block one equilibration cadence and puts output frame 0 at the
         // requested start_time.
         if (equilibration_steps > 0) {
             const bool decoupled_eq_cadence =
@@ -24205,24 +24073,23 @@ int main(int argc, char** argv) {
                     external_ets.push_back(et_out_start -
                         (back * eq_seconds) / static_cast<double>(equilibration_steps));
                 } else {
-                    // Legacy/default: equilibration is sampled at the OUTPUT
-                    // cadence, using the SAME expression, so the equilibration
-                    // and output intervals agree to a rounding unit (~5e-10 s
-                    // here) instead of to the rounding of equilibration_days
-                    // onto an integer number of steps (up to half a cadence,
-                    // ~1e4 s). That matters: the GPU solver switches to its
-                    // two-phase path whenever eq_dt and out_dt differ by more
-                    // than 1e-3 s, and a default-cadence run must not trip it.
+                    // Default: equilibration sampled at the output cadence with
+                    // the same expression as the output block, so the two
+                    // intervals agree to round-off rather than to the rounding of
+                    // equilibration_days to whole steps (up to half a cadence).
+                    // The GPU solver takes its two-phase path when eq_dt and
+                    // out_dt differ by more than 1e-3 s, and a run at the default
+                    // cadence must not.
                     external_ets.push_back(et_out_start -
                         (back * out_seconds) / static_cast<double>(output_steps));
                 }
             }
         }
-        // Output block: half-open, starting exactly at the requested start_time.
-        // The cadence divisor is `output_steps` -- the half-open SAMPLING count
-        // -- even when the look-ahead makes us emit output_steps_simulated
-        // points; the extra points continue the same cadence past the export
-        // window, which is exactly where the next chunk begins.
+        // Output block: half-open, starting at the requested start_time. The
+        // cadence divisor is output_steps, the sampling count, also when the
+        // look-ahead adds points (output_steps_simulated). The extra points
+        // continue the cadence past the export window, where the next chunk
+        // begins.
         for (int i = 0; i < output_steps_simulated; ++i) {
             external_ets.push_back(et_out_start + (static_cast<double>(i) * out_seconds) /
                                                    static_cast<double>(output_steps));
@@ -24243,22 +24110,16 @@ int main(int argc, char** argv) {
     // ----------------------------------------------------------------------
     // SPK coverage pre-check (second half)
     // ----------------------------------------------------------------------
-    // Run HERE, not in --validate-config: the check needs furnsh'd kernels and
-    // the resolved epoch grid, neither of which exists at the config-only exit.
-    // But it is still before the illumination ray tracing and the thermal
-    // solve, so a config whose window sits outside its kernel fails in seconds
-    // rather than after a full run that reports rc=0 and Keplerian physics.
-    //
-    // external_ets is the whole grid INCLUDING the equilibration prefix, which
-    // is the span that matters: spin-up integrates before start_time, and a
-    // forward-only kernel fetch is exactly how the HORIZONS window extension put every spin-up epoch
-    // outside coverage.
+    // Run here, not in --validate-config, since it needs the loaded kernels and
+    // the epoch grid. It still comes before ray tracing and the thermal solve,
+    // so a window outside the kernel coverage is reported in seconds. The span
+    // checked is the whole grid, including the equilibration prefix, since
+    // spin-up integrates before start_time.
     if (!external_ets.empty()) {
-        // Spelling rule shared with the radiation gates (envTristateFlag):
-        // 1/true/on/yes, 0/false/off/no, case-insensitive, and FATAL on
-        // anything else rather than guessed at. The env var may only
-        // STRENGTHEN the config -- this is an opt-in safety switch, and one a
-        // stray value can turn OFF is not one.
+        // PTM_SPICE_COVERAGE_STRICT is read by envTristateFlag (1/true/on/yes or
+        // 0/false/off/no, case-insensitive, any other value stops the run). It
+        // can turn strictness on but not off, since this is an opt-in safety
+        // check.
         bool coverage_strict = sim_config.time.spice_coverage_strict;
         const int env_strict = envTristateFlag("PTM_SPICE_COVERAGE_STRICT");
         if (env_strict > 0 && !coverage_strict) {
@@ -24277,12 +24138,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Occluder-only geometry: a coarse ring/annulus (e.g. LOLA out to the
-    // physics horizon) added to the shadow-ray BVH so distant topography
-    // shadows the SfS core. NOT thermally solved / radiosity-coupled /
-    // output — the sim still runs entirely on `mesh` (the core). When
-    // mesh.occluder_file is empty this is skipped and behavior is
-    // byte-identical. See docs/extended-occluder-architecture.md.
+    // Occluder-only geometry (mesh.occluder_file): a coarse ring of distant
+    // terrain added to the shadow-ray BVH so it shadows the core mesh. It is
+    // not solved thermally, takes no part in radiative exchange and is not
+    // written out. The simulation runs on `mesh` alone
+    // (docs/extended-occluder-architecture.md).
     if (!sim_config.mesh.occluder_file.empty()) {
         const std::string& occ_file = sim_config.mesh.occluder_file;
         std::cout << "Loading occluder mesh (shadow-only): " << occ_file << std::endl;
@@ -24327,7 +24187,7 @@ int main(int argc, char** argv) {
 
     // ---- seasonal seed: phase pre-pass (thermal.seed_seasonal) -------------------
     // K phases over the seasonal period ending at the output-window start, one diurnal
-    // cycle each, NS samples. Same illumination model, same scene, same call; the main
+    // cycle each, NS samples. Same illumination model, same scene, same call. The main
     // grid is restored right after, so the run's own illumination is untouched.
     if (g_seasonal.active) {
         if (!positions_file.empty()) {
@@ -24406,14 +24266,14 @@ int main(int argc, char** argv) {
         illumination_model->setRetainIlluminationNormals(true);
     bool success;
     if (use_batch_processing) {
-        // Use the mesh-based optimized method - avoids recalculating face properties
+        // Mesh-based path, which reuses the facet properties of the mesh
         success = illumination_model->calculateIlluminationFromMesh(
             mesh,
             adjustedStartTime,
             total_simulation_days
         );
     } else {
-        // Use the regular method - slower but may be more compatible
+        // Vertex and face list path (--no-batch)
         success = illumination_model->calculateIllumination(
             mesh->vertices,
             mesh->faces,
@@ -24454,22 +24314,22 @@ int main(int argc, char** argv) {
 
     // illumination.resolve_occultations: flag the intervals in which the primary covers part of the Sun
     // for any face (ephemeris only) and retrace the eclipse-free direct flux at their bracket frames.
-    // A no-op unless the key is set; refuses (exit 1) where it cannot act as asked.
+    // Nothing is done unless the key is set. The run stops (exit 1) where it cannot act as asked.
     if (!buildOccultationPlan(*illumination_model, *mesh, times, sim_config, g_column_step.midpoint, g_occ))
         return 1;
 
     // ------------------------------------------------------------------------
-    // Output-cadence advisor (illumination.cadence_advisor, default on). LOG AND
-    // provenance.txt ONLY: it changes no setting and no output. Measures the Sun's
-    // angular rate and disk from this run's own epochs and compares the output step
-    // with the recommended 0.4 theta/omega. A shadow-ray probe (one ray per face per
-    // sampled sun position, CPU scene, read-only) decides only whether any face has an
-    // occluder at all. Counts the faces lit in one (or one or two) output frames; after
-    // the run that area over the cold-trap area estimates an upper bound on the
-    // overstatement of the cold-trap area.
-    // See thermal/cadence_advisor.h and docs/thermal-model.md.
+    // Output-cadence advisor (illumination.cadence_advisor, default on). It writes
+    // to the log and provenance.txt only and changes no setting or output. It takes
+    // the Sun's angular rate omega and disk diameter theta from this run's epochs and
+    // compares the output step with the recommended 0.4 theta/omega. A shadow-ray
+    // probe (one ray per facet per sampled Sun position, CPU scene, read-only) decides
+    // only whether any facet has an occluder. The facets lit in only one output frame
+    // (one or two when dt_out < theta/omega) are counted, and after the run their
+    // area divided by the cold-trap area gives an upper-bound estimate of how much
+    // the cold-trap area is overstated (thermal/cadence_advisor.h, docs/thermal-model.md).
     std::vector<int> cad_n_lit;          // per core face, output frames with direct solar > 1 W/m^2
-    std::vector<double> cad_area;        // per core face (mesh units^2; only fractions are used)
+    std::vector<double> cad_area;        // per core face, mesh units^2 (only fractions are used)
     bool cad_ran = false;
     int cad_max_lit = 1;                 // indicator frame count: 1, or 1-2 when dt_out < theta/omega
     if (sim_config.illumination.cadence_advisor) {
@@ -24582,12 +24442,13 @@ int main(int argc, char** argv) {
         ptm::appendRunProvenance(output_dir, {{"cadence_advisor_verdict", "silenced"}});
     }
 
-    // Fix A: build the per-timestep instantaneous solar constant
-    // table used by the incidence-angle albedo (Hayne + Hapke). direct_solar was
-    // formed as (SOLAR_CONSTANT/dist_au^2)*<cos>, so recovering cos with the same
-    // instantaneous S keeps cos<=1 and removes the super-solar-constant albedo
-    // plateau + Hapke C1-kink -> GPU sawtooth. Default ON; the legacy env leaves
-    // the table EMPTY so every incidence site falls back to the fixed planet.S.
+    // Per-step solar constant S(t) = SOLAR_CONSTANT / d^2 (d in AU), used by the
+    // incidence-angle albedo (Hayne and Hapke laws). direct_solar was formed as
+    // S(t) cos(i), so recovering cos(i) with the same S(t) keeps it <= 1. A fixed
+    // S lets the recovered cos(i) exceed 1, which flattens the albedo law and
+    // gives a sawtooth in GPU runs with the Hapke law. On by default. With
+    // PTM_LEGACY_FIXED_SOLARCONST=1 the table stays empty and every incidence
+    // site uses the fixed planet.S (solarConstForStep).
     g_solar_irr_per_step.clear();
     if (legacyFixedSolarConst()) {
         std::cerr << "[solar-const] PTM_LEGACY_FIXED_SOLARCONST=1: incidence albedo "
@@ -24635,12 +24496,11 @@ int main(int argc, char** argv) {
     const size_t arrays_count = 3; // direct, reflected, ir (illum is reconstructed as direct+reflected)
     const size_t bytes_needed = total_values_est * bytes_per_value * arrays_count;
     const double memory_required_gb_est = static_cast<double>(bytes_needed) / (1024.0 * 1024.0 * 1024.0);
-    // Max illumination footprint (GB) to EXTRACT into RAM; above this the thermal
-    // solver streams per-(face,timestep) from the in-RAM chunk store, which re-reads
-    // through every equilibration cycle and loses the flat-array fast path (~100x
-    // slower). Default 10 GB keeps very large meshes (e.g. lunar 500k, ~180 GB) on
-    // the streaming path. Override with PTM_RAM_ILLUM_MAX_GB to force smaller (ico6
-    // asteroid, ~15 GB) meshes to RAM-extract on high-memory boxes. Default unchanged.
+    // Largest illumination footprint [GB] extracted into flat arrays (default 10,
+    // PTM_RAM_ILLUM_MAX_GB). Above it the thermal solver streams each facet and
+    // step from the chunk store, which is re-read every equilibration cycle and is
+    // much slower than the flat arrays. A larger value lets meshes of tens of GB
+    // be extracted on machines with enough memory.
     double STREAM_THRESHOLD_GB = 10.0;
     if (const char* ev = std::getenv("PTM_RAM_ILLUM_MAX_GB")) {
         double ev_gb = std::atof(ev);
@@ -24648,8 +24508,8 @@ int main(int argc, char** argv) {
     }
     bool use_streamed_thermal = using_chunked_storage && (memory_required_gb_est > STREAM_THRESHOLD_GB);
 
-    // IMPORTANT: Radiation exchange requires full illumination arrays for iterative coupling
-    // Cannot use streaming mode when radiation exchange is enabled
+    // Radiation coupling iterates over the full illumination arrays, so it
+    // turns streaming off
     if (enable_radiation_exchange && use_streamed_thermal) {
         std::cout << "Warning: Radiation exchange requires ~" << std::fixed << std::setprecision(1)
                   << memory_required_gb_est << " GB RAM" << std::endl;
@@ -24657,8 +24517,8 @@ int main(int argc, char** argv) {
         use_streamed_thermal = false;
     }
 
-    // IMPORTANT: GPU thermal solver requires full illumination arrays upfront
-    // Cannot use streaming mode when GPU thermal is enabled
+    // The GPU thermal solver needs the full illumination arrays at the start,
+    // so it turns streaming off
     if (config.getPropertyBool("use_gpu_thermal", false) && use_streamed_thermal) {
         std::cout << "Warning: GPU thermal solver requires ~" << std::fixed << std::setprecision(1)
                   << memory_required_gb_est << " GB RAM" << std::endl;
@@ -24666,27 +24526,18 @@ int main(int argc, char** argv) {
         use_streamed_thermal = false;
     }
 
-    // The thermal dispatch ~850 lines below recomputes this decision from its
-    // own copy of the predicate, in a scope that shadows these names. Keep the
-    // value under a name it cannot shadow so the two can be compared there; a
-    // disagreement means illumination was prepared for one solver and another
-    // one ran.
+    // The thermal dispatch below recomputes this decision in a scope that
+    // shadows these names. The value is kept under a name it cannot shadow, so
+    // the two can be compared there. A disagreement means the illumination was
+    // prepared for one solver and another one ran.
     const bool stream_decision_at_extraction = use_streamed_thermal;
 
-    // CPU checkpoint support (CLOSED for the whole-mesh solvers). The T(z) checkpoint
-    // used to be read and written ONLY by the GPU persistent solver; on a CPU
-    // path both keys were dropped with no file and no error, so a chunked run
-    // silently degraded into independent COLD-STARTED runs that still exit 0.
-    // The blanket refusal that stood here is gone because the CPU scalar, CPU
-    // SIMD-batch and streamed drivers now carry the same format
-    // (thermal/thermal_state_io.h).
-    //
-    // What is NOT covered, and therefore still refuses: the coupled CPU
-    // re-thermal keeps no T(z) column, so a CPU run that both couples radiation
-    // AND asks for a checkpoint can only archive the UN-COUPLED iter-0 column.
-    // That is disclosed at the re-thermal, not refused, since
-    // the checkpoint it writes is real and usable -- just pre-coupling on the
-    // re-thermal'd faces.
+    // Thermal-state checkpoints (thermal.initial_state_file, final_state_file)
+    // are read and written in one format by the GPU persistent, CPU scalar, CPU
+    // SIMD-batch and streamed drivers (thermal/thermal_state_io.h). The coupled
+    // CPU re-thermal keeps no T(z) column, so a CPU run with radiation coupling
+    // writes the uncoupled iteration-0 column for the re-thermalized facets.
+    // A message at the re-thermal reports this.
     if (!sim_config.thermal.initial_state_file.empty() ||
         !sim_config.thermal.final_state_file.empty()) {
         std::cout << "[checkpoint] thermal state I/O is active on this run: "
@@ -24701,17 +24552,16 @@ int main(int argc, char** argv) {
                   << std::endl;
     }
 
-    // If using chunked storage, extract the data now (SKIP if we plan to stream)
+    // With chunked storage, extract the data now, unless the solve will stream it
     if (using_chunked_storage && !use_streamed_thermal) {
         std::cout << "Detected chunked storage. Extracting illumination data..." << std::endl;
         
         size_t total_values = num_faces * static_cast<size_t>(total_time_steps);
 
-        // Fast path: the chunks are consecutive face slabs of the flat layout,
-        // so take them by bulk copy (see IlluminationModel::takeChunkedSeries)
-        // and recompute the total with the same add as the per-element loop
-        // below. Serial, that loop plus the zero-fill of four flat arrays took
-        // tens of seconds of single-threaded wall time on a large mesh.
+        // Fast path: the chunks are consecutive facet slabs of the flat layout,
+        // so they are taken by bulk copy (IlluminationModel::takeChunkedSeries),
+        // and the total is recomputed with the same sum as the per-element loop
+        // below
         if (illumination_model->takeChunkedSeries(num_faces, total_time_steps,
                                                   illumination_values, direct_solar_values,
                                                   primary_reflected_values, primary_ir_values)) {
@@ -24759,15 +24609,14 @@ int main(int argc, char** argv) {
                   << " GB). Will stream illumination to the thermal solver." << std::endl;
     }
 
-    // Release chunked storage after extraction — the flat arrays now own the data.
-    // This frees ~180+ GB of duplicated illumination data that would otherwise
-    // coexist with the flat arrays + surface_temps during the thermal solve.
+    // Release the chunked storage once the flat arrays own the data, so the two
+    // copies do not coexist with surface_temps during the thermal solve
     if (!use_streamed_thermal && using_chunked_storage) {
         illumination_model->releaseChunkedStorage();
         std::cout << "[Memory] Released chunked illumination storage after extraction" << std::endl;
     }
 
-    // NOW verify the extracted data (only meaningful if we actually extracted)
+    // Report the extracted arrays (streaming mode allocates none)
     if (!use_streamed_thermal) {
         std::cout << "\nVerifying extracted illumination data:" << std::endl;
         std::cout << "  Expected array size: " << num_faces << " * " << total_time_steps 
@@ -24781,7 +24630,7 @@ int main(int argc, char** argv) {
     }
 
     // Check for non-zero data
-    size_t non_zero_illumination = 0; // FIX: use size_t for very large counts
+    size_t non_zero_illumination = 0;
     double total_illumination = 0.0;
     for (size_t i = 0; i < illumination_values.size(); i++) {
         if (illumination_values[i] > 0.0) {
@@ -24798,16 +24647,13 @@ int main(int argc, char** argv) {
         std::cout << "  Average non-zero illumination: " << (total_illumination / non_zero_illumination) << " W/m^2" << std::endl;
     }
 
-    // Fail BEFORE the thermal solve, not after it. The per-location exports at
-    // the end of main() read either the flat arrays or the illumination model's
-    // chunk store, and which one is live was decided immediately above. If
-    // neither can answer, the exports would compose a flux of exactly zero and
-    // write depth columns pinned at the geothermal floor -- so they refuse. But
-    // refusing down there means refusing after a multi-hour solve has already
-    // written statistics/ and every frame, and scripts/run_chunked_simulation.py
-    // reads a non-zero exit as a retryable chunk failure and CLEARS the chunk
-    // directory before retrying. Check the same predicate here, where the answer
-    // is already known and nothing has been computed yet.
+    // Location-export check before the thermal solve. The location exports at
+    // the end of main() read the flat arrays or the chunk store, and which one is
+    // live was decided above. If neither can serve them, the exports could only
+    // compose a flux of zero, so they stop the run. Stopping there would follow a
+    // long solve, and scripts/run_chunked_simulation.py treats a nonzero exit as a
+    // retryable chunk failure and clears the chunk directory. The same test is made
+    // here, before anything has been computed.
     if (export_locations && !locations_file.empty()) {
         const size_t loc_expect_early =
             num_faces * static_cast<size_t>(total_time_steps);
