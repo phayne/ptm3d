@@ -159,12 +159,14 @@ _BUILD_REMEDY = (
     "(INSTALL.md), or point $PTM_BUILD_DIR at an existing build"
 )
 
-#: Kernels under ``data/kernels`` that ``fetch_kernels.py --bodies europa``
-#: adds to the Moon and Mercury core set.
+#: Kernels under ``data/kernels`` needed only for Europa. A missing one gets
+#: ``fetch_kernels.py --bodies europa``, which fetches jup365.bsp
+#: (europa.tm ships with the repository).
 _EUROPA_KERNELS = ("spk/jup365.bsp", "europa.tm")
 
-#: Kernels that ``fetch_kernels.py --bodies bennu`` adds for (101955) Bennu.
-#: ``--bodies moon`` does not fetch them.
+#: Kernels needed only for (101955) Bennu. A missing one gets
+#: ``fetch_kernels.py --bodies bennu``, which fetches the ephemeris
+#: (bennu.tm ships with the repository). ``--bodies moon`` does not fetch it.
 _BENNU_KERNELS = ("spk/sb-101955-118_long.bsp", "bennu.tm")
 
 
@@ -288,7 +290,8 @@ class Check:
 
     Attributes
     ----------
-    path, what, remedy : as above
+    path, what, remedy
+        As above.
     found : bool
         ``bool(found)``.
     """

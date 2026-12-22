@@ -232,7 +232,8 @@ class Advice:
     ----------
     verdict : str
         ``"RECOMMENDED"``, ``"BORDERLINE"``, ``"not needed"`` or
-        ``"UNMEASURED"`` (no valid facet, or D* not finite).
+        ``"UNMEASURED"`` (no valid facet, a total area that is not positive,
+        D* not finite, or D*(50 K) not positive).
     dstar_cold, dstar_ice, dstar_sunlit : float
         D* at 50 K, 110 K and 300 K [m].
     frac_cold, frac_ice, frac_sunlit : float
@@ -267,7 +268,13 @@ class Advice:
         return self.verdict == "RECOMMENDED"
 
     def as_dict(self):
-        """All attributes as a dict."""
+        """All attributes as a dict.
+
+        Returns
+        -------
+        dict
+            ``{attribute name: value}``, in the order of the Attributes section.
+        """
         return {k: getattr(self, k) for k in (
             "verdict", "dstar_cold", "dstar_ice", "dstar_sunlit", "frac_cold",
             "frac_ice", "frac_sunlit", "frac_cold_x2", "size_median",
@@ -302,7 +309,7 @@ def evaluate(sizes, areas, material):
     -------
     Advice
         With ``lines`` empty. UNMEASURED when there is no facet, the total
-        area is not positive, or D* is not finite.
+        area is not positive, D* is not finite, or D*(50 K) is not positive.
     """
     import numpy as np
     r = Advice()
@@ -593,8 +600,8 @@ def _read_mesh(path):
     Returns
     -------
     tuple or None
-        ``(vertices, faces)`` as float64 and int64 arrays, or None for any
-        other file suffix.
+        ``(vertices, faces)``, arrays of shape (n_vertices, 3) and (n_faces, 3),
+        or None for any other file suffix.
     """
     import numpy as np
     path = Path(path)

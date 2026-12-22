@@ -6,8 +6,10 @@ advisor (``src/cpp/thermal/cadence_advisor.h``, silenced with
 ``illumination.cadence_advisor: false``) recommends an output step
 dt_out <= 0.4 theta/omega, about 25 min on the Moon, where theta is the angular
 diameter of the solar disk and omega the Sun's angular rate across the sky.
-This module computes theta/omega for a body and the recommended step, and
-repeats the engine's post-run estimate of how much the cold-trap area is
+On rough terrain a flash can be as short as the solar disk grazing an
+occluding edge, so no output step records every flash. This module computes
+theta/omega for a body and the recommended step, and repeats the engine's
+post-run estimate of an upper bound on how much the cold-trap area is
 overstated, from a finished run directory. ``ptm cadence <run_dir>`` runs the
 estimate from the shell.
 """

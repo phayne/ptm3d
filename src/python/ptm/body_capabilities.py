@@ -504,8 +504,8 @@ def parse_generic_body_defaults(repo_root):
 
     ``ptm_thermal_sim`` starts every generic body from
     ``GenericBody::defaultRockyAsteroid()`` in ``generic_body.h`` and replaces
-    a field only when ``generic_body.surface`` sets it (albedo, cp0 and Qb
-    when >= 0, the others when > 0). The nine ``body.thermo`` values are read
+    a field only when ``generic_body.surface`` sets it (albedo, cp0, Qb and
+    chi when >= 0, the others when > 0). The nine ``body.thermo`` values are read
     from that function. ``chi`` is not in the struct: its default is the
     literal in ``(chi_override >= 0) ? chi_override : <default>`` in
     ``ptm_thermal_sim.cpp`` (2.7, Hayne et al., 2017).
