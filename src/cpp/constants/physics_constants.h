@@ -1,6 +1,10 @@
+/**
+ * @file physics_constants.h
+ * @brief Alias ptm::constants for ptm_thermal::constants.
+ */
 #pragma once
 
-#include "constants.h" // Include the main constants file
+#include "constants.h"
 
-// Just use the namespace alias, don't redefine the namespace
+// An alias, not a second namespace, so each constant has one definition
 namespace ptm { namespace constants = ptm_thermal::constants; }

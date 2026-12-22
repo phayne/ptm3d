@@ -1,30 +1,33 @@
-// test_ice_retention.cpp - analytic gates for the ice retention criterion
-// (ice_retention.h). Synthetic columns only: no mesh, no SPICE, no GPU; about
-// a second.
-//
-//   A  isothermal column, constant m and ell: z(tau) = (ell/2)[(1 + 4 mu E tau/(m ell))^1/2 - 1],
-//      at 105-130 K, relative 1e-6 (the solver is exact for log-linear <E>),
-//      against the closed form and the reference table to its printed digits;
-//      z(4 tau)/z(tau) within 1e-3 of 2 at 125 K; a 0.30 m column at 130 K is
-//      "none within the column".
-//   B  two layers (m 500 -> 400 kg m^-3, ell 100 -> 30 um at 5 cm), 125 K:
-//      the closed form at 0.1, 1 and 3 Gyr, relative 1e-6, and the reference
-//      values 4.1546 / 11.0975 / 17.1920 cm.
-//   C  <E> = 0 at every node: retained in layer 0 with the underflow class,
-//      lifetimes at FLT_MAX, no NaN anywhere.
-//   D  grid convergence on a damped-sinusoid column with pore-filling ice on
-//      nested geometric grids of 12, 23, 45 and 89 nodes to 0.4706 m: the error
-//      falls by at least 3 per halving and is below 0.5% at 23 nodes; the
-//      reference depths match 3.302 / 8.016 / 0.797 cm.
-//   E  layer index and class bookkeeping (layer boundaries at node midpoints).
-//   F  <E> falling by 325, 1e4 and 8e4 across the first node interval: top-layer
-//      lifetime, ice-table depth in that interval and column lifetime against
-//      an independent Simpson reference, relative 1e-9.
-//   G  the grain density comes from the body: the Moon and Mercury their own
-//      (silicate, 3100 kg m^-3) or the configured value; a generic body only
-//      when configured; Europa (ice regolith) refused even when configured;
-//      no grain density at all is refused by the parameter check.
-
+/**
+ * @file test_ice_retention.cpp
+ * @brief Analytic tests of the ice retention criterion (ice_retention.h).
+ *
+ * Synthetic columns only, with no mesh, SPICE or GPU. Runs in about a second.
+ *
+ * A: isothermal column with constant m and ell, for which
+ *    z(tau) = (ell/2) [(1 + 4 mu E tau / (m ell))^(1/2) - 1]. At 105-130 K the
+ *    solver matches it to 1e-6 relative (it is exact for log-linear <E>) and
+ *    matches the reference table to its printed digits. z(4 tau)/z(tau) is
+ *    within 1e-3 of 2 at 125 K, and a 0.30 m column at 130 K is "none within
+ *    the column".
+ * B: two layers (m 500 -> 400 kg m^-3, ell 100 -> 30 um at 5 cm) at 125 K: the
+ *    closed form at 0.1, 1 and 3 Gyr to 1e-6 relative, and the reference values
+ *    4.1546, 11.0975 and 17.1920 cm.
+ * C: <E> = 0 at every node gives layer 0 with the underflow class, lifetimes
+ *    at FLT_MAX and no NaN.
+ * D: grid convergence for a damped sinusoidal temperature with pore-filling
+ *    ice, on nested geometric grids of 12, 23, 45 and 89 nodes to 0.4706 m. The
+ *    error falls by at least 3 per halving of the spacing and is below 0.5% at
+ *    23 nodes, and the reference depths 3.302, 8.016 and 0.797 cm are matched.
+ * E: layer index and class (layer boundaries at node midpoints).
+ * F: <E> falling by 325, 1e4 and 8e4 across the first node interval. Top-layer
+ *    lifetime, ice-table depth in that interval and column lifetime agree with
+ *    an independent Simpson reference to 1e-9 relative.
+ * G: the grain density comes from the body. The Moon and Mercury use their own
+ *    (silicate, 3100 kg m^-3) or the configured value, a generic body only a
+ *    configured value, Europa (ice regolith) is an error even when one is
+ *    configured, and no grain density at all fails the parameter check.
+ */
 #include "ice_retention.h"
 #include "ice_table.h"
 #include "../thermal/planetary_properties.h"   // header-only body table
@@ -46,8 +49,9 @@ void gate(const char* name, bool ok, const char* fmt_detail, double a = 0, doubl
     if (!ok) ++g_fail;
 }
 
-double rate(double T) { return ice::sublimationMassFlux(T) / MU; }    // molecules m^-2 s^-1
+double rate(double T) { return ice::sublimationMassFlux(T) / MU; }    // [m^-2 s^-1]
 
+// Geometric grid of n_intervals intervals from 0 to z_bot [m], each `ratio` times the one above
 std::vector<double> geometric(int n_intervals, double z_bot, double ratio) {
     std::vector<double> z(n_intervals + 1, 0.0);
     const double dz0 = z_bot * (ratio - 1.0) / (std::pow(ratio, n_intervals) - 1.0);
@@ -57,6 +61,7 @@ std::vector<double> geometric(int n_intervals, double z_bot, double ratio) {
     return z;
 }
 
+// Lunar regolith parameters (Hayne et al., 2017, Table A1) and grain density 3100 kg m^-3
 ice::IceRetentionParams params(double age) {
     ice::IceRetentionParams p;
     p.age_gyr = age;
@@ -65,6 +70,7 @@ ice::IceRetentionParams params(double age) {
     return p;
 }
 
+// Ice-table depth [m] for an isothermal column at T [K] with constant m and ell
 double solve_const(double T, double m, double ell, double age, const std::vector<double>& z,
                    ice::IceRetentionFace* out = nullptr) {
     const auto col = ice::makeIceColumnFromFunctions(z, [m](double) { return m; },
@@ -78,7 +84,7 @@ double solve_const(double T, double m, double ell, double age, const std::vector
 
 int main() {
     std::printf("[test_ice_retention] ice retention criterion, analytic gates\n");
-    // The engine's production grid shape: 23 nodes to 0.4706 m, z_1 = 3.308 mm.
+    // Geometric grid of 23 nodes to 0.4706 m, growth factor 1.14201 (z_1 = 3.80 mm)
     const std::vector<double> zprod = geometric(22, 0.4706301768531821, 1.14201);
 
     // ---- A: isothermal ------------------------------------------------------
@@ -94,7 +100,7 @@ int main() {
             ice::IceRetentionFace fr;
             const double zt = solve_const(Ts[i], m, ell, 1.0, zprod, &fr);
             worst = std::fmax(worst, std::fabs(zt / exact - 1.0));
-            // printed digits: 4-6 significant; half a unit in the last place
+            // The table has 4-6 significant digits. Tolerance is half a unit in the last place.
             const double half_ulp = 0.5e-3 / ref_mm[i];
             worst_tab = std::fmax(worst_tab, std::fabs(zt * 1e3 - ref_mm[i]) / ref_mm[i] / half_ulp);
             const double zb = zprod.back();
@@ -210,8 +216,8 @@ int main() {
 
     // ---- E: layer bookkeeping ------------------------------------------------
     {
-        // Constant inputs; choose ages whose ice table lands just above and
-        // just below the layer-0/1 boundary (z_1/2) and the layer-1/2 boundary.
+        // Constant inputs. The ages put the ice table slightly above and slightly
+        // below the layer-0/1 boundary (z_1/2) and the layer-1/2 boundary.
         const double m = 400, ell = 75e-6, T = 112;
         const double muE = rate(T) * MU;
         auto age_for = [&](double z) { return m * (z + z * z / ell) / muE / GYR; };
@@ -234,13 +240,13 @@ int main() {
     }
 
     // ---- F: steep rate drop across the first interval ----------------------
-    // <E> falls by 325, 1e4 and 8e4 between the surface node and z_1 (the
-    // range met on cold-trap faces), then by 2 per node. Constant m and ell,
-    // so the integrand of (4) is m (1 + 2 z/ell) / (mu <E(z)>) with log-linear
-    // <E> and nothing else. Reference: composite Simpson on 2^14 panels per
-    // node interval and bisection on it, written here independently of the
-    // solver. A quadrature that is exact only for slowly varying <E> (the
-    // trapezoid rule on 16 sub-steps is 1 to 4% high here) fails F1 and F2.
+    // <E> falls by 325, 1e4 and 8e4 between the surface node and z_1, the
+    // range found on cold-trap faces, then by 2 per node. With constant m and
+    // ell the integrand of (4) is m (1 + 2 z/ell) / (mu <E(z)>) with log-linear
+    // <E>. Reference: composite Simpson on 2^14 panels per node interval and
+    // bisection on it, independent of the solver. A quadrature exact only for
+    // slowly varying <E> (the trapezoid rule on 16 sub-steps is 1 to 4% high
+    // here) fails F1 and F2.
     {
         const double m = 500.0, ell = 75e-6;
         const std::vector<double>& z = zprod;
@@ -315,7 +321,7 @@ int main() {
                    resolve("Mercury", merc.regolith_material, merc.grain_density, -1, rg, src).empty() &&
                    rg == 3100.0;
         gate("G1", ok_moon, "Moon, Mercury: the body's grain density (3100), or the configured one", 0);
-        // A generic body (asteroid): no material, no grain density.
+        // A generic body (asteroid) has no material and no grain density
         const std::string e_ast = resolve("101955 Bennu", "", 0.0, -1, rg, src);
         const bool ok_ast = !e_ast.empty() && e_ast.find("grain_density_kgm3") != std::string::npos &&
                             resolve("101955 Bennu", "", 0.0, 3300, rg, src).empty() && rg == 3300.0;

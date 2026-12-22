@@ -1,3 +1,9 @@
+/**
+ * @file constants.h
+ * @brief Physical, astronomical and planetary constants used by the engine.
+ *
+ * Defined in constants.cpp. Radii are mean radii in kilometers unless stated.
+ */
 #ifndef PTM_THERMAL_CONSTANTS_H
 #define PTM_THERMAL_CONSTANTS_H
 
@@ -6,110 +12,105 @@
 namespace ptm_thermal {
 namespace constants {
 
-// ---- Physical Constants ----
-extern const double SPEED_OF_LIGHT;       // Speed of light in vacuum (m/s)
-extern const double STEFAN_BOLTZMANN;     // Stefan-Boltzmann constant (W/m^2/K^4)
-extern const double BOLTZMANN_CONSTANT;   // J/K
-extern const double PLANCK_CONSTANT;      // J·s
+// Physical constants. All four are exact in the SI (CODATA 2018).
+extern const double SPEED_OF_LIGHT;       // Speed of light in vacuum [m s^-1]
+extern const double STEFAN_BOLTZMANN;     // Stefan-Boltzmann constant [W m^-2 K^-4]
+extern const double BOLTZMANN_CONSTANT;   // Boltzmann constant [J K^-1]
+extern const double PLANCK_CONSTANT;      // Planck constant [J s]
 
-// ---- Mathematical Constants ----
-extern const double PI;                  // π
-extern const double DEG_TO_RAD;          // Convert degrees to radians
-extern const double RAD_TO_DEG;          // Convert radians to degrees
-extern const double SECONDS_PER_DAY;     // Seconds in a day
+// Mathematical constants and unit conversions
+extern const double PI;                  // pi
+extern const double DEG_TO_RAD;          // [rad deg^-1]
+extern const double RAD_TO_DEG;          // [deg rad^-1]
+extern const double SECONDS_PER_DAY;     // [s]
 
-// ---- Astronomical Constants ----
-extern const double ASTRONOMICAL_UNIT;    // 1 AU in meters
-extern const double AU_TO_KM;            // 1 AU in kilometers
-extern const double KM_PER_AU;           // Kilometers per astronomical unit
-extern const double SUN_RADIUS;          // Solar radius (km)
-extern const double SOLAR_LUMINOSITY;     // Solar luminosity (W)
-extern const double SOLAR_CONSTANT;       // Solar constant at 1 AU (W/m^2)
-extern const double SOLAR_CONSTANT_1AU;   // Same as above, explicitly named
+// Astronomical constants
+extern const double ASTRONOMICAL_UNIT;    // Astronomical unit [m] (IAU 2012, exact)
+extern const double AU_TO_KM;            // Astronomical unit [km]
+extern const double KM_PER_AU;           // Astronomical unit [km], same value as AU_TO_KM
+extern const double SUN_RADIUS;          // Nominal solar radius [km] (IAU 2015)
+extern const double SOLAR_LUMINOSITY;     // Nominal solar luminosity [W] (IAU 2015)
+extern const double SOLAR_CONSTANT;       // Solar irradiance at 1 AU [W m^-2] (IAU 2015)
+extern const double SOLAR_CONSTANT_1AU;   // Same value as SOLAR_CONSTANT [W m^-2]
 
-// ---- Jupiter Constants ----
-extern const double JUPITER_RADIUS;       // Equatorial radius of Jupiter (km)
-extern const double JUPITER_MASS;         // Mass of Jupiter (kg)
-extern const double JUPITER_TEMPERATURE;  // Effective temperature (K)
+// Planets that can be the primary of a satellite. Each IR_FLUX is the flux
+// emitted at the planet's surface, sigma T^4 with T the TEMPERATURE beside it.
+extern const double JUPITER_RADIUS;       // Mean radius [km]
+extern const double JUPITER_MASS;         // [kg]
+extern const double JUPITER_TEMPERATURE;  // Effective temperature [K]
 extern const double JUPITER_BOND_ALBEDO;  // Bond albedo
-extern const double JUPITER_IR_FLUX;      // IR flux from Jupiter
+extern const double JUPITER_IR_FLUX;      // Emitted flux at the surface [W m^-2]
 
-// ---- Earth Constants ----
-extern const double EARTH_RADIUS;               // km
-extern const double EARTH_MASS;                 // kg
-extern const double EARTH_TEMPERATURE;          // K (effective temperature)
+extern const double EARTH_RADIUS;               // Mean radius [km]
+extern const double EARTH_MASS;                 // [kg]
+extern const double EARTH_TEMPERATURE;          // Effective temperature [K]
 extern const double EARTH_BOND_ALBEDO;          // Bond albedo
-extern const double EARTH_IR_FLUX;              // W/m^2 at Earth distance from Sun
+extern const double EARTH_IR_FLUX;              // Emitted flux at the surface [W m^-2]
 
-// ---- Mars Constants ----
-extern const double MARS_RADIUS;                // km
-extern const double MARS_MASS;                  // kg
-extern const double MARS_TEMPERATURE;           // K (effective temperature)
+extern const double MARS_RADIUS;                // Mean radius [km]
+extern const double MARS_MASS;                  // [kg]
+extern const double MARS_TEMPERATURE;           // Effective temperature [K]
 extern const double MARS_BOND_ALBEDO;           // Bond albedo
-extern const double MARS_IR_FLUX;               // W/m^2 at Mars distance from Sun
+extern const double MARS_IR_FLUX;               // Emitted flux at the surface [W m^-2]
 
-// ---- Saturn Constants ----
-extern const double SATURN_RADIUS;             // km
-extern const double SATURN_MASS;               // kg
-extern const double SATURN_TEMPERATURE;        // K (effective temperature)
+extern const double SATURN_RADIUS;             // Mean radius [km]
+extern const double SATURN_MASS;               // [kg]
+extern const double SATURN_TEMPERATURE;        // Effective temperature [K]
 extern const double SATURN_BOND_ALBEDO;        // Bond albedo
-extern const double SATURN_IR_FLUX;            // W/m^2 at Saturn distance from Sun
+extern const double SATURN_IR_FLUX;            // Emitted flux at the surface [W m^-2]
 
 
-// ---- Europa Constants ----
-extern const double EUROPA_RADIUS;        // Mean radius of Europa (km)
-extern const double EUROPA_MASS;          // Mass of Europa (kg)
-extern const double EUROPA_ORBIT_RADIUS;  // Semi-major axis of Europa's orbit around Jupiter (km)
-extern const double EUROPA_SEMI_MAJOR_AXIS; // Same as above
-extern const double EUROPA_ALBEDO;        // Bond albedo of Europa
-extern const double EUROPA_EMISSIVITY;    // Thermal emissivity of Europa's surface
-extern const double EUROPA_SOLAR_CONSTANT;  // Solar constant at Europa's orbit (W/m²)
-extern const double EUROPA_ORBITAL_PERIOD;  // Days
+// Europa
+extern const double EUROPA_RADIUS;        // Mean radius [km]
+extern const double EUROPA_MASS;          // [kg]
+extern const double EUROPA_ORBIT_RADIUS;  // Semi-major axis of the orbit about Jupiter [km]
+extern const double EUROPA_SEMI_MAJOR_AXIS; // Same value as EUROPA_ORBIT_RADIUS [km]
+extern const double EUROPA_ALBEDO;        // Bond albedo
+extern const double EUROPA_EMISSIVITY;    // Surface emissivity
+extern const double EUROPA_SOLAR_CONSTANT;  // Solar irradiance at Europa, approximate [W m^-2]
+extern const double EUROPA_ORBITAL_PERIOD;  // [day]
 
-// ---- Generic Body Constants ----
-extern const double PRIMARY_RADIUS;       // Primary radius (Jupiter)
-extern const double PRIMARY_MASS;         // Primary mass (Jupiter)
-extern const double PRIMARY_TEMPERATURE;  // Primary effective temperature
-extern const double PRIMARY_BOND_ALBEDO;  // Primary Bond albedo
-extern const double PRIMARY_IR_FLUX;      // IR flux from Primary
-extern const double PRIMARY_DISTANCE;     // Distance from Europa
-extern const double BODY_RADIUS;          // Radius of the body (Europa)
-extern const double BODY_MASS;          // Mass of the body (Europa)
-extern const double BODY_ALBEDO;         // Bond albedo of the body
-extern const double BODY_EMISSIVITY;     // Emissivity of the body's surface
-extern const double BODY_SOLAR_CONSTANT; // Solar constant at the body's orbit
-extern const double BODY_ORBITAL_PERIOD; // Orbital period of the body
+// Aliases of the Jupiter and Europa values above
+extern const double PRIMARY_RADIUS;       // [km]
+extern const double PRIMARY_MASS;         // [kg]
+extern const double PRIMARY_TEMPERATURE;  // [K]
+extern const double PRIMARY_BOND_ALBEDO;  // Bond albedo
+extern const double PRIMARY_IR_FLUX;      // [W m^-2]
+extern const double PRIMARY_DISTANCE;     // Europa's semi-major axis [km]
+extern const double BODY_RADIUS;          // [km]
+extern const double BODY_MASS;          // [kg]
+extern const double BODY_ALBEDO;         // Bond albedo
+extern const double BODY_EMISSIVITY;     // Surface emissivity
+extern const double BODY_SOLAR_CONSTANT; // [W m^-2]
+extern const double BODY_ORBITAL_PERIOD; // [day]
 
-// ---- Thermal Model Parameters ----
-extern const double DEFAULT_THERMAL_CONDUCTIVITY;  // W/(m·K)
-extern const double DEFAULT_HEAT_CAPACITY;         // J/(kg·K)
-extern const double DEFAULT_DENSITY;               // kg/m^3
+// Typical bulk properties of water ice
+extern const double DEFAULT_THERMAL_CONDUCTIVITY;  // [W m^-1 K^-1]
+extern const double DEFAULT_HEAT_CAPACITY;         // [J kg^-1 K^-1]
+extern const double DEFAULT_DENSITY;               // [kg m^-3]
 
-// ---- Simulation Parameters ----
-extern const double DEFAULT_TIMESTEP;          // Default simulation timestep (s)
-extern const double DEFAULT_GRID_RESOLUTION;   // Default spatial grid resolution (m)
-extern const double CONVERGENCE_TOLERANCE;     // Temperature convergence tolerance (K)
-extern const double N_SOLAR_SAMPLES;          // Number of solar disk samples for illumination
+// Simulation defaults
+extern const double DEFAULT_TIMESTEP;          // [s]
+extern const double DEFAULT_GRID_RESOLUTION;   // [m]
+extern const double CONVERGENCE_TOLERANCE;     // [K]
+extern const double N_SOLAR_SAMPLES;          // Default number of solar-disk samples
 
-// ---- SPICE Parameters ----
-extern const std::string EUROPA_SPICE_ID;      // SPICE ID for Europa
-extern const std::string JUPITER_SPICE_ID;     // SPICE ID for Jupiter
-extern const std::string SUN_SPICE_ID;         // SPICE ID for Sun
+// NAIF integer codes, as strings
+extern const std::string EUROPA_SPICE_ID;      // Europa
+extern const std::string JUPITER_SPICE_ID;     // Jupiter
+extern const std::string SUN_SPICE_ID;         // Sun
 
-// ---- Other constants needed for mesh_utils.cpp ----
-extern const double EPSILON;              // Small value for floating-point comparisons
+extern const double EPSILON;              // Small threshold for floating-point comparisons
 
 /**
- * @brief verify every primary-body (TEMPERATURE, IR_FLUX) pair against
- *        IR_FLUX == sigma * TEMPERATURE^4.
+ * @brief Check each planet's (TEMPERATURE, IR_FLUX) pair against IR_FLUX = sigma T^4.
  *
- * The IR flux constants are consumed as EMITTER-SURFACE fluxes, so a
- * pair that disagrees means one of its two halves is wrong -- and you cannot
- * tell which by looking at either alone. Runs automatically at library load
- * and WARNS to stderr on any mismatch; exposed here so a test can call it.
+ * The IR flux constants are fluxes at the emitting surface, so each must equal
+ * sigma T^4 for its own temperature. The check runs once when the library is
+ * loaded and writes a warning to stderr for each pair that disagrees.
  *
- * @param rel_tol fractional tolerance (0.05 = 5 %)
- * @return true if every pair agrees within rel_tol
+ * @param rel_tol  Fractional tolerance (0.05 = 5%)
+ * @return True if every pair agrees within rel_tol.
  */
 bool checkPrimaryBodyConstants(double rel_tol = 0.05);
 

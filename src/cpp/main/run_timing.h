@@ -1,21 +1,20 @@
-// run_timing.h -- per-component wall / CPU / peak-RSS timing for the engine.
-//
-// Moon3D R1 change C2: Reviewer 1 asked for measured cost curves per component
-// (illumination, view factors, radiosity, thermal). Whole-run wall clock cannot
-// separate them, so the engine records them itself and writes one JSON file:
-//
-//     PTM_TIMING_JSON=<path>  ptm_thermal_sim --config ...
-//
-// INERT unless PTM_TIMING_JSON is set: every entry point returns after one
-// branch, nothing is printed to stdout, and no output file is touched. Timing
-// must never move a result; the R1 gate runs the same config with the variable
-// set and unset and requires byte-identical outputs.
-//
-// Model: named INTERVALS (accumulated; begin/end pairs or RAII Scope), named
-// COUNTERS, a per-coupling-iteration record list, and MARKS (a timeline of
-// wall/CPU/peak-RSS snapshots). Peak RSS is ru_maxrss at the moment of the mark
-// or the end of the interval, i.e. the process high-water mark so far: the
-// phase that raises it is the phase whose end value first exceeds the previous.
+/**
+ * @file run_timing.h
+ * @brief Wall time, CPU time and peak resident memory per engine component,
+ *        written as one JSON file.
+ *
+ * Enabled by setting the environment variable PTM_TIMING_JSON to the output
+ * path, e.g. `PTM_TIMING_JSON=<path> ptm_thermal_sim --config ...`. Otherwise
+ * every entry point returns after one test, nothing is printed and no file is
+ * written. Timing must not change any result: a run with and without the
+ * variable gives the same outputs.
+ *
+ * The record holds named intervals (accumulated over begin()/end() pairs or a
+ * Scope), named counters, one record per coupling iteration, and marks (a
+ * timeline of snapshots). Peak memory is ru_maxrss at a mark or at the end of
+ * an interval, the high-water mark of the process so far, so the phase that
+ * raises it is the first whose end value exceeds the previous one.
+ */
 #pragma once
 
 #include <sys/resource.h>
@@ -32,18 +31,21 @@
 namespace ptm {
 namespace timing {
 
+/// Process times and memory at one instant
 struct Snapshot {
-    double wall = 0.0;     // s since the registry was created (process start, in practice)
-    double cpu = 0.0;      // user + system CPU s of the whole process
-    long long rss = 0;     // ru_maxrss in BYTES (macOS reports bytes, Linux KiB)
+    double wall = 0.0;     // [s] since the registry was created, in practice the process start
+    double cpu = 0.0;      // User plus system CPU time of the whole process [s]
+    long long rss = 0;     // ru_maxrss [bytes]. macOS reports bytes and Linux KiB, converted here.
 };
 
+/// Totals of one named interval over all its calls [s], and peak memory at its last end [bytes]
 struct Interval {
     double wall = 0.0, cpu = 0.0;
     long long rss_end = 0;
     long calls = 0;
 };
 
+/// Process-wide timing state, enabled when PTM_TIMING_JSON is set and not empty
 struct Registry {
     bool enabled = false;
     std::string path;
@@ -54,7 +56,7 @@ struct Registry {
     std::map<std::string, double> counters;
     std::vector<std::pair<std::string, Snapshot>> marks;
     std::vector<std::map<std::string, double>> iterations;
-    std::map<std::string, Snapshot> open;   // begin() without end() yet
+    std::map<std::string, Snapshot> open;   // Intervals begun and not yet ended
     bool written = false;
 
     Registry() {
@@ -64,13 +66,16 @@ struct Registry {
     }
 };
 
+/// The registry, created on first use
 inline Registry& reg() {
     static Registry r;
     return r;
 }
 
+/// True when timing is enabled
 inline bool enabled() { return reg().enabled; }
 
+/// Snapshot of wall time, CPU time and peak memory now
 inline Snapshot now() {
     Snapshot s;
     s.wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - reg().t0).count();
@@ -87,6 +92,7 @@ inline Snapshot now() {
     return s;
 }
 
+/// Append a named snapshot to the timeline
 inline void mark(const std::string& name) {
     if (!enabled()) return;
     Snapshot s = now();
@@ -94,6 +100,7 @@ inline void mark(const std::string& name) {
     reg().marks.emplace_back(name, s);
 }
 
+/// Start interval `name`
 inline void begin(const std::string& name) {
     if (!enabled()) return;
     Snapshot s = now();
@@ -101,6 +108,7 @@ inline void begin(const std::string& name) {
     reg().open[name] = s;
 }
 
+/// End interval `name` and add its time to the total. An end() with no begin() records nothing.
 inline void end(const std::string& name) {
     if (!enabled()) return;
     Snapshot s = now();
@@ -118,10 +126,10 @@ inline void end(const std::string& name) {
     r.open.erase(it);
 }
 
-// RAII interval for scopes with several exits. The calls MUST be qualified:
-// unqualified begin(name)/end(name) on a std::string resolve by ADL to
-// std::begin/std::end (a better match for a non-const lvalue), and the scope
-// then silently records nothing -- measured, not hypothetical.
+/// Interval that begins on construction and ends on destruction, for scopes with several exits.
+/// @note The calls inside are qualified as ptm::timing::begin and end. Unqualified calls on a
+/// std::string resolve by argument-dependent lookup to std::begin and std::end, a better match
+/// for a non-const lvalue, and the scope would then record nothing.
 struct Scope {
     std::string name;
     explicit Scope(std::string n) : name(std::move(n)) { ptm::timing::begin(name); }
@@ -130,18 +138,21 @@ struct Scope {
     Scope& operator=(const Scope&) = delete;
 };
 
+/// Set counter `name` to value
 inline void counter(const std::string& name, double value) {
     if (!enabled()) return;
     std::lock_guard<std::mutex> g(reg().mu);
     reg().counters[name] = value;
 }
 
+/// Add value to counter `name`
 inline void add(const std::string& name, double value) {
     if (!enabled()) return;
     std::lock_guard<std::mutex> g(reg().mu);
     reg().counters[name] += value;
 }
 
+/// Append the record of one coupling iteration
 inline void iteration(const std::map<std::string, double>& rec) {
     if (!enabled()) return;
     std::lock_guard<std::mutex> g(reg().mu);
@@ -149,6 +160,7 @@ inline void iteration(const std::map<std::string, double>& rec) {
 }
 
 namespace detail {
+/// s escaped for a JSON string. Control characters become spaces.
 inline std::string esc(const std::string& s) {
     std::string o;
     for (char c : s) {
@@ -158,6 +170,7 @@ inline std::string esc(const std::string& s) {
     }
     return o;
 }
+/// v with 9 significant digits
 inline std::string num(double v) {
     char b[64];
     std::snprintf(b, sizeof(b), "%.9g", v);
@@ -165,8 +178,8 @@ inline std::string num(double v) {
 }
 }  // namespace detail
 
-// Write the JSON. Called once at the end of a successful run; `extra` carries
-// run metadata (strings) supplied by the caller. Idempotent.
+/// Write the JSON file, once. Called at the end of a successful run. `extra` adds
+/// string-valued run metadata from the caller. Later calls do nothing.
 inline void write(const std::map<std::string, std::string>& extra = {}) {
     if (!enabled()) return;
     Snapshot fin = now();

@@ -1,27 +1,29 @@
-// test_ice_stability_criterion.cpp - analytic gates for ice::computeIceStabilityDepths.
-//
-// No mesh, no solver, no SPICE: synthetic accumulators whose depth answer is
-// known in closed form, so a slip in the criterion itself (a unit error in J0,
-// a wrong prefactor, a surface test that only fires on underflow) fails here.
-//
-//   A  The threshold in physical units: the equivalent surface temperature of
-//      J0 = 3e-14 (1 m of ice per Gyr) is 114.4 K and of 1 kg m^-2 Gyr^-1
-//      (Schorghofer & Taylor 2007; Paige et al. 2010) 101.3 K, and the engine's
-//      free-sublimation mass flux at that temperature returns J0.
-//   B  Surface criterion: an isothermal column 0.05 K BELOW the equivalent
-//      temperature is stable at the surface (z* = 0); 0.05 K ABOVE it is not,
-//      and its depth is the closed form z* = mu l E / (2 J0) (about l/2).
-//      Before 2026-11 the colder column got z1/512 (the spurious micrometers).
-//   C  S&T (2007) Eq. 11 at depth, isothermal column: <E> constant, so
-//      z* = mu l E(T) / (2 J0) exactly; T is chosen so that z* = 0.10 m.
-//   D  S&T Eq. 11 with an exponentially damped <E(z)> = E0 exp(-z/H) (the
-//      log-linear interpolation is exact for it): z* solves
-//      z = (mu l / 2 J0) E0 exp(-z/H), solved here independently by Newton.
-//   E  Censored: J > J0 at every node -> z* = z_max.
-//   F  Underflow: <E(0)> = 0 -> surface (the legacy rule still holds).
-//   G  Invalid J0 or l (0, negative, NaN, inf) -> empty result, never a depth.
-// Tolerance for B-D: the solver brackets between nodes and bisects 8 times,
-// so |z - z*| <= (z_i - z_{i-1}) / 2^9 (plus float rounding).
+/**
+ * @file test_ice_stability_criterion.cpp
+ * @brief Analytic tests of ice::computeIceStabilityDepths (flux criterion).
+ *
+ * Synthetic accumulators whose depth is known in closed form, with no mesh,
+ * solver or SPICE, so an error in the criterion itself (units of J0, the
+ * prefactor, the surface test) fails here.
+ *
+ * A: the equivalent surface temperature of J0 = 3e-14 kg m^-2 s^-1 (about 1 m
+ *    of ice per Gyr) is 114.4 K and that of 1 kg m^-2 Gyr^-1 (Schorghofer and
+ *    Taylor, 2007, Paige et al., 2010) is 101.3 K, and the mass flux at each
+ *    returns J0.
+ * B: an isothermal column 0.05 K below the equivalent temperature is stable at
+ *    the surface (depth 0). At 0.05 K above it the depth is the closed form
+ *    z* = mu l E / (2 J0), about l/2.
+ * C: Eq. 11 of Schorghofer and Taylor (2007) at depth for an isothermal column,
+ *    z* = mu l E(T) / (2 J0), with T chosen so that z* = 0.10 m.
+ * D: Eq. 11 with <E(z)> = E0 exp(-z/H), for which log-linear interpolation is
+ *    exact. z* solves z = (mu l / (2 J0)) E0 exp(-z/H), solved here by Newton.
+ * E: J > J0 at every node gives z* = z_max (censored).
+ * F: <E(0)> = 0 gives the surface.
+ * G: J0 or l of 0, negative, NaN or infinite gives an empty result.
+ *
+ * Tolerance for B-D: the solver brackets between nodes and bisects 8 times, so
+ * |z - z*| <= (z_i - z_{i-1}) / 2^9, plus float rounding.
+ */
 
 #include "ice_table.h"
 
@@ -41,7 +43,7 @@ void check(bool ok, const char* name, const char* fmt, double a, double b) {
     if (!ok) ++g_fail;
 }
 
-// Geometric grid like the engine's: z0 = 0, z1 = 3.3 mm, 23 nodes to ~0.47 m.
+// Geometric grid: z_0 = 0, z_1 = 3.3 mm, growth factor 1.17, 23 nodes to 0.595 m
 std::vector<double> grid() {
     std::vector<double> z(23, 0.0);
     double dz = 3.3e-3;
@@ -49,7 +51,7 @@ std::vector<double> grid() {
     return z;
 }
 
-// One face; <E(z_i)> = E[i] (number flux), n_samples = 1.
+// One face with <E(z_i)> = E[i] [m^-2 s^-1] and n_samples = 1
 ice::IceStabilityAccumulator column(const std::vector<double>& E) {
     const std::vector<double> z = grid();
     ice::IceStabilityAccumulator acc;
@@ -60,12 +62,13 @@ ice::IceStabilityAccumulator column(const std::vector<double>& E) {
     return acc;
 }
 
+// Depth for one column, or NaN when the solver returns no result
 double solve1(const std::vector<double>& E, double J0) {
     auto out = ice::computeIceStabilityDepths(column(E), J0, 75e-6, -1.0, false);
     return out.size() == 1 ? out[0] : std::numeric_limits<double>::quiet_NaN();
 }
 
-// Cell width around depth zs on the test grid, for the bisection tolerance.
+// Node spacing around depth zs on the test grid, for the bisection tolerance
 double cell(double zs) {
     const std::vector<double> z = grid();
     for (std::size_t i = 1; i < z.size(); ++i)
@@ -73,6 +76,7 @@ double cell(double zs) {
     return z.back() - z[z.size() - 2];
 }
 
+// <E> of an isothermal column at T [K]
 std::vector<double> isothermal(double T) {
     const double E = ice::sublimationMassFlux(T) / ice::kWaterMoleculeMassKg;
     return std::vector<double>(grid().size(), E);
@@ -112,8 +116,8 @@ int main() {
         const double z_c = solve1(isothermal(T_c), J0);
         check(std::fabs(z_c - target) <= cell(target) / 512 * 1.01 + 1e-7, "C",
               "isothermal at %.3f K: z* = %.6f m (want 0.100000)", T_c, z_c);
-        // D: E0 at a warm surface, H = 3 cm
-        const double H = 0.03, E0 = 400.0 * J0 / MU;   // mu E0 = 400 J0
+        // D: mu E0 = 400 J0 at the surface, H = 3 cm
+        const double H = 0.03, E0 = 400.0 * J0 / MU;
         std::vector<double> Ed;
         for (double z : grid()) Ed.push_back(E0 * std::exp(-z / H));
         double zs = 0.05;                                // Newton on g(z) = z - P e^{-z/H}

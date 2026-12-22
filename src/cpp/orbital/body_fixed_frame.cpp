@@ -1,3 +1,7 @@
+/**
+ * @file body_fixed_frame.cpp
+ * @brief Body-fixed frame axes and the rotation of vectors into and out of it.
+ */
 #include "body_fixed_frame.h"
 #include <cmath>
 #include <stdexcept>
@@ -13,7 +17,7 @@ BodyFixedFrame::BodyFixedFrame(const SpinState& spin)
 }
 
 void BodyFixedFrame::computeSpinPoleEcliptic() {
-    // Convert pole RA/Dec (equatorial J2000) to Cartesian equatorial
+    // Unit pole in the J2000 equatorial frame
     double ra_rad = spin_.pole_ra_deg * M_PI / 180.0;
     double dec_rad = spin_.pole_dec_deg * M_PI / 180.0;
 
@@ -21,11 +25,9 @@ void BodyFixedFrame::computeSpinPoleEcliptic() {
     double y_eq = std::cos(dec_rad) * std::sin(ra_rad);
     double z_eq = std::sin(dec_rad);
 
-    // Rotate from equatorial J2000 to ecliptic J2000
-    // Rotation about x-axis by obliquity epsilon
-    // x_ecl = x_eq
-    // y_ecl = y_eq * cos(eps) + z_eq * sin(eps)
-    // z_ecl = -y_eq * sin(eps) + z_eq * cos(eps)
+    // Equatorial to ecliptic, a rotation about x by the obliquity eps:
+    // x_ecl = x_eq, y_ecl = y_eq cos(eps) + z_eq sin(eps),
+    // z_ecl = -y_eq sin(eps) + z_eq cos(eps)
     double eps = SpinState::OBLIQUITY_J2000_RAD;
     double ce = std::cos(eps);
     double se = std::sin(eps);
@@ -38,34 +40,32 @@ void BodyFixedFrame::computeSpinPoleEcliptic() {
 }
 
 void BodyFixedFrame::computeReferenceAxes() {
-    // We need a reference x-axis perpendicular to the spin pole.
-    // Use the vernal equinox direction (ecliptic x-axis) as seed,
-    // then Gram-Schmidt to get a perpendicular vector.
+    // e1 is the equinox direction (ecliptic +x) with its component along the
+    // pole removed (Gram-Schmidt)
     std::array<double, 3> seed = {1.0, 0.0, 0.0};
 
-    // If spin pole is nearly aligned with ecliptic x, use ecliptic y instead
+    // Ecliptic +y instead when the pole is within about 26 deg of the x axis (either sign)
     if (std::abs(dot(spin_pole_ecliptic_, seed)) > 0.9) {
         seed = {0.0, 1.0, 0.0};
     }
 
-    // ref_x = seed - (seed . pole) * pole, then normalize
+    // e1 = seed - (seed . pole) pole, normalized
     double proj = dot(seed, spin_pole_ecliptic_);
     ref_x_ecliptic_[0] = seed[0] - proj * spin_pole_ecliptic_[0];
     ref_x_ecliptic_[1] = seed[1] - proj * spin_pole_ecliptic_[1];
     ref_x_ecliptic_[2] = seed[2] - proj * spin_pole_ecliptic_[2];
     normalize(ref_x_ecliptic_);
 
-    // ref_y = pole x ref_x
+    // e2 = pole x e1
     ref_y_ecliptic_ = cross(spin_pole_ecliptic_, ref_x_ecliptic_);
     normalize(ref_y_ecliptic_);
 
-    // Now rotate ref_x and ref_y by the prime meridian angle at epoch
-    // so that at t=0, body-fixed x-axis points to the prime meridian
+    // Rotate e1 and e2 by W0 about the pole, so that at t = 0 the body x
+    // axis points to the prime meridian
     double W0 = spin_.prime_meridian_deg * M_PI / 180.0;
     if (W0 != 0.0) {
         double cw = std::cos(W0);
         double sw = std::sin(W0);
-        // Rotate about the spin pole by W0
         std::array<double, 3> new_x, new_y;
         for (int k = 0; k < 3; ++k) {
             new_x[k] = cw * ref_x_ecliptic_[k] + sw * ref_y_ecliptic_[k];
@@ -77,7 +77,7 @@ void BodyFixedFrame::computeReferenceAxes() {
 }
 
 double BodyFixedFrame::getRotationAngle(double t_seconds) const {
-    // W(t) = rotation_rate * t (prime meridian angle at epoch already baked into ref axes)
+    // omega t. W0 is already applied to the reference axes.
     return rotation_rate_rad_s_ * t_seconds;
 }
 
@@ -85,24 +85,18 @@ std::array<double, 3> BodyFixedFrame::eclipticToBodyFixed(
     const std::array<double, 3>& vec_ecliptic,
     double t_seconds) const
 {
-    // Rotation angle since epoch
     double W = getRotationAngle(t_seconds);
     double cW = std::cos(W);
     double sW = std::sin(W);
 
-    // Body-fixed axes in ecliptic frame at time t:
-    // x_bf = cos(W) * ref_x + sin(W) * ref_y   (rotated by W about pole)
-    // y_bf = -sin(W) * ref_x + cos(W) * ref_y
-    // z_bf = spin_pole
-
-    // Project vec_ecliptic onto time-dependent body-fixed axes
-    // First project onto ref_x and ref_y (static), then apply rotation
+    // Body axes at time t, in the ecliptic frame:
+    // x_bf = cos(W) ref_x + sin(W) ref_y, y_bf = -sin(W) ref_x + cos(W) ref_y,
+    // z_bf = pole. The vector is projected onto the fixed reference axes, then
+    // rotated by W.
     double vx_ref = dot(vec_ecliptic, ref_x_ecliptic_);
     double vy_ref = dot(vec_ecliptic, ref_y_ecliptic_);
     double vz = dot(vec_ecliptic, spin_pole_ecliptic_);
 
-    // Apply rotation: body-fixed x = cos(W)*vx_ref + sin(W)*vy_ref
-    //                  body-fixed y = -sin(W)*vx_ref + cos(W)*vy_ref
     std::array<double, 3> result;
     result[0] = cW * vx_ref + sW * vy_ref;
     result[1] = -sW * vx_ref + cW * vy_ref;
@@ -119,13 +113,11 @@ std::array<double, 3> BodyFixedFrame::bodyFixedToEcliptic(
     double cW = std::cos(W);
     double sW = std::sin(W);
 
-    // Inverse rotation: ref_x component = cos(W)*bf_x - sin(W)*bf_y
-    //                   ref_y component = sin(W)*bf_x + cos(W)*bf_y
+    // Inverse rotation by W, then the sum over the reference axes
     double vx_ref = cW * vec_body_fixed[0] - sW * vec_body_fixed[1];
     double vy_ref = sW * vec_body_fixed[0] + cW * vec_body_fixed[1];
     double vz = vec_body_fixed[2];
 
-    // Reconstruct ecliptic vector from ref_x, ref_y, pole components
     std::array<double, 3> result;
     for (int k = 0; k < 3; ++k) {
         result[k] = vx_ref * ref_x_ecliptic_[k]
@@ -139,7 +131,7 @@ std::array<double, 3> BodyFixedFrame::getSunInBodyFixed(
     double t_seconds,
     const std::array<double, 3>& body_pos_ecliptic) const
 {
-    // Sun position relative to body = -body_pos (since body_pos is body relative to Sun)
+    // The Sun relative to the body is -body_pos
     std::array<double, 3> sun_ecliptic = {
         -body_pos_ecliptic[0],
         -body_pos_ecliptic[1],

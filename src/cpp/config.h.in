@@ -1,3 +1,7 @@
+/**
+ * @file config.h.in
+ * @brief CMake template for config.h: build-time paths.
+ */
 #ifndef PTM_THERMAL_CONFIG_H
 #define PTM_THERMAL_CONFIG_H
 
@@ -6,7 +10,7 @@
 namespace ptm_thermal {
 namespace config {
 
-// Path to SPICE kernels directory
+// SPICE kernels directory, set when CMake configures the build
 const std::string SPICE_KERNELS_DIR = "@SPICE_KERNELS_DIR@";
 
 } // namespace config
