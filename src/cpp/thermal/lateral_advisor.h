@@ -274,7 +274,7 @@ inline std::vector<std::string> formatLateralAdvice(const AdvisorReport& r, cons
                                    "%s in facets smaller than %g D*. "
                                    "Lateral conduction is likely a small correction for water-ice (110 K) cold traps on this mesh, but "
                                    "can still remove the coldest (CO2-class) cold traps, which on lunar regolith sit at 25-45 K where "
-                                   "D* is 2-3 times D*(50 K); enable it if those matter.",
+                                   "D* is 1.2-3 times D*(50 K); enable it if those matter.",
                       ctx.lateral_on ? "thermal.lateral_conduction is ON (borderline for this mesh): "
                                      : "BORDERLINE: ",
                       formatPercent(r.frac_cold).c_str(), kAdvisorColdT, dc.c_str(),

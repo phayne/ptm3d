@@ -422,7 +422,7 @@ def format_advice(r, material, lateral_on=False, unit_label="meters", notes=()):
                      "%s in facets smaller than %g D*. "
                      "Lateral conduction is likely a small correction for water-ice (110 K) cold traps on this mesh, but "
                      "can still remove the coldest (CO2-class) cold traps, which on lunar regolith sit at 25-45 K where "
-                     "D* is 2-3 times D*(50 K); enable it if those matter."
+                     "D* is 1.2-3 times D*(50 K); enable it if those matter."
                  % ("thermal.lateral_conduction is ON (borderline for this mesh): "
                     if lateral_on else "BORDERLINE: ",
                     _fmt_pct(r.frac_cold), ADVISOR_COLD_T, dc,
