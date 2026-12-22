@@ -1,28 +1,11 @@
-"""Readers and regridding for PTM3D output products.
+"""Read a PTM3D run directory and regrid its per-facet fields to rasters.
 
-This is the single implementation of "read a PTM3D run directory": the
-per-face binary reader, the ``mesh.ply`` reader, statistics discovery, and the
-unstructured-mesh-to-raster regridder. It imports numpy only (scipy is
-optional and only needed for regridding), has no Qt and no matplotlib, and has
-no import side effects, so it is safe to import from a script, a notebook or
-the GUI alike.
-
-It was previously carried twice: here (as ``src/python/ptm_regridder.py``) and
-in ``gui/gui_core/data_exporter.py``, with a source comment on this side asking
-that the two be kept in sync by hand. They had already diverged -- this copy
-had gained a ``center_lon`` argument and a barycentric ``regrid_linear`` path
-that the GUI copy never received. Both now import from here.
-
-Two output binary formats exist in the tree and they are NOT the same:
-
-* ``statistics/*.bin`` and the per-timestep ``*.bin``: ``int32`` face count
-  (4 bytes) followed by ``n`` little-endian ``float32``. :func:`read_binary_data`
-  reads these, including the header-less legacy variant.
-* per-face albedo maps under ``data/albedo_maps/``: ``size_t`` count (8 bytes)
-  followed by ``n`` ``float64``. Read by :func:`ptm.readers.read_albedo_map`.
-
-:class:`Results`, at the bottom of this module, is the object over a whole run
-directory that composes these functions with the readers in ``ptm.readers``.
+This module holds the per-facet binary reader, the ``mesh.ply`` reader, the
+catalog and discovery of statistics files, and the regridder from the
+unstructured mesh to an equirectangular or polar stereographic raster.
+:class:`Results` combines them with :mod:`ptm.readers` into one object per run
+directory. It needs numpy, and scipy only for regridding. It imports neither
+Qt nor matplotlib, so scripts, notebooks and the GUI can all use it.
 """
 
 import hashlib
@@ -48,6 +31,7 @@ except ImportError:
 
 # --- Constants -------------------------------------------------------------
 
+#: Label and unit of each radiative field and of temperature.
 FIELD_INFO = {
     'temperature': {'label': 'Temperature', 'units': 'K'},
     'illumination': {'label': 'Total Illumination', 'units': 'W/m^2'},
@@ -56,6 +40,8 @@ FIELD_INFO = {
     'primary_ir': {'label': 'Primary IR', 'units': 'W/m^2'},
 }
 
+#: Reference radius of each catalog body [m], against which the body of a
+#: mesh is identified.
 BODY_RADII = {
     'Europa':    1560800.0,
     'Moon':      1737400.0,
@@ -66,44 +52,44 @@ BODY_RADII = {
     'Ceres':      473000.0,
 }
 
+#: File-name suffixes of the window statistics, and their labels.
 STAT_TYPES = ['avg', 'max', 'min']
 STAT_LABELS = {'avg': 'Average', 'max': 'Maximum', 'min': 'Minimum'}
 
+#: Files a run can write in ``statistics/``, with label and unit. A field is
+#: written as ``<field>_avg.bin``, ``<field>_max.bin`` and ``<field>_min.bin``
+#: over the output window, or as one file ``<field>.bin`` when ``scalar`` is
+#: True. ``categorical`` marks values that are class labels.
 STATISTICS_FIELDS = {
     'temperature':       {'label': 'Temperature',         'units': 'K'},
     'illumination':      {'label': 'Total Illumination',  'units': 'W/m^2'},
     'direct_solar':      {'label': 'Direct Solar',        'units': 'W/m^2'},
     'primary_reflected': {'label': 'Primary Reflected',   'units': 'W/m^2'},
     'primary_ir':        {'label': 'Primary IR',          'units': 'W/m^2'},
-    # The two indirect (multiply-scattered) radiosity bands. A two-band
-    # radiosity run writes both as a per-step series AND as avg/max/min maps,
-    # exactly like the primary components.
-    # ⛔ CONVENTION: these are ABSORBED flux at the face, while direct_solar,
-    # primary_reflected and primary_ir are stored INCIDENT. That is the
-    # engine's own choice, stated at the writer ("Band-separated INDIRECT flux
-    # outputs" in `ptm_thermal_sim.cpp`): the two-band solve produces exactly
-    # these absorbed band fluxes, and their sum is the value coupled into the
-    # thermal boundary condition. Converting them to incident would need a
-    # per-face division by (1 - A_i) and eps_i, and would break that equality.
+    # The two indirect radiosity bands of a two-band run, written as per-step
+    # frames and as statistics. They are absorbed fluxes,
+    # (1 - A_i) sum_j F_ij B_vis,j and eps_i sum_j F_ij B_ir,j, while
+    # direct_solar, primary_reflected and primary_ir are incident fluxes. Their
+    # sum is the indirect flux in the surface boundary condition.
     'indirect_solar':    {'label': 'Indirect Solar',       'units': 'W/m^2'},
     'indirect_ir':       {'label': 'Indirect IR',          'units': 'W/m^2'},
-    # Shadow depth: the maximum height above the local surface at which the Sun
-    # is not even partially visible (the umbral ceiling), meters, measured along
-    # the body radial. avg/max/min are over RESOLVED, NONZERO epochs only --
-    # statistics/shadow_depth.json carries the sentinel encoding, the search
-    # ladder and its resolution, and the epoch window.
+    # Shadow depth: the height of the umbral ceiling above the surface along
+    # the local vertical (the radial through the facet center), below which no
+    # part of the Sun is visible [m]. avg, max and min are over epochs with a
+    # finite nonzero depth. The manifest
+    # statistics/shadow_depth.json records the sentinels, the height search
+    # and the epoch window.
     'shadow_depth':      {'label': 'Shadow Depth', 'units': 'm'},
-    # scalar=True: single per-face value (no avg/max/min split).
-    # Ice stability (thermal.compute_ice_stability). ice_depth is the depth of
-    # the ice table after the retention age; ice_retention_class says what it
-    # means on each face (0 top layer, 1 at depth, 2 none within the column --
-    # the depth is then the column bottom, a lower bound -- 3 top layer with a
-    # surface rate below float range, 255 not evaluated). ice_depth_flux is the
-    # legacy flux-threshold product. All are float32 like every statistics file.
+    # Ice stability (thermal.compute_ice_stability), one value per facet.
+    # ice_depth is the depth of the ice table after the retention age, and
+    # ice_retention_class gives its meaning on each facet: 0 top layer, 1 at
+    # depth, 2 none within the column (the depth is then the column bottom, a
+    # lower bound), 3 top layer with a surface rate that underflows to zero,
+    # 255 not evaluated. ice_depth_flux is the depth of the flux-threshold
+    # criterion.
     'ice_depth':         {'label': 'Ice Table Depth', 'units': 'm', 'scalar': True},
-    # categorical=True: the values are labels, not quantities. A map of them
-    # takes the value of the nearest face, never an interpolation or an average
-    # (an average of class 1 and class 2 is not class 1.5).
+    # Class labels are mapped from the nearest facet, never interpolated or
+    # averaged (an average of class 1 and class 2 is not class 1.5)
     'ice_retention_class': {'label': 'Ice Retention Class', 'units': '', 'scalar': True,
                             'categorical': True},
     'ice_table_layer':   {'label': 'Ice Table Layer', 'units': '', 'scalar': True,
@@ -112,71 +98,63 @@ STATISTICS_FIELDS = {
     'ice_column_lifetime': {'label': 'Column Ice Lifetime', 'units': 'Gyr', 'scalar': True},
     'ice_exposed_loss_tau': {'label': 'Exposed Ice Lost in the Age', 'units': 'm', 'scalar': True},
     'ice_depth_flux':    {'label': 'Ice Depth, Flux Criterion', 'units': 'm', 'scalar': True},
-    # the flux-weighted albedo the surface boundary condition
-    # actually absorbed with, reduced over the same integration window as every
-    # other map here, so an energy-closure audit may divide the two directly.
-    # Dimensionless.
-    # ⚠️ NaN on a face that was never lit during the window: there is no
-    # incident flux to form the ratio from, and the engine writes no number
-    # rather than inventing one. That population is legitimate and can be
-    # large -- 26,057 of 2,397,890 faces on the reference 1 h lunar polar run,
-    # exactly the count that run's own log reports as never lit -- so a consumer
-    # that reduces this map has to skip them, and a viewer has to draw them as
-    # "no value".
+    # Albedo applied in the surface boundary condition, weighted by the
+    # direct solar flux, over the same window as the other maps, so it can
+    # be combined with them directly. It is NaN on a facet with no direct
+    # sunlight in the window, where the ratio is undefined. Such facets can be
+    # numerous near the poles, and reductions must skip them.
     'effective_albedo':  {'label': 'Effective Albedo', 'units': '',
                           'scalar': True},
-    # The two populations the depth statistics deliberately exclude. A PSR face
-    # is unresolved (+inf) at most epochs BY DESIGN -- no number is invented for
-    # it -- so these fractions are how that shows up in a map.
+    # Fractions of the evaluated epochs that are lit at the surface (depth 0)
+    # and unresolved (+inf, umbral at the search ceiling). The depth statistics
+    # exclude both, so a permanently shadowed facet, unresolved at most epochs,
+    # shows up here.
     'shadow_lit_frac':   {'label': 'Fraction of Epochs Lit at the Surface',
                           'units': '', 'scalar': True},
     'shadow_unresolved_frac': {'label': 'Fraction of Epochs Umbral Above the Search Ceiling',
                                'units': '', 'scalar': True},
 }
 
-# Layers the exporters DERIVE from the statistics rather than read from a .bin
-# of the same name. They live outside STATISTICS_FIELDS, which is the catalog
-# of files a run writes (a run has no psr_mask.bin), but :func:`field_info`
-# resolves them, so a declared property such as ``categorical`` reaches every
-# exporter the same way it does for a statistics field.
-#   psr_mask  1 permanently shadowed, 0 not, NaN no data
-#             (ptm_cog.psr_mask_values). A 0/1 label, so it is categorical: the
-#             interpolated mask held values strictly between 0 and 1 on 2.7%
-#             of the pixels of a synthetic polar patch (PTM-983). No label or units
-#             here, so the raster keeps the band description it always had.
+#: Layers the exporters derive from the statistics. A run writes no file for
+#: them, so they are not in ``STATISTICS_FIELDS``, but :func:`field_info`
+#: resolves them so that properties such as ``categorical`` reach every
+#: exporter. ``psr_mask`` is 1 where permanently shadowed, 0 where not and NaN
+#: without data (``ptm_cog.psr_mask_values``). It is categorical because
+#: interpolation would give values between 0 and 1. It has no label or units,
+#: so the raster keeps its own band description.
 DERIVED_FIELDS = {
     'psr_mask': {'categorical': True},
 }
 
 # --- Subsurface temperature maps -------------------------------------------
 #
-# A run that asks for `output.map_depths_m` writes one per-facet file per depth
-# per statistic, named `temperature_z<meters, '.' -> 'p'>m_<stat>.bin` with the
-# depth to three decimals, plus a sidecar `statistics/depth_map_z.json` saying
-# which depth each file holds.
-#
-# These CANNOT live in STATISTICS_FIELDS: the name carries the depth, so the
-# set of fields is a property of the run and not of this module. They are
-# discovered from the directory instead, by :func:`discover_depth_fields`, and
-# `detect_available_statistics` reports them alongside the fixed catalog so
-# every consumer -- the GUI's field menu, the COG exporter's enumeration --
-# picks them up without being told about depths at all.
+# A run with output.map_depths_m writes one file per depth and statistic,
+# temperature_z<depth>m_<stat>.bin, with the depth in meters to three decimals
+# and '.' written as 'p', and the manifest statistics/depth_map_z.json. The
+# field names depend on the run, so these maps are found in the directory by
+# discover_depth_fields() and are not listed in STATISTICS_FIELDS.
 
-#: The engine's naming rule, read backwards. Anchored, and the fractional part
-#: is exactly three digits, so it cannot match a future field that merely
-#: begins the same way.
+#: Pattern of a depth-map field name. The fraction has three digits, as the
+#: engine writes it.
 DEPTH_FIELD_RE = re.compile(r"^temperature_z(\d+)p(\d{3})m$")
 
-#: The sidecar the engine writes beside the maps.
+#: Manifest the engine writes beside the depth maps.
 DEPTH_MANIFEST_NAME = "depth_map_z.json"
 
 
 def depth_of_field(base_field):
-    """Depth in meters carried by a depth-map field name, or None.
+    """Depth encoded in a depth-map field name.
 
-    ``temperature_z0p050m`` -> ``0.05``. Exact: the name holds three decimals,
-    so the value is reconstructed from the digits rather than through a float
-    parse of the whole string.
+    Parameters
+    ----------
+    base_field : str
+        Field name, e.g. ``temperature_z0p050m``.
+
+    Returns
+    -------
+    float or None
+        The depth [m], e.g. 0.05, or None if the name is not a depth-map
+        field.
     """
     match = DEPTH_FIELD_RE.match(str(base_field))
     if not match:
@@ -185,20 +163,25 @@ def depth_of_field(base_field):
 
 
 def field_info(base_field):
-    """``{'label': ..., 'units': ...}`` for a statistics field, or ``{}``.
+    """Label, unit and flags of a statistics field.
 
-    ``STATISTICS_FIELDS`` first, then ``DERIVED_FIELDS`` (layers an exporter
-    derives, such as ``psr_mask``), then the subsurface-map naming rule. This is
-    the ONE place a depth field's label and unit are decided, so a consumer
-    that resolves labels through it -- the raster exporter, the GUI's export
-    dialog -- describes ``temperature_z0p298m_max`` the same way. Before it
-    existed the exporter said "Temperature at 0.298 m depth (Maximum)" and the
-    export dialog said "temperature_z0p298m (Maximum)" with no unit at all,
-    for the same file.
+    The name is looked up in ``STATISTICS_FIELDS``, then in
+    ``DERIVED_FIELDS``, then matched against the depth-map naming rule. No
+    file is read. The requested depth and residual from the manifest are
+    added by :func:`discover_depth_fields`.
 
-    Works from the NAME alone: no directory, no manifest, no I/O. The extra
-    facts a manifest carries (the depth that was requested, the residual) come
-    from :func:`discover_depth_fields`, which has a run directory to read.
+    Parameters
+    ----------
+    base_field : str
+        Field name without the statistic suffix.
+
+    Returns
+    -------
+    dict
+        A copy of the catalog entry (``label``, ``units`` and any flags). For
+        a depth-map field, ``label`` is ``"Temperature at <z> m"``, ``units``
+        is ``"K"`` and ``depth_m`` holds the depth [m]. Empty if the name is
+        unknown.
     """
     info = STATISTICS_FIELDS.get(base_field) or DERIVED_FIELDS.get(base_field)
     if info:
@@ -211,14 +194,27 @@ def field_info(base_field):
 
 
 def read_depth_manifest(stats_dir):
-    """``statistics/depth_map_z.json`` as a dict, or ``{}``.
+    """Read the depth-map manifest ``statistics/depth_map_z.json``.
 
-    Returns ``{}`` rather than raising for a run that has no manifest, an
-    unreadable one, or one written by a future schema: the manifest ENRICHES a
-    depth field (it carries the depth that was asked for, and the residual left
-    after moving to the nearest solved depth) and no consumer needs it to read
-    the data. What it must never do is guess -- a missing manifest yields no
-    entries, not invented ones.
+    The manifest adds the requested depth and the residual to each depth map.
+    The maps can be read without it, so a missing or unreadable manifest
+    gives an empty dict rather than an error.
+
+    Parameters
+    ----------
+    stats_dir : str or pathlib.Path
+        The ``statistics/`` directory of a run.
+
+    Returns
+    -------
+    dict
+        The parsed manifest, or an empty dict if the file is absent, cannot
+        be parsed, or does not hold a JSON object. The schema is not checked.
+
+    Warns
+    -----
+    UserWarning
+        If the file exists but cannot be read or parsed.
     """
     path = Path(stats_dir) / DEPTH_MANIFEST_NAME
     if not path.is_file():
@@ -236,11 +232,20 @@ def read_depth_manifest(stats_dir):
 
 
 def depth_entries(stats_dir):
-    """``{field: entry}`` from the manifest, keyed by the field name on disk.
+    """Manifest entries of the depth maps, keyed by field name.
 
-    Each entry is the engine's own record for one depth: ``requested_m``,
-    ``resolved_m``, ``residual_m``, the interpolation weights it used, and the
-    predicted error. Empty when the run wrote no manifest.
+    Parameters
+    ----------
+    stats_dir : str or pathlib.Path
+        The ``statistics/`` directory of a run.
+
+    Returns
+    -------
+    dict
+        ``{field: entry}``. Each entry is the engine's record for one depth:
+        ``requested_m``, ``resolved_m`` and ``residual_m`` [m], the
+        bracketing node and interpolation weight, ``on_node``, and the
+        predicted error coefficients. Empty if there is no manifest.
     """
     manifest = read_depth_manifest(stats_dir)
     out = {}
@@ -251,16 +256,25 @@ def depth_entries(stats_dir):
 
 
 def discover_depth_fields(stats_dir):
-    """``{base_field: info}`` for every subsurface temperature map on disk.
+    """Subsurface temperature maps present in a statistics directory.
 
-    ``info`` has the same shape as a ``STATISTICS_FIELDS`` entry -- ``label``
-    and ``units`` -- plus the depth in meters and, when the run wrote its
-    manifest, the depth that was REQUESTED and the residual between the two.
-    Those last two are what make a snapped depth readable as a snapped depth
-    rather than as the depth somebody typed.
+    Maps are found by file name alone, so no configuration is needed. A field
+    counts when at least one of its ``_avg``, ``_max`` or ``_min`` files
+    exists.
 
-    Discovery is by NAME ONLY, and deliberately: it must work on a run
-    directory alone, with no configuration and no engine.
+    Parameters
+    ----------
+    stats_dir : str or pathlib.Path
+        The ``statistics/`` directory of a run.
+
+    Returns
+    -------
+    dict
+        ``{base_field: info}``, with ``label``, ``units`` and ``depth_m`` [m]
+        as from :func:`field_info`. When the manifest lists the field, also
+        ``depth_requested_m`` and ``depth_residual_m`` [m] and
+        ``depth_on_node``, so a depth moved to a grid node can be told from
+        the depth requested. Empty if the directory does not exist.
     """
     stats_dir = Path(stats_dir)
     if not stats_dir.is_dir():
@@ -287,23 +301,41 @@ def discover_depth_fields(stats_dir):
     return found
 
 
+#: Candidate grid resolutions [deg]. :class:`GridResolutionEstimator` takes
+#: the one nearest in log ratio.
 NICE_RESOLUTIONS = [0.001, 0.002, 0.005, 0.01, 0.02, 0.025, 0.05,
                     0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0]
 
+#: A mesh lying wholly poleward of this latitude [deg] in one hemisphere is
+#: mapped in polar stereographic projection.
 POLAR_LAT_THRESHOLD = 70.0
 
-# The catalogs above spell flux units 'W/m^2'. The GUI writes the same units
-# into GeoTIFF/HDF5 tags and into on-screen labels as 'W/m²'. Those strings end
-# up in exported files, so the two spellings are a real difference and not a
-# detail to unify silently; this returns whichever is asked for, from the one
-# catalog.
+# The catalogs above spell flux units 'W/m^2'. The GUI writes 'W/m²' into
+# labels and into GeoTIFF and HDF5 tags. field_catalog() gives either spelling.
 _UNITS_UNICODE = {'W/m^2': 'W/m²'}
 
 
 def field_catalog(catalog, units_style='ascii'):
-    """Return ``catalog`` (FIELD_INFO or STATISTICS_FIELDS) with the unit
-    strings rendered in ``units_style``: 'ascii' (``W/m^2``, as defined above)
-    or 'unicode' (``W/m²``). The returned dict is a fresh copy."""
+    """Copy of a field catalog with the units in one spelling.
+
+    Parameters
+    ----------
+    catalog : dict
+        A catalog such as ``FIELD_INFO`` or ``STATISTICS_FIELDS``.
+    units_style : {'ascii', 'unicode'}, optional
+        ``'ascii'`` for ``W/m^2``, as in the catalogs, or ``'unicode'`` for
+        ``W/m²``. Default ``'ascii'``.
+
+    Returns
+    -------
+    dict
+        A new dict with a copy of every entry.
+
+    Raises
+    ------
+    ValueError
+        If ``units_style`` is neither ``'ascii'`` nor ``'unicode'``.
+    """
     if units_style not in ('ascii', 'unicode'):
         raise ValueError(f"units_style must be 'ascii' or 'unicode', got {units_style!r}")
     out = {}
@@ -318,6 +350,13 @@ def field_catalog(catalog, units_style='ascii'):
 # --- Projection helpers ----------------------------------------------------
 
 def _forward_polar_stereo(lat, lon, pole_lat, center_lon, body_radius):
+    """Polar stereographic projection of a sphere, true scale at the pole.
+
+    rho = 2 R tan(pi/4 - lat/2), x = rho sin(dlon), y = -rho cos(dlon) about
+    the north pole, and rho = 2 R tan(pi/4 + lat/2), y = rho cos(dlon) about
+    the south pole, with dlon = lon - center_lon. Angles in [deg], R and the
+    returned x, y in [m].
+    """
     lat_r = np.radians(np.asarray(lat, dtype=np.float64))
     dlon_r = np.radians(np.asarray(lon, dtype=np.float64) - center_lon)
 
@@ -333,6 +372,7 @@ def _forward_polar_stereo(lat, lon, pole_lat, center_lon, body_radius):
 
 
 def _inverse_polar_stereo(x, y, pole_lat, center_lon, body_radius):
+    """Inverse of :func:`_forward_polar_stereo`: latitude and longitude [deg]."""
     x = np.asarray(x, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
     rho = np.sqrt(x**2 + y**2)
@@ -347,6 +387,20 @@ def _inverse_polar_stereo(x, y, pole_lat, center_lon, body_radius):
 
 
 def choose_projection(latitudes):
+    """Map projection for a set of latitudes.
+
+    Parameters
+    ----------
+    latitudes : array_like
+        Facet latitudes [deg]. NaN values are ignored.
+
+    Returns
+    -------
+    str
+        ``'stere'`` (polar stereographic) if every latitude is poleward of
+        ``POLAR_LAT_THRESHOLD`` in one hemisphere, else ``'eqc'``
+        (equirectangular).
+    """
     min_lat = float(np.nanmin(latitudes))
     max_lat = float(np.nanmax(latitudes))
     if min_lat > POLAR_LAT_THRESHOLD:
@@ -356,25 +410,31 @@ def choose_projection(latitudes):
     return 'eqc'
 
 
-#: How close the median vertex radius has to sit to a catalog radius before a
-#: mesh is called that body. 5 percent leaves room for real topography and for
-#: a triaxial body quoted by one axis, and is far tighter than the gap between
-#: any two entries of ``BODY_RADII``.
+#: Largest relative difference between the median vertex radius of a mesh and
+#: a catalog radius for the mesh to be identified as that body. 5 percent
+#: allows for topography and for a triaxial body given by one radius. Mercury
+#: and Titan differ by only about 5.5 percent, so the nearest radius is taken.
 BODY_RADIUS_TOLERANCE = 0.05
 
 
 def detect_body_from_mesh(mesh_data):
-    """Name the body a mesh sits on, from its median vertex radius, or None.
+    """Catalog body whose radius matches the median vertex radius of a mesh.
 
-    ⚠️ The mesh frame is METERS on a lunar or Europa DEM mesh and KILOMETERS on
-    an asteroid shape model -- the project has paid for that difference before
-    (a frame slip mis-scales a ray offset by 1000x). This tries BOTH readings
-    and keeps the better match, because trying only one is a silent wrong
-    answer rather than a refusal: read only in kilometers, a real 2,397,890-face
-    lunar polar mesh (median vertex radius 1,742,799 m) matches nothing, returns
-    None, and every caller here falls back to the Moon's radius. That fallback
-    happens to be right for the Moon and is wrong by 11 percent on Europa, where
-    it silently georeferences the export onto the wrong sphere.
+    DEM meshes are in meters and shape models in kilometers, so each catalog
+    radius is compared under both units and the closest match is kept. Trying
+    kilometers only would leave a DEM mesh in meters unidentified.
+
+    Parameters
+    ----------
+    mesh_data : dict
+        Mesh as returned by :func:`read_ply_mesh_minimal`. Only
+        ``'vertices'`` is used.
+
+    Returns
+    -------
+    str or None
+        Key of ``BODY_RADII``, or None if no radius is within
+        ``BODY_RADIUS_TOLERANCE``.
     """
     vertices = mesh_data.get('vertices')
     if vertices is None or len(vertices) == 0:
@@ -401,56 +461,49 @@ def detect_body_from_mesh(mesh_data):
     return None
 
 
-#: What :func:`describe_mesh_frame` decided, and why.
-#:
-#: ``usable`` is the only field a caller may act on: it is False whenever a
-#: latitude and longitude computed from this mesh would be a number with no
-#: meaning behind it. ``reason`` always says which way it went, so a refusal can
-#: be shown to a user instead of a plausible coordinate. ``body`` is the catalog
-#: name when one matched and ``None`` otherwise; ``units_scale_m`` is how many
-#: meters one mesh unit is (1 for a DEM mesh, 1000 for a shape model in
-#: kilometers), and is ``None`` when no body was identified to calibrate it
-#: against. ``label`` is the one-line convention statement meant for the UI.
+#: Result of :func:`describe_mesh_frame`. ``usable`` is False when latitude
+#: and longitude computed from the mesh would have no meaning. ``body`` is the
+#: matched catalog name or None. ``units_scale_m`` is meters per mesh unit (1
+#: for a DEM mesh, 1000 for a shape model in kilometers), None when no body was
+#: matched. ``label`` states the coordinate convention for display and
+#: ``reason`` the basis of the decision. ``median_radius``, ``min_radius`` and
+#: ``extent`` are the vertex statistics used, in mesh units.
 MeshFrame = namedtuple(
     'MeshFrame',
     'usable body units_scale_m label reason median_radius min_radius extent')
 
 
-#: A face centroid this close to the frame origin, relative to the mesh's own
-#: size, means the origin is INSIDE the terrain rather than at a body center --
-#: a local tangent-plane patch, where ``asin(z/r)`` is not a latitude. Measured
-#: separation between the two populations is about two orders of magnitude: the
-#: lumpiest real shape model in this project sits at 0.22 and a whole-body
-#: icosphere at 0.49, while a patch built about its own center lands near 0.
+#: A vertex closer to the origin than this fraction of the mesh extent means
+#: the origin lies in the terrain and not at a body center: a local patch,
+#: where ``asin(z/r)`` is not a latitude. A sphere gives 0.5, irregular shape
+#: models about 0.2, and a patch built about its own center nearly 0.
 LOCAL_FRAME_RADIUS_FRACTION = 0.05
 
 
 def describe_mesh_frame(mesh_data):
-    """Decide whether this mesh's Cartesian frame carries real coordinates.
+    """Decide whether the Cartesian frame of a mesh gives latitude and longitude.
 
-    ⛔ A plausible-but-wrong coordinate is worse than no coordinate, so this
-    refuses rather than guesses. Three outcomes:
+    The decision uses the mesh alone, not the configuration, which can name a
+    body the mesh does not belong to. There are three outcomes. If the median
+    vertex radius matches a catalog body, the frame is that body's body-fixed
+    frame, with planetocentric latitude and east-positive longitude. If no
+    vertex lies near the origin (``LOCAL_FRAME_RADIUS_FRACTION``) but no body
+    matches, the origin is a body center and longitude is east-positive from
+    the shape model's own zero, which for an asteroid need not be an IAU prime
+    meridian. If a vertex lies near the origin, the mesh is a local patch and
+    is not ``usable``.
 
-    ``usable`` with a named ``body``
-        the median vertex radius matches a catalog body, so the frame is that
-        body's body-fixed frame: planetocentric latitude, east-positive
-        longitude from the body's prime meridian.
+    Parameters
+    ----------
+    mesh_data : dict or None
+        Mesh as returned by :func:`read_ply_mesh_minimal`. Only
+        ``'vertices'`` is used.
 
-    ``usable`` with ``body is None``
-        no centroid comes anywhere near the frame origin relative to the mesh's
-        own size, so the origin is a body center and latitude is measured from
-        the frame's own equator -- but the body is not one this module knows a
-        radius for. Longitude is then east-positive from whatever the SHAPE
-        MODEL calls zero, which for an asteroid is the model's convention and
-        not an IAU-ratified prime meridian. Report it as such.
-
-    not ``usable``
-        a local patch: some face centroid is essentially at the origin, so the
-        mesh is a sheet of terrain about its own center and a spherical
-        decomposition of it is meaningless. Show nothing.
-
-    This is deliberately a property of the MESH, not of the run's config: the
-    config can name a body the mesh was never embedded in.
+    Returns
+    -------
+    MeshFrame
+        The decision and its basis. Not ``usable`` also for a mesh without
+        vertices or without a finite extent.
     """
     vertices = mesh_data.get('vertices') if mesh_data else None
     if vertices is None or len(vertices) == 0:
@@ -493,26 +546,33 @@ def describe_mesh_frame(mesh_data):
         median_radius, min_radius, extent)
 
 
-#: Counts of each non-finite class in a per-face array. A raster has ONE nodata
-#: value, so these have to be told apart BEFORE regridding or they become the
-#: same pixel.
+#: Counts of the values in a per-facet array by class. A raster has one
+#: nodata value, so the classes are counted before regridding merges them.
 NonFiniteCensus = namedtuple('NonFiniteCensus',
                              'total finite nan pos_inf neg_inf')
 
 
 def nonfinite_census(values):
-    """How many faces are finite, NaN, +inf and -inf.
+    """Count the finite, NaN, +inf and -inf values of a per-facet array.
 
-    The two sentinels a PTM3D product uses do not mean the same thing and must
-    not land on the same pixel unlabeled: ``shadow_depth`` writes ``+inf`` for
-    "still umbral at the search ceiling" -- a real, measured statement about the
-    Sun -- and ``NaN`` for "not evaluated". ``effective_albedo`` writes ``NaN``
-    for a facet that was never lit. Reducing either to nodata without saying so
-    turns a measurement into an absence.
+    The two sentinels mean different things. A ``shadow_depth`` frame holds
+    +inf where the facet is still umbral at the search ceiling, a result, and
+    NaN where it was not evaluated. ``effective_albedo`` is NaN on a facet
+    that received no direct sunlight. These counts let a caller report them before regridding maps
+    all of them to nodata.
+
+    Parameters
+    ----------
+    values : array_like
+        Per-facet values.
+
+    Returns
+    -------
+    NonFiniteCensus
+        ``total``, ``finite``, ``nan``, ``pos_inf`` and ``neg_inf`` counts.
     """
-    # The array's own dtype, not a float64 copy: these are float32 per-face
-    # maps and a cast would allocate 19 MB per call on a 2.4M-facet mesh, once
-    # per field and once per timestep.
+    # Keep the array's own dtype: a float64 copy of a large float32 map would
+    # be allocated for every field and step
     arr = np.asarray(values)
     finite_mask = np.isfinite(arr)
     nan_mask = np.isnan(arr)
@@ -524,18 +584,31 @@ def nonfinite_census(values):
 
 
 class GridResolutionEstimator:
-    """Estimates optimal grid resolution from unstructured mesh face spacing."""
+    """Grid resolution matched to the facet spacing of a mesh."""
 
     @staticmethod
     def estimate_resolution(latitudes, longitudes, return_raw=False):
-        """Rounded grid resolution in degrees, from the face spacing.
+        """Grid resolution from the spacing of the facet centers.
 
-        ``return_raw=True`` also returns the UNROUNDED median nearest-neighbor
-        spacing the rounding was applied to. The rounding table's finest entry
-        is 0.001 deg -- 30.3 m on the Moon -- so on a meter-scale site mesh the
-        two are far apart and a caller that wants to say so should not have to
-        rebuild the KDTree to find out (it costs about 0.8 s on a
-        2,397,890-facet mesh, on the thread that opens the dialog).
+        The spacing is the median distance from each facet center to its
+        nearest neighbor in the (longitude, latitude) plane, rounded to the
+        nearest entry of ``NICE_RESOLUTIONS`` in log ratio. Without scipy it
+        is sqrt(latitude range x longitude range / n_faces). The finest entry
+        is 0.001 deg (about 30 m on the Moon), so on a meter-scale mesh the
+        raw spacing can be much finer than the rounded value.
+
+        Parameters
+        ----------
+        latitudes, longitudes : array_like, shape (n_faces,)
+            Facet center coordinates [deg].
+        return_raw : bool, optional
+            Also return the spacing before rounding. Default False.
+
+        Returns
+        -------
+        float or tuple of float
+            The rounded resolution [deg], or ``(rounded, raw)`` [deg] if
+            ``return_raw`` is True.
         """
         if not SCIPY_AVAILABLE:
             lat_range = np.ptp(latitudes)
@@ -555,6 +628,7 @@ class GridResolutionEstimator:
 
     @staticmethod
     def _round_to_nice(value):
+        """Entry of ``NICE_RESOLUTIONS`` nearest ``value`` in log ratio, 0.01 if value <= 0."""
         if value <= 0:
             return 0.01
         best = NICE_RESOLUTIONS[0]
@@ -570,28 +644,58 @@ class GridResolutionEstimator:
 # --- Regridder -------------------------------------------------------------
 
 class MeshRegridder:
-    """Regrids unstructured face data to a regular projected grid.
+    """Regrid per-facet values to a regular raster.
 
-    Auto-selects equirectangular vs polar stereographic from the latitude
-    range, uses KDTree k=3 inverse-distance weighting.
+    The projection is polar stereographic when every facet lies poleward of
+    ``POLAR_LAT_THRESHOLD`` in one hemisphere, and equirectangular otherwise.
+    The grid covers the facet centers, with its edges at whole multiples of
+    the spacing. :meth:`regrid` weights the three nearest facet centers by
+    inverse distance squared, :meth:`regrid_linear` interpolates linearly on a
+    Delaunay triangulation of the centers, and :meth:`regrid_nearest` takes
+    the nearest facet. Distances are taken in the projection plane, in
+    degrees of longitude and latitude for the equirectangular grid.
+
+    Parameters
+    ----------
+    latitudes, longitudes : array_like, shape (n_faces,)
+        Facet center coordinates [deg]. Longitudes spanning more than 300 deg
+        are wrapped to [0, 360).
+    resolution : float
+        Grid spacing [deg]. On the polar stereographic grid the spacing is
+        ``body_radius * radians(resolution)`` [m].
+    body_radius : float, optional
+        Radius of the sphere for the polar stereographic projection [m],
+        default 1737400.0. Not used by the equirectangular grid.
+    center_lon : float, optional
+        Central meridian [deg]. Default None, the middle of the longitude
+        range. A fixed value gives several regridders the same coordinate
+        reference system, so their rasters can be loaded together.
+
+    Attributes
+    ----------
+    projection : str
+        ``'eqc'`` or ``'stere'``.
+    pole_lat : float or None
+        90.0 or -90.0 for ``'stere'``, None for ``'eqc'``.
+    center_lon : float
+        Central meridian used [deg].
+    lat_grid, lon_grid : numpy.ndarray
+        Pixel latitudes and longitudes [deg]: 1-D axes of length n_lat and
+        n_lon for ``'eqc'``, arrays of shape (n_lat, n_lon) for ``'stere'``.
+    x_grid, y_grid : numpy.ndarray or None
+        Projected axes [m] for ``'stere'``, None for ``'eqc'``.
+    n_lat, n_lon : int
+        Number of grid rows and columns.
+
+    Raises
+    ------
+    RuntimeError
+        If scipy is not installed.
     """
 
     def __init__(self, latitudes, longitudes, resolution, body_radius=1737400.0,
                  center_lon=None):
-        """Build the regridding KDTree and (optionally cached) Delaunay.
-
-        Args:
-            latitudes, longitudes: per-face center coords (degrees).
-            resolution: grid resolution. Degrees for eqc; converted to
-                ``body_radius * radians(resolution)`` meters for stereo.
-            body_radius: planetary body radius (m).
-            center_lon: central meridian to use for the projection.
-                ``None`` (default) auto-picks the mesh midpoint (a
-                site-centered projection). Passing a fixed value lets
-                multiple regridder instances share the same CRS - useful
-                when several site COGs need to be loaded together in a
-                GIS tool.
-        """
+        """Build the grid and the nearest-neighbor tables (see the class docstring)."""
         if not SCIPY_AVAILABLE:
             raise RuntimeError("scipy is required for regridding")
 
@@ -623,12 +727,14 @@ class MeshRegridder:
             self._init_eqc(lat, lon)
 
     def _init_eqc(self, lat, lon):
+        """Equirectangular grid in [deg] and its three nearest facets per pixel."""
         resolution = self.resolution
         if self._forced_center_lon is not None:
             self.center_lon = float(self._forced_center_lon)
         else:
             self.center_lon = float((np.nanmin(lon) + np.nanmax(lon)) / 2)
 
+        # Grid edges at whole multiples of the spacing, outside the facet centers
         lat_min = np.floor(np.nanmin(lat) / resolution) * resolution
         lat_max = np.ceil(np.nanmax(lat) / resolution) * resolution
         lon_min = np.floor(np.nanmin(lon) / resolution) * resolution
@@ -643,6 +749,8 @@ class MeshRegridder:
         source_points = np.column_stack([lon[valid_mask], lat[valid_mask]])
         tree = cKDTree(source_points)
 
+        # Three nearest finite facet centers of every pixel, by index into the
+        # full facet array
         LON, LAT = np.meshgrid(self.lon_grid, self.lat_grid)
         grid_points = np.column_stack([LON.ravel(), LAT.ravel()])
 
@@ -653,6 +761,8 @@ class MeshRegridder:
         self.zero_mask = (self.distances == 0.0)
         self.has_any_zeros = np.any(self.zero_mask)
 
+        # Pixels farther than 1.5 spacings from every facet center lie off the
+        # mesh
         self._outside_mask = (
             self.distances[:, 0] > 1.5 * resolution
         ).reshape(self.n_lat, self.n_lon)
@@ -667,12 +777,14 @@ class MeshRegridder:
         self.y_grid = None
 
     def _init_stereo(self, lat, lon):
+        """Polar stereographic grid in [m] and its three nearest facets per pixel."""
         if self._forced_center_lon is not None:
             center_lon = float(self._forced_center_lon)
         else:
             center_lon = float((np.nanmin(lon) + np.nanmax(lon)) / 2)
         self.center_lon = center_lon
 
+        # Grid spacing in the projection plane [m]
         metric_res = self.body_radius * np.radians(self.resolution)
 
         valid_mask = np.isfinite(lon) & np.isfinite(lat)
@@ -714,6 +826,7 @@ class MeshRegridder:
         self._grid_points_2d = grid_points
         self._delaunay = None
 
+        # Latitude and longitude of every pixel
         grid_lats, grid_lons = _inverse_polar_stereo(
             X.ravel(), Y.ravel(),
             self.pole_lat, center_lon, self.body_radius
@@ -722,9 +835,29 @@ class MeshRegridder:
         self.lon_grid = grid_lons.reshape((self.n_lat, self.n_lon))
 
     def regrid(self, face_values):
+        """Inverse-distance-weighted values on the grid.
+
+        Each pixel takes sum_k w_k v_k / sum_k w_k over its three nearest
+        facet centers, with w_k = 1/(d_k^2 + 1e-12) and non-finite values
+        given zero weight. A pixel at zero distance from a facet center takes
+        that facet's value. A pixel is NaN if all three values are non-finite
+        or if its nearest center is more than 1.5 grid spacings away.
+
+        Parameters
+        ----------
+        face_values : numpy.ndarray, shape (n_faces,)
+            Per-facet values.
+
+        Returns
+        -------
+        numpy.ndarray, shape (n_lat, n_lon)
+            Gridded values, float32.
+        """
         vals = face_values[self.neighbor_faces]
         valid_vals = np.isfinite(vals)
 
+        # A pixel on a facet center takes that facet's value, the others the
+        # weighted mean
         if self.has_any_zeros:
             choose = self.zero_mask.argmax(axis=1)
             has_zero = self.zero_mask.any(axis=1)
@@ -766,19 +899,29 @@ class MeshRegridder:
         return result
 
     def regrid_linear(self, face_values):
-        """Barycentric (piecewise-linear) regrid via Delaunay over face centroids.
+        """Piecewise-linear values on a Delaunay triangulation of the facet centers.
 
-        Unlike ``regrid()`` (KDTree k=3 inverse-distance weighting + a tight
-        nearest-centroid mask), this returns a value at every grid point
-        inside the *convex hull* of the face centroids - filling all the
-        internal "gaps" that arise when the projected face spacing is larger
-        than the output pixel size. Pixels outside the convex hull are NaN.
+        Each pixel inside the convex hull of the facet centers takes the
+        barycentric interpolation of the three facets at the corners of its
+        triangle, so pixels between widely spaced centers are filled. Pixels
+        outside the hull are NaN, and a non-finite corner value gives a
+        non-finite pixel. The triangulation and the weights are computed on
+        the first call and reused.
 
-        First call builds the Delaunay AND caches per-grid-point simplex
-        membership + barycentric weights. Subsequent calls reuse all of
-        that, so the per-field cost is a single indexing + 3-way dot
-        product - dominant cost on the second-and-later fields is just
-        the array allocation.
+        Parameters
+        ----------
+        face_values : array_like, shape (n_faces,)
+            Per-facet values.
+
+        Returns
+        -------
+        numpy.ndarray, shape (n_lat, n_lon)
+            Gridded values, float32.
+
+        Raises
+        ------
+        RuntimeError
+            If scipy is not installed.
         """
         if not SCIPY_AVAILABLE:
             raise RuntimeError("scipy is required for regridding")
@@ -791,7 +934,8 @@ class MeshRegridder:
             inside = simplex >= 0
             self._lin_inside_flat = inside
 
-            # Per-inside-pixel barycentric weights and vertex indices.
+            # Barycentric weights of each pixel inside the hull from the affine
+            # map of its simplex, b = T (x - r), and the third as 1 - b0 - b1
             inside_simplex = simplex[inside]
             T = tri.transform[inside_simplex]            # (M, 3, 2)
             grid_in = self._grid_points_2d[inside]       # (M, 2)
@@ -811,15 +955,32 @@ class MeshRegridder:
         return out.reshape((self.n_lat, self.n_lon))
 
     def regrid_nearest(self, face_values, footprint='linear'):
-        """The value of the nearest face centroid at every pixel: for a
-        categorical field (class, layer index), where any interpolation or
-        average would invent values that are not labels.
+        """Value of the nearest facet center at every pixel.
 
-        ``footprint`` keeps the set of pixels with data the same as the
-        continuous fields of the same export: ``'linear'`` (inside the convex
-        hull of the face centroids, as :meth:`regrid_linear`) or ``'idw'``
-        (the nearest-centroid mask of :meth:`regrid`). A face with no value
-        gives a pixel with no value.
+        For categorical fields (class, layer index), where interpolation or
+        averaging would give values that are not labels. A facet without a
+        value gives a pixel without a value.
+
+        Parameters
+        ----------
+        face_values : array_like, shape (n_faces,)
+            Per-facet values.
+        footprint : {'linear', 'idw'}, optional
+            Pixels that receive data, chosen to match the continuous fields
+            of the same export: ``'linear'`` inside the convex hull of the
+            facet centers, as :meth:`regrid_linear`, or ``'idw'`` within 1.5
+            spacings of a facet center, as :meth:`regrid`. Default
+            ``'linear'``.
+
+        Returns
+        -------
+        numpy.ndarray, shape (n_lat, n_lon)
+            Gridded values, float32.
+
+        Raises
+        ------
+        ValueError
+            If ``footprint`` is not ``'linear'`` or ``'idw'``.
         """
         vals = np.asarray(face_values, dtype=np.float32)
         out = vals[self.neighbor_faces[:, 0]].astype(np.float32)
@@ -836,13 +997,39 @@ class MeshRegridder:
         return result
 
     def get_grid_shape(self):
+        """Grid shape.
+
+        Returns
+        -------
+        tuple of int
+            ``(n_lat, n_lon)``.
+        """
         return (self.n_lat, self.n_lon)
 
 
 # --- File I/O --------------------------------------------------------------
 
 def read_binary_data(file_path, expected_count):
-    """Read a PTM3D per-face binary file (uint32 count + float32 array)."""
+    """Read a per-facet binary file such as ``statistics/*.bin``.
+
+    The format is a little-endian uint32 facet count followed by that many
+    little-endian float32 values. A file without the count is accepted if its
+    length is ``expected_count`` float32 values. Albedo maps use a
+    different format, read by :func:`ptm.readers.read_albedo_map`.
+
+    Parameters
+    ----------
+    file_path : str or pathlib.Path
+        File to read.
+    expected_count : int
+        Number of facets in the mesh.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        float32 array of shape (expected_count,), or None if the file is
+        missing, cannot be read, or holds a different number of values.
+    """
     try:
         with open(file_path, 'rb') as f:
             header = f.read(4)
@@ -865,11 +1052,34 @@ def read_binary_data(file_path, expected_count):
 
 
 def read_ply_mesh_minimal(mesh_path):
-    """Minimal PLY reader (ASCII + binary_little_endian).
+    """Read a triangle mesh from an ASCII or binary little-endian PLY file.
 
-    Returns a dict with vertices, faces, face_centers, face_normals, face_areas,
-    face_latitudes, face_longitudes. lat/lon are computed from face-centroid
-    Cartesian coordinates (assumes body-centered mesh in km or m).
+    Facet centers, normals, areas, latitudes and longitudes are computed from
+    the vertices. Latitude is planetocentric, asin(z/r) at the facet center,
+    which assumes a body-centered mesh. Lengths stay in the file's unit.
+
+    Parameters
+    ----------
+    mesh_path : str or pathlib.Path
+        PLY file.
+
+    Returns
+    -------
+    dict
+        ``vertices`` has shape (n_vertices, 3), float64, and ``faces`` holds
+        vertex indices, shape (n_faces, 3), int32. ``face_centers`` and
+        ``face_normals`` have shape (n_faces, 3), the normals being unit
+        vectors along (v1 - v0) x (v2 - v0), and ``face_areas`` has shape
+        (n_faces,). Lengths are in the file's unit. ``face_latitudes`` and
+        ``face_longitudes`` are in [deg], longitude in [-180, 180].
+        ``n_vertices`` and ``n_faces`` are the counts.
+
+    Notes
+    -----
+    Only the first three indices of a polygon are used. In a binary file
+    each face record must start with a uchar count and int32 indices, the
+    layout ``property list uchar int vertex_indices`` that the engine
+    writes, and other face properties must follow the list. They are skipped.
     """
     mesh_path = Path(mesh_path)
     vertices = []
@@ -980,22 +1190,31 @@ def read_ply_mesh_minimal(mesh_path):
 # --- Stats binary discovery ------------------------------------------------
 
 def detect_available_statistics(stats_dir):
-    """Return a list of (base_field, stat_type) tuples for files that exist
-    and contain non-NaN data. ``stat_type`` is None for scalar fields like
-    ``ice_depth`` (file is ``<base>.bin`` with no _avg/_max/_min suffix).
+    """Catalog statistics files present in a directory and holding data.
 
-    Subsurface temperature maps are included when the run wrote any. They are
-    NOT in ``STATISTICS_FIELDS`` and cannot be -- the name carries the depth,
-    so the set is a property of the run -- so they are discovered from the
-    directory by :func:`discover_depth_fields` and reported here alongside the
-    fixed catalog. A run without them is unaffected: the discovery finds
-    nothing and the returned list is what it always was.
+    The fields of ``STATISTICS_FIELDS`` and the depth maps found by
+    :func:`discover_depth_fields` are checked. A file counts when it has the
+    uint32 count header, holds that many float32 values, and not all of them
+    are NaN.
+
+    Parameters
+    ----------
+    stats_dir : str or pathlib.Path
+        The ``statistics/`` directory of a run.
+
+    Returns
+    -------
+    list of tuple
+        ``(base_field, stat_type)`` pairs in catalog order. ``stat_type`` is
+        ``'avg'``, ``'max'`` or ``'min'``, or None for a scalar field stored
+        as ``<base_field>.bin``. Empty if the directory does not exist.
     """
     stats_dir = Path(stats_dir)
     if not stats_dir.is_dir():
         return []
 
     def _file_has_data(filepath):
+        """True if the file has a matching count header and some non-NaN value."""
         if not filepath.is_file() or filepath.stat().st_size <= 4:
             return False
         try:
@@ -1024,66 +1243,66 @@ def detect_available_statistics(stats_dir):
 
 
 # --- A run directory as an object ------------------------------------------
-#
-# Everything above is a function over a path. Results is the object over a run
-# directory that composes them, so that "open this run and show me a picture"
-# is a line of code rather than the 250 lines of readers the four tutorial
-# notebooks each re-derive. It adds no reader that is not already above or in
-# ptm.readers, and it computes no physics.
 
 class Results:
     """A finished PTM3D run directory.
 
-    ::
+    The constructor reads ``metadata.txt`` and ``provenance.txt``. The mesh,
+    the time axis and the body positions are read on first use and cached.
+    ``mesh.ply`` does not record its length unit, which is meters for
+    topographic meshes and kilometers for global icospheres. The unit is
+    inferred by the engine's rule (:func:`ptm.readers.infer_mesh_length_unit`),
+    and :attr:`face_centers_m` and :attr:`face_areas_m2` are converted to
+    meters.
 
-        from ptm import Results
-        run = Results("output/quickstart_moon_diurnal")
-        run.stat("temperature", "max")          # per-face array
-        t, T = run.series("temperature", lat=0, lon=0)
-        run.plot_diurnal(lat=0, lon=0, save="diurnal.png")
+    Parameters
+    ----------
+    run_dir : str or pathlib.Path
+        Run output directory.
+    units_style : {'ascii', 'unicode'}, optional
+        Spelling of flux units in labels: ``W/m^2`` or ``W/m²``, the GUI's
+        spelling in exported GeoTIFF and HDF5 tags. Default ``'ascii'``.
+    mesh_units : {'m', 'km'}, optional
+        Length unit of ``mesh.ply``, for a mesh whose unit cannot be inferred.
+        Default None, inferred.
+    body_radius_km : float, optional
+        Body radius [km] to confirm the inferred unit, as for a small body.
+        Default None.
 
-    The constructor reads only ``metadata.txt``; the mesh, the time axis and
-    the body positions load on first use and are then cached.
+    Attributes
+    ----------
+    path : pathlib.Path
+        Absolute path of the run directory.
+    units_style : str
+        As given.
+    metadata : dict
+        Contents of ``metadata.txt``, empty if absent.
+    engine_provenance : dict
+        Contents of ``provenance.txt`` as strings, empty if absent.
 
-    Two things a run directory does not record are settled here rather than
-    guessed at every call site:
+    Raises
+    ------
+    FileNotFoundError
+        If ``run_dir`` is not a directory, or holds neither ``metadata.txt``
+        nor ``mesh.ply``.
+    ValueError
+        If ``units_style`` is not ``'ascii'`` or ``'unicode'``.
 
-    ``mesh_units``
-        ``mesh.ply`` carries no length unit and is meters for a topographic
-        run, kilometers for a plain icosphere. :attr:`mesh_units` states which,
-        by the engine's own rule (:func:`ptm.readers.infer_mesh_length_unit`),
-        and :attr:`face_centers_m` / :attr:`face_areas_m2` are normalized. Pass
-        ``mesh_units=`` or ``body_radius_km=`` for a mesh the rule refuses.
-    ``units_style``
-        Flux units are spelled ``W/m^2`` by the catalogs in this module and
-        ``W/m²`` by the GUI, and the GUI's spelling is written into exported
-        GeoTIFF and HDF5 tags. Results carries the choice
-        (``units_style='ascii'`` or ``'unicode'``) instead of picking one, and
-        :meth:`units_of` and every axis label follow it.
+    Examples
+    --------
+    >>> from ptm import Results
+    >>> run = Results("output/quickstart_moon_diurnal")
+    >>> tmax = run.stat("temperature", "max")        # per-facet array [K]
+    >>> hours, T = run.series("temperature", lat=0, lon=0)
+    >>> run.plot_diurnal(lat=0, lon=0, save="diurnal.png")
     """
 
-    #: The per-step field directories the engine writes on a default run, in
-    #: the order ``metadata.txt`` lists them. This is a preferred *ordering*,
-    #: not the set: :attr:`step_fields` discovers what is actually on disk,
-    #: because a two-band radiosity run also writes ``indirect_solar`` and
-    #: ``indirect_ir``, and a hard-coded list drops them silently.
+    #: Preferred order of the per-step field directories in
+    #: :attr:`step_fields`. The set itself is found on disk, and fields not
+    #: listed here follow in sorted order.
     STEP_FIELD_ORDER = ('illumination', 'direct_solar', 'primary_reflected',
                         'primary_ir', 'indirect_solar', 'indirect_ir',
                         'temperature')
-
-    # ⛔ `EXTRA_FIELD_INFO` USED TO BE HERE, AND ITS REMOVAL IS THE POINT.
-    # This class carried a SECOND catalog holding `indirect_solar`,
-    # `indirect_ir` and `effective_albedo` -- three products the engine writes
-    # that STATISTICS_FIELDS did not list. The stated reason was that "the GUI
-    # builds its field menu from the catalog and gaining three entries there is
-    # a change to the GUI, not to this class". The consequence was that
-    # `detect_available_statistics` did not report them, the 3D viewer could
-    # not offer them, and the regression gate holding the two field registries
-    # together was blind to them by construction. The GUI now wants exactly
-    # that change, so the three sit in STATISTICS_FIELDS with everything else
-    # and this class has one catalog fewer. Read `field_catalog()` (or
-    # STATISTICS_FIELDS) instead; the attribute is gone rather than emptied, so
-    # a caller that still reads it raises instead of quietly getting nothing.
 
     def __init__(self, run_dir, units_style='ascii', mesh_units=None,
                  body_radius_km=None):
@@ -1117,21 +1336,13 @@ class Results:
                 f"{len(self.step_fields)} per-step field(s), "
                 f"{self.metadata.get('time_steps', '?')} steps>")
 
-    # -- metadata.txt --------------------------------------------------------
+    # --- metadata.txt -------------------------------------------------------
 
     def _read_engine_provenance(self):
-        """``provenance.txt``, written by the engine since schema
-        ``ptm3d-provenance-1``.
+        """Read ``provenance.txt`` (``key=value`` lines) into a dict of strings.
 
-        Absent on every run produced before the engine recorded its own
-        identity, which is why nothing here raises: an old run directory is a
-        run directory with less to say about itself, not a broken one.
-
-        Values stay strings. ``engine_binary_md5`` is a hex digest and
-        ``mesh_faces`` is a count, but mixing types in one flat mapping is how
-        a caller ends up comparing an int to the string the engine wrote; the
-        two fields that are genuinely typed are surfaced by
-        :meth:`provenance` instead.
+        Returns an empty dict when the file is absent, as for runs from
+        engines that did not write it. Values are not converted.
         """
         path = self.path / "provenance.txt"
         if not path.is_file():
@@ -1145,6 +1356,11 @@ class Results:
         return out
 
     def _read_metadata(self):
+        """Read ``metadata.txt`` (``key=value`` lines) into a dict.
+
+        ``true`` and ``false`` become bool, ``components`` a tuple of field
+        names, integers int, and other values stay str. Empty if absent.
+        """
         path = self.path / "metadata.txt"
         if not path.is_file():
             return {}
@@ -1165,16 +1381,22 @@ class Results:
                     out[key] = value
         return out
 
-    # -- mesh ----------------------------------------------------------------
+    # --- mesh ---------------------------------------------------------------
 
     @property
     def mesh(self):
-        """``read_ply_mesh_minimal`` output for this run's ``mesh.ply``.
+        """Mesh of the run as returned by :func:`read_ply_mesh_minimal`.
 
-        The per-face ``latitude``/``longitude`` properties stored in the file
-        are not re-read: this dict's computed values reproduce them to float32
-        rounding (measured max difference 3.6e-06 deg in latitude, 7.6e-06 deg
-        in longitude on ``quickstart_moon_diurnal``).
+        The per-facet latitude and longitude stored in ``mesh.ply`` are not
+        read. The values computed from the vertices agree with them to float32
+        rounding.
+
+        Raises
+        ------
+        FileNotFoundError
+            If ``mesh.ply`` is missing.
+        ValueError
+            If its facet count differs from ``metadata.txt``.
         """
         if self._mesh is None:
             path = self.path / "mesh.ply"
@@ -1191,22 +1413,39 @@ class Results:
 
     @property
     def n_faces(self):
+        """Number of facets, from ``metadata.txt`` or else from ``mesh.ply``."""
         faces = self.metadata.get("faces")
         return int(faces) if faces is not None else int(self.mesh["n_faces"])
 
     @property
     def lat(self):
-        """Per-face latitude, degrees."""
+        """Planetocentric latitude of each facet center [deg]."""
         return self.mesh["face_latitudes"]
 
     @property
     def lon(self):
-        """Per-face longitude, degrees on [-180, 180]."""
+        """East longitude of each facet center [deg], in [-180, 180]."""
         return self.mesh["face_longitudes"]
 
     @property
     def mesh_unit_report(self):
-        """The full :class:`ptm.readers.MeshUnitReport` for this mesh."""
+        """Length unit of ``mesh.ply`` and its evidence, a :class:`ptm.readers.MeshUnitReport`.
+
+        With ``mesh_units`` given, the unit is taken as given and
+        ``corroborated`` is False. Otherwise it is inferred by
+        :func:`ptm.readers.infer_mesh_length_unit`, which warns when no body
+        radius confirms it.
+
+        Raises
+        ------
+        ValueError
+            If ``mesh_units`` is not ``'m'`` or ``'km'``, or if the facet count
+            of ``mesh.ply`` differs from ``metadata.txt``.
+        FileNotFoundError
+            If ``mesh.ply`` is missing.
+        ptm.readers.MeshUnitError
+            If the unit cannot be inferred.
+        """
         if self._mesh_unit_report is None:
             mesh = self.mesh
             if self._forced_mesh_units is not None:
@@ -1226,38 +1465,39 @@ class Results:
 
     @property
     def mesh_units(self):
-        """``'m'`` or ``'km'`` -- the unit ``mesh.ply``'s coordinates are in."""
+        """Length unit of the coordinates in ``mesh.ply``, ``'m'`` or ``'km'``."""
         return self.mesh_unit_report.unit
 
     @property
     def _to_m(self):
+        """Meters per mesh unit."""
         return 1000.0 if self.mesh_units == "km" else 1.0
 
     @property
     def face_centers_m(self):
-        """Face centers in meters, whatever the mesh file's unit is."""
+        """Facet centers [m], shape (n_faces, 3)."""
         return self.mesh["face_centers"] * self._to_m
 
     @property
     def face_areas_m2(self):
-        """Face areas in square meters, whatever the mesh file's unit is."""
+        """Facet areas [m^2], shape (n_faces,)."""
         return self.mesh["face_areas"] * (self._to_m ** 2)
 
     @property
     def face_unit_vectors(self):
-        """Unit vectors of the face centers -- unit-independent by definition."""
+        """Unit vectors from the origin to the facet centers, shape (n_faces, 3)."""
         centers = self.mesh["face_centers"]
         return centers / np.linalg.norm(centers, axis=1, keepdims=True)
 
-    # -- fields and statistics ------------------------------------------------
+    # --- fields and statistics -----------------------------------------------
 
     @property
     def step_fields(self):
-        """Per-step field names this run wrote, discovered from the directory.
+        """Names of the per-step fields in the run directory, as a tuple.
 
-        A directory counts when it holds at least one ``<name>/<name>_NNNN.bin``.
-        Known names come first in :data:`STEP_FIELD_ORDER`; anything else the
-        engine grows follows, sorted, rather than being dropped.
+        A subdirectory counts when it holds at least one
+        ``<name>/<name>_<digits>.bin``. Names in :data:`STEP_FIELD_ORDER` come
+        first in that order, then any others, sorted.
         """
         found = set()
         for entry in self.path.iterdir():
@@ -1270,18 +1510,13 @@ class Results:
 
     @property
     def stats(self):
-        """``[(field, moment), ...]`` present under ``statistics/``.
+        """Statistics files under ``statistics/``, as ``(field, moment)`` pairs.
 
-        ``moment`` is ``'avg'``/``'max'``/``'min'``, or ``None`` for a scalar
-        product such as ``ice_depth`` or ``effective_albedo``.
-
-        ``detect_available_statistics`` is asked first, then the directory is
-        scanned for anything it does not know about -- it iterates a fixed
-        catalog, so a product the catalog has never heard of would otherwise be
-        reported as absent while sitting on disk. It used to omit
-        ``indirect_solar_*``, ``indirect_ir_*`` and ``effective_albedo`` that
-        way; those are in :data:`STATISTICS_FIELDS` now, and this scan stays
-        because the next new product will arrive the same way.
+        ``moment`` is ``'avg'``, ``'max'`` or ``'min'``, or None for a scalar
+        product such as ``ice_depth``. The catalog files with data come first
+        (:func:`detect_available_statistics`). Any other ``*.bin`` file larger
+        than 4 bytes follows, sorted, so products missing from the catalog are
+        still listed. Their contents are not checked.
         """
         stats_dir = self.path / "statistics"
         known = detect_available_statistics(stats_dir)
@@ -1302,7 +1537,23 @@ class Results:
         return known + sorted(extra)
 
     def steps(self, field='temperature'):
-        """Sorted step indices for which ``field`` has a per-step file."""
+        """Frame indices of a per-step field, sorted.
+
+        Parameters
+        ----------
+        field : str, optional
+            Field name. Default ``'temperature'``.
+
+        Returns
+        -------
+        list of int
+            Indices of the files ``<field>/<field>_<digits>.bin``.
+
+        Raises
+        ------
+        FileNotFoundError
+            If the run has no directory for ``field``.
+        """
         directory = self.path / field
         if not directory.is_dir():
             raise FileNotFoundError(
@@ -1315,6 +1566,7 @@ class Results:
         return sorted(out)
 
     def _read(self, path):
+        """Read a per-facet file, or raise ValueError if it does not hold n_faces values."""
         values = read_binary_data(path, self.n_faces)
         if values is None:
             raise ValueError(
@@ -1324,17 +1576,37 @@ class Results:
         return values
 
     def stat(self, field='temperature', moment='max'):
-        """A per-face statistic, e.g. ``stat('temperature', 'max')``.
+        """Read one statistics file, ``statistics/<field>_<moment>.bin``.
 
-        ``moment=None`` reads the scalar form ``statistics/<field>.bin``.
+        Ice products are first checked against ``ice_retention.txt``
+        (:mod:`ptm.ice_products`). A retention file is returned only when it
+        matches its checksum. An ``ice_depth.bin`` with no record is the
+        flux-threshold depth and is returned with a warning.
 
-        The ice products are checked against their record first
-        (:mod:`ptm.ice_products`): a retention file is returned only when it
-        matches the checksum in ``ice_retention.txt``. An ``ice_depth.bin``
-        with no record is the flux-threshold depth of an engine from before
-        the retention criterion; it is returned with a warning that says so.
-        A file whose criterion cannot be established raises
-        :class:`ptm.ice_products.IceProvenanceError`.
+        Parameters
+        ----------
+        field : str, optional
+            Field name. Default ``'temperature'``.
+        moment : str or None, optional
+            ``'avg'``, ``'max'`` or ``'min'``, or None for a scalar product
+            stored as ``<field>.bin``. Default ``'max'``.
+
+        Returns
+        -------
+        numpy.ndarray, shape (n_faces,)
+            float32 values.
+
+        Raises
+        ------
+        ptm.ice_products.IceProvenanceError
+            If the file is an ice product whose criterion is unverified.
+        ValueError
+            If the file is missing or does not hold n_faces values.
+
+        Warns
+        -----
+        UserWarning
+            If the file is a legacy flux-threshold ``ice_depth.bin``.
         """
         name = field if moment is None else f"{field}_{moment}"
         stats_dir = self.path / "statistics"
@@ -1349,33 +1621,83 @@ class Results:
         return self._read(stats_dir / f"{name}.bin")
 
     def ice_provenance(self, name='ice_depth.bin'):
-        """What ``statistics/<name>`` is (retention, legacy flux or
-        unverified), and why; ``None`` when the file is absent. See
-        :mod:`ptm.ice_products`."""
+        """Criterion of an ice product, as :func:`ptm.ice_products.provenance`.
+
+        Parameters
+        ----------
+        name : str, optional
+            File name in ``statistics/``. Default ``'ice_depth.bin'``.
+
+        Returns
+        -------
+        ptm.ice_products.IceProductProvenance or None
+            The criterion and the reason, or None if the file is absent.
+        """
         return ice_products.provenance(self.path / "statistics", name)
 
     def field(self, field='temperature', step=0):
-        """One per-step per-face field, e.g. ``field('temperature', 120)``."""
-        # Either naming generation.
+        """Read one per-step frame of a field.
+
+        Parameters
+        ----------
+        field : str, optional
+            Field name. Default ``'temperature'``.
+        step : int, optional
+            Frame index. Default 0.
+
+        Returns
+        -------
+        numpy.ndarray, shape (n_faces,)
+            float32 values.
+
+        Raises
+        ------
+        ValueError
+            If the frame is missing or does not hold n_faces values.
+        """
+        # frame_path accepts either frame index width
         return self._read(readers.frame_path(self.path / field, field, step))
 
     def albedo_map(self, path):
-        """Read a per-face albedo map and check it against this run's mesh.
+        """Read a per-facet albedo map and check its length against the mesh.
 
-        Separate from :meth:`field` because it is a different binary layout --
-        ``size_t`` count and float64 -- and lives outside the run directory,
-        under ``data/albedo_maps/``.
+        Albedo maps are input files outside the run directory, with an 8-byte
+        count and float64 values (:func:`ptm.readers.read_albedo_map`).
+
+        Parameters
+        ----------
+        path : str or pathlib.Path
+            Albedo map file.
+
+        Returns
+        -------
+        numpy.ndarray, shape (n_faces,)
+            float64 albedo of each facet.
+
+        Raises
+        ------
+        ValueError
+            If the file is malformed or its count differs from n_faces.
         """
         return readers.read_albedo_map(path, expected_count=self.n_faces)
 
-    # -- time ----------------------------------------------------------------
+    # --- time ---------------------------------------------------------------
 
     def times(self):
-        """The output time axis as a :class:`ptm.readers.TimeAxis`.
+        """Output times from ``time_steps.txt``, read once and cached.
 
-        ``.et`` is SPICE ET (seconds past J2000), which is what column 1 of
-        ``time_steps.txt`` actually holds; ``.elapsed_s`` is that column rebased
-        to the first output step, which is what its header claims it is.
+        Returns
+        -------
+        ptm.readers.TimeAxis
+            ``et``, ephemeris time past J2000 [s], ``elapsed_s``, time since
+            the first output step [s], and ``utc`` labels.
+
+        Raises
+        ------
+        FileNotFoundError
+            If ``time_steps.txt`` is missing.
+        ValueError
+            If it has no data rows.
         """
         if self._times is None:
             self._times = readers.read_time_steps(self.path / "time_steps.txt")
@@ -1383,10 +1705,17 @@ class Results:
 
     @property
     def elapsed_hours(self):
+        """Time of each output step since the first [h]."""
         return self.times().elapsed_s / 3600.0
 
     def depth_locations(self):
-        """The named locations for which a depth profile was written."""
+        """Names of the locations with a ``locations/<name>_depths.csv`` file, sorted.
+
+        Returns
+        -------
+        tuple of str
+            Location names, empty if the run has no ``locations/`` directory.
+        """
         directory = self.path / "locations"
         if not directory.is_dir():
             return ()
@@ -1394,22 +1723,39 @@ class Results:
                             for p in directory.glob("*_depths.csv")))
 
     def depth_series(self, location=None, window='output'):
-        """A subsurface temperature profile as a
-        :class:`ptm.readers.DepthSeries`.
+        """Subsurface temperature series of one location.
 
-        Written only when the config sets ``output.locations_file`` and
-        ``output.depths_file``. ``location=None`` is allowed when the run wrote
-        exactly one; otherwise the name is required, rather than picking one.
+        The file ``locations/<name>_depths.csv`` is written when the
+        configuration sets ``output.locations_file`` and
+        ``output.depths_file``. It also holds the equilibration period, which
+        the other products do not. With ``window='output'`` the rows are
+        trimmed to the output window, identified as the last rows whose UTC
+        labels equal those of ``time_steps.txt``, and ``n_equilibration``
+        counts the rows removed.
 
-        ``window='output'`` (the default) returns the rows that correspond to
-        this run's own ``time_steps.txt``, which is what every other product
-        this class exposes covers. The file itself also contains the
-        **equilibration** period -- on ``quickstart_europa_diurnal`` with
-        ``equilibration_orbits: 20`` that is 3,840 of its 4,032 rows -- and
-        pairing the raw file against the 192-row time axis silently misaligns
-        by twenty orbits. The trim is done by matching the UTC labels, and it
-        raises rather than guesses if they do not line up.
-        ``window='all'`` returns the file as written, equilibration included.
+        Parameters
+        ----------
+        location : str, optional
+            Location name. Default None, allowed when the run wrote one
+            location only.
+        window : {'output', 'all'}, optional
+            ``'output'`` for the output window, ``'all'`` for every row of
+            the file. Default ``'output'``.
+
+        Returns
+        -------
+        ptm.readers.DepthSeries
+            Location, UTC labels, depths [m] and temperatures [K], shape
+            (n_times, n_depths).
+
+        Raises
+        ------
+        ValueError
+            If ``window`` is invalid, if ``location`` is None and several
+            locations exist, or if the file's last rows do not match the UTC
+            labels of ``time_steps.txt``.
+        FileNotFoundError
+            If the run has no depth series, or none for ``location``.
         """
         if window not in ('output', 'all'):
             raise ValueError("window must be 'output' or 'all', got "
@@ -1448,40 +1794,119 @@ class Results:
                                n_equilibration=len(series.utc) - n)
 
     def body_positions(self):
-        """``body_positions.csv`` as a structured array (see readers)."""
+        """Sun and primary positions, as :func:`ptm.readers.read_body_positions`, cached.
+
+        Returns
+        -------
+        numpy.ndarray
+            Structured array with a ``time`` field and one float field per
+            column of ``body_positions.csv``.
+
+        Raises
+        ------
+        FileNotFoundError
+            If ``body_positions.csv`` is missing.
+        ValueError
+            If ``body_positions.csv`` has no rows.
+        """
         if self._positions is None:
             self._positions = readers.read_body_positions(
                 self.path / "body_positions.csv")
         return self._positions
 
     def subsolar_latlon(self, step=0):
-        """Body-fixed sub-solar (lat, lon) in degrees at ``step``."""
+        """Body-fixed sub-solar latitude and longitude at output step ``step`` [deg].
+
+        Parameters
+        ----------
+        step : int, optional
+            Output step. Default 0.
+
+        Returns
+        -------
+        lat, lon : float
+            Sub-solar latitude and longitude [deg], longitude in [-180, 180].
+
+        Raises
+        ------
+        ValueError
+            If the Sun vector at this step has zero length or contains NaN,
+            or if ``body_positions.csv`` has no rows.
+        FileNotFoundError
+            If ``body_positions.csv`` is missing.
+        """
         return readers.subsolar_latlon(self.body_positions(), step)
 
-    # -- selection -------------------------------------------------------------
+    # --- selection ------------------------------------------------------------
 
     def face_at(self, lat, lon):
-        """Index of the face nearest ``(lat, lon)``.
+        """Index of the facet nearest a location.
 
-        Returns just the index; :meth:`face_at_verbose` also returns the
-        angular separation, which is worth printing when the mesh is coarse.
+        Parameters
+        ----------
+        lat, lon : float
+            Location [deg].
+
+        Returns
+        -------
+        int
+            Facet index. :meth:`face_at_verbose` also returns the distance.
         """
         return self.face_at_verbose(lat, lon)[0]
 
     def face_at_verbose(self, lat, lon):
-        """``(index, separation_degrees)`` for the face nearest ``(lat, lon)``."""
+        """Index of the facet nearest ``(lat, lon)`` [deg] and its great-circle distance [deg].
+
+        Parameters
+        ----------
+        lat, lon : float
+            Location [deg].
+
+        Returns
+        -------
+        index : int
+            Facet index.
+        separation : float
+            Great-circle distance to the facet center [deg].
+        """
         return readers.find_nearest_face(lat, lon, self.lat, self.lon)
 
     def faces_in_band(self, lat_min, lat_max):
-        """Indices of faces whose center latitude is within ``[lat_min, lat_max]``."""
+        """Indices of facets with center latitude in ``[lat_min, lat_max]`` [deg].
+
+        Parameters
+        ----------
+        lat_min, lat_max : float
+            Latitude limits [deg], inclusive.
+
+        Returns
+        -------
+        numpy.ndarray
+            Facet indices, sorted.
+        """
         lat = self.lat
         return np.where((lat >= lat_min) & (lat <= lat_max))[0]
 
     def resolve_face(self, face=None, lat=None, lon=None):
-        """A face index from either spec: ``face=`` or ``lat=``/``lon=``.
+        """Facet index from either an index or a location.
 
-        The one place that decides what "which face?" means, so every entry
-        point that accepts both spellings agrees on it.
+        Parameters
+        ----------
+        face : int, optional
+            Facet index.
+        lat, lon : float, optional
+            Location [deg], used when ``face`` is None. The nearest facet is
+            taken.
+
+        Returns
+        -------
+        int
+            Facet index.
+
+        Raises
+        ------
+        ValueError
+            If both ``face`` and a location are given, or neither.
         """
         if face is not None:
             if lat is not None or lon is not None:
@@ -1491,15 +1916,37 @@ class Results:
             raise ValueError("give face=, or both lat= and lon=")
         return self.face_at(lat, lon)
 
-    # -- series ----------------------------------------------------------------
+    # --- series ---------------------------------------------------------------
 
     def series(self, field='temperature', face=None, lat=None, lon=None,
                steps=None):
-        """One face's time series: ``(elapsed_hours, values)``.
+        """Time series of a per-step field at one facet.
 
-        The single most repeated pattern in the notebooks and the survey
-        scripts. ``face=`` takes an index, ``lat=``/``lon=`` take degrees and go
-        through :meth:`face_at`.
+        Frame index k is taken as row k of ``time_steps.txt``.
+
+        Parameters
+        ----------
+        field : str, optional
+            Field name. Default ``'temperature'``.
+        face : int, optional
+            Facet index.
+        lat, lon : float, optional
+            Location [deg], used when ``face`` is None.
+        steps : sequence of int, optional
+            Frame indices. Default None, every frame.
+
+        Returns
+        -------
+        hours : numpy.ndarray
+            Time since the first output step [h].
+        values : numpy.ndarray
+            Field values at the facet.
+
+        Raises
+        ------
+        ValueError
+            If the facet is not specified as :meth:`resolve_face` requires, or
+            ``time_steps.txt`` has fewer rows than there are steps.
         """
         index = self.resolve_face(face, lat, lon)
         if steps is None:
@@ -1515,11 +1962,22 @@ class Results:
         return hours, values
 
     def stack(self, field='temperature', steps=None, faces=None):
-        """``(n_steps, n_faces)`` for a per-step field. Reads every step.
+        """Per-step field as a 2-D array, one row per step.
 
-        ``faces`` restricts the columns as each step is read, so a band of a
-        large mesh costs the band rather than the mesh: the fig-8 core is
-        140,091 faces, and 240 steps of it is 134 MB before the selection.
+        Parameters
+        ----------
+        field : str, optional
+            Field name. Default ``'temperature'``.
+        steps : sequence of int, optional
+            Frame indices. Default None, every frame.
+        faces : array_like of int, optional
+            Facets to keep. They are selected as each frame is read, so memory
+            scales with the selection rather than the mesh.
+
+        Returns
+        -------
+        numpy.ndarray
+            Shape (n_steps, n_faces), or (n_steps, len(faces)).
         """
         if steps is None:
             steps = self.steps(field)
@@ -1530,14 +1988,13 @@ class Results:
 
     @staticmethod
     def _rotations_in(stack):
-        """Rotations spanned by an ``(n_steps, n_faces)`` insolation block.
+        """Number of rotations spanned by an ``(n_steps, n_faces)`` insolation block.
 
-        Counted per face and then taken as a median, NOT from the band mean:
-        the band holds every longitude, so at any instant about half of it is
-        lit and its mean is nearly flat -- on the asteroid quickstart that flat
-        series' numerical wobble counted as 4 rotations in a window holding 2.
-        A maximum counts only if it clears a tenth of that face's own range, so
-        numerical wobble on a flat night side is not a sunrise.
+        Interior local maxima are counted per facet and the median is taken.
+        The mean over a band of all longitudes is nearly flat, so it cannot be
+        used. A maximum counts only if it exceeds the facet's minimum by a
+        tenth of its range, so numerical noise on the night side is not a
+        sunrise. At least 1, and 1 for fewer than three steps.
         """
         if stack.shape[0] < 3:
             return 1
@@ -1554,18 +2011,31 @@ class Results:
         return max(1, int(round(float(np.median(peaks)))))
 
     def _band(self, lat_max):
+        """Indices of facets within ``lat_max`` [deg] of the equator, ValueError if none."""
         band = self.faces_in_band(-abs(lat_max), abs(lat_max))
         if band.size == 0:
             raise ValueError(f"no faces within +/-{lat_max} deg of the equator")
         return band
 
     def n_rotations(self, noon_field='direct_solar', steps=None, lat_max=10.0):
-        """How many rotations the given output steps span, from the flux.
+        """Number of rotations spanned by output steps, from the insolation.
 
-        One maximum of the insolation per solar day. Geometry, not physics: it
-        is here because :meth:`local_solar_time_curve` folds onto a 24-hour
-        axis and needs to know whether it is being handed one rotation or
-        several.
+        Each solar day has one insolation maximum per facet. Facets within
+        ``lat_max`` of the equator are used.
+
+        Parameters
+        ----------
+        noon_field : str, optional
+            Field whose maxima mark local noon. Default ``'direct_solar'``.
+        steps : sequence of int, optional
+            Frame indices. Default None, every frame of ``noon_field``.
+        lat_max : float, optional
+            Half-width of the equatorial band [deg]. Default 10.0.
+
+        Returns
+        -------
+        int
+            Number of rotations, at least 1.
         """
         if steps is None:
             steps = self.steps(noon_field)
@@ -1574,10 +2044,25 @@ class Results:
 
     def rotation_steps(self, which=-1, field='temperature',
                        noon_field='direct_solar'):
-        """The output steps belonging to one rotation. ``which=-1`` is the last.
+        """Frame indices of one rotation.
 
-        The asteroid quickstart writes two rotations -- one to look at, one to
-        confirm periodicity -- and the settled one is the second.
+        The frames of ``field`` are split into :meth:`n_rotations` equal parts.
+        Frames left over by the integer division belong to no part.
+
+        Parameters
+        ----------
+        which : int, optional
+            Rotation, counted from 0, negative from the end. Default -1, the
+            last.
+        field : str, optional
+            Field whose frames are split. Default ``'temperature'``.
+        noon_field : str, optional
+            Field whose maxima count the rotations. Default ``'direct_solar'``.
+
+        Returns
+        -------
+        list of int
+            Frame indices, every frame if the run spans one rotation.
         """
         steps = list(self.steps(field))
         count = self.n_rotations(noon_field=noon_field)
@@ -1590,24 +2075,48 @@ class Results:
     def local_solar_time_curve(self, field='temperature', lat_max=10.0,
                                n_bins=48, steps=None,
                                noon_field='direct_solar'):
-        """Noon-referenced diurnal curve over a latitude band.
+        """Diurnal curve of a field over an equatorial band, by local solar time.
 
-        Returns ``(local_solar_time_hours, mean, p25, p75, n_faces_used)``.
+        Local noon of each facet is the step of its ``noon_field`` maximum
+        (:func:`ptm.readers.local_solar_time_bins`). The steps are mapped onto
+        one 24-hour axis, so steps spanning several rotations give several
+        cycles on that axis. Pass ``steps=run.rotation_steps()`` for the last
+        rotation.
 
-        The binning maps the steps it is given onto a single 24-hour axis, so
-        handing it *two* rotations draws two cycles on that axis -- a plausible
-        figure of a quantity nobody asked for. ``steps=None`` still means every
-        output step, but the rotation count is now measured
-        (:meth:`n_rotations`) and a multi-rotation window says so instead of
-        folding quietly. Pass ``steps=run.rotation_steps()`` for the last one.
+        Parameters
+        ----------
+        field : str, optional
+            Field to bin. Default ``'temperature'``.
+        lat_max : float, optional
+            Half-width of the equatorial band [deg]. Default 10.0.
+        n_bins : int, optional
+            Number of local time bins. Default 48.
+        steps : sequence of int, optional
+            Frame indices. Default None, every frame.
+        noon_field : str, optional
+            Field whose maximum marks local noon. Default ``'direct_solar'``.
+
+        Returns
+        -------
+        centers : numpy.ndarray
+            Local solar time at the bin centers [h].
+        mean, p25, p75 : numpy.ndarray
+            Mean and 25th and 75th percentiles in each bin, NaN if empty.
+        n_faces_used : int
+            Number of facets in the band.
+
+        Warns
+        -----
+        UserWarning
+            If ``steps`` is None and the frames span more than one rotation.
         """
         check_rotations = steps is None
         if steps is None:
             steps = self.steps(field)
         band = self._band(lat_max)
         values = self.stack(field, steps, faces=band)
-        # One read of the reference block, used for both the rotation check and
-        # the binning: on a 140k-face core these are the expensive lines.
+        # The reference block is read once for the rotation count and the
+        # binning
         reference = self.stack(noon_field, steps, faces=band)
         if check_rotations:
             count = self._rotations_in(reference)
@@ -1622,16 +2131,39 @@ class Results:
             values, reference, n_bins=n_bins)
         return centers, mean, p25, p75, int(band.size)
 
-    # -- regridding ------------------------------------------------------------
+    # --- regridding -----------------------------------------------------------
 
     def to_grid(self, values, resolution=None, linear=False):
-        """Regrid a per-face field to a raster: ``(grid, regridder)``.
+        """Regrid a per-facet field to a raster with :class:`MeshRegridder`.
 
-        Uses :class:`MeshRegridder`, which picks equirectangular or polar
-        stereographic from the latitude range. ``resolution=None`` asks
-        :class:`GridResolutionEstimator` for one. Needs scipy
-        (``pip install 'ptm[regrid]'``); nothing here silently falls back to a
-        coarser method.
+        The sphere radius of the polar projection is the median distance of
+        the facet centers from the origin [m]. Regridders are cached per
+        resolution. Needs scipy (``pip install 'ptm[regrid]'``).
+
+        Parameters
+        ----------
+        values : array_like, shape (n_faces,)
+            Per-facet values.
+        resolution : float, optional
+            Grid spacing [deg]. Default None, from
+            :class:`GridResolutionEstimator`.
+        linear : bool, optional
+            Use :meth:`MeshRegridder.regrid_linear` instead of the
+            inverse-distance :meth:`MeshRegridder.regrid`. Default False.
+
+        Returns
+        -------
+        grid : numpy.ndarray, shape (n_lat, n_lon)
+            Gridded values.
+        regridder : MeshRegridder
+            The regridder, which holds the grid coordinates.
+
+        Raises
+        ------
+        RuntimeError
+            If scipy is not installed.
+        ValueError
+            If ``values`` does not have n_faces entries.
         """
         if not SCIPY_AVAILABLE:
             raise RuntimeError(
@@ -1654,22 +2186,19 @@ class Results:
                 else regridder.regrid(values))
         return grid, regridder
 
-    # -- units -----------------------------------------------------------------
+    # --- units ----------------------------------------------------------------
 
     def field_catalog(self):
-        """The field catalog in this run's :attr:`units_style`.
+        """Field catalog of this run, with units in its :attr:`units_style`.
 
-        ``STATISTICS_FIELDS`` plus whatever subsurface temperature maps this
-        run wrote, so a field that exists on disk always has a label and a
-        unit. The depth maps are discovered from this run's own
-        ``statistics/`` directory, because their names carry the depth and no
-        fixed catalog can hold them.
+        Returns
+        -------
+        dict
+            A copy of ``STATISTICS_FIELDS`` plus the depth maps found in this
+            run's ``statistics/`` directory.
         """
-        # The depth discovery scans a directory and parses a JSON sidecar, and
-        # `axis_label` calls this per label, so the result is cached on the
-        # instance: a run directory's set of depth maps does not change while
-        # it is open, and re-globbing per axis label cost two directory scans a
-        # time for an answer that cannot have moved.
+        # Cached on the instance, since axis labels call this repeatedly and
+        # the set of depth maps does not change while the run is open
         cached = getattr(self, "_field_catalog_cache", None)
         if cached is not None:
             return dict(cached)
@@ -1680,48 +2209,108 @@ class Results:
         return dict(self._field_catalog_cache)
 
     def units_of(self, field):
-        """The unit string for ``field``, spelled in this run's units style."""
+        """Unit of a field in this run's units style, ``''`` if unknown.
+
+        Parameters
+        ----------
+        field : str
+            Field name.
+
+        Returns
+        -------
+        str
+            Unit, ``''`` if the field is not in :meth:`field_catalog`.
+        """
         info = self.field_catalog().get(field)
         return info["units"] if info else ""
 
     def label_of(self, field):
-        """A human label for ``field`` (``'Temperature'``, ...)."""
+        """Label of a field, e.g. ``'Temperature'``, or the name in title case if unknown.
+
+        Parameters
+        ----------
+        field : str
+            Field name.
+
+        Returns
+        -------
+        str
+            Label from :meth:`field_catalog`, or the field name with
+            underscores replaced by spaces, in title case.
+        """
         info = self.field_catalog().get(field)
         return info["label"] if info else field.replace("_", " ").title()
 
     def axis_label(self, field, moment=None):
-        """``'Maximum Temperature (K)'`` -- an axis label for a field/moment."""
+        """Axis label for a field and statistic, e.g. ``'Maximum Temperature (K)'``.
+
+        Parameters
+        ----------
+        field : str
+            Field name.
+        moment : str, optional
+            Statistic such as ``'max'``. Default None, no statistic in the
+            label.
+
+        Returns
+        -------
+        str
+            ``'<Statistic> <Label> (<unit>)'``, without the parentheses when
+            the unit is unknown.
+        """
         label = self.label_of(field)
         if moment:
             label = f"{STAT_LABELS.get(moment, moment.title())} {label}"
         units = self.units_of(field)
         return f"{label} ({units})" if units else label
 
-    # -- provenance --------------------------------------------------------------
+    # --- provenance -------------------------------------------------------------
 
     def provenance(self):
-        """What this run records about itself, and what it does not.
+        """What the run directory records about how the run was made.
 
-        Since engine schema ``ptm3d-provenance-1`` the engine writes
-        ``provenance.txt`` (version, git SHA, build type, GPU flag, compiler,
-        the executable's own md5, the full command line, the body, the mesh
-        source and the mesh length unit it actually used) and a verbatim
-        ``config_used.yaml``. Those fields are reported here under ``engine``,
-        and the corresponding ``not_recorded`` entries disappear.
+        The engine writes ``provenance.txt`` (schema ``ptm3d-provenance-1``:
+        version, commit, build type, compiler, executable md5, command line,
+        body, mesh source and mesh length unit) and ``config_used.yaml``, a
+        copy of the configuration file as read. Runs without
+        ``provenance.txt`` have only ``metadata.txt``. Information the run does
+        not record is listed in ``not_recorded`` and not inferred.
 
-        On a run made before that -- every run in the archive -- there is only
-        ``metadata.txt``: face count, step counts, exported components. The
-        missing identity is listed in ``not_recorded`` rather than inferred,
-        because a plausible-looking guess about which binary produced a run is
-        worse than an admission that the run does not say.
+        Returns
+        -------
+        dict
+            ``run_dir``, ``n_faces``, ``metadata``, ``engine`` (all of
+            ``provenance.txt``), ``body``, ``engine_version``,
+            ``engine_git_sha``, ``engine_binary_md5``, ``command_line``,
+            ``mesh_units`` (inferred), ``mesh_units_recorded_by_engine``,
+            ``mesh_units_corroborated_by``, ``mesh_median_radius_m``,
+            ``step_fields``, ``statistics``, ``time`` (``n_steps``,
+            ``first_utc``, ``last_utc``, ``elapsed_hours``,
+            ``cadence_hours``, or None without a time axis),
+            ``started_utc``, ``config_file``, ``config_sha256``,
+            ``config_md5_recorded``, ``units_style`` and ``not_recorded``
+            (tuple of str).
 
-        Two things stay honest even when the record exists. ``config_used.yaml``
-        is the configuration file as read, not a dump of the resolved
-        configuration -- ``engine['command_line']`` carries any CLI override on
-        top of it. And ``engine_binary_md5`` is the md5 of the *executable*: if
-        ``engine['engine_shared_libraries']`` is ``"true"``, a change confined
-        to one shared project library would not move it, and that appears in
-        ``not_recorded`` too.
+        Raises
+        ------
+        ptm.readers.MeshUnitError
+            If the mesh length unit cannot be determined.
+
+        Notes
+        -----
+        ``config_used.yaml`` is not the resolved configuration: command-line
+        options apply on top of it and are in ``command_line``.
+        ``engine_binary_md5`` covers the executable only, so with shared
+        project libraries (``engine_shared_libraries=true``) a change in a
+        library does not change it, and ``not_recorded`` has an entry stating
+        this. The configuration file is the copy that ``provenance.txt``
+        names in ``config_copy``. Only when ``provenance.txt`` has no
+        ``config_copy`` entry is the single ``*.yaml`` in the run directory
+        taken instead. With ``config_copy=none`` (no ``--config``, or the copy
+        failed), ``config_file`` is None and ``not_recorded`` has no entry for
+        it. ``started_utc`` is
+        ``run_started_utc`` from ``provenance.txt``, or else the time stamp in
+        ``heartbeat.txt``, which the engine overwrites at each phase.
         """
         meta = dict(self.metadata)
         engine = dict(self.engine_provenance)
@@ -1730,8 +2319,8 @@ class Results:
         config_path, config_sha256 = None, None
         recorded_copy = engine.get("config_copy")
         if recorded_copy and recorded_copy != "none":
-            # The engine named the file, so a driver that copied a second YAML
-            # in cannot make this ambiguous.
+            # The copy provenance.txt names, so another YAML in the directory
+            # is not mistaken for it
             candidate = self.path / recorded_copy
             if candidate.is_file():
                 config_path = candidate
@@ -1789,14 +2378,10 @@ class Results:
             not_recorded.append(f"time axis ({exc})")
 
         report = self.mesh_unit_report
-        # The engine states the unit it actually used; this reader infers one
-        # from the mesh. Disagreement means one of the two is wrong about the
-        # geometry, which is worth saying out loud rather than quietly
-        # preferring either.
+        # The engine records the unit it used as 'meters' or 'kilometers', and
+        # this reader infers 'm' or 'km' from the mesh. A disagreement is
+        # reported in not_recorded rather than resolved.
         engine_unit = engine.get("mesh_length_unit")
-        # The engine spells the unit out; this package uses 'm'/'km'. Compare
-        # the normalized forms, or every run reports a disagreement that is
-        # only a difference of vocabulary.
         engine_unit_short = {"meters": "m", "kilometers": "km"}.get(engine_unit)
         if engine_unit_short and engine_unit_short != report.unit:
             not_recorded.append(
@@ -1830,35 +2415,102 @@ class Results:
             "not_recorded": tuple(not_recorded),
         }
 
-    # -- canned plots ----------------------------------------------------------
-    # Thin delegations, so that importing ptm.results never imports matplotlib.
+    # --- canned plots ---------------------------------------------------------
+    # Delegations to ptm.plots, imported on call so that importing ptm.results
+    # does not import matplotlib
 
     def plot_diurnal(self, **kwargs):
-        """Time series at one face. See :func:`ptm.plots.plot_diurnal`."""
+        """Time series at one face. See :func:`ptm.plots.plot_diurnal`.
+
+        Parameters
+        ----------
+        **kwargs
+            Passed to :func:`ptm.plots.plot_diurnal` after the run.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure.
+        """
         from . import plots
         return plots.plot_diurnal(self, **kwargs)
 
     def plot_map(self, *args, **kwargs):
-        """Regridded lat/lon map. See :func:`ptm.plots.plot_map`."""
+        """Regridded lat/lon map. See :func:`ptm.plots.plot_map`.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to :func:`ptm.plots.plot_map` after the run.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure.
+        """
         from . import plots
         return plots.plot_map(self, *args, **kwargs)
 
     def plot_globes(self, *args, **kwargs):
-        """Orthographic globe set. See :func:`ptm.plots.plot_globes`."""
+        """Orthographic globe set. See :func:`ptm.plots.plot_globes`.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to :func:`ptm.plots.plot_globes` after the run.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure.
+        """
         from . import plots
         return plots.plot_globes(self, *args, **kwargs)
 
     def globe_grid(self, *args, **kwargs):
-        """Fields x views comparison grid. See :func:`ptm.plots.globe_grid`."""
+        """Fields x views comparison grid. See :func:`ptm.plots.globe_grid`.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to :func:`ptm.plots.globe_grid` after the run.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure.
+        """
         from . import plots
         return plots.globe_grid(self, *args, **kwargs)
 
     def plot_shape(self, *args, **kwargs):
-        """The real facets of a shape model. See :func:`ptm.plots.plot_shape`."""
+        """The real facets of a shape model. See :func:`ptm.plots.plot_shape`.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to :func:`ptm.plots.plot_shape` after the run.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure.
+        """
         from . import plots
         return plots.plot_shape(self, *args, **kwargs)
 
     def plot_histogram(self, *args, **kwargs):
-        """Distribution of a per-face field. See :func:`ptm.plots.plot_histogram`."""
+        """Distribution of a per-face field. See :func:`ptm.plots.plot_histogram`.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to :func:`ptm.plots.plot_histogram` after the run.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure.
+        """
         from . import plots
         return plots.plot_histogram(self, *args, **kwargs)
