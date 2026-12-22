@@ -17563,7 +17563,7 @@ void showUsage(const char* programName) {
     std::cout << "  --rad-gpu-devices N|auto   Number of GPUs for the radiosity pool (default: 1).\n";
     std::cout << "                             1 = one GPU, auto = all enumerated GPUs.\n";
     std::cout << "  --rad-gpu-device-ids 0,1,...  Explicit radiosity GPU indices (overrides --rad-gpu-devices).\n";
-    std::cout << "  --rad-gpu-batch-size N     Timesteps dispatched per pool round (default: auto = 4 * N_devices).\n";
+    std::cout << "  --rad-gpu-batch-size N     Timesteps dispatched per pool round (default: auto, sized from free host memory, at least 4 per device).\n";
     std::cout << "  --rad-gpu-inter-batch-pause-ms N  Sleep between consecutive batches on same device (default: 0).\n\n";
 
     std::cout << "═══════════════════════════════════════════════════════════════\n";
