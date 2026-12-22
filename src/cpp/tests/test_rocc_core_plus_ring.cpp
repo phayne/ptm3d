@@ -250,10 +250,10 @@ int main() {
                 check(std::fabs(ratio / ratio_lit - 1.0) < 0.02,
                       arm + ": t1 clears all modeled terrain -> lit, flux ratio " +
                           std::to_string(ratio) + " vs mu ratio " + std::to_string(ratio_lit) +
-                          " (R_occ from the core alone gives 0)");
+                          " (R_occ of the core alone gives 0)");
             } else {
                 check(r.flux[1] == 0.0,
-                      arm + ": t1 without a ring stays dark (R_occ from the core)");
+                      arm + ": t1 without a ring stays dark (R_occ comes from the core alone)");
             }
             check(r.flux[2] == 0.0,
                   arm + ": t2 passes below R beyond the ring -> the sphere still culls it");
@@ -282,7 +282,7 @@ int main() {
         check(r.flux[0] > 100.0, arm + ": t0 lit control is lit");
         check(r.flux[1] == 0.0,
               arm + ": t1 dips into the seam gap and runs under the ring -> dark "
-                    "(the lowered sphere alone, without the seam curtain, lights it)");
+                    "(a lowered sphere, no seam curtain, lights it)");
     }
     std::remove(pos_seam.c_str());
 
