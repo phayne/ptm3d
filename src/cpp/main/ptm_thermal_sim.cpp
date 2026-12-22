@@ -26442,9 +26442,9 @@ int main(int argc, char** argv) {
                     std::cerr << "\n[radiation] FATAL: use_albedo_map is FALSE but the"
                                  " radiation coupling still loaded the per-face map "
                               << albedo_source_rad << ".\n"
-                                 "  That is the mixed-albedo state  removed;"
-                                 " reaching it means the\n"
-                                 "  gate on the map search above was bypassed. Refusing"
+                                 "  The map search above is skipped when use_albedo_map"
+                                 " is false, so this state\n"
+                                 "  should be unreachable. Refusing"
                                  " rather than running two\n"
                                  "  different albedo fields in one simulation." << std::endl;
                     return 1;
