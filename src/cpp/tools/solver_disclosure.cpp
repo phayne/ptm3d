@@ -215,7 +215,7 @@ void discloseRethermalPath(RethermalPath path, const std::string& detail) {
     r.rethermal        = path;
     r.rethermal_detail = detail;
     std::cout << "[thermal-solver] RE-THERMAL (radiation coupling): "
-              << rethermalPathId(path) << ": " << detail << std::endl;
+              << rethermalPathId(path) << " - " << detail << std::endl;
 }
 
 ThermalSolverPath   recordedThermalSolverPath()   { return record().path; }
