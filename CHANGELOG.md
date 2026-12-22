@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **Exosphere: ballistic hops weighted by the landing density per unit area (changes every
+  exosphere transport result):** the transport gave each target face the weight P(d) A_j,
+  where P(d) is the density of the hop length, (d/L^2) K0(d/L) with L = 2kT/(mg). P(d) already
+  counts every landing point on the circle of circumference 2 pi d around the source, so
+  multiplying it by the target area counted that circle a second time. Distant faces were
+  favored in proportion to their distance and the source's own face was under-weighted. On a
+  plane the mean hop of the transported mass came out (8/pi) L instead of (pi/2) L, 16/pi^2 = 1.62
+  times too long, and the density per unit area vanished at the source instead of being largest
+  there. Every transport
+  path had the error: the four matrix builders, the matrix-free product used by the multiscale
+  evolution, and the fixed-temperature operator of the sputtered water. They now use the landing
+  density per unit area K0(d/L) / (2 pi L^2) (`hopAreaDensity`), and the source face keeps the
+  exact disk integral 1 - (r/L) K1(r/L) (`hopSelfFraction`, with a new `besselK1`) instead of a
+  six-point quadrature of the hop-length density. Each source still deposits its emission less the
+  escaping share. Exosphere results computed with earlier versions (redistribution, deposition
+  maps, sublimation and deposition rates) are affected and should be recomputed. The thermal
+  model is not affected: `ptm_thermal_sim` does not use the exosphere module. New test
+  `test_hop_kernel` (closed forms, a Monte Carlo of the launch law, and the mean hop of every
+  transport path on a sphere), now run in CI. The derivation in `src/cpp/exosphere/README.md`
+  is rewritten. `test_bessel_k0_and_areas` now checks the physical hop moments (pi/2 and 4)
+  instead of the old 8/pi, and the control case of `test_superstep_deposition` (no step limit)
+  is checked against the 1.5 x threshold bound that the limit guarantees, because with the
+  shorter hops it overshoots by 1.6 x, not the 2 x it was required to reach before.
+
 - **Beamed emission: micro-facets weighted by their true area (changes results with
   `radiation.beaming: true`):** the directional emission factor chi of the Smith (1967) roughness
   model averaged over the slope distribution without the factor sqrt(1 + p^2 + q^2), the true

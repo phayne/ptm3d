@@ -109,6 +109,100 @@ inline double besselK0(double x) {
 }
 
 /**
+ * @brief Modified Bessel function of the second kind, order one, K1(x).
+ *
+ * For x <= 2 the power series of Abramowitz and Stegun (1964), Eq. 9.6.11
+ * with n = 1: K1(x) = 1/x + ln(x/2) I1(x) - (x/4) sum_{k>=0} [psi(k+1) + psi(k+2)] (x^2/4)^k / (k! (k+1)!),
+ * with I1(x) = (x/2) sum_{k>=0} (x^2/4)^k / (k! (k+1)!), psi(1) = -gamma and
+ * psi(k+1) = H_k - gamma. Twelve terms reach double precision. For x > 2 the
+ * polynomial in 2/x of Eq. 9.8.8, whose error in sqrt(x) e^x K1(x) is below 2.2e-7.
+ *
+ * @param x  Argument, > 0
+ * @return K1(x), or +infinity for x <= 0 (pole at 0).
+ * @note test_hop_kernel checks both branches against reference values and the
+ *       continuity at x = 2.
+ */
+inline double besselK1(double x) {
+    if (x <= 0.0) {
+        return std::numeric_limits<double>::infinity();
+    }
+    if (x <= 2.0) {
+        constexpr double EULER_GAMMA = 0.57721566490153286061;
+        const double q = 0.25 * x * x;
+        double term = 1.0;                  // (x^2/4)^k / (k! (k+1)!)
+        double psi_k1 = -EULER_GAMMA;       // psi(k+1)
+        double psi_k2 = 1.0 - EULER_GAMMA;  // psi(k+2)
+        double i1 = 1.0;                    // I1(x) / (x/2)
+        double tail = psi_k1 + psi_k2;
+        for (int k = 1; k <= 12; ++k) {
+            term *= q / (static_cast<double>(k) * static_cast<double>(k + 1));
+            psi_k1 += 1.0 / static_cast<double>(k);
+            psi_k2 += 1.0 / static_cast<double>(k + 1);
+            i1 += term;
+            tail += (psi_k1 + psi_k2) * term;
+        }
+        return 1.0 / x + std::log(0.5 * x) * (0.5 * x * i1) - 0.25 * x * tail;
+    } else {
+        const double y = 2.0 / x;
+        const double ak = 1.25331414 + y * (0.23498619 + y * (-0.03655620 + y * (0.01504268 +
+                          y * (-0.00780353 + y * (0.00325614 + y * (-0.00068245))))));
+        return std::exp(-x) / std::sqrt(x) * ak;
+    }
+}
+
+/**
+ * @brief Probability per unit area that a ballistic hop lands at distance d [m^-2].
+ *
+ * A molecule leaves flat ground with the flux of a Maxwellian (speed density
+ * proportional to v^3 exp(-v^2 / 2 sigma^2), cosine law in direction, sigma^2 = k T / m)
+ * and lands at range d = v^2 sin(2 theta) / g. With the hop scale
+ * L = 2 sigma^2 / g, the range x = d / L has the density x K0(x) over the line,
+ * and the landing point has the density per unit area
+ *     n(d) = K0(d / L) / (2 pi L^2) = g^2 K0(d / L) / (8 pi sigma^4).
+ * The integral of n over the plane is 1, the mean hop is (pi/2) L and the rms
+ * hop is 2 L. A target face of area A_j at distance d receives the share
+ * n(d) A_j of the source's hops. Every transport path uses this weight.
+ *
+ * @param d        Hop distance [m], the great-circle distance between facet centers
+ * @param sigma2   k T / m of the launch temperature [m^2 s^-2]
+ * @param gravity  Surface gravity [m s^-2]
+ * @return n(d) [m^-2]. 0 for d <= 0 (the source face is hopSelfFraction) and above d / L = 50.
+ * @note The kernel is flat-ground ballistics at the great-circle distance. On a
+ *       sphere of radius R the curvature of the trajectories lengthens the hops
+ *       by a relative amount of order L / R, which is not modeled.
+ */
+inline double hopAreaDensity(double d, double sigma2, double gravity) {
+    if (d <= 0.0 || sigma2 <= 0.0) return 0.0;
+    const double xi = gravity * d / (2.0 * sigma2);
+    if (xi > 50.0) return 0.0;
+    return gravity * gravity / (8.0 * M_PI * sigma2 * sigma2) * besselK0(xi);
+}
+
+/**
+ * @brief Share of a source's hops that land on the source face itself.
+ *
+ * The face is taken as a disk of equal area, of geodesic radius r = R theta_cap
+ * with theta_cap = sqrt(A / (pi R^2)), capped at 0.25 rad. The share is the
+ * integral of hopAreaDensity over the disk,
+ *     int_0^r K0(d / L) / (2 pi L^2) 2 pi d dd = 1 - (r / L) K1(r / L),
+ * from d K0(d) = -d(d K1(d))/dd and x K1(x) -> 1 as x -> 0.
+ *
+ * @param area         Area of the source face [m^2]
+ * @param sigma2       k T / m of the launch temperature [m^2 s^-2]
+ * @param gravity      Surface gravity [m s^-2]
+ * @param body_radius  Body radius [m]
+ * @return Self share in [0, 1]. 0 for area <= 0 or sigma2 <= 0.
+ */
+inline double hopSelfFraction(double area, double sigma2, double gravity, double body_radius) {
+    if (!(area > 0.0) || sigma2 <= 0.0) return 0.0;
+    double theta_cap = std::sqrt(area / (M_PI * body_radius * body_radius));
+    theta_cap = std::min(theta_cap, 0.25);
+    const double x = gravity * body_radius * theta_cap / (2.0 * sigma2);
+    if (x > 50.0) return 1.0;
+    return 1.0 - x * besselK1(x);
+}
+
+/**
  * @brief Radius of the optional spatial smoothing of the transport fields [rad].
  *
  * One radius serves the deposition field (BallisticTransport::computeTransportProduct)
@@ -348,14 +442,16 @@ struct TransportTotals {
  *
  * A molecule leaves a facet at temperature T with the speed and direction
  * distribution of the flux from a Maxwellian (cosine in direction) and lands at
- * flat-surface range d = v^2 sin(2 theta) / g. The probability density of d is
- * P(d) = g^2 d / (4 sigma^4) K0(xi), with sigma^2 = k T / m and
- * xi = g d / (2 sigma^2) (see transportProbabilityDensity). Each source i gives
- * target j the weight P(d_ij) A_j, with d_ij the great-circle distance between
- * facet centers, and itself the integral of P over a spherical cap of its own
- * area. The weights of each source are scaled so that they sum to 1 - f_esc,
- * its non-escaping share. The deposition at face j is then sum_i M_ji e_i for
- * an emission e_i in mass per time.
+ * flat-surface range d = v^2 sin(2 theta) / g. The landing point has the
+ * density per unit area n(d) = K0(xi) / (2 pi L^2), with L = 2 sigma^2 / g,
+ * sigma^2 = k T / m and xi = d / L (hopAreaDensity). Each source i gives target
+ * j the weight n(d_ij) A_j, with d_ij the great-circle distance between facet
+ * centers, and itself the integral of n over a disk of its own area,
+ * 1 - (r/L) K1(r/L) (hopSelfFraction). The weights of each source are scaled
+ * so that they sum to 1 - f_esc, its non-escaping share. The deposition at
+ * face j is then sum_i M_ji e_i for an emission e_i in mass per time. Weights
+ * are shares of the source's emission, so a threshold of 1e-10 drops pairs
+ * that would receive less than 1e-10 of it.
  *
  * The builders and products set the kernel to 0 above xi = 50. The cached, indexed and
  * smooth builders, computeTransportProduct and FixedKernelTransportOperator
@@ -365,12 +461,10 @@ struct TransportTotals {
  * @note Every builder and computeTransportProduct use constants::EUROPA_GRAVITY
  *       and EUROPA_ESCAPE_VELOCITY, not the constructor arguments.
  *       buildTransportMatrix also uses EUROPA_RADIUS.
- * @note P is a density in d [m^-1], not per unit area. In the flat limit the
- *       chance of landing on a face of area A_j at distance d is P(d) A_j / (2 pi d).
- *       The weight P(d) A_j therefore favors distant targets in proportion to d:
- *       without a cutoff the mean hop of the transported mass is (8/pi) (2 sigma^2 / g),
- *       against (pi/2) (2 sigma^2 / g) for P, and the self weight is smaller
- *       relative to the neighbors than the landing probability gives.
+ * @note The weight must be the density per unit area n(d), not the density of
+ *       the hop length P(d) = 2 pi d n(d) of transportProbabilityDensity. P(d) A_j
+ *       counts the ring circumference twice and moves the mean hop of the
+ *       transported mass from (pi/2) L to (8/pi) L.
  */
 class BallisticTransport {
 private:
@@ -463,9 +557,9 @@ public:
      * xi = g d / (2 sigma^2). This is the distribution of the flat-surface range
      * d = v^2 sin(2 theta) / g for molecules leaving with the flux of a Maxwellian
      * (cosine in direction). Its integral over d from 0 to infinity is 1, and its
-     * mean is (pi/2) (2 sigma^2 / g). It is not a density per unit area (see
-     * BallisticTransport). Returns 0 above xi = 10 here, where the matrix
-     * builders use 50.
+     * mean is (pi/2) (2 sigma^2 / g). It equals 2 pi d hopAreaDensity(d). The
+     * transport weights use hopAreaDensity, not this function. Returns 0 above
+     * xi = 10.
      *
      * @param distance_m     Hop distance [m]
      * @param temperature_K  Launch temperature [K]
@@ -481,7 +575,8 @@ public:
         return prefactor * besselK0(xi);
     }
     
-    /// P(d) times solid_angle (transportProbabilityDensity). Not called in the tree.
+    /// P(d) times solid_angle (transportProbabilityDensity). Not a landing
+    /// probability, which is hopAreaDensity(d) A. Not called in the tree.
     double transportProbabilityIntegrated(double distance_m, double solid_angle, double temperature_K) const;
     /// Flat-surface solid angle A / d^2 [sr] of a face of area A [m^2] at distance d [m],
     /// 0 for d <= 0. Not called in the tree.
@@ -501,7 +596,7 @@ public:
      *
      * Each source bins every other face into shells of width
      * EXO_SHELL_WIDTH_FACTOR (default 2.5, accepted 0.1-10) times the mean
-     * angular radius sqrt(A/pi)/R of the faces. A target's weight P(d) A_j is
+     * angular radius sqrt(A/pi)/R of the faces. A target's weight n(d) A_j is
      * multiplied by the continuous shell area over the summed face area in its
      * shell (ring-density correction), unless EXO_DISABLE_RING_CORR is nonzero.
      * Columns are scaled to sum to 1 - f_esc. A source with T <= 0 keeps all of
@@ -566,7 +661,7 @@ public:
      * @brief Transport matrix from the kernel at each pair, without angular shells.
      *
      * Neighbors within each source's xi_cutoff angle come from the spatial index.
-     * Weights are P(d) A_j and each column is scaled to 1 - f_esc. If the
+     * Weights are n(d) A_j (hopAreaDensity) and each column is scaled to 1 - f_esc. If the
      * area-weighted row sums sum_i M_ji A_i / A_j spread by more than 0.02, an
      * area-weighted Sinkhorn iteration in float32 rescales rows and columns
      * toward sum_i M_ji A_i = A_j and column sums 1 - f_esc_i (at most 50
@@ -593,8 +688,8 @@ public:
      * @brief Deposition = M emission, without storing M.
      *
      * One pass over sources. Each source with T > 0 evaluates the kernel
-     * P(d) A_j for its neighbors within the xi_cutoff angle (with a cosine
-     * taper from 0.8 xi_cutoff to xi_cutoff) and its own cap weight, scales them
+     * n(d) A_j (hopAreaDensity) for its neighbors within the xi_cutoff angle (with a cosine
+     * taper from 0.8 xi_cutoff to xi_cutoff) and its own disk weight, scales them
      * to sum to 1 - f_esc and scatters its emission into thread-local arrays.
      * It scatters a uniform emission e_i = A_i alongside (the calibration). The
      * deposition at face j is then multiplied by A_j / cal_j when any face
@@ -607,7 +702,7 @@ public:
      * @param temperatures  Launch temperature of each facet [K]
      * @param emission      Emitted mass per time of each facet, usually [kg s^-1]
      * @param deposition    Deposited mass per time of each facet, same units (resized)
-     * @param threshold     Weights P(d) A_j below it are dropped
+     * @param threshold     Weights n(d) A_j below it are dropped
      * @param options       Per-call options. The defaults give the full product.
      * @param totals        Optional mass totals of the call
      * @throws std::invalid_argument on a source mask of the wrong size, or a
@@ -692,9 +787,9 @@ public:
  * At the same temperature for every source it matches computeTransportProduct
  * in the neighbor set (every j != i with float cos(theta_ij) >= float
  * cos(theta_cutoff), from the same float unit vectors), the angle (FastAcos of
- * the same float cosine), the self weight (Gauss-Legendre spherical cap), the
+ * the same float cosine), the self weight (hopSelfFraction), the
  * escape share, the threshold, the normalization and the calibration. The one
- * approximation is linear interpolation of P(R theta) times the taper in theta.
+ * approximation is linear interpolation of n(R theta) times the taper in theta.
  * Its largest relative error against direct evaluation is computed at build
  * (tableMaxRelError()). Each source still scatters 1 - f_esc of its emission,
  * because its normalization comes from the same tabulated weights. The caller

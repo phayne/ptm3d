@@ -878,6 +878,18 @@ jobs:
             echo "::warning::test_exosphere_physics build wiring needs shakeout"
           [ -x ./build/bin/test_exosphere_physics ] && ./build/bin/test_exosphere_physics || true
 
+      # Ballistic hop kernel: closed form, a fixed-seed Monte Carlo of the launch
+      # law, and the mean hop of every transport path on an ico4 sphere (a few
+      # seconds). A kernel weighted by the hop-length density instead of the
+      # landing density per unit area fails it by about +50%.
+      - name: Build + run exosphere hop-kernel test
+        run: |
+          set -o pipefail
+          cmake --build build --target test_hop_kernel -j2
+          ./build/bin/test_hop_kernel | tee hop_kernel.log
+          awk -F'[/ ]' '/ checks passed$/ { ok = ($1 == $2 && $1 > 0) } END { exit !ok }' hop_kernel.log \
+            || { echo '::error::test_hop_kernel did not pass every check'; exit 1; }
+
       # --- End-to-end smoke: global Moon diurnal on an ico3 sphere (CPU) -----
       # Runs the shipped quickstart config exactly as a new user would:
       # fetch the Moon/Mercury SPICE core from NAIF (~44 MB), run from the repo root,

@@ -197,49 +197,72 @@ The sublimation flux varies by more than 12 orders of magnitude over the $80$-$`
 
 Sublimated molecules follow ballistic (collisionless) trajectories in Europa's gravitational field. The exosphere is collisionless because the mean free path (~$`10^6`$ km at surface number densities of ~$10^4$ cm$`^{-3}`$) vastly exceeds the atmospheric scale height (~$35$ km).
 
-The probability density for a molecule launched from one surface location to land at great-circle distance $d$ on the sphere, given a Maxwellian velocity distribution at temperature $T$, is:
+**Launch law.** A molecule leaves the surface with the flux of a Maxwellian at the surface temperature $T$: the speed distribution is weighted by the normal velocity $v \cos\theta$, and the directions follow the cosine law. With $`\sigma^2 = k_B T / m`$ the one-dimensional velocity variance ($`k_B = 1.381 \times 10^{-23}`$ J/K, $`m = 2.992 \times 10^{-26}`$ kg) and $\theta$ the zenith angle, the normalized joint density of speed and zenith angle is
 
 ```math
-\mathcal{P}(d, T) = \frac{g^2 \, d}{4 \, \sigma^4} \, K_0(\xi)
+f(v, \theta) \thinspace dv \thinspace d\theta = \frac{v^3}{\sigma^4} \exp\left(-\frac{v^2}{2\sigma^2}\right) \sin\theta \cos\theta \thinspace dv \thinspace d\theta, \qquad 0 \le \theta \le \frac{\pi}{2}
 ```
 
-where:
-- $g = 1.314$ m/s$`^2`$ is Europa's surface gravity
-- $\sigma^2 = k_B T / m$ is the one-dimensional velocity variance, with $k_B = 1.381 \times 10^{-23}$ J/K and $m = 2.992 \times 10^{-26}$ kg
-- $`\xi = g \, d \, / \, (2\sigma^2)`$ is the dimensionless distance parameter
-- $K_0(\xi)$ is the modified Bessel function of the second kind, order zero
-- $d$ is the great-circle distance between source and target face centers [m]
+whose integral is 1. With the variables $`w = v^2 / (2\sigma^2)`$ and $`q = \sin^2\theta`$ it becomes $`w e^{-w} \thinspace dw \thinspace dq`$: $w$ has the density $`w e^{-w}`$ and $q$ is uniform on $[0, 1]$, independently.
 
-The $K_0$ function is evaluated using polynomial approximations (Abramowitz & Stegun):
-- For $x \le 2$: logarithmic series expansion
-- For $x > 2$: asymptotic expansion $K_0(x) \sim e^{-x} / \sqrt{x}$
-
-The probability is exponentially suppressed for $\xi > 10$, providing a natural cutoff for the transport matrix. The deposition flux at face $j$ from all emitting faces is:
+**Range.** Over flat ground in uniform gravity $g$ ($`g = 1.314`$ m/s$`^2`$ on Europa) the molecule lands at the range $`d = v^2 \sin 2\theta / g`$. In units of the hop scale
 
 ```math
-F_{\mathrm{dep},j} = \sum_{i} \Phi_{\mathrm{sub},i} \; A_i \; \mathcal{P}(d_{ij}, T_i) \; \frac{\Omega_j}{4\pi}
+L = \frac{2 \sigma^2}{g} = \frac{2 k_B T}{m g}
 ```
 
-where $\Phi_{\mathrm{sub},i}$ is the sublimation flux at face $i$ [kg/m$`^2`$/s], $A_i$ is the area of face $i$ [m$`^2`$], $d_{ij}$ is the great-circle distance between face centers $i$ and $j$ [m], and $\Omega_j = A_j / d_{ij}^2$ is the solid angle subtended by the target face [sr].
+the range is $`x = d / L = w s`$ with $`s = \sin 2\theta`$. The zenith angles $\theta$ and $`\pi/2 - \theta`$ give the same range, and $`dq = \sin 2\theta \thinspace d\theta`$, so both branches together give twice the integral over $`0 \le \theta \le \pi/4`$. The density of the range on the line is
 
-The transport matrix is stored as a sparse Eigen matrix to exploit the sparsity enforced by the $K_0$ cutoff.
+```math
+p(x) = \int_0^1 \frac{x}{s^2} e^{-x/s} \thinspace dq = 2x \int_0^{\pi/4} \frac{e^{-x/\sin 2\theta}}{\sin 2\theta} \thinspace d\theta = x \thinspace K_0(x)
+```
+
+The last step substitutes $`u = 1/\sin 2\theta`$ and uses the integral representation $`K_0(x) = \int_1^{\infty} e^{-x u} (u^2 - 1)^{-1/2} \thinspace du`$, where $K_0$ is the modified Bessel function of the second kind of order zero. From $`\int_0^{\infty} x^{\mu - 1} K_0(x) \thinspace dx = 2^{\mu - 2} \thinspace \Gamma(\mu/2)^2`$, $p$ integrates to 1, the mean hop is $`(\pi/2) L`$ and the rms hop is $`2L`$.
+
+**Landing density per unit area.** The density of the hop length, $`P(d) = p(d/L)/L = g^2 d \thinspace K_0(\xi) / (4 \sigma^4)`$ with $`\xi = d/L`$, counts every landing point on the circle of circumference $`2 \pi d`$ around the source. The probability per unit area of landing at distance $d$ is therefore
+
+```math
+n(d, T) = \frac{P(d)}{2 \pi d} = \frac{K_0(d/L)}{2 \pi L^2}
+```
+
+which is logarithmically singular at the source, decreases monotonically, and integrates to 1 over the plane. A face of area $`A_j`$ at distance $d$ receives the share $`n(d, T) \thinspace A_j`$ of the hops. The source face, taken as a disk of equal area and radius $r$, keeps the share
+
+```math
+s_i = \int_0^{r} n(\rho, T) \thinspace 2 \pi \rho \thinspace d\rho = 1 - \frac{r}{L} K_1\left(\frac{r}{L}\right)
+```
+
+where $K_1$ is the modified Bessel function of the second kind of order one, from $`x K_0(x) = -d(x K_1(x))/dx`$. $K_0$ and $K_1$ are evaluated from the series and polynomial approximations of Abramowitz and Stegun (1964), Eqs. 9.6.13, 9.8.6, 9.6.11 and 9.8.8.
+
+**Transport matrix.** On the mesh, $d_{ij}$ is the great-circle distance between the centers of faces $i$ and $j$. Each source scatters the non-escaping share $`1 - f_{\mathrm{esc},i}`$ of its emission (see Jeans Escape below) in proportion to these weights:
+
+```math
+M_{ji} = \left(1 - f_{\mathrm{esc},i}\right) \frac{n(d_{ij}, T_i) \thinspace A_j}{s_i + \sum_{k \ne i} n(d_{ik}, T_i) \thinspace A_k}, \qquad M_{ii} = \left(1 - f_{\mathrm{esc},i}\right) \frac{s_i}{s_i + \sum_{k \ne i} n(d_{ik}, T_i) \thinspace A_k}
+```
+
+so every column sums to $`1 - f_{\mathrm{esc},i}`$ and mass is conserved. With $`E_i = \Phi_{\mathrm{sub},i} A_i`$ the mass emitted by face $i$ per unit time [kg/s], the deposition flux at face $j$ is
+
+```math
+F_{\mathrm{dep},j} = \frac{1}{A_j} \sum_i M_{ji} \thinspace E_i
+```
+
+Pairs beyond $`\xi = 50`$, or beyond the cutoff $`\xi_c`$ (`EXO_XI_CUTOFF`, default 15) in the cutoff builders, the matrix-free product and the fixed-temperature (sputter) operator, are dropped, as are weights below $`10^{-10}`$ of the source's emission. The transport matrix is stored as a sparse Eigen matrix. `test_hop_kernel` checks the kernel against these closed forms and against a Monte Carlo of the launch law, and every transport path against the same kernel integrated on the sphere.
 
 **Characteristic hop distances:**
 
-| $T$ (K) | $\bar{v}$ (m/s) | $d_{\mathrm{char}}$ (km) | $d_{\mathrm{ball}}$ (km) |
-|---------|------------------|--------------------------|--------------------------|
+| $T$ (K) | $\bar{v}$ (m/s) | $L$ (km) | $h_{\mathrm{max}}$ (km) |
+|---------|------------------|----------|--------------------------|
 | 100 | 343 | 70 | 45 |
 | 110 | 360 | 77 | 49 |
 | 120 | 376 | 84 | 54 |
 | 130 | 391 | 91 | 58 |
 
-The characteristic distance $d_{\mathrm{char}} = 2\sigma^2 / g$ corresponds to $\xi = 1$ (peak of the $K_0$ probability kernel). The ballistic distance $d_{\mathrm{ball}} = \bar{v}^2 / (2g)$ is the maximum range of a molecule launched vertically.
+$L$ is the hop scale defined above. The mean hop is $`(\pi/2) L`$ and the rms hop $`2L`$. $`h_{\mathrm{max}} = \bar{v}^2 / (2g)`$ is the height reached by a molecule launched vertically at the mean thermal speed $\bar{v}$.
 
 **Assumptions:**
 - Collisionless exosphere (Knudsen number $\gg 1$)
-- Uniform gravity (no topographic effects on trajectories)
-- Lambertian emission from surface (isotropic half-space velocity distribution)
-- Flat surface approximation for solid angle computation
+- Uniform gravity over flat ground: the kernel is evaluated at the great-circle distance and the curvature of the trajectories is neglected, a relative error of order $L / R$ in the hop length
+- Cosine-law (Lambertian) emission of the flux of a Maxwellian at the surface temperature
+- Unit sticking: every molecule that lands stays until it sublimates again
 
 ### Jeans Escape
 

@@ -4,7 +4,7 @@
  *
  * besselK0 must match reference values of K0 to 1e-6 relative on both branches,
  * be continuous and decreasing across the branch switch at x = 2, and reproduce
- * the mean hop <xi> = 8/pi that the transport builds produce (see test_mean_hop).
+ * the moments of the hop kernel, mean <xi> = pi/2 and <xi^2> = 4 (see test_mean_hop).
  * Facet areas must be in m^2 whatever the mesh length unit: on a km-unit ico5 at a
  * uniform 120 K, total_sublimation_rate_kg_s in atmospheric_mass.csv must equal
  * Phi(T) sum(A [m^2]) to 1e-5 through both setMesh() and loadMesh(). setMesh()
@@ -100,37 +100,32 @@ static void test_k0_continuity() {
     check(monotone, "K0 strictly decreasing on [1.5, 2.5] (step 1e-3)");
 }
 
-/// Mean hop length of the kernel as the transport builds use it. A target of
-/// area A at distance d gets weight p(d) A, with p proportional to
-/// xi K0(xi), xi = d/d_char, d_char = 2 k T/(m g). Summed over the ring of
-/// circumference 2 pi d on a plane, the density in hop length is proportional
-/// to xi^2 K0(xi), so <xi> = int xi^3 K0 dxi / int xi^2 K0 dxi = 4/(pi/2) = 8/pi,
-/// from int_0^inf xi^(mu-1) K0(xi) dxi = 2^(mu-2) Gamma(mu/2)^2.
-/// This is the distribution of the builds, not the physical one. p(d) is
-/// itself the hop-length density of Lambertian Maxwellian emission
-/// (int p dd = 1, mean xi = pi/2), so the weight per unit target area that
-/// reproduces it is p(d)/(2 pi d). The weight p(d) A lengthens the mean hop by
-/// 16/pi^2 = 1.62. The test guards the K0 evaluation and pins the present
-/// weighting. Composite Simpson on [0, 40], relative tolerance 1e-4.
+/// Hop moments of the kernel as the transport builds use it. A target of area A
+/// at distance d gets weight K0(xi) A / (2 pi L^2), xi = d / L, L = 2 k T / (m g).
+/// Summed over the ring of circumference 2 pi d on a plane, the density in hop
+/// length is xi K0(xi), so int xi K0 dxi = 1, <xi> = int xi^2 K0 dxi = pi/2 and
+/// <xi^2> = int xi^3 K0 dxi = 4, from int_0^inf xi^(mu-1) K0(xi) dxi = 2^(mu-2) Gamma(mu/2)^2.
+/// Composite Simpson on [0, 40] (the x K0 integrand is 0 at 0), relative tolerance 1e-4.
 static void test_mean_hop() {
-    std::cout << "\n[EXO-01] mean ballistic hop of the areal kernel xi^2 K0(xi)\n";
+    std::cout << "\n[EXO-01] hop moments of the kernel, ring density xi K0(xi)\n";
     const double xmax = 40.0;
     const int n = 400000;  // composite Simpson, n even
     const double h = xmax / n;
-    double m2 = 0.0, m3 = 0.0;
-    for (int i = 0; i <= n; ++i) {
+    double m1 = 0.0, m2 = 0.0, m3 = 0.0;
+    for (int i = 1; i <= n; ++i) {
         const double x = i * h;
-        const double w = (i == 0 || i == n) ? 1.0 : ((i % 2) ? 4.0 : 2.0);
-        const double k = (x > 0.0) ? exo::besselK0(x) : 0.0;  // x^2 K0 -> 0 at 0
+        const double w = (i == n) ? 1.0 : ((i % 2) ? 4.0 : 2.0);
+        const double k = exo::besselK0(x);
+        m1 += w * x * k;
         m2 += w * x * x * k;
         m3 += w * x * x * x * k;
     }
-    const double mean = m3 / m2;
-    const double exact = 8.0 / M_PI;
+    const double mass = m1 * h / 3.0, mean = m2 / m1, msq = m3 / m1;
     std::ostringstream os;
-    os << "<xi> = <d>/d_char = " << std::setprecision(6) << mean << "  exact 8/pi = " << exact
-       << "  ratio " << (mean / exact) << " (tol 1e-4)";
-    check(std::abs(mean / exact - 1.0) < 1e-4, os.str());
+    os << "int xi K0 = " << std::setprecision(6) << mass << " (exact 1); <xi> = " << mean
+       << " (exact pi/2 = " << M_PI / 2 << "); <xi^2> = " << msq << " (exact 4), tol 1e-4";
+    check(std::abs(mass - 1.0) < 1e-4 && std::abs(mean / (M_PI / 2) - 1.0) < 1e-4 &&
+          std::abs(msq / 4.0 - 1.0) < 1e-4, os.str());
 }
 
 // ---------------------------------------------------------------------------

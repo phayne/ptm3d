@@ -1560,59 +1560,6 @@ void ExosphereModel::exportStatistics(const std::string& filename) const {
     std::cout << "Statistics exported to: " << filename << std::endl;
 }
 
-namespace {
-    /**
-     * @brief Integral of the kernel over the sphere divided by pi, by 32-point Gauss-Legendre.
-     *
-     * Returns pi R^2 sum_k w_k P(R t_k) sin(t_k), with the nodes mapped from
-     * [-1, 1] to t in [0, pi] and P as in transportProbabilityDensity. The area
-     * integral of P is 2 pi R^2 (pi/2) sum_k w_k P sin(t_k) = pi^2 R^2 sum, so the
-     * value is that integral divided by pi. Nodes with xi > 60 are skipped. Not
-     * called in the tree.
-     *
-     * @param T  Launch temperature [K]
-     * @return The sum above, or 1 for T <= 0 or a zero sum.
-     */
-    inline double radialKernelNorm(double T) {
-        if (T <= 0.0) return 1.0;
-        constexpr int N = 32;
-        static const double x[N] = {
-            -0.9972638618,-0.9856115115,-0.9647622556,-0.9349060759,-0.8963211558,-0.8493676137,
-            -0.7944837959,-0.7321821187,-0.6630442669,-0.5877157572,-0.5068999089,-0.4213512761,
-            -0.3318686023,-0.2392873623,-0.1444719616,-0.0483076657, 0.0483076657, 0.1444719616,
-             0.2392873623, 0.3318686023, 0.4213512761, 0.5068999089, 0.5877157572, 0.6630442669,
-             0.7321821187, 0.7944837959, 0.8493676137, 0.8963211558, 0.9349060759, 0.9647622556,
-             0.9856115115, 0.9972638618
-        };
-        static const double w[N] = {
-            0.0070186100,0.0162743947,0.0253920653,0.0342738629,0.0428358980,0.0509980593,
-            0.0586840935,0.0658222228,0.0723457941,0.0781938958,0.0833119242,0.0876520930,
-            0.0911738787,0.0938443991,0.0956387201,0.0965400885,0.0965400885,0.0956387201,
-            0.0938443991,0.0911738787,0.0876520930,0.0833119242,0.0781938958,0.0723457941,
-            0.0658222228,0.0586840935,0.0509980593,0.0428358980,0.0342738629,0.0253920653,
-            0.0162743947,0.0070186100
-        };
-        const double R = constants::EUROPA_RADIUS;
-        double sigma2 = constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS;
-        if (sigma2 <= 0.0) return 1.0;
-        double norm = 0.0;
-        for (int k=0;k<N;++k) {
-            double t = 0.5*(x[k]+1.0)*M_PI;      // [-1, 1] -> [0, pi]
-            double d = R * t;
-            double xi = constants::EUROPA_GRAVITY * d / (2.0 * sigma2);
-            if (xi > 60.0) continue;
-            double pref = constants::EUROPA_GRAVITY * constants::EUROPA_GRAVITY * d /
-                          (4.0 * sigma2 * sigma2);
-            double K = pref * besselK0(xi);
-            if (K <= 0.0) continue;
-            norm += w[k] * K * std::sin(t); // sin(t) of the area element
-        }
-        // pi R^2, where the area element and the Jacobian pi/2 would give pi^2 R^2
-        norm *= M_PI * constants::EUROPA_RADIUS * constants::EUROPA_RADIUS;
-        return (norm > 0.0) ? norm : 1.0;
-    }
-}
-
 Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrix(
     const std::vector<std::array<double, 3>>& face_centers,
     const std::vector<double>& face_areas,
@@ -1648,13 +1595,11 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrix(
     bool disable_ring_corr = false;
     if (const char* envp = std::getenv("EXO_DISABLE_RING_CORR")) disable_ring_corr = (std::atoi(envp)!=0);
 
+    // Landing density per unit area, 0 above xi = 50
     auto p_density = [&](double d,double T){
-        if (d<=0.0||T<=0.0) return 0.0;
-        double sigma2 = constants::BOLTZMANN_K*T/constants::WATER_MOLECULAR_MASS;
-        double xi = constants::EUROPA_GRAVITY*d/(2.0*sigma2);
-        if (xi > 50.0) return 0.0;
-        double sigma4 = sigma2*sigma2;
-        return (constants::EUROPA_GRAVITY*constants::EUROPA_GRAVITY*d/(4.0*sigma4))*besselK0(xi);
+        if (T<=0.0) return 0.0;
+        return hopAreaDensity(d, constants::BOLTZMANN_K*T/constants::WATER_MOLECULAR_MASS,
+                              constants::EUROPA_GRAVITY);
     };
 
     std::vector<Eigen::Triplet<double>> triplets;
@@ -1687,30 +1632,10 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrix(
                 escape_frac = std::exp(-ratio*ratio)*(1.0+ratio*ratio)/(2.0*ratio*ratio);
             }
 
-            // Self weight: P integrated over a spherical cap of the face's area,
-            // angular radius sqrt(A/(pi R^2)) capped at 0.25 rad, by 6-point
-            // Gauss-Legendre with the area element 2 pi R^2 sin(t) dt
-            auto selfCap = [&](double T, double A){
-                if (T<=0.0||A<=0.0) return 0.0;
-                const int N=6;
-                static const double xG[6]={-0.9324695142031520,-0.6612093864662645,-0.2386191860831969,
-                                            0.2386191860831969, 0.6612093864662645, 0.9324695142031520};
-                static const double wG[6]={0.1713244923791704,0.3607615730481386,0.4679139345726910,
-                                            0.4679139345726910,0.3607615730481386,0.1713244923791704};
-                double theta_cap = std::sqrt(std::max(A,0.0)/(M_PI*R*R));
-                theta_cap = std::min(theta_cap,0.25);
-                double a=0,b=theta_cap;
-                double integ=0;
-                for(int k=0;k<N;++k){
-                    double t=0.5*((b-a)*xG[k]+(b+a));
-                    double d=R*t;
-                    double pd=p_density(d,T);
-                    double jac=0.5*(b-a);
-                    integ += wG[k]*pd*(2.0*M_PI*R*R*std::sin(t))*jac;
-                }
-                return integ;
-            };
-            double self_mass = selfCap(T_i, face_areas[i]);
+            // Self weight: the landing density integrated over a disk of the face's area
+            double self_mass = hopSelfFraction(face_areas[i],
+                                               constants::BOLTZMANN_K * T_i / constants::WATER_MOLECULAR_MASS,
+                                               constants::EUROPA_GRAVITY, R);
 
             std::fill(shell_disc_area.begin(), shell_disc_area.end(), 0.0);
             for (int s=0;s<max_shells;++s) shell_entries[s].clear();
@@ -1826,36 +1751,18 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixCached(
         disable_ring_corr = (std::atoi(envp) != 0);
     }
 
-    // P(d) of transportProbabilityDensity, 0 above xi = 50
+    // Landing density per unit area (hopAreaDensity), 0 above xi = 50
     auto p_density = [&](double d, double T) {
-        if (d <= 0.0 || T <= 0.0) return 0.0;
-        double sigma2 = constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS;
-        double xi = constants::EUROPA_GRAVITY * d / (2.0 * sigma2);
-        if (xi > 50.0) return 0.0;
-        double sigma4 = sigma2 * sigma2;
-        return (constants::EUROPA_GRAVITY * constants::EUROPA_GRAVITY * d / (4.0 * sigma4)) * besselK0(xi);
+        if (T <= 0.0) return 0.0;
+        return hopAreaDensity(d, constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS,
+                              constants::EUROPA_GRAVITY);
     };
 
-    // Self weight: P over a spherical cap of the face's area (6-point Gauss-Legendre)
-    auto selfCap = [&](double T, double A) {
-        if (T <= 0.0 || A <= 0.0) return 0.0;
-        constexpr int NG = 6;
-        static const double xG[NG] = {-0.9324695142031520, -0.6612093864662645, -0.2386191860831969,
-                                       0.2386191860831969,  0.6612093864662645,  0.9324695142031520};
-        static const double wG[NG] = {0.1713244923791704, 0.3607615730481386, 0.4679139345726910,
-                                      0.4679139345726910, 0.3607615730481386, 0.1713244923791704};
-        double theta_cap = std::sqrt(std::max(A, 0.0) / (M_PI * R * R));
-        theta_cap = std::min(theta_cap, 0.25);
-        double a = 0, b = theta_cap;
-        double integ = 0;
-        for (int k = 0; k < NG; ++k) {
-            double t = 0.5 * ((b - a) * xG[k] + (b + a));
-            double d = R * t;
-            double pd = p_density(d, T);
-            double jac = 0.5 * (b - a);
-            integ += wG[k] * pd * (2.0 * M_PI * R * R * std::sin(t)) * jac;
-        }
-        return integ;
+    // Self weight: the landing density integrated over a disk of the face's area
+    auto selfCap = [&](double T, double A) -> double {
+        if (T <= 0.0) return 0.0;
+        return hopSelfFraction(A, constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS,
+                               constants::EUROPA_GRAVITY, R);
     };
 
     std::vector<Eigen::Triplet<double>> triplets;
@@ -2093,14 +2000,11 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixIndexed(
         disable_ring_corr = (std::atoi(envp) != 0);
     }
 
-    // P(d) of transportProbabilityDensity, 0 above xi = 50
+    // Landing density per unit area (hopAreaDensity), 0 above xi = 50
     auto p_density = [&](double d, double T) {
-        if (d <= 0.0 || T <= 0.0) return 0.0;
-        double sigma2 = constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS;
-        double xi = constants::EUROPA_GRAVITY * d / (2.0 * sigma2);
-        if (xi > 50.0) return 0.0;
-        double sigma4 = sigma2 * sigma2;
-        return (constants::EUROPA_GRAVITY * constants::EUROPA_GRAVITY * d / (4.0 * sigma4)) * besselK0(xi);
+        if (T <= 0.0) return 0.0;
+        return hopAreaDensity(d, constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS,
+                              constants::EUROPA_GRAVITY);
     };
 
     // theta_cutoff(T) = 2 sigma^2 xi_cutoff / (g R)
@@ -2109,26 +2013,11 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixIndexed(
         return 2.0 * sigma2 * xi_cutoff / (constants::EUROPA_GRAVITY * R);
     };
 
-    // Self weight: P over a spherical cap of the face's area (6-point Gauss-Legendre)
-    auto selfCap = [&](double T, double A) {
-        if (T <= 0.0 || A <= 0.0) return 0.0;
-        constexpr int NG = 6;
-        static const double xG[NG] = {-0.9324695142031520, -0.6612093864662645, -0.2386191860831969,
-                                       0.2386191860831969,  0.6612093864662645,  0.9324695142031520};
-        static const double wG[NG] = {0.1713244923791704, 0.3607615730481386, 0.4679139345726910,
-                                      0.4679139345726910, 0.3607615730481386, 0.1713244923791704};
-        double theta_cap = std::sqrt(std::max(A, 0.0) / (M_PI * R * R));
-        theta_cap = std::min(theta_cap, 0.25);
-        double a = 0, b = theta_cap;
-        double integ = 0;
-        for (int k = 0; k < NG; ++k) {
-            double t = 0.5 * ((b - a) * xG[k] + (b + a));
-            double d = R * t;
-            double pd = p_density(d, T);
-            double jac = 0.5 * (b - a);
-            integ += wG[k] * pd * (2.0 * M_PI * R * R * std::sin(t)) * jac;
-        }
-        return integ;
+    // Self weight: the landing density integrated over a disk of the face's area
+    auto selfCap = [&](double T, double A) -> double {
+        if (T <= 0.0) return 0.0;
+        return hopSelfFraction(A, constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS,
+                               constants::EUROPA_GRAVITY, R);
     };
 
     std::cout << "Indexed matrix build: xi_cutoff=" << xi_cutoff
@@ -2315,15 +2204,11 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
         spatial_index_built_ = true;
     }
 
-    // P(d) = g^2 d / (4 sigma^4) K0(g d / (2 sigma^2)), sigma^2 = k T / m,
-    // evaluated at each pair (no angular shells)
+    // Landing density per unit area (hopAreaDensity), evaluated at each pair (no angular shells)
     auto p_density = [&](double d, double T) -> double {
-        if (d <= 0.0 || T <= 0.0) return 0.0;
-        double sigma2 = constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS;
-        double xi = constants::EUROPA_GRAVITY * d / (2.0 * sigma2);
-        if (xi > 50.0) return 0.0;
-        double sigma4 = sigma2 * sigma2;
-        return (constants::EUROPA_GRAVITY * constants::EUROPA_GRAVITY * d / (4.0 * sigma4)) * besselK0(xi);
+        if (T <= 0.0) return 0.0;
+        return hopAreaDensity(d, constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS,
+                              constants::EUROPA_GRAVITY);
     };
 
     // theta_cutoff(T) = 2 sigma^2 xi_cutoff / (g R)
@@ -2332,29 +2217,11 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
         return 2.0 * sigma2 * xi_cutoff / (constants::EUROPA_GRAVITY * R);
     };
 
-    // Self weight: P integrated over a spherical cap of the source face's own
-    // area A, by 6-point Gauss-Legendre
+    // Self weight: the landing density integrated over a disk of the face's area
     auto selfCap = [&](double T, double A) -> double {
-        if (T <= 0.0 || A <= 0.0) return 0.0;
-        constexpr int NG = 6;
-        static const double xG[NG] = {-0.9324695142031520, -0.6612093864662645, -0.2386191860831969,
-                                       0.2386191860831969,  0.6612093864662645,  0.9324695142031520};
-        static const double wG[NG] = {0.1713244923791704, 0.3607615730481386, 0.4679139345726910,
-                                      0.4679139345726910, 0.3607615730481386, 0.1713244923791704};
-        // Cap of angular radius sqrt(A/(pi R^2)), the flat-disk radius, capped at 0.25 rad
-        double theta_cap = std::sqrt(std::max(A, 0.0) / (M_PI * R * R));
-        theta_cap = std::min(theta_cap, 0.25);
-        double a = 0, b = theta_cap;
-        double integ = 0;
-        for (int k = 0; k < NG; ++k) {
-            double t = 0.5 * ((b - a) * xG[k] + (b + a));
-            double d = R * t;
-            double pd = p_density(d, T);
-            double jac = 0.5 * (b - a);
-            // Area element on the sphere, 2 pi R^2 sin(t) dt
-            integ += wG[k] * pd * (2.0 * M_PI * R * R * std::sin(t)) * jac;
-        }
-        return integ;
+        if (T <= 0.0) return 0.0;
+        return hopSelfFraction(A, constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS,
+                               constants::EUROPA_GRAVITY, R);
     };
 
     std::cout << "Smooth kernel build: xi_cutoff=" << xi_cutoff
@@ -2405,7 +2272,7 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
             spatial_index_.queryNeighborsByCosTheta(i, cos_cutoff_i, neighbors);
             total_neighbors_found += neighbors.size();
 
-            // Raw weight P(d_ij) A_j of each neighbor. A smaller target face gets a
+            // Raw weight n(d_ij) A_j of each neighbor. A smaller target face gets a
             // proportionally smaller weight. The area bias this leaves in the row
             // sums is corrected after assembly.
             raw_weights.clear();
@@ -2452,8 +2319,8 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixSmooth(
     M.makeCompressed();
 
     // Area bias. A uniform emission flux deposits uniformly only if
-    // sum_i M_ji A_i = A_j for every j. With M_ji = P_ji A_j / norm_i the sum is
-    // A_j sum_i P_ji A_i / norm_i, and the factor after A_j differs from 1 on a
+    // sum_i M_ji A_i = A_j for every j. With M_ji = n_ji A_j / norm_i the sum is
+    // A_j sum_i n_ji A_i / norm_i, and the factor after A_j differs from 1 on a
     // nonuniform mesh. An area-weighted Sinkhorn iteration rescales rows toward
     // sum_i M_ji A_i = A_j and columns toward sum_j M_ji = 1 - f_esc,i.
 
@@ -2731,44 +2598,12 @@ void BallisticTransport::computeTransportProduct(
         }
     }
 
-    // P(d) with sigma^2 = k T / m of the source computed once per source
-    auto p_density_fast = [&](double d, double sigma2, double sigma4) -> double {
-        if (d <= 0.0) return 0.0;
-        double xi = constants::EUROPA_GRAVITY * d / (2.0 * sigma2);
-        if (xi > 50.0) return 0.0;
-        return (constants::EUROPA_GRAVITY * constants::EUROPA_GRAVITY * d / (4.0 * sigma4)) * besselK0(xi);
-    };
 
-    // P(d, T), for the self weight
-    auto p_density = [&](double d, double T) -> double {
-        if (d <= 0.0 || T <= 0.0) return 0.0;
-        double sigma2 = constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS;
-        double xi = constants::EUROPA_GRAVITY * d / (2.0 * sigma2);
-        if (xi > 50.0) return 0.0;
-        double sigma4 = sigma2 * sigma2;
-        return (constants::EUROPA_GRAVITY * constants::EUROPA_GRAVITY * d / (4.0 * sigma4)) * besselK0(xi);
-    };
-
-    // Self weight: P over a spherical cap of the face's area (6-point Gauss-Legendre)
+    // Self weight: the landing density integrated over a disk of the face's area
     auto selfCap = [&](double T, double A) -> double {
-        if (T <= 0.0 || A <= 0.0) return 0.0;
-        constexpr int NG = 6;
-        static const double xG[NG] = {-0.9324695142031520, -0.6612093864662645, -0.2386191860831969,
-                                       0.2386191860831969,  0.6612093864662645,  0.9324695142031520};
-        static const double wG[NG] = {0.1713244923791704, 0.3607615730481386, 0.4679139345726910,
-                                      0.4679139345726910, 0.3607615730481386, 0.1713244923791704};
-        double theta_cap = std::sqrt(std::max(A, 0.0) / (M_PI * R * R));
-        theta_cap = std::min(theta_cap, 0.25);
-        double a = 0, b = theta_cap;
-        double integ = 0;
-        for (int k = 0; k < NG; ++k) {
-            double t = 0.5 * ((b - a) * xG[k] + (b + a));
-            double d = R * t;
-            double pd = p_density(d, T);
-            double jac = 0.5 * (b - a);
-            integ += wG[k] * pd * (2.0 * M_PI * R * R * std::sin(t)) * jac;
-        }
-        return integ;
+        if (T <= 0.0) return 0.0;
+        return hopSelfFraction(A, constants::BOLTZMANN_K * T / constants::WATER_MOLECULAR_MASS,
+                               constants::EUROPA_GRAVITY, R);
     };
 
     // One pass over sources. Each source computes its neighbor weights once,
@@ -2824,7 +2659,6 @@ void BallisticTransport::computeTransportProduct(
             }
 
             double sigma2_i = constants::BOLTZMANN_K * T_i / constants::WATER_MOLECULAR_MASS;
-            double sigma4_i = sigma2_i * sigma2_i;
 
             // f_esc = e^-lambda (1 + lambda) / (2 lambda), lambda = (v_esc / v0)^2,
             // v0 = sqrt(2 sigma^2), 0 for lambda >= 25 (as in buildTransportMatrix)
@@ -2843,7 +2677,7 @@ void BallisticTransport::computeTransportProduct(
 
             index->queryNeighborsByCosTheta(i, cos_cutoff_i, neighbors);
 
-            // Weights P(d) A_j taper(xi), dropped below the threshold
+            // Weights n(d) A_j taper(xi), dropped below the threshold
             cached_weights.clear();
 
             const double xi_taper_start = 0.8 * xi_cutoff;
@@ -2852,7 +2686,7 @@ void BallisticTransport::computeTransportProduct(
             for (const auto& [j, cos_theta] : neighbors) {
                 double theta = FastAcos::evaluate(static_cast<double>(std::max(-1.0f, std::min(1.0f, cos_theta))));
                 double d = R * theta;
-                double pd = p_density_fast(d, sigma2_i, sigma4_i);
+                double pd = hopAreaDensity(d, sigma2_i, constants::EUROPA_GRAVITY);
                 if (pd <= 0.0) continue;
 
                 // Cosine taper from 1 at 0.8 xi_cutoff to 0 at xi_cutoff, so the kernel
@@ -3156,7 +2990,6 @@ void FixedKernelTransportOperator::build(const std::vector<std::array<double, 3>
     xi_cutoff_ = currentXiCutoff();
 
     const double sigma2 = constants::BOLTZMANN_K * temperature_K / constants::WATER_MOLECULAR_MASS;
-    const double sigma4 = sigma2 * sigma2;
     const double theta_cutoff = std::min(2.0 * sigma2 * xi_cutoff_ / (g * R), M_PI);
     cos_cutoff_ = static_cast<float>(std::cos(theta_cutoff));
 
@@ -3167,7 +3000,7 @@ void FixedKernelTransportOperator::build(const std::vector<std::array<double, 3>
         escape_frac_ = std::exp(-ratio * ratio) * (1.0 + ratio * ratio) / (2.0 * ratio * ratio);
     }
 
-    // Kernel P(R theta) times the taper, as a function of the pair angle only
+    // Landing density n(R theta) times the taper, as a function of the pair angle only
     const double xi_taper_start = 0.8 * xi_cutoff_;
     const double xi_taper_range = xi_cutoff_ - xi_taper_start;
     auto kernel_exact = [&](double theta) -> double {
@@ -3175,7 +3008,7 @@ void FixedKernelTransportOperator::build(const std::vector<std::array<double, 3>
         if (d <= 0.0) return 0.0;
         const double xi = g * d / (2.0 * sigma2);
         if (xi > 50.0) return 0.0;
-        const double pd = (g * g * d / (4.0 * sigma4)) * besselK0(xi);
+        const double pd = hopAreaDensity(d, sigma2, g);
         if (pd <= 0.0) return 0.0;
         double taper = 1.0;
         if (xi > xi_taper_start) {
@@ -3183,28 +3016,8 @@ void FixedKernelTransportOperator::build(const std::vector<std::array<double, 3>
         }
         return pd * taper;
     };
-    // Self weight: P over a spherical cap of the face's area (6-point Gauss-Legendre)
-    auto self_cap = [&](double A) -> double {
-        if (A <= 0.0) return 0.0;
-        constexpr int NG = 6;
-        static const double xG[NG] = {-0.9324695142031520, -0.6612093864662645, -0.2386191860831969,
-                                       0.2386191860831969,  0.6612093864662645,  0.9324695142031520};
-        static const double wG[NG] = {0.1713244923791704, 0.3607615730481386, 0.4679139345726910,
-                                      0.4679139345726910, 0.3607615730481386, 0.1713244923791704};
-        double theta_cap = std::sqrt(std::max(A, 0.0) / (M_PI * R * R));
-        theta_cap = std::min(theta_cap, 0.25);
-        const double a = 0, b = theta_cap;
-        double integ = 0;
-        for (int k = 0; k < NG; ++k) {
-            const double t = 0.5 * ((b - a) * xG[k] + (b + a));
-            const double d = R * t;
-            double pd = 0.0;
-            const double xi = g * d / (2.0 * sigma2);
-            if (d > 0.0 && xi <= 50.0) pd = (g * g * d / (4.0 * sigma4)) * besselK0(xi);
-            integ += wG[k] * pd * (2.0 * M_PI * R * R * std::sin(t)) * (0.5 * (b - a));
-        }
-        return integ;
-    };
+    // Self weight: the landing density integrated over a disk of the face's area
+    auto self_cap = [&](double A) -> double { return hopSelfFraction(A, sigma2, g, R); };
 
     // Table on a uniform angle grid over [0, pi], 2^18 cells. FastAcos can return
     // angles a little beyond the cutoff, and the cosine test drops those pairs.
@@ -3327,7 +3140,7 @@ void FixedKernelTransportOperator::applyRaw(const std::vector<double>& emission,
         for (size_t j = 0; j < n; ++j) {
             const float xj = ux_[j], yj = uy_[j], zj = uz_[j];
             const double aj = area_[j];
-            // The target itself is skipped. Its self term is the cap quadrature.
+            // The target itself is skipped. Its self term is hopSelfFraction.
             const size_t split = static_cast<size_t>(std::lower_bound(idx.begin(), idx.end(), j) - idx.begin());
             const size_t resume = (split < m && idx[split] == j) ? split + 1 : split;
             double acc = 0.0;
