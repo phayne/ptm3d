@@ -1,13 +1,11 @@
 /**
- * ViewshedAnalyzer Implementation
- * High-performance viewshed computation for lunar terrain analysis
- * 
- * Simplified version focusing on general region-based visibility analysis
- * with support for viewpoint visualization in outputs
+ * @file viewshed_analyzer.cpp
+ * @brief Viewshed ray casting, horizon profiles, frame transforms and VTU, PVD
+ *        and HDF5 output for ViewshedAnalyzer.
  */
 
 #include "viewshed_analyzer.h"
-#include "../illumination/embree_isa_report.h"  // one-time Embree ISA banner
+#include "../illumination/embree_isa_report.h"  // Embree ISA report, printed once
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -25,7 +23,7 @@
 #include <omp.h>
 #endif
 
-// For CPU feature detection
+// CPUID for AVX-512 detection
 #ifdef __x86_64__
 #include <cpuid.h>
 #include <immintrin.h>
@@ -35,7 +33,7 @@ namespace fs = std::filesystem;
 
 namespace ptm {
 
-// Internal helpers for VTU/PVD writers
+// VTU writer helpers, defined at the end of this file
 namespace {
 static std::string ensure_vtu_extension(const std::string& path);
 static bool writeVTU_UnstructuredGrid(
@@ -46,18 +44,18 @@ static bool writeVTU_UnstructuredGrid(
     bool mark_viewpoint);
 }
 
-// Constants
-constexpr double MOON_RADIUS = 1737400.0;  // meters
+constexpr double MOON_RADIUS = 1737400.0;  // Default reference radius [m]
 constexpr double DEG_TO_RAD = M_PI / 180.0;
 constexpr double RAD_TO_DEG = 180.0 / M_PI;
 constexpr double EPSILON = 1e-10;
 
-// ------------ NEW: geometry helpers to ensure outward normals and unit consistency ------------
+// Vector helpers
 namespace {
 
 inline double vec_len(const std::array<double,3>& v) {
     return std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
 }
+// Unit vector, or +z for a zero vector
 inline std::array<double,3> vec_norm(const std::array<double,3>& v) {
     double L = vec_len(v);
     if (L <= 0.0) return {0,0,1};
@@ -72,7 +70,12 @@ inline double vec_dot(const std::array<double,3>& a, const std::array<double,3>&
     return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
 }
 
-// Compute centers/normals if missing and ensure normals point outward (away from origin)
+// Recompute the center and unit normal of every face, with each normal flipped
+// to point away from the coordinate origin (n . center >= 0). A degenerate face
+// gets the normal +z before the flip. In a LOCAL_ENU mesh "away from the origin"
+// is not "up". The LAT_LON observer and the back-face test reorient normals by the
+// sign of n_z in that frame. The observer up axis, the FACE_INDEX observer and the
+// emission angle use the stored normal.
 static void ensure_face_props_outward(std::shared_ptr<Mesh>& mesh) {
     const size_t nF = mesh->faces.size();
     if (mesh->face_centers.size() != nF) mesh->face_centers.assign(nF, {0,0,0});
@@ -84,21 +87,18 @@ static void ensure_face_props_outward(std::shared_ptr<Mesh>& mesh) {
         const auto& b = mesh->vertices[f[1]];
         const auto& c = mesh->vertices[f[2]];
 
-        // center
         std::array<double,3> center = { (a[0]+b[0]+c[0])/3.0,
                                         (a[1]+b[1]+c[1])/3.0,
                                         (a[2]+b[2]+c[2])/3.0 };
         mesh->face_centers[i] = center;
 
-        // normal (unnormalized)
+        // n = (b - a) x (c - a), normalized
         std::array<double,3> ab = { b[0]-a[0], b[1]-a[1], b[2]-a[2] };
         std::array<double,3> ac = { c[0]-a[0], c[1]-a[1], c[2]-a[2] };
         std::array<double,3> n = vec_cross(ab, ac);
-        // If degenerate, keep default
         if (vec_len(n) <= 0.0) n = {0,0,1};
         n = vec_norm(n);
 
-        // Flip inward normals: outward means dot(center, normal) > 0
         if (vec_dot(center, n) < 0.0) {
             n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2];
         }
@@ -106,13 +106,14 @@ static void ensure_face_props_outward(std::shared_ptr<Mesh>& mesh) {
     }
 }
 
-// Estimate mesh mean radius (for unit consistency and offsets)
+// Mean distance of the vertices from the coordinate origin [m]. Every k-th
+// vertex is used, k = max(1, N/100000), which is 100,000 to 200,000 vertices on
+// a large mesh. Returns MOON_RADIUS for an empty mesh.
 static double estimate_mesh_radius(const std::shared_ptr<Mesh>& mesh) {
     if (!mesh || mesh->vertices.empty()) return MOON_RADIUS;
     long double sum = 0.0L;
     size_t cnt = 0;
-    // Sample vertices (all or strided for speed)
-    const size_t step = std::max<size_t>(1, mesh->vertices.size() / 100000); // sample up to 1e5
+    const size_t step = std::max<size_t>(1, mesh->vertices.size() / 100000);
     for (size_t i = 0; i < mesh->vertices.size(); i += step) {
         const auto& v = mesh->vertices[i];
         sum += std::sqrt((long double)v[0]*v[0] + (long double)v[1]*v[1] + (long double)v[2]*v[2]);
@@ -123,9 +124,8 @@ static double estimate_mesh_radius(const std::shared_ptr<Mesh>& mesh) {
 }
 
 } // anonymous
-// ------------------------------------------------------------------------------------------------
 
-// ------------ helpers for ENU/ECEF transforms ------------
+// Returns M v. M is not transposed, despite the name.
 static inline std::array<double,3> matTmulVec(const std::array<std::array<double,3>,3>& M,
                                               const std::array<double,3>& v) {
     return {
@@ -168,7 +168,8 @@ void ViewshedAnalyzer::setLocalENUFrame(double ref_lat_deg, double ref_lon_deg) 
     enu_ref_ecef_ = ecefFromLatLon(ref_lat_deg, ref_lon_deg, 0.0, body_radius_);
     std::array<double,3> eE, eN, eU;
     enuAxesFromLatLon(ref_lat_deg, ref_lon_deg, eE, eN, eU);
-    // Rows of R_ecef2enu are ENU basis in ECEF
+    // Rows of R_ecef2enu are the east, north and up unit vectors, so R d gives the
+    // ENU components of a body-fixed vector d. The inverse is the transpose.
     R_ecef2enu_ = {{ eE, eN, eU }};
     R_enu2ecef_ = matTranspose(R_ecef2enu_);
 }
@@ -183,9 +184,6 @@ std::array<double,3> ViewshedAnalyzer::enuToEcef(const std::array<double,3>& enu
     return { d[0]+enu_ref_ecef_[0], d[1]+enu_ref_ecef_[1], d[2]+enu_ref_ecef_[2] };
 }
 
-// ------------------------------------------------------------------------------------------------
-
-// Constructor
 ViewshedAnalyzer::ViewshedAnalyzer() 
     : initialized_(false),
       body_radius_(MOON_RADIUS),
@@ -197,12 +195,12 @@ ViewshedAnalyzer::ViewshedAnalyzer()
       total_rays_hit_(0),
       total_computation_time_(0.0) {
     
-    // Detect AVX-512 support
+    // AVX-512F is CPUID leaf 7, EBX bit 16
 #ifdef __x86_64__
     unsigned int eax, ebx, ecx, edx;
     if (__get_cpuid_max(0, nullptr) >= 7) {
         __cpuid_count(7, 0, eax, ebx, ecx, edx);
-        has_avx512_ = (ebx & (1 << 16)) != 0;  // AVX512F
+        has_avx512_ = (ebx & (1 << 16)) != 0;
     }
 #endif
     
@@ -211,7 +209,6 @@ ViewshedAnalyzer::ViewshedAnalyzer()
     }
 }
 
-// Destructor
 ViewshedAnalyzer::~ViewshedAnalyzer() {
     if (embree_scene_) {
         rtcReleaseScene(embree_scene_);
@@ -221,25 +218,21 @@ ViewshedAnalyzer::~ViewshedAnalyzer() {
     }
 }
 
-// Initialize from DEM file
 bool ViewshedAnalyzer::initialize(const std::string& dem_file, double body_radius) {
     body_radius_ = body_radius;
     
-    // Create mesh utilities
     mesh_utils_ = std::make_shared<MeshUtils>();
     
-    // Determine file type and load accordingly
     std::string extension = dem_file.substr(dem_file.find_last_of(".") + 1);
     std::transform(extension.begin(), extension.end(), extension.begin(), ::tolower);
     
     bool success = false;
     
     if (extension == "tif" || extension == "tiff" || extension == "geotiff") {
-        // Use DTM importer for GeoTIFF
+        // MeshUtils::importDEMData is not implemented and returns false
         success = mesh_utils_->importDEMData(dem_file, true, body_radius);
     } else if (extension == "ply" || extension == "obj" || extension == "vtk" || 
                extension == "vtu" || extension == "vtp") {
-        // Use mesh importer for standard formats
         success = mesh_utils_->importTriangulatedMesh(dem_file);
     } else {
         std::cerr << "Unsupported file format: " << extension << std::endl;
@@ -257,20 +250,20 @@ bool ViewshedAnalyzer::initialize(const std::string& dem_file, double body_radiu
         return false;
     }
 
-    // Preliminary radius before any calibration
+    // Body-centered if the mean vertex radius is within a factor of 2 of the
+    // body radius, otherwise a local east-north-up frame
     const double mesh_R_pre = estimate_mesh_radius(mesh_);
 
-    // Detect coordinate frame: ECEF-like if near body radius, else LOCAL_ENU
     if (mesh_R_pre > 0.5 * body_radius_ && mesh_R_pre < 2.0 * body_radius_) {
         coord_frame_ = CoordFrame::ECEF;
     } else {
         coord_frame_ = CoordFrame::LOCAL_ENU;
     }
 
-    // Ensure face centers/normals (orientation adjust later per frame)
     ensure_face_props_outward(mesh_);
 
-    // Calibrate radius only for ECEF meshes
+    // A body-centered mesh whose radius is more than 20% from body_radius sets the
+    // reference radius itself
     if (coord_frame_ == CoordFrame::ECEF) {
         if (mesh_R_pre > 0.0) {
             double ratio = mesh_R_pre / body_radius_;
@@ -282,7 +275,8 @@ bool ViewshedAnalyzer::initialize(const std::string& dem_file, double body_radiu
             }
         }
     } else {
-        // LOCAL_ENU: set ENU anchor from mesh mean lat/lon if available
+        // Anchor at the mean face latitude and longitude, or (0, 0) without them.
+        // The mean longitude is not unwrapped across +-180 deg.
         double mean_lat = 0.0, mean_lon = 0.0;
         if (!mesh_->latitudes.empty() && !mesh_->longitudes.empty()
             && mesh_->latitudes.size() == mesh_->faces.size()
@@ -297,10 +291,9 @@ bool ViewshedAnalyzer::initialize(const std::string& dem_file, double body_radiu
         setLocalENUFrame(mean_lat, mean_lon);
     }
 
-    // Initialize illumination model for ray tracing
+    // Not used by the viewshed code
     illumination_model_ = std::make_unique<IlluminationModel>();
     
-    // Initialize Embree
     embree_device_ = rtcNewDevice(nullptr);
     if (!embree_device_) {
         std::cerr << "Failed to create Embree device" << std::endl;
@@ -308,11 +301,12 @@ bool ViewshedAnalyzer::initialize(const std::string& dem_file, double body_radiu
     }
     ptm::reportEmbreeIsaOnce(embree_device_);
     
-    // Create Embree scene
     embree_scene_ = rtcNewScene(embree_device_);
     RTCGeometry geom = rtcNewGeometry(embree_device_, RTC_GEOMETRY_TYPE_TRIANGLE);
     
-    // Compute scene origin offset (bounding box center) for Embree float precision
+    // Embree stores float32 vertices, whose spacing is 0.125 m at the lunar radius.
+    // Centering the scene on the bounding box of a regional mesh keeps coordinates
+    // small and the spacing fine.
     {
         double min_x = std::numeric_limits<double>::max(), max_x = std::numeric_limits<double>::lowest();
         double min_y = min_x, max_y = max_x;
@@ -325,7 +319,6 @@ bool ViewshedAnalyzer::initialize(const std::string& dem_file, double body_radiu
         scene_origin_offset_ = { 0.5*(min_x+max_x), 0.5*(min_y+max_y), 0.5*(min_z+max_z) };
     }
 
-    // Set vertices (shifted by scene_origin_offset_ for float precision)
     float* vertices = (float*)rtcSetNewGeometryBuffer(
         geom, RTC_BUFFER_TYPE_VERTEX, 0, RTC_FORMAT_FLOAT3,
         3 * sizeof(float), mesh_->vertices.size());
@@ -336,7 +329,6 @@ bool ViewshedAnalyzer::initialize(const std::string& dem_file, double body_radiu
         vertices[3*i + 2] = static_cast<float>(mesh_->vertices[i][2] - scene_origin_offset_[2]);
     }
 
-    // Set triangles
     unsigned* triangles = (unsigned*)rtcSetNewGeometryBuffer(
         geom, RTC_BUFFER_TYPE_INDEX, 0, RTC_FORMAT_UINT3,
         3 * sizeof(unsigned), mesh_->faces.size());
@@ -362,14 +354,13 @@ bool ViewshedAnalyzer::initialize(const std::string& dem_file, double body_radiu
     return true;
 }
 
-// Initialize from existing mesh
 bool ViewshedAnalyzer::initializeFromMesh(std::shared_ptr<Mesh> mesh) {
     if (!mesh || mesh->vertices.empty() || mesh->faces.empty()) {
         std::cerr << "Invalid mesh provided" << std::endl;
         return false;
     }
     mesh_ = mesh;
-    // Detect frame with current body_radius_
+    // Same frame test and radius rule as initialize(), with the current body_radius_
     const double mesh_R_pre = estimate_mesh_radius(mesh_);
     coord_frame_ = (mesh_R_pre > 0.5 * body_radius_ && mesh_R_pre < 2.0 * body_radius_)
                    ? CoordFrame::ECEF : CoordFrame::LOCAL_ENU;
@@ -396,7 +387,6 @@ bool ViewshedAnalyzer::initializeFromMesh(std::shared_ptr<Mesh> mesh) {
         setLocalENUFrame(mean_lat, mean_lon);
     }
 
-    // Initialize Embree
     embree_device_ = rtcNewDevice(nullptr);
     if (!embree_device_) {
         std::cerr << "Failed to create Embree device" << std::endl;
@@ -404,7 +394,7 @@ bool ViewshedAnalyzer::initializeFromMesh(std::shared_ptr<Mesh> mesh) {
     }
     ptm::reportEmbreeIsaOnce(embree_device_);
 
-    // Compute scene origin offset (bounding box center) for Embree float precision
+    // Scene centered on the bounding box, as in initialize()
     {
         double min_x = std::numeric_limits<double>::max(), max_x = std::numeric_limits<double>::lowest();
         double min_y = min_x, max_y = max_x;
@@ -449,7 +439,6 @@ bool ViewshedAnalyzer::initializeFromMesh(std::shared_ptr<Mesh> mesh) {
     return true;
 }
 
-// Compute single viewshed
 ViewshedResult ViewshedAnalyzer::computeViewshed(
     const ViewLocation& location,
     const ViewshedParams& params) {
@@ -464,18 +453,17 @@ ViewshedResult ViewshedAnalyzer::computeViewshed(
         return result;
     }
     
-    // Convert location to Cartesian coordinates and find corresponding face
+    // Observer position and the face under it
     std::array<double, 3> observer_pos;
     int observer_face_idx = -1;
     
     switch (location.type) {
         case ViewLocation::LAT_LON: {
-            // Find closest face by lat/lon on the mesh (robust to frame)
             observer_face_idx = findClosestFace(location.latitude, location.longitude);
             if (observer_face_idx >= 0 && observer_face_idx < static_cast<int>(mesh_->faces.size())) {
-                // Place observer ON the mesh: face center + outward normal * height (meters)
+                // Face center plus height along the outward normal. Outward is
+                // n . center >= 0 in a body-centered mesh and n_z >= 0 in LOCAL_ENU.
                 const auto& center = mesh_->face_centers[observer_face_idx];
-                // Ensure outward normal (frame-aware)
                 std::array<double,3> fn = mesh_->face_normals[observer_face_idx];
                 if (coord_frame_ == CoordFrame::ECEF) {
                     if ((center[0]*fn[0] + center[1]*fn[1] + center[2]*fn[2]) < 0.0) {
@@ -492,13 +480,14 @@ ViewshedResult ViewshedAnalyzer::computeViewshed(
                     center[2] + fn[2] * location.height
                 };
             } else {
-                // Fallback: convert lat/lon to Cartesian if no face found
+                // No face: height is radial, above the reference sphere
                 observer_pos = latLonToCartesian(location.latitude, location.longitude, location.height);
             }
             break;
         }
             
         case ViewLocation::FACE_INDEX: {
+            // The stored normal is used as is, without the LOCAL_ENU reorientation
             observer_face_idx = location.face_index;
             if (observer_face_idx >= 0 && observer_face_idx < static_cast<int>(mesh_->faces.size())) {
                 const auto& center = mesh_->face_centers[observer_face_idx];
@@ -517,7 +506,7 @@ ViewshedResult ViewshedAnalyzer::computeViewshed(
             
         case ViewLocation::CARTESIAN: {
             observer_pos = location.position;
-            // Find closest face to this position for orientation/marking
+            // Nearest face center, for the observer normal and the output marker
             double min_dist = std::numeric_limits<double>::max();
             for (size_t i = 0; i < mesh_->face_centers.size(); ++i) {
                 const auto& center = mesh_->face_centers[i];
@@ -534,10 +523,9 @@ ViewshedResult ViewshedAnalyzer::computeViewshed(
         }
     }
     
-    // Store viewpoint face index for visualization
     result.viewpoint_face_index = observer_face_idx;
     
-    // Initialize result arrays
+    // Values for faces that are not reached: not visible, distance and emission -1
     result.visibility.resize(mesh_->faces.size(), 0.0f);
     result.distance.resize(mesh_->faces.size(), -1.0f);
     result.elevation_angle.resize(mesh_->faces.size(), 0.0f);
@@ -546,15 +534,12 @@ ViewshedResult ViewshedAnalyzer::computeViewshed(
     result.incidence_cos.resize(mesh_->faces.size(), 0.0f);
     result.face_area_m2.resize(mesh_->faces.size(), 0.0f);
     
-    // Perform viewshed computation
     computeSingleViewshed(observer_pos, observer_face_idx, result, params);
     
-    // Compute horizon profile if requested
     if (params.compute_horizon) {
         computeHorizonProfile(observer_pos, result, params);
     }
     
-    // Compute statistics
     computeStatistics(result);
     
     auto end_time = std::chrono::high_resolution_clock::now();
@@ -563,7 +548,6 @@ ViewshedResult ViewshedAnalyzer::computeViewshed(
     return result;
 }
 
-// Core single viewshed computation
 void ViewshedAnalyzer::computeSingleViewshed(
     const std::array<double, 3>& observer_pos,
     int observer_face_idx,
@@ -575,7 +559,7 @@ void ViewshedAnalyzer::computeSingleViewshed(
               << " with max range " << params.max_range_km << " km" << std::endl;
     std::cout << "Angular resolution: " << params.angular_resolution << " deg" << std::endl;
     
-    // Helpers
+    // Not used. The code below calls vec_norm, vec_dot and vec_cross.
     auto norm3 = [](const std::array<double,3>& v){
         double L = std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
         return (L > 0.0) ? std::array<double,3>{v[0]/L, v[1]/L, v[2]/L} : std::array<double,3>{0.0,0.0,1.0};
@@ -591,12 +575,13 @@ void ViewshedAnalyzer::computeSingleViewshed(
         };
     };
 
-    // Outward radial at observer
+    // Radial direction at the observer, or +z in LOCAL_ENU
     std::array<double,3> r_hat = (coord_frame_ == CoordFrame::ECEF)
     ? vec_norm(observer_pos)
     : std::array<double,3>{0.0, 0.0, 1.0};
 
-    // Observer normal (use face normal if available; flip to outward by dot with position)
+    // Up is the normal of the observer's face, flipped so that n . observer_pos >= 0.
+    // In LOCAL_ENU this test is against the anchor, not against +z.
     std::array<double, 3> observer_normal = r_hat;
     if (observer_face_idx >= 0 && static_cast<size_t>(observer_face_idx) < mesh_->face_normals.size()) {
         observer_normal = mesh_->face_normals[observer_face_idx];
@@ -610,7 +595,8 @@ void ViewshedAnalyzer::computeSingleViewshed(
         observer_normal = vec_norm(observer_normal);
     }
 
-    // Local ENU frame
+    // Local frame: east = z x up (x x up if up is along z), north = up x east.
+    // This is geographic east and north for a level face in a body-centered mesh.
     std::array<double,3> up = observer_normal;
     std::array<double,3> ez = {0.0, 0.0, 1.0};
     std::array<double,3> ex = {1.0, 0.0, 0.0};
@@ -619,10 +605,10 @@ void ViewshedAnalyzer::computeSingleViewshed(
     east = vec_norm(east);
     std::array<double,3> north = vec_norm(vec_cross(up, east));
 
-    // Compute safe ray origin offset (scaled to mesh geometry, not body radius)
+    // Rays start above the observer along up, by 2 max(1e-6 |p|, 0.01) with |p| the
+    // distance from the coordinate origin (about 3.5 m in a body-centered lunar mesh)
     std::array<double, 3> ray_origin = calculateSafeRayOrigin(observer_pos, observer_normal, 2.0);
 
-    // Prepare batches
     std::vector<std::array<double, 3>> ray_origins;
     std::vector<std::array<double, 3>> ray_directions;
     std::vector<double> target_distances;
@@ -636,7 +622,7 @@ void ViewshedAnalyzer::computeSingleViewshed(
     for (size_t face_idx = 0; face_idx < mesh_->faces.size(); ++face_idx) {
         const auto& face_center = mesh_->face_centers[face_idx];
 
-        // Direction and distance FROM ray_origin to target center
+        // Direction and distance from the ray origin to the face center
         std::array<double, 3> d = {
             face_center[0] - ray_origin[0],
             face_center[1] - ray_origin[1],
@@ -653,10 +639,9 @@ void ViewshedAnalyzer::computeSingleViewshed(
             continue;
         }
 
-        // Normalize
         d[0] /= L; d[1] /= L; d[2] /= L;
 
-        // Outward-oriented face normal (robust even if mesh normals are inconsistent)
+        // Face normal oriented outward for this frame
         std::array<double,3> fn = mesh_->face_normals[face_idx];
         if (coord_frame_ == CoordFrame::ECEF) {
             if (vec_dot(fn, face_center) < 0.0) { fn[0] = -fn[0]; fn[1] = -fn[1]; fn[2] = -fn[2]; }
@@ -665,15 +650,16 @@ void ViewshedAnalyzer::computeSingleViewshed(
         }
         fn = vec_norm(fn);
 
-        // Backface culling against ray origin: require fn · (-d) > 0 (i.e., fn·d < 0)
+        // Skip faces turned away from the ray origin (fn . d >= 0)
         if (fn[0]*(-d[0]) + fn[1]*(-d[1]) + fn[2]*(-d[2]) <= 0.0) continue;
 
-        // Add to batch
         ray_origins.push_back(ray_origin);
         ray_directions.push_back(d);
         target_distances.push_back(L);
         face_indices.push_back(static_cast<int>(face_idx));
 
+        // Trace a full batch. A face is visible if its own ray hits it first. The
+        // remainder after the loop is processed by the same code.
         if (ray_origins.size() >= params.batch_size) {
             auto hits = batchRaycast(ray_origins, ray_directions, target_distances,
                                      params.use_avx512 && has_avx512_);
@@ -690,6 +676,7 @@ void ViewshedAnalyzer::computeSingleViewshed(
                     const double vlen = std::sqrt(vx*vx + vy*vy + vz*vz);
                     result.distance[fidx] = static_cast<float>(vlen / 1000.0);
 
+                    // Elevation above the plane normal to up
                     const double v_up = vx*up[0] + vy*up[1] + vz*up[2];
                     const double v_h = std::sqrt(std::max(0.0, vlen*vlen - v_up*v_up));
                     result.elevation_angle[fidx] = static_cast<float>(std::atan2(v_up, v_h) * RAD_TO_DEG);
@@ -701,13 +688,15 @@ void ViewshedAnalyzer::computeSingleViewshed(
                         continue;
                     }
 
+                    // Azimuth clockwise from north toward east, 0 to 360 deg
                     const double v_e = vx*east[0] + vy*east[1] + vz*east[2];
                     const double v_n = vx*north[0] + vy*north[1] + vz*north[2];
                     double az = std::atan2(v_e, v_n) * RAD_TO_DEG;
                     if (az < 0) az += 360.0;
                     result.azimuth[fidx] = static_cast<float>(az);
 
-                    // Emission angle: angle between -LOS and outward face normal
+                    // cos(emission) = -v_hat . n with the stored face normal (not
+                    // the reoriented fn), clamped to [0, 1]
                     const auto& face_n = mesh_->face_normals[fidx];
                     double dx = vx/vlen, dy = vy/vlen, dz = vz/vlen;
                     double cos_em = -(dx*face_n[0] + dy*face_n[1] + dz*face_n[2]);
@@ -723,7 +712,7 @@ void ViewshedAnalyzer::computeSingleViewshed(
         }
     }
 
-    // Process remaining
+    // Remaining rays, same as the batch above
     if (!ray_origins.empty()) {
         auto hits = batchRaycast(ray_origins, ray_directions, target_distances,
                                  params.use_avx512 && has_avx512_);
@@ -756,7 +745,6 @@ void ViewshedAnalyzer::computeSingleViewshed(
                 if (az < 0) az += 360.0;
                 result.azimuth[fidx] = static_cast<float>(az);
 
-                // Emission angle: angle between -LOS and outward face normal
                 const auto& face_n = mesh_->face_normals[fidx];
                 double dx = vx/vlen, dy = vy/vlen, dz = vz/vlen;
                 double cos_em = -(dx*face_n[0] + dy*face_n[1] + dz*face_n[2]);
@@ -771,7 +759,6 @@ void ViewshedAnalyzer::computeSingleViewshed(
     result.rays_hit = static_cast<int>(std::count(result.visibility.begin(), result.visibility.end(), 1.0f));
 }
 
-// Batch raycast with target distances using Embree
 std::vector<std::pair<int, double>> ViewshedAnalyzer::batchRaycastWithDistance(
     const std::vector<std::array<double, 3>>& origins,
     const std::vector<std::array<double, 3>>& directions,
@@ -780,9 +767,8 @@ std::vector<std::pair<int, double>> ViewshedAnalyzer::batchRaycastWithDistance(
     
     std::vector<std::pair<int, double>> hits(origins.size(), {-1, 0.0});
     
-    // Process rays one by one (simplified for clarity - SIMD version would be similar)
     for (size_t i = 0; i < origins.size(); ++i) {
-        // Apply scene origin offset for Embree float precision
+        // Shift into the centered scene
         const double ox = origins[i][0] - scene_origin_offset_[0];
         const double oy = origins[i][1] - scene_origin_offset_[1];
         const double oz = origins[i][2] - scene_origin_offset_[2];
@@ -798,8 +784,8 @@ std::vector<std::pair<int, double>> ViewshedAnalyzer::batchRaycastWithDistance(
         rayhit.ray.dir_z = static_cast<float>(directions[i][2]);
 
         rayhit.ray.tnear = static_cast<float>(std::max(1e-6 * r_local, 0.01));
-        // Set tfar to slightly beyond target distance to catch the target face
-        rayhit.ray.tfar = target_distances[i] + 1.0f; // Add 1 meter buffer
+        // 1 m past the target, so the target face itself can be hit
+        rayhit.ray.tfar = target_distances[i] + 1.0f;
         rayhit.ray.mask = 0xFFFFFFFF;
         rayhit.ray.flags = 0;
         
@@ -811,14 +797,13 @@ std::vector<std::pair<int, double>> ViewshedAnalyzer::batchRaycastWithDistance(
         
         if (rayhit.hit.geomID != RTC_INVALID_GEOMETRY_ID) {
             hits[i].first = rayhit.hit.primID;
-            hits[i].second = rayhit.ray.tfar; // Distance to hit
+            hits[i].second = rayhit.ray.tfar; // Distance to the hit [m]
         }
     }
     
     return hits;
 }
 
-// Batch raycast using Embree with per-ray tfar limits (meters)
 std::vector<int> ViewshedAnalyzer::batchRaycast(
     const std::vector<std::array<double, 3>>& origins,
     const std::vector<std::array<double, 3>>& directions,
@@ -827,6 +812,7 @@ std::vector<int> ViewshedAnalyzer::batchRaycast(
 {
     std::vector<int> hit_faces(origins.size(), -1);
 
+    // 16-ray packets, compiled only with AVX-512F enabled
     if (use_simd && has_avx512_) {
 #ifdef __AVX512F__
         for (size_t i = 0; i < origins.size(); i += 16) {
@@ -837,9 +823,8 @@ std::vector<int> ViewshedAnalyzer::batchRaycast(
             std::memset(valid, 0, sizeof(valid));
 
             for (size_t j = 0; j < batch_size; ++j) {
-                valid[j] = -1;
+                valid[j] = -1;  // Active lane
 
-                // Apply scene origin offset
                 const double ox = origins[i + j][0] - scene_origin_offset_[0];
                 const double oy = origins[i + j][1] - scene_origin_offset_[1];
                 const double oz = origins[i + j][2] - scene_origin_offset_[2];
@@ -856,7 +841,7 @@ std::vector<int> ViewshedAnalyzer::batchRaycast(
 
                 float tfar = 1e20f;
                 if (i + j < target_distances.size()) {
-                    // Slightly beyond target so the target face can be reported
+                    // 1% past the target, so the target face itself can be hit
                     tfar = static_cast<float>(target_distances[i + j] * 1.01);
                 }
                 rayhit.ray.tfar[j] = tfar;
@@ -877,7 +862,7 @@ std::vector<int> ViewshedAnalyzer::batchRaycast(
             }
         }
 #else
-        // Compile-time AVX512 not available; fall back to scalar
+        // Built without AVX-512F: use the scalar path
         use_simd = false;
 #endif
     }
@@ -885,7 +870,8 @@ std::vector<int> ViewshedAnalyzer::batchRaycast(
     if (!use_simd || !has_avx512_) {
         #pragma omp parallel for
         for (size_t i = 0; i < origins.size(); ++i) {
-            // Apply scene origin offset for Embree float precision
+            // Shift into the centered scene. tnear scales with the distance from the
+            // scene center, 1e-6 r with a 0.01 m floor.
             const double ox = origins[i][0] - scene_origin_offset_[0];
             const double oy = origins[i][1] - scene_origin_offset_[1];
             const double oz = origins[i][2] - scene_origin_offset_[2];
@@ -903,6 +889,7 @@ std::vector<int> ViewshedAnalyzer::batchRaycast(
             rayhit.ray.tnear = static_cast<float>(std::max(1e-6 * r_local, 0.01));
             float tfar = 1e20f;
             if (i < target_distances.size()) {
+                // 1 m past the target
                 tfar = static_cast<float>(target_distances[i] + 1.0f);
             }
             rayhit.ray.tfar = tfar;
@@ -924,18 +911,15 @@ std::vector<int> ViewshedAnalyzer::batchRaycast(
     return hit_faces;
 }
 
-// Backward-compatible overload without per-ray distances (uses very large tfar)
 std::vector<int> ViewshedAnalyzer::batchRaycast(
     const std::vector<std::array<double, 3>>& origins,
     const std::vector<std::array<double, 3>>& directions,
     bool use_simd) const
 {
-    // Use large tfar for all rays
     std::vector<double> tfar(origins.size(), 1e20);
     return batchRaycast(origins, directions, tfar, use_simd);
 }
 
-// Compute horizon profile
 void ViewshedAnalyzer::computeHorizonProfile(
     const std::array<double, 3>& observer_pos,
     ViewshedResult& result,
@@ -944,7 +928,6 @@ void ViewshedAnalyzer::computeHorizonProfile(
     const int num_azimuth_samples = static_cast<int>(360.0 / params.angular_resolution);
     result.horizon_profile.reserve(num_azimuth_samples);
 
-    // Build local frame at observer
     auto norm3 = [](const std::array<double,3>& v){
         double L = std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
         return (L > 0.0) ? std::array<double,3>{v[0]/L, v[1]/L, v[2]/L} : std::array<double,3>{0.0,0.0,1.0};
@@ -957,11 +940,11 @@ void ViewshedAnalyzer::computeHorizonProfile(
         };
     };
 
-    // Outward normal at observer
+    // Up is radial (+z in LOCAL_ENU), east = z x up (x x up at a pole),
+    // north = up x east. In LOCAL_ENU this gives east = -y and north = +x.
     std::array<double,3> up = (coord_frame_ == CoordFrame::ECEF)
     ? norm3(observer_pos)
     : std::array<double,3>{0.0, 0.0, 1.0};
-    // Robust east/north
     std::array<double,3> ez = {0.0, 0.0, 1.0};
     std::array<double,3> ex = {1.0, 0.0, 0.0};
     std::array<double,3> east = cross3(ez, up);
@@ -972,14 +955,14 @@ void ViewshedAnalyzer::computeHorizonProfile(
     std::array<double,3> north = cross3(up, east);
     north = norm3(north);
 
-    // Safe origin above the surface (scaled to mesh geometry)
+    // Same origin offset as computeSingleViewshed(), along the radial direction
     const std::array<double,3> origin_out = calculateSafeRayOrigin(observer_pos, up, 2.0);
     
     for (int i = 0; i < num_azimuth_samples; ++i) {
         double azimuth = i * params.angular_resolution;
         double az_rad = azimuth * DEG_TO_RAD;
 
-        // Unit vector on tangent plane pointing at this azimuth
+        // Horizontal unit vector at this azimuth, clockwise from north
         std::array<double,3> dir_az = {
             std::cos(az_rad) * north[0] + std::sin(az_rad) * east[0],
             std::cos(az_rad) * north[1] + std::sin(az_rad) * east[1],
@@ -988,11 +971,11 @@ void ViewshedAnalyzer::computeHorizonProfile(
 
         double max_elevation = -90.0;
         
-        // Sweep elevation from below to above horizon
+        // The horizon is the highest blocked elevation from -10 to 45 deg in
+        // 0.5 deg steps, -90 if none is blocked within max_range_km
         for (double elevation = -10.0; elevation <= 45.0; elevation += 0.5) {
             double el_rad = elevation * DEG_TO_RAD;
 
-            // Ray direction in local frame: tilt up by elevation
             std::array<double,3> direction = {
                 std::cos(el_rad) * dir_az[0] + std::sin(el_rad) * up[0],
                 std::cos(el_rad) * dir_az[1] + std::sin(el_rad) * up[1],
@@ -1008,14 +991,13 @@ void ViewshedAnalyzer::computeHorizonProfile(
     }
 }
 
-// Check if a ray is blocked
 bool ViewshedAnalyzer::isRayBlocked(
     const std::array<double, 3>& origin,
     const std::array<double, 3>& direction,
     double max_distance) const {
     
     RTCRayHit rayhit;
-    // Apply scene origin offset for Embree float precision
+    // Shift into the centered scene
     const double ox = origin[0] - scene_origin_offset_[0];
     const double oy = origin[1] - scene_origin_offset_[1];
     const double oz = origin[2] - scene_origin_offset_[2];
@@ -1043,7 +1025,6 @@ bool ViewshedAnalyzer::isRayBlocked(
     return (rayhit.hit.geomID != RTC_INVALID_GEOMETRY_ID);
 }
 
-// Compute statistics
 void ViewshedAnalyzer::computeStatistics(ViewshedResult& result) const {
     result.num_visible_faces = 0;
     result.visible_area_km2 = 0.0;
@@ -1051,7 +1032,7 @@ void ViewshedAnalyzer::computeStatistics(ViewshedResult& result) const {
     double total_range = 0.0;
     int visible_count = 0;
     
-    // Initialize bounds
+    // Bounds start inverted and stay so if no face is visible
     result.visibility_bounds[0] = 90.0;   // min_lat
     result.visibility_bounds[1] = -90.0;  // max_lat
     result.visibility_bounds[2] = 180.0;  // min_lon
@@ -1071,7 +1052,6 @@ void ViewshedAnalyzer::computeStatistics(ViewshedResult& result) const {
             total_range += result.distance[i];
             visible_count++;
             
-            // Update bounds
             double lat = mesh_->latitudes[i];
             double lon = mesh_->longitudes[i];
             
@@ -1087,7 +1067,6 @@ void ViewshedAnalyzer::computeStatistics(ViewshedResult& result) const {
     }
 }
 
-// Find closest mesh face to a lat/lon location (robust to missing lat/lon arrays)
 int ViewshedAnalyzer::findClosestFace(double lat, double lon) const {
     if (!mesh_ || mesh_->faces.empty()) {
         return -1;
@@ -1100,7 +1079,7 @@ int ViewshedAnalyzer::findClosestFace(double lat, double lon) const {
     int closest_face = -1;
     double min_distance = std::numeric_limits<double>::max();
     const double lat_rad = lat * DEG_TO_RAD;
-    const double cos_lat = std::max(1e-6, std::cos(lat_rad)); // avoid zero at poles
+    const double cos_lat = std::max(1e-6, std::cos(lat_rad)); // Nonzero at the poles
 
     for (size_t i = 0; i < mesh_->faces.size(); ++i) {
         double face_lat, face_lon;
@@ -1109,7 +1088,7 @@ int ViewshedAnalyzer::findClosestFace(double lat, double lon) const {
             face_lat = mesh_->latitudes[i];
             face_lon = mesh_->longitudes[i];
         } else {
-            // Derive lat/lon from face center using current frame
+            // Planetocentric latitude and longitude of the face center
             std::array<double,3> ecef = mesh_->face_centers[i];
             if (coord_frame_ == CoordFrame::LOCAL_ENU) {
                 ecef = enuToEcef(mesh_->face_centers[i]);
@@ -1124,11 +1103,10 @@ int ViewshedAnalyzer::findClosestFace(double lat, double lon) const {
         double dlat = face_lat - lat;
         double dlon = face_lon - lon;
 
-        // Handle longitude wrap-around
+        // Wrap dlon to [-180, 180] and scale it by cos(lat) of the target
         if (dlon > 180.0) dlon -= 360.0;
         if (dlon < -180.0) dlon += 360.0;
 
-        // Weight longitude difference by latitude to account for convergence at poles
         dlon *= cos_lat;
 
         const double dist_sq = dlat * dlat + dlon * dlon;
@@ -1142,13 +1120,11 @@ int ViewshedAnalyzer::findClosestFace(double lat, double lon) const {
     return closest_face;
 }
 
-// Coordinate transformations
 std::array<double, 3> ViewshedAnalyzer::latLonToCartesian(
     double lat, double lon, double elevation) const {
     if (coord_frame_ == CoordFrame::ECEF) {
         return ecefFromLatLon(lat, lon, elevation, body_radius_);
     } else {
-        // Compute ENU of the target w.r.t. ENU reference
         auto ecef = ecefFromLatLon(lat, lon, elevation, body_radius_);
         return ecefToEnu(ecef);
     }
@@ -1166,14 +1142,14 @@ std::pair<double, double> ViewshedAnalyzer::cartesianToLatLon(
     return {lat, lon};
 }
 
-// Calculate safe ray origin offset (matches illumination module approach)
 std::array<double, 3> ViewshedAnalyzer::calculateSafeRayOrigin(
     const std::array<double, 3>& surface_point,
     const std::array<double, 3>& normal,
     double offset_factor) const
 {
+    // r is the distance from the coordinate origin (the body center in a
+    // body-centered mesh), not from the scene center as in IlluminationModel
     const double r = vec_len(surface_point);
-    // 1 ppm of radius, minimum 1 cm — same formula as IlluminationModel
     const double eps_base = std::max(1e-6 * r, 0.01);
     const double offset = offset_factor * eps_base;
     return {
@@ -1183,7 +1159,6 @@ std::array<double, 3> ViewshedAnalyzer::calculateSafeRayOrigin(
     };
 }
 
-// Batch computation
 std::vector<ViewshedResult> ViewshedAnalyzer::computeMultipleViewsheds(
     const std::vector<ViewLocation>& locations,
     const ViewshedParams& params) {
@@ -1199,7 +1174,7 @@ std::vector<ViewshedResult> ViewshedAnalyzer::computeMultipleViewsheds(
     for (size_t i = 0; i < locations.size(); ++i) {
         results[i] = computeViewshed(locations[i], params);
         
-        // Progress reporting
+        // Shows the index of the location that finished, not the count of finished ones
         #pragma omp critical
         {
             std::cout << "\rComputing viewsheds: " << (i + 1) << "/" << locations.size()
@@ -1212,16 +1187,13 @@ std::vector<ViewshedResult> ViewshedAnalyzer::computeMultipleViewsheds(
     return results;
 }
 
-// Analyze visibility into specific region
 ViewshedResult ViewshedAnalyzer::analyzeRegionVisibility(
     const ViewLocation& observer,
     const std::vector<int>& target_faces,
     const ViewshedParams& params) {
     
-    // Compute normal viewshed
     ViewshedResult result = computeViewshed(observer, params);
     
-    // Count visibility into target region
     int visible_in_region = 0;
     double visible_region_area = 0.0;
     double total_region_area = 0.0;
@@ -1229,7 +1201,7 @@ ViewshedResult ViewshedAnalyzer::analyzeRegionVisibility(
     for (int face_idx : target_faces) {
         if (face_idx >= 0 && face_idx < result.visibility.size()) {
             double face_area = mesh_utils_->getFaceArea(face_idx);
-            total_region_area += face_area / 1e6;  // Convert to km²
+            total_region_area += face_area / 1e6;  // [km^2]
             
             if (result.visibility[face_idx] > 0) {
                 visible_in_region++;
@@ -1238,7 +1210,6 @@ ViewshedResult ViewshedAnalyzer::analyzeRegionVisibility(
         }
     }
     
-    // Report region-specific statistics
     std::cout << "Region visibility analysis:\n";
     std::cout << "  Target region: " << target_faces.size() << " faces\n";
     std::cout << "  Visible in region: " << visible_in_region 
@@ -1253,7 +1224,6 @@ ViewshedResult ViewshedAnalyzer::analyzeRegionVisibility(
     return result;
 }
 
-// Get faces in circular region
 std::vector<int> ViewshedAnalyzer::getFacesInRegion(
     double center_lat, double center_lon, double radius_km) const {
     
@@ -1261,7 +1231,6 @@ std::vector<int> ViewshedAnalyzer::getFacesInRegion(
     
     if (!mesh_) return faces;
     
-    // Convert center to Cartesian
     auto center = latLonToCartesian(center_lat, center_lon, 0.0);
     double radius_m = radius_km * 1000.0;
     
@@ -1281,7 +1250,6 @@ std::vector<int> ViewshedAnalyzer::getFacesInRegion(
     return faces;
 }
 
-// Get faces from boolean mask
 std::vector<int> ViewshedAnalyzer::getFacesFromMask(const std::vector<bool>& mask) const {
     std::vector<int> faces;
     
@@ -1294,7 +1262,6 @@ std::vector<int> ViewshedAnalyzer::getFacesFromMask(const std::vector<bool>& mas
     return faces;
 }
 
-// Load viewpoints from CSV file
 std::vector<ViewLocation> ViewshedAnalyzer::loadViewpointsFromFile(
     const std::string& filename) const {
     
@@ -1312,20 +1279,20 @@ std::vector<ViewLocation> ViewshedAnalyzer::loadViewpointsFromFile(
     while (std::getline(file, line)) {
         line_num++;
         
-        // Skip comments and empty lines
         if (line.empty() || line[0] == '#') continue;
         
-        // Check if header
+        // Header test. It applies to every line, so a data row whose label
+        // contains "lat" or "label" is also skipped.
         if (line.find("label") != std::string::npos || 
             line.find("lat") != std::string::npos) {
-            continue;  // Skip header
+            continue;
         }
         
         std::istringstream iss(line);
         std::string label;
         double lat, lon, height = 2.0;
         
-        // Parse CSV line
+        // label,lat,lon[,height]
         if (std::getline(iss, label, ',')) {
             std::string lat_str, lon_str, height_str;
             
@@ -1334,7 +1301,6 @@ std::vector<ViewLocation> ViewshedAnalyzer::loadViewpointsFromFile(
                     lat = std::stod(lat_str);
                     lon = std::stod(lon_str);
                     
-                    // Optional height
                     if (std::getline(iss, height_str, ',')) {
                         height = std::stod(height_str);
                     }
@@ -1353,7 +1319,6 @@ std::vector<ViewLocation> ViewshedAnalyzer::loadViewpointsFromFile(
     return locations;
 }
 
-// Export to VTK with viewpoint marking
 bool ViewshedAnalyzer::exportToVTK(
     const std::string& filename,
     const ViewshedResult& result,
@@ -1365,7 +1330,7 @@ bool ViewshedAnalyzer::exportToVTK(
     }
     std::filesystem::path out = filename;
     if (!out.has_extension() || out.extension() == ".vtk" || out.extension() == ".VTK") {
-        out.replace_extension(".vtu"); // ensure VTU for ParaView PVD compatibility
+        out.replace_extension(".vtu"); // VTU, the format a PVD collection references
     }
     if (!out.parent_path().empty()) {
         std::error_code ec;
@@ -1374,7 +1339,6 @@ bool ViewshedAnalyzer::exportToVTK(
     return writeVTU_UnstructuredGrid(out.string(), mesh_, result, /*time_value*/ 0.0, mark_viewpoint);
 }
 
-// Export a ParaView PVD collection referencing .vtu time steps
 bool ViewshedAnalyzer::exportToPVD(
     const std::string& pvd_filename,
     const std::vector<ViewshedResult>& results,
@@ -1395,7 +1359,7 @@ bool ViewshedAnalyzer::exportToPVD(
         fs::create_directories(pvd_path.parent_path(), ec);
     }
 
-    const std::string stem = pvd_path.stem().string(); // base name for steps
+    const std::string stem = pvd_path.stem().string(); // Base name of the step files
     std::vector<std::string> step_files;
     step_files.reserve(results.size());
 
@@ -1404,12 +1368,12 @@ bool ViewshedAnalyzer::exportToPVD(
         name << stem << "_" << std::setfill('0') << std::setw(4) << i << ".vtu";
         fs::path vtu_path = pvd_path.parent_path() / name.str();
 
-        double time_value = static_cast<double>(i); // simple increasing timestep
+        double time_value = static_cast<double>(i); // Step index as the time value
         if (!writeVTU_UnstructuredGrid(vtu_path.string(), mesh_, results[i], time_value, mark_viewpoints)) {
             std::cerr << "exportToPVD: failed to write " << vtu_path << "\n";
             return false;
         }
-        step_files.push_back(name.str()); // relative path
+        step_files.push_back(name.str()); // Relative to the .pvd file
     }
 
     std::ofstream pvd(pvd_path.string(), std::ios::binary);
@@ -1431,20 +1395,17 @@ bool ViewshedAnalyzer::exportToPVD(
 }
 
 #ifdef HAS_HDF5
-// Export to HDF5
 bool ViewshedAnalyzer::exportToHDF5(
     const std::string& filename,
     const std::vector<ViewshedResult>& results) const {
     
     try {
-        // Create HDF5 file
         H5::H5File file(filename, H5F_ACC_TRUNC);
         
-        // Write mesh data (once)
+        // /mesh: written once
         {
             H5::Group mesh_group = file.createGroup("/mesh");
             
-            // Write vertices
             hsize_t vert_dims[2] = {mesh_->vertices.size(), 3};
             H5::DataSpace vert_space(2, vert_dims);
             H5::DataSet vert_dataset = mesh_group.createDataSet("vertices", 
@@ -1458,7 +1419,6 @@ bool ViewshedAnalyzer::exportToHDF5(
             }
             vert_dataset.write(vert_data.data(), H5::PredType::NATIVE_DOUBLE);
             
-            // Write faces
             hsize_t face_dims[2] = {mesh_->faces.size(), 3};
             H5::DataSpace face_space(2, face_dims);
             H5::DataSet face_dataset = mesh_group.createDataSet("faces", 
@@ -1472,7 +1432,7 @@ bool ViewshedAnalyzer::exportToHDF5(
             }
             face_dataset.write(face_data.data(), H5::PredType::NATIVE_INT);
 
-            // Write per-face geographic data
+            // Per-face arrays, each only if it has one entry per face
             const size_t n_faces = mesh_->faces.size();
             hsize_t face1d_dims[1] = {n_faces};
             H5::DataSpace face1d_space(1, face1d_dims);
@@ -1508,7 +1468,7 @@ bool ViewshedAnalyzer::exportToHDF5(
             }
         }
 
-        // Write viewshed results
+        // /viewsheds/viewshed_<i>: one group per observer
         H5::Group viewsheds_group = file.createGroup("/viewsheds");
         
         for (size_t i = 0; i < results.size(); ++i) {
@@ -1517,57 +1477,49 @@ bool ViewshedAnalyzer::exportToHDF5(
             std::string group_name = "viewshed_" + std::to_string(i);
             H5::Group vgroup = viewsheds_group.createGroup(group_name);
             
-            // Write visibility
             hsize_t vis_dims[1] = {result.visibility.size()};
             H5::DataSpace vis_space(1, vis_dims);
             H5::DataSet vis_dataset = vgroup.createDataSet("visibility", 
                 H5::PredType::NATIVE_FLOAT, vis_space);
             vis_dataset.write(result.visibility.data(), H5::PredType::NATIVE_FLOAT);
             
-            // Write distance
+            // [km], -1 if not visible
             H5::DataSet dist_dataset = vgroup.createDataSet("distance", 
                 H5::PredType::NATIVE_FLOAT, vis_space);
             dist_dataset.write(result.distance.data(), H5::PredType::NATIVE_FLOAT);
             
-            // Write elevation angles
             H5::DataSet elev_dataset = vgroup.createDataSet("elevation_angle", 
                 H5::PredType::NATIVE_FLOAT, vis_space);
             elev_dataset.write(result.elevation_angle.data(), H5::PredType::NATIVE_FLOAT);
             
-            // Write azimuth
             H5::DataSet az_dataset = vgroup.createDataSet("azimuth",
                 H5::PredType::NATIVE_FLOAT, vis_space);
             az_dataset.write(result.azimuth.data(), H5::PredType::NATIVE_FLOAT);
 
-            // Write emission angle
             if (!result.emission_angle.empty()) {
                 H5::DataSet em_dataset = vgroup.createDataSet("emission_angle",
                     H5::PredType::NATIVE_FLOAT, vis_space);
                 em_dataset.write(result.emission_angle.data(), H5::PredType::NATIVE_FLOAT);
             }
 
-            // Write incidence cosine
             if (!result.incidence_cos.empty()) {
                 H5::DataSet ic_dataset = vgroup.createDataSet("incidence_cos",
                     H5::PredType::NATIVE_FLOAT, vis_space);
                 ic_dataset.write(result.incidence_cos.data(), H5::PredType::NATIVE_FLOAT);
             }
 
-            // Write face area
             if (!result.face_area_m2.empty()) {
                 H5::DataSet fa_dataset = vgroup.createDataSet("face_area_m2",
                     H5::PredType::NATIVE_FLOAT, vis_space);
                 fa_dataset.write(result.face_area_m2.data(), H5::PredType::NATIVE_FLOAT);
             }
 
-            // Write viewpoint face index
             hsize_t scalar_dims[1] = {1};
             H5::DataSpace scalar_space(1, scalar_dims);
             H5::DataSet vp_dataset = vgroup.createDataSet("viewpoint_face_index", 
                 H5::PredType::NATIVE_INT, scalar_space);
             vp_dataset.write(&result.viewpoint_face_index, H5::PredType::NATIVE_INT);
             
-            // Write location metadata
             H5::Group loc_group = vgroup.createGroup("location");
             
             H5::DataSet lat_dataset = loc_group.createDataSet("latitude", 
@@ -1582,19 +1534,17 @@ bool ViewshedAnalyzer::exportToHDF5(
                 H5::PredType::NATIVE_DOUBLE, scalar_space);
             height_dataset.write(&result.location.height, H5::PredType::NATIVE_DOUBLE);
             
-            // Write label as attribute
+            // Label and UTC time are string attributes of the location group
             H5::StrType str_type(H5::PredType::C_S1, result.location.label.size() + 1);
             H5::Attribute label_attr = loc_group.createAttribute("label", str_type, scalar_space);
             label_attr.write(str_type, result.location.label);
 
-            // Write UTC timestamp as attribute (if present)
             if (!result.location.utc_timestamp.empty()) {
                 H5::StrType ts_type(H5::PredType::C_S1, result.location.utc_timestamp.size() + 1);
                 H5::Attribute ts_attr = loc_group.createAttribute("utc_timestamp", ts_type, scalar_space);
                 ts_attr.write(ts_type, result.location.utc_timestamp);
             }
 
-            // Write statistics
             H5::Group stats_group = vgroup.createGroup("statistics");
             
             H5::DataSet nvis_dataset = stats_group.createDataSet("num_visible_faces", 
@@ -1613,14 +1563,12 @@ bool ViewshedAnalyzer::exportToHDF5(
                 H5::PredType::NATIVE_DOUBLE, scalar_space);
             meanr_dataset.write(&result.mean_visible_range_km, H5::PredType::NATIVE_DOUBLE);
             
-            // Write visibility bounds
             hsize_t bounds_dims[1] = {4};
             H5::DataSpace bounds_space(1, bounds_dims);
             H5::DataSet bounds_dataset = stats_group.createDataSet("visibility_bounds", 
                 H5::PredType::NATIVE_DOUBLE, bounds_space);
             bounds_dataset.write(result.visibility_bounds.data(), H5::PredType::NATIVE_DOUBLE);
             
-            // Write horizon profile if present
             if (!result.horizon_profile.empty()) {
                 H5::Group horizon_group = vgroup.createGroup("horizon_profile");
                 
@@ -1657,10 +1605,9 @@ bool ViewshedAnalyzer::exportToHDF5(
 }
 #endif
 
-// Internal helpers for VTU/PVD writing
 namespace {
 
-// Ensure we always write .vtu extension
+// Replace any extension other than .vtu by .vtu
 static std::string ensure_vtu_extension(const std::string& path) {
     std::filesystem::path p(path);
     if (!p.has_extension() || p.extension() != ".vtu") {
@@ -1669,7 +1616,9 @@ static std::string ensure_vtu_extension(const std::string& path) {
     return p.string();
 }
 
-// Minimal, robust VTU (ASCII) writer for UnstructuredGrid with triangle cells
+// Write the mesh as an ASCII VTU UnstructuredGrid of triangles, with the viewshed
+// arrays as cell data and time_value as the TimeValue field. Parent directories
+// are created.
 static bool writeVTU_UnstructuredGrid(
     const std::string& vtu_path,
     const std::shared_ptr<Mesh>& mesh,
@@ -1685,7 +1634,6 @@ static bool writeVTU_UnstructuredGrid(
     const size_t nPts = mesh->vertices.size();
     const size_t nCells = mesh->faces.size();
 
-    // Build connectivity, offsets, types
     std::ostringstream conn, offs, types;
     int offset = 0;
     for (const auto& f : mesh->faces) {
@@ -1695,7 +1643,7 @@ static bool writeVTU_UnstructuredGrid(
         types << 5 << "\n"; // VTK_TRIANGLE = 5
     }
 
-    // Points (Float64)
+    // Points as Float64, 15 digits after the decimal point
     std::ostringstream pts;
     pts.setf(std::ios::scientific);
     pts.precision(15);
@@ -1703,7 +1651,7 @@ static bool writeVTU_UnstructuredGrid(
         pts << p[0] << " " << p[1] << " " << p[2] << "\n";
     }
 
-    // Writer for Float32 cell arrays (pad/validate size)
+    // Float32 cell array. An array without one value per cell is written as zeros.
     auto writeFloatArray = [&](const char* name, const std::vector<float>& data) -> std::string {
         std::ostringstream ss;
         ss.setf(std::ios::scientific);
@@ -1718,7 +1666,7 @@ static bool writeVTU_UnstructuredGrid(
         return ss.str();
     };
 
-    // Optional viewpoint mask
+    // 1 at the observer's face, 0 elsewhere
     std::vector<float> vp_mask;
     if (mark_viewpoint && result.viewpoint_face_index >= 0) {
         vp_mask.assign(nCells, 0.0f);
@@ -1726,14 +1674,12 @@ static bool writeVTU_UnstructuredGrid(
         if (idx < nCells) vp_mask[idx] = 1.0f;
     }
 
-    // Assemble VTU XML
-    // NOTE: <FieldData> must be a child of <UnstructuredGrid>, NOT <Piece>.
-    // Valid <Piece> children are: <PointData>, <CellData>, <Points>, <Cells>.
+    // FieldData belongs to UnstructuredGrid, not to Piece, whose children are
+    // PointData, CellData, Points and Cells
     std::ostringstream xml;
     xml << "<?xml version=\"1.0\"?>\n";
     xml << "<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n";
     xml << "  <UnstructuredGrid>\n";
-    // FieldData: metadata outside Piece (TimeValue for PVD time series)
     xml << "    <FieldData>\n";
     xml << "      <DataArray type=\"Float64\" Name=\"TimeValue\" NumberOfTuples=\"1\" format=\"ascii\">\n";
     xml << "        " << std::setprecision(16) << time_value << "\n";
@@ -1772,7 +1718,6 @@ static bool writeVTU_UnstructuredGrid(
     xml << "  </UnstructuredGrid>\n";
     xml << "</VTKFile>\n";
 
-    // Ensure directory exists and write file
     std::filesystem::path outp = ensure_vtu_extension(vtu_path);
     if (!outp.parent_path().empty()) {
         std::error_code ec;
