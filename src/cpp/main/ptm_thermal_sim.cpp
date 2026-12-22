@@ -15208,10 +15208,10 @@ bool runThermalForSelectedFaces_GPU(
         // iteration 0 comes from the indirect flux alone. Under seed_series the
         // re-seed below replaces it.
         if (post_eq_T_state.size() != n_layers * n_faces_total) {
-            std::cerr << "[Re-thermal] FATAL: post_eq_T_state size "
+            std::cerr << "[Re-thermal] WARNING: post_eq_T_state size "
                       << post_eq_T_state.size() << " != n_layers * n_faces "
                       << (n_layers * n_faces_total)
-                      << ": the post-equilibration state of coupling iteration 0 does not match this mesh and grid."
+                      << ": the post-equilibration state of coupling iteration 0 does not match this mesh and grid. The GPU re-thermal pass stops and the coupling falls back to the CPU re-thermal."
                       << std::endl;
             return false;
         }
