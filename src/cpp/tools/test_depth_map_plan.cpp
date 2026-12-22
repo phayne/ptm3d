@@ -1,21 +1,17 @@
-// test_depth_map_plan -- the refusal surface and the arithmetic of
-// thermal/depth_map_plan.h, with no mesh, no solver and no GPU.
-//
-// This is the gate that a depth request either resolves to something a
-// reviewer can check or is refused with a message naming the fix. Every
-// refusal listed in the header gets its OWN arm here, because a refusal that
-// is never fired is a refusal that does not exist -- the class of defect that
-// let a Hapke checkpoint and a Hayne checkpoint hash equal inside the guard
-// that existed to separate them.
-//
-// The interpolation arithmetic is checked two ways that can disagree:
-//   * against hand-computed weights on a known grid, and
-//   * against the damped-wave closed form, which is also what
-//     test_thermal_wave_depth scores the ENGINE's solution against. If the
-//     sampler and the bias predictor ever disagree about what "the value at
-//     depth" means, the second check moves and the first does not.
-//
-// Build: part of the standalone C++ test set (no ctest, no pytest).
+/**
+ * @file test_depth_map_plan.cpp
+ * @brief Tests of the depth-map plan in thermal/depth_map_plan.h.
+ *
+ * Depth resolution, interpolation weights, the interpolation error budget, the accumulator and
+ * every refusal are checked with no mesh, solver or GPU. Every refusal the header lists is
+ * triggered here, and its message must name the setting to change. The interpolation is checked
+ * against hand-computed weights on a known grid and against the damped-wave closed form, the form
+ * test_thermal_wave_depth uses to score the engine's solution, so a disagreement about the value at
+ * a depth shows in one check and not the other. The program exits 0 only if every check passes.
+ * Values are compared with == or to the stated tolerance: 1e-15 m for residuals, 1e-15 for weights,
+ * 1e-12 K for an interpolated temperature, 1e-13 K for an average, 1e-14 for a bias coefficient
+ * (1e-15 on a node), 0.5 MiB for the size estimate.
+ */
 
 #include "../thermal/depth_map_plan.h"
 
@@ -31,9 +27,10 @@ using namespace thermal::depthmap;
 
 namespace {
 
-int g_checks = 0;
-int g_failed = 0;
+int g_checks = 0;   // checks run
+int g_failed = 0;   // checks failed
 
+/// Print and count one check.
 void check(bool ok, const std::string& what) {
     ++g_checks;
     if (!ok) {
@@ -44,6 +41,7 @@ void check(bool ok, const std::string& what) {
     }
 }
 
+/// Check |got - want| <= tol.
 void checkNear(double got, double want, double tol, const std::string& what) {
     const bool ok = std::fabs(got - want) <= tol;
     ++g_checks;
@@ -56,7 +54,7 @@ void checkNear(double got, double want, double tol, const std::string& what) {
     }
 }
 
-// A refusal arm: the request must fail AND the message must name the fix.
+/// The request must be refused, with a message that contains must_contain.
 void checkRefused(const Request& req, const std::vector<double>& z,
                   const std::string& must_contain, const std::string& what) {
     Plan p;
@@ -79,10 +77,8 @@ void checkRefused(const Request& req, const std::vector<double>& z,
     std::cout << "  ok    " << what << "\n        -> " << refusal << "\n";
 }
 
-// The negative half of a refusal arm: the request must still fail, and the
-// message must NOT contain a string. Needed because "names the fix" is only
-// half the property -- a message can name the right knob AND the wrong one in
-// the same sentence, and `find(must_contain) != npos` cannot see that.
+/// The request must be refused, with a message that does not contain must_not_contain. A
+/// message can name the right setting and a wrong one together, which checkRefused() cannot see.
 void checkRefusalLacks(const Request& req, const std::vector<double>& z,
                        const std::string& must_not_contain,
                        const std::string& what) {
@@ -106,13 +102,13 @@ void checkRefusalLacks(const Request& req, const std::vector<double>& z,
     std::cout << "  ok    " << what << "\n";
 }
 
-// A small, deliberately NON-uniform grid: uniform spacing would make several
-// of these checks pass for the wrong reason (the g1-from-dz[i] falsification in
-// test_thermal_wave_depth is exactly that trap).
+/// Small grid with non-uniform spacing [m]. On a uniform grid several checks would pass even
+/// with the wrong spacing in a formula.
 std::vector<double> demoGrid() {
     return {0.0, 0.01, 0.025, 0.05, 0.09, 0.15, 0.25, 0.40, 0.65, 1.00};
 }
 
+/// Request for the given depths [m] with the default statistics.
 Request baseRequest(std::vector<double> depths, bool snap) {
     Request r;
     r.depths_m = std::move(depths);
@@ -122,11 +118,12 @@ Request baseRequest(std::vector<double> depths, bool snap) {
 
 }  // namespace
 
+/// Run all checks. Exit 0 if every check passes, 1 otherwise.
 int main() {
     std::cout << "=== test_depth_map_plan ===\n";
     const std::vector<double> z = demoGrid();
 
-    // ---------------------------------------------------------------- empty
+    // No depths requested: accepted, empty plan, no output
     {
         std::cout << "\n[A] no depths requested is not a refusal (byte-neutral default)\n";
         Request r;
@@ -140,7 +137,7 @@ int main() {
         check(refusal.empty(), "empty request produces no refusal text");
     }
 
-    // ------------------------------------------------------- exact-node math
+    // Depths on nodes resolve to the node with zero residual
     {
         std::cout << "\n[B] on-node depths resolve exactly, with zero residual\n";
         Plan p;
@@ -156,7 +153,7 @@ int main() {
         check(p.entries[0].on_node, "z=0 is on-node");
         checkNear(p.entries[1].resolved_m, 0.05, 0.0, "z=0.05 resolves to 0.05");
         check(p.entries[1].j == 3 && p.entries[1].w == 0.0, "z=0.05 -> (j=3, w=0)");
-        // The deepest node is the special case: j is capped at n-2 and w = 1.
+        // The deepest node is the special case: j is capped at n - 2 and w = 1
         check(p.entries[2].j == (int)z.size() - 2 && p.entries[2].w == 1.0,
               "deepest node -> (j=n-2, w=1)");
         checkNear(p.entries[2].resolved_m, 1.0, 0.0, "deepest node resolves to 1.0");
@@ -169,20 +166,17 @@ int main() {
         }
     }
 
-    // --------------------------------------------------------------- snapping
+    // Snapping to the nearest node reports the snapped depth and the residual
     {
         std::cout << "\n[C] snap-to-node reports the snapped depth AND the residual\n";
         Plan p;
         std::string refusal;
         std::vector<std::string> warn;
-        // 0.031 sits between nodes 0.025 (j=2) and 0.05 (j=3); w = 0.24 -> snaps
-        // DOWN to 0.025. 0.20 sits between 0.15 and 0.25, i.e. a tie in exact
-        // arithmetic -- and in binary floating point (0.20-0.15)/(0.25-0.15)
-        // evaluates to 0.5000000000000003, so it snaps UP. That is not a defect
-        // to hide: a request that lands within an ulp of a cell midpoint has no
-        // meaningful "nearer" node, which is exactly why the file name carries
-        // the SNAPPED depth and the residual is always reported rather than the
-        // user being left to assume they got what they typed.
+        // 0.031 lies between nodes 0.025 (j = 2) and 0.05 (j = 3) with w = 0.24, so it snaps down
+        // to 0.025. 0.20 is the midpoint of 0.15 and 0.25, but in binary floating point
+        // (0.20 - 0.15)/(0.25 - 0.15) evaluates to 0.5000000000000001, so it snaps up. Near a
+        // midpoint neither node is meaningfully nearer, which is why the file name carries the
+        // snapped depth and the residual is reported.
         auto r = baseRequest({0.031, 0.20}, /*snap=*/true);
         const bool ok = buildPlan(r, z.data(), (int)z.size(), 0.0, 0, false, p,
                                   refusal, warn);
@@ -197,8 +191,8 @@ int main() {
         check(p.entries[0].field == "temperature_z0p025m",
               "the file name carries the SNAPPED depth, not the requested one");
 
-        // An EXACT tie (all values representable in binary) resolves to the
-        // shallower node, deterministically: w <= 0.5 snaps down.
+        // An exact tie (all values representable in binary) goes to the shallower node: w <= 0.5
+        // snaps down.
         const std::vector<double> zt = {0.0, 0.25, 0.5};
         Plan pt;
         std::string ref_t;
@@ -211,7 +205,7 @@ int main() {
         checkNear(pt.entries[0].resolved_m, 0.0, 0.0, "exact tie resolves to 0.0");
     }
 
-    // ------------------------------------------------------------ interpolate
+    // Without snapping the weights are linear in z and the sampler reproduces them
     {
         std::cout << "\n[D] snap off: weights are the plain linear ones, and the "
                      "sampler reproduces them\n";
@@ -226,12 +220,12 @@ int main() {
         check(e.j == 2, "0.031 brackets on j=2");
         checkNear(e.w, (0.031 - 0.025) / (0.05 - 0.025), 1e-15, "w = 0.24");
         check(!e.on_node, "off-node entry is not marked on-node");
-        // A column that is linear in z must be reproduced EXACTLY by the sampler.
+        // A column linear in z must be reproduced to round-off
         std::vector<double> col(z.size());
         for (size_t i = 0; i < z.size(); ++i) col[i] = 100.0 + 37.0 * z[i];
         checkNear(sampleColumn(e, col.data(), 1), 100.0 + 37.0 * 0.031, 1e-12,
                   "linear column is interpolated exactly");
-        // Strided (SoA) access must give the same answer as contiguous.
+        // Strided (structure-of-arrays) access must give the same value as contiguous access
         const std::ptrdiff_t S = 8;
         std::vector<double> soa(z.size() * S, -1.0);
         for (size_t i = 0; i < z.size(); ++i) soa[i * S + 3] = col[i];
@@ -241,11 +235,11 @@ int main() {
         check(!warn.empty(), "snap-off emits the interpolation-bias warning");
     }
 
-    // ------------------------------------------------------- the error budget
+    // Error budget against the damped-wave closed form, and zero on a node
     {
         std::cout << "\n[E] the reported bias matches the damped-wave closed form, "
                      "and is exactly zero on a node\n";
-        const double delta = 0.06;   // m, a plausible lunar diurnal skin depth
+        const double delta = 0.06;   // a lunar diurnal skin depth [m]
         Plan p;
         std::string refusal;
         std::vector<std::string> warn;
@@ -254,8 +248,9 @@ int main() {
                                   refusal, warn);
         check(ok, std::string("built: ") + refusal);
 
-        // Independent re-derivation with std::complex, i.e. a different code
-        // path from the header's hand-rolled real/imaginary split.
+        // Independent evaluation with std::complex, a different code path from the header's
+        // separate real and imaginary parts. E(z) = exp(-(1 + i) z / delta_h), with
+        // delta_h = delta / sqrt(h) for harmonic h.
         const Entry& e = p.entries[0];
         check(e.bias_max_per_A.size() == (size_t)kBiasHarmonics &&
               e.bias_inst_per_A.size() == (size_t)kBiasHarmonics,
@@ -274,22 +269,20 @@ int main() {
             checkNear(e.bias_inst_per_A[h - 1], want_inst, 1e-14,
                       "h=" + std::to_string(h) +
                       " bias_instantaneous matches std::complex re-derivation");
-            // The bound relation that the JSON's wording rests on: the
-            // instantaneous coefficient must dominate the max coefficient, at
-            // EVERY harmonic. If it ever did not, the manifest would be telling
-            // a user that a bound is a bound when it is not.
+            // The manifest describes the instantaneous coefficient as a bound on the error of the
+            // max, so it must be >= |bias_max| at every harmonic (reverse triangle inequality)
             check(e.bias_inst_per_A[h - 1] >= std::fabs(e.bias_max_per_A[h - 1]),
                   "h=" + std::to_string(h) +
                   ": the instantaneous coefficient bounds the max coefficient");
         }
 
-        // The trap the arrays exist to close: the coefficient GROWS with
-        // harmonic number, so a fundamental-only budget under-predicts.
+        // The coefficient grows with harmonic number, so a budget for the fundamental alone
+        // would understate the error
         check(e.bias_inst_per_A[kBiasHarmonics - 1] > e.bias_inst_per_A[0],
               "the bias coefficient grows with harmonic number (h=4 > h=1), which "
               "is why a fundamental-only figure would under-predict");
 
-        // On a node every coefficient is identically zero, at every harmonic.
+        // On a node every coefficient is zero at every harmonic
         const Entry& en = p.entries[1];
         check(en.on_node, "0.05 is on a node");
         for (int h = 0; h < kBiasHarmonics; ++h) {
@@ -300,7 +293,8 @@ int main() {
         }
     }
 
-    // ------------------------------------------------------ the accumulator
+    // The accumulator reduces average, max and min over a window. The surface override
+    // replaces z = 0 only.
     {
         std::cout << "\n[F] the accumulator reduces avg/max/min over a window, and "
                      "the surface override reaches z=0 only\n";
@@ -312,8 +306,8 @@ int main() {
 
         Accumulator acc;
         acc.allocate(p.size(), /*faces=*/2);
-        // Face 0: node 0 sweeps 100,200,300 while the override says 111,222,333.
-        // Node 3 (z=0.05) holds 50,60,70.
+        // Face 0: node 0 takes 100, 200, 300 K while the override gives 111, 222, 333 K.
+        // Node 3 (z = 0.05 m) takes 50, 60, 70 K.
         const double node0[3] = {100.0, 200.0, 300.0};
         const double ovr[3]   = {111.0, 222.0, 333.0};
         const double node3[3] = { 50.0,  60.0,  70.0};
@@ -338,10 +332,8 @@ int main() {
         checkNear(acc.vmin[1 * 2 + 1], 50.0, 0.0, "z=0.05 min on face 1");
         checkNear(acc.sum[1 * 2 + 1] / 3.0, 60.0, 1e-13, "z=0.05 avg on face 1");
 
-        // resetFace is what the radiation-coupling re-thermal uses: a
-        // re-integrated face must REPLACE its contribution, never add a second
-        // one on top of iteration 0's. Check that it leaves the face pristine
-        // and its neighbor untouched.
+        // resetFace clears one face so that a face integrated again under radiation coupling
+        // replaces its first contribution instead of adding to it. The other face is unchanged.
         acc.resetFace(0);
         check(acc.count[0] == 0u, "resetFace zeroes that face's sample count");
         check(acc.sum[0 * 2 + 0] == 0.0, "resetFace zeroes that face's sum");
@@ -349,13 +341,10 @@ int main() {
               "resetFace restores the max sentinel");
         check(acc.vmin[1 * 2 + 0] == std::numeric_limits<double>::max(),
               "resetFace covers every depth of that face");
-        // ⛔ The sentinels must stay FINITE. The OpenCL mirror is compiled
-        // `-cl-fast-relaxed-math`, which implies `-cl-finite-math-only`: a
-        // device compiler may assume no operand of fmax/fmin is infinite, and
-        // there is no OpenCL `-fno-finite-math-only`. An infinite seed could
-        // then ship every max map as -inf with a correct-looking sample count.
-        // Pinned here so a "tidy-up" back to infinity fails a test instead of a
-        // production run.
+        // The max and min sentinels must be finite. The OpenCL kernel is built with
+        // -cl-fast-relaxed-math, which implies -cl-finite-math-only, so the device compiler may
+        // assume no operand of fmax or fmin is infinite. An infinite seed could then produce a max
+        // map of -inf with a correct sample count.
         Accumulator fresh;
         fresh.allocate(1, 1);
         check(std::isfinite(fresh.vmax[0]) && std::isfinite(fresh.vmin[0]),
@@ -367,7 +356,7 @@ int main() {
         check(acc.count[1] == 3u, "resetFace leaves the other face's count alone");
     }
 
-    // ------------------------------------------------------------- size guard
+    // A product above the size ceiling is refused
     {
         std::cout << "\n[G] the size guard refuses a product that is a disk event\n";
         Plan p;
@@ -381,7 +370,7 @@ int main() {
         checkNear(mib, 137.2, 0.5, "projected size (MiB) matches the plan's table");
 
         Request tight = r;
-        tight.max_bytes = 1ull << 20;   // 1 MiB
+        tight.max_bytes = 1ull << 20;   // 1 MiB [bytes]
         Plan p2;
         std::string ref2;
         std::vector<std::string> w2;
@@ -393,22 +382,16 @@ int main() {
         check(p2.empty(), "a refused plan is left empty, not half-built");
     }
 
-    // ---------------------------------------------------------- the refusals
+    // Every refusal in the header is triggered and names the fix
     {
         std::cout << "\n[H] every refusal in the header fires, and names the fix\n";
         checkRefused(baseRequest({-0.1}, true), z, "negative",
                      "negative depth");
         checkRefused(baseRequest({std::nan("")}, true), z, "non-finite",
                      "non-finite depth");
-        // ⛔ `thermal.thermal_b`, NOT `thermal.grid_b`. The C++ FIELD is
-        // `config.thermal.grid_b`; the YAML KEY the parser reads is
-        // `thermal_b` (config_parser.cpp: getWithDefault(thermal, "thermal_b",
-        // config.thermal.grid_b)). The refusal shipped naming the field, so it
-        // told the reader to increase a key that does not exist and that the
-        // engine would silently ignore if they added it.
-        // Both directions are
-        // asserted: the old spelling is not a substring of the new one, so the
-        // negative arm is what fails if it ever comes back.
+        // A depth below the deepest node must name the YAML key thermal.thermal_b, which the parser
+        // reads into the C++ field config.thermal.grid_b. thermal.grid_b is not a configuration key,
+        // and the second check fails if the message names it as well.
         checkRefused(baseRequest({1.5}, true), z, "thermal.thermal_b",
                      "depth below the deepest node names the YAML key "
                      "thermal.thermal_b (D9)");
@@ -448,7 +431,7 @@ int main() {
         }
     }
 
-    // ------------------------------------------------------------- the manifest
+    // The depth manifest carries the requested and resolved depths, the weights and the budget
     {
         std::cout << "\n[I] the z-manifest carries the snapped depth, the weights "
                      "and the budget\n";
@@ -472,7 +455,7 @@ int main() {
         check(js.find("\"accumulation_window\": \"[0,720)\"") != std::string::npos,
               "manifest records the accumulation window");
 
-        // A plan with no skin depth must emit null, not a fabricated number.
+        // With no skin depth the budget is written as null, and a warning is issued
         Plan q;
         std::vector<std::string> w2;
         buildPlan(r, z.data(), (int)z.size(), 0.0, 0, false, q, refusal, w2);

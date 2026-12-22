@@ -1,18 +1,22 @@
-// test_lateral_network.cpp -- gates for ptm::lateral::Network, the fused all-layer lateral
-// stages the engine runs (perf fusion, 2026-10-21). Links libthermal, i.e. the SAME
-// OpenMP-compiled object code as ptm_thermal_sim.
-//
-//   N1  thread invariance: Network at 1 thread and at 8 threads give BIT-IDENTICAL T and
-//       increments (fixed 8192-face chunks; the per-block code does not depend on the thread).
-//   N2  equivalence to the single-layer path: per layer, Network == backwardEulerStep(BE) and
-//       explicitIncrement to round-off. Not bit-for-bit by construction: libthermal is built
-//       with -ffast-math, so the compiler may reassociate the vectorized reductions of the two
-//       code shapes differently. Bar: max |dT| <= 1e-9 K after 20 coupled steps (reported).
-//   N3  the PCG iteration counts agree with the single-layer path (same iterations per layer).
-//   N4  a capped solve (rel_tol < 0, unreachable) is reported and applies NOTHING to any layer.
-//   N5  closure: per step |sum C dT| / sum |C dT| <= 1e-12 on every layer.
-//   N6  implicitCoupled on a zero-area face with every edge inactive: no cap, == the exact column solve.
-// Mesh: skewed lattice with > 1 chunk per layer (so chunk boundaries are exercised).
+/**
+ * @file test_lateral_network.cpp
+ * @brief Tests of ptm::lateral::Network against the single-layer lateral functions.
+ *
+ * Network holds the all-layer lateral stages the engine runs. Links libthermal, the same OpenMP
+ * object code as ptm_thermal_sim. A jittered lattice of 28,800 faces (4 chunks of 8192 per layer,
+ * so chunk boundaries are crossed), 6 node layers, random fields, 30% of the edges inactive, and 20
+ * steps of tau = 3322 s, each an explicit increment and a backward-Euler solve at rel_tol 1e-8. The
+ * program exits 0 only if every check passes. Results at 1 and 8 threads must be equal in every
+ * value (compared with ==). Temperatures and last-step increments must agree with the single-layer
+ * functions (explicitIncrement and backwardEulerStep with Scheme::BackwardEuler) to 1e-9 K. They
+ * are not expected to be equal in every bit, because libthermal is compiled with -ffast-math and
+ * the two loop shapes may be vectorized differently. The conjugate-gradient iterations summed over
+ * layers must equal those of the single-layer path on every step. A solve that cannot converge must
+ * be reported as capped and change no layer. Energy closure |sum_i Q_i| / sum_i |Q_i| must be <=
+ * 1e-12 on every layer and step. implicitCoupled on a mesh with a zero-area face must not cap and
+ * must match the column-by-column tridiagonal solve to 1e-10 K. Exit 2 if a solve of the comparison
+ * runs caps.
+ */
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -28,8 +32,11 @@ using namespace ptm::lateral;
 static int g_fail = 0;
 #define CHECK(cond, ...) do { if (!(cond)) { std::printf("  FAIL: "); std::printf(__VA_ARGS__); std::printf("\n"); ++g_fail; } } while (0)
 
+/// Triangle mesh: v holds x, y, z per vertex [m], f holds three vertex indices per face.
 struct Mesh { std::vector<double> v; std::vector<int64_t> f; };
 
+/// Equilateral triangular lattice of nrows x ncols cells with edge a [m]. Interior points move by
+/// up to jitter a in x and jitter a sqrt(3)/2 in y. Boundary points stay fixed.
 static Mesh lattice(int nrows, int ncols, double a, double jitter, unsigned seed) {
     Mesh m;
     std::mt19937 rng(seed);
@@ -55,8 +62,9 @@ static Mesh lattice(int nrows, int ncols, double a, double jitter, unsigned seed
     return m;
 }
 
+/// Run all checks. Exit 0 if every check passes, 1 if one fails, 2 if a comparison run caps.
 int main() {
-    // 120 x 120 points -> 28,800 faces = 4 chunks per layer; 2.5 mm facets (Moon3D scale).
+    // 120 x 120 cells, 28,800 faces, 4 chunks per layer, 2.5 mm facets
     Mesh m = lattice(120, 120, 2.5e-3, 0.3, 3);
     Adjacency A = build(m.v, m.f, {});
     const int64_t nf = A.n_faces;
@@ -68,7 +76,7 @@ int main() {
     std::uniform_real_distribution<double> UT(40.0, 300.0), Uk(5e-4, 3e-3), Urc(2e5, 1.5e6);
     std::vector<double> T0(L * nf), K(L * nf), RC(L * nf);
     for (int64_t i = 0; i < L * nf; ++i) { T0[i] = UT(rng); K[i] = Uk(rng); RC[i] = Urc(rng); }
-    // 30 % of the edges inactive (exercises the activation mask)
+    // Each edge inactive with probability 0.3, the same in both of its slots
     std::vector<uint8_t> act(3 * nf, 1);
     {
         std::mt19937 r2(5);
@@ -81,10 +89,11 @@ int main() {
             act[3 * static_cast<int64_t>(j) + A.nbr_slot[s]] = a;
         }
     }
-    const double tau = 3322.0;   // a production CN substep (Moon day / 768)
+    // Upper limit day / 768 of the engine's Crank-Nicolson substep on the Moon.
+    const double tau = 3322.0;   // [s]
     const int nsteps = 20;
 
-    // Reference: single-layer functions, layer by layer (the pre-fusion engine sequence).
+    // Reference: the single-layer functions, layer by layer
     std::vector<double> Tref = T0, incref(L * nf);
     std::vector<int> it_ref;
     Workspace ws;
@@ -132,12 +141,12 @@ int main() {
     runNet(1, T1, i1, its1, &c1, &w1);
     runNet(8, T8, i8, its8, &c8, &w8);
 
-    // N1
+    // Thread-count independence
     int64_t ndiff = 0;
     for (int64_t i = 0; i < L * nf; ++i) ndiff += (T1[i] != T8[i]) || (i1[i] != i8[i]);
     std::printf("N1 thread invariance (1 vs 8 threads): %lld differing values of %lld\n", (long long)ndiff, (long long)(2 * L * nf));
     CHECK(ndiff == 0, "Network results depend on the thread count");
-    // N2
+    // Agreement with the single-layer path to 1e-9 K
     double dT = 0.0, dI = 0.0;
     for (int64_t i = 0; i < L * nf; ++i) { dT = std::max(dT, std::fabs(T1[i] - Tref[i])); dI = std::max(dI, std::fabs(i1[i] - incref[i])); }
     int64_t nbit = 0;
@@ -145,7 +154,7 @@ int main() {
     std::printf("N2 Network vs single-layer path after %d steps: max |dT| = %.3e K, max |d inc| (last step) = %.3e K; "
                 "%lld of %lld values not bit-identical\n", nsteps, dT, dI, (long long)nbit, (long long)(L * nf));
     CHECK(dT <= 1e-9 && dI <= 1e-9, "Network differs from the single-layer path beyond round-off");
-    // N3: per-step totals over layers
+    // Iteration counts, summed over layers, on every step
     int64_t itdiff = 0;
     for (int s = 0; s < nsteps; ++s) {
         int r = 0;
@@ -155,25 +164,25 @@ int main() {
     std::printf("N3 PCG iterations per step (all layers): reference %d, network %d (step 0); %lld steps differ\n",
                 [&] { int r = 0; for (int l = 0; l < L; ++l) r += it_ref[l]; return r; }(), its1[0], (long long)itdiff);
     CHECK(itdiff == 0, "iteration counts differ from the single-layer path");
-    // N5
+    // Energy closure
     std::printf("N5 closure worst |sum Q|/sum|Q| = %.2e (1 thread), %.2e (8 threads)\n", c1, c8);
     CHECK(c1 <= 1e-12 && c8 <= 1e-12, "closure");
-    // N4
+    // A capped solve is reported and changes nothing
     {
         Network net;
         net.init(&A, act.data(), h, 4);
         std::vector<double> T = T0;
         net.assemble(K.data(), RC.data());
-        // rel_tol < 0 can never be met (a 1e-300 bar CAN: at Fo ~ 0.5 CG underflows to an exact-zero
-        // residual), so every layer runs to its cap.
+        // rel_tol < 0 can never be met, so every layer runs to its cap. A tiny positive tolerance
+        // such as 1e-300 can be met, since the residual can underflow to zero.
         Network::Stats st = net.implicitBE(T.data(), tau, -1.0);
         std::printf("N4 unreachable tolerance: capped=%d layer=%d its=%d (cap %d) residual=%.2e worst_face=%lld; T untouched: %s\n",
                     st.capped, st.capped_layer, st.capped_iterations, st.cap, st.capped_rel_residual,
                     (long long)st.worst_face, T == T0 ? "yes" : "NO");
         CHECK(st.capped && T == T0, "a capped Network solve was applied (or not reported)");
     }
-    // N6 implicitCoupled with a ZERO-AREA face and every edge inactive (the zero-coupling companion on a mesh
-    // with a degenerate triangle): must not cap, and must equal the exact per-column tridiagonal solve.
+    // implicitCoupled on a 6 x 6 lattice plus one isolated zero-area triangle, with fixed rows
+    // a = -0.3, b = 1.6, c = -0.25. It must not cap and must equal the tridiagonal solve of each column.
     {
         Mesh m2 = lattice(6, 6, 2.5e-3, 0.0, 1);
         const int64_t nv0 = static_cast<int64_t>(m2.v.size() / 3);
@@ -190,8 +199,8 @@ int main() {
                 const int64_t k = l * nf2 + i;
                 a[k] = (l > 0) ? -0.3 : 0.0; c[k] = (l < L2 - 1) ? -0.25 : 0.0; b[k] = 1.6; d[k] = 100.0 + 0.1 * i + l;
             }
-        // (a) every edge inactive (the companion: CG never iterates, x0 is exact); (b) every coupled edge ACTIVE,
-        // so CG iterates and the zero-area face's row reaches the preconditioner (the failure mode).
+        // (a) Every edge inactive: the starting guess is the solution and no iteration runs. (b) Every
+        // coupled edge active: the iteration runs and the zero-area face's row enters the preconditioner.
         Network net2;
         net2.init(&A2, none.data(), h2, 2);
         net2.assemble(K2.data(), RC2.data());
@@ -205,14 +214,14 @@ int main() {
         bool finite3 = true;
         for (double v : T3) finite3 = finite3 && std::isfinite(v);
         double worst = 0.0;
-        for (int64_t i = 0; i < nf2; ++i) {   // reference: Thomas per column
+        for (int64_t i = 0; i < nf2; ++i) {   // reference: Thomas solve of each column
             std::vector<double> cp(L2), dp(L2), x(L2);
             double mm = b[i]; cp[0] = c[i] / mm; dp[0] = d[i] / mm;
             for (int l = 1; l < L2; ++l) { const int64_t k = l * nf2 + i; mm = b[k] - a[k] * cp[l - 1]; cp[l] = c[k] / mm; dp[l] = (d[k] - a[k] * dp[l - 1]) / mm; }
             x[L2 - 1] = dp[L2 - 1];
             for (int l = L2 - 2; l >= 0; --l) x[l] = dp[l] - cp[l] * x[l + 1];
             for (int l = 0; l < L2; ++l) worst = std::max(worst, std::fabs(T2[l * nf2 + i] - x[l]));
-            if (i == nf2 - 1)   // the degenerate face is isolated: its column must be the column solve in (b) too
+            if (i == nf2 - 1)   // the isolated zero-area face must match the column solve in (b) too
                 for (int l = 0; l < L2; ++l) worst = std::max(worst, std::fabs(T3[l * nf2 + i] - x[l]));
         }
         std::printf("N6 zero-area face: degenerate faces %lld; (a) zero coupling capped %d; (b) all edges active capped %d, "

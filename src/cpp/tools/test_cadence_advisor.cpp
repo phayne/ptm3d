@@ -1,14 +1,24 @@
-// test_cadence_advisor -- the output-cadence advisor (thermal/cadence_advisor.h). Header-only under test.
-//
-//   [1] sunGeometry recovers omega = (2 pi / P) cos(dec), theta = 2 asin(R_sun / d) and the distance from a
-//       synthetic sun track at three declinations; the Moon's theta/omega ~ 1.05 h (Fermi 2026-11-04).
-//   [2] evaluateCadence: the recommended step is 0.4 theta/omega whatever the occluder angles; the 5%
-//       peak-flux limit 0.3 theta/omega; "not needed" only when no face is occluded; the indicator uses
-//       1 frame for dt >= theta/omega and 1-2 frames below it.
-//   [3] litFrameFraction and coldTrapOverstatementBound (numerator over ALL faces).
-//   [4] missedFlashDeltaT: the conductive form, the radiative cap, and Fermi's Europa estimate (~16 K at
-//       35.5 min, ~6 K at 6.7 min).
-//   [5] formatting: verdicts, the silence key, the prefix, the UNMEASURED warning, the post-run line.
+/**
+ * @file test_cadence_advisor.cpp
+ * @brief Tests of the output-cadence advisor (thermal/cadence_advisor.h, header only).
+ *
+ * The program exits 0 only if every check passes. From a synthetic circular sun track at
+ * declinations 0, 1.54 and 25 deg, sunGeometry must recover omega = (2 pi / P) cos(dec) to a
+ * relative 1e-4, the solar angular diameter theta = 2 asin(R_sun / d) to 1e-9, and the output step
+ * and distance to 1e-12. The lunar disk-crossing time theta/omega must be within 0.01 h of 1.05 h,
+ * and a single output step must fall back to omega = 2 pi / P and flag it. The recommended step is
+ * 0.4 theta/omega and the 5% peak-flux limit 0.3 theta/omega, whatever the occluder angles. A 2 h
+ * step is COARSE and a 25 min step OK, a step 1.5% over the recommendation is OK and 3% over is
+ * COARSE. The verdict is "not needed" only when the probe finds no occluded face. The missed-area
+ * indicator counts faces lit in one frame when dt >= theta/omega and in one or two frames below
+ * it. The indicator fractions and the cold-trap bound are checked on a five-face example, with the
+ * numerator of the bound summed over all faces. The missed-flash temperature rise for Europa
+ * (F = 1361 (1 - 0.6) / 5.2^2 W m^-2, Gamma = 65 J m^-2 K^-1 s^-1/2, eps = 0.9, T = 110 K) must be
+ * within 1.5 K of 16 K at 35.5 min and of 7 K at 6.72 min, and reach the radiative cap
+ * F / (4 eps sigma T^3) for a long step. The message text is checked for the prefix, the verdict,
+ * the configuration key that silences the advisor, the warning when the sun geometry is unknown, and
+ * the post-run summary.
+ */
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -20,12 +30,16 @@
 
 namespace cd = ptm::cadence;
 static int g_fail = 0, g_pass = 0;
+/// Print and count one check.
 static void check(bool ok, const std::string& what) {
     std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
     (ok ? g_pass : g_fail)++;
 }
+/// True if |a - b| <= rel |b|.
 static bool near(double a, double b, double rel) { return std::fabs(a - b) <= rel * std::fabs(b); }
 
+/// Synthetic sun track: n positions [km] at distance d_km, declination dec [rad] and period P_s [s],
+/// one every dt [s], with their times t [s].
 static void track(double P_s, double dec, double d_km, double dt, int n, std::vector<std::array<double, 3>>& s,
                   std::vector<double>& t) {
     s.clear(); t.clear();
@@ -36,6 +50,7 @@ static void track(double P_s, double dec, double d_km, double dt, int n, std::ve
     }
 }
 
+/// Run all checks. Exit 0 if every check passes, 1 otherwise.
 int main() {
     const double Rsun = 695700.0, AU = 1.495978707e8, P = 29.530588 * 86400.0;
     std::printf("[1] sun geometry from a synthetic track\n");
@@ -62,7 +77,7 @@ int main() {
 
     std::printf("[2] recommendation and verdict\n");
     track(P, 0.0, AU, 7200.0, 10, s, t);
-    const auto g = cd::sunGeometry(s, t, 0, s.size(), Rsun, P);   // 2 h step, theta/omega 1.05 h
+    const auto g = cd::sunGeometry(s, t, 0, s.size(), Rsun, P);   // 2 h step, theta/omega = 1.05 h
     {
         std::vector<double> a(100, 1.0);
         std::vector<float> small(100, 0.0f), big(100, static_cast<float>(10.0 * M_PI / 180.0));
@@ -99,7 +114,7 @@ int main() {
         const std::vector<double> a = {1, 2, 3, 4, 10};
         check(near(cd::litFrameFraction(n, a, 1), 12.0 / 20.0, 1e-15), "one frame: 12/20");
         check(near(cd::litFrameFraction(n, a, 2), 15.0 / 20.0, 1e-15), "one or two frames: 15/20");
-        const std::vector<float> tmax = {40, 300, 100, 50, 300};   // cold (<110 K): faces 0, 2, 3 = area 8
+        const std::vector<float> tmax = {40, 300, 100, 50, 300};   // below 110 K: faces 0, 2, 3, area 8
         double ct = 0;
         const double r = cd::coldTrapOverstatementBound(n, a, tmax, 110.0, 1, &ct);
         check(near(r, 12.0 / 8.0, 1e-15) && near(ct, 8.0 / 20.0, 1e-15),
@@ -109,7 +124,7 @@ int main() {
 
     std::printf("[4] missed-flash temperature rise\n");
     {
-        const double F = 1361.0 * (1.0 - 0.6) / (5.2 * 5.2);   // Europa, A = 0.6
+        const double F = 1361.0 * (1.0 - 0.6) / (5.2 * 5.2);   // absorbed flux on Europa, A = 0.6 [W m^-2]
         const double d35 = cd::missedFlashDeltaT(F, 65.0, 0.9, 110.0, 35.5 * 60.0);
         const double d67 = cd::missedFlashDeltaT(F, 65.0, 0.9, 110.0, 6.72 * 60.0);
         check(std::fabs(d35 - 16.0) < 1.5 && std::fabs(d67 - 7.0) < 1.5,
