@@ -344,22 +344,41 @@ class SweepPoint:
         return self.dir / "engine.log"
 
     def marker(self):
-        """Contents of ``sweep_point.json``, or ``{}`` if it is missing or unreadable."""
+        """Contents of ``sweep_point.json``.
+
+        Returns
+        -------
+        dict
+            Parsed ``sweep_point.json``, ``{}`` if missing or unreadable.
+        """
         try:
             return json.loads(self.marker_path.read_text())
         except (OSError, ValueError):
             return {}
 
     def status(self):
-        """Recorded status (``'running'``, ``'complete'``, ``'failed'``), else ``'pending'``."""
+        """Recorded status of the point.
+
+        Returns
+        -------
+        str
+            ``'running'``, ``'complete'``, ``'failed'`` or ``'pending'``.
+        """
         return self.marker().get("status", "pending")
 
     # --- the config this point runs -------------------------------------------
 
     def config(self):
-        """Config dict of this point: the base config with the sweep's overrides,
-        the point's config-routed parameters, the derived keys and
-        ``output.directory`` set to :attr:`dir`."""
+        """Config dict of this point.
+
+        The base config with the sweep's overrides, the point's config-routed
+        parameters, the derived keys and ``output.directory`` set to
+        :attr:`dir`.
+
+        Returns
+        -------
+        dict
+        """
         return self.sweep._config_for(self.params, self.dir)
 
     def config_text(self):
@@ -367,6 +386,10 @@ class SweepPoint:
 
         The cache assumes the sweep's base config and overrides do not change
         after construction.
+
+        Returns
+        -------
+        str
         """
         if self._config_text is None:
             import yaml
@@ -375,7 +398,13 @@ class SweepPoint:
         return self._config_text
 
     def config_sha256(self):
-        """SHA-256 of :meth:`config_text`, in hexadecimal."""
+        """SHA-256 of :meth:`config_text`.
+
+        Returns
+        -------
+        str
+            Hexadecimal digest.
+        """
         if self._config_sha is None:
             self._config_sha = hashlib.sha256(
                 self.config_text().encode("utf-8")).hexdigest()
@@ -453,7 +482,13 @@ class SweepPoint:
         return True, "complete"
 
     def is_complete(self):
-        """True if :meth:`completeness` says the point has finished."""
+        """Whether the point has finished.
+
+        Returns
+        -------
+        bool
+            The first value of :meth:`completeness`.
+        """
         return self.completeness()[0]
 
     # --- results ----------------------------------------------------------------
@@ -575,9 +610,14 @@ class Sweep:
     axis slowest. Each point gets its own directory under ``outdir`` (see
     :class:`SweepPoint`), and ``outdir/sweep.json`` records the grid, the
     route of each axis, the engine and the status of every point.
-    Constructing a sweep, listing it, a dry run, tables, curves and plots need
-    no engine binary. It is looked up when a point is launched or when the
-    route of a named parameter must be read from the engine's ``--help``.
+    Constructing a sweep and iterating over its points need no engine
+    binary. The engine is looked up when a point is launched, and when the
+    route of a named parameter must be read from its ``--help``. That happens
+    the first time a point's config or command is built (a dry run, or
+    reading a point that has run), unless ``route`` is given, as
+    :func:`load_sweep` does. If no engine is found, a ``thermal_inertia``
+    axis then raises FileNotFoundError, and the other named parameters use
+    their config keys.
 
     Parameters
     ----------
@@ -805,7 +845,22 @@ class Sweep:
         return tuple(len(v) for v in self.axes.values())
 
     def axis(self, name):
-        """Values of one axis, in grid order (tuple)."""
+        """Values of one axis, in grid order.
+
+        Parameters
+        ----------
+        name : str
+            Axis name.
+
+        Returns
+        -------
+        tuple
+
+        Raises
+        ------
+        KeyError
+            If ``name`` is not an axis.
+        """
         return tuple(self.axes[name])
 
     # --- how each parameter reaches the engine ---------------------------------
@@ -1041,11 +1096,12 @@ class Sweep:
     # --- running -----------------------------------------------------------------
 
     def _guard_parallel(self, jobs):
-        """Refuse ``jobs > 1`` when a point sets ``thermal.use_gpu`` or ``radiation.use_gpu``.
+        """Raise RuntimeError for ``jobs > 1`` when a point uses the GPU.
 
-        Concurrent engine processes on one GPU can hang the device. The
-        message for a CPU-only parallel run notes that each process still
-        uses ``thermal.threads`` threads.
+        A point uses the GPU when it sets ``thermal.use_gpu`` or
+        ``radiation.use_gpu``. Concurrent engine processes on one GPU can
+        hang the device. The message for a CPU-only parallel run notes that
+        each process still uses ``thermal.threads`` threads.
         """
         if jobs <= 1:
             return
@@ -1076,8 +1132,8 @@ class Sweep:
         resume : bool, optional
             Skip complete points. Default True. False runs every point.
         jobs : int, optional
-            Number of engine processes at once, default 1. More than one is
-            refused when a point sets ``thermal.use_gpu`` or
+            Number of engine processes at once, default 1. More than one
+            raises RuntimeError when a point sets ``thermal.use_gpu`` or
             ``radiation.use_gpu``.
         dry_run : bool, optional
             Print each command to stdout and run nothing. Default False.
@@ -1095,7 +1151,9 @@ class Sweep:
         Raises
         ------
         FileNotFoundError
-            If no engine binary is found (not for a dry run).
+            If no engine binary is found: for a real run always, and for a dry
+            run when a ``thermal_inertia`` axis needs the engine to decide its
+            route.
         RuntimeError
             If an axis cannot be delivered (see :attr:`route`), or ``jobs > 1``
             with a point that uses the GPU.
@@ -1103,7 +1161,8 @@ class Sweep:
         jobs = max(1, int(jobs))
         # The engine and the route are looked up before anything is written,
         # so a missing binary does not leave a partial sweep directory. A dry
-        # run does not need the engine, but the route is still decided.
+        # run skips the engine lookup here, but the route is still decided,
+        # which needs the engine for a thermal_inertia axis.
         if not dry_run:
             _ = self.exe
         _ = self.route
@@ -1203,11 +1262,21 @@ class Sweep:
     # --- reading the collection --------------------------------------------------
 
     def completed(self):
-        """The complete points, in grid order (list of SweepPoint)."""
+        """The complete points, in grid order.
+
+        Returns
+        -------
+        list of SweepPoint
+        """
         return [p for p in self.points if p.is_complete()]
 
     def results(self):
-        """:class:`ptm.results.Results` of each complete point, in grid order (list)."""
+        """:class:`ptm.results.Results` of each complete point, in grid order.
+
+        Returns
+        -------
+        list of ptm.results.Results
+        """
         return [p.results for p in self.completed()]
 
     def values(self, name, points=None):
@@ -1304,6 +1373,18 @@ class Sweep:
 
         With ``missing='skip'`` the reshape fails unless every point is
         complete.
+
+        Parameters
+        ----------
+        function : callable
+            ``function(results)`` returning a scalar.
+        missing : {'raise', 'skip', 'nan'}, optional
+            As in :meth:`collect`. Default ``'nan'``.
+
+        Returns
+        -------
+        numpy.ndarray
+            Shape :attr:`shape`.
         """
         return self.collect(function, missing=missing).reshape(self.shape)
 
@@ -1402,8 +1483,9 @@ class Sweep:
         Without ``of``, and with neither ``lat`` nor ``lon``, the curve is the
         mean of ``field`` against local solar time with noon at 12 h
         (:meth:`ptm.results.Results.local_solar_time_curve`) over the last
-        rotation of the run. With ``lat`` or ``lon`` it is the time series of
+        rotation of the run. With ``lat`` and ``lon`` it is the time series of
         the facet nearest that location (:meth:`ptm.results.Results.series`).
+        One of them alone raises ValueError.
 
         Parameters
         ----------
@@ -1412,7 +1494,7 @@ class Sweep:
         field : str, optional
             Output field, default ``'temperature'``.
         lat, lon : float, optional
-            Location of the facet [deg].
+            Location of the facet [deg]. Give both.
         label : callable, optional
             ``label(params) -> str`` for the legend. Default: ``name = value``
             pairs joined with commas.
@@ -1484,8 +1566,16 @@ class Sweep:
     def plot_curves(self, **kwargs):
         """One curve per complete point in one figure.
 
-        Calls :func:`ptm.plots.plot_sweep_curves` with this sweep and
-        ``**kwargs`` and returns what it returns (the figure).
+        Calls :func:`ptm.plots.plot_sweep_curves` with this sweep.
+
+        Parameters
+        ----------
+        **kwargs
+            Passed to :func:`ptm.plots.plot_sweep_curves`.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
         """
         from . import plots
         return plots.plot_sweep_curves(self, **kwargs)
@@ -1493,8 +1583,20 @@ class Sweep:
     def plot_residuals(self, obs_x, obs_y, **kwargs):
         """Curves compared with observations, with residuals.
 
-        Calls :func:`ptm.plots.plot_sweep_residuals` with this sweep,
-        ``obs_x``, ``obs_y`` and ``**kwargs`` and returns what it returns.
+        Calls :func:`ptm.plots.plot_sweep_residuals` with this sweep.
+
+        Parameters
+        ----------
+        obs_x, obs_y : array_like
+            Observed abscissa and values. ``obs_x`` is in the units of the
+            curves' abscissa (local solar time [h] for the default curves),
+            ``obs_y`` in the units of the field.
+        **kwargs
+            Passed to :func:`ptm.plots.plot_sweep_residuals`.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
         """
         from . import plots
         return plots.plot_sweep_residuals(self, obs_x, obs_y, **kwargs)

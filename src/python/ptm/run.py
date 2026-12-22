@@ -1020,7 +1020,13 @@ class BinaryProvenance:
         return "\n".join(lines)
 
     def as_dict(self):
-        """The attributes as a dict, keyed by name."""
+        """The attributes as a dict, keyed by name.
+
+        Returns
+        -------
+        dict
+            ``{attribute name: value}`` for every attribute.
+        """
         return {name: getattr(self, name) for name in self.__slots__}
 
 
@@ -1194,8 +1200,9 @@ def run_engine(config, exe=None, cwd=None, echo=False, progress_every=25.0,
         If no engine binary is found.
     RuntimeError
         If ``check`` is true and the engine exits with a non-zero status.
-        The message holds the last 30 output lines and says whether the
-        engine was stopped at the timeout.
+        The message holds the last 30 output lines, with
+        ``(stopped at the timeout)`` after the exit code when the engine was
+        stopped.
 
     Examples
     --------

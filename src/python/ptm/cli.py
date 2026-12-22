@@ -1227,8 +1227,13 @@ def main(argv=None):
     int
         Exit status: 0 on success, 1 when no subcommand is given, otherwise
         the subcommand's status (the engine's for ``run``, the self-check's
-        for ``gpu-selfcheck``). Errors raise SystemExit with a message, and
-        argparse exits with status 2 on invalid arguments.
+        for ``gpu-selfcheck``).
+
+    Raises
+    ------
+    SystemExit
+        On an error, with a message, and from argparse with status 2 on
+        invalid arguments.
 
     Examples
     --------
