@@ -679,7 +679,7 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
                << (static_cast<double>(nnz) * 8.0 + (N + 1.0) * 8.0) / 1e9 << " GB in memory";
             const std::string side = std::string(vfr) + ".vf_stats.json";
             std::ifstream sj(side);
-            os << "; sidecar " << (sj.good() ? side : std::string("ABSENT (see tools/vf_referee/vf_stats.py)"));
+            os << "; sidecar " << (sj.good() ? side : std::string("ABSENT (written by vf_stats.py)"));
             std::cout << os.str() << std::endl;
         }
         if (nover > 0 || neg < -1e-9) {
