@@ -577,13 +577,13 @@ void testSizing() {
     // 1440 x 8 + 23 x 4 = 11612 bytes per face, about 25.9 GiB in all
     check(total == 11612ull * 2397890ull, "the total is exact, not rounded");
     check(total > 25ull * 1024 * 1024 * 1024,
-          "a production window's partial set is > 25 GiB, about 125x "
-          "the 210 MiB of the COLUMN alone");
+          "a production window's partial set is > 25 GiB, about 125 times "
+          "the 210 MiB of the final column section alone");
 
     Identity col = id;
     col.sections = part::kFinalColumn;
     check(estimateBytes(col) == 92ull * 2397890ull,
-          "the column-only figure is 210 MiB");
+          "the column-only figure is 92 bytes per face, 210 MiB in all");
     check(humanBytes(estimateBytes(col)).find("MiB") != std::string::npos,
           "humanBytes reports the column set in MiB");
     check(humanBytes(total).find("GiB") != std::string::npos,

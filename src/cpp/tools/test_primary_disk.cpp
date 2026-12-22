@@ -125,7 +125,7 @@ static void testEnergyClosure() {
         total += E * d * d * 2.0 * M_PI * std::sin(a) * (M_PI / N);
     }
     const double want = A * F * M_PI * R * R;
-    checkClose("emitted power / A*F*pi*R^2 (Lambert)", total / want, 1.0, 1e-4);
+    checkClose("power/A*F*pi*R^2 (Lambert, summed)", total / want, 1.0, 1e-4);
 
     // Control: the law F A (1 + cos a)/2 Omega/(4 pi), Omega = 2 pi (1 - cos alpha),
     // radiates 1/(1 + cos alpha) of that power
@@ -465,7 +465,7 @@ static void testPerFaceBudget() {
     // The temperature budget is the one free parameter of the ladder. It is
     // pinned at 0.163 K, so a change to it fails here.
     check(std::fabs(PRIMARY_DISK_TEMPERATURE_BUDGET_K - 0.163) < 1e-12,
-          "kelvin budget is 0.163 K on the worst face",
+          "kelvin budget is 0.163 K on the worst lunar face",
           PRIMARY_DISK_TEMPERATURE_BUDGET_K, 0.163, 1e-12);
 
     // (a) The selector takes the first rung that fits, so the table must be
@@ -535,7 +535,7 @@ static void testPerFaceBudget() {
     std::printf("     Moon T_floor = %.4f K; at the peak flux 0.087 W/m^2 the rule "
                 "allows dV = %.4f\n", std::pow(qb_moon / es_moon, 0.25), dv_moon);
     check(dv_moon < PRIMARY_DISK_WORST_VISIBILITY_ERROR,
-          "rule at the peak lunar flux is stricter than PRIMARY_DISK_WORST_VISIBILITY_ERROR",
+          "rule at the peak lunar flux is stricter than the visibility constant",
           dv_moon, PRIMARY_DISK_WORST_VISIBILITY_ERROR,
           PRIMARY_DISK_WORST_VISIBILITY_ERROR);
     check(primaryDiskSamplesForAllowedError(dv_moon) == PRIMARY_DISK_SAMPLES,
@@ -607,7 +607,7 @@ static void testPerFaceBudget() {
               primaryDiskAllowedVisibilityError(0.0, qb_moon, es_moon)), 0, 0);
     check(primaryDiskSamplesForAllowedError(
               primaryDiskAllowedVisibilityError(0.087, 0.0, es_moon)) == PRIMARY_DISK_SAMPLES,
-          "no deep-heat floor -> PRIMARY_DISK_SAMPLES, not fewer",
+          "no deep-heat floor -> PRIMARY_DISK_SAMPLES, not fewer rays",
           primaryDiskSamplesForAllowedError(
               primaryDiskAllowedVisibilityError(0.087, 0.0, es_moon)),
           PRIMARY_DISK_SAMPLES, 0);
