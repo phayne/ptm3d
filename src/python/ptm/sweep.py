@@ -616,8 +616,9 @@ class Sweep:
     the first time a point's config or command is built (a dry run, or
     reading a point that has run), unless ``route`` is given, as
     :func:`load_sweep` does. If no engine is found, a ``thermal_inertia``
-    axis then raises FileNotFoundError, and the other named parameters use
-    their config keys.
+    axis then raises an error (FileNotFoundError when it is the first named
+    axis, RuntimeError otherwise), and the other named parameters use their
+    config keys.
 
     Parameters
     ----------
@@ -1152,11 +1153,11 @@ class Sweep:
         ------
         FileNotFoundError
             If no engine binary is found: for a real run always, and for a dry
-            run when a ``thermal_inertia`` axis needs the engine to decide its
-            route.
+            run when ``thermal_inertia`` is the first named axis.
         RuntimeError
-            If an axis cannot be delivered (see :attr:`route`), or ``jobs > 1``
-            with a point that uses the GPU.
+            If an axis cannot be delivered (see :attr:`route`), including a dry
+            run with no engine and ``thermal_inertia`` after another named
+            axis, or ``jobs > 1`` with a point that uses the GPU.
         """
         jobs = max(1, int(jobs))
         # The engine and the route are looked up before anything is written,
