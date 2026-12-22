@@ -8583,8 +8583,8 @@ bool runThermalModelsForAllFacesBatchSoA(
         std::cerr << "[SIMD Batch] TIME-OUTER driver: every batch is advanced one CN substep in lockstep "
                      "(state saved/loaded per batch between substeps). "
                   << (std::getenv("PTM_THERMAL_TIME_OUTER") ? "Requested by PTM_THERMAL_TIME_OUTER=1 (lateral "
-                                                               "conduction off: products must equal those "
-                                                               "of the batch-outer driver)." : "")
+                                                               "conduction off). All its products must equal those "
+                                                               "of the default batch-outer driver." : "")
                   << std::endl;
     }
     if (g_occ.active && (time_outer || streamed)) {
@@ -12192,7 +12192,7 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
         } else {
             std::cout << "[calibrate-gpu] INFO: representative grid: ceiling "
                       << max_ts << " keeps one dispatch under " << pr.ceiling_s
-                      << " s. The safety-factor clamp is not applied.\n";
+                      << " s. No safety-factor cap.\n";
         }
     } else {
         // A generic grid may not represent the run, so the ceiling is capped at
@@ -14825,7 +14825,7 @@ post_batch_loop:
                              "checkpoint (no identity trailer to carry it); the next chunk restarts from T "
                              "rounded to float32 once.\n";
             } else if (final_T_lo_failed_batches.load() > 0) {
-                std::cerr << "[GPU Thermal] WARNING: " << final_T_lo_failed_batches.load()
+                std::cerr << "[GPU Thermal] WARNING: final state: " << final_T_lo_failed_batches.load()
                           << " batch(es) did not return T_lo, so the checkpoint is written without it (PTMT v2): "
                              "the next chunk restarts from T rounded to float32 once.\n";
             } else {
@@ -23458,7 +23458,7 @@ int main(int argc, char** argv) {
         gpu::opencl::setFluxInterpolation(mode == "interpolate");
 #endif
         if (mode == "hold" && sim_config.thermal.use_gpu) {
-            std::cerr << "[GPU Thermal] WARNING: " << src << " = hold. The GPU kernel holds"
+            std::cerr << "[GPU Thermal] WARNING: flux interpolation: " << src << " = hold. The GPU kernel holds"
                          " flux[t] constant over each output interval instead of"
                          " interpolating as the CPU does; T_max and the sunrise/sunset frames differ"
                          " from the CPU path. Use only to reproduce archived GPU products.\n";
@@ -23510,7 +23510,7 @@ int main(int argc, char** argv) {
         g_gpu_rethermal_seed_series = (mode == "seed_series");
         g_gpu_rethermal_record = mode + " (" + src + ")";
         if (!g_gpu_rethermal_seed_series && sim_config.thermal.use_gpu && sim_config.radiation.enabled) {
-            std::cerr << "[GPU Thermal] WARNING: " << src << " = resume. GPU coupling re-thermals"
+            std::cerr << "[GPU Thermal] WARNING: coupling re-thermal: " << src << " = resume. GPU coupling re-thermals"
                          " resume the post-equilibration column of the uncoupled iteration 0 instead"
                          " of re-seeding and re-equilibrating on the current indirect flux as the CPU"
                          " does, so T_min and T_avg differ from the CPU path. Use only"
@@ -23564,7 +23564,7 @@ int main(int argc, char** argv) {
                       ? "  (shared per-face conductive steady profile, identical"
                         " on every solver path)"
                       : "  (per-path seeds + analytic"
-                        " pre-conditioner)")
+                        " pre-conditioner on CPU solvers)")
               << std::endl;
     if (!eq_gpu_thermal) {
         // The CPU scalar and SIMD equilibrators can also run an analytic
@@ -26405,7 +26405,7 @@ int main(int argc, char** argv) {
                               << fmt_albedo(default_visible_albedo)
                               << " (difference " << std::scientific << std::setprecision(3)
                               << std::abs(planet.albedo - default_visible_albedo)
-                              << std::defaultfloat << ")." << std::endl;
+                              << std::defaultfloat << "). The radiation coupling uses the first value." << std::endl;
                 }
 
                 // Warn when no per-face map was found, since the radiosity then runs
