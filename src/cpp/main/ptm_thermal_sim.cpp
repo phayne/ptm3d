@@ -29530,19 +29530,16 @@ int main(int argc, char** argv) {
     }
 
     // ========================================================================
-    // Which thermal solver actually ran -- into the run directory
+    // Thermal solver record in the run directory
     // ========================================================================
-    // Appended here, not written with the rest of the provenance far above,
-    // for two reasons: the whole-mesh path is not known until the solver has
-    // been dispatched, and the radiation-coupling re-thermal (which owns the
-    // final temperature of every selected face) is not known until the
-    // coupling loop above has finished. A past run's directory can now answer
-    // "which solver produced this?" without its log -- see
-    // tools/solver_disclosure.h for why that question had no answer before.
+    // Appended to provenance.txt here rather than with the rest of the
+    // provenance, since the whole-mesh solver path and the coupling re-thermal
+    // path (which sets the final temperature of every selected face) are known
+    // only after the coupling loop above has finished.
     ptm::timing::mark("thermal_coupling_done");
     ptm::timing::begin("export");   // provenance, per-step frames, statistics, extras
     ptm::appendThermalSolverProvenance(output_dir);
-    {   // which spin-up seed produced this tree (always recorded).
+    {   // Spin-up seeds, equilibration sub-cycling and GPU forcing settings (always recorded)
         std::ofstream pv(output_dir + "/provenance.txt", std::ios::app);
         if (pv) {
             pv << "seed_indirect=" << g_seed_indirect_record.mode << "\n"
@@ -29589,12 +29586,12 @@ int main(int argc, char** argv) {
     }
 
     // ========================================================================
-    // Which ephemeris actually served this run
+    // Ephemeris and illumination records
     // ========================================================================
-    // The counter half of the per-epoch Keplerian fallback. `ephemeris_source: spice` in a config is a
-    // REQUEST; this is the answer. Printed to the log AND written into the run
-    // directory, because the whole failure mode was a run that looked like
-    // SPICE from every artifact it left behind.
+    // `ephemeris_source: spice` requests SPICE, but epochs where SPICE fails
+    // (for example outside the kernel coverage) fall back to Keplerian
+    // propagation. The fallback count is printed to the log and appended to
+    // provenance.txt, so the run directory records which source served the run.
     illumination_model->reportEphemerisFallback();
     {
         const std::string prov_path = output_dir + "/provenance.txt";
@@ -29602,17 +29599,17 @@ int main(int argc, char** argv) {
         if (prov_out) {
             prov_out << illumination_model->ephemerisProvenanceBlock();
             // Which shadow-ray tracer served the direct-solar passes, and from
-            // which pass a GPU failure moved the run to the CPU (PTM-796).
+            // which pass a GPU failure moved the run to the CPU
             prov_out << illumination_model->gpuIlluminationProvenanceBlock();
             prov_out << illumination_model->solarDiskProvenanceBlock();
             // Phase law of the primary's reflected light, as resolved for this primary.
             prov_out << illumination_model->primaryPhaseFunctionProvenanceBlock();
             if (g_occ.requested) prov_out << g_occ.summary;   // illumination.resolve_occultations
-            // The budget every GPU thermal dispatch was sized against
-            // (dispatch boundaries only; results do not depend on it).
+            // The time budget every GPU thermal dispatch was sized against. It
+            // sets dispatch boundaries only, and results do not depend on it.
             prov_out << "gpu_dispatch_target_s=" << gpu::dispatchTargetSeconds() << "\n"
                      << "gpu_dispatch_target_source=" << gpu::dispatchTargetSource() << "\n";
-            // PTM-819: whether primary-disk rays were tested against the body sphere.
+            // Whether primary-disk rays were tested against the body sphere
             prov_out << "primary_disk_body_cull="
                      << (illumination_model->primaryDiskBodyCull() ? "on" : "off (pre-PTM-819 behavior)")
                      << "\nprimary_disk_body_cull_effect=";
@@ -29637,30 +29634,30 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Full arrays exist iff not streaming or we explicitly extracted
+    // The full illumination arrays are in memory unless chunked storage fed a
+    // streamed thermal solve
     bool have_full_illum_arrays =
         !(using_chunked_storage && use_streamed_thermal) &&
         !direct_solar_values.empty() &&
         !primary_reflected_values.empty() &&
         !primary_ir_values.empty();
-    // Independent flag: did the stride-based export already write per-step files?
-    // (Distinct from have_full_illum_arrays so the stats path can still use stats_fd.)
+    // Set when the stride-based export has written the per-step files. Kept
+    // apart from have_full_illum_arrays so the statistics path can still use
+    // stats_fd.
     bool stride_export_already_done = false;
-    // ...and did it actually succeed? The stride path writes its own files and then
-    // suppresses the normal binary export, so it owns the answer to "were the output
-    // files written?" that the common check at the end of main() reports. Without
-    // this, that check saw a never-set flag and printed "Failed to write output data
-    // files" after every successful large-mesh export (Paul's res-9 global lunar run).
+    // Whether that export succeeded. The stride path suppresses the normal
+    // binary export, so this flag is what the output check at the end of main()
+    // reports for it.
     bool stride_export_success = false;
 
-    // ===== INTEGRATION (statistics) interval =====
+    // ===== Integration (statistics) interval =====
     int stats_start_step = 0;
     int stats_steps = 0;
     FilteredData stats_fd;
     {
-        // The window math lives in computeIntegrationWindow() (see its direct-solar-maximum note),
-        // shared with the early publication that drives the effective-albedo
-        // accumulators. Same inputs, same call, so the two can never diverge.
+        // computeIntegrationWindow() is also called before the thermal solve to
+        // set the effective-albedo accumulation window. Both calls must take the
+        // same inputs so the two windows agree.
         const IntegrationWindow iw = computeIntegrationWindow(
             equilibration_steps, total_time_steps - checkpoint_lookahead_steps,
             output_steps_per_day,
@@ -29670,9 +29667,9 @@ int main(int argc, char** argv) {
         stats_start_step = iw.start;
         stats_steps      = iw.steps;
 
-        // The accumulators were told this window before the solve. If anything
-        // upstream changed the step counts in between, the file would silently
-        // describe a different window from its neighbors -- fail loudly instead.
+        // If the step counts changed after the accumulators were given their
+        // window, effective_albedo.bin covers a different window from the other
+        // statistics files. Warn (the run continues).
         if (g_aeff_win_set &&
             (g_aeff_win_start != stats_start_step || g_aeff_win_steps != stats_steps)) {
             std::cerr << "WARNING: the effective-albedo accumulation window ["
@@ -29688,11 +29685,11 @@ int main(int argc, char** argv) {
                 << "  Start (abs step): " << stats_start_step << "\n"
                 << "  Duration (steps): " << stats_steps << "\n";
 
-        // Make silence impossible (the direct-solar-maximum archetype): the per-timestep output frames
-        // cover abs steps [equilibration_steps, equilibration_steps+time_steps); if the
-        // statistics window does NOT cover all of them, the _max/_min/_avg files are
-        // reduced over a STRICT SUBSET of the written frames — a consumer reading
-        // direct_solar_max.bin as a global per-face max would be wrong. Warn loudly.
+        // The output frames cover absolute steps [equilibration_steps,
+        // equilibration_steps + time_steps). If the statistics window does not
+        // cover all of them, the _max, _min and _avg files are reduced over a
+        // subset of the written frames and are not per-face extrema of the whole
+        // output. Warn.
         {
             const int out_first = equilibration_steps;
             const int out_last  = equilibration_steps + time_steps; // one past end
@@ -29709,7 +29706,7 @@ int main(int argc, char** argv) {
         }
 
         if (have_full_illum_arrays) {
-            // Normal path: slice all arrays
+            // Slice every array to the statistics window
             stats_fd = filterFaceMajorStable(
                 illumination_values,
                 direct_solar_values,
@@ -29726,13 +29723,15 @@ int main(int argc, char** argv) {
                 stats_steps
             );
         } else {
-            // Meta-only slice for stats; illumination arrays remain empty (skipped)
+            // Times, positions and temperatures only. The illumination arrays
+            // stay empty, and their statistics are computed from the
+            // illumination model during the statistics export.
             stats_fd.times.assign(times.begin() + stats_start_step, times.begin() + stats_start_step + stats_steps);
             stats_fd.time_strings.assign(time_strings.begin() + stats_start_step, time_strings.begin() + stats_start_step + stats_steps);
             stats_fd.sun_pos.assign(sun_positions.begin() + stats_start_step, sun_positions.begin() + stats_start_step + stats_steps);
             stats_fd.primary_pos.assign(primary_positions.begin() + stats_start_step, primary_positions.begin() + stats_start_step + stats_steps);
 
-            // Slice temperatures for the statistics interval (only if thermal was run)
+            // Temperatures, when the thermal model ran
             if (!surface_temps.empty() && surface_temps.size() >= num_faces) {
                 stats_fd.temps.resize(num_faces);
                 #pragma omp parallel for schedule(static)
@@ -29750,9 +29749,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ========== BEGIN DATA FILTERING SECTION ==========
+    // ========== Data filtering: the output interval ==========
 
-    // Filtered datasets (output interval)
+    // Series restricted to the output frames (equilibration steps removed)
     std::vector<double> filtered_illumination_values;
     std::vector<double> filtered_direct_solar_values;
     std::vector<double> filtered_primary_reflected_values;
@@ -29773,7 +29772,7 @@ int main(int argc, char** argv) {
             requested_out_ts = std::max(0, total_ts - skip_eq);
         }
 
-        // Diagnostics only if arrays exist
+        // Illumination coverage diagnostics, when the arrays are in memory
         if (have_full_illum_arrays && !illumination_values.empty() && !direct_solar_values.empty()) {
             diagnosticsIlluminationCoverage(
                 illumination_values,
@@ -29784,24 +29783,24 @@ int main(int argc, char** argv) {
                 verbose);
         }
 
-        // Illumination arrays are available for the export filter.
         if (have_full_illum_arrays) {
-            // For large arrays (>10 GB), filter in-place to avoid doubling memory.
-            // filterFaceMajorStable allocates full copies which would OOM for ico9.
+            // Size of one face-major array [GiB]. Above the threshold, and with
+            // equilibration steps to skip, the export reads the full arrays
+            // with a stride, since
+            // filterFaceMajorStable() copies every array and would run out of
+            // memory on the largest meshes.
             const double array_gb = static_cast<double>(face_count) * total_ts * 8.0 / (1024.0*1024.0*1024.0);
 
-            // Threshold that selects the stride-based export below. The default
-            // 10 GB is unchanged; PTM_STRIDE_EXPORT_MAX_GB lowers it so the path
-            // can be exercised on a small mesh (it is otherwise only reachable on
-            // a multi-million-face run, which is why its defects went unnoticed).
-            // Diagnostic/test knob only -- it announces itself when set.
+            // Threshold for the stride-based export [GiB], 10 by default.
+            // PTM_STRIDE_EXPORT_MAX_GB (test option, warns when set) changes it,
+            // so the path can be tested on a small mesh.
             double stride_export_max_gb = 10.0;
             if (const char* ev = std::getenv("PTM_STRIDE_EXPORT_MAX_GB")) {
                 const double ev_gb = std::atof(ev);
                 if (ev_gb > 0.0) {
                     stride_export_max_gb = ev_gb;
-                    // No std::fixed/setprecision here: those stick to std::cerr and
-                    // would silently reformat every later double on that stream.
+                    // No std::fixed or setprecision here: they persist on std::cerr
+                    // and would change the format of every later double on it.
                     std::cerr << "[output] WARNING: PTM_STRIDE_EXPORT_MAX_GB="
                               << stride_export_max_gb
                               << " GB overrides the 10 GB stride-export threshold "
@@ -29811,18 +29810,16 @@ int main(int argc, char** argv) {
             }
 
             if (array_gb > stride_export_max_gb && skip_eq > 0) {
-                // Large arrays: skip the filter entirely. Instead, pass the
-                // original arrays directly to the export function with the
-                // correct stride (total_ts) and offset (skip_eq). The export
-                // reads `arr[f * stride + offset + t]` for output timestep t.
-                // This avoids allocating any intermediate filtered copies.
+                // Large arrays: no filtered copy. The frame files are written
+                // here from the full arrays, reading arr[f * stride + offset + t]
+                // for output step t with stride = total_ts and offset = skip_eq.
                 std::cout << "[Memory] Large arrays (~" << std::fixed
                           << std::setprecision(0) << array_gb * 3
                           << " GB); exporting with stride=" << total_ts
                           << " offset=" << skip_eq << " (no intermediate copy)"
                           << std::endl;
 
-                // Slice only the meta arrays (tiny)
+                // Only the times and positions are sliced
                 filtered_times.assign(times.begin() + skip_eq,
                                       times.begin() + skip_eq + requested_out_ts);
                 filtered_time_strings.assign(time_strings.begin() + skip_eq,
@@ -29832,17 +29829,15 @@ int main(int argc, char** argv) {
                 filtered_primary_positions.assign(primary_positions.begin() + skip_eq,
                                                    primary_positions.begin() + skip_eq + requested_out_ts);
 
-                // The illumination and temperature arrays keep their original
-                // layout (stride = total_ts). We pass skip_eq and total_ts to
-                // the export function so it reads the right slice.
-                // Use empty filtered_* arrays to signal the export to use
-                // the originals with stride/offset.
+                // The filtered illumination arrays stay empty, and the
+                // temperatures are sliced after this section.
+                // stride_export_already_done (set below) makes the normal binary
+                // export skip its frames.
                 time_steps = requested_out_ts;
 
-                // Export directly from original arrays with stride.
-                // stride_fail_steps / stride_io_ok record what really happened so the
-                // metadata counters and the end-of-run message can be truthful; every
-                // write below is checked (none of them were).
+                // Every write below is checked. stride_fail_steps and
+                // stride_io_ok feed the metadata counters and the end-of-run
+                // message.
                 int  stride_fail_steps = 0;
                 bool stride_io_ok      = true;
                 {
@@ -29852,12 +29847,12 @@ int main(int argc, char** argv) {
                     const int stride = total_ts;
                     const int offset = skip_eq;
 
-                    // Always write mesh + time metadata (downstream stats consumers need them).
-                    // Skip mesh.ply when output.skip_mesh is set (chunked-run chunks 1+).
+                    // The mesh and time metadata are always written, since the
+                    // statistics readers need them. mesh.ply is skipped when
+                    // output.skip_mesh is set (chunks after the first in a chunked run).
                     namespace fs = std::filesystem;
-                    // error_code overloads: an unwritable output tree used to throw
-                    // std::filesystem_error out of here and abort the process after the
-                    // solve had already finished. Report it and carry on to the flag.
+                    // The error_code overload reports an unwritable output tree
+                    // through stride_io_ok instead of throwing after the solve.
                     auto makeDir = [&](const std::string& d) {
                         std::error_code ec;
                         fs::create_directories(d, ec);
@@ -29882,7 +29877,7 @@ int main(int argc, char** argv) {
                     if (sim_config.output.skip_time_series) {
                         cout << "[output] skip_time_series=true (stride-based path) — "
                                 "per-step binary files NOT written; only mesh + statistics.\n";
-                        // Fall through to the metadata + skip-the-loop block below.
+                        // Continue to the metadata block below
                     } else {
                     // Create per-step output directories
                     makeDir(output_dir + "/illumination");
@@ -29898,12 +29893,10 @@ int main(int argc, char** argv) {
                     std::vector<float> buf(F);
                     int report = std::max(1, out_steps / 20);
 
-                    // The one place a frame file is written. std::ofstream reports
-                    // nothing unless asked, and the three copies this replaces never
-                    // asked: an unwritable directory or a full filesystem produced no
-                    // files, no message, and a metadata.txt claiming full success.
-                    // close() is what catches a deferred flush failure (ENOSPC);
-                    // the destructor would swallow it.
+                    // Write one frame file: a uint32 face count, then one float32
+                    // per face. Open and write errors are reported. The explicit
+                    // close() catches a deferred flush failure (a full disk) that
+                    // the destructor would discard.
                     auto writeFrameFile = [&](const std::string& path) -> bool {
                         std::ofstream out(path, std::ios::binary | std::ios::trunc);
                         if (!out.is_open()) {
@@ -29950,7 +29943,7 @@ int main(int argc, char** argv) {
                             return writeFrameFile(fn.str());
                         };
 
-                        // Illumination = direct + reflected (reconstruct on the fly)
+                        // Illumination = direct solar + primary-reflected, summed per frame
                         {
                             #pragma omp parallel for schedule(static)
                             for (size_t f = 0; f < F; ++f) {
@@ -29971,7 +29964,8 @@ int main(int argc, char** argv) {
                         step_ok = writeComponent(primary_reflected_values, "primary_reflected", "primary_reflected") && step_ok;
                         step_ok = writeComponent(primary_ir_values, "primary_ir", "primary_ir") && step_ok;
 
-                        // Temperature (face-major vector<vector<double>>)
+                        // Temperature [K]. A value that is missing, non-finite or
+                        // outside (0, 10000) K is written as 50 K, without a message.
                         if (!surface_temps.empty()) {
                             #pragma omp parallel for schedule(static)
                             for (size_t f = 0; f < F; ++f) {
@@ -30005,10 +29999,7 @@ int main(int argc, char** argv) {
                     } // end else (per-step files written)
                 }
 
-                // Write metadata. The counters below were hardcoded to
-                // "successful_timesteps=<all>, failed_timesteps=0" regardless of what
-                // happened, so a failed export left behind a file asserting success.
-                // With no failures these render exactly as before.
+                // metadata.txt, with the counts of written and failed steps
                 {
                     std::ofstream meta(output_dir + "/metadata.txt");
                     if (!meta.is_open()) {
@@ -30031,13 +30022,14 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                // Signal the caller to skip the normal binary export below, and hand it
-                // the verified outcome instead of leaving it to guess.
+                // The normal binary export below is skipped, and the end-of-run
+                // check reports this outcome
                 stride_export_already_done = true;
                 stride_export_success = stride_io_ok && (stride_fail_steps == 0);
 
             } else {
-                // Normal path (small arrays): allocate filtered copies
+                // Otherwise (smaller arrays, or no equilibration steps):
+                // filtered copies of the output interval
                 FilteredData fd = filterFaceMajorStable(
                     illumination_values,
                     direct_solar_values,
@@ -30077,12 +30069,13 @@ int main(int argc, char** argv) {
                 time_steps = filtered_steps;
             }
         } else {
-            // Chunked/streamed path: slice meta and temperatures, AND extract illumination for output window only
+            // Chunked storage with a streamed thermal solve: slice times,
+            // positions and temperatures, and read the illumination of the
+            // output interval back from the illumination model
             const int start = skip_eq;
             const int end   = std::min(start + requested_out_ts, total_ts);
             const int filtered_steps = std::max(0, end - start);
 
-            // Meta slices
             if (filtered_steps > 0) {
                 filtered_times.assign(times.begin() + start, times.begin() + end);
                 filtered_time_strings.assign(time_strings.begin() + start, time_strings.begin() + end);
@@ -30090,7 +30083,7 @@ int main(int argc, char** argv) {
                 filtered_primary_positions.assign(primary_positions.begin() + start, primary_positions.begin() + end);
             }
 
-            // Temperatures slice for output interval (only if thermal was run)
+            // Temperatures, when the thermal model ran
             if (!surface_temps.empty() && surface_temps.size() >= face_count) {
                 filtered_surface_temps.resize(face_count);
                 #pragma omp parallel for schedule(static)
@@ -30104,7 +30097,6 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Extract illumination arrays for just the output window to enable export
             if (filtered_steps > 0 && illumination_model) {
                 const size_t out_size = face_count * static_cast<size_t>(filtered_steps);
                 filtered_direct_solar_values.assign(out_size, 0.0);
@@ -30112,7 +30104,7 @@ int main(int argc, char** argv) {
                 filtered_primary_ir_values.assign(out_size, 0.0);
                 filtered_illumination_values.assign(out_size, 0.0);
 
-                // Fill via on-demand getters; write face-major contiguous blocks
+                // Face-major blocks, one face per row of filtered_steps values
                 #pragma omp parallel for schedule(dynamic, 1024)
                 for (size_t f = 0; f < face_count; ++f) {
                     const size_t dst_base = f * static_cast<size_t>(filtered_steps);
@@ -30126,7 +30118,7 @@ int main(int argc, char** argv) {
                         filtered_direct_solar_values[dst_base + ot]        = d;
                         filtered_primary_reflected_values[dst_base + ot]    = r;
                         filtered_primary_ir_values[dst_base + ot]           = ir;
-                        filtered_illumination_values[dst_base + ot]         = d + r; // illumination = direct + reflected
+                        filtered_illumination_values[dst_base + ot]         = d + r; // direct + reflected
                     }
                 }
 
@@ -30138,7 +30130,7 @@ int main(int argc, char** argv) {
                     "Post-filter (output interval, chunked)",
                     verbose);
             } else {
-                // If no illumination_model or zero steps, leave arrays empty (nothing to export)
+                // No illumination model or no output steps: nothing to export
                 filtered_direct_solar_values.clear();
                 filtered_primary_reflected_values.clear();
                 filtered_primary_ir_values.clear();
@@ -30148,7 +30140,7 @@ int main(int argc, char** argv) {
             time_steps = filtered_steps;
         }
 
-        // Optional spot check (only if we actually have direct solar and verbose mode)
+        // Verbose spot check of face 0's direct solar flux
         if (verbose && !filtered_direct_solar_values.empty() && time_steps > 0) {
             std::cout << "[Filter] Spot check (face 0) direct solar:";
             for (int k : {0, time_steps/4, time_steps/2, (3*time_steps)/4, time_steps-1}) {
@@ -30159,16 +30151,16 @@ int main(int argc, char** argv) {
             std::cout << "\n";
         }
     }
-    // ========== END DATA FILTERING SECTION ==========
+    // ========== End of data filtering ==========
 
-    // Now filter thermal data only if we ran the thermal model AND temps not already filtered
+    // Temperatures not yet sliced above (thermal model ran, output interval only)
     if (run_thermal_mesh && !surface_temps.empty() && filtered_surface_temps.empty()) {
         std::cout << "Filtering thermal data..." << std::endl;
 
         const size_t face_count = surface_temps.size();
         const int full_steps = total_time_steps;          // full (incl. equilibration)
         const int skip_eq = equilibration_steps;
-        const int out_steps = time_steps;                 // already updated to filtered illumination steps
+        const int out_steps = time_steps;                 // output steps, as set by the filtering above
 
         if (skip_eq + out_steps > full_steps) {
             std::cerr << "Thermal filter: adjusting output steps (skip+out exceeds full)." << std::endl;
@@ -30178,7 +30170,7 @@ int main(int argc, char** argv) {
 
         size_t report_interval = std::max<size_t>(size_t(1), face_count / 20);
 
-        // Quick diagnostic on source temps
+        // Range of the first 100 faces at three steps of the full series
         std::cout << "Source temperature data check (few reference times):" << std::endl;
         for (int probe : {0, full_steps / 2, std::max(0, full_steps - 1)}) {
             if (probe < full_steps && !surface_temps[0].empty() && probe < (int)surface_temps[0].size()) {
@@ -30193,6 +30185,7 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Output steps beyond the end of a face's series stay at 50 K
         #pragma omp parallel for schedule(static)
         for (size_t f = 0; f < face_count; ++f) {
             const auto& src = surface_temps[f];
@@ -30232,7 +30225,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Now write body positions file with filtered data
+    // Sun and primary positions over the output interval
     std::string positions_output = output_dir + "/body_positions.csv";
     exportBodyPositions(
         positions_output,
@@ -30241,7 +30234,7 @@ int main(int argc, char** argv) {
         filtered_time_strings
     );
 
-    // Update the VTK output section with this more efficient approach
+    // Default VTK file names in the output directory
     std::string illumination_vtk_file = output_dir + "/ptm_illumination.vtk";
     if (thermal_vtk_file.empty()) {
         thermal_vtk_file = output_dir + "/ptm_thermal.vtk";
@@ -30250,17 +30243,15 @@ int main(int argc, char** argv) {
         complete_vtk_file = output_dir + "/ptm_complete.vtk";
     }
 
-    // Seeded from the stride-based export when that path ran: it wrote the per-step
-    // files itself and suppresses the binary branch below, so it is the only thing
-    // that knows whether they landed. Every other path assigns this before the
-    // "Failed to write output data files" check at the end of main().
+    // Starts from the stride-based export's result when that path wrote the
+    // per-step files (the binary branch below is then skipped). The other output
+    // branches assign it before the check at the end of main().
     bool data_write_success = stride_export_already_done && stride_export_success;
 
-    // Handle output based on format selection (binary vs VTK)
+    // Time-series output in the selected format (VTK or binary)
     if (output_format == "vtk") {
-        // VTK format output - use existing code paths
         if (!run_thermal_mesh) {
-            // For illumination-only runs, write just the illumination VTK
+            // Illumination-only run: illumination VTK only
             std::cout << "Writing illumination data to " << illumination_vtk_file << "..." << std::endl;
             MeshUtils mesh_utils;
             data_write_success = mesh_utils.exportIlluminationToVTK(
@@ -30278,7 +30269,7 @@ int main(int argc, char** argv) {
                 std::cout << "Illumination data written to " << illumination_vtk_file << std::endl;
             }
         } else {
-            // For thermal runs, create a combined VTK file with all data
+            // Thermal run: one VTK file with illumination and temperatures
             std::cout << "Writing complete data to VTK..." << std::endl;
             MeshUtils mesh_utils;
             
@@ -30312,10 +30303,11 @@ int main(int argc, char** argv) {
     } else if (output_format == "binary" && !sim_config.output.skip_time_series && !stride_export_already_done) {
         std::cout << "Using binary output format for data files" << std::endl;
 
-        // IMPORTANT: Disable internal stats here; we'll export stats for the integration window below.
+        // Statistics are not computed here. They are exported below over the
+        // integration window, which can differ from the output interval.
         const bool compute_statistics_for_output = false;
         if (!run_thermal_mesh) {
-            // For illumination-only runs, pass the filtered arrays directly
+            // Illumination-only run: no temperature data
             data_write_success = exportDataAsBinary(
                 output_dir,
                 mesh,
@@ -30332,7 +30324,7 @@ int main(int argc, char** argv) {
                 sim_config.output.skip_mesh
             );
         } else {
-            // For thermal runs, pass all filtered data including temperatures
+            // Thermal run: all series, including temperatures
             data_write_success = exportDataAsBinary(
                 output_dir,
                 mesh,
@@ -30371,14 +30363,14 @@ int main(int argc, char** argv) {
         bool time_ok = writeTimeStepsFile(output_dir + "/time_steps.txt",
                                           filtered_times, filtered_time_strings);
         if (!time_ok) std::cerr << "[output] WARNING: time_steps.txt write failed\n";
-        // With skip_time_series the stride path also runs and writes mesh + time
-        // metadata, so this branch re-writes them and would otherwise overwrite (and
-        // mask) a stride-side failure such as an unwritable metadata.txt.
+        // When the stride path also ran, it wrote the mesh and time metadata as
+        // well. Its result is kept in the flag so that a failure there (an
+        // unwritable metadata.txt) is not hidden by these rewrites.
         data_write_success = mesh_ok && time_ok
                              && (!stride_export_already_done || stride_export_success);
     }
 
-    // Export statistics over the INTEGRATION window only
+    // Statistics over the integration window
     if (compute_statistics) {
         try {
             std::cout << "\n[Statistics] Exporting statistics over integration window..." << std::endl;
@@ -30386,7 +30378,7 @@ int main(int argc, char** argv) {
             const bool write_raw = sim_config.output.write_raw_stats;
             bool stats_ok = false;
             if (have_full_illum_arrays) {
-                // Arrays are present: use existing path
+                // Arrays in memory
                 stats_ok = exportStatisticsBinary(
                     output_dir,
                     mesh,
@@ -30399,7 +30391,8 @@ int main(int argc, char** argv) {
                     write_raw
                 );
             } else {
-                // Streamed mode: compute illumination stats on-the-fly via getters
+                // Streamed storage: illumination statistics read step by step
+                // from the illumination model
                 bool illum_ok = false;
                 if (illumination_model) {
                     illum_ok = exportIlluminationStatisticsStreamed(
@@ -30413,7 +30406,7 @@ int main(int argc, char** argv) {
                     std::cerr << "[Statistics] No illumination_model available for streamed stats\n";
                 }
 
-                // Always export temperature stats (we already have stats_fd.temps)
+                // Temperature statistics from stats_fd.temps
                 bool temp_ok = exportStatisticsBinary(
                     output_dir,
                     mesh,
@@ -30438,10 +30431,8 @@ int main(int argc, char** argv) {
             std::cerr << "WARNING: Exception during statistics export: " << e.what() << std::endl;
         }
 
-        // Subsurface temperature maps, beside the surface ones and reduced over
-        // the same window. A failure here is FATAL, not a warning: the run was
-        // asked for a product, and exiting 0 having produced none (or a partial
-        // one) is the silent-substitution class this project refuses.
+        // Subsurface temperature maps, reduced over the same window. A failed
+        // write ends the run with exit code 1, since the product was requested.
         if (depthMapOn() && !depthMapWrite(output_dir,
                                            sim_config.output.write_raw_stats)) {
             return 1;
@@ -30450,53 +30441,46 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // the operative per-face effective albedo, so an external energy-
-        // closure audit no longer has to treat the BC albedo as a free parameter.
-        // Only meaningful for a run that actually integrated a thermal model --
-        // an illumination-only run has no surface BC and therefore no operative
-        // absorbed-beam albedo to report.
+        // Per-face effective albedo (statistics/effective_albedo.bin), the
+        // albedo the surface boundary condition applied to the absorbed beam,
+        // for energy-closure checks. Written only for a thermal run, since an
+        // illumination-only run has no surface boundary condition.
         if (run_thermal_mesh) {
             writeEffectiveAlbedo(output_dir);
             reportSourceAlbedoConsistency();
-            // The per-location depth export composes absorbed flux AFTER this
-            // point, so its infrared absorptivity used to land in the registry
-            // that gate G1 had already read -- recorded, never compared. Record
-            // it HERE instead, from the same expression the export's
-            // AbsorbedFluxComposer::build() will use
-            // (`ir_emissivity_ = thermalIrEmissivity(*planet)`, on this same
-            // main-scope Planet), so the gate covers it. build() records the
-            // identical value again when it runs; the registry is keyed by site
-            // tag, so the second write is the same number under the same key.
-            //
-            // Registering early rather than moving the gate late is deliberate:
-            // G1's refusal has to happen BEFORE the ice-stability, indirect-band
-            // and location outputs are written, or an inconsistent run leaves a
-            // complete-looking output directory behind and only then exits 1.
+            // The location depth export composes its absorbed flux after the
+            // Kirchhoff check below, so its infrared absorptivity is recorded
+            // here from the expression AbsorbedFluxComposer::build() uses
+            // (thermalIrEmissivity() of this Planet). build() records the same
+            // value under the same key later. The check must run before the
+            // ice-stability, indirect-band and location outputs are written, so
+            // that an inconsistent run stops before it leaves a complete-looking
+            // output directory.
             if (export_locations && !locations_file.empty() && !depths_file.empty()) {
                 recordIrAbsorptivity("cpu_location_depth_series",
                                      thermalIrEmissivity(planet));
             }
-            // Gate G1: absorb == emit == scatter. planet.emissivity is what
-            // thermal_model.cpp copies into the surface BC, so it is the emission
-            // side by construction; the absorption sites and the radiosity are read
-            // back from what they actually used.
+            // Kirchhoff check: infrared absorptivity = emissivity = 1 - IR
+            // reflectance of the radiosity. planet.emissivity is the value the
+            // surface boundary condition emits with. The absorption sites and the
+            // radiosity report the values they used. Exit code 1 on a mismatch
+            // unless PTM_ALLOW_KIRCHHOFF_VIOLATION is set.
             if (!reportKirchhoffConsistency(planet.emissivity,
                                             &g_radiosity_eps_snapshot)) {
                 return 1;
             }
         }
 
-        // Schorghofer & Taylor (2007) ice-stability output. Computed only
-        // when the user asked for it (zero overhead otherwise) and only
-        // when the GPU/CPU thermal solver actually filled the accumulator.
+        // Ice-stability products (thermal.compute_ice_stability), from the
+        // time-averaged sublimation rate the thermal solver accumulated at each
+        // depth node over the integration window
         if (sim_config.thermal.compute_ice_stability && ice_stability_accum.ready()) {
             const auto& isp = sim_config.thermal.ice_stability;
-            const double l_m = isp.grain_hop_length_um * 1e-6;
-            // Which product(s). ice_depth.bin always means the retention
-            // criterion; the flux threshold writes ice_depth_flux.bin. A config
-            // that sets flux_threshold_kgm2s (every config written for the old
-            // product does) gets both, with a notice, so that it keeps
-            // producing what it asked for under a name that cannot be confused.
+            const double l_m = isp.grain_hop_length_um * 1e-6;  // transport length [m]
+            // ice_depth.bin is the retention criterion (the default): the
+            // ice-table depth after retention_age_gyr. ice_depth_flux.bin is the
+            // flux criterion of Schorghofer and Taylor (2007). A config that sets
+            // flux_threshold_kgm2s gets both, with a notice.
             const bool want_retention = (isp.criterion == "retention");
             const bool want_flux = (isp.criterion == "flux") || isp.flux_threshold_set;
             std::string rp_err;
@@ -30540,7 +30524,8 @@ int main(int argc, char** argv) {
                              "criterion: flux for the legacy product alone." << std::endl;
             }
 
-            // Raw sums first, so that a failure below still leaves a re-evaluable run.
+            // Raw sums first, so that a failure below still leaves sums from
+            // which the products can be computed later
             if (sim_config.output.write_raw_stats) {
                 ice::IceProductRecord rec;
                 rec.criterion = isp.criterion;
@@ -30554,8 +30539,8 @@ int main(int argc, char** argv) {
                     std::cout << "[Ice stability] Wrote raw accumulator to "
                               << output_dir << "/statistics/_raw/" << std::endl;
                 } else {
-                    // A chunk without its sums cannot be merged; say so here,
-                    // not first in ptm_merge_chunks.
+                    // A chunk without its sums cannot be merged by
+                    // ptm_merge_chunks, so the error is reported here
                     std::cerr << "[Ice stability] ERROR: could not write the raw ice-stability "
                                  "accumulator to " << output_dir << "/statistics/_raw/; a chunked "
                                  "run cannot merge this chunk's ice product.\n";
@@ -30563,10 +30548,9 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Which integration the product describes (PTM-629): on every
-            // face, the one whose temperatures statistics/temperature_*.bin
-            // carries -- the coupling re-thermal's on the faces it re-solved,
-            // the whole-mesh solve's elsewhere.
+            // On each face the product describes the integration whose
+            // temperatures statistics/temperature_*.bin holds: the coupling
+            // re-thermal on the faces it re-solved, the whole-mesh solve elsewhere.
             size_t n_ice_rt = 0;
             for (uint8_t b : ice_rethermal_faces) n_ice_rt += (b != 0);
             const std::string ice_src =
@@ -30595,8 +30579,8 @@ int main(int argc, char** argv) {
                     ice_stability_accum.n_layers, ice_stability_accum.n_samples,
                     ice_stability_accum.z, rp, face_H, /*use_openmp=*/true);
                 if (!rr.error.empty() || !rp_err.empty()) {
-                    // Not a return: the flux product below, if requested, needs
-                    // none of this, and the run still exits non-zero.
+                    // No return here: the flux product below does not depend on
+                    // this, and ice_product_unmet makes the run exit non-zero.
                     std::cerr << "[Ice stability] ERROR: the retention criterion could not be "
                                  "evaluated: " << (rp_err.empty() ? rr.error : rp_err)
                               << ". No ice_depth.bin was written; the run will exit non-zero."
@@ -30654,7 +30638,7 @@ int main(int argc, char** argv) {
                                  "No ice_depth_flux.bin was written." << std::endl;
                     return 1;
                 }
-                // uint32 N, then N float32 values (the statistics format).
+                // uint32 N, then N float32 depths [m] (the statistics format)
                 const std::string fn = output_dir + "/statistics/ice_depth_flux.bin";
                 std::ofstream of(fn, std::ios::binary);
                 if (of) {
@@ -30711,18 +30695,20 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ===== Band-separated INDIRECT flux outputs (Paul's product) =====
-    // indirect_solar (absorbed multiply-scattered solar) + indirect_ir (absorbed
-    // thermal-IR), per-timestep frames + statistics, mirroring direct_solar /
-    // primary_ir. ABSORBED convention (see writeIndirectBandOutputs). Emitted only
-    // for coupled two-band runs where the bands were captured; radoff / gray /
-    // multi-GPU-pool runs OMIT them (no radiosity band split available), which
-    // keeps those runs' pre-existing outputs byte-identical.
+    // ===== Band-separated indirect flux outputs =====
+    // indirect_solar (absorbed multiply scattered sunlight, the visible band)
+    // and indirect_ir (absorbed thermal infrared), as per-step frames and
+    // statistics like direct_solar and primary_ir. Both are absorbed fluxes
+    // [W m^-2] (see writeIndirectBandOutputs). Written only for coupled
+    // two-band runs whose bands were captured. Runs without radiation exchange,
+    // gray runs, and runs in which the multi-GPU pool returned no bands have
+    // no band split, and the files are omitted.
     if (output_format == "binary" && run_thermal_mesh
             && !indirect_solar_series.empty()) {
         if (indirect_bands_available && !indirect_bands_batch_gap) {
-            // BEAM-05 tripwire, before anything is written: the bands are only
-            // meaningful as a decomposition if they add up to the total.
+            // Closure check before anything is written: indirect_solar +
+            // indirect_ir must equal the total coupled into the thermal
+            // boundary condition (warning past a tolerance).
             reportIndirectBandClosure(indirect_flux_series,
                                       indirect_solar_series, indirect_ir_series);
             const bool write_frames = !sim_config.output.skip_time_series;
@@ -30744,14 +30730,16 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Common error message for both formats
+    // Output check for every format
     if (!data_write_success) {
         std::cerr << "Warning: Failed to write output data files" << std::endl;
     }
 
-    // Output-cadence advisor, post-run half: the estimated upper bound on the fractional overstatement of
-    // the cold-trap area, R_ct(thr) = (area of ALL faces lit in 1 [or 1-2] output frames) / (area with
-    // frame-sampled T_max < thr), T_max read back from statistics/temperature_max.bin. Log + provenance only.
+    // Output-cadence advisor, post-run part: an estimated upper bound on the
+    // fractional overstatement of the cold-trap area, R_ct(thr) = (area of the
+    // faces lit in 1, or 1 to 2, output frames) / (area with frame-sampled
+    // T_max < thr), with T_max read from statistics/temperature_max.bin and
+    // thr = 110 K and 54 K. Written to the log and provenance only.
     if (cad_ran) {
         namespace cd = ptm::cadence;
         std::vector<float> tmax;
@@ -30782,8 +30770,7 @@ int main(int argc, char** argv) {
         ptm::appendRunProvenance(output_dir, kv);
     }
 
-    // ========== CALCULATE AND PRINT STATISTICS (ONCE) ==========
-    // Calculate elapsed time
+    // ========== Run summary ==========
     auto total_end_time = std::chrono::high_resolution_clock::now();
     auto total_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
         total_end_time - start_time_point);
@@ -30794,8 +30781,10 @@ int main(int argc, char** argv) {
     std::cout << "Simulation completed in " << std::fixed << std::setprecision(3) 
             << total_elapsed_seconds << " seconds (" << total_elapsed_ms << " ms)" << std::endl;
 
-    // Calculate statistics from filtered arrays (output interval)
-    // Note: Temperature statistics exported above use the integration window.
+    // Flux summary for the log, over the output interval and the face-steps
+    // with nonzero flux (the exported statistics use the integration window).
+    // total adds reflected to illumination, which already contains it, so the
+    // reflected part is counted twice in the printed total.
     double avg_flux = 0.0;
     double avg_direct = 0.0;
     double avg_reflected = 0.0;
@@ -30807,7 +30796,6 @@ int main(int argc, char** argv) {
     double min_flux = std::numeric_limits<double>::max();
     size_t non_zero_count = 0;
 
-    // Use filtered arrays for statistics (output interval)
     for (size_t i = 0; i < filtered_illumination_values.size(); i++) {
         double direct = filtered_direct_solar_values[i];
         double reflected = filtered_primary_reflected_values[i];
@@ -30838,7 +30826,7 @@ int main(int argc, char** argv) {
         avg_reflected /= non_zero_count;
         avg_ir /= non_zero_count;
     } else {
-        min_flux = 0.0;  // Set to 0 if no non-zero values found
+        min_flux = 0.0;  // no nonzero values
     }
 
     std::cout << "Results:" << std::endl;
@@ -30855,26 +30843,20 @@ int main(int argc, char** argv) {
     std::cout << "  Output written to " << output_dir << std::endl;
 
 
-    // ========== FLUX CUBES (if requested) ==========
+    // ========== Flux cubes (flux_cubes.enabled) ==========
     //
-    // A post-solve pass over the CONVERGED band series. Passive by
-    // construction: it reads arrays and writes its own files, and touches no
-    // mesh field, so `flux_cubes.enabled: false` (the default) must leave every
-    // other output byte-identical -- and `true` must too.
+    // A pass after the solve over the converged flux and temperature series. It
+    // reads arrays and writes its own files and changes no mesh field, so the
+    // other outputs do not depend on flux_cubes.enabled (false by default).
     //
-    // ⛔ Indexing: the flat per-component arrays are strided by
-    // total_time_steps, NOT by the output count. The neighboring location
-    // export passes `time_steps` against these same arrays, which is a live
-    // defect; do not copy its pattern here.
+    // The flat per-component arrays are strided by total_time_steps, not by
+    // the number of output steps.
     if (sim_config.flux_cubes.enabled) {
-        // MULTI-HEIGHT. A geometry cache carries ONE height (FcgHeader.height_m
-        // is a scalar and part of the cache key), so "cubes at three heights" is
-        // three caches over ONE thermal solve: the terrain field does not depend
-        // on how high the fixture sits, and re-solving per height would triple
-        // the cost of a window to recompute an identical temperature field.
-        //
-        // `cache_files` (a list) and `cache_file` (one) are resolved to the same
-        // vector here; setting both is already refused in the parser.
+        // A geometry cache holds one height (FcgHeader.height_m is part of the
+        // cache key), so cubes at several heights use one cache each over the
+        // same thermal solve. The terrain temperatures do not depend on that
+        // height. `cache_files` (a list) and `cache_file` (one) both fill
+        // fc_caches. The parser does not accept both at once.
         std::vector<std::string> fc_caches = sim_config.flux_cubes.cache_files;
         if (fc_caches.empty() && !sim_config.flux_cubes.cache_file.empty())
             fc_caches.push_back(sim_config.flux_cubes.cache_file);
@@ -30884,17 +30866,15 @@ int main(int argc, char** argv) {
                          "asked for a product must not succeed having produced none.\n";
             return 1;
         }
-        // Output stems, resolved and collision-checked BEFORE any pass runs.
-        // Doing it inside the loop meant the first cache had already written its
-        // .fcb before the clash was found -- the run still failed, but it left a
-        // partial product behind, and a partial product is the thing somebody
-        // picks up later.
+        // Output stems are resolved and checked for collisions before any pass
+        // runs, so that a clash stops the run before any partial product is
+        // written.
         std::vector<std::string> fc_stems(fc_caches.size(), "flux_cubes");
         if (fc_caches.size() > 1) {
             for (size_t ci = 0; ci < fc_caches.size(); ++ci) {
                 std::string stem = std::filesystem::path(fc_caches[ci]).stem().string();
-                // A cache path is operator input and the stem becomes a path
-                // component; sanitize it to a file-name-safe form.
+                // The stem of a user-given cache path becomes a path
+                // component, so it is reduced to [A-Za-z0-9_-]
                 for (char& ch : stem)
                     if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '-'))
                         ch = '_';
@@ -30917,7 +30897,8 @@ int main(int argc, char** argv) {
                   << fc_caches.size() << " geometry cache(s)." << std::endl;
         ptm::fluxcubes::PassInputs fcin;
         fcin.n_faces_core = num_faces;
-        // The same mesh-identity hash the corrected-VF gate uses.
+        // Mesh identity hash sum_i (A_i + 1e-9 (i + 1) A_i), the same formula
+        // the view-factor replacement check uses
         {
             double gh = 0.0;
             for (size_t i = 0; i < num_faces; ++i) {
@@ -30944,9 +30925,10 @@ int main(int argc, char** argv) {
         fcin.primary_positions = &primary_positions;
         fcin.primary_radius_km = illumination_model
             ? illumination_model->primaryRadiusKm() : 0.0;
-        // ⛔ UNITS: primary/sun positions are in KM; the mesh may be in meters
-        // (lunar/Europa DEMs) or km (asteroid shape models). Same detection the
-        // illumination model uses at illumination_model.cpp:5085.
+        // Sun and primary positions are in km. The mesh may be in meters (DEM
+        // meshes) or km (shape models). A first face center more than 10,000
+        // units from the origin means meters, the same test as the illumination
+        // model's kmToNativeScale().
         {
             double r0 = 0.0;
             if (num_faces > 0) {
@@ -30965,9 +30947,11 @@ int main(int argc, char** argv) {
         fcin.write_csv = sim_config.flux_cubes.write_csv;
         fcin.write_csv_max_cubes = sim_config.flux_cubes.write_csv_max_cubes;
         fcin.shadow_probe_rays = sim_config.flux_cubes.shadow_probe_rays;
-        fcin.solar_radius_km = constants::SUN_RADIUS;   // Finding 2: finite solar disk
-        // Minor 6: FNV-1a 64 over the run's occluder PLY, so the pass can verify
-        // the cache was built against THIS ring.
+        fcin.solar_radius_km = constants::SUN_RADIUS;   // finite solar disk
+        // 64-bit FNV-1a hash of the run's occluder PLY, so the pass can verify
+        // that the cache was built against this occluder ring. The offset basis
+        // 1469598103934665603 is the one flux_cube_geom uses. It is not the
+        // standard 14695981039346656037, so other FNV-1a tools give a different hash.
         if (!sim_config.mesh.occluder_file.empty()) {
             std::ifstream rf(sim_config.mesh.occluder_file, std::ios::binary);
             if (rf) {
@@ -31009,18 +30993,19 @@ int main(int argc, char** argv) {
                 return applyIncidenceAlbedo(A0, q, S, a, b, hk, hapkeWFromA0(A0));
             };
         }
-        // The ray tracer and the primary-body physics are the ENGINE'S OWN,
-        // reached through the thin public probe wrappers. If the illumination
-        // model has no Embree scene here, leave `occluded` null: the pass then
-        // REFUSES, rather than treating every cube as unshadowed.
+        // Shadow rays and primary-body fluxes come from the illumination model
+        // through its probe functions. Without an Embree scene `occluded` stays
+        // null and the pass stops with an error rather than treat every cube as
+        // unshadowed.
         if (illumination_model && illumination_model->hasEmbreeScene()) {
             IlluminationModel* im = illumination_model.get();
             fcin.occluded = [im](const std::array<double, 3>& o,
                                  const std::array<double, 3>& d) {
                 return im->probeOccluded(o, d);
             };
-            // PTM-823: on an open patch the cube rays also take the direct Sun's
-            // R_occ body-sphere test; Embree alone has nothing below the terrain.
+            // On an open mesh the cube rays also take the body-sphere test
+            // (radius R_occ) of the direct solar rays, since the Embree scene has
+            // nothing below the terrain.
             if (im->meshIsOpen() && im->bodyOcclusionRadius() > 0.0) {
                 fcin.body_blocks = [im](const std::array<double, 3>& o,
                                         const std::array<double, 3>& d) {
@@ -31041,31 +31026,15 @@ int main(int argc, char** argv) {
                          "post-solve time; the pass will refuse rather than assume every "
                          "cube is unshadowed.\n";
         }
-        // Finding 3: populate the provenance the pass writes into the product.
-        // Leaving this empty is what left both delivered files with no engine
-        // identity at all; a product that cannot be traced to the code that made
-        // it is not a deliverable.
+        // Provenance JSON written into the product: engine version, inputs and
+        // the mesh identity hash
         {
-            // the mesh-identity hash needs ROUND-TRIP precision.
-            // A bare `ostream << double` uses 6 significant digits, so a
-            // geomhash of the form 31904726.165896364 was recorded as
-            // 3.19047e+07 and read back as 31904700.0, and the packager
-            // copies whatever is here into the delivered HDF5 verbatim.
-            //
-            // PROVENANCE ONLY -- and the scale is worth being exact about,
-            // because it is not what it looks like. The loss is 26.17 in hash
-            // units, 9.1e-7 relative, which is INSIDE the pass's own 1e-3
-            // relative match tolerance (flux_cube_pass.cpp:222). No gate is
-            // fooled: that gate compares the .fcg binary header's double
-            // against this run's double and never reads this string, and
-            // nothing else in the tree parses `geomhash_core` out of the JSON.
-            // What is lost is identification -- the recorded hash is no longer
-            // the hash, so it cannot be matched against the authoritative
-            // full-precision constants the crew keeps for these meshes (e.g.
-            // the site registry's own entry for each mesh).
-            // 17 significant digits is the IEEE-754 double round-trip width.
-            // Formatted in its own stream so the surrounding integer and
-            // string fields keep their default formatting.
+            // The hash is written with 17 significant digits (the round-trip
+            // width of a double) so the recorded value equals the hash.
+            // The default 6 digits would lose it. Formatted in its own stream so
+            // the other fields keep the default format. The pass compares the
+            // cache header against fcin.geomhash_core and does not read this
+            // string.
             std::ostringstream gh_s;
             gh_s << std::setprecision(17) << fcin.geomhash_core;
             std::ostringstream pj;
@@ -31084,7 +31053,8 @@ int main(int argc, char** argv) {
                << "\"}";
             fcin.provenance_json = pj.str();
         }
-        // Finding 14: never let the property arrays fall back silently.
+        // Report whether the emissivity and albedo are per-face arrays or the
+        // uniform planet values
         std::cout << "[flux-cubes] emissivity source: "
                   << (fluxcube_emissivity.empty()
                           ? "UNIFORM planet.emissivity FALLBACK (the radiation manager published "
@@ -31095,11 +31065,9 @@ int main(int argc, char** argv) {
                           ? "UNIFORM planet.albedo FALLBACK (no per-face array was captured)"
                           : "per-face face_albedos_rad captured at the radiation block")
                   << std::endl;
-        // One pass per cache. The output stem is the cache's own file name, so
-        // the three products are traceable to the three caches by inspection;
-        // each .fcb still carries its own height_m in the header and the JSON,
-        // so the file is self-describing whatever it is called. A SINGLE cache
-        // keeps the historical stem and therefore the historical file names.
+        // One pass per cache. With several caches the output stem is
+        // flux_cubes_<cache file stem>. A single cache writes flux_cubes.fcb.
+        // Each .fcb records its height_m in the header and the JSON.
         for (size_t ci = 0; ci < fc_caches.size(); ++ci) {
             fcin.cache_file = fc_caches[ci];
             fcin.output_stem = fc_stems[ci];
@@ -31108,22 +31076,20 @@ int main(int argc, char** argv) {
                       << fcin.output_stem << ".fcb" << std::endl;
             std::string fc_err;
             if (!ptm::fluxcubes::runFluxCubePass(fcin, fc_err)) {
-                // A run that was asked for a product and made none must FAIL,
-                // never downgrade to "ran without cubes".
+                // The product was requested, so a failed pass ends the run
                 std::cerr << "[FATAL] " << fc_err << std::endl;   // already prefixed
                 return 1;
             }
         }
     }
 
-    // ========== SHADOW DEPTH (if requested) ==========
+    // ========== Shadow depth (shadow_depth.enabled) ==========
     //
-    // A post-solve pass over (face x output epoch), for the same reason the
-    // flux-cube pass is one: the per-step illumination loop has three dispatch
-    // routes and hanging a height search inside it means three insertion points
-    // that must agree forever. Passive -- it reads arrays and writes its own
-    // files -- so `enabled: false` (the default) and `true` must both leave every
-    // other output byte-identical.
+    // A pass after the solve over every face and output epoch. It runs here
+    // rather than in the per-step illumination loop, which has three dispatch
+    // routes that would each need the height search. It reads arrays and writes
+    // its own files, so the other outputs do not depend on shadow_depth.enabled
+    // (false by default).
     if (sim_config.shadow_depth.enabled) {
         std::cout << "\n[shadow-depth] enabled; running post-solve pass." << std::endl;
         ptm::shadowdepth::PassInputs sdin;
@@ -31145,9 +31111,8 @@ int main(int argc, char** argv) {
         sdin.monotonicity_faces = sim_config.shadow_depth.monotonicity_faces;
         sdin.monotonicity_epochs = sim_config.shadow_depth.monotonicity_epochs;
         sdin.output_dir = output_dir;
-        // ⛔ UNITS: sun_positions is in KM; the mesh frame is METERS for
-        // lunar/Europa DEMs and KILOMETERS for asteroid shape models. Same
-        // detection the illumination model and the flux-cube block use.
+        // sun_positions is in km. The mesh is in meters (DEM meshes) or km
+        // (shape models), detected as in the flux-cube block above.
         {
             double r0 = 0.0;
             if (num_faces > 0) {
@@ -31161,8 +31126,9 @@ int main(int argc, char** argv) {
                       << " (|face_center[0]| = " << r0 << "); mesh_to_km = "
                       << sdin.mesh_to_km << std::endl;
         }
-        // The consistency gate against the engine's own illumination field. The
-        // flat array is strided by total_time_steps, NOT by the output count.
+        // Direct solar flux for the pass's consistency check against the
+        // engine's illumination. The flat array is strided by total_time_steps,
+        // not by the number of output steps.
         {
             const size_t expect = num_faces * static_cast<size_t>(total_time_steps);
             if (direct_solar_values.size() == expect) {
@@ -31184,8 +31150,8 @@ int main(int argc, char** argv) {
                 im->probeOccludedBatch(o, d, b);
             };
             sdin.scene_has_offset = im->sceneHasOriginOffset();
-            // The tnear the rays will ACTUALLY use, evaluated at a real face
-            // centroid in this scene -- not a formula repeated here.
+            // The ray start offset (tnear) the shadow rays use, evaluated by the
+            // illumination model at a face centroid of this scene
             sdin.resolved_tnear_m = (num_faces > 0)
                 ? im->shadowRayTnear(mesh->face_centers[0]) : -1.0;
         } else {
@@ -31205,26 +31171,25 @@ int main(int argc, char** argv) {
         }
         std::string sd_err;
         if (!ptm::shadowdepth::runShadowDepthPass(sdin, sd_err)) {
-            // A run that was asked for a product and made none must FAIL.
+            // The product was requested, so a failed pass ends the run
             std::cerr << "[FATAL] " << sd_err << std::endl;
             return 1;
         }
     }
 
-    // ========== LOCATION EXPORT (if requested) ==========
+    // ========== Location export (output.locations_file) ==========
     //
-    // Bind the ONE illumination store this run actually kept, for both exports
-    // below. See LocationFluxSource. Resolved before either export so the
-    // failure is a refusal here, once, and not a file of zeros twice.
+    // Bind the illumination store this run kept (see LocationFluxSource) for
+    // both location exports below. It is resolved once, before either export,
+    // so that a missing store stops the run before any file is written.
     LocationFluxSource loc_flux;
     if (export_locations && !locations_file.empty()) {
         const size_t loc_stride = static_cast<size_t>(total_time_steps);
         const size_t loc_expect = num_faces * loc_stride;
-        // The per-component arrays are what "extracted" means; the combined
-        // illumination array is deliberately freed after the thermal solve
-        // ("[Memory] Released combined illumination array"), so its absence is
-        // NOT evidence of streaming and total is reconstructed as
-        // direct + reflected -- the same convention filterFaceMajorStable uses.
+        // The flat store is the three per-component arrays. The combined
+        // illumination array may have been freed after the thermal solve, and
+        // then total = direct + primary-reflected, the same composition the
+        // illumination model uses.
         const bool flat_ready = direct_solar_values.size()      == loc_expect &&
                                 primary_reflected_values.size() == loc_expect &&
                                 primary_ir_values.size()        == loc_expect;
@@ -31268,16 +31233,9 @@ int main(int argc, char** argv) {
             loc_flux.origin = "illumination model chunk store (the mesh-wide "
                               "solver streamed from the same chunks)";
         } else {
-            // Neither store can answer. Every read would have gone out of
-            // bounds, every guard would have returned 0.0, and both files
-            // would have been written from a flux that is identically zero --
-            // for the depth CSVs that means a column decaying to the
-            // geothermal floor T_geo = (Qb/(eps*sigma))^(1/4) and holding it
-            // for the whole window, at rc 0, with nothing in the log. Measured
-            // 2026-08-17 on Moon ico6 x 7560 steps (13.8 GB > the 10 GB
-            // PTM_RAM_ILLUM_MAX_GB default): all five sites pinned at
-            // 24.042758 K. That flat line was one eyeball away from shipping
-            // as a validation figure. Fail, loudly.
+            // Neither store is available. Every read would return 0, and the
+            // depth columns would cool to the geothermal floor
+            // T_geo = (Qb/(eps sigma))^(1/4) and stay there. Stop with exit code 1.
             std::cerr << "\n[FATAL] the per-location export has no illumination to read.\n"
                       << "  flat arrays: direct=" << direct_solar_values.size()
                       << " reflected=" << primary_reflected_values.size()
@@ -31294,16 +31252,11 @@ int main(int argc, char** argv) {
         std::cout << "[location export] illumination source: " << loc_flux.origin
                   << std::endl;
 
-        // The depth columns are solved against thermal_config, the run's real
-        // thermal configuration. It is only built inside `if (run_thermal_mesh)`
-        // above, so a run that asks for depth profiles WITHOUT a mesh thermal
-        // solve has nothing to solve them against. Substituting a
-        // default-constructed thermal::Config is exactly the defect being
-        // removed here -- it would put m/n/b = 10/15/15 and chi = 2.7 back under
-        // columns the config asked to be something else. Refuse, and say which
-        // key would fix it. Checked HERE, before either location product is
-        // written, so the refusal does not leave a half-populated locations
-        // directory behind.
+        // The depth columns are solved with thermal_config, which is built only
+        // when the mesh thermal solve runs. A default-constructed
+        // thermal::Config would ignore the configured grid and conductivity, so
+        // depth profiles without the mesh solve stop the run. The check is made
+        // here, before either location product is written.
         if (!depths_file.empty() && !thermal_config_populated) {
             std::cerr << "\n[FATAL] the per-location depth export needs this run's thermal "
                          "configuration (thermal_m/n/b, chi, conductivity_model, spin-up "
@@ -31319,33 +31272,22 @@ int main(int argc, char** argv) {
 
     if (export_locations && !locations_file.empty()) {
         try {
-            // A relative series_output is a name inside the output directory; an
-            // absolute one is used as given (PTM-896: it used to be appended to
-            // the output directory too, which can never be opened).
+            // A relative series_output is a name inside the output directory. An
+            // absolute one is used as given.
             const bool series_abs = !series_output.empty() && series_output.front() == '/';
             const std::string series_out_path =
                 (series_abs || output_dir.empty()) ? series_output
                     : (output_dir.back() == '/' ? output_dir + series_output
                                                 : output_dir + "/" + series_output);
-            // total_time_steps, NOT time_steps. The flat arrays and the chunk
-            // store are both strided by total_time_steps (equilibration +
-            // output), and time_strings / surface_temps are ALLOCATED that long
-            // too, so passing the OUTPUT step count made this file index face
-            // f's series at f*time_steps + t -- a different face at a different
-            // epoch on every run with an equilibration prefix. Verified on the
-            // 2026-08-17 lunar control (48 output steps, 168 total): the
-            // 30 N column reported 1218.74 W/m^2 of direct solar next to a
-            // total of 0, against timestamps from five lunations BEFORE the
-            // simulation's own start_time. The depth CSVs next to it already
-            // wrote time_strings.size() rows, so this also makes the two
-            // location products cover the same span.
-            //
-            // ALLOCATED is not the same as WRITTEN: on the two-phase GPU path
-            // surface_temps[f][0 .. equilibration_steps-1] is never filled (the
-            // download starts at copy_offset = equilibration_steps), so the Ts
-            // column over the equilibration prefix is a zero fill, not a
-            // temperature. The flux columns there are real. Say so rather than
-            // let a reader take the zeros for physics.
+            // The export takes total_time_steps, not time_steps: the flat
+            // arrays and the chunk store are strided by total_time_steps
+            // (equilibration and output), and time_strings and surface_temps
+            // have that length. The series therefore covers the same span as
+            // the depth CSVs. On the two-phase GPU path the equilibration rows
+            // of surface_temps are never filled (the download starts at
+            // equilibration_steps), so the Ts column there is zero while the
+            // flux columns are real. A warning is printed when the equilibration
+            // rows of the first 16 faces checked are all zero.
             if (equilibration_steps > 0 && !surface_temps.empty()) {
                 size_t probed = 0, all_zero_prefix = 0;
                 for (size_t f = 0; f < surface_temps.size() && probed < 16; ++f) {
@@ -31395,8 +31337,8 @@ int main(int argc, char** argv) {
     }
 
     // Optional per-location depth profiles. The thermal_config_populated
-    // refusal that guards these columns is checked above, next to the
-    // illumination-source binding, so it fires before anything is written.
+    // check for these columns is made above, next to the
+    // illumination-source binding, so the run stops before anything is written.
     if (export_locations && !locations_file.empty() && !depths_file.empty()) {
         try {
             auto locs = readLocationsCSV(locations_file);
@@ -31411,70 +31353,23 @@ int main(int argc, char** argv) {
                           << " locations, " << depths_m.size()
                           << " depths -> " << loc_out_dir << std::endl;
 
-                // The absorbed flux for these columns goes through the SAME
-                // AbsorbedFluxComposer kernel every mesh face uses. This block
-                // used to compose it by hand:
-                //     A_vis = loc_face_albedos[face];            // hoisted
-                //     flux  = (1 - A_vis)*(direct + refl) + pir; // per step
-                // -- a per-face CONSTANT albedo, so the incidence-angle albedo
-                // model (Hayne et al. 2017 A(theta) = A0 + a(theta/45)^3 +
-                // b(theta/90)^8, or the Hapke A_h(i) gate) never reached the
-                // per-location depth CSVs even though the log announced it and
-                // the mesh-wide field applied it. One run therefore reported TWO
-                // surface temperatures for the same face: measured on the
-                // 2026-08-17 Fig. 5 reproduction (Moon, ico6, A0 = 0.12), the
-                // 60N face read 308.1 K mesh-wide and 327.8 K in its own CSV --
-                // 19.7 K apart, growing with latitude (equator 0.05 K, 30N
-                // 2.8 K) exactly as a missing A(theta) does. The CSVs are what
-                // the Fig. 5 validation figure is plotted from, so the figure
-                // was drawn against physics the engine does not use.
-                // Composing through the shared kernel also fixes this path's
-                // infrared absorptivity: it absorbed primary infrared with an
-                // absorptivity of 1.0 (a bare `+ pir`) while the body emits with
-                // planet.emissivity and every other path absorbs with it. On the
-                // Moon that term is ~0.005 W/m^2 (Earth-shine), so the numerical
-                // effect is ~1 mK -- but it was the only IR-absorption site not
-                // using thermalIrEmissivity(), and it registers with the
-                // Kirchhoff registry now.
-                //
-                // The base albedo now comes from build(), the SAME resolver the
-                // mesh-wide composer uses, driven by the SAME thermal_config.
-                // This block used to hand-roll its own lookup, which
-                //   (a) only ever searched the per-face binary map
-                //       <Body>_Albedo_res<N>.bin, so a custom (DEM) mesh -- the
-                //       branch where mesh_resolution is meaningless and no .bin
-                //       exists -- got the UNIFORM default A0 in the CSVs while
-                //       the mesh-wide field used an explicit or auto-discovered
-                //       FITS map, and
-                //   (b) sanitized to [0, 1] instead of build()'s
-                //       [MIN_VALID_ALBEDO, MAX_VALID_ALBEDO] = [0.01, 0.99],
-                //       and skipped ptm::checkAlbedoMapRegistration().
-                // Two resolvers for one quantity is the defect; deleting one is
-                // the fix. AbsorbedFluxComposer::bindResolvedAlbedos(), which
-                // existed only because thermal_config used to be out of scope
-                // here, goes with it -- it had no other caller.
-                // ---- PHASE 2H: is the mesh solver's own column available? --
-                // Decided BEFORE anything else in this block, because when it
-                // is, none of the standalone integration's apparatus is needed
-                // or wanted: no second absorbed-flux composition, no second
-                // seed, no second anchor census. When it is NOT, every one of
-                // those still runs and the run says -- in the log and in each
-                // CSV's own header -- that the file is a separate integration.
-                //
-                // ⛔ "Allocated" is not "recorded". Series::complete() is the
-                // only thing that can tell them apart: a solver path that never
-                // calls record() leaves the recorder full of zeros, and zeros
-                // are a plausible-looking temperature series to every consumer.
+                // Each site's depth series comes either from the column the mesh
+                // solver recorded for that face (the coupling re-thermal's column
+                // on a face it re-solved, the whole-mesh solve's elsewhere), or
+                // from a standalone 1-D integration of the site. The recorded
+                // column is used when the recorder is complete. Otherwise the
+                // standalone path composes its own absorbed flux, seed and
+                // anchor census, and the log and each CSV header label it as
+                // a separate integration. Series::complete() distinguishes a recorded
+                // series from an allocated one that a solver path never filled
+                // (all zeros).
                 std::string loc_columns_why;
                 bool loc_mesh_backed =
                     locationColumnsOn() &&
                     g_loc_columns.series.complete(loc_columns_why);
-                // The recorder was sized for total_time_steps frames at stage B
-                // and the loop below reads frames [0, total_time_steps). The
-                // two are the same variable and nothing between them writes it
-                // -- checked rather than trusted, because if that ever stopped
-                // being true the read would run off the end of the buffer
-                // rather than produce a wrong number.
+                // The recorder was sized for total_time_steps frames, and the
+                // loop below reads frames [0, total_time_steps). A mismatch would
+                // read past the end of the buffer, so it is checked.
                 if (loc_mesh_backed &&
                     g_loc_columns.series.n_frames !=
                         static_cast<std::size_t>(total_time_steps)) {
@@ -31515,8 +31410,11 @@ int main(int argc, char** argv) {
                                  "'# Integration:' line.\n";
                 }
 
-                // The absorbed-flux composer is the standalone path's apparatus
-                // and is built only when that path will run.
+                // The standalone path composes absorbed flux with
+                // AbsorbedFluxComposer, the same composition and albedo
+                // resolution as the mesh faces: Q = (1 - A_vis)(F_direct +
+                // F_reflected) + eps F_ir, with the incidence-angle albedo law and
+                // eps = thermalIrEmissivity(). Built only when that path runs.
                 std::shared_ptr<ptm::SpatialMap> loc_albedo_map;
                 AbsorbedFluxComposer loc_composer;
                 bool loc_composer_ready = true;
@@ -31534,17 +31432,13 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                // Indirect (terrain-scattered + terrain-IR) flux, added exactly
-                // as the coupled re-thermal adds it: already an ABSORBED
-                // quantity, indexed by the ABSOLUTE step, summed onto the
-                // composed absorbed flux (see the re-thermal's
-                // `absorbed += indirect_flux_series[global_f][t_offset + t]`).
-                // Omitting it made these columns cold by the dominant daytime
-                // term at shadowed and high-latitude faces, which is precisely
-                // where a validation figure is read.
-                // Only the standalone path composes its own flux; a recorded
-                // mesh column already carries whatever the solver integrated,
-                // indirect term included, by construction.
+                // Indirect flux (terrain-scattered sunlight and terrain IR) is
+                // added as the coupling re-thermal adds it: it is already an
+                // absorbed flux, indexed by the absolute step, and is summed onto
+                // the composed absorbed flux. At shadowed faces it is the
+                // dominant daytime term. Only the standalone path needs this. A
+                // recorded mesh column already carries the flux its solver
+                // integrated.
                 const bool loc_have_indirect =
                     !loc_mesh_backed && !indirect_flux_series.empty();
                 if (loc_have_indirect) {
@@ -31552,17 +31446,16 @@ int main(int argc, char** argv) {
                                  "(terrain-scattered + terrain-IR) flux, the same "
                                  "series the mesh-wide re-thermal consumes."
                               << std::endl;
-                    // CAVEAT, stated because it is the one way this can now be
-                    // wrong in the OTHER direction. The mesh-wide field gets
-                    // the per-step indirect term only on faces the coupling
-                    // loop SELECTED for re-thermal; unselected faces keep their
-                    // iteration-0 temperature. Under the shipped chunk-independent bounded
-                    // mode the selection threshold is 0 K -- every face carrying
-                    // indirect flux is selected -- so the two agree. Raise
-                    // radiation.coupling_temp_threshold and a face can carry
-                    // indirect flux here that the mesh-wide field never saw,
-                    // making the CSV WARMER than the mesh at that face. Print
-                    // the per-site magnitude so the term is visible either way.
+                    // The mesh-wide field gets the per-step indirect term only on
+                    // faces the coupling loop selected for re-thermal. Unselected
+                    // faces keep their iteration-0 temperature, and the CSV can
+                    // then read warmer than the mesh at that face. The selection
+                    // threshold is radiation.coupling_select_dt in the bounded
+                    // (default) and fixed modes, 0 K by default, which selects
+                    // every face with indirect flux. In legacy mode it is
+                    // coupling_temp_threshold x coupling_select_safety. The note
+                    // below tests coupling_temp_threshold (default 0.5 K), so it
+                    // is also printed in the default mode.
                     if (sim_config.radiation.coupling_temp_threshold > 0.0) {
                         std::cerr << "[location export] NOTE: radiation.coupling_temp_threshold = "
                                   << fmtSig(sim_config.radiation.coupling_temp_threshold)
@@ -31572,8 +31465,8 @@ int main(int argc, char** argv) {
                                      "than the mesh-wide temperature." << std::endl;
                     }
                 } else if (!loc_mesh_backed && sim_config.radiation.enabled) {
-                    // Radiation was asked for but no series exists: the columns
-                    // are then direct + primary only, and that has to be said.
+                    // Radiation was requested but no indirect series exists, so
+                    // the columns carry only the direct and primary terms
                     std::cerr << "[location export] WARNING: radiation.enabled is true but "
                                  "no indirect flux series was produced, so these depth "
                                  "columns carry only the direct + primary terms and will "
@@ -31591,14 +31484,10 @@ int main(int argc, char** argv) {
                 int    loc_depth_reach_reported = 0;
                 double loc_depth_reach_last_m   = 0.0;  // last grid bottom announced
 
-                // ---- SEED-ANCHOR CENSUS for the location depth path --------
-                // Same disclosure the mesh-wide paths print, for the same
-                // reason: this path's initial condition used to be reported
-                // NOWHERE, and it was silently taking the warm-bracket
-                // fallback on every site (the concatenated eq+output forcing
-                // series is non-uniform; see runThermalModelDepthSeries). A
-                // census that is simply absent is indistinguishable from a
-                // census that was forgotten.
+                // Seed-anchor census for the standalone location path, as the
+                // mesh-wide paths print it. The forcing series concatenates the
+                // equilibration and output segments, which can have different
+                // cadences (see runThermalModelDepthSeries).
                 SeedAnchorCensus loc_anchor_census;
                 size_t loc_sites_seeded = 0, loc_sites_unseeded = 0;
                 if (!loc_mesh_backed && loc_composer_ready && !locs.empty()) {
@@ -31624,7 +31513,7 @@ int main(int argc, char** argv) {
                     const double lat_deg = std::get<1>(tup);
                     const double lon_deg = std::get<2>(tup);
 
-                    // Location CSV uses East longitude (IAU convention), same as mesh (atan2)
+                    // Locations use east longitude, as the mesh does (atan2)
                     int face_idx = findNearestFaceIndexByLatLon(mesh, lat_deg, lon_deg);
                     if (face_idx < 0) {
                         std::cerr << "Warning: Could not map location '"
@@ -31633,16 +31522,12 @@ int main(int argc, char** argv) {
                         continue;
                     }
 
-                    // Absorbed flux through the shared composer (see above),
-                    // read from the illumination store this run actually kept
-                    // (loc_flux) rather than from the flat arrays directly --
-                    // those are EMPTY whenever the mesh-wide solver streamed,
-                    // and the old bounds guard turned that into a silent 0.0.
-                    // Use total_time_steps (including equilibration) so the location
-                    // thermal model receives the full cycled illumination, matching
-                    // how mesh faces are handled. `t` is the ABSOLUTE step index,
-                    // which is what the composer's per-step instantaneous solar
-                    // constant and the effective-albedo window both expect.
+                    // Absorbed flux for the standalone path, read through loc_flux
+                    // (the flat arrays are empty when the mesh-wide solver
+                    // streamed). All total_time_steps steps, equilibration
+                    // included, as for the mesh faces. t is the absolute step
+                    // index, which the composer's per-step solar constant and the
+                    // effective-albedo window expect.
                     const size_t fi = static_cast<size_t>(face_idx);
                     std::vector<double> flux_sum;
                     if (!loc_mesh_backed) {
@@ -31662,14 +31547,9 @@ int main(int argc, char** argv) {
                         }
                     }
 
-                    // thermal_config, NOT the default-constructed `config`. See
-                    // thermal_config's declaration in main() for what the wrong
-                    // object cost: thermal_m/n/b, chi, conductivity_model,
-                    // NYEARSEQ and the spin-up seed never reached these columns,
-                    // so the depth axis stopped at the DEFAULT b = 15 (~50 cm on
-                    // the Moon) no matter what the config asked for, and every
-                    // depth below that was a Fourier's-law extrapolation of a
-                    // grid the user did not configure.
+                    // The standalone columns use thermal_config, the run's thermal
+                    // configuration (grid m, n, b, chi, conductivity law, spin-up
+                    // seed), not the default-constructed `config`
                     double grid_bottom_m = 0.0;
                     double loc_H_used = 0.0;
                     thermal::EqSeedResult loc_seed;
@@ -31680,20 +31560,11 @@ int main(int argc, char** argv) {
                     const int loc_slot = loc_mesh_backed
                                              ? g_loc_columns.series.slot(fi) : -1;
                     if (loc_mesh_backed && loc_slot < 0) {
-                        // Unreachable today -- prepare and this loop resolve the
-                        // same locations file against the same immutable mesh
-                        // with the same function. It is also the one thing that
-                        // would fire if output.locations_file were REWRITTEN
-                        // between the stage-B read and this one and gained a
-                        // site: the new site has no slot. Guarded anyway, because
-                        // the alternative is depthsFromRecordedColumn returning
-                        // a zero-filled block that gets written out stamped
-                        // "mesh column ... the same integration as
-                        // statistics/temperature_*.bin". Zeros are a plausible
-                        // temperature series to every consumer; that is the
-                        // exact failure Series::complete() exists to make
-                        // impossible, and it must not come back in through the
-                        // one path complete() does not cover.
+                        // The recorder and this loop resolve the same locations
+                        // file against the same mesh, so every site has a slot
+                        // unless the file changed during the run and gained a
+                        // site. Without a slot the column would be zeros labeled
+                        // as the mesh solve's, so the run stops.
                         std::cerr << "\n[location-columns] FATAL: site '"
                                   << (name.empty() ? ("loc_" + std::to_string(i)) : name)
                                   << "' resolved to face " << face_idx
@@ -31704,17 +31575,14 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                     if (loc_mesh_backed) {
-                        // PHASE 2H. The column this site's face was integrated
-                        // on during the whole-mesh solve -- not a second
-                        // integration of it. No seed is applied here, no anchor
-                        // is run and no flux is composed, because all three
-                        // already happened, once, in the solver whose field
-                        // statistics/temperature_*.bin is written from.
-                        // The H the RECORDED grid was built at, which on the
-                        // SIMD path is the run's shared reference H, NOT this
-                        // face's map value. Reporting the face's own H here
-                        // would be a false statement about the column that was
-                        // actually integrated.
+                        // The column recorded for this face by the solve that
+                        // set its final temperature (the coupling re-thermal on a
+                        // re-solved face, the whole-mesh solve elsewhere),
+                        // sampled at the requested depths. No
+                        // seed, anchor or flux composition is needed here. The H
+                        // reported is the one the recorded grid was built with,
+                        // which on the SIMD path is the run's shared reference H
+                        // rather than this face's map value.
                         const double ref_H = refGridHOverride(thermal_config);
                         loc_H_used     = (ref_H > 0.0) ? ref_H : planet.H;
                         grid_bottom_m  = g_loc_columns.z.back();
@@ -31741,10 +31609,9 @@ int main(int argc, char** argv) {
                             &loc_n_too_deep, &loc_first_too_deep);
                     }
 
-                    // Per-site anchor status + Kirchhoff yes/no. Printed per
-                    // SITE, not just aggregated: the sites are individually
-                    // named validation points, and "3 of 5 anchored" does not
-                    // tell you which two columns you may not quote.
+                    // Seed anchor status and Kirchhoff depth profile, printed for
+                    // each named site so that a site without a valid anchor can
+                    // be identified
                     if (!loc_mesh_backed) {
                         const std::string site_label =
                             name.empty() ? ("loc_" + std::to_string(i)) : name;
@@ -31782,14 +31649,13 @@ int main(int argc, char** argv) {
                                       << times.size() << " forcing samples"
                                       << std::endl;
 
-                            // WHICH statuses get a warning. NOT simply
-                            // !eqSeedAnchorRan(): that is also false for
-                            // ZeroSwing (F(t) exactly flat, where T_d == T_w
-                            // bitwise and there is provably no bias -- every
-                            // permanently shadowed site) and for
-                            // WarmRequested (the user asked for T_w). Warning
-                            // on those would cry wolf on exactly the runs that
-                            // are behaving.
+                            // A warning for the anchor statuses that are real
+                            // fallbacks. !eqSeedAnchorRan() is also true for
+                            // ZeroSwing (constant F(t) or no resolved variance,
+                            // where T_d equals T_w and the seed has no bias, as at
+                            // a shadowed site that receives no primary-body flux)
+                            // and for WarmRequested
+                            // (T_w was requested), which need no warning.
                             using thermal::EqSeedAnchorStatus;
                             const EqSeedAnchorStatus st = loc_seed.anchor_status;
                             const bool real_fallback =
@@ -31797,12 +31663,10 @@ int main(int argc, char** argv) {
                                 st != EqSeedAnchorStatus::ZeroSwing &&
                                 st != EqSeedAnchorStatus::WarmRequested;
                             if (st == EqSeedAnchorStatus::FallbackRadiationCoupled) {
-                                // A sanctioned stand-down, not a defect: the
-                                // lumped closure assumes F(t) is external, and
-                                // under coupling it is not. Say it anyway --
-                                // the column IS seeded at T_w -- but say what
-                                // it means, which is that the CSV and the
-                                // mesh-wide field stood down together.
+                                // Expected with radiation coupling: the anchor's
+                                // closure assumes an external F(t), which coupling
+                                // violates. The column is seeded at T_w, as on the
+                                // mesh-wide paths, and a note is printed.
                                 std::cerr << "[eq-seed] NOTE: site '" << site_label
                                           << "': radiation.enabled is true, so the "
                                              "surface anchor stood down here exactly as "
@@ -31825,24 +31689,13 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
-                    // `face_idx`, not -1: with a per-face H map loaded these
-                    // columns used to be solved at the scalar planet.H while
-                    // the mesh-wide field used the map, so the CSVs and the
-                    // mesh disagreed by construction and a uniform H map was a
-                    // proven no-op here. Report the H each site actually got --
-                    // "the map is loaded" is not evidence that this path read
-                    // it.
+                    // With a per-face H map, report the H each site's column
+                    // was solved with
                     if (!planet.face_H_overrides.empty() && loc_mesh_backed) {
-                        // PHASE 2H changed what this line means on a per-face
-                        // H map, and the change is the point rather than a side
-                        // effect. The CSV is now the column the MESH solver
-                        // integrated, and the CPU SIMD-batch path puts every
-                        // face on ONE grid at the map's reference H. The old
-                        // standalone column was solved at THIS face's H on its
-                        // own grid -- better resolved for the site, and not the
-                        // number the mesh-wide field reports at that face.
-                        // Agreement with the mesh is what the CSV is for; the
-                        // trade is stated, not hidden.
+                        // Mesh-backed: the column is the mesh solver's, and the
+                        // CPU SIMD-batch path puts every face on one grid at the
+                        // map's reference H rather than this face's H. The CSV
+                        // then agrees with the mesh-wide field at this face.
                         std::cout << "[location export] site '"
                                   << (name.empty() ? ("loc_" + std::to_string(i)) : name)
                                   << "' face " << face_idx
@@ -31860,15 +31713,12 @@ int main(int argc, char** argv) {
                                   << "' face " << face_idx << ": H = "
                                   << fmtSig(loc_H_used) << " m (per-face map)"
                                   << std::endl;
-                        // ...and the one way this can still disagree with the
-                        // mesh-wide field, said out loud. This column is solved
-                        // on ITS OWN grid at ITS OWN H (the CPU scalar column
-                        // routine), while the CPU SIMD-batch and GPU solvers put
-                        // the whole mesh on ONE grid at the map's median H. For
-                        // a uniform map those are the same number and the two
-                        // agree exactly; for a NON-uniform map they are not, and
-                        // this site's column is then the better-resolved of the
-                        // two rather than the matching one.
+                        // Standalone: the column is solved on its own grid at this
+                        // face's H, while the CPU SIMD-batch and GPU solvers put
+                        // the whole mesh on one grid at the reference H
+                        // (refgrid_H, the map's median). For a non-uniform map
+                        // the CSV and the mesh-wide field then differ slightly at
+                        // this site, and a note is printed.
                         const double loc_H_ref = refGridHOverride(thermal_config);
                         if (loc_H_ref > 0.0 && std::abs(loc_H_used - loc_H_ref) > 1e-12) {
                             std::cerr << "[location export] NOTE: this column uses H = "
@@ -31881,20 +31731,9 @@ int main(int argc, char** argv) {
                         }
                     }
 
-                    // How deep the column was actually SOLVED. Everything below
-                    // is T_bottom + Qb*(z - z_bottom)/k_bottom -- a straight line
-                    // through a grid the run never integrated. It used to take a
-                    // constant-offset detector on consecutive CSV columns to find
-                    // that out after the fact; state it in the run's own log.
-                    //
-                    // PER SITE, not once. The one-shot latch was correct while
-                    // every site shared one grid; a per-face H map gives each
-                    // site its OWN grid, and a map with H = 0.30 m at site A and
-                    // 0.03 m at site B would have let site A report its bottom,
-                    // clear the warning, and leave site B silently extrapolating
-                    // from a much shallower grid. The full grid line still
-                    // prints only when the reach CHANGES, so a uniform map (or
-                    // no map at all) reads exactly as it did before.
+                    // Depth of the deepest solved node, logged for each site
+                    // whose grid bottom differs from the last one printed (a
+                    // per-face H map gives each site its own grid)
                     {
                         const std::string site_label =
                             name.empty() ? ("loc_" + std::to_string(i)) : name;
@@ -31911,21 +31750,13 @@ int main(int argc, char** argv) {
                             std::cout.precision(cp);
                             loc_depth_reach_last_m = grid_bottom_m;
                         }
-                        // PAUL'S RULING (2026-09-07): refuse, do not extrapolate.
-                        //
-                        // ⚠️ WHAT THIS BACKSTOP IS AND IS NOT, measured. It is
-                        // NOT reachable through a per-face H map: both grid
-                        // generators put the bottom at z_max = b*delta_0 with
-                        // delta_0 from ks/(rhos*cp) at z = 0, where the
-                        // exp(-z/H) densification is 1 and H cancels
-                        // identically, so H moves node SPACING and never the
-                        // bottom (four sites at H = 0.037-0.115 m from a
-                        // synthetic map all report 0.4706 m). It IS reachable,
-                        // and does fire, if the stage-B check is bypassed or
-                        // removed -- verified by injection (F6): with stage B
-                        // disabled this refusal is what stops the run. So it is
-                        // a second line against the check above going away, not
-                        // coverage of a case that check cannot see.
+                        // A requested depth below the deepest solved node stops
+                        // the run: values there are not extrapolated. This is a
+                        // second check behind the depth check made before the
+                        // solve. A per-face H map does not move the grid bottom,
+                        // z_max = b delta_0 with delta_0 from the surface
+                        // properties (where exp(-z/H) = 1), so H changes only the
+                        // node spacing.
                         if (loc_n_too_deep > 0) {
                             std::ostringstream where;
                             where << "on the grid this SITE was solved on (site '"
@@ -31959,16 +31790,13 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                // Aggregate census, in the same format and from the same
-                // struct the mesh-wide paths use, so the two lines can be read
-                // against each other in one log.
+                // Aggregate census, in the format the mesh-wide paths use
                 if (loc_sites_seeded > 0) {
                     loc_anchor_census.report("cpu-location-depth-series");
                 } else if (!loc_mesh_backed && loc_composer_ready && !locs.empty()) {
-                    // Distinguish the two ways this can be empty. "No site was
-                    // seeded" and "no site was solved at all" have completely
-                    // different remedies, and one line that covers both tells
-                    // you neither.
+                    // An empty census means either that no site was seeded or
+                    // that no site was solved. The two have different causes and
+                    // are reported apart.
                     std::cout << "[eq-seed] surface-anchor census "
                                  "(cpu-location-depth-series): NONE -- ";
                     if (loc_sites_unseeded > 0) {
@@ -31983,10 +31811,9 @@ int main(int argc, char** argv) {
                     std::cout << std::endl;
                 }
 
-                // Generate plots if enabled. Gated on the composition having
-                // succeeded: on a rerun into an existing output directory this
-                // would otherwise regenerate figures from the PREVIOUS run's
-                // stale *_depths.csv and report success.
+                // Depth-profile plots, only when the flux composition succeeded.
+                // Otherwise a rerun into an existing output directory would plot
+                // the previous run's *_depths.csv.
                 if (generate_depth_plots && loc_composer_ready) {
                     generateDepthProfilePlots(loc_out_dir, executable_path);
                 } else if (generate_depth_plots) {
@@ -32000,11 +31827,10 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ========== IMMEDIATE MEMORY CLEANUP (ALWAYS) ==========
-    // Clean up unfiltered arrays immediately to free memory
+    // ========== Memory cleanup ==========
+    // The full-run arrays and the illumination model are released first
     std::cout << "Performing memory cleanup..." << std::endl;
 
-    // Clear the UNFILTERED arrays (no longer needed)
     illumination_values.clear();
     illumination_values.shrink_to_fit();
     direct_solar_values.clear(); 
@@ -32014,7 +31840,6 @@ int main(int argc, char** argv) {
     primary_ir_values.clear();
     primary_ir_values.shrink_to_fit();
 
-    // Clear unfiltered temperature data
     if (!surface_temps.empty()) {
         for (auto& temps : surface_temps) {
             temps.clear();
@@ -32024,22 +31849,18 @@ int main(int argc, char** argv) {
         surface_temps.shrink_to_fit();
     }
 
-    // Clear illumination model (has large internal arrays)
     if (illumination_model) {
         illumination_model.reset();
     }
 
-    // Force garbage collection
-    //#pragma omp barrier
     barrier_if_parallel();
 
     std::cout << "Memory cleanup completed." << std::endl;
 
-    // ========== FINAL CLEANUP ==========
-    // Clean up filtered arrays and mesh before program exit
+    // ========== Final cleanup ==========
+    // The output-interval arrays and the mesh
     std::cout << "\nCleaning up remaining memory..." << std::endl;
 
-    // Clear filtered data arrays
     filtered_illumination_values.clear();
     filtered_illumination_values.shrink_to_fit();
 
@@ -32052,7 +31873,6 @@ int main(int argc, char** argv) {
     filtered_primary_ir_values.clear();
     filtered_primary_ir_values.shrink_to_fit();
 
-    // Clear filtered temperature data
     if (!filtered_surface_temps.empty()) {
         for (auto& temps : filtered_surface_temps) {
             temps.clear();
@@ -32062,7 +31882,6 @@ int main(int argc, char** argv) {
         filtered_surface_temps.shrink_to_fit();
     }
 
-    // Clear the mesh
     if (mesh) {
         mesh->vertices.clear();
         mesh->vertices.shrink_to_fit();
@@ -32079,13 +31898,11 @@ int main(int argc, char** argv) {
         mesh.reset();
     }
 
-    // Ensure all OpenMP threads are finished
-    //#pragma omp barrier
     barrier_if_parallel();
 
     std::cout << "Cleanup completed successfully" << std::endl;
 
-    // PTM_TIMING_JSON (Moon3D R1, C2): one JSON per successful run. Inert when unset.
+    // PTM_TIMING_JSON: one timing JSON per successful run. No effect when unset.
     if (ptm::timing::enabled()) {
         ptm::timing::end("export");
         const radiation::RadCostTotals rc = radiation::radCostTotals();
