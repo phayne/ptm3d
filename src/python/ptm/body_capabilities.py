@@ -555,7 +555,7 @@ def parse_generic_body_defaults(repo_root):
     if missing:
         raise ValueError(
             f"{_GENERIC}: defaultRockyAsteroid() does not assign "
-            f"{', '.join(missing)}; the card would seed an incomplete surface")
+            f"{', '.join(missing)}, so the card would seed an incomplete surface")
     return out
 
 
@@ -595,7 +595,7 @@ def parse_body_capabilities(repo_root):
         r"kImplementedBodies\s*=\s*\{([^}]*)\}", header)
     if listed is None:
         raise ValueError(
-            f"{_HEADER}: no kImplementedBodies initializer; the parse would "
+            f"{_HEADER}: no kImplementedBodies initializer, so the parse would "
             f"report that the engine implements nothing")
     bodies = tuple(name for name in re.findall(r'"([^"]+)"', listed.group(1)))
     if not bodies:

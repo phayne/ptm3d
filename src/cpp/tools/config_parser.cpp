@@ -239,8 +239,8 @@ void warnUnreadThermophysicalKeys(const YAML::Node& thermo) {
     for (size_t i = 0; i < dead.size(); ++i)
         line << (i ? ", " : "") << dead[i];
     line << ". Editing them changes no result. Named properties are honored only under "
-            "`generic_body.surface:`. On a built-in body, ks, kd, H, albedo and emissivity have `*_override` keys (rhos, rhod, cp0, Qb and chi have none). "
-            "See docs/KNOWN_LIMITATIONS.md.";
+            "`generic_body.surface:`. On a built-in body, ks, kd, H, albedo and emissivity have `*_override` keys, "
+            "thermal.geothermal_heat_flow sets Qb, and rhos, rhod, cp0 and chi have no key of their own. See docs/KNOWN_LIMITATIONS.md.";
     std::cerr << line.str() << std::endl;
 }
 
@@ -483,7 +483,7 @@ const char* const kDeviceIdsConsequence =
     "It means NO EXPLICIT PIN, so the run falls back to `gpu_devices` (1 = the "
     "first enumerated GPU, 0/auto = EVERY enumerated GPU). A scalar meant to "
     "pin one card would drop the pin with no message, "
-    "and beside `gpu_devices: 0` it selects every card on the machine";
+    "and beside `gpu_devices: 0` it would select every card on the machine";
 
 } // namespace
 
@@ -1186,7 +1186,7 @@ SimulationConfig ConfigParser::loadFromYAML(const std::string& filename) {
                     requireYamlSequence(shape["semi_axes_km"],
                                         "generic_body.shape.semi_axes_km",
                                         "three semi-axes a, b, c in kilometers",
-                                        "the body would keep its DEFAULT "
+                                        "the body would keep its default "
                                         "shape with no message, and the axes in this file "
                                         "would not be applied to anything",
                                         "shape:\n        semi_axes_km: [1.2, 1.0, 0.9]");
@@ -2181,7 +2181,7 @@ bool ConfigParser::validate(const SimulationConfig& config) {
     if (config.thermal.equilibration_steps_per_day != -1.0 &&
         config.thermal.equilibration_steps_per_day <= 0.0) {
         std::cerr << "Error: equilibration_steps_per_day must be > 0 "
-                     "(or -1 to take it from equilibration_samples_per_diurnal_cycle); got "
+                     "(or -1 to take it from equilibration_samples_per_diurnal_cycle, or from the output cadence when that key is also <= 0); got "
                   << config.thermal.equilibration_steps_per_day << std::endl;
         valid = false;
     }

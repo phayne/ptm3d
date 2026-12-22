@@ -231,7 +231,7 @@ void applyConfigFile(Options& o) {
         if (th["geothermal_heat_flow"]) {
             const double v = th["geothermal_heat_flow"].as<double>();
             std::cout << "[config] thermal.geothermal_heat_flow = " << v
-                      << " W/m^2 is NOT used by this\n"
+                      << " W/m^2 is not used by this\n"
                          "         audit. Qb is read out of the state's own "
                          "bottom boundary\n"
                          "         condition. Pass --Qb= to use the "
