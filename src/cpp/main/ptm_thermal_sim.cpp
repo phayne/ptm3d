@@ -21341,8 +21341,8 @@ int main(int argc, char** argv) {
             std::cerr << "FATAL [gpu]: gpu.thin_margin_policy='"
                       << gpol.thin_margin_policy << "' is not one of refuse|separate.\n"
                          "  refuse   = a margin below gpu.min_vram_margin_gib gives up the GPU\n"
-                         "             rung and radiosity runs on the CPU (default).\n"
-                         "  separate = keep the GPU rung when the two pools are on DISJOINT\n"
+                         "             rung and radiosity runs on the CPU.\n"
+                         "  separate = (default) keep the GPU rung when the two pools are on DISJOINT\n"
                          "             dies, and refuse only below gpu.hard_min_vram_margin_gib."
                       << std::endl;
             return 1;
