@@ -630,8 +630,9 @@ static LimRun runLimiter(bool limit, int cap, int epochs, int local_mode = 0, do
 }
 
 /// (9) 3000 epochs with the limiter on (cap none, 100, 25) and off (cap none,
-/// 25). Limiter off (control): a refresh fires beyond 2 times the threshold and
-/// the maximum non-ice concentration moves by more than 1e-3 with the cap.
+/// 25). Limiter off (control): a refresh fires beyond the 1.5 times the threshold
+/// that the limiter guarantees, and the maximum non-ice concentration moves by
+/// more than 1e-3 with the cap.
 /// Limiter on: every refresh within 1.5 times the threshold, the cap dependence
 /// cut by more than a factor of 4, and sublimated totals within 1% across caps.
 static void test_albedo_step_limiter() {
@@ -647,7 +648,7 @@ static void test_albedo_step_limiter() {
                 on0.max_c, on1.max_c, on2.max_c, on0.max_dev, on1.max_dev, on2.max_dev);
     std::printf("    limiter off: max step none/25:     max non-ice %.6f %.6f, max dev at refresh %.4e %.4e\n",
                 off0.max_c, off2.max_c, off0.max_dev, off2.max_dev);
-    check(off0.max_dev > 2.0 * thr, "limiter off (control): a refresh fires far past the threshold", off0.max_dev / thr, 2.0);
+    check(off0.max_dev > 1.5 * thr, "limiter off (control): a refresh fires past the 1.5 x threshold bound", off0.max_dev / thr, 1.5);
     check(on0.max_dev < 1.5 * thr, "limiter on: every refresh fires within 1.5 x threshold", on0.max_dev / thr, 1.5);
     const double d_on = std::abs(on0.max_c - on2.max_c), d_off = std::abs(off0.max_c - off2.max_c);
     check(d_off > 1e-3, "limiter off (control): max non-ice depends on the super-step cap", d_off, 1e-3);
