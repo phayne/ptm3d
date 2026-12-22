@@ -1336,16 +1336,16 @@ int main(int argc, char** argv) {
     // unperturbed run.
     if (!inj.active()) {
         std::cout << "\n=== ARM H: the H-MATRIX builder, same geometry, same closed forms ===\n";
-        std::cout << "  radiation.use_hmatrix selects a SECOND in-engine view-factor\n"
-                  << "  builder. The method follows the configuration at every mesh\n"
-                  << "  size: ptm_thermal_sim does not switch to the H-matrix when the\n"
-                  << "  sparse matrix is large.\n"
-                  << "  Its near-field kernel is the\n"
-                  << "  radiation::nearFieldPairIntegral() the sparse builder calls, with\n"
-                  << "  the bound A_i F_ij <= min(A_i, A_j), canonical pair ordering and\n"
-                  << "  the 1e-6 grazing cut. These arms check its closed forms, its\n"
-                  << "  reciprocity, its closure and its agreement with the sparse\n"
-                  << "  builder.\n";
+        std::cout << "  radiation.use_hmatrix, set in the configuration\n"
+                  << "  or by the --rad-hmatrix flag, selects a SECOND\n"
+                  << "  in-engine view-factor builder at every mesh size.\n"
+                  << "  Its near-field kernel is the same\n"
+                  << "  radiation::nearFieldPairIntegral() the sparse\n"
+                  << "  builder calls, with the bound A_i F_ij <=\n"
+                  << "  min(A_i, A_j), canonical pair ordering and the\n"
+                  << "  1e-6 grazing cut. These arms check its closed\n"
+                  << "  forms, its reciprocity, its closure and its\n"
+                  << "  agreement with the sparse builder.\n";
 
         // The cap at 20 x 36 (1,404 faces), one level below the finest of arm I.
         // Densifying the H-matrix takes one matvec per column, O(n nnz), so the
