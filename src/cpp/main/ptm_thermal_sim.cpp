@@ -17291,9 +17291,9 @@ MeshUnitReport inspectMeshLengthUnit(const std::shared_ptr<ptm::Mesh>& mesh,
               << r.median << " but median |vertex| = " << vmedian
               << " (ratio " << ratio << "). Face centers are vertex averages, so "
                  "these cannot legitimately differ. Something rescaled one array "
-                 "and not the other. mesh.scale_factor does this: it scales the "
-                 "vertices but not the face centers, areas and normals, although "
-                 "the run prints 'Applied scale factor'.";
+                 "and not the other. If mesh.scale_factor is set, it is the cause: "
+                 "it scales the vertices but not the face centers, areas and "
+                 "normals, although the run prints 'Applied scale factor'.";
             r.fatal = true; r.message = m.str();
             return r;
         }
@@ -17439,7 +17439,7 @@ void showUsage(const char* programName) {
     std::cout << "                             'auto'/'all' = use every enumerated GPU.\n";
     std::cout << "  --gpu-device-ids 0,1,...   Explicit GPU indices (overrides --gpu-devices).\n";
     std::cout << "                             Indices come from --list-gpu-devices.\n";
-    std::cout << "  --gpu-batch-size N         Per-device max faces/batch (default: 0 = built-in cap).\n";
+    std::cout << "  --gpu-batch-size N         Per-device max faces/batch (default: 0 = built-in cap, 6 GB or 500,000 faces).\n";
     std::cout << "                             Smaller batches lower the risk of a GPU watchdog hang.\n";
     std::cout << "  --gpu-inter-batch-pause-ms N  Sleep ms between batches on the same device (default: 0).\n";
     std::cout << "  --gpu-column-precision P   compensated (default) | float32: precision of the GPU column state.\n";
@@ -20203,11 +20203,11 @@ int main(int argc, char** argv) {
                          "    (see examples/quickstart_asteroid_diurnal.yaml for "
                          "Keplerian, examples/quickstart_asteroid_bennu.yaml for "
                          "SPICE).\n"
-                      << "  Refusing to run. Continuing would substitute, without a message, "
+                      << "  Refusing to run. Continuing would substitute "
                          "Europa's radius, metakernel and thermophysical "
                          "properties for the body you named, and produce a "
                          "complete-looking output directory with zero absorbed "
-                         "flux on every face."
+                         "flux on every face, with no message."
                       << std::endl;
             return 1;
         }
@@ -20250,8 +20250,8 @@ int main(int argc, char** argv) {
                   << sim_config.thermal.checkpoint_every_output_steps
                   << " is set, but per-output-step checkpoints of the whole mesh are "
                      "not implemented on any solver path, and the key is ignored. "
-                     "The GPU persistent solver loops over face batches outside and "
-                     "time inside, so no moment holds every face at the same output "
+                     "The GPU persistent solver runs each face batch through every "
+                     "time step before the next batch, so no moment holds every face at the same output "
                      "step. To bound the work a failure can cost, split the run into "
                      "chunks (run_yearlong_wedge_safe.py --stage-b-nchunks)."
                   << std::endl;
@@ -22951,7 +22951,7 @@ int main(int argc, char** argv) {
         sim_config.thermal.equilibration_cycles, nullptr, &eq_passes_source);
     if (eq_passes_requested <= 0) {
         std::cerr << "Error: invalid thermal.equilibration_cycles; aborting rather "
-                     "than equilibrating, without a warning, for a different length than the "
+                     "than equilibrating for a different length than the "
                      "config states.\n";
         return 1;
     }
@@ -26811,7 +26811,7 @@ int main(int argc, char** argv) {
                             if (!explicit_si) {
                                 // Default changed: one message on stderr
                                 std::cerr << "[eq-seed] DEFAULT: this coupled run"
-                                             " seeds the spin-up WITH indirect flux (thermal.seed_indirect:"
+                                             " seeds the spin-up with indirect flux (thermal.seed_indirect:"
                                           << si << "). For a spin-up seed without indirect flux,"
                                              " set thermal.seed_indirect: off or"
                                              " --seed-indirect off." << std::endl;
@@ -26876,9 +26876,9 @@ int main(int argc, char** argv) {
                             << "    LIMIT OF THIS ESTIMATOR: it reads the coupling"
                                " ITERATION-0 sweep, whose emitters carry no output-window"
                                " indirect yet, so\n"
-                            << "      <q_ind> stays of order 10% lower than the converged value"
-                               " no matter how many passes run, and the shadowed deep"
-                               " column\n"
+                            << "      <q_ind> stays lower than the converged value no matter how many"
+                               " passes run (in a polar crater about 10% lower), and the shadowed"
+                               " deep column\n"
                             << "      equilibrates too cold."
                                " thermal.eq_indirect_source: converged removes that gap"
                                " at a higher cost per pass.\n"
@@ -27081,7 +27081,7 @@ int main(int argc, char** argv) {
                         std::cout << "  [rad-select-window] the face selector's max-indirect"
                                      " reduction starts at absolute step " << rad_sel_t_lo
                                   << " of " << total_time_steps
-                                  << " -- the equilibration span (solved against a 0 K"
+                                  << ": the equilibration span (solved against a 0 K"
                                      " enclosure) sets no face's dF."
                                      " PTM_RAD_SELECT_OUTPUT_WINDOW=0 reduces over the"
                                      " whole span instead." << std::endl;
@@ -29160,7 +29160,7 @@ int main(int argc, char** argv) {
                         // the file holds.
                         std::cerr << " The coupled end-of-window T(z) hand-off is"
                                      " empty (CPU thermal path). '" << spath
-                                  << "' therefore holds the UN-COUPLED iter-0 column;"
+                                  << "' therefore holds the uncoupled column of coupling iteration 0, and"
                                      " the next chunk resumes radiation-fed faces from"
                                      " it. This is a limit of the CPU path, not a"
                                      " write failure.\n";
@@ -30164,7 +30164,7 @@ int main(int argc, char** argv) {
         const int out_steps = time_steps;                 // output steps, as set by the filtering above
 
         if (skip_eq + out_steps > full_steps) {
-            std::cerr << "Thermal filter: WARNING: equilibration + output steps exceed the full series; output steps past the end of a face's series are set to 50 K." << std::endl;
+            std::cerr << "Thermal filter: WARNING: equilibration + output steps exceed the full series. Output steps past the end of a face's series are set to 50 K." << std::endl;
         }
 
         filtered_surface_temps.resize(face_count);
@@ -31463,7 +31463,7 @@ int main(int argc, char** argv) {
                                   << " K. The mesh-wide re-thermal runs only the faces the coupling loop selects, which at the defaults is"
                                      " every face with indirect flux. coupling_select_dt > 0, coupling_mode: legacy (threshold: this value x"
                                      " coupling_select_safety) or another coupling_select_mode can leave some out, and at such a face the CSV,"
-                                     " which includes the indirect term at every site, reads WARMER than the mesh-wide temperature." << std::endl;
+                                     " which includes the indirect term at every site, reads warmer than the mesh-wide temperature." << std::endl;
                     }
                 } else if (!loc_mesh_backed && sim_config.radiation.enabled) {
                     // Radiation was requested but no indirect series exists, so
