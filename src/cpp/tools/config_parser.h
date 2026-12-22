@@ -845,9 +845,10 @@ struct SimulationConfig {
         // no surface temperature by more than coupling_temp_threshold (the quoted number).
         // m = 0 keeps the bookkeeping but takes the relaxed fixed-point step and the stopping tests of
         // the loop without Anderson.
-        // min_coupling_iterations: no convergence exit before this many coupling sweeps. A warm-started
-        // run needs >= 3 sweeps for its contraction rate to be estimated, since the change of sweep 1 is
-        // taken from the temperatures before the first coupled sweep. 0 = no minimum (default).
+        // min_coupling_iterations: the Anderson, max-temperature and face-fraction exits wait until this
+        // many coupling sweeps. The exit taken when no facet needs a re-run does not wait. A warm-started
+        // run needs >= 3 sweeps: the change of sweep 1 is taken from the temperatures before the first
+        // coupled sweep, and the contraction-rate estimate needs two changes after it. 0 = no minimum (default).
         int    min_coupling_iterations = 0;
         bool   anderson_acceleration = false;
         int    anderson_depth        = 4;
