@@ -1,3 +1,10 @@
+"""Write DAMIT shape models as Wavefront OBJ meshes.
+
+A DAMIT shape has arbitrary scale. It is written either scaled uniformly so
+that the mean distance of the vertices from the origin equals a given radius,
+or scaled along each axis to given semi-axes. Vertex order within each
+triangle is kept, and indices are written 1-based as OBJ requires.
+"""
 from __future__ import annotations
 
 """
@@ -16,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 
 class ShapeConverter:
-    """Convert DAMIT shape data to OBJ files suitable for PTM3D."""
+    """Writers of DAMIT shapes as OBJ files."""
 
     @staticmethod
     def damit_to_obj(
@@ -26,36 +33,44 @@ class ShapeConverter:
         radius_km: float = 0.0,
         body_name: str = "",
     ) -> str:
-        """
-        Convert DAMIT shape model to Wavefront OBJ format.
+        """Write a DAMIT shape as an OBJ file, scaled to a mean radius.
+
+        With ``radius_km`` > 0 every vertex is multiplied by
+        radius_km / r_mean, where r_mean is the mean vertex distance to the
+        origin (:func:`_compute_mean_radius`). This is not the
+        volume-equivalent radius, so a shape scaled to half the SBDB
+        diameter this way does not reproduce the published volume.
 
         Parameters
         ----------
         vertices : list of [x, y, z]
-            DAMIT vertex coordinates (unitless or in km).
-        faces : list of [v1, v2, v3]
-            Triangle face indices (0-based).
+            Vertex coordinates in the model frame.
+        faces : list of [i, j, k]
+            Triangles as 0-based vertex indices.
         output_path : str
-            Path to write the OBJ file.
-        radius_km : float
-            Physical mean radius in km. If > 0, vertices are scaled from
-            unitless to km (assuming DAMIT normalization to unit volume).
-            If 0, vertices are written as-is.
-        body_name : str
-            Body name for the OBJ comment header.
+            OBJ file to write. Its directory is created if needed.
+        radius_km : float, optional
+            Mean vertex distance after scaling [km]. With the default 0 the
+            vertices are written unscaled.
+        body_name : str, optional
+            Body name for the comment header.
 
         Returns
         -------
         str
-            Path to the written OBJ file.
+            ``output_path``.
+
+        Raises
+        ------
+        ValueError
+            If ``vertices`` or ``faces`` is empty.
         """
         if not vertices or not faces:
             raise ValueError("Empty vertices or faces list")
 
-        # Compute current mean radius of the shape model
+        # Mean vertex distance before scaling
         current_mean_r = _compute_mean_radius(vertices)
 
-        # Determine scale factor
         if radius_km > 0 and current_mean_r > 0:
             scale = radius_km / current_mean_r
             logger.info(
@@ -77,7 +92,7 @@ class ShapeConverter:
             f.write(f"# Vertices: {len(vertices)}, Faces: {len(faces)}\n")
             f.write(f"#\n")
 
-            # Write vertices (scaled to km)
+            # Vertices, in km when scaled
             for v in vertices:
                 f.write(f"v {v[0] * scale:.8f} {v[1] * scale:.8f} {v[2] * scale:.8f}\n")
 
@@ -97,29 +112,40 @@ class ShapeConverter:
         semi_axes_km: tuple[float, float, float],
         body_name: str = "",
     ) -> str:
-        """
-        Convert DAMIT shape model to OBJ with ellipsoidal scaling.
+        """Write a DAMIT shape as an OBJ file, scaled along each axis.
 
-        Instead of uniform radius scaling, applies direction-dependent
-        scaling to match tri-axial ellipsoid dimensions.
+        The x, y and z coordinates are multiplied by a / e_x, b / e_y and
+        c / e_z, where e_x, e_y, e_z are the half-widths of the vertex
+        bounding box. An axis with zero extent is left unscaled. The shape is
+        not recentered.
 
         Parameters
         ----------
         vertices : list of [x, y, z]
-            DAMIT vertex coordinates (unitless).
-        faces : list of [v1, v2, v3]
-            Triangle face indices (0-based).
+            Vertex coordinates in the model frame.
+        faces : list of [i, j, k]
+            Triangles as 0-based vertex indices.
         output_path : str
-            Path to write the OBJ file.
-        semi_axes_km : tuple of (a, b, c)
-            Semi-axes along x, y, z in km.
-        body_name : str
-            Body name for the header.
+            OBJ file to write. Its directory is created if needed.
+        semi_axes_km : tuple of float
+            Semi-axes (a, b, c) along x, y and z [km].
+        body_name : str, optional
+            Body name for the comment header.
+
+        Returns
+        -------
+        str
+            ``output_path``.
+
+        Raises
+        ------
+        ValueError
+            If ``vertices`` or ``faces`` is empty.
         """
         if not vertices or not faces:
             raise ValueError("Empty vertices or faces list")
 
-        # Find the extent of the shape model along each axis
+        # Half-widths of the bounding box
         xs = [v[0] for v in vertices]
         ys = [v[1] for v in vertices]
         zs = [v[2] for v in vertices]
@@ -130,7 +156,6 @@ class ShapeConverter:
 
         a_km, b_km, c_km = semi_axes_km
 
-        # Scale factors per axis
         sx = a_km / extent_x if extent_x > 0 else 1.0
         sy = b_km / extent_y if extent_y > 0 else 1.0
         sz = c_km / extent_z if extent_z > 0 else 1.0
@@ -156,7 +181,7 @@ class ShapeConverter:
 
 
 def _compute_mean_radius(vertices: list[list[float]]) -> float:
-    """Compute the mean distance of vertices from the origin."""
+    """Mean distance of the vertices from the origin, 0 for no vertices."""
     if not vertices:
         return 0.0
     total = 0.0

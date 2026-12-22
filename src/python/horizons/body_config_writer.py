@@ -1,3 +1,11 @@
+"""Write a ``generic_body`` configuration file for PTM3D.
+
+Combines Horizons orbital elements, SBDB physical parameters and, optionally,
+a DAMIT shape and spin state into the ``generic_body`` YAML section read by
+the engine's configuration parser. The SBDB geometric albedo is converted to
+the Bond albedo the engine uses, and the spectral type selects the
+thermophysical properties.
+"""
 from __future__ import annotations
 
 """
@@ -24,7 +32,12 @@ except ImportError:
 
 
 def _jd_to_iso(jd: float) -> str:
-    """Approximate Julian date to ISO 8601 string (good enough for config)."""
+    """Calendar date and time ``YYYY-MM-DDTHH:MM:SS`` of a Julian date.
+
+    The time scale is kept, so a TDB Julian date gives a TDB calendar time,
+    the scale of ``generic_body.orbit.epoch``. Fractions of a second are
+    truncated.
+    """
     # J2000.0 = JD 2451545.0 = 2000-01-01T12:00:00
     from datetime import datetime, timedelta
     j2000 = datetime(2000, 1, 1, 12, 0, 0)
@@ -33,7 +46,7 @@ def _jd_to_iso(jd: float) -> str:
 
 
 class BodyConfigWriter:
-    """Write PTM3D generic_body YAML configuration files."""
+    """Writer of ``generic_body`` YAML configuration files."""
 
     def write_config(
         self,
@@ -53,45 +66,63 @@ class BodyConfigWriter:
         damit_spin: "Optional[DAMITSpinParams]" = None,
         spin_overrides: Optional[dict] = None,
     ) -> str:
-        """
-        Write a complete generic_body YAML configuration.
+        """Write a ``generic_body`` configuration file.
+
+        The file holds the keys ``name``, ``ephemeris_source``, ``naif_id``
+        (if given), ``shape``, ``orbit``, ``spin``, ``surface`` and, when
+        ``ephemeris_source`` is ``"spice"``, ``spice_metakernel`` and
+        ``spk_file`` (if given). ``spk_file`` is not read by the engine,
+        which loads kernels through ``spice_metakernel``. Without a DAMIT
+        spin, the spin period is the SBDB period or 6 h if none is
+        published, the pole is the SBDB pole when present, and
+        ``prime_meridian_deg`` is 0. YAML is written with PyYAML when it is
+        installed, else by a minimal writer.
 
         Parameters
         ----------
         output_path : str
-            Path to write the YAML file.
+            YAML file to write. Its directory is created if needed.
         name : str
             Body name.
         elements : OrbitalElements
-            Keplerian orbital elements.
+            Osculating heliocentric elements. ``orbit.epoch`` is written as
+            the TDB calendar time of ``elements.epoch_jd``.
         physical : PhysicalParams
-            Physical parameters from SBDB.
-        ephemeris_source : str
-            "keplerian" or "spice".
-        spk_file : str
-            Path to SPK file (for SPICE mode).
-        metakernel_file : str
-            Path to meta-kernel (for SPICE mode).
-        shape_mesh_file : str
-            Path to OBJ mesh file (for custom_mesh shape).
-        shape_type : str
-            "spherical", "ellipsoidal", or "custom_mesh".
-        semi_axes_km : tuple, optional
-            (a, b, c) semi-axes for ellipsoidal shape.
+            SBDB physical parameters. ``shape.radius_km`` is half the
+            diameter when the diameter is positive.
+        ephemeris_source : str, optional
+            ``"keplerian"`` (default) or ``"spice"``.
+        spk_file : str, optional
+            SPK file, written for ``"spice"`` only.
+        metakernel_file : str, optional
+            SPICE meta-kernel, written for ``"spice"`` only.
+        shape_mesh_file : str, optional
+            Mesh file for a ``custom_mesh`` shape.
+        shape_type : str, optional
+            ``"spherical"`` (default), ``"ellipsoidal"`` or ``"custom_mesh"``.
+        semi_axes_km : tuple of float, optional
+            Semi-axes (a, b, c) of an ellipsoidal shape [km].
         surface_overrides : dict, optional
-            Override thermophysical properties (albedo, emissivity, etc.).
+            ``generic_body.surface`` keys that replace the defaults of
+            :meth:`_default_surface`.
+        naif_id : str, optional
+            NAIF ID of the body as stored in the SPK file. Trailing
+            semicolons are removed.
+        body_type : str, optional
+            Not used.
         damit_spin : DAMITSpinParams, optional
-            The spin state of the DAMIT model whose shape is used. The period,
-            pole, prime meridian and spin epoch are then taken from it rather
-            than from ``physical``, because a DAMIT shape is defined in the
-            frame of its own spin solution (see :mod:`damit.rotation`).
+            Spin state of the DAMIT model whose shape is used. The period,
+            pole, prime meridian and spin epoch are then taken from it,
+            because a DAMIT shape is defined in the frame of its own spin
+            solution (see :mod:`damit.rotation`). Without a phase,
+            ``prime_meridian_deg`` is 0 and a warning is logged.
         spin_overrides : dict, optional
-            ``generic_body.spin`` keys to write as given, over either source.
+            ``generic_body.spin`` keys written over those from either source.
 
         Returns
         -------
         str
-            Path to the written YAML file.
+            ``output_path``.
         """
         # Build the config dictionary
         config = {"generic_body": {}}
@@ -100,15 +131,10 @@ class BodyConfigWriter:
         gb["name"] = name
         gb["ephemeris_source"] = ephemeris_source
 
-        # SPICE NAIF ID for SPK queries.
-        #
-        # This MUST be the body id actually stored in the downloaded SPK, not
-        # a value computed from the asteroid number.  HORIZONS has migrated
-        # small-body SPK ids from the old "2000000 + number" scheme to the new
-        # "20000000 + number" scheme, so any locally computed id is unreliable
-        # and causes spkpos to fail with SPKINSUFFDATA.  The caller is expected
-        # to pass the id read back from the SPK (see read_spk_body_id); we write
-        # it through verbatim.
+        # NAIF ID for SPK lookups. It must be the ID stored in the downloaded
+        # SPK: small-body SPK IDs exist as 2000000 + N and 20000000 + N, and an
+        # ID computed from the asteroid number can fail in spkpos with
+        # SPKINSUFFDATA. The caller passes the ID read from the kernel.
         if naif_id:
             gb["naif_id"] = str(naif_id).rstrip(";").strip()
 
@@ -187,29 +213,32 @@ class BodyConfigWriter:
         return output_path
 
     def _default_surface(self, physical: "PhysicalParams") -> dict:
-        """Estimate default thermophysical properties from physical params.
+        """Default ``generic_body.surface`` keys for a body.
 
-        THE ALBEDO IS CONVERTED HERE (2026-08-27); it used to be written
-        unconverted with a warning.  ``physical.albedo`` is SBDB's GEOMETRIC
-        albedo p_V and ``generic_body.surface.albedo`` is a BOND albedo -- the
-        engine computes ``1 - albedo`` and scales the solar constant by it
-        (``thermal_model.cpp:2906``).  The two differ by the phase integral
-        ``q = 0.290 + 0.684 G``: for a bright body (p_V 0.42, G 0.32) the Bond
-        albedo is 0.214, and writing 0.42 instead absorbs 26 percent less
-        sunlight and runs about 7 percent cold, with nothing downstream to
-        catch it.
+        ``albedo`` is the Bond albedo A_B = q p_V from the SBDB geometric
+        albedo, with q = 0.290 + 0.684 G (Bowell et al., 1989, see
+        :mod:`horizons.albedo`). The engine absorbs (1 - albedo) of the
+        incident sunlight, so writing p_V instead would make a bright body
+        too cold (p_V = 0.42 and G = 0.32 give A_B = 0.214). The inputs and the
+        conversion are recorded in ``albedo_type``, ``albedo_geometric_pv``,
+        ``albedo_slope_parameter_g`` and ``albedo_provenance``, which the
+        engine does not read. Without a usable p_V the albedo is a
+        placeholder of 0.1 and a warning is logged.
 
-        The previous version of this method deferred the conversion and warned
-        instead, on the grounds that the seven ``body_config.yaml`` files
-        already in ``data/horizons_cache`` had been written unconverted and
-        converting here would change what they mean without rewriting them.
-        The warning did not hold: on 2026-08-27 a generated (101955) Bennu
-        configuration reached a run with ``surface.albedo: 0.044``, which is
-        p_V, against a Bond albedo of 0.0118.  A warning in a log is not a
-        guard.  The cached files are rewritten by
-        ``scripts/fix_cached_body_albedo.py``, and every file written from
-        either path now carries ``albedo_type`` so that no later reader has to
-        guess which convention it is looking at.
+        The emissivity is 0.95. ks, kd [W m^-1 K^-1] and rhos, rhod
+        [kg m^-3] follow the first letter of the Tholen spectral type (C or B,
+        S or V, other), and H = 0.05 m, cp0 = 800 J kg^-1 K^-1 and
+        Qb = 0 W m^-2 are fixed.
+
+        Parameters
+        ----------
+        physical : PhysicalParams
+            SBDB physical parameters.
+
+        Returns
+        -------
+        dict
+            The ``surface`` keys.
         """
         from horizons.albedo import bond_albedo_from_pv
 
@@ -233,7 +262,7 @@ class BodyConfigWriter:
                     conversion["bond"], conversion["slope_parameter"],
                     conversion["q"])
         else:
-            surface["albedo"] = 0.1  # Default for rocky asteroid
+            surface["albedo"] = 0.1  # Placeholder, not a measurement
             surface["albedo_type"] = "bond"
             surface["albedo_provenance"] = (
                 "PLACEHOLDER 0.1 -- SBDB published no usable geometric albedo "
@@ -245,7 +274,7 @@ class BodyConfigWriter:
 
         surface["emissivity"] = 0.95
 
-        # Estimate thermal properties based on spectral type
+        # Thermophysical properties by the first letter of the spectral type
         spec = physical.spectral_type.upper() if physical.spectral_type else ""
         if spec.startswith("C") or spec.startswith("B"):
             # Carbonaceous
@@ -254,13 +283,13 @@ class BodyConfigWriter:
             surface["rhos"] = 1300.0
             surface["rhod"] = 1800.0
         elif spec.startswith("S") or spec.startswith("V"):
-            # Silicaceous/Vestoid
+            # Stony (S) and Vestoid (V)
             surface["ks"] = 0.01
             surface["kd"] = 0.5
             surface["rhos"] = 1500.0
             surface["rhod"] = 2500.0
         else:
-            # Generic defaults
+            # All other types
             surface["ks"] = 0.01
             surface["kd"] = 0.5
             surface["rhos"] = 1500.0
@@ -273,10 +302,15 @@ class BodyConfigWriter:
         return surface
 
     def _write_yaml_manual(self, path: str, config: dict) -> None:
-        """Write YAML without PyYAML dependency (simple nested dict)."""
+        """Write nested dicts as block YAML without PyYAML.
+
+        Lists are written in flow style and strings in double quotes without
+        escaping, so a string that contains a double quote gives invalid YAML.
+        """
         lines = []
 
         def _write_dict(d: dict, indent: int = 0) -> None:
+            """Append the lines of ``d`` at two spaces per ``indent`` level."""
             prefix = "  " * indent
             for k, v in d.items():
                 if isinstance(v, dict):

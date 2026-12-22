@@ -1,3 +1,11 @@
+"""Client for the JPL Horizons and Small-Body Database (SBDB) APIs.
+
+Searches Horizons for a body, reads its osculating heliocentric elements,
+reads physical parameters (diameter, geometric albedo, rotation period, pole,
+H and G) from SBDB, and downloads a binary SPK kernel for a small body. Every
+failure raises a subclass of :class:`HorizonsError`, so a caller can tell an
+unreachable service from a refusal, a missing body or an unreadable reply.
+"""
 from __future__ import annotations
 
 """
@@ -27,26 +35,37 @@ logger = logging.getLogger(__name__)
 HORIZONS_API_URL = "https://ssd.jpl.nasa.gov/api/horizons.api"
 SBDB_API_URL = "https://ssd-api.jpl.nasa.gov/sbdb.api"
 
-#: Mean obliquity of the ecliptic at J2000.0, degrees (IAU 2006/2000A:
-#: 23 deg 26' 21.406").
+#: Mean obliquity of the ecliptic at J2000.0 [deg], 84381.406 arcsec
+#: (IAU 2006 precession).
 J2000_OBLIQUITY_DEG = 23.439279
 
 
 def ecliptic_pole_to_equatorial(lambda_deg, lat_deg,
                                 obliquity_deg=J2000_OBLIQUITY_DEG):
-    """``(ra_deg, dec_deg)`` from an ecliptic pole ``(lambda, beta)``.
+    """Convert a pole direction from ecliptic to equatorial coordinates.
 
-    THE canonical implementation for this project; ``gui_core.body_properties``
-    re-exports it rather than keeping a second copy.  Both published sources of
-    an asteroid spin pole -- SBDB's ``pole`` physical parameter and DAMIT's
-    ``spin.txt`` -- give ECLIPTIC longitude and latitude, while PTM3D's
-    ``generic_body.spin.pole_ra_deg`` / ``pole_dec_deg`` are EQUATORIAL.
-    Writing one straight into the other is an error of up to the obliquity,
-    23.4 degrees, which moves the sub-solar latitude and the seasons and which
-    no plausibility check on a spin pole would catch.
+    The rotation about the vernal equinox by the obliquity eps gives
+    sin(dec) = sin(beta) cos(eps) + cos(beta) sin(eps) sin(lambda) and
+    tan(ra) = (cos(beta) sin(lambda) cos(eps) - sin(beta) sin(eps)) /
+    (cos(beta) cos(lambda)). The right ascension is taken with atan2, so a
+    pole at beta = +-90 deg gives a finite result. DAMIT spin poles are
+    ecliptic, and ``generic_body.spin.pole_ra_deg`` and ``pole_dec_deg`` are
+    equatorial, so a DAMIT pole is converted with this function before it is
+    written. ``gui_core.body_properties`` imports this function.
 
-    Written with ``cos(beta)`` rather than ``tan(beta)`` so an exactly polar
-    ``beta = +-90`` (the orbit-normal case) is finite.
+    Parameters
+    ----------
+    lambda_deg, lat_deg : float
+        Ecliptic longitude and latitude of the pole [deg].
+    obliquity_deg : float, optional
+        Obliquity of the ecliptic [deg], default ``J2000_OBLIQUITY_DEG``.
+
+    Returns
+    -------
+    ra_deg : float
+        Right ascension [deg], in [0, 360).
+    dec_deg : float
+        Declination [deg].
     """
     lam = math.radians(float(lambda_deg))
     bet = math.radians(float(lat_deg))
@@ -63,36 +82,37 @@ def ecliptic_pole_to_equatorial(lambda_deg, lat_deg,
     return ra, dec
 
 
-# Kept private-looking for the call sites inside this module, but the same
-# object, so there is exactly one implementation.
+# Private alias of the same function.
 _ecliptic_pole_to_equatorial = ecliptic_pole_to_equatorial
 
 
 def _parse_sbdb_pole(value):
-    """``(ra_deg, dec_deg)`` from SBDB's ``pole`` string, or ``(None, None)``.
+    """Parse SBDB's ``pole`` parameter into right ascension and declination.
 
-    SBDB publishes the pole as ``"RA/Dec"`` in EQUATORIAL J2000 coordinates --
-    the same frame ``generic_body.spin.pole_ra_deg`` / ``pole_dec_deg`` take,
-    so it needs NO conversion.  Measured against the IAU WGCCRE values
-    (Archinal et al. 2018) on four bodies, all agreeing to better than 0.03
-    degrees::
+    SBDB gives the pole as ``"RA/Dec"`` in equatorial J2000 coordinates, the
+    frame of ``generic_body.spin.pole_ra_deg`` and ``pole_dec_deg``, so no
+    conversion is applied. The SBDB poles of Vesta, Ceres, Eros and Lutetia
+    match the IAU right ascension and declination (Archinal et al., 2018)
+    within 1.2 deg. When the field holds two
+    solutions separated by a comma, only the first is read.
 
-        (4) Vesta   SBDB 309.06110/42.232386   IAU 309.031 / 42.235
-        (1) Ceres   SBDB 291.421/66.758        IAU 291.418 / 66.764
-        (433) Eros  SBDB 11.37/17.22           IAU  11.35  / 17.22
-        (21) Lutetia SBDB 51.8/+10.8           IAU  52.0   / 12.0
+    Parameters
+    ----------
+    value : str or None
+        The SBDB ``pole`` value, e.g. ``"309.03/42.23"``.
 
-    This is worth stating because DAMIT's ``spin.txt``, the OTHER source of a
-    pole on this card, is ECLIPTIC ``(lambda, beta)`` and DOES need converting
-    (see ``ecliptic_pole_to_equatorial``).  The two are not interchangeable:
-    converting SBDB's pole as if it were ecliptic moved Vesta's from
-    309.06/42.23 to 300.41/22.83, about 20 degrees, which is the same class of
-    silent error as leaving DAMIT's unconverted.
+    Returns
+    -------
+    ra_deg, dec_deg : float or None
+        Right ascension in [0, 360) and declination [deg], or
+        ``(None, None)`` if the text is empty, has no ``/``, does not parse,
+        or gives a declination outside [-90, 90].
 
-    Some records carry a leading ``+`` or extra whitespace, and a few carry two
-    solutions separated by a comma; only the first is read, because picking
-    silently between two spin solutions is exactly the kind of invisible choice
-    this project refuses to make -- the caller reports which it used.
+    References
+    ----------
+    Archinal, B. A., et al. (2018). Report of the IAU Working Group on
+    Cartographic Coordinates and Rotational Elements: 2015. Celestial
+    Mechanics and Dynamical Astronomy, 130, 22.
     """
     text = str(value or "").strip()
     if not text:
@@ -113,16 +133,55 @@ def _parse_sbdb_pole(value):
 
 @dataclass
 class BodySearchResult:
-    """A single body returned from a HORIZONS search."""
+    """A body returned by a Horizons search.
+
+    Attributes
+    ----------
+    name : str
+        Body name as Horizons prints it.
+    naif_id : str
+        Horizons identifier: the NAIF ID of a major body, or the small-body
+        record number.
+    body_type : str
+        ``"asteroid"`` or ``"comet"`` for a small body, empty otherwise.
+    designation : str
+        Provisional designation. Not filled in by this client.
+    """
     name: str
     naif_id: str
-    body_type: str = ""  # "asteroid", "comet", "planet", "satellite"
+    body_type: str = ""
     designation: str = ""
 
 
 @dataclass
 class OrbitalElements:
-    """Keplerian orbital elements from HORIZONS."""
+    """Osculating heliocentric elements from Horizons.
+
+    The elements are referred to the J2000 ecliptic and equinox.
+
+    Attributes
+    ----------
+    semi_major_axis_au : float
+        Semi-major axis [au].
+    eccentricity : float
+        Eccentricity.
+    inclination_deg : float
+        Inclination [deg].
+    lon_ascending_node_deg : float
+        Longitude of the ascending node [deg].
+    arg_perihelion_deg : float
+        Argument of perihelion [deg].
+    mean_anomaly_deg : float
+        Mean anomaly [deg].
+    epoch_jd : float
+        Requested epoch, Julian date (TDB), default J2000.0.
+    epoch_iso : str
+        Not filled in by this client.
+    orbital_period_days : float
+        Sidereal orbital period [d].
+    mean_motion_deg_per_day : float
+        Mean motion [deg d^-1].
+    """
     semi_major_axis_au: float = 0.0
     eccentricity: float = 0.0
     inclination_deg: float = 0.0
@@ -137,24 +196,41 @@ class OrbitalElements:
 
 @dataclass
 class PhysicalParams:
-    """Physical parameters from SBDB.
+    """Physical parameters of a small body from SBDB.
 
-    ``albedo`` is SBDB's ``albedo`` field VERBATIM, which is the visual
-    GEOMETRIC albedo p_V -- NOT a Bond albedo.  The engine's
-    ``generic_body.surface.albedo`` is a Bond albedo (``thermal_model.cpp``
-    computes ``1 - albedo`` and scales the solar constant by it), so anything
-    that moves this field into a configuration must convert it first; see
-    ``gui_core.body_properties.bond_albedo``.  The field is left named
-    ``albedo`` because that is SBDB's own name for it and renaming it would
-    break every existing caller for no gain -- the definition is stated here
-    instead, and ``albedo_is_geometric`` marks it in the data.
+    ``albedo`` is SBDB's visual geometric albedo p_V, not a Bond albedo.
+    ``generic_body.surface.albedo`` is a Bond albedo, so p_V is converted with
+    :func:`horizons.albedo.bond_albedo_from_pv` before it is written to a
+    configuration.
 
-    ``pole_ra_deg`` / ``pole_dec_deg`` carry SBDB's ``pole`` parameter, which
-    is published in EQUATORIAL J2000 and needs no conversion (verified against
-    IAU WGCCRE on four bodies; see ``_parse_sbdb_pole``).  DAMIT's spin
-    solution, the other source of a pole, is ECLIPTIC and does -- that
-    conversion lives in ``ecliptic_pole_to_equatorial`` and is applied by the
-    DAMIT path, not here.
+    Attributes
+    ----------
+    name : str
+        Full SBDB name.
+    diameter_km : float
+        Diameter [km], 0 if not published.
+    albedo : float
+        Geometric albedo p_V, -1 if not published.
+    rotation_period_hours : float
+        Rotation period [h], 0 if not published.
+    spectral_type : str
+        Tholen spectral type (SBDB ``spec_T``).
+    gm_km3_s2 : float
+        GM [km^3 s^-2].
+    density_g_cm3 : float
+        Bulk density [g cm^-3].
+    pole_ra_deg, pole_dec_deg : float
+        Spin pole in equatorial J2000 coordinates [deg], -1 if not
+        published.
+    absolute_magnitude_h : float
+        Absolute magnitude H, 0 if not published.
+    slope_parameter_g : float or None
+        Slope parameter G of the IAU H, G system. None if not published,
+        which differs from a fitted G of 0.
+    pole_ecliptic_lon_deg, pole_ecliptic_lat_deg : float
+        Ecliptic spin pole [deg], -999 if unknown. Not filled in from SBDB.
+    albedo_is_geometric : bool
+        True: ``albedo`` holds p_V.
     """
     name: str = ""
     diameter_km: float = 0.0
@@ -165,57 +241,64 @@ class PhysicalParams:
     density_g_cm3: float = 0.0
     pole_ra_deg: float = -1.0
     pole_dec_deg: float = -1.0
-    #: Absolute magnitude H, and the IAU H,G slope parameter G.  G is needed
-    #: to turn p_V into a Bond albedo (q = 0.290 + 0.684 G); None means SBDB
-    #: published none, which is DISTINCT from a fitted G of 0.0.
     absolute_magnitude_h: float = 0.0
     slope_parameter_g: Optional[float] = None
-    #: An ecliptic pole, when one is known from a source that publishes in
-    #: that frame (DAMIT).  SBDB does NOT: it publishes equatorial, so these
-    #: stay unset on an SBDB lookup and ``pole_ra_deg``/``pole_dec_deg`` are
-    #: the published pair.
     pole_ecliptic_lon_deg: float = -999.0
     pole_ecliptic_lat_deg: float = -999.0
-    #: Always True for anything this client fills in from SBDB.  Present so a
-    #: caller cannot mistake the field for a Bond albedo by reading the object
-    #: alone.
     albedo_is_geometric: bool = True
 
 
 # ---------------------------------------------------------------------------
-# What went wrong, as five different answers
+# Exceptions
 # ---------------------------------------------------------------------------
 #
-# Every failure out of this client used to be a bare RuntimeError, and the one
-# caller that mattered -- the GUI's "Fetch kernel from HORIZONS" button --
-# turned all of them into "HORIZONS could not be reached".  It said that while
-# HORIZONS was up, had answered in 130 ms, and had explained in the response
-# body exactly what it objected to.  A message that names the wrong subsystem
-# sends whoever reads it to check their network instead of their request.
-#
-# These all derive from RuntimeError so that existing `except RuntimeError`
-# call sites keep working unchanged.
+# Each kind of failure has its own class, so a caller can tell an unreachable
+# service from a refusal or an unknown body. All derive from RuntimeError, so
+# `except RuntimeError` still catches them.
 
 
 class HorizonsError(RuntimeError):
-    """Base for everything this client raises."""
+    """Base class of the exceptions raised by this client.
+
+    Parameters
+    ----------
+    message : str
+        Error message.
+    server_text : str, optional
+        Full text of the service's reply, default empty.
+
+    Attributes
+    ----------
+    server_text : str
+        Full text of the reply. The message may carry a shortened form.
+    """
 
     def __init__(self, message, server_text=""):
         super().__init__(message)
-        #: What the server itself said, verbatim and untruncated. The message
-        #: carries a shortened form; this is here for a log.
         self.server_text = str(server_text or "")
 
 
 class HorizonsNetworkError(HorizonsError):
-    """The service could not be reached, or did not answer in time.
-
-    THE ONLY ONE that means "check the network". Nothing else does.
-    """
+    """The service could not be reached or did not answer in time."""
 
 
 class HorizonsHTTPError(HorizonsError):
-    """The service answered with an HTTP error status."""
+    """The service answered with an HTTP error status.
+
+    Parameters
+    ----------
+    message : str
+        Error message.
+    status : int, optional
+        HTTP status code, default 0.
+    server_text : str, optional
+        Body of the reply, default empty.
+
+    Attributes
+    ----------
+    status : int
+        HTTP status code.
+    """
 
     def __init__(self, message, status=0, server_text=""):
         super().__init__(message, server_text)
@@ -223,85 +306,75 @@ class HorizonsHTTPError(HorizonsError):
 
 
 class HorizonsRefusalError(HorizonsError):
-    """The service understood the request, resolved the body, and said no.
+    """Horizons resolved the body and declined the request.
 
-    The Bennu case: HORIZONS will not generate an SPK for an object that has a
-    pre-computed ephemeris in its major-body index, and says so.  That is not a
-    network fault, not a bad designation, and not something a retry fixes.
+    For example, Horizons does not generate an SPK for an object whose
+    ephemeris it serves pre-computed from its major-body index. A retry does
+    not help.
     """
 
 
 class HorizonsNotFoundError(HorizonsError):
-    """The service answered, and nothing matched the designation."""
+    """Horizons answered, and no body matched the identifier."""
 
 
 class HorizonsParseError(HorizonsError):
-    """The service answered with something this client does not understand.
+    """Horizons answered with a reply this client cannot interpret.
 
-    Distinct from a refusal on purpose: a refusal is HORIZONS working as
-    designed and this is the client being out of date with it.  Reporting the
-    second as the first hides a client bug behind a server message.
+    This points to a change in the service's reply format, not to a refusal.
     """
 
 
 # ---------------------------------------------------------------------------
-# Addressing a small body the way HORIZONS actually wants it
+# Horizons COMMAND strings for small bodies
 # ---------------------------------------------------------------------------
 
-#: The highest IAU asteroid number HORIZONS' small-body record index accepts,
-#: read out of its own refusal text ("IAU numbered asteroids: 1- 895910") on
-#: 2026-08-27.  It grows as asteroids are numbered; it is used only to decide
-#: whether a bare number is plausibly a record number rather than an SPK ID,
-#: and the two ranges are nowhere near each other, so drift is harmless.
+#: Highest IAU asteroid number in the Horizons small-body record index, as
+#: stated in its own error text ("IAU numbered asteroids: 1- 895910"). It grows
+#: as asteroids are numbered. It only separates record numbers from SPK IDs,
+#: which lie far above it, so an outdated value does no harm.
 SMALL_BODY_RECORD_MAX = 895910
 
-#: HORIZONS' own record boundaries for the other two small-body classes, from
-#: the same refusal text.  A number inside either is passed through as a record
-#: number rather than treated as an SPK ID.
+#: Horizons record ranges of unnumbered asteroids and of comets, from the same
+#: error text. A number inside either is sent as a record number.
 UNNUMBERED_RECORD_RANGE = (50000001, 50663878)
 COMET_RECORD_RANGE = (90000001, 90004975)
 
 
 def small_body_spk_command(body_id, body_type="asteroid"):
-    """The HORIZONS ``COMMAND`` string that selects this small body.
+    """Horizons ``COMMAND`` string that selects a small body.
 
-    THIS IS THE BUG THAT BROKE THE BUTTON, so it is worth stating precisely.
+    A number followed by a semicolon is a small-body record number, which for
+    a numbered asteroid is its IAU number (``'623;'``). An SPK ID must carry
+    the ``DES=`` keyword (``'DES=2000623;'``), and in the record-number form
+    it is out of range. Small-body SPK IDs are 2000000 + N in the older
+    convention and 20000000 + N in the current one. Both are mapped back to
+    the IAU number N, because a record number is a unique match. A
+    provisional or survey designation gets ``DES=``, and a name is sent with
+    a semicolon. Any other ``body_type`` is returned unchanged, because a
+    semicolon would select a different object (``'599'`` is Jupiter and
+    ``'599;'`` is asteroid 599 Luisa). Such an identifier is returned with
+    only the surrounding whitespace removed.
 
-    HORIZONS has two different numeric namespaces for a small body and the
-    trailing semicolon selects between them and the major-body index -- but
-    only ONE of the two small-body numbers goes in front of the semicolon:
+    Parameters
+    ----------
+    body_id : str or int
+        SPK ID, IAU number, record number, designation (with or without
+        ``DES=``) or name. A trailing semicolon is ignored.
+    body_type : str, optional
+        ``"asteroid"`` or ``"comet"`` (case-insensitive) for the small-body
+        forms, default ``"asteroid"``.
 
-    * ``COMMAND='623;'`` -- 623 is the IAU **record number**, and this works.
-    * ``COMMAND='DES=2000623;'`` -- 2000623 is the **SPK ID**, and the ``DES=``
-      keyword is what makes a number mean an SPK ID (JPL's Horizons API
-      documentation, "COMMAND Parameter": ``'99942;'`` and ``'DES=2099942;'``
-      select the same object).
-    * ``COMMAND='2000623;'`` -- an SPK ID in the record-number slot.  HORIZONS
-      answers ``DXREAD: requested IOBJ= 2000623 is out of bounds``, because
-      record numbers stop at 895910.
+    Returns
+    -------
+    str
+        The COMMAND value, without the enclosing quotes.
 
-    The card's lookup fills ``generic_body.naif_id`` with the SPK ID (2101955
-    for Bennu, 20000623 for Chimaera) -- correctly: that is the id SPICE needs,
-    and ``_spk_success`` deliberately re-reads it out of the kernel.  The old
-    ``fetch_spk`` then appended a semicolon to it, producing the third form, so
-    **every numbered asteroid failed**, not only Bennu.  Measured live on
-    2026-08-27: ``'20000623;'`` out of bounds, ``'623;'`` and
-    ``'DES=2000623;'`` both return a kernel.
-
-    Both SPK-ID conventions are mapped back to the IAU number here, because the
-    numeric record form is documented as a guaranteed-unique match and a name
-    search is not.  HORIZONS migrated small-body SPK IDs from 2000000+N to
-    20000000+N and this project's own cache carries both.
-
-    ``body_type`` is honored: anything that is not an asteroid or a comet is
-    passed through untouched, so a major body reaches HORIZONS as a major body
-    and is refused as one.  Appending ``;`` to a major-body id would silently
-    select a DIFFERENT OBJECT -- ``'599'`` is Jupiter and ``'599;'`` is asteroid
-    599 Luisa, and both return an answer.
-
-    Raises ``ValueError`` on an empty identifier rather than sending HORIZONS a
-    bare semicolon, which it reads as "user-supplied osculating elements
-    follow".
+    Raises
+    ------
+    ValueError
+        If ``body_id`` is empty or only semicolons. A bare semicolon would
+        tell Horizons that user-supplied elements follow.
     """
     text = str(body_id or "").strip().rstrip(";").strip()
     if not text:
@@ -310,7 +383,7 @@ def small_body_spk_command(body_id, body_type="asteroid"):
             "asteroid number, a designation or a name is required.")
 
     if str(body_type or "").strip().lower() not in ("asteroid", "comet"):
-        # Not ours to rewrite. Pass it through and let HORIZONS answer for it.
+        # Major body or other type: sent as given.
         return str(body_id or "").strip()
 
     if text.upper().startswith("DES="):
@@ -321,10 +394,9 @@ def small_body_spk_command(body_id, body_type="asteroid"):
         if 1 <= value <= SMALL_BODY_RECORD_MAX:
             return f"{value};"                      # IAU record number
         for base in (20000000, 2000000):
-            # An SPK ID. Map it back to the IAU number it encodes; the
-            # remainder must still be a legal record number, or this is some
-            # other number that happens to be large and DES= is the honest
-            # thing to send.
+            # An SPK ID of either convention maps back to the IAU number it
+            # encodes when the remainder is a valid record number. Other
+            # large numbers are sent with DES=.
             if base < value < base + SMALL_BODY_RECORD_MAX:
                 return f"{value - base};"
         for low, high in (UNNUMBERED_RECORD_RANGE, COMET_RECORD_RANGE):
@@ -333,22 +405,21 @@ def small_body_spk_command(body_id, body_type="asteroid"):
         return f"DES={value};"
 
     # Text. A provisional or survey designation ("1999 RQ36", "2116 T-2",
-    # "A907 BC") needs the DES= keyword; a name does not, and HORIZONS resolves
-    # "Chimaera;" on its own (measured: returns 20000623).
+    # "A907 BC") needs the DES= keyword. A name such as "Chimaera;" is
+    # resolved by Horizons without it.
     if re.match(r"^(?:[A-Z]?\d{4}|A\d{3})\s+[A-Za-z]{1,2}[-\d]*$", text):
         return f"DES={text};"
     return f"{text};"
 
 
-#: How much of HORIZONS' own text a raised error carries. The refusals worth
-#: reading are one to six lines; 600 characters holds the longest of them
-#: (the DXREAD record-boundary table) whole, and the untruncated text is on
-#: the exception as ``server_text`` either way.
+#: Number of characters of the Horizons reply quoted in an error message.
+#: 600 holds the longest refusal (the record-range table) whole. The full
+#: reply is kept in ``server_text``.
 SERVER_TEXT_LIMIT = 600
 
 
 def _tidy(text):
-    """HORIZONS' response text, whitespace-normalized and length-capped."""
+    """Reply text with whitespace collapsed, cut to SERVER_TEXT_LIMIT."""
     body = " ".join(str(text or "").split())
     if len(body) <= SERVER_TEXT_LIMIT:
         return body
@@ -356,20 +427,26 @@ def _tidy(text):
 
 
 def _spk_failure(body_id, command, data):
-    """The right exception for an SPK response that carried no kernel.
+    """Exception for an SPK reply that carries no kernel.
 
-    Four outcomes, and they are four different things to do about it:
+    A reply with an ``error`` field gives :class:`HorizonsRefusalError`. A
+    ``result`` containing "No matches found" (the small-body index has no
+    such designation) gives :class:`HorizonsNotFoundError`. Any other reply
+    gives :class:`HorizonsParseError`.
 
-    ``error``           HORIZONS resolved the request and declined it. Its own
-                        words are quoted; there is nothing to retry.
-    "No matches found"  the DASTCOM index search returned nothing, so the
-                        designation is wrong, not the request.
-    neither             the reply has a shape this client does not know. That
-                        is a client bug and is labeled as one rather than
-                        reported as a server refusal.
+    Parameters
+    ----------
+    body_id : str
+        Identifier the caller asked for.
+    command : str
+        COMMAND string sent to Horizons.
+    data : dict
+        Decoded JSON reply.
 
-    Returns the exception; the caller raises it, so the traceback starts at
-    the request rather than in here.
+    Returns
+    -------
+    HorizonsError
+        The exception, for the caller to raise.
     """
     error = data.get("error")
     result = data.get("result", "")
@@ -393,7 +470,23 @@ def _spk_failure(body_id, command, data):
 
 @dataclass
 class HorizonsBody:
-    """Combined data for a body from HORIZONS + SBDB."""
+    """Search result, elements and physical parameters of one body.
+
+    Attributes
+    ----------
+    name : str
+        Body name.
+    naif_id : str
+        Identifier from the Horizons search (see :class:`BodySearchResult`).
+    body_type : str
+        ``"asteroid"``, ``"comet"`` or empty.
+    elements : OrbitalElements
+        Osculating heliocentric elements.
+    physical : PhysicalParams
+        SBDB physical parameters.
+    raw_horizons, raw_sbdb : dict
+        Not filled in by this client.
+    """
     name: str = ""
     naif_id: str = ""
     body_type: str = ""
@@ -404,13 +497,24 @@ class HorizonsBody:
 
 
 class HorizonsClient:
-    """Client for the JPL HORIZONS and SBDB REST APIs."""
+    """Client for the JPL Horizons and SBDB APIs.
+
+    Parameters
+    ----------
+    timeout : int, optional
+        Time limit of each HTTP request [s], default 30.
+    """
 
     def __init__(self, timeout: int = 30):
         self.timeout = timeout
 
     def _fetch_json(self, url: str, params: dict) -> dict:
-        """Fetch JSON from a URL with query parameters."""
+        """GET a URL with query parameters and decode the JSON reply.
+
+        Raises HorizonsHTTPError on an HTTP error status,
+        HorizonsNetworkError when the service is unreachable or times out,
+        and HorizonsParseError when the reply is not JSON.
+        """
         query = urllib.parse.urlencode(params)
         full_url = f"{url}?{query}"
         logger.debug("Fetching: %s", full_url)
@@ -435,15 +539,17 @@ class HorizonsClient:
         try:
             return json.loads(raw)
         except ValueError as e:
-            # A 200 whose body is not JSON. That is the client and the service
-            # disagreeing about the contract, not a network fault, and calling
-            # it one sends the reader to check their network.
+            # A reply that is not JSON is a format problem, not a network fault
             raise HorizonsParseError(
                 f"HORIZONS answered with something that is not JSON "
                 f"({e}): {raw[:300]}", server_text=raw) from e
 
     def _fetch_raw(self, url: str, params: dict) -> str:
-        """Fetch raw text response from HORIZONS API."""
+        """GET a URL with query parameters and return the reply as text.
+
+        Raises HorizonsHTTPError or HorizonsNetworkError as
+        :meth:`_fetch_json` does. A read timeout is not converted.
+        """
         query = urllib.parse.urlencode(params)
         full_url = f"{url}?{query}"
         logger.debug("Fetching raw: %s", full_url)
@@ -468,10 +574,28 @@ class HorizonsClient:
     # ------------------------------------------------------------------
 
     def search_body(self, query: str) -> list[BodySearchResult]:
-        """
-        Search HORIZONS for a body by name, number, or designation.
+        """Search Horizons for a body by name, number or designation.
 
-        Returns a list of matching bodies.
+        The query is sent as the COMMAND with ``OBJ_DATA=YES`` and
+        ``MAKE_EPHEM=NO``. A unique match is read from the object-data header,
+        and a multiple-match reply from its table of major bodies or small
+        bodies.
+
+        Parameters
+        ----------
+        query : str
+            Horizons COMMAND value. A trailing semicolon restricts the search
+            to small bodies.
+
+        Returns
+        -------
+        list of BodySearchResult
+            Matching bodies, empty if the reply could not be parsed.
+
+        Raises
+        ------
+        HorizonsError
+            If the request fails (see :meth:`_fetch_json`).
         """
         params = {
             "format": "json",
@@ -482,8 +606,8 @@ class HorizonsClient:
 
         data = self._fetch_json(HORIZONS_API_URL, params)
 
-        # If HORIZONS returns a unique match it puts result directly;
-        # if ambiguous it returns a 'list' key with candidates.
+        # Only the 'result' text is parsed, both for a unique match and for a
+        # table of candidates
         results = []
 
         if "result" in data:
@@ -495,7 +619,7 @@ class HorizonsClient:
             elif "small-body" in result_text.lower() and "Record #" in result_text:
                 results = self._parse_small_body_list(result_text)
             else:
-                # Single match - try several header formats
+                # Single match: try the header forms in turn
                 result = self._parse_single_body(result_text)
                 if result:
                     results.append(result)
@@ -503,12 +627,13 @@ class HorizonsClient:
         return results
 
     def _parse_single_body(self, text: str) -> Optional[BodySearchResult]:
-        """Parse a single-body HORIZONS response.
+        """Read the body from a single-match Horizons reply, or None.
 
-        Handles several formats:
-          - "Target body name: Mars (499)  {source...}"
-          - "JPL/HORIZONS  4 Vesta (A807 FA)  ..." with "Rec #: 4"
-          - Major planets with "Revised:" header
+        Three header forms are recognized: ``Target body name: Mars (499)``
+        or with the ID in braces, ``JPL/HORIZONS  4 Vesta (A807 FA)`` with
+        ``Rec #: 4`` (a small body, whose record number becomes ``naif_id``),
+        and a ``Revised:`` line ending in the name and ID (major bodies and
+        barycenters).
         """
         # Format 1: "Target body name: <name> {ID}" (major bodies with ephemeris)
         m = re.search(
@@ -530,7 +655,7 @@ class HorizonsClient:
             name = f"{number} {m.group(2).strip()}"
             naif_id = rec_m.group(1) if rec_m else number
             body_type = "asteroid"
-            # Check if it's a comet
+            # Classed as a comet if the word appears anywhere in the reply
             if "comet" in text.lower():
                 body_type = "comet"
             return BodySearchResult(
@@ -566,7 +691,12 @@ class HorizonsClient:
         return None
 
     def _parse_major_body_list(self, text: str) -> list[BodySearchResult]:
-        """Parse the major-body multiple-match table from HORIZONS."""
+        """Read the candidates from a Horizons multiple-match table of major bodies.
+
+        Every line that starts with an integer gives one candidate: the
+        integer is the NAIF ID and the text up to the next double space is
+        the name.
+        """
         results = []
         # Lines like: "  199      Mercury                 Mercury
         for line in text.split("\n"):
@@ -578,9 +708,15 @@ class HorizonsClient:
         return results
 
     def _parse_small_body_list(self, text: str) -> list[BodySearchResult]:
-        """Parse the small-body multiple-match table from HORIZONS."""
+        """Read the candidates from a Horizons multiple-match table of small bodies.
+
+        The table starts after the ``Record #`` heading. Each row gives the
+        record number (returned as ``naif_id``), and the column after it
+        (text up to the next double space) is taken as the name. All
+        candidates are labeled asteroids.
+        """
         results = []
-        # Lines like: "Record #  Epoch-yr  Primary Coverage ...  >DIFFCORR"
+        # Heading line: "Record #  Epoch-yr  Primary Coverage ...  >DIFFCORR"
         in_table = False
         for line in text.split("\n"):
             if "Record #" in line:
@@ -611,16 +747,40 @@ class HorizonsClient:
     def get_orbital_elements(
         self, body_id: str, epoch: str = "2451545.0"
     ) -> OrbitalElements:
-        """
-        Get osculating orbital elements for a body at a given epoch.
+        """Osculating heliocentric elements of a body.
+
+        Requests an ELEMENTS table centered on the Sun (``500@10``) in the
+        J2000 ecliptic frame, in au and days, from ``epoch`` to ``epoch`` + 1 d
+        with ``STEP_SIZE`` 1. Horizons gives element epochs in TDB.
 
         Parameters
         ----------
         body_id : str
-            HORIZONS command string (NAIF ID, name, or designation).
-            For small bodies use 'DES=<designation>' or the record number.
-        epoch : str
-            Julian date for the osculating elements (default: J2000.0).
+            Horizons COMMAND value (NAIF ID, name or designation). For a small
+            body use ``DES=<designation>;`` or the record number with a
+            semicolon.
+        epoch : str, optional
+            Julian date (TDB) of the elements, default ``"2451545.0"``
+            (J2000.0).
+
+        Returns
+        -------
+        OrbitalElements
+            The elements, all zero except ``epoch_jd`` if the reply has no
+            ``$$SOE`` data block.
+
+        Raises
+        ------
+        HorizonsError
+            If the request fails (see :meth:`_fetch_json`).
+        ValueError
+            If ``epoch`` is not a number.
+
+        Notes
+        -----
+        A unitless ``STEP_SIZE`` sets the number of intervals, so the table
+        can hold a second record at ``epoch`` + 1 d. The parser keeps the last
+        value of each element it reads.
         """
         params = {
             "format": "json",
@@ -643,7 +803,11 @@ class HorizonsClient:
         return self._parse_elements(result_text, epoch)
 
     def _parse_elements(self, text: str, epoch: str) -> OrbitalElements:
-        """Parse orbital elements from HORIZONS text output."""
+        """Read the ``KEY= value`` elements between ``$$SOE`` and ``$$EOE``.
+
+        ``epoch_jd`` is set from the requested ``epoch``, not from the reply.
+        A later record in the block overwrites an earlier one.
+        """
         elems = OrbitalElements()
         elems.epoch_jd = float(epoch)
 
@@ -656,7 +820,7 @@ class HorizonsClient:
 
         data_block = text[soe_idx + 5 : eoe_idx].strip()
 
-        # Parse key=value pairs from the element block
+        # Horizons element labels, in au, deg and days (OUT_UNITS AU-D)
         patterns = {
             "EC": "eccentricity",
             "QR": None,  # perihelion distance (AU) - not directly stored
@@ -687,15 +851,23 @@ class HorizonsClient:
     # ------------------------------------------------------------------
 
     def get_physical_params(self, body_id: str) -> PhysicalParams:
-        """
-        Get physical parameters from the Small Body Database (SBDB).
+        """Physical parameters of a small body from SBDB.
 
-        Works for asteroids and comets. For major bodies, returns defaults.
+        Requests ``sstr=<body_id>`` with ``phys-par=true`` and reads the
+        diameter, geometric albedo, rotation period, GM, density, H, G,
+        Tholen spectral type and spin pole. The pole is kept in equatorial
+        coordinates as published.
 
         Parameters
         ----------
         body_id : str
-            Body name, number, or designation.
+            Body name, number or designation.
+
+        Returns
+        -------
+        PhysicalParams
+            The parameters. If the SBDB request fails (for example for a
+            major body), only ``name`` is set, to ``body_id``.
         """
         params = {
             "sstr": body_id,
@@ -718,17 +890,12 @@ class HorizonsClient:
             name = entry.get("name", "")
             value_str = entry.get("value", "")
 
-            # `pole` and `spec_T` are NOT numbers, so they are handled before
-            # the float() gate.  `pole` in particular arrives as the string
-            # "lambda/beta" -- ECLIPTIC longitude and latitude, per SBDB's own
-            # field documentation -- and float() on it raises, which is why
-            # this parameter was silently dropped by every earlier version of
-            # this parser and no lookup has ever filled in a spin pole.
+            # `pole` ("RA/Dec") and `spec_T` are text, so they are read before
+            # the numeric parameters
             if name == "pole":
                 ra, dec = _parse_sbdb_pole(value_str)
                 if ra is not None:
-                    # EQUATORIAL as published; verified against IAU WGCCRE on
-                    # four bodies (see _parse_sbdb_pole). NOT converted.
+                    # Equatorial as published, no conversion
                     phys.pole_ra_deg, phys.pole_dec_deg = ra, dec
                 continue
             if name == "spec_T":
@@ -743,8 +910,8 @@ class HorizonsClient:
             if name == "diameter":
                 phys.diameter_km = value
             elif name == "albedo":
-                # SBDB's GEOMETRIC albedo p_V.  Stored as published; the Bond
-                # conversion belongs to whoever writes it into a config.
+                # Geometric albedo p_V, stored as published. The writer of a
+                # configuration converts it to a Bond albedo.
                 phys.albedo = value
             elif name == "rot_per":
                 phys.rotation_period_hours = value
@@ -755,8 +922,7 @@ class HorizonsClient:
             elif name == "H":
                 phys.absolute_magnitude_h = value
             elif name == "G":
-                # A fitted G of 0.0 is a real value and must not read as
-                # "absent"; None is the only "absent".
+                # A fitted G of 0.0 is a value. Only None means not published.
                 phys.slope_parameter_g = value
 
         return phys
@@ -773,49 +939,53 @@ class HorizonsClient:
         output_path: str,
         body_type: str = "asteroid",
     ) -> str:
-        """
-        Download a binary SPK ephemeris file from HORIZONS.
+        """Download a binary SPK kernel for a small body from Horizons.
 
-        SPK generation is restricted to small bodies -- asteroids and comets --
-        and HORIZONS refuses it for a further subset even of those: an object
-        whose ephemeris it serves pre-computed out of its major-body index gets
-        ``SPK creation is not available for pre-computed objects in the major
-        body index``, whichever designation form is used.  (101955) Bennu, whose
-        record HORIZONS marks ``*SPECIAL*`` and sources from ``ORX_merged``, is
-        one; measured 2026-08-27 against ``101955;``, ``DES=101955;``,
-        ``DES=2101955;`` and ``DES=1999 RQ36;``, all four refused, while
-        VECTORS for the same object are served normally.  That is a
-        :class:`HorizonsRefusalError`, not a network fault and not a bad
-        designation, and the caller is told which.
-
-        ``body_id`` is whatever the caller has -- an SPK ID, an IAU number, a
-        designation or a name.  Turning it into the COMMAND string HORIZONS
-        wants happens HERE, in :func:`small_body_spk_command`, and not in the
-        caller: the old arrangement had the GUI append the semicolon itself,
-        which is how an SPK ID ended up in the record-number slot and broke the
-        fetch for every numbered asteroid.
+        Horizons generates SPK files for asteroids and comets only, and not
+        for an object whose ephemeris it serves pre-computed from its
+        major-body index, such as (101955) Bennu. The identifier is turned
+        into a COMMAND string by :func:`small_body_spk_command`. The kernel
+        arrives base64-encoded in the ``spk`` field of the JSON reply and is
+        written only if it starts with the SPK file identification word
+        ``DAF/SPK``.
 
         Parameters
         ----------
         body_id : str
             SPK ID, IAU number, designation or name.
         start_time, stop_time : str
-            ISO dates. A "T" separator is accepted and normalized.
+            Start and end of the kernel's coverage, as ``YYYY-MM-DD`` or
+            ``YYYY-MM-DDTHH:MM:SS``. A ``T`` is replaced by a space.
         output_path : str
-            Local path to write the SPK file.
-        body_type : str
-            "asteroid"/"comet" get the small-body command form; anything else
-            is passed to HORIZONS untouched.
+            File to write.
+        body_type : str, optional
+            ``"asteroid"`` or ``"comet"`` select the small-body COMMAND forms.
+            Any other value sends ``body_id`` unchanged. Default
+            ``"asteroid"``.
 
         Returns
         -------
         str
-            Path to the written SPK file.
+            ``output_path``.
+
+        Raises
+        ------
+        ValueError
+            If ``body_id`` is empty.
+        HorizonsRefusalError
+            If Horizons declines to build the kernel.
+        HorizonsNotFoundError
+            If no small body matches the identifier.
+        HorizonsParseError
+            If the reply has no kernel and no recognized error, or the
+            payload is not base64, or it is not an SPK file.
+        HorizonsHTTPError, HorizonsNetworkError
+            If the request fails.
         """
         command = small_body_spk_command(body_id, body_type)
 
-        # HORIZONS SPK generation doesn't accept ISO "T" separator in dates.
-        # Convert "2025-01-01T00:00:00" -> "2025-01-01 00:00:00".
+        # Horizons SPK requests do not accept the ISO "T" separator between
+        # date and time, so it becomes a space
         clean_start = start_time.replace("T", " ")
         clean_stop = stop_time.replace("T", " ")
 
@@ -845,9 +1015,9 @@ class HorizonsClient:
                 f"HORIZONS returned an 'spk' payload for {command!r} that is "
                 f"not valid base64 ({exc}). Nothing was written.") from exc
 
-        # A payload that decodes but is not a kernel would otherwise be written
-        # out with a .spk name and fail much later, inside SPICE, as somebody
-        # else's problem. Every SPK begins "DAF/SPK " (NAIF DAF spec).
+        # An SPK file starts with the identification word "DAF/SPK " (NAIF DAF
+        # Required Reading). Anything else is rejected here rather than in
+        # SPICE at run time.
         if not spk_bytes.startswith(b"DAF/SPK "):
             raise HorizonsParseError(
                 f"HORIZONS returned {len(spk_bytes)} bytes for {command!r} that "
@@ -862,11 +1032,26 @@ class HorizonsClient:
         return output_path
 
     def get_spk_id(self, body_id: str) -> Optional[str]:
-        """
-        Get the NAIF SPK ID for a body, which is needed for SPICE loading.
+        """SPK ID of a body from its Horizons object-data header.
 
-        For small bodies, HORIZONS assigns SPK IDs like 2000001 (Ceres),
-        2000004 (Vesta), etc.
+        The first ``SPK-ID: <n>`` or ``SPK-ID = <n>`` in the reply is returned,
+        else the first integer in braces. Small-body SPK IDs are 20000000 + N
+        for asteroid N (2000000 + N in the older convention).
+
+        Parameters
+        ----------
+        body_id : str
+            Horizons COMMAND value.
+
+        Returns
+        -------
+        str or None
+            The ID, or None if the reply contains neither form.
+
+        Raises
+        ------
+        HorizonsError
+            If the request fails (see :meth:`_fetch_json`).
         """
         params = {
             "format": "json",
@@ -897,20 +1082,31 @@ class HorizonsClient:
     def get_body(
         self, query: str, epoch: str = "2451545.0"
     ) -> HorizonsBody:
-        """
-        Combined lookup: search + orbital elements + physical params.
+        """Search, orbital elements and physical parameters of one body.
+
+        The first search result gives the identifier for the element request
+        (with a semicolon appended for an asteroid or comet), and the query
+        without trailing semicolons and spaces goes to SBDB. A failed element
+        or SBDB request is logged and leaves defaults in place.
 
         Parameters
         ----------
         query : str
-            Body name, number, or designation.
-        epoch : str
-            Julian date for orbital elements.
+            Body name, number or designation. A trailing semicolon restricts
+            the Horizons search to small bodies.
+        epoch : str, optional
+            Julian date (TDB) of the elements, default ``"2451545.0"``.
 
         Returns
         -------
         HorizonsBody
-            Combined data from HORIZONS and SBDB.
+            The combined record. ``name`` is the SBDB full name when SBDB
+            returns one that differs from the query.
+
+        Raises
+        ------
+        HorizonsError
+            If the search request fails.
         """
         body = HorizonsBody()
 
@@ -928,11 +1124,9 @@ class HorizonsClient:
             body.name = results[0].name
             body.body_type = results[0].body_type
 
-        # Get orbital elements.
-        # For small bodies (asteroids/comets), HORIZONS record numbers can
-        # collide with major-body NAIF IDs (e.g. record #4 = Vesta, NAIF 4 =
-        # Mars Barycenter).  Appending a semicolon tells HORIZONS to interpret
-        # the number as a small-body record number.
+        # Small-body record numbers overlap major-body NAIF IDs (record 4 is
+        # Vesta, NAIF 4 the Mars barycenter). The semicolon selects the
+        # small-body record.
         cmd = body.naif_id if body.naif_id else horizons_cmd
         if cmd and body.body_type in ("asteroid", "comet"):
             cmd = cmd.rstrip(";") + ";"
@@ -945,7 +1139,7 @@ class HorizonsClient:
         sbdb_query = clean_query
         try:
             body.physical = self.get_physical_params(sbdb_query)
-            # Use SBDB name if we got a good result
+            # Prefer the SBDB full name when SBDB returned one
             if body.physical.name and body.physical.name != sbdb_query:
                 body.name = body.physical.name
         except RuntimeError as e:

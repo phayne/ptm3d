@@ -1,8 +1,8 @@
-"""
-JPL HORIZONS integration for PTM3D.
+"""JPL Horizons and SBDB access for PTM3D generic bodies.
 
-Provides search, orbital element retrieval, SPK download, and
-body configuration YAML generation from the HORIZONS system.
+Looks up a small body in JPL Horizons and the Small-Body Database, downloads
+its SPK kernel, writes the SPICE meta-kernel, converts the geometric albedo
+to a Bond albedo and writes the ``generic_body`` configuration.
 """
 
 from .albedo import bond_albedo_from_pv, phase_integral
@@ -22,8 +22,8 @@ from .body_config_writer import BodyConfigWriter
 __all__ = [
     "BodyConfigWriter",
     "HorizonsClient",
-    # The five failures, exported so a caller can tell "the network is down"
-    # from "HORIZONS refused this object" without matching on message text.
+    # Exception classes, so a caller can tell an unreachable service from a
+    # refusal without matching message text
     "HorizonsError",
     "HorizonsHTTPError",
     "HorizonsNetworkError",
