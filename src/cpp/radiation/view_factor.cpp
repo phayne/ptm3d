@@ -310,7 +310,7 @@ static void initializeSIMDVisibility() {
         if (g_use_avx512) {
             std::cout << "  Using AVX-512 16-wide ray packets for visibility testing" << std::endl;
         } else {
-            std::cout << "  Using AVX2 8-wide ray packets for visibility testing" << std::endl;
+            std::cout << "  Using 8-wide ray packets for visibility testing" << std::endl;
         }
         g_simd_initialized = true;
     }
