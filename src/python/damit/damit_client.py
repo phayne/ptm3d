@@ -338,8 +338,9 @@ class DAMITClient:
         not found. ``name_words`` and ``q_lower`` are not used.
         """
         per_page = 15
-        # The page holding a number is at most target_number / 15 (fewer
-        # models than numbers), so target_number // 12 starts above it
+        # Every earlier page holds 15 smaller numbers, so the page of a number is
+        # at most 1 + (target_number - 1) / 15. target_number // 12 is at or above
+        # that page except for a few numbers below 50, which the doubling covers
         lo, hi = 1, max(2, target_number // (per_page - 3))
 
         # Raise the upper bound, doubling up to three times, until its page

@@ -2,9 +2,11 @@
 
 Searches Horizons for a body, reads its osculating heliocentric elements,
 reads physical parameters (diameter, geometric albedo, rotation period, pole,
-H and G) from SBDB, and downloads a binary SPK kernel for a small body. Every
-failure raises a subclass of :class:`HorizonsError`, so a caller can tell an
-unreachable service from a refusal, a missing body or an unreadable reply.
+H and G) from SBDB, and downloads a binary SPK kernel for a small body. A
+failed Horizons request raises a subclass of :class:`HorizonsError`, so a
+caller can tell an unreachable service from a refusal, a missing body or an
+unreadable reply. A failed SBDB request gives default parameters, and an
+invalid identifier or epoch raises ValueError.
 """
 from __future__ import annotations
 
@@ -360,7 +362,8 @@ def small_body_spk_command(body_id, body_type="asteroid"):
     ----------
     body_id : str or int
         SPK ID, IAU number, record number, designation (with or without
-        ``DES=``) or name. A trailing semicolon is ignored.
+        ``DES=``) or name. For an asteroid or comet a trailing semicolon is
+        ignored.
     body_type : str, optional
         ``"asteroid"`` or ``"comet"`` (case-insensitive) for the small-body
         forms, default ``"asteroid"``.
@@ -778,9 +781,11 @@ class HorizonsClient:
 
         Notes
         -----
-        A unitless ``STEP_SIZE`` sets the number of intervals, so the table
-        can hold a second record at ``epoch`` + 1 d. The parser keeps the last
-        value of each element it reads.
+        A unitless ``STEP_SIZE`` sets the number of intervals, so the reply
+        holds two records, at ``epoch`` and at ``epoch`` + 1 d. The parser
+        keeps the values of the second, while ``epoch_jd`` is the requested
+        epoch, so the mean anomaly is ahead by the mean motion times 1 d
+        (0.21 deg for Ceres).
         """
         params = {
             "format": "json",
@@ -823,7 +828,7 @@ class HorizonsClient:
         # Horizons element labels, in au, deg and days (OUT_UNITS AU-D)
         patterns = {
             "EC": "eccentricity",
-            "QR": None,  # perihelion distance (AU) - not directly stored
+            "QR": None,  # perihelion distance [au], not stored
             "IN": "inclination_deg",
             "OM": "lon_ascending_node_deg",
             "W": "arg_perihelion_deg",
@@ -1087,7 +1092,8 @@ class HorizonsClient:
         The first search result gives the identifier for the element request
         (with a semicolon appended for an asteroid or comet), and the query
         without trailing semicolons and spaces goes to SBDB. A failed element
-        or SBDB request is logged and leaves defaults in place.
+        or SBDB request (a HorizonsError) is logged and leaves defaults in
+        place.
 
         Parameters
         ----------
@@ -1107,6 +1113,8 @@ class HorizonsClient:
         ------
         HorizonsError
             If the search request fails.
+        ValueError
+            If ``epoch`` is not a number.
         """
         body = HorizonsBody()
 
