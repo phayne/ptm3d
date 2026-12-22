@@ -15742,7 +15742,7 @@ bool runThermalForSelectedFaces_GPU(
             // so the message names it.
             std::cout << "  [GPU Thermal Pool] Selected-faces multi-GPU dispatch "
                          "across " << selected.size() << " device(s)"
-                      << ", local pool (no shared pool supplied): its OpenCL"
+                      << ", local pool (no usable shared pool): its OpenCL"
                          " contexts are built and released every coupling"
                          " iteration" << std::endl;
 
