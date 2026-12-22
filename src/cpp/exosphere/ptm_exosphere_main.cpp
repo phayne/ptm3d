@@ -2439,7 +2439,7 @@ int main(int argc, char** argv)
             std::cout << "Ice layer model options (lag deposit tracking):\n";
             std::cout << "  --ice-layer            Enable multi-layer ice model with lag deposits\n";
             std::cout << "  --no-ice-layer         Disable ice layer model (default)\n";
-            std::cout << "  --dust-fraction F      Dust volume fraction in ice (default: 0.05 = 5%%)\n";
+            std::cout << "  --dust-fraction F      Dust volume fraction in ice (default: 0.05 = 5 percent)\n";
             std::cout << "                         Controls lag deposit accumulation rate\n\n";
             std::cout << "Multi-timescale evolution options (geological timescales):\n";
             std::cout << "  --multiscale           Enable multi-timescale simulation\n";
@@ -2452,7 +2452,7 @@ int main(int argc, char** argv)
             std::cout << "   temperature updates)\n";
             std::cout << "  --convergence-threshold T  Max concentration change per epoch for convergence\n";
             std::cout << "                         (default: 1e-6)\n";
-            std::cout << "  --flux-convergence T   Flux imbalance fraction for convergence (default: 0.01 = 1%%)\n";
+            std::cout << "  --flux-convergence T   Flux imbalance fraction for convergence (default: 0.01 = 1 percent)\n";
             std::cout << "  --max-superstep-epochs N  Cap one super-step at N epochs (default: none; for\n";
             std::cout << "                         step-size refinement checks)\n";
             std::cout << "  --albedo-refresh-global  Recompute the full transport at every albedo refresh\n";
@@ -2518,7 +2518,7 @@ int main(int argc, char** argv)
             std::cout << "                         each super-step (legacy; not mass-conserving;\n";
             std::cout << "                         reproduces earlier products only)\n";
             std::cout << "  --diurnal-stride N     Use every Nth timestep in diurnal averaging (default: 1)\n";
-            std::cout << "                         stride=4 gives ~4x faster diurnal computation, <2%% error\n\n";
+            std::cout << "                         stride=4 gives ~4x faster diurnal computation, <2 percent error\n\n";
             std::cout << "Albedo-composition coupling options (thermal segregation feedback):\n";
             std::cout << "  --albedo-coupling      Enable composition-dependent albedo feedback\n";
             std::cout << "  --albedo-ice A         Pure ice Bond albedo endmember (default: 0.65)\n";
@@ -2988,7 +2988,7 @@ int main(int argc, char** argv)
             std::cerr << "WARNING: --albedo-refresh-fraction " << albedo_refresh_fraction
                       << ": faces are re-based at different times, which injects face-scale temperature "
                       << "jitter; the albedo-sublimation feedback is linearly unstable on warm faces "
-                      << " and amplifies it, so local extremes can differ from the coherent "
+                      << "and amplifies it, so local extremes can differ from the coherent "
                       << "refresh (cosine test case: max non-ice 35.9% vs 18.2%)." << std::endl;
         }
         integrator.setMaxSuperstepEpochs(max_superstep_epochs);

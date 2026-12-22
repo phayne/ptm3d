@@ -3661,7 +3661,7 @@ void IlluminationModel::reportEphemerisFallback() const {
         os << "\n  ...and there is no Keplerian propagator on this body, so those"
               " epochs received a ZERO Sun vector.";
     }
-    os << "\n  This run's ephemeris is NOT purely `spice`. ."
+    os << "\n  This run's ephemeris is NOT purely `spice`."
        << std::endl;
 }
 
@@ -6879,7 +6879,7 @@ void IlluminationModel::updatePrimaryDiskVisibility(
         // probes included.
         std::cerr << "[illumination] primary disk budget: ";
         if (!budget_on) {
-            std::cerr << "OFF (" << (budget_opt_out ? "opt-out" : "no floor flux supplied")
+            std::cerr << "OFF (" << (budget_opt_out ? "opt-out" : "PTM_PRIMARY_DISK_ALWAYS_SAMPLE or not armed")
                       << ") -- ";
         } else {
             std::cerr << "floor " << budget_floor_flux << " W/m^2, T_floor "
@@ -6907,7 +6907,7 @@ void IlluminationModel::warnPrimaryBudgetUnconfiguredOnce() const {
     static std::once_flag once;
     std::call_once(once, [](){
         std::cerr << "[illumination] NOTE: the per-face primary-disk ray budget was "
-                     "never armed (setPrimaryDiskBudget not called, or Qb <= 0). "
+                     "never armed (setPrimaryDiskBudget not called, or its emissivity was not positive). "
                      "Every escalating face casts all PRIMARY_DISK_SAMPLES rays: "
                      "full accuracy at full cost. "
                      "Warned once." << std::endl;
