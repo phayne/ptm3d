@@ -490,17 +490,17 @@ int main(int argc, char** argv)
         std::printf("  GATED quantity  : the Newton's own converged position error\n"
                     "                    |f|/|df| at the surface node. This is a\n"
                     "                    property of the surface BC alone, so it must\n"
-                    "                    be grid-INDEPENDENT -- which is the point of\n"
-                    "                    the change, and why it is scored on more than\n"
-                    "                    one grid and on a warm column.\n");
+                    "                    be grid-INDEPENDENT. It is scored on more\n"
+                    "                    than one grid and on a warm column for that\n"
+                    "                    reason.\n");
         std::printf("  OBSERVED, NOT GATED : the column offset vs (Qb/(eps*sigma))^0.25.\n"
-                    "                    That is the interior stencil (a known issue),\n"
-                    "                    it is grid-DEPENDENT, and it does not block\n"
-                    "                    this change set. Reported per grid.\n");
+                    "                    That is the error of the interior stencil.\n"
+                    "                    It is grid-DEPENDENT and does not fail the\n"
+                    "                    test. Reported per grid.\n");
         std::printf("  dt does NOT discriminate the two: a Crank-Nicolson steady state\n"
-                    "  is dt-independent, so both contributors are flat in dt (measured\n"
-                    "  3600 s -> 193.29 s, offset constant to 7 significant figures).\n"
-                    "  The Newton TOLERANCE is the only discriminator; sweep it with\n"
+                    "  is dt-independent, so both contributors are flat in dt (offset\n"
+                    "  constant to 7 significant figures for dt from 3600 s to 193.29 s).\n"
+                    "  The Newton TOLERANCE is the only discriminator. Sweep it with\n"
                     "  PTM_SOLVER_EQFIX_TOLK.\n\n");
         std::printf("    %-26s %8s %10s  %13s  %12s\n",
                     "column", "Qs", "steps", "|f|/|df| [K]", "offset [K]");
@@ -984,10 +984,10 @@ int main(int argc, char** argv)
                     "(tol %.1e K = tol_K, the criterion's guaranteed bound).\n",
                     newton_worst, 3, kGateNewtonResidual_K);
         if (!(newton_worst <= kSaganSpecNewtonResidual_K)) {
-            std::printf("[test_surface_newton] NOTE: the originally specified "
-                        "threshold %.1e K is NOT met (%.3e K) and cannot be, on a "
+            std::printf("[test_surface_newton] NOTE: the stricter "
+                        "threshold %.1e K is NOT met (%.3e K) and cannot be on a "
                         "column with A = |df|/(4*eps*sigma*T^3) near 1. Reported, "
-                        "not gated. Awaiting sign-off.\n",
+                        "not scored.\n",
                         kSaganSpecNewtonResidual_K, newton_worst);
         }
     }

@@ -415,7 +415,7 @@ static double spatialRate(int nrows, int ncols, double jitter, double H, double 
 /// with the observed order. Printed only.
 static void testG2() {
     const double kval = 1.0e-3, rcval = 1100.0 * 600.0, H = 0.01;
-    std::printf("G2 spatial convergence, cos(pi y/H), H = 1 cm (report only; v1 does not block)\n");
+    std::printf("G2 spatial convergence, cos(pi y/H), H = 1 cm (report only, no pass bar)\n");
     for (double jit : {0.0, 0.2}) {
         double prev = 0.0;
         for (int nrows : {4, 8, 16, 32}) {

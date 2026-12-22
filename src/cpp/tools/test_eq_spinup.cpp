@@ -240,7 +240,7 @@ int main() {
         std::printf("Gate 4  calibration on the PRODUCTION 50-layer lunar grid\n");
         std::printf("  lit column, target 0.002 K\n");
         std::printf("  tau1  = %.2f lunations\n", r.tau1_cycles);
-        std::printf("  n_req = %.1f lunations   vs measured 150-200\n", r.n_req);
+        std::printf("  n_req = %.1f lunations   vs 150-200 in a full spin-up\n", r.n_req);
         std::printf("  ratio to the 175-lunation midpoint: %.2fx %s\n\n",
                     ratio, ratio >= 1.0 ? "(conservative)" : "(OPTIMISTIC -- unsafe)");  // american-english: allow
         // Pass: valid and 150 <= n_req <= 700 lunations

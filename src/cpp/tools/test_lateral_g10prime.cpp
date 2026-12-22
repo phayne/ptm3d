@@ -571,8 +571,8 @@ int main() {
         std::printf("G10' %s  (production dt = P/360 x 1/%d, CG tol %.0e)\n",
                     split == Split::MonolithicBE ? "MONOLITHIC (the engine's lateral_scheme: monolithic: CN rows + BE lateral, one coupled solve)" :
                     split == Split::Balanced ? "BALANCED split (the engine's: Network + advanceTimestepWithSource)"
-                                             : (split == Split::StrangTRBDF2 ? "Strang, TR-BDF2 halves (superseded)"
-                                                                            : "Strang, BE halves (superseded)"),
+                                             : (split == Split::StrangTRBDF2 ? "Strang, TR-BDF2 halves (printed only)"
+                                                                            : "Strang, BE halves (printed only)"),
                     std::max(1, envInt("G10P_DTDIV", 1)), envD("G10P_CGTOL", 1e-13));
         std::printf("  increment metric: d|D| = (|D|-|Dref|)/S, phase = arg(D/Dref) (gated if |Dref| >= 0.1 S); "
                     "abs = ON vs R(ON), surface\n");
@@ -651,7 +651,7 @@ int main() {
                 "  node3 %.1e %.1e %.1e %.1e\n", worst[0][0], worst[0][1], worst[0][2], worst[0][3],
                 worst[1][0], worst[1][1], worst[1][2], worst[1][3]);
     if (envInt("G10P_SPLITCHECK", 0))
-        std::printf("SPLIT-ONLY check (balanced vs monolithic CN, same vertical scheme; Fermi bars on the difference and "
+        std::printf("SPLIT-ONLY check (balanced vs monolithic CN, same vertical scheme, bars on the difference and "
                     "on the increment phase): %d case(s) fail\n", split_fails);
     std::printf(fails ? "\nRESULT: FAIL (%d balanced-split cases)\n" : "\nRESULT: PASS (all balanced-split cases)\n", fails);
     return fails ? 1 : 0;
