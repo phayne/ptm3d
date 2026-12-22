@@ -22222,7 +22222,7 @@ int main(int argc, char** argv) {
     }
 
     if (!validateMesh(mesh)) {
-        std::cerr << "Warning: Final mesh validation failed; proceeding anyway." << std::endl;
+        std::cerr << "Warning: Final mesh validation failed." << std::endl;
     }
     
     // An invalid mesh stops the run
