@@ -1,7 +1,7 @@
 # Validation
 
-This page reproduces the validation figures of the Moon3D paper (Hayne et al., JGR Planets,
-revised version), with captions adapted from the paper. The figure numbers are those of the
+This page reproduces the validation figures of the Moon3D paper,
+Hayne et al. (2027), JGR-Planets, with captions adapted from the paper. The figure numbers are those of the
 paper, and the numbers quoted here are taken from it.
 
 The Diviner comparison (Figs. 8 and 9) and the polar results of the paper were computed with

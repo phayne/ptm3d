@@ -105,9 +105,9 @@ ring is shadow-only geometry and does not enter the view-factor matrix.
 ## Limitations
 
 The ring only casts shadows. Thermal emission and reflected sunlight from it are not
-modeled. This omission is not small. On the floor of Haworth crater nearly all of the
-terrain infrared flux comes from sunlit terrain 10–60 km away (Hayne et al., in
-revision). The core mesh must therefore include all warm terrain that the region of
+modeled. This omission is not small. On the floor of Haworth crater, as shown by
+Hayne et al. (2027), JGR-Planets, nearly all of the terrain infrared flux comes from sunlit
+terrain 10–60 km away. The core mesh must therefore include all warm terrain that the region of
 interest can see. The ring should represent only terrain whose effect is shadowing.
 
 A study that requires IR from distant terrain would need the ring to be added to the
@@ -139,4 +139,4 @@ radiation exchange as a one-way source, which is not implemented.
 
 ## References
 
-Hayne, P. O., et al. (in revision). Advanced 3D illumination and thermal modeling for planetary surfaces: Application to the Moon3D test dataset. *Journal of Geophysical Research: Planets*.
+Hayne, P. O., et al. (2027). Advanced 3D illumination and thermal modeling for planetary surfaces: Application to the Moon3D test dataset. *JGR-Planets*.

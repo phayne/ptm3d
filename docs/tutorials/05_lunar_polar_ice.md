@@ -11,8 +11,8 @@ DEM (115 MB)
 Near the lunar south pole the Sun never rises more than a few degrees above the horizon, so
 topography decides which surfaces are lit and which are in permanent shadow. A surface whose
 maximum temperature stays below about 110 K can hold water ice at the surface over geologic time,
-and one below about 54 K can hold carbon dioxide ice. These are the thresholds used by Hayne et
-al. (JGR Planets, in revision) for the Moon3D crater. Below the surface, water ice can be stable
+and one below about 54 K can hold carbon dioxide ice. These are the thresholds used by
+Hayne et al. (2027), JGR-Planets, for the Moon3D crater. Below the surface, water ice can be stable
 even where the surface is too warm, if the regolith above it slows the escape of vapor enough.
 
 This tutorial goes through the whole process for one region on the rim of de Gerlache crater.
@@ -225,8 +225,8 @@ sunlight and receive no heat from their surroundings, so they cool toward the fl
 Moon's internal heat flow, about 24 K. With radiation exchange, the same faces receive thermal
 emission from the sunlit slopes around them. The area of water-ice cold traps changes little,
 but the carbon dioxide cold traps almost disappear, because the infrared from the warm terrain
-holds their maximum temperature well above 54 K. Hayne et al. (in revision) find the same
-contrast for the Moon3D crater. A carbon dioxide cold trap can only be identified with radiation
+holds their maximum temperature well above 54 K.
+Hayne et al. (2027), JGR-Planets, find the same contrast for the Moon3D crater. A carbon dioxide cold trap can only be identified with radiation
 exchange included.
 
 Water ice is stable within the top 0.47 m, the depth of the model's soil column, over a much

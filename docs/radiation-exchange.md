@@ -328,7 +328,7 @@ error if the orientation recorded in a loaded matrix differs from its own.
 **Near-field rise filter.** The sixth argument of `mc_ref_pp`, `keps` (default 0.2), discards
 hits whose rise above the source face is below `keps` times the face edge, in order to reject
 the face's own relief. It also discards some real near partners. The matrices for the Moon3D
-paper (Hayne et al., in revision) were built with `keps = 0.01`. This setting belongs to the
+paper, Hayne et al. (2027), JGR-Planets, were built with `keps = 0.01`. This setting belongs to the
 offline ray tracer and is distinct from `PTM_ILLUM_RISE_KEPS`.
 
 **Symmetrization estimator.** Every undirected pair $\lbrace i,j\rbrace$ is sampled twice, once
