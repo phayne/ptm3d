@@ -1,20 +1,25 @@
-// test_occultation_spice -- contact times of the occultation geometry (occultation.h) against SPICE's
-// own occultation search (gfoclt, triaxial ellipsoids for both bodies), for real eclipses of the Sun by
-// Jupiter seen from Europa and by the Earth seen from the Moon, at the body center.
-//
-// What it checks: the oblate-limb equivalent sphere (effectiveLimbRadius, SPICE radii and pole), the
-// per-face separation and angular radii, and the contact finder (faceContacts) together, against an
-// independent implementation. Positions use aberration correction "LT" on both sides (gfoclt has no
-// stellar-aberration option; the engine's "LT+S" moves a Europa contact by about 0.2 s). Both sides use
-// the SPICE solar radius here; the shift from the engine's 695,700 km is reported, not tested.
-// Pass: every contact within 1 s.
-//
-// Needs SPICE kernels; without them it prints SKIPPED and exits 77 (CI treats that as a skip):
-//   $PTM_SPICE_KERNELS (or ./data/kernels) must hold lsk/naif0012.tls, pck/pck00011.tpc,
-//   spk/de440s.bsp and, for Europa, spk/jup365.bsp.
-//
-// Build:  cmake --build build --target test_occultation_spice
-// Run:    ./build/bin/test_occultation_spice      (from the repository root)
+/**
+ * @file test_occultation_spice.cpp
+ * @brief Occultation contact times (occultation.h) against the SPICE search gfoclt.
+ *
+ * Eclipses of the Sun by the Earth seen from the Moon (four events) and by Jupiter seen from Europa
+ * (two events), observed from the body center. gfoclt treats both bodies as triaxial ellipsoids. The
+ * test exercises effectiveLimbRadius with the SPICE radii and pole, faceGeometry and faceContacts
+ * together. Both sides use aberration correction "LT", because gfoclt has no stellar-aberration
+ * option (the engine uses "LT+S"), and both use the SPICE solar radius. Pass: for each event,
+ * faceContacts finds as many contacts as gfoclt (C1 and C4 of the first "ANY" window, and C2 and C3
+ * of the first "FULL" window if there is one), and every contact time agrees within 1 s. The contact
+ * error with a spherical primary of mean radius and with the solar radius 695,700 km is printed,
+ * not checked. Exit 0 when every event passes, 1 otherwise.
+ *
+ * Needs SPICE kernels under $PTM_SPICE_KERNELS, or data/kernels relative to the working directory:
+ * lsk/naif0012.tls, pck/pck00011.tpc, spk/de440s.bsp, and spk/jup365.bsp for the Europa events
+ * (skipped with a message without it). Without the first three, or if loading fails, it prints
+ * SKIPPED and exits 77.
+ *
+ * Build: cmake --build build --target test_occultation_spice
+ * Run:   ./build/bin/test_occultation_spice   (from the repository root)
+ */
 #include "illumination/occultation.h"
 
 #include <SpiceUsr.h>
@@ -32,9 +37,12 @@
 using namespace ptm::occ;
 
 static int g_failures = 0;
+/// True if a file exists at `p`.
 static bool exists(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0; }
 
+/// Sun and occulter positions relative to the observer [km].
 struct Pos { Vec3 sun, occ; };
+/// Positions of the Sun and `primary` seen from `target` at ephemeris time et [s], in `frame`, LT corrected.
 static Pos positions(const char* target, const char* frame, const char* primary, double et) {
     double p[3], lt;
     Pos r;
@@ -45,12 +53,15 @@ static Pos positions(const char* target, const char* frame, const char* primary,
     return r;
 }
 
+/// Radius of `body` along axis 0, 1 or 2 from the PCK RADII variable [km].
 static double radiusKm(const char* body, int axis) {
     SpiceInt n; double r[3];
     bodvrd_c(body, "RADII", 3, &n, r);
     return r[axis];
 }
 
+/// Spheroid of `primary` at et: a = mean of the two equatorial radii, c = polar radius, and the
+/// pole (third axis of IAU_<primary>) expressed in `target_frame`.
 static OcculterFigure figureAt(const char* primary, const char* target_frame, double et) {
     OcculterFigure F;
     F.a_km = 0.5 * (radiusKm(primary, 0) + radiusKm(primary, 1));
@@ -62,7 +73,8 @@ static OcculterFigure figureAt(const char* primary, const char* target_frame, do
     return F;
 }
 
-// gfoclt windows: occtyp "ANY" -> [C1, C4], "FULL" -> [C2, C3].
+/// Occultation windows of the Sun by `primary` seen from `target` in [et0, et1], search step `step`
+/// [s]: occtyp "ANY" gives [C1, C4], "FULL" gives [C2, C3].
 static std::vector<std::pair<double, double>> gfWindows(const char* occtyp, const char* primary, const char* target,
                                                         double et0, double et1, double step) {
     SPICEDOUBLE_CELL(cnfine, 200);
@@ -77,8 +89,11 @@ static std::vector<std::pair<double, double>> gfWindows(const char* occtyp, cons
     return w;
 }
 
+/// One search: observer `target` in `frame`, occulter `primary`, window start utc0 and length
+/// `hours`, gfoclt step `step` [s].
 struct Event { const char* name; const char* target; const char* frame; const char* primary; const char* utc0; double hours; double step; };
 
+/// Compare faceContacts at the body center with the gfoclt contacts of the first window found.
 static void runEvent(const Event& ev, double sun_r_spice) {
     double et0, et1;
     str2et_c(ev.utc0, &et0);
@@ -86,8 +101,8 @@ static void runEvent(const Event& ev, double sun_r_spice) {
     const auto any = gfWindows("ANY", ev.primary, ev.target, et0, et1, ev.step);
     const auto full = gfWindows("FULL", ev.primary, ev.target, et0, et1, ev.step);
     if (any.empty()) { std::printf("  [FAIL] %s: gfoclt found no occultation in the window\n", ev.name); ++g_failures; return; }
-    // Track over [C1 - 600 s, C4 + 600 s], nodes 60 s apart (finer than the engine's 300 s cap: a stricter test
-    // of the interpolation is not the point here; contacts are).
+    // Track over [C1 - 600 s, C4 + 600 s] with nodes at most 60 s apart, finer than the engine's
+    // 300 s, so that the comparison tests the contacts rather than the interpolation.
     const double ta = any[0].first - 600.0, tb = any[0].second + 600.0;
     PositionTrack tr; tr.t0 = ta; tr.t1 = tb;
     const int K = static_cast<int>(std::ceil((tb - ta) / 60.0));
@@ -111,7 +126,8 @@ static void runEvent(const Event& ev, double sun_r_spice) {
     et2utc_c(want[0], "ISOC", 0, sizeof(utc), utc);
     std::printf("  [%s] %-34s C1 %s, %zu contacts (SPICE %zu), worst |dt| = %.3f s (tol 1 s)\n",
                 ok ? "PASS" : "FAIL", ev.name, utc, c.size(), want.size(), worst);
-    // The same event with the engine's spherical primary (mean radius) for scale: the error the oblate limb removes.
+    // For scale, printed only: the same event with a spherical primary of mean radius instead of
+    // the oblate limb.
     PositionTrack ts = tr;
     const double Rm = (std::string(ev.primary) == "JUPITER") ? 69911.0 : 6371.0;
     for (auto& r : ts.r_occ) r = Rm;
@@ -121,6 +137,7 @@ static void runEvent(const Event& ev, double sun_r_spice) {
         for (size_t i = 0; i < cs.size(); ++i) w2 = std::max(w2, std::fabs(cs[i] - want[i]));
         std::printf("         mean-sphere primary (%.0f km) instead: worst |dt| = %.1f s\n", Rm, w2);
     }
+    // Printed only: the solar radius 695,700 km in place of the SPICE value
     PositionTrack te = tr;
     const std::vector<double> ce = faceContacts(te, center, 695700.0);
     if (ce.size() == want.size()) {
@@ -146,6 +163,7 @@ int main() {
     if (have_jup) furnsh_c(jup.c_str());
     if (failed_c()) { std::printf("test_occultation_spice: SKIPPED (kernel load failed)\n"); return 77; }
     const double sun_r = radiusKm("SUN", 0);
+    // Search windows, each holding one eclipse (start UTC, length [h], gfoclt step [s])
     std::vector<Event> evs = {
         {"Moon, total lunar eclipse", "MOON", "IAU_MOON", "EARTH", "2025-09-07T15:00:00", 8.0, 300.0},
         {"Moon, total lunar eclipse", "MOON", "IAU_MOON", "EARTH", "2026-03-03T08:00:00", 8.0, 300.0},

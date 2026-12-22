@@ -1,14 +1,22 @@
-// test_occultation_f32 -- the float32 mirror of the occultation light curve (occultation_f32.h, written for
-// the GPU thermal kernel) against the double-precision definition (occultation.h), on the CPU. No GPU, no
-// SPICE, no mesh: this is the validation of the GPU arithmetic that is possible without running the GPU.
-//
-// Geometry: a straight passage of the Sun behind the occulter (Europa/Jupiter and Moon/Earth scales), faces
-// spread over the body's Sun-facing hemisphere, an interval containing the ingress.
-// Pass: |E32 - E64| < 1e-4 at every sampled time; contacts within 0.1 s; the integral of the correction over
-// each of 8 substeps within 1e-4 of the interval's eclipse deficit; uniform and Neckel-Labs laws.
-//
-// Build:  cmake --build build --target test_occultation_f32
-// Run:    ./build/bin/test_occultation_f32
+/**
+ * @file test_occultation_f32.cpp
+ * @brief Float32 occultation light curve (occultation_f32.h) against the float64 definition.
+ *
+ * The float32 copy is written for a GPU port of the thermal kernel, and this test runs both on the
+ * CPU with no GPU, SPICE or mesh. The float64 definition is in occultation.h. Geometry: the Sun
+ * passes behind the occulter on a straight track with impact parameter 0.25 a_j, at Europa/Jupiter
+ * and Moon/Earth scales, over one interval that starts 0.3 dt before the body-center first contact
+ * for zero impact. The Europa interval (1600 s) holds the whole body-center ingress of about 90 s.
+ * The lunar interval (3600 s) holds its first contact and about 40 minutes of an ingress that lasts
+ * about 65 minutes. 400 faces cover the hemisphere toward +x. For the uniform and the
+ * Neckel and Labs laws the test passes when |E32 - E64| < 1e-4 at 65 times per face, every face has
+ * the same number of contacts in both and each contact time agrees within 0.1 s, and the correction
+ * integral over each of 8 substeps agrees within 1e-4 of the face's eclipse deficit
+ * Int D0 (1 - E) dt over the interval. Prints PASSED and exits 0, otherwise FAILED and exit 1.
+ *
+ * Build: cmake --build build --target test_occultation_f32
+ * Run:   ./build/bin/test_occultation_f32
+ */
 #include "illumination/occultation.h"
 #include "illumination/occultation_f32.h"
 
@@ -22,11 +30,14 @@ using namespace ptm::occ;
 namespace sd = ptm::sdisk;
 
 static int g_failures = 0;
+/// Print one result with its value and tolerance, and count a failure.
 static void check(bool ok, const std::string& what, double got, double tol) {
     if (!ok) ++g_failures;
     std::printf("  [%s] %-70s %-11.4g (tol %.3g)\n", ok ? "PASS" : "FAIL", what.c_str(), got, tol);
 }
 
+/// Body radius Rb, occulter distance dOcc and radius Ro, Sun distance dSun [km], synodic rate
+/// v_deg_h [deg h^-1] and interval length dt [s].
 struct Case { const char* name; double Rb, dOcc, Ro, dSun, v_deg_h, dt; };
 
 int main() {
@@ -38,12 +49,14 @@ int main() {
         const double v = c.v_deg_h * M_PI / 180.0 / 3600.0;
         const double as = std::asin(Rs / c.dSun), aj = std::asin(c.Ro / c.dOcc);
         const double t_c1 = -(aj + as) / v;             // body-center first contact (impact 0)
-        // interval: the body-center ingress well inside it
+        // The interval starts 0.3 dt before the body-center first contact. Track nodes are at most
+        // 300 s apart and at least 17. The float32 track holds 7 floats per node: Sun xyz, occulter
+        // xyz and the limb radius [km].
         const double t0 = t_c1 - 0.3 * c.dt, t1 = t0 + c.dt;
         const int K = std::max(16, static_cast<int>(std::ceil(c.dt / 300.0)));
         PositionTrack tr; tr.t0 = t0; tr.t1 = t1;
         std::vector<float> nodes;
-        const double b = 0.25 * aj;   // impact
+        const double b = 0.25 * aj;   // impact parameter [rad]
         for (int j = 0; j <= K; ++j) {
             const double t = t0 + c.dt * j / K;
             const double ax = v * t;
@@ -63,10 +76,10 @@ int main() {
                                   ft.rho_lo = static_cast<float>(tab.rhoLo()); ft.rho_hi = static_cast<float>(tab.rhoHi()); }
             double maxE = 0.0, maxC = 0.0, maxI = 0.0;
             int n_faces_active = 0, contact_count_mismatch = 0;
-            // faces on the Sun-facing hemisphere (+x), a spiral
+            // Faces on the hemisphere toward +x (the occulter and Sun side), a spiral in x
             const int NF = 400;
             for (int i = 0; i < NF; ++i) {
-                const double zf = 1.0 - (i + 0.5) / NF;          // x component in (0, 1]
+                const double zf = 1.0 - (i + 0.5) / NF;          // x component in (0, 1)
                 const double r = std::sqrt(std::max(0.0, 1.0 - zf * zf)), ph = i * 2.399963229728653;
                 const Vec3 face = {{c.Rb * zf, c.Rb * r * std::cos(ph), c.Rb * r * std::sin(ph)}};
                 const float ff[3] = {static_cast<float>(face[0]), static_cast<float>(face[1]), static_cast<float>(face[2])};
@@ -78,6 +91,8 @@ int main() {
                                                                         static_cast<float>(t - t0)), ft);
                     maxE = std::max(maxE, std::fabs(e64 - e32));
                 }
+                // Contacts: a face whose contact count differs is counted as a failure and skipped.
+                // The float32 times are seconds from t0.
                 const std::vector<double> con = faceContacts(tr, face, Rs);
                 float c32[f32::kMaxContacts];
                 const int n32 = f32::faceContacts(nodes.data(), K + 1, span, ff, static_cast<float>(Rs), c32);
@@ -85,6 +100,8 @@ int main() {
                 for (int k = 0; k < n32; ++k) maxC = std::max(maxC, std::fabs((con[k] - t0) - c32[k]));
                 if (con.empty()) continue;
                 ++n_faces_active;
+                // Substep integrals [J m^-2], scaled by the eclipse deficit from a 4000-step
+                // midpoint sum. D0, D1 are the direct flux at the two frames [W m^-2].
                 const double D0 = 23.0, D1 = 22.0;
                 const double E0 = visibleFraction(faceGeometryAt(tr, face, Rs, t0), tab);
                 const double E1 = visibleFraction(faceGeometryAt(tr, face, Rs, t1), tab);

@@ -1,27 +1,42 @@
-// test_occultation -- standalone gate for src/cpp/illumination/occultation.h
-// (illumination.resolve_occultations: the primary's occultation of the Sun resolved between frames).
-//
-// No SPICE, no mesh, no Embree: closed forms and synthetic geometry against independent numerical
-// truth, so a failure localizes to the geometry or the quadrature, not to the plumbing.
-//   1. Uniform hidden fraction: closed-form lens area vs the ring integral (uniform law).
-//   2. Hidden fraction vs a fine polar-grid integration over the disk, uniform and Neckel-Labs laws
-//      (an independent method: no acos, no ring decomposition).
-//   3. The limb-darkened table vs the ring integral (random geometries inside the table's range), and
-//      its out-of-range fallback.
-//   4. Oblate limb radius vs a brute-force silhouette search on the spheroid (orthographic), and the
-//      size of the perspective correction it neglects, for Jupiter seen from Europa.
-//   5. Per-face visible fraction vs ray sampling of the solar disk against the occulting sphere (the
-//      engine's own per-sample test), near a contact and mid-ingress.
-//   6. Position track (cubic Lagrange) vs the exact positions on a circular orbit.
-//   7. Face contacts vs the analytic contact times of a straight-line passage, including a grazing
-//      passage whose two contacts fall between two track nodes.
-//   8. Substep integral of the correction vs a 2e6-step midpoint quadrature; additivity over substeps.
-//   9. Trigger completeness: no face on a sphere has a partial phase while the body-center separation
-//      lies outside the band widened by the parallax margin (Europa- and Moon-like geometry).
-//
-// Build:  cmake --build build --target test_occultation
-// Run:    ./build/bin/test_occultation
-// Exit:   0 = all checks pass, 1 = at least one failed.
+/**
+ * @file test_occultation.cpp
+ * @brief Tests of the occultation of the Sun by the primary between frames.
+ *
+ * The model is in illumination/occultation.h and is the one behind
+ * illumination.resolve_occultations. Closed forms and synthetic geometry are checked against
+ * independent numerical references, with no SPICE, mesh or Embree. B is the hidden fraction of the
+ * solar disk's light, x the center separation and rho the occulter radius, both in solar radii.
+ * Pass criteria, as the code applies them:
+ *   1. Uniform B in closed form (lens area / pi) against the ring integral: max difference < 1e-8 over
+ *      4000 geometries with rho 0.2-150, B = rho^2 at x = 0 for rho = 0.5 within 1e-15, and B = 0 and
+ *      B = 1 at the edges of the partial band.
+ *   2. Ring integral against a 3000 x 3000 midpoint polar grid: max difference < 2e-4 over 24 geometries,
+ *      uniform and Neckel and Labs laws.
+ *   3. Limb-darkened table against the ring integral: max difference < 3e-6 over 10^4 geometries for
+ *      rho 110-126 (Jupiter from Europa) and for rho 3.45-3.75 (Earth from the Moon). Outside its rho
+ *      range the table returns the ring integral within 1e-12 and counts the call. A uniform law is
+ *      never tabulated.
+ *   4. Oblate limb radius: orthographic formula against a bisection silhouette search, < 1e-6 km over
+ *      2000 random poles and views. Equatorial and polar limbs give a and c, a sphere its radius. The
+ *      tangent-cone radius matches an independent cone search within 1e-3 km at 671,000 km and tends
+ *      to the orthographic value (within 1e-3 km) at 10^4 times that distance. The difference between
+ *      the perspective and orthographic limbs is printed.
+ *   5. Visible fraction of one face against 2000 x 2000 ray samples of the uniform disk against the
+ *      occulting sphere, through an ingress: max difference < 2e-3.
+ *   6. Cubic Lagrange track with nodes 299 s apart against a circular orbit: Sun direction error
+ *      < 1e-12 rad over 85,000 s.
+ *   7. Contacts of a straight passage against the exact times: within 1 ms (1e-3 s) for a central
+ *      ingress and a grazing passage, and none for a near miss.
+ *   8. Correction integral over a 1600 s interval against a 2e6-step midpoint sum, difference < 1e-6 of
+ *      the eclipse deficit, and the sum over 8 substeps equal to the whole within 1e-9 of the deficit.
+ *   9. Trigger: over 8001 epochs, no face of a 2000-point sphere has a partial phase while the
+ *      body-center separation lies outside the trigger band widened by the parallax margin, and at
+ *      least one epoch has a partial face (Europa-like and Moon-like geometry).
+ *
+ * Build: cmake --build build --target test_occultation
+ * Run:   ./build/bin/test_occultation
+ * Exit:  0 when every check passes, 1 otherwise.
+ */
 
 #include "illumination/occultation.h"
 
@@ -39,6 +54,7 @@ static int g_failures = 0;
 
 static Vec3 add_sun(const Vec3& occ, const Vec3& w);   // a Sun far beyond the occulter, offset on the sky along w
 
+/// Print one result with its value and tolerance, and count a failure.
 static void check(bool ok, const std::string& what, double got, double tol) {
     if (!ok) ++g_failures;
     std::printf("  [%s] %-66s %-12.4g (tol %.3g)\n", ok ? "PASS" : "FAIL", what.c_str(), got, tol);
@@ -57,7 +73,8 @@ struct Rng {
     }
 };
 
-// Independent truth: midpoint polar grid over the unit disk, indicator of the occulting circle.
+/// Reference B: midpoint polar grid (nr x nphi) over the unit disk, each cell weighted by law(mu)
+/// r, counted when its center lies inside the occulting circle.
 static double hiddenGrid(double x, double rho, const sd::LimbLaw& law, int nr, int nphi) {
     double num = 0.0, den = 0.0;
     for (int i = 0; i < nr; ++i) {
@@ -76,6 +93,7 @@ static double hiddenGrid(double x, double rho, const sd::LimbLaw& law, int nr, i
     return num / den;
 }
 
+/// 1. Closed-form uniform B against the ring integral, and its limits.
 static void test1_uniform_closed_form() {
     std::printf("1. Uniform hidden fraction: closed form vs ring integral\n");
     double maxd = 0.0;
@@ -93,6 +111,7 @@ static void test1_uniform_closed_form() {
           "outside the band: B = 0 (first contact) and 1 (second contact)", 0.0, 0.0);
 }
 
+/// 2. Ring integral against the polar grid, uniform and Neckel and Labs laws.
 static void test2_grid_truth() {
     std::printf("2. Hidden fraction vs a polar-grid integration (independent), uniform and Neckel-Labs\n");
     const sd::LimbLaw* laws[2] = {&sd::uniformLaw(), &sd::neckelLabs1994Bolometric()};
@@ -111,6 +130,7 @@ static void test2_grid_truth() {
     }
 }
 
+/// 3. Limb-darkened table against the ring integral, its out-of-range fallback and the uniform case.
 static void test3_table() {
     std::printf("3. Limb-darkened table vs ring integral\n");
     HiddenFractionTable t;
@@ -122,7 +142,7 @@ static void test3_table() {
         const double x = std::max(0.0, rho + (2.2 * rng.next() - 1.1));
         maxd = std::max(maxd, std::fabs(t(x, rho) - hiddenFractionRing(x, rho, sd::neckelLabs1994Bolometric())));
     }
-    // Linear interpolation across the 3/2-power band edges: ~1.3e-6 (spec section 3.3 bound: 1e-5).
+    // The bilinear lookup error is largest near the band edges, where B varies as a 3/2 power.
     check(maxd < 3e-6, "max |B_table - B_ring|, 10^4 geometries, rho 110-126 (Europa)", maxd, 3e-6);
     HiddenFractionTable tm;
     tm.build(&sd::neckelLabs1994Bolometric(), 3.45, 3.75);
@@ -143,8 +163,8 @@ static void test3_table() {
     check(tu.uniform() && tu(1.3, 1.5) == hiddenFractionUniform(1.3, 1.5), "uniform law: closed form, never tabulated", 0.0, 0.0);
 }
 
-// Silhouette radius of the spheroid along sky direction w (unit, perpendicular to the line of sight
-// v): largest s such that the line {s w + t v} meets the spheroid. Bisection on s.
+/// Silhouette radius of the spheroid along sky direction w (unit, perpendicular to the line of
+/// sight v): largest s such that the line {s w + t v} meets the spheroid. Bisection on s.
 static double silhouetteRadius(const OcculterFigure& f, const Vec3& v, const Vec3& w) {
     auto meets = [&](double s) {
         // quadratic in t for (p + t v)^T A (p + t v) = 1, A = diag in the pole frame
@@ -161,6 +181,7 @@ static double silhouetteRadius(const OcculterFigure& f, const Vec3& v, const Vec
     return lo;
 }
 
+/// 4. Oblate limb radius of Jupiter (a = 71492 km, c = 66854 km), orthographic and tangent cone.
 static void test4_oblate_limb() {
     std::printf("4. Oblate limb radius vs brute-force silhouette (Jupiter radii 71492/66854 km)\n");
     OcculterFigure J; J.a_km = 71492.0; J.c_km = 66854.0;
@@ -221,13 +242,17 @@ static void test4_oblate_limb() {
     }
 }
 
+/// Sun position 7.8e8 km along the line of sight to the occulter, offset 4e6 km along the sky
+/// direction w [km].
 static Vec3 add_sun(const Vec3& occ, const Vec3& w) {
     const double d = norm3(occ);
     const Vec3 v = scale3(occ, 1.0 / d);
     return {{v[0] * 7.8e8 + w[0] * 4.0e6, v[1] * 7.8e8 + w[1] * 4.0e6, v[2] * 7.8e8 + w[2] * 4.0e6}};
 }
 
-// Brute force: fraction of uniformly-weighted solar-disk sample directions not blocked by the sphere.
+/// Reference visible fraction: share of a uniform grid of sqrt(n) x sqrt(n) solar-disk directions,
+/// seen from `face`, that miss the occulting sphere of radius Ro [km]. A ray is blocked when the
+/// sphere center lies ahead of the face (b > 0) and the ray passes within Ro of it.
 static double visibleBySampling(const Vec3& face, const Vec3& sun, const Vec3& occ, double Rs, double Ro, int n) {
     const Vec3 u = sub3(sun, face);
     const double du = norm3(u);
@@ -241,7 +266,8 @@ static double visibleBySampling(const Vec3& face, const Vec3& sun, const Vec3& o
     for (int i = 0; i < m; ++i) for (int j = 0; j < m; ++j) {
         const double px = -1.0 + (i + 0.5) * 2.0 / m, py = -1.0 + (j + 0.5) * 2.0 / m;
         if (px * px + py * py >= 1.0) continue;
-        // equal-area on the sky: direction s + ta (px e1 + py e2) (tangent-plane disk, small angle)
+        // Grid on the tangent-plane disk, direction s + tan(a_s) (px e1 + py e2), equal area on the
+        // sky to first order in the solar angular radius a_s
         Vec3 d = {{s[0] + ta * (px * e1[0] + py * e2[0]), s[1] + ta * (px * e1[1] + py * e2[1]),
                    s[2] + ta * (px * e1[2] + py * e2[2])}};
         d = scale3(d, 1.0 / norm3(d));
@@ -255,6 +281,7 @@ static double visibleBySampling(const Vec3& face, const Vec3& sun, const Vec3& o
     return static_cast<double>(vis) / tot;
 }
 
+/// 5. Visible fraction of a face on Europa's sub-Jovian side against ray sampling, uniform law.
 static void test5_face_vs_sampling() {
     std::printf("5. Per-face visible fraction vs ray sampling of the disk against the sphere\n");
     HiddenFractionTable uni; uni.build(nullptr, 0, 0);
@@ -274,6 +301,8 @@ static void test5_face_vs_sampling() {
     check(maxd < 2e-3, "max |E - E_sampled| through the ingress (2000^2 samples, Europa)", maxd, 2e-3);
 }
 
+/// Track of K + 1 nodes over [t0, t1]: Sun on a circle of radius 1.5e8 km at rate w [rad s^-1] with
+/// phase `phase`, occulter on a circle of radius d at 0.3 w, occulter radius 6371 km.
 static PositionTrack circleTrack(double t0, double t1, int K, double w, double d, double phase) {
     PositionTrack tr; tr.t0 = t0; tr.t1 = t1;
     for (int j = 0; j <= K; ++j) {
@@ -285,6 +314,7 @@ static PositionTrack circleTrack(double t0, double t1, int K, double w, double d
     return tr;
 }
 
+/// 6. Interpolated Sun direction against the exact circular motion (lunar synodic month).
 static void test6_track() {
     std::printf("6. Position track: cubic Lagrange vs exact circular motion\n");
     const double w = 2.0 * M_PI / (29.53 * 86400.0);
@@ -300,10 +330,9 @@ static void test6_track() {
     check(maxang < 1e-12, "max angular error of the interpolated Sun direction (rad), 23.6 h interval", maxang, 1e-12);
 }
 
-// Straight-line passage seen from a single face at the body center: the occulter is fixed at distance
-// d on +x, the Sun moves on the sky as (v t, b) in angle (small angles), so the separation is
-// sqrt((v t)^2 + b^2) up to the curvature of the sphere (second order, checked against bisection on
-// the exact geometry, not against the small-angle formula).
+/// Passage seen from the body center: the occulter is fixed at distance dOcc on +x, and the Sun is
+/// at longitude v t and latitude b on a sphere of radius dSun. The Sun-occulter separation is then
+/// acos(cos(v t) cos b) exactly, the reference used in test7_contacts.
 static PositionTrack passageTrack(double t0, double t1, int K, double v, double b, double dSun, double dOcc, double Ro) {
     PositionTrack tr; tr.t0 = t0; tr.t1 = t1;
     for (int j = 0; j <= K; ++j) {
@@ -316,11 +345,12 @@ static PositionTrack passageTrack(double t0, double t1, int K, double v, double 
     return tr;
 }
 
+/// 7. Contact times of a central, a grazing and a missing passage against the exact times.
 static void test7_contacts() {
     std::printf("7. Face contacts vs exact contact times\n");
     const double Rs = 695700.0, Ro = 69911.0, dSun = 7.78e8, dOcc = 671100.0;
     const double as = std::asin(Rs / dSun), aj = std::asin(Ro / dOcc);
-    const double v = 4.2205 * M_PI / 180.0 / 3600.0;       // rad/s, Europa's synodic rate
+    const double v = 4.2205 * M_PI / 180.0 / 3600.0;       // synodic rate of Europa, 4.2205 deg/h [rad s^-1]
     const Vec3 face = {{0.0, 0.0, 0.0}};
     // Exact contact times: separation(t) = acos(cos(v t) cos b) (great circle on the unit sphere)
     auto contactsExact = [&](double b, double sep) -> double {   // t > 0 with separation == sep
@@ -337,7 +367,8 @@ static void test7_contacts() {
               c.size() == 2 ? std::max(std::fabs(c[0] - c1), std::fabs(c[1] - c2)) : 1e9, 1e-3);
     }
     {
-        // grazing: impact b just inside aj + as so the partial phase lasts ~3 min, centered between nodes
+        // Grazing: impact b = aj + as - 2e-5 rad, so the partial phase lasts about 200 s, centered on the
+        // node at t = 0, with each contact between that node and its neighbor
         const double b = aj + as - 2.0e-5;
         const PositionTrack tr = passageTrack(-1000.0, 1000.0, 4, v, b, dSun, dOcc, Ro);   // nodes 500 s apart
         const auto c = faceContacts(tr, face, Rs);
@@ -353,6 +384,7 @@ static void test7_contacts() {
     }
 }
 
+/// 8. Correction integral against a fine midpoint sum, and its additivity over substeps.
 static void test8_integral() {
     std::printf("8. Substep integral of the correction vs fine quadrature\n");
     const double Rs = 695700.0, Ro = 69911.0, dSun = 7.78e8, dOcc = 671100.0;
@@ -363,10 +395,11 @@ static void test8_integral() {
     const sd::LimbLaw* laws[2] = {nullptr, &sd::neckelLabs1994Bolometric()};
     for (int l = 0; l < 2; ++l) {
         HiddenFractionTable tab; tab.build(laws[l], 0.97 * aj / as, 1.03 * aj / as);
-        // a 26.7-min interval with the ingress inside it
+        // A 1600 s (26.7 min) interval starting 700 s before the first contact, 18 track nodes
         const double t0 = t_c1 - 700.0, t1 = t0 + 1600.0;
         const PositionTrack tr = passageTrack(t0, t1, 17, v, 0.0, dSun, dOcc, Ro);
         const auto con = faceContacts(tr, face, Rs);
+        // Direct flux at the two frames [W m^-2]. Integrals are in [J m^-2].
         const double D0 = 23.0, D1 = 22.4;
         const double E0 = visibleFraction(faceGeometryAt(tr, face, Rs, t0), tab);
         const double E1 = visibleFraction(faceGeometryAt(tr, face, Rs, t1), tab);
@@ -397,6 +430,7 @@ static void test8_integral() {
     }
 }
 
+/// 9. No partial phase on any face while the body-center separation is outside the trigger band.
 static void test9_trigger() {
     std::printf("9. Trigger completeness: partial phases only inside the widened band\n");
     struct Case { const char* name; double Rb, dOcc, Ro, dSun, v; } cases[2] = {
@@ -405,7 +439,7 @@ static void test9_trigger() {
     const double Rs = 695700.0;
     for (const auto& c : cases) {
         HiddenFractionTable uni; uni.build(nullptr, 0, 0);
-        // faces: a Fibonacci sphere of radius Rb
+        // Faces: 2000 points of a Fibonacci sphere of radius Rb [km]
         std::vector<Vec3> faces;
         const int NF = 2000;
         for (int i = 0; i < NF; ++i) {
@@ -413,6 +447,8 @@ static void test9_trigger() {
             faces.push_back({{c.Rb * r * std::cos(ph), c.Rb * r * std::sin(ph), c.Rb * z}});
         }
         int violations = 0, partial_epochs = 0;
+        // Impact parameter 0.3 a_j. Epoch spacing 120 s for the Europa-like case, scaled by the
+        // body and occulter radii for the Moon-like case.
         const double b = 0.3 * std::asin(c.Ro / c.dOcc);
         for (int k = -4000; k <= 4000; ++k) {
             const double t = k * 6.0 * (c.Rb / 1565.0) * (c.Ro / 71492.0) * 20.0;

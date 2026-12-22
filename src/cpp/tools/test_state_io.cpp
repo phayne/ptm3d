@@ -1,36 +1,49 @@
-// test_state_io -- gate for the thermal-state checkpoint ("PTMT") format and
-// for Model::restoreState / Model::captureState.
-//
-// What this gate is for. thermal.initial_state_file / thermal.final_state_file
-// were read and written by the GPU persistent solver only; on any CPU path both
-// keys were dropped with no file and no error. The CPU drivers now carry the
-// same format, which means the format itself, the round trip, and the refusal
-// behavior all need a test that does not require a GPU.
-//
-// It checks:
-//   G1  round trip -- write from a float64 CPU column, read it back, and the
-//       restored column is BIT-IDENTICAL to what was written (and the file
-//       bytes are reproducible).
-//   G2  the float32 boundary is exactly one cast at the write, stated as a
-//       measured bound rather than hidden in a tolerance.
-//   G4  every failure mode refuses with a message: missing file, bad magic,
-//       truncated body, wrong face count, wrong layer count, wrong buffer size
-//       on write, and a restoreState onto a mismatched grid.
-//   G5  the write is ATOMIC: a writer killed
-//       mid-stream leaves the PREVIOUS checkpoint intact and loadable, and a
-//       write that fails leaves the destination untouched and no temp behind.
-//   G6  probe() answers "what is this file" without being told the shape, and
-//       refuses the same malformed inputs read() does.
-//   G7  the PTMT v2 IDENTITY TRAILER round-trips every field, its CRC32 covers
-//       the whole file (so a single flipped BODY byte is caught), a v1 file
-//       still loads and reports itself as v1, and a malformed trailer refuses
-//       rather than being read as sentinels.
-//   G8  checkRestore() -- the refusal semantics. Wrong mesh, wrong physics,
-//       wrong body, wrong grid, wrong depth grid, wrong epoch and wrong season
-//       each refuse INDIVIDUALLY and name themselves; a one-cadence-stale
-//       hand-off warns instead of refusing; a tiling hand-off passes clean; the
-//       named per-field opt-out downgrades exactly the field it names and
-//       cannot reach the partial-state refusal at all.
+/**
+ * @file test_state_io.cpp
+ * @brief Tests of the PTMT thermal-state checkpoint and of Model state restore and capture.
+ *
+ * The reader and writer are in thermal/thermal_state_io.h. Model::restoreState and
+ * Model::captureState are tested too. Runs on the CPU only. The checks run in the order of the
+ * code.
+ *
+ * Round trip. A 37-face, 30-layer float32 block, layer-major (index l n_faces + f), reads back with
+ * bitwise equality. Two writes give the same bytes, and the version 1 file is the 12-byte header
+ * plus 4 n_faces n_layers bytes.
+ *
+ * Float32 rounding. Against the float64 source, the only loss is one rounding at the write, |dT| <=
+ * (0.5 + 1e-12) |T| FLT_EPSILON, and widening back to float64 is exact.
+ *
+ * Refusals of read() and write(). A missing file, bad magic, wrong face or layer count, truncated
+ * body, short header, and a buffer whose size disagrees with the shape each return false with a
+ * message.
+ *
+ * Atomic write. A writer killed by SIGXFSZ part way (RLIMIT_FSIZE = 64 KiB, file 524,300 bytes)
+ * leaves the previous file with the same bytes and values and one temporary file. A write that
+ * fails with EFBIG returns false, leaves the destination unchanged and removes its temporary file.
+ * A destination in a missing directory is refused.
+ *
+ * probe(). Shape and length are read without knowing the shape, trailing bytes are counted, and
+ * truncated, zero-face and missing files are refused.
+ *
+ * Trailer (version 2). Every field reads back and the version 1 prefix is unchanged. A flipped bit
+ * in the body or the trailer, a zero-filled body, junk without the 'PTMX' magic and a truncated
+ * trailer are Malformed, and a version 1 file is Absent. write() returns false for a z[] of the
+ * wrong length. A newer version (appended fields or the same size) reads as Ok with a message
+ * containing "NEWER", and the CRC32 does not depend on how the bytes are chunked.
+ *
+ * checkRestore(). A matching hand-off passes with no warning. A different mesh, configuration,
+ * body, depth grid or thermal_b setting is refused by its own clause, and a warm start 165 days
+ * later by the epoch clause. A hand-off one output cadence stale warns, and 1.5 cadences or an
+ * overlap is refused. A batch-completion partial is refused whatever allow_mismatch names, and
+ * allow_mismatch downgrades only the clause it names. A version 1 file loads with at least 5
+ * unverified quantities, and the coupling flags give their warnings.
+ *
+ * Model::restoreState and captureState. A column is installed exactly, k, cp and kappa are finite
+ * with cp > 0, restore then capture returns the same floats, and wrong sizes or a null column are
+ * refused.
+ *
+ * Passes when every check holds (exit 0), otherwise exit 1. Scratch files are written under /tmp.
+ */
 
 #include "../thermal/thermal_state_io.h"
 #include "../thermal/thermal_model.h"
@@ -55,6 +68,7 @@ namespace {
 int g_checks = 0;
 int g_failed = 0;
 
+/// Count one check and print it as ok or FAIL.
 void check(bool ok, const std::string& what) {
     ++g_checks;
     if (!ok) {
@@ -65,21 +79,20 @@ void check(bool ok, const std::string& what) {
     }
 }
 
+/// Scratch file /tmp/ptm_test_state_io_<stem>.ptmt, removed by the check that uses it.
 std::string tmpPath(const char* stem) {
-    // A test artifact, not a result: /tmp is the right place for it and it is
-    // removed on the way out.
     return std::string("/tmp/ptm_test_state_io_") + stem + ".ptmt";
 }
 
+/// Whole file as bytes (empty if it cannot be opened).
 std::vector<char> readAllBytes(const std::string& p) {
     std::ifstream is(p, std::ios::binary);
     return std::vector<char>((std::istreambuf_iterator<char>(is)),
                              std::istreambuf_iterator<char>());
 }
 
-// Names in `dir` that start with `stem` -- used to count the temp files an
-// atomic write creates and, when a writer is killed, leaves behind. Sorted so
-// the report is reproducible.
+/// Paths in `dir` whose names start with `stem` and are longer than it, sorted.
+/// Used to count the temporary files of the atomic write.
 std::vector<std::string> namesStartingWith(const std::string& dir,
                                            const std::string& stem) {
     std::vector<std::string> hits;
@@ -101,12 +114,12 @@ int main() {
     std::cout << "=== test_state_io: thermal-state checkpoint format ==="
               << std::endl;
 
-    const std::size_t NF = 37;    // deliberately not a multiple of the SIMD width
+    const std::size_t NF = 37;    // not a multiple of a SIMD width
     const std::size_t NL = 30;
 
-    // A field with structure in BOTH indices, so a layer/face transposition
-    // cannot pass: T = 20 + f*0.5 + l*3.25, plus a subnormal-adjacent value and
-    // a value that is not exactly representable in float32.
+    // T = 20 + 0.5 f + 3.25 l + 1/3 [K] varies with both indices, so a
+    // transposition of layers and faces cannot pass. The 1/3 makes the values
+    // inexact in float32.
     std::vector<double> src64(NF * NL);
     for (std::size_t l = 0; l < NL; ++l)
         for (std::size_t f = 0; f < NF; ++f)
@@ -116,7 +129,7 @@ int main() {
     for (std::size_t i = 0; i < src32.size(); ++i)
         src32[i] = static_cast<float>(src64[i]);
 
-    // ---- G1: round trip is bit-identical --------------------------------
+    // ---- Round trip with bitwise equality -------------------------------
     {
         const std::string p = tmpPath("roundtrip");
         std::string err;
@@ -133,14 +146,14 @@ int main() {
             bit_identical = (std::memcmp(&back[i], &src32[i], sizeof(float)) == 0);
         check(bit_identical, "G1: restored column is BIT-IDENTICAL to what was written");
 
-        // The file itself is reproducible: writing the same buffer twice gives
-        // the same bytes. (A timestamp or padding sneaking in would show here.)
+        // Two writes of one buffer give the same bytes, so the file holds no
+        // timestamp or uninitialized padding
         const std::string p2 = tmpPath("roundtrip2");
         thermal::state_io::write(p2, NF, NL, src32, nullptr, err);
         check(readAllBytes(p) == readAllBytes(p2),
               "G1: two writes of the same buffer produce identical bytes");
 
-        // Header is exactly 12 bytes and the body is exactly float32.
+        // Version 1 length: 12-byte header and float32 body
         check(readAllBytes(p).size() == 12 + NF * NL * sizeof(float),
               "G1: file size == 12-byte header + n_faces*n_layers float32");
 
@@ -148,7 +161,7 @@ int main() {
         std::remove(p2.c_str());
     }
 
-    // ---- G2: the float32 boundary, measured -----------------------------
+    // ---- Float32 rounding at the write ----------------------------------
     {
         const std::string p = tmpPath("f32");
         std::string err;
@@ -166,13 +179,13 @@ int main() {
         }
         std::cout << "        float64 source vs restored: max |dT| = " << max_abs
                   << " K, max " << max_rel_ulp << " float32 ulp" << std::endl;
-        // One rounding, at the write. Not a tolerance on the solver -- a bound
-        // on the format.
+        // One rounding to nearest gives at most 0.5 |T| FLT_EPSILON. This bounds
+        // the format, not the solver.
         check(max_rel_ulp <= 0.5 + 1e-12,
               "G2: the ONLY loss is a single float32 rounding at the write "
               "(<= 0.5 ulp)");
 
-        // And the restored float32 is exact when widened back to float64.
+        // The restored float32 widens to float64 exactly
         bool exact_widen = true;
         for (std::size_t i = 0; i < back.size() && exact_widen; ++i)
             exact_widen = (static_cast<double>(back[i]) ==
@@ -182,7 +195,7 @@ int main() {
         std::remove(p.c_str());
     }
 
-    // ---- G4: every failure refuses, with a reason -----------------------
+    // ---- Refusals of read() and write(), each with a message ------------
     {
         std::string err;
         std::vector<float> back;
@@ -236,7 +249,7 @@ int main() {
               "G4: short header refuses -- \"" + err + "\"");
         std::remove(pshort.c_str());
 
-        // Writer refuses a buffer that does not match the header it would claim.
+        // write() returns false for a buffer whose size disagrees with the header
         std::vector<float> wrong(NF * NL - 1, 0.0f);
         check(!thermal::state_io::write(tmpPath("badbuf"), NF, NL, wrong, nullptr, err) &&
                   !err.empty(),
@@ -245,14 +258,13 @@ int main() {
         std::remove(pgood.c_str());
     }
 
-    // ---- G5: the write is ATOMIC ----------------------
+    // ---- Atomic write ----------------------------------------------------
     //
-    // The falsifier. Before the temp-then-rename, write() opened the
-    // destination with ios::trunc, so the PREVIOUS checkpoint was destroyed the
-    // instant a new write began. Every arm below fails on that writer.
+    // write() fills <path>.tmp-<pid> and renames it onto the path. A writer
+    // that truncated the destination in place would fail every check below.
     {
-        // Big enough that an interrupted write is unambiguously partial, small
-        // enough to be instant: 4096 faces x 32 layers = 524,300 bytes.
+        // 4096 faces x 32 layers: 12 + 524,288 = 524,300 bytes, far above the
+        // 64 KiB file-size limit that interrupts the write
         const std::size_t AF = 4096, AL = 32;
         const std::string p = tmpPath("atomic");
         const std::string dir = "/tmp";
@@ -269,20 +281,21 @@ int main() {
               "G5: banked a prior checkpoint to interrupt over (" + err + ")");
         const std::vector<char> bytes_A = readAllBytes(p);
 
-        // A completed write leaves NO temp behind.
+        // A completed write leaves no temporary file
         check(namesStartingWith(dir, stem).empty(),
               "G5: a COMPLETED write leaves no temporary file behind");
 
-        // --- G5a: kill the writer mid-stream, deterministically -----------
-        // RLIMIT_FSIZE makes the kill deterministic: the kernel raises SIGXFSZ
-        // the moment the file would exceed the limit, which is past the 12-byte
-        // header and far short of the 524,300-byte body. No sleep, no race.
+        // --- Writer killed part way ------------------------------------------
+        // A child process sets RLIMIT_FSIZE to 64 KiB, so the kernel sends
+        // SIGXFSZ when the temporary file would pass that size, after the
+        // header and before the end of the body. The kill does not depend on
+        // timing.
         const rlim_t kLimit = 65536;
         int wstatus = 0;
         const pid_t kid = ::fork();
         if (kid == 0) {
-            // CHILD. No iostreams, no exit() -- a forked child must not flush
-            // the parent's buffers.
+            // Child. It uses no iostreams and ends with _exit(), so it does not
+            // flush the parent's buffers.
             ::signal(SIGXFSZ, SIG_DFL);
             struct rlimit rl;
             rl.rlim_cur = kLimit;
@@ -290,16 +303,17 @@ int main() {
             if (::setrlimit(RLIMIT_FSIZE, &rl) != 0) _exit(97);
             std::string cerr_unused;
             const bool ok = thermal::state_io::write(p, AF, AL, B, nullptr, cerr_unused);
-            // Reaching here at all means the limit did not bite. Report which
-            // way, so the parent can fail LOUDLY rather than pass vacuously.
+            // Reached only if the limit did not stop the write. The exit code
+            // tells the parent which way (98 completed, 99 refused, 97 setrlimit
+            // failed).
             _exit(ok ? 98 : 99);
         }
         check(kid > 0, "G5a: forked a writer to interrupt");
         if (kid > 0) {
             while (::waitpid(kid, &wstatus, 0) < 0 && errno == EINTR) {}
 
-            // ANTI-VACUITY. If the child was not killed by SIGXFSZ then no
-            // write was interrupted and everything below proves nothing.
+            // The checks below mean something only if the child was killed by
+            // SIGXFSZ
             const bool killed = WIFSIGNALED(wstatus) &&
                                 WTERMSIG(wstatus) == SIGXFSZ;
             if (!killed) {
@@ -314,8 +328,7 @@ int main() {
                   "G5a: the writer really was killed MID-WRITE by SIGXFSZ "
                   "(without this the arm below is vacuous)");
 
-            // THE ASSERTION. The previous checkpoint is still there, byte for
-            // byte, and still loads.
+            // The previous checkpoint keeps its bytes and still loads
             check(readAllBytes(p) == bytes_A,
                   "G5a: the PRIOR checkpoint survives the killed write "
                   "BYTE-IDENTICALLY");
@@ -329,10 +342,9 @@ int main() {
             check(same, "G5a: and it restores the ORIGINAL values, not the "
                         "half-written replacement");
 
-            // A killed writer cannot clean up after itself. That is a real,
-            // deliberate consequence, so it is asserted rather than hidden --
-            // and its presence is second proof the kill landed inside the
-            // open..rename window.
+            // A killed writer cannot remove its temporary file, so exactly one
+            // remains. It also shows that the kill came between the open and
+            // the rename.
             const std::vector<std::string> orphans = namesStartingWith(dir, stem);
             check(orphans.size() == 1,
                   "G5a: exactly one '" + stem + "<pid>' orphan remains (a "
@@ -341,10 +353,11 @@ int main() {
             for (const auto& o : orphans) std::remove(o.c_str());
         }
 
-        // --- G5b: a write that FAILS leaves no trace ----------------------
-        // Same forced failure, in-process: ignore SIGXFSZ so ::write returns
-        // EFBIG instead of killing us. write() must refuse, leave the
-        // destination untouched, and remove its own temp.
+        // --- Write that fails --------------------------------------------------
+        // The same limit in this process, with SIGXFSZ ignored, so ::write
+        // returns EFBIG. write() must return false, leave the destination
+        // unchanged and remove its temporary file. The limit and the handler
+        // are restored afterward.
         {
             struct rlimit saved;
             const bool have_saved = (::getrlimit(RLIMIT_FSIZE, &saved) == 0);
@@ -370,7 +383,7 @@ int main() {
                   "G5b: the failed write removed its own temporary file");
         }
 
-        // --- G5c: an unwritable destination refuses and leaves nothing -----
+        // --- Destination in a missing directory is refused ------------------
         {
             std::string derr;
             check(!thermal::state_io::write(
@@ -382,7 +395,7 @@ int main() {
         std::remove(p.c_str());
     }
 
-    // ---- G6: probe() -- "what is this file", shape not known in advance --
+    // ---- probe(): shape and length without knowing the shape ------------
     {
         const std::string p = tmpPath("probe");
         std::string err;
@@ -399,8 +412,8 @@ int main() {
         check(fi.bytes_actual == fi.bytes_expected && fi.bytes_extra == 0,
               "G6: an exact-length v1 file reports zero trailing bytes");
 
-        // A LONGER file is reported, not swallowed -- this is what a future v2
-        // trailer will look like, and silence about it would be the bug.
+        // Bytes past the version 1 length, where a trailer would be, are
+        // reported in bytes_extra
         const std::string plong = tmpPath("probelong");
         {
             std::vector<char> bytes = readAllBytes(p);
@@ -412,7 +425,7 @@ int main() {
               "G6: a file LONGER than the v1 length reports its 64 trailing bytes");
         std::remove(plong.c_str());
 
-        // Refusals mirror read().
+        // Refusals: a truncated file, zero faces, a missing file
         const std::string ptrunc = tmpPath("probetrunc");
         {
             std::vector<char> bytes = readAllBytes(p);
@@ -444,19 +457,19 @@ int main() {
     }
 
     // ======================================================================
-    // G7 -- the PTMT v2 identity trailer
+    // Trailer (version 2)
     // ======================================================================
     namespace sio = thermal::state_io;
-    // One more than this build understands, for the forward-compatibility arm.
+    // One more than the newest version this build reads (kTrailerVersion)
     const std::uint32_t kFutureVersion = sio::kTrailerVersion + 1u;
-    // The reference trailer every G7/G8 arm starts from. Values are chosen to
-    // be distinguishable from each other and from any plausible default, so a
-    // field read into the WRONG slot cannot pass.
+    // Reference trailer for the trailer and checkRestore() checks. The values
+    // differ from each other and from the defaults, so a field read into the
+    // wrong slot cannot pass.
     auto refTrailer = [&]() {
         sio::Trailer t;
         t.z.resize(NL);
         for (std::size_t l = 0; l < NL; ++l) t.z[l] = 0.001 * (l + 1) * (l + 1);
-        t.et_seconds       = 1.1046816e9;      // ~2035-01-01, a real ET
+        t.et_seconds       = 1.1046816e9;      // about 2035-01-01 [s past J2000]
         t.output_cadence_s = 1800.0;
         t.refgrid_H        = 0.06;
         t.grid_m = 10; t.grid_n = 15; t.grid_b = 15;
@@ -475,9 +488,8 @@ int main() {
         check(sio::write(p, NF, NL, src32, &w, err),
               "G7: write() with a v2 trailer succeeds (" + err + ")");
 
-        // The v1 PREFIX must be untouched: a v2 file's first 12 + F*L*4 bytes
-        // are exactly the v1 file's. If this ever moves, every banked state and
-        // every ptm_eq_certify reading breaks at once.
+        // The first 12 + 4 n_faces n_layers bytes of a version 2 file equal
+        // the version 1 file, which version 1 readers rely on
         const std::string p1 = tmpPath("v2prefix_v1");
         sio::write(p1, NF, NL, src32, nullptr, err);
         {
@@ -492,7 +504,7 @@ int main() {
                       std::to_string(w.sizeBytes()) + " bytes long");
         }
 
-        // The v1 reader is untouched by the trailer.
+        // read() ignores the trailer
         std::vector<float> back;
         check(sio::read(p, NF, NL, back, err) && back == src32,
               "G7: read() recovers the body from a v2 file, ignoring the trailer");
@@ -520,9 +532,8 @@ int main() {
                   !std::isfinite(r.w0_p95),
               "G7: w0_* read back as NaN -- 'not recorded', not zero");
 
-        // The whole point of a checksum over the BODY: a length-correct file
-        // whose temperatures were replaced is exactly the cloud-placeholder
-        // failure mode, and length + magic both pass on it.
+        // One flipped bit in the body: length and magic still pass probe(), and
+        // only the CRC32 over the whole file catches it
         const std::string pbody = tmpPath("v2bodyflip");
         {
             std::vector<char> bytes = readAllBytes(p);
@@ -545,8 +556,8 @@ int main() {
         }
         std::remove(pbody.c_str());
 
-        // Zero-filled body at the correct length -- the OneDrive lazy-fetch
-        // signature the trailer's checksum exists for.
+        // A zero-filled body of the right length, as a cloud-storage
+        // placeholder can present it
         const std::string pzf = tmpPath("v2zerofill");
         {
             std::vector<char> bytes = readAllBytes(p);
@@ -563,7 +574,7 @@ int main() {
         }
         std::remove(pzf.c_str());
 
-        // A flipped byte in the trailer itself.
+        // A flipped bit inside the trailer (in engine_git_sha)
         const std::string ptf = tmpPath("v2trailerflip");
         {
             std::vector<char> bytes = readAllBytes(p);
@@ -579,7 +590,7 @@ int main() {
         }
         std::remove(ptf.c_str());
 
-        // Extra bytes that are not a trailer.
+        // Extra bytes of trailer length that do not start with the 'PTMX' magic
         const std::string pjunk = tmpPath("v2junk");
         {
             std::vector<char> bytes = readAllBytes(p1);
@@ -597,7 +608,8 @@ int main() {
         }
         std::remove(pjunk.c_str());
 
-        // A truncated trailer: shorter than the fixed part.
+        // A trailer cut by 16 bytes, so its trailer_bytes field disagrees with
+        // the bytes that follow the body
         const std::string pshortt = tmpPath("v2shorttrailer");
         {
             std::vector<char> bytes = readAllBytes(p);
@@ -614,8 +626,7 @@ int main() {
         }
         std::remove(pshortt.c_str());
 
-        // A v1 file reports Absent, NOT Malformed -- every banked state on disk
-        // depends on this distinction.
+        // A version 1 file is Absent, not Malformed, so it still loads
         {
             sio::Trailer none;
             std::string nerr;
@@ -623,7 +634,7 @@ int main() {
                   "G7: a v1 file reports Absent (it LOADS; it is not corrupt)");
         }
 
-        // write() refuses a trailer that disagrees with its own header.
+        // write() returns false for a trailer whose z[] length differs from n_layers
         {
             sio::Trailer wrong = refTrailer();
             wrong.z.pop_back();
@@ -634,20 +645,19 @@ int main() {
                   "n_layers -- \"" + werr.substr(0, 70) + "...\"");
         }
 
-        // --- forward compatibility -----------------------------------------
-        // A LATER writer appends fields between the v2 prefix and the trailing
-        // crc32. This build must read the prefix it knows, say the file is
-        // newer, and still verify the checksum -- not fail with a CRC error,
-        // which is what taking the checksum from the end of the KNOWN fields
-        // instead of the end of the TRAILER would do.
+        // --- Newer trailer versions ----------------------------------------
+        // A newer writer appends fields before the final crc32. readTrailer()
+        // must take the CRC from the last four bytes of the trailer, read the
+        // prefix it knows and report the newer version.
         {
             const std::string pv3 = tmpPath("v2future");
             std::vector<char> bytes = readAllBytes(p);
             const std::size_t t0 = bytes.size() - w.sizeBytes();
-            // version 2 -> 3
+            // Version field (offset 4 in the trailer) set to kTrailerVersion + 1
             const std::uint32_t v3 = kFutureVersion;
             std::memcpy(bytes.data() + t0 + 4, &v3, 4);
-            // Insert 16 unknown bytes just before the trailing crc32.
+            // 16 unknown bytes before the crc32, then trailer_bytes (offset 8)
+            // and the CRC32 rewritten to match
             bytes.insert(bytes.end() - 4, 16, '\x11');
             const std::uint32_t new_bytes =
                 static_cast<std::uint32_t>(bytes.size() - t0);
@@ -675,9 +685,8 @@ int main() {
             std::remove(pv3.c_str());
         }
 
-        // A newer version that keeps the SAME byte layout (a redefined field,
-        // not an appended one) must still be disclosed. Nesting the version
-        // notice inside the size check would read this file silently.
+        // A newer version with the same size (a redefined field rather than an
+        // appended one) must also be reported
         {
             const std::string pv3s = tmpPath("v2futuresamesize");
             std::vector<char> bytes = readAllBytes(p);
@@ -701,7 +710,8 @@ int main() {
             std::remove(pv3s.c_str());
         }
 
-        // The checksum must not depend on how the bytes were chunked.
+        // The CRC32 fed in 7-byte pieces equals the CRC32 fed at once and the
+        // stored value
         {
             const std::vector<char> bytes = readAllBytes(p);
             std::uint32_t c1 = sio::crc32Init();
@@ -721,13 +731,13 @@ int main() {
     }
 
     // ======================================================================
-    // G8 -- restore admissibility. THE refusal gate.
+    // checkRestore(): whether a checkpoint may be restored into a run
     // ======================================================================
     {
         const sio::Trailer file = refTrailer();
-        // The live run, matching the file exactly. et_first is the epoch the
-        // NEXT chunk starts at, which under checkpoint_lookahead_steps: 1 is
-        // exactly where the previous chunk's checkpoint was taken.
+        // A run identity that matches the file. et_first, the epoch of the
+        // next chunk's first step, equals the checkpoint epoch when the
+        // previous chunk ran with thermal.checkpoint_lookahead_steps: 1.
         auto matchingRun = [&]() {
             sio::Identity r;
             r.z = file.z;
@@ -743,13 +753,13 @@ int main() {
         const std::vector<std::string> no_allow;
         sio::RestoreVerdict v;
 
-        // --- the tiling hand-off: silent pass ------------------------------
+        // --- Hand-off where the chunks tile: no refusal, warning or gap ------
         sio::checkRestore(&file, sio::TrailerStatus::Ok, matchingRun(), no_allow, v);
         check(v.ok() && v.warnings.empty() && v.unverified.empty(),
               "G8: a TILING chunk hand-off passes clean -- no refusal, no "
               "warning, nothing unverified");
 
-        // --- wrong mesh ----------------------------------------------------
+        // --- Different mesh: geometry hash changed by a relative 1e-7 ------
         {
             sio::Identity r = matchingRun();
             r.mesh_geomhash *= 1.0000001;      // a different mesh, same face count
@@ -759,7 +769,7 @@ int main() {
                   "G8: WRONG MESH refuses, and only that clause fires");
         }
 
-        // --- wrong physics -------------------------------------------------
+        // --- Different configuration hash ----------------------------------
         {
             sio::Identity r = matchingRun();
             r.config_identity_hash ^= 1ull;
@@ -769,7 +779,7 @@ int main() {
                   "G8: WRONG CONFIG (physics hash) refuses");
         }
 
-        // --- wrong body ----------------------------------------------------
+        // --- Different body --------------------------------------------------
         {
             sio::Identity r = matchingRun();
             r.body_name = "Europa";
@@ -779,7 +789,7 @@ int main() {
                   "G8: WRONG BODY refuses, naming both bodies");
         }
 
-        // --- wrong depth grid, SAME layer count: the unchecked checkpoint grid ------
+        // --- Different depth grid with the same layer count ----------------
         {
             sio::Identity r = matchingRun();
             r.z[NL / 2] *= 1.001;              // same count, different depths
@@ -792,15 +802,11 @@ int main() {
                   "naming the first node that differs (unchecked depth grid)");
         }
 
-        // --- wrong grid_b (the D14 clause's own knob) ----------------------
-        // ⛔ The message must name the YAML KEY `thermal.thermal_b`, NOT the
-        // C++ field `thermal.grid_b`. The clause NAME stays `grid_b` -- that is
-        // what `state_restore_allow_mismatch` accepts and what
-        // docs/configuration.md lists -- but a refusal telling a user to change
-        // `thermal.grid_b` sends them after a key the parser never reads.
-        // Both directions are
-        // asserted: the old spelling is not a substring of the new one, so the
-        // negative half is what fails if it ever comes back.
+        // --- Different grid_b -------------------------------------------------
+        // The refusal must name the YAML key thermal.thermal_b, not the C++
+        // field thermal.grid_b, which the parser does not read. The clause key
+        // for thermal.state_restore_allow_mismatch stays grid_b. Both the
+        // presence of the key and the absence of the field name are checked.
         {
             sio::Identity r = matchingRun();
             r.grid_b = 32;
@@ -817,10 +823,8 @@ int main() {
             check(!named_field,
                   "G8: ...and does NOT name thermal.grid_b, which is the C++ "
                   "field and not a config key");
-            // ...and the CLAUSE name is unchanged, so an existing
-            // `state_restore_allow_mismatch: [grid_b]` still downgrades it.
-            // Without this arm, renaming the clause along with the message
-            // would silently break every config carrying that opt-out.
+            // allow_mismatch [grid_b] downgrades the refusal to a warning that
+            // names thermal.thermal_b
             sio::checkRestore(&file, sio::TrailerStatus::Ok, r, {"grid_b"}, v);
             bool warned_b = false;
             for (const auto& s : v.warnings)
@@ -831,12 +835,9 @@ int main() {
                   "message");
         }
 
-        // --- wrong epoch, ONE CADENCE: warn, do not refuse -----------------
-        // This is what a chunk chain looks like WITHOUT
-        // checkpoint_lookahead_steps: 1 -- scripts/run_yearlong_wedge_safe.py
-        // does exactly this. Refusing it would break a working production
-        // script over a known, documented one-step seam; staying silent is what
-        // let the seam exist. So: warn, with the number.
+        // --- Checkpoint one output cadence behind the run: one warning ------
+        // A chunk chain written without thermal.checkpoint_lookahead_steps: 1
+        // hands off one step stale. checkRestore() warns and continues.
         {
             sio::Identity r = matchingRun();
             r.et_first = file.et_seconds + file.output_cadence_s;
@@ -846,7 +847,7 @@ int main() {
                   "G8: a ONE-CADENCE-stale hand-off WARNS and continues");
         }
 
-        // --- wrong epoch, one cadence + a hair: refuse ---------------------
+        // --- 1.5 cadences behind: refused ------------------------------------
         {
             sio::Identity r = matchingRun();
             r.et_first = file.et_seconds + file.output_cadence_s * 1.5;
@@ -857,10 +858,9 @@ int main() {
                   "boundary, not a slope");
         }
 
-        // --- the checkpoint is AHEAD of the run: an OVERLAP, not staleness --
-        // The gap is signed, and the sign changes what happened. Branching on
-        // |gap| would tell this operator to set checkpoint_lookahead_steps,
-        // which makes the overlap one step worse.
+        // --- Checkpoint one cadence ahead of the run: an overlap ------------
+        // The gap is signed. The message must say OVERLAP and that it is not a
+        // look-ahead problem, since a larger look-ahead would widen the overlap.
         {
             sio::Identity r = matchingRun();
             r.et_first = file.et_seconds - file.output_cadence_s;
@@ -872,10 +872,8 @@ int main() {
                   "says it is not a look-ahead problem");
         }
 
-        // --- wrong season: the D13 case ------------------------------------
-        // Consecutive lunar polar windows sit ~165 days apart. Measured cost of
-        // taking it: temperature_min 5.75 K rms / 49.9 K max, and the
-        // ice-stability depth product moved 19.3 percentage points.
+        // --- Warm start 165 days later, from another season: refused -------
+        // The message prints the gap in days.
         {
             sio::Identity r = matchingRun();
             r.et_first = file.et_seconds + 165.0 * 86400.0;
@@ -886,7 +884,7 @@ int main() {
                   "days (D13)");
         }
 
-        // --- a partial state can never load as a full one ------------------
+        // --- Batch-completion partial flag: refused, not overridable --------
         {
             sio::Trailer partial = file;
             partial.flags |= sio::flag::kBatchCompletionPartial;
@@ -895,7 +893,7 @@ int main() {
             check(!v.ok() && v.refusals.size() == 1 &&
                       v.refusals[0].find("NOT overridable") != std::string::npos,
                   "G8: a BATCH-COMPLETION PARTIAL refuses");
-            // And the opt-out cannot reach it. Every field key at once.
+            // Every clause key and three other words in allow_mismatch at once
             const std::vector<std::string> everything = {
                 "depth_grid", "mesh", "config", "body", "grid_m", "grid_n",
                 "grid_b", "refgrid_H", "epoch", "partial", "force", "all"};
@@ -906,7 +904,7 @@ int main() {
                   "partial-state refusal, whatever it names");
         }
 
-        // --- the named opt-out downgrades exactly one field ----------------
+        // --- allow_mismatch [epoch] downgrades only the epoch clause --------
         {
             sio::Identity r = matchingRun();
             r.et_first = file.et_seconds + 165.0 * 86400.0;
@@ -920,7 +918,7 @@ int main() {
                   "the mesh clause still refuses");
         }
 
-        // --- a v1 file: loads, and every gap is named ----------------------
+        // --- No trailer (version 1): loads, unverified quantities listed ----
         {
             sio::checkRestore(nullptr, sio::TrailerStatus::Absent, matchingRun(),
                               no_allow, v);
@@ -940,7 +938,7 @@ int main() {
                   "unrecorded epoch explicitly");
         }
 
-        // --- coupling provenance -------------------------------------------
+        // --- Radiation-coupling flags into a coupled run ------------------------
         {
             sio::Identity r = matchingRun();
             r.coupled_run = true;
@@ -963,7 +961,7 @@ int main() {
                   "G8: post-coupling with every face patched is silent");
         }
 
-        // --- the F4 guard ---------------------------------------------------
+        // --- Flag for a positive coupling_select_dt: a warning -------------
         {
             sio::Trailer sel = file;
             sel.flags |= sio::flag::kCouplingSelectDtPositive;
@@ -1008,8 +1006,7 @@ int main() {
             exact = (model.profile.T()[i] == static_cast<double>(col[i]));
         check(exact, "restoreState installs the column exactly (no rounding)");
 
-        // Properties were recomputed against the restored temperatures, not
-        // left over from the seed.
+        // k, cp and kappa are recomputed from the restored temperatures
         bool props_ok = true;
         for (int i = 0; i < nz && props_ok; ++i)
             props_ok = std::isfinite(model.profile.k()[i]) &&
@@ -1025,7 +1022,7 @@ int main() {
         for (int i = 0; i < nz && rt; ++i) rt = (outcol[i] == col[i]);
         check(rt, "G1: restore -> capture with no integration is bit-identical");
 
-        // G4: refusal, not a silent partial restore.
+        // Wrong sizes and a null column are refused
         check(!model.restoreState(col.data(), nz - 1),
               "G4: restoreState REFUSES a column with the wrong layer count");
         check(!model.restoreState(nullptr, nz),
