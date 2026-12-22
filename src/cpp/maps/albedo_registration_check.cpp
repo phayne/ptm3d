@@ -228,7 +228,7 @@ AlbedoRegistrationReport checkAlbedoMapRegistration(
             << "    the bright terrain (~0.15-0.17). Reading that ordering inverted means the\n"
             << "    map is misregistered relative to IAU_MOON, for example by a 180-degree\n"
             << "    longitude roll of the source FITS or a latitude flip in the generated map.\n"
-            << "    These two statistics cannot tell the two apart. The verify script below\n"
+            << "    These two statistics cannot tell the cases apart. The verify script below\n"
             << "    scores the map against the source FITS under every candidate transform\n"
             << "    and names the axis.\n"
             << "    Consequence: the albedo value distribution is unchanged, so the mean albedo\n"

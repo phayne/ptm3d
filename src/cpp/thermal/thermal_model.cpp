@@ -2930,7 +2930,7 @@ void ThermalBatchSoA::advanceTimestep(double dt) {
                      "unconditionally.\n"
                      "  Running this path with the option set would keep the floor "
                      "while the log says it is released.\n"
-                     "  (The surface-Newton criterion is not the issue: this path "
+                     "  (The surface-Newton criterion is not the cause: this path "
                      "uses the same solveSurfaceBC as the scalar path.)\n"
                      "  Only the CPU scalar path (Profile::update_T) releases the "
                      "floor. Unset PTM_SOLVER_EQFIX, or select the scalar path "
