@@ -694,8 +694,8 @@ bool EqCertifyCensus::report(std::ostream& os, double cycles_used) const {
               "        Deepening the cut reduces |r_c| by excluding "
               "unsettled material, so a\n        clamped cut errs toward "
               "reporting more error, not less. To place the\n        cut "
-              "at 5 skin depths, deepen the column (thermal_b) until it "
-              "is at least\n        10 skin depths of the reference period.\n";
+              "at 5 skin depths, raise thermal.thermal_b (in diurnal skin depths)\n        until the "
+              "column is at least 10 skin depths of the reference period.\n";
     }
     if (shallow > 0) {
         os << "  *** " << shallow << " face(s) got a cut shallower than TWO skin "
