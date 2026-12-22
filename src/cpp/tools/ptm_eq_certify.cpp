@@ -234,8 +234,8 @@ void applyConfigFile(Options& o) {
                       << " W/m^2 is NOT used by this\n"
                          "         audit. Qb is read out of the state's own "
                          "bottom boundary\n"
-                         "         condition and the two are compared "
-                         "below.\n";
+                         "         condition. Pass --Qb= to use the "
+                         "configured value instead.\n";
         }
     }
 
@@ -245,7 +245,7 @@ void applyConfigFile(Options& o) {
             tp["constant_thermal_inertia"].as<double>() > 0.0)
             refuse("this config uses constant_thermal_inertia > 0, which "
                    "sets chi to 0 and collapses kd->ks / rhod->rhos "
-                   "inside the engine . Reproducing that here "
+                   "inside the engine. Reproducing that here "
                    "would duplicate the rule; pass the resulting properties "
                    "explicitly instead.");
         if (tp["conductivity_model"] &&
@@ -269,8 +269,8 @@ void applyConfigFile(Options& o) {
         std::vector<std::string> present;
         for (const char* key : kDead) if (tp[key]) present.push_back(key);
         if (!present.empty()) {
-            std::cout << "[config] IGNORED (read by nothing in the engine either "
-                         "-- ): thermophysical.";
+            std::cout << "[config] IGNORED (the engine does not read these for a "
+                         "built-in body either): thermophysical.";
             for (std::size_t i = 0; i < present.size(); ++i)
                 std::cout << (i ? ", " : "") << present[i];
             std::cout << "\n         The run used the compiled " << o.body

@@ -281,7 +281,7 @@ def _build_parser():
                      metavar="Z",
                      help="depths below the surface, m (0 = surface). For each "
                           "time: the mean temperature of the visible disk at "
-                          "each depth, weighted by projected area. Depths "
+                          "each depth, weighted by solid angle. Depths "
                           "between stored levels are interpolated linearly in "
                           "depth. Needs no band or frequency")
     dep.add_argument("--depths-npz", default=None, metavar="FILE",

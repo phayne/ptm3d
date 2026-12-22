@@ -45,7 +45,7 @@ const char* kUsage =
 "    Prints the header, dimensions and structural validity of one or more\n"
 "    banked PTMT thermal states, plus per-layer temperature statistics and the\n"
 "    non-finite / unphysical counts that tell an all-zero cold-start column\n"
-"     apart from a real integrated one.\n"
+"    apart from a real integrated one.\n"
 "\n"
 "    A PTMT v2 file carries an IDENTITY TRAILER -- the depth grid, the epoch,\n"
 "    the body, the grid parameters, a mesh geometry hash, a physics hash and\n"
@@ -584,7 +584,7 @@ int main(int argc, char** argv) {
                     (unsigned long long)all.n_below_cmb,
                     (unsigned long long)all.n_exact_zero);
         if (all.n_exact_zero > 0)
-            std::printf("  NOTE: exact zeros are the  signature -- a\n"
+            std::printf("  NOTE: exact zeros are the signature of a\n"
                         "        checkpoint banked from a column that was never filled.\n");
         if (all.n_nonfinite > 0)
             std::printf("  NOTE: a non-finite value poisons every face it restores into.\n");
@@ -605,10 +605,10 @@ int main(int argc, char** argv) {
             // Already counted in bad above
             std::printf("\nGRID MISMATCH  body=%s m=%d n=%d b=%d builds %d layers; "
                         "this file has %u.\n"
-                        "               The format does NOT record its own depth "
-                        "grid, so the layer\n"
-                        "               count is the only cross-check available -- "
-                        "and it just failed.\n"
+                        "               A restore under these settings fails on "
+                        "the layer count.\n"
+                        "               The depth grid is compared only when the "
+                        "layer counts agree.\n"
                         "               Fix --body/--m/--n/--b or the property "
                         "overrides.\n",
                         o.body.c_str(), o.m, o.n, o.b, grid.n_layers,

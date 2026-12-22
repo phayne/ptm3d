@@ -808,7 +808,7 @@ bool merge_ice_stability(const std::vector<fs::path>& chunk_dirs,
 /// Print the usage text to standard error.
 void usage(const char* argv0) {
     std::cerr <<
-"Usage: " << argv0 << " --chunks DIR1 DIR2 ... --output OUTDIR [options]\n"
+"Usage: " << argv0 << " --chunks DIR1 DIR2 ... --output OUTDIR [--allow-nonstandard-names] [options]\n"
 "\n"
 "Combine per-chunk statistics from a chunked PTM3D run into a single set\n"
 "of merged statistics. Reads each chunk's statistics/_raw/ to combine\n"
