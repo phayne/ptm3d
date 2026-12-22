@@ -24453,7 +24453,7 @@ int main(int argc, char** argv) {
     g_solar_irr_per_step.clear();
     if (legacyFixedSolarConst()) {
         std::cerr << "[solar-const] PTM_LEGACY_FIXED_SOLARCONST=1: incidence albedo "
-                     "uses the FIXED 1-AU solar constant (a sawtooth "
+                     "uses the FIXED solar constant planet.S at the body's mean distance (a sawtooth "
                      "may appear near perihelion under GPU+Hapke)\n";
     } else {
         g_solar_irr_per_step.assign(static_cast<size_t>(total_time_steps), 0.0);
@@ -24473,8 +24473,8 @@ int main(int argc, char** argv) {
         }
         if (n_ok != static_cast<size_t>(total_time_steps)) {
             std::cerr << "[solar-const] WARNING: only " << n_ok << "/" << total_time_steps
-                      << " timesteps have a valid sun distance; the rest fall back to the "
-                         "fixed 1-AU solar constant (incidence fix partially inactive)\n";
+                      << " timesteps have a valid sun distance; the rest get S_inst = 0, so the "
+                         "incidence albedo there takes its normal-incidence value\n";
         }
         if (n_ok > 0) {
             std::cerr << "[solar-const] incidence albedo uses the INSTANTANEOUS heliocentric "
