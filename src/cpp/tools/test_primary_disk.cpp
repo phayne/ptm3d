@@ -125,7 +125,7 @@ static void testEnergyClosure() {
         total += E * d * d * 2.0 * M_PI * std::sin(a) * (M_PI / N);
     }
     const double want = A * F * M_PI * R * R;
-    checkClose("emitted power/A*F*pi*R^2 (sampled)", total / want, 1.0, 1e-4);
+    checkClose("emitted/A*F*pi*R^2 (Lambert-based)", total / want, 1.0, 1e-4);
 
     // Control: the law F A (1 + cos a)/2 Omega/(4 pi), Omega = 2 pi (1 - cos alpha),
     // radiates 1/(1 + cos alpha) of that power
