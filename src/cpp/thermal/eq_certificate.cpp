@@ -242,8 +242,8 @@ bool EqSpinupCensus::report(std::ostream& os, double n_configured) const {
           "  error is assumed to decay as exp(-t/tau1). On a 50-layer\n"
           "  lunar grid, for a lit column and a 0.002 K target, the\n"
           "  estimate is about twice the number of cycles that direct\n"
-          "  integration needs, so it errs toward warning, not toward\n"
-          "  leaving you short.\n"
+          "  integration needs, so it errs toward too many cycles,\n"
+          "  not too few.\n"
           "  tau1 is a property of this grid and state. Do not\n"
           "  compare a number from one grid with a spin-up run on\n"
           "  another.\n";
