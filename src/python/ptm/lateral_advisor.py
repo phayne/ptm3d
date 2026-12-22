@@ -1,47 +1,15 @@
-"""When does lateral heat conduction matter for a mesh? The Python half of the advisor.
+"""Advice on whether lateral heat conduction matters for a mesh, without running the engine.
 
-The engine prints the same advisory before every thermal run
-(``src/cpp/thermal/lateral_advisor.h``; silence it with
-``thermal.lateral_advisor: false``). This module answers the same question
-without running the engine, so a script or the GUI can ask it before launch::
-
-    from ptm.lateral_advisor import advise_config
-    advice = advise_config("my_run.yaml")
-    print(advice.verdict)            # 'RECOMMENDED', 'BORDERLINE', 'not needed', 'UNMEASURED'
-    print("\\n".join(advice.lines))
-
-or from the shell: ``ptm advise my_run.yaml``.
-
-The criterion (Moon3D paper, Hayne et al., in revision, Section 2; after Hayne
-et al. 2021): a feature of size D is conductively isolated when its own local
-conductance to radiative and conductive loss,
-
-    h = 4 eps sigma T^3 + Gamma sqrt(omega),   Gamma = sqrt(k rho c_p),
-
-outweighs the lateral conductance across it, i.e. when D exceeds
-
-    D* = 8 k / (pi h).
-
-On lunar regolith D* is about 0.9 mm on warm sunlit surfaces, 6.5 mm at 110 K,
-2 cm at 70 K and 4 cm at 50 K. Lateral conduction is RECOMMENDED when facets
-smaller than D*(50 K) cover more than 1% of the surface area. Facet size is the
-mean edge length, the measure the engine's lateral edge-activation rule uses.
-
-Everything here mirrors the engine and is tested against the same numbers
-(``src/python/tests/test_lateral_advisor.py``); the verdict rule, thresholds,
-and log text are identical, so the GUI and the engine log cannot disagree. What
-it does NOT mirror, stated rather than approximated silently:
-
-* ``--thermal-inertia`` on the engine command line (it is not in the config);
-* per-face thermal-property maps (a NOTE is added when one is configured);
-* a generic body's ``generic_body.config_file`` (only the inline
-  ``generic_body:`` block is read; a NOTE is added when a config_file is set).
-
-GUI: not wired in yet. TODO(gui): show ``advise_config(...).verdict`` and its
-first line as a "lateral conduction recommended" note on the thermal card. It
-does not belong in ``gui_core.preflight``, whose contract is stat-only (it reads
-no mesh data, because a cloud placeholder blocks on read); call it off the GUI
-thread after the mesh preview has read the mesh.
+A feature of size D is conductively isolated when its own conductance to
+radiative and conductive loss, h = 4 eps sigma T^3 + Gamma sqrt(omega) with
+Gamma = sqrt(k rho c_p), outweighs the lateral conductance across it, that is
+when D exceeds D* = 8 k / (pi h) (after Hayne et al., 2021). On lunar regolith
+D* is about 0.9 mm at 300 K, 6.5 mm at 110 K, 2 cm at 70 K and 4 cm at 50 K.
+Lateral conduction is recommended when facets smaller than D*(50 K) hold more
+than 1% of the surface area, with facet size the mean edge length. The
+functions, thresholds, verdicts and log text are those of the engine's
+advisor (``src/cpp/thermal/lateral_advisor.h``), which prints the same advice
+before every thermal run. ``ptm advise <config>`` runs it from the shell.
 """
 
 from __future__ import annotations
@@ -59,25 +27,48 @@ __all__ = [
     "surface_material_from_config", "advise_config",
 ]
 
-# Same constants as lateral_advisor.h; test_lateral_advisor.py checks they match.
-ADVISOR_COLD_T = 50.0      # K, cold trap (the CO2 regime)
-ADVISOR_ICE_T = 110.0      # K, water-ice stability threshold
-ADVISOR_SUNLIT_T = 300.0   # K, warm sunlit surface
-RECOMMEND_AREA_FRACTION = 0.01
-BORDERLINE_FLOOR = 0.001
-BORDERLINE_FACTOR = 2.0
-ROCK_CAVEAT_FACTOR = 100.0
+# The constants of lateral_advisor.h. test_lateral_advisor checks that they match.
+ADVISOR_COLD_T = 50.0      # cold trap, the CO2 regime [K]
+ADVISOR_ICE_T = 110.0      # water-ice stability threshold [K]
+ADVISOR_SUNLIT_T = 300.0   # warm sunlit surface [K]
+RECOMMEND_AREA_FRACTION = 0.01   # RECOMMENDED above this area fraction below D*(cold)
+BORDERLINE_FLOOR = 0.001         # BORDERLINE above this area fraction below D*(cold)
+BORDERLINE_FACTOR = 2.0          # or above RECOMMEND_AREA_FRACTION below this multiple of D*(cold)
+ROCK_CAVEAT_FACTOR = 100.0       # rock note when the median facet is below this multiple of D*(cold)
 
-_SIGMA = 5.670374419e-8    # the literal ptm::lateral::conductionLength uses
+_SIGMA = 5.670374419e-8    # Stefan-Boltzmann constant [W m^-2 K^-4], as in ptm::lateral::conductionLength
 _MARTINEZ = "martinez2021"
 
 
 @dataclass
 class SurfaceMaterial:
-    """The surface node's material, as the engine's batch solver sets it at z = 0."""
-    ks: float                       # W/m/K
-    rhos: float                     # kg/m^3
-    cp0: float                      # J/kg/K
+    """Material of the surface node, as the engine's batch solver sets it at z = 0.
+
+    Attributes
+    ----------
+    ks : float
+        Contact conductivity at the surface [W m^-1 K^-1].
+    rhos : float
+        Density at the surface [kg m^-3].
+    cp0 : float
+        Constant term of the heat capacity [J kg^-1 K^-1].
+    cp_coeff : tuple of float
+        Coefficients c_j of c_p = cp0 + sum_j c_j T^(j+1), default ().
+    emissivity : float
+        Infrared emissivity, default 0.95.
+    chi : float
+        Radiative conductivity parameter of k = ks (1 + chi (T/350)^3)
+        (Hayne et al., 2017, Eq. A4), default 2.7.
+    day_s : float
+        Solar day [s], default the lunar synodic month. omega = 2 pi / day_s.
+    model : str
+        Conductivity law, ``"hayne2017"`` (default) or ``"martinez2021"``.
+    label : str
+        Description for the log line.
+    """
+    ks: float                       # [W m^-1 K^-1]
+    rhos: float                     # [kg m^-3]
+    cp0: float                      # [J kg^-1 K^-1]
     cp_coeff: tuple = ()            # c_p = cp0 + sum_j cp_coeff[j] T^(j+1)
     emissivity: float = 0.95
     chi: float = 2.7
@@ -87,10 +78,25 @@ class SurfaceMaterial:
 
     @property
     def R350(self):
+        """chi / 350^3 [K^-3]."""
         return self.chi / 350.0 ** 3
 
 
 def surface_heat_capacity(m, T):
+    """Heat capacity of the surface material, by Horner's rule.
+
+    Parameters
+    ----------
+    m : SurfaceMaterial
+        Surface material.
+    T : float
+        Temperature [K].
+
+    Returns
+    -------
+    float
+        c_p(T) [J kg^-1 K^-1].
+    """
     if not m.cp_coeff:
         return m.cp0
     r = m.cp_coeff[-1]
@@ -99,8 +105,8 @@ def surface_heat_capacity(m, T):
     return m.cp0 + T * r
 
 
-# Martinez & Siegler (2021) Eqs. 9-10, transcribed from conductivity_model.h
-# (test_lateral_advisor.py re-reads the constants from the header and compares).
+# Martinez and Siegler (2021), Eqs. 9-10, the constants of conductivity_model.h.
+# test_lateral_advisor reads them from the header and compares.
 _MARTINEZ_EQ9 = (-0.203297, -11.472, 22.5793, -14.3084, 3.41742,
                  0.01101, -2.8049e-5, 3.35837e-8, -1.40021e-11)
 _MARTINEZ_EQ10 = (5.0821e-6, 5.1e-3, 2.0022e-13, 1.953e-10)
@@ -108,6 +114,17 @@ _MARTINEZ_TMIN = 2.7
 
 
 def _martinez_k(T, rho):
+    """Conductivity of Martinez and Siegler (2021), Eqs. 9-10 [W m^-1 K^-1].
+
+    k = (a1 rho - a2) k_am(T) + (b1 rho - b2) T^3, with T floored at 2.7 K.
+
+    Parameters
+    ----------
+    T : float
+        Temperature [K].
+    rho : float
+        Density [kg m^-3].
+    """
     t = max(T, _MARTINEZ_TMIN)
     ac, bc, cc, dc, ec, fc, gc, hc, ic = _MARTINEZ_EQ9
     it = 1.0 / t
@@ -118,13 +135,47 @@ def _martinez_k(T, rho):
 
 
 def surface_conductivity(m, T):
+    """Conductivity of the surface material under its law.
+
+    ``hayne2017``: k = ks (1 + R350 T^3) (Hayne et al., 2017, Eq. A4).
+    ``martinez2021``: Martinez and Siegler (2021), Eqs. 9-10, at ``rhos``.
+
+    Parameters
+    ----------
+    m : SurfaceMaterial
+        Surface material.
+    T : float
+        Temperature [K].
+
+    Returns
+    -------
+    float
+        k(T) [W m^-1 K^-1].
+    """
     if m.model == _MARTINEZ:
         return _martinez_k(T, m.rhos)
     return m.ks * (1.0 + m.R350 * T * T * T)
 
 
 def critical_length(m, T):
-    """D*(T) = 8 k / (pi h), h = 4 eps sigma T^3 + sqrt(k rho c_p) sqrt(omega), in meters."""
+    """Critical length below which a feature exchanges heat laterally.
+
+    D*(T) = 8 k / (pi h), with h = 4 eps sigma T^3 + sqrt(k rho c_p) sqrt(omega)
+    and omega = 2 pi / day_s. Same expression as ``criticalLength`` in
+    ``lateral_advisor.h``.
+
+    Parameters
+    ----------
+    m : SurfaceMaterial
+        Surface material.
+    T : float
+        Temperature [K].
+
+    Returns
+    -------
+    float
+        D* [m].
+    """
     k = surface_conductivity(m, T)
     omega = 2.0 * math.pi / m.day_s
     h = (4.0 * m.emissivity * _SIGMA * T ** 3
@@ -135,7 +186,27 @@ def critical_length(m, T):
 # --- geometry ------------------------------------------------------------------
 
 def facet_sizes(vertices, faces, to_m=1.0):
-    """(mean edge length [m], area [m^2]) per valid face, as numpy arrays."""
+    """Size (mean edge length) and area of each valid facet.
+
+    Faces with an index out of range, a non-finite size or area, or zero area
+    are left out, as in ``measureFacetSizes`` in ``lateral_advisor.h``.
+
+    Parameters
+    ----------
+    vertices : array_like, shape (n_vertices, 3)
+        Vertex coordinates in the mesh unit.
+    faces : array_like, shape (n_faces, 3)
+        Vertex indices of each triangle.
+    to_m : float, optional
+        Meters per mesh unit, default 1.0 (1000.0 for kilometers).
+
+    Returns
+    -------
+    size : numpy.ndarray
+        Mean edge length of each valid facet [m].
+    area : numpy.ndarray
+        Area of each valid facet [m^2].
+    """
     import numpy as np
     V = np.asarray(vertices, dtype=np.float64)
     F = np.asarray(faces, dtype=np.int64)
@@ -155,6 +226,27 @@ def facet_sizes(vertices, faces, to_m=1.0):
 
 @dataclass
 class Advice:
+    """Numbers, verdict and log lines of the lateral-conduction advice.
+
+    Attributes
+    ----------
+    verdict : str
+        ``"RECOMMENDED"``, ``"BORDERLINE"``, ``"not needed"`` or
+        ``"UNMEASURED"`` (no valid facet, or D* not finite).
+    dstar_cold, dstar_ice, dstar_sunlit : float
+        D* at 50 K, 110 K and 300 K [m].
+    frac_cold, frac_ice, frac_sunlit : float
+        Fraction of the surface area in facets smaller than D* at each of
+        those temperatures.
+    frac_cold_x2 : float
+        Fraction of the area in facets smaller than 2 D*(50 K).
+    size_median, size_p05, size_p95 : float
+        Median, 5th and 95th percentile facet size by count [m].
+    n_faces : int
+        Number of facets with a valid size.
+    lines : list of str
+        The advice as log lines, filled by :func:`advise_config`.
+    """
     verdict: str = "UNMEASURED"
     dstar_cold: float = 0.0
     dstar_ice: float = 0.0
@@ -171,9 +263,11 @@ class Advice:
 
     @property
     def recommended(self):
+        """True if the verdict is ``"RECOMMENDED"``."""
         return self.verdict == "RECOMMENDED"
 
     def as_dict(self):
+        """All attributes as a dict."""
         return {k: getattr(self, k) for k in (
             "verdict", "dstar_cold", "dstar_ice", "dstar_sunlit", "frac_cold",
             "frac_ice", "frac_sunlit", "frac_cold_x2", "size_median",
@@ -181,13 +275,35 @@ class Advice:
 
 
 def _nearest_rank(sorted_values, q):
+    """Element of rank floor(q (n - 1)) of sorted values, no interpolation. 0.0 if empty."""
     if len(sorted_values) == 0:
         return 0.0
     return float(sorted_values[int(q * (len(sorted_values) - 1))])
 
 
 def evaluate(sizes, areas, material):
-    """The advisor's numbers and verdict (no text). Mirrors evaluateLateralAdvice()."""
+    """Area fractions below D* and the verdict, as ``evaluateLateralAdvice`` computes them.
+
+    The verdict is RECOMMENDED when facets smaller than D*(50 K) hold more
+    than 1% of the area. It is BORDERLINE when they hold more than 0.1%, or
+    facets smaller than 2 D*(50 K) hold more than 1%, and otherwise
+    ``not needed``.
+
+    Parameters
+    ----------
+    sizes : array_like
+        Facet sizes [m].
+    areas : array_like
+        Facet areas [m^2], same length.
+    material : SurfaceMaterial
+        Surface material.
+
+    Returns
+    -------
+    Advice
+        With ``lines`` empty. UNMEASURED when there is no facet, the total
+        area is not positive, or D* is not finite.
+    """
     import numpy as np
     r = Advice()
     r.dstar_cold = critical_length(material, ADVISOR_COLD_T)
@@ -218,9 +334,10 @@ def evaluate(sizes, areas, material):
     return r
 
 
-# --- text (identical to formatLateralAdvice) -------------------------------------
+# --- text (the same as formatLateralAdvice) ---------------------------------------
 
 def _fmt_length(m):
+    """Length [m] in mm, cm, m or km, to three significant digits."""
     a = abs(m)
     if not math.isfinite(m):
         return "%g" % m
@@ -234,6 +351,7 @@ def _fmt_length(m):
 
 
 def _fmt_ratio(x):
+    """Ratio to two significant digits below 10, else rounded to three significant digits."""
     if not (x > 0.0) or not math.isfinite(x):
         return "%g" % x
     if x < 10.0:
@@ -243,6 +361,7 @@ def _fmt_ratio(x):
 
 
 def _fmt_pct(f):
+    """Fraction as a percentage: ``0%``, ``<0.1%``, one decimal below 10%, else none."""
     p = 100.0 * f
     if p == 0.0:
         return "0%"
@@ -254,7 +373,26 @@ def _fmt_pct(f):
 
 
 def format_advice(r, material, lateral_on=False, unit_label="meters", notes=()):
-    """The advisory as log lines, each prefixed ``[lateral-advisor] ``."""
+    """The advice as log lines, the same text as ``formatLateralAdvice``.
+
+    Parameters
+    ----------
+    r : Advice
+        Result of :func:`evaluate`.
+    material : SurfaceMaterial
+        Surface material, for the description line.
+    lateral_on : bool, optional
+        Whether the run has lateral conduction on, default False.
+    unit_label : str, optional
+        How the mesh length unit was read, default ``"meters"``.
+    notes : sequence of str, optional
+        Extra notes, one line each.
+
+    Returns
+    -------
+    list of str
+        Lines, each starting with ``[lateral-advisor] ``.
+    """
     P = "[lateral-advisor] "
     if r.verdict == "UNMEASURED":
         return [P + "WARNING: could not measure the facet sizes of this mesh (or D* is not "
@@ -338,6 +476,7 @@ def format_advice(r, material, lateral_on=False, unit_label="meters", notes=()):
 # --- config resolution -----------------------------------------------------------
 
 def _get(config, dotted, default=None):
+    """Value of a dotted config key, or ``default`` if absent or None."""
     node = config
     for part in dotted.split("."):
         if not isinstance(node, dict) or part not in node:
@@ -347,12 +486,40 @@ def _get(config, dotted, default=None):
 
 
 def surface_material_from_config(config):
-    """(SurfaceMaterial, notes) resolved the way ptm_thermal_sim resolves it.
+    """Surface material of a run config, in the order ``ptm_thermal_sim`` applies it.
 
-    Order, as in main(): body table (or the generic-body defaults plus the
-    inline ``generic_body.surface`` block) -> ``thermophysical.ks_override`` /
-    ``emissivity_override`` -> ``thermophysical.constant_thermal_inertia``
-    collapse (cp = TI^2/(ks rhos), chi = 0) -> conductivity law.
+    The starting point is the body's built-in properties, or for a
+    ``generic_body`` block the engine's generic defaults with the
+    ``generic_body.surface`` values. ``thermophysical.ks_override`` and
+    ``emissivity_override`` replace ks and the emissivity when positive. A
+    positive ``thermophysical.constant_thermal_inertia`` TI then sets
+    cp0 = TI^2 / (ks rhos), with no cp coefficients and chi = 0. Last,
+    ``thermophysical.conductivity_model`` selects the law. For a generic body
+    the solar day is 1 / |1/P_sid - 1/P_orb|, with P_orb = a^1.5 years.
+
+    Parameters
+    ----------
+    config : dict
+        Loaded YAML config.
+
+    Returns
+    -------
+    material : SurfaceMaterial
+    notes : list of str
+        Notes for the log: an unrecognized conductivity law, a per-facet
+        property map, a generic body without a spin period (a 1 d solar day
+        is used) or with ``generic_body.config_file`` (not read).
+
+    Raises
+    ------
+    ValueError
+        If ``simulation.body`` is not a key of ``BODY_CAPABILITIES`` and
+        there is no ``generic_body`` block.
+
+    Notes
+    -----
+    A missing ``simulation.body`` is read as ``"Moon"`` here, and the body
+    name must match the case of ``ptm.body_table`` (``"Moon"``).
     """
     from .body_table import BODY_CAPABILITIES, GENERIC_BODY_SURFACE_DEFAULTS
     notes = []
@@ -418,7 +585,17 @@ def surface_material_from_config(config):
 
 
 def _read_mesh(path):
-    """(vertices, faces) from PLY or OBJ; None when the format is not readable here."""
+    """Vertices and triangles of a PLY or OBJ mesh.
+
+    OBJ polygons are split into triangle fans, and negative OBJ indices count
+    from the last vertex read.
+
+    Returns
+    -------
+    tuple or None
+        ``(vertices, faces)`` as float64 and int64 arrays, or None for any
+        other file suffix.
+    """
     import numpy as np
     path = Path(path)
     suffix = path.suffix.lower()
@@ -442,7 +619,27 @@ def _read_mesh(path):
 
 
 def _icosphere_sizes(resolution, radius_m):
-    """Facet statistics of the engine's procedural icosphere, without building it."""
+    """Facet size and total area of an icosphere, without building it.
+
+    Every facet is taken as an equilateral triangle of area 4 pi R^2 / n,
+    with n = 20 * 4^resolution facets.
+
+    Parameters
+    ----------
+    resolution : int
+        Subdivision level.
+    radius_m : float
+        Sphere radius [m].
+
+    Returns
+    -------
+    size : numpy.ndarray, shape (1,)
+        Edge length [m].
+    area : numpy.ndarray, shape (1,)
+        Total area [m^2].
+    n : int
+        Number of facets.
+    """
     import numpy as np
     n = 20 * 4 ** int(resolution)
     area = 4.0 * math.pi * radius_m ** 2 / n
@@ -451,7 +648,55 @@ def _icosphere_sizes(resolution, radius_m):
 
 
 def advise_config(config_or_path, mesh_units=None, repo_root=None):
-    """The advisory for one run config (dict or YAML path). Never runs the engine."""
+    """Lateral-conduction advice for one run config.
+
+    The surface material comes from :func:`surface_material_from_config`.
+    The mesh is ``mesh.import_file`` or ``generic_body.shape.mesh_file``,
+    found relative to the config's directory and then to ``repo_root``. A
+    mesh unit not given by ``mesh_units`` is taken as kilometers only when
+    the median distance of facet centers from the origin is at most 10,000
+    and lies within a factor of two of the body radius in kilometers, and as
+    meters otherwise. When no body radius confirms the unit, a note gives the
+    verdict for kilometers if it differs. Without a mesh file the facet size is that of an
+    icosphere of resolution ``mesh.resolution`` (6 if absent) with the body
+    radius of ``ptm.body_table``. A body without a row there has no radius,
+    and the verdict is then UNMEASURED.
+
+    Parameters
+    ----------
+    config_or_path : dict or str or pathlib.Path
+        Loaded config, or the path of a YAML config.
+    mesh_units : {"m", "km"}, optional
+        Mesh length unit. Inferred when not given.
+    repo_root : str or pathlib.Path, optional
+        Second directory to resolve a relative mesh path against. Defaults to
+        the current directory.
+
+    Returns
+    -------
+    Advice
+        With ``lines`` set. For a mesh format other than PLY or OBJ the
+        verdict is UNMEASURED with a note.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the mesh file does not exist.
+    ValueError
+        As :func:`surface_material_from_config`.
+
+    Notes
+    -----
+    Not reproduced here: the ``--thermal-inertia`` command-line option and
+    per-facet property maps (a note is added when one is configured).
+
+    Examples
+    --------
+    >>> from ptm.lateral_advisor import advise_config
+    >>> advice = advise_config("my_run.yaml")
+    >>> print(advice.verdict)
+    >>> print("\\n".join(advice.lines))
+    """
     import numpy as np
     if not isinstance(config_or_path, dict):
         import yaml

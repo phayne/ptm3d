@@ -1,19 +1,11 @@
-"""Locating the repository and the engine executables.
+"""Location of the PTM3D checkout, the engine executables and a run's inputs.
 
-Every tutorial notebook and most scripts in the tree re-derive these two
-things. The rules here are the ones already in use, collected in one place:
-
-* a PTM3D checkout is a directory containing ``CMakeLists.txt`` and
-  ``examples/`` (the test the tutorial notebooks use);
-* the engine binaries live in ``<root>/build/bin/``.
-
-Nothing here guesses silently. ``PTM_BUILD_DIR`` and ``PTM_ROOT`` override the
-search, and a value that does not resolve produces a warning on stderr rather
-than a quiet fall-through to some other candidate.
-
-:func:`preflight` answers the other question every consumer re-derives: is
-everything this run needs actually on disk, and if not, what is the command
-that gets it.
+A PTM3D checkout is a directory that contains both ``CMakeLists.txt`` and
+``examples/``, and the engine executables are in ``<root>/build/bin``. The
+environment variables ``PTM_ROOT`` and ``PTM_BUILD_DIR`` take precedence over
+the search, and a value that is not usable is reported on stderr and skipped.
+:func:`preflight` checks that the files a run needs exist and gives the
+command that produces each missing one.
 """
 
 from __future__ import annotations
@@ -46,17 +38,28 @@ _ROOT_MARKERS = ("CMakeLists.txt", "examples")
 
 
 def _looks_like_repo(path: Path) -> bool:
+    """True if ``path`` contains both ``CMakeLists.txt`` and ``examples``."""
     return all((path / m).exists() for m in _ROOT_MARKERS)
 
 
 def find_repo_root(start=None):
-    """Return the PTM3D checkout containing ``start``, or ``None``.
+    """PTM3D checkout that contains a given path.
 
-    Walks upward from ``start`` (default: the current directory) looking for a
-    directory that holds both ``CMakeLists.txt`` and ``examples/``. ``PTM_ROOT``
-    wins if it is set and points at such a directory; if it is set and does
-    not, that is reported on stderr and the walk proceeds, because silently
-    ignoring an explicit setting is how people lose an afternoon.
+    If ``PTM_ROOT`` is set and names a checkout, that checkout is returned.
+    If it is set and does not, a warning goes to stderr and the search
+    continues. The search walks upward from ``start`` (its parent directory
+    if ``start`` is a file) to the first directory holding both
+    ``CMakeLists.txt`` and ``examples``.
+
+    Parameters
+    ----------
+    start : str or pathlib.Path, optional
+        Where to begin. Defaults to the current directory.
+
+    Returns
+    -------
+    pathlib.Path or None
+        The resolved checkout root, or None if there is none.
     """
     env_root = os.environ.get("PTM_ROOT", "").strip()
     if env_root:
@@ -78,7 +81,22 @@ def find_repo_root(start=None):
 
 
 def build_dir_candidates(search_roots=()):
-    """Ordered ``build/bin`` directories to probe, most specific first."""
+    """Directories to search for engine executables, in order.
+
+    ``PTM_BUILD_DIR`` comes first if it names a directory (otherwise a warning
+    goes to stderr), then ``<root>/build/bin`` for each root.
+
+    Parameters
+    ----------
+    search_roots : sequence of str or pathlib.Path, optional
+        Checkout roots. Empty entries are skipped.
+
+    Returns
+    -------
+    list of pathlib.Path
+        Candidate directories. They are not checked for existence, except
+        ``PTM_BUILD_DIR``.
+    """
     out = []
     env_build = os.environ.get("PTM_BUILD_DIR", "").strip()
     if env_build:
@@ -97,12 +115,27 @@ def build_dir_candidates(search_roots=()):
 
 def find_engine_executable(name="ptm_thermal_sim", search_roots=(),
                            extra_candidates=()):
-    """Return the absolute path of engine binary ``name``, or ``None``.
+    """Absolute path of an engine executable.
 
-    ``search_roots`` are checkout roots whose ``build/bin`` is probed first, in
-    order. ``extra_candidates`` are complete paths (absolute, or relative to
-    the current directory) probed after those. ``PTM_BUILD_DIR`` precedes
-    everything.
+    The candidates are tried in the order of :func:`build_dir_candidates`
+    (``PTM_BUILD_DIR``, then ``<root>/build/bin`` for each root), then
+    ``extra_candidates``. With no roots and no extra candidates, only
+    ``PTM_BUILD_DIR`` is searched. The first path that exists is returned. It
+    is not checked for execute permission.
+
+    Parameters
+    ----------
+    name : str, optional
+        Executable name, default ``"ptm_thermal_sim"``.
+    search_roots : sequence of str or pathlib.Path, optional
+        Checkout roots whose ``build/bin`` is searched.
+    extra_candidates : sequence of str or pathlib.Path, optional
+        Full paths, absolute or relative to the current directory.
+
+    Returns
+    -------
+    pathlib.Path or None
+        The resolved path, or None if no candidate exists.
     """
     candidates = [d / name for d in build_dir_candidates(search_roots)]
     candidates.extend(Path(c) for c in extra_candidates)
@@ -114,16 +147,10 @@ def find_engine_executable(name="ptm_thermal_sim", search_roots=(),
 
 
 # --- preflight ----------------------------------------------------------------
-# "Is the binary there, is the config there, are the kernels there, and here is
-# the command that fixes it" is written out longhand in every tutorial notebook
-# and most orchestration scripts. The part worth sharing is not the existence
-# test -- it is the remedy: which of the several fetch commands gets THIS file,
-# spelled exactly as it must be typed.
-#
-# This is the small, run-anything version. gui/gui_core/preflight.py is the
-# large, launch-time one: it takes a whole config and checks dataless cloud
-# files, view-factor face counts and free disk. Different question, kept
-# separate on purpose.
+# Existence checks for a list of files, each with the command that produces a
+# missing one. The GUI's launch check (gui/gui_core/preflight.py) is separate:
+# it takes a whole config and also checks cloud placeholders, view-factor face
+# counts and free disk space.
 
 _BUILD_REMEDY = (
     "build it: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "
@@ -132,27 +159,34 @@ _BUILD_REMEDY = (
     "(INSTALL.md), or point $PTM_BUILD_DIR at an existing build"
 )
 
-#: SPICE kernel subtrees that only the Galilean-system runs need. Everything
-#: else under ``data/kernels`` comes with the Moon/Mercury core set, except the
-#: Bennu entries below.
+#: Kernels under ``data/kernels`` that ``fetch_kernels.py --bodies europa``
+#: adds to the Moon and Mercury core set.
 _EUROPA_KERNELS = ("spk/jup365.bsp", "europa.tm")
 
-#: The same, for (101955) Bennu. ``--bodies moon`` does NOT fetch these, so a
-#: remedy that named it would send the reader back for a second failure on the
-#: same missing file.
+#: Kernels that ``fetch_kernels.py --bodies bennu`` adds for (101955) Bennu.
+#: ``--bodies moon`` does not fetch them.
 _BENNU_KERNELS = ("spk/sb-101955-118_long.bsp", "bennu.tm")
 
 
+#: Parsed manifests, keyed by (path, modification time [ns], size [bytes]).
 _MANIFEST_CACHE = {}
 
 
 def _dataset_remedies(root):
-    """``{repo-relative directory: dataset name}`` from ``data_manifest.json``.
+    """Datasets of ``data/data_manifest.json`` by the directory they unpack to.
 
-    Read from the manifest rather than hard-coded, so a new dataset gets a
-    correct remedy without anyone remembering to update a table here. Cached on
-    the manifest's identity, because a preflight of a dozen paths would
-    otherwise re-read and re-parse the same file a dozen times.
+    The result is cached by the manifest's path, modification time and size.
+
+    Parameters
+    ----------
+    root : str or pathlib.Path or None
+        Checkout root.
+
+    Returns
+    -------
+    dict
+        ``{repo-relative unpack_to directory: dataset name}``. Empty if there
+        is no root or manifest, or the manifest cannot be read.
     """
     manifest = Path(root) / "data" / "data_manifest.json" if root else None
     if manifest is None or not manifest.is_file():
@@ -181,11 +215,29 @@ def _dataset_remedies(root):
 
 
 def remedy_for(path, root=None):
-    """The command that would produce ``path``, or ``None``.
+    """Command that would produce a missing file.
 
-    ``path`` may be absolute or repository-relative. The answer is derived from
-    ``data/data_manifest.json`` for the fetchable datasets, from the kernel
-    layout for SPICE, and from ``INSTALL.md`` for the engine binaries.
+    An engine executable (under ``build/bin/`` or named in
+    :data:`ENGINE_BINARIES`) gets the build command. A file under
+    ``data/kernels`` gets ``scripts/fetch_kernels.py`` with ``--bodies
+    europa``, ``bennu`` or ``moon`` by file name. A file under a dataset
+    directory of ``data/data_manifest.json`` gets ``scripts/fetch_data.py``
+    with that dataset, the longest matching directory first. A file under
+    ``examples/`` or ``configs/`` gets a message saying the checkout is
+    incomplete.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        File, absolute or relative to the checkout root.
+    root : str or pathlib.Path, optional
+        Checkout root. Defaults to :func:`find_repo_root` started from
+        ``path`` when it is absolute, else from the current directory.
+
+    Returns
+    -------
+    str or None
+        The command or note, or None if no rule applies.
     """
     path = Path(path)
     if root is None:
@@ -221,11 +273,24 @@ def remedy_for(path, root=None):
 
 
 class Check:
-    """One prerequisite and whether it is there.
+    """One prerequisite of a run and whether it exists.
 
-    ``path`` is what was looked for, ``what`` how to name it to a human,
-    ``remedy`` the command that would produce it (``None`` when nothing in the
-    repository knows how).
+    Parameters
+    ----------
+    path : pathlib.Path or None
+        File that was looked for.
+    what : str
+        Name shown to the user.
+    remedy : str or None
+        Command that would produce the file, or None if none is known.
+    found : bool
+        Whether the file exists.
+
+    Attributes
+    ----------
+    path, what, remedy : as above
+    found : bool
+        ``bool(found)``.
     """
 
     __slots__ = ("path", "what", "remedy", "found")
@@ -244,16 +309,33 @@ class Check:
 
 
 class MissingPrerequisites(FileNotFoundError):
-    """Raised by :meth:`Report.raise_if_missing`. A ``FileNotFoundError``, so
-    existing ``except FileNotFoundError`` handlers keep working."""
+    """Error raised by :meth:`Report.raise_if_missing`.
+
+    A subclass of ``FileNotFoundError``, so a handler for that exception also
+    catches it.
+    """
 
 
 class Report:
-    """The result of :func:`preflight`.
+    """Result of :func:`preflight`.
 
-    ``print(report)`` gives one line per prerequisite;
-    :meth:`raise_if_missing` raises with the remedies for the missing ones.
-    :attr:`engine` is the resolved engine path when one was requested.
+    ``str(report)`` has one line per prerequisite, then the checkout root and
+    the engine path when they are known.
+
+    Parameters
+    ----------
+    checks : iterable of Check
+        The prerequisites.
+    root : pathlib.Path, optional
+        Checkout root.
+    engine : pathlib.Path, optional
+        Path of the engine executable, if one was requested and found.
+
+    Attributes
+    ----------
+    checks : list of Check
+    root : pathlib.Path or None
+    engine : pathlib.Path or None
     """
 
     def __init__(self, checks, root=None, engine=None):
@@ -267,14 +349,17 @@ class Report:
 
     @property
     def ok(self):
+        """True if every prerequisite exists."""
         return all(c.found for c in self.checks)
 
     @property
     def missing(self):
+        """Checks whose file does not exist."""
         return [c for c in self.checks if not c.found]
 
     @property
     def found(self):
+        """Checks whose file exists."""
         return [c for c in self.checks if c.found]
 
     def __str__(self):
@@ -286,11 +371,18 @@ class Report:
         return "\n".join(lines)
 
     def raise_if_missing(self):
-        """Raise :class:`MissingPrerequisites` if anything is absent.
+        """Raise an error if any prerequisite is missing.
 
-        The message names each missing item and the command that produces it,
-        which is the whole point: a bare ``FileNotFoundError`` on
-        ``jup365.bsp`` sends the reader to a search engine.
+        Returns
+        -------
+        Report
+            This report, when nothing is missing.
+
+        Raises
+        ------
+        MissingPrerequisites
+            If a prerequisite is missing. The message names each missing
+            item and the command that produces it.
         """
         if self.ok:
             return self
@@ -303,27 +395,46 @@ class Report:
 
 
 def preflight(items=(), root=None, engine=None, start=None):
-    """Check that everything a run needs is present, with the fix for what is not.
+    """Check that the files a run needs exist.
 
-    ::
+    Nothing is fetched or built, and a missing file does not raise. A
+    relative ``data/...`` path is looked for under the checkout first and,
+    if it is not there and ``PTM_DATA_ROOT`` is set, under
+    ``$PTM_DATA_ROOT``.
 
-        from ptm import paths
-        pre = paths.preflight(
-            [CONFIG, "data/kernels/lsk/naif0012.tls"],
-            engine="ptm_thermal_sim")
-        print(pre)
-        pre.raise_if_missing()
-        binary = pre.engine
+    Parameters
+    ----------
+    items : iterable, optional
+        Paths, absolute or relative to ``root``, or ``(path, what)`` and
+        ``(path, what, remedy)`` tuples that set the displayed name and the
+        remedy. The remedy otherwise comes from :func:`remedy_for`.
+    root : str or pathlib.Path, optional
+        Checkout root. Defaults to :func:`find_repo_root` from ``start``.
+    engine : str, optional
+        Name of an engine executable to locate with
+        :func:`find_engine_executable` under ``root``.
+    start : str or pathlib.Path, optional
+        Where the search for the checkout begins when ``root`` is not given.
 
-    ``items`` are paths -- absolute, or relative to ``root`` -- or
-    ``(path, what)`` / ``(path, what, remedy)`` tuples when the default naming
-    or the inferred remedy is not what you want. ``engine`` names an engine
-    binary to locate through :func:`find_engine_executable`; the result is
-    :attr:`Report.engine`.
+    Returns
+    -------
+    Report
+        One :class:`Check` per item, preceded by the engine when requested.
 
-    ``root`` defaults to the checkout found from ``start`` (or the current
-    directory). Nothing is fetched, nothing is built and nothing raises here:
-    the report is data, and :meth:`Report.raise_if_missing` is the decision.
+    Notes
+    -----
+    The engine resolves a relative ``data/...`` path in the other order. With
+    ``PTM_DATA_ROOT`` set it uses only ``$PTM_DATA_ROOT``, so a file found here
+    under the checkout can still be missing for the engine.
+
+    Examples
+    --------
+    >>> from ptm import paths
+    >>> pre = paths.preflight(["data/kernels/lsk/naif0012.tls"],
+    ...                       engine="ptm_thermal_sim")
+    >>> print(pre)
+    >>> pre.raise_if_missing()
+    >>> binary = pre.engine
     """
     if root is None:
         root = find_repo_root(start)
@@ -351,8 +462,8 @@ def preflight(items=(), root=None, engine=None, start=None):
         rel = path.as_posix()
         if not path.is_absolute() and root is not None:
             path = root / path
-        # Same contract as the engine: a relative data/... path resolves under
-        # $PTM_DATA_ROOT first (it points AT the data directory), then <repo>/data.
+        # A relative data/... path not found under the checkout is tried under
+        # $PTM_DATA_ROOT, which names the data directory itself.
         if what is None:
             try:
                 what = str(path.relative_to(root)) if root else str(path)
