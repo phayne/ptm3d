@@ -294,7 +294,7 @@ int main() {
                 check("zenith terrain_ir = 0 (pure sky)", at(f, 0, kFaceZenith, kCompTerrainIR, 0),
                       0.0, 1e-12, fails);
                 check("T_face reported", f.t_face[0], fx.T, 1e-12, fails);
-                std::printf("  (the design's lander-underside anchor: %.1f W/m^2 at T = %.1f K)\n",
+                std::printf("  (nadir terrain IR: %.1f W/m^2 at T = %.1f K)\n",
                             want_ir, fx.T);
             }
         }
@@ -590,7 +590,7 @@ int main() {
     // horizontal clears the sphere, and the output must be the same to the last
     // bit with and without the test.
     {
-        std::printf("\n--- ARM K: open-patch body sphere (PTM-823) ---\n");
+        std::printf("\n--- ARM K: open-patch body sphere ---\n");
         const double R = 1.0e6 - 1000.0;
         auto sphere = [R](const std::array<double, 3>& o, const std::array<double, 3>& d) {
             const double b = o[0]*d[0] + o[1]*d[1] + o[2]*d[2];

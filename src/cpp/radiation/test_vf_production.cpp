@@ -1340,12 +1340,12 @@ int main(int argc, char** argv) {
                   << "  builder, and ptm_thermal_sim also switches to it on its own once\n"
                   << "  the sparse matrix would not fit in memory -- so which estimator a\n"
                   << "  production run used has been decided by a memory threshold, with\n"
-                  << "  no gate on the other side of it. Until 2026-08-23 its near-field\n"
-                  << "  kernel was a private copy: already double-area, but with NO\n"
-                  << "  physical bound (F_ij = 4.59 at a 10 degree dihedral, 16.75 at 5),\n"
-                  << "  no canonical ordering, and a grazing cut at exactly 0 instead of\n"
-                  << "  1e-6. It now calls the same radiation::nearFieldPairIntegral() the\n"
-                  << "  sparse builder calls. These arms are what holds that.\n";
+                  << "  no gate on the other side of it. Its near-field kernel is the\n"
+                  << "  radiation::nearFieldPairIntegral() the sparse builder calls, with\n"
+                  << "  the bound A_i F_ij <= min(A_i, A_j), canonical pair ordering and\n"
+                  << "  the 1e-6 grazing cut. These arms check its closed forms, its\n"
+                  << "  reciprocity, its closure and its agreement with the sparse\n"
+                  << "  builder.\n";
 
         // The cap at 20 x 36 (1,404 faces), one level below the finest of arm I.
         // Densifying the H-matrix takes one matvec per column, O(n nnz), so the
@@ -1523,16 +1523,16 @@ int main(int argc, char** argv) {
                   << "  computeViewFactorRow / computeViewFactorColumn, the cross\n"
                   << "  generators ACA samples to build a low-rank factorization. The\n"
                   << "  first refines a close pair with the shared near-field\n"
-                  << "  quadrature; until 2026-08-23 the other two did not, so whether a\n"
-                  << "  pair got the near-field physics depended on where the OCTREE put\n"
-                  << "  it -- not on the pair. This arm compares the production block\n"
+                  << "  quadrature, and the other two must as well. Otherwise whether a\n"
+                  << "  pair gets the near-field physics depends on where the OCTREE puts\n"
+                  << "  it, not on the pair. This arm compares the production block\n"
                   << "  decomposition against the same builder collapsed onto a single\n"
                   << "  exact block (min_block_size >= n_faces), so the decomposition is\n"
                   << "  the only variable.\n"
                   << "  NOTE: reciprocity cannot see this. Both cross generators evaluate\n"
                   << "  the SAME M1 expression, and M1 satisfies A_i F_ij = A_j F_ji as an\n"
                   << "  algebraic identity, so an all-M1 block is perfectly reciprocal and\n"
-                  << "  perfectly wrong. [H2] reads 4e-14 with the gap wide open.\n";
+                  << "  perfectly wrong. [H2] does not see the gap.\n";
 
         BuiltMesh b = buildSphericalCap(0.2, 100.0, 20, 36);
         auto cfg = noTruncationConfig(b.mesh->faces.size());
@@ -1644,13 +1644,13 @@ int main(int argc, char** argv) {
         std::cout << "\n=== ARM M: the MONTE-CARLO ray-gather builder ===\n";
         std::cout << "  radiation.use_monte_carlo_vf selects a THIRD in-engine builder,\n"
                   << "  because H-matrix build memory is infeasible above roughly 4M\n"
-                  << "  faces. Until 2026-08-23 it was ungated, it was NOT reciprocal at\n"
-                  << "  any ray budget, and it had no near-field treatment at all: a\n"
-                  << "  touching pair was estimated by the same centroid-launched\n"
-                  << "  hemisphere sampler as a distant one, so it carried exactly the\n"
-                  << "  M1 bias the other two builders removed. It now combines the two\n"
-                  << "  directions of each pair and takes in-window pairs from the shared\n"
-                  << "  quadrature. This arm holds that.\n";
+                  << "  faces. It combines the two directions of each pair, so it is\n"
+                  << "  reciprocal at any ray budget, and it takes in-window pairs from\n"
+                  << "  the shared near-field quadrature, so a touching pair does not\n"
+                  << "  carry the M1 bias of a centroid-launched hemisphere sampler.\n"
+                  << "  This arm checks its terrain view factor against the closed\n"
+                  << "  form, its reciprocity and its near-field agreement with the\n"
+                  << "  sparse builder.\n";
 
         // A 12 x 20 cap (460 faces): small enough for 200,000 rays per face to
         // take seconds, and coarse enough that much of its coupling is near

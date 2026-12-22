@@ -282,7 +282,7 @@ int main() {
     bool leak = occludedBuggy(sRim, fc, n, sd);
     check("BUGGY offset (2cm n + 1cm s, tnear 1cm) -> LEAK (lit)", leak, false);
     printf("     [buggy offset lifts the origin ~29 mm off the wall plane -> above the 2.47 mm rim: %s]\n",
-           leak?"SHADOWED":"lit (the diagnosed leak)");
+           leak?"SHADOWED":"lit (the leak)");
     // (B) and (C) Rise epsilon skips the 0.12 mm relief and blocks on the 2.47 mm rim
     unsigned op; double odz, msdz;
     bool ss = occludedRiseEps(sRim, fc, sd, n, src, h_eps, op, odz, msdz);

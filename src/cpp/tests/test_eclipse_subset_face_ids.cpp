@@ -256,7 +256,7 @@ int main() {
     const std::string pos = writePositions();
     std::printf("test_eclipse_subset_face_ids: %zu faces (open patch; %zu plateau), Sun el %.0f deg, "
                 "Earth-Sun separation 40 / 1.0 / 0.8 deg\n", F.size(), F.size() - plateau0, kSunEl);
-    std::printf("  face-id interface present: %s\n", HasIdLegacy<IlluminationModel>::value ? "yes" : "NO (pre-fix engine)");
+    std::printf("  face-id interface present: %s\n", HasIdLegacy<IlluminationModel>::value ? "yes" : "NO");
 
     const std::vector<EnvArm> arms = {
         {"offset origin (default)", {}},
@@ -291,7 +291,7 @@ int main() {
             }
         }
         if (leg.subset_mismatch < 0)
-            std::printf("  [SKIP] B, C: subset property (pre-fix engine has no face-id interface)\n");
+            std::printf("  [SKIP] B, C: subset property (this engine has no face-id interface)\n");
         else {
             check(leg.compact_refused == 1, "C: compacted face arrays (ids 0..m-1 of a subset copy) are refused");
             check(leg.subset_mismatch == 0,
