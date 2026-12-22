@@ -342,7 +342,7 @@ int main() {
                     kProbeDeltas, Zd, contamination);
         check(contamination < 1.0e-6,
               "W2: the finite column is semi-infinite to far better than the "
-              "error floor at the deepest probe (needs Zd >= 4.6 + z/delta; "
+              "error floor at the deepest probe (needs Zd >= 6.9 + z/delta; "
               "b = 15 gives Zd = 15)");
     }
 

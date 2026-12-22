@@ -231,7 +231,7 @@ static void test4_oblate_limb() {
         const double r_persp = 671000.0 * std::sin(lo);   // what asin(R_eff/d) must reproduce
         const double r_ortho = effectiveLimbRadiusOrtho(J, o, add_sun(o, wdir));
         const double r_eng = effectiveLimbRadius(J, o, add_sun(o, wdir));
-        std::printf("     perspective vs orthographic limb at 671,000 km, limb latitude 30 deg: %.3f km\n",
+        std::printf("     perspective vs orthographic limb at 671,000 km, position angle 30 deg from the equator: %.3f km\n",
                     std::fabs(r_persp - r_ortho));
         check(std::fabs(r_persp - r_eng) < 1e-3, "engine limb (tangent cone) vs independent cone search (km)",
               std::fabs(r_persp - r_eng), 1e-3);

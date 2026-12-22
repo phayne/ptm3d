@@ -129,7 +129,7 @@ int main() {
         const double d67 = cd::missedFlashDeltaT(F, 65.0, 0.9, 110.0, 6.72 * 60.0);
         check(std::fabs(d35 - 16.0) < 1.5 && std::fabs(d67 - 7.0) < 1.5,
               "Europa: " + std::to_string(d35) + " K at 35.5 min, " + std::to_string(d67) +
-                  " K at 6.7 min (expected ~16 K, ~6 K)");
+                  " K at 6.7 min (expected ~16 K, ~7 K)");
         const double cap = F / (4.0 * 0.9 * 5.670374419e-8 * 110.0 * 110.0 * 110.0);
         check(near(cd::missedFlashDeltaT(F, 65.0, 0.9, 110.0, 1e9), cap, 1e-12), "long step: the radiative cap");
     }

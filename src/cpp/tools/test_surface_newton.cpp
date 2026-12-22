@@ -452,7 +452,7 @@ int main(int argc, char** argv)
                     "(seed = upper bracket in all four rows):\n");
         struct Variant { const char* label; int iters; double omega; };
         const Variant variants[] = {
-            {"max_iter=10, w=0.8  (SHIPPING)", 10, 0.8},
+            {"max_iter=10, w=0.8  (baseline)", 10, 0.8},
             {"max_iter=12, w=0.8           ", 12, 0.8},
             {"max_iter=20, w=0.8           ", 20, 0.8},
             {"max_iter=10, w=1.0           ", 10, 1.0},
@@ -710,10 +710,10 @@ int main(int argc, char** argv)
         // The last evaluation of f in newton_eqfix takes no step. The earlier
         // loop steps on every evaluation, so its one count is both.
         std::printf("  median Newton work, cold root<=60 K: eqfix %.1f steps / %.1f f-evals"
-                    "   shipping %.1f both\n",
+                    "   pre-fix loop %.1f both\n",
                     medi(st_cold), medi(it_cold), medi(it_ship_cold));
         std::printf("  median Newton work, warm root >60 K: eqfix %.1f steps / %.1f f-evals"
-                    "   shipping %.1f both\n",
+                    "   pre-fix loop %.1f both\n",
                     medi(st_warm), medi(it_warm), medi(it_ship_warm));
         std::printf("  globalization: %ld non-finite / non-positive results\n", n_div);
         std::printf("  float32 iteration-cap hits: %ld with ulp floor, %ld without\n",
@@ -897,7 +897,7 @@ int main(int argc, char** argv)
             {"cold zero-forcing column (24 K)",   0.0, 7.4e-4, 3.307907e-3, 24.1226},
             {"hot lit face (375 K)",           1197.0, 7.4e-4, 3.307907e-3, 370.0},
             {"terminator (Qs=1361, T1=40 K)",  1361.0, 7.4e-4, 3.307907e-3,  40.0},
-            {"Europa noon",                     170.0, 3.0e-3, 2.0e-3,      120.0},
+            {"warm noon (Qs=170, T1=120 K)",   170.0, 3.0e-3, 2.0e-3,      120.0},
         };
         std::printf("=== G4: Newton work, pre-unification vs shipped ===\n");
         std::printf("    %-34s %12s %12s %14s %14s\n", "case",
@@ -939,10 +939,10 @@ int main(int argc, char** argv)
 
     // ---- Verdict -----------------------------------------------------------
     if (!(worst_emul <= kEmulationTol_K)) {
-        std::printf("[test_surface_newton] FAIL: the local Newton emulation no longer "
-                    "reproduces the shipping surfTemp (max disagreement %.3e K > %.1e K). "
-                    "The 'pre-fix' column is therefore not trustworthy -- re-sync "
-                    "newton_emulated() with thermal_model.cpp::surfTemp.\n",
+        std::printf("[test_surface_newton] FAIL: newton_eqfix(), the local copy of the "
+                    "solveSurfaceBC loop, does not reproduce the shipping surfTemp (max disagreement %.3e K > %.1e K). "
+                    "The precision table is therefore not trustworthy. Re-sync "
+                    "newton_eqfix() with thermal_model.cpp::solveSurfaceBC.\n",
                     worst_emul, kEmulationTol_K);
         return 1;
     }
@@ -962,8 +962,8 @@ int main(int argc, char** argv)
     if (!(worst_ship_phys <= kGatePhysicalResidual_K)) {
         std::printf("[test_surface_newton] FAIL: shipping surfTemp worst |dT| vs the "
                     "bisection root = %.6f K on the science-relevant T1 <= 150 K "
-                    "subset, tolerance %.3f K (the Newton loop's own declared "
-                    "tolerance) (scalar surface-Newton defect).\n",
+                    "subset, tolerance %.3f K (twice the Newton loop's tolerance "
+                    "kSurfaceBCTolK) (scalar surface-Newton defect).\n",
                     worst_ship_phys, kGatePhysicalResidual_K);
         return 1;
     }

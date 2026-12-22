@@ -653,6 +653,6 @@ int main() {
     if (envInt("G10P_SPLITCHECK", 0))
         std::printf("SPLIT-ONLY check (balanced vs monolithic CN, same vertical scheme, bars on the difference and "
                     "on the increment phase): %d case(s) fail\n", split_fails);
-    std::printf(fails ? "\nRESULT: FAIL (%d balanced-split cases)\n" : "\nRESULT: PASS (all balanced-split cases)\n", fails);
+    std::printf(fails ? "\nRESULT: FAIL (%d scored cases)\n" : "\nRESULT: PASS (all scored cases)\n", fails);
     return fails ? 1 : 0;
 }
