@@ -619,7 +619,7 @@ bool runFluxCubePass(const PassInputs& in, std::string& err) {
                  << line.str() << "\n";
         }
         if (total_open > 0)
-            std::cerr << "  [flux-cubes] NOTE: " << total_open << " cube(s) see the "
+            std::cerr << "  [flux-cubes] NOTE: horizon gap: " << total_open << " cube(s) see the "
                          "body-sphere cap through a gap in the mesh horizon. Their sun and primary "
                          "rays there are blocked by the sphere, not counted "
                          "as clear sky.\n";
