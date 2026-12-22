@@ -1,40 +1,13 @@
-"""What the engine actually reads from a YAML config, and with what default.
+"""Config keys the engine reads from a YAML file, and their defaults.
 
-``ConfigParser::loadFromYAML`` (``src/cpp/tools/config_parser.cpp``) is the only
-authority on which keys exist. Every key goes through ``getWithDefault``, there
-is no required key, and an empty YAML file is a valid config -- so a
-misspelled key is not an error, it is silence. Anything on the Python side that
-wants to know "is this a real key?" or "what happens if I leave it out?" has,
-until now, had to answer from documentation that covers 87 of the keys.
-
-This module answers from the source:
-
-* :func:`parse_engine_config` reads ``config_parser.h`` and
-  ``config_parser.cpp`` and returns ``{dotted key: default}`` for every key the
-  parser consumes.
-* :data:`ENGINE_DEFAULTS` in ``ptm/engine_defaults.py`` is that result,
-  committed, so the table is available without the C++ sources at hand.
-* ``src/python/tests/test_config_parity.py`` re-derives the table from the
-  sources and fails if it no longer matches the committed one. A default that
-  drifts in C++ therefore breaks a test instead of quietly changing what the
-  Python layer believes.
-
-Regenerate after an intentional engine change::
-
-    python3 -m ptm.engine_config --regenerate
-
-Limits worth stating: the parse is textual, so it tracks the shape of
-``loadFromYAML`` as written today (``getWithDefault(node, "key", ...)`` inside
-``if (root["section"])`` blocks). If that shape changes, the parse loses keys
--- which is why the test asserts a floor on the key count and on the set of
-sections, instead of trusting whatever it happens to find.
-
-One textual ambiguity is resolved rather than assumed away.
-``const auto& X = Y["Z"];`` is written for both a section and a single key, and
-reading every one of them as a section dropped the keys bound that way while
-still reporting the table current. See
-:func:`_section_aliases`: an alias is a section only if the parser goes on to
-read keys OUT of it.
+``ConfigParser::loadFromYAML`` in ``src/cpp/tools/config_parser.cpp`` defines
+which keys exist. No key is required, and a key the parser does not read has no
+effect (the engine warns about it). This module derives the keys and defaults
+from the C++ sources by a textual parse, and :data:`ENGINE_DEFAULTS` in
+``ptm.engine_defaults`` holds the result committed. ``test_config_parity``
+re-derives the table and fails when the two differ, or when the parse finds
+too few keys or a different set of sections. Regenerate the table with
+``python3 -m ptm.engine_config --regenerate``.
 """
 
 from __future__ import annotations
@@ -72,26 +45,53 @@ _EMPTY_LITERALS = {"std::string{}", "std::string()", 'std::string("")', '""', "{
 # --------------------------------------------------------------------------
 
 def known_keys():
-    """Every dotted key the engine's YAML parser consumes."""
+    """Dotted config keys the engine's YAML parser reads.
+
+    Returns
+    -------
+    set of str
+        Keys such as ``"thermal.use_gpu"``.
+    """
     return set(ENGINE_DEFAULTS)
 
 
 def default_for(key):
-    """The engine's default for ``key``. Raises ``KeyError`` if unknown.
+    """Engine default of one config key.
 
-    ``None`` means the key exists but has no literal default in the parser
-    (a sequence, or a value read outside ``getWithDefault``); those keys are
-    listed in :data:`KEYS_WITHOUT_DEFAULT`.
+    Parameters
+    ----------
+    key : str
+        Dotted key, e.g. ``"thermal.use_gpu"``.
+
+    Returns
+    -------
+    object
+        The default value. None means the parser reads the key without a
+        literal default (a list, or a value read by subscript). Such keys are
+        listed in :data:`KEYS_WITHOUT_DEFAULT`.
+
+    Raises
+    ------
+    KeyError
+        If the parser does not read ``key``.
     """
     return ENGINE_DEFAULTS[key]
 
 
 def get_dotted(config, dotted):
-    """``get_dotted(cfg, 'thermal.use_gpu')``, or ``None`` if absent.
+    """Value of a nested config key given by a dotted path.
 
-    Here rather than in the caller because the friction audit counted **seven
-    dialects** of "set a nested config key by path" across nineteen sweep
-    scripts, and this is the config module.
+    Parameters
+    ----------
+    config : dict
+        Loaded YAML config.
+    dotted : str
+        Dotted key, e.g. ``"thermal.use_gpu"``.
+
+    Returns
+    -------
+    object
+        The value, or None if any part of the path is absent.
     """
     node = config
     for part in dotted.split("."):
@@ -102,7 +102,20 @@ def get_dotted(config, dotted):
 
 
 def set_dotted(config, dotted, value):
-    """Set ``cfg['a']['b'] = value`` from ``'a.b'``, creating dicts as needed."""
+    """Set a nested config key given by a dotted path.
+
+    Missing levels are created as dicts, and a level that holds a non-dict
+    value is replaced by an empty dict.
+
+    Parameters
+    ----------
+    config : dict
+        Loaded YAML config, modified in place.
+    dotted : str
+        Dotted key, e.g. ``"thermal.use_gpu"``.
+    value : object
+        Value to store.
+    """
     parts = dotted.split(".")
     node = config
     for part in parts[:-1]:
@@ -115,11 +128,23 @@ def set_dotted(config, dotted, value):
 
 
 def flatten_config(config, prefix=""):
-    """Flatten a loaded YAML config to ``{dotted key: value}``.
+    """Flatten a loaded YAML config to dotted keys.
 
-    Mapping values are descended into; everything else is a leaf. ``engine_env``
-    is returned whole, because it is a free-form table of environment variables
-    rather than a set of known keys.
+    Every dict value is descended into and every other value is a leaf.
+    ``engine_env`` is kept whole, because it is a free-form table of
+    environment variables rather than a set of config keys.
+
+    Parameters
+    ----------
+    config : dict or None
+        Loaded YAML config.
+    prefix : str, optional
+        Dotted path of ``config`` itself, default ``""``.
+
+    Returns
+    -------
+    dict
+        ``{dotted key: value}``.
     """
     out = {}
     for key, value in (config or {}).items():
@@ -134,9 +159,20 @@ def flatten_config(config, prefix=""):
 
 
 def unknown_keys(config):
-    """Dotted keys in ``config`` that the engine's parser never reads.
+    """Dotted keys in a config that the engine's parser does not read.
 
-    The engine does not reject these; it does not see them at all. Sorted.
+    Such keys have no effect on a run. The engine warns about them but does not
+    stop. ``engine_env`` is not checked.
+
+    Parameters
+    ----------
+    config : dict or None
+        Loaded YAML config.
+
+    Returns
+    -------
+    list of str
+        Sorted dotted keys.
     """
     known = known_keys()
     unknown = []
@@ -145,7 +181,7 @@ def unknown_keys(config):
             continue
         if dotted in known:
             continue
-        # A parent that is itself a known key's prefix is a section, not a leaf.
+        # A prefix of a known key is a section, not an unknown leaf.
         if any(k.startswith(dotted + ".") for k in known):
             continue
         unknown.append(dotted)
@@ -157,6 +193,7 @@ def unknown_keys(config):
 # --------------------------------------------------------------------------
 
 def _strip_comments(text):
+    """C++ source text with ``//`` and ``/* */`` comments removed."""
     text = re.sub(r"//[^\n]*", "", text)
     return re.sub(r"/\*.*?\*/", "", text, flags=re.S)
 
@@ -164,8 +201,21 @@ def _strip_comments(text):
 def _cxx_literal(token):
     """Convert a C++ default-initializer token to a Python value.
 
-    Returns the pair ``(ok, value)``; ``ok`` is False for anything that is not
-    a plain literal, so the caller can report it rather than guess.
+    Booleans, string literals, integers and floating-point literals (with an
+    optional ``f`` suffix) are converted, and the empty-string and empty-brace
+    spellings become ``""``.
+
+    Parameters
+    ----------
+    token : str or None
+        Initializer text. None (no initializer) gives None.
+
+    Returns
+    -------
+    ok : bool
+        False if the token is not a plain literal.
+    value : object
+        The converted value, or the stripped token when ``ok`` is False.
     """
     if token is None:
         return True, None
@@ -185,7 +235,26 @@ def _cxx_literal(token):
 
 
 def _parse_struct_defaults(header_text):
-    """``{'time.body': ('std::string', '"Europa"'), ...}`` from the header."""
+    """Fields and default initializers of ``struct SimulationConfig``.
+
+    Nested structs are flattened by their member name, one declaration per
+    line, e.g. ``{'time.body': ('std::string', '"Europa"')}``.
+
+    Parameters
+    ----------
+    header_text : str
+        Text of ``config_parser.h``.
+
+    Returns
+    -------
+    dict
+        ``{dotted field: (type, initializer text or None)}``.
+
+    Raises
+    ------
+    ValueError
+        If the struct's braces do not balance.
+    """
     start = header_text.index("struct SimulationConfig")
     brace = header_text.index("{", start)
     depth = 0
@@ -245,22 +314,32 @@ _TOKEN_RE = re.compile(
     r'|(\w+)\["([^"]+)"\]'
 )
 
-#: Just the binding, for the pre-scan that decides what each one MEANS.
+#: The ``const auto&`` binding alone, for the scan in :func:`_section_aliases`.
 _BIND_RE = re.compile(r'const\s+auto&\s+(\w+)\s*=\s*(\w+)\["([^"]+)"\]')
 
-#: "not in the middle of an identifier". `\b` is wrong here: it would still let
-#: `d` match the tail of `rad`, because `d` is a word character on both sides.
+#: Not preceded by an identifier character. A ``\b`` boundary would let an alias
+#: ``d`` match the tail of ``rad``.
 _WORD_L = r'(?<![A-Za-z0-9_])'
 
 
 def _balanced_body(text, start):
-    """``text`` from ``start`` to the close of the first brace-balanced block.
+    """Text from ``start`` to the close of the first brace-balanced block.
 
-    Falls back to the rest of the file if the braces do not balance, so a parse
-    that cannot find the end still sees at least what it saw before -- the
-    caller's other guards (the key-count floor, the section set) are what catch
-    a genuinely broken parse, and losing everything here would just move the
-    failure somewhere less legible.
+    If there is no opening brace or the braces do not balance, the rest of the
+    text is returned. A broken parse is then caught by the key-count and
+    section checks of the parity test.
+
+    Parameters
+    ----------
+    text : str
+        Source text.
+    start : int
+        Offset at which the block's header begins.
+
+    Returns
+    -------
+    str
+        ``text[start:]`` up to and including the closing brace.
     """
     open_at = text.find("{", start)
     if open_at < 0:
@@ -277,33 +356,31 @@ def _balanced_body(text, start):
 
 
 def _section_aliases(body):
-    """Names bound by ``const auto& X = Y["Z"];`` that are really SECTIONS.
+    """Names bound by ``const auto& X = Y["Z"]`` that stand for sections.
 
-    ``const auto&`` says nothing about what was bound. The parser uses it for
-    two different things:
+    The parser binds both sections (``const auto& output = root["output"]``)
+    and single keys (``const auto& d = output["map_depths_m"]``) this way. A
+    name is a section if keys are read from it, as ``getWithDefault(X, "k",
+    ...)`` or ``X["k"]``. A bound key is used as a value and is never
+    subscripted with a key name. A section's keys are added to the table and
+    the section itself is not, so reading a bound key as a section would drop
+    the key from the table.
 
-        const auto& output = root["output"];        a SECTION -- Z is a section
-                                                    name and its keys follow
-        const auto& d = output["map_depths_m"];     a KEY -- Z is the key, and
-                                                    the alias is the value
+    Parameters
+    ----------
+    body : str
+        Text of ``loadFromYAML`` with comments removed.
 
-    Reading both as the first was the second
-    form put ``output.map_depths_m`` in the SECTIONS set, and sections are
-    excluded from the defaults table, so the key was dropped -- while
-    ``python3 -m ptm.engine_config`` still printed "engine_defaults.py is
-    current". A table that silently loses a key while reporting itself current
-    is worse than one that fails, because everything downstream (the GUI's
-    key check, the dead-key audit) then agrees the key does not exist.
+    Returns
+    -------
+    set of str
+        Alias names used as sections.
 
-    The distinguishing fact is USE, not spelling: a section is a node you go on
-    to read keys OUT of, either as ``getWithDefault(X, "k", ...)`` or as
-    ``X["k"]``. A bound KEY is used as a value -- iterated, ``.as<T>()``,
-    ``.IsSequence()`` -- and never subscripted with a key name.
-
-    A name bound twice is a hard error rather than a guess: this returns one
-    verdict per NAME, so two bindings with different roles cannot both be
-    honored, and picking one silently is the class of failure this function
-    exists to close.
+    Raises
+    ------
+    ValueError
+        If one name is bound more than once, because the classification is by
+        name.
     """
     bound = {}
     for match in _BIND_RE.finditer(body):
@@ -315,14 +392,9 @@ def _section_aliases(body):
                 f"{match.group(3)!r}). This extractor classifies an alias by "
                 f"name, so it cannot tell the two apart; rename one.")
         bound[name] = match.group(3)
-    # ⛔ `_WORD_L` is not decoration. Without it, `d["` matches inside `rad["`,
-    # and `config_parser.cpp` really does contain `rad["`, `gb["`, `spin["`,
-    # `mesh["`, `thermal["`, `shape["` and `output["` -- so an alias named `d`,
-    # `b`, `n`, `e`, `h` or `l` would be classified as a SECTION by a subscript
-    # written somewhere else entirely, and its key would be dropped exactly as
-    # before. Found in review, reproduced against the shipped source shape, and
-    # pinned by the second half of
-    # test_config_parity.test_an_aliased_key_is_not_read_as_a_section.
+    # The name must not follow an identifier character. Otherwise a short alias
+    # such as `d` would match inside `rad["` and be taken for a section
+    # (test_config_parity.test_an_aliased_key_is_not_read_as_a_section).
     used_as_section = set()
     for name in bound:
         escaped = _WORD_L + re.escape(name)
@@ -333,15 +405,38 @@ def _section_aliases(body):
 
 
 def parse_engine_config(repo_root):
-    """Derive the engine's config surface from the C++ parser sources.
+    """Derive the config keys and their defaults from the C++ parser sources.
 
-    Returns ``(defaults, no_default, unparsed)``:
+    Reads ``src/cpp/tools/config_parser.h`` (the defaults of the
+    ``SimulationConfig`` fields) and the body of ``loadFromYAML`` in
+    ``src/cpp/tools/config_parser.cpp`` (which key fills which field, or a
+    literal default). Keys are read from ``getWithDefault(node, "key", ...)``
+    calls and ``node["key"]`` subscripts, with sections bound as
+    ``const auto& X = Y["Z"]``. A key read by subscript has no default.
 
-    * ``defaults``   ``{dotted key: python value}`` for every leaf key
-    * ``no_default`` sorted keys read without a literal default
-    * ``unparsed``   ``[(key, c++ token)]`` defaults that are not plain
-      literals -- empty on a healthy parse, and something the caller should
-      surface rather than swallow
+    Parameters
+    ----------
+    repo_root : str or pathlib.Path
+        Root of a PTM3D checkout.
+
+    Returns
+    -------
+    defaults : dict
+        ``{dotted key: default}`` for every key, None where there is no
+        literal default.
+    no_default : list of str
+        Sorted keys read without a literal default.
+    unparsed : list of tuple
+        ``(key, C++ token)`` for defaults that are not plain literals. Their
+        entry in ``defaults`` is None. Empty when the parse is complete.
+
+    Raises
+    ------
+    ValueError
+        If a node alias cannot be resolved to a section, an alias is bound
+        twice, a default names a field that ``SimulationConfig`` lacks, the
+        struct's braces do not balance, or ``struct SimulationConfig`` or
+        ``loadFromYAML`` is not found.
     """
     root = Path(repo_root)
     header = (root / _HEADER).read_text()
@@ -349,14 +444,9 @@ def parse_engine_config(repo_root):
 
     struct_defaults = _parse_struct_defaults(header)
 
-    # ⛔ The BRACE-BALANCED function, not "everything after it". The tail also
-    # holds saveToYAML, validate, overrideFromCommandLine and the no-yaml
-    # fallback; reading those was harmless while the extractor only collected
-    # matches, but `_section_aliases` now REFUSES on a duplicate alias name, and
-    # a future `const auto& thermal = ...` in saveToYAML would hard-fail the
-    # whole parity suite over legal C++ in a function this tool does not model.
-    # Measured: scoping changes no key (189 before and after) -- so this is a
-    # correction of what the docstring already claimed, not a behavior change.
+    # Only the body of loadFromYAML is read. The functions after it
+    # (saveToYAML, validate, overrideFromCommandLine) may bind the same alias
+    # names, which _section_aliases rejects.
     start = source.index("SimulationConfig ConfigParser::loadFromYAML")
     body = _strip_comments(_balanced_body(source, start))
 
@@ -373,9 +463,8 @@ def parse_engine_config(repo_root):
                 alias[match.group(1)] = full
                 sections.add(full)
             else:
-                # A KEY bound to a name, not a section. Recorded as the direct
-                # read it is; the alias is deliberately NOT registered, so a
-                # later `d["something"]` on it cannot invent a nested key.
+                # A key bound to a name is recorded as a direct read. The alias
+                # is not registered, so a later subscript on it adds no key.
                 found.setdefault(full, ("none", None))
         elif match.group(4):
             node = alias.get(match.group(4), "?" + match.group(4))
@@ -452,12 +541,14 @@ ENGINE_DEFAULTS = {defaults}
 
 
 def _render_tuple(items):
+    """Python source of a tuple literal, one item per line."""
     if not items:
         return "()"
     return "(\n" + "".join(f"    {item!r},\n" for item in items) + ")"
 
 
 def _render_dict(mapping):
+    """Python source of a dict literal sorted by key, one item per line."""
     if not mapping:
         return "{}"
     return "{\n" + "".join(
@@ -466,6 +557,7 @@ def _render_dict(mapping):
 
 
 def _render_module(defaults, no_default):
+    """Source text of ``engine_defaults.py`` for a parsed table."""
     sections = sorted({k.split(".")[0] for k in defaults})
     return _GENERATED_HEADER.format(
         count=len(defaults),
@@ -477,6 +569,18 @@ def _render_module(defaults, no_default):
 
 
 def _main(argv=None):
+    """Check or regenerate ``engine_defaults.py``.
+
+    Parameters
+    ----------
+    argv : list of str, optional
+        Command-line arguments, default ``sys.argv[1:]``.
+
+    Returns
+    -------
+    int
+        0 if the file is current or was rewritten, 1 if it is out of date.
+    """
     parser = argparse.ArgumentParser(
         description="Regenerate or check ptm/engine_defaults.py against the C++ parser.")
     parser.add_argument("--repo-root", default=None,
