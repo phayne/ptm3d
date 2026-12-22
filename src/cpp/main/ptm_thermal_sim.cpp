@@ -6759,7 +6759,7 @@ struct GpuSharedSeedContext {
     /// window exactly: steps [0, seedForcingSteps(total_time_steps)).
     int t_offset  = 0;
     int n_forcing = 0;   ///< 0 = seedForcingSteps(total_time_steps)
-    /// PTM-812 (GPU seed-series re-thermal): slot f of the batch is global face
+    /// GPU re-thermal of a facet subset: slot f of the batch is global face
     /// (*face_indices)[batch_start + f] instead of batch_start + f. Null = contiguous.
     const std::vector<int>* face_indices = nullptr;
     /// Record the seed in EqSeedRecorder. The re-thermal passes record only under
@@ -7472,7 +7472,7 @@ static bool andersonUpdate(AndersonState& st, int iter, std::vector<std::vector<
             gamma[static_cast<size_t>(c)] = sacc / M[static_cast<size_t>(c * h + c)];
             if (!std::isfinite(gamma[static_cast<size_t>(c)])) ok = false;
         }
-        if (!ok) {   // singular even after regularization: never guess -- restart and take a plain step
+        if (!ok) {   // singular after Tikhonov regularization: drop the history and take a plain step
             std::cout << "  [anderson] WARNING: the least-squares system is singular after Tikhonov "
                       << st.tik << "; history dropped, plain step this iteration." << std::endl;
             st.hist = 0; st.head = 0; gamma.clear(); legacy = true;
@@ -7571,10 +7571,10 @@ static bool cnSubstepDivRequested() {
     return r;
 }
 
-// ---- PTM-846: thermal.column_step (OPT-IN) and the PTM_ENERGY_LEDGER diagnostic ----------------------
-// thermal.column_step: "legacy" (DEFAULT, ThermalBatchSoA::advanceTimestep, byte-identical) or "midpoint"
-// (ThermalBatchSoA::advanceTimestepMidpoint with thermal.column_step_passes passes). Set in main; main
-// refuses every path the midpoint step is not wired into, so a request can never be silently dropped.
+// ---- thermal.column_step (opt-in) and the PTM_ENERGY_LEDGER diagnostic --------------------------------
+// thermal.column_step: "legacy" (default, ThermalBatchSoA::advanceTimestep) or "midpoint"
+// (ThermalBatchSoA::advanceTimestepMidpoint with thermal.column_step_passes passes). Set in main(). A
+// midpoint request on a path without the midpoint step stops the run with an error.
 struct ColumnStepConfig {
     bool midpoint = false;
     int  passes = 2;
@@ -8763,8 +8763,8 @@ bool runThermalModelsForAllFacesBatchSoA(
                   << " faces) to " << dp << (o && oe ? "" : " -- WRITE FAILED") << std::endl;
     }
     // Subset pass: the time-varying indirect flux on the selected faces, at
-    // every step. Added LAST, after the base composition and eq_indirect, so a
-    // zero series leaves the forcing bit-identical to the whole-mesh solve's.
+    // every step. Added last, after the base composition and eq_indirect, so a
+    // zero series leaves the forcing equal to that of the whole-mesh solve.
     if (is_subset) {
         #pragma omp parallel for schedule(static)
         for (int t = 0; t < total_time_steps; ++t) {
@@ -23235,9 +23235,8 @@ int main(int argc, char** argv) {
         std::cerr << "[rethermal] thermal.rethermal_all_faces: ON -- every coupling re-thermal integrates ALL faces "
                      "instead of the physics-selected subset (the lateral-OFF companion of a lateral-ON run)." << std::endl;
     if (g_lateral.enabled) {
-        // PTM-792: ConfigParser::validate() refuses these, but this executable never calls it,
-        // so a misspelled scheme ran the balanced split and a Picard request was dropped, both
-        // silently. Same checks, same text, here.
+        // This executable does not call ConfigParser::validate(), so these two checks repeat
+        // its lateral_picard and lateral_scheme checks with the same messages.
         if (sim_config.thermal.lateral_picard < 0 || sim_config.thermal.lateral_picard > 4 ||
             (sim_config.thermal.lateral_picard > 0 && sim_config.thermal.lateral_scheme != "monolithic")) {
             std::cerr << "Error: thermal.lateral_picard must be in [0, 4] and needs lateral_scheme: monolithic; got "
