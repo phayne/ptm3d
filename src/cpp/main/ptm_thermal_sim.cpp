@@ -24685,21 +24685,17 @@ int main(int argc, char** argv) {
     std::vector<std::vector<double>> surface_temps;
 
     // ======================================================================
-    // Equilibration-phase indirect flux (docs/radiation-exchange.md 7.7)
+    // Equilibration-phase indirect flux (docs/radiation-exchange.md, section 7.7)
     // ======================================================================
-    // Per-global-face time-mean indirect flux <q_ind>[f] added to the
-    // EQUILIBRATION-phase forcing, so the deep column equilibrates consistent
-    // with the inter-face infrared it actually receives during the output
-    // window. Without it, a face whose entire forcing is neighbor infrared
-    // equilibrates to the bare geothermal floor and then warms through the
-    // output window, biasing the window mean cold.
-    //
-    // Two sources, in precedence order:
-    //   1. thermal.eq_indirect_flux_file -- an explicit 'QIND' file from a
-    //      prior pass-1 run. Always wins when set.
-    //   2. thermal.eq_indirect_source: auto (default) -- the engine estimates
-    //      it internally inside the radiation-coupling block below.
-    // "off" restores the pre-2026-08 behavior on both.
+    // The per-face time mean of the indirect flux, <q_ind>[f], is added to the
+    // equilibration-phase forcing, so the deep column equilibrates against the
+    // neighbor infrared it receives in the output window. Without it, a face
+    // heated only by its neighbors equilibrates to the geothermal floor and
+    // then warms through the window, which biases the window mean cold.
+    // thermal.eq_indirect_flux_file (a 'QIND' file from an earlier run) takes
+    // precedence whenever it is set. Otherwise thermal.eq_indirect_source
+    // selects the internal estimate made in the radiation-coupling block below:
+    // auto (default), converged, or off.
     std::string eq_indirect_source = sim_config.thermal.eq_indirect_source;
     if (const char* e = std::getenv("PTM_EQ_INDIRECT_SOURCE")) {
         if (*e != '\0' && eq_indirect_source != std::string(e)) {
@@ -24715,11 +24711,10 @@ int main(int argc, char** argv) {
                   << eq_indirect_source << "'. Valid: auto | converged | off.\n";
         return 1;
     }
-    // How many times the internal estimate is refreshed. Pass 1's emitters
-    // equilibrated with no indirect term at all, so its <q_ind> is a lower
-    // bound; each further pass re-reduces it from the field the previous pass
-    // produced. Linear cost -- one radiosity sweep plus one whole-mesh thermal
-    // solve per pass -- so the count is a knob, not a hidden constant.
+    // Number of passes of the internal estimate. The emitters of pass 1
+    // equilibrated with no indirect term, so its <q_ind> is a lower bound.
+    // Each further pass recomputes <q_ind> from the field of the previous pass,
+    // at the cost of one radiosity sweep and one whole-mesh thermal solve.
     int eq_indirect_passes = sim_config.thermal.eq_indirect_passes;
     if (const char* e = std::getenv("PTM_EQ_INDIRECT_PASSES")) {
         if (*e != '\0') {
@@ -24739,17 +24734,17 @@ int main(int argc, char** argv) {
         }
     }
     if (eq_indirect_passes < 1) {
-        // 0 is deliberately NOT an alias for "off": two spellings of the same
-        // behavior is how a run's provenance stops being readable from its
-        // config. Say which key turns it off.
+        // 0 is not accepted as a second way to write "off", so that each
+        // behavior has one spelling in the configuration.
         std::cerr << "FATAL: thermal.eq_indirect_passes must be >= 1 (got "
                   << eq_indirect_passes << "). Use thermal.eq_indirect_source: "
                      "off to disable the internal pass entirely.\n";
         return 1;
     }
-    // Provenance for the end-of-run banner. Never left as a guess: whichever
-    // branch supplies the vector rewrites it, and a branch that declines says
-    // why. Reported even when nothing was applied.
+    // Source of the equilibration indirect flux, for the end-of-run banner.
+    // The branch that supplies the vector records itself, a branch that
+    // declines records its reason, and the record is printed even when no
+    // flux was applied.
     EqIndirectRecord eq_indirect_record;
     if (!sim_config.thermal.eq_indirect_flux_file.empty()
             && eq_indirect_source == "off") {
@@ -24792,34 +24787,26 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Time-varying indirect flux per face [face][timestep]
-    // Declared at this scope so it's accessible for location export later
+    // Absorbed indirect flux per face and step [face][step] [W m^-2], at this
+    // scope for the location export
     std::vector<std::vector<double>> indirect_flux_series;
 
-    // Band-separated ABSORBED indirect radiosity flux (Paul's product): the
-    // multiply-scattered SOLAR (visible) and thermal-IR channels of the total
-    // held in indirect_flux_series, captured per timestep from the two-band
-    // solve. Same [face][ABSOLUTE step] layout as indirect_flux_series; left
-    // empty for gray / radoff runs (so those runs' outputs stay byte-identical).
-    // indirect_solar_series + indirect_ir_series == indirect_flux_series (== the
-    // PTM_DUMP_QIND_SERIES 'QIDT' total), with or without Smith beaming; the
-    // beamed delta goes to the IR band (BEAM-05). Checked, not assumed, by
-    // reportIndirectBandClosure() before the bands are written.
-    std::vector<std::vector<double>> indirect_solar_series;  // (1-A)·Σ F·B_vis
-    std::vector<std::vector<double>> indirect_ir_series;     //   ε·Σ F·B_ir
+    // Absorbed indirect flux split into its two bands, multiply scattered
+    // sunlight (visible) and thermal infrared, captured per step from the
+    // two-band solve. Same [face][absolute step] layout as
+    // indirect_flux_series, and empty for gray or radiation-off runs. The two
+    // bands sum to indirect_flux_series, with or without Smith beaming (the
+    // beamed change goes to the IR band). reportIndirectBandClosure() checks
+    // the sum before the bands are written.
+    std::vector<std::vector<double>> indirect_solar_series;  // (1 - A) sum_j F B_vis
+    std::vector<std::vector<double>> indirect_ir_series;     // eps sum_j F B_ir
 
-    // --- flux-cube pass inputs, hoisted to this scope -----------------------
-    // The post-solve flux-cube pass runs near the end of main(), where the
-    // radiation block's own locals are long out of scope. Copies are taken
-    // INSIDE that block (a copy, not a reference: the source is block-scoped)
-    // and only when flux cubes are enabled, so an unconfigured run allocates
-    // nothing and behaves identically.
-    //
-    // A_src(t) is deliberately NOT stored. ptm106_fill is just
-    //   applyIncidenceAlbedo(base_A, q, solarConstForStep(t,S), a, b, hapke, w)
-    // -- a pure function of quantities that all survive to post-solve -- so the
-    // pass calls that same function rather than caching 2.4M x n_steps values,
-    // and rather than acquiring a second spelling of it.
+    // Flux-cube pass inputs. The pass runs near the end of main(), after the
+    // radiation block's locals are out of scope, so copies are taken inside
+    // that block, and only when flux cubes are enabled. The incidence-dependent
+    // source albedo A_src(t) is not stored. The pass recomputes it with
+    // applyIncidenceAlbedo() from quantities that persist to the end of the
+    // run, which avoids a faces x steps array and a second implementation.
     std::vector<double> fluxcube_face_albedos;   // Bond albedo the solver used
     std::vector<double> fluxcube_emissivity;     // operative emissivity
     bool   fluxcube_ptm106_active = false;
@@ -24827,29 +24814,28 @@ int main(int argc, char** argv) {
     bool   fluxcube_ptm106_hapke = false;
     // Set true once a two-band solve populated the per-timestep bands.
     bool indirect_bands_available = false;
-    // Set true (once, with a warning) if any timestep went through the multi-GPU
-    // pool path, which runs GRAY radiosity and cannot produce the band split —
-    // the bands are then OMITTED rather than written as misleading zeros.
+    // Set true, with a warning, if a two-band run's batched (multi-GPU pool)
+    // solve returned no per-band results for some step. The bands are then
+    // omitted rather than written with zeros.
     bool indirect_bands_batch_gap = false;
 
-    // Whole-mesh per-face T(z) at the END OF ITER-0'S EQUILIBRATION
-    // PHASE — i.e., the initial state iter-0 used for its output cycle.
-    // Filled by iter-0 when rad coupling is enabled; consumed by every
-    // rad-coupling re-thermal iter to skip its own eq phase and start
-    // from exactly iter-0's converged state. Layer-major SoA matching
-    // ThermalOpenCLSolver::buf_T_: [layer * n_faces + face_idx]. Stays
-    // empty for rad-off runs (never allocated).
+    // Whole-mesh column temperatures T(z) at the end of the equilibration
+    // phase of coupling iteration 0, the initial state of its output cycle.
+    // Filled by the GPU persistent solver when radiation coupling is on. Later
+    // GPU re-thermal iterations start from it under thermal.gpu_rethermal:
+    // resume, or when seed_series cannot act. Under the default, seed_series,
+    // they seed and equilibrate the selected faces again.
+    // Layer-major, [layer * n_faces + face], as ThermalOpenCLSolver::buf_T_.
+    // Empty for radiation-off runs.
     std::vector<float> rad_post_eq_T;
 
-    // TRUE only after the whole-mesh solve that produced `surface_temps` was
-    // runThermalModelsForAllFaces_GPU_Persistent WITH rad coupling on — i.e.
-    // the one and only code path that fills `rad_post_eq_T`. Set at the call
-    // sites below, next to the `&rad_post_eq_T` argument itself, so the flag
-    // cannot drift from the mechanism it records.
-    //
-    // The post-equilibration hand-off seed tripwire is gated on THIS, not on `radiation.enabled`
-    // (a user-set flag) and not on `want_post_coupling_state` (a GPU coupled
-    // run without a checkpoint still needs the guard): the CPU coupling tripwire.
+    // True only after the whole-mesh solve that produced surface_temps was
+    // runThermalModelsForAllFaces_GPU_Persistent with radiation coupling on,
+    // the only path that fills rad_post_eq_T. It is set at the call site, next
+    // to the &rad_post_eq_T argument. The check of the post-equilibration state
+    // before the coupling loop tests this flag, not radiation.enabled (the CPU
+    // solvers never write the state) and not want_post_coupling_state (a GPU
+    // coupled run without a checkpoint still needs the state).
     bool rad_post_eq_T_expected = false;
 
 
@@ -24866,30 +24852,30 @@ int main(int argc, char** argv) {
         std::cout << "OpenMP not available, running in single-threaded mode" << std::endl;
         #endif
         
-        // Set up thermal model configuration. Declared at main() scope (see
-        // there) so the per-location depth export solves its columns against
-        // the SAME object the mesh solvers get.
+        // Thermal model configuration. thermal_config is declared at main()
+        // scope so the per-location depth export solves its columns with the
+        // same configuration as the mesh solvers.
         thermal_config.m = thermal_m;   // Layers in upper skin depth (CLI: --thermal-m)
         thermal_config.n = thermal_n;   // Layer growth factor (CLI: --thermal-n)
         thermal_config.b = thermal_b;   // Skin depths to bottom (CLI: --thermal-b)
         thermal_config.F = 0.5;
         thermal_config.NPERDAY = 24;
         // Length of the CPU analytic clear-sky pre-conditioner, in body years:
-        // NYEARSEQ * round(year/day) diurnal cycles (Moon 24, Europa 2). It is
-        // NOT counted by thermal.equilibration_orbits and the GPU path has no
-        // equivalent; the pre-flight banner prints it for that reason.
-        // NYEARSEQ is now only the LEGACY length -- whether the pre-conditioner
-        // runs at all is thermal.analytic_seed_cycles / thermal.spinup_seed.
+        // NYEARSEQ round(year/day) diurnal cycles (Moon 24, Europa 2). It is
+        // not counted in thermal.equilibration_orbits and the GPU path has no
+        // equivalent, so the pre-flight banner prints it. NYEARSEQ sets only
+        // the length under spinup_seed: legacy. Whether the pre-conditioner
+        // runs is set by thermal.analytic_seed_cycles and thermal.spinup_seed.
         thermal_config.NYEARSEQ = kCpuAnalyticSeedYears;
-        // Stefan-Boltzmann for every mesh run. This used to be 5.67e-8, a value
-        // no other subsystem used, so the surface energy balance and the
-        // radiosity that feeds it did not conserve energy with each other.
+        // The Stefan-Boltzmann constant of the radiosity solver, so that the
+        // surface energy balance and the radiation exchange conserve energy
+        // together
         thermal_config.sigma = ptm::kStefanBoltzmann;
-        // The one shared spin-up seed. Resolved once above (env > config), and
-        // carried on the config object that every solver entry point receives,
-        // so no path can pick a different initial condition. The seed reads
-        // config.sigma, so it now shares the single constant above -- which is
-        // what drives the CPU-scalar-vs-SIMD seed residual to zero.
+        // The spin-up seed, resolved once above (environment over
+        // configuration) and carried on the Config that every solver entry
+        // point receives, so every path starts from the same initial
+        // condition. The seed uses config.sigma, so the CPU scalar and SIMD
+        // seeds agree.
         thermal_config.spinup_seed          = resolved_seed_mode;
         thermal_config.seed_anchor          = resolved_seed_anchor;
         thermal_config.seed_forcing_radiation_coupled = sim_config.radiation.enabled;
@@ -24900,11 +24886,10 @@ int main(int argc, char** argv) {
         thermal_config.chi = (chi_override >= 0) ? chi_override : 2.7;  // Hayne et al. (2017) default
 
         // ---- Regolith conductivity law (thermophysical.conductivity_model) ----
-        // Placed on thermal_config, which is built ONCE here and PASSED to every
-        // solver entry point. It is deliberately NOT placed on `planet`: every
-        // mesh/GPU solver entry point rebuilds its own thermal::Planet(body) and
-        // discards main-scope Planet edits, which is exactly how ks_override/
-        // kd_override became silent no-ops on the Moon path.
+        // Set on thermal_config, which reaches every solver entry point, and
+        // not on planet, since each mesh and GPU solver entry point builds its
+        // own thermal::Planet from the body name and discards changes made to
+        // the copy in main().
         {
             thermal::ConductivityModel cm = thermal::ConductivityModel::Hayne2017;
             if (!thermal::parseConductivityModel(
@@ -24916,13 +24901,9 @@ int main(int argc, char** argv) {
             }
             thermal_config.conductivity_model = cm;
 
-            // Print through a LOCAL stream. std::cout arrives here carrying
-            // `std::fixed << std::setprecision(1)` from an earlier banner
-            // (:10725 and friends), which rendered ks = 7.4e-4 as "0.0" and
-            // H = 0.06 as "0.1" -- a run reporting numbers that are not the
-            // numbers it used, i.e. exactly the unwatched side-channel archetype. A
-            // local ostringstream starts in the default format and cannot be
-            // affected by whatever std::cout's state happens to be.
+            // Printed through a local stream in the default format, since
+            // std::cout can arrive here with std::fixed and precision 1 from an
+            // earlier banner, which would print ks = 7.4e-4 as 0.0.
             std::ostringstream cmb;
             if (cm == thermal::ConductivityModel::Martinez2021) {
                 cmb << "Conductivity model: MARTINEZ2021 "
@@ -24936,16 +24917,17 @@ int main(int argc, char** argv) {
                     << "  rho(z) profile still comes from the config: rhos="
                     << planet.rhos << " rhod=" << planet.rhod
                     << " H=" << planet.H << " m.\n";
-                // The paper re-tuned H to 5.6 cm together with A(rho)/B(rho).
-                // Running with a different H is legitimate (it isolates the
-                // conductivity law) but is NOT a reproduction of their figures.
+                // The paper fits H = 0.056 m together with A(rho) and B(rho).
+                // Another H isolates the conductivity law but does not
+                // reproduce the paper's figures.
                 if (std::abs(planet.H - 0.056) > 1e-9) {
                     cmb << "  NOTE H=" << planet.H << " m, not the paper's retuned "
                            "0.056 m. This isolates the conductivity law but does NOT "
                            "reproduce Martinez et al.'s published curves.\n";
                 }
-                // Eq. 10 returns a NEGATIVE conductivity below rho ~ 1003.5
-                // kg/m^3. Refuse rather than integrate a negative diffusivity.
+                // Eq. 10 gives a negative conductivity below rho = A2/A1, about
+                // 1003.5 kg m^-3, so the run stops rather than integrate a
+                // negative diffusivity.
                 const double rho_lo = std::min(planet.rhos, planet.rhod);
                 if (!thermal::martinezDensityIsValid(rho_lo)) {
                     std::ostringstream err;
@@ -24957,18 +24939,13 @@ int main(int argc, char** argv) {
                     std::cerr << err.str();
                     return 1;
                 }
-                // ---- composition guard 1: constant_thermal_inertia (FATAL) ----
-                // `constant_thermal_inertia` means "TI is constant in temperature
-                // AND depth". It delivers that by SOLVING for cp from ks:
-                //   cp = TI^2 / (ks * rhos)   (:9777)
-                // and zeroing chi so that k == ks at every T. Under martinez2021
-                // k is NOT ks -- it is Eq. 10, a function of T -- so that cp is
-                // derived from a conductivity the run will not use, and the
-                // delivered TI = sqrt(k_mart(T)*rho*cp) both misses the request
-                // and varies with temperature. The two options contradict each
-                // other by construction; there is no value of cp that satisfies
-                // both. Refuse rather than silently deliver a different TI than
-                // the one the operator asked for and the banner announced.
+                // ---- Combination check 1: constant_thermal_inertia (fatal) ----
+                // constant_thermal_inertia holds the thermal inertia constant in
+                // temperature and depth by setting cp = TI^2/(ks rhos) and
+                // chi = 0, so that k = ks. Under martinez2021 k follows Eq. 10,
+                // depends on T and not on ks, so the delivered thermal inertia
+                // sqrt(k rho cp) would neither equal the request nor be
+                // constant. No cp satisfies both options, so the run stops.
                 const double c_ti = sim_config.thermophysical.constant_thermal_inertia;
                 if (c_ti > 0.0) {
                     const double cp_c = (planet.ks > 0.0 && planet.rhos > 0.0)
@@ -25001,13 +24978,10 @@ int main(int argc, char** argv) {
                     return 1;
                 }
 
-                // ---- composition guard 2: ks/kd overrides (WARNING) ----
-                // ks_override/kd_override DO reach the solver (that is the built-in-body property override
-                // fix) and DO print "Property override: ks ... -> ...", but Eq. 10
-                // never reads ks or kd. Left unsaid, a conductivity sweep driven by
-                // ks_override under martinez2021 would run N identical simulations
-                // and report them as a sweep -- the built-in-body property override archetype re-entering by
-                // the other door.
+                // ---- Combination check 2: ks/kd overrides (warning) ----
+                // ks_override and kd_override reach the solver, but Eq. 10 does
+                // not use ks or kd. A sweep over either would give identical
+                // runs, so a warning is printed.
                 {
                     const auto& tpo = sim_config.thermophysical;
                     if (tpo.ks_override > 0.0 || tpo.kd_override > 0.0) {
@@ -25028,8 +25002,8 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                // Outside the paper's fitted density span the law is an
-                // extrapolation. Say so; do not stop.
+                // Outside the fitted density range, 1100-1800 kg m^-3, Eq. 10 is
+                // an extrapolation. A warning is printed and the run continues.
                 if (rho_lo < 1100.0 || std::max(planet.rhos, planet.rhod) > 1800.0) {
                     cmb << "  WARNING: rho span [" << rho_lo << ", "
                         << std::max(planet.rhos, planet.rhod)
@@ -25044,7 +25018,7 @@ int main(int argc, char** argv) {
             std::cout << cmb.str() << std::flush;
         }
 
-        // Set thermal debug options from CLI (use local variables set during arg parsing)
+        // Debug options from the command line
         thermal_config.THERMAL_DEBUG = thermal_debug;
         thermal_config.DEBUG_LAT_THRESHOLD = thermal_debug_lat;
         thermal_config.DEBUG_OUTPUT_DIR = output_dir;
@@ -25058,21 +25032,20 @@ int main(int argc, char** argv) {
         // Add albedo maps directory to config properties
         thermal_config.setProperty("albedo_maps_directory", albedo_maps_directory);
         thermal_config.setProperty("use_albedo_map", std::string(use_albedo_map ? "1" : "0"));
-        // Phase R (auto-calibrate): forward the opt-out so the GPU solvers can read
-        // it via getPropertyBool. Default true (on); PTM_NO_AUTO_CALIBRATE also opts
-        // out at the solver.
+        // GPU auto-calibration (thermal.auto_calibrate_gpu, on by default), read
+        // by the GPU solvers with getPropertyBool. PTM_NO_AUTO_CALIBRATE also
+        // turns it off in the solver.
         thermal_config.setProperty("auto_calibrate_gpu", sim_config.thermal.auto_calibrate_gpu);
 
-        // Accuracy the spin-up ESTIMATE targets (report-only; the solvers
-        // rebuild a local Config, so like every other engine knob it has to be
-        // forwarded or it silently reverts to the built-in default).
+        // Accuracy target of the spin-up estimate [K], used in the report only.
+        // The solvers build a local Config, so each setting they read is
+        // forwarded as a property, or the built-in default applies.
         thermal_config.setProperty("eq_target_K",
                                    fullPrecision(sim_config.thermal.equilibration_target_K));
 
-        // Certificate-driven spin-up length. DEFAULT OFF. Forwarded the same
-        // way and for the same reason: the solvers rebuild a local Config.
-        // The bool overload, NOT std::string("1"): getPropertyBool tests the
-        // value against the literal "true", so a "1" reads back as FALSE.
+        // Spin-up length set by the convergence certificate, off by default.
+        // Set with the bool overload, since getPropertyBool compares the value
+        // with the string "true" and reads "1" as false.
         thermal_config.setProperty(
             "eq_stop_on_certificate",
             sim_config.thermal.equilibration_stop_on_certificate);
@@ -25081,15 +25054,12 @@ int main(int argc, char** argv) {
         if (using_generic_body) {
             thermal_config.setProperty("using_generic_body", "true");
 
-            // Forward the fully-configured main Planet's thermophysical properties
-            // so the solvers (which rebuild a local Planet from the body NAME and
-            // otherwise fall back to Europa placeholder defaults) apply the real
-            // ks / ks->kd depth profile / cp0 / rho / H / cpCoeff (and any
-            // constant_thermal_inertia collapse already baked into `planet`).
-            // Applied by applyConfiguredThermo() at each solver entry point;
-            // gated on "gb_thermo" so built-in Moon/Europa runs stay byte-identical.
-            // (User-requested scalar overrides are forwarded separately, below,
-            //  on EVERY body -- see the built-in-body property overrides.)
+            // Forward the thermophysical properties of the configured Planet.
+            // The solvers build a local Planet from the body name, which for a
+            // generic body has Europa placeholder values.
+            // applyConfiguredThermo() applies these at each solver entry point
+            // when "gb_thermo" is set, so built-in bodies are unaffected. User
+            // overrides are forwarded separately below, on every body.
             thermal_config.setProperty("gb_thermo", "1");
             thermal_config.setProperty("gb_ks",         planet.ks);
             thermal_config.setProperty("gb_kd",         planet.kd);
@@ -25099,14 +25069,10 @@ int main(int argc, char** argv) {
             thermal_config.setProperty("gb_H",          planet.H);
             thermal_config.setProperty("gb_albedo",     planet.albedo);
             thermal_config.setProperty("gb_emissivity", planet.emissivity);
-            // Also forward the orbital/rotational scalars. The solver entry points
-            // rebuild a LOCAL Planet from the body NAME, which for a generic body
-            // resolves to Europa placeholder defaults -- so without these the
-            // subsurface grid and analytical equilibration used Europa's rotation
-            // period (day), solar constant (S), orbital period (year) and Qb
-            // instead of the generic body's. day drives the diurnal skin depth
-            // (grid resolution) and the equilibration diurnal period; S and the
-            // Bond albedo drive the equilibration forcing; year sets its duration.
+            // Orbital and rotational values, which would otherwise also be
+            // Europa's. day sets the diurnal skin depth (grid spacing) and the
+            // equilibration period, S and the Bond albedo set the equilibration
+            // forcing, and year sets its length.
             thermal_config.setProperty("gb_day",  planet.day);
             thermal_config.setProperty("gb_S",    planet.S);
             thermal_config.setProperty("gb_year", planet.year);
@@ -25120,24 +25086,15 @@ int main(int argc, char** argv) {
         }
 
         // ====================================================================
-        // forward the user's EXPLICIT scalar overrides to the solvers,
-        // on named bodies (Moon/Europa/Mercury) as well as generic ones.
+        // User property overrides, forwarded to the solvers on every body
         // ====================================================================
-        // Every mesh solver entry point rebuilds a local Planet from the body
-        // NAME, so anything main() resolved onto `planet` is lost unless it is
-        // forwarded. Before this block that forwarding existed only inside the
-        // `using_generic_body` branch above, which made ks_override/kd_override/
-        // emissivity_override -- and the whole constant_thermal_inertia collapse
-        // -- silent no-ops on the Moon while the log announced them. A lunar
-        // conductivity sweep measured nothing and said it had worked.
-        //
-        // Forwarded PER KNOB and only when the user actually set that knob, so a
-        // config with no overrides forwards no keys and stays byte-identical.
-        // The value sent is the RESOLVED planet.* (post constant-TI collapse),
-        // not the raw request, so the solver sees exactly what main() computed.
-        //
-        // Values go through fullPrecision() rather than the Config double setter,
-        // which truncates at 6 decimals.
+        // Every mesh solver entry point builds a local Planet from the body
+        // name, so a value main() resolved onto planet is lost unless it is
+        // forwarded. Each override is forwarded only when the user set it, so a
+        // configuration without overrides adds no property. The value sent is
+        // the resolved planet member (after any constant_thermal_inertia
+        // change), not the raw request. Values go through fullPrecision(),
+        // since the Config double setter rounds to 6 decimal places.
         {
             const auto& tp = sim_config.thermophysical;
             auto fwd = [&thermal_config](const char* key, double value) {
@@ -25146,24 +25103,19 @@ int main(int argc, char** argv) {
             if (thermoOverrideRequested(tp, geothermal_heat_flow)) {
                 thermal_config.setProperty("ovr_thermo", "1");  // solver-side fast-path gate
             }
-            // Geothermal heat flow: `geothermal_heat_flow` is a `thermal.*` knob, not a
-            // `thermophysical.*` one, but it suffers the identical defect and
-            // rides the identical channel. `planet.Qb` here is post-resolution
-            // (main applies the CLI/YAML value at :11647/:11833), so the solver
-            // sees exactly what main computed. Forwarded ONLY when the user set
-            // it (> 0): the tracked lunar configs all carry -1.0, so they
-            // forward no key and stay byte-identical.
+            // The geothermal heat flow is a thermal.* setting, not a
+            // thermophysical.* one, but it is forwarded the same way, as the
+            // resolved planet.Qb, and only when set (> 0).
             if (geothermal_heat_flow   > 0.0) fwd("ovr_Qb",         planet.Qb);
             if (tp.ks_override         > 0.0) fwd("ovr_ks",         planet.ks);
             if (tp.kd_override         > 0.0) fwd("ovr_kd",         planet.kd);
             if (tp.H_override          > 0.0) fwd("ovr_H",          planet.H);
             if (tp.emissivity_override > 0.0) fwd("ovr_emissivity", planet.emissivity);
             if (tp.albedo_override    >= 0.0) fwd("ovr_albedo",     planet.albedo);
-            // Rule 7: albedo_override is the one knob a per-face albedo MAP can
-            // out-rank. When a map loads, its per-face value governs the
-            // absorbed-solar flux and the override survives only as the
-            // equilibration seed / uncovered-face fallback (<=0.51 K on Moon
-            // ico5). Say so rather than let an albedo sweep quietly flatline.
+            // A per-face albedo map takes precedence over albedo_override for
+            // the absorbed solar flux. The override then sets only the
+            // equilibration seed and the value on faces the map does not
+            // cover, so a warning is printed.
             if (tp.albedo_override >= 0.0 && (use_albedo_map || !albedo_map_file.empty())) {
                 std::cout << "WARNING: thermophysical.albedo_override = " << tp.albedo_override
                           << " is set AND a per-face albedo map is configured.\n"
@@ -25175,9 +25127,9 @@ int main(int argc, char** argv) {
                              "(docs/KNOWN_LIMITATIONS.md)." << std::endl;
             }
             if (tp.constant_thermal_inertia > 0.0) {
-                // The collapse is cp0 + an emptied cp(T) polynomial + kd->ks +
-                // rhod->rhos. chi=0 already reaches the solver via
-                // thermal_config.chi; these four did not.
+                // Constant thermal inertia sets cp0, empties the cp(T)
+                // polynomial and sets kd = ks and rhod = rhos. chi = 0 reaches
+                // the solver through thermal_config.chi.
                 fwd("ovr_cp0",  planet.cp0);
                 fwd("ovr_kd",   planet.kd);
                 fwd("ovr_rhod", planet.rhod);
@@ -25214,22 +25166,13 @@ int main(int argc, char** argv) {
             std::cout << "[GPU Thermal] Flag detected - GPU thermal solver enabled" << std::endl;
         }
 
-        // Equilibration cycling (thermal.equilibration_cycles). Only set the
-        // property when the pass count will actually be used, i.e. on the GPU
-        // persistent solver → thermal_config is unchanged for every run that
-        // does not mention the knob, and the solver falls through to
-        // kDefaultEquilibrationPasses.
-        //
-        // On a CPU run main() has already downgraded the pass count to 1 and
-        // said so out loud when it sized the equilibration window (the block is
-        // then the full configured length, so the INTEGRATED spin-up is the
-        // same). Setting the property here as well would leave a value in
-        // thermal_config that nothing honors.
-        //
-        // ConfigParser::validate() is NOT called on this executable's path, so
-        // the range check has to live here: a `> 0` guard alone would DROP an
-        // out-of-range request (0, -5) without a word and run the default length
-        // while the config claimed otherwise.
+        // Equilibration cycling (thermal.equilibration_cycles). The property is
+        // set only for the GPU persistent solver, the one path that uses the
+        // pass count. Without it the solver uses kDefaultEquilibrationPasses.
+        // On a CPU run main() has already set the pass count to 1, with a
+        // message, and the single block covers the full configured length.
+        // ConfigParser::validate() is not called by this program, so the range
+        // check is made here: any value other than -1 must be >= 1.
         if (sim_config.thermal.equilibration_cycles != -1) {
             if (sim_config.thermal.equilibration_cycles < 1) {
                 std::cerr << "Error: thermal.equilibration_cycles must be >= 1 "
@@ -25244,10 +25187,9 @@ int main(int argc, char** argv) {
                                            sim_config.thermal.equilibration_cycles);
             }
         }
-        // Pass-stride RRE extrapolation. Same "only when armed" rule as the
-        // pass knob above: with method == "off" no property is set at all, so
-        // thermal_config is byte-identical for every legacy run and the
-        // resolver's default (disabled) applies.
+        // Pass-stride RRE extrapolation of the equilibration. With method "off"
+        // (the default) no property is set and the resolver's default, off,
+        // applies.
         if (sim_config.thermal.eq_extrapolation.method != "off") {
             thermal_config.setProperty("eq_extrap_method",
                                        sim_config.thermal.eq_extrapolation.method);
@@ -25259,14 +25201,14 @@ int main(int argc, char** argv) {
                                        sim_config.thermal.eq_extrapolation.hold_K);
         }
         {
-            // The extrapolation lives in the GPU persistent solver's pass loop.
-            // The CPU/SIMD equilibrators have no pass loop at all and would
-            // ignore the request without a word. Refuse instead of pretending.
+            // The extrapolation acts in the pass loop of the GPU persistent
+            // solver. The CPU and SIMD equilibrators have no pass loop and
+            // would ignore it, so a request on those paths stops the run.
             bool extrap_requested = false;
             ptm::eqextrap::Options probe;
-            // -1 = pass budget not known here, so this validates the KNOB only;
-            // the solver re-resolves with the real budget and owns the
-            // "too few passes" warning.
+            // eq_passes = -1: the pass budget is not known here, so this checks
+            // the settings only. The solver resolves them again with the real
+            // budget and warns if there are too few passes.
             if (!resolveEqExtrapolation(thermal_config, /*eq_passes=*/-1, &probe,
                                         &extrap_requested)) {
                 std::cerr << "Error: invalid thermal.eq_extrapolation; aborting.\n";
@@ -25283,20 +25225,14 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        // NOTE: equilibration_cycles needs no check here. main() resolved and
-        // validated it far above (where it sized the equilibration window) and
-        // aborted on a malformed value, and on a CPU run it already downgraded
-        // the pass count to 1 and said so — under the old semantics that was a
-        // hard refusal, which was right when equilibration_orbits was the BLOCK
-        // length, but the knob can no longer change the integrated length.
-        // Re-resolving here would also re-print the PTM_EQUILIBRATION_CYCLES
-        // override notice a second time.
+        // equilibration_cycles is not resolved again for the CPU path here.
+        // main() resolved it when it sized the equilibration window, and a
+        // second resolution would print the PTM_EQUILIBRATION_CYCLES override
+        // message twice.
 
-        // The equilibration forcing dump reduces the GPU persistent solver's own
-        // prepare_flux output. The CPU/SIMD equilibrators build their forcing
-        // elsewhere and would produce no file at all, so refuse instead of
-        // letting the run proceed to a full thermal solve the caller did not
-        // want and then exit 0 with nothing written.
+        // The equilibration forcing dump reduces the prepare_flux output of the
+        // GPU persistent solver. The CPU and SIMD equilibrators would write no
+        // file and run a full simulation instead, so the run stops.
         if (!eqlundump::requestedDir().empty() &&
             !config.getPropertyBool("use_gpu_thermal", false)) {
             std::cerr << "Error: PTM_DUMP_EQ_LUNATION_MEAN is implemented only for "
@@ -25306,55 +25242,43 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // Copy SIMD batch flag from CLI parsing config to thermal_config.
-        // The batch path is on by default (see dispatch-site defaults in this
-        // file). --no-simd-batch explicitly stores "false" here, which gets
-        // propagated so the dispatch picks up the override.
+        // SIMD batch flag. The batch path is on by default at the dispatch
+        // sites. --no-simd-batch stores "false", which is copied here so the
+        // dispatch sees it.
         if (config.custom_properties.count("use_simd_batch")) {
             thermal_config.setProperty(
                 "use_simd_batch",
                 config.getPropertyBool("use_simd_batch", true));
         }
 
-        // Propagate the directional-hemispheric (Hapke) albedo gate into
-        // thermal_config. The gate is resolved imperatively onto the main-scope
-        // `planet` (single-scattering w derived/validated at the config block
-        // ~line 8548); the GPU thermal solver rebuilds its OWN Planet from
-        // config properties and would otherwise never see the gate. Only set
-        // these when the gate is on → thermal_config stays byte-identical for
-        // every non-Hapke run (default OFF path unchanged for Moon3D/polar-site/
-        // Europa/gate-off EMA).
+        // Directional-hemispheric (Hapke) albedo law. It is resolved onto the
+        // main() planet, with the single-scattering albedo w checked in the
+        // configuration block. The GPU thermal solver builds its own Planet
+        // from these properties. They are set only when the law is on (off by
+        // default).
         if (planet.use_hapke_albedo && planet.hapke_albedo_w >= 0.0) {
             thermal_config.setProperty("use_hapke_albedo", true);
             thermal_config.setProperty("hapke_albedo_w", planet.hapke_albedo_w);
         }
 
         // ====================================================================
-        // The run's own identity, for the PTMT v2 checkpoint trailer.
+        // Run identity for the PTMT v2 checkpoint trailer
         // ====================================================================
-        // Filled HERE and nowhere else: this is the first point at which the
-        // resolved Planet, the fully-forwarded thermal_config, the mesh and the
-        // ET grid all exist at once. Every checkpoint writer and reader in this
-        // file reads it (buildStateTrailer / runRestoreIdentity), so the CPU and
-        // GPU paths cannot form different answers to "what run is this".
-        //
-        // ⚠️ POSITION IS LOAD-BEARING. This block sits immediately BEFORE the
-        // "last write to thermal_config" marker below, so it hashes the
-        // FINISHED object. An earlier draft sat ~180 lines above the
-        // `use_hapke_albedo` / `hapke_albedo_w` forwarding and therefore hashed
-        // the albedo law as always-off: a Hapke checkpoint and a Hayne
-        // checkpoint produced the SAME hash and restored into each other in
-        // silence. If a later change adds a `setProperty` after this point,
-        // move this block down with it.
+        // Filled here, the first point at which the resolved Planet, the
+        // complete thermal_config, the mesh and the ET grid all exist. Every
+        // checkpoint writer and reader (buildStateTrailer, runRestoreIdentity)
+        // reads it, so the CPU and GPU paths identify a run the same way.
+        // This block must follow the last setProperty call on thermal_config,
+        // so that the settings the hash covers (thermal/state_identity.h, the
+        // Hapke albedo law among them) are final. A setProperty call added
+        // below it must move this block down.
         {
             RunStateIdentity& id = g_run_state_identity;
 
-            // The epoch a restored column is ASSUMED to be valid at is this
-            // run's first integrated step; the epoch a written column IS valid
-            // at is its last. A warm start forces equilibration_orbits = 0
-            // upstream, so for the case that matters external_ets.front() is
-            // output frame 0 -- exactly where the previous chunk's look-ahead
-            // checkpoint was taken.
+            // A restored column is taken as valid at the first integrated step
+            // of this run, and a written column is valid at its last. A warm
+            // start sets equilibration_orbits = 0, so external_ets.front() is
+            // output frame 0, where the previous chunk took its checkpoint.
             if (!external_ets.empty()) {
                 id.et_first = external_ets.front();
                 id.et_last  = external_ets.back();
@@ -25371,13 +25295,11 @@ int main(int argc, char** argv) {
             id.grid_b    = thermal_config.b;
             id.body_name = body_name_for_config;
 
-            // Mesh identity: the same area-hash FORMULA the view-factor
-            // pipeline gates on (radiation/vf_dump_sparse.cpp:302-310), taken
-            // over this mesh's areas in its own native length unit. It is not
-            // compared against a VF file's hash -- a VF and a checkpoint are
-            // different objects -- so the unit only has to be consistent
-            // between a write and a restore, and it is: both sides are this
-            // engine, on this mesh.
+            // Mesh identity, sum_i A_i + 1e-9 sum_i (i + 1) A_i, the area hash
+            // of the view-factor files, taken over this mesh's facet areas in
+            // its native length unit. It is compared only with other
+            // checkpoints of this program on this mesh, never with a
+            // view-factor file, so the unit need only be consistent.
             if (mesh && !mesh->faces.empty()) {
                 std::vector<double> areas;
                 areas.reserve(mesh->faces.size());
@@ -25408,11 +25330,9 @@ int main(int argc, char** argv) {
                 id.mesh_geomhash = thermal::state_id::meshGeomHash(areas);
             }
 
-            // The physics hash, over the resolved main-scope Planet -- which
-            // already carries the Hapke gate (resolved at the "Hapke albedo
-            // gate" block above) and every scalar override. That is the same
-            // object the built-in-body property override forwarding sends to the solvers, so the hash
-            // covers what they will actually run.
+            // Physics hash over the resolved main() Planet, which carries the
+            // Hapke albedo law and every scalar override, the same values the
+            // override forwarding above sends to the solvers
             id.identity_text = thermal::state_id::text(planet, thermal_config,
                                                        id.refgrid_H);
             id.config_identity_hash = thermal::state_id::hashOf(id.identity_text);
@@ -25422,9 +25342,8 @@ int main(int argc, char** argv) {
             id.allow_mismatch = sim_config.thermal.state_restore_allow_mismatch;
             id.filled = true;
 
-            // Print the identity whenever a checkpoint is in play, so the two
-            // ends of a hand-off can be diffed from the logs without re-running
-            // either. Silent otherwise: this is provenance, not a banner.
+            // Printed only when a checkpoint is read or written, so the two
+            // ends of a hand-off can be compared from their logs
             if (!sim_config.thermal.initial_state_file.empty() ||
                 !sim_config.thermal.final_state_file.empty()) {
                 std::ios_base::fmtflags cf(std::cout.flags());
@@ -25456,43 +25375,32 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Last write to thermal_config. Everything below this line only READS
-        // it, so from here on the object is the run's operative thermal
-        // configuration and any later consumer -- notably the per-location
-        // depth export, which runs after this block closes -- may use it.
-        // Keep this assignment immediately after the final setProperty above:
-        // it is a claim about this file's control flow, and moving a write
-        // below it silently makes the claim false.
+        // Last write to thermal_config. Code below only reads it, so from here
+        // it is the run's thermal configuration, and later users such as the
+        // per-location depth export may rely on it. Keep this line after the
+        // last setProperty call.
         thermal_config_populated = true;
 
-        // ---- Pre-flight depth-grid + disclosure banner (report-only) -------
-        // Here, and not earlier, for the same reason the depth-map stage-B
-        // resolve is here: `thermal_config` is only complete now. Printed once,
-        // above the solve, on every solver path -- a radiation-coupled run
-        // enters the whole-mesh driver more than once, and this is outside that
-        // loop so it cannot print twice.
-        // ⛔ READ `config`, NOT `thermal_config`, for the solver-path flag --
-        // the same trap the depth-map stage-B resolve documents above: both
-        // flags are set on the CLI/parse config early and only copied onto
-        // thermal_config later, so reading thermal_config here would report the
-        // DEFAULT path on every run.
+        // ---- Pre-flight depth-grid and disclosure banner (report only) ----
+        // Printed here because thermal_config is complete only now, once per
+        // run on every solver path, outside the radiation-coupling loop that
+        // calls the whole-mesh driver more than once. The solver-path flags are
+        // read from config, where the command-line parser sets them.
         printDepthGridPreflight(
             thermal_config, output_days,
             sim_config.thermal.compute_ice_stability,
-            // PTM-405: GPU persistent or CPU SIMD batch; the remaining CPU
-            // paths were refused before illumination, so this is now a
-            // belt-and-braces disclosure rather than the only warning.
+            // The ice product is computed on the GPU persistent and CPU SIMD
+            // batch paths. A run that requests it on another CPU path has
+            // already stopped, so this is a second disclosure.
             /*ice_product_reachable=*/config.getPropertyBool("use_gpu_thermal", false)
                 || (config.getPropertyBool("use_simd_batch", true)
                     && !timeOuterRequested()));
 
-        // ---- Subsurface depth maps, STAGE B: resolve against the REAL grid ----
-        // Here, and not at the early validation site, because `thermal_config`
-        // is only complete now: grid_m/n/b, chi, the conductivity law and every
-        // thermophysical override land above. Resolving the plan earlier built
-        // it on a default Moon column, which refused legitimate depths on any
-        // run with a non-default grid and would have put a Europa or generic
-        // body on the wrong grid entirely.
+        // ---- Subsurface depth maps, stage B: resolve against the run's grid ----
+        // Done here rather than at the early validation, since thermal_config
+        // is complete only now (grid m, n, b, chi, the conductivity law and the
+        // property overrides). An earlier plan would be built on a default
+        // lunar column, the wrong grid for other settings and bodies.
         if (g_depth_map.requested) {
             std::string derr;
             if (!depthMapPrepare(thermal_config, derr)) {
@@ -25501,34 +25409,26 @@ int main(int argc, char** argv) {
             }
         }
 
-        // ---- Per-location depth series, the SAME stage-B check --------------
-        // Paul's ruling (2026-09-07) makes a depth below the deepest solved
-        // node a refusal for the CSV exactly as D9 already made it one for the
-        // map. Checked HERE and not at the export so it costs seconds, not a
-        // whole solve; the export carries its own per-site backstop for the
-        // per-face-H-map case this reference-grid check cannot see.
+        // ---- Per-location depth series, the same stage-B check ----
+        // A requested depth below the deepest solved node stops the run, for
+        // the location CSV as for the depth map. It is checked here, before
+        // the solve, rather than at the export. The export repeats the check
+        // per site for per-face H maps, which this reference grid cannot see.
         if (export_locations && !locations_file.empty() && !depths_file.empty()) {
             std::string cerr_msg;
             const std::vector<double> csv_depths = readDepthsFile(depths_file);
-            // Built once and shared by both consumers below: a Profile is not
-            // free, and two copies could silently diverge.
+            // One reference grid, shared by both users below
             const std::vector<double> ref_z = referenceDepthGrid(thermal_config);
             if (!depthCsvValidateDepths(thermal_config, ref_z, csv_depths,
                                         depths_file, cerr_msg)) {
                 std::cerr << "\n[location depth export] FATAL: " << cerr_msg << "\n";
                 return 1;
             }
-            // ...and size the recorder that makes the CSV the mesh's own column
-            // (phase 2H).
-            //
-            // A refusal here is a SIZE refusal, not a physics one, so it stands
-            // the recorder down and lets the export fall back to the standalone
-            // integration -- loudly -- rather than failing the run. Killing the
-            // run would take a year-long lunar chunk with 17 sites on a
-            // 450-layer ice grid, which used to complete and write perfectly
-            // usable CSVs, and give it nothing. The too-deep refusal above IS a
-            // physics refusal and does end the run; the two are different and
-            // are treated differently on purpose.
+            // Size the recorder that writes the mesh's own column to the CSV.
+            // A failure here concerns its size, not physics, so the recorder is
+            // turned off with a message and the export falls back to a
+            // standalone 1-D integration of each site. A depth below the grid,
+            // checked above, does stop the run.
             std::string lcerr;
             if (!locationColumnsPrepare(thermal_config, ref_z, mesh,
                                         locations_file, total_time_steps, lcerr)) {
@@ -25578,7 +25478,7 @@ int main(int argc, char** argv) {
                         face_Qb[face_idx] = qb_val;
                         has_per_face_values = true;
                     } else {
-                        // Format: "face_idx" only — use global mask value
+                        // Format: "face_idx" only, with the global mask value
                         face_Qb[face_idx] = sim_config.thermal.heat_flow_mask_value;
                         qb_val = sim_config.thermal.heat_flow_mask_value;
                     }
@@ -25603,37 +25503,33 @@ int main(int argc, char** argv) {
         const std::vector<double>* face_Qb_ptr = face_Qb.empty() ? nullptr : &face_Qb;
 
         // ------------------------------------------------------------------
-        // Whole-mesh initial thermal solve, callable a second time.
+        // Whole-mesh initial thermal solve, callable a second time
         // ------------------------------------------------------------------
-        // The internal equilibration-indirect pass (in the radiation block
-        // below) needs to repeat exactly this solve with an extra per-face
-        // constant on the equilibration forcing. It reads the OUTER-scope
-        // illumination arrays rather than the `_full` aliases, because both
-        // extraction branches below leave the outer arrays populated by the
-        // time the radiation block runs, while `_full` is left empty by the
-        // swap-back on the non-chunked branch.
+        // The equilibration-indirect pass in the radiation block repeats this
+        // solve with a constant per-face term added to the equilibration
+        // forcing. It reads the outer-scope illumination arrays rather than
+        // the _full aliases, since both extraction branches below leave the
+        // outer arrays filled, while the non-chunked branch leaves _full empty.
+        // An empty eqi gives the plain solve on every solver path.
         //
-        // `eqi` empty reproduces the legacy call exactly on every solver.
-        //
-        // Phase stopwatches, so the equilibration-indirect accuracy report can
-        // quote a cost in THIS run's own minutes instead of a multiplier
-        // measured on somebody else's mesh. Wall clock, accumulated, never read
-        // by any numerical path -- a run's results do not depend on them.
+        // Wall-clock stopwatches per phase, so the equilibration-indirect
+        // report can state its cost in this run's time. No numerical path
+        // reads them.
         double eqi_t_solve_s = 0.0;   int eqi_n_solve = 0;
         double eqi_t_sweep_s = 0.0;   int eqi_n_sweep = 0;
-        double eqi_t_loop_s  = 0.0;   // the most recent COMPLETE coupling loop
-        int    eqi_n_iter_loop = 0;   // ... and how many Picard iterations it took
+        double eqi_t_loop_s  = 0.0;   // the most recent complete coupling loop
+        int    eqi_n_iter_loop = 0;   // and its number of Picard iterations
         std::chrono::steady_clock::time_point eqi_loop_t0 =
             std::chrono::steady_clock::now();
         auto eqiElapsed = [](std::chrono::steady_clock::time_point t0) {
             return std::chrono::duration<double>(
                        std::chrono::steady_clock::now() - t0).count();
         };
-        // ---- seasonal seed: compose the phase samples into absorbed flux -----------
-        // Exactly the composition the CPU SIMD path uses (same Planet setup, Hapke gate,
-        // explicit albedo map, composer), with the per-step solar-constant table pointed
-        // at the PHASE epochs for the duration; the composer's effective-albedo
-        // accumulators are discarded, not published.
+        // ---- Seasonal seed: compose the phase samples into absorbed flux ----
+        // The same composition as the CPU SIMD path (Planet setup, Hapke law,
+        // explicit albedo map, AbsorbedFluxComposer), with the per-step solar
+        // constant table set to the phase epochs while it runs. The composer's
+        // effective-albedo sums are discarded.
         if (g_seasonal.active && !g_seasonal.composed) {
             const bool scalar_path = !thermal_config.getPropertyBool("use_gpu_thermal", false) &&
                                      !thermal_config.getPropertyBool("use_simd_batch", true);
@@ -25659,8 +25555,8 @@ int main(int argc, char** argv) {
                 } else {
                     std::vector<double> saved_S;
                     saved_S.swap(g_solar_irr_per_step);
-                    if (!saved_S.empty()) g_solar_irr_per_step = g_seasonal.S_inst;   // empty = legacy fixed constant
-                    g_seasonal.Dbar.assign(nf * K, 0.0f);   // A is composed IN PLACE over D (one buffer)
+                    if (!saved_S.empty()) g_solar_irr_per_step = g_seasonal.S_inst;   // empty: fixed solar constant
+                    g_seasonal.Dbar.assign(nf * K, 0.0f);   // A is composed in place over D (one buffer)
                     #pragma omp parallel for schedule(dynamic, 1024)
                     for (size_t f = 0; f < nf; ++f) {
                         for (int k = 0; k < K; ++k) {
@@ -25682,10 +25578,10 @@ int main(int argc, char** argv) {
                     std::vector<float>().swap(g_seasonal.IRbar);
                     g_seasonal.composed = true;
                     g_seasonal.effect = "active";
-                    // PTM_DUMP_SEASONAL_TABLE=<file> (DIAGNOSTIC, spin-up study 2026-11-08): the
-                    // composed phase table for an external pre-march. Layout: "PTMSEAS1", int32 K,
+                    // PTM_DUMP_SEASONAL_TABLE=<file> (diagnostic): the composed phase table,
+                    // for an external pre-march. Layout: "PTMSEAS1", int32 K,
                     // NS, nf, float64 period_s, cycle_s, tau_seed_s, ets[K*NS], S_inst[K*NS],
-                    // float32 A[nf][K*NS] (absorbed, no indirect; Earthshine as phase means).
+                    // float32 A[nf][K*NS] (absorbed, no indirect, Earthshine as phase means).
                     if (const char* tp = std::getenv("PTM_DUMP_SEASONAL_TABLE"); tp && *tp) {
                         std::ofstream o(tp, std::ios::binary);
                         const int32_t hk = K, hn = NS, hf = static_cast<int32_t>(nf);
@@ -25715,8 +25611,7 @@ int main(int argc, char** argv) {
                 const std::vector<double>& ds,
                 const std::vector<double>& pr,
                 const std::vector<double>& pi) -> bool {
-            // Scope timer: the lambda returns from several branches, so an RAII
-            // object is the only way to time all of them without missing one.
+            // Scope timer, so every return branch of the lambda is timed
             struct SolveTimer {
                 double& acc; int& n; std::chrono::steady_clock::time_point t0;
                 explicit SolveTimer(double& a, int& c)
@@ -25727,8 +25622,8 @@ int main(int argc, char** argv) {
                     ++n;
                 }
             } eqi_solve_timer(eqi_t_solve_s, eqi_n_solve);
-            // After this solve returns (any branch): drop the seasonal phase series once every
-            // face holds its final seasonal state.
+            // On return from any branch, release the seasonal phase series once
+            // every face holds its final seasonal state
             struct SeasonalRelease { bool rad; ~SeasonalRelease() { maybeReleaseSeasonalSeries(rad); } }
                 seasonal_release{enable_radiation_exchange};
             ptm::timing::end("post_illumination");   // no-op after the first call
@@ -25737,12 +25632,11 @@ int main(int argc, char** argv) {
             const bool use_gpu_thermal_l = thermal_config.getPropertyBool("use_gpu_thermal", false);
             ice::IceStabilityAccumulator* ice_acc_l =
                 sim_config.thermal.compute_ice_stability ? &ice_stability_accum : nullptr;
-            // A whole-mesh solve re-fills every face's ice sums (PTM-629 provenance).
+            // A whole-mesh solve refills the ice sums of every face
             ice_rethermal_faces.clear();
 
-            // ONE decision, consumed by BOTH the disclosure and the dispatch
-            // below. Deriving the banner from a second copy of this predicate
-            // is how a banner comes to disagree with the branch it describes.
+            // One decision, used by both the disclosure and the dispatch below,
+            // so the banner always names the branch that runs
             const ptm::ThermalSolverPath solver_path =
                   use_gpu_thermal_l ? ptm::ThermalSolverPath::GpuPersistent
                 : use_simd_batch_l  ? ptm::ThermalSolverPath::CpuSimdBatch
@@ -25777,26 +25671,17 @@ int main(int argc, char** argv) {
                              "true)." << std::endl;
                 return false;
             }
-            // Phase 2H: the per-location column recorder is labeled from the
-            // SAME `solver_path` the banner above is derived from, so a CSV's
-            // "# Integration:" line and the run's disclosed solver path cannot
-            // disagree.
+            // The per-location column recorder is labeled from the same
+            // solver_path as the banner, so the "# Integration:" line of each
+            // CSV names the solver path the run disclosed.
             locationColumnsSetPath(ptm::thermalSolverPathName(solver_path));
 
-            // ---- batch-checkpoint capability gate (plan 1D') ---------------
-            // The feature is implemented on the CPU SIMD-batch whole-mesh
-            // driver and NOWHERE ELSE in this version. Every other path
-            // REFUSES rather than running with the checkpoint quietly inert --
-            // a resilience feature that is off when you think it is on is
-            // worse than one that is off.
-            //
-            // The GPU path is deferred deliberately, and for a gating reason
-            // rather than an effort one: the acceptance test for this feature
-            // is "SIGKILL the engine mid-run, resume, prove the outputs
-            // byte-identical", and SIGKILL with OpenCL command queues in flight
-            // is the documented compute-wedge class on this workstation. A path
-            // whose resume equivalence cannot be crash-tested must not ship
-            // with the switch enabled.
+            // ---- Batch checkpoint support ----
+            // thermal.batch_checkpoint is implemented only in the CPU SIMD-batch
+            // whole-mesh driver. Other paths stop rather than run with the
+            // checkpoint inactive. The GPU path is not supported because its
+            // resume cannot be tested by killing the process mid-run: a kill
+            // with OpenCL command queues in flight can leave the GPU unusable.
             if (g_batch_ckpt.requested) {
                 const char* why = nullptr;
                 if (solver_path == ptm::ThermalSolverPath::GpuPersistent)
@@ -25836,9 +25721,9 @@ int main(int argc, char** argv) {
             if (solver_path == ptm::ThermalSolverPath::GpuPersistent) {
                 const std::vector<double>* face_H_ptr_l =
                     planet.face_H_overrides.empty() ? nullptr : &planet.face_H_overrides;
-                // A loaded thermal-state checkpoint is already equilibrated by
-                // the previous chunk, so there is no equilibration phase to
-                // correct (and eqi is a measured no-op: no step qualifies).
+                // A loaded thermal-state checkpoint was equilibrated by the
+                // previous chunk, so there is no equilibration phase, and eqi
+                // has no effect.
                 int eq_steps_eff = equilibration_steps;
                 if (!sim_config.thermal.initial_state_file.empty()) {
                     if (eq_steps_eff > 0) {
@@ -25860,19 +25745,19 @@ int main(int argc, char** argv) {
                     sim_config.thermal.gpu_batch_size,
                     sim_config.thermal.gpu_inter_batch_pause_ms,
                     eqi);
-                // This solver — and only this solver — fills the post-eq T(z)
-                // hand-off (argument above). Record it for the post-equilibration hand-off tripwire.
+                // Only this solver fills the post-equilibration T(z) state
+                // (argument above). Recorded for the check before the coupling
+                // loop.
                 rad_post_eq_T_expected = enable_radiation_exchange;
                 return ok;
             }
             if (solver_path == ptm::ThermalSolverPath::CpuSimdBatch) {
                 const std::vector<double>* face_H_ptr_l =
                     planet.face_H_overrides.empty() ? nullptr : &planet.face_H_overrides;
-                // The CPU solvers now carry the T(z) checkpoint too,
-                // in the same format the GPU writes.
-                // Ice stability (PTM-405): the accumulation window ends at the
-                // EXPORT end, so a chunk's look-ahead step -- the next chunk's
-                // first interval -- is not counted twice across a seam.
+                // The CPU solvers read and write the T(z) checkpoint in the
+                // GPU format. The ice-stability sums end at the export end, so
+                // the look-ahead step of a chunk, the first interval of the next
+                // chunk, is not counted twice across a seam.
                 return runThermalModelsForAllFacesBatchSoA(
                     output_dir, mesh, ds, pr, pi, times, total_time_steps,
                     thermal_config, default_visible_albedo, &surface_temps,
@@ -25894,8 +25779,8 @@ int main(int argc, char** argv) {
                 sim_config.thermal.final_state_file);
         };
 
-        // Reuse illumination arrays from the outer-scope extraction if already
-        // populated. This avoids a second ~180 GB allocation that would OOM.
+        // Reuse the illumination arrays of the outer-scope extraction when they
+        // are filled, which avoids a second full-size allocation
         std::vector<double> direct_solar_values_full;
         std::vector<double> primary_reflected_values_full;
         std::vector<double> primary_ir_values_full;
@@ -25913,9 +25798,10 @@ int main(int argc, char** argv) {
         const size_t arrays_count = 3; // direct, reflected, ir
         const size_t bytes_needed = total_values_est * bytes_per_value * arrays_count;
         const double memory_required_gb_est = static_cast<double>(bytes_needed) / (1024.0 * 1024.0 * 1024.0);
-        // Max illumination footprint (GB) to EXTRACT into RAM; above this we stream
-        // per-(face,timestep) (~100x slower, see the other STREAM_THRESHOLD_GB site).
-        // Default 10 GB unchanged; PTM_RAM_ILLUM_MAX_GB overrides for ico6 asteroids.
+        // Largest illumination footprint [GB] extracted into RAM. Above it the
+        // thermal solver reads illumination per face and step, which is much
+        // slower (see the other STREAM_THRESHOLD_GB site). Default 10 GB.
+        // PTM_RAM_ILLUM_MAX_GB overrides it with a positive value.
         double STREAM_THRESHOLD_GB = 10.0;
         if (const char* ev = std::getenv("PTM_RAM_ILLUM_MAX_GB")) {
             double ev_gb = std::atof(ev);
@@ -25923,8 +25809,8 @@ int main(int argc, char** argv) {
         }
         bool use_streamed_thermal = using_chunked_storage && (memory_required_gb_est > STREAM_THRESHOLD_GB);
 
-        // IMPORTANT: Radiation exchange requires full illumination arrays for iterative coupling
-        // Cannot use streaming mode when radiation exchange is enabled
+        // Radiation coupling iterates over the full illumination arrays, so it
+        // turns streaming off
         if (enable_radiation_exchange && use_streamed_thermal) {
             std::cout << "Warning: Radiation exchange requires ~" << std::fixed << std::setprecision(1)
                       << memory_required_gb_est << " GB RAM" << std::endl;
@@ -25932,8 +25818,8 @@ int main(int argc, char** argv) {
             use_streamed_thermal = false;
         }
 
-        // IMPORTANT: GPU thermal solver requires full illumination arrays upfront
-        // Cannot use streaming mode when GPU thermal is enabled
+        // The GPU thermal solver needs the full illumination arrays at the start,
+        // so it turns streaming off
         bool use_gpu_thermal_check = thermal_config.getPropertyBool("use_gpu_thermal", false);
         if (use_gpu_thermal_check && use_streamed_thermal) {
             std::cout << "Warning: GPU thermal solver requires ~" << std::fixed << std::setprecision(1)
@@ -25942,13 +25828,11 @@ int main(int argc, char** argv) {
             use_streamed_thermal = false;
         }
 
-        // This block recomputes the streaming decision that the illumination
-        // extraction block already made ~850 lines above, from a second copy of
-        // the same predicate. They agree today by construction (that block
-        // leaves the outer arrays empty exactly when it streams, which is what
-        // `already_extracted` reads), but two copies of a decision are two
-        // decisions. Cross-check them, because a divergence here would mean the
-        // engine extracted illumination for one solver and then ran another.
+        // The illumination extraction block made the same streaming decision
+        // earlier, from a second copy of this predicate. It leaves the outer
+        // arrays empty when it streams, which is what already_extracted reads.
+        // A warning is printed if the two decisions differ, since illumination
+        // would then have been prepared for a different solver.
         if (use_streamed_thermal != stream_decision_at_extraction) {
             std::cerr << "\n[thermal-solver] WARNING: the streaming decision differs between "
                          "the illumination-extraction block (streamed="
@@ -25960,7 +25844,7 @@ int main(int argc, char** argv) {
                       << std::endl;
         }
 
-        // If using chunked storage, extract the data now (SKIP if we plan to stream)
+        // With chunked storage, extract the data now, unless the solve will stream it
         if (using_chunked_storage && !use_streamed_thermal) {
             std::cout << "Detected chunked storage. Extracting illumination data..." << std::endl;
             
@@ -26028,11 +25912,10 @@ int main(int argc, char** argv) {
         
         // Execute thermal path
         if (using_chunked_storage && use_streamed_thermal) {
-            // Disclosed INSIDE the branch whose condition selects the solver,
-            // and from the same `memory_required_gb_est` / `STREAM_THRESHOLD_GB`
-            // that condition was built from. The banner below this block says
-            // only that ILLUMINATION is streamed; which INTEGRATOR runs is said
-            // here, and since perf/streamed-simd-batch it is the configured one.
+            // The solver path of the streamed branch is disclosed here, from the
+            // same memory_required_gb_est and STREAM_THRESHOLD_GB as the branch
+            // condition. The banner printed below names only the illumination
+            // streaming. The integrator is the configured one.
             ptm::ThermalSolverPath stream_path = ptm::ThermalSolverPath::Unset;
             {
                 std::ostringstream why;
@@ -26041,10 +25924,9 @@ int main(int argc, char** argv) {
                        "footprint " << memory_required_gb_est
                     << " GB exceeds the " << STREAM_THRESHOLD_GB
                     << " GB streaming threshold (PTM_RAM_ILLUM_MAX_GB)";
-                // ONE decision, consumed by both the disclosure and the
-                // dispatch below -- the same rule the non-streamed switch
-                // follows. Streaming is a property of where the FORCING comes
-                // from; it is no longer allowed to pick the integrator.
+                // One decision for the disclosure and the dispatch, as on the
+                // non-streamed path. Streaming sets where the forcing comes
+                // from, not which integrator runs.
                 const bool use_simd_batch_s =
                     thermal_config.getPropertyBool("use_simd_batch", true);
                 stream_path = use_simd_batch_s
@@ -26069,18 +25951,17 @@ int main(int argc, char** argv) {
                 return illumination_model->getPrimaryIRValue(f, t);
             };
 
-            // Streamed thermal: no face×time allocations.
-            // Pass planet.face_H_overrides if loaded so each face gets its
-            // own H-driven rho(z), k(z) profile.
+            // Streamed thermal solve, with no face x time arrays.
+            // planet.face_H_overrides, if loaded, gives each face its own
+            // H-dependent rho(z) and k(z) profile.
             const std::vector<double>* face_H_ptr =
                 planet.face_H_overrides.empty() ? nullptr : &planet.face_H_overrides;
             bool thermal_success_streamed;
             ptm::timing::end("post_illumination");
             ptm::timing::Scope timing_thermal_streamed("thermal_whole_mesh");   // to block end
-            // Same capability gate as the non-streamed dispatch. Streamed
-            // SIMD-batch IS the supported driver (streaming changes where the
-            // forcing comes from, not who integrates it); streamed SCALAR is
-            // not, and must refuse rather than run with the switch inert.
+            // Same batch checkpoint check as the non-streamed dispatch. The
+            // streamed SIMD-batch driver supports it, the streamed scalar
+            // driver does not.
             if (g_batch_ckpt.requested &&
                 stream_path != ptm::ThermalSolverPath::CpuStreamedBatch) {
                 std::cerr << "\nFATAL: thermal.batch_checkpoint is enabled, but "
@@ -26091,12 +25972,10 @@ int main(int argc, char** argv) {
                              "version. Refusing rather\n"
                              "  than running with the checkpoint silently "
                              "inert.\n" << std::endl;
-                // ⛔ `return 1`, NOT `return false`. This site is in main()'s
-                // own body, not in the solveWholeMeshThermal lambda -- `false`
-                // would convert to exit status 0 and an orchestrator would
-                // record the window as COMPLETE over an empty output
-                // directory. The two sibling refusals above sit inside the
-                // lambda and correctly return false. Found by code-review.
+                // return 1, not return false: this is main() itself, not the
+                // solveWholeMeshThermal lambda, and false would convert to exit
+                // status 0, which a runner reads as success. The checks inside
+                // the lambda return false.
                 return 1;
             }
             if (g_occ.active) {
@@ -26108,16 +25987,15 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (stream_path == ptm::ThermalSolverPath::CpuStreamedBatch) {
-                // The configured (shipped-default) integrator, fed from the
-                // chunk store. The three illumination arrays are deliberately
-                // EMPTY here -- that is what puts the solver in streamed mode,
-                // and it refuses if they are not.
+                // The configured integrator (the default), fed from the chunk
+                // store. Empty illumination arrays select the solver's streamed
+                // mode.
                 thermal_success_streamed = runThermalModelsForAllFacesBatchSoA(
                     output_dir,
                     mesh,
-                    std::vector<double>(),   // direct    -- streamed
-                    std::vector<double>(),   // reflected -- streamed
-                    std::vector<double>(),   // IR        -- streamed
+                    std::vector<double>(),   // direct, streamed
+                    std::vector<double>(),   // reflected, streamed
+                    std::vector<double>(),   // IR, streamed
                     times,
                     total_time_steps,
                     thermal_config,
@@ -26135,7 +26013,7 @@ int main(int argc, char** argv) {
                     get_reflected,
                     get_ir,
                     /*subset*/ nullptr,
-                    // Ice stability (PTM-405), same window rule as the array path.
+                    // Ice stability, with the same window rule as the array path
                     sim_config.thermal.compute_ice_stability ? &ice_stability_accum : nullptr,
                     total_time_steps - checkpoint_lookahead_steps);
             } else {
@@ -26152,15 +26030,13 @@ int main(int argc, char** argv) {
                 &surface_temps,
                 face_Qb_ptr,
                 face_H_ptr,
-                // The angular albedo model and the supplied equilibration
-                // indirect flux: the same two inputs every other CPU path
-                // already receives. This path used to get neither.
+                // The angular albedo model and the equilibration indirect
+                // flux, as on the other CPU paths
                 &planet,
                 equilibration_steps,
                 eq_indirect_vec,
-                // The T(z) checkpoint. The streamed path exists for
-                // exactly the large meshes the chunked workflow is used on, so
-                // it is the one that most needed it.
+                // The T(z) checkpoint, for the large meshes that the chunked
+                // workflow and this path serve
                 sim_config.thermal.initial_state_file,
                 sim_config.thermal.final_state_file
             );
@@ -26170,9 +26046,7 @@ int main(int argc, char** argv) {
                 std::cerr << "Streamed thermal mesh simulation failed" << std::endl;
                 return 1;
             }
-            // Shape check, the same one the non-streamed branches run. The
-            // streamed branch never had it; a solver that returned a short or
-            // ragged matrix would previously have been caught only downstream.
+            // Shape check, as in the non-streamed branches
             if (!validateTemperatureMatrix(surface_temps, mesh->faces.size(),
                                            total_time_steps)) {
                 std::cerr << "[FATAL] Invalid temperature matrix shape after streamed "
@@ -26223,13 +26097,9 @@ int main(int argc, char** argv) {
                 return 1;
             }
         } else {
-            // Not chunked (or already extracted in outer scope): use existing arrays.
-            // Use swap (not move/copy) to temporarily transfer ownership to _full
-            // for the thermal solve. After the solve, swap back so the outer-scope
-            // vectors are restored for the export phase.
-            // For both chunked-already-extracted and non-chunked cases, the outer-scope
-            // arrays have the data. Reference them for the thermal solver.
-            // Use swap to avoid a copy — the swap-back below restores them for export.
+            // Not chunked, or extracted in the outer scope: the outer-scope
+            // arrays hold the data. They are swapped into the _full vectors for
+            // the solve, which avoids a copy, and swapped back for the export.
             direct_solar_values_full.swap(direct_solar_values);
             primary_reflected_values_full.swap(primary_reflected_values);
             primary_ir_values_full.swap(primary_ir_values);
@@ -26264,21 +26134,17 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // Surface-Newton globalization counters and, under PTM_SOLVER_EQFIX,
-        // the T_geo-floor release census. Both are no-ops unless something
-        // fired; a counter nobody prints is the same as no counter.
+        // Surface Newton counters and, under PTM_SOLVER_EQFIX, the count of
+        // nodes released from the geothermal floor. Printed only when nonzero.
         thermal::reportSurfaceNewtonStats();
 
         // ====================================================================
-        // Built-in-body property override rule-7 tripwire: an override that was requested but never
-        // applied must FAIL, not sail through with a reassuring banner.
+        // Check that a requested thermophysical override was applied
         // ====================================================================
-        // This is what the built-in-body property-override defect was: the log said "Property override: ks 0.00074
-        // -> 0.00148 W/m/K" and the temperature field came out byte-identical to
-        // the un-overridden run. It fires before any statistics are exported, so
-        // a run that cannot honor the request produces no misleading output.
-        // It will also catch the regression of a FUTURE fifth solver entry point
-        // that forgets to call applyConfiguredThermo().
+        // applyConfiguredThermo() counts the overrides it applies. A request
+        // that no solver applied stops the run before any output is written.
+        // This also catches a solver entry point that does not call
+        // applyConfiguredThermo().
         {
             const auto& tp = sim_config.thermophysical;
             if (thermoOverrideRequested(tp, geothermal_heat_flow)
@@ -26301,34 +26167,32 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Free the combined illumination_values array (~61 GB for ico9×1560).
-        // The export filter reconstructs it from direct+reflected if needed
-        // (filterFaceMajorStable line: il = illum_full.empty() ? (ds+rf) : illum_full[si]).
-        // The per-component arrays (direct_solar, reflected, ir) must stay alive for export.
+        // Release the combined illumination_values array. The export filter
+        // (filterFaceMajorStable) rebuilds it as direct plus reflected when it
+        // is empty. The per-component arrays stay for the export.
         {
             std::vector<double>().swap(illumination_values);
             std::cout << "[Memory] Released combined illumination array ("
                       << "keeping per-component arrays for export)" << std::endl;
         }
 
-        // If the GPU solver used two-phase execution, surface_temps contains only
-        // the output_steps (not eq + output). Adjust the bookkeeping so downstream
-        // export code (filterFaceMajorStable) doesn't try to skip past data that
-        // isn't there.
-        // surface_temps has total_time_steps entries per face. In two-phase mode,
-        // the eq slots (0..equilibration_steps-1) are zero-filled since those
-        // temperatures were evolved on GPU but not downloaded. The existing
-        // export filter skips them via skip_eq = equilibration_steps.
-        // IMPORTANT: do NOT modify total_time_steps or equilibration_steps here —
-        // they define the stride for indexing into the illumination arrays.
+        // surface_temps has total_time_steps entries per face on every path.
+        // When the GPU solver runs in two phases, the equilibration slots
+        // (0 to equilibration_steps - 1) hold the last equilibration pass under
+        // thermal.gpu_rethermal: seed_series (the default) and are zero-filled
+        // under resume, where they are not copied back from the GPU. The export
+        // filter skips them either way (skip_equil_steps = equilibration_steps).
+        // total_time_steps and equilibration_steps set the stride of the
+        // illumination arrays and are not changed here.
 
         // ========================================================================
-        // RADIATION EXCHANGE COUPLING (Optional)
+        // Radiation exchange coupling (optional)
         // ========================================================================
         if (enable_radiation_exchange && thermal_success) {
             std::cout << "\n========== Radiation Exchange Coupling ==========" << std::endl;
 
-            // Check memory requirements for radiation coupling
+            // Memory estimate for the coupling, three doubles per face and step,
+            // with a warning above 16 GB
             const double rad_memory_gb = (num_faces * total_time_steps * 24.0) / (1024.0 * 1024.0 * 1024.0);
             if (rad_memory_gb > 16.0) {
                 std::cerr << "Warning: Radiation exchange requires ~" << std::fixed << std::setprecision(1)
@@ -26344,7 +26208,7 @@ int main(int argc, char** argv) {
             rad_config.max_iterations = 100;           // Radiosity solver iterations
             rad_config.convergence_tolerance = 0.001;  // Radiosity solver tolerance
 
-            // ACA configuration (Adaptive Cross Approximation - much faster)
+            // Adaptive cross approximation (ACA) settings, used by the H-matrix
             rad_config.use_aca = rad_use_aca;
             rad_config.aca_tolerance = rad_aca_tolerance;
             rad_config.aca_max_rank = rad_aca_max_rank;
@@ -26365,23 +26229,22 @@ int main(int argc, char** argv) {
             rad_config.rms_slope_deg = rad_rms_slope_deg;
             rad_config.beam_vf_threshold = rad_beam_vf_threshold;
             rad_config.radiance_prune_eps = rad_radiance_prune_eps;
-            // radiation-exchange face set. min_shadow_fraction
-            // parsed but was never bridged here before the min_shadow_fraction plumbing, so the hard-coded
-            // 0.3 always won; it is now forwarded and only consulted in "shadow".
+            // Radiation-exchange face set. min_shadow_fraction is used only in
+            // "shadow" mode.
             rad_config.exchange_selection =
                 (rad_exchange_selection == "shadow")
                     ? radiation::RadiationConfig::ExchangeSelection::Shadow
                     : radiation::RadiationConfig::ExchangeSelection::All;
             rad_config.min_shadow_fraction = rad_min_shadow_fraction;
-            // Band-separated (visible + thermal-IR) radiosity (D1). Default ON
-            // (D2, 2026-07-12); gray recovered exactly with band_separated:false.
-            // When ON, the per-face Bond albedo is sourced
-            // into the manager BEFORE prepare() (below), so prepare()'s initGPU can
-            // engage the single-GPU two-band gate for sparse Sum_j F_ij <= 1 meshes;
-            // H-matrix / Sum_j F_ij > 1 use the CPU two-band path.
+            // Band-separated (visible and thermal IR) radiosity, on by default
+            // (radiation.band_separated). band_separated: false gives the gray
+            // solve. When on, the per-face Bond albedo is set on the manager
+            // before prepare() (below), so that initGPU() can choose the GPU
+            // two-band solve. With an H-matrix operator, or a perfect
+            // reflector, the two-band solve runs on the CPU.
             rad_config.band_separated = sim_config.radiation.band_separated;
-            // Multi-GPU radiosity dispatch — pool is materialized inside
-            // RadiositySolver::initGPU() when gpu_devices > 1 and use_gpu = true.
+            // Multi-GPU radiosity. RadiositySolver::initGPU() builds the pool
+            // when gpu_devices > 1 and use_gpu is true.
             rad_config.gpu_devices = rad_gpu_devices;
             rad_config.gpu_device_ids = rad_gpu_device_ids;
             rad_config.gpu_batch_size = rad_gpu_batch_size;
@@ -26391,14 +26254,15 @@ int main(int argc, char** argv) {
                 rad_config.adaptive_neighbors = false;  // Use fixed if override specified
             }
 
-            // a VF_REPLACE CSR must be traced on the side this run illuminates (once).
+            // A PTM_HMATRIX_VF_REPLACE matrix must be traced for the side of the
+            // surface this run illuminates (checked once per process)
             radiation::vfReplaceOrientationGate(*mesh, use_batch_processing);
             // Create radiation exchange manager
             ptm::timing::begin("radiation_setup");   // VF load / build + prepare()
             radiation::RadiationExchangeManager rad_manager(mesh, rad_config);
 
-            // Try to load pre-computed view factors. Distinguish "file missing" from
-            // "file present but failed to load" so cache-miss bugs are visible.
+            // Load precomputed view factors if a file is given. A missing file
+            // and a file that fails to load give different messages.
             if (!rad_view_factor_file.empty()) {
                 std::error_code exists_ec;
                 bool file_exists =
@@ -26431,20 +26295,16 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Load per-face albedos for radiation coupling BEFORE prepare().
-            // Must match the albedos used in the initial thermal solve. The per-face
-            // Bond albedo is a pure function of the config, the on-disk albedo map, and
-            // the mesh face count — it does NOT depend on prepare()'s Embree scene,
-            // face classification, or view-factor build — so sourcing it here is safe.
-            // Reused below by the physics-mode selector (ΔT/ΔF).
+            // Per-face albedos for the radiation coupling, loaded before
+            // prepare(). They must match the albedos of the initial thermal
+            // solve. They depend only on the configuration, the albedo map file
+            // and the face count, not on anything prepare() builds. Also used by
+            // the physics-mode face selector (dT, dF).
             std::vector<double> face_albedos_rad(num_faces, planet.albedo);
             {
-                // Normalize to the "Moon"/"Europa" title case the map files actually
-                // use. Uppercasing only the FIRST character left an all-caps config
-                // value ("MOON") intact, producing "MOON_Albedo_res5.bin" -- which
-                // resolves on a case-insensitive filesystem (macOS APFS) and fails on a
-                // case-sensitive one (Linux), where this path then fell back silently to
-                // the uniform planet.albedo. Same normalization as the other load sites.
+                // Body name in the title case of the map files ("Moon",
+                // "Europa"), as at the other load sites, so the file is found on
+                // case-sensitive file systems as well
                 std::string body_name_rad = thermal_config.getProperty("target_body_name");
                 std::transform(body_name_rad.begin(), body_name_rad.end(),
                                body_name_rad.begin(), ::tolower);
@@ -26472,45 +26332,28 @@ int main(int argc, char** argv) {
                     "data/albedo_maps/" + albedo_filename
                 };
 
-                // Coupling albedo load. Until this gate existed, NO config key stopped
-                // this load: the search below ran unconditionally and accepted any
-                // <Body>_Albedo_res<N>.bin whose length matched the face count, so
-                // `illumination.use_albedo_map: false` produced a run whose thermal
-                // surface boundary condition used the uniform body albedo while the
-                // two-band radiosity source albedo came off the map -- two different
-                // albedo fields in one simulation, disclosed only by a warning
-                // (below) that said the mixed state was being left as it was.
-                //
-                // Honor the switch here, the same way the CPU absorbed-flux composer
-                // (the `albedo_map_disabled` branch) and the GPU thermal path
-                // (`!albedo_map_disabled && ...`) already do. `false` now means the
-                // coupling keeps face_albedos_rad at the uniform body albedo, which
-                // is the SAME field the surface BC is using -- one physics, and the
-                // mixed state is unreachable rather than merely announced.
-                //
-                // Folded in: the coupling albedo re-probe. The three bare "File does not exist:"
-                // lines this probe printed on a disabled run came from the search
-                // loop; not searching is what silences them.
+                // illumination.use_albedo_map: false is honored here as in the CPU
+                // absorbed-flux composer and the GPU thermal path. The coupling then
+                // keeps face_albedos_rad at the uniform body albedo, the same field
+                // as the surface boundary condition, and no map file is searched
+                // for. Otherwise any <Body>_Albedo_res<N>.bin with the right length
+                // would give the radiosity a different albedo field.
                 const bool rad_albedo_map_disabled =
                     (thermal_config.getProperty("use_albedo_map") == "0");
 
-                // Format albedo explicitly: std::cout is left in `fixed` with
-                // precision 1 at this point in the run, which renders 0.12 as "0.1"
-                // and has already been mistaken for a real albedo bug once.
+                // Albedo printed with four decimals, since std::cout is left with
+                // std::fixed and precision 1 at this point, which prints 0.12 as 0.1
                 auto fmt_albedo = [](double a) {
                     std::ostringstream os;
                     os << std::fixed << std::setprecision(4) << a;
                     return os.str();
                 };
 
-                // An EXPLICIT illumination.albedo_map (a FITS file) is opened by
-                // the caller on every path, and the absorbed-flux composer tests
-                // that key BEFORE use_albedo_map -- so with both set, the surface
-                // BC runs the explicit per-face map while the switch is off. The
-                // coupling has no FITS reader here, so it stays uniform. That
-                // mixed state is PRE-EXISTING and not what this gate is about,
-                // but the "same field" sentence below would be a lie in that
-                // case, so it is not printed there.
+                // An explicit illumination.albedo_map (a FITS file) is tested by
+                // the absorbed-flux composer before use_albedo_map, so with both
+                // set the surface boundary condition uses that map while the
+                // coupling, which has no FITS reader here, stays uniform. That case
+                // gets a warning instead of the "same field" message.
                 const bool rad_explicit_albedo_map =
                     !thermal_config.getProperty("albedo_map").empty();
 
@@ -26548,14 +26391,11 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                // The uniform fallback above is planet.albedo; the surface BC builds
-                // face_albedos from default_visible_albedo. Those are forced equal
-                // where default_visible_albedo is resolved, but only to within 1e-3
-                // (a larger disagreement warns and takes the planet value), so a
-                // sub-1e-3 difference could survive silently into two different
-                // uniform albedos. Say so rather than let it. Only meaningful when
-                // the coupling actually IS running uniform -- with a map loaded,
-                // face_albedos_rad is per-face and planet.albedo is not its value.
+                // The uniform coupling albedo is planet.albedo, while the surface
+                // boundary condition uses default_visible_albedo. The two are made
+                // equal where default_visible_albedo is resolved only to within
+                // 1e-3, so any difference is reported here. Only for a uniform
+                // coupling albedo, since with a map loaded planet.albedo is not used.
                 if (albedo_source_rad.empty() &&
                     std::abs(planet.albedo - default_visible_albedo) > 1e-12) {
                     std::cout << "  WARNING: the radiation-coupling uniform albedo "
@@ -26567,15 +26407,12 @@ int main(int argc, char** argv) {
                               << std::defaultfloat << "). See ." << std::endl;
                 }
 
-                // Never substitute silently: if no per-face map resolved, this path is
-                // running the two-band radiosity on a UNIFORM albedo while the absorbed
-                // flux above may be using a per-face map, and nothing else says so.
-                //
-                // Scoped so it cannot cry wolf on configurations where "no map" is the
-                // intended state: a generic body has no published map, a custom/regional
-                // DEM mesh can never match a global icosphere bin's face count, and
-                // use_albedo_map:false is an explicit request for a uniform albedo.
-                // Mirrors the GPU path's gate (see the albedo_map_disabled branches).
+                // Warn when no per-face map was found, since the radiosity then runs
+                // on a uniform albedo while the absorbed flux may use a per-face map.
+                // No warning where a uniform albedo is expected: a generic body has
+                // no published map, a custom or regional mesh cannot match a global
+                // icosphere file, and use_albedo_map: false asks for a uniform
+                // albedo. The GPU path applies the same conditions.
                 bool rad_is_custom_mesh = false;
                 {
                     auto it = thermal_config.custom_properties.find("is_custom_mesh");
@@ -26597,11 +26434,9 @@ int main(int argc, char** argv) {
                               << fmt_albedo(planet.albedo) << " instead." << std::endl;
                 }
 
-                // Coupling albedo load, the state this fix removes. Until the gate above,
-                // `use_albedo_map: false` gave a run whose surface BC used a uniform
-                // albedo while the radiosity source albedo came off the map, and the
-                // engine only ANNOUNCED it. The gate makes that unreachable; this is
-                // the assertion that keeps it unreachable if the gate is ever moved.
+                // Assertion for the switch above: with use_albedo_map: false no map
+                // may have been loaded, or the surface boundary condition and the
+                // radiosity would use different albedo fields.
                 if (!albedo_source_rad.empty() && rad_albedo_map_disabled) {
                     std::cerr << "\n[radiation] FATAL: use_albedo_map is FALSE but the"
                                  " radiation coupling still loaded the per-face map "
@@ -26614,13 +26449,11 @@ int main(int argc, char** argv) {
                     return 1;
                 }
 
-                // Albedo-map longitude-roll tripwire (radiation-coupling path). See the CPU absorbed-flux
-                // copy for the rationale. This load is a SEPARATE read of the same map
-                // that feeds the two-band radiosity source albedo, and a run can reach
-                // it on a config the absorbed-flux tripwire never sees, so it needs its
-                // own check rather than relying on the earlier one having fired.
-                // Gated on a map actually having loaded: without one, face_albedos_rad
-                // is the uniform planet.albedo and zero contrast is by construction.
+                // Longitude registration check of the albedo map, as on the CPU
+                // absorbed-flux path. This is a separate read of the map, reachable
+                // with settings the absorbed-flux check does not see, so it has its
+                // own check. Run only when a map loaded, since a uniform albedo has
+                // no contrast to register.
                 if (!albedo_source_rad.empty()) {
                     ptm::checkAlbedoMapRegistration(body_name_rad, mesh->latitudes,
                                                     mesh->longitudes, face_albedos_rad,
@@ -26629,30 +26462,25 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // D1/band-separated (two-band) radiosity. Source the SAME per-face
-            // Bond albedo the surface BC uses (face_albedos_rad) into the manager BEFORE
-            // prepare(). prepare() sequences setSolarAlbedo -> enableTwoBand -> initGPU
-            // (radiation_exchange.cpp:1471-1476 / 1613-1620), so with the albedo present
-            // at prepare() time two_band_ is set BEFORE initGPU and the single-GPU
-            // two-band gate (two_band_gpu_ok_) engages for sparse Sum_j F_ij <= 1 meshes.
-            // H-matrix / Sum_j F_ij > 1 meshes keep the row-norm-protected CPU two-band
-            // (initGPU emits the CPU-fallback notice). enableTwoBand is driven by
-            // config_.band_separated inside prepare() — no explicit call needed here (it
-            // would be a no-op before the solver exists). Default ON (D2, 2026-07-12);
-            // gray recovered exactly with band_separated:false (this block skipped).
+            // Band-separated (two-band) radiosity. The per-face Bond albedo of the
+            // surface boundary condition (face_albedos_rad) is set on the manager
+            // before prepare(), which calls setSolarAlbedo, enableTwoBand and then
+            // initGPU, so two_band_ is set when initGPU() chooses between the GPU
+            // and CPU two-band solves. enableTwoBand follows
+            // config_.band_separated inside prepare(), so it is not called here.
+            // With band_separated: false this block is skipped and the solve is
+            // gray.
             if (rad_config.band_separated) {
                 rad_manager.setSolarAlbedo(face_albedos_rad);
                 std::cout << "  [radiation.band_separated] two-band radiosity ON: visible band "
                              "uses per-face Bond albedo (scatter A_i / absorb 1-A_i), IR band 1-eps/eps."
                           << std::endl;
-                // Two-band source-albedo. The albedo above is the STATIC base Bond albedo A0. It
-                // remains the correct reflectance for the DIFFUSE inter-face exchange
-                // (the operator and the absorptivity), but NOT for the first bounce of
-                // the collimated direct beam, which the surface BC reflects with the
-                // incidence-dependent A(theta). The coupling loop below now installs
-                // A(theta) per timestep as the visible-band SOURCE albedo. Say which
-                // albedo feeds the radiosity, every run -- never leave it inferable only
-                // from source.
+                // Two-band source albedo. The albedo set above is the base Bond
+                // albedo A0, the reflectance for the diffuse exchange between faces
+                // (the operator and the absorptivity). The first reflection of the
+                // direct beam uses the incidence-dependent A(theta) of the surface
+                // boundary condition, which the coupling loop sets per step as the
+                // visible-band source albedo. The run log states which is used.
                 const bool incidence_on =
                     (planet.albedoCoef.size() >= 2 && planet.S > 0.0) || planet.use_hapke_albedo;
                 if (incidence_on) {
@@ -26676,15 +26504,12 @@ int main(int argc, char** argv) {
                                  "operator == A0 by construction)." << std::endl;
                 }
             } else {
-                // The two-band source-albedo fix lives entirely inside the
-                // two-band solve; on the GRAY path the visible source is not even
-                // formed from a Bond albedo. setSolarAlbedo() is called only in the
-                // branch above, so solar_reflectivity_ stays EMPTY here and
-                // RadiositySolver::solve() falls back to
-                //   solar_source[i] = reflectivity_[i] * Q_i = (1 - eps_i) * Q_i,
-                // i.e. ~0.05 on the Moon -- not A0 = 0.12, and certainly not
-                // A(theta) ~ 0.6 at grazing incidence. Do not let that be inferable
-                // only from the source.
+                // The gray solve has no visible band. setSolarAlbedo() is called
+                // only in the branch above, so solar_reflectivity_ is empty and
+                // RadiositySolver::solve() uses
+                //   solar_source[i] = reflectivity_[i] Q_i = (1 - eps_i) Q_i,
+                // 0.05 for eps = 0.95, rather than A0 or A(theta). A warning is
+                // printed when the surface albedo depends on incidence.
                 const bool incidence_on_gray =
                     (planet.albedoCoef.size() >= 2 && planet.S > 0.0) || planet.use_hapke_albedo;
                 if (incidence_on_gray) {
@@ -26705,9 +26530,8 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Prepare (classify faces, compute view factors if needed). two_band_ is now
-            // activated BEFORE initGPU (via config_.band_separated inside prepare()), so
-            // initGPU can set two_band_gpu_ok_ for sparse Sum_j F_ij <= 1 meshes.
+            // Classify faces and compute view factors if needed. prepare() sets
+            // two_band_ (from config_.band_separated) before initGPU() runs.
             const bool rad_prepared = rad_manager.prepare(illumination_series);
             ptm::timing::end("radiation_setup");
             if (!rad_prepared) {
@@ -26716,16 +26540,14 @@ int main(int argc, char** argv) {
                 std::cout << "Faces requiring radiation exchange: " << rad_manager.numExchangeFaces()
                           << " / " << num_faces << std::endl;
 
-                // ---- GPU placement policy: apply the THERMAL half ----------
-                // prepare() ran the radiosity solver's initGPU, which is the
-                // only place that knows the replica's per-device footprint and
-                // therefore the only place that can decide whether the two
-                // pools may share dies. If it decided they may not, move the
-                // thermal pool now, before any thermal solve that runs while
-                // the replica is resident. Every later thermal call resolves
-                // its devices from sim_config.thermal.gpu_device_ids, so this
-                // one assignment covers the whole-mesh solves, the hoisted
-                // re-thermal pool and the selected-faces fallback.
+                // ---- GPU placement policy, thermal side ----
+                // initGPU() of the radiosity solver, run by prepare(), knows the
+                // per-device footprint of the view-factor replica and decides
+                // whether the radiosity and thermal pools may share devices. If
+                // not, the thermal pool moves now, before any thermal solve runs
+                // with the replica resident. Every later thermal call takes its
+                // devices from sim_config.thermal.gpu_device_ids, so this one
+                // assignment covers them all.
                 {
                     const auto& place = gpu::guardrails::placementDecision();
                     if (place.disjoint && !place.thermal_ids.empty()) {
@@ -26746,14 +26568,13 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                // Kirchhoff (G1): capture what the radiosity solver will actually
-                // scatter 1-eps with, AFTER any PTM_RAD_EMISSIVITY override, while
-                // the manager is still in scope.
+                // Emissivity the radiosity solver uses (its reflectance is 1 - eps),
+                // after any PTM_RAD_EMISSIVITY override, for the Kirchhoff report
                 g_radiosity_eps_snapshot = rad_manager.operativeEmissivity();
 
-                // Save view factors if computed (not loaded)
-                // Note: Check getHMatrixViewFactors() directly: the operator that was built
-                // decides the file format, whatever the flags said.
+                // Save view factors that were computed rather than loaded. The
+                // operator that was built, read from getHMatrixViewFactors(), sets
+                // the file format.
                 if (!rad_view_factor_file.empty() && !rad_manager.hasLoadedViewFactors()) {
                     std::error_code mkdir_ec;
                     std::filesystem::create_directories(
@@ -26778,15 +26599,13 @@ int main(int argc, char** argv) {
                 std::cout << "  Max iterations: " << rad_max_coupling_iter << std::endl;
                 std::cout << "  Temperature tolerance: " << rad_coupling_temp_tol << " K" << std::endl;
 
-                // ---- decomposition (chunking) independence ----------
-                // Mode was resolved and validated at config time (above).
+                // ---- Independence of the result from the chunk decomposition ----
+                // The coupling mode was resolved and checked with the configuration.
                 const bool rad_coupling_legacy_mode = (rad_coupling_mode == "legacy");
                 const bool rad_coupling_fixed_iters = (rad_coupling_mode == "fixed");
-                // std::cout arrives here carrying a `fixed`/`setprecision(1)`
-                // left over from an earlier progress line, which
-                // would print a 0.05 threshold as "0.1". A diagnostic that lies
-                // about the number it is warning you about is worse than none, so
-                // pin the format for this block and restore it afterwards.
+                // std::cout can arrive here with std::fixed and precision 1 from an
+                // earlier progress line, which would print a 0.05 threshold as
+                // 0.1, so the format is set for this block and restored after it.
                 const std::ios_base::fmtflags rad_banner_flags = std::cout.flags();
                 const std::streamsize rad_banner_prec = std::cout.precision();
                 std::cout << std::defaultfloat << std::setprecision(6);
@@ -26814,10 +26633,9 @@ int main(int argc, char** argv) {
                                      " window runs exactly " << rad_max_coupling_iter
                                   << " sweeps." << std::endl;
                     }
-                    // These two knobs are inert here; say so rather than letting a
-                    // config author believe they are doing something. Compared
-                    // against the struct defaults so the test cannot drift if a
-                    // default is ever retuned.
+                    // These two settings have no effect outside legacy mode, so a
+                    // non-default value gets a warning. The test compares with the
+                    // struct defaults, so it follows any change of default.
                     const auto rad_defaults = decltype(sim_config.radiation){};
                     if (std::abs(rad_coupling_face_frac
                                  - rad_defaults.coupling_face_fraction) > 1e-12) {
@@ -26848,25 +26666,18 @@ int main(int argc, char** argv) {
                 std::cout.flags(rad_banner_flags);
                 std::cout.precision(rad_banner_prec);
 
-                // ---- Re-thermal SEED tripwire --------------
-                // Every GPU coupling iteration re-integrates the selected faces
-                // from rad_post_eq_T. If that hand-off is empty or all-zero the
-                // whole coupled field is garbage, and it used to happen in
-                // SILENCE on every warm-start chunk. Refuse to produce results
-                // rather than write a plausible-looking wrong answer.
-                //
-                // GATED ON THE MECHANISM, not on radiation.enabled (the CPU
-                // coupling tripwire). The hand-off exists on exactly one path: it is
-                // written by runThermalModelsForAllFaces_GPU_Persistent and
-                // read by runThermalForSelectedFaces_GPU. The CPU whole-mesh
-                // solvers (runThermalModelsForAllFacesBatchSoA,
-                // runThermalModelsForAllFaces) never write it, and the CPU
-                // re-thermal (runThermalModelWithMatchedTimes) takes no seed
-                // argument at all — it re-equilibrates each selected face from
-                // scratch. Ungated, this guard therefore aborted EVERY CPU
-                // radiation-coupled run while protecting nothing on that path.
-                // It keeps its full force on the GPU path, which is where
-                // the post-equilibration hand-off actually corrupted results.
+                // ---- Check of the re-thermal initial state ----
+                // The GPU re-thermal of each coupling iteration can start the
+                // selected faces from rad_post_eq_T (thermal.gpu_rethermal:
+                // resume, or when seed_series cannot act). An empty state, or one
+                // with a surface below 1 K, would make the coupled field
+                // meaningless, so the run stops.
+                // The check depends on rad_post_eq_T_expected, not on
+                // radiation.enabled: the state is written only by
+                // runThermalModelsForAllFaces_GPU_Persistent and read only by
+                // runThermalForSelectedFaces_GPU. The CPU re-thermal
+                // (runThermalModelWithMatchedTimes) takes no initial state and
+                // equilibrates each selected face again.
                 if (rad_post_eq_T_expected) {
                     if (rad_post_eq_T.empty()) {
                         std::cerr << "\nFATAL: radiation coupling is enabled but the thermal solver"
@@ -26893,18 +26704,17 @@ int main(int argc, char** argv) {
                     std::cout << "  Re-thermal seed: OK (" << num_faces
                               << " faces, no dead columns)" << std::endl;
                 } else {
-                    // Not an error — a different, self-contained integration.
-                    // Say it out loud so nobody compares a CPU coupled field to
-                    // a GPU one and calls the difference physics.
+                    // Not an error, but CPU and GPU coupled fields then come from
+                    // different integrations, so a warning is printed
                     std::cerr << "  [Re-thermal] WARNING: CPU thermal solver — each coupling"
                                  " iteration re-equilibrates the selected faces from scratch"
                                  " instead of resuming the GPU path's saved post-equilibration"
                                  " temperatures, so CPU and GPU coupled results can differ.\n";
                 }
 
-                // Post-coupling end-of-window T(z), assembled across coupling
-                // iterations from whichever faces each iteration re-thermal'd.
-                // Only allocated when a checkpoint was actually requested.
+                // End-of-window T(z) after coupling, assembled across iterations
+                // from the faces each iteration integrated again. Allocated only
+                // when a checkpoint is requested.
                 const bool want_post_coupling_state =
                     !sim_config.thermal.final_state_file.empty();
                 std::vector<float>  rad_final_T;
@@ -26918,24 +26728,19 @@ int main(int argc, char** argv) {
                 // Store previous iteration temperatures for convergence check
                 std::vector<std::vector<double>> prev_temps = surface_temps;
 
-                // Per-face max indirect flux from the previous iter — used by
-                // the physics-mode selector to compute ΔF (the change in
-                // indirect flux) rather than absolute flux. On iter 0 there
-                // is no prior, so the selector falls back to absolute flux.
+                // Per-face maximum indirect flux of the previous iteration, used
+                // by the physics-mode selector for the change dF in indirect flux.
+                // Iteration 0 has no previous value and uses the flux itself.
                 std::vector<double> prev_max_indirect(num_faces, 0.0);
 
-                // ---- Internal equilibration-indirect pass: arming -----------
-                // The predicate is deliberately NOT keyed on the coupling mode,
-                // the band count, or how many non-zeros the view-factor operator
-                // holds. Reaching this point already means radiation.enabled is
-                // true, an operator loaded, and rad_manager.prepare() found faces
-                // that exchange. What remains is only: is there an equilibration
-                // phase whose forcing omits a term the output window will carry?
-                //
-                // A mesh with no meaningful inter-face view therefore needs no
-                // special case: the pass runs, measures <q_ind> = 0, says so, and
-                // skips the re-solve. That is a MEASURED no-op, which is worth
-                // more than a coded one.
+                // ---- Internal equilibration-indirect pass: when it runs ----
+                // Here radiation is enabled, an operator is loaded and prepare()
+                // found exchanging faces. The pass runs when eq_indirect_source is
+                // auto or converged, no eq_indirect_flux_file is set, the run has
+                // both an equilibration phase and an output window, and it is not a
+                // warm start, whatever the coupling mode, band count or operator
+                // sparsity. On a mesh with no exchange between faces it computes
+                // <q_ind> = 0, reports it and skips the re-solve.
                 const bool eq_indirect_warm_start =
                     !sim_config.thermal.initial_state_file.empty();
                 const bool eq_indirect_two_phase_window =
@@ -26946,35 +26751,26 @@ int main(int argc, char** argv) {
                     && sim_config.thermal.eq_indirect_flux_file.empty()
                     && eq_indirect_two_phase_window
                     && !eq_indirect_warm_start;
-                // WHERE each pass reads <q_ind> from. Two different estimators,
-                // two different fixed points -- measured, not assumed, on the
-                // 12,800-face 80 N crater (dark population, n=1086, deep column):
-                //   auto      -- the coupling ITERATION-0 sweep. Its emitters
-                //                still carry no output-window indirect, so it is
-                //                a lower bound on <q_ind> by 13.3% here. Its own
-                //                fixed point is 118.958 K, reached at 2 passes.
-                //   converged -- the sweep after the coupling loop has converged.
-                //                Fixed point 122.626 K, reached at 1 pass. That
-                //                is a further +3.61 K the "auto" estimator cannot
-                //                reach at ANY pass count. Cross-checked against
-                //                the manual two-run eq_indirect_flux_file
-                //                workflow, which lands on the same 122.626 K.
-                // "converged" costs a whole extra coupling loop per pass and is
-                // therefore not the default; "auto" is what shipped 2026-08-11.
+                // The sweep each pass averages for <q_ind>. auto (default) uses
+                // the iteration-0 sweep of the coupling loop, whose emitters have
+                // no output-window indirect flux yet, so <q_ind> is low at any
+                // number of passes. converged uses the sweep after the loop has
+                // converged, at the cost of one extra coupling loop per pass.
+                // docs/radiation-exchange.md, section 7.7, compares the two.
                 const bool eq_indirect_from_converged =
                     (eq_indirect_source == "converged");
                 int  eq_indirect_passes_done = 0;
-                // Set when no further pass can change anything (a measured
-                // <q_ind> of zero). Distinct from the pass counter because the
-                // zero case does NOT restart the coupling loop, so the counter
-                // alone would let the block fire again on a later iteration.
+                // Set when no further pass can change the result (<q_ind> = 0).
+                // Kept apart from the pass counter because that case does not
+                // restart the coupling loop, so the counter alone would let the
+                // block run again on a later iteration.
                 bool eq_indirect_internal_finished = false;
 
-                // ---- thermal.seed_indirect -------------------------
-                // Acts only inside the eq-indirect re-solve, so it is refused
-                // wherever that pass can never run -- except a warm-started
-                // chunk, whose column comes from the checkpoint (which carries
-                // the fix if the first chunk ran with it): there it is a NOTE.
+                // ---- thermal.seed_indirect ----
+                // Acts only in the eq-indirect re-solve. Where that pass cannot
+                // run, an explicit setting stops the run and the default gets a
+                // message. A warm-started chunk gets a message only, since its
+                // column comes from the checkpoint of the first chunk.
                 SeedIndirectMode seed_indirect_mode = SeedIndirectMode::Off;
                 {
                     const std::string& si = sim_config.thermal.seed_indirect;
@@ -26990,7 +26786,7 @@ int main(int argc, char** argv) {
                     if (seed_indirect_mode != SeedIndirectMode::Off) {
                         const bool gpu_l  = thermal_config.getPropertyBool("use_gpu_thermal", false);
                         const bool simd_l = thermal_config.getPropertyBool("use_simd_batch", true);
-                        std::string inert;   // why it cannot act here, if it cannot
+                        std::string inert;   // reason it cannot act here, if any
                         if (eq_indirect_warm_start)
                             inert = "warm-started chunk (column comes from the checkpoint)";
                         else if (!eq_indirect_internal_armed)
@@ -27012,7 +26808,7 @@ int main(int argc, char** argv) {
                             seed_indirect_mode = SeedIndirectMode::Off;
                         } else {
                             if (!explicit_si) {
-                                // The ONE loud line a user cannot miss (the indirect-aware spin-up seed default change).
+                                // Default changed: one message on stderr
                                 std::cerr << "[eq-seed] DEFAULT CHANGED: this coupled run"
                                              " seeds the spin-up WITH indirect flux (thermal.seed_indirect:"
                                           << si << "); results differ from runs before the change."
@@ -27044,12 +26840,9 @@ int main(int argc, char** argv) {
                 }
 
                 if (eq_indirect_internal_armed) {
-                    // State the price before charging it, and state it in the
-                    // units it is actually paid in: WHOLE-MESH THERMAL SOLVES
-                    // and RADIOSITY SWEEPS. The wall-clock multiplier is not a
-                    // property of this feature -- it depends on what share of
-                    // the run those two phases are -- so quote what was measured
-                    // and name the case, rather than promising a number.
+                    // The cost is stated before the pass runs, in whole-mesh
+                    // thermal solves and radiosity sweeps, since the wall-clock
+                    // factor depends on the share of the run those phases take.
                     std::cout << "  Equilibration indirect flux: INTERNAL PASS x "
                               << eq_indirect_passes << " (thermal.eq_indirect_source: "
                               << eq_indirect_source << ", thermal.eq_indirect_passes: "
@@ -27134,14 +26927,15 @@ int main(int argc, char** argv) {
                 std::cout << "  Face-selection mode: "
                           << rad_coupling_select_mode << std::endl;
 
-                // ---- PTM_RAD_SKIP_EQ_STEPS (default ON) ---------------------
-                // See radSkipEqStepsEnabled() for why this is sound only on the
-                // GPU re-thermal path, and for the companion selector fix that
-                // makes the pair byte-identical.
-                //
-                // Every branch below prints. An unsatisfiable EXPLICIT request
-                // (PTM_RAD_SKIP_EQ_STEPS=1) is fatal; the default-on gate stands
-                // down instead, but never silently.
+                // ---- PTM_RAD_SKIP_EQ_STEPS (on by default) ----
+                // Skip the radiosity sweep over the equilibration span. It is
+                // valid only on the two-phase GPU re-thermal path under
+                // thermal.gpu_rethermal: resume, together with
+                // PTM_RAD_SELECT_OUTPUT_WINDOW (see radSkipEqStepsEnabled()).
+                // Under the default, seed_series, it turns itself off.
+                // Every branch below prints its decision. An explicit
+                // PTM_RAD_SKIP_EQ_STEPS=1 that cannot be honored stops the run,
+                // while the default turns itself off with a message.
                 bool rad_skip_eq_steps = false;
                 const bool rad_skip_forced = radSkipEqStepsForced();
                 if (!radSkipEqStepsEnabled()) {
@@ -27151,8 +26945,8 @@ int main(int argc, char** argv) {
                                  " solve the enclosure against a 0 K surface; measured cost"
                                  " on a 509k lunar chunk is 46.5% of the run." << std::endl;
                 } else if (!thermal_config.getPropertyBool("use_gpu_thermal", false)) {
-                    // The CPU selected-faces re-thermal re-integrates the WHOLE
-                    // span from a combined flux built out of indirect_flux_series.
+                    // The CPU selected-faces re-thermal integrates the whole span
+                    // again, from a flux that includes indirect_flux_series
                     if (rad_skip_forced) {
                         std::cerr << "\nFATAL: PTM_RAD_SKIP_EQ_STEPS=1 was requested but"
                                      " thermal.use_gpu is false. The CPU selected-faces"
@@ -27172,16 +26966,10 @@ int main(int argc, char** argv) {
                               << "); sweeping every timestep." << std::endl;
                 } else if (export_locations && !locations_file.empty()) {
                     // exportLocationIlluminationAndTemperature() reads
-                    // indirect_flux[f][t] for t = 0 .. total_time_steps-1,
-                    // i.e. ABSOLUTE indices that span the equilibration
-                    // prefix as well as the output window. (The stride half
-                    // of that defect is fixed -- the file used to index the
-                    // flat arrays at f*time_steps + t, a different face at a
-                    // different epoch -- but it still COVERS the
-                    // equilibration prefix, and the per-location depth CSVs
-                    // deliberately do too, so arming this gate would turn
-                    // that part of the IndirectFlux column silently into
-                    // zeros.)
+                    // indirect_flux[f][t] for t = 0 to total_time_steps - 1,
+                    // absolute indices that include the equilibration span, as
+                    // do the per-location depth CSVs. A skip would leave zeros in
+                    // that part of the IndirectFlux column.
                     if (rad_skip_forced) {
                         std::cerr << "\nFATAL: PTM_RAD_SKIP_EQ_STEPS=1 was requested and this"
                                      " run exports location time series ('" << locations_file
@@ -27196,9 +26984,9 @@ int main(int argc, char** argv) {
                               << std::endl;
                 } else if (!rethermalTwoPhase(times, equilibration_steps,
                                               total_time_steps)) {
-                    // Single-cadence run: the re-thermal integrates from t=0
-                    // and reads indirect_flux_series over the WHOLE span, so
-                    // the equilibration radiosity is load-bearing there.
+                    // Single-cadence run: the re-thermal integrates from t = 0 and
+                    // reads indirect_flux_series over the whole span, so the
+                    // equilibration radiosity is needed
                     if (rad_skip_forced) {
                         std::cerr << "\nFATAL: PTM_RAD_SKIP_EQ_STEPS=1 was requested but this"
                                      " run is NOT two-phase (the equilibration and output"
@@ -27211,8 +26999,9 @@ int main(int argc, char** argv) {
                                  " equilibration and output cadences match, so the re-thermal"
                                  " integrates from t=0). Sweeping every timestep." << std::endl;
                 } else if (g_gpu_rethermal_seed_series) {
-                    // PTM-812: the GPU whole-mesh solve kept the eq span's temperatures, and
-                    // the seed-series re-thermal re-equilibrates on this span's indirect.
+                    // gpu_rethermal: seed_series. The GPU whole-mesh solve kept the
+                    // temperatures of the equilibration span, and the re-thermal
+                    // equilibrates again on that span's indirect flux.
                     if (rad_skip_forced) {
                         std::cerr << "\nFATAL: PTM_RAD_SKIP_EQ_STEPS=1 was requested but"
                                      " thermal.gpu_rethermal is seed_series: the GPU re-thermal"
@@ -27247,28 +27036,19 @@ int main(int argc, char** argv) {
                 const int rad_eq_audit_hi =
                     std::max(0, std::min(equilibration_steps, total_time_steps));
 
-                // ---- PTM_RAD_SELECT_OUTPUT_WINDOW (default ON, GATED) -------
-                // Lower bound of the face-selector's max-indirect reduction.
-                // rad_sel_t_lo = 0 reproduces the pre-2026-08-15 selector exactly.
-                //
-                // ⚠ The justification for moving the bound is NOT universal. It
-                // holds only where the equilibration span's indirect flux is an
-                // ARTIFACT -- i.e. where the whole-mesh solver recorded surface
-                // temperatures over the output window only, so the enclosure sat
-                // at 0 K for t < equilibration_steps. That is the two-phase GPU
-                // path and nothing else. On a single-cadence run, or on the CPU
-                // re-thermal, the solver records every step, the equilibration
-                // span carries REAL temperatures and REAL inter-face IR, and the
-                // re-thermal re-integrates it -- so a face whose largest indirect
-                // flux falls in that span genuinely needs re-running, and
-                // clipping the reduction would UNDER-select it. Measured on the
-                // 12,800-face 80 N crater: 0 of 12,800 faces attain their maximum
-                // inside the span on the two-phase GPU path, against 2,584 of
-                // 12,800 (20.2 %) on the CPU coupled path. Defaulting this ON
-                // ungated would have silently frozen those 2,584 faces.
+                // ---- PTM_RAD_SELECT_OUTPUT_WINDOW (on by default, conditional) ----
+                // Lower bound of the face selector's max-indirect reduction.
+                // rad_sel_t_lo = 0 reduces over the whole span. Starting at the
+                // output window is valid only where the indirect flux of the
+                // equilibration span is not physical: on the two-phase GPU path
+                // with gpu_rethermal: resume, the whole-mesh solver records surface
+                // temperatures over the output window only, so the enclosure is at
+                // 0 K before equilibration_steps. Elsewhere that span carries real
+                // temperatures that the re-thermal integrates again, and a face
+                // whose largest indirect flux falls there must be selected.
                 const bool rad_eq_span_is_artifact =
                     thermal_config.getPropertyBool("use_gpu_thermal", false)
-                    && !g_gpu_rethermal_seed_series   // PTM-812: the eq span is recorded
+                    && !g_gpu_rethermal_seed_series   // seed_series records the eq span
                     && rad_eq_audit_hi > 0
                     && rethermalTwoPhase(times, equilibration_steps, total_time_steps);
                 const bool rad_select_forced =
@@ -27313,43 +27093,27 @@ int main(int argc, char** argv) {
                                   << total_time_steps << " steps." << std::endl;
                     }
                 } else if (rad_select_forced) {
-                    // No equilibration phase at all. Say so anyway when the
-                    // operator asked for the gate by hand, so a log grep for
-                    // '[rad-select-window]' always answers "was it considered?".
+                    // No equilibration phase. An explicit request still gets a
+                    // '[rad-select-window]' line in the log.
                     std::cout << "  [rad-select-window] PTM_RAD_SELECT_OUTPUT_WINDOW=1 is set"
                                  " but there is no equilibration phase (equilibration_steps="
                               << equilibration_steps << " of " << total_time_steps
                               << "), so the reduction bound is unchanged." << std::endl;
                 }
 
-                // ---- rho(F) coupling-convergence advisory -------------------
-                // ADVISORY ONLY. Nothing below changes a number the run
-                // produces; it exists because k_max was being picked by habit
-                // and the habitual 5 truncated the 509k lunar flagship by
-                // +26.2 K on its worst face. Linearizing the outer Picard loop
-                // makes the asymptotic rate a property of the VF SPECTRUM
-                // alone -- the 4 eps sigma T^3 factors cancel -- so
-                //     r <= eps*rho(F) / (1 - (1-eps)*rho(F))
-                // is computable from geometry before the first sweep.
-                // Validated at two meshes against independently measured Picard
-                // ratios: 509k flagship rho = 0.7766 -> r = 0.768 against a
-                // measured 0.745; 12.8k 80 N crater rho = 0.1341 -> r = 0.128
-                // against a measured 0.077-0.128. (The crater's rho was carried
-                // in the physics review's note as "~0.081" from the engine's own row-sum line
-                // rounded to "max=0.1"; the actual maximum row sum is 0.13988,
-                // this power iteration returns 0.134091, and Perron-Frobenius
-                // bounds rho by the max row sum -- 0.081 was the estimate, not
-                // the number.)
-                //
-                // The SWEEP COUNTS are an upper bound and are labeled as one:
-                // they extrapolate a pure geometric tail from the first sweep,
-                // whose increment is much larger than the tail predicts (the
-                // flagship falls 303 -> 68 K, ratio 0.22, against an asymptotic
-                // 0.745), so the bound over-states. On the flagship it says 23
-                // where the measured 1 K crossing is 16. It is quoted rather
-                // than tuned away because an advisory that errs toward "more
-                // sweeps" is the safe direction, and because the alternative --
-                // a measured count -- is not available until the loop has run.
+                // ---- Advisory on the coupling convergence rate, from rho(F) ----
+                // Report only, no result changes. Linearized about the surface
+                // radiative balance, the outer Picard iteration contracts at the
+                // asymptotic rate
+                //     r <= eps rho(F) / (1 - (1 - eps) rho(F)),
+                // with rho(F) the spectral radius of the view-factor operator,
+                // since the 4 eps sigma T^3 factors cancel. r is known from the
+                // geometry before the first sweep. The sweep counts printed are an
+                // upper bound: they extrapolate a geometric tail from a first
+                // increment equal to the subsolar radiative-equilibrium
+                // temperature, while the first sweeps in practice fall faster.
+                // The bound errs toward more sweeps, and a run capped below it is
+                // biased cold on the most enclosed faces.
                 if (envTristateFlag("PTM_RHO_ADVISORY") < 0) {
                     std::cout << "  [rho-advisory] PTM_RHO_ADVISORY=0: skipped. The coupling"
                                  " loop's sweep count is NOT being checked against rho(F)"
@@ -27359,13 +27123,9 @@ int main(int argc, char** argv) {
                               << rad_max_coupling_iter << " leaves no Picard tail to advise on."
                               << std::endl;
                 } else {
-                    // Save/restore BOTH the float format and the precision.
-                    // std::defaultfloat alone leaves setprecision(1) in place,
-                    // and the next unformatted double in the coupling loop --
-                    // "Max indirect flux", "Max temperature change" -- would
-                    // then print one significant digit (26.2 K as 3e+01). The
-                    // banner block above saves flags()/precision() for exactly
-                    // this reason; this is the stream-precision leak class.
+                    // Save and restore both the float format and the precision.
+                    // std::defaultfloat alone would leave precision 1 in place
+                    // for the coupling loop's later output (26.2 K as 3e+01).
                     const std::ios_base::fmtflags rho_saved_flags = std::cout.flags();
                     const std::streamsize rho_saved_prec = std::cout.precision();
                     const radiation::SpectralRadiusEstimate sr =
@@ -27376,10 +27136,9 @@ int main(int argc, char** argv) {
                                   << sr.n << ", iterations=" << sr.iterations
                                   << "). The sweep count is NOT being checked." << std::endl;
                     } else {
-                        // The emissivity the RADIOSITY scatters with, which
-                        // PTM_RAD_EMISSIVITY can move away from the thermal
-                        // one. r, the sweep counts and the warning all depend
-                        // on it, so read the operative value, not the config's.
+                        // Emissivity of the radiosity solver, which
+                        // PTM_RAD_EMISSIVITY can set apart from the thermal one.
+                        // r, the sweep counts and the warning use this value.
                         const double eps_rad =
                             (!g_radiosity_eps_snapshot.empty()
                              && std::isfinite(g_radiosity_eps_snapshot[0])
@@ -27406,11 +27165,10 @@ int main(int argc, char** argv) {
                         } else {
                             const double r_picard =
                                 eps_rad * rho_F / (1.0 - (1.0 - eps_rad) * rho_F);
-                            // Reference first-sweep increment: the run's own
-                            // subsolar radiative-equilibrium temperature, which
-                            // is the scale of "the enclosure switched on from
-                            // zero". A-priori, body-specific, and disclosed --
-                            // not a measured number dressed up as one.
+                            // Reference first-sweep increment, the subsolar
+                            // radiative-equilibrium temperature
+                            // ((1 - A) S / (eps sigma))^(1/4) [K], the scale of
+                            // the enclosure's first contribution from zero
                             const double dT1_ref =
                                 (planet.S > 0.0 && eps_rad > 0.0)
                                     ? std::pow((1.0 - planet.albedo) * planet.S
@@ -27464,17 +27222,17 @@ int main(int argc, char** argv) {
                     std::cout.precision(rho_saved_prec);
                 }
 
-                // Time-varying indirect flux per face [face][timestep]
-                // This is the key fix: indirect flux varies with time as wall temperatures change
-                // (indirect_flux_series declared at outer scope for location export)
+                // Indirect flux per face and step [face][step], which varies with
+                // time as the surrounding temperatures change. Declared at outer
+                // scope for the location export.
                 indirect_flux_series.resize(num_faces);
                 for (size_t f = 0; f < num_faces; f++) {
                     indirect_flux_series[f].resize(total_time_steps, 0.0);
                 }
 
-                // Parallel band-separated series, allocated only when the solver
-                // runs two-band (avoids the ~2x indirect RAM otherwise). Same
-                // shape as indirect_flux_series; captured per timestep in Step 1.
+                // Band-separated series, allocated only for a two-band solve,
+                // since they double the memory of the indirect flux. Same shape
+                // as indirect_flux_series, filled per step in Step 1.
                 if (rad_manager.isTwoBand()) {
                     indirect_solar_series.resize(num_faces);
                     indirect_ir_series.resize(num_faces);
@@ -27490,24 +27248,20 @@ int main(int argc, char** argv) {
                                  "band-separated indirect outputs OMITTED.\n";
                 }
 
-                // (Per-face albedos + two-band activation were sourced BEFORE prepare()
-                // above — so the single-GPU two-band gate can engage for sparse
-                // Sum_j F_ij <= 1 meshes. The face_albedos_rad declared there is reused
-                // below by the physics-mode DeltaT/DeltaF selector.)
+                // face_albedos_rad, set before prepare() above, is also used by
+                // the physics-mode dT/dF selector below.
 
-                // Hoisted thermal GPU pool for radiation-coupling re-thermal.
-                // Created once before the iter loop and reused across every
-                // selected-faces re-thermal call. Eliminates per-iter OpenCL
-                // context create/destroy churn that wedged the macOS+AMD
-                // driver during multi-hour rad-on runs (SMC -108 forced
-                // reset; see memory/multi_gpu_thermal.md). Sized to the
-                // re-thermal hard cap (50000 faces) — actual batches narrow
-                // via setActiveFaceCount.
+                // Thermal GPU pool for the coupling re-thermal, created once
+                // before the iteration loop and reused by every selected-faces
+                // re-thermal call. Creating and destroying OpenCL contexts in
+                // every iteration can hang the GPU driver in long runs. Sized
+                // to the re-thermal batch cap of 50000 faces. Each batch
+                // narrows it with setActiveFaceCount.
                 void* shared_rerun_pool = nullptr;
-                // Device count the selected-faces re-thermal is ACTUALLY allowed
-                // to use. Starts at the config value and is lowered by the
-                // PTM_RAD_RERUN_MAX_GPUS cap below, so the cap reaches the
-                // fallback path too (see the note at that cap).
+                // Device count the selected-faces re-thermal may use. It starts
+                // at the configured value and is lowered by the
+                // PTM_RAD_RERUN_MAX_GPUS cap below, so the cap also reaches the
+                // fallback path that builds its own pool.
                 int rerun_gpu_devices = sim_config.thermal.gpu_devices;
 #ifdef PTM_GPU_OPENCL
                 std::unique_ptr<gpu::opencl::ThermalGPUDevicePool> rerun_pool;
@@ -27534,42 +27288,11 @@ int main(int argc, char** argv) {
                         }
                     }
 
-                    // Re-thermal concurrency. DEFAULT = the configured device
-                    // count, with the shared pool below hoisted ONCE for the
-                    // whole coupling loop. PTM_RAD_RERUN_MAX_GPUS=N lowers it.
-                    //
-                    // History, because the default moved twice and the reason
-                    // matters (2026-08-21 forensics, SESSION-NOTES-2026-08-21):
-                    //  * May 12, 2026: the default was a hard cap to 1 device.
-                    //    At N=2, ~25% of high-load winter windows (~640 K
-                    //    selected faces) hit `gpusKillClientExt` and burned the
-                    //    chunked runner's retry budget; at N=1 the recovery ran
-                    //    clean and per-window wall was within noise (~23 vs
-                    //    ~25 min), because the inter-batch pause dominates the
-                    //    re-thermal phase. That measurement was taken when the
-                    //    re-thermal built a LOCAL pool per coupling iteration.
-                    //  * Then the hoisted pool landed, gated on
-                    //    rerun_devs.size() >= 2, and the cap became INERT: every
-                    //    window printed "Capping re-thermal concurrency at 1
-                    //    device(s)" and then ran the re-thermal on 4 devices,
-                    //    rebuilding 4 OpenCL contexts per coupling iteration --
-                    //    the exact churn this pool exists to remove (see the
-                    //    SMC -108 note at its declaration). Lunar polar site A windows
-                    //    show 24 kernel compiles where 8 suffice and ZERO
-                    //    "Hoisted re-thermal pool" lines.
-                    //  * The prior commit made the cap real. Leaving its old
-                    //    default of 1 in place would then have been a genuine
-                    //    4->1 concurrency cut whose wall cost is UNMEASURED at
-                    //    production scale. So the default is now "keep the
-                    //    configured width, hoist the pool once" -- byte-for-byte
-                    //    the concurrency production has actually been running,
-                    //    minus the per-iteration context churn.
-                    //
-                    // To restore the May-12 intent (genuinely serialize the
-                    // re-thermal on one device) set PTM_RAD_RERUN_MAX_GPUS=1;
-                    // it is honored now, and it really does drop to 1 device.
-                    // Explicit gpu_device_ids still skip the cap entirely --
-                    // that is an opt-in to expert config.
+                    // Re-thermal concurrency. The default is the configured
+                    // device count, with the shared pool below created once for
+                    // the coupling loop. PTM_RAD_RERUN_MAX_GPUS=N lowers it, and
+                    // N = 1 runs the re-thermal on one device. Explicit
+                    // gpu_device_ids are not capped.
                     {
                         int rerun_max = static_cast<int>(rerun_devs.size());
                         bool rerun_max_from_env = false;
@@ -27602,30 +27325,22 @@ int main(int argc, char** argv) {
                                       << std::endl;
                             rerun_devs.resize(rerun_max);
                         }
-                        // The cap used to stop here, and stopping here is what
-                        // made it inert: with a null shared pool,
-                        // runThermalForSelectedFaces_GPU builds a LOCAL pool
-                        // from sim_config.thermal.gpu_devices -- the uncapped
-                        // count -- and destroys it again every iteration.
+                        // Passed on as well, since without a shared pool
+                        // runThermalForSelectedFaces_GPU builds a local pool
+                        // from the device count it is given
                         rerun_gpu_devices = static_cast<int>(rerun_devs.size());
                     }
 
                     if (!rerun_devs.empty()) {
-                        // Match the n_layers and BATCH_SIZE that
-                        // runThermalForSelectedFaces_GPU computes internally.
-                        // BATCH_SIZE is hardcoded to min(memory-limit, 50000)
-                        // there; we size for the 50000 cap so the same pool
-                        // covers every iter's re-thermal regardless of the
-                        // selected-face count.
-                        // refGridHOverride, for the same reason every other
-                        // shared-grid site takes it: with a per-face H map
-                        // loaded, runThermalForSelectedFaces_GPU builds its
-                        // reference profile at the map's median H. Sizing the
-                        // pool from the body-default grid instead would hand it
-                        // a DIFFERENT layer count -- 23 against the solver's 22
-                        // on this branch's own ico3 measurement at H = 0.03125
-                        // m -- and the pool's device buffers are n_layers *
-                        // max_n_faces.
+                        // Same n_layers and batch size as
+                        // runThermalForSelectedFaces_GPU computes, which caps
+                        // its batch at min(memory limit, 50000). Sizing for 50000
+                        // lets one pool serve every iteration. The reference
+                        // grid takes refGridHOverride, as at the other
+                        // shared-grid sites: with a per-face H map the solver
+                        // builds its profile at the map's median H, and a
+                        // different layer count would mismatch the device
+                        // buffers (n_layers x max_n_faces).
                         thermal::Profile rerun_profile(planet, 0.0,
                                                        thermal_config, false,
                                                        refGridHOverride(thermal_config));
@@ -27667,18 +27382,13 @@ int main(int argc, char** argv) {
                 }
 #endif  // PTM_GPU_OPENCL
 
-                // Picard under-relaxation for the thermal–radiation coupling.
-                // Each iteration blends the freshly-computed indirect flux with
-                // the previous iterate: indirect = (1-ω)·prev + ω·new. Without
-                // it, clusters of mutually-facing faces ratchet their indirect
-                // flux up every iteration (1105→3046 W/m² over 5 iters, never
-                // converging) and a few peg the 500 K MAX_TEMP clamp. The fixed
-                // point is unchanged — ω only damps the path to it. With the
-                // near-field-accurate view factors (computeViewFactorRefined),
-                // Σ_j F_ij ≤ ~1 holds and the coupling already converges in one
-                // iteration, so under-relaxation is OFF by default (ω=1, the
-                // full Picard step) and retained only as an env-gated safety
-                // knob for pathological meshes. Tunable via PTM_RAD_COUPLING_RELAX.
+                // Picard under-relaxation of the thermal-radiation coupling.
+                // Each iteration after the first blends the new indirect flux
+                // with the previous iterate, (1 - w) prev + w new. The fixed
+                // point is unchanged and w only damps the path to it. Off by
+                // default (w = 1, the full Picard step).
+                // PTM_RAD_COUPLING_RELAX sets w in (0, 1] for meshes whose
+                // iteration does not settle. Other values are ignored.
                 double rad_relax = 1.0;
                 if (const char* e = std::getenv("PTM_RAD_COUPLING_RELAX")) {
                     const double v = std::atof(e);
@@ -27689,12 +27399,12 @@ int main(int argc, char** argv) {
                 aa.init(sim_config.radiation.anderson_acceleration, sim_config.radiation.anderson_depth,
                         sim_config.radiation.anderson_tikhonov, rad_relax, planet.emissivity, planet.Qb,
                         num_faces, total_time_steps, rad_sweep_t_lo);
-                // ---- PTM_CHEAP_HISTORY=<K>:<Nc> (DIAGNOSTIC, spin-up study 2026-11-08) ----------------
-                // The first K coupling sweeps cover the whole span; from sweep K+1 on, only the last Nc
-                // equilibration lunations plus the window are swept, and the older history keeps the
-                // indirect flux of the last full sweep (a lagged, frozen estimate). The re-thermal still
-                // integrates the whole span. CPU only; refused with Anderson acceleration (whose variable
-                // is the whole swept span) and with rad-skip-eq.
+                // ---- PTM_CHEAP_HISTORY=<K>:<Nc> (diagnostic) ----
+                // The first K coupling sweeps cover the whole span. From sweep K+1 on, only the last Nc
+                // equilibration diurnal cycles (planet.day) and the window are swept, and the older
+                // steps keep the indirect flux of sweep K. The re-thermal still integrates the whole
+                // span. CPU only. It stops the run when combined with Anderson acceleration (whose
+                // variable is the whole swept span), with rad-skip-eq or with the GPU re-thermal.
                 int cheap_K = -1, cheap_t_c = 0;
                 if (const char* ch = std::getenv("PTM_CHEAP_HISTORY"); ch && *ch) {
                     int K = -1; double Nc = -1.0;
