@@ -367,7 +367,7 @@ int main() {
                                   2397890, /*with_raw=*/false, p, refusal, warn);
         check(ok, "5 depths x 3 stats at 2.4M faces is accepted");
         const double mib = estimateBytes(p, 2397890, false) / (1024.0 * 1024.0);
-        checkNear(mib, 137.2, 0.5, "projected size (MiB) = 137.2 for 2.4M faces");
+        checkNear(mib, 137.2, 0.5, "projected size (MiB) = 137.2 for 2.40 M faces");
 
         Request tight = r;
         tight.max_bytes = 1ull << 20;   // 1 MiB [bytes]

@@ -112,7 +112,7 @@ static void testEnergyClosure() {
         q_old += 2.0 * ((1.0 + std::cos(a)) / 2.0) * std::sin(a) * (M_PI / N);
     }
     checkClose("phase integral q (Lambert) = 3/2", q, 1.5, 1e-6);
-    checkClose("phase integral q of the control law (1+cos a)/2", q_old, 2.0, 1e-6);
+    checkClose("phase integral q of the control (1+cos a)/2", q_old, 2.0, 1e-6);
 
     // Irradiance integrated over a sphere of radius d around Jupiter seen from
     // Europa (A = 0.343, F = 50.26 W m^-2) equals the reflected power
@@ -140,7 +140,7 @@ static void testEnergyClosure() {
     // That is 1/2 in the small-angle limit. The factor 2/(1 + cos alpha) is the
     // ratio of Omega/(4 pi) to sin^2(alpha)/4, 1.0027 for Jupiter seen from Europa.
     const double alpha_J = std::asin(R / d);
-    checkClose("emitted power / A*F*pi*R^2 (control law) = 1/2 * 2/(1+cos a)",
+    checkClose("emitted power / A*F*pi*R^2 (control) = 1/2 * 2/(1+cos a)",
                total_old / want, 0.5 * 2.0 / (1.0 + std::cos(alpha_J)), 1e-4);
 }
 
@@ -535,7 +535,7 @@ static void testPerFaceBudget() {
     std::printf("     Moon T_floor = %.4f K; at the peak flux 0.087 W/m^2 the rule "
                 "allows dV = %.4f\n", std::pow(qb_moon / es_moon, 0.25), dv_moon);
     check(dv_moon < PRIMARY_DISK_WORST_VISIBILITY_ERROR,
-          "rule at the peak lunar flux is stricter than the visibility constant",
+          "rule at the peak lunar flux is tighter than the visibility constant",
           dv_moon, PRIMARY_DISK_WORST_VISIBILITY_ERROR,
           PRIMARY_DISK_WORST_VISIBILITY_ERROR);
     check(primaryDiskSamplesForAllowedError(dv_moon) == PRIMARY_DISK_SAMPLES,
@@ -607,7 +607,7 @@ static void testPerFaceBudget() {
               primaryDiskAllowedVisibilityError(0.0, qb_moon, es_moon)), 0, 0);
     check(primaryDiskSamplesForAllowedError(
               primaryDiskAllowedVisibilityError(0.087, 0.0, es_moon)) == PRIMARY_DISK_SAMPLES,
-          "no deep-heat floor -> PRIMARY_DISK_SAMPLES, not fewer rays",
+          "no deep-heat floor: PRIMARY_DISK_SAMPLES, not fewer rays",
           primaryDiskSamplesForAllowedError(
               primaryDiskAllowedVisibilityError(0.087, 0.0, es_moon)),
           PRIMARY_DISK_SAMPLES, 0);

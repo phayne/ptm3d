@@ -69,7 +69,7 @@ int main() {
     {
         const auto g = cd::sunGeometry(s, t, 0, s.size(), Rsun, P);
         const double h = g.theta / g.omega / 3600.0;
-        check(std::fabs(h - 1.05) < 0.01, "Moon theta/omega = " + std::to_string(h) + " h (expected 1.05 h)");
+        check(std::fabs(h - 1.05) < 0.01, "Moon theta/omega = " + std::to_string(h) + " h (target 1.05 h)");
         const auto g1 = cd::sunGeometry(s, t, 0, 1, Rsun, P);
         check(g1.ok && g1.omega_from_day && near(g1.omega, 2.0 * M_PI / P, 1e-12),
               "one output step: omega falls back to 2 pi / day, and says so");
@@ -129,7 +129,7 @@ int main() {
         const double d67 = cd::missedFlashDeltaT(F, 65.0, 0.9, 110.0, 6.72 * 60.0);
         check(std::fabs(d35 - 16.0) < 1.5 && std::fabs(d67 - 7.0) < 1.5,
               "Europa: " + std::to_string(d35) + " K at 35.5 min, " + std::to_string(d67) +
-                  " K at 6.7 min (expected ~16 K, ~7 K)");
+                  " K at 6.7 min (target ~16 K, ~7 K)");
         const double cap = F / (4.0 * 0.9 * 5.670374419e-8 * 110.0 * 110.0 * 110.0);
         check(near(cd::missedFlashDeltaT(F, 65.0, 0.9, 110.0, 1e9), cap, 1e-12), "long step: the radiative cap");
     }
