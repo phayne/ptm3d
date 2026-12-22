@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GPU illumination runs with a NOTICE, not a refusal (PTM-794 fixed).
+"""GPU illumination runs with a NOTICE, not a refusal.
 
 The GPU shadow-ray tracer was validated against CPU Embree on an AMD Radeon Pro
 W6800X for lunar meshes. A run that asks for it is accepted and told what was
@@ -12,8 +12,8 @@ Runs `ptm_thermal_sim --validate-config` (parse only: no mesh, no SPICE, no
 simulation) on small generated configs and checks:
 
   G1  illumination.use_gpu: true is ACCEPTED (rc 0, "ACCEPTED"), with no
-      refusal, and prints the NOTICE naming the validated GPU, PTM-794 and
-      `ptm gpu-selfcheck`;
+      refusal, and prints the NOTICE naming the validated GPU, what it was
+      validated against and `ptm gpu-selfcheck`;
   G2  the CLI flag --use-gpu-illumination alone is accepted the same way;
   G3  the default (CPU) config prints no NOTICE and no refusal;
   G4  the retired key illumination.gpu_experimental is reported as an unknown
@@ -58,7 +58,7 @@ def main():
     refused = "FATAL [illumination]"
 
     def notice_complete(out):
-        return (notice in out and "W6800X" in out and "PTM-794" in out
+        return (notice in out and "W6800X" in out and "Validated against CPU Embree" in out
                 and "ptm gpu-selfcheck" in out)
 
     with tempfile.TemporaryDirectory(prefix="ptm_gpu_illum_guard_") as d:
@@ -68,7 +68,7 @@ def main():
         rc, out = validate(a.binary, gpu)
         check("G1 use_gpu: true accepted", rc == 0 and "ACCEPTED" in out and refused not in out,
               out[-600:])
-        check("G1 NOTICE names the validated GPU, PTM-794 and the self-check",
+        check("G1 NOTICE names the validated GPU and the self-check",
               notice_complete(out), out[-600:])
 
         plain = d / "plain.yaml"
