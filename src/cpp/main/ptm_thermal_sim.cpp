@@ -30164,7 +30164,7 @@ int main(int argc, char** argv) {
         const int out_steps = time_steps;                 // output steps, as set by the filtering above
 
         if (skip_eq + out_steps > full_steps) {
-            std::cerr << "Thermal filter: adjusting output steps (skip+out exceeds full)." << std::endl;
+            std::cerr << "Thermal filter: WARNING: equilibration + output steps exceed the full series; output steps past the end of a face's series are set to 50 K." << std::endl;
         }
 
         filtered_surface_temps.resize(face_count);
