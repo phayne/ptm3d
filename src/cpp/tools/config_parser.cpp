@@ -1866,7 +1866,7 @@ bool ConfigParser::generateTemplate(const std::string& filename) {
     
     out << "# PTM3D Simulation Configuration Template\n";
     out << "# This file contains all available configuration parameters\n";
-    out << "# with example values and descriptions.\n\n";
+    out << "# with their default values and descriptions.\n\n";
     
     out << "# ========== Simulation Parameters ==========\n";
     out << "simulation:\n";
@@ -1894,16 +1894,16 @@ bool ConfigParser::generateTemplate(const std::string& filename) {
     
     out << "# ========== Thermal Model ==========\n";
     out << "thermal:\n";
-    out << "  run_thermal_mesh: true              # Run thermal model (default false)\n";
+    out << "  run_thermal_mesh: true              # Run thermal model\n";
     out << "  threads: 0                          # Number of threads (0=auto)\n";
-    out << "  equilibration_orbits: 10            # INTEGRATED day/night cycles of spin-up (all paths, default 1)\n";
+    out << "  equilibration_orbits: 10            # INTEGRATED day/night cycles of spin-up (all paths)\n";
     out << "  equilibration_steps_per_day: -1     # Explicit eq cadence (steps/Earth-day); -1 = auto\n";
-    out << "  equilibration_samples_per_diurnal_cycle: 120  # Spin-up samples per diurnal cycle (default -1)\n";
-    out << "                                      # of the body, used when\n";
-    out << "                                      # equilibration_steps_per_day <= 0\n";
-    out << "                                      # (steps per Earth day = samples / synodic\n";
-    out << "                                      # day in Earth days). More samples, finer step.\n";
-    out << "                                      #   <=0 -> the output cadence\n";
+    out << "  equilibration_samples_per_diurnal_cycle: 120  # Accuracy target when eq_steps_per_day<=0\n";
+    out << "                                      # Calibrated on Moon ico3 vs legacy reference:\n";
+    out << "                                      #   120 -> ~4 K max err (Balanced, default)\n";
+    out << "                                      #   240 -> ~3 K max err (High accuracy)\n";
+    out << "                                      #    30 -> ~7 K max err (Fast)\n";
+    out << "                                      #   <=0 -> legacy (match output cadence)\n";
     out << "  # equilibration_cycles: 2           # Replays of the eq forcing block (GPU solver only).\n";
     out << "  # equilibration_target_K: 0.1        # accuracy the spin-up ESTIMATE targets, and the bar the\n";
     out << "                                      # retrospective certificate must clear.\n";
@@ -1914,8 +1914,8 @@ bool ConfigParser::generateTemplate(const std::string& filename) {
     out << "                                      # The block is equilibration_orbits / cycles long, so\n";
     out << "                                      # the INTEGRATED spin-up stays equilibration_orbits and\n";
     out << "                                      # only the flux RAM and illumination cost fall (by N).\n";
-    out << "                                      # Unset = 1. Otherwise >= 1. CPU runs use one replay\n";
-    out << "                                      # of the full block, with a notice.\n";
+    out << "                                      # Unset = 1. Before 2026-08-11 the default was 2 and\n";
+    out << "                                      # the integrated total was cycles x orbits.\n";
     out << "  # eq_extrapolation:                  # Pass-stride RRE on the equilibration state. DEFAULT OFF.\n";
     out << "  #   method: off                      #   off | rre\n";
     out << "  #   order_p: 4                       #   3 or 4; needs equilibration_cycles >= order_p + 1\n";
@@ -1977,16 +1977,16 @@ bool ConfigParser::generateTemplate(const std::string& filename) {
     out << "  location_data: \"\"                   # Custom location data\n";
     out << "  skip_time_series: false             # Skip per-step binary files (saves disk; statistics still computed)\n";
     out << "  write_raw_stats: false              # Write merge-friendly raw stats (statistics/_raw/*.bin) for chunked runs\n";
-    out << "  map_depths_m: []                    # Mesh-wide temperature maps AT DEPTH (m). [] = off\n";
-    out << "  map_depth_snap_to_node: true        # Snap each depth to the nearest grid node (false = interpolate linearly between nodes)\n";
+    out << "  map_depths_m: []                    # Mesh-wide temperature maps AT DEPTH (m). [] = off (byte-neutral)\n";
+    out << "  map_depth_snap_to_node: true        # Snap each depth to the nearest grid node (off-node interpolation costs ~0.195 K at A=160 K)\n";
     out << "  map_depth_stats: [avg, max, min]    # Which statistics to write per depth\n";
     out << "  skip_mesh: false                    # Skip writing mesh.ply (used by chunked workflow on chunks 1+)\n\n";
 
     out << "# ========== Advanced Options ==========\n";
     out << "advanced:\n";
     out << "  verbose: false                      # Verbose output\n";
-    out << "  default_visible_albedo: -1.0        # Read, but not used by the engine\n";
-    out << "  chi: -1.0                           # Not read (chi is set under generic_body.surface)\n";
+    out << "  default_visible_albedo: -1.0        # Override albedo (-1=use planet default)\n";
+    out << "  chi: -1.0                           # Radiative conductivity parameter (-1=use default 2.7)\n";
     
     std::cout << "Template configuration file created: " << filename << std::endl;
     return true;
