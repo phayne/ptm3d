@@ -15,7 +15,7 @@ HORIZONS ephemerides and body configurations).
 __version__ = "0.5.0"
 
 __all__ = ["Results", "Sweep", "__version__", "cli", "engine_config", "paths",
-           "plots", "readers", "results", "run", "sweep"]
+           "plots", "readers", "results", "run", "runs", "sweep"]
 
 _LAZY = {"Results": ("results", "Results"), "Sweep": ("sweep", "Sweep")}
 

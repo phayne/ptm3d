@@ -289,6 +289,12 @@ jobs:
       - name: Run-directory API (ptm.results / ptm.readers / ptm.plots)
         run: python3 src/python/tests/test_results_api.py
 
+      # Run folders read through memory maps: a single run and a chunked run
+      # written in a temporary directory, frame values compared bit for bit,
+      # and the errors for wrong counts, missing frames and mismatched chunks.
+      - name: Run-folder reader (ptm.runs)
+        run: python3 src/python/tests/test_runs.py
+
       # statistics/ice_depth.bin meant the flux depth before the retention
       # criterion and the retention depth since; readers verify which from
       # ice_retention.txt and refuse or label a file they cannot tie to it.
