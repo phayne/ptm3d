@@ -235,18 +235,18 @@ bool EqSpinupCensus::report(std::ostream& os, double n_configured) const {
        << "  conductive steady profile ANCHORED AT ITS OWN SURFACE. That anchor\n"
        << "  is an assumption: it prices growing the interior gradient, not\n"
        << "  reaching an unknown final surface temperature.\n"
-       << "  Reported per population -- the all-face median hides the lit\n"
-       << "  faces behind a frozen dark majority (measured: median drift over\n"
-       << "  50->100 lunations is 0.0 K all-face but -6.12 K on lit faces).\n"
-       << "  CALIBRATION, so you know what n_req is worth: this is a SINGLE-MODE\n"
-          "  model -- the seed's error is assumed to decay as exp(-t/tau1).\n"
-          "  Checked once against a measured spin-up, on the production 50-layer\n"
-          "  lunar grid: a lit column needs 339 cycles to reach 0.002 K by this\n"
-          "  estimate against 150-200 integrated lunations measured, i.e. 1.9x\n"
-          "  CONSERVATIVE -- it over-warns rather than leaving you short. Pinned\n"
-          "  by build/bin/test_eq_spinup gate 4. tau1 is a property of THIS grid\n"
-          "  and state: never compare a number from one grid against a\n"
-          "  measurement from another (that error is what  was).\n";
+       << "  Reported per population, because the all-face median\n"
+       << "  hides the lit faces behind a dark majority that barely\n"
+       << "  changes while the lit faces are still drifting.\n"
+       << "  Calibration: this is a single-mode model. The seed's\n"
+          "  error is assumed to decay as exp(-t/tau1). On a 50-layer\n"
+          "  lunar grid, for a lit column and a 0.002 K target, the\n"
+          "  estimate is about twice the number of cycles that direct\n"
+          "  integration needs, so it errs toward warning, not toward\n"
+          "  leaving you short.\n"
+          "  tau1 is a property of this grid and state. Do not\n"
+          "  compare a number from one grid with a spin-up run on\n"
+          "  another.\n";
     line(os, "dark  (Qs=0)", zero_,  sec_per_cycle_);
     line(os, "lit   (Qs>0)", forced_, sec_per_cycle_);
 
@@ -685,17 +685,17 @@ bool EqCertifyCensus::report(std::ostream& os, double cycles_used) const {
     }
     if (clamped > 0) {
         os << "  NOTE: on " << clamped << " face(s) the cut hit the z_max/2 bound "
-              "before 5 skin depths of\n        the reference period. MEASURED "
-              "consequence, on the 1.004 m lunar column\n        (which is 9.10 "
-              "annual skin depths deep, so the rule's 5 delta at or above\n"
-              "        z_max/2 needs 10 and it is 9% short): the cut landed at "
-              "4.79 delta\n        instead of 5.00, which moves the median "
-              "|r_c| by 6.9% on the dark faces\n        and -2.3% on the lit "
-              "ones, and changes the wave attenuation by 1.23x on\n"
-              "        a term the bracket already carries. It is a few percent, "
-              "not a factor.\n        Deepening the cut REDUCES |r_c| by "
-              "excluding unsettled material, so a\n        clamped cut errs "
-              "toward reporting MORE error, not less.\n";
+              "before 5 skin depths of\n        the reference period, "
+              "because the column is less than 10 of those skin depths "
+              "deep.\n        For a column 9% short of that depth, the "
+              "median |r_c| moves by about +7% on dark\n"
+              "        faces and -2% on lit faces, a few percent and not a factor. The\n"
+              "        weaker attenuation at the cut is a term the bracket already carries.\n"
+              "        Deepening the cut reduces |r_c| by excluding "
+              "unsettled material, so a\n        clamped cut errs toward "
+              "reporting more error, not less. To place the\n        cut "
+              "at 5 skin depths, deepen the column (thermal_b) until it "
+              "is at least\n        10 skin depths of the reference period.\n";
     }
     if (shallow > 0) {
         os << "  *** " << shallow << " face(s) got a cut shallower than TWO skin "

@@ -322,7 +322,7 @@ inline std::vector<std::string> formatLateralAdvice(const AdvisorReport& r, cons
     // Expected effect and cost
     if (r.verdict != AdvisorVerdict::NotNeeded) {
         L.push_back(P + "  " +
-                    "For reference (Moon3D crater, facets ~2 mm; Hayne et al., in revision): at 110 K, cold traps "
+                    "For reference (Moon3D crater, facets ~2 mm; Hayne et al. (2027), JGR-Planets): at 110 K, cold traps "
                     "smaller than 1 cm kept about half their area with lateral conduction, those of 1-5 cm about three "
                     "quarters, and the dominant region (equivalent diameter about 91 cm) 99%; facets on its margin "
                     "cooled into the class, leaving the total 110 K area nearly unchanged (+0.5%). At the 54 K CO2 "

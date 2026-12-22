@@ -877,12 +877,12 @@ void Profile::update_T(double dt, double Qs, double Qb) {
     static_assert(std::is_same<
                       std::remove_reference<decltype(grid.T[0])>::type,
                       double>::value,
-                  "Profile state is no longer float64. The PTM_SOLVER_EQFIX "
-                  "T_geo-floor removal is exempt from the deviation-form "
-                  "requirement ONLY because this path is float64 and cannot "
-                  "arrest. Narrowing it re-arms the arrest: implement the R1 "
-                  "deviation form here, or make this path refuse under the "
-                  "gate like the CPU SIMD and GPU paths do.");
+                  "Profile state must be float64. The PTM_SOLVER_EQFIX "
+                  "T_geo-floor release needs no deviation-form update here "
+                  "only because a float64 column cannot stall short of "
+                  "equilibrium. With a narrower type it can: implement the "
+                  "deviation form here, or make this path stop under "
+                  "PTM_SOLVER_EQFIX as the CPU SIMD and GPU paths do.");
     const bool   eqfix = solverEqFixEnabled();
     const double T_lo  = eqfix ? ABSOLUTE_ZERO_K
                                : std::max(ABSOLUTE_ZERO_K, T_geo);
@@ -1369,10 +1369,10 @@ bool solverEqFixEnabled() {
         const bool v = (e && *e && std::strcmp(e, "0") != 0);
         if (v) {
             std::cout << "[Thermal] PTM_SOLVER_EQFIX=1: T_geo-floor release "
-                         "ENABLED (non-default solver). NOTE: the surface-Newton "
-                         "exit criterion is no longer part of this gate -- it is "
-                         "unconditional on every path as of "
-                         "fix/surface-bc-unification." << std::endl;
+                         "ENABLED (non-default solver). Only the floor changes. "
+                         "The surface-Newton exit criterion does not depend on "
+                         "this option and is the same on every solver "
+                         "path." << std::endl;
         }
         return v;
     }();
@@ -1409,8 +1409,8 @@ double surfaceBCTolK() {
         const char* e      = std::getenv("PTM_SURFACE_BC_TOLK");
         if ((!e || !*e) && legacy && *legacy) {
             std::cout << "[Thermal] PTM_SOLVER_EQFIX_TOLK is deprecated (the "
-                         "criterion is no longer gated); use "
-                         "PTM_SURFACE_BC_TOLK. Honoring it for this run."
+                         "tolerance does not depend on PTM_SOLVER_EQFIX). Use "
+                         "PTM_SURFACE_BC_TOLK. Its value is used for this run."
                       << std::endl;
             e = legacy;
         }
@@ -2928,14 +2928,14 @@ void ThermalBatchSoA::advanceTimestep(double dt) {
                      "to be released, but the CPU SIMD batch path "
                      "(ThermalBatchSoA::advanceTimestep) applies it "
                      "unconditionally.\n"
-                     "  Running here under the gate would keep the floor while "
-                     "the log claimed it was released, and nothing would say so.\n"
-                     "  (The surface-Newton criterion is NOT the issue: this path "
-                     "shares solveSurfaceBC with the scalar path as of "
-                     "fix/surface-bc-unification.)\n"
+                     "  Running this path with the option set would keep the floor "
+                     "while the log says it is released.\n"
+                     "  (The surface-Newton criterion is not the issue: this path "
+                     "uses the same solveSurfaceBC as the scalar path.)\n"
                      "  Only the CPU scalar path (Profile::update_T) releases the "
-                     "floor. Unset PTM_SOLVER_EQFIX, or use a configuration that "
-                     "takes the scalar path." << std::endl;
+                     "floor. Unset PTM_SOLVER_EQFIX, or select the scalar path "
+                     "with --no-simd-batch in a CPU run without lateral "
+                     "conduction." << std::endl;
         std::exit(1);
     }
     updateMaterialPropertiesBatchSIMD(*this);
@@ -3021,9 +3021,9 @@ void ledgerFloorInjection(ThermalBatchSoA& b, const double* floor_T) {
 void ThermalBatchSoA::advanceTimestepMidpoint(double dt, int passes) {
     static const bool refuse = solverEqFixEnabled();
     if (refuse) {
-        std::cerr << "\n[Thermal] FATAL: PTM_SOLVER_EQFIX is refused on the CPU SIMD batch path "
-                     "(see ThermalBatchSoA::advanceTimestep; BUGS.md PTM-216), including "
-                     "thermal.column_step: midpoint." << std::endl;
+        std::cerr << "\n[Thermal] FATAL: PTM_SOLVER_EQFIX is refused on the CPU SIMD batch path, "
+                     "which always applies the T_geo floor, including with "
+                     "thermal.column_step: midpoint. Unset PTM_SOLVER_EQFIX." << std::endl;
         std::exit(1);
     }
     // The OpenCL kernel built with PTM_COLUMN_MIDPOINT takes the same step. Change both together.
@@ -3125,8 +3125,8 @@ void applyImplicitSurfaceCouplingBatch(ThermalBatchSoA& batch, double dt) {
 void ThermalBatchSoA::advanceTimestepWithSource(double dt, const double* src) {
     static const bool refuse = solverEqFixEnabled();
     if (refuse) {
-        std::cerr << "\n[Thermal] FATAL: PTM_SOLVER_EQFIX is refused on the CPU SIMD batch path "
-                     "(see ThermalBatchSoA::advanceTimestep; BUGS.md PTM-216)." << std::endl;
+        std::cerr << "\n[Thermal] FATAL: PTM_SOLVER_EQFIX is refused on the CPU SIMD batch path, "
+                     "which always applies the T_geo floor. Unset PTM_SOLVER_EQFIX." << std::endl;
         std::exit(1);
     }
     updateMaterialPropertiesBatchSIMD(*this);

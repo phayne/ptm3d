@@ -3,8 +3,8 @@
 
 Checks, in the order they would break:
 
-1. D*(T) reproduces the Moon3D paper's values for lunar regolith (Hayne et al.,
-   in revision, Section 2) and the same pinned numbers as the engine's
+1. D*(T) reproduces the values for lunar regolith in Hayne et al. (2027),
+   JGR-Planets, Section 2, and the same pinned numbers as the engine's
    ``test_lateral_advisor`` (0.8650 mm, 6.5289 mm, 2.0493 cm, 4.3531 cm).
 2. The thresholds, representative temperatures and Martinez coefficients equal
    the constants in the C++ headers (re-read from source, so the two advisors
