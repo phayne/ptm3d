@@ -1894,11 +1894,11 @@ bool ConfigParser::generateTemplate(const std::string& filename) {
     
     out << "# ========== Thermal Model ==========\n";
     out << "thermal:\n";
-    out << "  run_thermal_mesh: false             # Run thermal model\n";
+    out << "  run_thermal_mesh: true              # Run thermal model\n";
     out << "  threads: 0                          # Number of threads (0=auto)\n";
-    out << "  equilibration_orbits: 1.0           # INTEGRATED day/night cycles of spin-up (all paths)\n";
+    out << "  equilibration_orbits: 10            # INTEGRATED day/night cycles of spin-up (all paths)\n";
     out << "  equilibration_steps_per_day: -1     # Explicit eq cadence (steps/Earth-day); -1 = auto\n";
-    out << "  equilibration_samples_per_diurnal_cycle: -1  # Spin-up samples per diurnal cycle\n";
+    out << "  equilibration_samples_per_diurnal_cycle: 120  # Spin-up samples per diurnal cycle\n";
     out << "                                      # of the body, used when\n";
     out << "                                      # equilibration_steps_per_day <= 0\n";
     out << "                                      # (steps per Earth day = samples / synodic\n";
@@ -1986,7 +1986,7 @@ bool ConfigParser::generateTemplate(const std::string& filename) {
     out << "advanced:\n";
     out << "  verbose: false                      # Verbose output\n";
     out << "  default_visible_albedo: -1.0        # Read, but not used by the engine\n";
-    out << "  # chi (radiative conductivity, -1 = 2.7) is set under generic_body.surface\n";
+    out << "  chi: -1.0                           # Radiative conductivity parameter (-1=use default 2.7)\n";
     
     std::cout << "Template configuration file created: " << filename << std::endl;
     return true;
