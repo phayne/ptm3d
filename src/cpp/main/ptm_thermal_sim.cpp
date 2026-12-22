@@ -17521,7 +17521,7 @@ void showUsage(const char* programName) {
     std::cout << "  --rad-use-gpu              Use GPU for radiosity solver (OpenCL)\n";
     std::cout << "  --rad-verbose              Print detailed radiation progress\n";
     std::cout << "  --rad-view-factor-file F   Save/load view factors from file\n";
-    std::cout << "  --rad-coupling-iter N      Max coupling iterations (default: 10)\n";
+    std::cout << "  --rad-coupling-iter N      Max coupling iterations (default: 16)\n";
     std::cout << "  --rad-coupling-temp-tol K  Temperature convergence threshold [K] (default: 0.5)\n";
     std::cout << "  --rad-coupling-flux-tol W  Flux change threshold [W/m2] for LEGACY mode (default: 0.1)\n";
     std::cout << "  --rad-coupling-face-frac F Face fraction still changing to stop (default: 0.01)\n";
