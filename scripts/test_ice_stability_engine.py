@@ -454,7 +454,7 @@ def main():
          "criterion: flux into a directory with a retention product: %d seeded, %d left, removal logged"
          % (len(seeded), len(left)))
     eq_sums = read_raw(work / "flux_only")[2] == e_off
-    gate("L1", not (fz / "ice_depth.bin").exists() and "criterion: flux (legacy" in flog
+    gate("L1", not (fz / "ice_depth.bin").exists() and "criterion: flux is deprecated" in flog
          and eq_sums and (fz / "ice_depth_flux.bin").read_bytes()
          == (work / "off_flux_code/statistics/ice_depth_flux.bin").read_bytes()
          and provenance(work / "flux_only", "ice_depth_flux_threshold").startswith("J0 = 3e-14"),
