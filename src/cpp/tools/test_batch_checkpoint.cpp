@@ -578,7 +578,7 @@ void testSizing() {
     check(total == 11612ull * 2397890ull, "the total is exact, not rounded");
     check(total > 25ull * 1024 * 1024 * 1024,
           "a production window's partial set is > 25 GiB, about 125 times "
-          "the 210 MiB of the final column section alone");
+          "the 210 MiB of the final COLUMN section alone");
 
     Identity col = id;
     col.sections = part::kFinalColumn;
