@@ -981,7 +981,13 @@ class DiskEmission:
     bottom_weight_max: Optional[float] = None
 
     def as_row(self):
-        """Geometry and results as a flat dict for one table row, units in the keys."""
+        """Geometry and results as a flat dict for one table row, units in the keys.
+
+        Returns
+        -------
+        dict
+            :func:`geometry_row` followed by the results, with units in the key names.
+        """
         return {
             **geometry_row(self.geometry),
             "distance_km": self.distance_km,
@@ -1809,9 +1815,10 @@ def _subsurface_intensity(T, depths_m, nu, mu, visible, sub, delta_thermal):
 # surface temperature. An instrument with a relative spectral response R(lam)
 # records the band radiance L = e integral R(lam) B_lam(T) dlam, and the band
 # brightness temperature is the temperature of a blackbody with the same band
-# radiance. The emissivity e is gray and Lambertian, so by Kirchhoff's law the
-# surface reflects a fraction 1 - e of the sunlight it receives in the band,
-# as a Lambertian reflector.
+# radiance. The emissivity e is gray (the same at every wavelength, and so the
+# same as in the energy balance that produced T) and Lambertian. By Kirchhoff's
+# law the surface reflects a fraction 1 - e of the sunlight it receives in the
+# band, as a Lambertian reflector.
 
 #: Effective temperature of the Sun [K] (IAU 2015 Resolution B3). A blackbody
 #: of this temperature and the nominal solar radius gives 1361 W m^-2 at 1 au.
@@ -2162,7 +2169,13 @@ class BandEmission:
         return self.face_radiance_thermal + self.face_radiance_reflected
 
     def as_row(self):
-        """Geometry and results as a flat dict for one table row, units in the keys."""
+        """Geometry and results as a flat dict for one table row, units in the keys.
+
+        Returns
+        -------
+        dict
+            :func:`geometry_row` followed by the results, with units in the key names.
+        """
         return {
             **geometry_row(self.geometry),
             "distance_km": self.distance_km,
@@ -2209,7 +2222,8 @@ def band_emission(mesh_source, temperature, geometry, *, band, emissivity,
         Wavelength band and response.
     emissivity : float or array_like
         Gray Lambertian emissivity in (0, 1], scalar or shape (n_faces,). The
-        in-band reflectance is 1 - emissivity.
+        in-band reflectance is 1 - emissivity. The model is gray, so this is
+        normally the emissivity of the run.
     direct_solar : array_like, optional
         Direct sunlight on each facet at the emission epoch as the run
         records it, which includes the incidence angle and any eclipse

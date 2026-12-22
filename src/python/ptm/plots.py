@@ -96,13 +96,36 @@ def styled(variant=None):
 
 
 def save(fig, path, **kwargs):
-    """Save a figure at the documentation resolution (:func:`ptm.pubstyle.save`)."""
+    """Save a figure at the documentation resolution (:func:`ptm.pubstyle.save`).
+
+    Parameters
+    ----------
+    fig : matplotlib.figure.Figure
+    path : str or pathlib.Path
+        Output file. The suffix sets the format.
+    **kwargs
+        Passed to :func:`ptm.pubstyle.save`, which accepts only ``dpi``.
+
+    Returns
+    -------
+    pathlib.Path
+    """
     from . import pubstyle
     return pubstyle.save(fig, path, **kwargs)
 
 
 def panel_labels(axes, start="a", titles=None):
-    """Label panels (a), (b), ... above their corners (:func:`ptm.pubstyle.panel_labels`)."""
+    """Label panels (a), (b), ... above their corners (:func:`ptm.pubstyle.panel_labels`).
+
+    Parameters
+    ----------
+    axes : Axes or array_like of Axes
+        Panels in label order.
+    start : str, optional
+        First letter, default "a".
+    titles : sequence of str, optional
+        One per panel, written after the label.
+    """
     from . import pubstyle
     return pubstyle.panel_labels(axes, start=start, titles=titles)
 
@@ -673,7 +696,19 @@ def colorbar(fig, artist, ax, label="", values=None, norm=None, **kwargs):
 # Forwarded rather than imported at module level: ptm.pubstyle imports
 # matplotlib on import, and this module does not.
 def panel_label(ax, label, x=0.02, y=0.97, **kwargs):
-    """Place a panel label such as "(a)" in the top-left corner of ``ax`` (:func:`ptm.pubstyle.panel_label`)."""
+    """Place a panel label such as "(a)" in the top-left corner of ``ax``.
+
+    Same as :func:`ptm.pubstyle.panel_label`.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+    label : str
+    x, y : float, optional
+        Position in axes coordinates, default 0.02 and 0.97.
+    **kwargs
+        Passed to ``ax.text``.
+    """
     from . import pubstyle
     return pubstyle.panel_label(ax, label, x=x, y=y, **kwargs)
 
@@ -1034,7 +1069,7 @@ def plot_map(run, what='temperature', moment='max', step=None, resolution=None,
     linear : bool, optional
         True (default) interpolates linearly within the Delaunay triangles of
         the facet centers and fills every pixel inside their convex hull.
-        False averages the nearest facet centers with inverse-square-distance
+        False averages the three nearest facet centers with inverse-square-distance
         weights and leaves blank any pixel more than 1.5 grid cells from a
         center, which gives a notched edge near the poles of a coarse mesh.
     ax : matplotlib.axes.Axes, optional
