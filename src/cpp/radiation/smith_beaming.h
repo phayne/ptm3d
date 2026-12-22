@@ -20,8 +20,8 @@
  * tends to 0. See docs/radiation-exchange.md, section 8.
  *
  * @note radiation_exchange.cpp and the tests test_beam_chi and
- *       test_camera_beaming share these functions, so the engine and the tests
- *       evaluate the same model.
+ *       test_beam_chi_reference share these functions, so the engine and the
+ *       tests evaluate the same model.
  */
 #pragma once
 
@@ -69,12 +69,15 @@ inline double G1(double cos_t, double w) {
 /**
  * @brief Slope-distribution integral of insolation times projection toward d.
  *
- * I(d) is the mean over the Gaussian slope distribution of
- * max(0, m . s_hat) max(0, m . d), with micro-facet normal
- * m = (-p, -q, 1)/sqrt(1 + p^2 + q^2) and slopes p = w u, q = w v. The first
- * factor weights each micro-facet by its insolation, the second projects it
- * toward d. The tensor-product quadrature runs over the unit Gaussian
- * variables u and v.
+ * I(d) = Int P(p,q) sqrt(1 + p^2 + q^2) max(0, m . s_hat) max(0, m . d) dp dq,
+ * with P the Gaussian slope density, slopes p = w u and q = w v, and
+ * micro-facet normal m = (-p, -q, 1)/sqrt(1 + p^2 + q^2). P dp dq is a
+ * fraction of horizontal area, and the micro-facet above a horizontal area dA
+ * has the true area sqrt(1 + p^2 + q^2) dA = dA/m_z. The factor 1/m_z turns the
+ * slope density into the distribution of micro-facet area (Heitz, 2014,
+ * Eq. 64). Each micro-facet then absorbs max(0, m . s_hat) per unit true area
+ * and projects that area by max(0, m . d) toward d. The tensor-product
+ * quadrature runs over the unit Gaussian variables u and v.
  *
  * @param s      Sun direction in the frame of the mean normal (z up), unit vector
  * @param d      Emission direction in the same frame, unit vector
@@ -82,6 +85,7 @@ inline double G1(double cos_t, double w) {
  * @param nodes  Quadrature nodes in u (and v)
  * @param gw     Quadrature weights, normalized to sum 1
  * @return I(d), dimensionless.
+ * @note projectedArea() carries the same area weight. Change both together.
  */
 inline double integral(const double s[3], const double d[3], double w,
                        const std::vector<double>& nodes,
@@ -98,10 +102,105 @@ inline double integral(const double s[3], const double d[3], double w,
             if (ms <= 0.0) continue;
             double md = mx * d[0] + my * d[1] + mz * d[2];
             if (md <= 0.0) continue;
-            acc += gw[iu] * gw[iv] * ms * md;
+            acc += gw[iu] * gw[iv] * ms * md / mz;
         }
     }
     return acc;
+}
+
+/**
+ * @brief Projected area of the micro-surface toward d, per unit horizontal area.
+ *
+ * A(d) = Int P(p,q) sqrt(1 + p^2 + q^2) max(0, m . d) dp dq, on the quadrature
+ * of integral(). With Smith masking, G_1(theta_d) A(d) = cos(theta_d) for every
+ * direction (Heitz, 2014, Eq. 14), so the visible micro-surface projects to the
+ * area of the mean surface. A rough surface at one temperature therefore emits
+ * as a Lambertian surface, and chi formed with A in place of I is 1 in every
+ * direction.
+ *
+ * @param d      Direction in the frame of the mean normal (z up), unit vector
+ * @param w      Slope standard deviation
+ * @param nodes  Quadrature nodes in u (and v)
+ * @param gw     Quadrature weights, normalized to sum 1
+ * @return A(d), dimensionless.
+ * @note integral() carries the same area weight. Change both together.
+ */
+inline double projectedArea(const double d[3], double w,
+                            const std::vector<double>& nodes,
+                            const std::vector<double>& gw) {
+    double acc = 0.0;
+    const int N = static_cast<int>(nodes.size());
+    for (int iu = 0; iu < N; ++iu) {
+        double p = w * nodes[iu];
+        for (int iv = 0; iv < N; ++iv) {
+            double q = w * nodes[iv];
+            double inv = 1.0 / std::sqrt(1.0 + p * p + q * q);
+            double mx = -p * inv, my = -q * inv, mz = inv;
+            double md = mx * d[0] + my * d[1] + mz * d[2];
+            if (md <= 0.0) continue;
+            acc += gw[iu] * gw[iv] * md / mz;
+        }
+    }
+    return acc;
+}
+
+/**
+ * @brief Slope quadrature of buildChiTable().
+ *
+ * 33 equally spaced nodes in u = p/w on [-4, 4], with unit Gaussian weights
+ * normalized to sum 1.
+ *
+ * @param nodes  Set to the quadrature nodes in u (and v)
+ * @param gw     Set to the quadrature weights
+ */
+inline void slopeQuadrature(std::vector<double>& nodes, std::vector<double>& gw) {
+    const int Nq = 33;
+    nodes.assign(Nq, 0.0);
+    gw.assign(Nq, 0.0);
+    const double umin = -4.0, umax = 4.0, du = (umax - umin) / (Nq - 1);
+    double wsum = 0.0;
+    for (int k = 0; k < Nq; ++k) {
+        double u = umin + k * du;
+        nodes[k] = u;
+        gw[k] = std::exp(-0.5 * u * u);
+        wsum += gw[k];
+    }
+    for (int k = 0; k < Nq; ++k) gw[k] /= wsum;
+}
+
+/**
+ * @brief Normalization Z of chi for one Sun direction.
+ *
+ * Z = Int G_1(theta') I(d') dOmega' over the emission hemisphere, by the
+ * midpoint rule on 24 x 48 cells in polar and azimuth angle. Z is held at
+ * 1e-12 or above.
+ *
+ * @param s      Sun direction in the frame of the mean normal (z up), unit vector
+ * @param w      Slope standard deviation
+ * @param nodes  Quadrature nodes from slopeQuadrature()
+ * @param gw     Quadrature weights from slopeQuadrature()
+ * @return Z [sr].
+ */
+inline double chiNormalization(const double s[3], double w,
+                               const std::vector<double>& nodes,
+                               const std::vector<double>& gw) {
+    const int Nt = 24, Np = 48;
+    const double dtheta = (M_PI / 2.0) / Nt;
+    const double dphi = (2.0 * M_PI) / Np;
+    double Z = 0.0;
+    for (int it = 0; it < Nt; ++it) {
+        double te = (it + 0.5) * dtheta;
+        double cos_e = std::cos(te), sin_e = std::sin(te);
+        double g1 = G1(cos_e, w);
+        for (int ip = 0; ip < Np; ++ip) {
+            double phi = (ip + 0.5) * dphi;
+            double d[3] = { sin_e * std::cos(phi), sin_e * std::sin(phi), cos_e };
+            double I = integral(s, d, w, nodes, gw);
+            Z += g1 * I * sin_e * dtheta * dphi;
+        }
+    }
+    if (Z < 1e-12) Z = 1e-12;
+    return Z;
 }
 
 /**
@@ -131,46 +230,15 @@ inline double integral(const double s[3], const double d[3], double w,
 inline std::vector<float> buildChiTable(double w_rad, int ns, int ne, int nphi) {
     std::vector<float> table(static_cast<size_t>(ns) * ne * nphi, 1.0f);
     const double w = w_rad;
-
-    // Slope quadrature: 33 equally spaced nodes in u = p/w on [-4, 4], with
-    // unit Gaussian weights normalized to sum 1
-    const int Nq = 33;
-    std::vector<double> nodes(Nq), gw(Nq);
-    const double umin = -4.0, umax = 4.0, du = (umax - umin) / (Nq - 1);
-    double wsum = 0.0;
-    for (int k = 0; k < Nq; ++k) {
-        double u = umin + k * du;
-        nodes[k] = u;
-        gw[k] = std::exp(-0.5 * u * u);
-        wsum += gw[k];
-    }
-    for (int k = 0; k < Nq; ++k) gw[k] /= wsum;
-
-    // Midpoint rule in polar and azimuth angle for the normalization integral Z
-    const int Nt = 24, Np = 48;
-    const double dtheta = (M_PI / 2.0) / Nt;
-    const double dphi = (2.0 * M_PI) / Np;
+    std::vector<double> nodes, gw;
+    slopeQuadrature(nodes, gw);
 
     #pragma omp parallel for schedule(dynamic)
     for (int is = 0; is < ns; ++is) {
         double cos_sun = (is + 0.5) / ns;
         double sin_sun = std::sqrt(std::max(0.0, 1.0 - cos_sun * cos_sun));
         double s[3] = { sin_sun, 0.0, cos_sun };
-
-        // Z = integral over the emission hemisphere of G_1(theta') I(d') dOmega'.
-        double Z = 0.0;
-        for (int it = 0; it < Nt; ++it) {
-            double te = (it + 0.5) * dtheta;
-            double cos_e = std::cos(te), sin_e = std::sin(te);
-            double g1 = G1(cos_e, w);
-            for (int ip = 0; ip < Np; ++ip) {
-                double phi = (ip + 0.5) * dphi;
-                double d[3] = { sin_e * std::cos(phi), sin_e * std::sin(phi), cos_e };
-                double I = integral(s, d, w, nodes, gw);
-                Z += g1 * I * sin_e * dtheta * dphi;
-            }
-        }
-        if (Z < 1e-12) Z = 1e-12;
+        const double Z = chiNormalization(s, w, nodes, gw);
 
         for (int ie = 0; ie < ne; ++ie) {
             double cos_e = (ie + 0.5) / ne;

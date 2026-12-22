@@ -18,7 +18,9 @@ refinement (64x128x129 still reads 1.617), because most cells of a regular
 (cos_sun, cos_e, cos_psi) grid are geometrically unreachable and hold chi = 1,
 and the polar wall->floor flux sits right on that boundary.  Re-indexed on
 cos_phi the SAME 24x24x33 reads 1.652 (-0.33%) and 48x48x65 reads 1.655
-(-0.12%).  That is why the header changed axis, not resolution.
+(-0.12%).  That is why the header changed axis, not resolution.  These values
+were computed before the micro-facet area weight 1/m_z was added to the
+integrand, and a rerun gives larger chi.
 
 INPUT: --pairs is an .npy of shape (N, >=6) with columns
   2 = the IR flux the pair delivers (the weight),
@@ -70,9 +72,10 @@ def micro(w):
 
 
 def I_of(s, d, M, Wt):
+    """smith::integral, with each micro-facet weighted by its true area 1/m_z."""
     ms = M @ s
     md = M @ d
-    return float((Wt * np.maximum(ms, 0.0) * np.maximum(md, 0.0)).sum())
+    return float((Wt * np.maximum(ms, 0.0) * np.maximum(md, 0.0) / M[:, 2]).sum())
 
 
 def Z_of(cs, w, M, Wt):
