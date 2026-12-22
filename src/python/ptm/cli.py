@@ -602,7 +602,7 @@ def _print_depth_table(args, rows, depths):
                       f"interpolated linearly in depth between "
                       f"{_depth_label(lo)} and {_depth_label(hi)} m")
     print("mean temperature of the visible disk at each depth, weighted by "
-          "projected area")
+          "solid angle")
     head = ["emitted UTC (at body)", "steps", "obs lat", "obs lon", "view"]
     head += [f"T {_depth_label(z)} m K" for z in dt0.depths_m]
     if args.sub_observer is None:
