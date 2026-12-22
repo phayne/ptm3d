@@ -1,49 +1,39 @@
-// Gate for the RETROSPECTIVE equilibration certificate
-// (thermal::eqCertifyColumn, src/cpp/thermal/eq_certificate.{h,cpp}).
-//
-// The certificate answers "did this column actually settle?", from the
-// cycle-mean interface flux residual r_c = qbar_c - Qb converted to kelvin.
-// The gates below are built as REDUCTIONS -- a demonstrably settled column and
-// a demonstrably unsettled one, both constructed here from closed form rather
-// than asserted -- plus the property the whole quantity exists for.
-//
-// GATES
-//   1. REDUCTION, settled. The zero-forcing conductive steady profile is
-//      closed form: eps*sigma*T0^4 = Qb, then T[j+1] = T[j] + Qb*dz[j]/k[j].
-//      It is the only exactly-known state in the system. Its interface flux
-//      must equal Qb at every interface, and the certificate must PASS it with
-//      E far below the target.
-//   2. REDUCTION, unsettled. The same column started isothermal has developed
-//      no interior gradient at all, so q_c = 0 and r_c = -Qb exactly. The
-//      certificate must FAIL it, and the kelvin figure must be the physically
-//      right one, Qb / (4 eps sigma T^3).
-//   3. ARREST IMMUNITY -- the reason this quantity and not another. A column
-//      that is FROZEN (bit-identical from one pass to the next) but NOT
-//      settled passes every increment-based convergence test by construction,
-//      because the increment is exactly zero. The certificate must still FAIL
-//      it. This is checked as a DISCRIMINATION: the increment test and the
-//      certificate are both run on the same state and must disagree.
-//   4. SIGN. C_below * dTbar/dt = Qb - qbar_c = -r_c. A column colder than
-//      steady below the cut has q_c < Qb and must be reported WARMING. The
-//      design note wrote this with the opposite sign, which relabels every
-//      faithfully relaxing column as arrested; this gate is its falsifier.
-//   5. CUT RULE. z_c = min(5*delta_ref, z_max/2); the clamp is reported when
-//      it binds; the cut is never the bottom-BC identity interface (n-2),
-//      which carries q == Qb by construction and would certify anything.
-//   6. Qb IS READ OUT OF THE STATE, not the config. eqQbFromState() must
-//      recover the Qb a column was built with, through the engine's own bottom
-//      BC (k at the DEEPER node there, unlike the interior stencil).
-//   7. HARMONIC vs ARITHMETIC mean of h. On a duty cycle the arithmetic mean
-//      is optimistic by a large factor; the certificate must use the harmonic
-//      mean when given it, and must BRACKET rather than substitute when not.
-//   8. PROVENANCE. A snapshot of a forced column does not contain a cycle
-//      mean, and must come back INDETERMINATE -- not PASS, not FAIL.
-//
-// CPU only. No GPU, no mesh, no simulation: safe to run while a production job
-// owns the devices.
-//
-// Exit status: 0 = PASS. CI greps "[test_eq_certify] PASS".
-
+/**
+ * @file test_eq_certify.cpp
+ * @brief Test of the equilibration certificate eqCertifyColumn() on columns with known answers.
+ *
+ * The certificate scores the flux residual r_c = qbar_c - Qb at the cut depth,
+ * converted to kelvin (eq_certificate.h). The test builds a Moon column through
+ * thermal::Profile (m = 10, n = 15, b = 32) and checks, with Qb read from each
+ * state:
+ *
+ *     Gate 6  eqQbFromState() returns the Qb the column was built with, to a
+ *             relative 1e-12.
+ *     Gate 1  The zero-forcing steady profile, eps sigma T0^4 = Qb and
+ *             T[j+1] = T[j] + Qb dz[j]/k[j], carries q = Qb at every link
+ *             above the bottom link to a relative 1e-12, and certifies: Pass
+ *             on the diurnal maximum and mean, E_max < 1e-6 K.
+ *     Gate 2  An isothermal column at T0 fails, with r_c = -Qb to a relative
+ *             1e-14, E_max = Qb/(4 eps sigma T0^3) to a relative 1e-12, and
+ *             the Qb of the state equal to the built Qb to a relative 1e-12.
+ *     Gate 4  On that column the layers below the cut warm, dTbar/dt > 0,
+ *             from C_below dTbar/dt = Qb - qbar_c = -r_c.
+ *     Gate 3  A column whose state does not change between two passes passes
+ *             an increment test (largest change 0 K) and is not certified.
+ *     Gate 5  The cut z_c = min(5 delta_ref, z_max/2) reports the clamp for
+ *             the annual skin depth and not for the diurnal one, never lands
+ *             on the bottom link n-2, and stays within links 1 to n-3 for
+ *             delta_ref = 1e6 m.
+ *     Gate 7  On a duty cycle the harmonic mean of h gives E_mean more than
+ *             1.5 times the arithmetic one, and the bracket [h_lower, h_upper]
+ *             contains the harmonic result.
+ *     Gate 8  A single snapshot of a forced column is Indeterminate. With a
+ *             flux bound of 1e-6 W m^-2 or a true cycle mean it passes.
+ *
+ * The program then prints the census summary for 700 dark settled and 300 lit
+ * unsettled columns. Runs on the CPU, with no mesh. Exit status 0 and the line
+ * "[test_eq_certify] PASS" when every gate holds.
+ */
 #include "../thermal/eq_certificate.h"
 #include "../thermal/thermal_model.h"
 
@@ -56,12 +46,9 @@ namespace {
 
 const double kSigma = ptm::kStefanBoltzmann;
 
-// The shipped production lunar column: Moon, m=10 n=15 b=32 -- the grid the
-// 50->100 lunation drift and the float32 arrest were both measured on. Built
-// through thermal::Profile so this test exercises the ENGINE's grid, not a
-// transcription of it (a transcription wrong by a few percent is
-// indistinguishable from an energy-conservation defect; that ambiguity is why
-// tools/dump_thermal_grid exists).
+/// Column under test: grid, state and properties, node 0 at the surface.
+/// Built through thermal::Profile, so the test uses the engine's grid and
+/// property model rather than a copy of them.
 struct Column {
     thermal::Planet planet;
     thermal::Config config;
@@ -70,6 +57,7 @@ struct Column {
     double Qb = 0.0, eps = 0.0;
 };
 
+/// Moon column with m = 10, n = 15, b = 32. T, k and cp are zero until filled.
 Column makeProductionLunarColumn() {
     Column c;
     c.planet = thermal::Planet("Moon");
@@ -89,7 +77,7 @@ Column makeProductionLunarColumn() {
     return c;
 }
 
-// Fill k and cp for a given T, through the engine's own property model.
+/// Fill k and cp from T through the engine's property model.
 void refreshProperties(Column& c) {
     thermal::Profile prof(c.planet, 0.0, c.config, /*verbose=*/false);
     for (int i = 0; i < c.n; ++i) prof.T()[i] = c.T[i];
@@ -98,17 +86,16 @@ void refreshProperties(Column& c) {
     for (int i = 0; i < c.n; ++i) { c.k[i] = prof.k()[i]; c.cp[i] = prof.cp()[i]; }
 }
 
-// The bottom node is set by the engine's bottom BC, which uses k at the DEEPER
-// node -- and k there depends on the node's own temperature, so the BC and the
-// property model are mutually dependent. The solver reaches that fixed point
-// by iterating; three passes here take the self-consistency residual to
-// roundoff, which is what a converged state on disk actually looks like.
+/// Set the bottom node by the engine's bottom boundary condition, botTemp():
+/// T[n-1] = T[n-2] + Qb dz/k[n-2], with k at the shallower node of the bottom
+/// link. k[n-2] does not depend on T[n-1], so the first of the three passes
+/// sets the node and the others leave it unchanged.
 void settleBottomNode(Column& c);
 
-// THE ONLY EXACTLY-KNOWN STATE IN THE SYSTEM. Zero forcing, so the surface
-// balance is eps*sigma*T0^4 = Qb and the interior is a pure conductive ramp
-// carrying exactly Qb. Explicit, no iteration: k at each step is evaluated at
-// the SHALLOWER node, matching both the CN stencil and eqInterfaceFlux().
+/// Steady state without forcing, known in closed form: eps sigma T0^4 = Qb at
+/// the surface and a conductive profile carrying Qb below it, integrated with k
+/// at the shallower node of each link as in the solver's stencil and
+/// eqInterfaceFlux().
 void fillZeroForcingSteady(Column& c) {
     const double R350 = c.config.getR350();
     thermal::Profile prof(c.planet, 0.0, c.config, /*verbose=*/false);
@@ -126,25 +113,26 @@ void fillZeroForcingSteady(Column& c) {
 void settleBottomNode(Column& c) {
     for (int it = 0; it < 3; ++it) {
         c.T[c.n - 1] = c.T[c.n - 2] +
-                       c.Qb * (c.z[c.n - 1] - c.z[c.n - 2]) / c.k[c.n - 2];   // botTemp (PTM-853)
+                       c.Qb * (c.z[c.n - 1] - c.z[c.n - 2]) / c.k[c.n - 2];   // botTemp()
         refreshProperties(c);
     }
 }
 
-// delta_ref for a period P, on the grid's own terms: delta_0 = z_max/b, scaled
-// by sqrt(P/P_diurnal). This is the caller's choice to make, and the test makes
-// it the same way the retrospective tool does.
+/// delta_ref [m] for period P_ref: the grid's skin depth delta_0 = z_max/b
+/// scaled by sqrt(P_ref/P_diurnal), as ptm_eq_certify computes it.
 double deltaRefFor(const Column& c, double P_diurnal, double P_ref) {
     const double d0 = thermal::eqGridSkinDepth(c.z.data(), c.n, c.config.b);
     return d0 * std::sqrt(P_ref / P_diurnal);
 }
 
+/// Certificate input for a column without forcing: Qb from the state, target
+/// 0.1 K, T_max and the harmonic h at the surface temperature.
 thermal::EqCertifyInput baseInput(const Column& c, double P_diurnal, double P_ref) {
     thermal::EqCertifyInput in;
     in.z = c.z.data(); in.T = c.T.data(); in.k = c.k.data();
     in.rho = c.rho.data(); in.cp = c.cp.data();
     in.n = c.n;
-    in.Qb = -1.0;                       // measured out of the state
+    in.Qb = -1.0;                       // read from the state
     in.eps = c.eps;
     in.sigma = kSigma;
     in.P_ref = P_ref;
@@ -152,10 +140,11 @@ thermal::EqCertifyInput baseInput(const Column& c, double P_diurnal, double P_re
     in.target_K = 0.1;
     in.T_max = c.T[0];
     in.h_harmonic = 4.0 * c.eps * kSigma * c.T[0] * c.T[0] * c.T[0];
-    in.no_periodic_forcing = true;      // zero forcing: the snapshot IS the mean
+    in.no_periodic_forcing = true;      // no forcing: the snapshot is the mean
     return in;
 }
 
+/// True if |a - b| <= rel max(|a|, |b|), or both are zero.
 bool near(double a, double b, double rel) {
     const double s = std::max(std::abs(a), std::abs(b));
     return s == 0.0 ? true : std::abs(a - b) / s <= rel;
@@ -166,13 +155,12 @@ bool near(double a, double b, double rel) {
 int main() {
     bool ok = true;
     const double P_lun = 29.530588 * 86400.0;      // synodic month [s]
-    const double P_ann = 365.25 * 86400.0;
+    const double P_ann = 365.25 * 86400.0;         // [s]
 
     std::printf("=== test_eq_certify: retrospective equilibration certificate ===\n\n");
 
-    // -----------------------------------------------------------------------
-    // Gate 6 first: it underpins every other gate's Qb.
-    // -----------------------------------------------------------------------
+    // Gate 6 runs first, because every other gate scores against the Qb read
+    // from the state
     Column settled = makeProductionLunarColumn();
     fillZeroForcingSteady(settled);
     {
@@ -185,15 +173,13 @@ int main() {
         std::printf("\n");
     }
 
-    // -----------------------------------------------------------------------
-    // Gate 1: REDUCTION, settled column certifies.
-    // -----------------------------------------------------------------------
+    // Gate 1: a settled column certifies
     {
         std::vector<double> q(settled.n - 1);
         const bool okf = thermal::eqInterfaceFlux(settled.z.data(), settled.T.data(),
                                                   settled.k.data(), settled.n, q.data());
         double worst = 0.0;
-        for (int j = 0; j < settled.n - 2; ++j)     // n-2 is the bottom-BC identity
+        for (int j = 0; j < settled.n - 2; ++j)     // link n-2 carries Qb by the boundary condition
             worst = std::max(worst, std::abs(q[j] / settled.Qb - 1.0));
 
         thermal::EqCertifyResult r =
@@ -217,23 +203,21 @@ int main() {
         std::printf("\n");
     }
 
-    // -----------------------------------------------------------------------
-    // Gate 2: REDUCTION, unsettled column does not certify -- and Gate 4, the
-    // sign, on the same state (it is colder than steady below the cut).
-    // -----------------------------------------------------------------------
+    // Gate 2: an unsettled column fails. Gate 4 checks the sign on the same
+    // state, which is colder than the steady profile below the cut.
     Column unsettled = makeProductionLunarColumn();
     {
         for (int i = 0; i < unsettled.n; ++i) unsettled.T[i] = settled.T[0];
         refreshProperties(unsettled);
-        // Bottom node still obeys the engine's bottom BC, so Qb is recoverable.
+        // The bottom node follows the bottom boundary condition, so the state
+        // still carries Qb
         settleBottomNode(unsettled);
 
         thermal::EqCertifyResult r =
             thermal::eqCertifyColumn(baseInput(unsettled, P_lun, P_ann));
         const double h = 4.0 * unsettled.eps * kSigma *
                          unsettled.T[0] * unsettled.T[0] * unsettled.T[0];
-        // Scored against the Qb the STATE carries, which is the whole point of
-        // eqQbFromState -- so the closed form uses that Qb, not the config's.
+        // The closed form uses the Qb carried by the state, as the certificate does
         const double E_expected = r.Qb_used / h;
 
         std::printf("Gate 2  REDUCTION -- a demonstrably UNSETTLED column\n");
@@ -266,14 +250,10 @@ int main() {
         std::printf("\n");
     }
 
-    // -----------------------------------------------------------------------
-    // Gate 3: ARREST IMMUNITY, as a discrimination.
-    // -----------------------------------------------------------------------
+    // Gate 3: a column that has stopped changing without settling. The
+    // increment test and the certificate score the same state and must disagree.
     {
-        // "Two consecutive passes" of an arrested column: the SAME state twice.
-        // That is not an artificial construction -- it is literally what the
-        // banked 8-pass moon3d state does, bit-identical across 100 further
-        // lunations on 100.0000% of the dark faces.
+        // Two consecutive passes of a stalled float32 column: the same state twice
         double max_increment = 0.0;
         for (int i = 0; i < unsettled.n; ++i) {
             const float a = static_cast<float>(unsettled.T[i]);
@@ -306,17 +286,15 @@ int main() {
         std::printf("\n");
     }
 
-    // -----------------------------------------------------------------------
-    // Gate 5: the cut rule.
-    // -----------------------------------------------------------------------
+    // Gate 5: the cut rule
     {
         const double z_max = settled.z[settled.n - 1];
-        // The grid's OWN delta_0 = z_max/b, scaled by sqrt(P/P_diurnal).
+        // Skin depths from the grid, delta_0 = z_max/b scaled by sqrt(P/P_diurnal)
         const double d_diu  = deltaRefFor(settled, P_lun, P_lun);
         const double d_ann  = deltaRefFor(settled, P_lun, P_ann);
-        // The state's surface kappa gives a different answer -- printed so the
-        // choice is visible rather than assumed. cp(24 K) is ~9x below the
-        // cp(200 K) the grid was built from, so this runs ~3x deeper.
+        // For comparison only, the diurnal skin depth sqrt(kappa P/pi) from the
+        // state's surface diffusivity. cp at the 24 K surface is about 9 times
+        // lower than at 200 K, so this skin depth is several times larger.
         const double kappa0 = settled.k[0] / (settled.rho[0] * settled.cp[0]);
         std::printf("Gate 5  (for the record) grid delta_diurnal %.6f m vs "
                     "state-surface %.6f m\n", d_diu,
@@ -332,9 +310,9 @@ int main() {
                     ca.z_target, ca.j, ca.z, ca.n_delta, ca.clamped ? "  CLAMPED" : "");
         std::printf("  diurnal: target %.4f m -> j=%d z=%.4f m (%.2f delta)%s\n",
                     cd.z_target, cd.j, cd.z, cd.n_delta, cd.clamped ? "  CLAMPED" : "");
-        // On this grid 5*delta_annual = 0.552 m exceeds z_max/2 = 0.502 m, so
-        // the clamp MUST bind -- and it must say so. The diurnal cut is deep
-        // inside the column and must NOT report a clamp.
+        // delta_annual = (z_max/32) sqrt(365.25/29.53) = 0.11 z_max, so
+        // 5 delta_annual = 0.55 z_max exceeds z_max/2 and the clamp applies. The
+        // diurnal target 5 z_max/32 is not clamped.
         if (!(ca.clamped && !cd.clamped)) {
             ok = false; std::printf("  -> FAIL: clamp reporting is wrong\n");
         }
@@ -345,7 +323,7 @@ int main() {
             ok = false;
             std::printf("  -> FAIL: cut landed on the bottom-BC identity interface\n");
         }
-        // A pathologically deep reference period must clamp and stay legal.
+        // A very large delta_ref is clamped and the cut stays on links 1 to n-3
         thermal::EqCut cx = thermal::eqChooseCut(settled.z.data(), settled.n, 1e6);
         if (!(cx.j >= 1 && cx.j < settled.n - 2 && cx.clamped)) {
             ok = false; std::printf("  -> FAIL: cut is not bounded for a huge delta_ref\n");
@@ -353,14 +331,11 @@ int main() {
         std::printf("\n");
     }
 
-    // -----------------------------------------------------------------------
-    // Gate 7: harmonic vs arithmetic mean of h.
-    // -----------------------------------------------------------------------
+    // Gate 7: harmonic and arithmetic cycle means of h
     {
-        // A duty cycle: hot for a quarter of the cycle, cold for three
-        // quarters. This is the lunar situation in miniature -- the surface is
-        // radiatively stiff when it is hot and slack when it is cold, and a
-        // flux residual displaces it most while it is slack.
+        // Hot (350 K) for a quarter of the cycle and cold (100 K) for the rest.
+        // h is small when the surface is cold, so a flux residual displaces it
+        // most then, and the harmonic mean weights that part of the cycle.
         const double eps = settled.eps;
         const double T_hot = 350.0, T_cold = 100.0, f_hot = 0.25;
         const double h_hot  = 4.0 * eps * kSigma * T_hot  * T_hot  * T_hot;
@@ -373,10 +348,10 @@ int main() {
         in.h_harmonic = h_harm;
         thermal::EqCertifyResult rh = thermal::eqCertifyColumn(in);
 
-        in.h_harmonic = h_arith;                 // the wrong choice, for scale
+        in.h_harmonic = h_arith;                 // arithmetic mean, for comparison
         thermal::EqCertifyResult ra = thermal::eqCertifyColumn(in);
 
-        in.h_harmonic = 0.0;                     // unknown: bracket it
+        in.h_harmonic = 0.0;                     // unknown, so bracketed
         in.h_lower = h_cold;                     // min over the cycle
         in.h_upper = h_hot;                      // max over the cycle
         thermal::EqCertifyResult rb = thermal::eqCertifyColumn(in);
@@ -400,16 +375,14 @@ int main() {
         std::printf("\n");
     }
 
-    // -----------------------------------------------------------------------
-    // Gate 8: provenance of qbar.
-    // -----------------------------------------------------------------------
+    // Gate 8: provenance of qbar
     {
         thermal::EqCertifyInput in = baseInput(settled, P_lun, P_ann);
-        in.no_periodic_forcing = false;      // a forced face...
-        in.q_is_cycle_mean     = false;      // ...scored from ONE snapshot
+        in.no_periodic_forcing = false;      // a forced facet
+        in.q_is_cycle_mean     = false;      // scored from one snapshot
         thermal::EqCertifyResult snap = thermal::eqCertifyColumn(in);
 
-        in.q_phase_bound = 1e-6;             // a measured bound, W/m^2
+        in.q_phase_bound = 1e-6;             // bound on the periodic flux [W m^-2]
         thermal::EqCertifyResult bounded = thermal::eqCertifyColumn(in);
 
         in.q_phase_bound = 0.0;
@@ -435,9 +408,7 @@ int main() {
         std::printf("\n");
     }
 
-    // -----------------------------------------------------------------------
-    // The banner a user actually sees.
-    // -----------------------------------------------------------------------
+    // Census summary as a run prints it (not checked)
     {
         thermal::EqCertifyCensus census(0.1, P_ann);
         thermal::EqCertifyResult s = thermal::eqCertifyColumn(baseInput(settled, P_lun, P_ann));

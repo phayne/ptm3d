@@ -1,9 +1,21 @@
-// Accuracy test: compare fastEquilibrate at the standard path's small
-// Fourier-stable dt against the same physics driven with a large dt (as
-// the SIMD-batch path does). For several latitudes we run 24 lunar days
-// of diurnal flux forcing with each dt and report the resulting
-// temperature-profile differences.
-
+/**
+ * @file test_equilibration_dt.cpp
+ * @brief Accuracy test of the equilibration step of 192 steps per lunar day.
+ *
+ * At latitudes 0, 30, 60 and 85 deg a column (m = 10, n = 5, b = 10) is
+ * driven for 24 lunar days by the flat-surface, zero-declination forcing of
+ * Model::fastEquilibrate(). The reference uses the step
+ * dt = 0.49 min(dz^2/kappa), and the candidates dt = day/N with
+ * N = 768, 384, 192, 96, 48 and 24. The test passes when the largest
+ * per-layer difference from the reference at N = 192, the default of
+ * EQUILIBRATION_STEPS_PER_DAY, is below 1 K at every latitude. The other
+ * cadences are printed to show how the error scales with the step.
+ *
+ * Usage: test_equilibration_dt [--csv-output DIR] [--record-last-days N].
+ * DIR receives summary.csv and the profiles and surface-temperature cycles of
+ * every run. N is the number of final lunar days recorded (default 3).
+ * Exit status 0 and "[test_equilibration_dt] PASS" on success.
+ */
 #include "../thermal/thermal_model.h"
 #include "../thermal/planetary_properties.h"
 
@@ -19,18 +31,35 @@
 
 namespace {
 
-// Optional recording of the surface-T limit cycle during equilibration. When
-// `record` is non-null, surface temperature is appended at every sub-step
-// during the LAST `record_last_days` days of equilibration, paired with the
-// time-in-cycle in hours.
+/// Surface temperature at every step of the last days of a run, with the time
+/// in hours from the start of the recorded window.
 struct CycleRecorder {
-    std::vector<double> t_hours;   // time in hours within the recorded window
-    std::vector<double> T_surf;
+    std::vector<double> t_hours;   // time within the recorded window [h]
+    std::vector<double> T_surf;    // [K]
 };
 
-// Re-implementation of Model::fastEquilibrate that takes an explicit dt
-// override so we can test alternative step sizes without touching the
-// shipping code. Exactly mirrors thermal_model.cpp:2024-2066.
+/**
+ * @brief Equilibrate a column with the forcing of Model::fastEquilibrate() at a given step.
+ *
+ * The flux is S (1 - A) max(0, cos(lat) cos(h)) with hour angle
+ * h = 2 pi step/steps_per_day + pi. The Hapke albedo branch of
+ * fastEquilibrate() is not included. steps_per_day = floor(day/dt), so when
+ * day/dt is not an integer a simulated day is slightly shorter than
+ * planet.day.
+ *
+ * At cadences divisible by 4 the step at day fraction 0.75 has h = 5 pi/2,
+ * where cos returns about 3e-16 instead of 0, so the surface receives a flux
+ * below 1e-12 W m^-2 once a day. The forcing is kept as it is, because the
+ * surface solver must handle such small positive fluxes.
+ *
+ * @param profile           Column, advanced in place
+ * @param planet            Body properties (S, albedo, day, Qb)
+ * @param lat               Latitude [rad]
+ * @param days              Number of solar days
+ * @param dt                Step [s]
+ * @param recorder          If not null, receives the surface temperature
+ * @param record_last_days  Number of final days to record
+ */
 void equilibrate(thermal::Profile& profile,
                  const thermal::Planet& planet,
                  double lat, int days, double dt,
@@ -59,13 +88,15 @@ void equilibrate(thermal::Profile& profile,
     }
 }
 
+/// Candidate column compared with the reference.
 struct ProfileStats {
-    double surf;                  // surface T
-    double max_abs_diff;          // max |dT| across all layers vs reference
-    double mean_abs_diff;         // mean |dT| across all layers vs reference
-    double deep_T;                // T at the deepest layer
+    double surf;                  // surface temperature [K]
+    double max_abs_diff;          // largest |dT| over all layers [K]
+    double mean_abs_diff;         // mean |dT| over all layers [K]
+    double deep_T;                // temperature of the deepest layer [K]
 };
 
+/// Layer-by-layer difference of a candidate from the reference.
 ProfileStats compare(const thermal::Profile& ref, const thermal::Profile& cand)
 {
     const auto& Tr = ref.T();
@@ -80,6 +111,8 @@ ProfileStats compare(const thermal::Profile& ref, const thermal::Profile& cand)
     return { Tc[0], maxd, sumd / std::max<size_t>(1, n), Tc[n - 1] };
 }
 
+/// Fourier-stable step 0.49 min_i dz_i^2/kappa_i [s] over nodes i >= 1, with
+/// dz_i the layer below node i (above it at the bottom), at most planet_day.
 double compute_fourier_dt(const thermal::Profile& p, double planet_day)
 {
     const auto& z = p.z();
@@ -100,6 +133,7 @@ double compute_fourier_dt(const thermal::Profile& p, double planet_day)
     return dt_min;
 }
 
+/// Write a profile as CSV, with the reference and |dT| if T_ref is given.
 void write_profile_csv(const std::string& path,
                        const std::vector<double>& z,
                        const std::vector<double>& T,
@@ -120,6 +154,7 @@ void write_profile_csv(const std::string& path,
     }
 }
 
+/// Write a recorded surface-temperature cycle as CSV.
 void write_cycle_csv(const std::string& path, const CycleRecorder& rec)
 {
     std::ofstream f(path);
@@ -130,57 +165,9 @@ void write_cycle_csv(const std::string& path, const CycleRecorder& rec)
     }
 }
 
-// The one number this program is a GATE on.
-//
-// docs/thermal-model.md states the production default
-// EQUILIBRATION_STEPS_PER_DAY = 192 was chosen against a "1 K production
-// target": at that cadence the worst-case per-layer error against the
-// Fourier-stable reference, over all four test latitudes, must stay below 1 K.
-// Until 2026-08 this program computed that number, printed it, and returned 0
-// unconditionally -- so a regression that doubled the error would still have
-// exited 0 and been read as a pass by INSTALL.md's battery and by CI. The
-// remaining cadences (768/384/96/48/24) are reported for the convergence trend
-// and are NOT gated: they exist to show the dt scaling, and 24 steps/day is
-// knowingly far outside the target.
-//
-// RE-BLESS, 2026-08-06 (scalar surface-Newton seed fix). The gate value
-// MOVED relative to the pre-fix binary -- 0.677 K at latitude 0 -> 0.987 K at
-// latitude 85 -- but it moved BACK ONTO the recorded documentation, which was
-// never updated: docs/thermal-model.md L204, docs/equilibration-paper.md L193
-// and docs/ptm3d-thermal-radiation-methods-paper.md L957 all state 0.99 K at
-// N=192 "at the 85 deg polar slope", 2.2 K at N=96, 11.9 K at N=24 and 0.21 K
-// at N=768. Post-fix this program prints 0.987 / 2.168 / 11.931 / 0.207 at
-// latitude 85 -- all four match. Pre-fix it printed 0.442 / 1.111 / 13.097 /
-// 0.125 and put the worst latitude at 0 deg, matching none of them. So no
-// expected value here or in docs/ needed updating: the scalar surface-Newton under-convergence was a regression
-// away from the documented behavior, and the fix restores it.
-//
-// Root cause of the movement, measured (with a standalone probe of the
-// solver arms): exactly ONE step per
-// simulated day. At every candidate cadence N (all divisible by 4) the step at
-// day_fraction 0.75 has hour_angle = 2.5*pi, where cos() returns ~3e-16 instead
-// of 0, i.e. a "sunlit" step with Qs ~ 1e-13 W/m^2 -- squarely inside the scalar surface-Newton
-// collapse band. Pre-fix that single step returned a surface T up to 140 K
-// below the true root, cold-biasing the coarse-dt arms and partly canceling
-// their large-dt warm bias. The Fourier reference arm (4979 steps/day, NOT
-// divisible by 4) never lands on that step, which is why it barely moved.
-// Zeroing fluxes below 1e-6 W/m^2 makes pre-fix and post-fix agree to <=1e-4 K
-// at every cadence -- the whole delta is that one step. Do NOT "fix" the
-// forcing: tiny-but-positive surface fluxes are real (Jupiter-shine on Europa,
-// fractional-disk visibility), and this step is the canary.
-//
-// ATTENTION, not resolved here: the docs quoted above also claim the error
-// scales as dt^2 (second-order Crank-Nicolson). The recorded numbers themselves
-// contradict that -- 0.21 K at N=768 to 0.99 K at N=192 is a factor 4.7 for a
-// factor 4 in dt, i.e. order ~1.1, and the post-fix series measured here
-// (0.207 / 0.456 / 0.987 / 2.168 / 4.961 / 11.931 at latitude 85) is a clean
-// first-order power law. That discrepancy pre-dates the scalar surface-Newton under-convergence and is a claim in
-// two manuscripts; it is flagged, not edited.
-//
-// The 1 K tolerance below is deliberately NOT widened. At latitude 85 the
-// production cadence now sits at 0.987 K against it -- a 1.3% margin, where the
-// pre-fix binary appeared to have 56%. That margin is real and is a decision
-// for the author, not a tolerance to relax.
+// The tested cadence and its tolerance. 192 steps per day is the default of
+// EQUILIBRATION_STEPS_PER_DAY, chosen for a 1 K accuracy target, so the
+// tolerance is 1 K. The other cadences are not tested.
 constexpr int    kGateStepsPerDay = 192;
 constexpr double kGateMaxAbsDT_K  = 1.0;
 
@@ -227,7 +214,7 @@ int main(int argc, char** argv)
     const double latitudes_deg[] = { 0.0, 30.0, 60.0, 85.0 };
     const int candidate_steps_per_day[] = { 768, 384, 192, 96, 48, 24 };
 
-    // Gate bookkeeping: worst max|dT| at the production cadence, over latitudes.
+    // Largest max|dT| at the tested cadence over all latitudes
     double gate_worst_dT = -1.0;
     double gate_worst_lat = 0.0;
     int    gate_samples = 0;
@@ -321,9 +308,9 @@ int main(int argc, char** argv)
         std::printf("\n");
     }
 
-    // ---- Verdict ---------------------------------------------------------
-    // Printed on ONE greppable line, and reflected in the exit status. CI greps
-    // for "[test_equilibration_dt] PASS".
+    // Verdict, on one line and in the exit status. CI looks for the line
+    // "[test_equilibration_dt] PASS". The test also fails if N = 192 was not
+    // run at every latitude.
     const int expected_samples =
         static_cast<int>(sizeof(latitudes_deg) / sizeof(latitudes_deg[0]));
     if (gate_samples != expected_samples) {

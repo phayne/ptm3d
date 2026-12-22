@@ -1,26 +1,25 @@
-// Gate + demonstration for the equilibration spin-up estimator
-// (src/cpp/thermal/eq_certificate.{h,cpp}).
-//
-// The estimator answers, before any expensive work, "how many cycles does this
-// column need for the accuracy I asked for?" from tau1 -- the slowest
-// eigenvalue of the ACTUAL discrete column -- rather than from an inherited
-// default. This program checks the three properties that make that answer
-// trustworthy, and prints the population-split banner a user would see.
-//
-// GATES
-//   1. tau1 recovers the analytic slab value on a uniform column. For a slab of
-//      depth L with an insulated bottom and a nearly-insulating top, the
-//      slowest mode is the quarter-wave, tau = (2L/pi)^2 / kappa. Checked to
-//      2% -- the discretization and the small Robin leak both perturb it.
-//   2. n_req scales as ln(1/target): halving the target must add exactly
-//      tau1_cycles*ln(2) cycles. This is the property that makes the estimate a
-//      model rather than a fit.
-//   3. An unreachable target returns unreachable AND NO cycle count. Returning
-//      a large number for a target the arithmetic cannot reach would be the
-//      worst possible output.
-//
-// Exit status: 0 = PASS. CI greps "[test_eq_spinup] PASS".
-
+/**
+ * @file test_eq_spinup.cpp
+ * @brief Test of the spin-up estimate eqEstimateSpinup() and of eqColumnTau1() (eq_certificate.h).
+ *
+ * The estimate gives the number of cycles a column needs to reach a target
+ * accuracy, n_req = (tau1/P) ln(E0/target_K), from the slowest relaxation time
+ * tau1 of the discrete column. The checks:
+ *
+ *     Gate 1  On a uniform 200-node slab 1 m deep with an insulated bottom and
+ *             the top held near a fixed temperature, tau1 equals the
+ *             quarter-wave value (2L/pi)^2/kappa to a relative 2%.
+ *     Gate 2  Halving target_K from 1 K to 0.5 K adds tau1_cycles ln 2
+ *             cycles, to 1e-9 cycle.
+ *     Gate 3  A target of 0.05 K below a precision floor of 0.36 K is reported
+ *             unreachable, with n_req = 0.
+ *     Gate 4  On the 50-node Moon grid below, a lit column with a target of
+ *             0.002 K needs between 150 and 700 lunations.
+ *
+ * Between Gates 3 and 4 the program prints the census summary for 200
+ * isothermal columns. Exit status 0 and the line "[test_eq_spinup] PASS" when
+ * every gate holds.
+ */
 #include "../thermal/eq_certificate.h"
 #include "../thermal/thermal_model.h"
 #include "../thermal/planetary_properties.h"
@@ -33,18 +32,11 @@
 namespace {
 
 
-// ---------------------------------------------------------------------------
-// THE PRODUCTION LUNAR GRID -- the one the 50->100 lunation drift was actually
-// measured on: body=Moon m=10 n=15 b=32, ADAPTIVE_GRID=1, 50 layers, z_max =
-// 1.0040 m. Embedded rather than read from a scratch directory so the
-// calibration below is reproducible from the tree alone.
-//
-// This exists because of a mistake worth not repeating: the estimator's answer
-// on the ico3 TEST config (30 layers) was compared against a drift measured on
-// THIS grid (50 layers) and looked 20x optimistic. tau1 is a property of the  // american-english: allow
-// grid and the state; comparing one grid's estimate to another grid's
-// measurement is not a calibration, it is a category error.
-// ---------------------------------------------------------------------------
+// Moon grid with m = 10, n = 15, b = 32 and the adaptive grid: 50 nodes,
+// z_max = 1.0040 m. Node depths [m], contact conductivity kc [W m^-1 K^-1] and
+// density [kg m^-3] are stored here so the test does not depend on the grid
+// generator. tau1 depends on the grid, so an estimate is compared only with a
+// spin-up on the same grid.
 const double kProdZ[50] = {
     0.0000000000e+00, 3.3079068646e-03, 6.9662604516e-03, 1.1000056889e-02,
     1.5432086602e-02, 2.0291453869e-02, 2.5615405761e-02, 3.1451352891e-02,
@@ -91,24 +83,26 @@ const double kProdRho[50] = {
     1.7999999526e+03, 1.7999999622e+03,
 };
 
-// Moon cp(T) = cp0 + T*(c1 + T*(c2 + T*(c3 + T*c4))), planetary_properties.h:161
+/// Moon cp(T) = c0 + T (c1 + T (c2 + T (c3 + T c4))) [J kg^-1 K^-1]
+/// (Hayne et al., 2017, Eq. A6), coefficients as in planetary_properties.h
 double prodCp(double T) {
     const double c[4] = {2.7431, 2.3616e-3, -1.2340e-5, 8.9093e-9};
     double r = c[3];
     for (int i = 2; i >= 0; --i) r = r * T + c[i];
     return -3.6125 + T * r;
 }
-// Hayne k = kc*(1 + R350*T^3), chi = 2.7
+/// k = kc (1 + R350 T^3) with chi = 2.7 [W m^-1 K^-1] (Hayne et al., 2017, Eq. A4)
 double prodK(double T, double kc) {
     const double R350 = 2.7 / (350.0 * 350.0 * 350.0);
     return kc * (1.0 + R350 * T * T * T);
 }
 
+/// Column arrays, node 0 at the surface.
 struct Column {
     std::vector<double> z, T, k, rho, cp;
 };
 
-// A uniform slab, n nodes over depth L, with constant properties.
+/// Uniform slab of n nodes over depth L [m] with constant properties and temperature T0 [K].
 Column uniformSlab(int n, double L, double k, double rho, double cp, double T0) {
     Column c;
     for (int i = 0; i < n; ++i) {
@@ -128,23 +122,20 @@ int main() {
     const double sigma = SIGMA_SB;
     bool ok = true;
 
-    // ---- Gate 1: tau1 vs the analytic quarter-wave slab --------------------
+    // Gate 1: tau1 against the quarter-wave slab
     {
         const int    n   = 200;
-        const double L   = 1.0;      // m
-        const double k   = 1.0;      // W/m/K
-        const double rho = 1000.0;   // kg/m^3
-        const double cp  = 1000.0;   // J/kg/K
+        const double L   = 1.0;      // [m]
+        const double k   = 1.0;      // [W m^-1 K^-1]
+        const double rho = 1000.0;   // [kg m^-3]
+        const double cp  = 1000.0;   // [J kg^-1 K^-1]
         const double kappa = k / (rho * cp);
-        // The top is driven to the DIRICHLET limit by an artificially large
-        // radiative leak (eps is a knob here, not a physical emissivity):
-        // h_rad = 4*eps*sigma*T^3 >> k/dz. With a Neumann bottom the slowest
-        // mode is then the quarter-wave, tau = (2L/pi)^2/kappa.
-        //
-        // The opposite limit is deliberately NOT tested: a nearly insulating
-        // top makes G singular to ~1e-17 relative (both boundaries insulating
-        // admits a zero mode), the solve overflows, and eqColumnTau1 correctly
-        // returns -1. That is a real property of the pencil, not a defect.
+        // eps = 1e6 is not an emissivity: it makes h_rad = 4 eps sigma T^3
+        // much larger than k/dz, which holds the top at a fixed temperature.
+        // With an insulated bottom the slowest mode is the quarter wave,
+        // tau = (2L/pi)^2/kappa. A nearly insulating top is not tested: with
+        // both ends insulated G is singular, and eqColumnTau1() returns a
+        // value <= 0.
         Column c = uniformSlab(n, L, k, rho, cp, /*T0=*/200.0);
         const double tau = eqColumnTau1(c.z.data(), c.T.data(), c.k.data(),
                                         c.rho.data(), c.cp.data(), n,
@@ -158,7 +149,7 @@ int main() {
         if (!(rel < 2.0e-2)) { ok = false; std::printf("  -> FAIL\n"); }
     }
 
-    // ---- Gate 2: n_req scales as ln(1/target) ------------------------------
+    // Gate 2: n_req scales as ln(1/target)
     {
         Planet moon("Moon");
         Column c = uniformSlab(60, 1.0, 0.01, 1500.0, 600.0, 200.0);
@@ -181,7 +172,7 @@ int main() {
         }
     }
 
-    // ---- Gate 3: an unreachable target returns NO cycle count --------------
+    // Gate 3: a target below the precision floor gives no cycle count
     {
         Planet moon("Moon");
         Column c = uniformSlab(60, 1.0, 0.01, 1500.0, 600.0, 200.0);
@@ -190,7 +181,7 @@ int main() {
         in.rho = c.rho.data(); in.cp = c.cp.data(); in.n = 60;
         in.Qb = 0.018; in.eps = 0.95; in.sigma = sigma;
         in.P = moon.day;
-        // The measured float32 arrest floor on the GPU path.
+        // A float32 precision floor [K]
         in.precision_floor_K = 0.36;
         in.target_K = 0.05;
         const EqSpinupResult r = eqEstimateSpinup(in);
@@ -203,15 +194,15 @@ int main() {
         }
     }
 
-    // ---- The banner a user would see, on both populations ------------------
+    // Census summary on both populations, printed and not checked
     {
         Planet moon("Moon");
         EqSpinupCensus census(moon.day, /*target_K=*/0.1,
                               /*precision_floor_K=*/0.0,
                               /*seconds_per_cycle=*/2.5);
-        // Dark faces seeded at the geothermal floor; lit faces seeded at their
-        // radiative-equilibrium temperature. Both isothermal, as the engine
-        // seeds them, so E0 is the interior gradient each must still grow.
+        // Three in four columns are dark at the geothermal floor (24.04 K), the
+        // rest lit at 180 to 258 K. All are isothermal, so E0 is the interior
+        // gradient each must still develop.
         for (int i = 0; i < 200; ++i) {
             const bool dark = (i % 4) != 0;
             Column c = uniformSlab(60, 1.0, 0.01, 1500.0, 600.0,
@@ -226,15 +217,14 @@ int main() {
         census.report(std::cout, /*n_configured=*/50.0);
     }
 
-    // ---- Gate 4: calibration against the ONE measured spin-up we have -------
-    // On this grid, lit deep columns were measured to need on the order of
-    // 150-200 integrated lunations to reach ~0.002 K. The estimate must land in
-    // the same family AND on the conservative side -- an estimator that tells a
-    // colleague to run FEWER cycles than the measurement is worse than none.
+    // Gate 4: comparison with a full spin-up on this grid, where lit columns
+    // needed 150 to 200 lunations to reach about 0.002 K. The estimate must not
+    // be below 150 lunations and must be within a factor of about 4 of the
+    // 175-lunation midpoint.
     {
-        const double DAY = 2.55144e6;
+        const double DAY = 2.55144e6;   // synodic month [s]
         std::vector<double> z(kProdZ, kProdZ + 50), T(50), k(50), rho(kProdRho, kProdRho + 50), cp(50);
-        // A lit column: warm surface over a cooler deep interior.
+        // Lit column: linear from 250 K at the surface to 150 K at the bottom
         for (int i = 0; i < 50; ++i) {
             T[i]  = 250.0 - 100.0 * (static_cast<double>(i) / 49.0);
             k[i]  = prodK(T[i], kProdKc[i]);
@@ -246,14 +236,14 @@ int main() {
         in.Qb = 0.018; in.eps = 0.95; in.sigma = SIGMA_SB;
         in.P = DAY; in.target_K = 0.002;
         const EqSpinupResult r = eqEstimateSpinup(in);
-        const double ratio = r.n_req / 175.0;   // midpoint of the measured band
+        const double ratio = r.n_req / 175.0;   // midpoint of the 150-200 lunation range
         std::printf("Gate 4  calibration on the PRODUCTION 50-layer lunar grid\n");
         std::printf("  lit column, target 0.002 K\n");
         std::printf("  tau1  = %.2f lunations\n", r.tau1_cycles);
         std::printf("  n_req = %.1f lunations   vs measured 150-200\n", r.n_req);
         std::printf("  ratio to the 175-lunation midpoint: %.2fx %s\n\n",
                     ratio, ratio >= 1.0 ? "(conservative)" : "(OPTIMISTIC -- unsafe)");  // american-english: allow
-        // Same order of magnitude, and never below the measured band.
+        // Pass: valid and 150 <= n_req <= 700 lunations
         if (!(r.valid && r.n_req >= 150.0 && r.n_req <= 700.0)) {
             ok = false;
             std::printf("  -> FAIL: outside [150, 700] lunations\n");

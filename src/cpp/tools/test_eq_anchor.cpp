@@ -1,19 +1,39 @@
-// Gate for the LIT-FACE SEED ANCHOR (src/cpp/thermal/eq_seed.h).
-//
-// Why this file exists: the seed's surface anchor was T_w = ((<F>+Qb)/(eps
-// sigma))^0.25, which is the exact fourth moment and NOT the cycle mean the
-// conductive profile hangs from. On the shipped lunar 80N crater that is
-// +45.06 K mean / 83.15 K max. The replacement is a lumped-substrate anchor
-// whose two limits are exact boundary conditions -- so they are UNIT TESTS
-// here, not statistics: they hold, or the code is wrong.
-//
-// Build: cmake --build build --target test_eq_anchor
-// Run:   ./build/bin/test_eq_anchor              (exit 0 = pass)
-//        ./build/bin/test_eq_anchor --bench      per-face cost
-//        ./build/bin/test_eq_anchor --score in.bin out.csv
-//                                   score a banked forcing field (see
-//                                   readCase() for the format)
-
+/**
+ * @file test_eq_anchor.cpp
+ * @brief Test of the lumped-substrate surface anchor of the spin-up seed (eq_seed.h).
+ *
+ * The anchor T_d replaces T_w = ((<F> + Qb)/(eps sigma))^(1/4), the fourth
+ * moment of the surface temperature, by an estimate of the cycle mean <T>
+ * (eqSeedLumpedAnchor(), eqSeedColumn()). The checks, all on a Moon-like
+ * column with Qb = 0.018 W m^-2 and eps = 0.95:
+ *
+ *     A1  G = 0 returns the cold bracket T_c = <((F + Qb)/(eps sigma))^(1/4)>
+ *         and G = 1e12 W m^-2 K^-1 returns T_w, each within 1e-9 K, on five
+ *         forcing shapes. T_d is non-decreasing in G (to 1e-12 K) and stays
+ *         within [T_c, T_w] (to 1e-9 K).
+ *     A2  Constant forcing gives a profile with the same bits with and
+ *         without the forcing series, and so does seed_anchor: warm on a
+ *         forcing with a full diurnal swing.
+ *     spectrum     eqSeedOneSidedPower() matches a direct DFT to 1e-8 in
+ *                  absolute power, and its sum over bins n >= 1 equals the
+ *                  variance to a relative 1e-12, for n = 2 to 1439 samples.
+ *     admittance   eqSeedGammaEff() on a uniform column equals sqrt(k rho cp)
+ *                  to a relative 1e-6, and returns a negative value for cp <= 0.
+ *     gates        Each fallback and disclosure sets its status: radiation
+ *                  coupling, latent heat, few lit samples, a span under one
+ *                  cycle, and two-timescale forcing, and a refused facet keeps
+ *                  T_surface = T_w.
+ *     direction    Prints T_w, T_c and T_d for four forcing shapes. Its
+ *                  comparison is between two anchored seeds (testDirection()).
+ *
+ * Usage:
+ *
+ *     test_eq_anchor                    run the checks, exit status 0 on pass
+ *     test_eq_anchor --bench            also print the cost per facet
+ *     test_eq_anchor --score in.bin out.csv [min_lit_samples]
+ *                                       run the anchor over a saved forcing
+ *                                       field (format at readBank())
+ */
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -31,18 +51,23 @@ namespace {
 
 int g_fail = 0;
 
+/// Print one check result and count a failure.
 void check(bool ok, const std::string& what, const std::string& detail = "") {
     std::printf("  [%s] %s%s%s\n", ok ? "PASS" : "FAIL", what.c_str(),
                 detail.empty() ? "" : " -- ", detail.c_str());
     if (!ok) ++g_fail;
 }
 
-const double kMoonDay = 29.530588 * 86400.0;
+const double kMoonDay = 29.530588 * 86400.0;   // synodic month [s]
+// Moon cp(T) = c0 + c1 T + ... + c4 T^4 [J kg^-1 K^-1] (Hayne et al., 2017, Eq. A6)
 const double kMoonCp[4] = {2.7431, 2.3616e-3, -1.2340e-5, 8.9093e-9};
 const double kMoonCp0   = -3.6125;
 
-// A lunar-like graded column: k_c(z), rho(z) exponential with H, as
-// thermal_model.cpp builds them.
+/// Moon-like column of n nodes to z_max [m]. The spacing grows by the factor
+/// (z_max/3.3 mm)^(1/(n-2)) per layer and is then rescaled so that the deepest
+/// node lies at z_max, which makes the first layer about 0.37 mm for the defaults.
+/// kc(z) = kd + (ks - kd) exp(-z/H), and the same form for rho (Hayne et al.,
+/// 2017, Eqs. A2 and A5).
 struct Column {
     std::vector<double> z, kc, rho;
     explicit Column(int n = 50, double z_max = 1.0, double H = 0.06,
@@ -63,11 +88,15 @@ struct Column {
     }
 };
 
+/// Seed input and the forcing series it points to.
 struct Case {
     thermal::EqSeedInput   in;
     thermal::EqSeedForcing fc;
 };
 
+/// Moon seed case for forcing samples F [W m^-2] over one synodic month.
+/// in.forcing points to the fc member of the returned object, which holds only
+/// when the return is elided. A copy must reset it.
 Case moonCase(const Column& c, const std::vector<double>& F, double Qb = 0.018) {
     Case k;
     k.in.Qb         = Qb;
@@ -93,6 +122,7 @@ Case moonCase(const Column& c, const std::vector<double>& F, double Qb = 0.018) 
     return k;
 }
 
+/// n samples of peak times max(0, cos(2 pi i/n) - bias) [W m^-2]
 std::vector<double> cosineForcing(int n, double peak, double bias = 0.0) {
     std::vector<double> F(n);
     for (int i = 0; i < n; ++i) {
@@ -103,21 +133,20 @@ std::vector<double> cosineForcing(int n, double peak, double bias = 0.0) {
     return F;
 }
 
-// ---------------------------------------------------------------------------
+/// Zero-inertia limit T_c = <((F + Qb)/a)^(1/4)> [K], with a = eps sigma
 double coldBracket(const std::vector<double>& F, double Qb, double a) {
     double s = 0.0;
     for (double v : F) s += std::sqrt(std::sqrt((std::max(0.0, v) + Qb) / a));
     return s / static_cast<double>(F.size());
 }
+/// Infinite-inertia limit T_w = ((<F> + Qb)/a)^(1/4) [K]
 double warmBracket(const std::vector<double>& F, double Qb, double a) {
     double s = 0.0;
     for (double v : F) s += std::max(0.0, v);
     return std::sqrt(std::sqrt((s / static_cast<double>(F.size()) + Qb) / a));
 }
 
-// ===========================================================================
-// A1  THE TWO LIMITS -- boundary conditions, so they hold exactly
-// ===========================================================================
+/// A1: the limits G -> 0 and G -> infinity, monotonicity in G, and the bracket.
 void testLimits() {
     std::printf("\nA1  exact limits of the lumped anchor (G->0 cold, G->inf warm)\n");
     const double eps = 0.95, sig = thermal::SIGMA_SB, a = eps * sig;
@@ -156,7 +185,7 @@ void testLimits() {
     check(worstInf <= 1e-9, "G -> inf returns T_w to <= 1e-9 K",
           "worst " + std::to_string(worstInf));
 
-    // Monotone in G, and inside the bracket for every intermediate G.
+    // Monotone in G, and inside the bracket for every intermediate G
     const std::vector<double>& F = shapes[0].F;
     double prev = -1.0;
     bool mono = true, inside = true;
@@ -175,9 +204,8 @@ void testLimits() {
     check(inside, "T_d stays inside [cold bracket, warm bracket] for all G");
 }
 
-// ===========================================================================
-// A2  ZERO SWING IS BYTE-IDENTICAL TO TODAY
-// ===========================================================================
+/// A2: constant forcing, and seed_anchor: warm, give the same profile as a
+/// seed without a forcing series, bit for bit.
 void testZeroSwing() {
     std::printf("\nA2  zero-swing faces are bit-for-bit the pre-anchor seed\n");
     Column c;
@@ -186,7 +214,7 @@ void testZeroSwing() {
         Case k = moonCase(c, F);
         std::vector<double> Ta(c.z.size()), Tb(c.z.size());
         const auto with = thermal::eqSeedColumn(k.in, Ta.data());
-        k.in.forcing = nullptr;                       // exactly today's call
+        k.in.forcing = nullptr;                       // seed without a forcing series
         const auto without = thermal::eqSeedColumn(k.in, Tb.data());
         bool same = (with.T_surface == without.T_surface);
         for (size_t i = 0; i < Ta.size(); ++i) same = same && (Ta[i] == Tb[i]);
@@ -195,7 +223,7 @@ void testZeroSwing() {
               std::string("status=") +
                   thermal::eqSeedAnchorStatusName(with.anchor_status));
     }
-    // ... and the explicit opt-out is byte-identical for ANY forcing.
+    // seed_anchor: warm gives the same bits for any forcing
     std::vector<double> F = cosineForcing(118, 1200.0);
     Case k = moonCase(c, F);
     k.in.anchor = thermal::EqSeedAnchor::Warm;
@@ -208,9 +236,7 @@ void testZeroSwing() {
     check(same, "seed_anchor: warm is byte-identical on a full-swing face");
 }
 
-// ===========================================================================
-// FFT and admittance -- the two derived ingredients
-// ===========================================================================
+/// One-sided power spectrum against a direct DFT, and Parseval's theorem.
 void testSpectrum() {
     std::printf("\nspectrum: one-sided power vs a direct DFT, and Parseval\n");
     double worst_dft = 0.0, worst_var = 0.0;
@@ -224,7 +250,7 @@ void testSpectrum() {
         }
         std::vector<double> P;
         thermal::eqSeedOneSidedPower(x.data(), 1, n, P);
-        // direct DFT reference
+        // Direct DFT. P_k = 2 |X_k/n|^2, halved at the Nyquist bin of an even n.
         double worst = 0.0;
         const int nb = n / 2 + 1;
         for (int k = 1; k < nb; ++k) {
@@ -239,7 +265,7 @@ void testSpectrum() {
             if (n % 2 == 0 && k == nb - 1) pk *= 0.5;
             worst = std::max(worst, std::fabs(pk - P[k]));
         }
-        // Parseval: sum_{k>=1} P_k == var(x)
+        // Parseval: sum_{k>=1} P_k = var(x)
         double m = 0.0;
         for (double v : x) m += v;
         m /= n;
@@ -258,6 +284,8 @@ void testSpectrum() {
           "max rel " + std::to_string(worst_var));
 }
 
+/// Gamma_eff of a uniform 400-node column 30 skin depths deep equals
+/// sqrt(k rho cp) with cp at 200 K, and cp <= 0 gives a negative return.
 void testAdmittance() {
     std::printf("\nadmittance: layered recursion -> sqrt(k rho cp) when uniform\n");
     const int n = 400;
@@ -283,16 +311,14 @@ void testAdmittance() {
           "homogeneous column: Gamma_eff == sqrt(k rho cp)",
           "got " + std::to_string(gam) + " vs " + std::to_string(exact));
 
-    // cp <= 0 must be refused, not substituted.
+    // cp <= 0 returns a negative value, with no substitute
     thermal::EqSeedForcing bad = fc;
     bad.cp0 = -1e6; bad.n_cp_coeff = 0; bad.cp_coeff = nullptr;
     check(thermal::eqSeedGammaEff(in, bad, omega, 200.0) < 0.0,
           "cp <= 0 is refused (negative return), never substituted");
 }
 
-// ===========================================================================
-// The regime gates -- each must FIRE, and each must report WHY
-// ===========================================================================
+/// Each fallback and disclosure of the anchor sets its own status.
 void testGates() {
     std::printf("\ngates: every fallback fires and names itself\n");
     Column c;
@@ -314,7 +340,9 @@ void testGates() {
     }
     {
         std::vector<double> Ff(118, 0.0);
-        Ff[40] = 800.0; Ff[41] = 900.0;             // 2 lit samples
+        // 2 lit samples: LumpedInputLimited by default, a fallback with
+        // min_lit_samples = 4
+        Ff[40] = 800.0; Ff[41] = 900.0;
         Case k = moonCase(c, Ff); k.in.forcing = &k.fc;
         const auto r0 = thermal::eqSeedColumn(k.in, nullptr);
         check(r0.anchor_status == thermal::EqSeedAnchorStatus::LumpedInputLimited &&
@@ -328,7 +356,8 @@ void testGates() {
     }
     {
         std::vector<double> Ff(118, 0.0);
-        for (int i = 40; i < 46; ++i) Ff[i] = 800.0;   // 6 lit samples
+        // 6 lit samples, at least input_limited_lit_samples = 4
+        for (int i = 40; i < 46; ++i) Ff[i] = 800.0;
         Case k = moonCase(c, Ff); k.in.forcing = &k.fc;
         const auto r = thermal::eqSeedColumn(k.in, nullptr);
         check(r.anchor_status == thermal::EqSeedAnchorStatus::Lumped,
@@ -336,13 +365,14 @@ void testGates() {
     }
     {
         Case k = base; k.in.forcing = &k.fc;
-        k.fc.span_s = 0.3 * kMoonDay;
+        k.fc.span_s = 0.3 * kMoonDay;                 // below 0.9 cycle
         const auto r = thermal::eqSeedColumn(k.in, nullptr);
         check(r.anchor_status == thermal::EqSeedAnchorStatus::FallbackShortSpan,
               "span < 1 cycle -> not a cycle mean, reported");
     }
     {
-        // 8 lunations of diurnal forcing with a strong seasonal envelope.
+        // 8 lunations of diurnal forcing under an envelope with a period of
+        // 8 lunations, so much of the variance is below the diurnal frequency
         const int ncyc = 8, ns = 8 * 118;
         std::vector<double> Fs(ns);
         for (int i = 0; i < ns; ++i) {
@@ -369,7 +399,7 @@ void testGates() {
                   std::to_string(r2.T_warm));
     }
     {
-        // The SAME 8 lunations with no seasonal envelope must NOT fall back.
+        // The same 8 lunations without the envelope are single-timescale
         const int ncyc = 8, ns = 8 * 118;
         std::vector<double> Fs(ns);
         for (int i = 0; i < ns; ++i) {
@@ -386,9 +416,14 @@ void testGates() {
     }
 }
 
-// ===========================================================================
-// Sanity: the anchor moves a lit face DOWN, and dark faces not at all
-// ===========================================================================
+/**
+ * @brief Print T_w, T_c and T_d for four forcing shapes and compare T_d with a reference seed.
+ *
+ * By Jensen's inequality <T> <= <T^4>^(1/4), so the anchor should not lie above
+ * T_w. The reference r comes from moonCase(), whose in.forcing already points
+ * to the series, so r is anchored as well and the comparison is between equal
+ * values.
+ */
 void testDirection() {
     std::printf("\ndirection: Jensen says the anchor can only move T DOWN\n");
     Column c;
@@ -412,9 +447,7 @@ void testDirection() {
     check(ok, "the lumped anchor never sits above the warm bracket", worst);
 }
 
-// ===========================================================================
-// A5  COST
-// ===========================================================================
+/// A5: time per facet of the anchored seed and of the T_w seed, printed only.
 void bench() {
     std::printf("\nA5  cost per face\n");
     Column c;
@@ -423,7 +456,7 @@ void bench() {
         Case k = moonCase(c, F);
         k.fc.span_s = kMoonDay;
         const int reps = std::max(50, 20000 / ns);
-        // warm the plan cache
+        // First call outside the timing, to fill the plan cache
         thermal::eqSeedColumn(k.in, nullptr);
         std::vector<double> T(c.z.size());
         const auto t0 = std::chrono::high_resolution_clock::now();
@@ -440,15 +473,24 @@ void bench() {
     }
 }
 
-// ===========================================================================
-// --score: run the anchor over a banked forcing field
-// ===========================================================================
+/// Saved forcing field for --score.
 struct Bank {
     int32_t n_samples = 0, n_faces = 0, n_nodes = 0, n_cp = 0;
     double span_s = 0, cycle_s = 0, eps = 0, sigma = 0, Qb = 0, R350 = 0, cp0 = 0;
-    std::vector<double> cp, z, kc, rho, F;   // F is [sample][face]
+    std::vector<double> cp, z, kc, rho, F;   // F is sample-major, F[sample n_faces + face]
 };
 
+/**
+ * @brief Read a saved forcing field, little-endian.
+ *
+ * Layout: int32 n_samples, n_faces, n_nodes, n_cp. float64 span_s, cycle_s,
+ * eps, sigma, Qb, R350, cp0. float64 cp[n_cp], z[n_nodes], kc[n_nodes],
+ * rho[n_nodes], F[n_samples n_faces].
+ *
+ * @param path  File path
+ * @param b     Field read from the file (output)
+ * @return False if the file cannot be opened or is short.
+ */
 bool readBank(const std::string& path, Bank& b) {
     std::ifstream fh(path, std::ios::binary);
     if (!fh) return false;
@@ -465,6 +507,8 @@ bool readBank(const std::string& path, Bank& b) {
     return static_cast<bool>(fh);
 }
 
+/// Seed every facet of a saved field with the anchor and write one CSV row
+/// per facet. Returns 2 if the field cannot be read, 0 otherwise.
 int score(const std::string& in_path, const std::string& out_path,
           int min_lit) {
     Bank b;
