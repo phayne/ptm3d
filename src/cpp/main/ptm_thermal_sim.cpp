@@ -15589,8 +15589,8 @@ bool runThermalForSelectedFaces_GPU(
                              " batch " << batch_idx << " (download size "
                           << batch_T_final.size() << ", active=" << active
                           << ", batch_n=" << batch_n << ", n_layers=" << n_layers
-                          << "). The chunk checkpoint keeps the uncoupled column of coupling"
-                             " iteration 0 for these faces.\n";
+                          << "). The chunk checkpoint keeps the last captured column for these faces"
+                             " (the uncoupled column of coupling iteration 0 if none was captured).\n";
             }
         }
 
