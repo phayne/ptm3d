@@ -8763,8 +8763,10 @@ bool runThermalModelsForAllFacesBatchSoA(
                   << " faces) to " << dp << (o && oe ? "" : " -- WRITE FAILED") << std::endl;
     }
     // Subset pass: the time-varying indirect flux on the selected faces, at
-    // every step. Added last, after the base composition and eq_indirect, so a
-    // zero series leaves the forcing equal to that of the whole-mesh solve.
+    // every step, added after the base composition and eq_indirect. The caller
+    // zeroes eq_indirect on the selected faces, so a zero series leaves their
+    // forcing equal to that of the whole-mesh solve only when that solve had no
+    // eq_indirect term. The occultation frame pass below acts on both alike.
     if (is_subset) {
         #pragma omp parallel for schedule(static)
         for (int t = 0; t < total_time_steps; ++t) {
