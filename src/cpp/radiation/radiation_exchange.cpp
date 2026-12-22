@@ -2882,7 +2882,7 @@ void vfReplaceOrientationGate(const ptm::Mesh& mesh, bool illum_batch_path) {
     msg << "the CSR '" << vfr << "' was traced on a DIFFERENT surface side than this run illuminates "
         << "(CSR rule " << csrRule << ", digest " << csrDigest << "; engine rule " << eng.rule
         << ", digest " << engDigest << ", " << eng.n_reversed << "/" << eng.n_faces
-        << " faces reversed vs raw winding). The matrix then describes the other side of the surface "
+        << " faces reversed vs raw winding). Where the sides differ, the matrix describes the other side of the surface "
            "(for a crater, its underside). Rebuild the CSR with the referee under the SAME "
            "PTM_ILLUM_TRUE_NORMALS setting as this run, or match this run to the CSR.";
     const char* ov = std::getenv("PTM_VF_ORIENT_OVERRIDE");
@@ -4143,9 +4143,9 @@ bool RadiationExchangeManager::auditBeamEnergy(
         // from there. The audit then reports that it could not run and returns
         // true, so it is not retried on every step.
         std::cerr << "  [beam-gate2] ERROR: emitter state is " << beam_emit_.size()
-                  << " long against " << n << " beam faces, so Gate 2 CANNOT RUN. This "
+                  << " long against " << n << " beam faces, so the energy audit cannot run. This "
                      "run makes no statement about its chi closure or its energy "
-                     "admissibility. Do not treat it as gated." << std::endl;
+                     "admissibility. Do not treat it as audited." << std::endl;
         return true;   // the audit is done, and the message above is its report
     }
     const float sx = static_cast<float>(sun_dir[0]);
