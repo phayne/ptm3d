@@ -98,11 +98,11 @@ STATISTICS_FIELDS = {
     'ice_column_lifetime': {'label': 'Column Ice Lifetime', 'units': 'Gyr', 'scalar': True},
     'ice_exposed_loss_tau': {'label': 'Exposed Ice Lost in the Age', 'units': 'm', 'scalar': True},
     'ice_depth_flux':    {'label': 'Ice Depth, Flux Criterion', 'units': 'm', 'scalar': True},
-    # Flux-weighted albedo applied in the surface boundary condition, over the
-    # same window as the other maps, so it can be combined with them directly.
-    # It is NaN on a facet never lit in the window, where the ratio is
-    # undefined. Such facets can be numerous near the poles, and reductions
-    # must skip them.
+    # Albedo applied in the surface boundary condition, weighted by the
+    # direct solar flux, over the same window as the other maps, so it can
+    # be combined with them directly. It is NaN on a facet with no direct
+    # sunlight in the window, where the ratio is undefined. Such facets can be
+    # numerous near the poles, and reductions must skip them.
     'effective_albedo':  {'label': 'Effective Albedo', 'units': '',
                           'scalar': True},
     # Fractions of the evaluated epochs that are lit at the surface (depth 0)
@@ -558,7 +558,7 @@ def nonfinite_census(values):
     The two sentinels mean different things. A ``shadow_depth`` frame holds
     +inf where the facet is still umbral at the search ceiling, a result, and
     NaN where it was not evaluated. ``effective_albedo`` is NaN on a facet
-    never lit. These counts let a caller report them before regridding maps
+    that received no direct sunlight. These counts let a caller report them before regridding maps
     all of them to nodata.
 
     Parameters
@@ -997,7 +997,13 @@ class MeshRegridder:
         return result
 
     def get_grid_shape(self):
-        """Grid shape ``(n_lat, n_lon)``."""
+        """Grid shape.
+
+        Returns
+        -------
+        tuple of int
+            ``(n_lat, n_lon)``.
+        """
         return (self.n_lat, self.n_lon)
 
 
@@ -1383,8 +1389,14 @@ class Results:
 
         The per-facet latitude and longitude stored in ``mesh.ply`` are not
         read. The values computed from the vertices agree with them to float32
-        rounding. Raises FileNotFoundError if ``mesh.ply`` is missing and
-        ValueError if its facet count differs from ``metadata.txt``.
+        rounding.
+
+        Raises
+        ------
+        FileNotFoundError
+            If ``mesh.ply`` is missing.
+        ValueError
+            If its facet count differs from ``metadata.txt``.
         """
         if self._mesh is None:
             path = self.path / "mesh.ply"
@@ -1421,10 +1433,18 @@ class Results:
 
         With ``mesh_units`` given, the unit is taken as given and
         ``corroborated`` is False. Otherwise it is inferred by
-        :func:`ptm.readers.infer_mesh_length_unit`, which raises
-        :class:`ptm.readers.MeshUnitError` when the unit cannot be determined
-        and warns when no body radius confirms it. Raises ValueError if
-        ``mesh_units`` is not ``'m'`` or ``'km'``.
+        :func:`ptm.readers.infer_mesh_length_unit`, which warns when no body
+        radius confirms it.
+
+        Raises
+        ------
+        ValueError
+            If ``mesh_units`` is not ``'m'`` or ``'km'``, or if the facet count
+            of ``mesh.ply`` differs from ``metadata.txt``.
+        FileNotFoundError
+            If ``mesh.ply`` is missing.
+        ptm.readers.MeshUnitError
+            If the unit cannot be inferred.
         """
         if self._mesh_unit_report is None:
             mesh = self.mesh
@@ -1689,7 +1709,13 @@ class Results:
         return self.times().elapsed_s / 3600.0
 
     def depth_locations(self):
-        """Names of the locations with a ``locations/<name>_depths.csv`` file, sorted."""
+        """Names of the locations with a ``locations/<name>_depths.csv`` file, sorted.
+
+        Returns
+        -------
+        tuple of str
+            Location names, empty if the run has no ``locations/`` directory.
+        """
         directory = self.path / "locations"
         if not directory.is_dir():
             return ()
@@ -1768,14 +1794,47 @@ class Results:
                                n_equilibration=len(series.utc) - n)
 
     def body_positions(self):
-        """Sun and primary positions, as :func:`ptm.readers.read_body_positions`, cached."""
+        """Sun and primary positions, as :func:`ptm.readers.read_body_positions`, cached.
+
+        Returns
+        -------
+        numpy.ndarray
+            Structured array with a ``time`` field and one float field per
+            column of ``body_positions.csv``.
+
+        Raises
+        ------
+        FileNotFoundError
+            If ``body_positions.csv`` is missing.
+        ValueError
+            If ``body_positions.csv`` has no rows.
+        """
         if self._positions is None:
             self._positions = readers.read_body_positions(
                 self.path / "body_positions.csv")
         return self._positions
 
     def subsolar_latlon(self, step=0):
-        """Body-fixed sub-solar latitude and longitude at output step ``step`` [deg]."""
+        """Body-fixed sub-solar latitude and longitude at output step ``step`` [deg].
+
+        Parameters
+        ----------
+        step : int, optional
+            Output step. Default 0.
+
+        Returns
+        -------
+        lat, lon : float
+            Sub-solar latitude and longitude [deg], longitude in [-180, 180].
+
+        Raises
+        ------
+        ValueError
+            If the Sun vector at this step has zero length or contains NaN,
+            or if ``body_positions.csv`` has no rows.
+        FileNotFoundError
+            If ``body_positions.csv`` is missing.
+        """
         return readers.subsolar_latlon(self.body_positions(), step)
 
     # --- selection ------------------------------------------------------------
@@ -1796,11 +1855,35 @@ class Results:
         return self.face_at_verbose(lat, lon)[0]
 
     def face_at_verbose(self, lat, lon):
-        """Index of the facet nearest ``(lat, lon)`` [deg] and its great-circle distance [deg]."""
+        """Index of the facet nearest ``(lat, lon)`` [deg] and its great-circle distance [deg].
+
+        Parameters
+        ----------
+        lat, lon : float
+            Location [deg].
+
+        Returns
+        -------
+        index : int
+            Facet index.
+        separation : float
+            Great-circle distance to the facet center [deg].
+        """
         return readers.find_nearest_face(lat, lon, self.lat, self.lon)
 
     def faces_in_band(self, lat_min, lat_max):
-        """Indices of facets with center latitude in ``[lat_min, lat_max]`` [deg]."""
+        """Indices of facets with center latitude in ``[lat_min, lat_max]`` [deg].
+
+        Parameters
+        ----------
+        lat_min, lat_max : float
+            Latitude limits [deg], inclusive.
+
+        Returns
+        -------
+        numpy.ndarray
+            Facet indices, sorted.
+        """
         lat = self.lat
         return np.where((lat >= lat_min) & (lat <= lat_max))[0]
 
@@ -2126,17 +2209,55 @@ class Results:
         return dict(self._field_catalog_cache)
 
     def units_of(self, field):
-        """Unit of a field in this run's units style, ``''`` if unknown."""
+        """Unit of a field in this run's units style, ``''`` if unknown.
+
+        Parameters
+        ----------
+        field : str
+            Field name.
+
+        Returns
+        -------
+        str
+            Unit, ``''`` if the field is not in :meth:`field_catalog`.
+        """
         info = self.field_catalog().get(field)
         return info["units"] if info else ""
 
     def label_of(self, field):
-        """Label of a field, e.g. ``'Temperature'``, or the name in title case if unknown."""
+        """Label of a field, e.g. ``'Temperature'``, or the name in title case if unknown.
+
+        Parameters
+        ----------
+        field : str
+            Field name.
+
+        Returns
+        -------
+        str
+            Label from :meth:`field_catalog`, or the field name with
+            underscores replaced by spaces, in title case.
+        """
         info = self.field_catalog().get(field)
         return info["label"] if info else field.replace("_", " ").title()
 
     def axis_label(self, field, moment=None):
-        """Axis label for a field and statistic, e.g. ``'Maximum Temperature (K)'``."""
+        """Axis label for a field and statistic, e.g. ``'Maximum Temperature (K)'``.
+
+        Parameters
+        ----------
+        field : str
+            Field name.
+        moment : str, optional
+            Statistic such as ``'max'``. Default None, no statistic in the
+            label.
+
+        Returns
+        -------
+        str
+            ``'<Statistic> <Label> (<unit>)'``, without the parentheses when
+            the unit is unknown.
+        """
         label = self.label_of(field)
         if moment:
             label = f"{STAT_LABELS.get(moment, moment.title())} {label}"
@@ -2181,9 +2302,13 @@ class Results:
         options apply on top of it and are in ``command_line``.
         ``engine_binary_md5`` covers the executable only, so with shared
         project libraries (``engine_shared_libraries=true``) a change in a
-        library does not change it, and ``not_recorded`` says so. The
-        configuration file is the copy named by ``provenance.txt``, or else
-        the only ``*.yaml`` in the run directory. ``started_utc`` is
+        library does not change it, and ``not_recorded`` has an entry stating
+        this. The configuration file is the copy that ``provenance.txt``
+        names in ``config_copy``. Only when ``provenance.txt`` has no
+        ``config_copy`` entry is the single ``*.yaml`` in the run directory
+        taken instead. With ``config_copy=none`` (no ``--config``, or the copy
+        failed), ``config_file`` is None and ``not_recorded`` has no entry for
+        it. ``started_utc`` is
         ``run_started_utc`` from ``provenance.txt``, or else the time stamp in
         ``heartbeat.txt``, which the engine overwrites at each phase.
         """
@@ -2295,31 +2420,97 @@ class Results:
     # does not import matplotlib
 
     def plot_diurnal(self, **kwargs):
-        """Time series at one face. See :func:`ptm.plots.plot_diurnal`."""
+        """Time series at one face. See :func:`ptm.plots.plot_diurnal`.
+
+        Parameters
+        ----------
+        **kwargs
+            Passed to :func:`ptm.plots.plot_diurnal` after the run.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure.
+        """
         from . import plots
         return plots.plot_diurnal(self, **kwargs)
 
     def plot_map(self, *args, **kwargs):
-        """Regridded lat/lon map. See :func:`ptm.plots.plot_map`."""
+        """Regridded lat/lon map. See :func:`ptm.plots.plot_map`.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to :func:`ptm.plots.plot_map` after the run.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure.
+        """
         from . import plots
         return plots.plot_map(self, *args, **kwargs)
 
     def plot_globes(self, *args, **kwargs):
-        """Orthographic globe set. See :func:`ptm.plots.plot_globes`."""
+        """Orthographic globe set. See :func:`ptm.plots.plot_globes`.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to :func:`ptm.plots.plot_globes` after the run.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure.
+        """
         from . import plots
         return plots.plot_globes(self, *args, **kwargs)
 
     def globe_grid(self, *args, **kwargs):
-        """Fields x views comparison grid. See :func:`ptm.plots.globe_grid`."""
+        """Fields x views comparison grid. See :func:`ptm.plots.globe_grid`.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to :func:`ptm.plots.globe_grid` after the run.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure.
+        """
         from . import plots
         return plots.globe_grid(self, *args, **kwargs)
 
     def plot_shape(self, *args, **kwargs):
-        """The real facets of a shape model. See :func:`ptm.plots.plot_shape`."""
+        """The real facets of a shape model. See :func:`ptm.plots.plot_shape`.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to :func:`ptm.plots.plot_shape` after the run.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure.
+        """
         from . import plots
         return plots.plot_shape(self, *args, **kwargs)
 
     def plot_histogram(self, *args, **kwargs):
-        """Distribution of a per-face field. See :func:`ptm.plots.plot_histogram`."""
+        """Distribution of a per-face field. See :func:`ptm.plots.plot_histogram`.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to :func:`ptm.plots.plot_histogram` after the run.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure.
+        """
         from . import plots
         return plots.plot_histogram(self, *args, **kwargs)
