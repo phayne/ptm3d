@@ -571,8 +571,8 @@ int main() {
         std::printf("G10' %s  (production dt = P/360 x 1/%d, CG tol %.0e)\n",
                     split == Split::MonolithicBE ? "MONOLITHIC (the engine's lateral_scheme: monolithic: CN rows + BE lateral, one coupled solve)" :
                     split == Split::Balanced ? "BALANCED split (the engine's: Network + advanceTimestepWithSource)"
-                                             : (split == Split::StrangTRBDF2 ? "Strang, TR-BDF2 halves (printed only)"
-                                                                            : "Strang, BE halves (printed only)"),
+                                             : (split == Split::StrangTRBDF2 ? "Strang, TR-BDF2 halves (not scored)"
+                                                                            : "Strang, BE halves (not scored)"),
                     std::max(1, envInt("G10P_DTDIV", 1)), envD("G10P_CGTOL", 1e-13));
         std::printf("  increment metric: d|D| = (|D|-|Dref|)/S, phase = arg(D/Dref) (gated if |Dref| >= 0.1 S); "
                     "abs = ON vs R(ON), surface\n");

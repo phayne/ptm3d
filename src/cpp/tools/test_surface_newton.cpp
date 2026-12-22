@@ -710,10 +710,10 @@ int main(int argc, char** argv)
         // The last evaluation of f in newton_eqfix takes no step. The earlier
         // loop steps on every evaluation, so its one count is both.
         std::printf("  median Newton work, cold root<=60 K: eqfix %.1f steps / %.1f f-evals"
-                    "   pre-fix loop %.1f both\n",
+                    "   baseline loop %.1f both\n",
                     medi(st_cold), medi(it_cold), medi(it_ship_cold));
         std::printf("  median Newton work, warm root >60 K: eqfix %.1f steps / %.1f f-evals"
-                    "   pre-fix loop %.1f both\n",
+                    "   baseline loop %.1f both\n",
                     medi(st_warm), medi(it_warm), medi(it_ship_warm));
         std::printf("  globalization: %ld non-finite / non-positive results\n", n_div);
         std::printf("  float32 iteration-cap hits: %ld with ulp floor, %ld without\n",
@@ -942,7 +942,7 @@ int main(int argc, char** argv)
         std::printf("[test_surface_newton] FAIL: newton_eqfix(), the local copy of the "
                     "solveSurfaceBC loop, does not reproduce the shipping surfTemp (max disagreement %.3e K > %.1e K). "
                     "The precision table is therefore not trustworthy. Re-sync "
-                    "newton_eqfix() with thermal_model.cpp::solveSurfaceBC.\n",
+                    "newton_eqfix() with solveSurfaceBC in thermal_model.h.\n",
                     worst_emul, kEmulationTol_K);
         return 1;
     }

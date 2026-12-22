@@ -516,8 +516,8 @@ static void testPerFaceBudget() {
                 "worst over orientation = %.4f, ratio %.2fx.\n",
                 PRIMARY_DISK_WORST_VISIBILITY_ERROR, worstRungError(128, alpha, 180),
                 worstRungError(128, alpha, 180) / PRIMARY_DISK_WORST_VISIBILITY_ERROR);
-    std::printf("     The 0.163 K budget, set by the x-aligned error, is therefore "
-                "~%.2f K at the coldest lunar face. The tier ladder does not change it. "
+    std::printf("     The 0.163 K budget assumes the x-aligned error. Over all "
+                "orientations the coldest lunar face sees ~%.2f K. The tier ladder does not change this. "
                 "N = 512 gives %.4f, so raising N helps little.\n",
                 0.163 * worstRungError(128, alpha, 180) / PRIMARY_DISK_WORST_VISIBILITY_ERROR,
                 worstRungError(512, alpha, 180));
