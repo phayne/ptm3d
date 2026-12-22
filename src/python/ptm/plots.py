@@ -1,28 +1,12 @@
-"""Figures from a run directory: the renderers, the color scales, four plots.
+"""Figures of per-facet fields from a run directory.
 
-The tutorial notebooks carry two byte-identical copies of an 84-line
-orthographic globe renderer and two copies of a 69-line style-and-normalization
-block. Nothing else in the tree has either. This module is where they live now,
-plus the four canned plots that cover what those notebooks actually draw.
-
-Two halves, and the split matters:
-
-*Renderers* (:func:`globe`, :func:`flux_norm`, :func:`sym_norm`,
-:func:`clip_extend`, :func:`vertex_values_from_faces`) take arrays and an axes.
-They know nothing about run directories and are the pieces a figure script
-composes by hand.
-
-*Canned plots* (:func:`plot_diurnal`, :func:`plot_map`, :func:`plot_globes`,
-:func:`plot_histogram`) take a :class:`ptm.results.Results` and return a
-figure. They are the one-liners, and each is also reachable as a method on
-``Results``.
-
-Matplotlib only -- no cartopy, no PyVista. Axis labels come from the run's own
-:attr:`~ptm.results.Results.units_style`, so a figure made from a Results
-configured for the GUI's ``W/m²`` spelling is labeled that way.
-
-Figure convention, project-wide: no data tables, no annotation boxes and no
-notes drawn on a figure. Numbers belong in the caller's own output.
+The renderers (:func:`globe`, :func:`shape`, :func:`scatter_map`,
+:func:`colorbar` and the color scales) take arrays and an axes and know
+nothing of run directories. The plot functions (``plot_*`` and
+:func:`globe_grid`) take a :class:`ptm.results.Results` and return a figure,
+and most are also methods of ``Results``. Only matplotlib is needed, and
+axis labels use the run's own units spelling. Figures carry no data tables,
+annotation boxes or notes.
 """
 
 from __future__ import annotations
@@ -57,8 +41,9 @@ __all__ = [
     "view_basis",
 ]
 
-#: Sequential, perceptually uniform, monotone in lightness, survives grayscale.
-#: Never a rainbow: its uneven lightness invents structure that is not there.
+#: Sequential color map for temperature, monotone in lightness so it reads in
+#: grayscale. A rainbow map is not used because its uneven lightness shows
+#: structure that is not in the data.
 CMAP_FIELD = "inferno"
 #: Diverging, for a signed difference drawn about zero.
 CMAP_DIFF = "RdBu_r"
@@ -80,6 +65,7 @@ _STYLE_NAMES = ("BLACK", "BLUE", "VERMILLION", "GREEN", "ORANGE", "SKY_BLUE",
 
 
 def __getattr__(name):
+    """Style constants of :mod:`ptm.pubstyle`, imported on first access."""
     if name in _STYLE_NAMES:
         from . import pubstyle
         return getattr(pubstyle, name)
@@ -87,13 +73,21 @@ def __getattr__(name):
 
 
 def styled(variant=None):
-    """Apply the documentation figure style (:func:`ptm.pubstyle.use`) and
-    return matplotlib.pyplot.
+    """Apply the documentation figure style and return matplotlib.pyplot.
 
-    Every plot below calls this. It is idempotent and importing this module
-    does not apply anything, so a caller that has its own rcParams can simply
-    not use the canned plots. ``variant`` is accepted for compatibility and
-    ignored.
+    Calls :func:`ptm.pubstyle.use`. Every plot function here calls this, and
+    importing the module applies nothing, so a caller with its own rcParams
+    keeps them by not using the plot functions.
+
+    Parameters
+    ----------
+    variant : optional
+        Not used.
+
+    Returns
+    -------
+    module
+        ``matplotlib.pyplot``.
     """
     import matplotlib.pyplot as plt
     from . import pubstyle
@@ -102,13 +96,13 @@ def styled(variant=None):
 
 
 def save(fig, path, **kwargs):
-    """Save a figure at the documentation resolution; see :func:`ptm.pubstyle.save`."""
+    """Save a figure at the documentation resolution (:func:`ptm.pubstyle.save`)."""
     from . import pubstyle
     return pubstyle.save(fig, path, **kwargs)
 
 
 def panel_labels(axes, start="a", titles=None):
-    """Label panels (a), (b), ...; see :func:`ptm.pubstyle.panel_labels`."""
+    """Label panels (a), (b), ... above their corners (:func:`ptm.pubstyle.panel_labels`)."""
     from . import pubstyle
     return pubstyle.panel_labels(axes, start=start, titles=titles)
 
@@ -116,17 +110,25 @@ def panel_labels(axes, start="a", titles=None):
 # --- color scales -----------------------------------------------------------
 
 def flux_norm(values, lo_pct=1.0, hi_pct=100.0):
-    """A color scale linear in ``T**4`` between two percentiles of ``values``.
+    """Color scale linear in T^4 between two percentiles of ``values``.
 
-    Radiative equilibrium makes surface temperature the fourth root of absorbed
-    flux, so a temperature field is a compressed picture of the flux field.
-    Coloring by ``T**4`` undoes exactly that compression; the colorbar still
-    reads in kelvin, its ticks are simply not evenly spaced.
+    In radiative equilibrium the surface temperature is the fourth root of
+    the absorbed flux, so coloring by T^4 shows the flux field. The colorbar
+    still reads in kelvin, with unevenly spaced ticks.
 
-    Uses ``FuncNorm``. On matplotlib older than 3.4, which has no ``FuncNorm``,
-    it falls back to ``PowerNorm(4)`` -- which stretches the top of the range
-    in the same direction but is not exactly linear in ``T**4`` -- and says so
-    through :mod:`warnings` rather than substituting silently.
+    Parameters
+    ----------
+    values : array_like
+        Temperatures [K].
+    lo_pct, hi_pct : float, optional
+        Percentiles for the ends of the scale, default 1.0 and 100.0.
+
+    Returns
+    -------
+    matplotlib.colors.Normalize
+        A ``FuncNorm``. On matplotlib older than 3.4, which has no
+        ``FuncNorm``, a ``PowerNorm(4)`` with a warning. It stretches the top
+        of the range in the same direction but is not linear in T^4.
     """
     values = np.asarray(values, dtype=np.float64)
     vmin = float(np.percentile(values, lo_pct))
@@ -148,21 +150,12 @@ def flux_norm(values, lo_pct=1.0, hi_pct=100.0):
 
 
 def _flux_by_default(what, moment='max', step=None):
-    """Whether to color this request linear in ``T**4`` unless told otherwise.
+    """Default choice of :func:`flux_norm` for a request.
 
-    Only a *peak* temperature statistic. The point of :func:`flux_norm` is to
-    undo the fourth-root compression of a field that is everywhere near its own
-    radiative equilibrium, and ``temperature_max`` is that field: every face is
-    shown at its own local noon.
-
-    A single output step is not, and neither is ``min`` or ``avg``. On a Moon
-    snapshot spanning 67 to 385 K, coloring linear in ``T**4`` gives the whole
-    night hemisphere -- most of the visible disk -- 2.1% of the color range,
-    so it renders as one flat black. Measured on
-    ``quickstart_moon_diurnal`` step 120; the same field on a linear scale
-    separates the night side over a third of the bar.
-
-    An explicit ``flux_scaled=`` always wins; this only chooses the default.
+    True only for the maximum of a temperature field. That field shows every
+    facet near its own noon, close to radiative equilibrium. A single output
+    step, a minimum or a mean is not. On a lunar snapshot the T^4 scale puts
+    the whole night side in the lowest few percent of the color range.
     """
     if not isinstance(what, str) or not what.startswith("temperature"):
         return False
@@ -171,13 +164,33 @@ def _flux_by_default(what, moment='max', step=None):
 
 def default_norm(values, what, moment='max', step=None, flux_scaled=None,
                  norm=None):
-    """The color scale for a request, unless the caller already chose one.
+    """Color scale for a plot request.
 
-    ``norm`` wins if given; then an explicit ``flux_scaled``; then
-    :func:`_flux_by_default`. Every canned plot that colors a per-face field
-    resolves its scale here, so ``plot_map``, ``plot_globes``,
-    :func:`globe_grid` and ``plot_shape`` cannot drift apart about what a
-    temperature snapshot should look like.
+    ``norm`` is returned if given. Otherwise ``flux_scaled`` chooses between
+    :func:`flux_norm` and a linear scale over the finite values, and when it
+    is None the choice depends on the request: T^4 for the maximum of a
+    temperature field, linear for anything else. All plot functions that
+    color a per-facet field use this.
+
+    Parameters
+    ----------
+    values : array_like
+        Values to be colored.
+    what : str or numpy.ndarray
+        Field name, or an array.
+    moment : str, optional
+        Statistic, default "max".
+    step : int, optional
+        Output step. When given, ``moment`` is not used.
+    flux_scaled : bool, optional
+        Force or refuse the T^4 scale.
+    norm : matplotlib.colors.Normalize, optional
+        Returned as it is.
+
+    Returns
+    -------
+    matplotlib.colors.Normalize or None
+        None when no value is finite.
     """
     if norm is not None:
         return norm
@@ -194,7 +207,20 @@ def default_norm(values, what, moment='max', step=None, flux_scaled=None,
 
 
 def sym_norm(values, pct=99.0):
-    """Limits symmetric about zero for a signed field, robust to outliers."""
+    """Color scale symmetric about zero for a signed field.
+
+    Parameters
+    ----------
+    values : array_like
+    pct : float, optional
+        Percentile of abs(values) that sets the limits, default 99.0, so a
+        few outliers do not set the scale. If it is zero, the maximum is
+        used, and 1 if that is zero too.
+
+    Returns
+    -------
+    matplotlib.colors.Normalize
+    """
     from matplotlib.colors import Normalize
     m = float(np.percentile(np.abs(np.asarray(values)), pct))
     if not m > 0:
@@ -203,7 +229,18 @@ def sym_norm(values, pct=99.0):
 
 
 def clip_extend(values, norm):
-    """Which ends of ``norm`` clip ``values``: the colorbar's ``extend=``."""
+    """Value of the colorbar's ``extend`` for ``values`` on ``norm``.
+
+    Parameters
+    ----------
+    values : array_like
+    norm : matplotlib.colors.Normalize
+
+    Returns
+    -------
+    str
+        "neither", "min", "max" or "both".
+    """
     values = np.asarray(values)
     below = bool(np.any(values < norm.vmin))
     above = bool(np.any(values > norm.vmax))
@@ -214,7 +251,18 @@ def clip_extend(values, norm):
 # --- orthographic globe -----------------------------------------------------
 
 def face_unit_vectors(lat_deg, lon_deg):
-    """Unit vectors from per-face latitude and longitude in degrees."""
+    """Unit vectors from latitude and longitude.
+
+    Parameters
+    ----------
+    lat_deg, lon_deg : array_like
+        Latitude and longitude [deg].
+
+    Returns
+    -------
+    numpy.ndarray
+        Shape (n, 3).
+    """
     la = np.radians(np.asarray(lat_deg, dtype=float))
     lo = np.radians(np.asarray(lon_deg, dtype=float))
     return np.stack([np.cos(la) * np.cos(lo),
@@ -223,11 +271,26 @@ def face_unit_vectors(lat_deg, lon_deg):
 
 
 def vertex_values_from_faces(tris, face_values, n_vertices):
-    """Average a per-face field onto the mesh vertices.
+    """Average a per-facet field onto the mesh vertices.
 
-    Each icosphere vertex is shared by five or six triangles. Raises on a
-    vertex that no face references, because the gouraud interpolation below
-    assumes a closed mesh and would otherwise divide by zero silently.
+    Parameters
+    ----------
+    tris : numpy.ndarray
+        Vertex indices of the triangles, shape (n_faces, 3).
+    face_values : array_like
+        Shape (n_faces,).
+    n_vertices : int
+
+    Returns
+    -------
+    numpy.ndarray
+        Mean of the adjacent facets at each vertex, shape (n_vertices,).
+
+    Raises
+    ------
+    ValueError
+        If a vertex belongs to no triangle, which would give a division by
+        zero.
     """
     total = np.zeros(n_vertices)
     count = np.zeros(n_vertices)
@@ -243,7 +306,19 @@ def vertex_values_from_faces(tris, face_values, n_vertices):
 
 
 def view_basis(view_lat, view_lon):
-    """Orthonormal ``(toward viewer, right, up)`` for an orthographic view."""
+    """Orthonormal basis of an orthographic view.
+
+    Parameters
+    ----------
+    view_lat, view_lon : float
+        Sub-viewer point [deg].
+
+    Returns
+    -------
+    toward, right, up : numpy.ndarray
+        Unit vectors toward the viewer, to the right and up on the image.
+        Looking down a pole, right is +y.
+    """
     la, lo = np.radians(view_lat), np.radians(view_lon)
     toward = np.array([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo),
                        np.sin(la)])
@@ -255,6 +330,7 @@ def view_basis(view_lat, view_lon):
 
 
 def _draw_arc(ax, pts, toward, right, up, color, lw):
+    """Draw the part of a curve of unit vectors that faces the viewer."""
     # einsum, not @: see the note in ptm.observe.Band.radiance.
     depth = np.einsum("ij,j->i", pts, toward)
     x, y = np.einsum("ij,j->i", pts, right), np.einsum("ij,j->i", pts, up)
@@ -277,18 +353,43 @@ def _graticule(ax, toward, right, up, step=30.0, color=_GRATICULE_COLOR,
 
 def globe(ax, xyz, tris, vertex_values, view_lat, view_lon, cmap=CMAP_FIELD,
           norm=None, title="", graticule_step=30.0, mark=None):
-    """Draw an orthographic globe of a per-vertex field on ``ax``.
+    """Draw an orthographic globe of a per-vertex field.
 
-    Triangles whose three vertices all face the viewer are projected onto the
-    view plane and filled by ``tripcolor(..., shading='gouraud')``, which
-    interpolates linearly across each triangle. Nothing is resampled onto a
-    raster: what is drawn is the mesh's own field.
+    The vertices are projected onto the unit sphere, so this suits a round
+    body. Triangles whose three vertices face the viewer are drawn with
+    ``tripcolor(..., shading="gouraud")``, linear across each triangle, with
+    no resampling onto a raster. Use :func:`shape` for an irregular body.
 
-    ``xyz`` are vertex positions (any length unit -- they are normalized here),
-    ``tris`` the ``(n_faces, 3)`` vertex indices, ``mark`` an optional
-    ``(lat, lon)`` drawn as a cross when it faces the viewer.
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+    xyz : array_like
+        Vertex positions, shape (n_vertices, 3), any length unit.
+    tris : numpy.ndarray
+        Vertex indices, shape (n_faces, 3).
+    vertex_values : array_like
+        Shape (n_vertices,), from :func:`vertex_values_from_faces`.
+    view_lat, view_lon : float
+        Sub-viewer point [deg].
+    cmap : str, optional
+        Default :data:`CMAP_FIELD`.
+    norm : matplotlib.colors.Normalize, optional
+    title : str, optional
+    graticule_step : float, optional
+        Spacing of parallels and meridians [deg], default 30.0. 0 or None
+        draws none.
+    mark : tuple of float, optional
+        ``(lat, lon)`` [deg] drawn as a cross when it faces the viewer.
 
-    Returns the ``tripcolor`` artist, for a colorbar.
+    Returns
+    -------
+    matplotlib.collections.Collection
+        The artist ``tripcolor`` returns, for a colorbar.
+
+    Raises
+    ------
+    ValueError
+        If no triangle faces the viewer.
     """
     import matplotlib.pyplot as plt
 
@@ -321,20 +422,18 @@ def globe(ax, xyz, tris, vertex_values, view_lat, view_lon, cmap=CMAP_FIELD,
     return art
 
 
-# --- a real shape model -------------------------------------------------------
-# globe() normalizes the vertices onto a unit sphere, which is the right thing
-# for an icosphere of a round body and destroys a spinning top, a contact binary
-# or any DAMIT/radar shape. This draws the facets where they actually are.
+# --- a shape model ------------------------------------------------------------
+# globe() projects the vertices onto a unit sphere, which suits an icosphere of
+# a round body but not an irregular shape model. shape() draws the facets where
+# they are.
 
 
 def _face_normals(vertices, tris):
     """Outward unit normals, one per triangle.
 
-    Oriented by the face centroid rather than by the winding order: shape files
-    in this tree come from several archives (DAMIT, the PDS radar models,
-    the icosphere generator) and their winding is not uniformly outward. Every
-    body drawn this way is star-shaped about its center of figure, so the
-    centroid direction settles the sign.
+    The sign is taken from the direction of the facet centroid from the mean
+    vertex, not from the winding order, which is not outward in every shape
+    archive. This is correct for a body that is star-shaped about that point.
     """
     corners = vertices[tris]
     normals = np.cross(corners[:, 1] - corners[:, 0],
@@ -348,8 +447,7 @@ def _face_normals(vertices, tris):
 
 
 def _view_direction(elev, azim):
-    """The unit vector from the body toward the camera, for matplotlib's
-    ``view_init(elev, azim)`` convention."""
+    """Unit vector from the body toward the camera for matplotlib's ``view_init(elev, azim)`` [deg]."""
     e, a = np.radians(elev), np.radians(azim)
     return np.array([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.sin(e)])
 
@@ -358,29 +456,54 @@ def shape(ax, vertices, faces, face_values, cmap=CMAP_FIELD, norm=None,
           elev=20.0, azim=35.0, title="", edgecolor="none", linewidth=0.0,
           cull_backfaces=True, axis_labels=("x", "y", "z (spin axis)"),
           unit=""):
-    """Draw a per-face field on the actual facets of a shape model.
+    """Draw a per-facet field on the facets of a shape model.
 
-    ``ax`` must be a 3-D axes (``fig.add_subplot(projection='3d')``).
-    ``vertices`` are in the mesh's own length unit and are *not* rescaled --
-    that is the whole difference from :func:`globe`, which normalizes them onto
-    a unit sphere and turns Bennu into a ball. The three axes are given equal
-    limits and an equal box aspect, so the body's real proportions survive.
+    The vertices are not rescaled, unlike :func:`globe`, and the three axes
+    get equal limits and an equal box aspect, so the body keeps its
+    proportions. Facets are drawn without antialiasing, which would blend
+    each edge with the canvas and draw a pale wireframe that is not in the
+    data.
 
-    ``cull_backfaces`` drops the facets pointing away from the camera before
-    drawing. Matplotlib's 3-D renderer is a painter's algorithm, not a z-buffer,
-    so without culling the far side is painted first and every so often shows
-    through a near facet. Culling removes that for a star-shaped body; a genuine
-    concavity can still mis-sort, and there is no fix for that inside
-    matplotlib.
+    Parameters
+    ----------
+    ax : mpl_toolkits.mplot3d.axes3d.Axes3D
+        A 3-D axes, ``fig.add_subplot(projection="3d")``.
+    vertices : array_like
+        Shape (n_vertices, 3), in the mesh's length unit.
+    faces : array_like
+        Vertex indices, shape (n_faces, 3).
+    face_values : array_like
+        Shape (n_faces,).
+    cmap : str, optional
+        Default :data:`CMAP_FIELD`.
+    norm : matplotlib.colors.Normalize, optional
+    elev, azim : float, optional
+        Camera elevation and azimuth [deg], default 20.0 and 35.0.
+    title : str, optional
+    edgecolor : str, optional
+        Default "none". Give a color and a ``linewidth`` to draw facet edges.
+    linewidth : float, optional
+        Default 0.0.
+    cull_backfaces : bool, optional
+        Drop facets turned away from the camera, default True. Matplotlib
+        sorts 3-D polygons by depth rather than with a z-buffer, so far
+        facets can show through near ones. Culling prevents this for a
+        star-shaped body. A concave body can still be drawn out of order.
+    axis_labels : tuple of str or None, optional
+        Labels of the x, y and z axes. None leaves them unlabeled.
+    unit : str, optional
+        Length unit appended to the axis labels.
 
-    Drawn with ``antialiased=False``, which is not cosmetic: antialiasing
-    blends each facet's edge with the white canvas behind it, and on Bennu's
-    2,692 facets that pale hairline covers the body in a wireframe that is not
-    in the data. Pass ``edgecolor='k'`` with a ``linewidth`` to draw the facets
-    deliberately.
+    Returns
+    -------
+    mpl_toolkits.mplot3d.art3d.Poly3DCollection
+        Carries the color mapping, for :func:`colorbar`.
 
-    Returns the ``Poly3DCollection``, which carries the color mapping, so
-    :func:`colorbar` works on it directly.
+    Raises
+    ------
+    ValueError
+        If ``face_values`` does not match ``faces``, or with culling, no
+        facet faces the camera.
     """
     from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
@@ -425,13 +548,23 @@ def shape(ax, vertices, faces, face_values, cmap=CMAP_FIELD, norm=None,
 # --- resolving what to plot -------------------------------------------------
 
 def mesh_angular_radius(directions):
-    """Half-angle of the cone containing every face direction, in degrees.
+    """Half-angle of the cone about the mean direction that holds every facet direction.
 
-    ``directions`` are unit vectors -- :attr:`ptm.results.Results.face_unit_vectors`.
-    About 90 for a hemisphere and 180 for a closed body; a few degrees for a
-    site patch. Latitude and longitude spans do not measure this: the fig-8
-    polar core spans 3 degrees of latitude and 119 of longitude while covering
-    a 1.6-degree cap, because longitudes fan out at a pole.
+    About 90 deg for a hemisphere, 180 deg for a closed body and a few
+    degrees for a local patch. Latitude and longitude spans do not measure
+    this, since near a pole a cap of 2 deg can span over 100 deg of
+    longitude.
+
+    Parameters
+    ----------
+    directions : array_like
+        Unit vectors, shape (n_faces, 3), such as
+        :attr:`ptm.results.Results.face_unit_vectors`.
+
+    Returns
+    -------
+    float
+        Half-angle [deg].
     """
     directions = np.asarray(directions, dtype=np.float64)
     axis = directions.mean(axis=0)
@@ -443,12 +576,10 @@ def mesh_angular_radius(directions):
 
 
 def _require_global_mesh(run, min_angular_radius_deg=30.0):
-    """Refuse to draw a globe of a mesh that covers a small patch of one.
+    """Raise ValueError if the mesh covers a cap smaller than ``min_angular_radius_deg``.
 
-    A site mesh -- a polar-site crater, the fig-8 core+ring -- projects to a speck
-    near the limb, or to nothing at all from three of the four default views.
-    That is a correct rendering of the wrong request, and it looks exactly like
-    a rendering failure, so it fails here instead.
+    A local mesh projects to a speck near the limb or to nothing in most
+    views, which looks like a rendering failure.
     """
     radius = mesh_angular_radius(run.face_unit_vectors)
     if radius < min_angular_radius_deg:
@@ -460,15 +591,12 @@ def _require_global_mesh(run, min_angular_radius_deg=30.0):
 
 
 def _values_and_label(run, what, moment, step):
-    """Turn a ``(field, moment|step)`` request into ``(values, label)``.
+    """Values and axis label of a plot request.
 
-    ``step`` and ``moment`` are alternatives: a step asks for one output
-    timestep, a moment for a statistic over all of them. ``step`` wins when
-    both are given, which is why every caller's ``step`` documentation says so
-    -- ``moment`` has a default, so a sentinel could not tell an explicit
-    ``moment='max'`` from the default one.
-
-    ``what`` may be an array, in which case the caller supplies the label.
+    ``step`` selects one output step and ``moment`` a statistic over all
+    steps. ``step`` takes precedence, since ``moment`` has a default and an
+    explicit value cannot be told from it. An array ``what`` is returned as
+    it is with an empty label.
     """
     if isinstance(what, np.ndarray):
         return what, ""
@@ -481,16 +609,11 @@ def _values_and_label(run, what, moment, step):
 
 
 def _nonlinear_ticks(norm, n=6):
-    """Tick values evenly spaced *along the bar* for a non-linear norm.
+    """Tick values evenly spaced along the colorbar for a non-linear norm.
 
-    A ``FuncNorm`` linear in ``T**4`` maps equal temperature steps to very
-    unequal bar positions, so matplotlib's default locator -- which chooses
-    round numbers in data space -- crowds several labels into the bottom
-    millimeter of the colorbar and prints them on top of each other. Placing
-    the ticks uniformly in normalized space and rounding the *labels* instead
-    puts one legible tick per interval.
-
-    Returns ``None`` for a linear norm, where the default locator is better.
+    On a T^4 scale, round numbers in data space crowd into the bottom of the
+    bar and overlap. The ticks are placed evenly in normalized position and
+    rounded. Returns None for a linear norm, which keeps matplotlib's ticks.
     """
     inverse = getattr(norm, "inverse", None)
     if inverse is None:
@@ -511,22 +634,29 @@ def _nonlinear_ticks(norm, n=6):
 
 
 def colorbar(fig, artist, ax, label="", values=None, norm=None, **kwargs):
-    """A colorbar with legible ticks and the correct clipping arrows.
+    """Colorbar with clipping arrows from the data and legible ticks.
 
-    ``ax`` may be one axes or a sequence of them, and a sequence is how a
-    shared colorbar is made: one bar beside the whole row or column, sized by
-    the group rather than by one panel.
+    The ``extend`` arrows are set from ``values`` (:func:`clip_extend`), and
+    on a non-linear norm the ticks are spaced evenly along the bar.
 
-    Two things this does that ``fig.colorbar`` does not. It sets ``extend``
-    from the data, so the arrows appear exactly when values fall outside the
-    norm -- pass ``values`` (any array, or the concatenation of several panels'
-    arrays) to get that. And on a non-linear norm it places the ticks evenly
-    along the *bar* instead of at round numbers in data space: with
-    :func:`flux_norm` on a field spanning day and night, matplotlib's default
-    locator stacks three labels on top of each other in the bottom millimeter.
+    Parameters
+    ----------
+    fig : matplotlib.figure.Figure
+    artist : matplotlib.cm.ScalarMappable
+    ax : matplotlib.axes.Axes or sequence of Axes
+        A sequence gives one bar shared by the group.
+    label : str, optional
+    values : array_like, optional
+        Data on the bar, for the arrows. Without it, or without ``norm``,
+        no arrows are drawn.
+    norm : matplotlib.colors.Normalize, optional
+    **kwargs
+        Passed to ``fig.colorbar`` (``fraction``, ``pad``, ``orientation``,
+        ``shrink``).
 
-    ``**kwargs`` go straight to ``fig.colorbar`` (``fraction``, ``pad``,
-    ``orientation``, ``shrink``).
+    Returns
+    -------
+    matplotlib.colorbar.Colorbar
     """
     extend = (clip_extend(values, norm)
               if (norm is not None and values is not None) else "neither")
@@ -541,48 +671,68 @@ def colorbar(fig, artist, ax, label="", values=None, norm=None, **kwargs):
 
 
 # Forwarded rather than imported at module level: ptm.pubstyle imports
-# matplotlib on import, and this module deliberately does not.
+# matplotlib on import, and this module does not.
 def panel_label(ax, label, x=0.02, y=0.97, **kwargs):
-    """Place a panel label like ``'(a)'`` in the top-left corner of ``ax``.
-
-    See :func:`ptm.pubstyle.panel_label`; this is the same function, reachable
-    from the module a figure is already importing.
-    """
+    """Place a panel label such as "(a)" in the top-left corner of ``ax`` (:func:`ptm.pubstyle.panel_label`)."""
     from . import pubstyle
     return pubstyle.panel_label(ax, label, x=x, y=y, **kwargs)
 
 
-# --- unprojected per-face map -------------------------------------------------
-# plot_map() regrids onto a raster and needs scipy. Every tutorial figure that
-# shows a field over the whole body instead scatters the face centers directly:
-# no interpolation, no extra dependency, and each dot is one solved face. That
-# is twelve lines of axis setup repeated six times across the notebooks, and it
-# is the single most-copied plotting block in them.
+# --- unprojected per-facet map ------------------------------------------------
+# plot_map() regrids onto a raster and needs scipy. scatter_map() draws one dot
+# per facet center, with no interpolation and no extra dependency.
 
 
 def _face_marker_size(n_faces):
-    """A dot size that tiles the map without merging into a slab.
+    """Marker area [pt^2] that tiles an equirectangular map without the dots merging.
 
-    Scaled so the dots cover a roughly constant fraction of a 7-inch-wide
-    equirectangular axes: 16 pt^2 at ico3 (1,280 faces), 7 at ico4, 5 at ico5,
-    floored at 1 so a 500k-face mesh still draws something.
+    16 sqrt(1280 / n_faces), clipped to [1, 24], so the dots cover a roughly
+    constant fraction of the map: 16 at 1,280 facets, 8 at 5,120 and 4 at
+    20,480.
     """
     return float(np.clip(16.0 * (1280.0 / max(n_faces, 1)) ** 0.5, 1.0, 24.0))
 
 
 def scatter_map(ax, lat, lon, values, cmap=CMAP_FIELD, norm=None, size=None,
                 title="", xlabel=True, ylabel=True, grid=False, **kwargs):
-    """Draw a per-face field at its own face centers on ``ax``.
+    """Draw a per-facet field as one dot at each facet center.
 
-    One dot per face at its center, no regridding and no scipy: what is drawn
-    is the mesh's own values. ``lat``/``lon`` are per-face degrees --
-    :attr:`ptm.results.Results.lat` and :attr:`~ptm.results.Results.lon`, in
-    that order -- and ``lon`` is on ``[-180, 180]``, which is what the axis is
-    set to.
+    No regridding is done, so the dots are the mesh's own values. The axes
+    span longitude [-180, 180] and latitude [-90, 90].
 
-    ``xlabel``/``ylabel`` may be ``False`` to leave the axis bare, which is
-    what the inner panels of a shared-axis grid want. Returns the ``scatter``
-    artist, for :func:`colorbar`.
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+    lat, lon : array_like
+        Facet center latitude and longitude [deg], longitude in [-180, 180],
+        such as :attr:`ptm.results.Results.lat` and
+        :attr:`~ptm.results.Results.lon`.
+    values : array_like
+        Shape (n_faces,).
+    cmap : str, optional
+        Default :data:`CMAP_FIELD`.
+    norm : matplotlib.colors.Normalize, optional
+    size : float, optional
+        Marker area [pt^2]. Default from the number of facets.
+    title : str, optional
+    xlabel, ylabel : bool, optional
+        Label the axes, default True. False suits the inner panels of a
+        grid with shared axes.
+    grid : bool, optional
+        Draw grid lines, default False.
+    **kwargs
+        Passed to ``ax.scatter``.
+
+    Returns
+    -------
+    matplotlib.collections.PathCollection
+        The ``scatter`` artist, for :func:`colorbar`.
+
+    Raises
+    ------
+    ValueError
+        If the shapes differ, or a latitude exceeds 90 deg in magnitude,
+        which means latitude and longitude were swapped.
     """
     lat = np.asarray(lat, dtype=float)
     lon = np.asarray(lon, dtype=float)
@@ -620,29 +770,28 @@ def scatter_map(ax, lat, lon, values, cmap=CMAP_FIELD, norm=None, size=None,
 
 
 # --- a grid of globes ---------------------------------------------------------
-# plot_globes() draws one field from several views. Every comparison figure in
-# the tutorials needs the other axis too: two fields down the rows (temperature
-# and what topography changed; albedo and the temperature it produces), or two
-# output steps across one row (before ingress and mid-eclipse). Rows share a
-# color scale and a colorbar; columns share a viewpoint.
+# globe_grid() draws fields down the rows and views across the columns. A row
+# can also compare output steps, one per view. Rows share a color scale and a
+# colorbar, and columns share a viewpoint.
 
-#: The four views the tutorials use when none are named.
+#: Default views ``(lat, lon, title)`` [deg]: two equatorial views and both poles.
 DEFAULT_VIEWS = ((0.0, 0.0, "0° E"), (0.0, 180.0, "180° E"),
                  (90.0, 0.0, "North pole"), (-90.0, 0.0, "South pole"))
 
 
 def _normalize_views(views):
+    """Views as ``(lat, lon, title)`` tuples, :data:`DEFAULT_VIEWS` when None."""
     views = DEFAULT_VIEWS if views is None else views
     return [(float(v[0]), float(v[1]), (v[2] if len(v) > 2 else ""))
             for v in views]
 
 
 def _row_values(run, row, n_views):
-    """The value array for each view in one row of :func:`globe_grid`.
+    """Value array for each view in one row of :func:`globe_grid`, and the row label.
 
-    ``what`` may be a single field name or array (the same field seen from
-    every view), or a sequence of one per view -- which is how a row compares
-    two output steps side by side.
+    ``what`` is one field name or array, seen from every view, or a sequence
+    with one per view. Raises ValueError if the sequence length differs from
+    the number of views.
     """
     what = row.get("what", "temperature")
     moment, step = row.get("moment", "max"), row.get("step")
@@ -669,25 +818,54 @@ def _row_norm(row, stacked):
 
 def globe_grid(run, rows, views=None, save=None, show=False, figsize=None,
                suptitle=None, panel_labels=False, graticule_step=30.0):
-    """A grid of orthographic globes: one row per field, one column per view.
+    """Grid of orthographic globes, one row per field and one column per view.
 
-    ::
+    Every panel in a row shares one color scale and one colorbar, so the
+    panels of a row are comparable. Rows are independent. View titles are
+    drawn on the top row only, unless a row gives ``titles``.
 
-        plots.globe_grid(run,
-            rows=[{"what": "temperature", "moment": "max"},
-                  {"what": delta, "label": r"$\\Delta T$ (K)",
-                   "cmap": plots.CMAP_DIFF, "norm": plots.sym_norm(delta)}],
-            views=[(90, 0, "north pole"), (-90, 0, "south pole")])
+    Parameters
+    ----------
+    run : ptm.Results
+        A run on a mesh of a whole body.
+    rows : sequence of dict
+        One mapping per row. ``what`` (default "temperature") is a field
+        name, an array, or a list of either with one entry per view.
+        Optional keys: ``moment`` (default "max"), ``step``, ``label``,
+        ``cmap``, ``norm``, ``flux_scaled``, ``mark`` (a ``(lat, lon)``
+        cross [deg]) and ``titles`` (one per view).
+    views : sequence of tuple, optional
+        ``(lat, lon)`` or ``(lat, lon, title)`` [deg]. Default
+        :data:`DEFAULT_VIEWS`.
+    save : str or path, optional
+        File to write, at 200 dpi.
+    show : bool, optional
+        Call ``plt.show()``, default False.
+    figsize : tuple of float, optional
+        Inches. Default: sized so the globes fill their cells.
+    suptitle : str, optional
+    panel_labels : bool, optional
+        Label the panels (a), (b), ..., default False.
+    graticule_step : float, optional
+        Graticule spacing [deg], default 30.0.
 
-    Each entry of ``rows`` is a mapping. ``what`` is a field name, an array, or
-    a list of either with one entry per view (that is how one row compares two
-    output steps). The optional keys are ``moment``, ``step``, ``label``,
-    ``cmap``, ``norm``, ``flux_scaled``, ``mark`` (a ``(lat, lon)`` cross) and
-    ``titles``.
+    Returns
+    -------
+    matplotlib.figure.Figure
 
-    Every panel in a row shares one norm and one colorbar, because that is what
-    makes a row comparable; different rows are independent. Column titles are
-    drawn on the top row only. Returns the figure.
+    Raises
+    ------
+    ValueError
+        If ``rows`` is empty, a per-view list does not match the views, or
+        the mesh covers a cap of less than 30 deg angular radius.
+
+    Examples
+    --------
+    >>> plots.globe_grid(run,
+    ...     rows=[{"what": "temperature", "moment": "max"},
+    ...           {"what": delta, "label": r"$\\Delta T$ (K)",
+    ...            "cmap": plots.CMAP_DIFF, "norm": plots.sym_norm(delta)}],
+    ...     views=[(90, 0, "north pole"), (-90, 0, "south pole")])
     """
     plt = styled()
 
@@ -702,12 +880,10 @@ def globe_grid(run, rows, views=None, save=None, show=False, figsize=None,
     n_rows, n_cols = len(rows), len(views)
     if figsize is None:
         figsize = _globe_grid_figsize(n_rows, n_cols, bool(suptitle))
-    # Constrained layout, not the default: a globe's axes has aspect='equal',
-    # so its box shrinks inside whatever cell it is given and the leftover
-    # becomes a band of white between the rows -- measured at 0.8 in on a
-    # 2x2 grid, which reads as a missing panel. Constrained layout also keeps
-    # each row's colorbar the height of that row, and places the suptitle, so
-    # the suptitle below must not be given an explicit y.
+    # Constrained layout: an axes with aspect "equal" shrinks inside its cell,
+    # and the default layout leaves the remainder as white bands between rows.
+    # Constrained layout also keeps each colorbar the height of its row and
+    # places the suptitle, so the suptitle must not be given an explicit y.
     fig, axes = plt.subplots(n_rows, n_cols, figsize=figsize, squeeze=False,
                              constrained_layout=True)
 
@@ -739,22 +915,20 @@ def globe_grid(run, rows, views=None, save=None, show=False, figsize=None,
     return _finish(fig, save, show)
 
 
-#: Inches a globe grid loses off its width to the colorbar, its label and the
-#: figure margins. Measured on the 2x2 and 1x4 grids the tutorials draw.
+#: Width taken by the colorbar, its label and the margins of a globe grid [in].
 _GLOBE_CBAR_IN = 0.9
-#: Inches reserved for the column titles, and for a suptitle when there is one.
+#: Height reserved for the column titles and for a suptitle [in].
 _GLOBE_TITLE_IN = 0.35
 _GLOBE_SUPTITLE_IN = 0.45
 
 
 def _globe_grid_figsize(n_rows, n_cols, has_suptitle, column_in=3.4):
-    """A canvas on which the square globes fill their cells.
+    """Figure size [in] on which the square globes fill their cells.
 
-    The width is the free parameter and the height follows from it: an
-    aspect='equal' axes shrinks its box to a square inside whatever cell it is
-    given, so a cell taller than it is wide turns the surplus into white space
-    between the rows -- 0.8 in of it on a 2x2 grid, which reads as a missing
-    panel rather than as margin.
+    The width is ``column_in`` per column [in], at most
+    :data:`ptm.pubstyle.DOUBLE_W`, and the height follows from it with square
+    cells, since an axes with aspect "equal" in a taller cell leaves white
+    space between the rows.
     """
     # No wider than the documentation's text column, so that a grid of globes
     # carries text of the same printed size as every other figure.
@@ -768,7 +942,7 @@ def _globe_grid_figsize(n_rows, n_cols, has_suptitle, column_in=3.4):
 
 
 def _finish(fig, save=None, show=False, dpi=200):
-    """Save and/or show, and return the figure either way."""
+    """Save the figure if ``save`` is given (at ``dpi``, default 200), show it if asked, and return it."""
     if save is not None:
         fig.savefig(save, dpi=dpi)
     if show:
@@ -781,9 +955,32 @@ def _finish(fig, save=None, show=False, dpi=200):
 
 def plot_diurnal(run, field='temperature', face=None, lat=None, lon=None,
                  ax=None, save=None, show=False, color=None, label=None):
-    """One face's time series against elapsed hours.
+    """Time series of one facet against elapsed time.
 
-    ``face=`` an index, or ``lat=``/``lon=`` in degrees for the nearest face.
+    Parameters
+    ----------
+    run : ptm.Results
+    field : str, optional
+        Per-step field, default "temperature".
+    face : int, optional
+        Facet index.
+    lat, lon : float, optional
+        Location [deg], for the nearest facet when ``face`` is not given.
+    ax : matplotlib.axes.Axes, optional
+        Axes to draw on. Default: a new figure.
+    save : str or path, optional
+        File to write, at 200 dpi.
+    show : bool, optional
+        Call ``plt.show()``, default False.
+    color : optional
+        Line color, default black.
+    label : str, optional
+        Legend entry. Default: the latitude and longitude of the facet
+        drawn, which need not be the point asked for.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
     """
     plt = styled()
     from . import pubstyle
@@ -796,7 +993,7 @@ def plot_diurnal(run, field='temperature', face=None, lat=None, lon=None,
                                layout="constrained")
     else:
         fig = ax.figure
-    if label is None:          # the face plotted, which need not lie on the point asked for
+    if label is None:          # the facet drawn, which need not lie on the point asked for
         lat_f, lon_f = run.lat[index], run.lon[index]
         label = (f"{abs(lat_f):.0f}° {'N' if lat_f >= 0 else 'S'}, "
                  f"{abs(lon_f):.0f}° {'E' if round(lon_f) >= 0 else 'W'}")
@@ -811,22 +1008,45 @@ def plot_diurnal(run, field='temperature', face=None, lat=None, lon=None,
 def plot_map(run, what='temperature', moment='max', step=None, resolution=None,
              cmap=CMAP_FIELD, norm=None, flux_scaled=None, linear=True,
              ax=None, save=None, show=False, label=None):
-    """A regridded lat/lon (or polar stereographic) map of a per-face field.
+    """Map of a per-facet field regridded onto a raster.
 
-    The projection is chosen by :class:`~ptm.results.MeshRegridder` from the
-    mesh's own latitude range: equirectangular for a global or mid-latitude
-    mesh, polar stereographic for one that lies beyond 70 degrees. Needs scipy.
+    :class:`~ptm.results.MeshRegridder` chooses the projection: polar
+    stereographic when every facet lies poleward of 70 deg latitude, else
+    equirectangular. Needs scipy.
 
-    ``linear=True`` (the default) uses the regridder's barycentric path, which
-    fills every pixel inside the convex hull of the face centers. The
-    nearest-neighbor path (``linear=False``) masks any pixel more than 1.5
-    grid cells from a face center, which on a coarse global mesh leaves a
-    notched, broken-looking polar edge -- correct, but it reads as a bug.
+    Parameters
+    ----------
+    run : ptm.Results
+    what : str or numpy.ndarray, optional
+        Field name, default "temperature", or a per-facet array.
+    moment : str, optional
+        Statistic over the output steps, default "max".
+    step : int, optional
+        Output step to draw instead of a statistic.
+    resolution : float, optional
+        Grid spacing. Default: estimated from the mesh.
+    cmap : str, optional
+        Default :data:`CMAP_FIELD`.
+    norm : matplotlib.colors.Normalize, optional
+    flux_scaled : bool, optional
+        Color linear in T^4 (:func:`flux_norm`). Default: only for the
+        maximum of a temperature field (:func:`default_norm`).
+    linear : bool, optional
+        True (default) interpolates linearly within the Delaunay triangles of
+        the facet centers and fills every pixel inside their convex hull.
+        False averages the nearest facet centers with inverse-square-distance
+        weights and leaves blank any pixel more than 1.5 grid cells from a
+        center, which gives a notched edge near the poles of a coarse mesh.
+    ax : matplotlib.axes.Axes, optional
+    save : str or path, optional
+        File to write, at 200 dpi.
+    show : bool, optional
+    label : str, optional
+        Colorbar label. Default from the run's field catalog.
 
-    ``flux_scaled`` colors by :func:`flux_norm` instead of linearly. The
-    default follows :func:`_flux_by_default`: peak temperature yes, a single
-    step or ``min``/``avg`` no. Passing ``step`` draws that output step and
-    ``moment`` is not used.
+    Returns
+    -------
+    matplotlib.figure.Figure
     """
     plt = styled()
     from . import pubstyle
@@ -835,8 +1055,8 @@ def plot_map(run, what='temperature', moment='max', step=None, resolution=None,
     axis_label = label or axis_label
     grid, regridder = run.to_grid(values, resolution=resolution, linear=linear)
 
-    # A regridded map is masked outside the mesh's hull, so the scale comes
-    # from the finite pixels -- which is what default_norm() looks at.
+    # The map is blank outside the mesh, so the scale comes from the finite
+    # pixels, which are the values default_norm() uses.
     norm = default_norm(grid, what, moment, step, flux_scaled, norm)
 
     if ax is None:
@@ -869,21 +1089,42 @@ def plot_map(run, what='temperature', moment='max', step=None, resolution=None,
 def plot_globes(run, what='temperature', moment='max', step=None, views=None,
                 cmap=CMAP_FIELD, norm=None, flux_scaled=None, mark_subsolar=False,
                 save=None, show=False, label=None):
-    """A row of orthographic globes of a per-face field.
+    """Row of orthographic globes of a per-facet field.
 
-    One row of :func:`globe_grid`, which is where the drawing lives; use that
-    directly for more than one field or more than one output step.
+    One row of :func:`globe_grid`. Use that for more than one field or
+    output step.
 
-    ``views`` is a sequence of ``(lat, lon)`` or ``(lat, lon, title)``. The
-    default is the four the tutorials use: 0 deg, 180 deg, and both poles. With
-    ``mark_subsolar=True`` and a ``step``, the sub-solar point is read from
-    ``body_positions.csv`` and marked.
+    Parameters
+    ----------
+    run : ptm.Results
+        A run on a mesh of a whole body.
+    what : str or numpy.ndarray, optional
+        Field name, default "temperature", or a per-facet array.
+    moment : str, optional
+        Statistic over the output steps, default "max".
+    step : int, optional
+        Output step to draw instead of a statistic.
+    views : sequence of tuple, optional
+        ``(lat, lon)`` or ``(lat, lon, title)`` [deg]. Default: longitudes 0
+        and 180 deg on the equator, and both poles.
+    cmap : str, optional
+        Default :data:`CMAP_FIELD`.
+    norm : matplotlib.colors.Normalize, optional
+    flux_scaled : bool, optional
+        Color linear in T^4. Default: only for the maximum of a temperature
+        field (:func:`default_norm`).
+    mark_subsolar : bool, optional
+        With ``step``, mark the sub-solar point from ``body_positions.csv``,
+        default False.
+    save : str or path, optional
+        File to write, at 200 dpi.
+    show : bool, optional
+    label : str, optional
+        Colorbar label.
 
-    ``flux_scaled`` colors by :func:`flux_norm`; the default follows
-    :func:`_flux_by_default` -- peak temperature yes, a single step no, because
-    a snapshot spanning day and night has almost all of its faces in the bottom
-    two percent of a ``T**4`` bar. Passing ``step`` draws that output step and
-    ``moment`` is not used.
+    Returns
+    -------
+    matplotlib.figure.Figure
     """
     mark = (run.subsolar_latlon(step)
             if (mark_subsolar and step is not None) else None)
@@ -898,26 +1139,53 @@ def plot_shape(run, what='temperature', moment='max', step=None, views=None,
                cmap=CMAP_FIELD, norm=None, flux_scaled=None, ax=None,
                axes_off=None, save=None, show=False, label=None, figsize=None,
                suptitle=None):
-    """The run's own facets, colored by a per-face field.
+    """The run's facets in 3-D, colored by a per-facet field.
 
-    For a body whose shape matters -- a DAMIT model, a radar shape, a contact
-    binary. :func:`plot_globes` normalizes the vertices onto a sphere, which is
-    correct for an icosphere and wrong for anything else.
+    For an irregular body such as a shape model of an asteroid. All views
+    share one color scale and one colorbar. Axis labels carry the mesh's
+    length unit (:attr:`ptm.results.Results.mesh_units`).
 
-    ``views`` is a sequence of ``(elev, azim)`` or ``(elev, azim, title)`` in
-    degrees; the default is one view. All views share one color scale and one
-    colorbar. Passing ``ax`` draws a single view on an existing 3-D axes and
-    ``views`` is then a single view.
+    Parameters
+    ----------
+    run : ptm.Results
+    what : str or numpy.ndarray, optional
+        Field name, default "temperature", or a per-facet array.
+    moment : str, optional
+        Statistic over the output steps, default "max".
+    step : int, optional
+        Output step to draw instead of a statistic.
+    views : sequence of tuple, optional
+        ``(elev, azim)`` or ``(elev, azim, title)`` [deg]. Default one view
+        at (20, 35).
+    cmap : str, optional
+        Default :data:`CMAP_FIELD`.
+    norm : matplotlib.colors.Normalize, optional
+    flux_scaled : bool, optional
+        Color linear in T^4. Default: only for the maximum of a temperature
+        field (:func:`default_norm`).
+    ax : mpl_toolkits.mplot3d.axes3d.Axes3D, optional
+        Draw a single view on this 3-D axes.
+    axes_off : bool, optional
+        Hide the 3-D box, ticks and axis labels. Default: shown for one view
+        and hidden for several, whose tick labels, drawn outside each axes,
+        would overlap.
+    save : str or path, optional
+        File to write, at 200 dpi.
+    show : bool, optional
+    label : str, optional
+        Colorbar label.
+    figsize : tuple of float, optional
+        Inches. Default from the number of views.
+    suptitle : str, optional
 
-    ``axes_off`` hides the 3-D box, ticks and axis labels. The default is to
-    keep them for a single view -- where the km scale is worth having -- and
-    drop them for several, because a 3-D axes draws its tick labels outside its
-    own bounding box and three of them side by side overprint each other. Set
-    it explicitly either way.
+    Returns
+    -------
+    matplotlib.figure.Figure
 
-    Axis labels carry the mesh's length unit from
-    :attr:`ptm.results.Results.mesh_units`, which is settled by the engine's
-    own rule rather than assumed.
+    Raises
+    ------
+    ValueError
+        If ``ax`` is given with more than one view.
     """
     plt = styled()
 
@@ -942,9 +1210,8 @@ def plot_shape(run, what='temperature', moment='max', step=None, views=None,
         fig = plt.figure(figsize=figsize)
         axes = [fig.add_subplot(1, len(views), i + 1, projection="3d")
                 for i in range(len(views))]
-        # Explicit margins, not tight/constrained layout: neither reserves room
-        # for a 3-D axes' tick labels, which are drawn outside its bounding
-        # box, and the left panel's z label is clipped against the canvas.
+        # Explicit margins: tight and constrained layout reserve no room for
+        # the tick labels of a 3-D axes, which lie outside its bounding box.
         fig.subplots_adjust(left=(0.02 if axes_off else 0.09),
                             right=0.88, bottom=0.04, top=0.90,
                             wspace=(0.02 if axes_off else 0.24))
@@ -969,15 +1236,35 @@ def plot_shape(run, what='temperature', moment='max', step=None, views=None,
 def plot_histogram(run, what='temperature', moment='max', step=None, bins=60,
                    area_weighted=False, ax=None, save=None, show=False,
                    label=None, color=None):
-    """Distribution of a per-face field.
+    """Histogram of a per-facet field.
 
-    ``area_weighted=True`` weights each face by its area, which is what a map
-    shows; the unweighted version is what a face count shows, and on an
-    icosphere the two are nearly the same. Areas come from
-    :attr:`~ptm.results.Results.face_areas_m2`, so the mesh's length unit is
-    already accounted for.
+    Parameters
+    ----------
+    run : ptm.Results
+    what : str or numpy.ndarray, optional
+        Field name, default "temperature", or a per-facet array.
+    moment : str, optional
+        Statistic over the output steps, default "max".
+    step : int, optional
+        Output step to draw instead of a statistic.
+    bins : int or sequence, optional
+        Default 60.
+    area_weighted : bool, optional
+        Weight each facet by its area (:attr:`~ptm.results.Results.face_areas_m2`,
+        [m^2]) instead of counting facets, default False. On an icosphere the
+        two are nearly the same.
+    ax : matplotlib.axes.Axes, optional
+    save : str or path, optional
+        File to write, at 200 dpi.
+    show : bool, optional
+    label : str, optional
+        X-axis label.
+    color : optional
+        Bar color, default black.
 
-    Passing ``step`` draws that output step and ``moment`` is not used.
+    Returns
+    -------
+    matplotlib.figure.Figure
     """
     plt = styled()
     from . import pubstyle
@@ -1000,18 +1287,12 @@ def plot_histogram(run, what='temperature', moment='max', step=None, bins=60,
 
 
 # --- sweeps -------------------------------------------------------------------
-# A sweep axis is an *ordered magnitude*, not a set of unrelated categories, so
-# the curves are colored from a sequential ramp in grid order rather than from
-# a categorical cycle: neighboring parameter values then look neighboring, the
-# ordering survives grayscale, and no curve's color depends on how many other
-# curves are drawn.
-#
-# The span stops short of viridis' pale end because that end vanishes on a white
-# page: measured against the #fcfcfb surface, six curves over [0.15, 0.90] put
-# three of them under a 3:1 contrast ratio and the lightest at 1.49:1, whereas
-# [0.02, 0.72] leaves one at 2.19:1 and keeps the worst adjacent-pair color
-# separation above the CVD target (deutan OKLab dE 9.1, protan/tritan >= 8.0).
-# The legend is always drawn, which is the relief a sub-3:1 mark requires.
+# Up to six curves of a sweep take the documentation colors and line styles in
+# grid order (_sweep_styles). More curves, or a named cmap, take a sequential
+# ramp in grid order, so neighboring parameter values look alike and the order
+# reads in grayscale. The ramp stops at 0.72 of viridis because its pale end
+# has too little contrast on a white page. Curves are identified by a legend,
+# or beyond SWEEP_LEGEND_MAX curves by a colorbar.
 
 CMAP_SWEEP = "viridis"
 _SWEEP_RAMP_SPAN = (0.02, 0.72)
@@ -1020,7 +1301,22 @@ SWEEP_LEGEND_MAX = 8
 
 
 def sweep_colors(n, cmap=CMAP_SWEEP, span=_SWEEP_RAMP_SPAN):
-    """``n`` colors from a sequential ramp, in grid order."""
+    """Colors of ``n`` curves from a sequential ramp, in grid order.
+
+    Parameters
+    ----------
+    n : int
+    cmap : str, optional
+        Default :data:`CMAP_SWEEP`.
+    span : tuple of float, optional
+        Part of the color map used, default (0.02, 0.72). A single curve
+        takes the color at 0.5.
+
+    Returns
+    -------
+    list of tuple
+        RGBA colors.
+    """
     import matplotlib.pyplot as plt
     ramp = plt.get_cmap(cmap)
     if n == 1:
@@ -1032,10 +1328,9 @@ def sweep_colors(n, cmap=CMAP_SWEEP, span=_SWEEP_RAMP_SPAN):
 def _sweep_styles(n, cmap):
     """Colors and line styles of ``n`` sweep curves, in grid order.
 
-    Up to six curves take the documentation's colors and line styles
-    (:data:`ptm.pubstyle.PALETTE`, :data:`~ptm.pubstyle.LINESTYLES`), as every
-    other family of curves in the tutorials does; more, or a ``cmap`` asked for
-    by name, take the sequential ramp with solid lines.
+    Up to six curves take :data:`ptm.pubstyle.PALETTE` and
+    :data:`~ptm.pubstyle.LINESTYLES`. More curves, or any ``cmap`` other than
+    :data:`CMAP_SWEEP`, take :func:`sweep_colors` with solid lines.
     """
     from . import pubstyle
     if n <= len(pubstyle.PALETTE) and cmap == CMAP_SWEEP:
@@ -1044,7 +1339,7 @@ def _sweep_styles(n, cmap):
 
 
 def _curve_list(sweep, curves, kwargs):
-    """Accept either a Sweep or an explicit list of :class:`ptm.sweep.Curve`."""
+    """Curves given directly, or ``sweep.curves(**kwargs)``. Raises TypeError if ``sweep`` has no ``curves``."""
     if curves is not None:
         return list(curves)
     if not hasattr(sweep, "curves"):
@@ -1055,10 +1350,11 @@ def _curve_list(sweep, curves, kwargs):
 
 
 def _sweep_axis_labels(sweep, xlabel, ylabel, field):
-    """Default the axis labels, taking the y label from the run's own catalog.
+    """Axis labels of a sweep plot, defaults filled in.
 
-    ``Results.axis_label`` knows the units and the run's unit spelling, so
-    ``temperature`` becomes ``Temperature (K)`` rather than ``Temperature``.
+    The x label defaults to local solar time. The y label comes from the
+    first completed run's field catalog, with units, and falls back to the
+    field name.
     """
     if xlabel is None:
         xlabel = "Local solar time (h)"
@@ -1074,10 +1370,10 @@ def _sweep_axis_labels(sweep, xlabel, ylabel, field):
 
 
 def _bare_value_labels(curves, legend_title):
-    """With a legend *title* naming the axis, the entries need only the value.
+    """Curves relabeled with the parameter value alone when a legend title names the parameter.
 
-    ``thermal inertia = 50`` six times under a heading that already says
-    "Thermal inertia (SI)" is the same word printed seven times.
+    Applies only when the curves vary a single parameter. Otherwise the
+    curves are returned unchanged.
     """
     if not legend_title:
         return curves
@@ -1094,12 +1390,7 @@ def _bare_value_labels(curves, legend_title):
 
 
 def _sweep_legend(ax, title):
-    """A legend beside the axes, never on top of the curves.
-
-    Inside the axes, a six-entry legend lands on the family it describes --
-    measured, on the first draw of this figure. Outside costs width and
-    collides with nothing.
-    """
+    """Legend outside the axes on the right, clear of the curves."""
     return ax.legend(title=title, frameon=False,
                      loc="upper left", bbox_to_anchor=(1.01, 1.0),
                      borderaxespad=0.0, handlelength=1.6)
@@ -1109,15 +1400,45 @@ def plot_sweep_curves(sweep=None, curves=None, field='temperature',
                       xlabel=None, ylabel=None, title=None, cmap=CMAP_SWEEP,
                       ax=None, save=None, show=False, legend_title=None,
                       **kwargs):
-    """One curve per grid point.
+    """One curve per point of a parameter sweep.
 
-    ``sweep`` is a :class:`ptm.sweep.Sweep`; anything in ``**kwargs`` goes to
-    :meth:`~ptm.sweep.Sweep.curves`, so ``of=``, ``lat=``/``lon=`` and
-    ``field=`` all work here. Alternatively pass ``curves=`` directly.
+    Up to :data:`SWEEP_LEGEND_MAX` curves get a legend. Beyond that a
+    colorbar replaces it, drawn only when the curves vary exactly one
+    numeric parameter.
 
-    Up to :data:`SWEEP_LEGEND_MAX` curves get a legend; beyond that the ramp
-    becomes a colorbar, because a fifteen-entry legend is a data table and this
-    project does not put data tables on figures.
+    Parameters
+    ----------
+    sweep : ptm.sweep.Sweep, optional
+        The sweep. Not needed when ``curves`` is given.
+    curves : list of ptm.sweep.Curve, optional
+        Curves to draw instead of those of ``sweep``.
+    field : str, optional
+        Field, default "temperature".
+    xlabel, ylabel : str, optional
+        Default: local solar time, and the field with its units.
+    title : str, optional
+    cmap : str, optional
+        Default :data:`CMAP_SWEEP`.
+    ax : matplotlib.axes.Axes, optional
+    save : str or path, optional
+        File to write, at 200 dpi.
+    show : bool, optional
+    legend_title : str, optional
+        Names the parameter, and the entries then show its value alone.
+    **kwargs
+        Passed to :meth:`ptm.sweep.Sweep.curves`, such as ``of``, ``lat`` and
+        ``lon``.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+
+    Raises
+    ------
+    RuntimeError
+        If there are no curves.
+    TypeError
+        If neither a sweep nor ``curves`` is given.
     """
     plt = styled()
     from . import pubstyle
@@ -1154,11 +1475,10 @@ def plot_sweep_curves(sweep=None, curves=None, field='temperature',
 
 
 def _sweep_colorbar(fig, ax, curves, cmap, label):
-    """A colorbar standing in for an unreadably long legend.
+    """Colorbar of the sweep parameter in place of a long legend.
 
-    Only meaningful when the grid has one numeric axis; with more than one the
-    curves are ordered but not on a single scale, so the ramp is left
-    unlabeled rather than given a misleading axis.
+    Drawn only when exactly one parameter is numeric in every curve. In any
+    other case nothing is drawn and None is returned.
     """
     import matplotlib.pyplot as plt
     from matplotlib.cm import ScalarMappable
@@ -1189,15 +1509,53 @@ def plot_sweep_residuals(sweep=None, obs_x=None, obs_y=None, obs_sigma=None,
                          ylabel=None, obs_label="observed", cmap=CMAP_SWEEP,
                          title=None, save=None, show=False, legend_title=None,
                          **kwargs):
-    """Model curves against observations, with model-minus-observation below.
+    """Model curves against observations, with model minus observation below.
 
-    ``obs_x``/``obs_y`` are the observations, ``obs_sigma`` their uncertainty
-    (a scalar or per-point). Each model curve is interpolated onto ``obs_x``
-    for the residual panel; a model whose x-range does not cover an
-    observation contributes nothing there rather than an extrapolation, and
-    says so.
+    Two stacked panels share the x-axis. Each curve is interpolated linearly
+    onto ``obs_x`` for the residuals. Observations outside a curve's x-range
+    are left out of its residuals, not extrapolated, with a warning.
 
-    Two stacked panels sharing one x-axis -- never two y-scales on one axes.
+    Parameters
+    ----------
+    sweep : ptm.sweep.Sweep, optional
+        The sweep. Not needed when ``curves`` is given.
+    obs_x, obs_y : array_like
+        Observations. Required.
+    obs_sigma : float or array_like, optional
+        Uncertainty of ``obs_y``, drawn as error bars and as a band about
+        zero in the residual panel.
+    curves : list of ptm.sweep.Curve, optional
+        Curves to draw instead of those of ``sweep``.
+    field : str, optional
+        Field, default "temperature".
+    xlabel, ylabel : str, optional
+        Default: local solar time, and the field with its units. The units
+        in parentheses in ``ylabel`` label the residual axis.
+    obs_label : str, optional
+        Legend entry of the observations, default "observed".
+    cmap : str, optional
+        Default :data:`CMAP_SWEEP`.
+    title : str, optional
+    save : str or path, optional
+        File to write, at 200 dpi.
+    show : bool, optional
+    legend_title : str, optional
+        Names the parameter, and the entries then show its value alone.
+    **kwargs
+        Passed to :meth:`ptm.sweep.Sweep.curves`.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+
+    Raises
+    ------
+    ValueError
+        If ``obs_x`` or ``obs_y`` is missing.
+    RuntimeError
+        If there are no curves.
+    TypeError
+        If neither a sweep nor ``curves`` is given.
     """
     plt = styled()
     from . import pubstyle
@@ -1219,9 +1577,8 @@ def plot_sweep_residuals(sweep=None, obs_x=None, obs_y=None, obs_sigma=None,
         2, 1, sharex=True, figsize=(pubstyle.DOUBLE_W, 0.75 * pubstyle.DOUBLE_W),
         gridspec_kw={"height_ratios": [2.2, 1.0]})
 
-    # A marker per residual is right for a handful of observations and is
-    # clutter for hundreds: at 192 samples x 5 curves the markers merge into a
-    # band and hide the trend they were meant to show.
+    # Residual markers for up to 40 observations. Beyond that they merge into
+    # a band and hide the trend.
     marker = "o" if obs_x.size <= 40 else None
 
     for curve, color, style in zip(curves, colors, styles):
