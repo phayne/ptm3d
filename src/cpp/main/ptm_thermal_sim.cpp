@@ -29162,7 +29162,7 @@ int main(int argc, char** argv) {
                                      " empty (CPU thermal path). '" << spath
                                   << "' therefore holds the UN-COUPLED iter-0 column;"
                                      " the next chunk resumes radiation-fed faces from"
-                                     " it. This is  on the CPU path, not a"
+                                     " it. This is a limit of the CPU path, not a"
                                      " write failure.\n";
                     } else if (!ok) {
                         std::cerr << " WARNING: cannot re-read the iter-0 checkpoint -- "
