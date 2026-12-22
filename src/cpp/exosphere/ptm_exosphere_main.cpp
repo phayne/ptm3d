@@ -2486,8 +2486,8 @@ int main(int argc, char** argv)
             std::cout << "                         refresh threshold (legacy; reproduces earlier products)\n";
             std::cout << "  --no-lag-barrier       Legacy well-mixed layer: lost ice becomes non-ice volume and\n";
             std::cout << "                         nothing limits sublimation but the exposed ice area (for\n";
-            std::cout << "                         comparison; default: the lag-layer diffusion barrier). To match\n";
-            std::cout << "                         products made without the lag, also use --albedo-response rescale\n";
+            std::cout << "                         comparison; default: the lag-layer diffusion barrier). To reproduce\n";
+            std::cout << "                         products from before the lag barrier, also use --albedo-response rescale\n";
             std::cout << "  Lag barrier (default on in --multiscale): sublimation J_0 f / (1 + d/l) through a lag\n";
             std::cout << "  of thickness d left by the lost ice; sputtering is not barriered; deposition beyond\n";
             std::cout << "  the face's loss builds an unbarriered frost veneer; the lag darkens the face,\n";

@@ -85,8 +85,8 @@ inline void reportEmbreeIsaOnce(RTCDevice device) {
             << "         Package-manager builds, Homebrew's included, are usually SSE2-only.\n"
             << "         The ISA also changes results slightly: grazing occlusion\n"
             << "         verdicts differ between ISA kernels, so temperatures\n"
-            << "         on grazing-sun faces can differ by hundredths of a\n"
-            << "         kelvin.\n"
+            << "         on grazing-sun faces can differ by up to about\n"
+            << "         0.01 K.\n"
             << "         For a multi-ISA build, see INSTALL.md,\n"
             << "         \"Embree ISA (performance)\"." << std::endl;
     } else if (cpu_has_avx512 && !ray16) {

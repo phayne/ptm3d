@@ -6907,7 +6907,7 @@ void IlluminationModel::warnPrimaryBudgetUnconfiguredOnce() const {
     static std::once_flag once;
     std::call_once(once, [](){
         std::cerr << "[illumination] NOTE: the per-face primary-disk ray budget was "
-                     "never armed (setPrimaryDiskBudget not called, or its emissivity was not positive). "
+                     "never armed (setPrimaryDiskBudget not called, or called with a non-positive emissivity). "
                      "Every escalating face casts all PRIMARY_DISK_SAMPLES rays: "
                      "full accuracy at full cost. "
                      "Warned once." << std::endl;
