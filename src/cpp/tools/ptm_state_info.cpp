@@ -732,8 +732,8 @@ int main(int argc, char** argv) {
         if (!have_tr) {
             std::printf("\nNOT RECORDED BY THE v1 FORMAT (each one is a known gap of v1):\n"
                         "  depth grid z[]      no  -- a restore onto a different grid with the\n"
-                        "                             same layer count is accepted with no\n"
-                        "                             warning\n"
+                        "                             same layer count is accepted without\n"
+                        "                             notice\n"
                         "  epoch / time        no  -- a wrong-epoch restore is undetectable\n"
                         "                             (no epoch to compare)\n"
                         "  body, properties    no      mesh identity      no\n"
