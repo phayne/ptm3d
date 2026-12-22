@@ -1,28 +1,12 @@
-"""What an ice product in a run's ``statistics/`` directory means, verified.
+"""Criterion of the ice-stability products in a run's ``statistics/`` directory.
 
-``statistics/ice_depth.bin`` has held two different quantities: the depth of
-the flux-threshold criterion (engines before the retention criterion), and the
-depth of the ice table after the retention age (since). A reader must not
-assume which. The engine and ``ptm_merge_chunks`` write, beside the retention
-products, ``ice_retention.txt`` with one ``file_crc32: <name> <hex>`` line per
-product file; this module establishes the criterion from that record and the
-bytes on disk:
-
-``retention``
-    the record is present and its checksum matches the file: the file is the
-    retention product the record describes.
-``legacy_flux``
-    ``ice_depth.bin`` with no record beside it: written by an engine before
-    the retention criterion, so it is the flux-threshold depth. Only
-    ``ice_depth.bin`` can be legacy; the other retention files never existed
-    without a record.
-``unverified``
-    a record without checksums (written before they were added), a checksum
-    that does not match (the file is not the one the record describes: a
-    stale file from an earlier run), or a retention companion with no record.
-    The criterion cannot be established; readers refuse or label it so.
-
-Standard library only.
+``statistics/ice_depth.bin`` is the ice-table depth after the retention age
+when the engine or ``ptm_merge_chunks`` wrote it with the retention criterion,
+and the flux-threshold depth when an engine without the retention criterion
+wrote it. Beside the retention products the writer puts ``ice_retention.txt``,
+with one ``file_crc32: <name> <8 hex digits>`` line per product file. This
+module compares those checksums with the bytes on disk to decide which
+criterion a file holds. It uses the standard library only.
 """
 
 from __future__ import annotations
@@ -33,7 +17,8 @@ from pathlib import Path
 
 RETENTION_RECORD = "ice_retention.txt"
 
-# The files the retention criterion writes, all described by the record.
+#: The six files the retention criterion writes, all listed in the record
+#: (writeIceRetentionProducts in src/cpp/ice/ice_retention.cpp).
 RETENTION_FILES = (
     "ice_depth.bin",
     "ice_table_layer.bin",
@@ -43,23 +28,34 @@ RETENTION_FILES = (
     "ice_exposed_loss_tau.bin",
 )
 
+#: Criterion labels returned by :func:`provenance`.
 RETENTION, LEGACY_FLUX, UNVERIFIED = "retention", "legacy_flux", "unverified"
 
 
 class IceProvenanceError(ValueError):
-    """An ice product whose criterion cannot be established."""
+    """An ice product that is absent or whose criterion cannot be established."""
 
 
 @dataclass(frozen=True)
 class IceProductProvenance:
-    """``criterion`` is ``retention``, ``legacy_flux`` or ``unverified``;
-    ``reason`` says why, in one sentence a user can act on."""
+    """Criterion of one ice product file.
+
+    Attributes
+    ----------
+    name : str
+        File name in ``statistics/``, e.g. ``ice_depth.bin``.
+    criterion : str
+        ``retention``, ``legacy_flux`` or ``unverified``.
+    reason : str
+        One sentence giving the reason, for display to the user.
+    """
     name: str
     criterion: str
     reason: str
 
     @property
     def verified(self) -> bool:
+        """True if the file is a retention product matching its record."""
         return self.criterion == RETENTION
 
 
@@ -67,8 +63,12 @@ _CRC_CACHE: dict = {}
 
 
 def _file_crc32(path: Path) -> int:
-    """zlib.crc32 of the file, cached on (path, size, mtime): a viewer asks
-    for the label of the same multi-megabyte file on every redraw."""
+    """CRC-32 of a file's bytes, as ``zlib.crc32``.
+
+    Results are cached on path, size and modification time, because a viewer
+    asks for the label of the same large file on every redraw. The cache is
+    cleared when it holds more than 64 entries.
+    """
     st = path.stat()
     key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
     if key not in _CRC_CACHE:
@@ -79,8 +79,20 @@ def _file_crc32(path: Path) -> int:
 
 
 def read_record_checksums(stats_dir) -> dict | None:
-    """``{file name: crc32}`` from ``ice_retention.txt``; ``None`` when there
-    is no record. A record without checksum lines gives ``{}``."""
+    """Read the file checksums listed in ``ice_retention.txt``.
+
+    Parameters
+    ----------
+    stats_dir : str or pathlib.Path
+        The ``statistics/`` directory of a run.
+
+    Returns
+    -------
+    dict or None
+        ``{file name: crc32}``, or None if there is no record. A record
+        without checksum lines gives an empty dict. A ``file_crc32:`` line
+        that does not have three fields or a hexadecimal checksum is skipped.
+    """
     path = Path(stats_dir) / RETENTION_RECORD
     if not path.is_file():
         return None
@@ -97,8 +109,30 @@ def read_record_checksums(stats_dir) -> dict | None:
 
 
 def provenance(stats_dir, name: str = "ice_depth.bin") -> IceProductProvenance | None:
-    """The criterion of ``statistics/<name>`` (a file of ``RETENTION_FILES``),
-    or ``None`` when the file is absent."""
+    """Criterion of one ice product, from its record and its bytes.
+
+    The file is ``retention`` when ``ice_retention.txt`` lists it with a
+    checksum equal to the CRC-32 of the file. It is ``legacy_flux`` when the
+    file is ``ice_depth.bin`` and there is no record: the flux-threshold
+    depth, written before the retention criterion existed. Only
+    ``ice_depth.bin`` can be ``legacy_flux``, since the other retention files
+    are always written with a record. Every other case is ``unverified``: a
+    retention file without a record, a record without checksums or without
+    this file, or a checksum that does not match, as for a stale file left by
+    an earlier run.
+
+    Parameters
+    ----------
+    stats_dir : str or pathlib.Path
+        The ``statistics/`` directory of a run.
+    name : str, optional
+        File name, one of ``RETENTION_FILES``. Default ``"ice_depth.bin"``.
+
+    Returns
+    -------
+    IceProductProvenance or None
+        The criterion and the reason for it, or None if the file is absent.
+    """
     stats_dir = Path(stats_dir)
     path = stats_dir / name
     if not path.is_file():
@@ -130,9 +164,25 @@ def provenance(stats_dir, name: str = "ice_depth.bin") -> IceProductProvenance |
 
 
 def require_retention(stats_dir, name: str = "ice_depth.bin") -> IceProductProvenance:
-    """``provenance`` for a reader that needs the retention product: raises
-    ``IceProvenanceError`` unless it is verified (a legacy flux file, an
-    unverifiable file, or no file)."""
+    """Criterion of an ice product that must be the retention product.
+
+    Parameters
+    ----------
+    stats_dir : str or pathlib.Path
+        The ``statistics/`` directory of a run.
+    name : str, optional
+        File name, one of ``RETENTION_FILES``. Default ``"ice_depth.bin"``.
+
+    Returns
+    -------
+    IceProductProvenance
+        The verified criterion, ``retention``.
+
+    Raises
+    ------
+    IceProvenanceError
+        If the file is absent, ``legacy_flux`` or ``unverified``.
+    """
     p = provenance(stats_dir, name)
     if p is None:
         raise IceProvenanceError(f"{Path(stats_dir) / name}: not present")
@@ -142,11 +192,27 @@ def require_retention(stats_dir, name: str = "ice_depth.bin") -> IceProductProve
 
 
 def display_label(stats_dir, name: str, label: str, units: str = "") -> str:
-    """The label a viewer shows for ``statistics/<name>``: ``label`` for a
-    verified retention file or a file this module does not cover; for the
-    legacy ``ice_depth.bin``, what it is (the flux-criterion depth); for an
-    unverifiable file, ``label`` marked as such. ``units`` (for example
-    ``" (m)"``) is appended after the name in every case."""
+    """Label for a viewer to show for ``statistics/<name>``.
+
+    Parameters
+    ----------
+    stats_dir : str or pathlib.Path
+        The ``statistics/`` directory of a run.
+    name : str
+        File name.
+    label : str
+        Label of the field.
+    units : str, optional
+        Unit text appended to the label, e.g. ``" (m)"``. Default ``""``.
+
+    Returns
+    -------
+    str
+        ``label + units`` for a file outside ``RETENTION_FILES``, an absent
+        file or a verified retention file. ``"Ice Depth, Flux Criterion,
+        Legacy Run" + units`` for a ``legacy_flux`` file. ``label + units +
+        " [Criterion Unverified]"`` for an ``unverified`` file.
+    """
     if name not in RETENTION_FILES:
         return label + units
     p = provenance(stats_dir, name)
