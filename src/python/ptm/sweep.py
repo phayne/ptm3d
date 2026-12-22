@@ -1,76 +1,12 @@
-"""Parameter sweeps: one base config, a grid, N runs, one collection of Results.
+"""Parameter sweeps: one base config, a grid of values, one engine run per point.
 
-The friction audit counted **19 independent sweep implementations in this
-repository sharing zero lines of code**, driving the engine through **9
-different config-mutation mechanisms**, for about **1,610 lines** of bespoke
-machinery -- and **51% of all shipped YAML configs are near-duplicates
-differing in three lines or fewer**, including a latitude x DEM product frozen
-into 40 files. This module is the shared thing those 19 sites each re-typed.
-
-    from ptm import Sweep
-
-    sweep = Sweep("examples/quickstart_asteroid_diurnal.yaml",
-                  grid={"thermal_inertia": [50, 100, 200, 400]})
-    sweep.run()                                  # serial; skips finished points
-
-    ti = sweep.values("thermal_inertia")
-    tmax = sweep.collect(lambda r: r.stat("temperature", "max").max())
-
-What it does, and why each piece is here rather than in the caller
-------------------------------------------------------------------
-
-**Serial by default.** There is one GPU on this machine, and 18 of the 19
-existing sweeps are serial *by choice* for that reason. ``jobs > 1`` is
-available, is CPU-only-safe, and refuses to start when the generated configs
-ask for the GPU.
-
-**Resumable.** Long sweeps get interrupted. Each point writes
-``sweep_point.json`` before it starts and rewrites it when it finishes, so a
-re-run skips what is genuinely done and re-runs what is not -- including a
-point that was killed mid-flight, which is the case a "does the output
-directory exist?" check gets wrong. Every skip and every re-run says why.
-
-**The swept values travel with the result.** Of the ten-odd sites that needed
-this, one did it; the consequence is a figure script in this repo that
-hard-codes ``{"alb008": 0.08, ...}`` because the run directories do not record
-what was swept. Here the parameters are in ``sweep_point.json`` next to the
-outputs, and :meth:`Sweep.values` reads them back.
-
-**Two ways to reach the engine, one meaning.** ``albedo`` and
-``constant_thermal_inertia`` are engine CLI flags on newer binaries and config
-keys the engine interprets identically on older ones; which route was taken is
-detected from ``--help`` (never assumed), announced, and recorded per point.
-Any name containing a dot is a config key set verbatim.
-
-**Thermal inertia is two parameters, and you have to say which.** TI is derived
-from ks/rhos/cp here, so "TI = 200" has two answers and the engine implements
-both:
-
-``thermal_inertia``
-    ``--thermal-inertia``: ``ks = TI^2/(rhos*cp(273 K))`` with ``kd`` scaled by
-    the same factor, so the depth contrast is preserved. **Flag only.** There
-    is no config route, because building one would mean this module evaluating
-    the body's cp polynomial -- and on the Moon ``cp0`` is that polynomial's
-    constant term, ``-3.6125 J/kg/K``. An engine without the flag gets an error
-    naming the alternative, never a quiet switch to different physics.
-``constant_thermal_inertia``
-    ``--constant-thermal-inertia`` or
-    ``thermophysical.constant_thermal_inertia``: ``cp = TI^2/(ks*rhos)`` with
-    ``chi=0``, ``kd=ks``, ``rhod=rhos``, so TI is exactly constant in
-    temperature and depth. Works on any engine.
-
-The two give measurably different diurnal amplitudes on the same config; how
-different depends on the body, the mesh and the window, so measure it on your
-own case and state the aggregation you used. The engine refuses a run given
-both, and so does this module.
-
-No physics is computed here. Every named parameter maps onto a knob the
-*engine* interprets, and anything else is a config key set verbatim.
-
-**No engine needed to read one.** Constructing a sweep, listing its points,
-dry-running it, tabulating it, plotting it and reopening a finished one with
-:func:`load_sweep` all work with no compiled binary present; the engine is
-resolved when something actually launches.
+:class:`Sweep` writes a config for each point of a parameter grid, runs the
+engine on it in its own directory and records the parameters, the config hash
+and the outcome in ``sweep_point.json`` beside the outputs. A second call to
+:meth:`Sweep.run` skips the points that finished. The results are then
+collected as arrays, tables or curves in grid order, and :func:`load_sweep`
+reopens a finished sweep. No physics is computed here: each parameter is an
+engine flag or a config key that the engine interprets.
 """
 
 from __future__ import annotations
@@ -100,8 +36,8 @@ __all__ = [
     "set_dotted",
 ]
 
-#: A model curve from one grid point: ``label`` for a legend, ``params`` for
-#: provenance, ``x``/``y`` as arrays.
+#: A model curve from one grid point: ``label`` for a legend, ``params`` the
+#: point's parameters, ``x`` and ``y`` arrays.
 Curve = namedtuple("Curve", "label params x y")
 
 _MANIFEST = "sweep.json"
@@ -109,76 +45,74 @@ _POINT_MARKER = "sweep_point.json"
 
 
 def _utc_now():
+    """Current UTC time as ``YYYY-MM-DDTHH:MM:SSZ``."""
     return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-#: Block-wise md5 of a file. Lives in ``ptm.run`` beside the other
-#: engine-identity helpers, since both modules ask it the same question about
-#: the same binary.
+#: Block-wise md5 of a file (:func:`ptm.run.file_md5`).
 _md5 = run_mod.file_md5
 
 
 # --- config plumbing ---------------------------------------------------------
-# get_dotted / set_dotted live in ptm.engine_config -- they are config plumbing,
-# not sweep plumbing, and the next module that needs them should find them
-# there. Re-exported above so `from ptm.sweep import set_dotted` also works.
+# get_dotted and set_dotted are defined in ptm.engine_config and re-exported
+# here, so `from ptm.sweep import set_dotted` also works.
 
 
 # --- the named parameters -----------------------------------------------------
 #
-# THERMAL INERTIA IS TWO PARAMETERS, NOT ONE. TI is derived here -- the
-# primaries are ks/kd/rhos/rhod/cp0/chi -- so "set TI to 200" has more than one
-# answer, and the engine implements both:
+# Thermal inertia TI = sqrt(k rho cp) is derived from the primary properties
+# (ks, kd, rhos, rhod, cp0, chi), so a requested TI can be met in two ways. The
+# engine implements both:
 #
 #   thermal_inertia            --thermal-inertia
-#                              ks = TI^2/(rhos*cp(273 K)), kd scaled by the same
-#                              factor. Densities, cp(T) and chi untouched, so
-#                              the depth contrast is preserved. Resolves onto
-#                              thermophysical.{ks,kd}_override. This is the
-#                              convention already used by ema_campaign_driver,
-#                              divval_sweep and the shipped ti200_check config.
+#                              ks = TI^2/(rhos cp(273 K)), with kd scaled by
+#                              the same factor, through
+#                              thermophysical.{ks,kd}_override. Densities,
+#                              cp(T) and chi are unchanged, so the depth
+#                              contrast is kept and TI varies with temperature
+#                              about the request. The surface diffusivity
+#                              ks/(rhos cp) grows as TI^2.
 #
-#   constant_thermal_inertia   --constant-thermal-inertia,
+#   constant_thermal_inertia   --constant-thermal-inertia, or the key
 #                              thermophysical.constant_thermal_inertia
-#                              cp = TI^2/(ks*rhos) instead, plus chi=0, kd=ks,
-#                              rhod=rhos, so TI is exactly constant in
-#                              temperature AND depth -- and the diffusivity
-#                              moves along the axis where the other holds it.
+#                              cp = TI^2/(ks rhos), with chi = 0, kd = ks and
+#                              rhod = rhos, so TI is constant in temperature
+#                              and depth. The diffusivity ks^2/TI^2 falls as
+#                              TI^-2.
 #
-# They are not interchangeable: they produce measurably different diurnal
-# amplitudes on the same config. The engine refuses if both are given, and so
-# does this module.
+# The two give different diurnal amplitudes on the same config. The engine
+# stops a run given both, and Sweep rejects a grid that sets both.
 #
-# The first has NO config-file route here, deliberately. Reproducing it in YAML
-# would mean this wrapper evaluating the body's cp polynomial at 273 K, which is
-# physics it does not do -- and on the Moon cp0 is the CONSTANT TERM of that
-# polynomial, -3.6125 J/kg/K, so the naive sqrt(k*rho*cp0) is not even a real
-# number. An engine without the flag therefore gets an error naming the other
-# convention, never a quiet substitution of different physics.
+# thermal_inertia has no config-key route. One would need cp(T) of the body
+# evaluated at 273 K here, and for the Moon cp0 is only the constant term of
+# that polynomial (-3.6125 J kg^-1 K^-1). An engine without the flag therefore
+# gets an error that names the other convention.
 #
-# The two config-key parameters below were checked against the engine on a
-# GENERIC body as well as a built-in one, because generic_body.surface.* is
-# normally the only place a generic body's properties are read and a
-# body-class-dependent mapping would have been the obvious guess. Measured on
-# quickstart_asteroid_diurnal, binary f0f66a09:
-#   * thermophysical.albedo_override 0.30 and generic_body.surface.albedo 0.30
-#     produce byte-identical temperature statistics (max|diff| = 0.0 K);
-#   * thermophysical.constant_thermal_inertia 200 reproduces the engine's own
-#     derivation cp = TI^2/(ks*rhos) = 3200 exactly (max|diff| = 8.4e-05 K
-#     against a run that sets cp0 = 3200 directly).
-# One mechanism therefore covers both body classes, and this module needs no
-# body-class branch.
+# The config keys albedo_override and constant_thermal_inertia act on generic
+# bodies as well as built-in ones, so no branch on the body class is needed.
 
 class _NamedParameter:
-    """One physical parameter, and how it reaches the engine.
+    """A swept physical parameter and the ways it reaches the engine.
 
-    ``flag`` is what a new enough engine accepts on the command line.
-    ``config_key`` is the YAML key an older one reads for the *same* quantity
-    with the *same* meaning -- not an approximation of it -- or ``None`` when
-    no such key exists, in which case the flag is the only route and its
-    absence is an error rather than a fallback. ``check`` reports config states
-    in which the setting would be silently weakened, because a sweep whose axis
-    quietly does nothing is the failure this module exists to prevent.
+    Parameters
+    ----------
+    name : str
+        Axis name.
+    flag : str
+        Engine command-line flag.
+    config_key : str or None
+        Dotted config key with the same meaning as the flag, or None when the
+        flag is the only route.
+    units : str
+        Units, for messages.
+    note : str
+        One-line description of the convention, for messages.
+    check : callable
+        ``check(base_config) -> list of str``: warnings about config settings
+        under which the parameter would have little or no effect.
+    no_config_route : str, optional
+        Why there is no config key, for the error message. Set only when
+        ``config_key`` is None.
     """
 
     def __init__(self, name, flag, config_key, units, note, check,
@@ -189,25 +123,37 @@ class _NamedParameter:
         self.units = units
         self.note = note
         self._check = check
-        #: Why there is no config key, for the error message. Set iff
-        #: ``config_key`` is None.
         self.no_config_route = no_config_route
 
     @property
     def flag_only(self):
+        """True when the parameter has no config key."""
         return self.config_key is None
 
     def overrides(self, value):
-        """``{dotted_key: value}`` for the config route."""
+        """``{config_key: float(value)}`` for the config route.
+
+        Raises
+        ------
+        RuntimeError
+            If the parameter has no config key.
+        """
         if self.flag_only:
             raise RuntimeError(f"{self.name} has no config route")
         return {self.config_key: float(value)}
 
     def warnings(self, config):
+        """Warnings from ``check`` for a config dict (list of str)."""
         return self._check(config)
 
 
 def _check_thermal_inertia(config):
+    """Warnings for a ``thermal_inertia`` axis on this base config.
+
+    Under ``conductivity_model: martinez2021`` the conductivity does not use
+    ks or kd, so every point would give the same result. The convention is
+    always stated.
+    """
     out = []
     thermo = config.get("thermophysical") or {}
     if str(thermo.get("conductivity_model", "")).strip() == "martinez2021":
@@ -226,6 +172,11 @@ def _check_thermal_inertia(config):
 
 
 def _check_constant_thermal_inertia(config):
+    """Warnings for a ``constant_thermal_inertia`` axis on this base config.
+
+    The engine stops a run that combines constant_thermal_inertia with
+    ``conductivity_model: martinez2021``. The convention is always stated.
+    """
     out = []
     thermo = config.get("thermophysical") or {}
     if str(thermo.get("conductivity_model", "")).strip() == "martinez2021":
@@ -243,10 +194,11 @@ def _check_constant_thermal_inertia(config):
 
 
 def _check_albedo(config):
+    """Warnings for an ``albedo`` axis: a per-face albedo map takes precedence."""
     out = []
     illum = config.get("illumination") or {}
-    # illumination.use_albedo_map defaults to TRUE in the engine, so an absent
-    # key is the dangerous case, not the safe one.
+    # illumination.use_albedo_map defaults to true in the engine, so a missing
+    # key means a map is used
     uses_map = illum.get("use_albedo_map", True)
     if uses_map or str(illum.get("albedo_map", "")).strip():
         out.append(
@@ -257,8 +209,10 @@ def _check_albedo(config):
     return out
 
 
-#: The parameters that have an engine flag. Everything else is a dotted config
-#: key, applied verbatim.
+#: Axis names delivered by an engine flag or its equivalent config key
+#: (``thermal_inertia``, ``constant_thermal_inertia``, ``albedo``). Values are
+#: in SI units (TI in J m^-2 K^-1 s^-1/2). Any other axis is a dotted config key
+#: or a label axis.
 NAMED_PARAMETERS = {
     "thermal_inertia": _NamedParameter(
         "thermal_inertia", "--thermal-inertia", None,
@@ -283,15 +237,20 @@ NAMED_PARAMETERS = {
         _check_albedo),
 }
 
-#: Axis names the engine itself refuses to accept together, because they are
-#: two conventions for one quantity.
+#: Pairs of named parameters that cannot be set together, because they are two
+#: conventions for one quantity. The engine also stops a run given both.
 MUTUALLY_EXCLUSIVE = (("thermal_inertia", "constant_thermal_inertia"),)
 
 
 # --- one point ----------------------------------------------------------------
 
 def _format_value(value):
-    """A filesystem-safe token for a parameter value."""
+    """A parameter value as a token for a directory name.
+
+    Floats use ``%g``. ``.`` becomes ``p``, ``-`` becomes ``m``, ``/`` becomes
+    ``-``, and ``+`` and spaces are dropped. Booleans become ``true`` or
+    ``false``.
+    """
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, float):
@@ -303,13 +262,54 @@ def _format_value(value):
 
 
 def default_point_name(params):
-    """``{'thermal_inertia': 100.0}`` -> ``'thermal_inertia-100'``."""
+    """Directory name of a grid point.
+
+    Each parameter gives ``<last part of the key>-<value>``, and the parts are
+    joined with ``__``.
+
+    Parameters
+    ----------
+    params : dict
+        ``{axis name: value}`` of the point.
+
+    Returns
+    -------
+    str
+        For example ``{'albedo': 0.12, 'thermal.equilibration_orbits': 5}``
+        gives ``'albedo-0p12__equilibration_orbits-5'``.
+    """
     return "__".join(f"{key.split('.')[-1]}-{_format_value(value)}"
                      for key, value in params.items())
 
 
 class SweepPoint:
-    """One grid point: its parameters, its run directory, its Results."""
+    """One grid point of a :class:`Sweep`: parameters, run directory, results.
+
+    Points are created by :class:`Sweep`. The run directory holds
+    ``config.yaml`` (the config the point runs), ``engine.log`` (the engine
+    output, each warning and error line prefixed), ``sweep_point.json`` (the
+    record of the point) and the engine's outputs.
+
+    Parameters
+    ----------
+    sweep : Sweep
+        The sweep the point belongs to.
+    index : int
+        Position in grid order.
+    coords : sequence of int
+        Index of the value on each axis.
+    params : dict
+        ``{axis name: value}``.
+
+    Attributes
+    ----------
+    sweep, index, coords, params
+        As above.
+    name : str
+        Directory name, from ``name_from`` or :func:`default_point_name`.
+    dir : pathlib.Path
+        Run directory, ``sweep.outdir / name``.
+    """
 
     def __init__(self, sweep, index, coords, params):
         self.sweep = sweep
@@ -326,44 +326,47 @@ class SweepPoint:
         return (f"<SweepPoint {self.index} {self.name} "
                 f"status={self.status()}>")
 
-    # -- files ---------------------------------------------------------------
+    # --- files ---------------------------------------------------------------
 
     @property
     def marker_path(self):
+        """Path of ``sweep_point.json``."""
         return self.dir / _POINT_MARKER
 
     @property
     def config_path(self):
+        """Path of the generated ``config.yaml``."""
         return self.dir / "config.yaml"
 
     @property
     def log_path(self):
+        """Path of ``engine.log``."""
         return self.dir / "engine.log"
 
     def marker(self):
-        """The recorded ``sweep_point.json``, or ``{}``."""
+        """Contents of ``sweep_point.json``, or ``{}`` if it is missing or unreadable."""
         try:
             return json.loads(self.marker_path.read_text())
         except (OSError, ValueError):
             return {}
 
     def status(self):
+        """Recorded status (``'running'``, ``'complete'``, ``'failed'``), else ``'pending'``."""
         return self.marker().get("status", "pending")
 
-    # -- the config this point runs -------------------------------------------
+    # --- the config this point runs -------------------------------------------
 
     def config(self):
-        """The full config dict for this point (base + overrides)."""
+        """Config dict of this point: the base config with the sweep's overrides,
+        the point's config-routed parameters, the derived keys and
+        ``output.directory`` set to :attr:`dir`."""
         return self.sweep._config_for(self.params, self.dir)
 
     def config_text(self):
-        """The YAML this point runs, serialized once and kept.
+        """The YAML text this point runs, serialized on first use and cached.
 
-        :meth:`completeness` hashes this, and it is called for every point by
-        ``run()``, ``collect()``, ``table()`` and ``curves()`` alike -- four
-        deep copies and four YAML dumps per point per figure without the
-        cache. A Sweep's base config and overrides do not change over its
-        lifetime, so one serialization per point is all there is.
+        The cache assumes the sweep's base config and overrides do not change
+        after construction.
         """
         if self._config_text is None:
             import yaml
@@ -372,17 +375,23 @@ class SweepPoint:
         return self._config_text
 
     def config_sha256(self):
+        """SHA-256 of :meth:`config_text`, in hexadecimal."""
         if self._config_sha is None:
             self._config_sha = hashlib.sha256(
                 self.config_text().encode("utf-8")).hexdigest()
         return self._config_sha
 
     def command(self):
-        """The engine argv for this point.
+        """Engine command line for this point.
 
-        With no engine resolved the argv names ``ptm_thermal_sim`` rather than
-        a path, so ``--dry-run`` still shows what would be run; ``run()`` and
-        :meth:`execute` resolve for real first, and fail if they cannot.
+        The command is ``<engine> --config <dir>/config.yaml``, then the flags
+        of the flag-routed parameters, then the sweep's ``engine_args``. If no
+        engine is found the command names ``ptm_thermal_sim``, so a dry run
+        can still print it.
+
+        Returns
+        -------
+        list of str
         """
         engine = self.sweep.exe_or_none
         cmd = [str(engine) if engine else "ptm_thermal_sim",
@@ -391,10 +400,19 @@ class SweepPoint:
         cmd.extend(str(a) for a in self.sweep.engine_args)
         return cmd
 
-    # -- completeness ----------------------------------------------------------
+    # --- completeness ----------------------------------------------------------
 
     def outputs_present(self):
-        """Whether the run directory holds a run the readers can open."""
+        """Whether the run directory holds outputs the readers can open.
+
+        Returns
+        -------
+        ok : bool
+            True if ``metadata.txt`` exists and ``statistics/`` holds at least
+            one ``.bin`` file.
+        reason : str
+            What is missing, or ``""``.
+        """
         if not (self.dir / "metadata.txt").is_file():
             return False, "metadata.txt is missing"
         stats = self.dir / "statistics"
@@ -403,7 +421,18 @@ class SweepPoint:
         return True, ""
 
     def completeness(self):
-        """``(is_complete, reason)`` -- the resume decision, with its reason."""
+        """Whether this point has finished, with the reason.
+
+        A point is complete when ``sweep_point.json`` records status
+        ``complete``, its recorded config hash equals :meth:`config_sha256`
+        and :meth:`outputs_present` is true.
+
+        Returns
+        -------
+        complete : bool
+        reason : str
+            ``'complete'``, ``'not run yet'``, or why the point must run again.
+        """
         marker = self.marker()
         if not marker:
             if self.dir.is_dir() and any(self.dir.iterdir()):
@@ -424,13 +453,17 @@ class SweepPoint:
         return True, "complete"
 
     def is_complete(self):
+        """True if :meth:`completeness` says the point has finished."""
         return self.completeness()[0]
 
-    # -- results ----------------------------------------------------------------
+    # --- results ----------------------------------------------------------------
 
     @property
     def results(self):
-        """A :class:`ptm.results.Results` for this point's output directory."""
+        """:class:`ptm.results.Results` of this point, opened on first use.
+
+        Raises :class:`RuntimeError` if the point is not complete.
+        """
         if self._results is None:
             ok, why = self.completeness()
             if not ok:
@@ -440,17 +473,39 @@ class SweepPoint:
             self._results = Results(self.dir, **self.sweep.results_kwargs)
         return self._results
 
-    # -- execution ---------------------------------------------------------------
+    # --- execution ---------------------------------------------------------------
 
     def _write_marker(self, **fields):
+        """Update ``sweep_point.json`` with ``fields``, keeping the other entries."""
         record = self.marker()
         record.update(fields)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.marker_path.write_text(json.dumps(record, indent=2, default=str))
 
     def execute(self, echo=True):
-        """Write the config, run the engine, record the outcome. Returns status."""
-        _ = self.sweep.exe        # resolve, and fail here rather than mid-write
+        """Write the config, run the engine and record the outcome.
+
+        ``sweep_point.json`` is written with status ``running`` before the
+        engine starts, so a point that is interrupted is not taken as complete.
+        The point is ``complete`` if the engine exits 0 within the timeout and
+        :meth:`outputs_present` is true, and ``failed`` otherwise.
+
+        Parameters
+        ----------
+        echo : bool, optional
+            Print a one-line result to stderr. Default True.
+
+        Returns
+        -------
+        str
+            ``'complete'`` or ``'failed'``.
+
+        Raises
+        ------
+        FileNotFoundError
+            If no engine binary is found.
+        """
+        _ = self.sweep.exe        # find the engine before anything is written
         self.dir.mkdir(parents=True, exist_ok=True)
         self.config_path.write_text(self.config_text())
         command = self.command()
@@ -472,9 +527,8 @@ class SweepPoint:
 
         started = time.monotonic()
         with open(self.log_path, "w") as log:
-            # No lock: EngineProcess pumps both pipes from the calling thread,
-            # so every callback for this point arrives on one thread, and each
-            # point writes its own log file even under jobs > 1.
+            # No lock is needed: EngineProcess calls back on the calling
+            # thread, and each point has its own log file even with jobs > 1
             def write(prefix, text):
                 log.write(f"{prefix}{text}\n")
                 log.flush()
@@ -515,53 +569,102 @@ class SweepPoint:
 # --- the sweep -----------------------------------------------------------------
 
 class Sweep:
-    """A base config, a parameter grid, and the runs they define.
+    """A base config, a parameter grid and the engine runs they define.
+
+    The grid is the cartesian product of the axes in the order given, first
+    axis slowest. Each point gets its own directory under ``outdir`` (see
+    :class:`SweepPoint`), and ``outdir/sweep.json`` records the grid, the
+    route of each axis, the engine and the status of every point.
+    Constructing a sweep, listing it, a dry run, tables, curves and plots need
+    no engine binary. It is looked up when a point is launched or when the
+    route of a named parameter must be read from the engine's ``--help``.
 
     Parameters
     ----------
-    base_config
-        Path to the YAML the sweep varies. It is never modified.
-    grid
-        ``{name: [values...]}``. Iterated as a cartesian product in the order
-        given, first axis slowest. A name in :data:`NAMED_PARAMETERS`
-        (``thermal_inertia``, ``constant_thermal_inertia``, ``albedo``) reaches
-        the engine by flag or by its config key; any other name is treated as a
-        dotted config key (``'thermal.equilibration_orbits'``). See the module
-        docstring on the two thermal-inertia conventions -- they are different
-        physics and this class will not choose between them for you.
-    outdir
-        Where the points go, one directory each. Defaults to the base config's
-        ``output.directory`` with ``_sweep`` appended.
-    overrides
-        ``{dotted_key: value}`` applied to every point, before the grid. The
-        knobs that are the same in all N runs but different from the base
-        config -- an output cadence, a locations file, radiation off.
-    derived
-        ``{dotted_key: callable(params) -> value}``, applied after the grid.
-        This is where a caller puts a relation between parameters -- four of
-        the existing sweeps need one -- and it stays the caller's relation.
-    label_axes
-        Axis names that are *labels*, not config keys: they name the point and
-        feed ``derived``, and are never written into the YAML. Declaring them
-        is required, because the engine accepts unknown keys in silence and a
-        stray ``dem: agenor`` at the top of a generated config would sit there
-        being read by nothing.
-    exe, workdir, env, engine_args
-        The engine to run, where to run it (default: the repository root, which
-        is where the shipped metakernels resolve), its environment, and extra
-        argv appended to every point.
-    use_flags
-        ``'auto'`` (default) detects each named parameter's flag from
-        ``exe --help``; ``True`` requires them; ``False`` always writes config
-        keys instead -- which ``thermal_inertia`` refuses, having none.
-    route
-        ``{axis: 'flag'|'config'}`` decided already, as :func:`load_sweep`
-        passes from the manifest. Supplying it means no engine is consulted.
-    timeout
-        Wall-clock ceiling per point, in seconds.
-    results_kwargs
-        Forwarded to :class:`ptm.results.Results` (``units_style``,
-        ``mesh_units``, ...).
+    base_config : str or pathlib.Path
+        YAML config that the sweep varies. It is not modified.
+    grid : dict
+        ``{name: sequence of values}``. A name in :data:`NAMED_PARAMETERS`
+        reaches the engine by its flag or its config key. A name containing a
+        dot is a config key (``'thermal.equilibration_orbits'``) set in the
+        YAML. Any other name must be listed in ``label_axes``.
+        ``thermal_inertia`` and ``constant_thermal_inertia`` are two
+        conventions with different results, and only one may be set.
+    outdir : str or pathlib.Path, optional
+        Parent directory of the points. Default: the base config's
+        ``output.directory`` (``output`` if unset) with ``_sweep`` appended,
+        relative to the working directory.
+    overrides : dict, optional
+        ``{dotted key: value}`` applied to every point before the grid values.
+    derived : dict, optional
+        ``{dotted key: callable}``. Each callable is called with the point's
+        parameters (dict) and its return value is set after the grid values.
+    label_axes : sequence of str, optional
+        Axes that only name the point and feed ``derived``. They are not
+        written into the YAML, where the engine would read nothing from them.
+    exe : str or pathlib.Path, optional
+        Engine binary. Default: found with
+        :func:`ptm.paths.find_engine_executable`.
+    workdir : str or pathlib.Path, optional
+        Working directory of the engine. Default: the repository checkout that
+        holds the base config, else the one that holds the current directory,
+        else the current directory.
+    env : dict, optional
+        Environment of the engine. None inherits this process's environment.
+    engine_args : sequence, optional
+        Arguments appended to every point's command.
+    use_flags : {'auto', True, False}, optional
+        ``'auto'`` (default) uses a named parameter's flag when the engine's
+        ``--help`` lists it, else its config key. True requires the flags.
+        False always uses config keys, which ``thermal_inertia`` does not
+        have.
+    timeout : float, optional
+        Wall-clock limit per point [s]. None (default) sets no limit.
+    name_from : callable, optional
+        ``name_from(params) -> str`` gives each point's directory name.
+        Default :func:`default_point_name`.
+    results_kwargs : dict, optional
+        Passed to :class:`ptm.results.Results` (``units_style``,
+        ``mesh_units``, ``body_radius_km``).
+    quiet : bool, optional
+        Suppress the progress and route messages on stderr. Default False.
+    route : dict, optional
+        ``{axis: 'flag' or 'config'}`` already decided, as :func:`load_sweep`
+        passes from ``sweep.json``. When given, the engine is not asked.
+
+    Attributes
+    ----------
+    axes : dict
+        ``{name: list of values}``.
+    points : list of SweepPoint
+        The points in grid order.
+    outdir : pathlib.Path
+        Parent directory of the points.
+    workdir : pathlib.Path or None
+        Working directory of the engine.
+    base_config : dict
+        The parsed base config.
+    base_sha256 : str
+        SHA-256 of the base config file.
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``base_config`` does not exist.
+    ValueError
+        If the grid or an axis is empty, a key is both in ``overrides`` and in
+        the grid, an axis name is neither named, dotted nor a label, both
+        thermal-inertia conventions are set, or two points get the same
+        directory name.
+
+    Examples
+    --------
+    >>> from ptm import Sweep                                # doctest: +SKIP
+    >>> sweep = Sweep("examples/quickstart_asteroid_diurnal.yaml",
+    ...               grid={"thermal_inertia": [50, 100, 200, 400]})
+    >>> sweep.run()                          # serial, skips finished points
+    >>> ti = sweep.values("thermal_inertia")
+    >>> tmax = sweep.collect(lambda r: r.stat("temperature", "max").max())
     """
 
     def __init__(self, base_config, grid, outdir=None, overrides=None,
@@ -630,11 +733,8 @@ class Sweep:
         self.workdir = Path(workdir).expanduser().resolve() if workdir else (
             self.root if self.root else None)
 
-        # The engine is resolved lazily, and so is the route that depends on
-        # it. Constructing a sweep, listing its points, writing its table,
-        # plotting it and reopening a finished one are all analysis, and
-        # analysis of results that already exist must not require a compiled
-        # binary to be sitting in build/bin.
+        # The engine and the route that depends on it are looked up on first
+        # use, so that reading existing results needs no compiled binary
         self._exe_arg = exe
         self._exe = None
         self._exe_md5 = None
@@ -655,11 +755,11 @@ class Sweep:
         return (f"<Sweep {self.base_config_path.name} {shape} = "
                 f"{len(self.points)} points -> {self.outdir}>")
 
-    # -- the engine, resolved when it is actually needed -----------------------
+    # --- the engine, looked up on first use -----------------------------------
 
     @property
     def exe_or_none(self):
-        """The engine binary, or ``None`` if it cannot be found."""
+        """The engine binary (pathlib.Path), or None if it cannot be found."""
         if self._exe is None:
             candidate = (Path(self._exe_arg).expanduser() if self._exe_arg
                          else paths.find_engine_executable(
@@ -670,7 +770,7 @@ class Sweep:
 
     @property
     def exe(self):
-        """The engine binary. Raises if it cannot be found."""
+        """The engine binary (pathlib.Path). Raises FileNotFoundError if it cannot be found."""
         found = self.exe_or_none
         if found is None:
             named = f" at {self._exe_arg!r}" if self._exe_arg else ""
@@ -685,7 +785,7 @@ class Sweep:
 
     @property
     def exe_md5(self):
-        """md5 of the engine binary, or ``None`` if it is not resolved."""
+        """md5 of the engine binary in hexadecimal, or None if no binary is found."""
         if self._exe_md5 is None and self.exe_or_none is not None:
             self._exe_md5 = _md5(self.exe_or_none)
         return self._exe_md5
@@ -701,23 +801,23 @@ class Sweep:
 
     @property
     def shape(self):
-        """The grid shape, one entry per axis."""
+        """Grid shape: the number of values on each axis (tuple of int)."""
         return tuple(len(v) for v in self.axes.values())
 
     def axis(self, name):
-        """The values of one axis, in grid order."""
+        """Values of one axis, in grid order (tuple)."""
         return tuple(self.axes[name])
 
-    # -- how each parameter reaches the engine ---------------------------------
+    # --- how each parameter reaches the engine ---------------------------------
 
     @property
     def route(self):
-        """``{axis: 'flag'|'config'}``, decided once and announced.
+        """How each axis reaches the engine: ``{axis: 'flag' or 'config'}``.
 
-        Decided on first use rather than at construction, because deciding it
-        may mean asking the engine what flags it has, and a sweep must be
-        constructible without one. :func:`load_sweep` supplies the recorded
-        route, so reading a finished sweep never asks.
+        Decided on first use, since it may need the engine's ``--help``, and
+        reported once on stderr with the warnings of each named parameter.
+        Raises :class:`RuntimeError` or :class:`FileNotFoundError` when a
+        named parameter cannot be delivered (see ``use_flags``).
         """
         if self._route is None:
             self._route = self._decide_route(self._use_flags)
@@ -727,6 +827,7 @@ class Sweep:
         return self._route
 
     def _no_flag_message(self, param, where):
+        """Error text for a flag-only parameter whose flag cannot be used."""
         return (
             f"grid axis {param.name!r} is delivered only by the engine flag "
             f"{param.flag}, and {where}.\n"
@@ -742,7 +843,22 @@ class Sweep:
             f"config. This module will not pick one for you.")
 
     def _decide_route(self, use_flags):
-        """``{parameter: 'flag'|'config'}``. May need the engine; see :attr:`route`."""
+        """Decide the route of each axis, asking the engine's ``--help`` if needed.
+
+        Dotted keys always go through the config. A named parameter goes by
+        flag when the engine lists it (unless ``use_flags`` is False), else by
+        its config key.
+
+        Raises
+        ------
+        RuntimeError
+            If ``thermal_inertia`` cannot go by flag (``use_flags`` False or
+            the engine lacks it), or ``use_flags`` is True and the engine
+            lacks a flag.
+        FileNotFoundError
+            If no engine is found and ``thermal_inertia`` is the first named
+            axis.
+        """
         route = {}
         available = None
         for name in self.axes:
@@ -763,9 +879,8 @@ class Sweep:
                         raise FileNotFoundError(self._no_flag_message(
                             param, "no engine could be found to ask whether "
                                    "this one has it"))
-                    # A parameter with a config key means the same thing either
-                    # way, so an unfindable engine is not fatal -- but it is
-                    # said out loud, because the route was decided by absence.
+                    # The config key has the same meaning as the flag, so the
+                    # sweep can go on without an engine, with a message
                     if not self.quiet:
                         print(f"[sweep] no engine found, so no flags can be "
                               f"detected; {name} goes through "
@@ -789,7 +904,7 @@ class Sweep:
         return route
 
     def _report_axes(self):
-        """State the route and every way an axis could silently do nothing."""
+        """Print the engine, the route of each axis and its warnings to stderr."""
         if self.quiet:
             return
 
@@ -817,7 +932,7 @@ class Sweep:
             say(f"derived: {key} (from the caller's own relation)")
 
     def _flag_args(self, params):
-        """Engine argv contributed by the parameters routed to flags."""
+        """Flag arguments of the flag-routed parameters, values as ``%.17g``."""
         out = []
         for name, value in params.items():
             if self.route.get(name) == "flag":
@@ -825,7 +940,12 @@ class Sweep:
         return out
 
     def _overrides_for(self, params, point_dir):
-        """The dotted config keys this point sets, and to what."""
+        """Dotted config keys set for one point, in order of application.
+
+        The sweep's ``overrides`` come first, then the config-routed grid
+        values (label axes and flag-routed parameters excluded), then the
+        ``derived`` keys and finally ``output.directory = point_dir``.
+        """
         overrides = dict(self.overrides)
         for name, value in params.items():
             if self.route.get(name) == "flag" or name in self.label_axes:
@@ -843,6 +963,7 @@ class Sweep:
     _VF_KEY = "radiation.view_factor_file"
 
     def _config_for(self, params, point_dir):
+        """Config dict of one point: a copy of the base config with its keys set."""
         config = copy.deepcopy(self.base_config)
         overrides = self._overrides_for(params, point_dir)
         for key, value in overrides.items():
@@ -853,37 +974,30 @@ class Sweep:
     def _anchor_view_factor(self, config, from_caller):
         """Make a relative ``radiation.view_factor_file`` absolute.
 
-        This is the one key the engine resolves against the **YAML file's own
-        directory** rather than the working directory
-        (``config_parser.cpp:507-517``), and the generated config sits beside
-        its outputs rather than beside the base config -- so a relative value
-        left alone would silently name a different file, and the engine would
-        rebuild a view-factor matrix instead of loading the cached one.
+        The engine resolves this key against the directory of the YAML file,
+        not the working directory. The generated config is in the point's
+        directory, so a relative path left as it is would name another file
+        and the view-factor matrix would be computed again. A value from the
+        base config is anchored to the base config's directory, which gives
+        the file the base config names. A value from ``overrides`` or
+        ``derived`` is anchored to the working directory. The first rewrite
+        is reported on stderr.
 
-        Which directory it is anchored to depends on where the value came
-        from, because the two mean different things:
-
-        * from the **base config**: the base config's own directory, which is
-          what the engine would have resolved it against had that file been
-          run directly. The generated config then means exactly what the base
-          config meant, right or wrong.
-        * from **overrides= or derived=**: the working directory, because a
-          caller writing ``data/x.vf`` in Python means it relative to where
-          they run, not relative to a YAML they never see.
-
-        Either way it is announced once, since a rewritten path is a
-        substitution.
+        Parameters
+        ----------
+        config : dict
+            Config of one point, modified in place.
+        from_caller : bool
+            True when the key was set by ``overrides`` or ``derived``.
         """
         vf = get_dotted(config, self._VF_KEY)
         if not vf or Path(vf).is_absolute():
             return
         anchor = (self.workdir or Path.cwd()) if from_caller \
             else self.base_config_path.parent
-        # os.path.normpath, not Path.resolve: the engine composes
-        # `absolute(yaml).parent_path() / vf` and calls lexically_normal(),
-        # which does not follow symlinks. Resolving them here would hand the
-        # engine a different path than the one it would have built, and this
-        # tree does use symlinked view-factor files.
+        # os.path.normpath rather than Path.resolve, to match the engine's
+        # lexically_normal(), which does not follow symlinks (view-factor
+        # files may be symlinks)
         absolute = os.path.normpath(os.path.join(str(anchor), vf))
         set_dotted(config, self._VF_KEY, absolute)
         if not self.quiet and not self._said_vf:
@@ -895,14 +1009,16 @@ class Sweep:
             print(f"[sweep] {self._VF_KEY} {vf!r} came from {origin}: "
                   f"{absolute}", file=sys.stderr)
 
-    # -- points -----------------------------------------------------------------
+    # --- points -----------------------------------------------------------------
 
     def _name_for(self, params):
+        """Directory name of a point, from ``name_from`` or :func:`default_point_name`."""
         if self._name_from is not None:
             return str(self._name_from(dict(params)))
         return default_point_name(params)
 
     def _build_points(self):
+        """One :class:`SweepPoint` per grid point, first axis slowest."""
         names = list(self.axes)
         points = []
         for index, coords in enumerate(
@@ -912,6 +1028,7 @@ class Sweep:
         return points
 
     def _check_names_unique(self):
+        """Raise ValueError if two points share a directory name."""
         seen = {}
         for point in self.points:
             if point.name in seen:
@@ -921,9 +1038,15 @@ class Sweep:
                     f"Pass name_from= to disambiguate.")
             seen[point.name] = point.params
 
-    # -- running -----------------------------------------------------------------
+    # --- running -----------------------------------------------------------------
 
     def _guard_parallel(self, jobs):
+        """Refuse ``jobs > 1`` when a point sets ``thermal.use_gpu`` or ``radiation.use_gpu``.
+
+        Concurrent engine processes on one GPU can hang the device. The
+        message for a CPU-only parallel run notes that each process still
+        uses ``thermal.threads`` threads.
+        """
         if jobs <= 1:
             return
         gpu_points = [p.name for p in self.points
@@ -941,16 +1064,46 @@ class Sweep:
               f"to manage.", file=sys.stderr)
 
     def run(self, resume=True, jobs=1, dry_run=False, stop_on_failure=False):
-        """Run every point that is not already complete. Returns a summary dict.
+        """Run the points that are not complete.
 
-        ``resume=True`` (the default) skips points whose ``sweep_point.json``
-        says complete, whose config still hashes the same, and whose outputs
-        are on disk; anything else is re-run, and the reason is printed.
+        ``outdir/sweep.json`` is written before the runs and again after them
+        (a dry run writes it once). Each point that
+        is skipped or run again is reported on stderr with the reason (see
+        :meth:`SweepPoint.completeness`).
+
+        Parameters
+        ----------
+        resume : bool, optional
+            Skip complete points. Default True. False runs every point.
+        jobs : int, optional
+            Number of engine processes at once, default 1. More than one is
+            refused when a point sets ``thermal.use_gpu`` or
+            ``radiation.use_gpu``.
+        dry_run : bool, optional
+            Print each command to stdout and run nothing. Default False.
+        stop_on_failure : bool, optional
+            Stop after the first failed point. Applies only with ``jobs=1``.
+            Default False.
+
+        Returns
+        -------
+        dict
+            ``planned``, ``skipped``, ``complete``, ``failed`` (counts) and
+            ``dry_run``. A real run adds ``not_attempted`` (count) and
+            ``wall_seconds`` [s].
+
+        Raises
+        ------
+        FileNotFoundError
+            If no engine binary is found (not for a dry run).
+        RuntimeError
+            If an axis cannot be delivered (see :attr:`route`), or ``jobs > 1``
+            with a point that uses the GPU.
         """
         jobs = max(1, int(jobs))
-        # Resolve the engine and the route before anything is written, so a
-        # missing binary is one clear error rather than a half-built sweep
-        # directory. A dry run is analysis and needs neither.
+        # The engine and the route are looked up before anything is written,
+        # so a missing binary does not leave a partial sweep directory. A dry
+        # run does not need the engine, but the route is still decided.
         if not dry_run:
             _ = self.exe
         _ = self.route
@@ -1015,9 +1168,14 @@ class Sweep:
                   f"{summary['wall_seconds']} s", file=sys.stderr)
         return summary
 
-    # -- manifest -------------------------------------------------------------
+    # --- manifest -------------------------------------------------------------
 
     def _write_manifest(self):
+        """Write ``outdir/sweep.json``: grid, overrides, route, engine and point status.
+
+        The callables of ``derived`` and ``name_from`` cannot be stored. Only
+        the names of the derived keys are recorded.
+        """
         record = {
             "created_utc": _utc_now(),
             "base_config": str(self.base_config_path),
@@ -1042,23 +1200,37 @@ class Sweep:
         (self.outdir / _MANIFEST).write_text(
             json.dumps(record, indent=2, default=str))
 
-    # -- reading the collection --------------------------------------------------
+    # --- reading the collection --------------------------------------------------
 
     def completed(self):
-        """The points with usable results, in grid order."""
+        """The complete points, in grid order (list of SweepPoint)."""
         return [p for p in self.points if p.is_complete()]
 
     def results(self):
-        """A :class:`ptm.results.Results` per completed point, in grid order."""
+        """:class:`ptm.results.Results` of each complete point, in grid order (list)."""
         return [p.results for p in self.completed()]
 
     def values(self, name, points=None):
-        """One parameter's value at each point: an array, in grid order.
+        """Value of one axis at each point, in grid order.
 
-        This is the accessor whose absence made a figure script in this repo
-        hard-code ``{"alb008": 0.08, ...}`` -- the run directories did not
-        record what was swept, so the axis was re-typed by hand at the figure
-        stage.
+        Parameters
+        ----------
+        name : str
+            Axis name.
+        points : sequence of SweepPoint, optional
+            Points to read, e.g. :meth:`completed`. Default: all points.
+
+        Returns
+        -------
+        numpy.ndarray
+            One value per point.
+
+        Raises
+        ------
+        KeyError
+            If ``name`` is not an axis. A ``derived`` key passes the name
+            check but then raises KeyError too, since points hold only axis
+            values.
         """
         import numpy as np
         points = self.points if points is None else points
@@ -1068,10 +1240,27 @@ class Sweep:
         return np.array([p.params[name] for p in points])
 
     def collect(self, function, missing="raise"):
-        """``function(Results)`` at every point: an array, in grid order.
+        """Apply a function to the results of every point, in grid order.
 
-        ``missing`` decides what an incomplete point contributes:
-        ``'raise'`` (default), ``'skip'``, or ``'nan'``.
+        Parameters
+        ----------
+        function : callable
+            ``function(results)`` with a :class:`ptm.results.Results`.
+        missing : {'raise', 'skip', 'nan'}, optional
+            For an incomplete point: raise (default), leave it out, or put NaN
+            in its place. NaN only combines with scalar return values.
+
+        Returns
+        -------
+        numpy.ndarray
+            The return values stacked along the first axis.
+
+        Raises
+        ------
+        ValueError
+            If ``missing`` is not one of the three values.
+        RuntimeError
+            If a point is incomplete and ``missing='raise'``.
         """
         import numpy as np
         if missing not in ("raise", "skip", "nan"):
@@ -1090,24 +1279,65 @@ class Sweep:
         return np.array(out)
 
     def stat(self, field="temperature", moment="max", missing="raise"):
-        """One per-face statistic across the sweep: ``(n_points, n_faces)``.
+        """One per-facet statistic at every point.
 
-        "Give me field X across the sweep axis" -- the shape every downstream
-        plot and lookup-table fit starts from.
+        Parameters
+        ----------
+        field : str, optional
+            Output field, default ``'temperature'``.
+        moment : str, optional
+            Statistic file, e.g. ``'max'``, ``'min'``, ``'avg'``. Default
+            ``'max'``.
+        missing : {'raise', 'skip', 'nan'}, optional
+            As in :meth:`collect`. Default ``'raise'``.
+
+        Returns
+        -------
+        numpy.ndarray
+            Shape ``(n_points, n_faces)``, one row per point kept, in the
+            units of the field.
         """
         return self.collect(lambda r: r.stat(field, moment), missing=missing)
 
     def grid_of(self, function, missing="nan"):
-        """:meth:`collect`, reshaped to :attr:`shape`."""
+        """:meth:`collect` of a scalar function, reshaped to :attr:`shape`.
+
+        With ``missing='skip'`` the reshape fails unless every point is
+        complete.
+        """
         return self.collect(function, missing=missing).reshape(self.shape)
 
     def table(self, missing="skip", **columns):
-        """Tidy rows: one dict per point, parameters plus derived columns.
+        """One row (dict) per point, with its parameters and computed columns.
 
-        ``sweep.table(tmax=lambda r: r.stat('temperature', 'max').max())``
-        gives ``[{'thermal_inertia': 50.0, 'status': 'complete', 'tmax': ...},
-        ...]`` -- a list of dicts, so nothing here needs pandas, and
-        ``pandas.DataFrame(sweep.table(...))`` works if the caller has it.
+        Each row holds ``index``, ``name``, the axis values, ``status``,
+        ``run_dir``, ``wall_seconds`` when recorded, and one entry per
+        keyword column. The list can be passed to ``pandas.DataFrame``.
+
+        Parameters
+        ----------
+        missing : {'skip', 'nan', 'raise'}, optional
+            For an incomplete point: leave the row out (default), fill the
+            columns with NaN, or raise. Any other value also raises when a
+            column is requested, and keeps the row when none is.
+        **columns : callable
+            ``name=function(results)`` for each computed column.
+
+        Returns
+        -------
+        list of dict
+
+        Raises
+        ------
+        RuntimeError
+            If a column is requested for an incomplete point and ``missing`` is
+            not ``'skip'`` or ``'nan'``.
+
+        Examples
+        --------
+        >>> sweep.table(tmax=lambda r: r.stat('temperature', 'max').max())  # doctest: +SKIP
+        [{'index': 0, 'name': 'thermal_inertia-50', 'thermal_inertia': 50,
+          'status': 'complete', ..., 'tmax': ...}, ...]
         """
         rows = []
         for point in self.points:
@@ -1133,7 +1363,27 @@ class Sweep:
         return rows
 
     def write_table(self, path, missing="skip", **columns):
-        """:meth:`table` as CSV. Returns the rows it wrote."""
+        """Write :meth:`table` to a CSV file, with the first row's keys as header.
+
+        Parameters
+        ----------
+        path : str or pathlib.Path
+            CSV file to write.
+        missing : str, optional
+            As in :meth:`table`, default ``'skip'``.
+        **columns : callable
+            As in :meth:`table`.
+
+        Returns
+        -------
+        list of dict
+            The rows written.
+
+        Raises
+        ------
+        RuntimeError
+            If there are no rows.
+        """
         import csv
         rows = self.table(missing=missing, **columns)
         if not rows:
@@ -1147,22 +1397,48 @@ class Sweep:
 
     def curves(self, of=None, field="temperature", lat=None, lon=None,
                label=None, missing="skip", **kwargs):
-        """One :class:`Curve` per completed point.
+        """One :class:`Curve` per complete point, in grid order.
 
-        ``of`` is a callable ``Results -> (x, y)``. Without one, the curve is
-        the noon-referenced local-solar-time curve of ``field`` when no face is
-        named, or that face's time series when ``lat``/``lon`` are given.
+        Without ``of``, and with neither ``lat`` nor ``lon``, the curve is the
+        mean of ``field`` against local solar time with noon at 12 h
+        (:meth:`ptm.results.Results.local_solar_time_curve`) over the last
+        rotation of the run. With ``lat`` or ``lon`` it is the time series of
+        the facet nearest that location (:meth:`ptm.results.Results.series`).
+
+        Parameters
+        ----------
+        of : callable, optional
+            ``of(results) -> (x, y)``, replacing the two defaults above.
+        field : str, optional
+            Output field, default ``'temperature'``.
+        lat, lon : float, optional
+            Location of the facet [deg].
+        label : callable, optional
+            ``label(params) -> str`` for the legend. Default: ``name = value``
+            pairs joined with commas.
+        missing : {'skip', ...}, optional
+            ``'skip'`` (default) leaves incomplete points out. Any other value
+            raises for an incomplete point.
+        **kwargs
+            Passed to ``local_solar_time_curve`` or ``series``.
+
+        Returns
+        -------
+        list of Curve
+
+        Raises
+        ------
+        RuntimeError
+            If a point is incomplete and ``missing`` is not ``'skip'``.
         """
         if of is None:
             if lat is None and lon is None:
                 said = []
 
                 def of(results):
-                    # The local-solar-time reduction folds whatever steps it is
-                    # given onto ONE 24-hour axis, so handing it a two-rotation
-                    # window draws two cycles. Take the last rotation, and say
-                    # so once -- picking a subset of the data silently is not
-                    # an option.
+                    # The local-solar-time reduction folds all the steps it is
+                    # given onto one 24 h axis, so only the last rotation is
+                    # used, and this is reported once
                     steps = kwargs.pop("steps", None) if "steps" in kwargs \
                         else results.rotation_steps(field=field)
                     total = len(results.steps(field))
@@ -1194,6 +1470,7 @@ class Sweep:
 
     @staticmethod
     def _default_label(params):
+        """Legend label: ``name = value`` for each parameter, floats as ``%g``."""
         parts = []
         for key, value in params.items():
             short = key.split(".")[-1].replace("_", " ")
@@ -1201,17 +1478,24 @@ class Sweep:
                          else f"{short} = {value}")
         return ", ".join(parts)
 
-    # -- plots (thin delegations, so importing ptm.sweep never imports pyplot) --
+    # --- plots (ptm.plots is imported on call, so importing ptm.sweep does not
+    # import matplotlib)
 
     def plot_curves(self, **kwargs):
-        """Family of curves, one per grid point. See
-        :func:`ptm.plots.plot_sweep_curves`."""
+        """One curve per complete point in one figure.
+
+        Calls :func:`ptm.plots.plot_sweep_curves` with this sweep and
+        ``**kwargs`` and returns what it returns (the figure).
+        """
         from . import plots
         return plots.plot_sweep_curves(self, **kwargs)
 
     def plot_residuals(self, obs_x, obs_y, **kwargs):
-        """Curves against observations, with residuals. See
-        :func:`ptm.plots.plot_sweep_residuals`."""
+        """Curves compared with observations, with residuals.
+
+        Calls :func:`ptm.plots.plot_sweep_residuals` with this sweep,
+        ``obs_x``, ``obs_y`` and ``**kwargs`` and returns what it returns.
+        """
         from . import plots
         return plots.plot_sweep_residuals(self, obs_x, obs_y, **kwargs)
 
@@ -1219,14 +1503,36 @@ class Sweep:
 # --- reopening a finished sweep -------------------------------------------------
 
 def load_sweep(outdir, **overrides):
-    """Rebuild a :class:`Sweep` from the ``sweep.json`` in ``outdir``.
+    """Reopen a sweep from the ``sweep.json`` in its directory.
 
-    Reading a finished sweep should not require retyping the grid, and it does
-    not require an engine either: the manifest records the route each axis
-    took, so nothing here has to ask a binary what flags it has. Every field
-    can be overridden by keyword -- ``exe=`` in particular, when the binary
-    that produced the sweep has been rebuilt or moved, and ``route=None`` to
-    force re-detection against whatever engine resolves now.
+    The base config, grid, overrides, label axes, engine, working directory,
+    engine arguments, timeout and route are read from ``sweep.json``, so no
+    engine is needed. The sweep is built with ``quiet=True``. If an engine is
+    found and its md5 differs from the recorded one, a message goes to stderr.
+
+    Parameters
+    ----------
+    outdir : str or pathlib.Path
+        Sweep directory.
+    **overrides
+        :class:`Sweep` arguments that replace the recorded ones, e.g. ``exe``
+        for a rebuilt or moved binary, or ``route=None`` to ask the engine
+        again.
+
+    Returns
+    -------
+    Sweep
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``outdir/sweep.json`` does not exist.
+
+    Notes
+    -----
+    ``derived`` and ``name_from`` are not stored in ``sweep.json``. A sweep
+    built with them must be given them again here, or its points get other
+    names or configs and read as not run.
     """
     outdir = Path(outdir).expanduser().resolve()
     manifest_path = outdir / _MANIFEST
@@ -1250,8 +1556,8 @@ def load_sweep(outdir, **overrides):
     kwargs.update(overrides)
     sweep = Sweep(**kwargs)
     recorded_md5 = manifest.get("engine_md5")
-    # Only when an engine is actually there: reading a finished sweep on a
-    # machine with no build is normal, and is not a provenance mismatch.
+    # Compared only when an engine is found, since reading a sweep without a
+    # build is normal
     if recorded_md5 and sweep.exe_or_none is not None \
             and recorded_md5 != sweep.exe_md5:
         print(f"[sweep] the engine at {sweep.exe_or_none} (md5 "

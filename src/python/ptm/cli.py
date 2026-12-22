@@ -1,25 +1,10 @@
-"""The ``ptm`` command: look at a finished run without writing any Python.
+"""The ``ptm`` command-line tool.
 
-Eight subcommands::
-
-    ptm info   <run_dir>                  what the run is, and what it does not record
-    ptm plot   <run_dir> <what> [--save]  diurnal | map | globes | hist
-    ptm run    <config.yaml>              start the engine on a config
-    ptm sweep  <config.yaml> --vary K=V,V run a grid of them
-    ptm advise <config.yaml>              is lateral heat conduction needed for this mesh?
-    ptm cadence <run_dir>                 did the output step miss sunlit flashes?
-    ptm gpu-selfcheck                     is GPU illumination right on this GPU?
-    ptm observe <run_dir> --time UTC ...  disk-integrated emission seen by an observer
-
-``ptm info`` and ``ptm plot`` close the gap the install audit measured: the
-documented quickstart ends at a stdlib snippet printing three floats, and every
-route from there to a picture needed a second environment (the GUI's twelve
-unpinned dependencies, Jupyter -- which is named in no requirements file -- or
-ParaView).
-
-``ptm run`` is a single serial run and nothing more. ``ptm sweep`` is the same
-engine driver over a grid, with the resume, provenance and collection that the
-nineteen bespoke sweep scripts in this tree each re-implemented.
+``ptm`` inspects, plots and observes finished runs, and starts the engine on
+one config (``ptm run``) or on a parameter grid (``ptm sweep``, through
+:class:`ptm.sweep.Sweep`). It also checks a config's mesh for the need of
+lateral heat conduction, checks a finished run's output cadence and runs the
+GPU illumination self-check. :func:`main` is the entry point.
 """
 
 from __future__ import annotations
@@ -34,10 +19,12 @@ _PLOT_KINDS = ("diurnal", "map", "globes", "hist")
 
 
 def _add_common(parser):
+    """Add the positional ``run_dir`` argument to a subcommand parser."""
     parser.add_argument("run_dir", help="a finished PTM3D output directory")
 
 
 def _build_parser():
+    """Argument parser of ``ptm`` and its subcommands (argparse.ArgumentParser)."""
     parser = argparse.ArgumentParser(
         prog="ptm",
         description="Inspect and plot PTM3D runs, and start the engine.")
@@ -259,8 +246,8 @@ def _build_parser():
                      help="move each observation by up to half an output step "
                           "so its emission epoch falls on a step, instead of "
                           "interpolating the temperatures in time (default)")
-    # Required unless only temperatures at depth are asked for; checked in
-    # _do_observe with the message argparse gives.
+    # Required unless only temperatures at depth are requested. _do_observe
+    # checks it and reports it as argparse would
     band = obs.add_mutually_exclusive_group(required=False)
     band.add_argument("--freq-ghz", type=float, help="observing frequency, GHz")
     band.add_argument("--wavelength-um", type=float,
@@ -324,6 +311,7 @@ def _build_parser():
 
 # --- observe ----------------------------------------------------------------
 
+# Printed table columns: (row key, heading, format)
 _OBS_COLUMNS = (
     ("utc_emission", "emitted UTC (at body)", "{}"),
     ("steps", "steps", "{}"),
@@ -358,6 +346,30 @@ _BAND_COLUMNS = (
 
 
 def _do_observe(args, run):
+    """``ptm observe``: disk-integrated emission of a run seen by an observer.
+
+    The geometry comes from SPICE for each ``--time`` (receive time, light
+    time corrected) or from ``--sub-observer`` for each ``--step``. With
+    ``--freq-ghz`` or ``--wavelength-um`` the flux density and brightness
+    temperatures are computed in the surface mode (``--emissivity``) or the
+    subsurface mode (``--skin-depth-m``, ``--refractive-index``,
+    ``--porosity``). A band (``--band-um`` or ``--response``) goes to
+    :func:`_do_observe_band`, and ``--depth-m`` alone to
+    :func:`_do_observe_depths_only`.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed arguments.
+    run : ptm.results.Results
+        The run.
+
+    Returns
+    -------
+    int
+        Exit status 0. Invalid option combinations and read errors raise
+        SystemExit with a message.
+    """
     import csv
     import warnings
     from . import observe
@@ -498,10 +510,12 @@ def _do_observe(args, run):
 # --- observe: temperatures at depth ------------------------------------------
 
 def _depth_label(z):
+    """Depth [m] as text for column names and headings (``%g``)."""
     return f"{z:g}"
 
 
 def _list_depths(run):
+    """``ptm observe --list-depths``: print the depth levels stored per step. Returns 0."""
     from . import observe
     try:
         sd = observe.stored_depths(run)
@@ -528,8 +542,16 @@ def _list_depths(run):
 
 
 def _observe_depths(args, run, geoms):
-    """Temperatures at the requested depths at every observation, and the
-    disk mean and emission cosines that go with them."""
+    """Temperatures at the ``--depth-m`` depths for every observation geometry.
+
+    Returns
+    -------
+    list of tuple
+        One ``(depth_temperatures, mu, solid_angle, disk_mean)`` per geometry:
+        the result of ``observe.temperature_at_depths``, the emission cosine
+        and solid angle [sr] of each facet, and the mean temperature of the
+        visible disk at each depth, weighted by solid angle [K].
+    """
     import numpy as np
     from . import observe
     import warnings
@@ -557,12 +579,14 @@ def _observe_depths(args, run, geoms):
 
 
 def _add_depth_columns(rows, depths):
+    """Add ``mean_temperature_k_z<depth>m`` to each output row, in place."""
     for row, (dt, _, _, mean) in zip(rows, depths):
         for z, m in zip(dt.depths_m, mean):
             row[f"mean_temperature_k_z{_depth_label(z)}m"] = m
 
 
 def _print_depth_table(args, rows, depths):
+    """Print the disk-mean temperature at each depth for every observation."""
     import numpy as np
     dt0 = depths[0][0]
     if np.all(dt0.depths_m == 0.0):
@@ -596,8 +620,11 @@ def _print_depth_table(args, rows, depths):
 
 
 def _depth_face_rows(run, rows, depths):
-    """``(time_index, utc, face, lat, lon, mu, T_z...)`` for every visible
-    face at every observation."""
+    """One ``(time_index, utc, face, lat, lon, mu, T_z)`` per visible facet and observation.
+
+    ``T_z`` is the array of temperatures at the requested depths [K]. A
+    facet is visible when its emission cosine ``mu`` is positive.
+    """
     import numpy as np
     lat, lon = run.lat, run.lon
     out = []
@@ -610,7 +637,7 @@ def _depth_face_rows(run, rows, depths):
 
 
 def _write_depth_files(args, run, rows, depths):
-    """--faces-csv (when no band writes it) and --depths-npz."""
+    """Write ``--faces-csv`` (when no band is given) and ``--depths-npz``."""
     import numpy as np
     import csv
     labels = [_depth_label(z) for z in depths[0][0].depths_m]
@@ -651,7 +678,7 @@ def _write_depth_files(args, run, rows, depths):
 
 
 def _do_observe_depths_only(args, run, geoms, depths):
-    """--depth-m without a band or frequency: geometry and temperatures."""
+    """``ptm observe --depth-m`` with no band or frequency. Returns 0."""
     import numpy as np
     from . import observe
     rows = []
@@ -684,6 +711,13 @@ def _do_observe_depths_only(args, run, geoms, depths):
 
 
 def _do_observe_band(args, run, geoms, depths=None):
+    """``ptm observe`` over a thermal-infrared band.
+
+    Thermal emission with the gray ``--emissivity`` and, unless
+    ``--no-reflected``, sunlight reflected with in-band reflectance
+    1 - emissivity, which needs the run's ``direct_solar`` frames. Prints the
+    table and writes ``--csv`` and ``--faces-csv`` if given. Returns 0.
+    """
     import csv
     import numpy as np
     from . import observe
@@ -789,6 +823,7 @@ def _do_observe_band(args, run, geoms, depths=None):
 # --- info -------------------------------------------------------------------
 
 def _print_info(run):
+    """``ptm info``: print what a run directory records, and what it does not."""
     prov = run.provenance()
     print(f"run          {prov['run_dir']}")
     print(f"faces        {prov['n_faces']}")
@@ -833,8 +868,7 @@ def _print_info(run):
         print(f"  sha256     {prov['config_sha256']}")
     engine = prov["engine"]
     if engine:
-        # The point of provenance.txt is that these are answerable at all; a
-        # run that has them should not make the reader open the file.
+        # Engine identity from provenance.txt
         print(f"engine       {prov['engine_version']} @ "
               f"{prov['engine_git_sha']} "
               f"({engine.get('engine_build_type', '?')}, GPU "
@@ -855,13 +889,18 @@ def _print_info(run):
 # --- plot -------------------------------------------------------------------
 
 def _do_plot(args, run):
+    """``ptm plot``: draw one figure of a run.
+
+    Returns 0, or 1 when neither ``--save`` nor ``--show`` is given (nothing
+    is written).
+    """
     import matplotlib
     if not args.show:
         matplotlib.use("Agg")
     from . import plots
 
-    # save= is deliberately not forwarded: the writing happens once, below, so
-    # that --dpi applies to the file that is actually kept.
+    # save= is not passed to the plot functions. The figure is saved once
+    # below, so that --dpi applies to the file
     common = dict(show=args.show)
     if args.what == "diurnal":
         if args.face is None and (args.lat is None or args.lon is None):
@@ -893,6 +932,21 @@ def _do_plot(args, run):
 # --- run --------------------------------------------------------------------
 
 def _do_run(args):
+    """``ptm run``: run the engine on one config and stream its output.
+
+    The binary is ``--exe``, else found through ``$PTM_BUILD_DIR`` or
+    ``build/bin`` of the repository that holds the config (or the current
+    directory). The working directory is ``--workdir``, else that repository
+    root. Output lines go to stdout, warnings and errors to stderr with a
+    prefix. Long GPU runs get the advice of
+    :func:`ptm.run.long_run_advisory`.
+
+    Returns
+    -------
+    int
+        Exit status of the engine, used as the exit status of ``ptm``.
+        SystemExit if the config or the binary is missing.
+    """
     from . import paths, run as run_mod
 
     config = Path(args.config).expanduser().resolve()
@@ -939,6 +993,7 @@ def _do_run(args):
 # --- advise -------------------------------------------------------------------
 
 def _do_advise(args):
+    """``ptm advise``: print the lateral-conduction advice for a config's mesh. Returns 0."""
     from .lateral_advisor import advise_config
 
     config = Path(args.config).expanduser()
@@ -961,6 +1016,10 @@ def _do_advise(args):
 # --- gpu-selfcheck -------------------------------------------------------------
 
 def _do_gpu_selfcheck(args):
+    """``ptm gpu-selfcheck``: run ``ptm_gpu_selfcheck`` and return its exit status.
+
+    Returns 2 (SKIP) with a message when the binary is not found.
+    """
     import subprocess
     from . import paths
 
@@ -984,6 +1043,7 @@ def _do_gpu_selfcheck(args):
 # --- cadence ------------------------------------------------------------------
 
 def _do_cadence(args):
+    """``ptm cadence``: print the post-run output-cadence indicator. Returns 0."""
     from .cadence_advisor import format_postrun, postrun
     try:
         r = postrun(args.run_dir)
@@ -1000,7 +1060,12 @@ def _do_cadence(args):
 # --- sweep --------------------------------------------------------------------
 
 def _parse_scalar(text):
-    """``'50'`` -> 50, ``'0.05'`` -> 0.05, ``'true'`` -> True, else the string."""
+    """Value of one ``--vary`` item.
+
+    ``true`` or ``false`` in any case gives a bool, then int, float and str are
+    tried in that order. For example ``'50'`` gives 50, ``'0.05'`` gives 0.05
+    and ``'True'`` gives True.
+    """
     lowered = text.strip().lower()
     if lowered in ("true", "false"):
         return lowered == "true"
@@ -1013,7 +1078,17 @@ def _parse_scalar(text):
 
 
 def _parse_vary(specs):
-    """``['ti=1,2', ...]`` -> an ordered ``{name: [values]}``."""
+    """Grid from the ``--vary`` options.
+
+    Each ``NAME=V1,V2,...`` gives one axis, in the order given. Empty items
+    are dropped. A spec with no ``=``, no values, or a name given twice raises
+    SystemExit.
+
+    Returns
+    -------
+    dict
+        ``{name: list of values}``, values parsed by :func:`_parse_scalar`.
+    """
     grid = {}
     for spec in specs:
         if "=" not in spec:
@@ -1031,6 +1106,11 @@ def _parse_vary(specs):
 
 
 def _print_sweep_list(sweep):
+    """``ptm sweep --list``: print the grid, the route of each axis and the status of each point.
+
+    Reads ``sweep.exe``, so it raises FileNotFoundError when no engine is
+    found.
+    """
     print(f"base   {sweep.base_config_path}")
     print(f"outdir {sweep.outdir}")
     print(f"engine {sweep.exe} (md5 {sweep.exe_md5})")
@@ -1045,6 +1125,21 @@ def _print_sweep_list(sweep):
 
 
 def _do_sweep(args):
+    """``ptm sweep``: create or reopen a sweep, run it, and tabulate or plot it.
+
+    The target is a base config with one or more ``--vary`` axes, or an
+    existing sweep directory, which is reopened with
+    :func:`ptm.sweep.load_sweep` (only ``--exe`` is applied to it). Unless
+    ``--no-run`` or ``--list``, the points that are not complete are run.
+    ``--table`` writes the maximum of the per-facet maximum, the minimum of
+    the minimum and the mean of the average of ``--field`` for each complete
+    point.
+
+    Returns
+    -------
+    int
+        1 if any point failed, else 0. Errors raise SystemExit with a message.
+    """
     from . import sweep as sweep_mod
 
     target = Path(args.target).expanduser()
@@ -1078,9 +1173,8 @@ def _do_sweep(args):
 
     status = 0
     if not args.no_run:
-        # A missing engine and an axis this engine cannot deliver are both
-        # ordinary operator errors with a paragraph of explanation attached;
-        # they belong on stderr as a message, not as a traceback.
+        # A missing engine or an axis the engine cannot deliver is reported
+        # as a message, not a traceback
         try:
             summary = sweep.run(resume=not args.no_resume, jobs=args.jobs,
                                 dry_run=args.dry_run)
@@ -1115,6 +1209,33 @@ def _do_sweep(args):
 # --- entry point ------------------------------------------------------------
 
 def main(argv=None):
+    """Entry point of the ``ptm`` command.
+
+    Subcommands: ``info`` and ``plot`` (a finished run), ``observe``
+    (disk-integrated emission of a run seen by an observer), ``run`` (one
+    config), ``sweep`` (a parameter grid), ``advise`` (lateral conduction for
+    a config's mesh), ``cadence`` (output cadence of a finished run) and
+    ``gpu-selfcheck``. ``ptm <subcommand> --help`` describes the options.
+
+    Parameters
+    ----------
+    argv : list of str, optional
+        Arguments without the program name. None reads ``sys.argv``.
+
+    Returns
+    -------
+    int
+        Exit status: 0 on success, 1 when no subcommand is given, otherwise
+        the subcommand's status (the engine's for ``run``, the self-check's
+        for ``gpu-selfcheck``). Errors raise SystemExit with a message, and
+        argparse exits with status 2 on invalid arguments.
+
+    Examples
+    --------
+    >>> main(["info", "output/quickstart_moon_diurnal"])     # doctest: +SKIP
+    >>> main(["sweep", "examples/quickstart_asteroid_diurnal.yaml",
+    ...       "--vary", "thermal_inertia=50,100,200,400"])  # doctest: +SKIP
+    """
     parser = _build_parser()
     args = parser.parse_args(argv)
 
