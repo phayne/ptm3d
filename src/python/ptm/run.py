@@ -1,38 +1,12 @@
-"""Launching ``ptm_thermal_sim`` and reading what it says while it runs.
+"""Launch ``ptm_thermal_sim`` and read its output while it runs.
 
-Two entry points, for the two ways people use this:
-
-* :func:`run_engine` -- one blocking call, returns a :class:`CompletedRun`.
-  This is what a script or a notebook wants, and what everything in the tree
-  was hand-rolling on top of ``EngineProcess``.
-* :class:`EngineProcess` -- the callback-shaped driver underneath, for a caller
-  with its own event loop (the GUI wraps it in a ``QThread``).
-
-This is the process-driving half of ``gui/gui_core/simulation_runner.py``,
-extracted with no Qt so that a script, a notebook or the GUI can all use the
-same driver. The GUI's ``SimulationThread`` is now a ``QThread`` wrapper that
-forwards these callbacks to its signals; the behavior below is the behavior it
-had, moved rather than rewritten.
-
-What it carries, and why each piece exists:
-
-* **Severity classification by content, not by stream.** The engine writes
-  informational and warning banners to stderr during successful runs
-  (``[eq-seed] ...``, ``[machine-profile] ... CONSERVATIVE defaults``,
-  ``[GPU Thermal] dispatch self-chunk ceiling ...``), so treating stderr as
-  failure mislabels a good run. :func:`classify_severity` reads both streams
-  and decides on the text.
-* **A CPU-clock stall watchdog.** A process blocked reading a dehydrated
-  cloud-synced file accumulates no CPU time and is otherwise
-  indistinguishable from a long computation. The child's CPU clock is sampled
-  every ``WATCHDOG_INTERVAL_S`` and a stall is reported through
-  ``on_heartbeat``.
-* **Process-group teardown.** The child runs in its own session, so
-  :meth:`EngineProcess.stop` signals the group: TERM, then KILL after 5 s,
-  with bounded waits so a stuck child never hangs the caller.
-
-No physics: this module starts a process, reads its output and reports what it
-saw.
+:func:`run_engine` runs one config to completion and returns a
+:class:`CompletedRun`. :class:`EngineProcess` is the driver underneath it,
+which reports each output line, progress percentage and stall through
+callbacks, for a caller with its own event loop such as the GUI. Output lines
+are classified as error, warning or information by their text, because the
+engine writes ordinary messages to stderr during successful runs. The module
+also identifies an engine binary and the command-line flags it accepts.
 """
 
 from __future__ import annotations
@@ -71,17 +45,16 @@ find_engine_executable = paths.find_engine_executable
 
 
 # --- Severity classification ------------------------------------------------
-# Genuine-failure signatures (error) are kept narrow so ordinary banners are
-# never reported as errors; a real failure also carries a non-zero exit code,
-# which the caller sees independently.
+# The error patterns are narrow so that ordinary messages are not reported as
+# errors. A failed run also returns a non-zero exit status.
 #
-# The engine spells a fatal in three ways, and all three must match:
+# The engine writes a fatal message in three forms, and all three must match:
 #     FATAL: Failed to load mesh from ...
 #     FATAL [gpu]: GPU requested but this binary is CPU-only
 #     [FATAL] Caught signal 11
-# The bracketed tag forms are the ones the startup guards use -- [gpu],
-# [mesh-units], [coupling], [exchange] -- so the optional tag and the closing
-# bracket below are not decoration.
+# The startup checks use the tagged form ([gpu], [mesh-units], [coupling],
+# [exchange]), which is why the pattern allows an optional bracketed tag and
+# a closing bracket.
 _ERROR_RE = re.compile(
     r'(?<![A-Za-z])(?:FATAL|ERROR)'
     r'\s*(?:\[[^\]\n]{0,40}\])?\s*[:\]]'         # FATAL: / FATAL [gpu]: / [FATAL]
@@ -103,8 +76,28 @@ _PROGRESS_RE = re.compile(r'(\d+(?:\.\d+)?)\s*%')
 
 
 def classify_severity(text):
-    """Classify one output line as ``'error'``, ``'warning'`` or ``'info'``
-    from its content, for stdout and stderr alike."""
+    """Severity of one engine output line, judged from its text.
+
+    The stream a line arrived on is not used, because the engine writes
+    information and warnings to stderr during successful runs. Error patterns
+    are tested first: FATAL or ERROR followed by a colon or a closing bracket,
+    a Python traceback, a crash signature (segmentation fault, abort trap,
+    bus error, core dumped), a C++ exception message (terminate called,
+    what():, std::bad_alloc, std::runtime_error, uncaught exception),
+    "assertion failed" or "simulation failed". Warning patterns are the word
+    warn or warning, "conservative defaults", "no usable gpu profile", a
+    fallback, "deprecat" and SPICE errors. Matching ignores case.
+
+    Parameters
+    ----------
+    text : str
+        One output line.
+
+    Returns
+    -------
+    str
+        ``'error'``, ``'warning'`` or ``'info'``.
+    """
     if _ERROR_RE.search(text):
         return "error"
     if _WARN_RE.search(text):
@@ -113,15 +106,41 @@ def classify_severity(text):
 
 
 def extract_progress(text):
-    """Return the percentage in ``text`` as a float, or ``None``."""
+    """Progress percentage in one output line.
+
+    The first number followed by ``%`` is taken, as in the engine's
+    ``[====>   ] 47%`` bars and ``[GPU Thermal] Progress: 47.0%``. Any other
+    line with a percent sign also matches.
+
+    Parameters
+    ----------
+    text : str
+        One output line.
+
+    Returns
+    -------
+    float or None
+        The percentage, or None if the line has no number followed by ``%``.
+    """
     match = _PROGRESS_RE.search(text)
     return float(match.group(1)) if match else None
 
 
 def sample_cputime(pid):
-    """Accumulated CPU seconds of ``pid`` via ``ps``, or ``None``.
+    """CPU time used so far by a process, from ``ps -o cputime=``.
 
-    Portable across macOS and Linux; ``ps`` prints ``[[dd-]hh:]mm:ss[.ff]``.
+    ``ps`` prints ``[[dd-]hh:]mm:ss[.ff]`` on macOS and Linux.
+
+    Parameters
+    ----------
+    pid : int
+        Process id.
+
+    Returns
+    -------
+    float or None
+        CPU time [s], or None if ``ps`` fails, prints nothing (the process
+        is gone) or prints a value that cannot be parsed.
     """
     try:
         out = subprocess.run(
@@ -147,22 +166,34 @@ def sample_cputime(pid):
 
 
 # --- what this engine binary can be told on the command line ------------------
-# The engine's flag set grows: `--thermal-inertia` and `--albedo` are being
-# added, and a caller that wants to use them must find out whether the binary in
-# front of it has them rather than assume. `--help` is the only interface that
-# answers, so it is parsed -- once per binary, keyed on the binary's identity so
-# a rebuild invalidates the answer.
+# Older binaries lack some flags (--thermal-inertia, --albedo), so a caller
+# asks the binary rather than assume. The flags are parsed from `--help` once
+# per binary, cached on its path, modification time and size so that a rebuild
+# is asked again.
 
 _FLAG_CACHE = {}
 _FLAG_TOKEN = re.compile(r"--[A-Za-z0-9][-A-Za-z0-9_]*")
 
 
 def engine_flags(executable, timeout=20.0):
-    """The set of ``--flags`` ``executable --help`` advertises.
+    """Command-line flags listed by ``executable --help``.
 
-    Returns an empty set if the binary cannot be run or prints no flags; that
-    is reported on stderr rather than passed off as "supports nothing", because
-    the two are different and only one of them is a caller's fault.
+    Every token of the form ``--name`` in stdout and stderr counts. The result
+    is cached per path, modification time and size.
+
+    Parameters
+    ----------
+    executable : str or pathlib.Path
+        Engine binary.
+    timeout : float, optional
+        Time allowed for ``--help`` [s], default 20.0.
+
+    Returns
+    -------
+    frozenset of str
+        The flags, with their leading ``--``. Empty if the binary cannot be
+        stat'ed or run, or prints no flags. A message goes to stderr in those
+        cases, except when ``--help`` prints nothing at all.
     """
     path = str(executable)
     try:
@@ -196,23 +227,48 @@ def engine_flags(executable, timeout=20.0):
 
 
 def engine_supports_flag(executable, flag):
-    """Whether ``executable`` advertises ``flag`` (e.g. ``'--albedo'``).
+    """Whether an engine binary lists a flag in its ``--help``.
 
-    Matched as a whole token, which is the entire point: today's engine
-    advertises ``--albedo-map`` and ``--albedo-maps-directory`` but no
-    ``--albedo``, and a substring test says yes to all three.
+    The flag is matched as a whole token, so ``--albedo`` does not match
+    ``--albedo-map``.
+
+    Parameters
+    ----------
+    executable : str or pathlib.Path
+        Engine binary.
+    flag : str
+        Flag with its leading ``--``, e.g. ``'--albedo'``.
+
+    Returns
+    -------
+    bool
     """
     return flag in engine_flags(executable)
 
 
 def build_command(executable, config_file, config_dict=None):
-    """Build the engine argv for ``config_file``.
+    """Engine command line for one config file.
 
-    Radiation settings are deliberately not duplicated onto the command line:
-    ``config_parser.cpp`` reads the whole ``radiation:`` section from the YAML,
-    and a CLI copy would silently override it whenever the two sets of
-    defaults drifted apart. The two flags below are the ones the YAML parser
-    does not cover.
+    The command is ``executable --config config_file``, plus
+    ``--use-gpu-thermal`` when ``thermal.use_gpu`` is true and
+    ``--generic-body-config FILE`` when ``generic_body.config_file`` is set.
+    The engine also reads both keys from the YAML, so the flags repeat them.
+    Other settings, such as the ``radiation`` section, are left to the YAML so
+    that a command-line value cannot override the file.
+
+    Parameters
+    ----------
+    executable : str or pathlib.Path
+        Engine binary.
+    config_file : str or pathlib.Path
+        YAML config passed with ``--config``.
+    config_dict : dict, optional
+        The parsed config, read for the two keys above. None adds no flags.
+
+    Returns
+    -------
+    list of str
+        The command, ready for :class:`EngineProcess`.
     """
     command = [str(executable), "--config", str(config_file)]
     cfg = config_dict or {}
@@ -224,31 +280,40 @@ def build_command(executable, config_file, config_dict=None):
     return command
 
 
-#: A run at or above this many simulated days is "long" for the purposes of the
-#: GPU-wedge advisory below. 30 days is one polar-site production window and the
-#: length at which the 2026-08 wedges occurred; shorter runs finish inside the
-#: driver's healthy window even on the affected hardware.
+#: Simulated duration at or above which :func:`long_run_advisory` treats a GPU
+#: run as long [days].
 LONG_RUN_DAYS = 30.0
 
-#: Same, in output timesteps, for a config whose duration is short but whose
-#: cadence is fine enough to keep the GPU busy for hours.
+#: Number of output timesteps at or above which a GPU run is treated as long,
+#: for a short window at a fine cadence.
 LONG_RUN_TIMESTEPS = 2000
 
 
 def long_run_advisory(config_dict, chunked=False):
-    """Messages to show before launching a LONG GPU run as a single process.
+    """Advice to show before a long GPU run is launched as one engine process.
 
-    The GUI, the ``ptm run`` CLI and the notebook helper all launch one
-    ``ptm_thermal_sim`` directly. That is the right thing for a short run, and
-    it means those users get none of the chunked runner's GPU-wedge guardrails:
-    the inter-chunk cool-down, the heartbeat stall abort, and per-attempt logs
-    that are rotated rather than overwritten. On macOS+AMD an overnight GPU run
-    launched this way can wedge the machine and leave no record of where.
+    :func:`run_engine` and ``ptm run`` launch a single ``ptm_thermal_sim``,
+    which has none of the protections of ``scripts/run_chunked_simulation.py``
+    against a GPU that stops responding: the pause between chunks, the stall
+    abort and the rotated per-attempt logs. The advice applies when
+    ``thermal``, ``radiation`` or ``illumination`` has ``use_gpu`` true and
+    ``simulation.duration_days`` >= :data:`LONG_RUN_DAYS` or
+    ``simulation.timesteps`` >= :data:`LONG_RUN_TIMESTEPS`. The run is not
+    stopped or rerouted, because the chunked runner writes merged statistics
+    and no per-step series.
 
-    Advisory only -- it never refuses and never reroutes. Rerouting a GUI run
-    into the chunked workflow would change its output layout (merged
-    statistics, no per-step series), which is a decision for the user, not for
-    a warning. Returns a list of strings; empty when the advice does not apply.
+    Parameters
+    ----------
+    config_dict : dict or None
+        The parsed config.
+    chunked : bool, optional
+        True when the run is already chunked, which returns no advice.
+        Default False.
+
+    Returns
+    -------
+    list of str
+        Messages to print, or an empty list when the advice does not apply.
     """
     if chunked:
         return []
@@ -284,34 +349,56 @@ def long_run_advisory(config_dict, chunked=False):
 
 
 class EngineProcess:
-    """Run an engine command, reporting output through plain callables.
+    """Run an engine command and report its output through callbacks.
 
-    ``on_output`` / ``on_warning`` / ``on_error`` each take one string;
-    ``on_progress`` takes a float percentage; ``on_heartbeat`` takes
-    ``(message, stalled)`` and fires every ``WATCHDOG_INTERVAL_S`` while the
-    child's CPU clock is not advancing, and once when it resumes. Any of them
-    may be ``None``.
+    Both pipes are read in the calling thread. Each line, split at newlines
+    and carriage returns, is classified by :func:`classify_severity` and
+    passed to ``on_error``, ``on_warning`` or ``on_output``. A line holding a
+    percentage also goes to ``on_progress``. The child runs in its own
+    session, so :meth:`stop` can signal its whole process group. Every
+    ``WATCHDOG_INTERVAL_S`` the child's CPU time is sampled. A gain below
+    ``STALL_CPU_DELTA_S`` counts as a stall, as when the child is blocked
+    reading a cloud-synced file that is not on local disk.
 
-    ``timeout`` is a wall-clock ceiling in seconds. On expiry the child is
-    stopped through :meth:`stop` and :attr:`timed_out` is set, so a caller can
-    tell "killed at the ceiling" from "exited non-zero on its own" -- an
-    unattended sweep needs that distinction and an exit status alone does not
-    carry it.
+    Parameters
+    ----------
+    command : sequence
+        Engine command line. Items are converted to str.
+    working_dir : str or pathlib.Path, optional
+        Working directory of the child. None uses the current directory.
+    env : dict, optional
+        Environment of the child. None inherits this process's environment.
+    on_output, on_warning, on_error : callable, optional
+        Each called with one line (str) of the matching severity.
+    on_progress : callable, optional
+        Called with the percentage (float) found in a line.
+    on_heartbeat : callable, optional
+        Called with ``(message, stalled)``: with ``stalled=True`` at every
+        sample while the CPU time is not advancing, and once with
+        ``stalled=False`` when it advances again.
+    timeout : float, optional
+        Wall-clock limit [s]. When it is exceeded an error line is emitted,
+        the child is stopped with :meth:`stop` and :attr:`timed_out` is set,
+        so a caller can tell a stop at the limit from a failure of the engine.
+        None (default) sets no limit.
+    log_path : str or pathlib.Path, optional
+        File to which every line is appended, together with the command, the
+        working directory, the watchdog messages and the exit status. Default
+        None writes no file.
 
-    ``log_path`` tees every line the child writes to a file, in addition to the
-    callbacks, which are untouched. A GUI-launched run used to leave NO engine
-    stdout or stderr anywhere on disk: after the 2026-09-02 site A flux-cube run
-    the ``[PTM_HMATRIX_VF_REPLACE] ROUTE = ...`` banner and the whole
-    coupling-convergence report were simply gone, and which view-factor matrix
-    had been used had to be reconstructed from the product's own header. The
-    console is not a record -- it is a widget that is cleared on the next
-    launch. Default ``None`` keeps every existing caller byte-identical.
-
-    :meth:`run` blocks and returns the child's exit status.
+    Attributes
+    ----------
+    returncode : int or None
+        Exit status of the child, None until :meth:`run` returns. Negative
+        when the child was ended by a signal.
+    timed_out : bool
+        True if the child was stopped at ``timeout``.
+    process : subprocess.Popen or None
+        The child process, once started.
     """
 
-    WATCHDOG_INTERVAL_S = 30.0   # child cputime sampling cadence
-    STALL_CPU_DELTA_S = 0.5      # less CPU advance than this per interval = stalled
+    WATCHDOG_INTERVAL_S = 30.0   # interval between CPU-time samples [s]
+    STALL_CPU_DELTA_S = 0.5      # smaller CPU-time gain per interval is a stall [s]
 
     def __init__(self, command, working_dir=None, env=None,
                  on_output=None, on_warning=None, on_error=None,
@@ -333,22 +420,15 @@ class EngineProcess:
         self._log = None
         self._stop_requested = False
 
-    # -- the on-disk record -------------------------------------------------
+    # --- the on-disk record -------------------------------------------------
     def _open_log(self):
-        """Open ``log_path`` for appending, or say why there will be no log.
+        """Open ``log_path`` for appending and write the start header.
 
-        APPEND, never truncate: a chunked or resumed run writes into the same
-        output directory more than once, and a second launch that erased the
-        first one's diagnosis would recreate the gap this exists to close.
-        Line-buffered so the file is complete up to the last line the engine
-        managed to write -- which is the case that matters, because a crash is
-        exactly when the record is wanted and exactly when nothing gets
-        flushed on the way out.
-
-        A log that cannot be opened is reported through ``on_warning`` and the
-        run continues. Failing the run over its own diagnostics would be worse
-        than the gap; being silent about it would be the same defect one level
-        down.
+        The file is appended to, not truncated, because a resumed run writes
+        to the same directory again and the earlier log must survive. It is
+        line-buffered, so it holds every line written before a crash. A log
+        that cannot be opened is reported through ``on_warning`` and the run
+        continues.
         """
         if not self.log_path:
             return
@@ -370,16 +450,18 @@ class EngineProcess:
         self._emit(self.on_output, f"[run] engine log: {self.log_path}")
 
     def _write_log(self, text):
+        """Append one line to the log, if one is open."""
         if self._log is None:
             return
         try:
             self._log.write(text + "\n")
         except (OSError, ValueError):
-            # ValueError = already closed. A trace that stops the run it is
-            # tracing would be worse than no trace.
+            # ValueError means the file is closed. A write error ends the
+            # logging, not the run.
             self._log = None
 
     def _close_log(self, returncode):
+        """Write the exit status to the log and close it."""
         if self._log is None:
             return
         stamp = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
@@ -391,13 +473,15 @@ class EngineProcess:
             pass
         self._log = None
 
-    # -- callback plumbing --------------------------------------------------
+    # --- callback plumbing --------------------------------------------------
     def _emit(self, cb, *args):
+        """Call ``cb(*args)`` unless ``cb`` is None."""
         if cb is not None:
             cb(*args)
 
     def _emit_classified(self, text):
-        # The file first: a callback that raises must not cost the record.
+        """Log one line and pass it to the callback for its severity."""
+        # Logged first, so a callback that raises does not lose the line
         self._write_log(text)
         severity = classify_severity(text)
         if severity == "error":
@@ -408,13 +492,18 @@ class EngineProcess:
             self._emit(self.on_output, text)
 
     def _drain(self, buf, final=False):
-        """Emit each complete line in ``buf``; keep the unterminated tail back.
+        """Emit each complete line in a buffer and keep the unfinished tail.
 
-        ``final=True`` emits that trailing segment as well, for the one call
-        made after both pipes are at EOF: nothing more is coming, so a last
-        line with no newline on it is complete after all. Everything the child
-        wrote goes through here, so a line delivered late is still split,
-        still classified, and still counted as progress.
+        Lines end at a newline or a carriage return, which separates the
+        engine's progress-bar redraws. Empty lines are dropped.
+
+        Parameters
+        ----------
+        buf : bytearray
+            Bytes read from one pipe. Modified in place to hold only the tail.
+        final : bool, optional
+            Emit the tail as a line too, for the last call after both pipes
+            are closed. Default False.
         """
         parts = re.split(b'[\r\n]', buf)
         if final:
@@ -434,21 +523,31 @@ class EngineProcess:
         buf.clear()
         buf.extend(remainder)
 
-    # -- execution ----------------------------------------------------------
+    # --- execution ----------------------------------------------------------
     def run(self):
-        """Start the child, pump both pipes to exhaustion, return its status."""
-        # Before Popen, so a child that fails to start at all still leaves the
-        # command and the working directory on disk to look at.
+        """Run the child to completion, reading both pipes until it exits.
+
+        Returns
+        -------
+        int
+            Exit status of the child, also stored in :attr:`returncode`.
+
+        Raises
+        ------
+        OSError
+            If the command cannot be started, e.g. the binary does not exist.
+        """
+        # The log is opened before the child starts, so a failed start still
+        # leaves the command and working directory on disk
         self._open_log()
         try:
             return self._run_inner()
         finally:
-            # `finally`, not the end of the happy path: an exception on the way
-            # out is precisely when the record is wanted, and the caller sees
-            # nothing else.
+            # Also closed when an exception propagates
             self._close_log(self.returncode)
 
     def _run_inner(self):
+        """Start the child and read its output until it exits or is stopped."""
         self.process = subprocess.Popen(
             self.command,
             stdout=subprocess.PIPE,
@@ -478,6 +577,7 @@ class EngineProcess:
                     f"timeout; stopping it")
                 self.stop()
                 break
+            # The child has exited: read what remains in both pipes
             if self.process.poll() is not None:
                 tail_out = self.process.stdout.read() or b""
                 tail_err = self.process.stderr.read() or b""
@@ -487,6 +587,7 @@ class EngineProcess:
                     stderr_buffer.extend(tail_err)
                 break
 
+            # Stall watchdog: compare the child's CPU time with the last sample
             now = time.monotonic()
             if now >= next_watchdog:
                 next_watchdog = now + self.WATCHDOG_INTERVAL_S
@@ -500,9 +601,8 @@ class EngineProcess:
                         msg = (f"No progress for {mins:.1f} min (CPU idle) -- "
                                "likely blocked on file I/O (cloud-synced or "
                                "dataless file?)")
-                        # In the log too: "did it wedge, and when" is the
-                        # question this file gets asked most, and the answer
-                        # is not in the engine's own output.
+                        # Logged as well, since the engine's own output does
+                        # not record when it stalled
                         self._write_log(f"[watchdog] {msg}")
                         self._emit(self.on_heartbeat, msg, True)
                     else:
@@ -513,6 +613,7 @@ class EngineProcess:
                         stall_since = None
                     last_cputime = cpu
 
+            # Wait up to 0.1 s for output on either pipe
             readable, _, _ = select.select(
                 [self.process.stdout, self.process.stderr], [], [], 0.1
             )
@@ -527,13 +628,8 @@ class EngineProcess:
                     stderr_buffer.extend(data)
                     self._drain(stderr_buffer)
 
-        # Whatever is left, through the same splitter as everything else. The
-        # exit branch above reads both pipes to EOF in one go, so this last
-        # chunk routinely holds the whole end of the run -- every line the
-        # child wrote after the reader's previous pass. Emitting it unsplit
-        # welded those lines into one: no on_progress for any of them, and a
-        # consumer that filters or throttles on the first percentage in a
-        # "line" then acted on all of them at once.
+        # The remaining output often holds many lines (everything read at
+        # exit), so it is split into lines like the rest
         for buf in (stdout_buffer, stderr_buffer):
             self._drain(buf, final=True)
 
@@ -542,11 +638,11 @@ class EngineProcess:
         return self.returncode
 
     def stop(self):
-        """Stop the child: TERM to its process group, KILL after 5 s.
+        """Stop the child: SIGTERM to its process group, SIGKILL after 5 s.
 
-        A process stuck in an uninterruptible cloud-file read may not die
-        immediately even on KILL, so both waits are bounded and this never
-        hangs the caller.
+        Each wait is limited to 5 s, because a process blocked in an
+        uninterruptible file read may not end even on SIGKILL. Also ends the
+        read loop in :meth:`run`.
         """
         self._stop_requested = True
         if self.process and self.process.poll() is None:
@@ -558,10 +654,10 @@ class EngineProcess:
                 try:
                     self.process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    pass   # bounded: never hang on a stuck process
+                    pass   # the child may still be alive
 
     def _signal_group(self, sig):
-        """Signal the child's process group; fall back to the child alone."""
+        """Send a signal to the child's process group, or to the child alone if that fails."""
         try:
             os.killpg(os.getpgid(self.process.pid), sig)
         except (ProcessLookupError, PermissionError, OSError):
@@ -575,18 +671,12 @@ class EngineProcess:
 
 
 # --- run it to completion -----------------------------------------------------
-# EngineProcess is callback-shaped because the GUI needs it to be: a QThread
-# forwards each callback to a signal while the event loop keeps running. A
-# script or a notebook wants the opposite -- one blocking call that returns what
-# happened -- and every consumer in the tree was writing the same 15-to-48-line
-# adapter to get there. run_engine() is that adapter, once.
-#
-# It serves the two consumers that actually exist: one wants a throttled live
-# log (echo=True), one wants only the text afterwards (echo=False, .text).
+# run_engine() is the blocking form of EngineProcess for scripts and notebooks.
+# It collects every line and, with echo=True, prints them live with the
+# progress readouts thinned out.
 
-#: The engine's second progress form. It writes two carriage-return readouts:
-#: a ``[====>] 47%`` bar (matched by :func:`extract_progress`) and this one,
-#: which carries no percent sign and so needs its own pattern.
+#: The engine's step counter, ``Progress 12/96``. It has no percent sign, so
+#: :func:`extract_progress` does not match it.
 _STEP_RE = re.compile(r'Progress (\d+)/(\d+)')
 
 _BUILD_HINT = (
@@ -599,16 +689,38 @@ _BUILD_HINT = (
 
 
 class CompletedRun:
-    """What one engine run did. Returned by :func:`run_engine`.
+    """Outcome of one engine run, returned by :func:`run_engine`.
 
-    ``lines`` are the engine's output lines in the order they were read, both
-    streams interleaved and carriage-return segments split apart, which is how
-    the engine's progress bars arrive. ``text`` joins them.
+    Parameters
+    ----------
+    command : sequence of str
+        The command that was run.
+    returncode : int
+        Exit status of the engine.
+    lines : sequence of str
+        Output lines.
+    seconds : float
+        Wall-clock duration [s].
+    timed_out : bool, optional
+        True if the engine was stopped at the timeout. Default False.
+    config : pathlib.Path, optional
+        The config file.
+    output_dir : pathlib.Path, optional
+        Output directory of the run.
+    executable : pathlib.Path, optional
+        The engine binary.
 
-    ``output_dir`` is where the run wrote, taken from the config's
-    ``output.directory`` (resolved against ``cwd``) or from an ``--output``
-    override in ``extra_args``. It is ``None`` when neither says, and
-    :meth:`results` then raises rather than guessing.
+    Attributes
+    ----------
+    command, returncode, seconds, timed_out, config, executable
+        As above.
+    lines : list of str
+        Output lines in the order they were read, stdout and stderr
+        interleaved, split at newlines and carriage returns.
+    output_dir : pathlib.Path or None
+        Taken from an ``--output`` argument in ``extra_args`` or else from the
+        config's ``output.directory``, resolved against the working directory.
+        None when neither is given.
     """
 
     __slots__ = ("command", "returncode", "lines", "seconds", "timed_out",
@@ -637,21 +749,44 @@ class CompletedRun:
 
     @property
     def text(self):
-        """The whole output as one string."""
+        """The output lines joined with newlines."""
         return "\n".join(self.lines)
 
     def matching(self, *needles):
-        """Output lines containing any of ``needles`` -- the log-grep every
-        caller writes after a quiet run."""
+        """Output lines that contain any of the given substrings.
+
+        Parameters
+        ----------
+        *needles : str
+            Substrings to look for.
+
+        Returns
+        -------
+        list of str
+            Matching lines, in order. Empty when no needle is given.
+        """
         return [ln for ln in self.lines
                 if any(n in ln for n in needles)]
 
     def results(self, **kwargs):
-        """A :class:`ptm.results.Results` for :attr:`output_dir`.
+        """Open the run's output directory as :class:`ptm.results.Results`.
 
-        ``**kwargs`` go to the constructor (``body_radius_km=``,
-        ``units_style=``). Raises if the run did not say where it wrote, or
-        wrote nothing there.
+        Parameters
+        ----------
+        **kwargs
+            Passed to the ``Results`` constructor (``units_style``,
+            ``mesh_units``, ``body_radius_km``).
+
+        Returns
+        -------
+        ptm.results.Results
+
+        Raises
+        ------
+        ValueError
+            If :attr:`output_dir` is None.
+        FileNotFoundError
+            If :attr:`output_dir` is not a directory.
         """
         if self.output_dir is None:
             raise ValueError(
@@ -667,17 +802,18 @@ class CompletedRun:
 
 
 class _Throttle:
-    """Decide which of the engine's progress readouts to echo.
+    """Choose which progress readouts to echo.
 
-    The engine emits a percent roughly 100 times per phase and a step counter
-    once per output step. Echoing all of them turns an executed notebook into
-    several hundred lines of bar art. This keeps the first, the last, and one
-    per ``every`` percent of advance, per readout kind.
+    For each kind of readout, the first is kept, then one each time the
+    percentage has advanced by ``every`` since the last kept one, and every
+    readout at 100 %. A percentage lower than the last kept one starts a new
+    progress bar (the engine runs several in sequence), so it is kept and
+    counting restarts.
 
-    A percentage that goes *backwards* means a new phase started -- the engine
-    runs an illumination bar and then a thermal bar, both 0 to 100 -- so the
-    counter resets. Without that the second bar is silent until it finishes,
-    which is exactly the phase a reader is waiting on.
+    Parameters
+    ----------
+    every : float
+        Percentage advance between kept readouts. Zero or less keeps all.
     """
 
     def __init__(self, every):
@@ -685,6 +821,7 @@ class _Throttle:
         self.last = {}
 
     def keep(self, kind, pct):
+        """Whether to echo one readout of kind ``kind`` at ``pct`` percent."""
         if self.every <= 0:
             return True
         previous = self.last.get(kind)
@@ -697,7 +834,12 @@ class _Throttle:
 
 
 def _resolve_output_dir(config_dict, cwd, extra_args):
-    """Where the engine will write, or ``None`` if nothing says."""
+    """Output directory of a run, or None if neither source names one.
+
+    The last ``--output DIR`` or ``--output=DIR`` in ``extra_args`` is used,
+    else the config's ``output.directory``. A relative path is resolved
+    against ``cwd``.
+    """
     from .engine_config import get_dotted
     directory = None
     args = [str(a) for a in extra_args]
@@ -715,11 +857,12 @@ def _resolve_output_dir(config_dict, cwd, extra_args):
 
 
 def _load_config(config):
-    """The config as a dict, or ``{}`` with a warning if it cannot be read.
+    """Parse a YAML config, or return ``{}`` with a message on stderr.
 
-    Warned rather than raised: the engine is the authority on whether a config
-    is usable, and refusing to launch because *this* parser choked would make
-    the wrapper stricter than the thing it wraps.
+    A config that cannot be parsed here is still passed to the engine, which
+    decides whether it is usable. ``{}`` is also returned when PyYAML is
+    missing or the file does not hold a mapping (the last case without a
+    message).
     """
     try:
         import yaml
@@ -738,17 +881,40 @@ def _load_config(config):
 
 
 def resolve_engine(exe=None, cwd=None, config=None, name="ptm_thermal_sim"):
-    """The engine executable to run, and the working directory to run it in.
+    """Engine executable and the working directory to run it in.
 
-    Returns ``(executable, cwd)`` as absolute :class:`~pathlib.Path` objects.
-    ``cwd`` defaults to the checkout containing ``config`` (falling back to the
-    one containing the current directory), because the engine resolves
-    ``output.directory`` and the other relative paths in a config against the
-    process working directory, and every shipped config is written to be run
-    from the repository root.
+    The working directory defaults to the root of the repository checkout
+    that holds ``config``, else the one that holds the current directory,
+    else the current directory. The engine resolves ``output.directory`` and
+    most other relative paths in a config against its working directory, and
+    the shipped configs are written to run from the repository root. The
+    executable is looked up with :func:`ptm.paths.find_engine_executable`:
+    ``$PTM_BUILD_DIR`` first, then ``build/bin`` under the working directory
+    and the repository root.
 
-    Raises :class:`FileNotFoundError` naming the build command when no engine
-    is found, which is the failure every notebook hand-writes a message for.
+    Parameters
+    ----------
+    exe : str or pathlib.Path, optional
+        Engine binary. None searches as above.
+    cwd : str or pathlib.Path, optional
+        Working directory. None uses the default above.
+    config : str or pathlib.Path, optional
+        Config file, used only to find its repository.
+    name : str, optional
+        Name of the binary to search for, default ``"ptm_thermal_sim"``.
+
+    Returns
+    -------
+    executable : pathlib.Path
+        Absolute path of the binary.
+    cwd : pathlib.Path
+        Absolute working directory.
+
+    Raises
+    ------
+    FileNotFoundError
+        If no binary is found or ``exe`` does not exist. The message gives
+        the build command.
     """
     root = None
     if cwd is None:
@@ -775,26 +941,51 @@ def resolve_engine(exe=None, cwd=None, config=None, name="ptm_thermal_sim"):
 
 
 # --- which binary am I about to run? ------------------------------------------
-# The engine now records its own identity into every run directory, and
-# Results.provenance() reads it back -- md5, git SHA, version, build type, the
-# command line. That answers "what produced this run" completely.
-#
-# It cannot answer "what am I about to run", which is the question a notebook
-# asks in its first cell and a script asks before a twenty-minute launch. There
-# is no run directory yet.
+# A finished run records the identity of the engine that made it, read back by
+# Results.provenance(). The functions below identify a binary before any run
+# exists.
 
 
 class BinaryProvenance:
-    """The identity of an engine binary, before it has produced anything.
+    """Identity of an engine binary on disk, built by :func:`binary_provenance`.
 
-    The run-directory counterpart is
-    :meth:`ptm.results.Results.provenance`, which reads what the engine wrote
-    about itself; use that one to describe a finished run. This one describes a
-    binary on disk.
+    For a finished run, :meth:`ptm.results.Results.provenance` reads what the
+    engine recorded instead. ``str()`` gives a short multi-line summary for a
+    log header.
 
-    ``print(...)`` gives the four lines a caller wants in a log header. Fields
-    that could not be determined are ``None`` and are listed in
-    :attr:`unavailable` rather than left to look like absences.
+    Parameters
+    ----------
+    **fields
+        Values for the attributes below, by name. A missing field is None.
+
+    Attributes
+    ----------
+    path : pathlib.Path
+        The binary.
+    md5 : str
+        md5 of the file, in hexadecimal.
+    size_bytes : int
+        File size [bytes].
+    mtime_utc : str
+        Modification time, ``YYYY-MM-DDTHH:MM:SSZ``.
+    repo_root : pathlib.Path or None
+        Checkout queried for the git fields.
+    git_sha, git_branch : str or None
+        Short commit hash and branch of that checkout (not necessarily the
+        commit the binary was built from).
+    git_dirty : bool or None
+        True if the checkout has uncommitted changes.
+    help_ok : bool or None
+        True if ``--help`` listed at least one flag. None when not checked.
+    n_flags : int or None
+        Number of flags ``--help`` listed.
+    unavailable : tuple of str
+        Descriptions of the fields that could not be determined.
+
+    Raises
+    ------
+    TypeError
+        If a keyword is not one of the attributes.
     """
 
     __slots__ = ("path", "md5", "size_bytes", "mtime_utc", "repo_root",
@@ -804,8 +995,8 @@ class BinaryProvenance:
     def __init__(self, **fields):
         unknown = set(fields) - set(self.__slots__)
         if unknown:
-            # A typo'd keyword would otherwise land nowhere and leave the field
-            # it was meant for reading None, i.e. "not determined".
+            # A misspelled keyword would otherwise leave its field None,
+            # which reads as "not determined"
             raise TypeError(f"unknown BinaryProvenance field(s): {sorted(unknown)}")
         for name in self.__slots__:
             setattr(self, name, fields.get(name))
@@ -829,15 +1020,35 @@ class BinaryProvenance:
         return "\n".join(lines)
 
     def as_dict(self):
+        """The attributes as a dict, keyed by name.
+
+        Returns
+        -------
+        dict
+            ``{attribute name: value}`` for every attribute.
+        """
         return {name: getattr(self, name) for name in self.__slots__}
 
 
 def file_md5(path, block=1 << 20):
-    """md5 of a file, read in blocks.
+    """md5 of a file, read in blocks so that large files are not held in memory.
 
-    Block-wise rather than ``read_bytes()``: the engine binary is a few
-    megabytes and a view-factor matrix can be gigabytes, and nothing here needs
-    the contents afterwards. ``ptm.sweep`` uses this for the same purpose.
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        File to hash.
+    block : int, optional
+        Read size [bytes], default 1 MiB (``1 << 20``).
+
+    Returns
+    -------
+    str
+        Hexadecimal digest.
+
+    Raises
+    ------
+    OSError
+        If the file cannot be read.
     """
     import hashlib
     digest = hashlib.md5()
@@ -848,7 +1059,11 @@ def file_md5(path, block=1 << 20):
 
 
 def _git(repo_root, *args):
-    """Run git in ``repo_root``; return stdout, or ``None``."""
+    """Run git in ``repo_root`` and return its stripped stdout.
+
+    Returns None if git is not on ``PATH``, ``repo_root`` is None, git cannot
+    be run within 30 s, or it exits non-zero.
+    """
     import shutil
     git = shutil.which("git")
     if git is None or repo_root is None:
@@ -862,26 +1077,43 @@ def _git(repo_root, *args):
 
 
 def binary_provenance(exe=None, repo_root=None, check_help=True):
-    """Identify the engine binary a run would use.
+    """Identify the engine binary a run would use, before running it.
 
-    ::
+    The file's md5, size and modification time are recorded, with the commit
+    and branch of the repository checkout and whether it has uncommitted
+    changes. Fields that cannot be determined are listed in
+    :attr:`BinaryProvenance.unavailable`.
 
-        from ptm import run as engine
-        print(engine.binary_provenance())
+    Parameters
+    ----------
+    exe : str or pathlib.Path, optional
+        Engine binary. None uses the one :func:`resolve_engine` finds.
+    repo_root : str or pathlib.Path, optional
+        Checkout queried with git, also used as the search root for the
+        binary. None uses the checkout that holds the binary, else the
+        working directory :func:`resolve_engine` chose.
+    check_help : bool, optional
+        Run ``--help`` (once per binary, cached) to check that the binary
+        starts and to count its flags. Default True.
 
-        Binary : /path/to/build/bin/ptm_thermal_sim
-          md5  : e19adfdabfac617d187833414acc7931
-          built: 2026-08-10T02:36:11Z  (3287688 bytes)
-          commit: 3f06348 (feat/ptm-api-gaps)
-          --help: ok  (126 flags advertised)
+    Returns
+    -------
+    BinaryProvenance
 
-    ``exe`` defaults to the engine :func:`resolve_engine` would pick.
-    ``check_help`` runs ``--help`` once, which is the cheapest check that a
-    build is not broken; the flag count comes from the same call, cached.
+    Raises
+    ------
+    FileNotFoundError
+        If no binary is found or ``exe`` does not exist.
 
-    Git is located with ``shutil.which``, not hard-coded, and a checkout with no
-    git available reports that in :attr:`BinaryProvenance.unavailable` instead
-    of silently omitting the commit.
+    Examples
+    --------
+    >>> from ptm import run as engine
+    >>> print(engine.binary_provenance())          # doctest: +SKIP
+    Binary : /path/to/build/bin/ptm_thermal_sim
+      md5  : e19adfdabfac617d187833414acc7931
+      built: YYYY-MM-DDTHH:MM:SSZ  (3287688 bytes)
+      commit: 3f06348 (main)
+      --help: ok  (126 flags advertised)
     """
     from datetime import datetime, timezone
 
@@ -924,32 +1156,60 @@ def binary_provenance(exe=None, repo_root=None, check_help=True):
 
 def run_engine(config, exe=None, cwd=None, echo=False, progress_every=25.0,
                extra_args=(), env=None, timeout=None, show=(), check=True):
-    """Run ``ptm_thermal_sim`` on ``config`` to completion.
+    """Run ``ptm_thermal_sim`` on one config and wait for it to finish.
 
-    ::
+    The command is built by :func:`build_command` with ``extra_args``
+    appended, and run with :class:`EngineProcess`. Before the launch,
+    :func:`long_run_advisory` messages are printed to stderr.
 
-        from ptm import run as engine
-        done = engine.run_engine("examples/quickstart_moon_diurnal.yaml",
-                                 echo=True)
-        result = done.results()                 # a ptm.results.Results
+    Parameters
+    ----------
+    config : str or pathlib.Path
+        YAML config file.
+    exe : str or pathlib.Path, optional
+        Engine binary. None uses :func:`resolve_engine`.
+    cwd : str or pathlib.Path, optional
+        Working directory. None uses :func:`resolve_engine`.
+    echo : bool, optional
+        Print the command and the output while the engine runs. Default False
+        keeps the output in :attr:`CompletedRun.lines` only.
+    progress_every : float, optional
+        With ``echo``, print a progress readout (percentage bar or
+        ``Progress n/N`` counter) only after this much advance [%]. Other
+        lines are always printed. Zero prints every readout. Default 25.0.
+    extra_args : sequence, optional
+        Arguments appended to the command, e.g. ``("--output", "out/dir")``.
+        An ``--output`` here sets :attr:`CompletedRun.output_dir`.
+    env : dict, optional
+        Environment of the engine. None inherits this process's environment.
+    timeout : float, optional
+        Wall-clock limit [s]. None (default) sets no limit.
+    show : sequence of str, optional
+        After the run, print the output lines that contain any of these
+        substrings.
+    check : bool, optional
+        Raise on a non-zero exit status. Default True.
 
-    ``exe`` and ``cwd`` default through :func:`resolve_engine`. ``extra_args``
-    are appended to the command line, so ``--equilibration-orbits 5`` and
-    ``--output some/dir`` work and the second one is reflected in
-    :attr:`CompletedRun.output_dir`.
+    Returns
+    -------
+    CompletedRun
 
-    ``echo=False`` (the default) runs silently and keeps everything in
-    :attr:`CompletedRun.lines`; ``show=('Simulation completed in',)`` prints
-    just the lines you care about once it is over. ``echo=True`` streams the
-    output live, keeping one progress readout per ``progress_every`` percent so
-    an executed notebook stays readable; ``progress_every=0`` echoes every
-    line, bar art included.
+    Raises
+    ------
+    FileNotFoundError
+        If no engine binary is found.
+    RuntimeError
+        If ``check`` is true and the engine exits with a non-zero status.
+        The message holds the last 30 output lines, with
+        ``(stopped at the timeout)`` after the exit code when the engine was
+        stopped.
 
-    ``check=True`` raises :class:`RuntimeError` on a non-zero exit, quoting the
-    last 30 lines -- the engine's own FATAL message is in there. Pass
-    ``check=False`` to inspect :attr:`CompletedRun.returncode` yourself.
-
-    No physics: this starts a process, reads what it printed, and reports it.
+    Examples
+    --------
+    >>> from ptm import run as engine                       # doctest: +SKIP
+    >>> done = engine.run_engine("examples/quickstart_moon_diurnal.yaml",
+    ...                          echo=True)
+    >>> result = done.results()                             # ptm.results.Results
     """
     config = Path(config).expanduser()
     exe, cwd = resolve_engine(exe=exe, cwd=cwd, config=config)
@@ -960,6 +1220,8 @@ def run_engine(config, exe=None, cwd=None, echo=False, progress_every=25.0,
     lines = []
     throttle = _Throttle(progress_every)
 
+    # Every line is kept. With echo, percentage and step-counter readouts are
+    # thinned by the throttle and all other lines are printed
     def take(line):
         lines.append(line)
         if not echo:
