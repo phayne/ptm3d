@@ -31770,10 +31770,10 @@ int main(int argc, char** argv) {
                                       << "\n  " << loc_n_too_deep << " of "
                                       << depths_m.size()
                                       << " requested depths are below this site's bottom "
-                                         "node. A per-face thermal-inertia / H map gives "
-                                         "each site its own grid, so a depth that the "
-                                         "reference grid reaches can still be out of reach "
-                                         "here.\n  The mesh-wide statistics in this output "
+                                         "node. The grid bottom is set by the surface "
+                                         "thermal properties, the rotation period and "
+                                         "thermal.thermal_b, not by a per-face H map."
+                                         "\n  The mesh-wide statistics in this output "
                                          "directory are complete and unaffected; no "
                                          "*_depths.csv was written for this site.\n";
                             return 1;
