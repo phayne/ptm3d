@@ -31460,10 +31460,10 @@ int main(int argc, char** argv) {
                     if (sim_config.radiation.coupling_temp_threshold > 0.0) {
                         std::cerr << "[location export] NOTE: radiation.coupling_temp_threshold = "
                                   << fmtSig(sim_config.radiation.coupling_temp_threshold)
-                                  << " K, so the mesh-wide re-thermal may have skipped faces that "
-                                     "DO carry indirect flux. These depth columns include the term "
-                                     "at every site, so at a skipped face the CSV will read WARMER "
-                                     "than the mesh-wide temperature." << std::endl;
+                                  << " K. The mesh-wide re-thermal runs only the faces the coupling loop selects, which at the defaults is"
+                                     " every face with indirect flux. coupling_select_dt > 0, coupling_mode: legacy (threshold: this value x"
+                                     " coupling_select_safety) or another coupling_select_mode can leave some out, and at such a face the CSV,"
+                                     " which includes the indirect term at every site, reads WARMER than the mesh-wide temperature." << std::endl;
                     }
                 } else if (!loc_mesh_backed && sim_config.radiation.enabled) {
                     // Radiation was requested but no indirect series exists, so
