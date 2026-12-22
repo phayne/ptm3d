@@ -176,7 +176,7 @@ bool midpointGpuSubsteps(double dt_out, double planet_day, int* n_rule_out, int*
             o << "the GPU watchdog cap (" << kGpuSubstepsMax << " substeps per output step) would make the "
                  "midpoint substep " << dt_sub << " s = P/" << planet_day / dt_sub << ", longer than P/"
               << static_cast<int>(kMidpointCapMaxDtDivGpu) << " = " << planet_day / kMidpointCapMaxDtDivGpu
-              << " s, above which the error of the midpoint step exceeds 0.5 K. "
+              << " s, above which the largest error of the midpoint step can exceed 0.5 K. "
                  "The cap binds above dt_out = 0.195 P and is refused above 0.26 P (dt_out = " << dt_out
               << " s = " << dt_out / planet_day << " P here). Use a shorter output cadence, or the CPU path";
             *why = o.str();
@@ -2109,7 +2109,7 @@ void ThermalOpenCLSolver::buildKernels() {
                          "  A GPU run would keep the floor while the log "
                          "reports it released, with no warning of the "
                          "difference.\n"
-                         "  (The surface Newton criterion is not the cause: this "
+                         "  (The surface-Newton criterion is not the cause: this "
                          "kernel solves the surface balance to the same "
                          "specification as the CPU solveSurfaceBC.)\n"
                          "  Use a CPU scalar run, or unset PTM_SOLVER_EQFIX."
@@ -2266,7 +2266,7 @@ void ThermalOpenCLSolver::buildKernels() {
         clGetKernelWorkGroupInfo(persistent_kernel_, device, CL_KERNEL_WORK_GROUP_SIZE,
                                  sizeof(wg_max), &wg_max, nullptr);
         std::cout << "[GPU Thermal] persistentThermalKernel ("
-                  << (midpoint_program ? "midpoint program" : "legacy program")
+                  << (midpoint_program ? "midpoint column-step program" : "legacy program")
                   << "): private " << priv << " B/work-item, local " << local_mem
                   << " B, max work-group " << wg_max << "\n";
     }
