@@ -416,7 +416,7 @@ bool BVHBuilder::read(const std::string& filename, uint64_t expected_key,
     file.read(reinterpret_cast<char*>(&magic), sizeof(magic));
     if (!file.good()) return reject("truncated header");
     if (magic == BVH_MAGIC_V1) {
-        return reject("old unkeyed BVH1 cache (accepted on triangle count alone; PTM-800)");
+        return reject("old unkeyed BVH1 cache (matched on triangle count alone)");
     }
     if (magic != BVH_MAGIC) return reject("not a BVH cache file");
 
@@ -481,7 +481,7 @@ struct RayDump {
         }
         std::sort(prims.begin(), prims.end());
         on = true;
-        std::cerr << "[BVHRayTracer] WARNING: PTM_BVH_DUMP_DIR=" << dir << " -- dumping the "
+        std::cerr << "[BVHRayTracer] WARNING: PTM_BVH_DUMP_DIR=" << dir << ": dumping the "
                      "uploaded mesh and the rays of " << prims.size() << " source facet(s). "
                      "TEST ONLY." << std::endl;
     }
@@ -518,7 +518,7 @@ bool BVHRayTracer::initialize() {
         if (const char* hk = std::getenv("PTM_BVH_HOST_KERNEL")) {
             if (hk[0] == '1') {
                 host_kernel_ = true;
-                std::cerr << "[BVHRayTracer] WARNING: PTM_BVH_HOST_KERNEL=1 -- shadow rays are "
+                std::cerr << "[BVHRayTracer] WARNING: PTM_BVH_HOST_KERNEL=1: shadow rays are "
                              "traced by the kernel text compiled for the HOST, not by the device. "
                              "TEST ONLY (reference for the device result)." << std::endl;
             }
@@ -549,7 +549,7 @@ bool BVHRayTracer::initialize(const OpenCLDeviceInfo& device_handle) {
         if (const char* hk = std::getenv("PTM_BVH_HOST_KERNEL")) {
             if (hk[0] == '1') {
                 host_kernel_ = true;
-                std::cerr << "[BVHRayTracer] WARNING: PTM_BVH_HOST_KERNEL=1 -- shadow rays are "
+                std::cerr << "[BVHRayTracer] WARNING: PTM_BVH_HOST_KERNEL=1: shadow rays are "
                              "traced by the kernel text compiled for the HOST, not by the device. "
                              "TEST ONLY (reference for the device result)." << std::endl;
             }

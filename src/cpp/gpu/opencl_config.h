@@ -210,11 +210,11 @@ public:
                 static bool warned = false;
                 if (!warned) {
                     warned = true;
-                    std::cerr << "[OpenCL] WARNING: PTM_OPENCL_DEVICE_TYPE=cpu -- the "
-                                 "'GPU' pools will run on the OpenCL CPU device. TEST "
-                                 "ONLY. On macOS that device was measured to MIS-EXECUTE "
-                                 "the BVH shadow kernel (PTM-797: 2205 of 2996 blocked rays "
-                                 "reported clear); for a host reference of the GPU "
+                    std::cerr << "[OpenCL] WARNING: PTM_OPENCL_DEVICE_TYPE=cpu: the "
+                                 "'GPU' pools will run on the OpenCL CPU device. For tests "
+                                 "only. On macOS that device can mis-execute the BVH shadow "
+                                 "kernel and report blocked rays as clear. For a host "
+                                 "reference of the GPU "
                                  "illumination path use PTM_BVH_HOST_KERNEL=1 instead." << std::endl;
                 }
             } else {
@@ -561,7 +561,7 @@ private:
         if (!why.empty()) {
             char name[256] = {0};
             clGetDeviceInfo(device_, CL_DEVICE_NAME, sizeof(name) - 1, name, nullptr);
-            std::cerr << "[OpenCL] FATAL (PTM-1060): buffer zeroing self-test failed on '" << name << "': "
+            std::cerr << "[OpenCL] FATAL: buffer zeroing self-test failed on '" << name << "': "
                       << why << ". Buffers on this device cannot be trusted to start from zero, and GPU "
                          "results would be wrong without an error. Refusing. Run on the CPU solvers, or "
                          "on another device.\n";

@@ -89,7 +89,7 @@ inline bool wedgeProneDriver(const std::string& vendor) {
                 if (forced >= 0) {
                     std::cout << "[gpu-guardrails] TEST HOOK: "
                                  "PTM_GPU_FORCE_WEDGE_PLATFORM=" << e
-                              << " -- treating this host as "
+                              << ": treating this host as "
                               << (forced == 1 ? "macOS+AMD (wedge-prone: "
                                                 "guardrails ENFORCE)"
                                               : "not wedge-prone (guardrails "
@@ -400,9 +400,9 @@ inline std::vector<int> decidePlacement(const std::vector<int>& rad_ids,
             std::cout << "[gpu-guardrails] WARNING: the radiosity replica "
                          "leaves only " << margin_gib
                       << " GiB of margin and the GPU thermal pool shares the "
-                         "same dies -- the condition common to both 2026-08 "
-                         "GPU wedges. gpu.placement_policy: auto will NOT "
-                         "overrule explicitly pinned device ids (radiation "
+                         "same dies, the co-residency under which AMD GPUs "
+                         "have wedged on macOS. gpu.placement_policy: auto does "
+                         "not override explicitly pinned device ids (radiation "
                       << idsToString(rad_ids) << ", thermal "
                       << idsToString(thermal_ids)
                       << "). Set gpu.placement_policy: disjoint, or pin "
@@ -451,17 +451,17 @@ inline std::vector<int> decidePlacement(const std::vector<int>& rad_ids,
     d.summary = o.str();
 
     std::cout << "[gpu-guardrails] GPU PLACEMENT: separating the radiosity "
-                 "replica from the thermal pool -- radiation "
+                 "replica from the thermal pool: radiation "
               << idsToString(rad_final) << ", thermal "
               << idsToString(thermal_final) << ". "
               << (force ? "Forced by gpu.placement_policy: disjoint."
                         : "Automatic: the post-fit VRAM margin is below "
                           "gpu.placement_margin_gib on a macOS+AMD host.")
               << " No die then holds the CSR replica and a thermal working set "
-                 "at the same time -- the condition common to both 2026-08 GPU "
-                 "wedges. Expect a wall-time cost: both pools lose devices "
-                 "(derived, not measured: ~+7-10 min on a ~30 min A3GT "
-                 "window). Set gpu.placement_policy: shared to opt out.\n";
+                 "at the same time, the co-residency under which AMD GPUs have "
+                 "wedged on macOS. Expect a longer wall time, since both pools "
+                 "lose devices. "
+                 "Set gpu.placement_policy: shared to opt out.\n";
     return rad_final;
 }
 
@@ -607,9 +607,9 @@ inline bool powerSettingsAdvisory(bool gpu_requested) {
                   << (sleep_min < 0 ? std::string("unknown")
                                     : std::to_string(sleep_min))
                   << " min. A display or system sleep transition issues a GPU "
-                     "modeset, which is the documented trigger of the SMC -128 "
-                     "wedge on this hardware; the last system event before the "
-                     "2026-08-20 power-off was \"Display is turned off\".\n"
+                     "modeset, which can wedge an AMD GPU "
+                     "under macOS "
+                     "(the SMC -128 wedge).\n"
                      "  Fix (one command, needs sudo, survives reboot):\n"
                      "      sudo pmset -a disablesleep 1 displaysleep 0\n"
                      "  Revert after the campaign:\n"
