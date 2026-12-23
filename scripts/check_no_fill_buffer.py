@@ -11,10 +11,10 @@ initialization the engine also checks that its own zeroing method zeroes
 
 Scans every C, C++, Objective-C, OpenCL and Python source in the repository
 (directories named build*, third_party, node_modules, __pycache__ and .git
-excepted, and this file). It refuses clEnqueueFillBuffer, clEnqueueFillImage,
-and PyOpenCL's enqueue_fill_buffer and enqueue_fill_image. A mention in a
-comment is allowed. A call (the name followed by an opening parenthesis,
-outside a comment) is not. Exit 0 clean, 1 when a call is found (each one
+excepted, and this file). It reports calls to clEnqueueFillBuffer,
+clEnqueueFillImage, and PyOpenCL's enqueue_fill_buffer and enqueue_fill_image.
+A mention in a comment is allowed. A call (the name followed by an opening
+parenthesis, outside a comment) is not. Exit 0 clean, 1 when a call is found (each one
 printed as file:line). --self-test checks the matcher and the file coverage,
 exits 0 on success and raises AssertionError (exit 1) otherwise.
 

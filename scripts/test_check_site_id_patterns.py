@@ -4,18 +4,18 @@
 CI runs this before the check itself. It tests that:
 
 * each shape is found in a file, in a file name and in lower case, and
-  ordinary text and near misses are not;
+  ordinary text and near misses are not.
 * ``ALLOW_LINES`` exempts only the same line in the same file and counts the
-  exemption, and the inline marker and ``ALLOW_PATHS`` exempt what they name;
+  exemption, and the inline marker and ``ALLOW_PATHS`` exempt what they name.
 * commit messages are checked (``--message-file``, ``--commits``,
   ``--github-event``), an event scans only the commits it adds, comment lines
   of a message being edited are ignored, and annotated tag messages are
-  scanned;
+  scanned.
 * the exit status is 0 clean, 1 on a hit, and 2 when git, a named file, the
-  event or the range cannot be read, or on a usage error;
-* the output names the place and the shape, never the matching text;
+  event or the range cannot be read, or on a usage error.
+* the output names the place and the shape, never the matching text.
 * notebook image data is not scanned as text, while text in a notebook and
-  in image metadata is;
+  in image metadata is.
 * the checker, this file and the commit-msg hook match no pattern, with no
   exemption.
 
@@ -776,7 +776,7 @@ def check_a_ref_creating_push_without_a_base_scans_only_the_peeled_tip():
 
 
 def check_the_commit_msg_hook_refuses_and_accepts():
-    """Through a real ``git commit``, the hook refuses a short-form message and accepts a clean one."""
+    """A real ``git commit`` with a short-form message fails in the hook, and a clean one is committed."""
     hook = REPO_ROOT / ".githooks" / "commit-msg"
     if not os.access(hook, os.X_OK):
         raise Failure(f"{hook} is missing or not executable")

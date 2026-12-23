@@ -184,7 +184,7 @@ class GitUnavailable(RuntimeError):
 
 
 def tracked_files():
-    """Every tracked file of the repository in the current directory.
+    """Every tracked file at or below the current directory.
 
     The CommandLineTools git is tried first, then ``git`` on PATH, because on
     some macOS machines ``/usr/bin/git`` is a shim that exits 1.
@@ -192,7 +192,8 @@ def tracked_files():
     Returns
     -------
     list of str
-        Paths relative to the repository root. May be empty.
+        Tracked paths at or below the current directory, relative to it (the
+        whole tree when run from the repository root). May be empty.
 
     Raises
     ------

@@ -6,11 +6,11 @@ simulation) on small generated configs and checks four things:
 
   K1  a misspelled key (thermal.equilibration_orbit) and an unknown section are
       each named as an unknown key, and the config is still accepted, with
-      warnings (rc 0);
+      warnings (rc 0).
   K2  an unrecognized command-line flag and a stray positional argument are each
-      named as unrecognized;
+      named as unrecognized.
   K3  examples/quickstart_moon_diurnal.yaml, which uses only real keys, is
-      accepted (rc 0) with no unknown-key warning;
+      accepted (rc 0) with no unknown key and not "with warnings".
   K4  keys the parser reads directly rather than through its default helper
       (sequences, sub-maps) are not reported as unknown.
 

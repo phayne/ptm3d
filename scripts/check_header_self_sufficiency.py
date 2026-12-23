@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Every listed header must compile alone, and every listed file must include
-what it uses.
+"""Check that listed headers compile alone and listed files include what they use.
 
 libstdc++ and libc++ differ in which standard headers each header pulls in.
 Code developed against libc++ on macOS can rely on, for example, <vector>

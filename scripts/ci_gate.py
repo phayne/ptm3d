@@ -38,9 +38,9 @@ GITHUB_STEP_SUMMARY when that is set. Offline replay from the repository root::
 
     python3 scripts/ci_gate.py --needs-file needs.json --jobs-file jobs.json
 
-Exit 0 pass, 1 fail. Exit 1 also when no job could be parsed from the workflow
-or an input file or NEEDS_JSON cannot be read. An unreadable API counts as
-"legs could not be read" above.
+Exit 0 pass, 1 fail. Exit 1 also when no job could be parsed from the workflow,
+or when the workflow file, the --needs-file or NEEDS_JSON cannot be read. An
+unreadable --jobs-file or API counts as "legs could not be read" above.
 Self-test: ``python3 scripts/test_ci_gate.py``.
 """
 

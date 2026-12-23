@@ -9,9 +9,9 @@ without that list, which includes every CI runner. This check carries no
 identifiers, only their shapes, so it runs anywhere:
 
 * the catalog form: a fixed three-character prefix, one to three letters of
-  region code, and two to four digits;
+  region code, and two to four digits.
 * the file-name form: an underscore, a southern latitude in degrees between
-  80 and 90 with three decimals, ``S``, and an underscore;
+  80 and 90 with three decimals, ``S``, and an underscore.
 * the short form: a two-letter prefix, a zero and two digits, with no letter
   or digit before it and no digit after it.
 
@@ -26,12 +26,12 @@ The same shapes are checked in commit messages, which the tree scan cannot
 see:
 
 * ``--commits RANGE`` scans the message of every commit in a git revision
-  range (``BASE..HEAD``);
+  range (``BASE..HEAD``).
 * ``--github-event`` derives the range from the GitHub Actions event (the pull
   request's commits, or the push's ``before..after``), so CI scans only new
   commits. A push that creates a ref scans the commits not already on the
   default branch, or, if the clone cannot tell, the pushed commit alone with a
-  warning. The message of an annotated tag in a push is scanned too;
+  warning. The message of an annotated tag in a push is scanned too.
 * ``--message-file FILE`` scans one message before it is committed, as
   ``.githooks/commit-msg`` does.
 
@@ -366,7 +366,8 @@ def image_text(mime, payload):
     -------
     list of tuple or None
         ``(label, text)`` per metadata block, or None if the payload does not
-        decode as that format.
+        decode as that format. A PNG compressed text chunk that does not
+        inflate raises zlib.error.
     """
     try:
         data = base64.b64decode("".join(payload.split()), validate=True)
@@ -383,7 +384,11 @@ def image_text(mime, payload):
 
 
 def _png_text(data):
-    """``[(chunk type, text)]`` of the text chunks of a PNG. Raises ValueError if malformed."""
+    """``[(chunk type, text)]`` of the text chunks of a PNG.
+
+    Raises ValueError if malformed, zlib.error if a compressed chunk does not
+    inflate.
+    """
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError("not a PNG")
     found, pos = [], 8
@@ -648,6 +653,13 @@ def _comparison_base(event, root="."):
     not used: a branch or tag pushed in the same ``git push`` is already in
     the clone, and excluding its commits would leave them unscanned.
 
+    Parameters
+    ----------
+    event : dict
+        The push event payload.
+    root : str, optional
+        Repository directory. Default the current directory.
+
     Returns
     -------
     tuple
@@ -760,10 +772,10 @@ def range_from_github_event(event_name, event, root="."):
 
 
 def tag_messages(obj, root="."):
-    """``[(tag sha, message lines), ...]`` for each annotated tag met while
-    peeling ``obj`` to a commit.
+    """Messages of the annotated tags met while peeling ``obj`` to a commit.
 
-    Empty for a commit or a lightweight tag. A signature block below the
+    Returns ``[(tag sha, message lines), ...]``, empty for a commit or a
+    lightweight tag. A signature block below the
     message is not returned, because short shapes occur by chance in its
     base64.
     """
