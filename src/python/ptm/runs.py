@@ -643,6 +643,36 @@ class Run:
             geometry.centers, vertices=geometry.vertices,
             body_radius_km=body_radius_km)
 
+    def record(self, logs: Optional[Sequence[Union[str, Path]]] = None) -> "run_record.RunRecord":
+        """What the run's own files record about how it was made.
+
+        The engine identity comes from ``provenance.txt``, the configuration
+        from the copy it names, compared with the engine defaults of
+        :mod:`ptm.engine_defaults`. The route the run took (view factors
+        loaded, built or replaced, nonzeros, the mesh-hash check, the
+        thermal solver, ``engine_env``) comes from the engine's log lines.
+        A log is used only if its ``[provenance]`` line ties it to a folder
+        of this run. Completeness counts the frame files of each field
+        against the time axis and the fields ``metadata.txt`` declares.
+        Anything the files do not record is reported as unknown with the
+        reason, and nothing is concluded from an exit status or from the
+        presence of a file.
+
+        Parameters
+        ----------
+        logs : sequence of str or pathlib.Path, optional
+            Engine logs to read. Default the ``*.log`` files in the run
+            folder, its ``logs/`` subfolder and each chunk folder. The logs
+            of one folder are read in order of attempt number
+            (``chunk_NNN_attempt_K.log``), then of name.
+
+        Returns
+        -------
+        ptm.run_record.RunRecord
+        """
+        from . import run_record
+        return run_record.build_record(self, None if logs is None else [Path(p) for p in logs])
+
     # --- values ---------------------------------------------------------------
 
     def _frame_file(self, field: str, step: int) -> Path:

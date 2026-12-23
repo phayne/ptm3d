@@ -18,7 +18,12 @@ What is checked:
    within half a code step;
 5. a wrong count header, a short file, a missing frame, a frame beyond the
    time axis, a gap in the chunks, chunks with different meshes, and folders
-   that are not runs all raise an error naming the problem.
+   that are not runs all raise an error naming the problem;
+6. Run.record() reads the engine identity from provenance.txt, the
+   configuration against the engine defaults, and the route from log lines
+   in the formats the engine prints, uses a log only when its [provenance]
+   line ties it to a folder of the run, and reports what is not recorded as
+   unknown.
 
 Run directly (no pytest needed)::
 
@@ -27,6 +32,7 @@ Run directly (no pytest needed)::
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import struct
 import sys
@@ -40,7 +46,24 @@ sys.path.insert(0, str(REPO_ROOT / "src" / "python"))
 
 import numpy as np                                              # noqa: E402
 
+from ptm import run_record                                      # noqa: E402
 from ptm import runs                                            # noqa: E402
+
+try:
+    import pytest
+
+    @pytest.fixture
+    def tmp(tmp_path):
+        """A fresh folder per test, so the tests also run under pytest."""
+        return tmp_path
+except ImportError:
+    pass
+
+try:
+    import yaml                                                 # noqa: F401
+    HAVE_YAML = True
+except ImportError:
+    HAVE_YAML = False
 
 MOON_RADIUS_KM = 1737.4
 # Synthetic first output time [s past J2000], with a fraction so that the
@@ -518,6 +541,397 @@ def test_run_writes_nothing(tmp):
     assert before == after, "reading a run must not create or change files"
 
 
+# --- Run.record() -------------------------------------------------------------
+
+SHA = "0123abcd45"
+EXE_MD5 = "f" * 32
+
+
+def write_provenance(folder, shared="true", extra=(), config=None, sha=SHA):
+    """provenance.txt with the keys writeRunProvenance and
+    appendThermalSolverProvenance write, and config_used.yaml if given."""
+    folder = Path(folder)
+    lines = ["schema=ptm3d-provenance-1", "written_by=ptm_thermal_sim",
+             "engine_version=1.2", f"engine_git_sha={sha}",
+             "engine_build_type=Release", "engine_gpu_enabled=false",
+             "engine_compiler=SyntheticCC 1.0", "engine_binary=/opt/engine/ptm_thermal_sim",
+             f"engine_binary_md5={EXE_MD5}", f"engine_shared_libraries={shared}",
+             "embree_library=/opt/embree/libembree4.dylib", "embree_max_isa=SSE2",
+             "omp_max_threads=4", "command_line=ptm_thermal_sim --config run.yaml",
+             "body=Moon"]
+    if config is not None:
+        (folder / "config_used.yaml").write_text(config)
+        digest = hashlib.md5((folder / "config_used.yaml").read_bytes()).hexdigest()
+        lines += ["config_copy=config_used.yaml", f"config_md5={digest}"]
+    else:
+        lines += ["config_copy=none", "config_md5=none"]
+    lines += ["thermal_solver_path=cpu_simd_batch",
+              "thermal_solver_entry_point=runThermalModelsForAllFacesBatchSoA",
+              "thermal_solver_selected_by=default", "thermal_solver_caveats=none",
+              "thermal_rethermal_path=not_run"]
+    lines += list(extra)
+    (folder / "provenance.txt").write_text("\n".join(lines) + "\n")
+
+
+def stamp(folder, sha=SHA):
+    """The line writeRunProvenance prints after writing provenance.txt."""
+    return (f"[provenance] {Path(folder).resolve()}/provenance.txt  engine 1.2 @ {sha}, "
+            f"md5 {EXE_MD5}")
+
+
+# Lines in the formats the engine prints (main() for the view-factor file,
+# RadiationExchangeManager for the matrix, RadiationExchange::initCommon and
+# promoteVfReplaceToGpuOperator for PTM_HMATRIX_VF_REPLACE,
+# discloseThermalSolverPath for the solver banner, applyEngineEnv for
+# engine_env)
+LOADED = ["Loading sparse view factors from: /vf/site.vf",
+          "Loaded sparse view factors:", "  Size: 80 x 80", "  Non-zeros: 1234",
+          "  Memory: 0.01 MB", "Loaded view factors from: /vf/site.vf"]
+BUILT_SAVED_LOADED = ["Computing view factors for 80 faces...",
+                      "Sparse view factors computed:", "  Non-zeros: 2222",
+                      "  Memory usage: 0.02 MB", "Saved view factors to: /vf/new.vf",
+                      "Loaded view factors from: /vf/new.vf"]
+REPLACED = [
+    "Loaded view factors from: /vf/empty_base.vf",
+    "  [VF-STATS] N=80 nnz=4321 nnz/face=54.0 (p5/p50/p95/max 1/50/90/99) nnz/N^2=6.752e-01 "
+    "sumF p5/p50/p95/max 0.0002/0.0019/0.0087/0.1466 Fsky p5/p50/p95 0.9913/0.9981/0.9998 "
+    "mean sumF=0.0031 CSR 0.000 GB in memory; sidecar ABSENT (pre-C4 assembler)",
+    "  [PTM_HMATRIX_VF_REPLACE] REPLACED H-matrix with symmetric per-partner referee VF from "
+    "'/vf/fixed.csr': nnz=4321, max ΣF=0.1466, rows>1=0, min entry=0, mesh-hash OK. "
+    "Occlusion-exact; fixes over-count + floor under-coupling; reciprocity by construction.",
+    "  [PTM_HMATRIX_VF_REPLACE] ROUTE = GPU (radiation.use_gpu in the config): promoted the "
+    "corrected VF from '/vf/fixed.csr' to the GPU radiosity operator (4321 stored entries)."]
+HASH_FATAL = ["  [PTM_HMATRIX_VF_REPLACE] FATAL: geometry-hash mismatch (CSR 12.5 vs mesh 13.1). "
+              "The corrected VF was built for a DIFFERENT mesh; NEVER apply a foreign VF. "
+              "Aborting."]
+BANNER = ["[thermal-solver] PATH:   CPU SIMD batch  (runThermalModelsForAllFacesBatchSoA)",
+          "[thermal-solver] REASON: default"]
+ENV = ["[engine_env] 3 variable(s) declared in /cfg/run.yaml",
+       "[engine_env]   PTM_ALPHA=1 (applied)",
+       "[engine_env]   PTM_BETA=on (already set in the environment, identical)",
+       "[engine_env]   CONFLICT: PTM_GAMMA = '7' in the process environment overrides the "
+       "config's '3'. The PROCESS value is used.",
+       "[engine_env] applied 1, conflicts 1"]
+
+
+def write_log(path, folder, lines, sha=SHA, progress=False):
+    """An engine log: the [provenance] line, then ``lines``.
+
+    With ``progress`` the lines are joined by carriage returns, as a
+    progress bar leaves them."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = [stamp(folder, sha)] + list(lines)
+    path.write_text(("\r" if progress else "\n").join(body) + "\n")
+    return path
+
+
+def test_record_engine_identity_and_library_md5(tmp):
+    root, *_ = make_single(tmp / "run")
+    write_provenance(root, shared="true")
+    rec = runs.open(root).record()
+    assert rec.engine["git_sha"].value == SHA and rec.engine["executable_md5"].value == EXE_MD5
+    assert "provenance.txt" in rec.engine["git_sha"].source
+    lib = rec.engine["library_md5"]
+    assert not lib.known and "shared libraries" in lib.source and "UNKNOWN" in str(lib)
+    assert any("library md5" in u for u in rec.unknown)
+    write_provenance(root, shared="false")
+    lib = runs.open(root).record().engine["library_md5"]
+    assert lib.known and lib.value == "not applicable"
+    (root / "provenance.txt").unlink()
+    rec = runs.open(root).record()
+    assert not rec.engine["git_sha"].known and not rec.engine["library_md5"].known
+    assert any("provenance.txt in no folder" in u for u in rec.unknown)
+
+
+def test_record_config_against_engine_defaults(tmp):
+    if not HAVE_YAML:
+        print("     (skipped: no PyYAML)")
+        return
+    root, *_ = make_single(tmp / "run")
+    write_provenance(root, config=("thermal:\n  use_gpu: true\n"
+                                   "radiation:\n  enabled: false\n"
+                                   "mystery:\n  knob: 3\n"))
+    rec = runs.open(root).record()
+    diff = rec.config["differs_from_defaults"].value
+    assert diff["thermal.use_gpu"] == (True, False)
+    assert "radiation.enabled" not in diff, "a key set to its default is not a difference"
+    assert rec.config["unknown_keys"].value == ["mystery.knob"]
+    assert rec.config["md5_check"].value == "matches"
+    (root / "config_used.yaml").write_text("thermal:\n  use_gpu: false\n")
+    rec = runs.open(root).record()
+    assert rec.config["md5_check"].value == "changed after the run"
+    # YAML 1.1 reads 1e-3 as text, the engine as the number 0.001
+    write_provenance(root, config="radiation:\n  aca_tolerance: 1e-3\n")
+    assert runs.open(root).record().config["differs_from_defaults"].value == {}
+    write_provenance(root, config="radiation:\n  aca_tolerance: 2e-3\n")
+    diff = runs.open(root).record().config["differs_from_defaults"].value
+    assert diff == {"radiation.aca_tolerance": (0.002, 0.001)}
+
+
+def test_record_view_factors_loaded_from_file(tmp):
+    root, *_ = make_single(tmp / "run")
+    write_provenance(root)
+    write_log(root / "engine.log", root, LOADED + BANNER)
+    rec = runs.open(root).record()
+    vf = rec.view_factors
+    assert (vf.source.value, vf.file.value, vf.nnz.value) == ("loaded", "/vf/site.vf", 1234)
+    assert vf.mesh_hash.value == "not checked", "a .vf load checks the face count only"
+    assert "engine.log:" in vf.source.source
+    assert not vf.replace_route.known
+    assert rec.thermal["banner"].value == "runThermalModelsForAllFacesBatchSoA"
+    assert any("entry point in the log equals" in c for c in rec.checked)
+
+
+def test_record_view_factors_built_then_read_back_is_built(tmp):
+    root, *_ = make_single(tmp / "run")
+    write_provenance(root)
+    write_log(root / "engine.log", root, BUILT_SAVED_LOADED, progress=True)
+    vf = runs.open(root).record().view_factors
+    assert (vf.source.value, vf.file.value, vf.nnz.value) == ("built", "/vf/new.vf", 2222)
+    assert vf.mesh_hash.value == "not applicable"
+
+
+def test_record_view_factors_rebuilt_after_a_failed_load(tmp):
+    root, *_ = make_single(tmp / "run")
+    write_provenance(root)
+    # loadViewFactors reads the file, finds the wrong size, and main() rebuilds
+    lines = ["Loaded sparse view factors:", "  Non-zeros: 1111",
+             "Warning: View factor matrix size (64) does not match mesh face count (80)",
+             "  View factors will be recomputed.",
+             "WARN: View factor file exists but failed to load: /vf/old.vf — recomputing.",
+             "Computing view factors for 80 faces...", "Sparse view factors computed:",
+             "  Non-zeros: 2222"]
+    write_log(root / "engine.log", root, lines)
+    vf = runs.open(root).record().view_factors
+    assert (vf.source.value, vf.nnz.value) == ("built", 2222), "the last count is the one used"
+    assert any("failed to load" in n for n in vf.notes)
+    # The last load or build line decides
+    write_log(root / "engine.log", root, ["Computing view factors for 80 faces...",
+                                          "Saved view factors to: /vf/a.vf",
+                                          "Loaded view factors from: /vf/b.vf"])
+    vf = runs.open(root).record().view_factors
+    assert (vf.source.value, vf.file.value) == ("loaded", "/vf/b.vf")
+    # A failed save in the early pass makes the coupling pass build again
+    write_log(root / "engine.log", root, [
+        "Computing view factors for 80 faces...", "Sparse view factors computed:",
+        "  Non-zeros: 2222",
+        "ERROR: Failed to save view factors to: /vf/a.vf (check path, permissions, disk space)",
+        "Computing view factors for 80 faces...", "Sparse view factors computed:",
+        "  Non-zeros: 3333"])
+    vf = runs.open(root).record().view_factors
+    assert (vf.source.value, vf.nnz.value) == ("built", 3333)
+    # A file of the wrong size is discarded, and the log ends during the build
+    write_log(root / "engine.log", root, LOADED[:5] + [
+        "Warning: View factor matrix size (64) does not match mesh face count (80)",
+        "  View factors will be recomputed.",
+        "Computing view factors for 80 faces..."])
+    vf = runs.open(root).record().view_factors
+    assert not vf.source.known and "before it finished" in vf.source.source
+    assert not vf.nnz.known
+    # Beaming computes view factors for a subset of receivers after the load
+    # (ViewFactorCalculator::computeSubset), with the same words
+    write_log(root / "engine.log", root, LOADED + ["Computing view factors for 12 faces..."])
+    vf = runs.open(root).record().view_factors
+    assert (vf.source.value, vf.nnz.value) == ("loaded", 1234)
+    # The H-matrix frame check rejects a finished build
+    write_log(root / "engine.log", root, [
+        "Using H-matrix compression for view factors...", "H-matrix view factors computed:",
+        "  Memory usage: 1.0 MB", "",
+        "FATAL: the H-matrix builder translated its ray origins by (1, 0, 0) but the Embree",
+        "  scene was recentered by (0, 0, 0)."])
+    vf = runs.open(root).record().view_factors
+    assert vf.source.value == "failed" and "different frames" in vf.source.source
+
+
+def test_record_view_factors_replaced(tmp):
+    root, *_ = make_single(tmp / "run")
+    write_provenance(root)
+    write_log(root / "logs" / "engine.log", root, REPLACED)
+    vf = runs.open(root).record().view_factors
+    assert (vf.source.value, vf.file.value, vf.nnz.value) == ("replaced", "/vf/fixed.csr", 4321)
+    assert vf.mesh_hash.value == "agrees" and "total area" in vf.mesh_hash.source
+    assert vf.replace_route.value == "GPU"
+    write_log(root / "logs" / "engine.log", root,
+              [line.replace(" mesh-hash OK.", "") for line in REPLACED])
+    vf = runs.open(root).record().view_factors
+    assert vf.source.value == "replaced" and not vf.mesh_hash.known
+
+
+def test_record_replace_route_follows_the_release_reason(tmp):
+    root, *_ = make_single(tmp / "run")
+    write_provenance(root)
+    # releaseVfReplaceGpuOperator prints the same sentence after an upload and
+    # when no GPU rung took the matrix, with the reason first
+    dropped = ("  [PTM_HMATRIX_VF_REPLACE] {} Dropped the GPU nomination; the CPU "
+               "SparseVFOperator that was installed all along is what this run uses.")
+    cases = [("No GPU rung engaged.", "CPU"),
+             ("GPU two-band declined this enclosure.", "CPU"),
+             ("CSR replicated to every pool device.", "GPU"),
+             ("CSR uploaded to the device.", "GPU")]
+    for why, expected in cases:
+        write_log(root / "engine.log", root, REPLACED + [dropped.format(why)])
+        route = runs.open(root).record().view_factors.replace_route
+        assert route.value == expected and why in route.source, (why, route)
+    write_log(root / "engine.log", root, REPLACED + [dropped.format("A new reason.")])
+    assert not runs.open(root).record().view_factors.replace_route.known
+    held = ("  [PTM_HMATRIX_VF_REPLACE] WARNING: the solver also holds a SEPARATE loaded "
+            "view-factor matrix (99 nnz) that this replacement does NOT correct.")
+    write_log(root / "engine.log", root, REPLACED + [held])
+    assert (runs.open(root).record().view_factors.source.value
+            == "replaced, original also held")
+
+
+def test_record_logs_read_in_attempt_order_and_counts_per_matrix(tmp):
+    root, *_ = make_chunked(tmp / "run", chunk_steps=(3,))
+    write_provenance(root / "chunk_000")
+    chunk = root / "chunk_000"
+    write_log(root / "logs" / "chunk_000_attempt_2.log", chunk, BUILT_SAVED_LOADED)
+    write_log(root / "logs" / "chunk_000_attempt_10.log", chunk, LOADED)
+    vf = runs.open(root).record().view_factors
+    assert vf.source.value == "loaded" and "attempt_10" in vf.source.source
+    # An H-matrix load prints no count, and an earlier sparse count is not its
+    hmatrix = ["Sparse view factors computed:", "  Non-zeros: 5",
+               "Loading H-matrix view factors from: /vf/h.vf (RAM)",
+               "Loaded H-matrix view factors:", "  Size: 80 x 80",
+               "Loaded view factors from: /vf/h.vf"]
+    (root / "logs" / "chunk_000_attempt_2.log").unlink()
+    write_log(root / "logs" / "chunk_000_attempt_10.log", chunk, hmatrix)
+    vf = runs.open(root).record().view_factors
+    assert vf.source.value == "loaded" and not vf.nnz.known
+    # A sparse load of one matrix, then an H-matrix load of another
+    write_log(root / "logs" / "chunk_000_attempt_10.log", chunk, LOADED + [
+        "Radiation exchange prepared (loaded sparse):", "  Exchange faces: 80",
+        "  View factor matrix size: 1234 non-zeros"] + hmatrix[2:])
+    vf = runs.open(root).record().view_factors
+    assert (vf.source.value, vf.file.value) == ("loaded", "/vf/h.vf") and not vf.nnz.known
+    assert "H-matrix prints no nonzero count" in vf.nnz.source
+    # A log cut off while a second load was starting
+    write_log(root / "logs" / "chunk_000_attempt_10.log", chunk,
+              LOADED + ["Loading H-matrix view factors from: /vf/h.vf (RAM)",
+                        "Loaded H-matrix view factors:"])
+    vf = runs.open(root).record().view_factors
+    assert (vf.source.value, vf.file.value, vf.nnz.value) == ("loaded", "/vf/site.vf", 1234)
+
+
+def test_record_view_factor_hash_mismatch_is_failed(tmp):
+    root, *_ = make_single(tmp / "run")
+    write_provenance(root)
+    write_log(root / "engine.log", root, LOADED + HASH_FATAL)
+    vf = runs.open(root).record().view_factors
+    assert vf.source.value == "failed" and vf.mesh_hash.value == "mismatch"
+    assert not vf.nnz.known and any("geometry-hash mismatch" in n for n in vf.notes)
+
+
+def test_record_uses_only_logs_tied_to_the_run(tmp):
+    root, *_ = make_single(tmp / "run")
+    other, *_ = make_single(tmp / "other")
+    write_provenance(root)
+    write_log(root / "a.log", other, REPLACED)
+    (root / "b.log").write_text("\n".join(LOADED) + "\n")
+    rec = runs.open(root).record()
+    assert not rec.view_factors.source.known
+    ties = {Path(lf.path).name: lf for lf in rec.logs}
+    assert ties["a.log"].folder is None and "not a folder of this run" in ties["a.log"].tie
+    assert ties["b.log"].folder is None and "no [provenance] line" in ties["b.log"].tie
+    assert any("a.log not used" in u for u in rec.unknown)
+    # A moved run: same folder name, engine commit and md5
+    write_log(root / "a.log", root, REPLACED)
+    text = (root / "a.log").read_text().replace(str(root.resolve()), "/elsewhere/run")
+    (root / "a.log").write_text(text)
+    rec = runs.open(root).record(logs=[root / "a.log"])
+    assert rec.logs[0].tie == "name" and rec.view_factors.source.value == "replaced"
+    write_log(root / "a.log", root, REPLACED, sha="ffff000000")
+    text = (root / "a.log").read_text().replace(str(root.resolve()), "/elsewhere/run")
+    (root / "a.log").write_text(text)
+    rec = runs.open(root).record(logs=[root / "a.log"])
+    assert rec.logs[0].folder is None, "another engine commit must not tie by name"
+
+
+def test_record_engine_env_and_its_absence(tmp):
+    root, *_ = make_single(tmp / "run")
+    config = "engine_env:\n  PTM_ALPHA: 1\n  PTM_BETA: 'on'\n  PTM_GAMMA: 3\n"
+    write_provenance(root, config=config)
+    write_log(root / "engine.log", root, ENV)
+    env = runs.open(root).record().engine_env
+    assert env.status.value == "applied 1, conflicts 1"
+    assert set(env.entries) == {("PTM_ALPHA", "1", "applied"), ("PTM_BETA", "on", "identical"),
+                                ("PTM_GAMMA", "3", "conflict")}
+    assert "not recorded" in env.status.source
+    write_log(root / "engine.log", root, ENV[:2])
+    env = runs.open(root).record().engine_env
+    assert not env.status.known and "no summary line" in env.status.source
+    if HAVE_YAML:
+        write_log(root / "engine.log", root, LOADED)
+        env = runs.open(root).record().engine_env
+        assert not env.status.known and "declares 3" in env.status.source
+        write_provenance(root, config="thermal:\n  ndays: 1\n")
+        env = runs.open(root).record().engine_env
+        assert env.status.value == "none declared"
+        write_provenance(root, config="engine_env: 3\n")
+        env = runs.open(root).record().engine_env
+        assert not env.status.known and "not a mapping" in env.status.source
+
+
+def test_record_solver_banner_disagreeing_with_provenance(tmp):
+    root, *_ = make_single(tmp / "run")
+    write_provenance(root)
+    write_log(root / "engine.log", root,
+              ["[thermal-solver] PATH:   GPU persistent  "
+               "(runThermalModelsForAllFaces_GPU_Persistent)"])
+    rec = runs.open(root).record()
+    assert any("the log prints runThermalModelsForAllFaces_GPU_Persistent" in u
+               for u in rec.unknown)
+
+
+def test_record_completeness_markers_and_other_files(tmp):
+    root, *_ = make_single(tmp / "run", n_steps=8, steps_of={"direct_solar": [1, 2, 3, 6]})
+    (root / "metadata.txt").write_text(
+        "faces=80\ntime_steps=8\nsuccessful_timesteps=7\nfailed_timesteps=1\n"
+        "components=illumination,direct_solar,temperature\n")
+    (root / "FINISHED").write_text("")
+    (root / "notes.txt").write_text("kept by someone\n")
+    rec = runs.open(root).record()
+    fields = rec.completeness["fields"]
+    assert (fields["temperature"].found, fields["temperature"].missing) == (8, "")
+    assert (fields["direct_solar"].found, fields["direct_solar"].missing) == (4, "0, 4-5, 7")
+    assert fields["illumination"].found == 0 and fields["illumination"].declared
+    assert rec.completeness["declared_absent"] == ("illumination",)
+    assert any("failed_timesteps=1" in u for u in rec.unknown)
+    assert rec.markers == ("FINISHED",) and rec.other_files == ("notes.txt",)
+    assert "UNKNOWN" in rec.summary()
+    (root / "metadata.txt").write_text("faces=80\ntime_steps=9\n")
+    rec = runs.open(root).record()
+    assert any("time_steps=9" in u for u in rec.unknown)
+
+
+def test_record_chunked_logs_tie_per_chunk(tmp):
+    root, *_ = make_chunked(tmp / "run", chunk_steps=(3, 2, 2))
+    for k in range(3):
+        write_provenance(root / f"chunk_{k:03d}")
+    write_log(root / "logs" / "chunk_000_attempt_0.log", root / "chunk_000",
+              BUILT_SAVED_LOADED)
+    write_log(root / "logs" / "chunk_001_attempt_0.log", root / "chunk_001", LOADED)
+    (root / "logs" / "runner.log").write_text("[chunked] DONE\n")
+    rec = runs.open(root).record()
+    assert rec.layout == "chunked" and rec.engine["git_sha"].value == SHA
+    assert rec.view_factors.source.value == run_record.MIXED
+    assert "chunk_000: built" in rec.view_factors.source.source
+    assert any("no engine log tied to chunk_002" in u for u in rec.unknown)
+    assert any("statistics/ absent in the parent" in u for u in rec.unknown)
+    write_provenance(root / "chunk_002", sha="9999999999")
+    rec = runs.open(root).record()
+    assert rec.engine["git_sha"].value == run_record.MIXED
+
+
+def test_record_writes_nothing(tmp):
+    root, *_ = make_single(tmp / "run")
+    write_provenance(root)
+    write_log(root / "engine.log", root, LOADED)
+    before = {p: p.stat().st_mtime_ns for p in root.rglob("*")}
+    runs.open(root).record()
+    assert before == {p: p.stat().st_mtime_ns for p in root.rglob("*")}
+
+
 TESTS = [
     test_single_run_opens_with_counts_and_times,
     test_frames_are_the_written_float32_bits,
@@ -540,6 +954,21 @@ TESTS = [
     test_mesh_file_errors,
     test_folders_that_are_not_runs,
     test_run_writes_nothing,
+    test_record_engine_identity_and_library_md5,
+    test_record_config_against_engine_defaults,
+    test_record_view_factors_loaded_from_file,
+    test_record_view_factors_built_then_read_back_is_built,
+    test_record_view_factors_rebuilt_after_a_failed_load,
+    test_record_view_factors_replaced,
+    test_record_replace_route_follows_the_release_reason,
+    test_record_logs_read_in_attempt_order_and_counts_per_matrix,
+    test_record_view_factor_hash_mismatch_is_failed,
+    test_record_uses_only_logs_tied_to_the_run,
+    test_record_engine_env_and_its_absence,
+    test_record_solver_banner_disagreeing_with_provenance,
+    test_record_completeness_markers_and_other_files,
+    test_record_chunked_logs_tie_per_chunk,
+    test_record_writes_nothing,
 ]
 
 
