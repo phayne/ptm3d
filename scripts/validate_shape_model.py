@@ -1,40 +1,25 @@
 #!/usr/bin/env python3
 """Closed-form validation of a triangulated shape model, before it ships.
 
-A shape model that LOADS is not a shape model that is right. The failures this
-catches are the quiet ones: a mesh in meters where the run expects kilometers,
-a surface with holes that the radiation solver will happily integrate over, an
-inward-facing facet winding that flips every normal, a body whose center of
-mass is not at the origin the engine assumes it is.
+Reads one or more Wavefront OBJ models and prints, for each, the file size and
+checksums, vertex and facet counts, edge topology, and closed-form integrals
+over the facets: volume and surface area, the volume-equivalent radius
+R_vol = (3 |V| / (4 pi))^(1/3), the volume centroid (the center of mass of a
+uniform-density body), the uniform-density inertia tensor with its principal
+axes, and the extents along the model and principal axes. It also predicts
+the engine's mesh length-unit inference from the median face-center radius.
+Results are in the mesh's own length unit. The exit code is 1 when an
+``--expect-*`` check on the first model fails or a file holds no vertices or
+facets, else 0.
 
-Everything here is a closed-form integral over the triangles -- no sampling, no
-tolerance to tune -- so the numbers are comparable against a published value:
-
-  volume, surface area      divergence-theorem sums over the facets
-  volume-equivalent radius  R_vol = (3V / 4pi)^(1/3)
-  centroid                  the VOLUME centroid, which is the center of mass
-                            of a uniform-density body (what a shape model's
-                            "origin at the center of mass" claim means)
-  inertia tensor            exact uniform-density polyhedron integral, and its
-                            eigenvectors -- the principal axes
-  topology                  boundary edges counted EXACTLY as the engine counts
-                            them, by vertex INDEX
-
-That last one is the point of this tool rather than a general mesh library.
-``IlluminationModel::initializeScene`` decides open-vs-closed by hashing
-undirected edges as pairs of vertex INDICES
-(``src/cpp/illumination/illumination_model.cpp:454``), and that verdict gates
-the analytic body-occlusion pre-check. A mesh that is closed as a SURFACE but
-carries duplicate vertices at a seam reports two half-edges under different
-indices, so the engine sees boundary edges and calls it an open patch. Checking
-closure geometrically would agree with the archive and disagree with the run.
-So this reproduces the index rule, and reports the geometric picture separately.
-
-Unreferenced vertices are reported rather than treated as an error. A primary
-archive product is shipped BYTE-FOR-BYTE so its checksum still means something,
-and the OSIRIS-REx OLA global models carry a few hundred unreferenced duplicate
-vertices by construction -- inert for the engine (they are in no facet) but they
-do make V - E + F differ from 2, which looks alarming until it is named.
+Closure follows the rule of ``IlluminationModel::initializeScene``: an
+undirected edge, keyed by its two vertex indices, used by exactly one facet is
+a boundary edge, and a mesh with none is closed. A surface that is closed in
+space but has duplicate vertices along a seam therefore counts as open, as it
+does in the engine, and the open-mesh path enables the analytic
+body-occlusion pre-check. Unreferenced vertices (some archive products carry
+them) are reported but do not affect the engine. They change V - E + F, which
+is reported for all vertices and for referenced vertices only.
 
 Usage::
 
@@ -42,9 +27,6 @@ Usage::
     python3 scripts/validate_shape_model.py new.obj --compare old.obj
     python3 scripts/validate_shape_model.py new.obj \\
         --expect-radius-km 0.24503 --expect-closed --tolerance-percent 1.0
-
-Exit status is 1 if any ``--expect-*`` check fails, so this can gate a commit.
-With no expectations it only reports, and exits 0.
 """
 
 from __future__ import annotations
@@ -56,10 +38,10 @@ import sys
 
 import numpy as np
 
-# The engine's kilometers-vs-meters discriminator on the median |face center|
-# (ptm_thermal_sim.cpp, the mesh length-unit guard). Repeated here ONLY to predict what
-# the run will print; the engine remains the authority, and this tool says
-# "predicts" rather than "is" for exactly that reason.
+# Constants of the engine's mesh length-unit guard (inspectMeshLengthUnit in
+# ptm_thermal_sim.cpp), copied to predict its result. A median |face center|
+# above UNIT_DISCRIMINATOR means meters, and within a factor AMBIGUOUS_FACTOR
+# of it the body radius must confirm the unit.
 UNIT_DISCRIMINATOR = 10000.0
 AMBIGUOUS_FACTOR = 50.0
 
@@ -67,10 +49,23 @@ AMBIGUOUS_FACTOR = 50.0
 def load_obj(path):
     """Vertices and 0-based triangle indices from a Wavefront OBJ.
 
-    Deliberately as permissive as the engine's own parser
-    (``src/cpp/mesh/mesh_utils.cpp:1265``): ``v``/``f`` only, ``f`` entries may
-    carry ``v/vt/vn`` decorations, everything else is a comment. Reading it the
-    same way is what makes a disagreement here a real disagreement.
+    Like the engine's OBJ reader (MeshUtils), only ``v`` and ``f`` lines are
+    read, the first three corners of a face are used, and ``v/vt/vn``
+    decorations are ignored. Unlike it, a negative (relative) index is
+    resolved here, while the engine skips such a face. Lines must start with
+    ``"v "`` or ``"f "``.
+
+    Parameters
+    ----------
+    path : str
+        OBJ file.
+
+    Returns
+    -------
+    vertices : ndarray, shape (n_vertices, 3)
+        Vertex positions in the file's unit.
+    faces : ndarray of int64, shape (n_faces, 3)
+        0-based vertex indices.
     """
     vertices = []
     faces = []
@@ -82,16 +77,19 @@ def load_obj(path):
                                  float(parts[3])))
             elif line.startswith("f "):
                 idx = [int(tok.split("/")[0]) for tok in line.split()[1:4]]
-                # OBJ is 1-based; negative indices are relative to the end.
+                # OBJ indices are 1-based, and negative ones count back from the last vertex
                 faces.append([i - 1 if i > 0 else len(vertices) + i
                               for i in idx])
     return np.asarray(vertices, dtype=float), np.asarray(faces, dtype=np.int64)
 
 
 def obj_header(path, limit=200):
-    """The leading ``#`` comment block, which is where these models keep their
-    own provenance (product version, data source, and the producer's OWN
-    closure and volume numbers -- the thing worth disagreeing with)."""
+    """The leading ``#`` comment lines of an OBJ (at most ``limit``).
+
+    Archive shape models keep their provenance there, often with the
+    producer's own volume and closure figures. Blank lines are skipped, and
+    reading stops at the first other line.
+    """
     out = []
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         for line in handle:
@@ -105,6 +103,7 @@ def obj_header(path, limit=200):
 
 
 def file_digests(path):
+    """MD5 and SHA-256 hex digests and the size [bytes] of a file, as a tuple."""
     md5 = hashlib.md5()
     sha = hashlib.sha256()
     size = 0
@@ -117,7 +116,24 @@ def file_digests(path):
 
 
 def topology(vertices, faces):
-    """Edge bookkeeping, by vertex index, exactly as the engine does it."""
+    """Edge and vertex counts, with edges keyed by vertex index as in the engine.
+
+    Parameters
+    ----------
+    vertices : ndarray, shape (n_vertices, 3)
+        Vertex positions.
+    faces : ndarray, shape (n_faces, 3)
+        0-based vertex indices.
+
+    Returns
+    -------
+    dict
+        unique_edges, boundary_edges (used by one facet), non_manifold_edges
+        (used by more than two), referenced_vertices, unreferenced_vertices,
+        duplicate_referenced_vertices (referenced vertices sharing a position
+        with another), euler_all (V - E + F over all vertices) and
+        euler_referenced (over referenced vertices).
+    """
     a = faces[:, [0, 1, 2]].ravel()
     b = faces[:, [1, 2, 0]].ravel()
     lo = np.minimum(a, b)
@@ -126,8 +142,8 @@ def topology(vertices, faces):
     _, counts = np.unique(key, return_counts=True)
 
     referenced = np.unique(faces)
-    # Duplicate POSITIONS among referenced vertices are what would split a
-    # closed surface into two index-distinct half-edges.
+    # Referenced vertices at the same position split a closed surface into
+    # index-distinct edges
     used = vertices[referenced]
     dup_referenced = used.shape[0] - np.unique(used, axis=0).shape[0]
 
@@ -144,13 +160,33 @@ def topology(vertices, faces):
 
 
 def geometry(vertices, faces):
-    """Volume, area, centroid and inertia by exact integration.
+    """Volume, area, centroid, inertia and extents by exact integration.
 
-    Each facet plus the origin forms a tetrahedron; summing signed tetrahedron
-    contributions gives the enclosed volume for ANY closed surface, whether or
-    not the origin is inside it. The inertia integral uses the same
-    decomposition with the canonical tetrahedron covariance, so it is exact for
-    a uniform-density polyhedron rather than a facet-center approximation.
+    Each facet and the origin form a tetrahedron. The sum of the signed
+    tetrahedron volumes is the enclosed volume of a closed surface wherever
+    the origin lies. The inertia tensor uses the same decomposition with the
+    covariance of the canonical tetrahedron, (1 + delta_jk)/120, which is
+    exact for a uniform-density polyhedron. It is about the origin, not the
+    centroid, and per unit density.
+
+    Parameters
+    ----------
+    vertices : ndarray, shape (n_vertices, 3)
+        Vertex positions.
+    faces : ndarray, shape (n_faces, 3)
+        0-based vertex indices.
+
+    Returns
+    -------
+    dict
+        volume (positive for outward winding), surface_area, r_vol, centroid,
+        extent_lo, extent_hi and extent (model axes, all vertices),
+        principal_extent (referenced vertices about the centroid along the
+        principal axes, longest first), inward_facets (negative signed
+        volume), degenerate_facets (zero area), facet area mean, min and
+        max, edge_length_mean, vertex radius median, min and max,
+        face_center_radius_median, inertia_eigenvalues (ascending) and
+        principal_axes (rows are the eigenvectors). Lengths in the mesh unit.
     """
     p0 = vertices[faces[:, 0]]
     p1 = vertices[faces[:, 1]]
@@ -158,7 +194,7 @@ def geometry(vertices, faces):
 
     cross = np.cross(p1 - p0, p2 - p0)
     areas = 0.5 * np.linalg.norm(cross, axis=1)
-    # 6 * signed tetrahedron volume, positive when the winding is outward.
+    # 6 x signed tetrahedron volume, positive when the facet faces away from the origin
     six_v = np.einsum("ij,ij->i", p0, np.cross(p1, p2))
     volume = six_v.sum() / 6.0
 
@@ -167,7 +203,7 @@ def geometry(vertices, faces):
     centroid = (np.einsum("i,ij->j", six_v, (p0 + p1 + p2)) / 4.0) / (
         6.0 * volume) if volume != 0 else np.zeros(3)
 
-    # Uniform-density covariance, canonical tetrahedron form.
+    # Second moments sum_f 6 V_f (x_f^T C x_f) with C the canonical covariance
     canonical = np.array([[2.0, 1.0, 1.0],
                           [1.0, 2.0, 1.0],
                           [1.0, 1.0, 2.0]]) / 120.0
@@ -181,12 +217,10 @@ def geometry(vertices, faces):
     hi = vertices.max(axis=0)
     radius = np.linalg.norm(vertices, axis=1)
 
-    # Extent along the PRINCIPAL axes, not the model axes. Published "overall
-    # dimensions" for a small body are quoted this way, and for a near-oblate
-    # spinning top the two in-plane principal axes are nearly degenerate, so
-    # they can sit tens of degrees from the model's x and y while the model
-    # frame is still perfectly correct. Measuring both is what keeps a 7 deg
-    # in-plane rotation from being misread as a frame error.
+    # Extent along the principal axes, the way published overall dimensions of
+    # a small body are quoted. For a nearly oblate body the two equatorial
+    # principal axes are nearly degenerate and can lie far from the model's x
+    # and y in a correct model frame, so both extents are reported.
     referenced = np.unique(faces)
     projected = (vertices[referenced] - centroid) @ eigenvectors
     principal_extent = projected.max(axis=0) - projected.min(axis=0)
@@ -199,7 +233,7 @@ def geometry(vertices, faces):
         "extent_lo": lo,
         "extent_hi": hi,
         "extent": hi - lo,
-        # Ordered longest-first, which is the order "565 x 535 x 508" is in.
+        # Longest first, the order of published "a x b x c" dimensions
         "principal_extent": np.sort(principal_extent)[::-1],
         "inward_facets": int(np.count_nonzero(six_v < 0.0)),
         "degenerate_facets": int(np.count_nonzero(areas <= 0.0)),
@@ -219,10 +253,28 @@ def geometry(vertices, faces):
 
 
 def predict_units(face_center_median, body_radius_km):
-    """What the engine's mesh length-unit guard will print for this mesh, and why.
+    """Predict the engine's mesh length-unit verdict for this mesh.
 
-    Reported as a prediction rather than a fact: the guard is in the engine and
-    a second copy of a rule is a rule that drifts. Run the engine to confirm.
+    A prediction only. The engine's guard sets the unit, so run the engine to
+    confirm. The body radius confirms kilometers when the median face-center
+    radius over R_body is within 0.5-2, and meters when that ratio over 1000
+    is. The engine also stops when the radius contradicts the verdict, which
+    is not predicted here.
+
+    Parameters
+    ----------
+    face_center_median : float
+        Median face-center radius in the mesh unit.
+    body_radius_km : float
+        Body radius [km]. 0 or None skips the radius check.
+
+    Returns
+    -------
+    verdict : {"METERS", "KILOMETERS"}
+        METERS when the median exceeds UNIT_DISCRIMINATOR.
+    note : str
+        The radius check and, in the ambiguous band without confirmation, a
+        warning that the engine stops on this mesh. Empty when neither applies.
     """
     meters = face_center_median > UNIT_DISCRIMINATOR
     verdict = "METERS" if meters else "KILOMETERS"
@@ -249,6 +301,23 @@ def predict_units(face_center_median, body_radius_km):
 
 
 def describe(path, body_radius_km=0.0, show_header=False):
+    """Load one OBJ, print its report, and return every value in a dict.
+
+    Parameters
+    ----------
+    path : str
+        OBJ file.
+    body_radius_km : float, optional
+        Body radius for the unit prediction [km]. Default 0.0 (none).
+    show_header : bool, optional
+        Print the OBJ's leading comment block. Default False.
+
+    Returns
+    -------
+    dict
+        path, vertices, faces, md5, sha256, size, closed, and the entries of
+        ``topology`` and ``geometry``.
+    """
     vertices, faces = load_obj(path)
     if vertices.size == 0 or faces.size == 0:
         sys.exit(f"ERROR: {path} yielded {len(vertices)} vertices and "
@@ -309,8 +378,8 @@ def describe(path, body_radius_km=0.0, show_header=False):
     print("  -- principal axes (uniform density, eigenvectors of I)")
     for i, (value, axis) in enumerate(zip(geom["inertia_eigenvalues"],
                                           geom["principal_axes"])):
-        # Sign of an eigenvector is arbitrary; report the axis it lies nearest
-        # and how far off, which is the question the pole convention asks.
+        # The sign of an eigenvector is arbitrary. Report the model axis it lies
+        # nearest and the angle between them.
         nearest = int(np.argmax(np.abs(axis)))
         tilt = math.degrees(math.acos(min(1.0, abs(axis[nearest]))))
         print(f"    I{i} = {value:.9g}  axis "
@@ -330,6 +399,12 @@ def describe(path, body_radius_km=0.0, show_header=False):
 
 
 def compare(new, old):
+    """Print key quantities of two ``describe`` results side by side, with the change.
+
+    The rows are facet and vertex counts, volume, R_vol, surface area, mean
+    edge length, the x, y and z extents and boundary edges. Changes are in
+    percent, or as differences for counts.
+    """
     print(f"\n=== comparison: {old['path']}  ->  {new['path']}")
     rows = [
         ("facets", old["faces"], new["faces"], "{:d}"),
@@ -357,6 +432,7 @@ def compare(new, old):
 
 
 def main(argv=None):
+    """Report each model and apply the ``--expect-*`` checks to the first. Returns 0 or 1."""
     parser = argparse.ArgumentParser(
         description="Closed-form validation of a triangulated shape model.")
     parser.add_argument("mesh", nargs="+", help="OBJ file(s) to validate")

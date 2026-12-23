@@ -1,35 +1,32 @@
 #!/usr/bin/env python3
-"""Engine test: generic_body spin.prime_meridian_deg, spin.epoch and orbit.epoch
-move the Sun exactly as specified.
+"""Engine test: generic_body spin and orbit epochs move the Sun as specified.
 
-Until 2026-09-24 ``generic_body.spin.prime_meridian_deg`` and
-``generic_body.orbit.epoch`` were parsed and dropped: every generic body rotated
-as W(t) = omega * t_J2000 and its Kepler mean anomaly was applied at J2000.
-A Justitia TWG run had to rotate its mesh to impose DAMIT's rotational phase.
+Each arm runs ``ptm_thermal_sim`` (two output epochs, a 5 km spherical body on
+a Keplerian orbit, no radiation) and reads the Sun vector the engine records in
+``body_positions.csv`` (body-fixed frame [km]). The checks compare runs with
+each other, plus one Kepler identity. Configs are written as JSON (valid YAML)
+under --workdir, and the engine runs from the repository root. The exit code
+is 0 when every check passes and 1 otherwise, including when a run that should
+succeed fails. Needs a built engine.
 
-Each arm runs ``ptm_thermal_sim`` for two output epochs on a small icosphere
-with a Keplerian orbit and reads the Sun vector the engine itself recorded in
-``body_positions.csv`` (body-fixed frame, km). Nothing here re-implements the
-engine's frame; the checks are differences between runs, plus one absolute
-Kepler identity:
+Checks:
 
-  A  prime_meridian_deg = 30     -> sub-solar longitude moves by -30 deg
-  B  spin.epoch = J2000 + P/4    -> sub-solar longitude moves by +90 deg
-                                    (W(t) = omega*(t - epoch))
-  C  (spin.epoch E1, W0 = w)  ==  (J2000, W0 = w - 360*(E1 - J2000)/P)
-                                 -> same Sun vector (the epoch is linear)
+  0  orbit.epoch, spin.epoch = '2000-01-01T12:00:00' and prime_meridian_deg 0
+     spelled out -> the same Sun vectors as with the keys omitted
+  A  spin.prime_meridian_deg = 30 -> sub-solar longitude moves by -30 deg,
+     latitude unchanged
+  B  spin.epoch = J2000 + P/4 -> sub-solar longitude moves by +90 deg
+     (W(t) = W0 + omega (t - epoch))
+  C  (spin.epoch E1, W0 = w) and (J2000, W0 = w - 360 (E1 - J2000)/P) give the
+     same sub-solar longitude within 1e-3 deg, and differ from the reference
   D  orbit.epoch = the first frame's epoch, mean_anomaly_deg = 0, e = 0.3
-                                 -> |r| at frame 0 = a(1 - e) (perihelion)
-  E  refusals: a 'UTC'-suffixed epoch, an unknown ephemeris_source and an
-     unknown shape.type exit non-zero; an unknown key is named in a WARNING.
-
-Also checks the null case: a config that spells out the J2000 defaults
-('2000-01-01T12:00:00', prime_meridian_deg 0) gives the same Sun vectors as one
-that omits them.
+     -> |r| at frame 0 = a (1 - e) within 2e-6, and not so with a J2000 epoch
+  E  a 'UTC'-suffixed epoch, an unknown ephemeris_source and an unknown
+     shape.type each exit non-zero with the expected message. A misspelled
+     key is named in the unknown-key warning.
 
 Usage:  python3 scripts/test_generic_body_epochs.py --exe build/bin/ptm_thermal_sim \\
             --workdir <scratch dir>
-Stdlib only. Exit 0 = pass.
 """
 from __future__ import annotations
 
@@ -44,9 +41,9 @@ import subprocess
 import sys
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PERIOD_H = 5.0
-A_AU = 2.7
-AU_KM = 1.495978707e8
+PERIOD_H = 5.0         # rotation period [h]
+A_AU = 2.7             # semi-major axis [au]
+AU_KM = 1.495978707e8  # [km]
 
 BASE = {
     "simulation": {"start_time": "2030-06-15T03:00:00", "duration_days": 2 * 0.1 / 24.0,
@@ -75,6 +72,31 @@ BASE = {
 
 
 def run(exe, cfg, wd, label, expect_ok=True):
+    """Run the engine on one config and return its output.
+
+    Parameters
+    ----------
+    exe : str
+        Engine executable.
+    cfg : dict
+        Config. A copy is written to ``<wd>/<label>.yaml`` with
+        output.directory set to ``<wd>/<label>`` (emptied first).
+    wd : str
+        Work directory.
+    label : str
+        Arm name, used for the directory, config and log names.
+    expect_ok : bool, optional
+        Exit with a message when the engine returns non-zero. Default True.
+
+    Returns
+    -------
+    out : str
+        Output directory.
+    rc : int
+        Engine exit code.
+    text : str
+        Combined stdout and stderr (also in ``<wd>/<label>.log``).
+    """
     out = os.path.join(wd, label)
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out)
@@ -94,20 +116,24 @@ def run(exe, cfg, wd, label, expect_ok=True):
 
 
 def sun_vectors(rundir):
+    """Sun vectors (sun_x, sun_y, sun_z) [km] per output step from body_positions.csv."""
     with open(os.path.join(rundir, "body_positions.csv")) as fh:
         rows = list(csv.DictReader(fh))
     return [(float(r["sun_x"]), float(r["sun_y"]), float(r["sun_z"])) for r in rows]
 
 
 def lon_deg(v):
+    """Longitude of a vector [deg], atan2(y, x)."""
     return math.degrees(math.atan2(v[1], v[0]))
 
 
 def wrap(d):
+    """Wrap an angle to [-180, 180) [deg]."""
     return (d + 180.0) % 360.0 - 180.0
 
 
 def first_et(rundir):
+    """Ephemeris time of the first output step [s past J2000], from time_steps.txt."""
     with open(os.path.join(rundir, "time_steps.txt")) as fh:
         for line in fh:
             line = line.strip()
@@ -117,6 +143,7 @@ def first_et(rundir):
 
 
 def main():
+    """Run every arm and print one line per check. Returns 0 when all pass, else 1."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--exe", default=os.path.join(_REPO, "build", "bin", "ptm_thermal_sim"))
     ap.add_argument("--workdir", required=True)
@@ -127,6 +154,7 @@ def main():
     fails = []
 
     def check(ok, what):
+        """Print one check result and record a failure."""
         print(("  ok    " if ok else "  FAIL  ") + what)
         if not ok:
             fails.append(what)
@@ -134,7 +162,7 @@ def main():
     ref_dir, _, _ = run(exe, BASE, wd, "ref")
     ref = sun_vectors(ref_dir)
 
-    # Null case: spelling out the J2000 defaults changes nothing.
+    # Null case: spelling out the J2000 defaults gives identical Sun vectors.
     c = copy.deepcopy(BASE)
     c["generic_body"]["orbit"]["epoch"] = "2000-01-01T12:00:00"
     c["generic_body"]["spin"]["prime_meridian_deg"] = 0.0
@@ -154,7 +182,7 @@ def main():
           % ["%.5f" % x for x in dl])
     check(max(dz) < 1e-5, "A sub-solar latitude unchanged (|dz|/r = %.2g)" % max(dz))
 
-    # B: spin epoch a quarter period after J2000 -> W shifts by -90 deg ->
+    # B: a spin epoch a quarter period after J2000 lowers W by 90 deg, which moves
     # the Sun's body-fixed longitude by +90 deg.
     c = copy.deepcopy(BASE)
     c["generic_body"]["spin"]["epoch"] = "JD %.12f" % (2451545.0 + 0.25 * PERIOD_H / 24.0)
@@ -176,8 +204,8 @@ def main():
     v1 = sun_vectors(run(exe, c1, wd, "damit_style_epoch")[0])
     v2 = sun_vectors(run(exe, c2, wd, "equivalent_w0_at_j2000")[0])
     dl = [abs(wrap(lon_deg(x) - lon_deg(y))) for x, y in zip(v1, v2)]
-    # The two arms differ only in rounding (a 1.3e5-rotation phase folded two
-    # ways); 1e-3 deg is ~2e-5 of a rotation.
+    # The arms differ only in rounding of a phase of about 2.7e4 rotations
+    # folded two ways. 1e-3 deg is about 3e-6 of a rotation.
     check(max(dl) < 1e-3, "C (spin.epoch 1984, W0) == (J2000, W0 - omega*dt): max |dlon| = %.2g deg"
           % max(dl))
     moved = max(abs(wrap(lon_deg(x) - lon_deg(r))) for x, r in zip(v1, ref))
@@ -192,7 +220,8 @@ def main():
     vd = sun_vectors(run(exe, c, wd, "orbit_epoch_perihelion")[0])
     r0 = math.hypot(*vd[0])
     expect = A_AU * (1.0 - ecc) * AU_KM
-    # body_positions.csv carries 6 significant digits.
+    # body_positions.csv carries 6 significant digits, which limits |r| to a
+    # few parts in 1e6, the scale of this tolerance.
     check(abs(r0 / expect - 1.0) < 2e-6,
           "D orbit.epoch honored: |r(frame 0)| = %.6g km, a(1-e) = %.6g km (rel %.1e)"
           % (r0, expect, r0 / expect - 1.0))
@@ -201,7 +230,7 @@ def main():
     check(abs(math.hypot(*vj[0]) / expect - 1.0) > 1e-3,
           "D control: the same elements at a J2000 epoch are NOT at perihelion then")
 
-    # E: refusals and warnings.
+    # E: invalid values stop the run, a misspelled key is warned about.
     c = copy.deepcopy(BASE)
     c["generic_body"]["orbit"]["epoch"] = "2030-06-15T03:00:00 UTC"
     _, rc, text = run(exe, c, wd, "refuse_utc", expect_ok=False)

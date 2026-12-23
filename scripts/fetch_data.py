@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
 """Fetch PTM3D's large science datasets into data/.
 
-Standard-library only. Companion to scripts/fetch_kernels.py (SPICE kernels);
-this script reuses its download machinery (resumable transfers, SHA-256
-verification, clear errors) for the science data catalog in
-data/data_manifest.json: lunar topography grids, thermophysical property maps,
-albedo maps, validation crater meshes, and the Moon3D global mesh.
+Standard-library only. Downloads the datasets listed in
+data/data_manifest.json (lunar topography, property and albedo maps,
+validation crater meshes and DEMs, the Moon3D testbed crater mesh, and
+optional Bennu and Europa shape and terrain data) with the resumable,
+SHA-256-checked download of scripts/fetch_kernels.py. Files go under --dest,
+else $PTM_DATA_ROOT, else <repo>/data. Archives are kept in <dest>/_downloads/
+and unpacked into the directory the manifest names (for example
+data/topo/moon/). The exit code is 1 when nothing or an unknown dataset is
+selected or any file fails to download or verify.
+
+A dataset whose URL holds the ZENODO_PLACEHOLDER marker (a record not yet
+published) is not downloaded. The script prints a message and counts the
+dataset as failed. --base-url replaces the base URLs with a staging copy
+(https://... or file:///...).
 
 Usage (from the repository root):
 
     python3 scripts/fetch_data.py --list             # show the catalog
-    python3 scripts/fetch_data.py --core             # every tier="core" dataset (~1.7 GB)
+    python3 scripts/fetch_data.py --core             # every tier="core" dataset (about 1.5 GB)
     python3 scripts/fetch_data.py --dataset moon-topo --dataset albedo-maps
-    python3 scripts/fetch_data.py --verify --core    # re-hash archives AND unpacked files
-
-Destination: --dest, else $PTM_DATA_ROOT, else <repo>/data. Downloaded
-archives are kept under <dest>/_downloads/ (so re-runs are cheap) and unpacked
-into the directories the configs expect (e.g. data/topo/moon/).
-
-A dataset published in its own record carries its own "base_url"; while that
-record is not published it is a placeholder, and the dataset is refused with a
-message. Point --base-url at a staging copy (https://... or file:///...) to
-test.
+    python3 scripts/fetch_data.py --verify --core    # re-hash archives and unpacked files
 """
 
 import argparse
@@ -39,6 +39,7 @@ PLACEHOLDER = "ZENODO_PLACEHOLDER"
 
 
 def data_root(cli_dest):
+    """Data root: ``--dest``, else $PTM_DATA_ROOT, else <repo>/data (absolute path)."""
     if cli_dest:
         return os.path.abspath(cli_dest)
     env = os.environ.get("PTM_DATA_ROOT")
@@ -48,6 +49,7 @@ def data_root(cli_dest):
 
 
 def load_manifest(path):
+    """Read the data manifest JSON. Exits with a message unless manifest_version is 1."""
     with open(path) as f:
         m = json.load(f)
     if m.get("manifest_version") != 1:
@@ -56,7 +58,10 @@ def load_manifest(path):
 
 
 def dataset_target(root, rel_unpack_to):
-    """Map the manifest's 'data/...' target under the chosen data root."""
+    """Path of a manifest ``unpack_to`` entry under the chosen data root.
+
+    A leading ``data/`` is replaced by ``root``. Other paths are joined to it.
+    """
     rel = rel_unpack_to
     if rel.startswith("data/"):
         rel = rel[len("data/"):]
@@ -64,7 +69,11 @@ def dataset_target(root, rel_unpack_to):
 
 
 def safe_members(tf, dest):
-    """Refuse absolute paths / parent-directory escapes in archives."""
+    """Yield the members of a tar archive, exiting on an unsafe path.
+
+    A member name that starts with ``/`` or has a ``..`` component stops the
+    script with an error before anything outside ``dest`` is written.
+    """
     for m in tf.getmembers():
         name = m.name
         if name.startswith("/") or ".." in name.split("/"):
@@ -73,15 +82,45 @@ def safe_members(tf, dest):
 
 
 def dataset_base_url(ds, cli_base_url, manifest_base_url):
-    """The base URL a dataset's files are fetched from.
+    """Base URL of a dataset's files.
 
-    --base-url (a staging copy) wins; then the dataset's own "base_url" (a
-    dataset published in its own record); then the manifest-level one.
+    ``--base-url`` comes first, then the dataset's own "base_url", then the
+    manifest-level one. A file entry's own "url" overrides all three.
     """
     return cli_base_url or ds.get("base_url") or manifest_base_url
 
 
 def fetch_dataset(name, ds, root, base_url, verify_full, unverifiable=None):
+    """Download, check and unpack the files of one dataset.
+
+    An archive whose ``<archive>.unpacked`` marker holds the manifest sha256
+    and whose target directory is not empty is skipped. A plain file whose
+    size matches the manifest is skipped. With ``verify_full`` both are hashed
+    again, and an archive's unpacked files are compared with the archive.
+
+    Parameters
+    ----------
+    name : str
+        Dataset key in the manifest.
+    ds : dict
+        Manifest entry, with a "files" list of dicts holding "name", "sha256",
+        "size", "unpack_to" and optional "archive" and "url".
+    root : str
+        Data root.
+    base_url : str
+        Base URL for files without their own "url".
+    verify_full : bool
+        Re-hash files already present (``--verify``).
+    unverifiable : list of str, optional
+        Appended with ``"<dataset>/<file>"`` for each archive whose unpacked
+        files could not be checked.
+
+    Returns
+    -------
+    bool
+        False when the URL is a placeholder (no further file of the dataset is
+        tried), or when any file fails to download or verify.
+    """
     print(f"\n=== {name} ({ds.get('tier', 'core')}): {ds.get('description', '')}")
     if unverifiable is None:
         unverifiable = []
@@ -111,8 +150,8 @@ def fetch_dataset(name, ds, root, base_url, verify_full, unverifiable=None):
                             archive_ok = verify_download(tarball, fe)
                             if not archive_ok:
                                 ok = False
-                        # A matching marker only means an unpack happened once. Verify
-                        # what is actually on disk now, or a stale tree passes silently.
+                        # The marker records only that an unpack happened. Compare the
+                        # files now on disk with the archive.
                         status = report_unpacked(name, fname, tarball, target_dir,
                                                  archive_ok)
                         if status == "stale":
@@ -146,6 +185,7 @@ def fetch_dataset(name, ds, root, base_url, verify_full, unverifiable=None):
 
 
 def verify_download(path, fe):
+    """Hash a file, print OK or MISMATCH, and return whether it matches ``fe["sha256"]``."""
     digest = sha256_of(path)
     good = digest == fe["sha256"]
     print(f"  {os.path.basename(path)}: sha256 "
@@ -154,7 +194,7 @@ def verify_download(path, fe):
 
 
 def _stream_sha256(fh):
-    """sha256 of an open file object (sha256_of's counterpart for a stream)."""
+    """sha256 hex digest of an open binary stream, read in 1 MiB blocks."""
     h = hashlib.sha256()
     for chunk in iter(lambda: fh.read(1 << 20), b""):
         h.update(chunk)
@@ -162,26 +202,38 @@ def _stream_sha256(fh):
 
 
 def verify_unpacked(tarball, target_dir):
-    """Verify the files ON DISK still match the archive they came from.
+    """Compare the unpacked files on disk with the archive they came from.
 
-    The `.unpacked` marker records only that an unpack once HAPPENED with a given
-    archive checksum. It says nothing about the files afterwards, so a tree whose
-    marker matches the manifest can still hold stale or hand-edited data. That is
-    not hypothetical: it is exactly how the longitude-rolled lunar albedo misregistration
-    survived a corrected archive for months -- the archive was right, the loader
-    was right, and every check that existed passed while the bins on disk were the
-    old 180-degree-rolled ones. Checking the archive alone cannot see that.
+    The ``.unpacked`` marker shows only that an unpack happened, so files
+    changed or left stale since then are found only by this comparison. Each
+    regular member is compared by size, then by sha256.
 
-    Returns (ok, n_checked, mismatched, missing). Raises OSError/tarfile.TarError
-    if the archive itself cannot be read; the caller decides how to report that
-    (it means "cannot tell", not "clean").
+    Parameters
+    ----------
+    tarball : str
+        The gzip-compressed tar archive.
+    target_dir : str
+        Directory it was unpacked into.
+
+    Returns
+    -------
+    ok : bool
+        True when no member is missing or different.
+    n_checked : int
+        Number of regular-file members.
+    mismatched, missing : list of str
+        Member names that differ on disk or are absent.
+
+    Raises
+    ------
+    OSError, tarfile.TarError
+        When the archive cannot be read. The caller reports this as not
+        verified, not as a pass.
     """
     mismatched, missing, n = [], [], 0
     with tarfile.open(tarball, "r:gz") as tf:
-        # Iterate SEQUENTIALLY (`for m in tf`, not getmembers() + random access):
-        # seeking backwards in a gzip stream re-decompresses from the start, so
-        # random member access costs one full pass per member. Forward-only access
-        # keeps the whole verification to a single pass over the archive.
+        # Iterate in archive order. Seeking backward in a gzip stream decompresses
+        # again from the start, so random access would cost one pass per member.
         for m in tf:
             if not m.isfile():
                 continue
@@ -202,11 +254,27 @@ def verify_unpacked(tarball, target_dir):
 
 
 def report_unpacked(dataset, fname, tarball, target_dir, archive_ok):
-    """Verify unpacked content and say so loudly in every case.
+    """Check an archive's unpacked files and print the outcome with a remedy.
 
-    Returns "ok" | "stale" | "unknown". "unknown" means the check could not be
-    made at all -- never conflate that with a pass, but do not report it as a
-    corrupt data tree either, because the user's files may be perfectly fine.
+    Parameters
+    ----------
+    dataset : str
+        Dataset name, used in the printed re-fetch command.
+    fname : str
+        Archive file name.
+    tarball : str
+        Archive path in _downloads/.
+    target_dir : str
+        Directory the archive was unpacked into.
+    archive_ok : bool
+        Whether the archive passed its own sha256 check.
+
+    Returns
+    -------
+    {"ok", "stale", "unknown"}
+        "stale" when files differ or are missing. "unknown" when the check
+        could not be made (archive absent, corrupt or unreadable). The caller
+        counts "stale" as a failure and "unknown" as neither pass nor failure.
     """
     def remedy(*paths):
         return (f"\n      rm -f {' '.join(repr(p) for p in paths)} && "
@@ -222,8 +290,7 @@ def report_unpacked(dataset, fname, tarball, target_dir, archive_ok):
             f"{target_dir} cannot be checked against it. To audit it, re-fetch "
             f"the archive:", f"{tarball}.unpacked")
     if not archive_ok:
-        # The archive already failed its own sha256. Comparing files against it
-        # would name the user's (possibly good) data as the culprit.
+        # A corrupt archive is no reference for the unpacked files.
         return unknown(
             "the archive in _downloads/ is itself corrupt, so it is not a valid "
             "reference. Re-download it:", tarball, f"{tarball}.unpacked")
@@ -249,6 +316,7 @@ def report_unpacked(dataset, fname, tarball, target_dir, archive_ok):
 
 
 def main():
+    """Fetch the selected datasets. Returns 0 on success, 1 on failure or bad selection."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--manifest", default=os.path.join(REPO_ROOT, "data", "data_manifest.json"))
     ap.add_argument("--list", action="store_true", help="list datasets and exit")
@@ -298,7 +366,7 @@ def main():
         print("\nOne or more datasets FAILED — see above.")
         return 1
     if unverifiable:
-        # Not a failure, but not a clean bill of health either -- say which.
+        # Exit 0, but name the datasets whose unpacked files were not checked.
         print(f"\nAll selected datasets present. NOTE: the unpacked content of "
               f"{len(unverifiable)} could not be checked "
               f"({', '.join(unverifiable)}) — see above.")

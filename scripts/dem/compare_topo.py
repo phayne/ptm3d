@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Compare two PTMTOPO files at the same resolution.
+"""Compare two PTMTOPO icosphere topography files of the same resolution.
 
-Reports:
-  - max/mean |Δelev| across vertices
-  - max/mean |Δradius| across vertex positions
-  - byte-for-byte equality (for sanity)
+Reads the vertex positions and vertex elevations of both files (the layout
+written by MeshUtils::exportMeshToFile) and prints the elevation range of
+each, the vertex radius range relative to 1737.4 km, and the maximum, mean and
+rms of the differences in elevation and in vertex radius [m]. For resolutions
+up to 8 it also prints the Spearman rank correlation of the paired values
+(needs scipy). Exits 1 on a file without the PTMTOPO magic.
+
+    python3 scripts/dem/compare_topo.py a.bin b.bin --res 7
 """
 from __future__ import annotations
 
@@ -15,6 +19,7 @@ from pathlib import Path
 import numpy as np
 
 
+# Vertex and face counts of an icosphere of each resolution (10 * 4^res + 2, 20 * 4^res)
 N_V_BY_RES = {
     3: 642,        4: 2562,       5: 10242,      6: 40962,
     7: 163842,     8: 655362,     9: 2621442,    10: 10485762, 11: 41943042,
@@ -26,19 +31,39 @@ N_F_BY_RES = {
 
 
 def read_topo(path: Path, n_v: int, n_f: int):
-    HEADER = 27   # 7 magic + 4 int + 8 + 8
+    """Read vertex positions and elevations from a PTMTOPO file.
+
+    The counts in the file header are not read. The caller's ``n_v`` and
+    ``n_f`` set the block sizes.
+
+    Parameters
+    ----------
+    path : Path
+        PTMTOPO file.
+    n_v, n_f : int
+        Vertex and face counts.
+
+    Returns
+    -------
+    verts : ndarray, shape (n_v, 3)
+        Vertex positions [m].
+    elev : ndarray, shape (n_v,)
+        Vertex elevations [m].
+    """
+    HEADER = 27   # magic (7 bytes), int32 resolution, uint64 vertex and face counts
     with open(path, 'rb') as f:
         magic = f.read(7)
         if magic != b'PTMTOPO':
             sys.exit(f'{path}: bad magic {magic!r}')
         f.seek(HEADER)
         verts = np.frombuffer(f.read(n_v * 24), dtype=np.float64).reshape(-1, 3)
-        f.seek(12 * n_f, 1)         # skip faces (int32 x 3)
+        f.seek(12 * n_f, 1)         # skip the faces (3 int32 each)
         elev  = np.frombuffer(f.read(n_v * 8),  dtype=np.float64)
     return verts, elev
 
 
 def main():
+    """Print the comparison of the two files named on the command line."""
     ap = argparse.ArgumentParser()
     ap.add_argument('a', help='first PTMTOPO file (e.g. canonical)')
     ap.add_argument('b', help='second PTMTOPO file (e.g. regenerated)')
@@ -67,10 +92,9 @@ def main():
     print(f'  |Δradius|: max={np.abs(dr).max():.2f} m   mean={np.abs(dr).mean():.3f} m   '
           f'rms={np.sqrt((dr**2).mean()):.3f} m')
 
-    # Spearman correlation as a permutation-robust similarity measure.
-    # If files differ only by floating-point reordering, |Δelev| could be
-    # misleadingly large; rank correlation should still be ~1.
-    if n_v <= 1_000_000:  # rankdata is O(n log n) but uses memory
+    # Spearman rank correlation of the paired values, a scale-free measure of
+    # agreement. Skipped above 1e6 vertices (resolution 9 and up) to limit memory.
+    if n_v <= 1_000_000:
         from scipy import stats
         rho_e, _ = stats.spearmanr(ea, eb)
         rho_r, _ = stats.spearmanr(ra, rb)

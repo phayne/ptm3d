@@ -1,26 +1,21 @@
 #!/usr/bin/env python3
-"""
-Fetch spacecraft trajectory from JPL HORIZONS and write a Moon-centered SPICE SPK.
+"""Fetch a spacecraft trajectory from JPL Horizons and write a Moon-centered SPK.
 
-This script:
-1. Queries HORIZONS for Earth-centered state vectors of a spacecraft
-2. Queries HORIZONS for Earth-centered state vectors of the Moon
-3. Subtracts Moon state to get Moon-centered spacecraft state
-4. Writes a SPICE SPK (Type 9, Lagrange interpolation) in the J2000 frame
+Queries the Horizons API for geocentric (CENTER 500@399) state vectors of the
+spacecraft and of the Moon (301) on the same time grid, subtracts the Moon's
+state, and writes a SPICE SPK type 9 segment (Lagrange interpolation) in the
+J2000 frame [km, km s^-1]. Options add an Earth-centered SPK and a text table
+in the layout of the camera simulator's Horizons trajectory reader. The table
+holds J2000 states, while that reader takes body-fixed ones, so use the SPK
+there. The SPK is read back at its middle record and the position error
+printed. The exit code is 1 when a
+Horizons query or the SPK write fails. A failed read-back only prints a
+message. Needs spiceypy, requests and numpy.
 
 Usage:
-    python fetch_horizons_spk.py --spacecraft <NAIF id> --start <UTC> --stop <UTC> \\
-        --output <file.bsp> [options]
-
-Example (Artemis II lunar flyby):
-    python fetch_horizons_spk.py \\
-        --spacecraft -1024 \\
-        --start "2026-04-04" --stop "2026-04-08" \\
-        --step "1 min" \\
-        --output data/spice/artemis2_moon.bsp
-
-Requirements:
-    pip install spiceypy requests numpy
+    python fetch_horizons_spk.py --spacecraft <Horizons id> --start <time> \\
+        --stop <time> --output <file.bsp> [--step "1 min"] [--degree 7] \\
+        [--also-write-earth] [--text-output <file.txt>]
 """
 
 from pathlib import Path
@@ -43,16 +38,35 @@ except ImportError:
 
 HORIZONS_API = "https://ssd.jpl.nasa.gov/api/horizons.api"
 
-# Default SPICE kernels path
+# Kernel directory searched for lsk/naif0012.tls: $CSPICE_DATA, else <repo>/data/kernels.
 DEFAULT_KERNELS = os.environ.get("CSPICE_DATA", str(Path(__file__).resolve().parents[1] / "data" / "kernels"))
 
 
 def fetch_horizons_vectors(command, center, start_time, stop_time, step_size):
-    """
-    Fetch state vectors from HORIZONS API.
+    """Fetch a state-vector table from the Horizons API.
 
-    Returns list of dicts with keys: jd_tdb, utc, x, y, z, vx, vy, vz
-    All positions in km, velocities in km/s, ICRF frame.
+    The query asks for VEC_TABLE 2 (position and velocity), OUT_UNITS KM-S and
+    REF_PLANE FRAME (the ICRF axes), and parses the labeled records between
+    $$SOE and $$EOE.
+
+    Parameters
+    ----------
+    command : str
+        Horizons target (COMMAND), for example a spacecraft id or "301".
+    center : str
+        Horizons origin (CENTER), for example "500@399" for the geocenter.
+    start_time, stop_time : str
+        Time span as passed to START_TIME and STOP_TIME.
+    step_size : str
+        Horizons STEP_SIZE, for example "1 min".
+
+    Returns
+    -------
+    list of dict or None
+        One dict per epoch with keys jd_tdb (Julian date, TDB), utc (the
+        calendar date and time printed in the record, which is also TDB),
+        x, y, z [km] and vx, vy, vz [km s^-1]. None on an HTTP status other
+        than 200 or a Horizons error message.
     """
     params = {
         'format': 'text',
@@ -81,12 +95,11 @@ def fetch_horizons_vectors(command, center, start_time, stop_time, step_size):
 
     text = r.text
 
-    # Check for API errors
+    # Horizons reports errors in the text of a status-200 response
     if 'API ERROR' in text or 'INPUT ERROR' in text:
         print(f"  HORIZONS error:\n{text[:500]}")
         return None
 
-    # Parse the response
     lines = text.split('\n')
     records = []
     in_data = False
@@ -105,7 +118,7 @@ def fetch_horizons_vectors(command, center, start_time, stop_time, step_size):
         if not line:
             continue
 
-        # First line of record: JDTDB = A.D. date TDB
+        # First line of a record: "<JDTDB> = A.D. <date> <time> TDB"
         jd_match = re.match(r'(\d+\.\d+)\s*=\s*A\.D\.\s+(\S+\s+\S+)\s+TDB', line)
         if jd_match:
             if current_record:
@@ -132,7 +145,7 @@ def fetch_horizons_vectors(command, center, start_time, stop_time, step_size):
             current_record['vz'] = float(vel_match.group(3))
             continue
 
-    # Don't forget the last record
+    # The last record has no following header line to close it
     if current_record and 'x' in current_record:
         records.append(current_record)
 
@@ -141,22 +154,38 @@ def fetch_horizons_vectors(command, center, start_time, stop_time, step_size):
 
 
 def jd_tdb_to_et(jd_tdb):
-    """Convert Julian Date TDB to SPICE ET (seconds past J2000)."""
-    # J2000 epoch = JD 2451545.0 TDB
+    """Convert a Julian date (TDB) to SPICE ephemeris time [s past J2000 = JD 2451545.0 TDB]."""
     return (jd_tdb - 2451545.0) * 86400.0
 
 
 def write_spk(output_path, naif_id, center_id, records, frame='J2000', degree=7):
-    """
-    Write a SPICE SPK Type 9 (Lagrange interpolation) kernel.
+    """Write one SPK type 9 (Lagrange interpolation) segment to a new file.
 
-    Args:
-        output_path: Path to write the SPK file
-        naif_id: NAIF ID of the spacecraft (e.g., -1024)
-        center_id: NAIF ID of the center body (e.g., 301 for Moon)
-        records: List of dicts with jd_tdb, x, y, z, vx, vy, vz
-        frame: Reference frame (default: J2000)
-        degree: Lagrange interpolation degree (must be odd, default: 7)
+    An existing file at ``output_path`` is deleted first. With fewer than
+    ``degree + 1`` records the degree is lowered to the largest odd value
+    below the record count.
+
+    Parameters
+    ----------
+    output_path : str
+        SPK file to write. Its directory is created.
+    naif_id : int
+        NAIF id of the body the segment describes.
+    center_id : int
+        NAIF id the segment names as center. The states are written as given,
+        so they must be relative to this body.
+    records : list of dict
+        States with keys jd_tdb, x, y, z [km], vx, vy, vz [km s^-1], in time
+        order.
+    frame : str, optional
+        SPICE frame name. Default 'J2000'.
+    degree : int, optional
+        Lagrange interpolation degree. Default 7.
+
+    Returns
+    -------
+    bool
+        False when fewer than two records remain usable, else True.
     """
     n = len(records)
     if n < degree + 1:
@@ -168,7 +197,7 @@ def write_spk(output_path, naif_id, center_id, records, frame='J2000', degree=7)
             print("  Error: not enough data points for SPK")
             return False
 
-    # Build arrays
+    # Epochs [s past J2000] and states (n, 6)
     epochs = np.zeros(n)
     states = np.zeros((n, 6))
 
@@ -181,23 +210,18 @@ def write_spk(output_path, naif_id, center_id, records, frame='J2000', degree=7)
         states[i, 4] = rec['vy']
         states[i, 5] = rec['vz']
 
-    # Ensure output directory exists
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
 
-    # Remove existing file if present
+    # spkopn needs a new file
     if os.path.exists(output_path):
         os.remove(output_path)
 
-    # Open SPK for writing
     handle = spice.spkopn(output_path, f'Spacecraft {naif_id} wrt {center_id}', 1000)
 
-    # Write Type 9 segment (Lagrange interpolation)
-    # spkw09(handle, body, center, frame, first, last, segid, degree, n, states, epochs)
     first_et = epochs[0]
     last_et = epochs[-1]
     segid = f'SC{naif_id}_CENTER{center_id}'
 
-    # spkw09 expects states as N x 6 array
     states_list = states.tolist()
     epoch_list = epochs.tolist()
 
@@ -226,6 +250,7 @@ def write_spk(output_path, naif_id, center_id, records, frame='J2000', degree=7)
 
 
 def main():
+    """Query Horizons, write the SPK and optional products, and read the SPK back."""
     parser = argparse.ArgumentParser(
         description='Fetch spacecraft trajectory from HORIZONS and write Moon-centered SPK')
     parser.add_argument('--spacecraft', required=True,
@@ -255,7 +280,8 @@ def main():
     naif_id = args.naif_id if args.naif_id is not None else int(args.spacecraft)
     center_id = int(args.center_body)
 
-    # Load SPICE kernels for time conversion
+    # Leapseconds kernel, loaded when present. Epochs come from the TDB Julian
+    # dates by arithmetic (jd_tdb_to_et), so no step below depends on it.
     lsk = os.path.join(args.kernels_path, 'lsk', 'naif0012.tls')
     if os.path.exists(lsk):
         spice.furnsh(lsk)
@@ -291,7 +317,7 @@ def main():
     if not moon_records:
         sys.exit("Failed to fetch Moon data from HORIZONS")
 
-    # Verify same number of records
+    # The two tables share the time grid. Extra records of the longer one are dropped.
     if len(sc_records) != len(moon_records):
         print(f"Warning: spacecraft ({len(sc_records)}) and Moon ({len(moon_records)}) "
               f"record counts differ. Using minimum.")
@@ -299,7 +325,7 @@ def main():
     n = min(len(sc_records), len(moon_records))
 
     # =========================================================================
-    # Step 3: Compute Moon-centered spacecraft state
+    # Step 3: Moon-centered spacecraft state = spacecraft minus Moon (geocentric)
     # =========================================================================
     print(f"\n--- Computing Moon-centered state vectors ---")
     moon_centered = []
@@ -307,9 +333,8 @@ def main():
         sc = sc_records[i]
         moon = moon_records[i]
 
-        # Verify times match
         dt = abs(sc['jd_tdb'] - moon['jd_tdb'])
-        if dt > 1e-6:  # > 0.08 seconds
+        if dt > 1e-6:  # [day], about 0.09 s
             print(f"  Warning: time mismatch at record {i}: "
                   f"SC={sc['jd_tdb']:.6f}, Moon={moon['jd_tdb']:.6f}")
 
@@ -325,19 +350,19 @@ def main():
         }
         moon_centered.append(rec)
 
-    # Print some diagnostics
+    # Altitude uses the mean lunar radius, 1737.4 km
     distances = [np.sqrt(r['x']**2 + r['y']**2 + r['z']**2) for r in moon_centered]
     print(f"  Records: {n}")
     print(f"  Distance range: {min(distances):.1f} - {max(distances):.1f} km")
     print(f"  Closest approach: {min(distances):.1f} km "
           f"(alt ~{min(distances) - 1737.4:.1f} km above surface)")
 
-    # Find closest approach time
     min_idx = np.argmin(distances)
     print(f"  Closest approach time: {moon_centered[min_idx]['utc']} TDB")
 
     # =========================================================================
-    # Step 4: Write Moon-centered SPK
+    # Step 4: Write the SPK. --center-body only labels the segment, the states
+    # are relative to the Moon whatever it is set to.
     # =========================================================================
     print(f"\n--- Writing Moon-centered SPK ---")
     success = write_spk(
@@ -352,7 +377,8 @@ def main():
         sys.exit("Failed to write SPK")
 
     # =========================================================================
-    # Optional: Write Earth-centered SPK
+    # Optional: Earth-centered SPK, named by replacing '.bsp' in --output with
+    # '_earth.bsp'. Its write status does not change the exit code.
     # =========================================================================
     if args.also_write_earth:
         earth_spk = args.output.replace('.bsp', '_earth.bsp')
@@ -367,7 +393,9 @@ def main():
         )
 
     # =========================================================================
-    # Optional: Write text file for trajectory_reader
+    # Optional: text table "ET X Y Z VX VY VZ" between $$SOE and $$EOE, the
+    # layout --traj-format horizons reads. The states are J2000, not the
+    # body-fixed frame that reader assumes.
     # =========================================================================
     if args.text_output:
         print(f"\n--- Writing text vectors ---")
@@ -385,7 +413,7 @@ def main():
         print(f"  Wrote: {args.text_output}")
 
     # =========================================================================
-    # Verification: read back and check
+    # Read the SPK back at the middle record. An error over 1 km prints a warning.
     # =========================================================================
     print(f"\n--- Verification ---")
     try:
