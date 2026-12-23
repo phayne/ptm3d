@@ -65,6 +65,7 @@ import numpy as np                                              # noqa: E402
 
 from ptm import runs                                            # noqa: E402
 from ptm import compare as ptm_compare                          # noqa: E402
+from ptm import readers as ptm_readers                          # noqa: E402
 from ptm_workbench import actions, formats, maps                # noqa: E402
 from ptm_workbench.library import Library, axis_label, field_notes, scrub_paths  # noqa: E402
 from ptm_workbench.server import STATIC_DIR, TOKEN_HEADER, WorkbenchServer  # noqa: E402
@@ -873,18 +874,41 @@ def test_copy_as_script_calls_exist(tmp):
 
 # --- tests: compare and export ---------------------------------------------------------
 
+SUN_KM = 1.496e8
+SOLAR_DAY_S = 29.53 * 86400.0
+SUBSOLAR_LAT_DEG = 1.5
+
+
+def sun_vector(et, lon0_deg=10.0):
+    """Sun position [km, body-fixed] with the sub-solar point moving west a full turn
+    per SOLAR_DAY_S from lon0_deg at START_ET, at latitude SUBSOLAR_LAT_DEG."""
+    lon = np.radians(lon0_deg - 360.0 * (et - START_ET) / SOLAR_DAY_S)
+    lat = np.radians(SUBSOLAR_LAT_DEG)
+    return SUN_KM * np.array([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)])
+
+
+def write_body_positions(root, vectors):
+    """``body_positions.csv`` as ``exportBodyPositions`` writes it: header, then the UTC label
+    of each step (from the run's time_steps.txt) and six-significant-digit vectors (%g)."""
+    utc = runs.open(root).times().utc
+    rows = ["time,sun_x,sun_y,sun_z,primary_x,primary_y,primary_z"]
+    rows += [f"{label},{x:g},{y:g},{z:g},384400,0,0" for label, (x, y, z) in zip(utc, vectors)]
+    (Path(root) / "body_positions.csv").write_text("\n".join(rows) + "\n")
+
+
 def make_compare_library(tmp):
     """Run A, run B on the same mesh and times with other values, run C one window
-    later on the same mesh, and a regional run on another mesh."""
+    later on the same mesh, and a regional run on another mesh. A, B and C carry
+    body_positions.csv on one westward Sun track."""
     root = tmp / "library"
     globe = icosphere(RADIUS_M, levels=1)
-    make_run(root / "run_a", *globe)
-    make_run(root / "run_b", *globe)
+    for name, first in (("run_a", START_ET), ("run_b", START_ET), ("run_c", START_ET + 5 * CADENCE_S + 900.0)):
+        ets = make_run(root / name, *globe, first_et=first)
+        write_body_positions(root / name, [sun_vector(et) for et in ets])
     for field in ("temperature", "direct_solar"):
         for step in range(5):
             values = field_values(field, step, len(globe[1]), salt=("b", step))
             write_frame(root / "run_b" / field / f"{field}_{step:06d}.bin", values)
-    make_run(root / "run_c", *globe, first_et=START_ET + 5 * CADENCE_S + 900.0)
     make_run(root / "regional", *regional_patch(RADIUS_M, (0.3, -0.2, -0.93)))
     return root
 
@@ -898,11 +922,15 @@ def test_compare_endpoints(tmp):
         a, b, c, reg = ids["run_a"], ids["run_b"], ids["run_c"], ids["regional"]
 
         check = client.json(f"/api/compare/{a}/{b}")
-        assert check["times_equal"] and check["times_reason"] is None, check
+        assert check["times_equal"], check
         assert check["fields"] == ["direct_solar", "temperature"], check["fields"]
         assert check["offset_hours"] == 0.0
         geo = runs.open(root / "run_a").geometry()
         assert check["mesh_sha256"] == ptm_compare.mesh_digest(geo)
+        pairing = check["pairing"]
+        assert pairing["rule"] == "shared" and pairing["step_a"] == pairing["step_b"] == [0, 1, 2, 3, 4], pairing
+        assert pairing["dt_seconds"] == [0.0] * 5 and pairing["unpaired_a"] == 0
+        assert pairing["geometry"]["available"] and pairing["geometry"]["n_different"] == 0, pairing["geometry"]
 
         for field, step in (("temperature", 1), ("temperature", 3), ("direct_solar", 4)):
             status, headers, body = client.get(f"/api/compare/{a}/{b}/frame/{field}/{step}/{step}?pad=8")
@@ -915,6 +943,8 @@ def test_compare_endpoints(tmp):
             assert not np.any(np.frombuffer(body, "<f4")[n:]), "padding is not zero"
             info = json.loads(headers["X-PTM-Diff"])
             assert info["selection"] == f"step {step}" and info["dt_seconds"] == 0.0
+            assert info["rule"] == "shared" and info["pairing"] == want.pairing.description
+            assert info["geometry"]["d_lon_deg"] == 0.0 and info["geometry"]["same"] is True, info["geometry"]
             assert info["n_finite"] == want.stats.n_finite and info["max_abs"] == want.stats.max_abs
             assert info["median"] == want.stats.median
             finite = np.abs(want.values[np.isfinite(want.values)])
@@ -936,33 +966,186 @@ def test_compare_endpoints(tmp):
         status, _, body = client.get(f"/api/compare/{a}/{reg}/frame/temperature/0/0")
         assert status == 409 and "Refused by ptm.compare" in json.loads(body)["error"]
 
-        # Consecutive windows: not refused outright, but no step pairs until a pair is given.
+        # Consecutive windows: by default nothing pairs; ptm.pairing's reason lists the rules.
         check = client.json(f"/api/compare/{a}/{c}")
-        assert not check["times_equal"] and "time axes differ" in check["times_reason"], check
+        assert not check["times_equal"] and "share no output time" in check["pairing"]["refused"], check
         assert abs(check["offset_hours"] - (5 * CADENCE_S + 900.0) / 3600.0) < 1e-12
         status, _, body = client.get(f"/api/compare/{a}/{c}/frame/temperature/2/2")
-        message = json.loads(body)["error"]
-        assert status == 409 and "Pass step=(step_a, step_b)" in message, (status, message)
-        # A pair given by hand on unequal axes may be (s, s): it is passed as a pair, not refused.
-        status, headers, body = client.get(f"/api/compare/{a}/{c}/frame/temperature/2/2?explicit=1")
-        assert status == 200, (status, body[:300])
-        info = json.loads(headers["X-PTM-Diff"])
-        assert info["selection"] == "step 2 (A) vs step 2 (B)" and info["dt_seconds"] == 5 * CADENCE_S + 900.0, info
-        want = ptm_compare.compare(root / "run_a", root / "run_c", "temperature", step=(2, 2))
-        assert same_bits(np.frombuffer(body, "<f4"), want.values.astype(np.float32))
-        status, headers, body = client.get(f"/api/compare/{a}/{c}/frame/temperature/4/0")
+        assert status == 409 and "share no output time" in json.loads(body)["error"], body
+
+        # A pair of steps by hand (rule 'step', a fixed offset): (4, 0) pairs only step 4 of A.
+        check = client.json(f"/api/compare/{a}/{c}?rule=step&sa=4&sb=0")
+        assert check["pairing"]["step_a"] == [4] and check["pairing"]["step_b"] == [0], check["pairing"]
+        assert check["pairing"]["parameters"] == {"offset": -4}
+        status, headers, body = client.get(f"/api/compare/{a}/{c}/frame/temperature/4/0?rule=step&sa=4&sb=0")
         assert status == 200, body[:200]
         want = ptm_compare.compare(root / "run_a", root / "run_c", "temperature", step=(4, 0))
         assert same_bits(np.frombuffer(body, "<f4"), want.values.astype(np.float32))
         info = json.loads(headers["X-PTM-Diff"])
         assert info["selection"] == "step 4 (A) vs step 0 (B)" and info["dt_seconds"] == CADENCE_S + 900.0, info
+        # The pair's geometry is that of step 4 of A and step 0 of C, from the files.
+        lat_a4, lon_a4 = ptm_readers.subsolar_latlon(ptm_readers.read_body_positions(root / "run_a" / "body_positions.csv"), 4)
+        lat_c0, lon_c0 = ptm_readers.subsolar_latlon(ptm_readers.read_body_positions(root / "run_c" / "body_positions.csv"), 0)
+        assert abs(info["geometry"]["d_lon_deg"] - (lon_c0 - lon_a4)) < 1e-9, (info["geometry"], lon_c0 - lon_a4)
+        assert abs(info["geometry"]["lat_a"] - lat_a4) < 1e-9
+        status, _, body = client.get(f"/api/compare/{a}/{c}/frame/temperature/2/2?rule=step&sa=4&sb=0")
+        assert status == 409 and "in no pair" in json.loads(body)["error"], body
+        # A page holding another pairing's step of B is refused, not shown another pair.
+        status, _, body = client.get(f"/api/compare/{a}/{c}/frame/temperature/4/1?rule=step&sa=4&sb=0")
+        assert status == 409 and "Reload" in json.loads(body)["error"], body
 
+        for bad in ("rule=nearest", "rule=elapsed", "rule=elapsed&tol=-1", "rule=elapsed&tol=nan",
+                    "rule=step&sa=1"):
+            status, _, _ = client.get(f"/api/compare/{a}/{c}?{bad}")
+            assert status == 400, (bad, status)
         status, _, body = client.get(f"/api/compare/{a}/{a}")
         assert status == 409 and "same run" in json.loads(body)["error"]
         status, _, _ = client.get(f"/api/compare/{a}/{b}/frame/temperature/9/9")
         assert status == 404
         status, _, _ = client.get(f"/api/compare/{a}/ffffffffffff")
         assert status == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_compare_solar_geometry(tmp):
+    """Elapsed-time pairing of consecutive windows is not the same solar geometry, and the
+    server says so with each pair's sub-solar differences, computed independently here."""
+    root = make_compare_library(tmp)
+    server = start(root)
+    client = Client(server)
+    try:
+        ids = {name: r["id"] for name, r in entry_ids(client).items()}
+        a, c = ids["run_a"], ids["run_c"]
+        check = client.json(f"/api/compare/{a}/{c}?rule=elapsed&tol=0")
+        p, g = check["pairing"], check["pairing"]["geometry"]
+        assert p["rule"] == "elapsed" and p["step_a"] == p["step_b"] == [0, 1, 2, 3, 4], p
+        assert p["dt_seconds"] == [5 * CADENCE_S + 900.0] * 5
+        assert "ptm.pairing.pair_steps(run_a, run_b, rule='elapsed', tolerance_s=0.0)" == p["call"], p["call"]
+        assert check["not_same_geometry"] == ("These steps are not at the same solar geometry: B - A mixes "
+                                              "the change in illumination with any difference between the "
+                                              "models; it is not a model-to-model difference alone.")
+        # Independent: ptm.readers on each file, one step at a time.
+        pos_a = ptm_readers.read_body_positions(root / "run_a" / "body_positions.csv")
+        pos_c = ptm_readers.read_body_positions(root / "run_c" / "body_positions.csv")
+        for k in range(5):
+            lat_a, lon_a = ptm_readers.subsolar_latlon(pos_a, k)
+            lat_c, lon_c = ptm_readers.subsolar_latlon(pos_c, k)
+            d_lon = (lon_c - lon_a + 180.0) % 360.0 - 180.0
+            assert abs(g["d_lon_deg"][k] - d_lon) < 1e-9 and abs(g["d_lat_deg"][k] - (lat_c - lat_a)) < 1e-9
+        # The track turns 360 deg per 29.53 days; 5.25 h later is about 2.67 deg further west.
+        expect = -360.0 * (5 * CADENCE_S + 900.0) / SOLAR_DAY_S
+        assert all(abs(d - expect) < 2e-3 for d in g["d_lon_deg"]), (g["d_lon_deg"], expect)
+        assert g["n_different"] == 5 and g["same"] == [False] * 5
+        # The test is the angle between the Sun directions: here the longitude difference times
+        # cos(1.5 deg), the sub-solar latitude of this track.
+        for d, ang in zip(g["d_lon_deg"], g["angle_deg"]):
+            assert abs(ang - abs(d) * np.cos(np.radians(SUBSOLAR_LAT_DEG))) < 1e-3, (d, ang)
+        assert abs(g["max_abs_d_lon_deg"] - abs(expect)) < 2e-3
+        status, headers, _ = client.get(f"/api/compare/{a}/{c}/frame/temperature/2/2?rule=elapsed&tol=0")
+        assert status == 200
+        info = json.loads(headers["X-PTM-Diff"])
+        assert info["rule"] == "elapsed" and info["geometry"]["same"] is False
+        assert abs(info["geometry"]["d_lon_deg"] - g["d_lon_deg"][2]) == 0.0
+
+        # Solar rule: equal sub-solar longitude within 0.01 deg pairs nothing across 2.67 deg ...
+        check = client.json(f"/api/compare/{a}/{c}?rule=solar&tol=0.01")
+        assert check["pairing"]["step_a"] == [] and check["pairing"]["unpaired_a"] == 5, check["pairing"]
+        # ... and the epoch rule pairs A's last step with C's first, 4500 s and 0.63 deg apart.
+        check = client.json(f"/api/compare/{a}/{c}?rule=epoch&tol=4500")
+        p, g = check["pairing"], check["pairing"]["geometry"]
+        assert p["step_a"] == [4] and p["step_b"] == [0] and p["dt_seconds"] == [CADENCE_S + 900.0], p
+        assert abs(g["d_lon_deg"][0] + 360.0 * (CADENCE_S + 900.0) / SOLAR_DAY_S) < 2e-3 and g["same"] == [False]
+        assert client.json(f"/api/compare/{a}/{c}?rule=epoch&tol=4499.9")["pairing"]["step_a"] == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_compare_sun_elevation_and_missing_record(tmp):
+    root = make_compare_library(tmp)
+    globe = icosphere(RADIUS_M, levels=1)
+    centers_km = runs.open(root / "run_a").geometry().centers * 1e-3
+    face = 7
+    up = centers_km[face] / np.linalg.norm(centers_km[face])
+    # Step 0 of D: the Sun straight above facet 7 (elevation 90 deg). Step 1: the Sun in the
+    # plane of its horizontal, seen from the body center, so from the facet it sits lower by
+    # the parallax asin(|c| / |S - c|), 6.2e-4 deg here (facet centers of this coarse sphere
+    # lie at 0.93 R): a wrong mesh unit (m read as km) gives about -90 deg, and no parallax 0.
+    side = np.cross(up, [0.0, 0.0, 1.0])
+    side /= np.linalg.norm(side)
+    ets = make_run(root / "run_d", *globe)
+    vectors = [sun_vector(et) for et in ets]
+    vectors[0], vectors[1] = SUN_KM * up, SUN_KM * side
+    write_body_positions(root / "run_d", vectors)
+    # Step 2 of D: the Sun along facet 7's outward normal, from the facet (incidence 0).
+    # Step 3: due east of facet 7 on its horizon (azimuth 90). Step 4: due north (azimuth 0).
+    geo_d = runs.open(root / "run_a").geometry()
+    v0, v1, v2 = (geo_d.vertices[i] * 1e-3 for i in geo_d.faces[face])
+    normal = np.cross(v1 - v0, v2 - v0)
+    normal = normal / np.linalg.norm(normal) * (1 if np.dot(normal, centers_km[face]) > 0 else -1)
+    east = np.cross([0.0, 0.0, 1.0], up)
+    east /= np.linalg.norm(east)
+    north = np.cross(up, east)
+    vectors[2] = centers_km[face] + SUN_KM * normal
+    vectors[3] = centers_km[face] + SUN_KM * east
+    vectors[4] = centers_km[face] + SUN_KM * north
+    write_body_positions(root / "run_d", vectors)
+    # G and H: same times, Sun near the pole (latitude 89.9 deg), sub-solar longitudes 5 deg
+    # apart across the 180 deg meridian: the Sun directions are 0.0087 deg apart, the same
+    # solar geometry. I: G's directions at 1.002 times the distance, not the same.
+    for name, lon0, dist in (("run_g", 178.0, 1.0), ("run_h", -177.0, 1.0), ("run_i", 178.0, 1.002)):
+        ets_gh = make_run(root / name, *globe)
+        lat = np.radians(89.9)
+        write_body_positions(root / name, [dist * SUN_KM * np.array([np.cos(lat) * np.cos(np.radians(lon0)),
+                                                                      np.cos(lat) * np.sin(np.radians(lon0)), np.sin(lat)])
+                                           for _ in ets_gh])
+    make_run(root / "run_e", *globe)                                 # no body_positions.csv
+    ets = make_run(root / "run_f", *globe)
+    write_body_positions(root / "run_f", [sun_vector(et) for et in ets])
+    text = (root / "run_f" / "body_positions.csv").read_text().replace("2031-09-09T02:00:00.125", "2031-09-09T02:00:00.000")
+    (root / "run_f" / "body_positions.csv").write_text(text)
+    server = start(root)
+    client = Client(server)
+    try:
+        ids = {name: r["id"] for name, r in entry_ids(client).items()}
+        a, d, e, f, b_same = ids["run_a"], ids["run_d"], ids["run_e"], ids["run_f"], ids["run_b"]
+        sun = client.json(f"/api/compare/{a}/{d}/sun/{face}/0/0")
+        assert sun["available"] and sun["mesh_unit"] == "m", sun
+        assert abs(sun["elevation_b_deg"] - 90.0) < 1e-4, sun
+        parallax = np.degrees(np.arcsin(np.linalg.norm(centers_km[face]) / np.hypot(SUN_KM, np.linalg.norm(centers_km[face]))))
+        sun = client.json(f"/api/compare/{a}/{d}/sun/{face}/1/1")
+        assert abs(sun["elevation_b_deg"] + parallax) < 2e-6 and 5e-4 < parallax < 7e-4, (sun, parallax)
+        assert sun["same"] is False and abs(sun["d_elevation_deg"] - (sun["elevation_b_deg"] - sun["elevation_a_deg"])) < 1e-12
+        # Known answers to the resolution of the record (six significant digits, 4e-4 deg).
+        res = 5e-4
+        sun = client.json(f"/api/compare/{a}/{d}/sun/{face}/2/2")
+        assert abs(sun["incidence_b_deg"]) < res, sun
+        sun = client.json(f"/api/compare/{a}/{d}/sun/{face}/3/3")
+        assert abs(sun["azimuth_b_deg"] - 90.0) < res and abs(sun["elevation_b_deg"]) < res, sun
+        sun = client.json(f"/api/compare/{a}/{d}/sun/{face}/4/4")
+        assert min(sun["azimuth_b_deg"], 360.0 - sun["azimuth_b_deg"]) < res and abs(sun["elevation_b_deg"]) < res, sun
+        sun = client.json(f"/api/compare/{a}/{b_same}/sun/{face}/1/1")
+        assert sun["same"] is True and sun["d_elevation_deg"] == 0.0 and sun["d_incidence_deg"] == 0.0, sun
+        g = client.json(f"/api/compare/{ids['run_g']}/{ids['run_h']}")["pairing"]["geometry"]
+        assert all(abs(d - 5.0) < 1e-3 for d in g["d_lon_deg"]) and max(g["angle_deg"]) < 0.0088, g
+        assert g["same"] == [True] * 5 and g["n_different"] == 0, g
+        g = client.json(f"/api/compare/{ids['run_g']}/{ids['run_i']}")["pairing"]["geometry"]
+        assert max(g["angle_deg"]) < 1e-3 and abs(g["distance_ratio"][0] - 1.002) < 1e-5 and g["same"] == [False] * 5, g
+        status, _, _ = client.get(f"/api/compare/{a}/{d}/sun/{len(globe[1])}/0/0")
+        assert status == 404
+
+        # No record, or a record of other steps: no geometry, the reason given, the difference still shown.
+        for other, why in ((e, "has no body_positions.csv"), (f, "row 3 is labeled")):
+            check = client.json(f"/api/compare/{a}/{other}")
+            g = check["pairing"]["geometry"]
+            assert not g["available"] and why in g["reason"] and "B (" in g["reason"], g
+            assert str(tmp) not in g["reason"]
+            status, headers, _ = client.get(f"/api/compare/{a}/{other}/frame/temperature/0/0")
+            assert status == 200 and json.loads(headers["X-PTM-Diff"])["geometry"]["available"] is False
+            sun = client.json(f"/api/compare/{a}/{other}/sun/{face}/0/0")
+            assert sun["available"] is False and why in sun["reason"], sun
     finally:
         server.shutdown()
         server.server_close()
@@ -1127,6 +1310,8 @@ TESTS = [
     test_profile_endpoint,
     test_copy_as_script_calls_exist,
     test_compare_endpoints,
+    test_compare_solar_geometry,
+    test_compare_sun_elevation_and_missing_record,
     test_export_endpoints,
 ]
 

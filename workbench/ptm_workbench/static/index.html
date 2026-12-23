@@ -66,12 +66,26 @@
       <section id="compare-section" hidden>
         <p id="compare-head" class="small"></p>
         <p id="compare-refusal" class="refusal small" hidden></p>
-        <div id="compare-pair" class="compare-pick" hidden>
-          <label>Step of A <input id="pair-a" type="number" min="0" step="1"></label>
-          <label>pairs with step of B <input id="pair-b" type="number" min="0" step="1"></label>
-          <button id="pair-apply" type="button">Pair these steps</button>
-          <p class="muted small">The slider then moves A and B together, keeping this offset between their steps. Nothing is interpolated in time; the time between the two steps is shown with each pair.</p>
+        <div id="compare-pair" class="compare-pick">
+          <label>Pair steps by <select id="pair-rule">
+            <option value="shared">the output times both runs share (default)</option>
+            <option value="elapsed">time since each run's first step, within a tolerance</option>
+            <option value="solar">sub-solar longitude (local solar time), within a tolerance</option>
+            <option value="epoch">nearest ephemeris time, within a maximum offset</option>
+            <option value="step">a pair of steps I give (a fixed offset)</option>
+          </select></label>
+          <label id="pair-tol-row" hidden>Tolerance <input id="pair-tol" type="number" min="0" step="any"> <span id="pair-tol-unit"></span></label>
+          <span id="pair-steps-row" hidden>
+            <label>Step of A <input id="pair-a" type="number" min="0" step="1"></label>
+            <label>pairs with step of B <input id="pair-b" type="number" min="0" step="1"></label>
+          </span>
+          <button id="pair-apply" type="button">Pair</button>
+          <p class="muted small">Steps are paired by ptm.pairing. Nothing is interpolated in time; the time between the two steps of a pair is shown with it.</p>
         </div>
+        <p id="compare-rule" class="small"></p>
+        <p id="compare-geometry" class="small"></p>
+        <p id="compare-geometry-warning" class="refusal small" role="alert" hidden></p>
+        <p id="compare-sun" class="small" hidden></p>
         <p id="compare-stats" class="small"></p>
       </section>
       <div class="row actions run-only">

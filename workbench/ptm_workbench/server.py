@@ -27,12 +27,16 @@ Endpoints (JSON unless marked binary, formats in :mod:`ptm_workbench.formats`)::
                                                   depth fields
     GET /api/run/<id>/profilerange/<face>         range of one facet's profile through the run
     GET /api/run/<id>/record                      what the folder records about how the run was made
-    GET /api/compare/<a>/<b>                      can A and B be compared, and how steps pair
-    GET /api/compare/<a>/<b>/frame/<field>/<sa>/<sb>
-        [?pad=W][&explicit=1]                     binary: B - A at step sa of A and sb of B
-                                                  (explicit: a pair given by hand, never
-                                                  taken as one step on equal axes),
-                                                  its statistics in X-PTM-Diff (JSON)
+    GET /api/compare/<a>/<b>[?rule=R&tol=X|&sa=I&sb=J]
+                                                  can A and B be compared, how their steps
+                                                  pair by rule R (ptm.pairing; default the
+                                                  shared output times), and the solar
+                                                  geometry of each pair
+    GET /api/compare/<a>/<b>/frame/<field>/<sa>/<sb>[?pad=W][&rule=...]
+                                                  binary: B - A at step sa of A and its
+                                                  paired step sb of B, its statistics,
+                                                  rule and solar geometry in X-PTM-Diff
+    GET /api/compare/<a>/<b>/sun/<face>/<sa>/<sb>  Sun elevation at a facet in A and B
     GET /api/export/capabilities                  which exports this server can write
     POST /api/export/figure, /api/export/animation  start an export (JSON body), 202 + job
     GET /api/jobs, /api/job/<n>                   state, files and provenance of exports
@@ -111,6 +115,8 @@ _ROUTES = [
     ("compare", re.compile(r"^/api/compare/(?P<a>[0-9a-f]+)/(?P<b>[0-9a-f]+)$")),
     ("compareframe", re.compile(rf"^/api/compare/(?P<a>[0-9a-f]+)/(?P<b>[0-9a-f]+)/frame/"
                                 rf"(?P<field>{_NAME})/(?P<sa>\d+)/(?P<sb>\d+)$")),
+    ("comparesun", re.compile(r"^/api/compare/(?P<a>[0-9a-f]+)/(?P<b>[0-9a-f]+)/sun/"
+                              r"(?P<face>\d+)/(?P<sa>\d+)/(?P<sb>\d+)$")),
     ("capabilities", re.compile(r"^/api/export/capabilities$")),
     ("jobs", re.compile(r"^/api/jobs$")),
     ("job", re.compile(r"^/api/job/(?P<job>[0-9]+)$")),
@@ -388,7 +394,11 @@ class Handler(BaseHTTPRequestHandler):
             if name == "record":
                 return self._json(library.record(args["id"]))
             if name == "compare":
-                return self._json(actions.compare_check(library, args["a"], args["b"]))
+                rule, param = actions.parse_pair_query(query)
+                return self._json(actions.compare_check(library, args["a"], args["b"], rule, param))
+            if name == "comparesun":
+                return self._json(actions.sun_at_facet(library, args["a"], args["b"], int(args["face"]),
+                                                       int(args["sa"]), int(args["sb"])))
             if name == "compareframe":
                 return self._compare_frame(args, query)
             if name == "capabilities":
@@ -462,12 +472,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _compare_frame(self, args: Dict[str, str], query: Dict[str, str]) -> None:
         pad = self._pad(query)
-        explicit = query.get("explicit", "0")
-        if explicit not in ("0", "1"):
-            raise HTTPError(400, f"explicit must be 0 or 1, got {explicit!r}")
+        rule, param = actions.parse_pair_query(query)
         values, info = actions.compare_frame(self.server.library, args["a"], args["b"],
                                              args["field"], int(args["sa"]), int(args["sb"]),
-                                             explicit=explicit == "1")
+                                             rule, param)
         data = np.ascontiguousarray(values, dtype="<f4")
         padding = (formats.padded_length(data.size, pad) - data.size) * data.itemsize
         headers = {"X-PTM-Faces": str(data.size), "X-PTM-Field": args["field"],

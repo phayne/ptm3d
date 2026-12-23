@@ -129,6 +129,9 @@ function runEls() {
     view3d: $('view-3d'), view2d: $('view-2d'), mapNotes: $('map-notes'), mapAxes: $('map-axes'),
     compareSection: $('compare-section'), compareHead: $('compare-head'), compareRefusal: $('compare-refusal'),
     comparePair: $('compare-pair'), pairA: $('pair-a'), pairB: $('pair-b'), pairApply: $('pair-apply'),
+    pairRule: $('pair-rule'), pairTol: $('pair-tol'), pairTolUnit: $('pair-tol-unit'), pairTolRow: $('pair-tol-row'),
+    pairStepsRow: $('pair-steps-row'), compareRule: $('compare-rule'), compareGeometry: $('compare-geometry'),
+    compareGeometryWarning: $('compare-geometry-warning'), compareSun: $('compare-sun'),
     compareStats: $('compare-stats'),
     record: $('run-record'), recordDetails: $('record-details'), recordLines: $('record-lines'),
   };
