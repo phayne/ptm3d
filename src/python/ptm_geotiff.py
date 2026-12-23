@@ -1,26 +1,17 @@
-"""
-PTM3D GeoTIFF Reader
+"""Read PTM3D GeoTIFFs into arrays with latitude and longitude.
 
-Reads GeoTIFF files exported by the PTM3D GUI and provides convenient
-access to data arrays, geographic coordinates, and time series extraction.
+Reads GeoTIFFs written by the PTM3D GUI export or :mod:`ptm_cog`, single- or
+multi-band, or a folder of one file per step. The projection
+(equirectangular or polar stereographic on a sphere) is parsed from the WKT,
+and pixel coordinates follow from the geotransform without PROJ. Arrays are
+returned with row 0 at the bottom of the map: the south on an equirectangular
+grid, the minimum y on a polar stereographic grid. Requires rasterio.
 
-Handles both equirectangular and polar stereographic projections
-automatically by parsing the embedded CRS.
+Usage::
 
-Usage:
     from ptm_geotiff import read_geotiff, read_geotiff_folder, sample_points
-
-    # Single multi-band GeoTIFF
-    data = read_geotiff("temperature.tif")
-    print(data['values'].shape)   # (n_timesteps, n_lat, n_lon)
-    print(data['latitudes'].shape) # (n_lat,) for eqc, (n_lat, n_lon) for stere
-
-    # Folder of per-timestep GeoTIFFs
-    data = read_geotiff_folder("temperature/")
-
-    # Extract time series at specific lat/lon points
-    pts = [(61.5, 180.2), (62.0, 179.8)]
-    ts = sample_points(data, pts)  # (n_points, n_timesteps)
+    data = read_geotiff_folder("temperature/")   # values (n_steps, n_rows, n_cols)
+    series = sample_points(data, [(lat, lon)])    # (n_points, n_steps)
 """
 
 import re
@@ -39,14 +30,23 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 def _parse_wkt_params(wkt):
-    """Extract projection parameters from a WKT CRS string.
+    """Projection parameters from a WKT1 string.
 
-    Returns dict with keys:
-        projection: 'eqc' or 'stere' or 'unknown'
-        body_radius: float (meters)
-        central_meridian: float (degrees)
-        standard_parallel_1: float (degrees, eqc only)
-        latitude_of_origin: float (degrees, stere only)
+    A PROJECTION name containing 'Cylindrical', 'Equidistant' or
+    'Equirectangular' is 'eqc', one containing 'Stereographic' is 'stere'.
+    The radius is the first number of SPHEROID.
+
+    Parameters
+    ----------
+    wkt : str
+        CRS as WKT.
+
+    Returns
+    -------
+    dict
+        ``projection`` ('eqc', 'stere' or 'unknown') and, when found,
+        ``body_radius`` [m], ``central_meridian`` [deg],
+        ``standard_parallel_1`` [deg] and ``latitude_of_origin`` [deg].
     """
     params = {}
 
@@ -84,18 +84,17 @@ def _parse_wkt_params(wkt):
 # ---------------------------------------------------------------------------
 
 def _pixel_coords(transform, width, height):
-    """Return 1-D arrays of pixel-center x and y in the CRS.
-
-    Uses the affine transform directly (no PROJ database needed).
-    y is returned in file order (north-to-south for north-up grids).
-    """
+    """Pixel-center x and y [m] from an affine transform, y in file row order."""
     x = transform.c + (np.arange(width) + 0.5) * transform.a
     y = transform.f + (np.arange(height) + 0.5) * transform.e
     return x, y
 
 
 def _xy_to_latlon_eqc(x, y, body_radius, central_meridian, standard_parallel):
-    """Convert equirectangular projected meters to lat/lon degrees."""
+    """Latitude and longitude [deg] from equirectangular x, y [m].
+
+    lat = y/R and lon = lon_0 + x/(R cos(lat_ts)), with angles in radians.
+    """
     cos_ts = np.cos(np.radians(standard_parallel))
     lat = np.degrees(np.asarray(y, dtype=np.float64) / body_radius)
     lon = central_meridian + np.degrees(
@@ -105,7 +104,11 @@ def _xy_to_latlon_eqc(x, y, body_radius, central_meridian, standard_parallel):
 
 
 def _xy_to_latlon_stere(x, y, body_radius, latitude_of_origin, central_meridian):
-    """Convert polar stereographic projected meters to lat/lon degrees."""
+    """Latitude and longitude [deg] from polar stereographic x, y [m] on a sphere.
+
+    With rho = sqrt(x^2 + y^2), lat = +-(90 deg - 2 atan(rho/(2R))). A
+    positive ``latitude_of_origin`` is the north pole, otherwise the south.
+    """
     x = np.asarray(x, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
     rho = np.sqrt(x**2 + y**2)
@@ -121,7 +124,7 @@ def _xy_to_latlon_stere(x, y, body_radius, latitude_of_origin, central_meridian)
 
 
 def _latlon_to_xy_eqc(lat, lon, body_radius, central_meridian, standard_parallel):
-    """Convert lat/lon degrees to equirectangular projected meters."""
+    """Equirectangular x, y [m] from latitude and longitude [deg]."""
     cos_ts = np.cos(np.radians(standard_parallel))
     x = body_radius * cos_ts * np.radians(np.asarray(lon) - central_meridian)
     y = body_radius * np.radians(np.asarray(lat))
@@ -129,7 +132,11 @@ def _latlon_to_xy_eqc(lat, lon, body_radius, central_meridian, standard_parallel
 
 
 def _latlon_to_xy_stere(lat, lon, body_radius, latitude_of_origin, central_meridian):
-    """Convert lat/lon degrees to polar stereographic projected meters."""
+    """Polar stereographic x, y [m] on a sphere from latitude and longitude [deg].
+
+    North: rho = 2R tan(pi/4 - lat/2), x = rho sin(dlon), y = -rho cos(dlon).
+    South: rho = 2R tan(pi/4 + lat/2), y = rho cos(dlon).
+    """
     lat_r = np.radians(np.asarray(lat, dtype=np.float64))
     dlon_r = np.radians(np.asarray(lon, dtype=np.float64) - central_meridian)
 
@@ -146,17 +153,33 @@ def _latlon_to_xy_stere(lat, lon, body_radius, latitude_of_origin, central_merid
 
 
 def _compute_coordinates(transform, width, height, crs_params):
-    """Compute geographic and projected coordinate arrays.
+    """Latitude, longitude and projected coordinates of the pixels, bottom row first.
 
-    Returns:
-        (lat, lon, x_proj, y_proj) where:
-        - lat, lon: geographic coordinates (1D for eqc, 2D for stere)
-        - x_proj, y_proj: 1D arrays of projected CRS coordinates (meters),
-          in ascending order (matching the flipped data arrays)
+    Missing parameters default to the lunar radius 1737400 m, central
+    meridian 0, standard parallel 0 and latitude of origin 90 deg.
+
+    Parameters
+    ----------
+    transform : affine.Affine
+        Geotransform of the file.
+    width, height : int
+        Number of columns and rows.
+    crs_params : dict
+        Output of :func:`_parse_wkt_params`.
+
+    Returns
+    -------
+    lat, lon : numpy.ndarray
+        Pixel latitude and longitude [deg], shape (n_rows,) and (n_cols,)
+        for 'eqc' and (n_rows, n_cols) for 'stere'. For an unknown
+        projection, the projected y and x [m].
+    x_proj, y_proj : numpy.ndarray
+        Projected pixel-center coordinates [m], shape (n_cols,) and
+        (n_rows,), y from south to north.
     """
     x, y = _pixel_coords(transform, width, height)
 
-    # Flip y to ascending order (file stores north-up, we want south-to-north)
+    # Rows from south to north, to match the flipped data
     y = y[::-1]
 
     proj = crs_params.get('projection', 'unknown')
@@ -166,7 +189,6 @@ def _compute_coordinates(transform, width, height, crs_params):
     if proj == 'eqc':
         lat_ts = crs_params.get('standard_parallel_1', 0.0)
         lat, lon = _xy_to_latlon_eqc(x, y, R, lon0, lat_ts)
-        # x -> lon (1-D), y -> lat (1-D) for a regular rectangular grid
         return lat, lon, x, y
     elif proj == 'stere':
         lat_0 = crs_params.get('latitude_of_origin', 90.0)
@@ -174,7 +196,6 @@ def _compute_coordinates(transform, width, height, crs_params):
         lat, lon = _xy_to_latlon_stere(X, Y, R, lat_0, lon0)
         return lat, lon, x, y
     else:
-        # Fallback: return projected coordinates as both
         return y, x, x, y
 
 
@@ -183,60 +204,60 @@ def _compute_coordinates(transform, width, height, crs_params):
 # ---------------------------------------------------------------------------
 
 def read_geotiff(path):
-    """Read a PTM3D GeoTIFF file.
+    """Read a single- or multi-band PTM3D GeoTIFF.
 
-    Handles both multi-band (all timesteps) and single-band files.
+    Rows are flipped so that row 0 is the bottom of the map (minimum y). When
+    the file declares a nodata value, the data are cast to float32 and nodata
+    pixels set to NaN.
 
-    Args:
-        path: Path to a .tif file
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        GeoTIFF file.
 
-    Returns:
-        dict with keys:
-            values:      ndarray, shape (n_bands, n_lat, n_lon) or (n_lat, n_lon)
-            latitudes:   ndarray, 1D (eqc) or 2D (stere)
-            longitudes:  ndarray, 1D (eqc) or 2D (stere)
-            x:           ndarray, 1D projected x coordinates (meters, ascending)
-            y:           ndarray, 1D projected y coordinates (meters, ascending)
-            time_labels: list of str (band descriptions, typically UTC times)
-            field:       str (field name from tags, e.g. 'temperature')
-            units:       str (e.g. 'K', 'W/m²')
-            projection:  str ('eqc' or 'stere')
-            body_radius: float (meters)
-            crs_wkt:     str (full WKT string)
+    Returns
+    -------
+    dict
+        ``values``: shape (n_bands, n_rows, n_cols), or (n_rows, n_cols) for
+        one band. ``latitudes``, ``longitudes``, ``x``, ``y``: as returned by
+        :func:`_compute_coordinates`. ``time_labels``: band descriptions,
+        usually UTC times. ``field``, ``units``: the file tags of those
+        names, or ``''``. ``projection``: 'eqc', 'stere' or 'unknown'.
+        ``body_radius``: sphere radius [m], 0.0 if not found. ``crs_wkt``:
+        the CRS as WKT.
+
+    Raises
+    ------
+    RuntimeError
+        If rasterio is not installed.
     """
     if not RASTERIO_AVAILABLE:
         raise RuntimeError("rasterio is required: pip install rasterio")
 
     path = Path(path)
     with rasterio.open(str(path)) as ds:
-        # Read all bands and flip to latitude-ascending order
-        data = ds.read()  # (n_bands, height, width), row 0 = north
-        data = data[:, ::-1, :]  # flip to row 0 = south (lat ascending)
+        data = ds.read()  # (n_bands, height, width), row 0 = top (maximum y)
+        data = data[:, ::-1, :]  # row 0 = bottom (minimum y)
 
-        # Replace nodata with NaN
         if ds.nodata is not None:
             data = data.astype(np.float32)
             data[data == ds.nodata] = np.nan
 
-        # Parse CRS
         wkt = ds.crs.to_wkt() if ds.crs else ''
         crs_params = _parse_wkt_params(wkt)
 
-        # Compute coordinates
         lat, lon, x_proj, y_proj = _compute_coordinates(
             ds.transform, ds.width, ds.height, crs_params
         )
 
-        # Band descriptions (time labels)
+        # Band descriptions are the time labels
         time_labels = list(ds.descriptions) if ds.descriptions else []
         time_labels = [t if t else '' for t in time_labels]
 
-        # Tags
         tags = ds.tags()
         field = tags.get('field', '')
         units = tags.get('units', '')
 
-    # Squeeze single-band to 2D
     if data.shape[0] == 1:
         data = data[0]
 
@@ -256,19 +277,32 @@ def read_geotiff(path):
 
 
 def read_geotiff_folder(folder_path, pattern="*.tif"):
-    """Read all per-timestep GeoTIFF files in a folder into a 3D array.
+    """Read a folder of one GeoTIFF per step into one array.
 
-    Files are sorted by name, which matches the PTM3D naming convention
-    ({field}_{NNNN}.tif).
+    Files are taken in name order, so the step index in the names must be
+    zero-padded to one width. Only the first band of each file is read.
+    Coordinates and metadata come from the first file.
 
-    Args:
-        folder_path: Path to folder containing .tif files
-        pattern: Glob pattern for files (default "*.tif")
+    Parameters
+    ----------
+    folder_path : str or pathlib.Path
+        Folder of GeoTIFFs.
+    pattern : str, optional
+        Glob pattern of the files. Default ``"*.tif"``.
 
-    Returns:
-        dict with same keys as read_geotiff(), except:
-            values: ndarray of shape (n_timesteps, n_lat, n_lon)
-            time_labels: list of str collected from each file's band description
+    Returns
+    -------
+    dict
+        The keys of :func:`read_geotiff`, with ``values`` a float32 array of
+        shape (n_files, n_rows, n_cols) and ``time_labels`` the first band
+        description of each file.
+
+    Raises
+    ------
+    RuntimeError
+        If rasterio is not installed.
+    FileNotFoundError
+        If no file matches ``pattern``.
     """
     if not RASTERIO_AVAILABLE:
         raise RuntimeError("rasterio is required: pip install rasterio")
@@ -278,25 +312,21 @@ def read_geotiff_folder(folder_path, pattern="*.tif"):
     if not files:
         raise FileNotFoundError(f"No files matching '{pattern}' in {folder}")
 
-    # Read the first file for coordinates and metadata
     first = read_geotiff(files[0])
     shape_2d = first['values'].shape[-2:]  # (n_lat, n_lon)
 
-    # Pre-allocate output array
     n_files = len(files)
     values = np.full((n_files, *shape_2d), np.nan, dtype=np.float32)
     time_labels = []
 
-    # Read first file's data
     v = first['values']
     values[0] = v if v.ndim == 2 else v[0]
     tl = first['time_labels']
     time_labels.append(tl[0] if tl else '')
 
-    # Read remaining files
     for i, f in enumerate(files[1:], start=1):
         with rasterio.open(str(f)) as ds:
-            band = ds.read(1)[::-1, :]  # flip to lat-ascending
+            band = ds.read(1)[::-1, :]  # row 0 = bottom (minimum y)
             if ds.nodata is not None:
                 band = band.astype(np.float32)
                 band[band == ds.nodata] = np.nan
@@ -325,19 +355,38 @@ def read_geotiff_folder(folder_path, pattern="*.tif"):
 
 def _find_nearest_pixel(lat_target, lon_target, latitudes, longitudes,
                         crs_params=None, transform=None, width=None):
-    """Find the (row, col) of the nearest pixel to a target lat/lon.
+    """Row and column of the pixel nearest to a latitude and longitude.
 
-    For equirectangular grids (1D lat/lon), uses simple 1D lookups.
-    For stereographic grids (2D lat/lon), projects the target point and
-    uses the affine transform for direct index computation.
+    With 1-D coordinates the row and column are the nearest latitude and
+    longitude. With 2-D coordinates and both ``crs_params`` and
+    ``transform``, the point is projected and the pixel found from the
+    transform. Otherwise the pixel minimizes (dlat^2 + dlon^2) in degrees,
+    with no wrap of longitude.
+
+    Parameters
+    ----------
+    lat_target, lon_target : float
+        Location [deg].
+    latitudes, longitudes : numpy.ndarray
+        Pixel coordinates [deg], 1-D or 2-D, row 0 at the bottom of the map
+        (the south on an equirectangular grid).
+    crs_params : dict, optional
+        Output of :func:`_parse_wkt_params`.
+    transform : affine.Affine, optional
+        Geotransform of the file.
+    width : int, optional
+        Not used.
+
+    Returns
+    -------
+    row, col : int
+        Pixel indices.
     """
     if latitudes.ndim == 1:
-        # Equirectangular: independent lat and lon axes
         row = int(np.argmin(np.abs(latitudes - lat_target)))
         col = int(np.argmin(np.abs(longitudes - lon_target)))
         return row, col
     else:
-        # Stereographic: project target to (x, y), then pixel index
         if crs_params and transform:
             R = crs_params.get('body_radius', 1737400.0)
             lat_0 = crs_params.get('latitude_of_origin', 90.0)
@@ -345,16 +394,14 @@ def _find_nearest_pixel(lat_target, lon_target, latitudes, longitudes,
             tx, ty = _latlon_to_xy_stere(
                 lat_target, lon_target, R, lat_0, lon0
             )
-            # Inverse affine: (col, row) from (x, y)
+            # Inverse of the transform, then the row counted from the south
             col = (float(tx) - transform.c) / transform.a - 0.5
             row = (float(ty) - transform.f) / transform.e - 0.5
-            # Flip row index (file is north-up, our array is south-up)
             row = (latitudes.shape[0] - 1) - row
             row = int(np.clip(np.round(row), 0, latitudes.shape[0] - 1))
             col = int(np.clip(np.round(col), 0, latitudes.shape[1] - 1))
             return row, col
 
-        # Fallback: brute-force search over 2D grid
         dist = (latitudes - lat_target)**2 + (longitudes - lon_target)**2
         idx = np.nanargmin(dist)
         row, col = np.unravel_index(idx, latitudes.shape)
@@ -362,23 +409,29 @@ def _find_nearest_pixel(lat_target, lon_target, latitudes, longitudes,
 
 
 def sample_point(data, lat, lon):
-    """Extract the time series at the nearest pixel to (lat, lon).
+    """Values at the pixel nearest to a latitude and longitude.
 
-    Args:
-        data: dict returned by read_geotiff() or read_geotiff_folder()
-        lat: target latitude (degrees)
-        lon: target longitude (degrees)
+    No transform is passed to :func:`_find_nearest_pixel`, so on a
+    stereographic grid the pixel is the one nearest in (lat, lon) degrees.
 
-    Returns:
-        1D ndarray of shape (n_timesteps,), or a scalar for single-timestep data
+    Parameters
+    ----------
+    data : dict
+        Output of :func:`read_geotiff` or :func:`read_geotiff_folder`.
+    lat, lon : float
+        Location [deg].
+
+    Returns
+    -------
+    numpy.ndarray or scalar
+        Series of shape (n_steps,), or one value for a single band.
     """
     crs_params = _parse_wkt_params(data.get('crs_wkt', ''))
 
-    # Reconstruct transform from the CRS parameters for stereographic lookup
+    # The data dict holds no transform, so a stereographic lookup searches
+    # the 2-D coordinates
     transform = None
     if crs_params.get('projection') == 'stere' and data.get('crs_wkt'):
-        # We need the original transform; re-open the file is not ideal,
-        # so fall back to brute-force 2D search
         pass
 
     row, col = _find_nearest_pixel(
@@ -393,15 +446,19 @@ def sample_point(data, lat, lon):
 
 
 def sample_points(data, points):
-    """Extract time series at multiple lat/lon points.
+    """Values at the pixels nearest to several points, see :func:`sample_point`.
 
-    Args:
-        data: dict returned by read_geotiff() or read_geotiff_folder()
-        points: list of (lat, lon) tuples
+    Parameters
+    ----------
+    data : dict
+        Output of :func:`read_geotiff` or :func:`read_geotiff_folder`.
+    points : list of tuple of float
+        Locations as (lat, lon) [deg].
 
-    Returns:
-        2D ndarray of shape (n_points, n_timesteps)
-        For single-timestep data, shape is (n_points,)
+    Returns
+    -------
+    numpy.ndarray
+        Shape (n_points, n_steps), or (n_points,) for a single band.
     """
     results = []
     for lat, lon in points:
@@ -410,15 +467,20 @@ def sample_points(data, points):
 
 
 def get_coordinate_at_pixel(data, row, col):
-    """Get the (lat, lon) at a specific pixel index.
+    """Latitude and longitude of a pixel.
 
-    Args:
-        data: dict returned by read_geotiff() or read_geotiff_folder()
-        row: row index (0 = southernmost for lat-ascending data)
-        col: column index
+    Parameters
+    ----------
+    data : dict
+        Output of :func:`read_geotiff` or :func:`read_geotiff_folder`.
+    row, col : int
+        Pixel indices, row 0 at the bottom of the map (the south on an
+        equirectangular grid).
 
-    Returns:
-        (lat, lon) tuple in degrees
+    Returns
+    -------
+    tuple of float
+        (lat, lon) [deg].
     """
     lats = data['latitudes']
     lons = data['longitudes']

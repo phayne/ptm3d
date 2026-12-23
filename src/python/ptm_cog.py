@@ -1,31 +1,18 @@
-"""
-Cloud Optimized GeoTIFF (COG) exporter for PTM3D per-face statistics.
+"""Cloud Optimized GeoTIFF (COG) export of PTM3D per-facet fields.
 
-Writes single-band float32 COGs that match the format colleagues outside the
-PTM3D pipeline expect: GDAL ``COG`` driver layout, 512x512 internal tiles,
-LZW compression, 5 overview levels (AVERAGE resampling), NaN nodata, embedded
-``STATISTICS_*`` band tags, ``OVERVIEW_RESAMPLING=AVERAGE`` in the
-``IMAGE_STRUCTURE`` metadata domain, and PTM3D provenance metadata.
+:func:`export_field` regrids per-facet values with a ``MeshRegridder`` and
+writes a single-band float32 COG: 512 x 512 tiles, LZW compression,
+power-of-two overviews, ``STATISTICS_*`` band tags, facet-count tags and
+provenance tags. The default nodata value is float32 -FLT_MAX. The file is
+built in two passes with the GDAL command-line tools: ``gdaladdo`` builds
+the overviews in a tiled GeoTIFF, then ``gdal_translate -of COG`` with
+``OVERVIEWS=FORCE_USE_EXISTING`` writes the COG. The tools are used instead
+of the Python bindings so that ``OVERVIEW_RESAMPLING`` is kept in the
+``IMAGE_STRUCTURE`` metadata of the result.
 
-Implementation is a 2-pass build:
-  1. Create a tiled GTiff with stats + metadata baked in, then shell out to
-     ``gdaladdo -r average`` to build the overview chain. The CLI write path
-     places the ``<Item name="RESAMPLING" sample="0">AVERAGE</Item>`` tag
-     into the main IFD's ``GDALMetadata`` (Python's ``BuildOverviews``
-     appends it at the file tail, which the COG translate step then misses).
-  2. ``gdal_translate -of COG -co OVERVIEWS=FORCE_USE_EXISTING`` (CLI, not
-     the Python ``gdal.Translate`` wrapper which silently drops the tag)
-     consumes those overviews. Result: ``OVERVIEW_RESAMPLING=AVERAGE`` ends
-     up in ``IMAGE_STRUCTURE`` metadata of the final COG, matching the
-     example file.
-
-Format reverse-engineered from an example single-site product
-(``<run>/cog/{ice_depth,temperature_max}.tif``).
-
-Categorical fields (``categorical`` in ``ptm.results.STATISTICS_FIELDS`` or
-``DERIVED_FIELDS``: the ice retention class, the ice table layer and the PSR
-mask) are the exception: the nearest face, not an interpolation, and MODE
-overviews, so every pixel is a label.
+Categorical fields (``categorical`` in the ``ptm.results`` field catalog:
+the ice retention class, the ice table layer and the PSR mask) take the
+value of the nearest facet and MODE overviews, so every pixel is a label.
 """
 
 from datetime import datetime
@@ -39,7 +26,7 @@ import numpy as np
 try:
     from osgeo import gdal
     GDAL_AVAILABLE = True
-    # Allow exceptions instead of silent failures
+    # GDAL errors raise Python exceptions
     gdal.UseExceptions()
 except ImportError:
     GDAL_AVAILABLE = False
@@ -49,14 +36,27 @@ from ptm.results import (FIELD_INFO, STATISTICS_FIELDS, STAT_LABELS,
 
 
 def _find_gdal_tool(name):
-    """Locate a GDAL CLI tool (``gdaladdo`` / ``gdal_translate``).
+    """Path of a GDAL command-line tool such as ``gdaladdo`` or ``gdal_translate``.
 
-    Prefers the system install (``/usr/local/bin``, ``/opt/homebrew/bin``)
-    because GDAL >= 3.12 is what propagates the
-    ``OVERVIEW_RESAMPLING=AVERAGE`` IMAGE_STRUCTURE tag during COG translate
-    - older versions (e.g. the GDAL 3.4 in the europa_viz conda env)
-    silently drop it. The interpreter's own conda env tool is the fallback
-    when no system GDAL is found.
+    The search order is ``/usr/local/bin``, ``/opt/homebrew/bin``, the
+    directory of the Python interpreter, then ``PATH``. System installs come
+    first because older GDAL versions do not carry the
+    ``OVERVIEW_RESAMPLING`` tag through the COG translation (GDAL 3.12 does).
+
+    Parameters
+    ----------
+    name : str
+        Tool name.
+
+    Returns
+    -------
+    str
+        Path of the first executable found.
+
+    Raises
+    ------
+    RuntimeError
+        If the tool is not found.
     """
     candidates = [
         f'/usr/local/bin/{name}',
@@ -76,6 +76,22 @@ def _find_gdal_tool(name):
 # --- WKT helpers -----------------------------------------------------------
 
 def _stereo_wkt(pole_lat, center_lon, body_radius):
+    """WKT of a polar stereographic projection on a sphere, scale 1 at the pole.
+
+    Parameters
+    ----------
+    pole_lat : float
+        Latitude of origin, 90 or -90 [deg].
+    center_lon : float
+        Central meridian [deg].
+    body_radius : float
+        Sphere radius [m].
+
+    Returns
+    -------
+    str
+        WKT1 string with units of meters.
+    """
     return (
         'PROJCS["Polar_Stereographic",'
         'GEOGCS["GCS_Sphere",'
@@ -93,6 +109,22 @@ def _stereo_wkt(pole_lat, center_lon, body_radius):
 
 
 def _eqc_wkt(center_lat, center_lon, body_radius):
+    """WKT of an equidistant cylindrical projection on a sphere.
+
+    Parameters
+    ----------
+    center_lat : float
+        Standard parallel [deg].
+    center_lon : float
+        Central meridian [deg].
+    body_radius : float
+        Sphere radius [m].
+
+    Returns
+    -------
+    str
+        WKT1 string with units of meters.
+    """
     return (
         'PROJCS["Equirectangular",'
         'GEOGCS["GCS_Sphere",'
@@ -109,10 +141,26 @@ def _eqc_wkt(center_lat, center_lon, body_radius):
 
 
 def _geo_from_regridder(regridder):
-    """Return ``(wkt, geo_transform, width, height)``.
+    """CRS and pixel grid of a regridder, for GDAL.
 
-    ``geo_transform`` is the 6-element affine GDAL expects:
-    ``(ulx, dx, 0, uly, 0, -dy)`` with rows running north -> south.
+    For the stereographic grid the edges are half a pixel outside the first
+    and last pixel centers. For the equirectangular grid the standard
+    parallel and central meridian are the center of the grid's extent, and
+    x = R cos(lat_ts) (lon - lon_0), y = R lat, with angles in radians.
+
+    Parameters
+    ----------
+    regridder : ptm.results.MeshRegridder
+        Regridder with its grid built.
+
+    Returns
+    -------
+    wkt : str
+        Projection.
+    geo_transform : tuple of float
+        ``(west, dx, 0, north, 0, -dy)`` [m], with rows from north to south.
+    width, height : int
+        Number of columns and rows.
     """
     if regridder.projection == 'stere':
         x_grid = regridder.x_grid
@@ -152,7 +200,29 @@ def _geo_from_regridder(regridder):
 # --- Field metadata --------------------------------------------------------
 
 def field_metadata(field_name):
-    """Return ``(units, file_description, band_description)`` for a field."""
+    """Units and descriptions of a field, for the file and band metadata.
+
+    A field in ``FIELD_INFO`` uses its label and units. A name ending in a
+    statistic suffix (``_avg``, ``_max``, ...) of a field known to
+    ``ptm.results.field_info`` adds the statistic to the label, and a
+    subsurface temperature map is described by its depth. Any other name is
+    its own description.
+
+    Parameters
+    ----------
+    field_name : str
+        Field name, for example ``temperature_max`` or ``ice_depth``.
+
+    Returns
+    -------
+    units : str
+        Units, or ``''``.
+    file_description : str
+        Label of the field.
+    band_description : str
+        Label with the units in parentheses when there are units. For a
+        statistic of a field, the same as the file description.
+    """
     info = FIELD_INFO.get(field_name, {})
     if info:
         units = info.get('units', '')
@@ -160,10 +230,9 @@ def field_metadata(field_name):
         band = f"{label} ({units})" if units else label
         return units, label, band
 
-    # `field_info`, not `STATISTICS_FIELDS`: that catalog is fixed, and a
-    # subsurface temperature map is named for the depth it holds, so the set of
-    # them belongs to the run. One resolver keeps this raster and the GUI's own
-    # export describing the same file the same way.
+    # field_info rather than the fixed STATISTICS_FIELDS catalog, because the
+    # names of subsurface maps carry the depth chosen for the run. The GUI
+    # export uses the same resolver.
     parts = field_name.rsplit('_', 1)
     if len(parts) == 2 and parts[1] in STAT_LABELS:
         base = field_info(parts[0])
@@ -189,32 +258,30 @@ def field_metadata(field_name):
 
 
 def depth_band_tags(field_name, manifest_entries=None):
-    """Band metadata naming the depth a subsurface map holds, or ``{}``.
+    """Band metadata giving the depth of a subsurface temperature map.
 
-    Three separate facts, and they are not the same number:
+    ``depth_m`` is the depth of the pixels [m]: the resolved depth from the
+    manifest (9 significant digits), or else the depth in the file name
+    (three decimals). The file name is rounded, so the manifest value is the
+    more precise. With a manifest entry, ``depth_requested_m`` is the depth
+    asked for, ``depth_residual_m`` is resolved minus requested (nonzero
+    when the run moved the request to the nearest grid node, which
+    ``output.map_depth_snap_to_node`` does by default), and
+    ``depth_on_solved_node`` is ``'true'`` or ``'false'``. These tags let a
+    reader of the raster alone tell a moved depth from the one requested.
 
-    ``depth_m``
-        the depth these pixels hold, AS PRECISELY AS THE RUN RECORDED IT: the
-        manifest's resolved depth when there is a manifest, and otherwise the
-        three decimals the file name carries. The two differ, and by more than
-        rounding noise -- a real lunar run resolved a 0.05 m request to
-        0.052724 m and named the file ``z0p053m``, so the name is 276 um
-        coarser than the number. The name is a naming convention; this is the
-        measurement. Always present for a depth map.
-    ``depth_requested_m``
-        the depth that was asked for. Present only when the run wrote
-        ``statistics/depth_map_z.json``.
-    ``depth_residual_m``
-        resolved minus requested. Nonzero exactly when the run moved the
-        request to the nearest depth it solves on, which is the default -- so
-        a reader of the raster can tell a moved depth from one that was asked
-        for, WITHOUT the run directory in front of them. A GeoTIFF outlives
-        the directory it came from, and a depth that silently moved is the
-        kind of thing that gets quoted as the depth requested.
+    Parameters
+    ----------
+    field_name : str
+        Field name, with or without a statistic suffix.
+    manifest_entries : dict, optional
+        Output of :func:`ptm.results.depth_entries`, keyed by field name
+        without the suffix.
 
-    `manifest_entries` is :func:`ptm.results.depth_entries` output. Without it
-    only ``depth_m`` is reported, at the file name's precision: an absent
-    manifest yields fewer tags and a coarser one, never invented ones.
+    Returns
+    -------
+    dict of str
+        The tags as strings, or ``{}`` if the field is not a depth map.
     """
     base = field_name.rsplit('_', 1)[0] if field_name.rsplit('_', 1)[-1] \
         in STAT_LABELS else field_name
@@ -238,16 +305,28 @@ def depth_band_tags(field_name, manifest_entries=None):
 
 # --- Statistics ------------------------------------------------------------
 
-#: Every tag name `_compute_stats_tags` can produce. Named once so
-#: `export_field` can refuse to let a caller's extra band metadata collide with
-#: one, rather than one of them quietly winning.
+#: Tag names written by `_compute_stats_tags`. `export_field` raises if a
+#: caller's extra band metadata uses one of them.
 _STATS_TAG_NAMES = ('STATISTICS_VALID_PERCENT', 'STATISTICS_MINIMUM',
                     'STATISTICS_MAXIMUM', 'STATISTICS_MEAN',
                     'STATISTICS_STDDEV')
 
 
 def _compute_stats_tags(data):
-    """Compute STATISTICS_* tag dict from a 2D float32 array with NaN nodata."""
+    """``STATISTICS_*`` band tags over the finite pixels of a grid.
+
+    Parameters
+    ----------
+    data : numpy.ndarray
+        Grid in which non-finite values are nodata.
+
+    Returns
+    -------
+    dict of str
+        ``STATISTICS_VALID_PERCENT`` (two decimals), and, when any pixel is
+        finite, ``STATISTICS_MINIMUM``, ``_MAXIMUM``, ``_MEAN`` and
+        ``_STDDEV`` (population standard deviation) to 14 significant digits.
+    """
     flat = data.ravel()
     valid_mask = np.isfinite(flat)
     n_total = flat.size
@@ -269,10 +348,23 @@ def _compute_stats_tags(data):
 # --- Overview levels -------------------------------------------------------
 
 def _pick_overview_levels(width, height, blocksize):
-    """Pick power-of-two overview levels until the smaller dim < blocksize.
+    """Overview factors 2, 4, 8, ... up to 64.
 
-    Matches the example COG's 5 levels on 10003x10018 with blocksize 512:
-    2, 4, 8, 16, 32.
+    A factor is kept while the smaller grid dimension divided by it is at
+    least half the block size. A 10003 x 10018 grid with 512-pixel blocks
+    gets 2, 4, 8, 16 and 32.
+
+    Parameters
+    ----------
+    width, height : int
+        Grid size [pixels].
+    blocksize : int
+        Tile size [pixels].
+
+    Returns
+    -------
+    list of int
+        Overview factors, empty for a small grid.
     """
     levels = []
     factor = 2
@@ -286,61 +378,55 @@ def _pick_overview_levels(width, height, blocksize):
 
 # --- Sentinels -------------------------------------------------------------
 #
-# ⛔⛔ A raster has ONE nodata value and PTM3D products carry TWO sentinels that
-# do not mean the same thing:
-#
-#   NaN    "not evaluated" / "no value here" -- `effective_albedo` on a facet
-#          that was never lit (26,057 of 2,397,890 on the reference lunar polar
-#          run), `shadow_depth_{avg,max,min}` on a facet with no resolved epoch
-#          (1,240,686 of 2,397,890 on the same run).
-#   +inf   "still umbral at the search ceiling" -- a MEASUREMENT: the Sun is not
-#          even partially visible anywhere below `h_max_m` above this facet.
-#          The per-step `shadow_depth` series carries it on 0.3% to 27% of
-#          facets depending on the epoch.
-#
-# Both have to become nodata in the main band, because there is no finite number
-# that means either one. What must never happen is the third outcome, and both
-# regrid paths produce it unless they are stopped:
-#
-#   * `MeshRegridder.regrid` (IDW) zeroes the weight of every NON-FINITE
-#     neighbor, so a `+inf` facet is DROPPED and its pixel is filled from the
-#     finite facets around it. "The Sun is never visible below 5 m" comes back
-#     as a depth in meters.
-#   * `MeshRegridder.regrid_linear` (barycentric, the default here) multiplies
-#     `+inf` by a barycentric weight, so `+inf` SPREADS across every triangle
-#     that touches such a facet and silently erases the finite neighbors.
-#
-# The policy below: split the two classes before regridding, regrid an
-# indicator for the `+inf` population on the same grid, and stamp the main band
-# to nodata wherever that indicator says the facet was unresolved -- so an
-# unresolved region can never be reported as a finite value -- then write the
-# indicator beside the main raster as `<name>_unresolved.tif` so the second
-# meaning survives as its own layer instead of being conflated with "no value".
+# Per-facet products carry two non-finite values with different meanings, and
+# a raster has one nodata value. NaN means no value: a facet with no direct
+# sunlight for effective_albedo, or with no resolved epoch for shadow_depth.
+# +inf in
+# shadow depth means the Sun is not visible anywhere below the search ceiling
+# h_max_m above the facet. Neither has a finite equivalent, so both are nodata
+# in the main band. Left in the regrid, +inf would be dropped by the IDW path
+# (MeshRegridder.regrid gives non-finite values zero weight, so the pixel is
+# filled from finite neighbors) and spread by the barycentric path (it
+# multiplies +inf by the weights of every triangle at that facet). The +inf
+# facets are therefore set to NaN before the regrid, a 0/1 indicator of them
+# is regridded on the same grid, the main band is set to nodata where the
+# indicator is >= UNRESOLVED_STAMP_THRESHOLD, and the indicator is written
+# beside the main raster as <name>_unresolved.tif.
 
-#: Band metadata naming the face-level census. Written on every band, so a
-#: reader holding only the GeoTIFF can tell an absent measurement from a
-#: measured absence.
+#: Band tags with the facet counts by kind of value and the sentinel policy.
+#: Written on every band.
 _CENSUS_TAG_NAMES = ('PTM_FACES_TOTAL', 'PTM_FACES_FINITE', 'PTM_FACES_NAN',
                      'PTM_FACES_POS_INF', 'PTM_FACES_NEG_INF',
                      'PTM_SENTINEL_POLICY')
 
-#: Threshold on the regridded 0/1 indicator. A pixel whose interpolated
-#: indicator reaches this is stamped nodata in the main band. 0.5 = "the
-#: unresolved facets outweigh the resolved ones at this pixel".
+#: A pixel whose regridded 0/1 indicator is at least this value is nodata in
+#: the main band. 0.5: the unresolved facets carry at least half the weight.
 UNRESOLVED_STAMP_THRESHOLD = 0.5
 
-#: Suffix of the companion layer.
+#: Suffix of the companion layer of +inf facets.
 UNRESOLVED_SUFFIX = '_unresolved'
 
 
 def unresolved_mask_path(output_path):
-    """Where the companion `+inf` layer for ``output_path`` goes."""
+    """Path of the companion +inf layer: ``<stem>_unresolved<ext>``, ``.tif`` without an extension."""
     output_path = os.fspath(output_path)
     stem, ext = os.path.splitext(output_path)
     return f"{stem}{UNRESOLVED_SUFFIX}{ext or '.tif'}"
 
 
 def _census_tags(census):
+    """``PTM_FACES_*`` counts and the ``PTM_SENTINEL_POLICY`` text for a band.
+
+    Parameters
+    ----------
+    census
+        Result of :func:`ptm.results.nonfinite_census` for the facet values.
+
+    Returns
+    -------
+    dict of str
+        One tag per name in ``_CENSUS_TAG_NAMES``.
+    """
     parts = ['NaN (not evaluated) is nodata in this band']
     if census.pos_inf:
         parts.append(
@@ -368,44 +454,33 @@ def _census_tags(census):
 
 
 def psr_mask_values(direct_solar_max, threshold):
-    """Three-state permanent-shadow classification, one value per face.
+    """Permanent-shadow mask of each facet: 1, 0, or NaN for no data.
 
-    ``1.0`` permanently shadowed, ``0.0`` not permanently shadowed, ``NaN``
-    NO DATA -- this facet carried no value, so it is neither.
+    A facet is permanently shadowed (1.0) when its maximum direct solar
+    flux is below ``threshold``, and not (0.0) otherwise. A non-finite flux
+    (NaN, +inf or -inf) gives NaN, which :func:`export_field` writes as
+    nodata. A bare ``dmax < threshold`` is False for NaN and would mark such
+    a facet not shadowed. The function needs only NumPy, so tests can import
+    it without the raster libraries.
 
-    ⛔ THE DEFECT THIS EXISTS TO STOP. The rule was written
-    ``psr = dmax < threshold`` in ``scripts/ptm3d_stats_to_cog.py``, and in
-    IEEE arithmetic ``NaN < 1.0`` is ``False``. A facet with no value -- never
-    evaluated, or a zero-contribution face in a merged product -- therefore
-    came out ``False``: stamped **not permanently shadowed**. That is the exact
-    inversion of the quantity the layer exists to report, decided silently, for
-    the population least able to contradict it. An unknown may not be forced
-    into either class.
+    Parameters
+    ----------
+    direct_solar_max : array_like
+        Maximum direct solar flux of each facet [W m^-2].
+    threshold : float
+        Flux below which a facet is permanently shadowed [W m^-2].
 
-    The NaN leaves here as a NaN and :func:`export_field` turns a non-finite
-    pixel into the raster's declared nodata -- ``DEFAULT_NODATA``
-    (``-3.4028235e+38``) by default, or NaN under the legacy convention.
-    Neither can be confused with ``0.0`` or ``1.0``, so a reader that ignores
-    the nodata declaration still does not silently receive one of the two
-    classes; it receives a number obviously outside a 0/1 mask.
+    Returns
+    -------
+    numpy.ndarray
+        float64 mask, shape of ``direct_solar_max``.
 
-    ⛔ Pass the result to :func:`export_field` as ``unresolved_faces`` as well,
-    or ``--interpolation idw`` puts a class back: the inverse-distance path
-    zeroes the weight of a non-finite neighbor and fills the pixel from the
-    resolved facets around it. Measured on a synthetic polar patch, 100 of 100
-    unresolved facets came back holding ``0.0``.
-
-    ⛔ ``+inf`` and ``-inf`` are no data here too, deliberately. Neither is a
-    flux, so neither licenses a classification: ``+inf < threshold`` would
-    quietly answer "sunlit" for a corrupt facet and ``-inf < threshold``
-    "permanently shadowed", each as confidently as a measurement.
-
-    A facet that HAS a value is classified exactly as before, so a source
-    carrying no non-finite face produces a bit-identical mask.
-
-    This lives here rather than in the converter script so the rule can be
-    imported -- and therefore gated -- with numpy alone, without the raster
-    stack the script refuses to start without.
+    Notes
+    -----
+    Pass ``~numpy.isfinite(direct_solar_max)`` to :func:`export_field` as
+    ``unresolved_faces``. The mask is categorical, so a no-data facet
+    already blanks the pixels nearest to it, and the flags also blank the
+    pixels where no-data facets carry at least half the regridded weight.
     """
     dmax = np.asarray(direct_solar_max, dtype=np.float64)
     resolved = np.isfinite(dmax)
@@ -415,27 +490,61 @@ def psr_mask_values(direct_solar_max, threshold):
 
 
 def is_categorical(field_name):
-    """True for a field whose values are labels (``categorical`` in
-    ``ptm.results.STATISTICS_FIELDS`` or ``DERIVED_FIELDS``: the ice retention
-    class, the ice table layer and the PSR mask). Such a field is mapped from
-    the nearest face and its overviews by majority (MODE), never by
-    interpolation or AVERAGE (PTM-983: 1.9% of the class pixels and 2.9% of
-    the layer pixels of a polar product were values such as 0.242 or 1.0002
-    that are no class at all, and 1.3% of the PSR mask pixels were neither 0
-    nor 1)."""
+    """True for a field whose values are labels.
+
+    These are the fields marked ``categorical`` in the ``ptm.results`` field
+    catalog: the ice retention class, the ice table layer and the PSR mask.
+    They are regridded from the nearest facet with MODE overviews, because
+    interpolation or AVERAGE overviews give values between the labels.
+
+    Parameters
+    ----------
+    field_name : str
+        Field name.
+
+    Returns
+    -------
+    bool
+    """
     return bool(field_info(field_name).get('categorical'))
 
 
 def regrid_field(regridder, face_values, field_name, interpolation):
-    """The face -> pixel step for ``field_name``: ``interpolation`` for a
-    continuous field, the nearest face (with the same footprint) for a
-    categorical one. Shared by the COG writer and the viewer's own export."""
+    """Regrid per-facet values of a field to the regridder's grid.
+
+    A continuous field is interpolated with ``interpolation``. A categorical
+    field takes the nearest facet, with the footprint of ``interpolation``.
+    The GUI export uses the same function.
+
+    Parameters
+    ----------
+    regridder : ptm.results.MeshRegridder
+        Regridder of the mesh.
+    face_values : array_like
+        Value of each facet, shape (n_faces,).
+    field_name : str
+        Field name. A categorical field (:func:`is_categorical`) takes the
+        nearest facet.
+    interpolation : {'linear', 'idw'}
+        Barycentric interpolation or inverse-distance weighting.
+
+    Returns
+    -------
+    numpy.ndarray
+        Grid with rows from south to north, NaN outside the mesh.
+
+    Raises
+    ------
+    ValueError
+        If ``interpolation`` is neither 'linear' nor 'idw'.
+    """
     if is_categorical(field_name):
         return regridder.regrid_nearest(face_values, footprint=interpolation)
     return _regrid(regridder, face_values, interpolation)
 
 
 def _regrid(regridder, face_values, interpolation):
+    """Interpolate per-facet values, barycentric ('linear') or inverse-distance ('idw')."""
     if interpolation == 'linear':
         return regridder.regrid_linear(face_values)
     if interpolation == 'idw':
@@ -445,12 +554,10 @@ def _regrid(regridder, face_values, interpolation):
 
 # --- Main export -----------------------------------------------------------
 
-# Default nodata for out-of-mesh / invalid pixels. A numeric sentinel
-# (float32 -FLT_MAX) rather than NaN: every GIS reliably honors a numeric
-# nodata as transparent, whereas float NaN nodata is silently rendered as the
-# color-ramp minimum by many viewers (e.g. ice_depth 0 -> spurious "ice at the
-# surface" in the rectangular corners outside the circular mesh). Pass
-# nodata_value=float('nan') to restore the legacy NaN convention.
+# Default nodata for pixels outside the mesh or without a value: float32
+# -FLT_MAX rather than NaN, because many viewers draw a NaN nodata in the
+# lowest color of the ramp (for ice_depth, ice at the surface in the corners
+# outside a circular mesh). nodata_value=float('nan') writes NaN nodata.
 DEFAULT_NODATA = float(np.finfo(np.float32).min)  # -3.4028235e+38
 
 
@@ -458,17 +565,53 @@ def _write_raster(output_path, grid_flipped, regridder, field_name, *,
                   blocksize=512, compress='LZW', overview_resampling='AVERAGE',
                   software='PTM3D', nodata_value=DEFAULT_NODATA,
                   extra_tags=None, band_desc=None, file_desc=None, units=None):
-    """Write one already-regridded, north-up band as a COG.
+    """Write one regridded band, rows from north to south, as a COG.
 
-    Split out of :func:`export_field` so the companion `+inf` layer is written
-    by exactly the same code path -- same grid, same CRS, same overview chain,
-    same nodata -- rather than by a second, drifting writer. `grid_flipped` is
-    in GeoTIFF row order (north first) and still carries non-finite values; the
-    nodata substitution happens here, AFTER the statistics tags are computed
-    from the finite mask, so a finite sentinel can never inflate the
-    valid-percent or skew the min/max/mean.
+    The main band and the companion +inf layer are both written here, so
+    they share grid, CRS, overviews and nodata. The statistics tags are
+    computed from the finite pixels before a finite ``nodata_value``
+    replaces the non-finite ones, so the nodata value does not enter them.
+    A temporary GeoTIFF in the output directory carries the overviews and is
+    removed afterwards.
 
-    Returns ``(grid_with_nodata_filled, stats_tags)``.
+    Parameters
+    ----------
+    output_path : str or os.PathLike
+        COG file to write. Its directory is created if needed.
+    grid_flipped : numpy.ndarray
+        Grid in GeoTIFF row order (north first), non-finite where nodata.
+    regridder : ptm.results.MeshRegridder
+        Regridder that produced the grid, for the CRS and geotransform.
+    field_name : str
+        Field name, written as the ``field`` file tag.
+    blocksize : int, optional
+        Tile size [pixels]. Default 512.
+    compress : str, optional
+        Compression of the main image and the overviews. Default 'LZW'.
+    overview_resampling : str, optional
+        ``gdaladdo`` resampling method. Default 'AVERAGE'.
+    software : str, optional
+        ``software`` file tag. Default 'PTM3D'.
+    nodata_value : float, optional
+        Nodata value of the band. Default ``DEFAULT_NODATA``.
+    extra_tags : dict, optional
+        Band tags written before the statistics tags.
+    band_desc, file_desc, units : str, optional
+        Override the values from :func:`field_metadata`.
+
+    Returns
+    -------
+    grid : numpy.ndarray
+        The grid as written, with nodata substituted.
+    stats_tags : dict of str
+        The ``STATISTICS_*`` tags.
+
+    Raises
+    ------
+    subprocess.CalledProcessError
+        If ``gdaladdo`` or ``gdal_translate`` fails.
+    RuntimeError
+        If a GDAL tool is not found.
     """
     extra_tags = dict(extra_tags or {})
     wkt, geo_transform, width, height = _geo_from_regridder(regridder)
@@ -489,7 +632,7 @@ def _write_raster(output_path, grid_flipped, regridder, field_name, *,
     output_dir = os.path.dirname(output_path) or '.'
     os.makedirs(output_dir, exist_ok=True)
 
-    # --- Pass 1: tiled GTiff with overviews + all metadata baked in --------
+    # Pass 1: tiled GeoTIFF with all metadata, then overviews
     with tempfile.NamedTemporaryFile(
         suffix='.tif', prefix='_ptm_cog_', dir=output_dir, delete=False
     ) as tmp:
@@ -519,7 +662,7 @@ def _write_raster(output_path, grid_flipped, regridder, field_name, *,
             for k, v in stats_tags.items():
                 band.SetMetadataItem(k, v)
 
-            # File-level provenance tags
+            # File tags: field, units, description, local creation time, software
             ds.SetMetadataItem('field', field_name)
             ds.SetMetadataItem('units', units)
             ds.SetMetadataItem('description', file_desc)
@@ -530,10 +673,9 @@ def _write_raster(output_path, grid_flipped, regridder, field_name, *,
         finally:
             ds = None
 
-        # Build overviews via the gdaladdo CLI (the Python BuildOverviews
-        # equivalent writes the GDALMetadata tag at the file tail, which
-        # the downstream COG translate then fails to pick up - see
-        # module-level docstring).
+        # gdaladdo rather than BuildOverviews: the Python call writes the
+        # resampling tag at the end of the file, where the COG translation
+        # does not find it
         levels = _pick_overview_levels(width, height, blocksize)
         if levels:
             gdaladdo = _find_gdal_tool('gdaladdo')
@@ -543,9 +685,8 @@ def _write_raster(output_path, grid_flipped, regridder, field_name, *,
                 stdout=subprocess.DEVNULL,
             )
 
-        # --- Pass 2: gdal_translate -of COG -co OVERVIEWS=FORCE_USE_EXISTING
-        # (CLI, not Python gdal.Translate - the Python wrapper drops the
-        # OVERVIEW_RESAMPLING tag on the way through).
+        # Pass 2: the COG, reusing those overviews. The command-line tool
+        # rather than gdal.Translate, which drops OVERVIEW_RESAMPLING.
         gdal_translate = _find_gdal_tool('gdal_translate')
         subprocess.check_call(
             [gdal_translate, '-of', 'COG', '-q',
@@ -578,59 +719,68 @@ def export_field(output_path, face_values, regridder, field_name,
                  nodata_value=DEFAULT_NODATA,
                  extra_tags=None,
                  unresolved_faces=None):
-    """Regrid ``face_values`` and write a COG to ``output_path``.
+    """Regrid per-facet values and write them as a COG.
 
-    Args:
-        output_path: Destination .tif path.
-        face_values: 1D per-face values (length must equal regridder face count).
-        regridder: Built ``MeshRegridder`` instance.
-        field_name: PTM3D stats field name, e.g. ``temperature_max``,
-            ``ice_depth``.
-        blocksize: Internal tile size (default 512 - matches example COGs).
-        compress: TIFF compression (default LZW).
-        overview_resampling: Resampling for overview levels (default AVERAGE).
-        software: ``software`` tag written to the file.
-        unresolved_faces: optional per-face boolean, ``True`` where the facet
-            carries NO value. Same remedy the `+inf` population gets, for a
-            population only the CALLER can recognize -- a derived layer such as
-            the PSR mask encodes its classes as plain 0/1 floats, so nothing
-            here could tell an unresolved facet from a resolved one by looking
-            at the values. ⛔ Without it, `interpolation='idw'` silently
-            reinstates the defect: `MeshRegridder.regrid` zeroes the weight of
-            a non-finite neighbor, so the unresolved facet is DROPPED and its
-            pixel is filled from the resolved facets around it. Measured on a
-            synthetic polar patch, 100 of 100 unresolved facets came back
-            holding a class. ``None`` (the default) leaves every existing
-            caller's raster bit-for-bit as it was.
+    Non-finite values are nodata in the band, and the counts of finite, NaN,
+    +inf and -inf facets are written as ``PTM_FACES_*`` tags. When any facet
+    is +inf, a companion layer ``<stem>_unresolved.tif`` holds the regridded
+    fraction of +inf facets (see the Sentinels section of the module). A
+    categorical field takes the nearest facet and MODE overviews, whatever
+    ``overview_resampling`` is, and records this in a ``PTM_RESAMPLING``
+    band tag.
 
-            ⚠️ On the barycentric path this stamp adds nothing, because a
-            non-finite vertex already NaNs every Delaunay triangle it touches
-            -- which blanks MORE than the unresolved facets cover: measured
-            2.45x (12,674 extra nodata pixels for 100 facets covering 5,171)
-            on the synthetic polar patch in
-            ``src/python/tests/test_psr_mask_nodata.py``. Resolved facets are
-            lost that way, but no unresolved one is ever answered, which is the
-            safe direction. Bounding it needs a regridder that can drop a
-            vertex from the triangulation; that is the open
-            regrid-sentinel issue, not something this function can do.
-            (A categorical field such as the PSR mask is not interpolated at
-            all: an unresolved face blanks the pixels nearest it, and this
-            stamp then applies the same rule as on the ``idw`` path.)
+    Parameters
+    ----------
+    output_path : str or os.PathLike
+        COG file to write.
+    face_values : array_like
+        Value of each facet, shape (n_faces,) of the regridder's mesh.
+    regridder : ptm.results.MeshRegridder
+        Regridder with its grid built.
+    field_name : str
+        Field name, for example ``temperature_max`` or ``ice_depth``.
+    blocksize : int, optional
+        Tile size [pixels]. Default 512.
+    compress : str, optional
+        TIFF compression. Default 'LZW'.
+    overview_resampling : str, optional
+        Overview resampling of a continuous field. Default 'AVERAGE'.
+    software : str, optional
+        ``software`` file tag. Default 'PTM3D'.
+    interpolation : {'linear', 'idw'}, optional
+        Barycentric interpolation (default) or inverse-distance weighting.
+    nodata_value : float, optional
+        Nodata value. Default ``DEFAULT_NODATA``, float32 -FLT_MAX.
+    extra_tags : dict, optional
+        Extra band tags ``{name: value}``, for example the depth tags of
+        :func:`depth_band_tags`.
+    unresolved_faces : array_like of bool, optional
+        True for facets without a value, such as the no-data facets of the
+        PSR mask, shape of ``face_values``. Pixels where these facets carry
+        at least half the regridded weight are nodata. Needed with
+        ``interpolation='idw'``, which gives NaN facets zero weight and so
+        fills their pixels from resolved neighbors. On the barycentric path
+        a NaN facet already blanks every triangle that touches it, which is
+        a larger area, and for a categorical field a NaN facet blanks the
+        pixels nearest to it. The default None adds no stamp. A default of
+        ``~numpy.isfinite(face_values)`` would change the ``idw`` rasters of
+        every field with NaN facets.
 
-            ⚠️ Deliberately OPT-IN, not defaulted to ``~isfinite(face_values)``.
-            Defaulting it would close the same hole for every NaN-carrying
-            field (`effective_albedo`, `shadow_depth_*`, `ice_depth`, and any
-            `*_avg` from a merged run) -- but only under `idw`, and only by
-            CHANGING rasters that have already shipped. That is a product
-            decision, not a refactor, and it is not this function's to make.
-        extra_tags: extra band metadata, ``{name: str}``. Used for the depth a
-            subsurface temperature map holds -- see :func:`depth_band_tags`.
-            Written on the BAND, beside the ``STATISTICS_*`` tags, because it
-            describes what the pixels ARE. It cannot overwrite one of those:
-            they are applied last, and a collision raises rather than
-            silently winning, since a statistic quietly replaced by a depth
-            would be a wrong number in the same field name.
-    Returns ``(grid, stats_tags)``.
+    Returns
+    -------
+    grid : numpy.ndarray
+        The main band as written, rows from north to south.
+    stats_tags : dict of str
+        The ``STATISTICS_*`` tags of the main band.
+
+    Raises
+    ------
+    ValueError
+        If ``extra_tags`` uses a statistics or facet-count tag name, if
+        ``unresolved_faces`` differs in shape from ``face_values``, or if
+        ``interpolation`` is not valid.
+    RuntimeError
+        If the GDAL Python bindings or command-line tools are missing.
     """
     extra_tags = dict(extra_tags or {})
     clash = sorted(set(extra_tags) & set(_STATS_TAG_NAMES + _CENSUS_TAG_NAMES))
@@ -641,32 +791,23 @@ def export_field(output_path, face_values, regridder, field_name,
     if not GDAL_AVAILABLE:
         raise RuntimeError("osgeo.gdal is required for COG export")
 
-    # No dtype cast: the regrid paths do their own, and forcing float64 here
-    # would copy a 2.4M-facet float32 map for nothing.
+    # No cast here: the regrid paths cast, and a float64 copy of a large
+    # float32 map is not needed
     face_values = np.asarray(face_values)
     census = nonfinite_census(face_values)
     extra_tags.update(_census_tags(census))
     if is_categorical(field_name):
-        # Labels: the nearest face, majority overviews. Stated on the band,
-        # so a reader of the file can see why it is not interpolated.
+        # Labels: the nearest facet and majority overviews, stated on the band
         if overview_resampling.upper() != 'MODE':
             overview_resampling = 'MODE'
         extra_tags['PTM_RESAMPLING'] = ('categorical: nearest face (footprint of '
                                         f'{interpolation}), overviews MODE')
 
     if census.pos_inf or census.neg_inf:
-        # Split the sentinel classes BEFORE regridding. See the module's
-        # "Sentinels" section: left in, an infinite value is either dropped
-        # (IDW, so its pixel is filled from finite neighbors) or smeared
-        # (barycentric, so it erases them). Neither is acceptable for a value
-        # that means "the Sun is not visible anywhere below the ceiling".
-        #
-        # ⛔ Only `+inf` is the umbral-ceiling sentinel. `-inf` has no meaning
-        # in any PTM3D product -- it would be an underflow or a bad fill -- so
-        # it is removed from the interpolation and counted, but it is NOT put
-        # into the companion layer, whose whole content is a statement about
-        # solar visibility. Labeling an underflow as "the Sun was never
-        # visible" would be inventing a measurement.
+        # Infinite values become NaN before the regrid (module section
+        # Sentinels). Only +inf, the shadow-depth ceiling, goes into the
+        # companion layer. -inf has no meaning in any PTM3D product: it is
+        # counted and made nodata, and is not reported as solar visibility.
         main_values = np.where(np.isfinite(face_values), face_values, np.nan)
         grid = regrid_field(regridder, main_values, field_name, interpolation)
         if census.pos_inf:
@@ -683,13 +824,8 @@ def export_field(output_path, face_values, regridder, field_name,
         grid = regrid_field(regridder, face_values, field_name, interpolation)
 
     if unresolved_faces is not None:
-        # Regrid a 0/1 indicator of the caller's unresolved population on the
-        # same grid and stamp the band out wherever those facets outweigh the
-        # resolved ones -- the same rule, and the same threshold, the `+inf`
-        # population gets above. On the barycentric path the non-finite values
-        # have already blanked at least this region, so this is decisive only
-        # for `idw`; it is applied on both so the two paths cannot disagree
-        # about which pixels are answerable.
+        # Same rule and threshold as for +inf facets. On the barycentric path
+        # with NaN facet values these pixels are already NaN.
         flags = np.asarray(unresolved_faces, dtype=bool)
         if flags.shape != np.shape(face_values):
             raise ValueError(
@@ -711,11 +847,8 @@ def export_field(output_path, face_values, regridder, field_name,
         nodata_value=nodata_value, extra_tags=extra_tags)
 
     if indicator is not None:
-        # The second meaning, as its own layer. 1 = the Sun was still hidden
-        # above the search ceiling here, 0 = it was not, nodata = outside the
-        # mesh. Written through this same function so it is a real COG with the
-        # same grid, CRS and overviews, and can be laid straight over the band
-        # it explains.
+        # Companion layer: fraction of +inf facets, 1 where all are +inf,
+        # nodata outside the mesh. Same grid, CRS and overviews as the band.
         _write_raster(
             unresolved_mask_path(output_path),
             np.where(np.isfinite(indicator), indicator,
