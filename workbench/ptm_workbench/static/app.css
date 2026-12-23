@@ -75,6 +75,11 @@ details summary { cursor: pointer; margin: 22px 0 6px; font-family: var(--serif)
 .limits input { width: 86px; }
 .note { font-size: 12.5px; color: var(--muted); border-left: 2px solid var(--line); padding-left: 8px; margin: 4px 0 8px; }
 .warn { color: var(--warn); }
+.record p { margin: 4px 0; }
+.record .record-head { font-weight: 600; }
+.record-frames { margin: 2px 0 4px; padding-left: 16px; }
+.record-missing summary { margin: 2px 0; font-family: inherit; font-size: 12px; text-decoration: underline; }
+.record-missing pre { max-height: 140px; margin: 2px 0 4px; }
 .colorbar { width: 100%; height: 64px; display: block; margin-top: 8px; }
 
 .stepbar { display: flex; align-items: center; gap: 6px; padding: 8px 18px; border-top: 1px solid var(--line); white-space: nowrap; }

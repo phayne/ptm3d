@@ -27,8 +27,8 @@ from ptm import results, runs
 
 from . import formats, maps
 
-__all__ = ["Entry", "Library", "axis_label", "display_label", "field_notes", "scrub_paths",
-           "units_display"]
+__all__ = ["Entry", "Library", "axis_label", "display_label", "field_notes", "frames_summary",
+           "scrub_paths", "units_display"]
 
 #: Statuses of a library entry.
 STATUS_RUN = "run"
@@ -150,6 +150,80 @@ def display_label(spec: runs.FieldSpec) -> str:
 def field_notes(name: str) -> Optional[str]:
     """Interpretation note of a field, or None."""
     return _FIELD_NOTES.get(name)
+
+
+def _ordinal(n: int) -> str:
+    """``2`` -> ``'2nd'``, ``11`` -> ``'11th'``, ``23`` -> ``'23rd'``."""
+    suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def _written_pattern(steps: List[int]) -> str:
+    """How the written steps of a field are spaced.
+
+    A stride is claimed only when the steps are exactly an arithmetic
+    sequence of three or more steps; otherwise the gaps are listed.
+    """
+    if len(steps) == 1:
+        return f"step {steps[0]} only"
+    if len(steps) == 2:
+        return f"steps {steps[0]} and {steps[1]} only"
+    gaps = {b - a for a, b in zip(steps, steps[1:])}
+    if len(gaps) == 1:
+        stride = gaps.pop()
+        if stride == 1:
+            return f"steps {steps[0]} to {steps[-1]} only"
+        return f"every {_ordinal(stride)} step, steps {steps[0]} to {steps[-1]}"
+    return "gaps listed"
+
+
+def frames_summary(frames: List[dict], written: Dict[str, List[int]]) -> dict:
+    """Short lines saying which fields of a run have every frame, and which do not.
+
+    Parameters
+    ----------
+    frames : list of dict
+        Per field: ``field``, ``found``, ``expected`` and ``missing`` (the
+        missing steps as ranges), as in :meth:`Library.record`.
+    written : dict
+        Field name to the sorted steps with a frame file. A field the engine
+        declared but wrote no frame of may be absent.
+
+    Returns
+    -------
+    dict
+        ``incomplete`` (True if any field lacks a frame), ``lines`` (one
+        line per field with some frames missing, one line naming the fields
+        with no frame at all, one line naming the complete fields), and
+        ``missing`` (per field with some frames written: its missing steps
+        as ranges, for a list shown on request). A stride is stated only
+        when the written steps are exactly an arithmetic sequence.
+    """
+    partial, none_written, complete, missing = [], [], [], []
+    for f in frames:
+        name, found, expected = f["field"], f["found"], f["expected"]
+        steps = sorted(written.get(name, ()))
+        if found == expected:
+            complete.append(name)
+        elif found == 0:
+            none_written.append(name)
+        else:
+            if len(steps) == found:
+                pattern = _written_pattern(steps)
+            else:
+                pattern = "gaps listed"           # the two counts disagree: claim no pattern
+            sep = ", " if pattern == "gaps listed" else " ("
+            end = "" if pattern == "gaps listed" else ")"
+            partial.append(f"{name}: {found} of {expected} steps written{sep}{pattern}{end}")
+            missing.append({"field": name, "ranges": f["missing"]})
+    lines = list(partial)
+    if none_written:
+        expected = {f["expected"] for f in frames if f["field"] in none_written}
+        of = f" (0 of {expected.pop()} steps)" if len(expected) == 1 else ""
+        lines.append(f"not written{of}: {', '.join(none_written)}")
+    if complete and (partial or none_written):
+        lines.append(f"all steps written: {', '.join(complete)}")
+    return {"incomplete": bool(partial or none_written), "lines": lines, "missing": missing}
 
 
 def _profile_fields(run: runs.Run) -> Tuple[List[runs.FieldSpec], Optional[str]]:
@@ -672,6 +746,8 @@ class Library:
         dict
             ``complete`` (every field has the frames the run expected),
             ``frames`` (per field: found, expected, missing steps),
+            ``frames_summary`` (short lines for the page, see
+            :func:`frames_summary`),
             ``engine`` (version and git sha as recorded, or UNKNOWN with the
             reason), ``view_factors`` (the route line), ``markers``, and
             ``lines``, the record's summary, absolute paths removed.
@@ -680,11 +756,13 @@ class Library:
         frames = [{"field": name, "found": int(c.found), "expected": int(c.expected),
                    "missing": c.missing or ""}
                   for name, c in rec.completeness["fields"].items()]
+        written = {spec.name: list(spec.steps) for spec in self.run(entry_id).fields()}
         vf = rec.view_factors
         clean = lambda text: scrub_paths(str(text), self.root)          # noqa: E731
         return {
             "complete": all(f["found"] == f["expected"] for f in frames),
             "frames": frames,
+            "frames_summary": frames_summary(frames, written),
             "engine": clean(f"version {rec.engine['version']}, git sha {rec.engine['git_sha']}"),
             "view_factors": clean(f"{vf.source}; nnz {vf.nnz}; mesh hash {vf.mesh_hash}"),
             "markers": list(rec.markers),

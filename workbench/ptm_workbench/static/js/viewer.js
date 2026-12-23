@@ -124,14 +124,43 @@ export class RunViewer {
       return;
     }
     if (this.closed) return;
-    const missing = rec.frames.filter(f => f.found !== f.expected);
-    const frames = missing.length
-      ? `INCOMPLETE: ${missing.map(f => `${f.field} ${f.found}/${f.expected}${f.missing ? ` (missing ${f.missing})` : ''}`).join('; ')}.`
+    // One short line per field that lacks frames; the missing steps themselves behind a toggle,
+    // so a long list never pushes the controls below off the panel.
+    const summary = rec.frames_summary;
+    els.record.replaceChildren();
+    const head = document.createElement('p');
+    head.className = 'record-head';
+    head.textContent = summary.incomplete
+      ? 'INCOMPLETE: the run is missing frames.'
       : `Frames complete: ${rec.frames.map(f => `${f.field} ${f.found}/${f.expected}`).join(', ')}.`;
-    els.record.textContent = `${frames} Engine ${rec.engine}. View factors: ${rec.view_factors}.`
+    els.record.append(head);
+    if (summary.incomplete) {
+      const list = document.createElement('ul');
+      list.className = 'record-frames';
+      for (const line of summary.lines) {
+        const li = document.createElement('li');
+        li.textContent = line;
+        list.append(li);
+      }
+      els.record.append(list);
+      if (summary.missing.length) {
+        const more = document.createElement('details');
+        more.className = 'record-missing';
+        const label = document.createElement('summary');
+        label.textContent = 'show missing steps';
+        const pre = document.createElement('pre');
+        pre.className = 'sidecar';
+        pre.textContent = summary.missing.map(m => `${m.field}: ${m.ranges}`).join('\n');
+        more.append(label, pre);
+        els.record.append(more);
+      }
+    }
+    const rest = document.createElement('p');
+    rest.textContent = `Engine ${rec.engine}. View factors: ${rec.view_factors}.`
       + (rec.markers.length ? ` Markers: ${rec.markers.join(', ')}.` : ' No marker files.')
       + (rec.unknown ? ` ${rec.unknown} item(s) the run does not record (see the record).` : '');
-    els.record.classList.toggle('warn', missing.length > 0);
+    els.record.append(rest);
+    els.record.classList.toggle('warn', summary.incomplete);
     els.recordLines.textContent = rec.lines.join('\n');
     els.recordDetails.hidden = false;
   }
