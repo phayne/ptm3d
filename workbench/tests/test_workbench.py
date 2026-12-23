@@ -38,6 +38,7 @@ import http.client
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -806,6 +807,27 @@ def test_profile_endpoint(tmp):
         server.server_close()
 
 
+def test_copy_as_script_calls_exist(tmp):
+    # The page's "Copy as script" writes calls to ptm.runs (static/js/script.js). Each must
+    # exist, so a renamed method fails here and not in a reader's pasted script.
+    text = (STATIC_DIR / "js" / "script.js").read_text()
+    module_calls = set(re.findall(r"\bruns\.(\w+)\(", text))
+    run_calls = set(re.findall(r"\brun\.(\w+)\(", text))
+    attributes = set(re.findall(r"\brun\.\w+\(\)\.(\w+)", text))
+    assert module_calls == {"open"}, module_calls
+    assert run_calls >= {"frame", "series", "field", "times", "geometry"}, run_calls
+    for name in module_calls:
+        assert callable(getattr(runs, name)), name
+    for name in run_calls:
+        assert callable(getattr(runs.Run, name, None)), f"ptm.runs.Run has no method {name}"
+    assert attributes <= {"elapsed_hours", "lon", "lat"}, attributes
+    assert {"elapsed_hours"} <= set(runs.RunTimes.__dataclass_fields__)
+    assert {"lon", "lat"} <= set(runs.Geometry.__dataclass_fields__)
+    assert "steps" in runs.FieldSpec.__dataclass_fields__
+    # The script's placeholder for the root is the one the page tells the reader to fill in.
+    assert 'ROOT = Path("/path/to/the/root/folder")' in text
+
+
 TESTS = [
     test_geometry_layout_and_local_frame,
     test_series_layout,
@@ -822,6 +844,7 @@ TESTS = [
     test_map_endpoints,
     test_local_origin_patch_gets_no_2d_view,
     test_profile_endpoint,
+    test_copy_as_script_calls_exist,
 ]
 
 

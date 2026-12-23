@@ -114,6 +114,8 @@ async function showRun(id) {
     pickHint: $('pick-hint'), pickMarker: $('pick-marker'),
     profileSection: $('profile-section'), profileStep: $('profile-step'), profilePlot: $('profile-plot'),
     profileBody: $('profile-body'), profileFit: $('profile-fit'), profileNote: $('profile-note'), profileNone: $('profile-none'),
+    scriptShow: $('script-show'), scriptSection: $('script-section'), scriptText: $('script-text'),
+    scriptCopy: $('script-copy'), scriptStatus: $('script-status'),
     view3d: $('view-3d'), view2d: $('view-2d'), mapNotes: $('map-notes'), mapAxes: $('map-axes'),
   };
   const own = new RunViewer(els, colormaps, { onError: showAlert, dark: document.body.classList.contains('dark') });
