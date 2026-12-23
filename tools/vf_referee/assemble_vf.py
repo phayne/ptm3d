@@ -135,9 +135,9 @@ def radiance_prune(rows, cols, F, N, eps, R, Tface, area, out_csr):
             "caveat": "loose UPPER bound (partner MAX radiance, timing-decoupled)."},
         "MEASURED_AGT_counter_example": (
             "Reference test, not this matrix: on diffuse lunar south-polar terrain, eps=1e-3 "
-            "W/m^2 kept 1/3.2 of the nonzeros and FAILED: shadowed-floor T_max came out cold by "
-            "3.3 K mean, 22.6 K max (warm rims within 0.6 K). Diffuse polar terrain does NOT "
-            "prune safely; pruning pays on terrain with isolated craters or on a warm body"),
+            "W/m^2 (3.2x fewer nonzeros) FAILED, leaving permanently shadowed floor T_max cold by "
+            "3.3 K mean and 22.6 K max (warm rims within 0.6 K). Pruning is NOT safe on diffuse "
+            "polar terrain. It pays on terrain with isolated craters or on a warm body"),
     }
     with open(str(out_csr) + ".prune_receipt.json", "w") as fh:
         json.dump(receipt, fh, indent=2)
@@ -148,7 +148,8 @@ def radiance_prune(rows, cols, F, N, eps, R, Tface, area, out_csr):
           % (disc.max(), np.percentile(disc, 99), disc.mean()))
     print("  a-priori dT bound (K, %s): max=%.2f p99=%.3f mean=%.4f  [LOOSE upper bound]"
           % (receipt["dT_bound_K"]["T_source"], dT.max(), np.percentile(dT, 99), dT.mean()))
-    print("  CAUTION: on diffuse polar terrain eps=1e-3 (3.2x fewer nonzeros) left shadowed floors cold by 3.3 K mean / 22.6 K max.")
+    print("  CAUTION: reference test (not this run), eps=1e-3 W/m^2 (3.2x fewer nonzeros) on "
+          "diffuse polar terrain: permanently shadowed floor T_max cold by 3.3 K mean, 22.6 K max")
     return keep, receipt
 
 # PLY scalar type -> little-endian numpy dtype
