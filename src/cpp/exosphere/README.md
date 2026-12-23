@@ -520,8 +520,8 @@ optically neutral. Snapshots add `lag_thickness_m`, `frost_veneer_kg_m2`,
 2 sealed, $d > 10\ell$), `lag_regime` and `sublimation_availability`; `lag/lag_timeseries.csv`
 has one row per iteration. See Appendix D.6.5.
 
-**Gardening and the sputter split.** s
-(2026-09-24): H$`_2`$O sputter EJECTION is shielded by the lag (ions deposit their energy
+**Gardening and the sputter split.**
+H$`_2`$O sputter EJECTION is shielded by the lag (ions deposit their energy
 within ~0.1 to a few µm, Plainaki et al. 2010 p. 389; ejected H$`_2`$O below the top grains
 sticks, Johnson et al. 2004 pp. 494, 502 and Cassidy & Johnson 2005); radiolytic O$`_2`$ + H$`_2`$
 (36/32 of the O$`_2`$ mass in ice) stay unshielded (O$`_2`$ does not stick and diffuses out,
@@ -531,8 +531,7 @@ et al. 2001) mixes the lag back into the box:
 $`\dot d = \beta_c[(a + p_w)/(1 + d/\ell) + p_r - B] - v_m`$ for $`d > 0`$, $`\beta_c`$ from the
 CURRENT box $c$; $d = 0$ is absorbing where $`\beta_c (a + p_w + p_r - B) \le v_m`$ (Spencer
 criterion; the box then loses ice and its $c$ rises). The veneer is gardened into the box at
-$
-ho_{\mathrm{ice}}(1 - \phi) v_m$`. The box deepens as `$h_g = \sqrt{h_{\mathrm{mm}}^2 + K_{99} t}$
+$`\rho_{\mathrm{ice}}(1 - \phi_{\mathrm{lag}}) v_m`$. The box deepens as $`h_g = \sqrt{h_{\mathrm{mm}}^2 + K_{99} t}`$
 ($h_{\mathrm{mm}}$ = 1 cm; $K_{99}$ = 3.84e-9 m$`^2`$/yr, Costello et al. 2021 Eq. 1 Case B, 99%;
 $h$ = 0.04 and $c$ = 1 UNVERIFIED), entraining column material at the $t = 0$ composition
 (booked as an external supply in the mass audit). The box starts at 1 cm, so `ice_mass`
