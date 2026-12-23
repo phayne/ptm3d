@@ -120,7 +120,7 @@ def test_postrun_synthetic():
     """
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        _run_dir(tmp)          # faces lit in 0, 1, 3, 2 frames; T_max 40, 50, 300, 100 K; equal areas
+        _run_dir(tmp)          # faces lit in 0, 1, 3, 2 frames, T_max 40, 50, 300, 100 K, equal areas
         r = ca.postrun(tmp)
         assert r["n_frames"] == 3 and r["max_frames_lit"] == 1, r
         assert abs(r["indicator_area_frac"] - 0.25) < 1e-12, r                 # face 1

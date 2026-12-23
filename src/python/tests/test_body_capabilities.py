@@ -9,7 +9,7 @@ orbital periods and surface properties in ``gui_tooltips``, ``gui_core.facet_sca
 ``ptm.results`` match the engine, that the heliocentric periods agree with Kepler's
 third law at each body's ``rAU``, that ``kepler_period_days`` returns None for unusable
 input, that the GUI's built-in body lists are derived from the generated table, and that
-the engine source holds the refusal. Importing ``gui_core.facet_scale`` runs
+the engine source holds the implemented-body check. Importing ``gui_core.facet_scale`` runs
 ``gui_core/__init__.py``, which imports PyQt6, so the table-copy test errors without
 PyQt6. The panel import in the GUI-list test is optional and reported on stdout when it
 fails. The script prints PASS, FAIL or ERROR per test and exits 1 if any test fails,

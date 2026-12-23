@@ -687,7 +687,7 @@ def test_a_finished_sweep_is_readable_with_no_engine(tmp):
 
 def test_a_finished_flag_route_sweep_reopens_without_asking_the_engine(tmp):
     """A reopened flag-route sweep takes its route from the manifest, so no engine is
-    asked.
+    queried.
     """
     base = write_base_config(tmp / "cfg" / "flagged.yaml", tmp / "out")
     sweep = Sweep(base, grid={"thermal_inertia": [50.0, 200.0]},
@@ -700,7 +700,7 @@ def test_a_finished_flag_route_sweep_reopens_without_asking_the_engine(tmp):
     with _NoEngine():
         reopened = load_sweep(sweep.outdir)
         # thermal_inertia is flag-only: without the recorded route this would
-        # raise, because there is no engine to ask and no config fallback.
+        # raise, because there is no engine to query and no config fallback.
         assert reopened.route == {"thermal_inertia": "flag"}
         assert len(reopened.completed()) == 2
 

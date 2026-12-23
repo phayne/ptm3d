@@ -90,11 +90,10 @@ GUI_GENERIC_BODY_DEAD_KEYS = (
 _GENERIC_BODY_EXAMPLES = ("generic_body_asteroid_proxops",)
 
 # Keys in the shipped example configs that the engine's parser does not read.
-# A config with such a key asks for something and gets nothing. Do not add to
-# this list to make the test pass: either the engine should read the key, or
-# the config should drop it.
+# Such a key has no effect on a run. Do not add to this list to make the test
+# pass: either the engine should read the key, or the config should drop it.
 #
-#   visualization.*  an 11-key section that no C++ or GUI source reads
+#   visualization.*  a 10-key section that no C++ or GUI source reads
 #   output.no_maps   read by nothing
 KNOWN_DEAD_KEYS_IN_EXAMPLES = {
     "examples/europa_high_res.yaml": (

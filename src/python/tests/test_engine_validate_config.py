@@ -5,7 +5,7 @@ then exits.
 The GUI's configuration check runs this mode and shows the engine's own messages. The
 tests check that the mode accepts a valid config with exit code 0 and an ``ACCEPTED``
 banner, names what it does not check, exits 1 with the engine's message for each startup
-refusal tested, for malformed YAML, for a body the engine does not implement and without
+error tested, for malformed YAML, for a body the engine does not implement and without
 ``--config``, and neither creates nor changes the output directory. They need a built
 ``ptm_thermal_sim``. Without one every test is skipped and the script exits 0. Otherwise
 the script exits 1 if any test fails, else 0.

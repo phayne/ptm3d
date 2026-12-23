@@ -15,7 +15,7 @@ variable ``PTM3D_TEST_FIXTURES``. Its shape is::
     }
 
 A missing or unreadable file, a wrong schema, a name that is not registered, or a path
-of the wrong kind (:func:`fixture_path` wants a directory and :func:`fixture_file` a
+of the wrong kind (:func:`fixture_path` requires a directory and :func:`fixture_file` a
 file) raises the caller's skip exception with a message. A test without its fixture is
 therefore reported as skipped, never as passed.
 """

@@ -6,11 +6,12 @@ minimum temperatures above 3 K means a defect. On a radiation-coupled run the ne
 faces are forced by their own indirect flux, so the check compares each with the
 equilibrium temperature of that flux instead. A face colder by more than 0.5 K than the
 equilibrium of its smallest absorbed indirect flux fails, which also catches a run whose
-view factors contribute nothing (all never-lit faces at the geothermal floor, spread
-0 K). The tests run the script on synthetic run directories for both kinds of run, for
-the case of coupling without band statistics, and for several ``--emissivity`` values,
-and on archived real runs where they are available (skipped otherwise). The script exits
-1 if any test fails, else 0.
+recorded indirect flux did not reach the temperatures (all never-lit faces at the
+geothermal floor, spread 0 K). A run that records no indirect flux has only unforced
+never-lit faces and is judged by the 3 K spread alone. The tests run the script on
+synthetic run directories for both kinds of run, for the case of coupling without band
+statistics, and for several ``--emissivity`` values, and on archived real runs where
+they are available (skipped otherwise). The script exits 1 if any test fails, else 0.
 
 Run directly::
 
@@ -329,9 +330,8 @@ def test_flux_that_never_reached_the_temperatures_fails_where_std_alone_passed()
     """All never-lit faces at ``T_GEO`` despite their indirect flux fail the
     below-equilibrium check, with exit 1.
 
-    This is a run whose computed indirect flux did not reach the temperatures, or whose
-    view factors contribute nothing. The spread of the never-lit faces is 0 K, so a
-    spread threshold alone would pass it.
+    This is a run whose recorded indirect flux did not reach the temperatures. The
+    spread of the never-lit faces is 0 K, so a spread threshold alone would pass it.
     """
     tmin, direct, lo, hi = _forced_field(temper=lambda t, i: T_GEO)
     rc, rep, _ = run_qa(make_run("bands_flat", tmin, direct, lo, hi,
