@@ -445,7 +445,7 @@ other depths from 0 to the deepest level are interpolated linearly in depth betw
 quickstart_europa_eclipse: temperatures at depth, 5 depth(s)
 observer EARTH, times corrected for light time (CN+S), temperatures interpolated linearly in time between the output steps shown
 temperatures at depth: stored levels 0, 0.005, 0.01, 0.02, 0.05 m (0 is the surface)
-mean temperature of the visible disk at each depth, weighted by projected area
+mean temperature of the visible disk at each depth, weighted by solid angle
 observed UTC  emitted UTC (at body)  steps  obs lat  obs lon  view  T 0 m K  T 0.005 m K  T 0.01 m K  T 0.02 m K  T 0.05 m K
 2025-01-01T21:00:00.000  2025-01-01T20:25:03.150  160-161  2.751  -11.070  visible  97.839  100.000  101.379  102.731  102.430
 2025-01-01T21:20:00.000  2025-01-01T20:45:03.104  180-181  2.751  -12.478  visible  106.704  103.106  102.018  102.249  102.219
