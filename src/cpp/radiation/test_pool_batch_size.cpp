@@ -56,7 +56,7 @@ int main() {
         PoolBatchPlan p = planPoolBatchSize(autoIn(312, 4, kAGT, 300));
         CHECK(p.bytes_per_step == 72 * kAGT, "bytes_per_step %zu", p.bytes_per_step);
         CHECK(radiation::kPoolHostBytesPerFaceStep >= 63,
-              "per-step cost must not under-count the measured 63 B footprint");
+              "per-step cost must cover the 63 B per face of the batch buffers");
     }
 
     // RAM tier ample, 312 steps: the whole sweep fits, so it is split into two
@@ -155,7 +155,7 @@ int main() {
         CHECK(p.batch == 49 && p.warnings.empty(), "explicit must not consult RAM: %d", p.batch);
         in.configured = 7; p = planPoolBatchSize(in);
         CHECK(p.batch == 16, "floor raise: %d", p.batch);
-        CHECK(hasWarning(p, "below the pool floor"), "PTM-829: the raise must warn");
+        CHECK(hasWarning(p, "below the pool floor"), "a raise to the floor must warn");
         CHECK(p.why.find("RAISED") != std::string::npos, "announce must not credit the config: %s", p.why.c_str());
         in.n_steps = 10; p = planPoolBatchSize(in);
         CHECK(p.batch == 10 && hasWarning(p, "below the pool floor"), "floor = sweep: %d", p.batch);

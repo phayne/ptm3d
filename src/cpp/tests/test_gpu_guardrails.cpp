@@ -104,19 +104,19 @@ int main(int argc, char** argv) {
           gg::Policy().hard_min_vram_margin_gib == 0.25);
 
     resetPolicy("auto", 4.0, 2.0, true);          // default thin-margin policy
-    check("DEFAULT: site B's +0.64 GiB KEEPS the GPU rung when separated",
+    check("DEFAULT: a +0.64 GiB margin KEEPS the GPU rung when separated",
           gg::judgeVramMargin(site_b_margin_gib, /*separated=*/true, false, amd)
               == V::WaiveSeparation);
     check("DEFAULT: the same margin still refuses when NOT separated",
           gg::judgeVramMargin(site_b_margin_gib, false, false, amd) == V::Refuse);
 
     resetPolicy("auto", 4.0, 2.0, true, "refuse");
-    check("explicit refuse: site B's +0.64 GiB loses the GPU rung even when "
+    check("explicit refuse: a +0.64 GiB margin loses the GPU rung even when "
           "separated",
           gg::judgeVramMargin(site_b_margin_gib, /*separated=*/true, false, amd) == V::Refuse);
 
     resetPolicy("auto", 4.0, 2.0, true, "separate", 0.25);
-    check("separate: site B's +0.64 GiB KEEPS the GPU rung when separated",
+    check("separate: a +0.64 GiB margin KEEPS the GPU rung when separated",
           gg::judgeVramMargin(site_b_margin_gib, true, false, amd) == V::WaiveSeparation);
     check("separate: the same margin still refuses when NOT separated",
           gg::judgeVramMargin(site_b_margin_gib, false, false, amd) == V::Refuse);

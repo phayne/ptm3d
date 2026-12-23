@@ -166,7 +166,7 @@ Arm runArm(bool cull, const std::string& pos, const std::vector<V3>& V, const st
     m.setIncludePrimaryReflection(true);
     m.setPrimaryDiskBudget(kEps, kQb);
     if (!setCull(m, cull) && !cull)
-        std::printf("  [INFO] pre-fix engine: no cull setter; the 'off' arm equals the 'on' arm\n");
+        std::printf("  [INFO] the engine has no cull setter, so the 'off' arm equals the 'on' arm\n");
     m.setTimeSteps(static_cast<int>(kDepressionDeg.size()));
     Arm r;
     if (!m.loadPositionsFromFile(pos)) return r;
@@ -217,7 +217,7 @@ int main() {
     Arm on, off;
     std::printf("arm: cull ON (default)\n");
     on = runArm(true, pos, V, F, fa, fb);
-    std::printf("arm: cull OFF (pre-fix behavior)\n");
+    std::printf("arm: cull OFF (illumination.primary_disk_body_cull: false)\n");
     off = runArm(false, pos, V, F, fa, fb);
     std::remove(pos.c_str());
     check(on.ok && off.ok, "both arms ran");
@@ -241,7 +241,7 @@ int main() {
     // t1: whole disk below the horizon
     if (HasCullSetter<IlluminationModel>::value)
         check(off.ir_a[1] > 0.0 && off.ir_b[1] > 0.0,
-              "t1 cull OFF reproduces the PTM-819 leak (Earth IR through the body on A and B)");
+              "t1 cull OFF lets Earth IR through the body: facets A and B both get nonzero IR");
     check(on.ir_a[1] == 0.0 && on.rf_a[1] == 0.0,
           "t1: Earth wholly below the limb -> facet A gets exactly 0 IR and 0 reflected (probe/sample rays)");
     check(on.rung0_b, "t1: facet B is priced at the no-ray budget rung (the rung-0 branch is exercised)");

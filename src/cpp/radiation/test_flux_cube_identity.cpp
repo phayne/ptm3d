@@ -203,7 +203,7 @@ ArmResult runArm(const char* label, int N, double s, bool shadow_face0) {
 
 int main() {
     std::printf("\n=== STAGE 0: host reconstruction of B_vis / B_ir == the solver's own B ===\n");
-    std::printf("Decision under test: D3 (reconstruct on the host; no GPU readback).\n");
+    std::printf("Under test: reconstruction on the host, with no GPU readback.\n");
     std::printf("Bar: max|B_recon - B_retained| / max|B| < 1e-12 on the CPU two-band route.\n\n");
 
     const double TOL = 1e-12;
@@ -264,8 +264,8 @@ int main() {
     }
 
     std::printf("\n  STAGE 0 VERDICT: %s\n", fail == 0
-        ? "PASS -- the reconstruction is exact; D3 stands, no GPU readback needed."
-        : "FAIL -- D3 is dead; B must be read back from the solver.");
+        ? "PASS, the reconstruction is exact and needs no GPU readback."
+        : "FAIL, B must be read back from the solver.");
     std::printf("  (%d failure%s)\n\n", fail, fail == 1 ? "" : "s");
     return fail;
 }

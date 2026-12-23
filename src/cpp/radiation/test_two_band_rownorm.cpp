@@ -785,7 +785,7 @@ int runB1f() {
     return fail ? 1 : 0;
 #else
     std::printf("=== B1f: SKIP (built without PTM_GPU_OPENCL; band fusion is a GPU-only "
-                "route -- the CPU two-band solve has been fused since Tier 2). ===\n\n");
+                "route, and the CPU two-band solve is already fused). ===\n\n");
     return 0;
 #endif
 }
@@ -1045,7 +1045,7 @@ int main() {
 
         std::printf("[%s]  s=%.3f  A=%.3f   GS gain A*s=%.3f %s\n",
                     c.tag, c.s, c.A, c.A * c.s,
-                    (c.A * c.s >= 1.0 ? "(>=1 -> GS must DIVERGE)" : "(<1)"));
+                    (c.A * c.s >= 1.0 ? "(>=1: diverges without the row norm)" : "(<1)"));
 
         Result gs  = runOne(F, areas, emiss, solar, T, /*gauss_seidel=*/true);
         Result jac = runOne(F, areas, emiss, solar, T, /*gauss_seidel=*/false);
@@ -1079,7 +1079,7 @@ int main() {
     }
     out.close();
 
-    std::printf("=== SUMMARY: %d/%zu configs where GS != Jacobi (0 == row norm fixed) ===\n",
+    std::printf("=== SUMMARY: %d/%zu configs where GS != Jacobi (must be 0) ===\n",
                 n_fail, cfgs.size());
     std::printf("    JACOBI reference failures: %d/%zu (must be 0 -- Jacobi is the "
                 "protected reference)\n", n_jac_fail, cfgs.size());

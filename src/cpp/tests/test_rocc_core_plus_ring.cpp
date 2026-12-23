@@ -185,7 +185,7 @@ void checkRoccGetter(const M& m, double expect, const char* expect_src, const st
               arm + ": R_occ source = '" + m.bodyOcclusionRadiusSource() + "', expected '" +
                   expect_src + "'");
     } else {
-        std::printf("  [INFO] %s: no R_occ getter in this build (pre-fix engine)\n", arm.c_str());
+        std::printf("  [INFO] %s: no R_occ getter in this build\n", arm.c_str());
     }
 }
 
@@ -250,10 +250,10 @@ int main() {
                 check(std::fabs(ratio / ratio_lit - 1.0) < 0.02,
                       arm + ": t1 clears all modeled terrain -> lit, flux ratio " +
                           std::to_string(ratio) + " vs mu ratio " + std::to_string(ratio_lit) +
-                          " (PTM-780: pre-fix engine gives 0)");
+                          " (R_occ of the core alone gives 0)");
             } else {
                 check(r.flux[1] == 0.0,
-                      arm + ": t1 without a ring stays dark (sphere from the core, unchanged)");
+                      arm + ": t1 without a ring stays dark (R_occ comes from the core alone)");
             }
             check(r.flux[2] == 0.0,
                   arm + ": t2 passes below R beyond the ring -> the sphere still culls it");
@@ -282,7 +282,7 @@ int main() {
         check(r.flux[0] > 100.0, arm + ": t0 lit control is lit");
         check(r.flux[1] == 0.0,
               arm + ": t1 dips into the seam gap and runs under the ring -> dark "
-                    "(R_occ fix without the seam curtain lights it)");
+                    "(a lowered sphere, no seam curtain, lights it)");
     }
     std::remove(pos_seam.c_str());
 
