@@ -32,8 +32,10 @@ from ptm.run import (CompletedRun, EngineProcess, binary_provenance,  # noqa: E4
                      build_command, classify_severity, extract_progress,
                      resolve_engine, run_engine)
 
-# Lines in the form the engine prints them (some shortened), and the severity
-# each must be given. The info and warning lines appear in successful runs.
+# Lines of the kinds the engine and the C++ runtime print, and the severity
+# each must be given. Some are current engine messages, shortened. Others are
+# older wordings or written for the test. The info and warning lines are of
+# kinds that appear in successful runs.
 CLASSIFICATION_CASES = [
     ("[eq-seed] equilibration seed from cold-face analytic", "info"),
     ("[machine-profile] no host profile; using CONSERVATIVE defaults", "warning"),
@@ -161,7 +163,10 @@ def test_failure_is_reported_and_exit_code_propagates():
 
 
 def test_stop_terminates_the_process_group():
-    """stop() ends a child that loops forever, and run() returns in under 15 s."""
+    """stop() ends a child that loops forever.
+
+    run() returns and the child has exited within 15 s of stop().
+    """
     child = "import time\nwhile True: time.sleep(0.05)\n"
     proc = EngineProcess([sys.executable, "-c", child])
     import threading
@@ -591,11 +596,11 @@ def test_the_engine_log_holds_every_line_the_child_wrote():
 
 
 def test_the_log_survives_a_failing_run_and_appends_on_the_next():
-    """A failed run's FATAL line and exit status stay in the log after a second run.
+    """The log of a failed run is appended to, not truncated, by the next run.
 
-    A chunked or resumed run writes into the same output directory more than
-    once, so the log is appended to, not truncated: after two runs it holds
-    the first run's FATAL line and two start banners.
+    The first run logs its FATAL line and exit status 3. A chunked or resumed
+    run writes into the same output directory more than once, so after a
+    second run the log holds the first run's FATAL line and two start banners.
     """
     with tempfile.TemporaryDirectory() as tmp:
         log = Path(tmp) / "engine.log"

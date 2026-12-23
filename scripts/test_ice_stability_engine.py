@@ -29,20 +29,21 @@ sums with ptm_merge_chunks --ice-only.
 
 Checks of the retention criterion (the default product, ice_depth.bin):
   - coupled against off: no face has a shallower ice table, at least 100
-    faces a deeper one, and no surface-node <E> sum is lower;
+    faces a deeper one, and no surface-node <E> sum is lower by more than a
+    relative 1e-5.
   - every face of off and coupled against the reference integrator
     scripts/ice_retention_reference.py (64 sub-steps, closed-form integral,
     bisection root, no code shared with the engine): the same class,
     ice-table depth within 5e-6 m and top-layer lifetime within a relative
-    1e-3;
+    1e-3.
   - nesting: every retained face is stable at J0 = 3e-14 kg m^-2 s^-1 (about
     1 m of exposed ice per Gyr), and every face stable at 1 kg m^-2 Gyr^-1
-    (about 1 mm per Gyr) is retained;
+    (about 1 mm per Gyr) is retained.
   - ptm_merge_chunks --ice-only on the coupled run reproduces the engine's
-    six retention files byte for byte;
+    six retention files byte for byte.
   - an offline re-evaluation at 3 Gyr warns that it overrides the run,
     records the age and the option, and gives no ice table shallower than at
-    1 Gyr;
+    1 Gyr by more than 1e-7 m.
   - provenance.txt and statistics/ice_retention.txt state the criterion, age,
     inventory, density profile, transport length, grid, body and grain
     density (the Moon's default 3100 kg m^-3), and the record's checksums
@@ -52,49 +53,50 @@ Checks of stale products in a reused directory:
   - a run with criterion: flux into a directory that holds a verified
     retention product and its saved sums removes the retention files and
     their record before the run, logs the removal and leaves no
-    ice_depth.bin;
+    ice_depth.bin.
   - a merge that writes only the flux product into a directory holding a
-    retention product removes it and logs the removal;
+    retention product removes it and logs the removal.
   - a refused --ice-only re-evaluation in place (a chunk without a density
-    profile) leaves the existing products untouched;
+    profile) leaves the existing products untouched.
   - a run without ice stability into a directory with ice products warns that
     they do not describe the run and leaves them in place.
 Checks of the body:
   - a generic body (the Keplerian asteroid of
     examples/quickstart_asteroid_diurnal.yaml) is refused before the run
     until thermal.ice_stability.grain_density_kgm3 is set, then runs and
-    records that value with the body;
+    records that value with the body.
   - Europa (a regolith of ice grains) is refused before the run, also with a
     grain density set, and the message points to criterion: flux.
 Checks of the flux criterion (legacy):
   - the offline flux products of off and coupled, at 3e-14 kg m^-2 s^-1 and
     at 1 kg m^-2 Gyr^-1, against Schorghofer and Taylor (2007) Eq. 11 with
-    the surface rule, face by face;
+    the surface rule, face by face.
   - criterion: flux writes ice_depth_flux.bin and no ice_depth.bin, warns
     that the criterion is deprecated, and equals byte for byte the offline
     flux product of the same sums.
 Checks of chunks:
   - merged chunks: ice_depth.bin is the reference solution of the summed sums
     (the same class, 5e-6 m), and ice_depth_flux.bin the Eq. 11 solution at
-    the configured threshold (not at 3e-14), with the summed sample count;
+    the configured threshold (not at 3e-14), with the summed sample count.
   - each chunk records radiation-coupled ice temperatures, its threshold and
     the retention settings, and the first chunk's log carries the notice that
-    flux_threshold_kgm2s also writes ice_depth_flux.bin;
+    flux_threshold_kgm2s also writes ice_depth_flux.bin.
   - ptm_merge_chunks --J0 3e-14 writes the flux product at that threshold
     from the same sums, warns that it overrides the chunks' threshold, and
-    passes the Eq. 11 check;
-  - ptm_merge_chunks refuses chunks recorded with different thresholds;
+    passes the Eq. 11 check.
+  - ptm_merge_chunks exits non-zero with a "different ice criteria" message
+    for chunks recorded with different thresholds.
   - chunks in the format written before the retention criterion (a two-line
     record): the merge warns and writes their flux product, and mixed with a
     new-format chunk and given the density profile it writes both products,
-    identical to those of the new-format merge;
+    identical to those of the new-format merge.
   - coupled chunks against the direct coupled run: classes agree on at least
     99% of faces, and every class difference is on a face whose summed <E>
     differs. This is not an identity, because each coupled chunk re-seeds the
-    spin-up of its coupling re-thermal;
+    spin-up of its coupling re-thermal.
   - radiation off, both started from the same mid-window state: one 59-step
     run against 29 + 30 steps merged gives the same class on every face,
-    depths within 1e-4 m and the same sample count;
+    depths within 1e-4 m and the same sample count.
   - the same with radiation exchange on, from the coupled mid-window state:
     every class difference is on a face whose summed <E> differs by more than
     a relative 1e-6 at some node, and the sample counts agree.

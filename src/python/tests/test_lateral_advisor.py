@@ -179,7 +179,8 @@ def test_advise_config_end_to_end():
     """advise_config reads a config and its PLY mesh and words its advice by case.
 
     A mesh of 2.5 mm facets is RECOMMENDED and the verdict for the mesh read
-    in kilometers is stated. With lateral conduction on, the advice says so.
+    in kilometers is stated. With lateral conduction on, the first line states that it is on and
+    appropriate.
     An unrecognized conductivity law is reported. Constant thermal inertia I
     gives chi = 0, no cp polynomial and cp0 = I^2 / (ks rhos). A procedural
     icosphere is "not needed".
@@ -195,8 +196,9 @@ def test_advise_config_end_to_end():
         a = la.advise_config(tmp / "fine.yaml")
         assert a.verdict == "RECOMMENDED", a.lines
         assert a.lines[0].startswith("[lateral-advisor] RECOMMENDED")
-        # The patch is centered at the origin, so no body radius confirms its
-        # unit. It is read as meters and the verdict in kilometers is stated.
+        # The 0.1 m patch has a corner at the origin, far from the body radius
+        # in either unit, so no body radius confirms its unit. It is read as
+        # meters and the verdict in kilometers is stated.
         assert any("Read as kilometers instead" in line for line in a.lines), a.lines
 
         cfg["thermal"]["lateral_conduction"] = True
