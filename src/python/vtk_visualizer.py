@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""
-Render a PTM simulation time series (simulation.pvd) to a movie using PyVista.
+"""Render the time series in a ``simulation.pvd`` collection to a movie with PyVista.
 
-- Reads the PVD to discover per-timestep VTU files
-- Renders a chosen cell scalar (e.g., illumination, temperature)
-- Programmable camera and lighting
-- Annotates each frame with UTC time (from VTU FieldData "UTC" or from epoch in PVD)
-- Writes an .mp4 (or .avi) movie with a scalar colorbar
+Reads the ``.vtu`` files listed in the collection (as written by
+``vtk_converter.py``), draws one cell array on the mesh of the first
+readable file with a color bar, and writes one movie frame per file, labeled
+with the UTC time of the step. The UTC labels come from ``time_steps.txt``
+next to the collection or given with ``--time-file``. A ``.vtu`` with data
+after its closing tag is truncated in place before it is read. Exit code 1
+when the collection is missing or empty, no file can be read, or no cell
+array exists, otherwise 0.
 
-Usage:
-  python render_pvd_movie.py --pvd /path/to/simulation.pvd --output movie.mp4 --field temperature \
-    --camera-position 1.0,2.0,3.0 --focal-point 0,0,0 --view-up 0,0,1 --light headlight --framerate 24
+Usage::
+
+    python vtk_visualizer.py --pvd OUT/simulation.pvd --output movie.mp4 --field temperature
+        [--time-file RUN/time_steps.txt] [--clim 100,400 | --global-range]
+        [--camera-position 1,2,3 --focal-point 0,0,0 --view-up 0,0,1] [--light headlight]
 """
 import os
 import sys
@@ -27,6 +31,13 @@ import numpy as np
 from packaging import version
 
 def parse_vec3(s: Optional[str], default=(None, None, None)) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """Parse 'x,y,z' into three floats, or return ``default`` for an empty value.
+
+    Raises
+    ------
+    ValueError
+        If the string does not hold three comma-separated numbers.
+    """
     if not s:
         return default
     parts = [p.strip() for p in s.split(',')]
@@ -35,6 +46,13 @@ def parse_vec3(s: Optional[str], default=(None, None, None)) -> Tuple[Optional[f
     return float(parts[0]), float(parts[1]), float(parts[2])
 
 def parse_clim(s: Optional[str]) -> Optional[Tuple[float, float]]:
+    """Parse 'min,max' color limits, or return None for an empty value.
+
+    Raises
+    ------
+    ValueError
+        If the string does not hold two numbers or max <= min.
+    """
     if not s:
         return None
     parts = [p.strip() for p in s.split(',')]
@@ -46,13 +64,31 @@ def parse_clim(s: Optional[str]) -> Optional[Tuple[float, float]]:
     return (vmin, vmax)
 
 def utc_from_epoch(epoch: float, fmt: str) -> str:
+    """Format seconds since 1970-01-01 UTC (Unix time) with ``fmt``, or "" on error."""
     try:
         return datetime.fromtimestamp(float(epoch), tz=timezone.utc).strftime(fmt)
     except Exception:
         return ""
 
 def read_time_steps_file(ts_path: Path) -> Tuple[List[float], List[str]]:
-    """Read PTM3D time_steps.txt -> (elapsed_seconds, utc_strings)."""
+    """Read ``time_steps.txt``.
+
+    Lines starting with '#' are skipped. Each other line holds the ephemeris
+    time and the UTC string separated by a tab. A file that cannot be read
+    gives empty lists.
+
+    Parameters
+    ----------
+    ts_path : pathlib.Path
+        Path to ``time_steps.txt``.
+
+    Returns
+    -------
+    times : list of float
+        Ephemeris time, seconds past J2000 (TDB) [s]. 0.0 where unparsable.
+    utc_strings : list of str
+        UTC time of each step.
+    """
     times: List[float] = []
     tstrs: List[str] = []
     try:
@@ -72,12 +108,11 @@ def read_time_steps_file(ts_path: Path) -> Tuple[List[float], List[str]]:
     return times, tstrs
 
 def _has_trailing_after_vtkfile(path: Path) -> bool:
-    """Return True if there is any non-whitespace data after </VTKFile>."""
+    """True if the last 64 KiB of the file hold no ``</VTKFile>`` or non-whitespace after it."""
     try:
         size = os.path.getsize(path)
         if size <= 0:
             return False
-        # Read last chunk only
         tail_len = min(65536, size)
         with open(path, 'rb') as f:
             f.seek(size - tail_len)
@@ -85,22 +120,19 @@ def _has_trailing_after_vtkfile(path: Path) -> bool:
         end_tag = b'</VTKFile>'
         pos = buf.rfind(end_tag)
         if pos == -1:
-            # No end tag in tail; might still be valid earlier, but treat as suspicious
             return True
         after = buf[pos + len(end_tag):]
-        # Allow only whitespace/newlines
         return any(ch not in b' \t\r\n' for ch in after)
     except Exception:
         return False
 
 def validate_vtu_header(path: Path) -> bool:
-    """Quick check for header and no obvious trailing junk."""
+    """True if the file starts with ``<?xml``, ends cleanly at ``</VTKFile>`` and exceeds 256 bytes."""
     try:
         with open(path, 'rb') as f:
             head = f.read(64)
         if not head.startswith(b'<?xml'):
             return False
-        # If trailing garbage exists, mark invalid
         if _has_trailing_after_vtkfile(path):
             return False
         return os.path.getsize(path) > 256
@@ -108,9 +140,19 @@ def validate_vtu_header(path: Path) -> bool:
         return False
 
 def repair_vtu_trailing_garbage(path: Path) -> bool:
-    """
-    Truncate any trailing garbage after the final </VTKFile>.
-    Returns True if file looks valid after fix, False otherwise.
+    """Truncate a ``.vtu`` file in place after its last ``</VTKFile>``.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        File to repair. It is rewritten through ``<path>.fix`` when data
+        follows the closing tag.
+
+    Returns
+    -------
+    bool
+        validate_vtu_header after the repair. False when the file is empty,
+        has no closing tag or cannot be read.
     """
     try:
         with open(path, 'rb') as f:
@@ -132,13 +174,12 @@ def repair_vtu_trailing_garbage(path: Path) -> bool:
         return False
 
 def _grid_looks_valid(g: pv.UnstructuredGrid) -> bool:
-    """Heuristic to detect usable grids."""
+    """True if the grid has cells, points and at least one cell or point array."""
     try:
         if g is None:
             return False
         if g.n_cells <= 0 or g.n_points <= 0:
             return False
-        # Some corrupted reads return empty data
         if len(g.cell_data.keys()) == 0 and len(g.point_data.keys()) == 0:
             return False
         return True
@@ -146,11 +187,19 @@ def _grid_looks_valid(g: pv.UnstructuredGrid) -> bool:
         return False
 
 def try_read_grid(fp: Path) -> Optional[pv.UnstructuredGrid]:
+    """Read a ``.vtu`` file, repairing trailing data and retrying once if needed.
+
+    Parameters
+    ----------
+    fp : pathlib.Path
+        File to read. It may be truncated in place by
+        repair_vtu_trailing_garbage.
+
+    Returns
+    -------
+    pyvista.UnstructuredGrid or None
+        The grid, or None when it cannot be read as a usable grid.
     """
-    Try to read a VTU with PyVista. If parse fails or grid is empty,
-    attempt to repair trailing garbage and re-read.
-    """
-    # First attempt
     try:
         g = pv.read(str(fp))
         if _grid_looks_valid(g):
@@ -158,7 +207,6 @@ def try_read_grid(fp: Path) -> Optional[pv.UnstructuredGrid]:
     except Exception:
         g = None
 
-    # If we get here, try to repair then re-read
     if repair_vtu_trailing_garbage(fp):
         try:
             g2 = pv.read(str(fp))
@@ -169,8 +217,27 @@ def try_read_grid(fp: Path) -> Optional[pv.UnstructuredGrid]:
     return None
 
 def resolve_field_or_fallback(grid: pv.UnstructuredGrid, requested: str) -> str:
-    """
-    If requested field is missing, try 'illumination'; else first available cell array; else raise.
+    """Name of the cell array to draw.
+
+    The requested name when present, else ``illumination``, else the first
+    cell array, with a printed warning for either substitute.
+
+    Parameters
+    ----------
+    grid : pyvista.UnstructuredGrid
+        Grid to look in.
+    requested : str
+        Requested cell array.
+
+    Returns
+    -------
+    str
+        Name of a cell array in the grid.
+
+    Raises
+    ------
+    KeyError
+        If the grid has no cell arrays.
     """
     names = list(grid.cell_data.keys())
     if requested in grid.cell_data:
@@ -184,6 +251,26 @@ def resolve_field_or_fallback(grid: pv.UnstructuredGrid, requested: str) -> str:
     raise KeyError(f"Field '{requested}' not found and no cell_data available in the VTU.")
 
 def compute_global_range(files: List[Path], field: str) -> Tuple[float, float]:
+    """Minimum and maximum of a cell array over all files, ignoring NaN.
+
+    Parameters
+    ----------
+    files : list of pathlib.Path
+        ``.vtu`` files. Unreadable files and files without the array are
+        skipped.
+    field : str
+        Cell array name.
+
+    Returns
+    -------
+    (float, float)
+        Smallest and largest value.
+
+    Raises
+    ------
+    RuntimeError
+        If no finite range with max > min is found.
+    """
     vmin, vmax = np.inf, -np.inf
     for fp in files:
         g = try_read_grid(fp)
@@ -203,9 +290,20 @@ def compute_global_range(files: List[Path], field: str) -> Tuple[float, float]:
     return (vmin, vmax)
 
 def parse_pvd_with_index(pvd_path: Path) -> List[Tuple[Path, float, Optional[int]]]:
-    """
-    Parse PVD and return list of (vtu_path, timestep_value, time_index) in file order.
-    time_index is inferred from filename pattern '*_XXXX.vtu' if present.
+    """Data sets of a ``.pvd`` collection, in file order.
+
+    Parameters
+    ----------
+    pvd_path : pathlib.Path
+        Collection file.
+
+    Returns
+    -------
+    list of (pathlib.Path, float, int or None)
+        Absolute ``.vtu`` path (from the ``file`` or ``source`` attribute),
+        the ``timestep`` value (0.0 when absent or unparsable), and the step
+        index from a name ending in ``_<four digits>.vtu`` (None for any
+        other name, including indices of five or more digits).
     """
     tree = ET.parse(str(pvd_path))
     root = tree.getroot()
@@ -223,11 +321,9 @@ def parse_pvd_with_index(pvd_path: Path) -> List[Tuple[Path, float, Optional[int
             tval = float(t_attr) if t_attr is not None else 0.0
         except Exception:
             tval = 0.0
-        # infer time index from filename
         m = re.search(r'_(\d{4})\.vtu$', Path(file_attr).name)
         tidx = int(m.group(1)) if m else None
         datasets.append((vtu_path, tval, tidx))
-    # Keep all entries; we’ll repair on demand
     return datasets
 
 def get_utc_from_grid_or_map(grid: pv.UnstructuredGrid,
@@ -235,21 +331,39 @@ def get_utc_from_grid_or_map(grid: pv.UnstructuredGrid,
                              fmt: str,
                              idx_to_utc: Optional[Dict[int, str]] = None,
                              time_index: Optional[int] = None) -> str:
+    """UTC label of one frame.
+
+    Sources in order: a string field array ``UTC`` in the grid, a numeric
+    field array ``TimeValue`` read as Unix time, the ``time_steps.txt`` entry
+    for ``time_index``, and ``fallback_epoch`` read as Unix time.
+    ``vtk_converter.py`` writes neither field array, and its collection times
+    are seconds past J2000, so the last source gives a wrong date for its
+    output.
+
+    Parameters
+    ----------
+    grid : pyvista.UnstructuredGrid
+        The frame's grid.
+    fallback_epoch : float or None
+        The collection's ``timestep`` value [s].
+    fmt : str
+        strftime format for the Unix-time sources.
+    idx_to_utc : dict of int to str, optional
+        Row of ``time_steps.txt`` to UTC string.
+    time_index : int, optional
+        Row to look up.
+
+    Returns
+    -------
+    str
+        The label, or "" when no source applies.
     """
-    Priority:
-      1) FieldData 'UTC' (string) in VTU
-      2) FieldData 'TimeValue' (epoch seconds) in VTU
-      3) time_steps.txt mapping (by time_index)
-      4) fallback_epoch (from PVD timestep)
-    """
-    # 1) VTU FieldData string
     try:
         arr = grid.field_data.GetAbstractArray("UTC")
         if arr is not None and arr.GetNumberOfValues() > 0:
             return arr.GetValue(0)
     except Exception:
         pass
-    # 2) VTU FieldData numeric epoch
     try:
         arr_num = grid.field_data.get("TimeValue", None)
         if arr_num is not None:
@@ -257,19 +371,28 @@ def get_utc_from_grid_or_map(grid: pv.UnstructuredGrid,
                 return utc_from_epoch(float(np.ravel(arr_num)[0]), fmt)
     except Exception:
         pass
-    # 3) time_steps.txt mapping
     if idx_to_utc is not None and time_index is not None:
         s = idx_to_utc.get(int(time_index))
         if isinstance(s, str) and s:
             return s
-    # 4) Fallback to PVD epoch/elapsed
     if fallback_epoch is not None:
         return utc_from_epoch(fallback_epoch, fmt)
     return ""
 
 def parse_pvd(pvd_path: Path) -> List[Tuple[Path, float]]:
-    """
-    Return list of (vtu_path, timestep_value) in order.
+    """Data sets of a ``.pvd`` collection that have both a file and a timestep.
+
+    Not called by main, which uses parse_pvd_with_index.
+
+    Parameters
+    ----------
+    pvd_path : pathlib.Path
+        Collection file.
+
+    Returns
+    -------
+    list of (pathlib.Path, float)
+        Absolute ``.vtu`` path and ``timestep`` value, in file order.
     """
     tree = ET.parse(str(pvd_path))
     root = tree.getroot()
@@ -291,6 +414,7 @@ def parse_pvd(pvd_path: Path) -> List[Tuple[Path, float]]:
     return datasets
 
 def ensure_field(grid: pv.UnstructuredGrid, field: str) -> None:
+    """Raise KeyError if ``field`` is not a cell array of ``grid``. Not called by main."""
     if field not in grid.cell_data:
         names = list(grid.cell_data.keys())
         raise KeyError(f"Field '{field}' not found in cell_data. Available: {names}")
@@ -299,7 +423,22 @@ def add_configured_light(plotter: pv.Plotter, kind: str,
                          light_pos: Optional[Tuple[float,float,float]],
                          focal_point: Optional[Tuple[float,float,float]],
                          intensity: float) -> None:
-    # Remove defaults to avoid double lighting unless user wants both
+    """Replace the plotter's lights with one headlight or one positional light.
+
+    Parameters
+    ----------
+    plotter : pyvista.Plotter
+        Plotter to light.
+    kind : str
+        'headlight' (default when empty). Any other value gives a positional
+        spot light with a 60 deg cone.
+    light_pos : tuple of 3 float or None
+        Positional light position, default (10, 10, 10).
+    focal_point : tuple of 3 float or None
+        Point the positional light aims at, default the origin.
+    intensity : float
+        Light intensity.
+    """
     try:
         plotter.remove_all_lights()
     except Exception:
@@ -315,7 +454,6 @@ def add_configured_light(plotter: pv.Plotter, kind: str,
         light.intensity = float(intensity)
         plotter.add_light(light)
     else:
-        # Positional light
         lp = light_pos if (light_pos and None not in light_pos) else (10.0, 10.0, 10.0)
         fp = focal_point if (focal_point and None not in focal_point) else (0.0, 0.0, 0.0)
         light = pv.Light(position=lp, focal_point=fp, color='white', intensity=float(intensity))
@@ -324,6 +462,7 @@ def add_configured_light(plotter: pv.Plotter, kind: str,
         plotter.add_light(light)
 
 def main():
+    """Command-line entry point. Returns 1 when nothing can be rendered, else 0."""
     parser = argparse.ArgumentParser(description="Render a simulation.pvd time series to a movie using PyVista")
     parser.add_argument("--pvd", required=True, help="Path to simulation.pvd")
     parser.add_argument("--output", required=True, help="Output movie path (e.g., movie.mp4)")
@@ -360,7 +499,7 @@ def main():
     times = [t for _, t, _ in datasets]
     indices = [idx for _, _, idx in datasets]
 
-    # Optional time_steps.txt mapping (auto-detect next to PVD if not provided)
+    # UTC labels by row of time_steps.txt, from --time-file or next to the collection
     ts_path = Path(args.time_file).resolve() if args.time_file else (pvd_path.parent / "time_steps.txt")
     idx_to_utc: Dict[int, str] = {}
     if ts_path.exists():
@@ -368,7 +507,7 @@ def main():
         for i, s in enumerate(ts_strings):
             idx_to_utc[i] = s
 
-    # Load first valid VTU as base (repair if needed)
+    # The first readable file supplies the mesh drawn in every frame
     base = None
     base_idx = 0
     for i, fp in enumerate(files):
@@ -383,14 +522,13 @@ def main():
         print("ERROR: Could not read any VTU from PVD (all invalid or unreadable).")
         return 1
 
-    # Resolve the field (with fallback) before continuing
     try:
         field_name = resolve_field_or_fallback(base, args.field)
     except KeyError as e:
         print(f"ERROR: {e}")
         return 1
 
-    # Determine color limits
+    # Fixed color limits from --clim, else --global-range, else per frame
     clim = parse_clim(args.clim)
     if args.global_range and clim is None:
         print("Computing global color limits across all timesteps...")
@@ -401,20 +539,17 @@ def main():
             print(f"  Warning: failed to compute global range: {e}. Proceeding without fixed clim.")
             clim = None
 
-    # Parse rendering options
     win_w, win_h = [int(v) for v in (args.window_size.split(',') if args.window_size else ["1920","1080"])]
     cam_pos = parse_vec3(args.camera_position, default=(None,None,None))
     foc_pt  = parse_vec3(args.focal_point, default=(None,None,None))
     view_up = parse_vec3(args.view_up, default=(None,None,None))
     light_pos = parse_vec3(args.light_position, default=(None,None,None))
 
-    # Setup plotter
     pv.global_theme.colorbar_vertical = True
     plotter = pv.Plotter(off_screen=True, window_size=(win_w, win_h))
     plotter.set_background("transparent" if args.transparent else "black")
     add_configured_light(plotter, args.light, light_pos, foc_pt, args.light_intensity)
 
-    # Add mesh and scalar bar using the resolved field
     actor = plotter.add_mesh(
         base,
         scalars=field_name,
@@ -426,13 +561,12 @@ def main():
         copy_mesh=True
     )
 
-    # Camera
+    # The camera is set only when position, focal point and view-up are all given
     if None not in cam_pos and None not in foc_pt and None not in view_up:
         plotter.camera_position = [tuple(cam_pos), tuple(foc_pt), tuple(view_up)]
     else:
         plotter.camera.Zoom(1.0)
 
-    # Time annotation for first frame (use matching dataset index)
     utc0 = get_utc_from_grid_or_map(
         base,
         times[base_idx] if base_idx < len(times) else None,
@@ -442,13 +576,10 @@ def main():
     )
     text_actor = plotter.add_text(f"{utc0}", position="upper_left", font_size=args.font_size, color="white", shadow=True)
 
-    # Movie writer
     plotter.open_movie(str(Path(args.output).resolve()), framerate=int(args.framerate))
 
-    # Render first frame
     plotter.write_frame()
 
-    # Iterate timesteps starting after base_idx
     for idx_iter in range(base_idx + 1, len(files)):
         fp = files[idx_iter]
         tval = times[idx_iter] if idx_iter < len(times) else None
@@ -459,13 +590,12 @@ def main():
             print(f"Warning: Failed to read VTU '{Path(fp).name}', skipping frame {idx_iter}")
             continue
 
+        # A file without the field switches the drawing to a substitute field
         if field_name not in g.cell_data:
-            # Try to resolve a new fallback field for this timestep
             try:
                 new_field = resolve_field_or_fallback(g, field_name)
                 if new_field != field_name:
                     field_name = new_field
-                    # Update actor lookup table title
                     try:
                         actor.mapper.array_name = field_name
                     except Exception:
@@ -479,17 +609,15 @@ def main():
                 g.clear_data()
                 continue
 
-        # Update scalars on the base geometry (assumes static mesh topology)
+        # Values are drawn on the first file's mesh, so every file must share it
         base.cell_data[field_name] = np.asarray(g.cell_data[field_name])
 
-        # Update color limits if not fixed
         if clim is None:
             arr = base.cell_data[field_name]
             finite = np.isfinite(arr)
             if np.any(finite):
                 plotter.update_scalar_bar_range([float(np.nanmin(arr[finite])), float(np.nanmax(arr[finite]))])
 
-        # Update UTC annotation
         utc_txt = get_utc_from_grid_or_map(
             g,
             tval,

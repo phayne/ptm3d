@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
-"""
-NetCDF Converter for PTM3D outputs
+"""Convert the statistics files of vtk_converter.py, or an HDF5 file, to NetCDF.
 
-Converts VTU/PVD statistics (avg, max, min) and optional HDF5 outputs into a single NetCDF file.
+The cell arrays of ``statistics_{avg,max,min}.vtu`` (from ``statistics.pvd``
+or a directory) become variables ``<field>_avg``, ``<field>_max`` and
+``<field>_min``. An array equal in all three files is written once under its
+own name. The default grid mode interpolates each facet field to a regular
+latitude-longitude grid for viewers such as Panoply. Mesh mode writes the
+UGRID triangle mesh. Both modes need the mesh geometry, which is read from
+the file in ``NETCDF_GEOM_SRC`` or from ``<output>/../../vtk/statistics_*.vtu``.
+Without it no field variables are written. Exit codes: 1 for a missing
+netCDF4, vtk or scipy package, 2 for an input file type that cannot be
+inferred, 3 when no average statistics are found, 5 when a PVD input is not
+found, otherwise 0.
 
-Usage examples:
-  # Convert statistics PVD to NetCDF
-  python netcdf_converter.py --input output/your_sim/vtk/statistics.pvd --output output/your_sim/netcdf/statistics.nc
+Usage::
 
-  # Convert a directory containing statistics VTU files
-  python netcdf_converter.py --input output/your_sim/vtk --output output/your_sim/netcdf/statistics.nc --format vtu
-
-  # Convert HDF5 file to NetCDF
-  python netcdf_converter.py --input output/your_sim/hdf5/statistics.h5 --output output/your_sim/netcdf/statistics.nc --format hdf5
-
-Notes:
-- Requires `netCDF4` Python package. If not installed, the script will exit with a helpful message.
-- For VTU inputs, the converter reads CellData arrays (e.g., temperature_avg, illumination_avg, ice_depth) and writes them as NetCDF variables.
-- Ice depth is written once and shared across statistics timesteps.
+    python netcdf_converter.py --input SIM/vtk/statistics.pvd --output SIM/netcdf/statistics.nc
+    python netcdf_converter.py --input SIM/vtk --output SIM/netcdf/statistics.nc --format vtu --mode both
+    python netcdf_converter.py --input FILE.h5 --output FILE.nc --format hdf5
 """
 
 import sys
@@ -27,6 +27,7 @@ from pathlib import Path
 
 
 def require_netcdf4():
+    """True if netCDF4 imports, else print the install command and return False."""
     try:
         import netCDF4  # noqa: F401
         return True
@@ -36,6 +37,7 @@ def require_netcdf4():
 
 
 def require_vtk():
+    """True if vtk imports, else print the install command and return False."""
     try:
         import vtk  # noqa: F401
         from vtk.util import numpy_support  # noqa: F401
@@ -48,6 +50,7 @@ def require_vtk():
 
 
 def require_scipy():
+    """True if scipy.spatial imports, else print the install command and return False."""
     try:
         import scipy  # noqa: F401
         from scipy.spatial import cKDTree  # noqa: F401
@@ -58,6 +61,19 @@ def require_scipy():
 
 
 def read_pvd_timesteps(pvd_path: Path):
+    """Data sets of a ``.pvd`` collection.
+
+    Parameters
+    ----------
+    pvd_path : pathlib.Path
+        Collection file.
+
+    Returns
+    -------
+    list of (float or None, pathlib.Path)
+        ``timestep`` value and file path relative to the collection's
+        directory, for every DataSet with a ``file`` attribute.
+    """
     from xml.etree import ElementTree as ET
     tree = ET.parse(str(pvd_path))
     root = tree.getroot()
@@ -71,6 +87,7 @@ def read_pvd_timesteps(pvd_path: Path):
 
 
 def read_vtu_cell_arrays(vtu_path: Path):
+    """All cell arrays of a ``.vtu`` file as a dict of name to ndarray."""
     import vtk
     from vtk.util import numpy_support
     reader = vtk.vtkXMLUnstructuredGridReader()
@@ -87,8 +104,21 @@ def read_vtu_cell_arrays(vtu_path: Path):
 
 
 def read_vtu_geometry(vtu_path: Path):
-    """Read geometry from a VTU file.
-    Returns dict with points (N,3), faces (M,3) connectivity, and optional lat/lon per face.
+    """Mesh geometry of a ``.vtu`` file.
+
+    Cells with more than three vertices are cut to their first three.
+
+    Parameters
+    ----------
+    vtu_path : pathlib.Path
+        File to read.
+
+    Returns
+    -------
+    dict
+        ``points`` (n_points, 3) in the units of the file, ``faces``
+        (n_faces, 3) int32, and ``latitude`` and ``longitude`` (n_faces,)
+        [deg] from cell arrays of those names, or None when absent.
     """
     import vtk
     from vtk.util import numpy_support
@@ -98,14 +128,12 @@ def read_vtu_geometry(vtu_path: Path):
     reader.Update()
     ugrid = reader.GetOutput()
 
-    # Points
     pts_vtk = ugrid.GetPoints().GetData()
     points = numpy_support.vtk_to_numpy(pts_vtk)  # shape (N,3)
 
-    # Cells (assume triangles)
     cells_vtk = ugrid.GetCells().GetData()
     cells_np = numpy_support.vtk_to_numpy(cells_vtk)
-    # VTK cell array format: [n0, i0_0, i0_1, i0_2, n1, i1_0, ...]
+    # Count-prefixed connectivity: [n0, i0_0, i0_1, i0_2, n1, i1_0, ...]
     faces = []
     idx = 0
     while idx < len(cells_np):
@@ -114,13 +142,11 @@ def read_vtu_geometry(vtu_path: Path):
         if nverts == 3:
             faces.append(verts.tolist())
         else:
-            # For non-tri cells, take first three vertices to form a triangle (fallback)
             if nverts >= 3:
                 faces.append(verts[:3].tolist())
     import numpy as np
     faces = np.array(faces, dtype=np.int32)
 
-    # Optional latitude/longitude from CellData
     lat = lon = None
     cell_data = ugrid.GetCellData()
     for i in range(cell_data.GetNumberOfArrays()):
@@ -140,9 +166,32 @@ def read_vtu_geometry(vtu_path: Path):
 
 
 def merge_statistics_arrays(vtu_dir_or_pvd: Path, format_hint: str = 'auto'):
-    """Return dict of arrays per stat: {'avg': {...}, 'max': {...}, 'min': {...}} and shared arrays.
-    If input is a PVD, it will load referenced VTU files.
-    If input is a directory, it will look for statistics_{avg,max,min}.vtu.
+    """Read the cell arrays of the three statistics files.
+
+    A ``.pvd`` input maps its data sets with timestep 0, 1 and 2 to avg, max
+    and min (the layout written by vtk_converter.py). A directory input
+    reads ``statistics_{avg,max,min}.vtu`` and warns about missing files.
+
+    Parameters
+    ----------
+    vtu_dir_or_pvd : pathlib.Path
+        Collection file or directory.
+    format_hint : {'auto', 'pvd', 'vtu'}, optional
+        'auto' (default) selects 'pvd' for a ``.pvd`` suffix, else 'vtu'.
+
+    Returns
+    -------
+    stats : dict
+        ``{'avg': {name: array}, 'max': {...}, 'min': {...}}``, empty dicts
+        for statistics not found.
+    shared : dict
+        Arrays present and equal in all three, by name. Empty unless all
+        three statistics were read.
+
+    Raises
+    ------
+    ValueError
+        For any other ``format_hint``.
     """
     stats = {'avg': {}, 'max': {}, 'min': {}}
     shared = {}
@@ -155,7 +204,6 @@ def merge_statistics_arrays(vtu_dir_or_pvd: Path, format_hint: str = 'auto'):
 
     if format_hint == 'pvd':
         datasets = read_pvd_timesteps(vtu_dir_or_pvd)
-        # Map timesteps 0,1,2 to avg,max,min
         ts_map = {0.0: 'avg', 1.0: 'max', 2.0: 'min'}
         for ts, f in datasets:
             if ts in ts_map:
@@ -173,7 +221,6 @@ def merge_statistics_arrays(vtu_dir_or_pvd: Path, format_hint: str = 'auto'):
     else:
         raise ValueError("Unsupported format for VTU merge")
 
-    # Identify shared arrays (present in all stats and identical)
     if stats['avg'] and stats['max'] and stats['min']:
         keys = set(stats['avg'].keys()) & set(stats['max'].keys()) & set(stats['min'].keys())
         for k in keys:
@@ -182,19 +229,50 @@ def merge_statistics_arrays(vtu_dir_or_pvd: Path, format_hint: str = 'auto'):
                 import numpy as np
                 if np.array_equal(a0, a1) and np.array_equal(a0, a2):
                     shared[k] = a0
-                    # Also keep per-stat versions for completeness
             except Exception:
                 pass
     return stats, shared
 
 
 def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
+    """Write statistics arrays to one NetCDF file.
+
+    Geometry is read from the ``.vtu`` named by the environment variable
+    ``NETCDF_GEOM_SRC``, else from ``statistics_{avg,max,min}.vtu`` in the
+    ``vtk`` directory beside the output file's parent directory. Without
+    geometry, or when its facet count differs from the data, the file holds
+    only the ``nele`` and ``stat`` dimensions, ``stat_labels`` and global
+    attributes.
+
+    Grid mode interpolates every field to a regular latitude-longitude grid
+    spanning the facet coordinates, with int(100 * span in degrees) points
+    along each axis clamped to 100-1000. Each node takes the
+    inverse-square-distance weighted mean of its three nearest facets in
+    (longitude, latitude) degrees, ignoring non-finite values, with no
+    distance limit. Mesh mode writes node coordinates, face connectivity,
+    facet latitude, longitude and elevation (centroid radius minus the
+    median vertex radius) and one ``nele`` variable per field. Field
+    variables carry no units attribute.
+
+    Parameters
+    ----------
+    stats, shared : dict
+        Output of merge_statistics_arrays.
+    output_nc : pathlib.Path
+        NetCDF file to create.
+    mode : {'grid', 'mesh', 'both'}, optional
+        Output type, default 'grid'. With 'both' in one file the mesh
+        variables take a ``_mesh`` suffix.
+
+    Raises
+    ------
+    RuntimeError
+        If there are no average statistics.
+    """
     import numpy as np
     import netCDF4 as nc
     from pathlib import Path as _Path
-    # griddata no longer used; we use cKDTree-based IDW for speed
     
-    # Try to locate a VTU file to read geometry from
     geometry_source = None
     geom_hint = os.environ.get('NETCDF_GEOM_SRC')
     if geom_hint:
@@ -202,7 +280,6 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
         if candidate.exists():
             geometry_source = candidate
 
-    # Determine face count
     example = next(iter(stats['avg'].values())) if stats['avg'] else None
     if example is None:
         raise RuntimeError("No arrays found in 'avg' statistics for VTU conversion")
@@ -210,11 +287,10 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
 
     ds = nc.Dataset(str(output_nc), 'w')
     
-    # Original unstructured mesh dimension
     ds.createDimension('nele', n_faces)
     ds.createDimension('stat', 3)
 
-    # Attempt to read geometry
+    # Geometry is found relative to the output path, not the input
     points = faces = lat = lon = None
     try:
         base = _Path(output_nc).parent.parent
@@ -235,7 +311,9 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
         print(f"WARNING: Could not read geometry: {e}")
         points = faces = lat = lon = None
 
-    # Compute lat/lon from centroids if not already present; also compute elevation
+    # Facet latitude and longitude from the centroids when the file has none.
+    # Elevation is the centroid radius minus the median vertex radius, in the
+    # units of the mesh.
     has_geometry = points is not None and faces is not None and faces.shape[0] == n_faces
     elevation_face = None
     reference_radius = None
@@ -246,19 +324,18 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
         if lat is None or lon is None:
             lon = np.degrees(np.arctan2(y, x)).astype('float64')
             lat = np.degrees(np.arctan2(z, np.sqrt(x * x + y * y))).astype('float64')
-        # Compute elevation relative to median node radius
         rn = np.sqrt(points[:, 0]**2 + points[:, 1]**2 + points[:, 2]**2)
         reference_radius = float(np.nanmedian(rn))
         rc = np.sqrt(x**2 + y**2 + z**2)
         elevation_face = (rc - reference_radius).astype('float64')
 
-    # ========== PART 1: UGRID Unstructured Mesh (for advanced tools) ==========
+    # ========== UGRID triangle mesh ==========
     write_mesh = has_geometry and (mode in ('mesh', 'both'))
     if write_mesh:
         ds.createDimension('nnode', points.shape[0])
         ds.createDimension('nvertex', 3)
 
-        # Node coordinates
+        # Units are written as meters whatever the mesh units are
         node_x = ds.createVariable('node_x', 'f8', ('nnode',))
         node_x.units = 'meters'
         node_x.long_name = 'node x-coordinate (Cartesian ECEF)'
@@ -274,14 +351,12 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
         node_z.long_name = 'node z-coordinate (Cartesian ECEF)'
         node_z[:] = points[:, 2].astype('float64')
 
-        # Face connectivity
         conn = ds.createVariable('face_nodes', 'i4', ('nele', 'nvertex'))
         conn.long_name = 'face vertex indices (0-based)'
         conn.cf_role = 'face_node_connectivity'
         conn.start_index = 0
         conn[:, :] = faces.astype('int32')
 
-        # Face centroid coordinates (1D arrays for unstructured mesh)
         face_lat = ds.createVariable('face_lat', 'f8', ('nele',))
         face_lat.units = 'degrees_north'
         face_lat.standard_name = 'latitude'
@@ -298,7 +373,8 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
         face_lon.valid_max = 180.0
         face_lon[:] = lon.astype('float64')
 
-        # Face elevation (centroid-based)
+        # _attach_ugrid_metadata is defined further down in this function, so
+        # this call raises UnboundLocalError whenever mesh output is written
         if elevation_face is not None:
             felev = ds.createVariable('elevation', 'f8', ('nele',))
             felev.units = 'meters'
@@ -307,7 +383,6 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
             felev[:] = elevation_face.astype('float64')
             _attach_ugrid_metadata(felev)
 
-        # Mesh topology variable
         mesh = ds.createVariable('mesh', 'i4', ())
         mesh.cf_role = 'mesh_topology'
         mesh.long_name = 'Topology data for unstructured triangular mesh'
@@ -316,30 +391,27 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
         mesh.face_node_connectivity = 'face_nodes'
         mesh.face_coordinates = 'face_lat face_lon'
 
-    # ========== PART 2: Gridded Data (for Panoply) ==========
+    # ========== Regular latitude-longitude grid ==========
     gridded_vars = {}
     write_grid = has_geometry and (mode in ('grid', 'both'))
     if write_grid:
-        # Determine grid resolution based on data extent
         lat_min, lat_max = float(np.nanmin(lat)), float(np.nanmax(lat))
         lon_min, lon_max = float(np.nanmin(lon)), float(np.nanmax(lon))
         
-        # For polar regions, use finer resolution (adjust as needed)
-        # Target ~1000x1000 grid for balance between resolution and file size
+        # About 0.01 deg spacing, with at least 100 and at most 1000 points
+        # per axis
         n_lat = min(1000, int((lat_max - lat_min) * 100))  # ~0.01 deg resolution
         n_lon = min(1000, int((lon_max - lon_min) * 100))
         n_lat = max(100, n_lat)  # Minimum 100 points
         n_lon = max(100, n_lon)
         
-        # Create regular grid
         lat_grid = np.linspace(lat_min, lat_max, n_lat)
         lon_grid = np.linspace(lon_min, lon_max, n_lon)
         
-        # Create grid dimensions
         ds.createDimension('latitude', n_lat)
         ds.createDimension('longitude', n_lon)
         
-        # Create coordinate variables (Panoply requires these exact names)
+        # CF coordinate variables share their dimension's name
         lat_var = ds.createVariable('latitude', 'f8', ('latitude',))
         lat_var.units = 'degrees_north'
         lat_var.standard_name = 'latitude'
@@ -354,50 +426,46 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
         lon_var.axis = 'X'
         lon_var[:] = lon_grid
         
-        # Create 2D meshgrid for interpolation
         LON, LAT = np.meshgrid(lon_grid, lat_grid)
         grid_points = np.column_stack([LON.ravel(), LAT.ravel()])
         
         print(f"Regridding {n_faces} faces to {n_lat}x{n_lon} grid...")
         print(f"Building spatial index for fast k=3 IDW interpolation...")
         
-        # OPTIMIZATION: Build KDTree once for all variables
+        # One k-d tree and one neighbor query serve every variable
         from scipy.spatial import cKDTree
         source_points = np.column_stack([lon, lat])
         
-        # Filter valid points (non-NaN coordinates)
         valid_coord_mask = np.isfinite(lon) & np.isfinite(lat)
         if not np.any(valid_coord_mask):
             print("ERROR: No valid coordinates found in mesh")
             write_grid = False
         else:
-            # Build spatial index on valid source points
             tree = cKDTree(source_points[valid_coord_mask])
             
-            # Query k=3 nearest neighbors for all grid points at once (vectorized)
-            # distances, indices shapes: (n_lat*n_lon, k)
+            # distances, indices: (n_lat * n_lon, 3)
             distances, indices = tree.query(grid_points, k=3, workers=-1)
             valid_indices = np.where(valid_coord_mask)[0]  # map from tree-space to face indices
             neighbor_faces = valid_indices[indices]
+            # Largest of all neighbor distances, not only the nearest
             maxd = np.nanmax(distances)
             print(f"Spatial index built. Max distance to nearest face: {maxd:.6f} degrees")
 
             def regrid_variable(data_1d):
-                """Interpolate to 2D grid using k=3 inverse-distance weighting (vectorized)."""
-                # Gather neighbor values (n_points, k)
+                """Grid of shape (n_lat, n_lon) from per-facet values, NaN where no neighbor is finite.
+
+                Weights are 1/(d^2 + 1e-12) over the three nearest facets. A
+                node at zero distance from a facet takes that facet's value.
+                """
                 vals = data_1d[neighbor_faces]
-                # Mask invalid neighbor values
                 valid_vals = np.isfinite(vals)
 
-                # Handle exact matches: where any distance==0, pick that neighbor's value
                 zero_mask = (distances == 0.0)
                 if np.any(zero_mask):
-                    # For rows with any zero distance, choose the first zero-distance neighbor
                     choose = zero_mask.argmax(axis=1)
                     has_zero = zero_mask.any(axis=1)
                     out = np.full(distances.shape[0], np.nan, dtype=np.float32)
                     out[has_zero] = vals[np.arange(vals.shape[0])[has_zero], choose[has_zero]].astype(np.float32)
-                    # For remaining rows, perform IDW on non-zero distances
                     rem = ~has_zero
                     if np.any(rem):
                         d = distances[rem]
@@ -406,7 +474,6 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
                         w = 1.0 / (d**2 + 1e-12)
                         w[~vv] = 0.0
                         ws = w.sum(axis=1)
-                        # Avoid division by zero
                         good = ws > 0
                         out_rem = np.full(rem.sum(), np.nan, dtype=np.float32)
                         if np.any(good):
@@ -414,7 +481,6 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
                             out_rem[good] = np.nansum(wn * v[good], axis=1).astype(np.float32)
                         out[rem] = out_rem
                 else:
-                    # Pure IDW path
                     w = 1.0 / (distances**2 + 1e-12)
                     w[~valid_vals] = 0.0
                     ws = w.sum(axis=1)
@@ -426,7 +492,6 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
 
                 return out.reshape((n_lat, n_lon))
 
-            # Gridded elevation variable
             if elevation_face is not None:
                 vge = ds.createVariable('elevation', 'f4', ('latitude', 'longitude'), fill_value=np.nan)
                 vge.units = 'meters'
@@ -437,11 +502,9 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
                 vge.setncattr('missing_value', np.float32(np.nan))
                 vge[:, :] = regrid_variable(elevation_face)
         
-        # Store gridded versions for later writing
         gridded_vars = {}
 
-    # ========== Global Attributes ==========
-    # Global attributes
+    # ========== Global attributes ==========
     if write_mesh and write_grid:
         ds.Conventions = 'CF-1.8, UGRID-1.0'
         ds.featureType = 'mesh'
@@ -461,31 +524,37 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
         ds.setncattr('geospatial_vertical_max', 0.0)
         ds.setncattr('geospatial_vertical_positive', 'up')
 
-    # Stat labels
+    # Declared with a description but no values
     stat_labels = ds.createVariable('stat_labels', 'S1', ('stat',))
     stat_labels.setncattr('description', 'Statistics labels for index 0..2')
     stat_labels.long_name = 'avg,max,min'
 
-    # ========== Write Data Variables ==========
+    # ========== Data variables ==========
     
-    # Helper for unstructured mesh variables
     def _attach_ugrid_metadata(var):
+        """Attach the UGRID coordinates, mesh and location attributes in mesh output."""
         if write_mesh:
             var.coordinates = 'face_lat face_lon'
             var.mesh = 'mesh'
             var.location = 'face'
     
-    # Helper for gridded variables
     def _create_vars(name, data_1d, stat_suffix=''):
-        """Create variables depending on mode: mesh, grid, or both.
-        Returns the grid variable when created, else None."""
-        # Skip coordinate variables to avoid name conflicts
+        """Write one field as a mesh variable, a grid variable, or both.
+
+        The mesh variable is ``<name><stat_suffix>``, with ``_mesh`` appended
+        in mode 'both'. The grid variable is ``<name><stat_suffix>``. Arrays
+        named latitude, longitude, lat or lon are skipped.
+
+        Returns
+        -------
+        netCDF4.Variable or None
+            The grid variable, or None when none was written.
+        """
         if name.lower() in ('latitude', 'longitude', 'lat', 'lon'):
             return None
 
         grid_var = None
 
-        # Mesh variable naming: if only mesh, keep clean name; if both, append _mesh
         if write_mesh:
             mesh_vname = f'{name}{stat_suffix}' if (mode == 'mesh') else f'{name}{stat_suffix}_mesh'
             v_ugrid = ds.createVariable(mesh_vname, 'f4', ('nele',), fill_value=np.nan)
@@ -505,26 +574,24 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
 
         return grid_var
 
-    # Write shared arrays (constant across stats)
     print("Writing shared variables...")
     for name, arr in shared.items():
         var = _create_vars(name, arr)
         if var:
             var.setncattr('shared_across_stats', 'true')
 
-    # Write per-stat arrays
     print("Writing per-statistic variables...")
     for st_i, st_name in enumerate(['avg', 'max', 'min']):
         for name, arr in stats[st_name].items():
             if name in shared:
                 continue  # Already written as shared variable
-            # Use stat suffix in variable name to ensure uniqueness
             var = _create_vars(name, arr, stat_suffix=f'_{st_name}')
             if var:
                 var.setncattr('stat_index', st_i)
                 var.setncattr('statistic', st_name)
     
-    # Add coordinate reference system (optional, for GIS tools)
+    # Spherical CRS with the median vertex radius. spatial_ref names the Moon
+    # whatever the body.
     if write_grid and 'latitude' in ds.dimensions:
         crs = ds.createVariable('crs', 'i4', ())
         crs.grid_mapping_name = 'latitude_longitude'
@@ -538,7 +605,8 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
 
     ds.sync()
     ds.close()
-    # Update geospatial vertical range based on elevation
+    # These run after close, so they raise and the except discards them: the
+    # vertical range and reference_radius_m are not written
     if elevation_face is not None:
         try:
             ds.setncattr('geospatial_vertical_min', float(np.nanmin(elevation_face)))
@@ -561,25 +629,39 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
 
 
 def convert_hdf5_to_netcdf(h5_path: Path, output_nc: Path):
+    """Copy every dataset of an HDF5 file to a float32 NetCDF variable.
+
+    Variable names are the dataset paths with '/' replaced by '_'. Datasets
+    are visited in h5py order. The first one sets the size of dimension
+    ``face`` (its first axis) and the first 2-D one the size of ``axis1``,
+    so every later dataset must have the same shape along those axes or the
+    write fails. Datasets of other ranks become a scalar NaN.
+
+    Parameters
+    ----------
+    h5_path : pathlib.Path
+        HDF5 input.
+    output_nc : pathlib.Path
+        NetCDF file to create.
+    """
     import h5py
     import netCDF4 as nc
     import numpy as np
 
     with h5py.File(str(h5_path), 'r') as hf:
         ds = nc.Dataset(str(output_nc), 'w')
-        # Simple heuristic: assume datasets are 1D face arrays or 2D (face, time/stat)
-        # Create dimensions on the fly
         dims_created = {}
 
         def ensure_dim(name, size):
+            """Create dimension ``name`` with ``size`` unless it exists."""
             if name not in dims_created:
                 ds.createDimension(name, size)
                 dims_created[name] = size
 
         def visit(name, obj):
+            """Write one dataset (visititems callback)."""
             if isinstance(obj, h5py.Dataset):
                 data = obj[...]
-                # Determine dims
                 if data.ndim == 1:
                     ensure_dim('face', data.shape[0])
                     v = ds.createVariable(name.replace('/', '_'), 'f4', ('face',))
@@ -590,7 +672,6 @@ def convert_hdf5_to_netcdf(h5_path: Path, output_nc: Path):
                     v = ds.createVariable(name.replace('/', '_'), 'f4', ('face', 'axis1'))
                     v[:] = data.astype('float32')
                 else:
-                    # Fallback: store as raw bytes string
                     v = ds.createVariable(name.replace('/', '_'), 'f8', tuple())
                     v.assignValue(np.nan)
 
@@ -601,6 +682,7 @@ def convert_hdf5_to_netcdf(h5_path: Path, output_nc: Path):
 
 
 def main():
+    """Command-line entry point. Exits 1, 2, 3 or 5 on the errors in the module docstring."""
     ap = argparse.ArgumentParser(description='Convert PTM3D VTU/PVD/HDF5 outputs to NetCDF')
     ap.add_argument('--input', required=True, help='Input file or directory (PVD, VTU dir, or HDF5)')
     ap.add_argument('--output', required=True, help='Output NetCDF file path')
@@ -629,10 +711,10 @@ def main():
         else:
             fmt = 'vtu'
 
-    # Robust fallback handling for mis-specified PVD path (e.g., root passed instead of vtk/statistics.pvd)
+    # A PVD path that does not exist: look for statistics.pvd in the directory
+    # and its vtk subdirectory, then for statistics_avg.vtu in the same places
     if fmt == 'pvd':
         if not (input_path.is_file() and input_path.exists()):
-            # Attempt to auto-locate statistics.pvd
             search_roots = []
             if input_path.is_dir():
                 search_roots.append(input_path)
@@ -651,7 +733,6 @@ def main():
                 print(f"INFO: Auto-located PVD file at: {found}")
                 input_path = found
             else:
-                # Try switching to VTU directory mode if statistics_{avg,max,min}.vtu exist
                 possible_dirs = []
                 if input_path.is_dir():
                     possible_dirs.append(input_path / 'vtk')
@@ -681,12 +762,11 @@ def main():
         if not stats['avg']:
             print('ERROR: No statistics arrays found for VTU/PVD conversion')
             sys.exit(3)
-        # Validate SciPy if grid output requested
         if args.mode in ('grid', 'both'):
             if not require_scipy():
                 sys.exit(1)
+        # 'both' writes the grid to --output and the mesh to <stem>_mesh.nc
         if args.mode == 'both':
-            # Write separate files to keep sizes manageable
             write_netcdf_from_vtu(stats, shared, output_nc, mode='grid')
             mesh_out = output_nc.with_name(output_nc.stem + '_mesh.nc')
             write_netcdf_from_vtu(stats, shared, mesh_out, mode='mesh')
