@@ -101,3 +101,5 @@ details summary { cursor: pointer; margin: 22px 0 6px; font-family: var(--serif)
 .profile-table td:first-child { font-family: var(--sans); font-size: 12.5px; }
 .profile-table td { padding: 2px 8px 2px 0; font-variant-numeric: tabular-nums; }
 .profile-table td.why { color: var(--muted); font-size: 11.5px; }
+.script { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 6px; }
+.script-text { font: 11px/1.4 ui-monospace, Menlo, monospace; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; overflow-x: auto; white-space: pre; max-height: 320px; user-select: text; }

@@ -59,6 +59,12 @@
       </div>
       <canvas id="colorbar" class="colorbar"></canvas>
       <p id="limits-method" class="muted small"></p>
+      <div class="row"><button id="script-show" type="button" aria-expanded="false">Copy as script</button></div>
+      <section id="script-section" class="script" hidden>
+        <p class="muted small">Python that reads the values on screen with ptm.runs: the frame behind the colors, the limits, and the picked facet's series and profile. Set ROOT to the folder given to --root. It follows the view while open.</p>
+        <pre id="script-text" class="script-text"></pre>
+        <button id="script-copy" type="button">Copy</button> <span id="script-status" class="muted small"></span>
+      </section>
       <p id="pick-hint" class="muted small">Click a facet to show its values through the run.</p>
       <section id="pick-section" class="pick" hidden>
         <div class="pick-head"><h2 id="pick-face"></h2><button id="pick-clear" type="button" title="Clear the pick (Esc)">Clear</button></div>

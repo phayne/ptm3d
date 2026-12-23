@@ -10,6 +10,7 @@ import { AXES_BOTTOM, AXES_LEFT, drawMapAxes } from './mapaxes.js';
 import { drawColorbar } from './colorbar.js';
 import { drawSeries } from './series.js';
 import { drawProfile } from './profile.js';
+import { buildScript } from './script.js';
 import { createRenderer, TEXTURE_WIDTH } from './renderer.js';
 
 const SPEEDS = [['1', 1], ['2', 2], ['5', 5], ['10', 10], ['30', 30], ['as loaded', 0]];
@@ -138,6 +139,7 @@ export class RunViewer {
       this.renderer.setColormap(this.colormapRow);
       this._colorbar();
       this.dirty = true;
+      this._refreshScript();
     });
     // The boxes show the limits to 6 digits; only the box that was edited is read back.
     const applyLimit = which => {
@@ -163,6 +165,14 @@ export class RunViewer {
     this._on(els.speed, 'change', () => { this.speed = parseFloat(els.speed.value); });
     this._on(els.pickClear, 'click', () => this.clearPick());
     this._on(els.profileFit, 'change', () => this._drawProfile());
+    this._on(els.scriptShow, 'click', () => {
+      const open = els.scriptSection.hidden;
+      els.scriptSection.hidden = !open;
+      els.scriptShow.setAttribute('aria-expanded', String(open));
+      els.scriptStatus.textContent = '';
+      this._refreshScript();
+    });
+    this._on(els.scriptCopy, 'click', () => this._copyScript());
     this._on(els.view3d, 'click', () => this.setView('3d').catch(e => this.onError(e)));
     this._on(els.view2d, 'click', () => this.setView('2d').catch(e => this.onError(e)));
     this._on(window, 'keydown', e => {
@@ -284,6 +294,7 @@ export class RunViewer {
 
   _setLimits(lo, hi, method) {
     this.lo = lo; this.hi = hi;
+    this.limitsNote = method.replace(/\.$/, '');
     this.renderer.setLimits(lo, hi);
     this.els.lo.value = +lo.toPrecision(6);
     this.els.hi.value = +hi.toPrecision(6);
@@ -291,6 +302,7 @@ export class RunViewer {
     this.els.limitsMethod.classList.remove('warn');
     this._colorbar();
     this.dirty = true;
+    this._refreshScript();
   }
 
   _colorbar() {
@@ -396,6 +408,7 @@ export class RunViewer {
     this.renderer.setShading(this.mode !== 'map' && els.shading.checked);
     this.occlusionKey = null;
     this.dirty = true;
+    this._refreshScript();
   }
 
   // --- steps -----------------------------------------------------------------------------------
@@ -414,6 +427,7 @@ export class RunViewer {
     this.els.stepLabel.textContent = `Step ${s} / ${d.steps - 1}   ${d.utc[s]} UTC   ${hours.toFixed(hours < 100 ? 3 : 2)} h after step 0`;
     this._drawPick();
     this._requestProfile();
+    this._refreshScript();
   }
 
   // --- facet pick and its time series ------------------------------------------------------------
@@ -451,6 +465,7 @@ export class RunViewer {
     this.els.profileNone.hidden = true;
     this.els.pickHint.textContent = 'Click a facet to show its values through the run.';
     this.dirty = true;
+    this._refreshScript();
   }
 
   async _loadSeries() {
@@ -481,6 +496,7 @@ export class RunViewer {
     els.pickHint.textContent = '';
     this._drawPick();
     this._requestProfile();
+    this._refreshScript();
   }
 
   _drawPick() {
@@ -612,6 +628,43 @@ export class RunViewer {
       + 'Depth frames are written only where the solver stored every facet and step, so they hold '
       + 'no fill values; the surface field may hold the 50 K fill.'
       + (depth.manifest_note ? ` ${depth.manifest_note}` : '');
+  }
+
+  // --- copy as script ------------------------------------------------------------------------------
+
+  _refreshScript() {
+    const els = this.els;
+    if (!els.scriptSection || els.scriptSection.hidden || !this.fieldSpec || this.lo === undefined) return;
+    const d = this.detail, depth = d.depth, s = this.step, hours = d.elapsed_hours[s];
+    let profile = null;
+    if (depth && depth.fields.length) {
+      const names = [...(depth.surface ? [depth.surface] : []), ...depth.fields];
+      const depths = [...(depth.surface ? [0] : []), ...depth.fields.map((n, i) => {
+        const m = depth.manifest[n];
+        return m && typeof m.resolved_m === 'number' ? m.resolved_m : depth.depth_m[i];
+      })];
+      profile = { names, depths };
+    }
+    els.scriptText.textContent = buildScript({
+      run: { name: d.name, steps: d.steps }, field: this.fieldSpec, step: s, utc: d.utc[s],
+      hours: hours.toFixed(hours < 100 ? 3 : 2), lo: this.lo, hi: this.hi, limits: this.limitsNote,
+      colormap: this.colormaps.names[this.colormapRow], face: this.face, mode: this.mode, profile,
+      frame: this.mapInfo && this.mapInfo.frame,
+    });
+  }
+
+  async _copyScript() {
+    const els = this.els;
+    try {
+      await navigator.clipboard.writeText(els.scriptText.textContent);
+      els.scriptStatus.textContent = 'Copied.';
+    } catch (e) {
+      // Not silent: say what happened and select the text for a manual copy.
+      const range = document.createRange();
+      range.selectNodeContents(els.scriptText);
+      const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+      els.scriptStatus.textContent = `The browser refused the clipboard (${e.message || e}); the text is selected, copy it with the keyboard.`;
+    }
   }
 
   _center(f) {
