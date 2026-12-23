@@ -134,10 +134,10 @@ def radiance_prune(rows, cols, F, N, eps, R, Tface, area, out_csr):
             "T_source": "face T_max (stats dir)" if Tface is not None else "reference 40 K floor",
             "caveat": "loose UPPER bound (partner MAX radiance, timing-decoupled)."},
         "MEASURED_AGT_counter_example": (
-            "site A radiance eps=1e-3 (3.2x nnz) MEASURED FAIL: PSR-floor Tmax mean 3.3 K / "
-            "max 22.6 K cold (rims pass, <0.6 K). Diffuse polar terrain does NOT prune "
-            "safely; isolated-crater / warm-body terrain is where it pays. "
-            "See ~/projects/a3gt/prune_test/verdict.json."),
+            "Reference test, not this matrix: on diffuse lunar south-polar terrain, eps=1e-3 "
+            "W/m^2 (3.2x fewer nonzeros) FAILED, leaving permanently shadowed floor T_max cold by "
+            "3.3 K mean and 22.6 K max (warm rims within 0.6 K). Pruning is NOT safe on diffuse "
+            "polar terrain. It pays on terrain with isolated craters or on a warm body"),
     }
     with open(str(out_csr) + ".prune_receipt.json", "w") as fh:
         json.dump(receipt, fh, indent=2)
@@ -148,7 +148,8 @@ def radiance_prune(rows, cols, F, N, eps, R, Tface, area, out_csr):
           % (disc.max(), np.percentile(disc, 99), disc.mean()))
     print("  a-priori dT bound (K, %s): max=%.2f p99=%.3f mean=%.4f  [LOOSE upper bound]"
           % (receipt["dT_bound_K"]["T_source"], dT.max(), np.percentile(dT, 99), dT.mean()))
-    print("  CAUTION: measured AGT site A 3.2x -> PSR floor mean 3.3 K / max 22.6 K (verdict.json).")
+    print("  CAUTION: reference test (not this run), eps=1e-3 W/m^2 (3.2x fewer nonzeros) on "
+          "diffuse polar terrain: permanently shadowed floor T_max cold by 3.3 K mean, 22.6 K max")
     return keep, receipt
 
 # PLY scalar type -> little-endian numpy dtype
@@ -414,7 +415,7 @@ def main():
                          "pair. 'tried' (DEFAULT, correct): divide by the 2 directions that were "
                          "TRIED, counting a direction that registered no hit as the measured zero "
                          "it is -- unbiased at every ray budget. 'hits' reproduces the "
-                         "pre-2026-08-19 DEFECTIVE estimator (divide by the number of directions "
+                         "DEFECTIVE estimator (divide by the number of directions "
                          "that happened to hit), which inflates far-field entries by up to 2x. "
                          "'hits' exists ONLY so the regression gate can prove the defect; it must "
                          "never be used to build a view-factor matrix for science. 'pooled': pool the HITS of both directions, weighted by rays per area, "
@@ -425,7 +426,7 @@ def main():
     ap.add_argument("--sweep-logs", default=None,
                     help="glob of the mc_ref_pp chunk logs (stderr) for this sweep. Their "
                          "'# STATS' lines feed the back-face / ring / sky ray fractions in "
-                         "<csr>.vf_stats.json (C4). Optional; omitted -> those fields are absent.")
+                         "<csr>.vf_stats.json. Optional; omitted -> those fields are absent.")
     ap.add_argument("--allow-incomplete-sweep", action="store_true",
                     help="Assemble even when the sweep does not cover every face exactly once. "
                          "The result is BIASED on the affected faces (divisor 2 assumes both ray "
@@ -562,8 +563,8 @@ def main():
     bnd = np.concatenate(([0], np.nonzero(np.diff(key))[0] + 1, [len(key)]))
     gs = bnd[:-1]; ge = bnd[1:]; csum = np.concatenate(([0.0], np.cumsum(S)))
     if a.symmetrize_divisor == "hits":
-        print("[assemble] *** WARNING: --symmetrize-divisor hits reproduces the pre-2026-08-19 "
-              "DEFECTIVE pre-2026-08-19 estimator: far-field entries are inflated by up to 2x and the "
+        print("[assemble] *** WARNING: --symmetrize-divisor hits reproduces the "
+              "DEFECTIVE estimator: far-field entries are inflated by up to 2x and the "
               "result depends on the ray budget. This CSR is for gate use only -- DO NOT USE "
               "IT FOR SCIENCE. ***", file=sys.stderr)
         ndir = (ge - gs).astype(np.float64)
