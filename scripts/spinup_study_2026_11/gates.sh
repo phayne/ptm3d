@@ -3,10 +3,11 @@
 # and compares the output trees file by file. The base arm is an unmodified earlier engine
 # build saved under $K/exe. The tip arm is the engine build in the working tree $W. The dump
 # arm is the tip build with PTM_DUMP_STATE_ET set, and the dump must not change any product.
-# Every arm starts from the default environment: the CLEAN list unsets all diagnostic and
-# override variables, PTM_ENERGY_LEDGER among them, so the energy ledger is off. A case then
-# adds only its own variables (a replacement view-factor file, and for the *_prod cases the
-# production illumination settings in PROD). Runs are CPU only.
+# Every arm starts from the calling shell's environment with the CLEAN list unset: a fixed list
+# of diagnostic and override variables (not every PTM_* variable), PTM_ENERGY_LEDGER among them,
+# so the energy ledger is off. A case then adds only its own variables (a replacement
+# view-factor file for the G3 and W6h cases, and for the *_prod cases the production
+# illumination settings in PROD). Runs are CPU only.
 # Inputs: configurations, view-factor files, the Python interpreter and the manifest tool are
 # hardcoded absolute paths, so the script runs only on the machine that holds them.
 # Outputs: per-arm configurations, logs and output trees in $G/<arm>/, one file manifest per
@@ -26,8 +27,9 @@ ST=$G/STATUS.txt; log(){ echo "$(date -u +%FT%TZ) $*" >> $ST; }
 # Record the md5 of both executables and the commit and dirty-file count of the tip tree.
 log "ARM base exe=$(md5 -q $(exe base)) | tip $(cd $W && /Library/Developer/CommandLineTools/usr/bin/git rev-parse --short HEAD)+$(cd $W && /Library/Developer/CommandLineTools/usr/bin/git status --porcelain -uno | wc -l | tr -d ' ')dirty exe=$(md5 -q $(exe tip))"
 # mk SRC OUTDIR YAML MODE ICE: write an arm's configuration from SRC with its output directory
-# set to OUTDIR. MODE cpu switches every GPU flag off and keeps the time series, ICE ice turns
-# on ice stability, and a configuration that still asks for a GPU is refused.
+# set to OUTDIR. MODE cpu sets use_gpu false in the illumination, thermal and radiation sections
+# and turns time-series output on, ICE ice turns on ice stability, and a configuration that
+# still asks for a GPU is refused.
 mk(){ $PY - "$@" <<'PYEOF'
 import sys, yaml
 src, out, y, m, ice = sys.argv[1:6]

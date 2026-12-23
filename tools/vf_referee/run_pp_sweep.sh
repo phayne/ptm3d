@@ -1,6 +1,7 @@
 #!/bin/bash
 # Run the offline Monte Carlo view-factor referee mc_ref_pp over 48 face-list chunks at once,
-# one single-threaded process per chunk.
+# one process per chunk. Each process traces its rays serially, and Embree may use several threads
+# while it builds the scene.
 # Inputs: PTM_PP_MESH (binary PLY mesh, required), the face temperature file
 # temperature_max.bin at the hardcoded path TMAX, and the face lists sweep_chunks/chunk_00.txt
 # to chunk_47.txt in this directory.
@@ -9,8 +10,8 @@
 # per face on stdout, and diagnostics), and DONE.txt.
 # mc_ref_pp arguments: mesh, temperature file, face list, rays per face (40000), ray start
 # offset [m] (1e-4), grazing-guard factor keps (0.2, in units of the face edge length),
-# minimum hits for a partner to be kept (1e-5 is below 1, so it is a fraction of the rays:
-# 1e-5 x 40000 rounds to zero and is raised to one hit), and output file.
+# minimum hits for a partner to be kept (a value below 1 is a fraction of the rays, and
+# 1e-5 x 40000 rounds to zero, which is raised to one hit), and output file.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
@@ -19,8 +20,9 @@ cd "$SCRIPT_DIR"
 # wrong view factors with no error. ensure_mc_ref_pp.py compiles the current source (cached
 # by source hash, so an unchanged tree costs a hash check), compares any copy at the fixed
 # path tools/vf_referee/mc_ref_pp with that compile, exits nonzero with the stale path and the
-# rebuild command if they differ, and otherwise prints the path of the current binary.
-# Do not replace this with a bare ./mc_ref_pp.
+# rebuild command if they differ, and otherwise prints the path of the fresh compile, which is
+# the binary the sweep runs (never the fixed-path copy). Do not replace this with a bare
+# ./mc_ref_pp.
 BIN="$(python3 "$SCRIPT_DIR/ensure_mc_ref_pp.py")" || {
   echo "FATAL: mc_ref_pp staleness guard failed (see message above); sweep aborted." >&2
   exit 1
