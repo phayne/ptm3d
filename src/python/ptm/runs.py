@@ -13,16 +13,20 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
 import os
 import re
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from . import ice_products
 from . import readers
 from . import results
+from . import series_cache
 
 __all__ = [
     "FLUX_KIND",
@@ -35,6 +39,8 @@ __all__ = [
     "RunLayoutError",
     "RunTimes",
     "Segment",
+    "StatSpec",
+    "Statistic",
     "U16_MAX_FINITE",
     "U16_NAN",
     "U16_NEGINF",
@@ -262,6 +268,62 @@ class Segment:
     mesh_checked: bool
 
 
+@dataclass(frozen=True)
+class StatSpec:
+    """A file in the run's ``statistics/`` folder.
+
+    Attributes
+    ----------
+    field : str
+        Field name, e.g. ``temperature`` or ``ice_depth``.
+    moment : {'avg', 'max', 'min'} or None
+        Statistic over the output window, or None for a one-value-per-facet
+        product such as ``ice_depth``.
+    label : str
+        Label for display. An ice product listed by :meth:`Run.stats` is
+        marked as checked when read. :meth:`Run.stat` gives the label the
+        run's own record supports.
+    units : str or None
+        Units, ``''`` if dimensionless, None if the catalog does not list
+        the field.
+    path : pathlib.Path
+        The file.
+    categorical : bool
+        True for class labels, which must not be interpolated or averaged.
+    flux : {'incident', 'absorbed'} or None
+        For a flux field, as in :data:`FLUX_KIND`.
+    """
+
+    field: str
+    moment: Optional[str]
+    label: str
+    units: Optional[str]
+    path: Path
+    categorical: bool = False
+    flux: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class Statistic:
+    """Values of a statistics file with what they are.
+
+    Attributes
+    ----------
+    values : numpy.memmap
+        float32, shape (n_faces,), read-only, the values as written.
+    spec : StatSpec
+    provenance : dict of str to str
+        For an ice product, what the run's record says about it:
+        ``criterion``, ``age_gyr`` or ``flux_threshold_kgm2s``, ``meaning``
+        (the record's own description of the file) and ``verified_by``.
+        Empty for other fields.
+    """
+
+    values: np.ndarray
+    spec: StatSpec
+    provenance: Dict[str, str]
+
+
 # --- reading the files of a run folder ---------------------------------------
 
 def _read_time_rows(path: Path) -> Tuple[np.ndarray, Tuple[str, ...]]:
@@ -480,12 +542,21 @@ def _frame_files(folder: Path) -> Dict[str, Dict[int, Path]]:
     return out
 
 
+#: Labels that replace the catalog's where its label misstates the quantity.
+#: ``illumination`` is the incident direct plus primary reflected flux, not
+#: the total absorbed flux.
+LABEL_OVERRIDES = {
+    "illumination": "Incident Shortwave (Direct + Primary Reflected)",
+}
+
+
 def _field_catalog_entry(name: str) -> Tuple[str, Optional[str], Optional[float]]:
     """Label, units and depth of a field from the catalog of :mod:`ptm.results`."""
     info = results.field_info(name) or results.FIELD_INFO.get(name) or {}
     if not info:
         return name, None, None
-    return info.get("label", name), info.get("units"), info.get("depth_m")
+    label = LABEL_OVERRIDES.get(name, info.get("label", name))
+    return label, info.get("units"), info.get("depth_m")
 
 
 # --- the run ----------------------------------------------------------------
@@ -522,6 +593,7 @@ class Run:
                                elapsed_hours=(et - et[0]) / 3600.0)
         self._frames = frames
         self._geometry: Optional[Geometry] = None
+        self._cache_dirs: List[Path] = [path / series_cache.CACHE_DIR_NAME]
         self._fields: Dict[str, FieldSpec] = {}
         for name in self._field_order(frames):
             label, units, depth_m = _field_catalog_entry(name)
@@ -695,15 +767,17 @@ class Run:
             raise IndexError(f"step {step} is outside 0..{self.n_steps - 1}")
         return int(step)
 
-    def _check_frame_file(self, path: Path, handle: Optional[BinaryIO] = None) -> None:
+    def _check_frame_file(self, path: Path, handle: Optional[BinaryIO] = None,
+                          what: str = "frame") -> None:
         """Raise FrameFormatError unless the file holds n_faces float32 values.
 
         ``handle`` is an open binary file of ``path`` positioned at its start,
-        or None to open the file here.
+        or None to open the file here. ``what`` names the kind of file in the
+        message.
         """
         if handle is None:
             with io.open(path, "rb", buffering=0) as own:
-                return self._check_frame_file(path, own)
+                return self._check_frame_file(path, own, what)
         size = os.fstat(handle.fileno()).st_size
         header = handle.read(_HEADER_BYTES)
         count = (int(np.frombuffer(header, dtype="<u4")[0])
@@ -711,7 +785,7 @@ class Run:
         expected = _HEADER_BYTES + self.n_faces * _VALUE_BYTES
         if count != self.n_faces or size != expected:
             raise FrameFormatError(
-                f"{path}: count header {count}, {size} bytes. A frame of this "
+                f"{path}: count header {count}, {size} bytes. A {what} of this "
                 f"run has count {self.n_faces} and {expected} bytes "
                 f"(uint32 count, then one float32 per facet).")
 
@@ -767,14 +841,15 @@ class Run:
                steps: Optional[Sequence[int]] = None) -> np.ndarray:
         """Values of one or more facets across steps.
 
-        Each requested step opens its frame file, checks its header and size,
-        and reads the requested values, so the cost grows with the number of
+        A valid series cache of the field (see :meth:`series_cache`) is read
+        when one exists, one contiguous read per facet. Otherwise each
+        requested step opens its frame file, checks its header and size, and
+        reads the requested values, so the cost grows with the number of
         steps and hardly with the size of the mesh. On a local disk, 500 steps
         of one facet of a 2.4 million facet run take about 0.15 s when the
         files are in the operating system's cache, and several seconds when
-        they are not, the time to bring one page of each file from disk. On a
-        network or cloud-synced folder it can be much longer. No cache file is
-        written.
+        they are not. A cache that does not match its frame files is not
+        read, and a warning says why. This method writes nothing.
 
         Parameters
         ----------
@@ -802,6 +877,12 @@ class Run:
             If a facet or step index is out of range.
         FrameFormatError
             If a frame file does not hold n_faces float32 values.
+
+        Warns
+        -----
+        UserWarning
+            If a series cache of the field exists but does not match the
+            frame files.
         """
         spec = self.field(field)
         scalar = np.ndim(face) == 0
@@ -820,6 +901,16 @@ class Run:
                 f"requested steps, first at step {missing[0]}. It was written "
                 f"at {len(spec.steps)} of {self.n_steps} steps. Pass "
                 f"steps=run.field({field!r}).steps to read those.")
+        cached = self._valid_cache(field)
+        if cached is not None:
+            table = np.memmap(cached.data_path, dtype="<f4", mode="r",
+                              shape=(self.n_faces, len(cached.steps)))
+            column = {s: i for i, s in enumerate(cached.steps)}
+            out = np.ascontiguousarray(
+                table[faces][:, [column[s] for s in wanted]].T, dtype=np.float32)
+            del table
+            return out[:, 0] if scalar else out
+
         out = np.empty((len(wanted), faces.size), dtype=np.float32)
         for row, step in enumerate(wanted):
             path = self._frames[field][step]
@@ -836,6 +927,329 @@ class Run:
             out[row] = values[faces]
             del values
         return out[:, 0] if scalar else out
+
+
+    # --- series cache -----------------------------------------------------------
+
+    def _valid_cache(self, field: str) -> Optional[series_cache.CacheState]:
+        """The first valid cache of a field, warning about any invalid one."""
+        for cache_dir in self._cache_dirs:
+            state = series_cache.check(self.path, field, self.n_faces,
+                                       self._frames[field], cache_dir)
+            if state is None:
+                continue
+            if state.valid:
+                return state
+            warnings.warn(f"series cache in {cache_dir} not used: {state.reason}. "
+                          f"Reading the frame files.", stacklevel=3)
+        return None
+
+    def series_cache(self, field: str, cache_dir: Optional[Union[str, Path]] = None,
+                     build: bool = False) -> Optional[series_cache.CacheState]:
+        """State of the face-major cache of a field, built on request.
+
+        The cache holds every frame of the field, one row of float32 values
+        per facet, so that :meth:`series` reads a facet's series in one
+        contiguous read. It takes the space of all the field's frames. It is
+        written only when ``build`` is True, into ``cache_dir`` or, without
+        one, into ``.ptm_series_cache/`` in the run folder if that folder is
+        writable. A folder passed here is searched by :meth:`series` from
+        then on.
+
+        Parameters
+        ----------
+        field : str
+            Field name.
+        cache_dir : str or pathlib.Path, optional
+            Folder of the cache. Default ``.ptm_series_cache/`` in the run
+            folder.
+        build : bool, optional
+            Write the cache if it is absent or does not match the frame
+            files. Default False.
+
+        Returns
+        -------
+        ptm.series_cache.CacheState or None
+            Whether the cache is valid and why, or None if there is none.
+
+        Raises
+        ------
+        ptm.series_cache.SeriesCacheError
+            If ``build`` is True and the folder cannot be written. Without
+            ``cache_dir`` the message says to pass one.
+        """
+        self.field(field)
+        folder = (self.path / series_cache.CACHE_DIR_NAME if cache_dir is None
+                  else Path(cache_dir).expanduser().resolve())
+        if folder not in self._cache_dirs:
+            self._cache_dirs.insert(0, folder)
+        frames = self._frames[field]
+        state = series_cache.check(self.path, field, self.n_faces, frames, folder)
+        if not build or (state is not None and state.valid):
+            return state
+        if cache_dir is None and not os.access(self.path, os.W_OK):
+            raise series_cache.SeriesCacheError(
+                f"{self.path} is not writable. Pass cache_dir to write the cache elsewhere.")
+        steps = sorted(frames)
+        for step in steps:
+            self._check_frame_file(frames[step])
+        series_cache.build(self.path, field, self.n_faces, frames, steps, folder)
+        return series_cache.check(self.path, field, self.n_faces, frames, folder)
+
+    # --- statistics -------------------------------------------------------------
+
+    def _stats_dir(self) -> Path:
+        """The ``statistics/`` folder of the whole run."""
+        stats_dir = self.path / "statistics"
+        if not stats_dir.is_dir():
+            extra = ""
+            if self.layout == "chunked":
+                extra = (" The chunks' own statistics/ folders cover one chunk each and "
+                         "are not read as statistics of the run. Merge the chunks with "
+                         "ptm_merge_chunks.")
+            raise RunLayoutError(f"{self.path} has no statistics/ folder.{extra}")
+        return stats_dir
+
+    def stats(self) -> Tuple[StatSpec, ...]:
+        """Statistics files of the run.
+
+        Files are listed by name only, with the catalog label and units. Their
+        contents are checked when read by :meth:`stat`.
+
+        Returns
+        -------
+        tuple of StatSpec
+            Catalog fields first, in catalog order, then other ``*.bin``
+            files, sorted. Empty when the run has no ``statistics/`` folder.
+        """
+        stats_dir = self.path / "statistics"
+        if not stats_dir.is_dir():
+            return ()
+        catalog = dict(results.STATISTICS_FIELDS)
+        catalog.update(results.discover_depth_fields(stats_dir))
+        names = {p.name for p in stats_dir.glob("*.bin") if p.is_file()}
+        out: List[StatSpec] = []
+        for name, info in catalog.items():
+            for moment in ([None] if info.get("scalar") else results.STAT_TYPES):
+                file_name = f"{name}.bin" if moment is None else f"{name}_{moment}.bin"
+                if file_name in names:
+                    names.discard(file_name)
+                    out.append(self._stat_spec(stats_dir, name, moment))
+        for file_name in sorted(names):
+            stem = file_name[:-4]
+            base, _, suffix = stem.rpartition("_")
+            name, moment = (base, suffix) if base and suffix in results.STAT_TYPES else (stem, None)
+            out.append(self._stat_spec(stats_dir, name, moment))
+        return tuple(out)
+
+    @staticmethod
+    def _stat_spec(stats_dir: Path, name: str, moment: Optional[str]) -> StatSpec:
+        """Description of one statistics file from the catalog."""
+        info = (results.STATISTICS_FIELDS.get(name)
+                or results.discover_depth_fields(stats_dir).get(name) or {})
+        label = LABEL_OVERRIDES.get(name, info.get("label", name))
+        if moment is not None:
+            label = f"{results.STAT_LABELS.get(moment, moment)} {label}"
+        path = stats_dir / (f"{name}.bin" if moment is None else f"{name}_{moment}.bin")
+        if path.name in ice_products.RETENTION_FILES or path.name == "ice_depth_flux.bin":
+            label += " (criterion checked when read)"
+        return StatSpec(field=name, moment=moment, label=label,
+                        units=info.get("units") if info else None, path=path,
+                        categorical=bool(info.get("categorical")), flux=FLUX_KIND.get(name))
+
+    def stat(self, field: str, moment: Optional[str] = None, *,
+             age_gyr: float = 1.0,
+             flux_threshold_kgm2s: Optional[float] = None) -> Statistic:
+        """Values of one statistics file, with its label and, for ice, its record.
+
+        The file must start with a uint32 count equal to ``n_faces`` and hold
+        that many float32 values and nothing else. A file without the count,
+        or of any other size, is refused, never read as a bare array.
+
+        An ice product is read only together with the run's own record of
+        it. The retention products (``ice_depth`` and its companions) must
+        match their checksums in ``statistics/ice_retention.txt``, and the
+        age recorded there must equal ``age_gyr``. ``ice_depth_flux`` needs
+        ``flux_threshold_kgm2s`` equal to the threshold the run recorded.
+        An ``ice_depth.bin`` written before the retention criterion is
+        refused, because the threshold it was made with is not recorded.
+
+        Parameters
+        ----------
+        field : str
+            Field name, e.g. ``'temperature'`` or ``'ice_depth'``.
+        moment : {'avg', 'max', 'min'} or None, optional
+            Statistic over the output window, or None (default) for a
+            product written as ``<field>.bin``.
+        age_gyr : float, optional
+            Retention age [Gyr] the caller means by ice stability. Default 1,
+            the standard criterion: ice is stable where a model layer still
+            holds ice after 1 Gyr.
+        flux_threshold_kgm2s : float, optional
+            Sublimation flux threshold [kg m^-2 s^-1] of the legacy flux
+            criterion, required to read ``ice_depth_flux``. It is compared
+            with the recorded value at the 3 significant digits the engine
+            prints.
+
+        Returns
+        -------
+        Statistic
+            The values (a read-only float32 memory map), the description, and
+            the ice record for an ice product.
+
+        Raises
+        ------
+        RunLayoutError
+            If the run has no ``statistics/`` folder.
+        FileNotFoundError
+            If the file is absent.
+        FrameFormatError
+            If the count header or the size does not match ``n_faces``.
+        ptm.ice_products.IceProvenanceError
+            If an ice product's record is missing, does not match the file,
+            or gives another age or threshold than asked for.
+        """
+        stats_dir = self._stats_dir()
+        spec = self._stat_spec(stats_dir, field, moment)
+        if not spec.path.is_file():
+            listed = ", ".join(p.path.name for p in self.stats()) or "none"
+            raise FileNotFoundError(f"{spec.path} is absent. statistics/ holds: {listed}")
+        provenance: Dict[str, str] = {}
+        if spec.path.name in ice_products.RETENTION_FILES:
+            spec, provenance = self._retention_product(stats_dir, spec, age_gyr)
+        elif spec.path.name == "ice_depth_flux.bin":
+            spec, provenance = self._flux_product(stats_dir, spec, flux_threshold_kgm2s)
+        self._check_frame_file(spec.path, what="statistics file")
+        values = np.memmap(spec.path, dtype="<f4", mode="r", offset=_HEADER_BYTES,
+                           shape=(self.n_faces,))
+        return Statistic(values=values, spec=spec, provenance=provenance)
+
+    def _retention_product(self, stats_dir: Path, spec: StatSpec, age_gyr: float
+                           ) -> Tuple[StatSpec, Dict[str, str]]:
+        """Description of a retention product checked against its record."""
+        prov = ice_products.provenance(stats_dir, spec.path.name)
+        if prov is not None and prov.criterion == ice_products.LEGACY_FLUX:
+            raise ice_products.IceProvenanceError(
+                f"{spec.path}: {prov.reason}. The flux threshold it was made with is not "
+                f"recorded, so it is not read as an ice-stability product. "
+                f"ptm.Results.stat reads it with a warning.")
+        ice_products.require_retention(stats_dir, spec.path.name)
+        record = _ice_record_text(stats_dir)
+        match = _AGE_RE.search(record)
+        if match is None:
+            raise ice_products.IceProvenanceError(
+                f"{spec.path}: statistics/{ice_products.RETENTION_RECORD} records no "
+                f"age_gyr, so the age of the product is unknown")
+        age = float(match.group(1))
+        if not math.isclose(age, age_gyr, rel_tol=1e-9, abs_tol=0.0):
+            raise ice_products.IceProvenanceError(
+                f"{spec.path} is the retention product for an age of {age:g} Gyr "
+                f"(statistics/{ice_products.RETENTION_RECORD}), not {age_gyr:g} Gyr. "
+                f"Pass age_gyr={age:g} to read it as what it is.")
+        if spec.field == "ice_depth":
+            # Facets with no ice within the column hold the column bottom
+            label = (f"Ice-Table Depth after {age:g} Gyr (Retention Criterion, Column "
+                     f"Bottom Where No Ice Remains: a Lower Bound)")
+        else:
+            label = f"{_catalog_label(spec.field)} (Retention Criterion, Age {age:g} Gyr)"
+        return (StatSpec(spec.field, spec.moment, label, spec.units, spec.path,
+                         spec.categorical, spec.flux),
+                {"criterion": "retention", "age_gyr": f"{age:g}",
+                 "meaning": _record_meaning(record, spec.path.name),
+                 "verified_by": f"CRC-32 equals statistics/{ice_products.RETENTION_RECORD}"})
+
+    def _flux_product(self, stats_dir: Path, spec: StatSpec,
+                      threshold: Optional[float]) -> Tuple[StatSpec, Dict[str, str]]:
+        """Description of the flux-criterion depth checked against its threshold."""
+        recorded, source = _recorded_flux_threshold(self.path, stats_dir)
+        if recorded is None:
+            raise ice_products.IceProvenanceError(
+                f"{spec.path}: the flux threshold is not recorded unambiguously "
+                f"({source}), so the file is not read")
+        if threshold is None:
+            raise ice_products.IceProvenanceError(
+                f"{spec.path} is the legacy flux-criterion depth for J0 = "
+                f"{recorded:g} kg m^-2 s^-1 ({source}). Pass "
+                f"flux_threshold_kgm2s={recorded:g} to read it.")
+        if float(f"{threshold:.3g}") != recorded:
+            raise ice_products.IceProvenanceError(
+                f"{spec.path} was made with J0 = {recorded:g} kg m^-2 s^-1 "
+                f"({source}), not {threshold:g}")
+        label = f"Ice Depth, Flux Criterion J0 = {recorded:g} kg m^-2 s^-1"
+        return (StatSpec(spec.field, spec.moment, label, spec.units, spec.path,
+                         spec.categorical, spec.flux),
+                {"criterion": "flux (legacy)",
+                 "flux_threshold_kgm2s": f"{recorded:g}",
+                 "meaning": "depth where the mean sublimation flux falls below J0",
+                 "verified_by": f"threshold from {source}. No checksum ties the "
+                                f"file to the record."})
+
+
+#: Retention age line of ``ice_retention.txt``, as iceRetentionProvenance writes it
+_AGE_RE = re.compile(r"^age_gyr:\s*(\S+)\s*$", re.MULTILINE)
+
+#: Flux threshold as iceThresholdSummary prints it
+_J0_RE = re.compile(r"J0 = ([-+0-9.eE]+) kg m\^-2 s\^-1")
+
+
+def _catalog_label(name: str) -> str:
+    """Label of a statistics field from the catalog, or its name."""
+    return results.STATISTICS_FIELDS.get(name, {}).get("label", name)
+
+
+def _recorded_flux_threshold(run_path: Path, stats_dir: Path) -> Tuple[Optional[float], str]:
+    """Flux threshold [kg m^-2 s^-1] the run recorded, and where.
+
+    ``ptm_merge_chunks`` writes it to ``statistics/ice_depth_flux_threshold.txt``
+    and the engine to ``provenance.txt``. Returns None with the reason when
+    neither records it or the two disagree.
+    """
+    sources = []
+    text_file = stats_dir / "ice_depth_flux_threshold.txt"
+    if text_file.is_file():
+        sources.append((text_file.read_text(errors="replace"),
+                        "statistics/ice_depth_flux_threshold.txt"))
+    prov = run_path / "provenance.txt"
+    if prov.is_file():
+        sources += [(line, "provenance.txt ice_depth_flux_threshold")
+                    for line in prov.read_text(errors="replace").splitlines()
+                    if line.startswith("ice_depth_flux_threshold=")]
+    values = [(float(m.group(1)), where) for text, where in sources
+              for m in [_J0_RE.search(text)] if m]
+    if not values:
+        return None, "no flux threshold recorded"
+    if len({v for v, _ in values}) > 1:
+        return None, "recorded thresholds disagree: " + "; ".join(
+            f"{where} {v:g}" for v, where in values)
+    return values[0][0], (" and ".join(dict.fromkeys(w for _, w in values))
+                          + ", printed to 3 significant digits")
+
+
+def _ice_record_text(stats_dir: Path) -> str:
+    """Text of ``statistics/ice_retention.txt``, or ``''`` if absent."""
+    path = stats_dir / ice_products.RETENTION_RECORD
+    return path.read_text(errors="replace") if path.is_file() else ""
+
+
+def _record_meaning(record: str, file_name: str) -> str:
+    """The record's own description of one file, from its ``files:`` line.
+
+    The line lists ``name (description), ...`` with parentheses that may
+    nest. Returns ``''`` when the file is not described.
+    """
+    for line in record.splitlines():
+        if not line.startswith("files:"):
+            continue
+        start = line.find(f"{file_name} (")
+        if start < 0:
+            return ""
+        i = start + len(file_name) + 2
+        depth, j = 1, i
+        while j < len(line) and depth:
+            depth += {"(": 1, ")": -1}.get(line[j], 0)
+            j += 1
+        return line[i:j - 1] if depth == 0 else ""
+    return ""
 
 
 def _quantize_u16(values: np.ndarray) -> QuantizedFrame:

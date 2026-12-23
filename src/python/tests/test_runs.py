@@ -323,6 +323,193 @@ def test_series_gathers_exact_values(tmp):
     expect_raises(TypeError, "integer", lambda: run.frame("temperature", 1.0))
 
 
+# --- Run.stat() and the series cache -------------------------------------------
+#
+# Run.stat() refuses statistics files without the count header or of the wrong
+# size, and reads an ice product only with a matching record of its criterion,
+# age or threshold. A series cache is written only on request, gives the frame
+# values bit for bit, and is not used once a frame file changes.
+
+import os                                                       # noqa: E402
+
+from ptm import ice_products                                    # noqa: E402
+from ptm import series_cache                                    # noqa: E402
+
+
+def write_retention(stats, n_faces, age="1", names=ice_products.RETENTION_FILES):
+    """Retention products and ice_retention.txt with their CRC-32, as
+    writeIceRetentionProducts writes them."""
+    lines = ["criterion: ice retention after an age (retention-v2)", "body: Moon",
+             f"age_gyr: {age}",
+             "files: ice_depth.bin (m; ice-table depth at the age, z_bot where none), "
+             "ice_retention_class.bin (0 top layer, 1 at depth, 2 none within the column "
+             "(censored), 255 not evaluated); all uint32 N + N float32"]
+    for i, name in enumerate(names):
+        write_frame(stats / name, field_values(name, i, n_faces))
+        lines.append(f"file_crc32: {name} {zlib.crc32((stats / name).read_bytes()):08x}")
+    (stats / "ice_retention.txt").write_text("\n".join(lines) + "\n")
+
+
+def test_stat_reads_exact_values_and_labels(tmp):
+    root, _, faces, _, _ = make_single(tmp / "run")
+    stats = root / "statistics"
+    values = field_values("temperature_max", 0, len(faces))
+    write_frame(stats / "temperature_max.bin", values)
+    write_frame(stats / "illumination_avg.bin", values)
+    write_frame(stats / "ice_retention_class.bin", values)
+    run = runs.open(root)
+    got = run.stat("temperature", "max")
+    assert same_bits(got.values, values) and isinstance(got.values, np.memmap)
+    assert (got.spec.label, got.spec.units) == ("Maximum Temperature", "K")
+    illum = run.stat("illumination", "avg").spec
+    assert "Incident" in illum.label and "Total" not in illum.label and illum.flux == "incident"
+    per_step, *_ = make_single(tmp / "per_step", fields=("illumination",))
+    assert "Incident" in runs.open(per_step).field("illumination").label
+    listed = {(s.field, s.moment) for s in run.stats()}
+    assert {("temperature", "max"), ("illumination", "avg")} <= listed
+    assert [s.categorical for s in run.stats() if s.field == "ice_retention_class"] == [True]
+
+
+def test_stat_refuses_headerless_or_mismatched_files(tmp):
+    root, _, faces, _, _ = make_single(tmp / "run")
+    stats = root / "statistics"
+    stats.mkdir()
+    values = field_values("t", 0, len(faces))
+    run = runs.open(root)
+    (stats / "temperature_avg.bin").write_bytes(values.tobytes())
+    expect_raises(runs.FrameFormatError, "statistics file", lambda: run.stat("temperature", "avg"))
+    write_frame(stats / "temperature_avg.bin", values, count=len(faces) + 1)
+    expect_raises(runs.FrameFormatError, "count header", lambda: run.stat("temperature", "avg"))
+    write_frame(stats / "temperature_avg.bin", np.append(values, 1.0), count=len(faces))
+    expect_raises(runs.FrameFormatError, "bytes", lambda: run.stat("temperature", "avg"))
+    expect_raises(FileNotFoundError, "absent", lambda: run.stat("temperature", "min"))
+    chunked, *_ = make_chunked(tmp / "chunked")
+    expect_raises(runs.RunLayoutError, "ptm_merge_chunks",
+                  lambda: runs.open(chunked).stat("temperature", "max"))
+
+
+def test_stat_ice_needs_its_own_record_and_age(tmp):
+    root, _, faces, _, _ = make_single(tmp / "run")
+    stats = root / "statistics"
+    stats.mkdir()
+    write_retention(stats, len(faces), age="1")
+    run = runs.open(root)
+    depth = run.stat("ice_depth")
+    assert depth.spec.label == ("Ice-Table Depth after 1 Gyr (Retention Criterion, Column "
+                                "Bottom Where No Ice Remains: a Lower Bound)")
+    assert (run.stat("ice_column_lifetime").spec.label
+            == "Column Ice Lifetime (Retention Criterion, Age 1 Gyr)")
+    listed = {s.field: s.label for s in run.stats()}
+    assert listed["ice_depth"].endswith("(criterion checked when read)")
+    assert depth.spec.units == "m" and depth.provenance["age_gyr"] == "1"
+    assert depth.provenance["meaning"] == "m; ice-table depth at the age, z_bot where none"
+    assert "(censored)" in run.stat("ice_retention_class").provenance["meaning"]
+    expect_raises(ice_products.IceProvenanceError, "age_gyr=1",
+                  lambda: run.stat("ice_depth", age_gyr=0.1))
+    write_retention(stats, len(faces), age="3")
+    expect_raises(ice_products.IceProvenanceError, "age of 3 Gyr",
+                  lambda: run.stat("ice_depth"))
+    assert "after 3 Gyr (Retention Criterion" in run.stat("ice_depth", age_gyr=3).spec.label
+    write_frame(stats / "ice_depth.bin", field_values("other", 9, len(faces)))
+    expect_raises(ice_products.IceProvenanceError, "checksum",
+                  lambda: run.stat("ice_depth", age_gyr=3))
+    (stats / "ice_retention.txt").unlink()
+    expect_raises(ice_products.IceProvenanceError, "threshold it was made with is not recorded",
+                  lambda: run.stat("ice_depth"))
+
+
+def test_stat_flux_ice_depth_needs_the_recorded_threshold(tmp):
+    root, _, faces, _, _ = make_single(tmp / "run")
+    stats = root / "statistics"
+    write_frame(stats / "ice_depth_flux.bin", field_values("flux", 0, len(faces)))
+    run = runs.open(root)
+    expect_raises(ice_products.IceProvenanceError, "not recorded",
+                  lambda: run.stat("ice_depth_flux", flux_threshold_kgm2s=3e-14))
+    # The line ptm_merge_chunks writes, from iceThresholdSummary
+    (stats / "ice_depth_flux_threshold.txt").write_text(
+        "J0 = 3e-14 kg m^-2 s^-1 = 947 kg m^-2 Gyr^-1 (1.03 m of ice per Gyr at 917 kg m^-3; "
+        "bare ice at 114.4 K); grain_hop_length_um=75; surface rule mu<E(0)> <= J0\n")
+    expect_raises(ice_products.IceProvenanceError, "flux_threshold_kgm2s=3e-14",
+                  lambda: run.stat("ice_depth_flux"))
+    expect_raises(ice_products.IceProvenanceError, "not 3.17e-17",
+                  lambda: run.stat("ice_depth_flux", flux_threshold_kgm2s=3.17e-17))
+    got = run.stat("ice_depth_flux", flux_threshold_kgm2s=3.0e-14)
+    assert "J0 = 3e-14" in got.spec.label and "No checksum" in got.provenance["verified_by"]
+    # provenance.txt naming another threshold than the statistics record
+    (root / "provenance.txt").write_text(
+        "ice_depth_flux_threshold=J0 = 3.17e-17 kg m^-2 s^-1 = 1 kg m^-2 Gyr^-1\n")
+    expect_raises(ice_products.IceProvenanceError, "disagree",
+                  lambda: run.stat("ice_depth_flux", flux_threshold_kgm2s=3e-14))
+
+
+# --- series cache ----------------------------------------------------------------
+
+def test_series_cache_is_exact_and_written_only_on_request(tmp):
+    root, _, faces, _, expected = make_single(tmp / "run", n_steps=7)
+    nan_frame = expected[("temperature", 3)].copy()
+    nan_frame[5] = np.nan
+    write_frame(root / "temperature" / "temperature_000003.bin", nan_frame)
+    expected[("temperature", 3)] = nan_frame
+    run = runs.open(root)
+    cache_dir = tmp / "cache"
+    assert run.series_cache("temperature", cache_dir) is None
+    assert not cache_dir.exists(), "asking for the state must not write a cache"
+    state = run.series_cache("temperature", cache_dir, build=True)
+    assert state.valid and state.steps == tuple(range(7))
+    for face in (0, 5, len(faces) - 1):
+        want = np.array([expected[("temperature", s)][face] for s in range(7)])
+        assert same_bits(run.series("temperature", face), want)
+    gathered = runs.open(root).series("temperature", [5, 2], steps=[6, 3, 0])
+    assert same_bits(run.series("temperature", [5, 2], steps=[6, 3, 0]), gathered)
+    assert not (root / series_cache.CACHE_DIR_NAME).exists()
+
+
+def test_series_cache_is_not_used_once_a_frame_changes(tmp):
+    root, _, faces, _, expected = make_single(tmp / "run", n_steps=5)
+    run = runs.open(root)
+    cache_dir = tmp / "cache"
+    run.series_cache("temperature", cache_dir, build=True)
+    new = expected[("temperature", 2)] + np.float32(1.0)
+    path = root / "temperature" / "temperature_000002.bin"
+    write_frame(path, new)
+    os.utime(path, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns + 10**9))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        got = run.series("temperature", 4)
+    assert got[2] == new[4], "a stale cache must not be read"
+    assert any("changed since the cache was built" in str(w.message) for w in caught)
+    state = run.series_cache("temperature", cache_dir, build=True)
+    assert state.valid and run.series("temperature", 4)[2] == new[4]
+    data, _ = series_cache.cache_paths(cache_dir.resolve(), run.path, "temperature")
+    os.utime(data, ns=(data.stat().st_atime_ns, data.stat().st_mtime_ns + 10**9))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        run.series("temperature", 4)
+    assert any("cache file changed" in str(w.message) for w in caught)
+    with open(data, "r+b") as handle:
+        handle.truncate(data.stat().st_size - 4)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        run.series("temperature", 4)
+    assert any("not the recorded size" in str(w.message) for w in caught)
+
+
+def test_series_cache_needs_a_writable_folder(tmp):
+    root, *_ = make_single(tmp / "run")
+    run = runs.open(root)
+    os.chmod(root, 0o555)
+    try:
+        if os.access(root, os.W_OK):
+            print("     (skipped: running with permission to write anywhere)")
+            return
+        expect_raises(series_cache.SeriesCacheError, "Pass cache_dir",
+                      lambda: run.series_cache("temperature", build=True))
+    finally:
+        os.chmod(root, 0o755)
+    state = run.series_cache("temperature", build=True)
+    assert state.valid and (root / series_cache.CACHE_DIR_NAME).is_dir()
+
+
 def test_u16_is_named_lossy_and_within_half_a_step(tmp):
     root, _, _, _, expected = make_single(tmp / "u16")
     path = root / "direct_solar" / "direct_solar_000004.bin"
@@ -939,6 +1126,13 @@ TESTS = [
     test_fields_carry_catalog_labels_and_units,
     test_sparse_field_lists_its_steps_and_raises_on_the_others,
     test_series_gathers_exact_values,
+    test_stat_reads_exact_values_and_labels,
+    test_stat_refuses_headerless_or_mismatched_files,
+    test_stat_ice_needs_its_own_record_and_age,
+    test_stat_flux_ice_depth_needs_the_recorded_threshold,
+    test_series_cache_is_exact_and_written_only_on_request,
+    test_series_cache_is_not_used_once_a_frame_changes,
+    test_series_cache_needs_a_writable_folder,
     test_u16_is_named_lossy_and_within_half_a_step,
     test_geometry_is_the_stored_mesh_and_is_kept,
     test_chunked_run_steps_continue_across_chunks,
