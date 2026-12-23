@@ -7,7 +7,10 @@ writes ``job/exit.json`` and then ``job/complete.json`` with the output
 checks. The job outlives the process that submitted it. :func:`attach` opens
 a job from its folder, and :meth:`Job.status` judges its state from these
 files alone. A job is ``DONE`` only when its completion record exists and
-every output check passed. GPU jobs are not accepted yet.
+every output check passed. A GPU job is admitted only under the local
+machine policy, one at a time per machine, and is stopped at its temperature
+limits (:mod:`ptm.gpu_admission`); :func:`gpu_admission` runs those checks
+without launching anything.
 """
 
 from __future__ import annotations
@@ -49,6 +52,7 @@ __all__ = [
     "command",
     "engine_environment",
     "engine_identity",
+    "gpu_admission",
     "list_jobs",
     "output_checks",
     "parse_progress",
@@ -676,7 +680,9 @@ def submit(config: Union[str, Path], outdir: Union[str, Path], host: Optional[st
            *, exe: Optional[Union[str, Path]] = None, cwd: Optional[Union[str, Path]] = None,
            extra_args: Sequence[str] = (), env: Optional[Mapping[str, str]] = None,
            heartbeat_s: float = HEARTBEAT_S, stall_minutes: float = STALL_MINUTES,
-           start_timeout_s: float = 60.0) -> "Job":
+           start_timeout_s: float = 60.0,
+           machine_policy: Optional[Union[str, Path]] = None,
+           gpu_approval: Optional[str] = None) -> "Job":
     """Launch the engine on one configuration as a detached job.
 
     The job record ``outdir/job/job.json`` is written before anything is
@@ -713,6 +719,13 @@ def submit(config: Union[str, Path], outdir: Union[str, Path], host: Optional[st
         ``STALLED`` [min], default :data:`STALL_MINUTES`.
     start_timeout_s : float, optional
         Time allowed for the supervisor to start the engine [s].
+    machine_policy : str or pathlib.Path, optional
+        Machine policy for a GPU job. Default
+        :data:`ptm.gpu_admission.DEFAULT_POLICY`. Not read for a CPU job.
+    gpu_approval : str, optional
+        Approval note for a GPU job that may run longer than the policy's
+        ``require_attended_over_h``, recorded in the job record. Without it
+        a GPU job is stopped after that many hours.
 
     Returns
     -------
@@ -721,9 +734,10 @@ def submit(config: Union[str, Path], outdir: Union[str, Path], host: Optional[st
     Raises
     ------
     JobRefused
-        If the job would use a GPU, the output folder is not empty, the
-        configuration is not a YAML mapping, an argument names the output or
-        the configuration, or a view-factor file does not match the mesh.
+        If a GPU job fails an admission check of :func:`gpu_admission`, the
+        output folder is not empty, the configuration is not a YAML mapping,
+        an argument names the output or the configuration, or a view-factor
+        file does not match the mesh.
     NotImplementedError
         If ``host`` is given.
     FileNotFoundError
@@ -755,12 +769,6 @@ def submit(config: Union[str, Path], outdir: Union[str, Path], host: Optional[st
         raise JobRefused("extra_args names --output or --config. The job sets both, from "
                          "outdir and config.")
     gpu = _gpu_requests(cfg, args)
-    if gpu:
-        raise JobRefused(
-            f"GPU jobs are not accepted yet: the rule that admits them (one GPU job per "
-            f"machine, a local machine policy, temperature limits) is not in place. "
-            f"{config.name} asks for a GPU: {'; '.join(gpu)}. Set these to false for a "
-            f"CPU run, or run on the GPU outside ptm.jobs.")
     if outdir.exists() and (not outdir.is_dir() or any(outdir.iterdir())):
         raise JobRefused(f"{outdir} is not an empty folder. A job writes into a folder of "
                          f"its own, so that its outputs are not mixed with another run's.")
@@ -776,6 +784,15 @@ def submit(config: Union[str, Path], outdir: Union[str, Path], host: Optional[st
     radiation = (_truthy(_dotted(cfg, "radiation.enabled"))
                  or "--radiation-exchange" in args)
     view_factors = _check_view_factors(cfg, inputs, radiation)
+    identity = engine_identity(exe, passed)
+    gpu_record: Dict[str, Any] = {"requested": False, "keys_read": list(_GPU_KEYS)}
+    if gpu:
+        from . import gpu_admission as admission
+        gpu_record = dict(admission.admit(
+            config, cfg, exe, gpu, libraries=_project_libraries(identity),
+            policy_path=machine_policy, approval=gpu_approval), keys_read=list(_GPU_KEYS))
+    elif gpu_approval is not None:
+        warnings.warn("gpu_approval is given for a CPU job and is not used", stacklevel=2)
 
     argv = engine_run.build_command(exe, config, cfg) + args + ["--output", str(outdir)]
     job_dir = outdir / JOB_DIR
@@ -797,12 +814,12 @@ def submit(config: Union[str, Path], outdir: Union[str, Path], host: Optional[st
                      + ", ".join(ENGINE_ENV_NAMES) + ", and those given to submit"),
         },
         "engine_env": {"entries": env_entries, "notes": env_notes, "effective": effective},
-        "engine": engine_identity(exe, passed),
+        "engine": identity,
         "config": {"path": str(config), "size_bytes": config.stat().st_size,
                    "sha256": _sha256(config)},
         "inputs": inputs,
         "view_factors": view_factors,
-        "gpu": {"requested": False, "keys_read": list(_GPU_KEYS)},
+        "gpu": gpu_record,
         "radiation_enabled": radiation,
         "heartbeat_s": float(heartbeat_s),
         "stall_minutes": float(stall_minutes),
@@ -838,6 +855,64 @@ def submit(config: Union[str, Path], outdir: Union[str, Path], host: Optional[st
     raise RuntimeError(f"the supervisor of {outdir} wrote no heartbeat within "
                        f"{start_timeout_s:.0f} s. The folder is kept as it is, so remove "
                        f"it before submitting there again. The supervisor log ends:\n{tail}")
+
+
+def _project_libraries(identity: Mapping[str, Any]) -> List[str]:
+    """Shared libraries of the engine outside the system folders, which may hold its commit."""
+    return [lib["path"] for lib in identity.get("libraries", [])
+            if lib.get("path", "UNKNOWN") != "UNKNOWN"
+            and not lib["path"].startswith(("/usr/lib/", "/System/", "/lib", "/usr/lib64"))]
+
+
+def gpu_admission(config: Union[str, Path], *, exe: Optional[Union[str, Path]] = None,
+                  cwd: Optional[Union[str, Path]] = None, extra_args: Sequence[str] = (),
+                  machine_policy: Optional[Union[str, Path]] = None,
+                  gpu_approval: Optional[str] = None,
+                  clock: Optional[Any] = None) -> Dict[str, Any]:
+    """The admission checks of a GPU job, without taking the lock or starting anything.
+
+    The same checks :func:`submit` makes for a GPU job, in the same order
+    (:func:`ptm.gpu_admission.admit`): the machine policy, the GPU lock, the
+    idle time since the last GPU process, the engine's source, the
+    temperature monitor and the preflight commands. The preflight commands are
+    run, so a dry run is only as free of effects as they are.
+
+    Parameters
+    ----------
+    config : str or pathlib.Path
+        YAML configuration.
+    exe, cwd, extra_args, machine_policy, gpu_approval
+        As for :func:`submit`.
+    clock : callable, optional
+        Present time [s since the epoch]. Default :func:`time.time`.
+
+    Returns
+    -------
+    dict
+        The ``gpu`` block the job record would hold, or ``{"requested":
+        False, ...}`` for a CPU job, which needs no admission.
+
+    Raises
+    ------
+    JobRefused
+        At the first check that fails.
+    """
+    import yaml
+    from . import gpu_admission as admission
+    config = Path(config).expanduser().resolve()
+    cfg = yaml.safe_load(config.read_text())
+    if not isinstance(cfg, dict):
+        raise JobRefused(f"{config} does not hold a YAML mapping")
+    requests = _gpu_requests(cfg, [str(a) for a in extra_args])
+    if not requests:
+        return {"requested": False, "keys_read": list(_GPU_KEYS),
+                "note": "a CPU job: no GPU admission is needed"}
+    exe, _ = engine_run.resolve_engine(exe=exe, cwd=cwd, config=config)
+    identity = engine_identity(exe, engine_environment()[0])
+    return admission.admit(config, cfg, exe, requests,
+                           libraries=_project_libraries(identity),
+                           policy_path=machine_policy, approval=gpu_approval,
+                           clock=clock or time.time)
 
 
 # --- reading a job --------------------------------------------------------------
@@ -956,12 +1031,15 @@ class Job:
         if complete is not None:
             code = complete.get("exit_code")
             failed = next((c for c in complete.get("checks", []) if not c["passed"]), None)
-            if code == 0 and failed is None and complete.get("checks"):
+            stopped = complete.get("stop_reason")
+            if code == 0 and failed is None and complete.get("checks") and not stopped:
                 return JobStatus("DONE", f"exit code 0 and all {len(complete['checks'])} "
                                          f"output checks passed", age, progress, 0.0,
                                  "finished", 0)
-            if code != 0:
-                why = complete.get("stop_reason") or f"the engine exited with code {code}"
+            if stopped:
+                why = stopped
+            elif code != 0:
+                why = f"the engine exited with code {code}"
             elif failed is None:
                 why = "the completion record lists no output check"
             else:
@@ -970,7 +1048,7 @@ class Job:
                              None if failed is None else failed["name"])
         if exited is not None:
             code = exited.get("exit_code")
-            if code != 0:
+            if code != 0 or exited.get("stop_reason"):
                 return JobStatus("FAILED", exited.get("stop_reason")
                                  or f"the engine exited with code {code}",
                                  age, progress, None, "not running", code)

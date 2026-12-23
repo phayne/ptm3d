@@ -1,0 +1,73 @@
+# Machine policy for GPU jobs launched through ptm.jobs (example).
+#
+# Copy this file to ~/.ptm3d/machine_policy.yaml on the machine that runs the
+# engine, and set each value for that machine. The policy is local
+# configuration: keep it out of the repository. Without a policy, ptm.jobs
+# refuses every GPU job, and CPU jobs never read it.
+#
+# A GPU job is one whose configuration sets thermal.use_gpu,
+# radiation.use_gpu or illumination.use_gpu to true, or whose command line
+# names a GPU flag. Before such a job starts, ptm.jobs checks, in order:
+#   1. this file: every key below is known and in range;
+#   2. the GPU lock (gpu.lock_path) is free;
+#   3. at least gpu.min_idle_s seconds have passed since the last release;
+#   4. the engine binary was built from the commit of its git checkout, and
+#      the checkout has no uncommitted change to a tracked file;
+#   5. the monitor command prints a temperature;
+#   6. each preflight command exits 0.
+# Check a configuration without launching anything with
+#   python3 -c "from ptm import jobs; print(jobs.gpu_admission('run.yaml'))"
+#
+# Temperatures here are GPU die temperatures in degrees Celsius, as the
+# monitor command reports them (hardware readings, not model output).
+
+gpu:
+  # Folder created with mkdir while a GPU job runs (mkdir is atomic). It holds
+  # owner.json (job id, pid, host, time). A held lock refuses a new GPU job
+  # with the owner shown. A lock whose owner is gone is reported as stale and
+  # is still refused: remove it yourself once you know no GPU work runs.
+  # Other tools that take the same folder with mkdir exclude ptm.jobs, and
+  # are excluded by it.
+  lock_path: /tmp/ptm3d_gpu.lock
+
+  # File recording the last release of the lock, for min_idle_s. Default: the
+  # lock path with ".released" appended. Releases by tools that do not write
+  # it are not seen.
+  # release_record: /tmp/ptm3d_gpu.lock.released
+
+  # GPU jobs at a time on this machine. Only 1 is supported.
+  max_concurrent: 1
+
+  # Least time between the end of one GPU process and the start of the next
+  # [s]. At least 120.
+  min_idle_s: 120
+
+  # Commands run before a GPU job starts; each must exit 0, and their output
+  # goes into the job record. {config} is replaced by the configuration path,
+  # and ~ is expanded. They decide, for example, whether the device set the
+  # configuration asks for is allowed under the present cooling. [] for none.
+  preflight:
+    - ~/bin/check_gpu_cooling.sh {config}
+
+  # Command printing the GPU die temperatures [C]: one reading per nonblank
+  # line, the temperature the last field of the line, e.g.
+  #   die 0 54.0
+  #   die 1 57.5
+  # It is run once before the launch and then every monitor_every_s seconds.
+  # Three failed readings in a row stop the job.
+  monitor: ~/bin/gpu_die_temperatures.sh
+  monitor_every_s: 30
+
+  # A reading at or above stop_c stops the job's own process group (and no
+  # other process). Readings above soft_stop.above_c for soft_stop.for_s
+  # seconds also stop it. The job then ends FAILED with "temperature stop" and
+  # the reading in its completion record.
+  stop_c: 90
+  soft_stop:
+    above_c: 80
+    for_s: 120
+
+  # A GPU job submitted without an approval note (submit(..., gpu_approval=
+  # "who approved it, and when")) is stopped after this many hours
+  # ("time stop"). With a note, which goes into the job record, it is not.
+  require_attended_over_h: 4

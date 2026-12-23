@@ -18,7 +18,7 @@ What is checked:
    UNKNOWN for a run launched outside ptm.jobs or a job with no heartbeat.
 2. The job outlives the process that submitted it and completes.
 3. A stop at a boundary signals nothing, a forced stop ends the engine.
-4. GPU settings, a view-factor file of another mesh, a non-empty output
+4. GPU settings without a machine policy, a view-factor file of another mesh, a non-empty output
    folder and --output in the arguments are refused before anything runs.
 5. The record holds the engine's environment (names only for the rest), the
    engine and config digests, and command() reproduces the engine's
@@ -370,12 +370,16 @@ def test_gpu_settings_are_refused(tmp):
     for text in ("thermal:\n  use_gpu: true\n", "illumination:\n  use_gpu: yes\n",
                  "radiation:\n  enabled: false\n  use_gpu: 'true'\n"):
         config.write_text(text)
-        expect_refused("GPU jobs are not accepted yet",
-                       lambda: jobs.submit(config, Path(tmp) / "gpu", exe=exe, cwd=tmp))
+        # A policy path of the test, so that no machine policy of the host is read
+        expect_refused("GPU jobs need a machine policy",
+                       lambda: jobs.submit(config, Path(tmp) / "gpu", exe=exe, cwd=tmp,
+                                           machine_policy=Path(tmp) / "no_policy.yaml"))
     exe, config, _ = setup(tmp)
-    expect_refused("command-line flag --use-gpu-thermal",
-                   lambda: jobs.submit(config, Path(tmp) / "gpu", exe=exe, cwd=tmp,
-                                       extra_args=["--use-gpu-thermal"]))
+    exc = expect_refused("GPU jobs need a machine policy",
+                         lambda: jobs.submit(config, Path(tmp) / "gpu", exe=exe, cwd=tmp,
+                                             extra_args=["--use-gpu-thermal"],
+                                             machine_policy=Path(tmp) / "no_policy.yaml"))
+    assert "machine_policy.example.yaml" in str(exc), exc
     assert not (Path(tmp) / "gpu").exists(), "a refused job writes nothing"
 
 

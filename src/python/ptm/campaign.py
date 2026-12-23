@@ -19,8 +19,9 @@ reason. A maximum or minimum over the facets is refused: one facet decides
 it. Each gate has a version, and its definition is recorded with the
 results.
 
-Only CPU jobs are run. A cell whose configuration asks for a GPU is refused,
-as :func:`ptm.jobs.submit` refuses it.
+Only CPU jobs are run. A cell whose configuration asks for a GPU is refused:
+a GPU job is submitted on its own with :func:`ptm.jobs.submit`, under the
+machine's GPU policy (:mod:`ptm.gpu_admission`).
 """
 
 from __future__ import annotations
@@ -1047,10 +1048,9 @@ class Campaign:
                                      self.extra_args)
             if gpu:
                 raise CampaignRefused(
-                    f"cell {cell.name!r} asks for a GPU ({'; '.join(gpu)}). GPU jobs are "
-                    f"not accepted yet: the rule that admits them (one GPU job per "
-                    f"machine, a local machine policy, temperature limits) is not in "
-                    f"place. Campaigns run CPU cells only.")
+                    f"cell {cell.name!r} asks for a GPU ({'; '.join(gpu)}). Campaigns run "
+                    f"CPU cells only. Submit a GPU job on its own with ptm.jobs.submit, "
+                    f"which admits it under the machine's GPU policy.")
         seen: Dict[str, List[str]] = {}
         for cell in given:
             seen.setdefault(json.dumps(cell.as_dict()["overrides"], sort_keys=True),
