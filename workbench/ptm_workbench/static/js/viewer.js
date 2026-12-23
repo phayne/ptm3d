@@ -81,7 +81,8 @@ export class RunViewer {
     els.view.prepend(canvas);
     const [w, h] = this._viewSize();
     this.renderer = createRenderer();
-    await this.renderer.init(canvas, { cssWidth: w, cssHeight: h, dpr: Math.min(window.devicePixelRatio || 1, MAX_DPR),
+    this.appliedRatio = window.devicePixelRatio || 1;
+    await this.renderer.init(canvas, { cssWidth: w, cssHeight: h, dpr: Math.min(this.appliedRatio, MAX_DPR),
       colormaps: this.colormaps });
     this.renderer.setMesh(geometry.vertices, geometry.faces);
     // The indexed mesh (12 bytes per vertex and per facet) is kept for facet centers: the pick
@@ -785,6 +786,10 @@ export class RunViewer {
   _loop(ts) {
     if (this.closed) return;
     requestAnimationFrame(this._loop);
+    // The device pixel ratio changes without a resize when the window moves to a display of
+    // another pixel density or the zoom changes, and a ResizeObserver does not see that; without
+    // this check the view kept the drawing-buffer size of the display it opened on.
+    if ((window.devicePixelRatio || 1) !== this.appliedRatio) this._resize();
     if (this.playing && !this.loading && this.shownKey === `${this.fieldSpec.name}/${this.step}`) {
       const interval = this.speed > 0 ? 1000 / this.speed : 0;
       if (ts - (this.lastAdvance || 0) >= interval) {
@@ -813,7 +818,8 @@ export class RunViewer {
   _resize() {
     if (!this.renderer) return;
     const [w, h] = this._viewSize();
-    this.renderer.resize(w, h, Math.min(window.devicePixelRatio || 1, MAX_DPR));
+    this.appliedRatio = window.devicePixelRatio || 1;
+    this.renderer.resize(w, h, Math.min(this.appliedRatio, MAX_DPR));
     this.dirty = true;
   }
 
