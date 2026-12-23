@@ -61,7 +61,7 @@ import numpy as np
 def _frame_file(directory, name, t):
     """Path of frame ``t`` of component ``name``.
 
-    Index widths of 6 to 12 digits are tried, then the older 4-digit width,
+    Index widths of 6 to 12 digits are tried, then the 4-digit width,
     which is returned if no file exists.
     """
     for w in range(6, 13):
@@ -164,9 +164,10 @@ def read_mesh(path):
     """Face centroids, in the mesh's own units, and outward geometric face normals.
 
     The normal is the cross product of two triangle edges, flipped to point
-    away from the body center. On an icosphere the engine uses the radial
-    direction of the centroid instead, which differs from this by up to a few
-    degrees on a coarse mesh. The file must be binary little-endian with six
+    away from the body center. On an icosphere the engine builds itself
+    (``mesh.resolution``) it uses the radial direction of the centroid
+    instead, which differs from this by up to about 1.9 deg at level 1 and
+    1.2 deg at level 2. The file must be binary little-endian with six
     float64 per vertex and int32 indices followed by two float32 per face.
 
     Returns

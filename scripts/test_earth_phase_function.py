@@ -6,18 +6,19 @@ Runs ``ptm_thermal_sim`` on small generated configs in a temporary directory
 
   P1  EARTH_EMPIRICAL_PHASE_COEFFS in scripts/ptm_primary_flux_check.py equals
       the array in src/cpp/illumination/primary_disk.h.
-  C1  An unknown law is refused by --validate-config (rc 1, value named).
+  C1  --validate-config exits 1 on an unknown law and names the value.
   C2  auto, lambert and earth_empirical are accepted by --validate-config.
-  C3  earth_empirical on Europa, whose primary is Jupiter, is refused (rc 1)
+  C3  A run with earth_empirical on Europa, whose primary is Jupiter, exits 1
       with a message naming the primary and the override key
       primary_phase_function_force_any_primary.
-  C4  With that key set to true the run is not refused, and it warns that
-      Earth's phase curve and Bond albedo 0.294 are applied to JUPITER.
-  C5  An unknown --primary-phase-function value is refused by
-      --validate-config (rc 1, value named).
-  E1  Moon runs over one synodic month (709 steps, about 1 h apart) with each
-      law, ray budget on and off (E0 reports that they complete), are
-      compared with an independent closed-form evaluation from spiceypy
+  C4  With that key set to true the C3 message is absent and the run warns
+      that Earth's phase curve and Bond albedo 0.294 are applied to JUPITER.
+  C5  --validate-config exits 1 on an unknown --primary-phase-function value
+      and names the value.
+  E1  Four Moon runs over one synodic month (709 steps, about 1 h apart), each
+      law with the per-face ray budget on and off, must complete (E0). The two
+      runs with the budget on are compared with an independent closed-form
+      evaluation from spiceypy
       geometry (the engine's kernels and its LT+S, IAU_MOON convention, no
       engine code). On every face whose view of Earth is clear at every step
       (cosine to Earth above sin(alpha_max) + 0.02, alpha_max the largest
@@ -33,16 +34,17 @@ Runs ``ptm_thermal_sim`` on small generated configs in a temporary directory
       where dq is the flux of a 0.163 K rise above the geothermal floor
       temperature. primary_reflected changes only at face-steps where
       primary_ir is positive.
-  E4  provenance.txt records the requested and the resolved law.
+  E4  provenance.txt records the requested law and has a
+      primary_phase_function_effect line.
   E5  A Moon run that does not set the key (auto) writes every .bin file
-      identical to the earth_empirical run, and its provenance says auto
-      resolves to earth_empirical. The same config run with
+      identical to the earth_empirical run, and its provenance records that
+      auto resolved to earth_empirical. The same config run with
       --primary-phase-function lambert matches the lambert run and its
       provenance records lambert.
 
 E1-E5 need the Moon SPICE kernels (python3 scripts/fetch_kernels.py --bodies
 moon) and spiceypy. Without either they are skipped with the reason printed,
-and the verdict line says so. The last line is "[test_earth_phase_function]"
+and the verdict line reports the skip. The last line is "[test_earth_phase_function]"
 followed by PASS or FAIL. The exit status is 1 if any check fails and 0
 otherwise.
 
@@ -170,6 +172,19 @@ def independent(spice, ets, cent, norm, law):
     E = F (2/3) A (R_E/d)^2 Phi_L(a) max(cos theta, 0), with A = 0.306 for
     lambert and the apparent albedo A*(a) for earth_empirical.
 
+    Parameters
+    ----------
+    spice : module
+        spiceypy, with the Moon metakernel loaded.
+    ets : sequence of float
+        Ephemeris times [s past J2000].
+    cent : numpy.ndarray
+        Face centroids in IAU_MOON [km], shape (n_faces, 3).
+    norm : numpy.ndarray
+        Unit face normals, shape (n_faces, 3).
+    law : str
+        "lambert", or any other value for earth_empirical.
+
     Returns
     -------
     E : numpy.ndarray
@@ -245,8 +260,8 @@ def engine_arms(a, work):
             cent = cent / 1000.0
         # The engine's icosphere uses the radial direction of each centroid as
         # the face normal (mesh_utils.cpp, analytic_radial_normals). The
-        # geometric normal differs by up to a few degrees on ico2, about 1
-        # percent in cos theta.
+        # geometric normal differs from it by up to about 1.2 deg on ico2,
+        # which changes cos theta by up to 0.02.
         norm = cent / np.linalg.norm(cent, axis=1)[:, None]
         pred = {law: independent(spice, ets, cent, norm, law) for law in runs}
     finally:

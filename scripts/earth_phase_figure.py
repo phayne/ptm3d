@@ -27,7 +27,7 @@ Usage:
   python3 scripts/earth_phase_figure.py [--run RUN_DIR] [--out PNG] [--json OUT.json]
 
 Needs NumPy and matplotlib. It uses the pretty_plots style when that package
-is installed, and says so when it is not.
+is installed and prints a note when it is not.
 """
 import argparse
 import json

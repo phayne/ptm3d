@@ -6,8 +6,12 @@ primary's geometric sphere. The reference here makes the same assumptions: the
 primary's disk, of angular radius asin(R_p/d_p), covers part of the Sun's
 disk, of angular radius asin(R_sun/d_sun), and the visible fraction is 1 minus
 the overlap area of the two circles (planar lens formula) over the area of the
-Sun's disk. Umbra-cone convergence, refraction and limb darkening are not
-modeled, since the check is of the normalization, not the shadow shape.
+Sun's disk. The disks are those seen from the face, so the umbra and the
+penumbra, including the convergence of the umbra, follow from the geometry.
+Atmospheric refraction and limb darkening are modeled in neither (the
+engine's eclipse frames sample a uniform disk even when
+illumination.solar_limb_darkening is set), so the check is of the
+normalization of the disk sampling, not the shadow shape.
 
 Geometry is evaluated from the probe face, the face of mesh.ply nearest
 ``--lat``/``--lon``, with the Sun and primary positions of body_positions.csv.

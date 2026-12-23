@@ -27,9 +27,10 @@ be 1 to within max(3/n_rays, 1e-6).
 Arm 3, flush limit: as a cube in a facet interior is lowered from 1 m to
 0.01 m, the nadir f_max must not decrease and must exceed 0.99 at 0.01 m.
 
-Arm 4, cube on a mesh vertex: at 0.01 m above a vertex shared by several
-facets, the nadir f_max must stay below 0.5, so that f_max reveals a cube that
-sees several facets equally.
+Arm 4, cube on a mesh vertex: at 0.01 m above a vertex shared by six facets,
+the nadir view is split among them (about 1/4 for each of the two facets
+with a right angle at the vertex, about 1/8 for the other four), and f_max
+must stay below 0.5, so that f_max reveals a cube sitting on a vertex.
 
 Usage:
   python3 scripts/flux_cube_closed_form_check.py \\
@@ -138,7 +139,29 @@ def read_fcg(path):
 def run_geom(binpath, core, out, height, spacing, radius, n_rays, extra=None):
     """Run ptm_flux_cube_geom centered at lat 0, lon 0, cube edge 0.1 m, 8 threads.
 
-    Returns the subprocess.CompletedProcess with captured output.
+    Parameters
+    ----------
+    binpath : str
+        The ptm_flux_cube_geom executable.
+    core : str
+        Mesh PLY.
+    out : str
+        Geometry cache (.fcg) to write.
+    height : float
+        Cube height above the surface [m].
+    spacing : float
+        Lattice spacing [m].
+    radius : float
+        Lattice radius about the center [m].
+    n_rays : int
+        Rays per cube face.
+    extra : list of str, optional
+        Further command-line arguments.
+
+    Returns
+    -------
+    subprocess.CompletedProcess
+        With captured stdout and stderr.
     """
     cmd = [binpath, "--core", core, "--out", out,
            "--center-lat", "0", "--center-lon", "0",
@@ -284,9 +307,10 @@ def arm4(binpath, workdir, n_rays, fails):
     """Arm 4: nadir f_max stays below 0.5 for a cube on a mesh vertex.
 
     On a regular mesh a lattice cube can sit on a vertex, where the nadir row
-    is shared among the facets meeting there however low the cube is. The
-    result is correct for that geometry, and f_max is the per-patch diagnostic
-    that shows it. The cube is 0.01 m above a vertex of an unshifted 1 m grid.
+    is shared among the facets meeting there, the largest share being about
+    1/4 on this grid, however low the cube is. The result is correct for that
+    geometry, and f_max is the per-patch diagnostic that shows it. The cube is
+    0.01 m above a vertex of an unshifted 1 m grid.
     """
     L, cell = 50.0, 1.0
     plane = os.path.join(workdir, "plane_aligned.ply")

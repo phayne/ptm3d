@@ -20,7 +20,7 @@ primary positions relative to the target's center [km]) and, when present,
    present if direct_solar there stays below 5 percent of its maximum outside the
    eclipse steps.
 
-Only deep-umbra steps decide the verdict. The engine traces from each face,
+The verdict uses only the deep-umbra steps. The engine traces from each face,
 not the body center, so near the shadow edge a face on the far limb can
 remain lit (the Moon's radius is about 38 percent of Earth's umbra radius at
 the Moon).
@@ -31,7 +31,7 @@ Usage
                                        [--primary-radius-km 69911]
                                        [--plot output/eclipse_diag/europa.png]
 
-Returns 0 after printing. It exits 1 with a message if the primary is unknown
+Exits 0 after printing. It exits 1 with a message if the primary is unknown
 and no radius is given, body_positions.csv is empty, mesh.ply has no header
 end or is not binary little-endian, or the face index is out of range.
 """
@@ -48,7 +48,7 @@ import numpy as np
 def _frame_file(directory, name, t):
     """Path of frame ``t`` of component ``name``.
 
-    Index widths of 6 to 12 digits are tried, then the older 4-digit width,
+    Index widths of 6 to 12 digits are tried, then the 4-digit width,
     which is returned if no file exists.
     """
     for w in range(6, 13):
@@ -236,7 +236,7 @@ def main(argv=None):
         print("probe face    : %d at lat %.3f lon %.3f (requested %.1f/%.1f)"
               % (face, lat[face], lon[face], args.lat, args.lon))
 
-    # Only steps with b < R_p/2 decide the verdict. The engine traces from each
+    # The verdict uses only steps with b < R_p/2. The engine traces from each
     # face, not the body center, so near the shadow edge a face on the far limb
     # can remain lit.
     deep = (b < 0.5 * rp) & (proj > 0.0)
