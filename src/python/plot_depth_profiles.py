@@ -1,27 +1,19 @@
 #!/usr/bin/env python3
-"""
-Depth Profile Plotter for PTM3D
+"""Plots of the temperature-depth series written for PTM3D locations.
 
-Generates visualization plots from PTM3D depth profile CSV output files.
-Can produce:
-  1. Temperature vs Time for each depth (time series)
-  2. Temperature vs Depth at selected times (depth profiles)
-  3. Combined 2D heatmap (depth x time)
+For each <name>_depths.csv file the script writes <name>_heatmap,
+<name>_timeseries and <name>_profiles (each can be skipped) and
+<name>_combined, a four-panel summary, next to the input or in --output-dir,
+for all depths or those down to --max-depth [m]. Depths are read from the
+"T(z=... m)" column headers, which the engine writes with three decimals.
+ptm_thermal_sim runs this script on its location output unless given
+--no-depth-plots. The exit status is 1 when no input is given. A missing or
+unreadable file is reported and skipped.
 
 Usage:
     python plot_depth_profiles.py <csv_file> [options]
+    python plot_depth_profiles.py <dir> [options]
     python plot_depth_profiles.py --directory <dir> [options]
-
-Options:
-    --output-dir DIR     Output directory for plots (default: same as input)
-    --format FMT         Output format: png, pdf, svg (default: png)
-    --dpi DPI            Resolution for raster formats (default: 150)
-    --style STYLE        Plot style: paper, presentation, minimal (default: paper)
-    --no-heatmap         Skip heatmap plot
-    --no-timeseries      Skip time series plot
-    --no-profiles        Skip depth profile snapshots
-    --time-indices IDX   Comma-separated timestep indices for profile snapshots
-    --max-depth DEPTH    Maximum depth to plot in meters (default: auto)
 """
 
 import argparse
@@ -34,7 +26,7 @@ import re
 
 import numpy as np
 
-# Try to import matplotlib with Agg backend for headless operation
+# Agg backend: plots are written to files, no display is needed
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -44,15 +36,24 @@ import matplotlib.dates as mdates
 
 
 def parse_depth_csv(filepath):
-    """
-    Parse a PTM3D depth profile CSV file.
+    """Read a <name>_depths.csv file.
 
-    Returns:
-        dict with keys:
-            'location': str - location name
-            'times': list of datetime or float
-            'depths': list of float (meters)
-            'temperatures': 2D array [n_times x n_depths]
+    A "# Location:" line gives the name, other '#' lines are skipped, the
+    "time" row gives the depths, and each other row holds a time (ISO 8601, or
+    a number) and one temperature per depth. A row whose time is neither is
+    skipped, and a temperature that is not a number becomes NaN.
+
+    Parameters
+    ----------
+    filepath : str or pathlib.Path
+        CSV file.
+
+    Returns
+    -------
+    dict
+        ``location`` (str, "unnamed" if absent), ``times`` (list of datetime
+        or float), ``depths`` (ndarray [m]) and ``temperatures`` (ndarray of
+        shape (n_times, n_depths) [K]).
     """
     times = []
     depths = []
@@ -66,7 +67,7 @@ def parse_depth_csv(filepath):
             if not row:
                 continue
 
-            # Check for location comment
+            # Location name
             if row[0].startswith('# Location:'):
                 location = row[0].replace('# Location:', '').strip()
                 continue
@@ -75,10 +76,9 @@ def parse_depth_csv(filepath):
             if row[0].startswith('#'):
                 continue
 
-            # Header row - extract depths
+            # Header row: depths from "T(z=0.050 m)" columns
             if row[0].lower() == 'time':
                 for col in row[1:]:
-                    # Parse "T(z=0.050 m)" format
                     match = re.search(r'z=([0-9.]+)', col)
                     if match:
                         depths.append(float(match.group(1)))
@@ -87,11 +87,10 @@ def parse_depth_csv(filepath):
             # Data row
             time_str = row[0]
             try:
-                # Try ISO format first
+                # ISO 8601 time, else a number
                 t = datetime.fromisoformat(time_str.replace('Z', '+00:00'))
                 times.append(t)
             except ValueError:
-                # Fall back to numeric (seconds or hours)
                 try:
                     times.append(float(time_str))
                 except ValueError:
@@ -115,7 +114,10 @@ def parse_depth_csv(filepath):
 
 
 def setup_style(style='paper'):
-    """Configure matplotlib style for publication-quality plots."""
+    """Set matplotlib rcParams for the style 'paper', 'presentation' or 'minimal'.
+
+    Any other name leaves the settings unchanged.
+    """
     if style == 'paper':
         plt.rcParams.update({
             'font.family': 'serif',
@@ -156,14 +158,18 @@ def setup_style(style='paper'):
 
 
 def plot_heatmap(data, output_path, max_depth=None, dpi=150):
-    """
-    Create a 2D heatmap of temperature vs depth and time.
+    """Plot temperature against time and depth as a color map.
 
-    Args:
-        data: dict from parse_depth_csv
-        output_path: path for output image
-        max_depth: maximum depth to show (None = auto)
-        dpi: output resolution
+    Parameters
+    ----------
+    data : dict
+        Series from ``parse_depth_csv``.
+    output_path : str or pathlib.Path
+        Output image.
+    max_depth : float, optional
+        Deepest depth shown [m]. Default None, all depths.
+    dpi : int, optional
+        Resolution of raster output. Default 150.
     """
     fig, ax = plt.subplots(figsize=(10, 6))
 
@@ -178,35 +184,31 @@ def plot_heatmap(data, output_path, max_depth=None, dpi=150):
         depths = depths[depth_mask]
         temps = temps[:, depth_mask]
 
-    # Create time axis (hours from start if datetime, else raw values)
+    # Hours from the first row for times, else the numbers as given
     if isinstance(times[0], datetime):
         t0 = times[0]
         time_hours = np.array([(t - t0).total_seconds() / 3600 for t in times])
         time_label = 'Time (hours from start)'
     else:
         time_hours = np.array(times)
-        # Assume seconds, convert to hours if large
+        # Numbers above 1000 are taken as seconds and shown in hours
         if time_hours.max() > 1000:
             time_hours = time_hours / 3600
             time_label = 'Time (hours)'
         else:
             time_label = 'Time'
 
-    # Create meshgrid for pcolormesh
     T_mesh, Z_mesh = np.meshgrid(time_hours, depths)
 
-    # Plot heatmap (transpose temps so depth is Y axis)
+    # Depth on the y axis, increasing downward
     im = ax.pcolormesh(T_mesh, Z_mesh, temps.T, shading='auto', cmap='inferno')
 
-    # Invert Y axis (depth increases downward)
     ax.invert_yaxis()
 
-    # Labels
     ax.set_xlabel(time_label)
     ax.set_ylabel('Depth (m)')
     ax.set_title(f'Temperature Profile: {data["location"]}')
 
-    # Colorbar
     cbar = fig.colorbar(im, ax=ax, label='Temperature (K)')
 
     plt.tight_layout()
@@ -217,14 +219,21 @@ def plot_heatmap(data, output_path, max_depth=None, dpi=150):
 
 
 def plot_timeseries(data, output_path, max_depth=None, dpi=150):
-    """
-    Create time series plot showing temperature vs time for each depth.
+    """Plot temperature against time, one line per depth.
 
-    Args:
-        data: dict from parse_depth_csv
-        output_path: path for output image
-        max_depth: maximum depth to show (None = auto)
-        dpi: output resolution
+    Lines are colored by depth. A legend, with the first ten depths and the
+    last, is drawn only when there are at most ten depths.
+
+    Parameters
+    ----------
+    data : dict
+        Series from ``parse_depth_csv``.
+    output_path : str or pathlib.Path
+        Output image.
+    max_depth : float, optional
+        Deepest depth shown [m]. Default None, all depths.
+    dpi : int, optional
+        Resolution of raster output. Default 150.
     """
     fig, ax = plt.subplots(figsize=(10, 6))
 
@@ -238,7 +247,7 @@ def plot_timeseries(data, output_path, max_depth=None, dpi=150):
         depths = depths[depth_mask]
         temps = temps[:, depth_mask]
 
-    # Create time axis
+    # Dates for ISO times, else hours (numbers above 1000 taken as seconds)
     if isinstance(times[0], datetime):
         time_axis = times
         ax.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d\n%H:%M'))
@@ -251,11 +260,9 @@ def plot_timeseries(data, output_path, max_depth=None, dpi=150):
         else:
             ax.set_xlabel('Time')
 
-    # Color map for depths
     cmap = plt.cm.viridis
     norm = Normalize(vmin=depths.min(), vmax=depths.max())
 
-    # Plot each depth as a line
     for i, z in enumerate(depths):
         color = cmap(norm(z))
         label = f'{z:.3f} m' if i < 10 or i == len(depths)-1 else None
@@ -264,12 +271,10 @@ def plot_timeseries(data, output_path, max_depth=None, dpi=150):
     ax.set_ylabel('Temperature (K)')
     ax.set_title(f'Temperature Time Series: {data["location"]}')
 
-    # Add colorbar for depth
     sm = ScalarMappable(cmap=cmap, norm=norm)
     sm.set_array([])
     cbar = fig.colorbar(sm, ax=ax, label='Depth (m)')
 
-    # Legend for a few key depths
     if len(depths) <= 10:
         ax.legend(loc='best', fontsize=8)
 
@@ -281,15 +286,21 @@ def plot_timeseries(data, output_path, max_depth=None, dpi=150):
 
 
 def plot_depth_profiles(data, output_path, time_indices=None, max_depth=None, dpi=150):
-    """
-    Create depth profile snapshots at selected times.
+    """Plot temperature against depth at selected times.
 
-    Args:
-        data: dict from parse_depth_csv
-        output_path: path for output image
-        time_indices: list of timestep indices to plot (None = auto-select)
-        max_depth: maximum depth to show (None = auto)
-        dpi: output resolution
+    Parameters
+    ----------
+    data : dict
+        Series from ``parse_depth_csv``.
+    output_path : str or pathlib.Path
+        Output image.
+    time_indices : list of int, optional
+        Rows to plot. Indices past the last row are skipped. Default None,
+        min(8, n_times) evenly spaced rows including the first and last.
+    max_depth : float, optional
+        Deepest depth shown [m]. Default None, all depths.
+    dpi : int, optional
+        Resolution of raster output. Default 150.
     """
     fig, ax = plt.subplots(figsize=(6, 8))
 
@@ -304,23 +315,19 @@ def plot_depth_profiles(data, output_path, time_indices=None, max_depth=None, dp
         depths = depths[depth_mask]
         temps = temps[:, depth_mask]
 
-    # Auto-select time indices if not provided
+    # Default: up to eight evenly spaced rows, first and last included
     if time_indices is None:
-        # Select ~6 evenly spaced times plus first and last
         n_profiles = min(8, n_times)
         time_indices = np.linspace(0, n_times - 1, n_profiles, dtype=int)
 
-    # Color map for times
     cmap = plt.cm.coolwarm
     norm = Normalize(vmin=0, vmax=len(time_indices)-1)
 
-    # Plot each time snapshot
     for i, tidx in enumerate(time_indices):
         if tidx >= n_times:
             continue
         color = cmap(norm(i))
 
-        # Create time label
         if isinstance(times[tidx], datetime):
             label = times[tidx].strftime('%Y-%m-%d %H:%M')
         else:
@@ -332,7 +339,6 @@ def plot_depth_profiles(data, output_path, time_indices=None, max_depth=None, dp
 
         ax.plot(temps[tidx, :], depths, color=color, linewidth=1.5, label=label)
 
-    # Invert Y axis (depth increases downward)
     ax.invert_yaxis()
 
     ax.set_xlabel('Temperature (K)')
@@ -348,14 +354,22 @@ def plot_depth_profiles(data, output_path, time_indices=None, max_depth=None, dp
 
 
 def plot_combined(data, output_path, max_depth=None, dpi=150):
-    """
-    Create a combined figure with heatmap, time series, and profiles.
+    """Four-panel summary: color map, six profiles, two time series, range with depth.
 
-    Args:
-        data: dict from parse_depth_csv
-        output_path: path for output image
-        max_depth: maximum depth to show (None = auto)
-        dpi: output resolution
+    The time series are the surface and the sixth depth (or the deepest, if
+    fewer). The last panel shows the minimum, mean and maximum over time at
+    each depth.
+
+    Parameters
+    ----------
+    data : dict
+        Series from ``parse_depth_csv``.
+    output_path : str or pathlib.Path
+        Output image.
+    max_depth : float, optional
+        Deepest depth shown [m]. Default None, all depths.
+    dpi : int, optional
+        Resolution of raster output. Default 150.
     """
     fig = plt.figure(figsize=(14, 10))
 
@@ -373,7 +387,7 @@ def plot_combined(data, output_path, max_depth=None, dpi=150):
         depths_plot = depths
         temps_plot = temps
 
-    # Create time axis
+    # Hours from the first row, or the numbers (above 1000 taken as seconds)
     if isinstance(times[0], datetime):
         t0 = times[0]
         time_hours = np.array([(t - t0).total_seconds() / 3600 for t in times])
@@ -384,8 +398,7 @@ def plot_combined(data, output_path, max_depth=None, dpi=150):
             time_hours = time_hours / 3600
         time_label = 'Time (hours)'
 
-    # Layout: 2x2 grid
-    # Top-left: Heatmap
+    # Top left: color map
     ax1 = fig.add_subplot(2, 2, 1)
     T_mesh, Z_mesh = np.meshgrid(time_hours, depths_plot)
     im = ax1.pcolormesh(T_mesh, Z_mesh, temps_plot.T, shading='auto', cmap='inferno')
@@ -395,7 +408,7 @@ def plot_combined(data, output_path, max_depth=None, dpi=150):
     ax1.set_title('Temperature Heatmap')
     fig.colorbar(im, ax=ax1, label='T (K)')
 
-    # Top-right: Depth profiles at selected times
+    # Top right: profiles at six evenly spaced rows
     ax2 = fig.add_subplot(2, 2, 2)
     n_profiles = min(6, n_times)
     time_indices = np.linspace(0, n_times - 1, n_profiles, dtype=int)
@@ -413,11 +426,10 @@ def plot_combined(data, output_path, max_depth=None, dpi=150):
     ax2.set_title('Depth Profiles')
     ax2.legend(loc='lower right', fontsize=8)
 
-    # Bottom-left: Surface temperature time series
+    # Bottom left: surface and one deeper layer against time
     ax3 = fig.add_subplot(2, 2, 3)
     ax3.plot(time_hours, temps_plot[:, 0], 'b-', linewidth=1.0, label='Surface')
     if len(depths_plot) > 1:
-        # Also plot a deeper layer
         deep_idx = min(len(depths_plot) - 1, 5)
         ax3.plot(time_hours, temps_plot[:, deep_idx], 'r--', linewidth=1.0,
                  label=f'z = {depths_plot[deep_idx]:.3f} m')
@@ -427,7 +439,7 @@ def plot_combined(data, output_path, max_depth=None, dpi=150):
     ax3.legend(loc='best')
     ax3.grid(True, alpha=0.3)
 
-    # Bottom-right: Temperature range vs depth
+    # Bottom right: minimum, mean and maximum at each depth
     ax4 = fig.add_subplot(2, 2, 4)
     T_min = temps_plot.min(axis=0)
     T_max = temps_plot.max(axis=0)
@@ -455,20 +467,37 @@ def plot_combined(data, output_path, max_depth=None, dpi=150):
 def process_file(csv_path, output_dir=None, fmt='png', dpi=150, style='paper',
                  no_heatmap=False, no_timeseries=False, no_profiles=False,
                  time_indices=None, max_depth=None):
-    """
-    Process a single CSV file and generate all requested plots.
+    """Write the plots of one CSV file.
 
-    Args:
-        csv_path: path to input CSV file
-        output_dir: output directory (None = same as input)
-        fmt: output format (png, pdf, svg)
-        dpi: resolution
-        style: plot style
-        no_heatmap: skip heatmap
-        no_timeseries: skip time series
-        no_profiles: skip depth profiles
-        time_indices: specific timesteps for profiles
-        max_depth: maximum depth to plot
+    The combined plot is always written. Output names are the file stem
+    without "_depths" plus "_heatmap", "_timeseries", "_profiles" and
+    "_combined".
+
+    Parameters
+    ----------
+    csv_path : str or pathlib.Path
+        Input CSV file.
+    output_dir : str or pathlib.Path, optional
+        Output directory, created if needed. Default None, the input's
+        directory.
+    fmt : str, optional
+        File format and extension: 'png', 'pdf' or 'svg'. Default 'png'.
+    dpi : int, optional
+        Resolution of raster output. Default 150.
+    style : str, optional
+        Style for ``setup_style``. Default 'paper'.
+    no_heatmap, no_timeseries, no_profiles : bool, optional
+        Skip that plot. Default False.
+    time_indices : list of int, optional
+        Rows for the profile plot. Default None, chosen automatically.
+    max_depth : float, optional
+        Deepest depth plotted [m]. Default None, all depths.
+
+    Returns
+    -------
+    bool
+        False if the file is missing, cannot be parsed or holds no rows, with
+        a message printed. True otherwise.
     """
     csv_path = Path(csv_path)
     if not csv_path.exists():
@@ -477,7 +506,6 @@ def process_file(csv_path, output_dir=None, fmt='png', dpi=150, style='paper',
 
     print(f"Processing: {csv_path.name}")
 
-    # Parse data
     try:
         data = parse_depth_csv(csv_path)
     except Exception as e:
@@ -492,20 +520,16 @@ def process_file(csv_path, output_dir=None, fmt='png', dpi=150, style='paper',
     print(f"  Time steps: {len(data['times'])}")
     print(f"  Depths: {len(data['depths'])} ({data['depths'].min():.4f} to {data['depths'].max():.4f} m)")
 
-    # Setup output directory
     if output_dir is None:
         output_dir = csv_path.parent
     else:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Base name for output files
     base_name = csv_path.stem.replace('_depths', '')
 
-    # Setup style
     setup_style(style)
 
-    # Generate plots
     if not no_heatmap:
         plot_heatmap(data, output_dir / f'{base_name}_heatmap.{fmt}', max_depth, dpi)
 
@@ -516,14 +540,21 @@ def process_file(csv_path, output_dir=None, fmt='png', dpi=150, style='paper',
         plot_depth_profiles(data, output_dir / f'{base_name}_profiles.{fmt}',
                            time_indices, max_depth, dpi)
 
-    # Always generate combined plot
     plot_combined(data, output_dir / f'{base_name}_combined.{fmt}', max_depth, dpi)
 
     return True
 
 
 def process_directory(directory, **kwargs):
-    """Process all *_depths.csv files in a directory."""
+    """Run ``process_file`` on every *_depths.csv file of a directory, in name order.
+
+    Parameters
+    ----------
+    directory : str or pathlib.Path
+        Directory to search (not recursive).
+    **kwargs
+        Keyword arguments of ``process_file``.
+    """
     directory = Path(directory)
     csv_files = list(directory.glob('*_depths.csv'))
 
@@ -539,6 +570,7 @@ def process_directory(directory, **kwargs):
 
 
 def main():
+    """Parse the command line and plot one file or a directory. Exit status 1 if no input."""
     parser = argparse.ArgumentParser(
         description='Generate plots from PTM3D depth profile CSV files',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -562,7 +594,6 @@ def main():
 
     args = parser.parse_args()
 
-    # Parse time indices if provided
     time_indices = None
     if args.time_indices:
         time_indices = [int(x.strip()) for x in args.time_indices.split(',')]

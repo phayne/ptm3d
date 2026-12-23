@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""
-Compute the view-factor reciprocity residual of a saved VFM matrix.
+"""Reciprocity residual of a sparse view-factor matrix file.
 
-The view-factor matrix satisfies ``A_i F_ij = A_j F_ji`` exactly in the
-continuous limit; the Monte-Carlo estimator used in production introduces
-an O(M^{-1/2}) violation at finite sample count M.  This script reads a
-``.vfm`` / ``.hmat`` sparse CSR file and the associated mesh PLY, and reports
+Exact view factors satisfy A_i F_ij = A_j F_ji. The script reads a sparse
+view-factor file in the engine's binary CSR format and the mesh PLY it was
+built on, and prints statistics of the relative residual
+|A_i F_ij - A_j F_ji| / (0.5 (A_i F_ij + A_j F_ji)) over the pairs stored in
+both directions with both entries at least --min-significant, overall and in
+bands of max(F_ij, F_ji). The engine's standard builder gives every computed
+pair A_i F_ij = A_j F_ji but selects partners per face, so a pair can be
+stored in one direction only. A matrix estimated by Monte Carlo sampling also
+carries sampling noise, with a relative error of about 1/sqrt(M F) for M
+samples. A bad file header, an unsupported version, a mesh that does not
+match or has non-triangular faces stops the script with exit status 1. scipy
+and plyfile are required.
 
-  - max relative |A_i F_ij − A_j F_ji|  over significant pairs
-  - mean / RMS relative residual
-  - distribution as percentile quantiles
+Usage::
 
-These are the numbers cited in §6.2 of the PTM3D methods paper.
+    python3 src/python/vf_reciprocity.py --vfm FILE --mesh MESH.ply
+        [--sample-rows N] [--min-significant F]
 """
 from __future__ import annotations
 
@@ -24,16 +30,42 @@ from pathlib import Path
 import numpy as np
 
 
+# Magic number of the sparse view-factor file, "VFFM" as a character constant
 MAGIC_VFM = 0x5646464D
-# Byte layout is identical across versions; the version is a PHYSICS provenance
-# stamp. v1 = the one-sided near-field (M2) estimator retired 2026-08-23,
-# v2 = the symmetric double-area quadrature. See view_factor.cpp:540.
+# Versions 1 and 2 share the layout. In version 1 the near-field entries come
+# from an older one-sided estimator, about 22% low for faces that share an edge
+# or vertex. Version 2 uses the near-field quadrature over both faces.
 VERSION_VFM_MIN = 1
 VERSION_VFM_MAX = 2
 
 
 def read_vfm(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return (row_ptr int32[N+1], col_idx int32[nnz], vals float64[nnz])."""
+    """Read a sparse view-factor file.
+
+    The layout, in native byte order: magic and version (uint32), n_rows,
+    n_cols and nnz (uint64), n_rows + 1 row pointers (int32), nnz column
+    indices (int32) and nnz values (float64). A version 1 file is read with a
+    notice on standard error.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        View-factor file.
+
+    Returns
+    -------
+    row_ptr : ndarray of int32, shape (n_rows + 1,)
+        Row pointers.
+    col_idx : ndarray of int32, shape (nnz,)
+        Column indices.
+    vals : ndarray of float64, shape (nnz,)
+        View factors F_ij.
+
+    Raises
+    ------
+    SystemExit
+        If the magic number is wrong or the version is not 1 or 2.
+    """
     with open(path, "rb") as f:
         magic, version = struct.unpack("II", f.read(8))
         if magic != MAGIC_VFM:
@@ -52,7 +84,24 @@ def read_vfm(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def read_ply_face_areas(path: Path) -> np.ndarray:
-    """Return per-face areas (float64) using the plyfile library."""
+    """Triangle areas of a PLY mesh, read with plyfile.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        Mesh PLY file, ASCII or binary.
+
+    Returns
+    -------
+    ndarray of float64, shape (n_faces,)
+        Face areas [squared mesh length unit].
+
+    Raises
+    ------
+    SystemExit
+        If the face element has no ``vertex_indices`` or ``vertex_index``
+        list, or the faces are not triangles.
+    """
     from plyfile import PlyData
     pd = PlyData.read(str(path))
     v = np.stack(
@@ -61,7 +110,7 @@ def read_ply_face_areas(path: Path) -> np.ndarray:
          np.asarray(pd["vertex"]["z"], dtype=np.float64)],
         axis=1,
     )
-    # face list element is a structured ndarray; try common names
+    # Index list under either of its usual names
     face_data = pd["face"].data
     idx_field = None
     for name in ("vertex_indices", "vertex_index"):
@@ -90,31 +139,48 @@ def reciprocity_stats(row_ptr: np.ndarray, col_idx: np.ndarray,
                       vals: np.ndarray, areas: np.ndarray,
                       min_significant: float = 1e-5,
                       sample: int = 0) -> dict:
-    """Return reciprocity-residual statistics.
+    """Statistics of the reciprocity residual.
 
-    Computes ``|A_i F_ij − A_j F_ji| / mean(A_i F_ij, A_j F_ji)`` for every
-    (i,j) pair (i<j) where ``max(F_ij, F_ji) >= min_significant``.
+    For each pair i < j stored in either direction, with both F_ij and F_ji at
+    least min_significant, the residual is
+    |A_i F_ij - A_j F_ji| / (0.5 (A_i F_ij + A_j F_ji)).
 
-    Uses scipy.sparse to vectorize: build CSR F and CSC F (= CSR F^T's
-    row-format), so for every nnz of (F + F^T) we get both values in one
-    pass.
+    Parameters
+    ----------
+    row_ptr, col_idx, vals : ndarray
+        CSR arrays of F, as from ``read_vfm``.
+    areas : ndarray, shape (N,)
+        Face areas.
+    min_significant : float, optional
+        Smallest F_ij and F_ji of a tested pair. Default 1e-5.
+    sample : int, optional
+        If positive and smaller than the number of pairs, test only this many
+        pairs drawn at random (seed 0) before the significance filter.
+        Default 0, all pairs.
+
+    Returns
+    -------
+    dict
+        ``n_significant_pairs`` (pairs tested), ``n_skipped_small`` (pairs
+        failing the filter, including those stored in one direction only),
+        ``n_unpaired_after_compaction`` (pairs stored in one direction only),
+        ``max``, ``mean``, ``rms``, ``p50``, ``p90``, ``p99``, ``p99.9`` of the
+        residual (NaN when no pair is tested), and ``bands``, a list of dicts
+        with ``F_lo``, ``F_hi``, ``n``, ``max``, ``mean``, ``p99`` for the
+        non-empty bands [F_lo, F_hi) of max(F_ij, F_ji) from 1e-5 to 1.
     """
     from scipy.sparse import csr_matrix
 
     n = len(row_ptr) - 1
     F = csr_matrix((vals, col_idx, row_ptr), shape=(n, n))
 
-    # Build A_i F_ij and A_j F_ji as sparse matrices with the SAME sparsity
-    # pattern (union of F and F^T).  For an entry (i,j) in F+F^T, we want
-    # AiF = areas[i] * F[i,j] and AjF = areas[j] * F[j,i].  We compute both
-    # by element-wise multiplication on the union pattern.
+    # Pairs stored in either direction: the pattern of F + F^T
     Ft = F.transpose().tocsr()
-    # Union pattern: F + Ft has nnz at every (i,j) present in either matrix.
     pattern = (F + Ft).tocoo()
     rows = pattern.row
     cols = pattern.col
 
-    # Keep only i<j to count each pair once.
+    # Count each pair once (i < j)
     keep = rows < cols
     rows = rows[keep]
     cols = cols[keep]
@@ -125,19 +191,16 @@ def reciprocity_stats(row_ptr: np.ndarray, col_idx: np.ndarray,
         rows = rows[sel]
         cols = cols[sel]
 
-    # F_ij and F_ji values via direct indexing through CSR
+    # F_ij and F_ji of each pair, 0 where not stored
     F_ij = np.asarray(F[rows, cols]).ravel()
     F_ji = np.asarray(F[cols, rows]).ravel()
 
     n_unpaired_after_compaction = int(np.sum(np.minimum(F_ij, F_ji) <= 0.0))
 
-    # Significance filter — require BOTH entries to be present and
-    # significant.  Reasoning: production MC + adaptive top-K compaction
-    # truncates row i to retain only 95% of face i's outgoing energy, which
-    # naturally produces an asymmetric sparsity pattern even when the
-    # underlying MC estimator is unbiased; we only test reciprocity on the
-    # subset of pairs that survive compaction in both directions, which is
-    # the proxy for the underlying estimator quality.
+    # Both entries must be stored and at least min_significant. A pair stored
+    # in one direction only reflects the selection of entries per row (partner
+    # selection in the standard builder, the max_neighbors cap in the Monte
+    # Carlo builder), not the accuracy of the stored values.
     sig = (np.minimum(F_ij, F_ji) >= min_significant)
     n_skipped_small = int(np.sum(~sig))
     rows = rows[sig]; cols = cols[sig]
@@ -148,10 +211,9 @@ def reciprocity_stats(row_ptr: np.ndarray, col_idx: np.ndarray,
     denom = 0.5 * (AiF + AjF) + 1e-30
     residuals = np.abs(AiF - AjF) / denom
 
-    # Stratified residual by F magnitude:
-    # The MC estimator has variance ~ F(1-F)/M, so relative error scales like
-    # 1/sqrt(M F) for small F. Faces with large F-pairs (the "dominant" pairs
-    # for energy transport) have the smallest relative residual.
+    # Residual by band of max(F_ij, F_ji). A Monte Carlo estimate of F has
+    # variance F (1 - F)/M, so its relative error grows as 1/sqrt(M F) for
+    # small F.
     Fmax = np.maximum(F_ij, F_ji)
     bands = []
     for lo, hi in [(1e-5, 1e-4), (1e-4, 1e-3), (1e-3, 1e-2),
@@ -184,6 +246,7 @@ def reciprocity_stats(row_ptr: np.ndarray, col_idx: np.ndarray,
 
 
 def main():
+    """Parse the command line, read the mesh and the matrix, and print the statistics."""
     p = argparse.ArgumentParser()
     p.add_argument("--vfm", required=True, type=Path)
     p.add_argument("--mesh", required=True, type=Path)

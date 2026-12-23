@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""
-F5b — Ingersoll bowl-crater validation of the PRODUCTION PTM3D radiation module.
+"""Figure of bowl-crater temperatures computed by the bowl_crater_ptm test program.
 
-Reads the .npy outputs of `bin/bowl_crater_ptm` (spherical-cap bowl + square flat
-apron; Embree ray-traced occluded view factors via ViewFactorCalculator;
-ray-traced Sun shadow; per-face radiative-equilibrium temperature from the
-production RadiositySolver) and draws:
+For each d/D the program bowl_crater_ptm, in its default mode, builds a
+spherical-cap bowl in a square flat apron, computes the view factors with
+ViewFactorCalculator and Embree occlusion, ray-traces the Sun shadow, and
+iterates eps sigma T_i^4 = (1 - A) S mu_i + eps^2 sigma sum_j F_ij T_j^4,
+with mu_i the cosine of incidence times the sunlit fraction of the face
+(thermal IR exchange only). Panel (a) renders these temperatures at beta = 1
+and 10 deg. Panel (b) plots the area-weighted mean floor temperature over the
+program's sweep of beta against T_w (1 - F_sky)^(1/4), and panel (c) the mean
+IR flux absorbed by the floor against eps sigma T_w^4 times the mean floor row
+sum, where T_w is the effective wall temperature of the mesh. The dashed
+curves have one factor of eps fewer than the mesh values, so for a shadowed
+floor they lie about 1.3% (temperature) and 5% (flux) above them. The floor
+is the bowl faces within 0.18 rim radii of the axis, and above about
+0.83 beta_c some of them are sunlit, so the highest sweep points are not
+shadow temperatures. The default output file is also the one written by
+bowl_crater_3d_figure.py.
 
-  rows 1-2 : 3D equilibrium-temperature renders at β = 1° and β = 10°, each for
-             d/D = 0.01, 0.1, 0.2, with subtle directional (Sun) shading.
-  row 3    : floor (shadow) mean T and floor indirect flux Q_ind vs β/β_c, PTM3D
-             mesh radiosity (markers) vs the Ingersoll, Svitek & Murray (1992)
-             exact two-zone formula (smooth dashed, finely sampled in β).
+Usage::
 
-Run the solver first:
     ./build/bin/bowl_crater_ptm output/bowl_ptm 0.01 0.1 0.2
+    python3 src/python/bowl_crater_ptm_figure.py [--data DIR] [--out PNG] [--ndd N]
 """
 from __future__ import annotations
 
@@ -34,12 +41,33 @@ from scipy.interpolate import PchipInterpolator
 from ptm.pubstyle import apply_style, DOUBLE_W, panel_label
 
 CMAP = plt.cm.RdBu_r
-SIGMA = 5.670374419e-8  # SI-2019 (exact); canonical: src/cpp/constants/stefan_boltzmann.h
-EMISS = 0.95
-RENDER_BETAS = (1.0, 10.0)
+# Stefan-Boltzmann constant [W m^-2 K^-4] (CODATA 2018), the value in
+# src/cpp/constants/stefan_boltzmann.h
+SIGMA = 5.670374419e-8
+EMISS = 0.95                 # Emissivity, as in bowl_crater_ptm.cpp
+RENDER_BETAS = (1.0, 10.0)   # Solar elevations of the rendered rows [deg]
 
 
 def load_dd(data_dir: Path, idx: int) -> dict:
+    """Read the default-mode output of bowl_crater_ptm for one d/D.
+
+    Parameters
+    ----------
+    data_dir : pathlib.Path
+        Output directory of bowl_crater_ptm.
+    idx : int
+        Position of the d/D on the bowl_crater_ptm command line, from 0.
+
+    Returns
+    -------
+    dict
+        From ``dd<idx>_*.npy``: ``verts``, ``faces``, ``Tr1`` and ``Tr10``
+        (face temperatures at 1 and 10 deg [K]), ``bsweep`` (sweep of solar
+        elevation [deg]), ``Tfmesh``, ``Tfing`` and ``Tw`` [K], ``Qm`` and
+        ``Qa`` [W m^-2]. ``meta`` holds the float values of
+        ``dd<idx>_meta.txt`` (``dd``, ``bcrit`` [deg], ``fsky_analytic``,
+        ``floor_Fterrain``, ``floor_Fsky_mesh``).
+    """
     p = data_dir / f"dd{idx}"
     meta = {}
     for line in (data_dir / f"dd{idx}_meta.txt").read_text().splitlines():
@@ -54,15 +82,47 @@ def load_dd(data_dir: Path, idx: int) -> dict:
 
 
 def face_shade(verts, faces, sun_dir, ambient=0.62):
-    """Subtle Lambertian shading factor in [ambient, 1] from the Sun direction."""
+    """Shading factor ambient + (1 - ambient) max(0, n . s) of each face.
+
+    Parameters
+    ----------
+    verts : ndarray, shape (n_verts, 3)
+        Vertex coordinates.
+    faces : ndarray of int, shape (n_faces, 3)
+        Vertex indices.
+    sun_dir : ndarray, shape (3,)
+        Unit vector toward the Sun.
+    ambient : float, optional
+        Factor of a face turned away from the Sun. Default 0.62.
+
+    Returns
+    -------
+    ndarray, shape (n_faces,)
+        Factor in [ambient, 1].
+    """
     tri = verts[faces]
     n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     n /= (np.linalg.norm(n, axis=1, keepdims=True) + 1e-30)
-    n[n[:, 2] < 0] *= -1.0                       # up-facing (illuminated side)
+    n[n[:, 2] < 0] *= -1.0                       # orient every normal upward
     return ambient + (1.0 - ambient) * np.clip(n @ sun_dir, 0.0, 1.0)
 
 
 def render_crater_3d(ax, verts, faces, T, vmin, vmax, beta_deg):
+    """Draw the mesh colored by temperature (log scale) and shaded by the Sun.
+
+    Parameters
+    ----------
+    ax : mpl_toolkits.mplot3d.Axes3D
+        Target axes.
+    verts, faces : ndarray
+        Mesh vertices (n_verts, 3) and triangles (n_faces, 3).
+    T : ndarray, shape (n_faces,)
+        Temperature [K], clipped to [vmin, vmax].
+    vmin, vmax : float
+        Limits of the color scale [K].
+    beta_deg : float
+        Solar elevation for the shading [deg], Sun in the x-z plane.
+    """
     b = np.deg2rad(beta_deg)
     sun = np.array([np.cos(b), 0.0, np.sin(b)])
     rgba = CMAP(LogNorm(vmin, vmax)(np.clip(T, vmin, vmax)))
@@ -81,6 +141,7 @@ def render_crater_3d(ax, verts, faces, T, vmin, vmax, beta_deg):
 
 
 def main():
+    """Read the bowl_crater_ptm output, draw the figure and save it."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="output/bowl_ptm")
     ap.add_argument("--out", default="docs/figures/v2/bowl_crater_3d.png")
@@ -90,7 +151,7 @@ def main():
     res = [load_dd(data_dir, i) for i in range(a.ndd)]
 
     apply_style()
-    vmin = 40.0     # log scale: bring out the cold shadow as well as the hot walls
+    vmin = 40.0     # Lower end of the log color scale [K]. Colder faces are clipped.
     vmax = float(np.ceil(max(max(r["Tr1"].max(), r["Tr10"].max()) for r in res) / 10.0) * 10.0)
     colors = ["#0072B2", "#E69F00", "#009E73"]
 
@@ -110,7 +171,7 @@ def main():
     # panel label (a) for the whole render block
     fig.text(0.10, 0.965, "(a)", fontsize=13, fontweight="bold", va="top", ha="left")
 
-    # row labels (β) at the left, vertically centered on each render row
+    # Row labels (beta) at the left, centered on each render row
     fig.canvas.draw()
     for ri, beta in enumerate(RENDER_BETAS):
         boxes = [ax.get_position() for ax in row_axes[ri]]
@@ -118,7 +179,7 @@ def main():
         fig.text(0.085, yc, fr"$\beta = {beta:g}^\circ$", rotation=90,
                  va="center", ha="center", fontsize=13, fontweight="bold")
 
-    # bottom row: line plots in a nested gridspec with generous spacing
+    # Bottom row: the two sweep panels in a nested grid
     bgs = gs[2, :].subgridspec(1, 3, wspace=0.42)
     ax_T = fig.add_subplot(bgs[0, :2])
     ax_Q = fig.add_subplot(bgs[0, 2])
@@ -129,8 +190,8 @@ def main():
     for r, c in zip(res, colors):
         bc = r["meta"]["bcrit"]
         x = r["bsweep"] / bc
-        # smooth analytic curves: spline the wall T_eff(β), then apply the
-        # Ingersoll closed form on a fine β grid.
+        # Dashed curves: T_w interpolated in beta (PCHIP) on a 400-point grid,
+        # then T_w (1 - F_sky)^(1/4) and eps sigma T_w^4 F_floor
         sel = bfine <= r["bsweep"][-1]
         bf = bfine[sel]
         Tw_f = PchipInterpolator(r["bsweep"], r["Tw"])(bf)

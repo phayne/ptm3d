@@ -1,25 +1,21 @@
 #!/usr/bin/env python3
-"""
-F3 — Per-layer flux divergence over one lunation.
+"""Figure of the net heating of each subsurface layer over the last lunation.
 
-In thermal equilibrium the volumetric energy balance
+With rho c_p dT/dt = -dF/dz and F = -k dT/dz, a column in periodic equilibrium
+has zero net heating at every depth over one diurnal cycle. For the locations
+Equator, Lat_30N and Lat_60N of a lunar run (latitudes 0, 30 and 60 deg), the
+script takes the depth series over the last 29.530588 days, computes the time
+mean of rho c_p dT/dt in each layer as rho(z) c_p(T_mean(z)) (T_end - T_start)
+/ (t_end - t_start), and plots it against depth [W m^-3]. It reads
+<run_dir>/locations/<name>_depths.csv and the depths file the run used, and
+prints the largest and mean absolute value per location. A location whose file
+is missing is skipped with a warning, and a series with fewer than four samples
+in the last lunation stops the script with exit status 1.
 
-    rho · cp · ∂T/∂t = -∂F/∂z,   F = -k ∂T/∂z
+Usage::
 
-requires that the time-averaged LHS (and equivalently -∂F/∂z) be zero at
-every depth: any net heat input over a full diurnal cycle would warm or
-cool the layer indefinitely. We test this directly using the location
-depth-profile output:
-
-  1.  Extract T(z, t) over the LAST lunation (most equilibrated).
-  2.  Compute the per-layer time average of (T_end - T_start) / Δt as
-      a finite-difference estimate of ⟨∂T/∂t⟩_t.
-  3.  Multiply by ρ(z) · c_p(T̄(z)) to get the residual volumetric
-      heating ⟨ρ cp ∂T/∂t⟩_t (W/m³).
-  4.  Plot vs depth at four latitudes (0°, 30°, 60°, 89°). All curves
-      should hover near zero.
-
-Run after `bin/ptm_thermal_sim --config examples/lunar_validation.yaml`.
+    python3 src/python/energy_conservation_figure.py [RUN_DIR]
+        [--depths-file FILE] [--out PNG]
 """
 from __future__ import annotations
 
@@ -38,19 +34,39 @@ from ptm.pubstyle import (
 )
 
 
-LUNAR_DAY_S = 29.530588 * 86400.0
+LUNAR_DAY_S = 29.530588 * 86400.0  # Synodic month [s]
 
-# Hayne et al. (2017) Table A1 lunar regolith
+# Lunar regolith of Hayne et al. (2017), Table A1: surface and deep density
+# [kg m^-3] and the H parameter [m] of rho(z) = rho_d - (rho_d - rho_s) exp(-z/H)
 RHO_S, RHO_D, H_PARAM = 1100.0, 1800.0, 0.06
-# Heat capacity polynomial cp(T) = c0 + c1 T + c2 T^2 + c3 T^3 + c4 T^4
+# Heat capacity cp(T) = c0 + c1 T + c2 T^2 + c3 T^3 + c4 T^4 [J kg^-1 K^-1],
+# T in K (Hayne et al., 2017, Table A1)
 CP_COEF = (-3.6125, 2.7431, 2.3616e-3, -1.2340e-5, 8.9093e-9)
 
 
 def load_depths(path: Path) -> np.ndarray:
+    """Depths [m], one per line, from a depths file ('#' starts a comment)."""
     return np.loadtxt(path, comments="#")
 
 
 def load_depth_csv(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Read a locations/<name>_depths.csv file.
+
+    Lines starting with '#' or "time" are skipped. Each other line holds an
+    ISO 8601 time and one temperature per depth.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        CSV file.
+
+    Returns
+    -------
+    sec : ndarray, shape (n_times,)
+        Time since the first row [s].
+    T : ndarray, shape (n_times, n_depths)
+        Temperature [K].
+    """
     rows, times = [], []
     with open(path) as f:
         for line in f:
@@ -71,16 +87,40 @@ def load_depth_csv(path: Path) -> tuple[np.ndarray, np.ndarray]:
 
 
 def rho_z(z: np.ndarray) -> np.ndarray:
+    """Density rho_d - (rho_d - rho_s) exp(-z/H) [kg m^-3] at depth z [m]."""
     return RHO_D + (RHO_S - RHO_D) * np.exp(-z / H_PARAM)
 
 
 def cp_T(T: np.ndarray) -> np.ndarray:
+    """Heat capacity polynomial of CP_COEF [J kg^-1 K^-1] at temperature T [K]."""
     c0, c1, c2, c3, c4 = CP_COEF
     return c0 + c1 * T + c2 * T**2 + c3 * T**3 + c4 * T**4
 
 
 def detect_solver_bottom(depths: np.ndarray, amp: np.ndarray,
                          tol_K: float = 0.05) -> int:
+    """Index of the deepest depth to keep.
+
+    Scanning upward from the bottom, it finds the first pair of neighboring
+    depths whose temperature ranges differ by more than tol_K and keeps the
+    column down to the deeper of the two. This removes a tail of repeated
+    values below the solved grid, and also deep layers whose ranges change by
+    less than tol_K from one depth to the next.
+
+    Parameters
+    ----------
+    depths : ndarray
+        Depths [m] (not used).
+    amp : ndarray, shape (n_depths,)
+        Temperature range (max - min) at each depth [K].
+    tol_K : float, optional
+        Threshold [K]. Default 0.05.
+
+    Returns
+    -------
+    int
+        Last index to keep. n_depths - 1 when no step exceeds tol_K.
+    """
     n = len(amp)
     cut = n - 1
     for i in range(n - 2, 0, -1):
@@ -92,7 +132,29 @@ def detect_solver_bottom(depths: np.ndarray, amp: np.ndarray,
 
 def per_layer_residual(times_s: np.ndarray, T: np.ndarray,
                        depths: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return (depth, residual W/m^3 averaged over the last lunation)."""
+    """Time mean of rho c_p dT/dt in each layer over the last lunation.
+
+    Parameters
+    ----------
+    times_s : ndarray, shape (n_times,)
+        Time [s].
+    T : ndarray, shape (n_times, n_depths)
+        Temperature [K].
+    depths : ndarray, shape (n_depths,)
+        Depth of each column [m].
+
+    Returns
+    -------
+    depths : ndarray
+        Depths kept after ``detect_solver_bottom`` [m].
+    residual : ndarray
+        rho(z) c_p(T_mean) (T_end - T_start) / (t_end - t_start) [W m^-3].
+
+    Raises
+    ------
+    SystemExit
+        If fewer than four samples fall in the last lunation.
+    """
     cycle_start = times_s[-1] - LUNAR_DAY_S
     mask = times_s >= cycle_start
     t_cy = times_s[mask]
@@ -100,21 +162,19 @@ def per_layer_residual(times_s: np.ndarray, T: np.ndarray,
     if t_cy.size < 4:
         raise SystemExit("not enough samples in last lunation")
 
-    # Truncate at solver bottom to avoid the location-export extrapolation.
-    # A no-op on a CSV from 2026-09-07 or later: the engine now refuses a
-    # depth below the deepest solved node instead of extrapolating it, so
-    # there is no flat-line tail to cut. Kept for the archived runs.
+    # Drop depths below the solved grid. The engine stops a run whose depths
+    # file goes below its grid, so only files written by an engine that
+    # extrapolated there have such a tail.
     amp = T_cy.max(axis=0) - T_cy.min(axis=0)
     bot = detect_solver_bottom(depths, amp)
     depths = depths[: bot + 1]
     T_cy = T_cy[:, : bot + 1]
 
-    # Time-averaged ∂T/∂t over the last lunation:
-    # = (T(t_end) - T(t_start)) / (t_end - t_start)
+    # Time mean of dT/dt over the window = (T(t_end) - T(t_start)) / (t_end - t_start)
     dt = t_cy[-1] - t_cy[0]
     dT_dt = (T_cy[-1] - T_cy[0]) / dt   # K/s, per layer
 
-    # Mean T(z) for cp evaluation
+    # c_p is evaluated at the time-mean temperature of each layer
     T_mean = T_cy.mean(axis=0)
     rho = rho_z(depths)
     cp  = cp_T(T_mean)
@@ -123,13 +183,21 @@ def per_layer_residual(times_s: np.ndarray, T: np.ndarray,
 
 
 def make_figure(run_dir: Path, depths_path: Path, out_path: Path) -> None:
+    """Draw the residual profiles, save the figure and print a summary.
+
+    Parameters
+    ----------
+    run_dir : pathlib.Path
+        Run directory with a locations/ subdirectory.
+    depths_path : pathlib.Path
+        Depths file of the run, one depth per CSV column [m].
+    out_path : pathlib.Path
+        Output image. Its directory is created if needed.
+    """
     apply_style()
 
-    # Skip the near-pole face (lat 89°): polar regolith equilibrates on
-    # multi-orbit timescales (no diurnal driver) so 6 eq orbits leave a
-    # small residual drift there even with the angular-albedo fix. The
-    # other three latitudes have full diurnal forcing and equilibrate
-    # within 3–6 orbits.
+    # The Near_Pole location (89 deg) is left out. With little diurnal forcing
+    # its column takes many orbits to equilibrate and keeps a residual drift.
     locations = [
         ("Equator",   0,  LATITUDE_COLORS[0]),
         ("Lat_30N",  30,  LATITUDE_COLORS[30]),
@@ -165,7 +233,7 @@ def make_figure(run_dir: Path, depths_path: Path, out_path: Path) -> None:
     fig.savefig(out_path)
     print(f"  wrote {out_path}")
 
-    # Print summary
+    # Largest and mean absolute residual per location
     print("\n  Per-layer residual summary (W/m^3, abs):")
     for name, lat, _ in locations:
         csv = run_dir / "locations" / f"{name}_depths.csv"
@@ -178,6 +246,7 @@ def make_figure(run_dir: Path, depths_path: Path, out_path: Path) -> None:
 
 
 def main():
+    """Parse the command line and draw the figure."""
     p = argparse.ArgumentParser()
     p.add_argument("run_dir", nargs="?", default="output/lunar_validation")
     p.add_argument("--depths-file", default="data/locations/depths.txt")
