@@ -1,21 +1,13 @@
 #!/usr/bin/env python3
-"""The flux-cube HDF5 packager, and the engine provenance it copies.
+"""Tests of the flux-cube HDF5 packager and the geometry hash it copies.
 
-Two defects found while verifying a 2026-09-02 lunar polar flux-cube product,
-both
-of which every structural check passed:
-
-* **Flux-cube statistics header** -- ``scripts/ptm_flux_cubes_to_hdf5.py`` read ``statistics/*.bin``
-  with a bare ``np.fromfile(dtype=float32)``, which takes the file's 4-byte
-  uint32 face-count HEADER as if it were the first face's temperature and
-  shifts every face by one index. That is the statistics-header off-by-one bug class, recurring in a
-  script written after the statistics-header off-by-one had been fixed in ``ptm_qa.py``. It printed
-  "2397891 faces" for a 2,397,890-face mesh and nobody read the number.
-* **Flux-cube hash precision** -- the engine wrote the flux-cube provenance JSON's
-  ``geomhash_core`` through a default-precision ``ostream``: six significant
-  digits, so a hash of the form 31904726.165896364 was recorded as 31904700.0.
-
-Run directly::
+The checks cover ``scripts/ptm_flux_cubes_to_hdf5.py`` (statistics files read
+past their uint32 face-count header and rejected on a length or face-count
+mismatch, the PLY face count, the nadir emission-floor QA against a synthetic
+geometry cache) and the engine line in ``ptm_thermal_sim.cpp`` that writes
+``geomhash_core``, compiled with a local C++ compiler to confirm that the
+printed value round-trips. A check without a compiler or h5py is a SKIP. Run
+directly, the script exits 1 if any check failed or raised, 0 otherwise::
 
     python3 src/python/tests/test_flux_cube_packager.py
 """
@@ -35,13 +27,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "src" / "python"))
 
-#: A SYNTHETIC geometry hash, invented for this suite. Real hashes identify
-#: real meshes and this project does not publish the ones it has, so what is
-#: kept here is the PROPERTY the two defects turned on and not the number they
-#: turned on it with: a double of this magnitude whose six-significant-digit
-#: rendering loses about 26 in hash units -- under 1e-6 relative, and so INSIDE
-#: the pass's own 1e-3 match tolerance, which is the whole point of the second
-#: arm below. Substituting the real value changes no arm's outcome.
+#: Invented geometry hash. Six significant digits lose about 26 hash units
+#: (under 1e-6 relative), inside the engine's 1e-3 relative match tolerance.
 CORE_GEOMHASH = 31904726.165896364
 
 _SCRATCH = None
@@ -52,6 +39,7 @@ class Skip(Exception):
 
 
 def scratch():
+    """Return the scratch directory, created on first use and removed by main()."""
     global _SCRATCH
     if _SCRATCH is None:
         _SCRATCH = tempfile.mkdtemp(prefix="ptm_fcpack_")
@@ -59,7 +47,7 @@ def scratch():
 
 
 def packager():
-    """The script under test, imported by path (it is not a package)."""
+    """Import scripts/ptm_flux_cubes_to_hdf5.py by path and return the module."""
     path = REPO_ROOT / "scripts" / "ptm_flux_cubes_to_hdf5.py"
     spec = importlib.util.spec_from_file_location("_fc_packager", path)
     mod = importlib.util.module_from_spec(spec)
@@ -68,10 +56,21 @@ def packager():
 
 
 def write_stat_bin(path, values, declared_n=None):
-    """A statistics binary: uint32 face count, then that many float32.
+    """Write a statistics file: little-endian uint32 face count, then the float32 values.
 
-    ``declared_n`` writes a header that disagrees with the payload, which is
-    what a truncated or foreign file looks like.
+    Parameters
+    ----------
+    path : Path
+        Output file.
+    values : sequence of float
+        Values written.
+    declared_n : int, optional
+        Count written in the header instead of ``len(values)``.
+
+    Returns
+    -------
+    Path
+        ``path``.
     """
     n = len(values) if declared_n is None else declared_n
     with open(path, "wb") as fh:
@@ -80,12 +79,12 @@ def write_stat_bin(path, values, declared_n=None):
     return path
 
 
-# --------------------------------------------------------------- the flux-cube statistics header
+# --------------------------------------------------------------- statistics file header
 def test_a_statistics_binary_is_read_past_its_face_count_header():
-    """THE ARM. The values that come back are the values that went in.
+    """read_face_stat_bin returns the five values written, with median 30.
 
-    The naive read is measured alongside, on the same file, so the arm records
-    what the defect actually did rather than asserting that it is gone.
+    A bare np.fromfile of the same file returns six values with median 25,
+    which shows the header offset the reader must skip.
     """
     import numpy as np
     m = packager()
@@ -105,12 +104,7 @@ def test_a_statistics_binary_is_read_past_its_face_count_header():
 
 
 def test_a_truncated_statistics_binary_is_refused():
-    """A header that disagrees with the file length is a refusal, not a slice.
-
-    The flux-cube reader learned this one the expensive way: a wrong record
-    size does not raise, it lands in a neighboring block and returns printable
-    nonsense. Only a LENGTH check catches it.
-    """
+    """A header claiming 9 faces over 2 values raises ValueError naming "9 faces" and "bytes"."""
     m = packager()
     p = write_stat_bin(scratch() / "truncated.bin", [1.0, 2.0], declared_n=9)
     try:
@@ -124,7 +118,7 @@ def test_a_truncated_statistics_binary_is_refused():
 
 
 def test_a_statistics_binary_from_another_mesh_is_refused():
-    """Right format, wrong run. Length alone cannot catch this one."""
+    """A valid 3-face file read with expect_faces=2397890 raises ValueError naming both counts."""
     m = packager()
     p = write_stat_bin(scratch() / "foreign.bin", [1.0, 2.0, 3.0])
     try:
@@ -139,7 +133,7 @@ def test_a_statistics_binary_from_another_mesh_is_refused():
 
 
 def test_a_ply_face_count_is_read_from_the_header():
-    """The identity check needs the mesh's own count, and gets it from the PLY."""
+    """ply_face_count reads 7 from a PLY header and returns None for a missing file."""
     m = packager()
     p = scratch() / "tiny.ply"
     p.write_text("ply\nformat ascii 1.0\nelement vertex 3\n"
@@ -149,12 +143,13 @@ def test_a_ply_face_count_is_read_from_the_header():
     assert m.ply_face_count(str(scratch() / "nope.ply")) is None
 
 
-# --------------------------------------------------------------- the flux-cube hash precision
+# --------------------------------------------------------------- geometry hash precision
 def _extract_geomhash_formatting():
-    """The engine's own two lines that render `geomhash_core`, from the source.
+    """Return the stream name and the ptm_thermal_sim.cpp line that streams ``geomhash_core``.
 
-    Extracted rather than retyped: a test that compiles a COPY of the
-    expression proves the copy round-trips and says nothing about the engine.
+    Taken from the source rather than retyped, so the compiled check tests
+    the engine's own expression. Raises AssertionError if there is not exactly
+    one such line.
     """
     src = (REPO_ROOT / "src" / "cpp" / "main" / "ptm_thermal_sim.cpp").read_text()
     decl = re.search(r"^\s*(std::ostringstream\s+(\w+);)\s*$", src, re.M | re.S)
@@ -175,14 +170,11 @@ def _extract_geomhash_formatting():
 
 
 def _working_cxx():
-    """A C++ compiler that actually runs on this machine.
+    """Return the first candidate C++ compiler that compiles a program with <sstream>, or None.
 
-    ⛔ Not `shutil.which("c++")`. On this Mac Pro that resolves to
-    /usr/local/bin/c++, which is a Homebrew binary for the wrong architecture
-    and dies with "Bad CPU type in executable" -- an OSError from the *exec*,
-    not a non-zero exit, so a which()-and-run probe raises instead of falling
-    through. The project's own toolchain (CommandLineTools) is tried first and
-    every candidate is EXECUTED before it is trusted.
+    CommandLineTools clang++ is tried first, then /usr/bin/clang++ and
+    clang++, c++ and g++ on PATH.
+    A candidate that cannot be executed (OSError) is skipped.
     """
     candidates = ["/Library/Developer/CommandLineTools/usr/bin/clang++",
                   "/usr/bin/clang++", shutil.which("clang++"),
@@ -195,10 +187,8 @@ def _working_cxx():
         if not c or not Path(c).exists():
             continue
         try:
-            # Compile a header-using program, not `--version`: the version
-            # banner prints happily from a clang that cannot find <sstream>,
-            # which is the state of this machine without DEVELOPER_DIR (the
-            # same variable the CMake build needs -- see the project notes).
+            # Compile a program with a standard header, since --version
+            # succeeds even when clang cannot find <sstream> (DEVELOPER_DIR unset).
             r = subprocess.run([c, "-std=c++17", str(d / "probe.cpp"),
                                 "-o", str(d / "probe")],
                                capture_output=True, text=True, timeout=300,
@@ -211,6 +201,7 @@ def _working_cxx():
 
 
 def _cxx_env():
+    """Return the environment with DEVELOPER_DIR defaulted to CommandLineTools."""
     import os
     env = dict(os.environ)
     env.setdefault("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")
@@ -218,12 +209,12 @@ def _cxx_env():
 
 
 def test_the_engine_renders_the_geomhash_at_round_trip_precision():
-    """COMPILE THE ENGINE'S OWN LINE and check what it prints.
+    """The engine's geomhash line prints a value that round-trips exactly.
 
-    The two lines are lifted verbatim out of ptm_thermal_sim.cpp, wrapped in a
-    main() with a hash substituted for the member, compiled and
-    run. If someone drops the `setprecision(17)` the source text changes and
-    this fails with the six-digit value it printed instead.
+    Compiled with CORE_GEOMHASH, the printed value reads back exactly as a
+    float and as JSON.
+
+    Skips without a working C++ compiler.
     """
     cxx = _working_cxx()
     if cxx is None:
@@ -256,12 +247,10 @@ def test_the_engine_renders_the_geomhash_at_round_trip_precision():
 
 
 def test_six_significant_digits_is_a_provenance_loss_not_a_gate_failure():
-    """State the size of the defect, so nobody restates it wrongly.
+    """Six significant digits give 31904700.0, within 1e-3 relative of CORE_GEOMHASH.
 
-    The truncation is 26.17 in hash units -- 8.2e-7 relative -- which is INSIDE
-    the pass's own 1e-3 relative match tolerance (flux_cube_pass.cpp:222). No
-    gate was ever fooled. What was lost is the ability to MATCH the recorded
-    hash against the full-precision constant the crew keeps for this mesh.
+    So a six-digit hash still passes the engine's 1e-3 match tolerance and
+    loses only the exact value.
     """
     six = float("%g" % CORE_GEOMHASH)
     assert six == 31904700.0, f"six-digit rendering is {six!r}"
@@ -274,7 +263,10 @@ def test_six_significant_digits_is_a_provenance_loss_not_a_gate_failure():
 
 
 def test_the_packager_copies_the_provenance_number_at_full_precision():
-    """Whatever the engine wrote, the HDF5 gets -- to the last digit."""
+    """A geomhash written with %.17g and stored as an HDF5 attribute reads back exactly.
+
+    Skips without h5py or numpy.
+    """
     try:
         import h5py
         import numpy as np                                     # noqa: F401
@@ -285,8 +277,7 @@ def test_the_packager_copies_the_provenance_number_at_full_precision():
     meta = json.loads(blob)
     assert meta["geomhash_core"] == CORE_GEOMHASH, \
         "the JSON the engine writes does not itself round-trip"
-    # The packager's own copy step: every meta key becomes an `engine_*` root
-    # attribute. Exercised through h5py rather than asserted about the source.
+    # Repeat the packager's copy step: each meta key becomes an engine_* root attribute.
     out = scratch() / "prov.h5"
     with h5py.File(out, "w") as h:
         for k, v in meta.items():
@@ -299,19 +290,22 @@ def test_the_packager_copies_the_provenance_number_at_full_precision():
         "the packager under test is not the one carrying the statistics-header fix"
 
 
-# --------------------------------------------------------------- PTM-609: nadir emission floor
-# One cube, three steps, CORRECT data by construction. The nadir row sees the
-# facet beneath (id 7, F_own = 0.0857), a neighbor that holds the row's largest
-# entry (id 8, f_max = 0.2447) and the rest (id 9). Steps 0 and 2 are
-# isothermal at 300 K. At step 1 the facet beneath is at 300 K and the others
-# at 100 K, which is the configuration of the field case: the old floor
-# eps*sigma*T_face^4*f_max multiplies facet 7's temperature by facet 8's view
-# factor and FAILS correct data.
+# --------------------------------------------------------------- nadir emission floor
+# One cube, three steps, consistent data. The nadir row sees the facet beneath
+# (id 7, F_own = 0.0857), the neighbor with the row's largest entry (id 8,
+# f_max = 0.2447) and the rest (id 9). Steps 0 and 2 are isothermal at 300 K.
+# At step 1 the facet beneath is at 300 K and the others at 100 K. A floor
+# eps sigma T_face^4 f_max would use facet 8's view factor with facet 7's
+# temperature and fail this data. The floor with F_own passes.
 _SIG = 5.670374419e-8
 _ROW = [(7, 0.0857), (8, 0.2447), (9, 0.6696)]
 
 
 def _synthetic_product(face_id=7):
+    """Return a one-cube, six-patch, three-step product dict for ``qa``.
+
+    The facet beneath the cube is ``face_id``.
+    """
     temps = [{7: 300.0, 8: 300.0, 9: 300.0},
              {7: 300.0, 8: 100.0, 9: 100.0},
              {7: 300.0, 8: 300.0, 9: 300.0}]
@@ -330,7 +324,25 @@ def _synthetic_product(face_id=7):
 
 
 def _write_fcg(path, face_id=7, height=1.2):
-    """A one-cube .fcg in the engine's layout (flux_cube_format.h)."""
+    """Write a one-cube geometry cache (.fcg) with the nadir row _ROW.
+
+    The layout is that of flux_cube_format.h.
+
+    Parameters
+    ----------
+    path : Path
+        Output file.
+    face_id : int, optional
+        Facet beneath the cube. Default 7.
+    height : float, optional
+        Cube height [m], written to the header and the cube record. The QA
+        requires it to match the product's height_m. Default 1.2.
+
+    Returns
+    -------
+    Path
+        ``path``.
+    """
     pk = packager()
     hdr = struct.pack(pk.FCG_HDR, b"FCG1", 1, 1, 6, len(_ROW), 1.0, 3, 0,
                       0.0, 0.0, 25.0, -1.0, height, 0.5, 16384, 1, 0, 0.0,
@@ -351,10 +363,13 @@ def _write_fcg(path, face_id=7, height=1.2):
 
 
 def test_the_nadir_floor_uses_the_facet_beneath_and_passes_correct_data():
+    """qa with the cache reports no failure and an empty not-run list.
+
+    An f_max floor at step 1 would exceed the data.
+    """
     pk = packager()
     d = _synthetic_product()
-    # The defect, stated: the old f_max floor at step 1 is below what the
-    # correct data delivers, so the old check reported FAIL on this product.
+    # At step 1 the data lie below an f_max floor (ratio < 1).
     got = d["flux"][(1 * 6 + 2) * 3 + 1]
     old_ratio = got / (0.90 * _SIG * 300.0 ** 4 * 0.2447)
     assert old_ratio < 1.0, "fixture does not reproduce PTM-609 (old ratio %.3f)" % old_ratio
@@ -366,6 +381,7 @@ def test_the_nadir_floor_uses_the_facet_beneath_and_passes_correct_data():
 
 
 def test_without_the_cache_the_floor_is_reported_not_run():
+    """qa without a cache reports no failure and one not-run entry naming --fcg."""
     pk = packager()
     not_run = []
     fails = pk.qa(_synthetic_product(), None, not_run)
@@ -373,8 +389,11 @@ def test_without_the_cache_the_floor_is_reported_not_run():
 
 
 def test_a_facet_beneath_missing_from_its_nadir_row_fails():
-    # A mis-indexed cube -> face mapping: the product and its cache agree on
-    # facet 5, which the nadir row never sees.
+    """qa fails when the facet beneath is absent from its nadir row.
+
+    Product and cache name facet 5, and the failure contains "do not see the
+    facet beneath".
+    """
     pk = packager()
     fcg = pk.read_fcg_rows(str(_write_fcg(scratch() / "misindex.fcg", face_id=5)))
     fails = pk.qa(_synthetic_product(face_id=5), fcg, [])
@@ -382,8 +401,11 @@ def test_a_facet_beneath_missing_from_its_nadir_row_fails():
 
 
 def test_a_corrupt_cache_is_refused_not_a_traceback():
-    # A patch row that runs past the view-factor arrays: read_fcg_rows must
-    # raise ValueError (reported as a QA failure by main), not IndexError.
+    """read_fcg_rows raises ValueError for a nadir row that runs past its entries.
+
+    The row offset is 99 against 3 entries and the message contains "runs
+    past".
+    """
     pk = packager()
     path = _write_fcg(scratch() / "corrupt.fcg")
     blob = bytearray(path.read_bytes())
@@ -400,6 +422,11 @@ def test_a_corrupt_cache_is_refused_not_a_traceback():
 
 
 def test_a_cache_from_another_product_fails():
+    """qa fails when the cache names a different facet beneath than the product.
+
+    The cache names facet 8 and the product facet 7, and the failure contains
+    "not this product's cache".
+    """
     pk = packager()
     fcg = pk.read_fcg_rows(str(_write_fcg(scratch() / "other.fcg", face_id=8)))
     fails = pk.qa(_synthetic_product(face_id=7), fcg, [])
@@ -423,6 +450,10 @@ TESTS = [
 
 
 def main():
+    """Run every test, print PASS, SKIP, FAIL or ERROR and a summary.
+
+    Returns 1 on any failure, else 0.
+    """
     failures = skipped = 0
     for test in TESTS:
         try:
