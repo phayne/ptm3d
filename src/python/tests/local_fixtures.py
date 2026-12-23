@@ -1,17 +1,10 @@
 #!/usr/bin/env python3
-"""Paths to LOCAL run directories the suite uses, kept out of the repository.
+"""Paths to local test fixtures that are kept outside the repository.
 
-Some checks are only meaningful against a real engine output: the run that
-provoked a gate, the product a packager was written for. Those directories are
-machine-local, and several of them are named after sites this project does not
-publish, so the paths cannot live in a tracked test file.
-
-They come from ``~/.ptm3d/test_fixtures.json`` instead -- beside
-``machine_profile.json`` and ``curated_sites_local.json``, the same convention
-those already use for "facts about THIS computer". Override the location with
-``PTM3D_TEST_FIXTURES``.
-
-::
+A few checks need a real engine output or a large production mesh, which are specific to
+one computer and are not tracked. Their paths are read from a JSON file,
+``~/.ptm3d/test_fixtures.json`` by default, or the file named by the environment
+variable ``PTM3D_TEST_FIXTURES``. Its shape is::
 
     {
       "schema": "ptm3d.test_fixtures/1",
@@ -21,15 +14,10 @@ those already use for "facts about THIS computer". Override the location with
       }
     }
 
-``paths`` entries may be directories or files; :func:`fixture_path` checks for a
-directory and :func:`fixture_file` for a file, so a name registered as the wrong
-kind is a named skip rather than a confusing read error.
-
-A name that is not in the file, or a path in it that is not a directory, is a
-NAMED SKIP -- never a silent pass. The distinction matters here more than
-usual: these arms exist because a synthetic fixture could not have caught what
-they caught, so an arm that quietly passed with nothing to look at would be
-worse than one that never ran.
+A missing or unreadable file, a wrong schema, a name that is not registered, or a path
+of the wrong kind (:func:`fixture_path` requires a directory and :func:`fixture_file` a
+file) raises the caller's skip exception with a message. A test without its fixture is
+therefore reported as skipped, never as passed.
 """
 from __future__ import annotations
 
@@ -41,7 +29,9 @@ SCHEMA = "ptm3d.test_fixtures/1"
 
 
 def fixtures_path():
-    """``~/.ptm3d/test_fixtures.json``, or the env override."""
+    """Path of the fixture file: ``$PTM3D_TEST_FIXTURES`` if set and not blank, else
+    ``~/.ptm3d/test_fixtures.json``.
+    """
     override = os.environ.get("PTM3D_TEST_FIXTURES", "").strip()
     if override:
         return Path(override).expanduser()
@@ -49,7 +39,15 @@ def fixtures_path():
 
 
 def _load():
-    """``(mapping, problem)``. Never raises: a broken file is a named skip."""
+    """Read the ``paths`` mapping of the fixture file.
+
+    Returns
+    -------
+    paths : dict
+        Name to path string, ``{}`` on any problem.
+    problem : str
+        Why the file cannot be used, or ``""``. Nothing is raised.
+    """
     target = fixtures_path()
     if not target.is_file():
         return {}, (f"there is no local test-fixture file at {target}; see "
@@ -70,6 +68,13 @@ def _load():
 
 
 def _resolve(name, skip_exception):
+    """Path registered under ``name``, with ``~`` expanded.
+
+    Raises
+    ------
+    skip_exception
+        If the fixture file cannot be used or ``name`` is not registered.
+    """
     paths, problem = _load()
     if problem:
         raise skip_exception(problem)
@@ -82,12 +87,27 @@ def _resolve(name, skip_exception):
 
 
 def fixture_path(name, skip_exception):
-    """The directory registered under ``name``, or raise ``skip_exception``.
+    """Directory registered under ``name``.
 
-    ``skip_exception`` is passed in rather than imported because every suite in
-    this project defines its own ``Skip`` and they are not the same class. A
-    helper that raised its own would be caught by nobody and would read as a
-    failure.
+    ``skip_exception`` is passed in because each test file defines its own ``Skip``
+    class, and a class defined here would not be caught as a skip.
+
+    Parameters
+    ----------
+    name : str
+        Key in ``paths``.
+    skip_exception : type
+        Exception class to raise when the fixture is not available.
+
+    Returns
+    -------
+    pathlib.Path
+
+    Raises
+    ------
+    skip_exception
+        If the fixture file cannot be used, ``name`` is not registered, or its
+        path is not a directory.
     """
     path = _resolve(name, skip_exception)
     if not path.is_dir():
@@ -98,7 +118,25 @@ def fixture_path(name, skip_exception):
 
 
 def fixture_file(name, skip_exception):
-    """The FILE registered under ``name``, or raise ``skip_exception``."""
+    """File registered under ``name``.
+
+    Parameters
+    ----------
+    name : str
+        Key in ``paths``.
+    skip_exception : type
+        Exception class to raise when the fixture is not available.
+
+    Returns
+    -------
+    pathlib.Path
+
+    Raises
+    ------
+    skip_exception
+        If the fixture file cannot be used, ``name`` is not registered, or its
+        path is not a file.
+    """
     path = _resolve(name, skip_exception)
     if not path.is_file():
         raise skip_exception(
@@ -108,11 +146,20 @@ def fixture_file(name, skip_exception):
 
 
 def optional_fixture(name):
-    """``Path`` or None, for a caller that is not a test and cannot skip.
+    """Path registered under ``name``, or None, for callers that cannot skip.
 
-    ``scripts/ptm_qa.py``'s selftest uses this: it needs to DROP a case whose
-    run directory is not registered here, and dropping it has to be visible in
-    its output rather than silent.
+    Returns None when the fixture file cannot be used or ``name`` is not registered. The
+    path is not checked for existence. ``scripts/ptm_qa.py`` uses this in its self-test
+    to drop a case whose run directory is not registered.
+
+    Parameters
+    ----------
+    name : str
+        Key in ``paths``.
+
+    Returns
+    -------
+    pathlib.Path or None
     """
     paths, problem = _load()
     if problem:

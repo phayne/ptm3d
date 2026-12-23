@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""A DAMIT search that cannot reach the site reports the failure, not "no model".
+"""Tests that a DAMIT search reports a server error instead of returning no model.
 
-The search walks DAMIT's paginated browse list. When a page answered with a
-server error (HTTP 500 or 504), the page was treated as empty, and a search
-for an asteroid that DAMIT does hold returned an empty list. These checks
-serve the pages from memory. No network.
+The search walks DAMIT's paginated browse list. The tests serve the pages from memory,
+so no network access is needed. HTTP 500 and 504 must raise RuntimeError from
+``search_asteroid`` and ``get_model_by_number``, while HTTP 404 ends the list and a page
+that answers is parsed. The script prints PASS or FAIL per test and exits 1 if any test
+fails, else 0.
 
 Run:  python3 src/python/tests/test_damit_search_errors.py
 """
@@ -23,11 +24,24 @@ PAGE_1 = ('<a href="/projects/damit/asteroids/view/101">(1) Ceres</a>'
 
 
 def _client(status):
-    """A client whose browse pages answer with `status` (200 serves PAGE_1)."""
+    """DAMIT client whose browse pages answer with HTTP ``status``.
+
+    Parameters
+    ----------
+    status : int
+        200 serves ``PAGE_1``. Any other status raises RuntimeError from an
+        HTTPError with that code, as ``DAMITClient._fetch`` does.
+
+    Returns
+    -------
+    damit.damit_client.DAMITClient
+    """
     from damit.damit_client import DAMITClient
 
     class _Client(DAMITClient):
+        """DAMITClient with ``_fetch`` replaced."""
         def _fetch(self, url):
+            """Return ``PAGE_1``, or raise the error for ``status``."""
             if status == 200:
                 return PAGE_1
             err = urllib.error.HTTPError(url, status, "server says no", {}, io.BytesIO())
@@ -37,6 +51,10 @@ def _client(status):
 
 
 def test_a_server_error_is_reported():
+    """HTTP 500 and 504 make ``search_asteroid`` raise RuntimeError whose message
+    contains "DAMIT did not answer" and the status, and ``get_model_by_number`` raise
+    RuntimeError.
+    """
     for status in (500, 504):
         try:
             result = _client(status).search_asteroid("433")
@@ -54,6 +72,9 @@ def test_a_server_error_is_reported():
 
 
 def test_a_missing_page_is_still_the_end_of_the_list():
+    """HTTP 404 gives an empty browse page, and a search for "2" on ``PAGE_1`` returns
+    Pallas (model 102).
+    """
     assert _client(404)._browse_page(9999) == []
     assert _client(200).search_asteroid("2") == [
         {"damit_id": 102, "number": 2, "name": "Pallas"}]
@@ -64,6 +85,7 @@ CHECKS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 
 def main():
+    """Run every ``test_*`` function and return 1 if any fails, else 0."""
     failed = 0
     for check in CHECKS:
         try:

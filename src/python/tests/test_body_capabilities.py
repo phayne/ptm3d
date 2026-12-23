@@ -1,39 +1,19 @@
 #!/usr/bin/env python3
-"""Body parity: what Python and the GUI believe about bodies vs the engine.
+"""Tests that the Python and GUI body tables agree with the engine's implemented bodies.
 
-``src/cpp/thermal/planetary_properties.h`` implements three bodies. The GUI
-offered seven, and the four with no properties resolved to Europa's and ran to
-completion with zero absorbed flux and exit 0. The engine now refuses those names at config parse;
-this file is the drift guard that stops the two sides diverging again -- the
-same job ``test_config_parity.py`` does for configuration keys.
-
-Seven things are asserted, in the order they would break:
-
-1. the extractor still understands ``planetary_properties.h`` (every body has
-   every required field, so a parse that silently found nothing cannot pass);
-2. ``ptm/body_table.py`` still equals what the C++ sources say -- change a
-   radius, a day or a metakernel in C++ and this fails until the table is
-   regenerated;
-3. the committed file is byte-current with a fresh render;
-4. every OTHER copy of these numbers in Python and the GUI agrees with the
-   engine -- ``gui_tooltips.BODY_SYNODIC_PERIODS``,
-   ``gui_tooltips.BODY_ORBITAL_PERIODS``, ``gui_tooltips.BODY_DEFAULTS``,
-   ``gui_core.facet_scale._BODY_RADII_M`` and ``ptm.results.BODY_RADII``;
-5. the heliocentric orbital periods the GUI offers as a unit are real
-   heliocentric orbits -- checked against Kepler's third law on each body's own
-   engine ``rAU``, because the engine's ``year`` is NOT heliocentric on a
-   synchronously rotating moon and Europa's is 3.55 d;
-6. the GUI's built-in body list is DERIVED from the generated table rather
-   than written out, so it cannot grow a body the engine refuses;
-7. the engine really does refuse an unbacked name -- asserted against the
-   header text, so it holds without a build.
-
-Check 4 needs the GUI sources on ``sys.path``; it does NOT need PyQt6, because
-``gui_tooltips`` and ``gui_core.facet_scale`` are deliberately Qt-free. A
-genuinely missing module is a failure, not a skip. Check 5 is structural for
-the same reason, with an additional runtime assertion that runs only where the
-panel stack (PyQt6 and PyVista) imports; when it cannot, it says so on stdout
-rather than passing quietly.
+``src/cpp/thermal/planetary_properties.h`` implements three bodies, and the engine stops
+at config parse on any other ``simulation.body`` unless a ``generic_body:`` section is
+given. The tests check that ``ptm.body_capabilities`` still parses that header, that
+``ptm/body_table.py`` equals a fresh parse and render, that the copies of radii, days,
+orbital periods and surface properties in ``gui_tooltips``, ``gui_core.facet_scale`` and
+``ptm.results`` match the engine, that the heliocentric periods agree with Kepler's
+third law at each body's ``rAU``, that ``kepler_period_days`` returns None for unusable
+input, that the GUI's built-in body lists are derived from the generated table, and that
+the engine source holds the implemented-body check. Importing ``gui_core.facet_scale`` runs
+``gui_core/__init__.py``, which imports PyQt6, so the table-copy test errors without
+PyQt6. The panel import in the GUI-list test is optional and reported on stdout when it
+fails. The script prints PASS, FAIL or ERROR per test and exits 1 if any test fails,
+else 0.
 
 Run directly (no pytest needed)::
 
@@ -54,35 +34,43 @@ from ptm import body_capabilities                                   # noqa: E402
 from ptm.body_capabilities import (BODY_CAPABILITIES,                # noqa: E402
                                    IMPLEMENTED_BODIES, is_implemented)
 
-#: Every implemented body must carry all of these. A parse that lost a field
-#: would otherwise pass check 2 by agreeing with an equally incomplete table.
+#: Fields every implemented body must have. A parse that lost a field would
+#: otherwise agree with an equally incomplete committed table.
 REQUIRED_FIELDS = (
     "radius_km", "solar_day_days", "year_days", "rAU", "S",
     "albedo", "emissivity", "Qb", "ks", "kd", "rhos", "rhod", "H", "cp0",
     "spice_metakernel",
 )
 
-#: Bodies the GUI's built-in dropdown offers that the engine does NOT implement.
-#: Every one of these is a config the engine refuses at parse
-#: they are pinned so a NEW unbacked body cannot be
-#: added to the dropdown unnoticed, and so that removing them from the GUI
-#: (Phase B of the body-first work) fails this test until the pin is updated
-#: too. Do not add to this list to make the test pass.
+#: Bodies in the GUI's built-in dropdown that the engine does not implement.
+#: The engine stops at config parse on each. Empty, since the dropdown is
+#: derived from the implemented-body table. Do not add to this list to make the
+#: test pass.
 GUI_UNBACKED_BODIES = ()
 
-#: Non-body entries in the same dropdown: separators and actions, not names the
-#: engine ever sees.
+#: Non-body entries in the same dropdown (a separator and two actions), never
+#: passed to the engine.
 GUI_DROPDOWN_NON_BODIES = ("─" * 10, "Custom Body...", "Browse HORIZONS...")
 
 
 def _derive():
+    """Parse the body tables from this repository's C++ sources.
+
+    Returns
+    -------
+    tuple
+        ``(bodies, capabilities, patterns)`` as returned by
+        ``ptm.body_capabilities.parse_body_capabilities``.
+    """
     return body_capabilities.parse_body_capabilities(REPO_ROOT)
 
 
 # --------------------------------------------------------------------------
 
 def test_extractor_is_not_vacuous():
-    """The C++ parse still finds a complete-looking body table."""
+    """Every parsed body has all ``REQUIRED_FIELDS``, a positive radius and solar day,
+    and the map-file patterns are not empty.
+    """
     bodies, capabilities, patterns = _derive()
     assert bodies, "no implemented bodies parsed out of planetary_properties.h"
     assert set(bodies) == set(capabilities), (
@@ -103,7 +91,9 @@ def test_extractor_is_not_vacuous():
 
 
 def test_committed_table_matches_cxx_sources():
-    """ptm/body_table.py still says what planetary_properties.h says."""
+    """``ptm/body_table.py`` lists the same bodies in the same order, and every field
+    equals the parsed value.
+    """
     bodies, capabilities, _patterns = _derive()
 
     assert tuple(bodies) == tuple(IMPLEMENTED_BODIES), (
@@ -129,12 +119,13 @@ def test_committed_table_matches_cxx_sources():
 
 
 def test_generated_module_is_byte_current():
-    """The committed file equals what --regenerate would write right now."""
+    """``ptm/body_table.py`` equals the text ``--regenerate`` would write now,
+    generic-body defaults included.
+    """
     bodies, capabilities, patterns = _derive()
-    # The generic-body surface defaults are re-derived here too, so a change to
-    # GenericBody::defaultRockyAsteroid() (or to the solver's chi fallback)
-    # shows up as this file being stale rather than as a GUI seeding a card
-    # with numbers the engine stopped using.
+    # The generic-body surface defaults are rendered too, so a change to
+    # GenericBody::defaultRockyAsteroid() or the solver's chi fallback makes the
+    # committed file stale.
     generic_defaults = body_capabilities.parse_generic_body_defaults(REPO_ROOT)
     rendered = body_capabilities._render_module(bodies, capabilities, patterns,
                                                 generic_defaults)
@@ -145,14 +136,14 @@ def test_generated_module_is_byte_current():
 
 
 def test_every_other_copy_of_these_numbers_agrees():
-    """Four duplicate tables, one engine. They must not drift apart.
+    """The GUI and Python copies of each body's numbers equal the engine's.
 
-    These are real duplicates, not caches: each was typed from the engine at
-    some point and nothing checked them afterwards. That is exactly how
-    ``gui_tooltips.BODY_SYNODIC_PERIODS`` came to carry 175.942 d for Mercury
-    under a comment claiming it matched ``thermo.day`` -- while the engine
-    carried the SIDEREAL 58.646 d. Both numbers were wrong for what they
-    claimed to be, and no test could see it.
+    ``gui_tooltips.BODY_ORBITAL_PERIODS`` equals ``HELIOCENTRIC_PERIOD_DAYS``,
+    ``gui_tooltips.BODY_SYNODIC_PERIODS`` the engine's solar day,
+    ``gui_core.facet_scale._BODY_RADII_M`` and ``ptm.results.BODY_RADII`` the engine
+    radius in meters, and ``gui_tooltips.BODY_DEFAULTS`` the engine's albedo,
+    emissivity, Qb, ks, kd, rhos, rhod, H, cp0, rAU and cpCoeff. All comparisons are
+    exact.
     """
     from gui_tooltips import (BODY_DEFAULTS, BODY_ORBITAL_PERIODS,
                               BODY_SYNODIC_PERIODS)
@@ -164,10 +155,9 @@ def test_every_other_copy_of_these_numbers_agrees():
     for body in IMPLEMENTED_BODIES:
         engine = BODY_CAPABILITIES[body]
 
-        # The GUI has two "orbital periods" units -- the run window on a body
-        # card and the spin-up on the Thermal page -- reading two tables. They
-        # must be the same number, or one unit name means two spans: before
-        # this pin, Europa was 4332.589 d on the card and 3.55 d on the page.
+        # Two GUI "orbital periods" units (the run window on a body card and
+        # the spin-up on the Thermal page) read two tables. They must give the
+        # same span.
         if body not in BODY_ORBITAL_PERIODS:
             report.append(f"gui_tooltips.BODY_ORBITAL_PERIODS has no {body}")
         elif BODY_ORBITAL_PERIODS[body] != HELIOCENTRIC_PERIOD_DAYS[body]:
@@ -217,30 +207,17 @@ def test_every_other_copy_of_these_numbers_agrees():
 
 
 def test_the_heliocentric_periods_agree_with_kepler_on_the_engines_own_rau():
-    """The GUI's "orbital period" is a real heliocentric orbit, on every body.
+    """``HELIOCENTRIC_PERIOD_DAYS`` agrees with Kepler's third law at each engine
+    ``rAU``.
 
-    ``HELIOCENTRIC_PERIOD_DAYS`` is hand-maintained -- it cannot be generated,
-    because the engine does not carry the number: ``props.year`` is what the
-    equilibration machinery counts against, and for Europa the engine
-    deliberately sets it to the 3.55 d orbit around JUPITER
-    (``planetary_properties.h:189``). So it is tied to the engine a different
-    way, by the only heliocentric quantity the engine does carry:
-
-    1. every shipped period agrees with Kepler's third law applied to that
-       body's own engine ``rAU``, to within 1%. Europa's ``year_days`` of
-       3.55 d misses that by five orders of magnitude, which is precisely the
-       mistake this check exists to make impossible;
-    2. where the engine's own ``year_days`` ALSO passes that check -- the Moon
-       and Mercury, whose year is heliocentric -- the shipped value must equal
-       it exactly, so the two cannot drift apart;
-    3. any body where it does not must be named, with its reason, in
-       ``_ENGINE_YEAR_IS_NOT_HELIOCENTRIC``. A body added to the engine
-       therefore fails here instead of quietly inheriting Europa's exception.
-
-    The 1% band is wide on purpose. It is a wrong-number check, not a
-    measurement: the three bodies land at 0.002%, 0.033% and 0.038%, and the
-    residual is the two-body approximation (the engine's own ``orbitalPeriod``
-    ignores the planet's mass) plus the engine's rounded ``rAU``.
+    The engine does not carry a heliocentric period: its ``year_days`` for Europa is the
+    3.55 d orbit around Jupiter. So ``HELIOCENTRIC_PERIOD_DAYS`` is written by hand and
+    checked three ways. Each value is within 1 percent of ``kepler_period_days(rAU)``.
+    Where the engine's ``year_days`` is also within 1 percent of that period (Moon and
+    Mercury), the two are equal. Any body whose ``year_days`` is not heliocentric is
+    listed in ``_ENGINE_YEAR_IS_NOT_HELIOCENTRIC``, and every body listed there is
+    implemented. The 1 percent band catches a wrong number. The two-body approximation
+    and the rounded ``rAU`` account for the residual.
     """
     from ptm.body_capabilities import (HELIOCENTRIC_PERIOD_DAYS,
                                        _ENGINE_YEAR_IS_NOT_HELIOCENTRIC,
@@ -298,14 +275,14 @@ def test_the_heliocentric_periods_agree_with_kepler_on_the_engines_own_rau():
 
 
 def test_kepler_refuses_a_semi_major_axis_it_cannot_use():
-    """No period, no exception, for anything a configuration can hold.
+    """``kepler_period_days`` returns None, without raising, for unusable semi-major
+    axes.
 
-    ``a`` is read straight from ``generic_body.orbit.semi_major_axis_au`` and
-    reaches this from a Qt slot, where an escaping exception is a process
-    abort rather than a message. ``float ** 3`` RAISES ``OverflowError`` above
-    about 1e102 instead of returning an infinity -- the same class as the
-    ``resolution: 1e5`` abort the GUI already guards against -- and YAML hands
-    back a str for ordinary spellings like ``2.5e0``.
+    The inputs are 0, -1.0, None, "", a non-numeric string, NaN, infinity, 1e300 and
+    10**400. The value comes from ``generic_body.orbit.semi_major_axis_au`` and reaches
+    this function from GUI callbacks, where an exception aborts the process. The string
+    "1.0" gives 365.2568983840419 d to 1e-6, and quadrupling a multiplies the period by
+    8 to 1e-9.
     """
     from ptm.body_capabilities import kepler_period_days
 
@@ -313,7 +290,7 @@ def test_kepler_refuses_a_semi_major_axis_it_cannot_use():
                 float("inf"), 1e300, 10 ** 400):
         assert kepler_period_days(bad) is None, (
             f"kepler_period_days({bad!r}) returned a period")
-    # ...and the ordinary cases still work, including YAML's string spellings.
+    # Ordinary values still work, including the strings YAML can return.
     assert abs(kepler_period_days("1.0") - 365.2568983840419) < 1e-6, (
         kepler_period_days("1.0"))
     assert abs(kepler_period_days(4.0) / kepler_period_days(1.0) - 8.0) < 1e-9, (
@@ -323,17 +300,13 @@ def test_kepler_refuses_a_semi_major_axis_it_cannot_use():
 
 
 def test_gui_offers_no_unpinned_unbacked_body():
-    """The dropdown may not grow a body the engine refuses, unnoticed.
+    """The GUI's built-in body lists name no body the engine does not implement.
 
-    It used to be a hand-written list, and this test's job was to PIN the four
-    names on it that the engine refuses so none could be added quietly. Phase B
-    of the body-first work removed those four and replaced the list with
-    ``list(IMPLEMENTED_BODIES)``, which is the generated table -- so the
-    property is now structural: there is no literal for anyone to extend.
-
-    That is a stronger guarantee than the pin, and this test now checks THAT,
-    plus the runtime value where the GUI stack is importable. A future edit
-    that reintroduces a literal list fails here on the day it is made.
+    Any literal ``BUILTIN_BODIES`` list in ``gui/gui_panels/config_panel.py`` names only
+    implemented bodies, separators and actions, and both ``BUILTIN_BODIES`` definitions
+    there are derived from the implemented-body table. Where the panels import,
+    ``SimulationTab`` and ``BodyDefinitionTab`` offer every implemented body and no
+    other.
     """
     source = (REPO_ROOT / "gui" / "gui_panels" / "config_panel.py").read_text()
     literals = re.findall(r"BUILTIN_BODIES\s*=\s*[\[{]([^\]}]*)[\]}]", source)
@@ -379,11 +352,13 @@ def test_gui_offers_no_unpinned_unbacked_body():
 
 
 def test_the_engine_refuses_unbacked_names():
-    """The refusal exists in the engine, and names the route that works.
+    """The engine source holds the implemented-body check and the generic-body
+    exemption.
 
-    Asserted against the source rather than a run so it holds in a checkout
-    that has never been built; ``test_engine_validate_config.py`` asserts the
-    same thing against the binary, with rc and message.
+    ``planetary_properties.h`` defines ``isImplementedBody``, ``implementedBodiesList``
+    and ``kImplementedBodies``, and ``ptm_thermal_sim.cpp`` calls ``isImplementedBody``
+    on ``simulation.body`` and tests ``generic_body.isConfigured()``. Checked on the
+    source so no build is needed. ``test_engine_validate_config.py`` checks the binary.
     """
     header = (REPO_ROOT / "src" / "cpp" / "thermal"
               / "planetary_properties.h").read_text()
@@ -413,6 +388,7 @@ TESTS = [
 
 
 def main():
+    """Run every test, print a tally, and return 1 if any fails, else 0."""
     failures = 0
     for test in TESTS:
         try:
