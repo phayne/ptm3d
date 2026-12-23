@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""
-F4 — Thermal equilibration over successive lunations.
+"""Figure of the convergence of the lunar surface temperature over successive lunations.
 
-Reads the per-location depth CSVs written during a multi-lunation lunar run
-(equilibration phase + output window) and plots, for a few representative
-latitudes:
+For the locations Equator, Lat_30N and Lat_60N (latitudes 0, 30 and 60 deg),
+the script reads <run_dir>/locations/<name>_depths.csv, whose rows must cover
+several lunations, and takes the mean surface temperature (first column) of
+each whole lunation of 29.530588 days counted from the first row. Panel (a)
+plots these means, and panel (b) their absolute difference from the last one
+on a logarithmic axis, with 0.1 K marked. The means are printed. A location
+whose file is missing is skipped with a warning.
 
-  (a) Diurnal-mean surface temperature for each whole lunation
-  (b) The same trace expressed as |T_n - T_final|, on a log-y axis, which
-      makes the geometric convergence to the periodic steady state explicit.
+Usage::
+
+    python3 src/python/equilibration_figure.py [RUN_DIR] [--out PNG]
 """
 from __future__ import annotations
 
@@ -27,10 +30,27 @@ from ptm.pubstyle import (
 )
 
 
-LUNAR_DAY_S = 29.530588 * 86400.0
+LUNAR_DAY_S = 29.530588 * 86400.0  # Synodic month [s]
 
 
 def load_depth_csv(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Read a locations/<name>_depths.csv file.
+
+    Lines starting with '#' or "time" are skipped. Each other line holds an
+    ISO 8601 time and one temperature per depth.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        CSV file.
+
+    Returns
+    -------
+    sec : ndarray, shape (n_times,)
+        Time since the first row [s].
+    T : ndarray, shape (n_times, n_depths)
+        Temperature [K].
+    """
     rows, times = [], []
     with open(path) as f:
         for line in f:
@@ -52,8 +72,26 @@ def load_depth_csv(path: Path) -> tuple[np.ndarray, np.ndarray]:
 
 def lunation_means(times_s: np.ndarray, T_surf: np.ndarray
                    ) -> tuple[np.ndarray, np.ndarray]:
-    """Return (lunation_index, diurnal-mean surface T) for each whole lunation
-    contained in the time series."""
+    """Mean surface temperature of each whole lunation in the series.
+
+    Lunation k (from 1) covers [(k - 1) P, k P) after the first sample, with
+    P = LUNAR_DAY_S.
+
+    Parameters
+    ----------
+    times_s : ndarray, shape (n_times,)
+        Time since the first sample [s].
+    T_surf : ndarray, shape (n_times,)
+        Surface temperature [K].
+
+    Returns
+    -------
+    lun_idx : ndarray of int
+        Lunation numbers 1 .. floor(t_last / P).
+    means : ndarray
+        Sample mean of T_surf in each lunation [K], NaN for a lunation with
+        no sample.
+    """
     n_full = int(np.floor(times_s[-1] / LUNAR_DAY_S))
     lun_idx = np.arange(1, n_full + 1)
     means = np.empty_like(lun_idx, dtype=np.float64)
@@ -61,13 +99,21 @@ def lunation_means(times_s: np.ndarray, T_surf: np.ndarray
         t0 = (k - 1) * LUNAR_DAY_S
         t1 = k * LUNAR_DAY_S
         m = (times_s >= t0) & (times_s < t1)
-        # Time-weighted mean (trapezoidal) — sample cadence is uniform here,
-        # so simple mean is fine.
+        # Sample mean, equal to the time mean for a uniform output cadence
         means[i] = T_surf[m].mean() if m.any() else np.nan
     return lun_idx, means
 
 
 def make_figure(run_dir: Path, out_path: Path) -> None:
+    """Draw both panels, save the figure and print the lunation means.
+
+    Parameters
+    ----------
+    run_dir : pathlib.Path
+        Run directory with a locations/ subdirectory.
+    out_path : pathlib.Path
+        Output image. Its directory is created if needed.
+    """
     apply_style()
 
     locations = [
@@ -106,7 +152,7 @@ def make_figure(run_dir: Path, out_path: Path) -> None:
     ax1.legend(loc="center right")
     panel_label(ax1, "(a)", x=0.04, y=0.95)
 
-    # ---- (b) convergence to final lunation, log scale --------------------
+    # ---- (b) difference from the last lunation, log scale ------------------
     for lat, color, lun, means in series:
         delta = np.abs(means[:-1] - means[-1])
         ax2.semilogy(lun[:-1], delta, "o-", color=color, lw=2.2, ms=9,
@@ -128,6 +174,7 @@ def make_figure(run_dir: Path, out_path: Path) -> None:
 
 
 def main():
+    """Parse the command line and draw the figure."""
     p = argparse.ArgumentParser()
     p.add_argument("run_dir", nargs="?", default="output/lunar_validation_b15")
     p.add_argument("--out",

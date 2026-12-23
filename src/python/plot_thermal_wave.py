@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""
-F2 — Lunar subsurface thermal-wave (two-panel).
+"""Figure of the diurnal temperature wave in the lunar subsurface.
 
-  (a) T(z) snapshots at six local times spanning one diurnal cycle
-  (b) Depth-time heatmap of T(z, t)
+The script reads one location's depth series,
+<run_dir>/locations/<location>_depths.csv, with the depths file of the run, and
+uses the last 29.530588 days. Local time is 12 h at the peak surface
+temperature. Panel (a) plots T(z) at the samples nearest to 00, 04, 08, 12, 16
+and 20 h, and panel (b) T against local time (interpolated to 200 times) and
+depth, both on a logarithmic depth axis. Depths below the solved grid are
+dropped (``detect_solver_bottom``). The script stops with exit status 1 when
+the depths file and the CSV have different numbers of depths.
 
-Depth axis is auto-truncated at the actual solver bottom (the location-export
-grid extends to 1 m but the solver only runs to b·δ).
+Usage::
+
+    python3 src/python/plot_thermal_wave.py [RUN_DIR] [--location NAME]
+        [--depths-file FILE] [--out PNG]
 """
 from __future__ import annotations
 
@@ -23,14 +30,32 @@ import numpy as np
 from ptm.pubstyle import apply_style, COLORS, DOUBLE_W, panel_label
 
 
-LUNAR_DAY_S = 29.530588 * 86400.0
+LUNAR_DAY_S = 29.530588 * 86400.0  # Synodic month [s]
 
 
 def load_depths(path: Path) -> np.ndarray:
+    """Depths [m], one per line, from a depths file ('#' starts a comment)."""
     return np.loadtxt(path, comments="#")
 
 
 def load_depth_csv(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Read a locations/<name>_depths.csv file.
+
+    Lines starting with '#' or "time" are skipped. Each other line holds an
+    ISO 8601 time and one temperature per depth.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        CSV file.
+
+    Returns
+    -------
+    sec : ndarray, shape (n_times,)
+        Time since the first row [s].
+    T : ndarray, shape (n_times, n_depths)
+        Temperature [K].
+    """
     rows = []
     times = []
     with open(path) as f:
@@ -54,13 +79,29 @@ def load_depth_csv(path: Path) -> tuple[np.ndarray, np.ndarray]:
 
 def detect_solver_bottom(depths: np.ndarray, amp: np.ndarray,
                          tol_K: float = 0.05) -> int:
-    """Return the deepest non-extrapolated depth index (where amp != flat-line).
+    """Index of the deepest depth to keep.
 
-    ⚠️ Only needed for a CSV written BEFORE 2026-09-07. From that release the
-    engine refuses a requested depth below the deepest solved node instead of
-    extrapolating it with Fourier's law, so a new file has no flat-line tail to
-    detect and this returns the last index. Kept because the archived runs this
-    script was written against do have one.
+    The engine's grid ends at b skin depths delta = sqrt(kappa P / pi) of the
+    surface layer (key thermal_b, default 15). The engine stops a run that asks
+    for a depth below it, and older versions extrapolated such depths. Scanning
+    upward from the bottom, this function finds the first pair of neighboring
+    depths whose temperature ranges differ by more than tol_K and keeps the
+    column down to the deeper of the two. Deep layers whose ranges change by
+    less than tol_K from one depth to the next are dropped as well.
+
+    Parameters
+    ----------
+    depths : ndarray
+        Depths [m] (not used).
+    amp : ndarray, shape (n_depths,)
+        Temperature range (max - min) at each depth [K].
+    tol_K : float, optional
+        Threshold [K]. Default 0.05.
+
+    Returns
+    -------
+    int
+        Last index to keep. n_depths - 1 when no step exceeds tol_K.
     """
     n = len(amp)
     cut = n - 1
@@ -75,15 +116,28 @@ def make_figure(times_s: np.ndarray,
                 T: np.ndarray,
                 depths: np.ndarray,
                 out_path: Path) -> None:
+    """Draw both panels and save the figure.
+
+    Parameters
+    ----------
+    times_s : ndarray, shape (n_times,)
+        Time [s].
+    T : ndarray, shape (n_times, n_depths)
+        Temperature [K].
+    depths : ndarray, shape (n_depths,)
+        Depth of each column [m].
+    out_path : pathlib.Path
+        Output image. Its directory is created if needed.
+    """
     apply_style()
 
-    # Last lunation, equilibrated
+    # Last lunation of the series
     cycle_start = times_s[-1] - LUNAR_DAY_S
     mask = times_s >= cycle_start
     t_cycle = times_s[mask] - cycle_start
     T_cycle = T[mask]
 
-    # Local hour: noon = peak surface T
+    # Local time: 12 h at the peak surface temperature
     surf = T_cycle[:, 0]
     peak_idx = int(np.argmax(surf))
     t_noon = t_cycle[peak_idx]
@@ -92,7 +146,7 @@ def make_figure(times_s: np.ndarray,
     hours_s = hours[order]
     T_s = T_cycle[order]
 
-    # Truncate to solver bottom
+    # Drop depths below the solved grid
     cycle_amp = T_s.max(axis=0) - T_s.min(axis=0)
     bottom_idx = detect_solver_bottom(depths, cycle_amp)
     z_bottom = depths[bottom_idx]
@@ -120,7 +174,7 @@ def make_figure(times_s: np.ndarray,
     ax1.legend(loc="lower left", title="Local hour", ncol=2)
     panel_label(ax1, "(a)", x=0.95, y=0.95)
 
-    # ---- (b) heatmap ----
+    # ---- (b) T against local time and depth ----
     H_uni = np.linspace(0, 24, 200)
     T_resamp = np.empty((H_uni.size, T_s.shape[1]))
     for k in range(T_s.shape[1]):
@@ -147,6 +201,7 @@ def make_figure(times_s: np.ndarray,
 
 
 def main():
+    """Parse the command line, read the series and draw the figure."""
     p = argparse.ArgumentParser()
     p.add_argument("run_dir", nargs="?", default="output/lunar_validation")
     p.add_argument("--location", default="Equator")

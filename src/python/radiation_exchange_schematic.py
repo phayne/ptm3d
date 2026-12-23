@@ -1,25 +1,16 @@
 #!/usr/bin/env python3
-"""
-Schematic figure illustrating direct illumination and surface-to-surface
-radiation exchange in PTM3D.
+"""Base image of the radiation-exchange schematic: a crater with two marked faces.
 
-Renders an oblique 3D view of a polar crater interior and rim, with
-triangle edges shown and faces colored by peak direct solar flux.  Two example triangles are
-highlighted: one in deep shadow (PSR floor) and one on a sunlit wall.
-Three labeled arrows show:
-
-  1. Direct solar flux from above the mesh impinging on the sunlit
-     face (with explicit incidence-angle treatment).
-  2. The radiative power transferred from face j to face i,
-     F_{ij} B_j A_i.
-  3. The reciprocal exchange from face i to face j,
-     F_{ji} B_i A_j.
-
-Output:
-  docs/figures/v2/radiation_exchange_schematic.{png,pdf}
-
-The published figure is drawn from the synthetic 85N bowl crater that ships
-with the repository (data/meshes/lunar_crater_85N.ply). From the repo root:
+The script reads mesh.ply and statistics/direct_solar_max.bin of a finished
+run, picks a floor face that is level, low and dark, and a sunlit wall face
+above it that faces it, and renders the terrain around them in an oblique 3D
+view with triangle edges, colored by the peak direct solar flux, with the two
+faces marked. The arrows and labels of the schematic are not drawn here. It
+writes docs/figures/v2/radiation_exchange_schematic.png and .pdf in the
+repository and exits with status 1 when neither --run-dir nor both --mesh and
+--stats are given. Unknown options are ignored. The figure is drawn from the
+synthetic bowl crater at 85N that ships with the repository
+(data/meshes/lunar_crater_85N.ply). From the repository root:
 
   python3 scripts/ptm_run_with_engine_env.py examples/crater85N_illumination.yaml
   python3 src/python/radiation_exchange_schematic.py \
@@ -47,19 +38,30 @@ from ptm_pubstyle import apply_style, DOUBLE_W
 PROJECT_ROOT = SCRIPT_DIR.parents[1]
 DEFAULT_OUT = PROJECT_ROOT / "docs" / "figures" / "v2" / "radiation_exchange_schematic.png"
 
-#: The run this figure is drawn from. It used to be two absolute paths naming
-#: one campaign's site; the site is not published with PTM3D, so the run is an
-#: ARGUMENT now. `--run-dir` supplies both halves (`mesh.ply` and
-#: `statistics/`), or `--mesh`/`--stats` supply them separately. There is no
-#: default: a placeholder path would fail at read time with "no such file"
-#: instead of saying what it wanted.
+#: Mesh and statistics directory of the run, set from --run-dir or from --mesh
+#: and --stats in main(). There is no default run.
 MESH_PATH = None
 STATS_DIR = None
 
 
 def load_ply(path: Path):
-    """Site mesh.ply: 6 doubles/vertex (x,y,z,nx,ny,nz) + face record
-    of (uchar count, 3 int32, 2 float32 lat/lon)."""
+    """Vertices and triangles of a binary mesh.ply as written by the engine.
+
+    Each vertex is six float64 (x, y, z, nx, ny, nz), and each face record a
+    uchar count, three int32 indices and float32 latitude and longitude.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        mesh.ply file.
+
+    Returns
+    -------
+    verts : ndarray, shape (n_verts, 3)
+        Vertex coordinates [m].
+    faces : ndarray of int32, shape (n_faces, 3)
+        Vertex indices.
+    """
     with open(path, "rb") as f:
         n_verts = n_faces = None
         while True:
@@ -84,12 +86,14 @@ def load_ply(path: Path):
 
 
 def load_stats_bin(path: Path) -> np.ndarray:
+    """Float32 values after the 4-byte count of a statistics file (count not checked)."""
     raw = path.read_bytes()
     n = struct.unpack("<i", raw[:4])[0]
     return np.frombuffer(raw[4:], dtype=np.float32)
 
 
 def main():
+    """Read the run, pick the two faces, render and save. Exit status 1 without a run."""
     global MESH_PATH, STATS_DIR
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path,
@@ -124,7 +128,7 @@ def main():
 
     apply_style()
 
-    # ---- Load mesh + per-face direct solar flux max ----
+    # ---- Mesh and the per-face maximum of the direct solar flux ----
     print("Loading mesh…")
     verts, tri_idx = load_ply(MESH_PATH)
     n_faces = len(tri_idx)
@@ -133,7 +137,7 @@ def main():
     direct_max = load_stats_bin(STATS_DIR / "direct_solar_max.bin")
     assert len(direct_max) == n_faces, (len(direct_max), n_faces)
 
-    # Face centroids, areas, and outward normals
+    # Face centroids, areas and outward normals
     v0 = verts[tri_idx[:, 0]]
     v1 = verts[tri_idx[:, 1]]
     v2 = verts[tri_idx[:, 2]]
@@ -141,35 +145,25 @@ def main():
     cross = np.cross(v1 - v0, v2 - v0)
     areas = 0.5 * np.linalg.norm(cross, axis=1)
     normals = cross / (2.0 * areas[:, None] + 1e-30)
-    # On a sphere-fitted mesh the cross product may point either way; align
-    # to the outward radial direction (away from the body center).
+    # The winding of the faces is not known, so each normal is turned to point
+    # away from the body center (the mesh is in body-centered coordinates)
     radial = centroids / (np.linalg.norm(centroids, axis=1, keepdims=True) + 1e-30)
     flip = (np.einsum("ij,ij->i", normals, radial) < 0)
     normals[flip] *= -1.0
 
-    # ---- Pick a 500 m × 500 m sub-region with PSR floor + sunlit wall ----
-    # Strategy: find a window where the direct_max range is large, indicating
-    # the kind of shadow boundary that motivates the radiation-exchange
-    # discussion.  Search by gridding the centroid xy plane.
+    # ---- Pick a shadowed floor face and a sunlit wall face ----
     print("Searching for a crater bowl with mutually visible floor/wall…")
     cx, cy, cz = centroids[:, 0], centroids[:, 1], centroids[:, 2]
     half_size = args.half_size  # meters
 
-    # ---- Direct floor-face search: find faces that are local low spots
-    # AND in shadow (low direct_solar_max), then for each one search the
-    # 200-m horizontal neighborhood for a wall face above it with strong
-    # mutual visibility.
-    #
-    # Note: the mesh sits near the lunar south pole, so "outward radial"
-    # in the absolute Cartesian frame is the unit vector centroid/|centroid|
-    # — NOT global +z. We use the radial-alignment cosine as the
-    # "near-horizontal" test, where 1.0 = perfectly horizontal terrain.
+    # Floor candidates are level (n . r > 0.85, with r the radial unit
+    # vector), among the lowest 15% and the darkest 15% of faces, and larger
+    # than 1 m^2. For each, the faces within --search-radius in body-fixed x, y
+    # are searched for a wall face above it. Faces are compared by height along
+    # the mean radial direction of the mesh.
     radial = centroids / (np.linalg.norm(centroids, axis=1, keepdims=True) + 1e-30)
     n_dot_r = np.einsum("ij,ij->i", normals, radial)
     is_horizontal = n_dot_r > 0.85   # face's outward normal mostly radial
-    # Define a "local up" elevation: project centroid onto the average
-    # radial direction so we can compare faces by their height along the
-    # local vertical, not global z.
     avg_radial = radial.mean(axis=0)
     avg_radial /= np.linalg.norm(avg_radial)
     elev_local = centroids @ avg_radial   # signed elevation along local up
@@ -179,12 +173,12 @@ def main():
     floor_pool = np.where(is_floor_cand)[0]
     print(f"  {len(floor_pool)} floor candidates "
           f"(normal·radial > 0.85, low elev, low direct_max)")
-    # Pre-compute a KDTree on (cx, cy) for fast neighborhood queries
+    # Tree of the centroids in body-fixed x, y for the neighborhood search
     from scipy.spatial import cKDTree
     tree = cKDTree(np.column_stack([cx, cy]))
 
     best = None  # (score, i, j, horiz, dz, cos_i, cos_j)
-    # To limit cost, sample at most ~2000 floor candidates by local elevation
+    # At most the 2000 lowest floor candidates are searched
     if len(floor_pool) > 2000:
         floor_pool = floor_pool[np.argsort(elev_local[floor_pool])[:2000]]
     for i in floor_pool:
@@ -193,9 +187,12 @@ def main():
         if not neigh_idx:
             continue
         neigh = np.asarray(neigh_idx, dtype=np.int64)
-        # Within neighborhood, pick wall candidates: elevated above floor
-        # (local-vertical) and sunlit, with normal somewhat tilted off
-        # the radial.
+        # Wall candidates: more than 30 m above the floor face, direct flux
+        # above 40 W m^-2 at some time, and tilted (0.4 < n . r < 0.97). A
+        # pair needs a horizontal separation of at least 25 m and the two faces
+        # turned toward each other (cosines at least 0.20 and 0.15). The score
+        # cos_i cos_j dz / horiz favors steep, facing pairs. No occlusion test
+        # is made.
         d_elev = elev_local[neigh] - elev_local[i]
         d_n    = direct_max[neigh]
         ndr_n  = n_dot_r[neigh]
@@ -218,12 +215,12 @@ def main():
                         d_elev_pair, cos_i_v, cos_j_v)
     assert best is not None, "no mutually visible floor/wall pair found"
     _, face_i, face_j, horiz, dz, cos_i, cos_j = best
-    # Center the window on the midpoint of the two faces
+    # Window of half-width --half-size in body-fixed x, y, centered on the
+    # midpoint of the two faces or (--center floor) on the floor face
     xc = 0.5 * (cx[face_i] + cx[face_j])
     yc = 0.5 * (cy[face_i] + cy[face_j])
     if args.center == "floor":
         xc, yc = cx[face_i], cy[face_i]
-    # Compute window membership for rendering
     mask = (np.abs(cx - xc) < half_size) & (np.abs(cy - yc) < half_size)
     idx = np.where(mask)[0]
     print(f"  example pair: face_i (floor) {face_i}, face_j (wall) {face_j}")
@@ -233,18 +230,10 @@ def main():
 
     win_size = half_size
 
-    # ---- Convert to a LOCAL East/North/Up frame centered on the window.
-    # The mesh sits near the lunar south pole, where global +z is roughly
-    # "down" (toward the body center), so rendering with the raw
-    # lunar-centered Cartesian frame makes terrain appear inverted and
-    # squashed in the matplotlib 3D view. Build an ENU rotation matrix
-    # such that:
-    #   - the local +Z axis is the outward radial at the window center
-    #   - the local +X axis is the in-tangent direction obtained by
-    #     projecting global +x onto the tangent plane
-    #   - the local +Y axis completes a right-handed frame
-    # Apply the rotation to the verts and centroids; render in this
-    # rotated frame so the ground is at the bottom and the sky is up.
+    # ---- Local frame at the window center, so that up is up in the view.
+    # Local z is the outward radial direction, local x the projection of the
+    # body-fixed x axis on the tangent plane (y if x is near the radial), and
+    # local y completes a right-handed frame.
     centre_window = np.array([xc, yc, centroids[idx, 2].mean()])
     up = centre_window / np.linalg.norm(centre_window)   # outward radial
     east_guess = np.array([1.0, 0.0, 0.0])
@@ -255,14 +244,13 @@ def main():
     north = np.cross(up, east)
     north /= np.linalg.norm(north)
     R = np.column_stack([east, north, up])   # columns are basis vectors
-    # Rotate vertices and centroids into the local ENU frame, centered
-    # on the window centroid so the local origin sits at the window
-    # mid-elevation.
+    # Coordinates relative to the window center in the local frame
     def to_local(P):
-        return (P - centre_window) @ R   # columns of R are the basis vectors → multiply on right
+        """Points P (..., 3) in the local frame, relative to the window center."""
+        return (P - centre_window) @ R   # components along the columns of R
     verts     = to_local(verts)
     centroids = to_local(centroids)
-    # Re-anchor z so the lowest in-window vertex sits at z=0
+    # z = 0 at the lowest vertex in the window
     z_floor_in_win = verts[tri_idx[idx]][..., 2].min()
     verts[:, 2]     -= z_floor_in_win
     centroids[:, 2] -= z_floor_in_win
@@ -272,18 +260,16 @@ def main():
 
     fig = plt.figure(figsize=(DOUBLE_W, 0.9 * DOUBLE_W))
     ax = fig.add_subplot(111, projection="3d")
-    # Draw in zorder, not by computed depth: the face markers below are
-    # floated above the terrain so they read on top, and matplotlib's
-    # per-artist depth sort would otherwise put the whole terrain over them.
+    # Draw in zorder, not by computed depth, which would put the terrain over
+    # the face markers
     ax.computed_zorder = False
 
-    # Build per-face triangle vertices array for Poly3DCollection.
     tris = np.stack([verts[tri_idx[idx, 0]],
                      verts[tri_idx[idx, 1]],
                      verts[tri_idx[idx, 2]]], axis=1)
 
-    # Normalize direct_max for coloring.  Cap at a percentile to avoid a
-    # handful of glinty sub-pixel-area triangles dominating the scale.
+    # Color scale from 0 to the 99th percentile in the window (at least
+    # 10 W m^-2), so a few small bright faces do not set the range
     d_face = direct_max[idx]
     vmax = max(np.percentile(d_face, 99), 10.0)
     norm = mcolors.Normalize(vmin=0.0, vmax=vmax)
@@ -298,10 +284,8 @@ def main():
     )
     ax.add_collection3d(poly)
 
-    # ---- Highlight the two example triangles. The native faces are
-    # small (~m²) at the 400-m window zoom, so we mark each face with a
-    # bright screen-space scatter dot floated a few meters above the
-    # terrain so matplotlib's 3D depth-sort cannot bury it.
+    # ---- Mark the two faces. Each is filled and carries a dot 4 m above it,
+    # since a single face is too small to see at the scale of the window.
     for face_idx_global, color in [
         (face_i, "#00ddff"),   # cyan against dark PSR floor
         (face_j, "#ff33aa"),   # magenta against bright sunlit terrain
@@ -309,7 +293,6 @@ def main():
         tri = np.stack([verts[tri_idx[face_idx_global, 0]],
                         verts[tri_idx[face_idx_global, 1]],
                         verts[tri_idx[face_idx_global, 2]]])
-        # Solid native face for "ground truth" position
         hl_native = Poly3DCollection(
             [tri],
             facecolors=[(*mcolors.to_rgb(color), 1.0)],
@@ -317,64 +300,54 @@ def main():
             linewidths=1.5,
         )
         ax.add_collection3d(hl_native)
-        # Bright marker above the face
         c = tri.mean(axis=0) + np.array([0, 0, 4.0])
         ax.scatter(c[0], c[1], c[2], s=120, color=color,
                    edgecolors="black", linewidths=1.0, zorder=30)
 
-    # ---- Arrows and labels intentionally omitted; added externally
-    # in the paper layout. Only the highlighted face markers and the
-    # terrain are rendered here. ----
+    # ---- Arrows and labels are added outside this script ----
 
     # ---- Camera & axes ----
     ax.view_init(elev=args.elev, azim=-55)
 
-    # Zoom in around the window (now in local coords centered on 0,0).
-    # Pad in z to keep some sky above and enforce equal x/y/z spatial
-    # aspect so topography doesn't look squished.
+    # View limits: the window in x and y, and z from 5% of the relief below
+    # the lowest vertex to --z-top
     z_floor_mesh = tris[..., 2].min()
     z_ceil_mesh  = tris[..., 2].max()
     z_span = z_ceil_mesh - z_floor_mesh
-    # Half-span of horizontal view (matches win_size)
     half = win_size
-    # Fixed z upper bound for layout consistency with the paper figure
     z_lo = z_floor_mesh - 0.05 * z_span
     z_hi = args.z_top
     ax.set_xlim(-half, half)
     ax.set_ylim(-half, half)
     ax.set_zlim(z_lo, z_hi)
-    # 3D box with horizontal-equal aspect and a moderate vertical
-    # exaggeration of 1.6× so the slope geometry reads visually without
-    # distorting it to caricature. This is a schematic figure so a
-    # small exaggeration is acceptable; we note it in the caption.
+    # Equal horizontal scales and a vertical exaggeration of 1.6, to be
+    # stated in the caption
     VEX = 1.6  # vertical exaggeration
     box_x = 2 * half
     box_y = 2 * half
     box_z = (z_hi - z_lo) * VEX
     ax.set_box_aspect((box_x, box_y, box_z))
 
-    # Sky background: pale gradient that suggests an airless sky
+    # Pale panes as the background
     ax.xaxis.set_pane_color((0.94, 0.96, 0.99, 1.0))
     ax.yaxis.set_pane_color((0.94, 0.96, 0.99, 1.0))
     ax.zaxis.set_pane_color((0.99, 0.99, 0.995, 1.0))
     ax.grid(False)
 
-    # Subdued axis labels (LOCAL Cartesian meters around the window
-    # centroid; the absolute coordinates are 1.737e6 m in lunar-centered
-    # frame).
+    # Axis labels in meters of the local frame
     ax.set_xlabel("x (m, local)", fontsize=9)
     ax.set_ylabel("y (m, local)", fontsize=9)
     ax.set_zlabel("z (m, local)", fontsize=9)
     ax.tick_params(axis="both", which="major", labelsize=7)
 
-    # Colorbar for direct_solar_max
+    # Color bar of the maximum direct solar flux
     mappable = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
     mappable.set_array([])
     cbar = fig.colorbar(mappable, ax=ax, shrink=0.55, pad=0.18, aspect=18)
     cbar.set_label(r"$\max\,Q_{\odot}(t)$  (W m$^{-2}$)", fontsize=10)
     cbar.ax.tick_params(labelsize=8)
 
-    # ---- Save ----
+    # ---- Save PNG (200 dpi) and PDF next to each other ----
     out = DEFAULT_OUT
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=200, bbox_inches="tight")
