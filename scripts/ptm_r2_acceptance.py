@@ -17,21 +17,24 @@ and B require identical bytes, not agreement within a tolerance.
      accumulation and several equilibration cycles.
   C) test_bowl_crater with a ceiling of 7 and PTM_TEST_GPU=1 (unless already
      set): exit 0, a "[test_bowl_crater] PASS" line, and no FAILED in its
-     output.
+     standard output.
   D) the production config at --ceiling (default 240) with
-     PTM_LOG_SUBDISPATCH=1: every logged launch shorter than --safe-ceiling-s
+     PTM_LOG_SUBDISPATCH=1: every logged launch at most --safe-ceiling-s
      (default 25 s) and no GPU hang message in the log. A log without
      [subdispatch] lines fails.
 
-Refuses to start (exit 1) while any "ptm_thermal_sim --config" process is
-running, unless --force is given. Exits 0 when every test that ran passed,
-else 1. C without --bowl-bin and D without --prod-config count as passed.
+Does not start (exit 1) while any process whose command line contains
+"ptm_thermal_sim --config" is running, unless --force is given. This
+script's own command line counts, so no argument of it may directly
+follow a ptm_thermal_sim path with --config. Exits 0 when every test that
+ran passed, else 1. C without --bowl-bin and D without --prod-config
+count as passed.
 
 Usage:
-    python3 scripts/ptm_r2_acceptance.py
+    python3 scripts/ptm_r2_acceptance.py --config <test config>
         --r2-bin build/bin/ptm_thermal_sim
         --pre-r2-bin <pre-r2 build>/bin/ptm_thermal_sim
-        --config <test config> --bowl-bin build/bin/test_bowl_crater
+        --bowl-bin build/bin/test_bowl_crater
         --prod-config <production config> --work-dir /tmp/r2_accept --tests ABCD
 """
 from __future__ import annotations
@@ -192,7 +195,7 @@ def test_C(args, work: Path) -> bool:
 
 
 def test_D(args, work: Path) -> bool:
-    """Test D: every logged launch of the production run stays under the budget, with no GPU hang.
+    """Test D: every logged launch of the production run is within the budget, with no GPU hang.
 
     The budget is ``--safe-ceiling-s``. A hang is "gpusKillClientExt" or
     "GPU hang" in the log. No ``[subdispatch]`` line gives False. Returns

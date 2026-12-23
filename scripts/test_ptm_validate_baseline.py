@@ -6,8 +6,8 @@ data) and runs the tool as a subprocess, checking exit codes and output. The
 central case flips one bit in one output file and requires a MISMATCH verdict
 with exit 1. A control shows that comparing a manifest with its own run
 directories finds no difference whatever the files hold, which is why
-`verify` refuses those directories. The file also checks the bank's write
-protection, the refusals of `verify` and `run`, `equivalence`, the library
+`verify` rejects those directories. The file also checks the bank's write
+protection, the rejected requests of `verify` and `run`, `equivalence`, the library
 code digest, and `fetch_kernels.link_from`. The checks run at import, print
 PASS or FAIL each, and the script exits 1 if any failed. Needs no pytest.
 
@@ -206,7 +206,7 @@ check("no such arm in the manifest" in out, "and says so")
 # ---------------------------------------------------------------------------
 print("\n=== vacuity control: what the OLD code compared ===")
 # Comparing the manifest's own run directories with it finds no difference
-# whatever the engine does. This is why verify refuses them, and why the
+# whatever the engine does. This is why verify rejects them, and why the
 # flipped bit above is the case that can fail.
 old_style = {k: v["run_dir"] for k, v in banked["arms"].items()}
 diffs = 0
@@ -269,7 +269,7 @@ check("VERDICT: BYTE-IDENTICAL" not in out,
 
 print("\n=== the run that PRODUCED the bank is a self-comparison too ===")
 # `bank` records source_run_dir, which `run` then `bank` leaves on disk. It
-# holds the reference bytes, so verify must refuse it.
+# holds the reference bytes, so verify must reject it.
 source_dir = banked["arms"]["arm_alpha"]["source_run_dir"]
 check(os.path.realpath(source_dir) == os.path.realpath(
           os.path.join(src_root, "arm_alpha")),

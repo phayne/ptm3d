@@ -15,15 +15,15 @@ Subcommands:
                engine commit, binary md5, CMake flags, linked libraries,
                thread counts, config md5s and each arm's recipe. With
                --bank-dir the output bytes are copied into a protected bank.
-  verify       re-run the banked arms (--rerun) or take run directories you
-               name (--arm NAME=RUNDIR), report provenance differences, then
-               compare bytes with the manifest. A banked run directory is
-               refused, since it always matches its own manifest. A reference
+  verify       re-run the banked arms (--rerun) or take named run
+               directories (--arm NAME=RUNDIR), report provenance differences,
+               then compare bytes with the manifest. A banked run directory is
+               rejected, since it always matches its own manifest. A reference
                config that changed counts as a mismatch.
   equivalence  compare the statistics of two finished runs
 
 Exit codes: 0 = every compared file matches, 1 = a mismatch, a failed arm, or
-a missing input or run directory, 2 = a usage error or a refused request (for
+a missing input or run directory, 2 = a usage error or a rejected request (for
 example a run directory inside a bank).
 """
 
@@ -57,8 +57,8 @@ SUITE_SCHEMA = "ptm3d-validation-suite/1"
 
 #: Marker file written into every bank this tool creates. A directory holding
 #: it (with DO_NOT_DELETE_MARKER in its text) is a bank. `run` and
-#: `verify --rerun` refuse to write runs or inputs inside it, and `verify`
-#: refuses a run directory inside it.
+#: `verify --rerun` exit with an error rather than write runs or inputs
+#: inside it, and `verify` rejects a run directory inside it.
 DO_NOT_DELETE = "DO-NOT-DELETE.md"
 DO_NOT_DELETE_MARKER = "PTM3D VALIDATION BASELINE BANK"
 
@@ -66,7 +66,7 @@ DO_NOT_DELETE_MARKER = "PTM3D VALIDATION BASELINE BANK"
 class SuiteError(RuntimeError):
     """An arm did not run correctly, or its inputs are absent or wrong.
 
-    Exits 1, while a ValueError (a usage error or a refused request) exits 2,
+    Exits 1, while a ValueError (a usage error or a rejected request) exits 2,
     so that a failed suite is not read as a mistyped command.
     """
 
@@ -125,7 +125,7 @@ def build_flags(binary: str) -> dict:
 
     These settings change the generated code without any source change.
     ``PTM_ARCH_NATIVE`` alone changes output bytes, so a byte comparison
-    across builds configured differently says nothing about the source. The
+    across builds configured differently is no test of the source. The
     values are read from ``CMakeCache.txt`` in the parent of the binary's
     directory (``<build>/bin/<exe>`` gives ``<build>/CMakeCache.txt``).
 
@@ -472,6 +472,11 @@ def refuse_if_banked(path: str, what: str) -> None:
         Path that is about to be written.
     what : str
         Description of the path for the message.
+
+    Raises
+    ------
+    ValueError
+        If ``path`` resolves to a location inside a bank.
     """
     root = bank_root_of(path)
     if root:
@@ -1071,7 +1076,7 @@ def resolve_verify_arms(args: argparse.Namespace, manifest: dict,
     recipe in the manifest, with the one ``--binary`` given, into
     ``--run-root`` or a new temporary directory. With ``--arm NAME=RUNDIR``
     the named directories are used. A directory that is an arm's banked copy,
-    the run it was copied from, or anything inside the bank is refused,
+    the run it was copied from, or anything inside the bank is rejected,
     since comparing the reference with itself always matches.
 
     The rerun thread count is ``--threads``, or else the count all arms were
@@ -1096,7 +1101,7 @@ def resolve_verify_arms(args: argparse.Namespace, manifest: dict,
     ------
     ValueError
         For both or neither of ``--arm`` and ``--rerun``, a malformed or
-        refused ``--arm``, ``--rerun`` without exactly one ``--binary`` and a
+        rejected ``--arm``, ``--rerun`` without exactly one ``--binary`` and a
         ``--repo``, a manifest without recipes, an ``--only`` name not in the
         manifest, or banked arms with different thread counts and no
         ``--threads``. Errors of the rerun itself propagate from `run_suite`,
@@ -1180,7 +1185,7 @@ def resolve_verify_arms(args: argparse.Namespace, manifest: dict,
     suite = {"schema": SUITE_SCHEMA,
              "arms": recipes,
              "inputs": _suite_inputs_from_manifest(manifest, args)}
-    # An --only name not in the manifest is refused, so that a filter cannot
+    # An --only name not in the manifest is rejected, so that a filter cannot
     # narrow the comparison to nothing.
     if args.only:
         bad = [n for n in args.only if n not in recipes]
@@ -1407,8 +1412,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
             if now_lib and was.get("md5") and now_lib.get("md5") and \
                     now_lib["md5"] != was["md5"]:
                 # The same code built in another directory differs only in
-                # LC_UUID and LC_RPATH. Matching code digests say which case
-                # this is.
+                # LC_UUID and LC_RPATH. Matching code digests identify that case.
                 same_code = (was.get("text_md5") and now_lib.get("text_md5")
                              and was["text_md5"] == now_lib["text_md5"])
                 verdict = ("SAME CODE, different build path -- __TEXT,__text "
@@ -1466,7 +1470,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         status = "IDENTICAL" if not (diffs or missing or extra) else "DIFFERS"
         expect_differ = False
         if args.expect_differ_if_log:
-            # The arm's own engine log decides whether a change is expected: an
+            # Whether a change is expected is read from the arm's own engine log: an
             # arm whose log shows the change under test acting must differ from
             # the bank, and every other arm must stay identical.
             log = os.path.join(os.path.dirname(os.path.abspath(run_dir)), "logs", name + ".log")
@@ -1652,7 +1656,7 @@ def main(argv=None) -> int:
     except SuiteError as exc:          # an arm failed, or its input is absent
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    except ValueError as exc:          # usage errors and refusals raised by the helpers
+    except ValueError as exc:          # usage errors and rejected requests raised by the helpers
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     except FileNotFoundError as exc:   # a missing run directory is not a pass

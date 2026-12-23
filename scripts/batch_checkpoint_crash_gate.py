@@ -11,15 +11,15 @@ written. Compared are the files ending in .bin, .json, .csv, .ply or .vtk,
 except provenance.txt and config_used.yaml, in both directions, so a file
 left only in the resumed tree by a killed attempt also fails. With
 --refusal-probes the script instead runs the engine against altered copies of
-the partial set the crash test left behind and checks that each resume is
-refused with the expected message.
+the partial set the crash test left behind and checks that each resume
+stops with the expected error message.
 
 Before it starts, the crash test deletes the output directories of both
 configs and the partial directory (thermal.batch_checkpoint_dir). It kills
 only the engine process and runs one engine at a time. Use a CPU,
 radiation-off configuration: batch checkpointing exists only on the CPU
-SIMD-batch solver, the engine refuses it on other paths, and a SIGKILL while
-OpenCL work is in flight can wedge the GPU.
+SIMD-batch solver, the engine stops with an error when it is set on other
+paths, and a SIGKILL while OpenCL work is in flight can wedge the GPU.
 
 Usage:
     python3 scripts/batch_checkpoint_crash_gate.py --binary build/bin/ptm_thermal_sim
@@ -35,9 +35,9 @@ file is identical, no file is missing or extra, the run was interrupted at
 least once, and at least one killed attempt had written a new partial. It
 exits 1 when one of these fails, and 2 when it cannot run: a config without
 output.directory or thermal.batch_checkpoint_dir, a failed control or
-resumed run, or no completion within --max-attempts (default 12). The refusal
-probes exit 0 when every probe is refused as expected, 1 otherwise, and 2
-without a populated partial set.
+resumed run, or no completion within --max-attempts (default 12). With
+--refusal-probes the exit status is 0 when every probe stops with the expected
+message, 1 otherwise, and 2 without a populated partial set.
 """
 
 import argparse
@@ -238,9 +238,9 @@ def rewrite(cfg, out_path, subs, section_subs=()):
 
 
 def expect_refusal(binary, cfg, log_path, needles, label, extra_args=()):
-    """Run the engine and require a refusal with the expected message.
+    """Run the engine and require it to stop with the expected error message.
 
-    A refusal for another reason is not the one under test, so the log must
+    A stop for another reason is not the one under test, so the log must
     contain every needle as well as the exit code being non-zero.
 
     Parameters
@@ -280,10 +280,10 @@ def expect_refusal(binary, cfg, log_path, needles, label, extra_args=()):
 
 
 def refusal_probes(args):
-    """Check that the engine refuses each kind of invalid resume, using a real partial set.
+    """Check that each kind of invalid resume stops the engine, using a real partial set.
 
     A partial loaded into a run it does not belong to gives a plausible wrong
-    result, so each refusal is triggered and its message checked. The probes
+    result, so each such stop is triggered and its message checked. The probes
     are a manifest naming an unknown partial, a partial with one corrupted
     byte, a changed mesh (``mesh.scale_factor``), changed forcing
     (``illumination.include_primary_reflection``), a partial given as
@@ -300,7 +300,7 @@ def refusal_probes(args):
     Returns
     -------
     int
-        0 when every probe is refused as expected, 1 otherwise, 2 when the
+        0 when every probe stops with the expected message, 1 otherwise, 2 when the
         partial directory of the resume config holds no partial.
     """
     work = os.path.join(args.log_dir, "refusals")
@@ -393,8 +393,8 @@ def refusal_probes(args):
         ["bad magic", "PTMT"],
         "a PARTIAL offered as thermal.initial_state_file refuses at the magic")
 
-    # 6-8. Every solver path without batch checkpointing refuses it rather
-    #      than running with the option ignored.
+    # 6-8. Every solver path without batch checkpointing stops with an error
+    #      rather than running with the option ignored.
     ok &= expect_refusal(
         args.binary,
         cfg_for("gpu", os.path.join(work, "p_unused_gpu"),
@@ -437,7 +437,7 @@ def refusal_probes(args):
 
 
 def main():
-    """Run the crash test, or the refusal probes with ``--refusal-probes``, and return the exit status."""
+    """Run the crash test, or the probes of ``--refusal-probes``, and return the exit status."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", required=True)
     ap.add_argument("--control-config", required=False)

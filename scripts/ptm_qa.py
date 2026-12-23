@@ -70,8 +70,8 @@ DEFAULT_EMISSIVITY = 0.95
 #: the statistics window is at most this value [W m^-2], that is, zero at every
 #: step. Any nonzero forcing is handled by the bracket check.
 UNFORCED_FLUX_W = 0.0
-#: Fraction of forced never-lit faces above the high end of their bracket at
-#: which the bracket check warns. A face above the bracket is still cooling
+#: Fraction of forced never-lit faces above the high end of their bracket
+#: above which the bracket check warns. A face above the bracket is still cooling
 #: from an earlier lit period (thermal lag), which is not an energy violation.
 LAG_FRAC_WARN = 0.01
 
@@ -292,9 +292,11 @@ def equilibrium_bracket(f_lo, f_hi, floor_k, emissivity):
     from below, eps sigma T^4 = F + Q_b, with Q_b written as
     eps sigma T_floor^4, so T_eq(F) = (T_floor^4 + F/(eps sigma))^(1/4). The
     surface relaxes toward the instantaneous T_eq. A minimum temperature below
-    T_eq of the lowest forcing therefore violates the energy balance, while one
-    above T_eq of the highest forcing is thermal lag, a face still cooling from
-    an earlier lit period or from a warmer column.
+    T_eq of the lowest forcing therefore violates the energy balance once the
+    column has reached its periodic state. A column still colder than that
+    from its initial condition can also lie there. A minimum above T_eq of the
+    highest forcing is thermal lag, a face still cooling from an earlier lit
+    period or from a warmer column.
 
     Parameters
     ----------
@@ -366,7 +368,10 @@ def _never_lit_checks(r, run, args, valid, tv, never):
     ``args.coherence_max_k``. With fewer than 8 such faces this check gives a
     WARN. Faces with indirect flux (forced) fail when Tmin lies more than
     INVERSION_TOL_K below T_eq of their lowest forcing (`equilibrium_bracket`).
-    An empty view-factor matrix puts nearly all of them there. Forced faces
+    Temperatures computed without the indirect flux that the bands record
+    (flux recorded but not coupled into the boundary condition) put nearly
+    all of them there. An empty view-factor matrix gives zero bands, so
+    every never-lit face is then unforced. Forced faces
     more than INVERSION_TOL_K above T_eq of their highest forcing are counted,
     with a WARN when they exceed the fraction LAG_FRAC_WARN. T_floor is the
     lowest Tmin of the unforced faces, or 0 K when there are none.
@@ -534,15 +539,17 @@ def cmd_thermal(args):
 
     Reads ``statistics/temperature_min.bin`` and ``direct_solar_max.bin``
     (FAIL if either is absent) and ``mesh.ply`` when present. Checks that the
-    header face count equals the mesh face count and the number of values
-    (not checked without ``mesh.ply``), that Tmin has no NaN or inf, that no
+    header face count equals the mesh face count (not checked without
+    ``mesh.ply``), that Tmin has no NaN or inf, that no
     face is uncomputed (Tmin non-finite or at most CMB_K: WARN below the
     fraction INVALID_FRAC_FAIL, FAIL at or above it), and that no computed face
     has Tmin above TMAX_K. With at least 8 never-lit faces it adds the
     never-lit checks (`_never_lit_checks`) and the inversion check: a lit face
     colder than the coldest never-lit face by more than INVERSION_TOL_K is a
     WARN, or a FAIL with ``--strict-inversion``. Fewer never-lit faces give a
-    WARN. Uncomputed faces are left out of the later checks.
+    WARN. Uncomputed faces are left out of the later checks. A file whose
+    header count differs from its number of values raises ValueError
+    (`stat`) before any report is written.
 
     Parameters
     ----------
@@ -1070,17 +1077,18 @@ def _resolve_repo():
     """Checkout that precommit works on, cross-checked with the current directory.
 
     The checkout is ``$PTM``, or else the parent of this script's directory.
-    When the current directory lies in a different checkout, the command is
-    refused, since a diff of one tree says nothing about the other. When the
-    current directory is in no checkout, the named one is used and a note
-    says that it could not be cross-checked.
+    precommit stops (exit 2) when that directory is not a git checkout, when
+    the two checkouts cannot be compared, or when the current directory lies
+    in a different checkout, since a diff of one tree is no evidence about the
+    other. When the current directory is in no checkout, the named one is used
+    and the note states that it could not be cross-checked.
 
     Returns
     -------
     repo : str or None
-        Top-level directory of the checkout, or None when refused.
+        Top-level directory of the checkout, or None when precommit must stop.
     note : str
-        The refusal or the note, or ``""``.
+        The error message or the note, or ``""``.
     """
     env = os.environ.get("PTM")
     asked = env or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1093,7 +1101,7 @@ def _resolve_repo():
     here_top = _toplevel(os.getcwd())
     if here_top is None:
         # Not run from inside a checkout: nothing to cross-check, so proceed
-        # and say so.
+        # with a note.
         return asked_top, (f"NOTE: the current directory {os.getcwd()!r} is not "
                            f"inside a git checkout, so the repository below "
                            f"could not be cross-checked. Verifying {asked_top} "
@@ -1170,7 +1178,7 @@ def cmd_precommit(args):
         0 when no pre-existing hunk is staged (including staged paths without
         a content hunk, reported with a caveat), and after a snapshot. 1 when
         pre-existing hunks are staged, there is no snapshot, or nothing is
-        staged. 2 when the checkout is refused (`_resolve_repo`), the snapshot
+        staged. 2 when the checkout is rejected (`_resolve_repo`), the snapshot
         was taken in another checkout or cannot be read or written, or git
         fails.
     """
@@ -1209,7 +1217,7 @@ def cmd_precommit(args):
             recorded = json.load(fh)
         pre = recorded["pre_existing"]
         # A snapshot records its checkout, and one taken in another checkout
-        # (possible with --snapshot-file) is refused. A snapshot without a
+        # (possible with --snapshot-file) gives exit 2. A snapshot without a
         # `repo` key is accepted.
         snap_repo = recorded.get("repo")
         if snap_repo and not (os.path.isdir(snap_repo)
@@ -1367,7 +1375,7 @@ def cmd_precommit_selftest(args):
                 fh.write("original\n" + text + "\n")
             _pc_git(["add", "tracked.txt"], path)
 
-        # 1. Nothing staged. A snapshot exists, so the refusal must come from
+        # 1. Nothing staged. A snapshot exists, so the exit 1 must come from
         # the empty index and not from a missing snapshot.
         a = _pc_repo(root, "empty_index")
         snapshot(a)
@@ -1388,7 +1396,7 @@ def cmd_precommit_selftest(args):
 
         # 3. The same checkout named in another letter case must still pass.
         # git returns both paths in the stored spelling, so this case shows
-        # that the cross-check does not refuse a valid run. It does not show
+        # that the cross-check does not stop a valid run. It does not show
         # that samefile is needed in place of ==.
         cs = _pc_repo(root, "Case_Spelling")
         other_case = os.path.join(root, "case_spelling")
