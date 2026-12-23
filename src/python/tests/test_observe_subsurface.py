@@ -1,32 +1,18 @@
 #!/usr/bin/env python3
-"""Checks of ptm.observe's subsurface mode against closed forms.
+"""Tests of the subsurface mode of ``ptm.observe`` against closed forms.
 
     python3 src/python/tests/test_observe_subsurface.py
 
-No engine run and no SPICE kernels: synthetic icospheres and columns.
-
-1. Fresnel transmissivity: nadir 1 - ((n-1)/(n+1))^2; at Brewster's angle
-   R_p = 0; at 50 deg the independent sine/tangent forms of R_s and R_p.
-2. One column at an emission angle, in the Rayleigh-Jeans limit (1 kHz,
-   where B_nu is linear in T to 1e-9), with constant properties:
-   isothermal T_b = t T; linear profile on a finite column
-   t (T0 + g L mu_t (1 - exp(-Z/(L mu_t)))); periodic conduction profile with
-   beta = L mu_t / l (amplitude 1/sqrt((1+b)^2+b^2), lag atan(b/(1+b)));
-   a 1 um skin depth recovers t T(0) on an exponential profile.
-3. Disk: an isothermal sphere seen from far away has flux
-   e_bar pi R^2 B(T) / D^2 with e_bar = 2 int_0^1 t(mu) mu dmu, converging
-   at second order with the mesh; an isothermal column gives exactly the
-   surface mode with emissivity t(theta) face by face; a vanishing skin
-   depth gives the surface mode with that emissivity and T(0).
-4. Per site: the disk path's intensity at one face equals the per-site script
-   (brightness_temperature, temperature-dependent porous ice, Fresnel) at
-   that face and angle.
-5. Refusals: an emissivity in the subsurface mode; a column not starting at
-   the surface.
-6. Depth-list warnings: a first spacing of 0.16 times the shorter of L_e mu_t
-   and the thermal skin depth keeps a 30 K diurnal wave below 0.1 K, and twice
-   that does not; the warning fires on each scale, not on a fine list, and the
-   optical-depth warning fires on a shallow column.
+The tests use synthetic icospheres and columns, with no engine run or SPICE
+kernels. Group 1 checks Fresnel transmissivity at nadir, at Brewster's angle
+and at 50 deg. Group 2 checks one column at an emission angle in the
+Rayleigh-Jeans limit with constant properties against isothermal, linear,
+periodic and thin-skin closed forms. Group 3 checks disk integrals of an
+isothermal sphere and their reduction to the surface mode. Group 4 compares
+the intensity of single faces with ``brightness_temperature`` of the
+per-site emission script. Group 5 requires an emissivity in the subsurface
+mode and a column that does not start at the surface to be refused. Group 6
+checks the depth-list warnings. The exit code is 1 if any check fails.
 """
 
 import math
@@ -51,16 +37,24 @@ K, C = observe.BOLTZMANN_K, observe.SPEED_C
 
 
 def check(name, ok, detail=""):
+    """Print PASS or FAIL for one check and record a failure."""
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
     if not ok:
         FAILS.append(name)
 
 
 def rj(intensity, nu):
+    """Rayleigh-Jeans brightness temperature [K] of an intensity at frequency ``nu`` [Hz]."""
     return C ** 2 * intensity / (2 * K * nu ** 2)
 
 
 def test_fresnel():
+    """Fresnel transmissivity for n = 1.374 against closed forms.
+
+    At nadir t = 1 - ((n-1)/(n+1))^2 to 1e-15. At Brewster's angle and at
+    50 deg, t = 1 - (R_s + R_p)/2 from the sine and tangent forms to 1e-14,
+    and R_p < 1e-30 at Brewster's angle.
+    """
     print("1. Fresnel transmissivity")
     n = 1.374
     t0 = float(dmix.fresnel_transmissivity(n, 0.0))
@@ -79,6 +73,15 @@ def test_fresnel():
 
 
 def test_column():
+    """One column at 50 deg in the Rayleigh-Jeans limit against closed forms.
+
+    At 1 kHz B_nu is linear in T to about 1e-9. An isothermal column gives
+    t T, and a linear profile on columns to 0.1 and 2 m gives
+    t (T0 + g L mu_t (1 - exp(-Z/(L mu_t)))), both to a relative 1e-9. A
+    periodic profile has amplitude 1/sqrt((1+b)^2 + b^2) and lag
+    atan(b/(1+b)), b = L mu_t / l, to 1e-6. A 1 um electrical skin depth on
+    an exponential profile gives the exact limit to 1e-6 K.
+    """
     print("2. one column at 50 deg, Rayleigh-Jeans limit, constant properties")
     nu = 1.0e3
     n, theta = 1.374, 50.0
@@ -87,6 +90,7 @@ def test_column():
     L = 0.068
 
     def tb(z, T, L_e):
+        """Rayleigh-Jeans brightness temperature of column T(z) for skin depth ``L_e`` [m]."""
         I, _, _ = dwe.emergent_intensity(z, T, nu, 1.0 / L_e, n, theta, t,
                                          warn_shallow=False)
         return rj(I, nu)
@@ -121,6 +125,15 @@ def test_column():
 
 
 def test_disk():
+    """Disk integrals in the subsurface mode.
+
+    An isothermal sphere seen from far away has flux e_bar pi R^2 B(T) / D^2,
+    e_bar = 2 int_0^1 t(mu) mu dmu, with order 2 within 0.25 and relative
+    error below 2e-4 at level 6. Isothermal columns equal the surface mode
+    with emissivity t(theta) face by face to a relative 1e-12, a vanishing
+    skin depth gives that surface mode with T(0) to a relative 1e-6, and
+    ``beta_nadir`` equals L_e over the thermal skin depth to 1e-12.
+    """
     print("3. disk integrals")
     n, L, T0 = 1.374, 0.068, 100.0
     sub = observe.Subsurface(skin_depth_m=L, refractive_index=n)
@@ -183,6 +196,11 @@ def test_disk():
 
 
 def test_per_site():
+    """Face intensities equal the per-site ``brightness_temperature`` to a relative 1e-12.
+
+    Every 37th visible face is compared. The columns use
+    temperature-dependent porous ice of porosity 0.5 and Fresnel emissivity.
+    """
     print("4. one face of the disk = the per-site script")
     mesh = icosphere(3, R_KM)
     nf = len(mesh["faces"])
@@ -206,6 +224,7 @@ def test_per_site():
 
 
 def test_refusals():
+    """An emissivity in the subsurface mode and a column below the surface raise ValueError."""
     print("5. refusals")
     mesh = icosphere(2, R_KM)
     nf = len(mesh["faces"])
@@ -225,10 +244,22 @@ def test_refusals():
 
 
 def test_depth_list_warnings():
+    """The first-spacing and optical-depth warnings fire when they should.
+
+    For a 30 K diurnal wave and L_e / l of 0.2, 1 and 5, a first spacing of
+    ``FIRST_SPACING_LIMIT`` (0.16) times the shorter of L_e and the thermal
+    skin depth keeps the error below 0.1 K, and twice that does not. A fine,
+    deep list gives no warning. The first-spacing warning names the
+    electrical scale when the spacing exceeds 0.16 L_e mu_t at the most
+    oblique ray, does not fire slightly under that limit, and names the thermal
+    scale when it exceeds 0.16 thermal skin depths. A column to 0.3 m gives
+    the optical-depth warning.
+    """
     print("6. depth-list warnings")
     T0, A, ell = 100.0, 30.0, 0.05
 
     def worst_error(beta, frac):
+        """Largest error [K] of the depth integral over 36 phases for spacing ``frac`` scales."""
         L = beta * ell
         dz = frac * min(L, ell)
         z = np.arange(0.0, 30 * max(L, ell), dz)
@@ -254,6 +285,7 @@ def test_depth_list_warnings():
     mu_t_limb = math.sqrt(1 - 1 / n ** 2)
 
     def messages(z, delta=None):
+        """Warning messages of a disk calculation on isothermal columns at depths ``z``."""
         z = np.asarray(z, dtype=float)
         cols = np.full((nf, z.size), 100.0)
         with warnings.catch_warnings(record=True) as caught:
@@ -280,6 +312,7 @@ def test_depth_list_warnings():
 
 
 def main():
+    """Run all checks. Return 1 if any fails, else 0."""
     test_fresnel()
     test_column()
     import warnings

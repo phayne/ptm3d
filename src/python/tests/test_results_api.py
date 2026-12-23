@@ -1,25 +1,13 @@
 #!/usr/bin/env python3
-"""The Results/readers/plots layer, against a run directory built in a tempdir.
+"""Tests of ``ptm.results``, ``ptm.readers`` and ``ptm.plots`` on a synthetic run.
 
-No engine, no SPICE, no GPU, no network: every check below writes the exact
-byte layouts the engine writes and then reads them back. That is the point --
-the formats are the contract, and three of them are documented nowhere in
-``docs/``, which is why the tree carries 44 independent ``mesh.ply`` parsers
-and 40 per-face ``.bin`` readers.
-
-What is asserted, in the order it would break:
-
-1. the readers round-trip the byte layouts, including the albedo map's
-   *different* one (``size_t`` + float64, not ``int32`` + float32);
-2. the mesh length unit is decided the way the engine decides it -- the same
-   run written in meters and in kilometers reads back the same geometry, and
-   the cases the engine calls fatal raise here too;
-3. ``Results`` discovers fields and statistics from the directory rather than
-   from a hard-coded list;
-4. the two flux-unit spellings stay distinct all the way to an axis label;
-5. every canned plot draws on the Agg backend.
-
-Run directly (no pytest needed)::
+Each test builds a run directory in a temporary directory with the byte
+layouts the engine writes and reads it back. The tests cover the file formats
+(including the albedo map's 8-byte count and float64 values), the mesh length
+unit decided as the engine decides it, discovery of fields and statistics
+from the directory, the two flux-unit spellings, run provenance, and the
+canned plots on the Agg backend. No engine, SPICE or GPU is needed. Run
+directly. The exit code is 1 if any test fails::
 
     python3 src/python/tests/test_results_api.py
 """
@@ -48,7 +36,20 @@ MOON_RADIUS_KM = 1737.4
 # --- a synthetic run directory ----------------------------------------------
 
 def _icosphere(subdivisions=2):
-    """A unit icosphere: ``(vertices, faces)``. Closed, pure triangles."""
+    """Closed unit icosphere made of triangles.
+
+    Parameters
+    ----------
+    subdivisions : int, optional
+        Number of times each triangle is split in four. Default 2 (320 faces).
+
+    Returns
+    -------
+    vertices : numpy.ndarray
+        ``(n_vertices, 3)`` float64 unit vectors.
+    faces : numpy.ndarray
+        ``(n_faces, 3)`` int32 vertex indices.
+    """
     phi = (1.0 + 5.0 ** 0.5) / 2.0
     verts = [(-1, phi, 0), (1, phi, 0), (-1, -phi, 0), (1, -phi, 0),
              (0, -1, phi), (0, 1, phi), (0, -1, -phi), (0, 1, -phi),
@@ -77,10 +78,25 @@ def _icosphere(subdivisions=2):
 
 
 def _write_ply(path, vertices, faces):
-    """``mesh.ply`` exactly as the engine writes it.
+    """Write ``mesh.ply`` in the binary layout the engine writes.
 
-    Vertex ``6 x float64`` (xyz then three zero normals); face ``uchar(3)`` +
-    ``3 x int32`` + ``float32`` latitude + ``float32`` longitude in degrees.
+    Each vertex is six float64 values (x, y, z, then three zero normals). Each
+    face is a uchar count of 3, three int32 indices, and the float32 latitude
+    and longitude [deg] of its center.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        Output file.
+    vertices : numpy.ndarray
+        ``(n_vertices, 3)`` coordinates in the run's length unit.
+    faces : numpy.ndarray
+        ``(n_faces, 3)`` vertex indices.
+
+    Returns
+    -------
+    lat, lon : numpy.ndarray
+        Face-center latitude and longitude [deg], ``(n_faces,)`` float64.
     """
     centers = vertices[faces].mean(axis=1)
     radius = np.linalg.norm(centers, axis=1)
@@ -105,7 +121,7 @@ def _write_ply(path, vertices, faces):
 
 
 def _write_bin(path, values):
-    """A per-face ``.bin``: ``int32`` count then that many little-endian float32."""
+    """Write a per-face ``.bin``: a uint32 count, then that many little-endian float32."""
     path.parent.mkdir(parents=True, exist_ok=True)
     values = np.asarray(values, dtype="<f4")
     with open(path, "wb") as handle:
@@ -114,7 +130,31 @@ def _write_bin(path, values):
 
 
 def make_run(root, unit="km", n_steps=8, extra_fields=()):
-    """Build a complete run directory and return its path."""
+    """Build a run directory on a 320-face lunar icosphere and return its path.
+
+    The directory holds ``mesh.ply``, four-digit per-step frames of
+    ``temperature`` and ``direct_solar`` (and of each extra field), the
+    temperature avg, max and min, ``effective_albedo.bin``,
+    ``time_steps.txt`` at 3600 s spacing from ET 8.28e8 s, ``body_positions.csv``
+    with the Sun turning once over the run, and ``metadata.txt``.
+
+    Parameters
+    ----------
+    root : str or pathlib.Path
+        Directory to create.
+    unit : {"km", "m"}, optional
+        Length unit of the mesh. Default "km".
+    n_steps : int, optional
+        Number of output steps. Default 8.
+    extra_fields : sequence of str, optional
+        Further per-step fields, each with value 1 + step and a statistic
+        ``<name>_avg.bin`` of 2.0. Default none.
+
+    Returns
+    -------
+    pathlib.Path
+        ``root``.
+    """
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     vertices, faces = _icosphere(2)
@@ -122,8 +162,8 @@ def make_run(root, unit="km", n_steps=8, extra_fields=()):
     lat, lon = _write_ply(root / "mesh.ply", vertices * scale, faces)
     n_faces = len(faces)
 
-    # A field with real latitude structure, so a map or a globe of it is
-    # recognizable rather than noise. No physics: this is a cosine, not a model.
+    # A cosine pattern in latitude and in longitude from the Sun, so that maps
+    # and globes of it are recognizable. It is not a thermal model.
     base = 100.0 + 250.0 * np.clip(np.cos(np.radians(lat)), 0.0, None)
     for step in range(n_steps):
         phase = 2 * np.pi * step / n_steps
@@ -144,7 +184,7 @@ def make_run(root, unit="km", n_steps=8, extra_fields=()):
         for s in range(n_steps)])
     for moment, func in (("avg", np.mean), ("max", np.max), ("min", np.min)):
         _write_bin(stats / f"temperature_{moment}.bin", func(stack, axis=0))
-    # Written by every run.
+    # The engine writes effective_albedo.bin in every run.
     _write_bin(stats / "effective_albedo.bin", np.full(n_faces, 0.12))
     for name in extra_fields:
         _write_bin(stats / f"{name}_avg.bin", np.full(n_faces, 2.0))
@@ -176,6 +216,10 @@ def make_run(root, unit="km", n_steps=8, extra_fields=()):
 # --- 1. byte layouts ---------------------------------------------------------
 
 def test_time_steps_column_one_is_et_and_is_rebased(tmp):
+    """The first time column reads as ET above 8e8 s, and elapsed time starts at 0.
+
+    Elapsed time advances in 3600 s steps, and there is one UTC label per row.
+    """
     run = Results(make_run(tmp / "km_run"))
     times = run.times()
     assert times.et[0] > 8.0e8, (
@@ -187,6 +231,11 @@ def test_time_steps_column_one_is_et_and_is_rebased(tmp):
 
 
 def test_albedo_map_is_a_different_binary_format(tmp):
+    """An 8-byte count plus float64 albedo map round-trips.
+
+    A statistics-layout file given to ``read_albedo_map`` raises ValueError
+    naming "statistics".
+    """
     values = np.linspace(0.05, 0.4, 320)
     path = tmp / "albedo.bin"
     with open(path, "wb") as handle:
@@ -195,8 +244,8 @@ def test_albedo_map_is_a_different_binary_format(tmp):
     back = readers.read_albedo_map(path, expected_count=320)
     assert np.allclose(back, values)
 
-    # The statistics layout must not be readable as an albedo map: silently
-    # returning garbage is the failure this reader exists to prevent.
+    # A statistics file read as an albedo map would give wrong values without
+    # an error, so the reader must reject it.
     stats_like = tmp / "stats_like.bin"
     _write_bin(stats_like, values.astype(np.float32))
     try:
@@ -208,6 +257,11 @@ def test_albedo_map_is_a_different_binary_format(tmp):
 
 
 def test_body_positions_and_subsolar_point(tmp):
+    """Body positions have 8 rows with ``sun_x``, and the subsolar point moves with the Sun.
+
+    The subsolar point is (0, 0) deg at step 0 and (0, 90) deg at step 2, to
+    1e-9 deg.
+    """
     run = Results(make_run(tmp / "km_run"))
     positions = run.body_positions()
     assert positions.shape[0] == 8
@@ -219,6 +273,7 @@ def test_body_positions_and_subsolar_point(tmp):
 
 
 def test_find_nearest_face_is_longitude_convention_safe(tmp):
+    """Longitudes -170 and 190 deg select the same face, with separations equal to 1e-9 deg."""
     run = Results(make_run(tmp / "km_run"))
     index_a, sep_a = run.face_at_verbose(30.0, -170.0)
     index_b, sep_b = run.face_at_verbose(30.0, 190.0)   # the same meridian
@@ -231,24 +286,34 @@ def test_find_nearest_face_is_longitude_convention_safe(tmp):
 # --- 2. the mesh length unit -------------------------------------------------
 
 def test_same_geometry_in_metres_and_kilometres(tmp):
-    """The trap, stated as a test: one body, two units, no unit in the file."""
+    """One body written in meters and in kilometers reads back as the same geometry.
+
+    Units are detected as "km" and "m", centers and areas agree to rtol 1e-9,
+    latitude and longitude agree, and both units are corroborated by a body
+    radius.
+    """
     km = Results(make_run(tmp / "u_km", unit="km"))
     m = Results(make_run(tmp / "u_m", unit="m"))
     assert km.mesh_units == "km" and m.mesh_units == "m"
     assert np.allclose(km.face_centers_m, m.face_centers_m, rtol=1e-9)
     assert np.allclose(km.face_areas_m2, m.face_areas_m2, rtol=1e-9)
     assert np.allclose(km.lat, m.lat) and np.allclose(km.lon, m.lon)
-    # Both must corroborate against a real radius rather than guess.
     assert km.mesh_unit_report.corroborated
     assert m.mesh_unit_report.corroborated
 
 
 def test_unit_inference_refuses_what_the_engine_refuses():
+    """Unit inference raises MeshUnitError in the three cases the engine treats as fatal.
+
+    The cases are facet centers on both sides of 10,000, centers at 9,000
+    with no body radius matching, and centers 1000 times smaller than the
+    vertices.
+    """
     rng = np.random.default_rng(0)
     directions = rng.normal(size=(200, 3))
     directions /= np.linalg.norm(directions, axis=1, keepdims=True)
 
-    # Straddling the 10,000 discriminator: consumers classify from one face.
+    # Facet centers from 5e3 to 5e4, on both sides of 10,000.
     straddle = directions * np.linspace(5e3, 5e4, 200)[:, None]
     _expect_refusal(straddle, "straddle")
 
@@ -256,13 +321,24 @@ def test_unit_inference_refuses_what_the_engine_refuses():
     ambiguous = directions * 9.0e3
     _expect_refusal(ambiguous, "ambiguous band")
 
-    # Face centers rescaled away from the vertices (the mesh.scale_factor bug).
+    # Facet centers in kilometers with vertices in meters.
     centers = directions * MOON_RADIUS_KM
     _expect_refusal(centers, "internally inconsistent",
                     vertices=directions * MOON_RADIUS_KM * 1000.0)
 
 
 def _expect_refusal(centers, fragment, vertices=None):
+    """Assert that unit inference raises MeshUnitError whose message contains ``fragment``.
+
+    Parameters
+    ----------
+    centers : numpy.ndarray
+        ``(n, 3)`` facet centers.
+    fragment : str
+        Text expected in the error message.
+    vertices : numpy.ndarray, optional
+        ``(m, 3)`` vertices passed to the inference.
+    """
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -274,6 +350,7 @@ def _expect_refusal(centers, fragment, vertices=None):
 
 
 def test_magnitude_only_verdict_warns():
+    """Centers at radius 3 give "km", not corroborated, with a "magnitude alone" warning."""
     directions = np.array([[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]])
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -284,6 +361,7 @@ def test_magnitude_only_verdict_warns():
 
 
 def test_forced_mesh_units_are_honoured(tmp):
+    """``mesh_units="m"`` on a kilometer run is used as given and is not corroborated."""
     run = Results(make_run(tmp / "u_km"), mesh_units="m")
     assert run.mesh_units == "m"
     assert not run.mesh_unit_report.corroborated
@@ -292,6 +370,12 @@ def test_forced_mesh_units_are_honoured(tmp):
 # --- 3. discovery ------------------------------------------------------------
 
 def test_fields_and_statistics_are_discovered_not_listed(tmp):
+    """Per-step fields and statistics are found from the directory.
+
+    The step fields are temperature, direct_solar, indirect_solar and
+    indirect_ir, ``effective_albedo`` is among the statistics, and an
+    ``indirect_solar`` statistic is listed.
+    """
     run = Results(make_run(tmp / "two_band", extra_fields=("indirect_solar",
                                                            "indirect_ir")))
     assert set(run.step_fields) == {"temperature", "direct_solar",
@@ -308,6 +392,7 @@ def test_fields_and_statistics_are_discovered_not_listed(tmp):
 
 
 def test_metadata_face_count_mismatch_is_fatal(tmp):
+    """``faces=321`` in metadata.txt with a 320-face mesh raises ValueError ("inconsistent")."""
     root = make_run(tmp / "bad_meta")
     text = (root / "metadata.txt").read_text().replace("faces=320", "faces=321")
     (root / "metadata.txt").write_text(text)
@@ -320,6 +405,7 @@ def test_metadata_face_count_mismatch_is_fatal(tmp):
 
 
 def test_truncated_field_file_raises(tmp):
+    """A frame missing its last 40 bytes raises ValueError ("readable per-face binary")."""
     root = make_run(tmp / "truncated")
     target = root / "temperature" / "temperature_0000.bin"
     target.write_bytes(target.read_bytes()[:-40])
@@ -332,6 +418,11 @@ def test_truncated_field_file_raises(tmp):
 
 
 def test_series_and_local_solar_time(tmp):
+    """A point series has 8 values over hours 0 to 7, and the local-solar-time curve varies.
+
+    The curve has 8 bins, uses at least one facet, and its mean is not
+    constant.
+    """
     run = Results(make_run(tmp / "km_run"))
     hours, values = run.series("temperature", lat=0.0, lon=0.0)
     assert hours.shape == values.shape == (8,)
@@ -342,6 +433,10 @@ def test_series_and_local_solar_time(tmp):
 
 
 def test_provenance_says_what_is_missing(tmp):
+    """Without provenance.txt, provenance reports 320 faces, no config hash, no engine.
+
+    ``not_recorded`` names "engine binary md5" and "config".
+    """
     prov = Results(make_run(tmp / "km_run")).provenance()
     assert prov["n_faces"] == 320
     assert prov["config_sha256"] is None
@@ -353,14 +448,12 @@ def test_provenance_says_what_is_missing(tmp):
 
 
 def test_provenance_reads_the_engine_record(tmp):
-    """A run WITH provenance.txt stops reporting the fields as missing.
+    """With provenance.txt, the engine fields are read and are not reported missing.
 
-    The engine has written ``provenance.txt`` since schema
-    ``ptm3d-provenance-1``. This is the reader's half of that contract: the
-    field names below are the ones ``run_provenance.cpp`` writes, and if either
-    side renames one, provenance silently goes back to ``not_recorded`` --
-    which looks like an old run rather than like a bug. Hence an explicit test
-    rather than trust.
+    The keys in the fixture are those ``run_provenance.cpp`` writes. A key
+    renamed on either side would move the field to ``not_recorded``. The test
+    also checks that "kilometers" agrees with "km", and that
+    ``engine_shared_libraries=true`` adds a "shared project libraries" entry.
     """
     root = make_run(tmp / "km_run_prov")
     (root / "config_used.yaml").write_text("simulation:\n  body: Moon\n")
@@ -389,9 +482,9 @@ def test_provenance_reads_the_engine_record(tmp):
     assert prov["engine_binary_md5"] == "0123456789abcdef0123456789abcdef"
     assert prov["body"] == "Moon"
     assert "--albedo 0.2" in prov["command_line"]
-    # Compare by identity, not by string: Results resolves its path, and on
-    # macOS the temp directory is reached through the /var -> /private/var
-    # symlink, so the two spellings differ while naming one file.
+    # Compare files, not strings: Results resolves its path, and on macOS
+    # the temporary directory is reached through the /var -> /private/var
+    # symlink.
     assert Path(prov["config_file"]).samefile(root / "config_used.yaml")
     assert prov["config_sha256"] is not None
     assert prov["config_md5_recorded"] == "00112233445566778899aabbccddeeff"
@@ -400,13 +493,12 @@ def test_provenance_reads_the_engine_record(tmp):
     joined = " ".join(prov["not_recorded"])
     assert "engine binary md5" not in joined
     assert "predates provenance.txt" not in joined
-    # 'kilometers' and 'km' are the same unit spelled two ways; a vocabulary
-    # difference must not be reported as a disagreement.
+    # "kilometers" and "km" name the same unit and are not a disagreement.
     assert "agreed mesh length unit" not in joined
     assert prov["mesh_units_recorded_by_engine"] == "kilometers"
 
-    # A build with shared project libraries must say the executable md5 is not
-    # the whole engine -- silence there is how a dylib-only change gets missed.
+    # With shared project libraries, the executable md5 does not cover the
+    # whole engine, and provenance must say so.
     (root / "provenance.txt").write_text(
         (root / "provenance.txt").read_text().replace(
             "engine_shared_libraries=false", "engine_shared_libraries=true"))
@@ -417,6 +509,11 @@ def test_provenance_reads_the_engine_record(tmp):
 # --- 4. the two unit spellings ------------------------------------------------
 
 def test_units_style_survives_to_the_axis_label(tmp):
+    """"ascii" gives W/m^2 and "unicode" gives W/m² in units and axis labels.
+
+    Temperature units are the same in both, and ``units_style="latex"``
+    raises ValueError.
+    """
     root = make_run(tmp / "km_run")
     ascii_run = Results(root, units_style="ascii")
     unicode_run = Results(root, units_style="unicode")
@@ -436,6 +533,12 @@ def test_units_style_survives_to_the_axis_label(tmp):
 # --- 5. the plots draw --------------------------------------------------------
 
 def test_every_canned_plot_draws(tmp):
+    """The diurnal, globe and histogram plots each write a PNG over 5000 bytes.
+
+    ``plot_map`` either draws or raises RuntimeError naming scipy (its file
+    size is not checked). ``clip_extend`` of 50 and 400 under the flux norm
+    of 100-390 is "both".
+    """
     import matplotlib
     matplotlib.use("Agg")
     from ptm import plots
@@ -449,7 +552,7 @@ def test_every_canned_plot_draws(tmp):
     try:
         run.plot_map("temperature", "max", save=out / "map.png")
     except RuntimeError as exc:
-        assert "scipy" in str(exc)          # optional dependency, named clearly
+        assert "scipy" in str(exc)          # optional dependency
     for name in ("diurnal", "globes", "hist"):
         assert (out / f"{name}.png").stat().st_size > 5000, f"{name} is blank"
 
@@ -458,6 +561,11 @@ def test_every_canned_plot_draws(tmp):
 
 
 def test_globes_refuse_a_site_patch(tmp):
+    """``plot_globes`` raises ValueError naming "site patch" for a polar patch.
+
+    The full icosphere spans more than 170 deg of angular radius, and the
+    faces above 80 deg latitude less than 30 deg.
+    """
     import matplotlib
     matplotlib.use("Agg")
     from ptm import plots
@@ -467,8 +575,8 @@ def test_globes_refuse_a_site_patch(tmp):
     full = plots.mesh_angular_radius(run.face_unit_vectors)
     assert full > 170.0, "a closed icosphere covers the whole sphere"
 
-    # Keep only the faces near one pole, in place, so the same Results object
-    # now describes a site patch of the body it described a moment ago.
+    # Keep only the faces above 80 deg latitude in the cached mesh, so the
+    # same Results object describes a patch of the body.
     keep = np.where(run.lat > 80.0)[0]
     mesh = run.mesh
     mesh["face_centers"] = mesh["face_centers"][keep]
@@ -484,7 +592,7 @@ def test_globes_refuse_a_site_patch(tmp):
 
 
 def test_scatter_map_catches_transposed_lat_lon(tmp):
-    """(ax, lat, lon, values) drawn as (lon, lat) is a plausible wrong figure."""
+    """``scatter_map`` draws (lat, lon) and raises ValueError ("transposed") for (lon, lat)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -504,6 +612,12 @@ def test_scatter_map_catches_transposed_lat_lon(tmp):
 
 
 def test_globe_grid_rows_views_and_per_view_fields(tmp):
+    """``globe_grid`` lays out rows times views panels plus one colorbar per row.
+
+    Two rows by two views give 6 axes and a PNG over 5000 bytes, one row with
+    a field per view gives 3 axes, and a per-view list of the wrong length
+    raises ValueError naming "one entry per view".
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -525,7 +639,7 @@ def test_globe_grid_rows_views_and_per_view_fields(tmp):
     assert (out / "grid.png").stat().st_size > 5000
     plt.close(fig)
 
-    # One row, a different field per view -- the two-output-steps comparison.
+    # One row with a different field per view (two output steps).
     fig = run.globe_grid(
         rows=[{"what": [run.field("temperature", 0), run.field("temperature", 4)],
                "label": "T (K)"}],
@@ -533,7 +647,7 @@ def test_globe_grid_rows_views_and_per_view_fields(tmp):
     assert len(fig.axes) == 2 + 1
     plt.close(fig)
 
-    # A per-view list of the wrong length is a mistake, not a broadcast.
+    # A per-view list of the wrong length is not broadcast.
     try:
         run.globe_grid(rows=[{"what": [tmax, tmax, tmax]}],
                        views=[(0, 0), (0, 180)])
@@ -545,11 +659,11 @@ def test_globe_grid_rows_views_and_per_view_fields(tmp):
 
 
 def test_flux_scale_default_is_peak_temperature_only(tmp):
-    """A day/night snapshot must not default to the T**4 color scale.
+    """The T^4 color scale is the default only for the maximum of a temperature field.
 
-    On the Moon quickstart it puts 51% of the body -- everything below 150 K --
-    into the bottom 2.1% of the bar, one flat black. The rule is the same one
-    plot_map, plot_globes and globe_grid all read.
+    It is not the default for a single step, the minimum, the mean, another
+    field or an array. On a snapshot the T^4 scale puts the whole night side
+    at the bottom of the color range.
     """
     from ptm import plots
     assert plots._flux_by_default("temperature", "max", None) is True
@@ -561,6 +675,13 @@ def test_flux_scale_default_is_peak_temperature_only(tmp):
 
 
 def test_shape_draws_real_facets_and_culls(tmp):
+    """``plot_shape`` culls back faces and draws the mesh at its own scale.
+
+    Between 30 and 70 percent of the faces face the viewer, the figure is
+    over 5000 bytes, several views have no z label and one view has a label
+    in km, and the drawn z limit equals the largest vertex coordinate to
+    1e-6.
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -570,7 +691,7 @@ def test_shape_draws_real_facets_and_culls(tmp):
     out = tmp / "figs3"
     out.mkdir(exist_ok=True)
 
-    # Culling keeps about half a closed body, and never all of it.
+    # Culling keeps about half of a closed body.
     mesh = run.mesh
     normals = plots._face_normals(mesh["vertices"], mesh["faces"])
     visible = normals @ plots._view_direction(20.0, 35.0) > 0
@@ -581,7 +702,7 @@ def test_shape_draws_real_facets_and_culls(tmp):
     assert (out / "shape.png").stat().st_size > 5000, "shape figure is blank"
     plt.close(fig)
 
-    # Several views drop the 3-D boxes, one view keeps them.
+    # Several views drop the 3-D axis labels, one view keeps them.
     fig = run.plot_shape(what="temperature", moment="max",
                          views=[(20, 35), (20, 215)])
     assert fig.axes[0].get_zlabel() == "", \
@@ -592,8 +713,7 @@ def test_shape_draws_real_facets_and_culls(tmp):
         f"a single view lost its length scale: {fig.axes[0].get_zlabel()!r}"
     plt.close(fig)
 
-    # The vertices are drawn where they are: the drawn extent must match the
-    # mesh's own, not a unit sphere.
+    # The drawn extent must be the mesh's own, not a unit sphere.
     fig = plt.figure()
     ax = fig.add_subplot(projection="3d")
     plots.shape(ax, mesh["vertices"], mesh["faces"],
@@ -629,6 +749,7 @@ TESTS = [
 
 
 def main():
+    """Run every test in a temporary directory. Return 1 if any fails, else 0."""
     tmp = Path(tempfile.mkdtemp(prefix="ptm_results_api_"))
     failures = 0
     try:

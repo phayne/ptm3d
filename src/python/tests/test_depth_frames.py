@@ -1,42 +1,30 @@
 #!/usr/bin/env python3
-"""output.map_depths_per_step: per-step temperature frames at depth.
+"""Tests of ``output.map_depths_per_step``, the per-step temperature frames at depth.
 
     python3 src/python/tests/test_depth_frames.py [path/to/ptm_thermal_sim]
 
-Runs the Europa quickstart and a short 80 N crater run (CPU) with depth
-frames on and checks them against products the engine already writes from
-the same column:
+The test runs the engine on the Europa quickstart and on a two-day 80 N
+crater example (CPU) with depth frames on, and compares the frames with
+products the engine writes from the same columns. Checks 1-4 require one
+frame per output step at every depth, a z = 0 frame equal to the surface
+frame bit for bit, frames that reduce to statistics/<field>_{avg,max,min}.bin
+(max and min exactly, the mean to 1e-4 K), and frames equal to
+locations/<site>_depths.csv at two sites, every step and depth, to 2e-5 K.
+Check 5 repeats checks 1-2 on a run that sets ``thermal.use_simd_batch:
+false``. Check 6 requires the engine to exit with an error for
+``map_depths_per_step`` without ``map_depths_m`` and with
+``thermal.batch_checkpoint``. Check 7 repeats checks 1-4 with no spin-up,
+where the window starts at step 0. Check 8 requires the time-outer driver to
+give frames equal bit for bit to the default driver, and with lateral
+conduction on, frames that pass checks 1-3 and differ from the uncoupled
+run. The engine exits with an error instead of writing frames when any
+(step, face) value was not stored, so complete frames show that each solver
+path stores its values.
 
-1. every requested depth has one frame per output step, readable with
-   ``Results.field``;
-2. the z = 0 frame equals the surface temperature frame bit for bit at every
-   step;
-3. the frames reduce to statistics/<field>_{avg,max,min}.bin (max and min
-   exactly, the mean to float32 rounding);
-4. at two named sites, the frames equal locations/<site>_depths.csv at every
-   output step and depth, to the CSV's printed precision plus float32
-   rounding;
-5. the CPU scalar solver path writes complete frames too, with z = 0 equal to
-   its own surface frames;
-6. the run refuses map_depths_per_step without map_depths_m and with a batch
-   checkpoint;
-7. with no spin-up the window starts at step 0, whose frame is stored where
-   the initial column is set rather than after a time step; checks 1-4 hold
-   there too, including the first and last frames at the two sites;
-8. the time-outer driver (used with lateral conduction) gives frames equal bit
-   for bit to the default driver with lateral conduction off, and with
-   lateral conduction on it writes complete frames whose z = 0 frame equals
-   the surface frame and that reduce to the depth statistics. Check 8 uses
-   the 80 N crater (a mesh in meters, radiation off) over two days.
-
-Every solver site that stores a frame is reached: frames at a window step
-can only come from the site that solves that step, and the engine refuses to
-write frames with a missing (step, face). The default runs (1-4) store window
-step 0 after a time step, check 7 stores it at the initial column, check 5
-uses the scalar fold and check 8 the time-outer driver.
-
-Needs the built engine and the Europa kernels (python3
-scripts/fetch_kernels.py --bodies europa). Exit 2 (SKIP) if either is absent.
+The test needs the built engine and the Europa kernels
+(``python3 scripts/fetch_kernels.py --bodies europa``). The exit code is 2 if
+either is absent, 1 if any check fails or the first run fails, and 0
+otherwise.
 """
 
 import os
@@ -59,12 +47,39 @@ FAILS = []
 
 
 def check(name, ok, detail=""):
+    """Print PASS or FAIL for one check and record a failure."""
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
     if not ok:
         FAILS.append(name)
 
 
 def run(exe, tmp, tag, **output):
+    """Run the engine on an example configuration with changed output keys.
+
+    Parameters
+    ----------
+    exe : pathlib.Path
+        Engine executable.
+    tmp : pathlib.Path
+        Directory for the configuration, log and output.
+    tag : str
+        Name of the run's output directory and files.
+    **output
+        Keys merged into the ``output`` section. The special keys
+        ``_example`` (file in examples/, default
+        ``quickstart_europa_diurnal.yaml``), ``_thermal`` and ``_simulation``
+        (dicts merged into those sections) and ``_env`` (environment
+        variables) are taken out first.
+
+    Returns
+    -------
+    rc : int
+        Engine exit code.
+    log : str
+        Standard output and standard error.
+    out : pathlib.Path
+        Output directory.
+    """
     example = output.pop("_example", "quickstart_europa_diurnal.yaml")
     cfg = yaml.safe_load(open(REPO / "examples" / example))
     cfg["output"]["directory"] = str(tmp / tag)
@@ -85,13 +100,31 @@ def run(exe, tmp, tag, **output):
 
 
 def field_name(depth):
+    """Name of the depth field for ``depth`` [m], e.g. ``temperature_z0p004m``."""
     return f"temperature_z{depth:.3f}m".replace(".", "p", 1)
 
 
 def check_run(r, log, fields, label, sites=True):
-    """Checks 1-4 on one run: complete frames, z = 0 equal to the surface,
-    reduction to the depth statistics, and (with sites) the site depth series
-    at every step, reported separately for the first and last frames."""
+    """Run checks 1-4 on one run.
+
+    The checks are complete frames, z = 0 equal to the surface, reduction to
+    the depth statistics, and, with ``sites``, the site depth series at every
+    step to 2e-5 K, with the first and last frames reported separately. The
+    site face is read from the engine log line ``site '<name>' -> face``.
+
+    Parameters
+    ----------
+    r : ptm.results.Results
+        Run to check.
+    log : str
+        Engine output of the run.
+    fields : list of str
+        Depth field names, z = 0 first.
+    label : str
+        Label printed with each check.
+    sites : bool, optional
+        Compare with the site depth series. Default True.
+    """
     steps = r.steps("temperature")
     n = len(steps)
     present = all(r.steps(f) == steps for f in fields)
@@ -140,6 +173,7 @@ def check_run(r, log, fields, label, sites=True):
 
 
 def main():
+    """Run all checks. Return 2 if the engine or kernels are absent, 1 on a failure, else 0."""
     exe = Path(sys.argv[1]) if len(sys.argv) > 1 else REPO / "build" / "bin" / "ptm_thermal_sim"
     kernels = REPO / "data" / "kernels" / "spk" / "jup365.bsp"
     if not exe.is_file() or not kernels.exists():
@@ -168,6 +202,8 @@ def main():
         check_run(Results(out), log, fields, "default run")
 
         print("5. CPU scalar path")
+        # The engine selects the scalar path from --no-simd-batch only. It does
+        # not read thermal.use_simd_batch from the configuration.
         rc, log, out = run(exe, tmp, "scalar", _thermal={"use_simd_batch": False},
                            **common)
         check("scalar run completes", rc == 0, f"rc {rc}")
@@ -217,8 +253,8 @@ def main():
             check("time-outer frames equal default-driver frames bit for bit",
                   same and b.steps("temperature") == t.steps("temperature"),
                   f"{len(fields)} depths x {len(b.steps('temperature'))} steps")
-        # lateral_activation_c far above its default makes edges on this
-        # meter-scale mesh active, so the coupled network is not empty.
+        # lateral_activation_c far above its default activates edges on this
+        # meter-scale mesh, so the coupled network is not empty.
         rc, log, out = run(exe, tmp, "crater_lateral",
                            _thermal=dict(short, lateral_conduction=True,
                                          lateral_activation_c=1.0e4), **crater)

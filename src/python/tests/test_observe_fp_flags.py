@@ -1,31 +1,22 @@
 #!/usr/bin/env python3
-"""Floating-point status checks of the band and disk calculations of ptm.observe.
+"""Tests of floating-point status in the band and disk calculations of ``ptm.observe``.
 
     python3 src/python/tests/test_observe_fp_flags.py
 
-On Apple silicon, the BLAS library behind NumPy's ``@`` can leave false
+On Apple silicon the BLAS library behind NumPy's ``@`` can leave false
 divide-by-zero, overflow and invalid flags after a correct product, which
-NumPy then reports as "... encountered in matmul" warnings. The band radiance
-and its temperature derivative are therefore written with ``np.einsum``, which
-does not call BLAS. These checks:
-
-1. evaluate the band radiance, its derivative, the band brightness
-   temperature, the face weights and the whole band calculation on a
-   realistic temperature field (faces at 20 K on the night side, a day side
-   in radiative equilibrium, a few faces at 400 K) with every floating-point
-   exception raised as an error and every RuntimeWarning turned into an
-   error, and require finite results;
-2. require the band brightness temperature of the field to return the
-   temperatures it was made from;
-3. require that those functions, and the globe and shape plots that show
-   their results, contain no ``@`` product outside ``with np.errstate(...)``,
-   so the BLAS path does not come back unnoticed. The disk weights keep one
-   guarded ``@``, so that the single-frequency results stay bit for bit, and
-   check its result for non-finite values instead.
-
-Check 1 passes with either form on processors whose BLAS keeps the flags
-clean; check 3 is the one that fails if ``@`` returns. No SPICE kernels or
-model runs are needed.
+NumPy reports as "encountered in matmul" warnings. The band radiance and its
+temperature derivative therefore use ``np.einsum``, which does not call BLAS.
+The first group evaluates the band and disk calculations on a mixed
+temperature field with every floating-point exception and RuntimeWarning
+raised as an error, and requires finite results and a brightness temperature
+that returns the field. The second group requires that these functions and
+the globe and shape plots contain no ``@`` product outside
+``with np.errstate(...)``. The disk weights keep one guarded ``@``, so that
+the single-frequency results keep their last bits, and check its result for
+non-finite values instead. On processors whose BLAS leaves the flags clean
+only the second group can detect a returning ``@``. No SPICE kernels or model
+runs are needed. The exit code is 1 if any check fails.
 """
 
 import ast
@@ -49,14 +40,30 @@ R_KM, D_KM = 1560.8, 6.3e8
 
 
 def check(name, ok, detail=""):
+    """Print PASS or FAIL for one check and record a failure."""
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
     if not ok:
         FAILS.append(name)
 
 
 def field(mesh):
-    """Day side in radiative equilibrium (130 K at the subsolar point), night
-    side at 20 K, and the 20 faces nearest the subsolar point at 400 K."""
+    """Temperature and direct solar flux of a sphere lit along +x.
+
+    The day side follows 130 cos(i)^(1/4) K, every face has at least 20 K, and
+    the 20 faces nearest the subsolar point are set to 400 K.
+
+    Parameters
+    ----------
+    mesh : dict
+        Mesh with ``"vertices"`` and ``"faces"``.
+
+    Returns
+    -------
+    T : numpy.ndarray
+        Face temperatures [K], ``(n_faces,)``.
+    solar : numpy.ndarray
+        Direct solar flux 50 cos(i), zero on the night side [W m^-2].
+    """
     c = mesh["vertices"][mesh["faces"]].mean(axis=1)
     cos_i = c[:, 0] / np.linalg.norm(c, axis=1)
     T = np.where(cos_i > 0, 130.0 * np.clip(cos_i, 0.0, None) ** 0.25, 0.0)
@@ -66,7 +73,7 @@ def field(mesh):
 
 
 def strict(fn, *args, **kw):
-    """Call fn with every floating-point exception and RuntimeWarning raised."""
+    """Call ``fn`` with every floating-point exception and RuntimeWarning raised as an error."""
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
         with np.errstate(all="raise"):
@@ -74,6 +81,14 @@ def strict(fn, *args, **kw):
 
 
 def test_strict_evaluation():
+    """Band and disk calculations raise no floating-point exception and give finite results.
+
+    For the 8-14 and 3-50 um bands the radiance and its derivative are finite
+    and positive, and the brightness temperature returns T to a relative
+    1e-10. From three viewpoints the face weights are finite with a positive
+    total solid angle, and the band fluxes and brightness temperatures are
+    finite.
+    """
     print("1-2. band and disk calculations with floating-point exceptions raised")
     mesh = icosphere(5, R_KM)
     T, solar = field(mesh)
@@ -104,12 +119,24 @@ def test_strict_evaluation():
 
 
 def _is_errstate(item):
+    """Whether a ``with`` item calls a function or method named ``errstate``."""
     f = item.context_expr.func if isinstance(item.context_expr, ast.Call) else None
     return isinstance(f, ast.Attribute) and f.attr == "errstate"
 
 
 def matmul_lines(fn):
-    """Lines of ``@`` products in fn that are not inside ``with np.errstate(...)``."""
+    """Source lines of ``@`` products in ``fn`` outside ``with np.errstate(...)``.
+
+    Parameters
+    ----------
+    fn : callable
+        Function whose source is parsed.
+
+    Returns
+    -------
+    list of int
+        Line numbers in the file that defines ``fn``.
+    """
     src = textwrap.dedent(inspect.getsource(fn))
     first = inspect.getsourcelines(fn)[1]
     tree = ast.parse(src)
@@ -123,6 +150,7 @@ def matmul_lines(fn):
 
 
 def test_no_blas_products():
+    """The band, disk and plot functions hold no ``@`` product outside ``np.errstate``."""
     print("3. no unguarded @ product in the band, disk and globe functions")
     for fn in (observe.Band.radiance, observe.Band._dradiance_dT, observe._disk_weights,
                plots.globe, plots._draw_arc, plots.shape, plots.mesh_angular_radius):
@@ -132,6 +160,7 @@ def test_no_blas_products():
 
 
 def main():
+    """Run all checks. Return 1 if any fails, else 0."""
     print(f"NumPy {np.__version__}")
     test_strict_evaluation()
     test_no_blas_products()
