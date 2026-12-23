@@ -2,9 +2,11 @@
 
 :func:`compare` reads a field of two runs at one output step, or one of their
 statistics files, and returns the difference B - A facet by facet with summary
-statistics. The two runs must hold the same mesh, facet for facet, and a step
-is matched by index only when the two time axes are equal. Nothing is
-interpolated in space or time.
+statistics. The two runs must hold the same mesh, facet for facet. Steps are
+paired by a stated rule (:func:`ptm.pairing.pair_steps`): by default the
+output times the runs share exactly, otherwise a rule the caller names. Every
+difference records the rule, its parameters and the pairs it produced.
+Nothing is interpolated in space or time.
 """
 
 from __future__ import annotations
@@ -18,18 +20,25 @@ from typing import Any, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from . import pairing as pairing_mod
 from . import results
 from . import runs
+from .pairing import (NoCommonTimesError, Pairing, StepPair,
+                      TimeAxisMismatchError, pair_steps)
 
 __all__ = [
     "COMPARE_STATS",
     "Diff",
     "DiffStats",
     "MeshMismatchError",
+    "NoCommonTimesError",
+    "Pairing",
+    "StepPair",
     "TEMPERATURE_FILL_K",
     "TimeAxisMismatchError",
     "compare",
     "mesh_digest",
+    "pair_steps",
 ]
 
 #: Statistics files that can be compared, ``statistics/<field>_<stat>.bin``.
@@ -48,10 +57,6 @@ _VALUE_BYTES = 4
 
 class MeshMismatchError(ValueError):
     """The two runs do not hold the same mesh, so their facets do not pair."""
-
-
-class TimeAxisMismatchError(ValueError):
-    """The two runs have different output times, so a step index does not pair."""
 
 
 @dataclass(frozen=True)
@@ -125,14 +130,15 @@ class Diff:
         rounding.
     selection : str
         What was compared: ``'step 12'``, ``'step 12 (A) vs step 15 (B)'`` or
-        ``'statistic max'``.
+        ``'statistic max'``. The rule that paired the steps is in
+        ``pairing``.
     step_a, step_b : int or None
         Steps of A and B for a per-step field, None for a statistic.
     utc_a, utc_b : str or None
         UTC of those steps, as written in ``time_steps.txt``.
     dt_seconds : float or None
-        Ephemeris time of B's step minus A's [s], 0 when a step index is
-        paired on equal time axes.
+        Ephemeris time of B's step minus A's [s], 0 when the two steps are a
+        shared output time.
     stat : str or None
         ``'avg'``, ``'max'`` or ``'min'`` for a statistics file, else None.
     n_nonfinite_a, n_nonfinite_b : int
@@ -146,6 +152,12 @@ class Diff:
         Digest of the shared mesh (:func:`mesh_digest`).
     stats : DiffStats
         Summary of ``values``.
+    pairing : ptm.pairing.Pairing
+        How steps of the two runs were paired: the rule, its parameters, all
+        pairs and the unpaired steps. For a statistic, the shared output
+        times, which are then all steps of both runs.
+    pair : ptm.pairing.StepPair or None
+        The pair compared, None for a statistic.
 
     Notes
     -----
@@ -183,6 +195,8 @@ class Diff:
     n_at_fill_b: Optional[int]
     mesh_sha256: str
     stats: DiffStats
+    pairing: Pairing
+    pair: Optional[StepPair]
 
 
 def mesh_digest(geometry: runs.Geometry) -> str:
@@ -337,15 +351,18 @@ def compare(run_a: Union[runs.Run, str, os.PathLike],
             field: str,
             step: Union[int, Sequence[int], None] = None,
             *,
-            stat: Optional[str] = None) -> Diff:
+            stat: Optional[str] = None,
+            pairing: Optional[Pairing] = None) -> Diff:
     """Difference B - A of one field between two runs on the same mesh.
 
     The meshes must be equal: the same facet count, and the same vertex
-    coordinates and triangles (:func:`mesh_digest`). With an integer
-    ``step`` the two time axes must also be equal, so that step i is the same
-    time in both. For runs on different time axes the pairing is given
-    explicitly as ``step=(step_a, step_b)`` and recorded in the result.
-    Values are never interpolated in space or time.
+    coordinates and triangles (:func:`mesh_digest`). An integer ``step`` is
+    a step of A, compared with the step of B it is paired with. Without
+    ``pairing`` that is the step of B at the same output time, and the call
+    is refused when the runs share no output time: then pass a pairing made
+    by :func:`ptm.pairing.pair_steps` with a named rule, or
+    ``step=(step_a, step_b)``. On equal time axes step i of A is step i of
+    B, as before. Values are never interpolated in space or time.
 
     Parameters
     ----------
@@ -354,12 +371,15 @@ def compare(run_a: Union[runs.Run, str, os.PathLike],
     field : str
         Field name, e.g. ``'temperature'``.
     step : int or (int, int), optional
-        Output step compared in both runs, or the pair (step of A, step of
-        B). Give either ``step`` or ``stat``.
+        Output step of A, or the pair (step of A, step of B), which is the
+        rule ``'step'`` with that one pair. Give either ``step`` or ``stat``.
     stat : {'avg', 'max', 'min'}, optional
         Compare the statistics files ``statistics/<field>_<stat>.bin``
         instead of one step. The time axes must be equal, so that the two
         statistics are over the same output times.
+    pairing : ptm.pairing.Pairing, optional
+        Pairing of the two runs for an integer ``step``. Default: the shared
+        output times, ``pair_steps(run_a, run_b)``.
 
     Returns
     -------
@@ -371,9 +391,15 @@ def compare(run_a: Union[runs.Run, str, os.PathLike],
     MeshMismatchError
         If the meshes differ. The message says how: facet count, vertex
         count, triangle numbering, or vertex positions.
+    NoCommonTimesError
+        If ``step`` is an integer, no ``pairing`` is given and the runs
+        share no output time. The message lists the rules to choose from.
     TimeAxisMismatchError
-        If ``step`` is an integer, or ``stat`` is given, and the time axes
-        differ. The message gives the first differing step.
+        If ``stat`` is given and the time axes differ (the message gives the
+        first differing step), or step ``step`` of A is in no pair.
+    ptm.pairing.PairingInputError
+        If ``pairing`` was not made for these two runs, or is given with a
+        pair of steps or a statistic.
     TypeError
         If ``step`` is not an integer or a pair of integers.
     IndexError
@@ -399,8 +425,13 @@ def compare(run_a: Union[runs.Run, str, os.PathLike],
     """
     if (step is None) == (stat is None):
         raise ValueError("give either step or stat, not both and not neither")
+    if pairing is not None and not _is_integer(step):
+        raise pairing_mod.PairingInputError(
+            "pairing applies to an integer step of A; a pair of steps or a "
+            "statistic is compared without it")
     run_a, run_b = _as_run(run_a), _as_run(run_b)
     digest = _check_same_mesh(run_a, run_b)
+    pair = None
 
     step_a = step_b = None
     utc_a = utc_b = None
@@ -411,6 +442,7 @@ def compare(run_a: Union[runs.Run, str, os.PathLike],
         _check_same_times(run_a, run_b,
                           "Statistics over different output times are not "
                           "compared.")
+        pairing = pair_steps(run_a, run_b)
         a, _ = _read_statistic(run_a, field, stat)
         b, _ = _read_statistic(run_b, field, stat)
         info = results.field_info(field)
@@ -419,25 +451,40 @@ def compare(run_a: Union[runs.Run, str, os.PathLike],
         selection = f"statistic {stat}"
     else:
         if _is_integer(step):
-            _check_same_times(run_a, run_b,
-                              f"Step {int(step)} is not the same time in both "
-                              f"runs. Pass step=(step_a, step_b) to pair two "
-                              f"steps explicitly.")
-            step_a = step_b = int(step)
-            selection = f"step {step_a}"
+            step_a = int(step)
+            if not 0 <= step_a < run_a.n_steps:
+                raise IndexError(f"step {step_a} is outside A "
+                                 f"(0 to {run_a.n_steps - 1})")
+            if pairing is None:
+                pairing = pair_steps(run_a, run_b)
+            else:
+                _check_pairing_fits(pairing, run_a, run_b)
+            pair = pairing.pair_for_a(step_a)
+            if pair is None:
+                raise TimeAxisMismatchError(
+                    f"Step {step_a} of A is in no pair: {pairing.description}. "
+                    f"Paired steps of A: {_ranges([p.step_a for p in pairing.pairs])}.")
         else:
-            pair = tuple(step) if isinstance(step, (tuple, list)) else ()
-            if len(pair) != 2 or not all(_is_integer(s) for s in pair):
+            given = tuple(step) if isinstance(step, (tuple, list)) else ()
+            if len(given) != 2 or not all(_is_integer(s) for s in given):
                 raise TypeError(
                     f"step must be an integer or a pair (step_a, step_b) of "
                     f"integers, got {step!r}")
-            step_a, step_b = int(pair[0]), int(pair[1])
-            selection = f"step {step_a} (A) vs step {step_b} (B)"
+            for name, s, run in (("A", given[0], run_a), ("B", given[1], run_b)):
+                if not 0 <= int(s) < run.n_steps:
+                    raise IndexError(f"step {int(s)} is outside {name} "
+                                     f"(0 to {run.n_steps - 1})")
+            pairing = pair_steps(run_a, run_b, "step",
+                                 pairs=[(int(given[0]), int(given[1]))])
+            pair = pairing.pairs[0]
+        step_a, step_b = pair.step_a, pair.step_b
+        selection = (f"step {step_a}" if step_a == step_b and pair.dt_seconds == 0
+                     else f"step {step_a} (A) vs step {step_b} (B)")
         spec_a, spec_b = run_a.field(field), run_b.field(field)
         a = np.array(run_a.frame(field, step_a), dtype=np.float32)
         b = np.array(run_b.frame(field, step_b), dtype=np.float32)
         utc_a, utc_b = run_a.times().utc[step_a], run_b.times().utc[step_b]
-        dt_seconds = float(run_b.times().et[step_b] - run_a.times().et[step_a])
+        dt_seconds = pair.dt_seconds
         label, units = spec_a.label, spec_a.units
         if (spec_b.label, spec_b.units) != (label, units):
             raise ValueError(
@@ -458,4 +505,36 @@ def compare(run_a: Union[runs.Run, str, os.PathLike],
         n_at_fill_a=int((a == TEMPERATURE_FILL_K).sum()) if count_fill else None,
         n_at_fill_b=int((b == TEMPERATURE_FILL_K).sum()) if count_fill else None,
         mesh_sha256=digest,
-        stats=_summary(values, run_a.geometry().areas))
+        stats=_summary(values, run_a.geometry().areas),
+        pairing=pairing, pair=pair)
+
+
+def _check_pairing_fits(pairing: Pairing, run_a: runs.Run, run_b: runs.Run) -> None:
+    """Refuse a pairing made for runs with other steps or other times."""
+    if (pairing.n_steps_a, pairing.n_steps_b) != (run_a.n_steps, run_b.n_steps):
+        raise pairing_mod.PairingInputError(
+            f"the pairing was made for runs of {pairing.n_steps_a} and "
+            f"{pairing.n_steps_b} steps; these have {run_a.n_steps} and "
+            f"{run_b.n_steps}")
+    et_a, et_b = run_a.times().et, run_b.times().et
+    for p in pairing.pairs:
+        if p.et_a != et_a[p.step_a] or p.et_b != et_b[p.step_b]:
+            raise pairing_mod.PairingInputError(
+                f"the pairing's step {p.step_a} of A and {p.step_b} of B are "
+                f"at {p.time_a} and {p.time_b}, not the times of these runs")
+
+
+def _ranges(steps: Sequence[int]) -> str:
+    """Steps as compact ranges, ``'0-4, 7, 9-12'``, or ``'none'``."""
+    steps = sorted(steps)
+    if not steps:
+        return "none"
+    parts, start, prev = [], steps[0], steps[0]
+    for s in steps[1:] + [None]:
+        if s is not None and s == prev + 1:
+            prev = s
+            continue
+        parts.append(str(start) if start == prev else f"{start}-{prev}")
+        if s is not None:
+            start = prev = s
+    return ", ".join(parts)

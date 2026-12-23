@@ -743,6 +743,31 @@ written with dots, such as `thermophysical.emissivity_override`. Before trusting
 confirm that its points differ. Two points with identical output files mean the swept key had
 no effect.
 
+### Comparing two runs
+
+`ptm.compare.compare` returns the difference B - A of one field between two runs on the same
+mesh. Which step of B is compared with a step of A is decided by a pairing rule, made by
+`ptm.pairing.pair_steps` and recorded in the result (`Diff.pairing`: the rule, its parameters,
+every pair with both times and the offset, and the unpaired steps).
+
+```python
+from ptm import compare, pairing
+
+diff = compare.compare("run_a", "run_b", "temperature", 120)     # shared output times
+rule = pairing.pair_steps("run_a", "run_b", "solar", tolerance_deg=0.5)
+diff = compare.compare("run_a", "run_b", "temperature", 120, pairing=rule)
+print(diff.pairing.description)
+```
+
+By default steps pair only at the output times the two runs share exactly, as written in
+`time_steps.txt`. Runs that share none, such as consecutive windows, are refused until a rule is
+named: `'step'` (explicit pairs), `'elapsed'` (time since each run's first output step, with a
+tolerance in seconds), `'solar'` (sub-solar longitude from each run's `body_positions.csv`, with a
+tolerance in degrees or local hours; equal local solar time is not equal season, Sun distance
+or the direction of a satellite's planet, which the pairing reports), or `'epoch'` (nearest ephemeris time, with a maximum offset in
+seconds). Each step is paired at most once, with its mutually nearest step within the tolerance,
+and no value is interpolated.
+
 ### Brightness temperature
 
 A telescope that does not resolve a body measures the emission of its whole visible disk.
