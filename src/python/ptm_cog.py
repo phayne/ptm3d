@@ -379,8 +379,9 @@ def _pick_overview_levels(width, height, blocksize):
 # --- Sentinels -------------------------------------------------------------
 #
 # Per-facet products carry two non-finite values with different meanings, and
-# a raster has one nodata value. NaN means no value: a facet never lit for
-# effective_albedo, or with no resolved epoch for shadow_depth. +inf in
+# a raster has one nodata value. NaN means no value: a facet with no direct
+# sunlight for effective_albedo, or with no resolved epoch for shadow_depth.
+# +inf in
 # shadow depth means the Sun is not visible anywhere below the search ceiling
 # h_max_m above the facet. Neither has a finite equivalent, so both are nodata
 # in the main band. Left in the regrid, +inf would be dropped by the IDW path
@@ -458,9 +459,9 @@ def psr_mask_values(direct_solar_max, threshold):
     A facet is permanently shadowed (1.0) when its maximum direct solar
     flux is below ``threshold``, and not (0.0) otherwise. A non-finite flux
     (NaN, +inf or -inf) gives NaN, which :func:`export_field` writes as
-    nodata, since a comparison with NaN is False and would mark the facet
-    not shadowed. The function needs only NumPy, so tests can import it
-    without the raster libraries.
+    nodata. A bare ``dmax < threshold`` is False for NaN and would mark such
+    a facet not shadowed. The function needs only NumPy, so tests can import
+    it without the raster libraries.
 
     Parameters
     ----------
@@ -477,8 +478,9 @@ def psr_mask_values(direct_solar_max, threshold):
     Notes
     -----
     Pass ``~numpy.isfinite(direct_solar_max)`` to :func:`export_field` as
-    ``unresolved_faces``. Otherwise the IDW regrid gives the NaN facets zero
-    weight and fills their pixels with the class of their neighbors.
+    ``unresolved_faces``. The mask is categorical, so a no-data facet
+    already blanks the pixels nearest to it, and the flags also blank the
+    pixels where no-data facets carry at least half the regridded weight.
     """
     dmax = np.asarray(direct_solar_max, dtype=np.float64)
     resolved = np.isfinite(dmax)
@@ -521,7 +523,8 @@ def regrid_field(regridder, face_values, field_name, interpolation):
     face_values : array_like
         Value of each facet, shape (n_faces,).
     field_name : str
-        Field name, which decides whether the field is categorical.
+        Field name. A categorical field (:func:`is_categorical`) takes the
+        nearest facet.
     interpolation : {'linear', 'idw'}
         Barycentric interpolation or inverse-distance weighting.
 
@@ -759,7 +762,9 @@ def export_field(output_path, face_values, regridder, field_name,
         fills their pixels from resolved neighbors. On the barycentric path
         a NaN facet already blanks every triangle that touches it, which is
         a larger area, and for a categorical field a NaN facet blanks the
-        pixels nearest to it. The default None changes nothing.
+        pixels nearest to it. The default None adds no stamp. A default of
+        ``~numpy.isfinite(face_values)`` would change the ``idw`` rasters of
+        every field with NaN facets.
 
     Returns
     -------

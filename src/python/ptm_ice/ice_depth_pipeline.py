@@ -867,7 +867,7 @@ def compute_ice_depth_from_stats(T_mean: np.ndarray, T_max: np.ndarray, *,
     Returns
     -------
     numpy.ndarray
-        Ice stability depth [m], NaN where there is no solution.
+        Ice stability depth [m], NaN where there is no solution within 5 m.
 
     Raises
     ------

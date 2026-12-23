@@ -10,7 +10,8 @@ the free-sublimation molecular flux at T(z), reduced by the factor l/(2 z),
 equals J0/mu. The root is found by damped Newton iteration in NumPy
 (:func:`compute_ice_depths_vectorized`) or Numba
 (:func:`compute_ice_depths_numba`). Elements where Tavg > Tmax, or where the
-iteration does not converge, are NaN.
+iteration does not converge, are NaN. The depth is bounded to [0, 5] m, so a
+root deeper than 5 m never converges and is also NaN.
 """
 from __future__ import annotations
 import numpy as np
@@ -135,7 +136,8 @@ def compute_ice_depths_vectorized(
     -------
     depths : numpy.ndarray
         Ice stability depth [m], shape of ``tavg``. NaN where Tavg > Tmax,
-        where an input is NaN, or where the iteration did not converge.
+        where an input is NaN, or where the iteration did not converge,
+        which includes every root deeper than 5 m.
     iters : numpy.ndarray or None
         Iterations taken by each element (int32), or None when
         ``return_iterations`` is False.

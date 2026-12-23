@@ -364,7 +364,8 @@ def get_coordinate_at_pixel(data, row, col):
     data : dict
         Output of :func:`read_hdf5_field` with regridded data.
     row, col : int
-        Pixel indices, row 0 at the south.
+        Pixel indices, row 0 at the bottom of the map (the south on an
+        equirectangular grid).
 
     Returns
     -------

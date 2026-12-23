@@ -4,7 +4,8 @@ Reads GeoTIFFs written by the PTM3D GUI export or :mod:`ptm_cog`, single- or
 multi-band, or a folder of one file per step. The projection
 (equirectangular or polar stereographic on a sphere) is parsed from the WKT,
 and pixel coordinates follow from the geotransform without PROJ. Arrays are
-returned with row 0 at the south. Requires rasterio.
+returned with row 0 at the bottom of the map: the south on an equirectangular
+grid, the minimum y on a polar stereographic grid. Requires rasterio.
 
 Usage::
 
@@ -152,7 +153,7 @@ def _latlon_to_xy_stere(lat, lon, body_radius, latitude_of_origin, central_merid
 
 
 def _compute_coordinates(transform, width, height, crs_params):
-    """Latitude, longitude and projected coordinates of the pixels, south first.
+    """Latitude, longitude and projected coordinates of the pixels, bottom row first.
 
     Missing parameters default to the lunar radius 1737400 m, central
     meridian 0, standard parallel 0 and latitude of origin 90 deg.
@@ -205,8 +206,9 @@ def _compute_coordinates(transform, width, height, crs_params):
 def read_geotiff(path):
     """Read a single- or multi-band PTM3D GeoTIFF.
 
-    Rows are flipped so that row 0 is the south. When the file declares a
-    nodata value, the data are cast to float32 and nodata pixels set to NaN.
+    Rows are flipped so that row 0 is the bottom of the map (minimum y). When
+    the file declares a nodata value, the data are cast to float32 and nodata
+    pixels set to NaN.
 
     Parameters
     ----------
@@ -234,8 +236,8 @@ def read_geotiff(path):
 
     path = Path(path)
     with rasterio.open(str(path)) as ds:
-        data = ds.read()  # (n_bands, height, width), row 0 = north
-        data = data[:, ::-1, :]  # row 0 = south
+        data = ds.read()  # (n_bands, height, width), row 0 = top (maximum y)
+        data = data[:, ::-1, :]  # row 0 = bottom (minimum y)
 
         if ds.nodata is not None:
             data = data.astype(np.float32)
@@ -324,7 +326,7 @@ def read_geotiff_folder(folder_path, pattern="*.tif"):
 
     for i, f in enumerate(files[1:], start=1):
         with rasterio.open(str(f)) as ds:
-            band = ds.read(1)[::-1, :]  # row 0 = south
+            band = ds.read(1)[::-1, :]  # row 0 = bottom (minimum y)
             if ds.nodata is not None:
                 band = band.astype(np.float32)
                 band[band == ds.nodata] = np.nan
@@ -366,7 +368,8 @@ def _find_nearest_pixel(lat_target, lon_target, latitudes, longitudes,
     lat_target, lon_target : float
         Location [deg].
     latitudes, longitudes : numpy.ndarray
-        Pixel coordinates [deg], 1-D or 2-D, row 0 at the south.
+        Pixel coordinates [deg], 1-D or 2-D, row 0 at the bottom of the map
+        (the south on an equirectangular grid).
     crs_params : dict, optional
         Output of :func:`_parse_wkt_params`.
     transform : affine.Affine, optional
@@ -471,7 +474,8 @@ def get_coordinate_at_pixel(data, row, col):
     data : dict
         Output of :func:`read_geotiff` or :func:`read_geotiff_folder`.
     row, col : int
-        Pixel indices, row 0 at the south.
+        Pixel indices, row 0 at the bottom of the map (the south on an
+        equirectangular grid).
 
     Returns
     -------
