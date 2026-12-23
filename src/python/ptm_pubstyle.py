@@ -1,12 +1,8 @@
-"""Compatibility shim -- the implementation moved to ``ptm.pubstyle``.
+"""Names of ``ptm.pubstyle`` under the old module name.
 
-The 41 figure scripts under ``src/python`` that reach this module by putting
-their own directory on ``sys.path`` keep working unchanged. New code should
-import from the package::
-
-    from ptm.pubstyle import apply_style, COLORS, DOUBLE_W
-
-Every name below is the one object defined in ``ptm/pubstyle.py``.
+Figure scripts in ``src/python`` that put their own directory on
+``sys.path`` import the plot style from here. Every name is the object
+defined in ``ptm/pubstyle.py``. New code imports from ``ptm.pubstyle``.
 """
 
 from ptm.pubstyle import (  # noqa: F401

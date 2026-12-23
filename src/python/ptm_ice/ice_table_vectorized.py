@@ -1,32 +1,16 @@
-"""Vectorized ice table depth solver (NumPy prototype)
+"""Ice stability depth for arrays of mean and maximum surface temperature.
 
-Implements a high-throughput Newton iteration to compute ice stability depth
-for large arrays of (Tavg, Tmax) values. Provides chunked processing to scale
-up to ~1e7 faces without exhausting memory.
-
-Physics recap (simplified from notebook):
-  - Temperature profile vs depth: T(z) = Tavg + dT * exp(-z/zs) + (Q/k) * z
-  - Saturation vapor pressure: pv = pt * exp(-L*mu/kb * (1/T - 1/Tt))
-  - f(z) root: f = 2*z*J0/(mu*l) - A*pv*T**-0.5, solve f=0 for z
-  - Newton step: z_{n+1} = z_n - f/f'
-
-We vectorize f and f' (via F1/F2) and iterate under convergence mask.
-
-Primary entry point:
-  compute_ice_depths_vectorized(tavg, tmax, J0, delta=1e-4, z0=0.0, l=100e-6,
-                                zs=0.1, Q=0.02, k=1e-3, max_iter=200,
-                                chunk_size=None, return_iterations=False,
-                                dtype=np.float64)
-
-Returns an array of depths (same shape as inputs), and optionally iteration counts.
-Values where Tavg > Tmax are set to NaN.
-
-Design notes:
-    - Provides both pure NumPy and optional Numba-parallel backends.
-    - Minimizes temporaries by reusing arrays; careful with dtype.
-  - chunk_size controls streaming over large arrays; if None processes all.
-  - For 1e7 elements with float64 (8 bytes) per array, working set kept small by
-    allocating a few arrays per chunk (~ < 5 * chunk_size * itemsize).
+The temperature at depth z is T(z) = Tavg + (Tmax - Tavg) exp(-z/zs) + (Q/k) z,
+so the surface is at Tmax and the diurnal term decays over the skin depth zs.
+The saturation vapor pressure is the Clausius-Clapeyron law integrated from
+the triple point with a constant latent heat,
+pv(T) = pt exp(-(L mu/kB) (1/T - 1/Tt)). The depth is the root of
+f(z) = 2 z J0/(mu l) - A pv(T(z)) T(z)^(-1/2), with A = (2 pi kB mu)^(-1/2):
+the free-sublimation molecular flux at T(z), reduced by the factor l/(2 z),
+equals J0/mu. The root is found by damped Newton iteration in NumPy
+(:func:`compute_ice_depths_vectorized`) or Numba
+(:func:`compute_ice_depths_numba`). Elements where Tavg > Tmax, or where the
+iteration does not converge, are NaN.
 """
 from __future__ import annotations
 import numpy as np
@@ -39,13 +23,14 @@ try:
 except Exception:  # pragma: no cover
     NUMBA_AVAILABLE = False
 
-# Physical constants (module-level for reuse)
-_mu = 2.99e-26          # kg (water molecule mass)
-_kb = 1.38e-23          # J/K Boltzmann
-_Tt = 273.16            # K triple-point temp
-_pt = 611.657           # Pa triple-point pressure
-_L = 2.834e6            # J/kg enthalpy of sublimation
-_A = 6.21e23            # Pre-factor (2*pi*kb*mu)**-0.5
+# Physical constants. The reference solver in tests/test_ice_table_vectorized.py
+# repeats these values: change both together.
+_mu = 2.99e-26          # Mass of a water molecule [kg]
+_kb = 1.38e-23          # Boltzmann constant [J K^-1]
+_Tt = 273.16            # Triple-point temperature of water [K]
+_pt = 611.657           # Triple-point pressure of water [Pa]
+_L = 2.834e6            # Latent heat of sublimation [J kg^-1]
+_A = 6.21e23            # (2 pi kB mu)^(-1/2) [SI]
 
 __all__ = [
     'compute_ice_depths_vectorized',
@@ -55,28 +40,45 @@ __all__ = [
 ]
 
 def water_psat_vectorized(T: np.ndarray) -> np.ndarray:
-    """Vectorized saturation vapor pressure [Pa]."""
-    # pv = pt * exp(-L*mu/kb * (1/T - 1/Tt))
+    """Saturation vapor pressure of water ice.
+
+    pv = pt exp(-(L mu/kB) (1/T - 1/Tt)), the Clausius-Clapeyron law
+    integrated from the triple point with a constant latent heat.
+
+    Parameters
+    ----------
+    T : numpy.ndarray
+        Temperature [K].
+
+    Returns
+    -------
+    numpy.ndarray
+        Saturation vapor pressure [Pa].
+    """
     return _pt * np.exp(-_L * _mu / _kb * (1.0 / T - 1.0 / _Tt))
 
 def _temperature_profile(Tavg: np.ndarray, dT: np.ndarray, z: np.ndarray, zs: float, Q: float, k: float) -> np.ndarray:
-    # T(z) = Tavg + dT * exp(-z/zs) + (Q/k)*z
+    """Temperature at depth z, T = Tavg + dT exp(-z/zs) + (Q/k) z [K]."""
     return Tavg + dT * np.exp(-z / zs) + (Q / k) * z
 
 def _F1(J0: float, T: np.ndarray, z: np.ndarray, l: float, pv: np.ndarray) -> np.ndarray:
-    # f = 2*z*J0/(mu*l) - A*pv*T**-0.5
+    """Residual f = 2 z J0/(mu l) - A pv T^(-1/2), zero at the ice stability depth."""
     return 2.0 * z * J0 / (_mu * l) - _A * pv * T**-0.5
 
 def _F4(z: np.ndarray, dT: np.ndarray, zs: float, Q: float, k: float) -> np.ndarray:
-    # dTdz = -dT/zs * exp(-z/zs) + Q/k
+    """Temperature gradient dT/dz = -(dT/zs) exp(-z/zs) + Q/k [K m^-1]."""
     return -dT / zs * np.exp(-z / zs) + Q / k
 
 def _F3(T: np.ndarray, z: np.ndarray, dT: np.ndarray, pv: np.ndarray, zs: float, Q: float, k: float) -> np.ndarray:
-    # dpdz = L*mu/kb * T**-2 * pv * F4(z)
+    """Vapor pressure gradient dpv/dz = (L mu/kB) T^-2 pv dT/dz [Pa m^-1]."""
     return _L * _mu / _kb * T**-2 * pv * _F4(z, dT, zs, Q, k)
 
 def _F2(J0: float, T: np.ndarray, z: np.ndarray, l: float, dT: np.ndarray, pv: np.ndarray, zs: float, Q: float, k: float) -> np.ndarray:
-    # fp = 2*J0/(mu*l) - A*T**-0.5*F3(T,z,dT,pv,...) - 0.5*pv*A*T**-1.5*F4(z,...)
+    """Newton slope 2 J0/(mu l) - A T^(-1/2) dpv/dz - (A/2) pv T^(-3/2) dT/dz.
+
+    The exact derivative of f has + (A/2) pv T^(-3/2) dT/dz as its last term.
+    The sign used here changes the iteration path but not the root.
+    """
     return 2.0 * J0 / (_mu * l) - _A * T**-0.5 * _F3(T, z, dT, pv, zs, Q, k) - 0.5 * pv * _A * T**-1.5 * _F4(z, dT, zs, Q, k)
 
 def compute_ice_depths_vectorized(
@@ -94,43 +96,54 @@ def compute_ice_depths_vectorized(
     return_iterations: bool = False,
     dtype = np.float64,
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-    """Compute ice stability depth for arrays of mean & max temperature.
+    """Ice stability depth for arrays of mean and maximum temperature, in NumPy.
+
+    Each Newton step dz = -f/f' is clipped to [-0.5, 0.5] m and the depth to
+    [0, 5] m. An element has converged when |dz| <= delta.
 
     Parameters
     ----------
-    tavg : np.ndarray
+    tavg : numpy.ndarray
         Mean surface temperature [K].
-    tmax : np.ndarray
-        Maximum surface temperature [K]. Same shape as tavg.
+    tmax : numpy.ndarray
+        Maximum surface temperature [K], same shape as ``tavg``.
     J0 : float
-        Vapor flux limit [kg m^-2 s^-1].
-    delta : float
-        Convergence tolerance on |dz| [m].
-    z0 : float
-        Initial depth guess [m].
-    l : float
-        Molecular mean free path [m].
-    zs : float
-        Thermal skin depth [m].
-    Q : float
-        Geothermal heat flow [W m^-2].
-    k : float
-        Thermal conductivity [W m^-1 K^-1].
-    max_iter : int
-        Maximum Newton iterations.
-    chunk_size : int or None
-        If set, process in chunks of this size (flattened order) to limit memory.
-    return_iterations : bool
-        If True, also return iteration counts array.
-    dtype : numpy dtype
-        Working dtype (np.float64 or np.float32).
+        Vapor mass flux at which ice is taken as stable [kg m^-2 s^-1].
+    delta : float, optional
+        Convergence tolerance on |dz| [m]. Default 1e-4.
+    z0 : float, optional
+        Initial depth [m]. Default 0.0.
+    l : float, optional
+        Molecular mean free path in the regolith [m]. Default 100e-6.
+    zs : float, optional
+        Skin depth of the temperature variation [m]. Default 0.1.
+    Q : float, optional
+        Interior heat flow [W m^-2]. Default 0.02.
+    k : float, optional
+        Thermal conductivity [W m^-1 K^-1]. Default 1e-3.
+    max_iter : int, optional
+        Maximum number of Newton iterations. Default 200.
+    chunk_size : int or None, optional
+        Number of elements solved at a time, in flattened order. None, a
+        value <= 0 or one >= the array size solves all at once.
+    return_iterations : bool, optional
+        If True, also return the iteration counts.
+    dtype : numpy dtype, optional
+        Working and output type. Default numpy.float64.
 
     Returns
     -------
-    depths : np.ndarray
-        Ice stability depths (NaN where no solution).
-    iters : np.ndarray, optional
-        Iteration counts if return_iterations is True.
+    depths : numpy.ndarray
+        Ice stability depth [m], shape of ``tavg``. NaN where Tavg > Tmax,
+        where an input is NaN, or where the iteration did not converge.
+    iters : numpy.ndarray or None
+        Iterations taken by each element (int32), or None when
+        ``return_iterations`` is False.
+
+    Raises
+    ------
+    ValueError
+        If ``tavg`` and ``tmax`` differ in shape.
     """
     if tavg.shape != tmax.shape:
         raise ValueError("tavg and tmax must share shape")
@@ -142,67 +155,64 @@ def compute_ice_depths_vectorized(
     depths = np.empty(N, dtype=dtype)
     iters = np.zeros(N, dtype=np.int32) if return_iterations else None
 
-    # Determine chunking
     if chunk_size is None or chunk_size <= 0 or chunk_size >= N:
         chunk_size = N
 
-    # Simple physical guardrails
+    # Bounds on the depth [m]
     z_min = 0.0
-    z_max = 5.0  # meters; adjustable upper bound for stability
+    z_max = 5.0
 
     for start in range(0, N, chunk_size):
         end = min(start + chunk_size, N)
         Tavg_chunk = flat_tavg[start:end]
         Tmax_chunk = flat_tmax[start:end]
 
-        # Initialize z
         z = np.full(Tavg_chunk.shape, z0, dtype=dtype)
         dT = Tmax_chunk - Tavg_chunk
 
-        # Mask where solution possible (Tavg <= Tmax)
+        # Only elements with Tavg <= Tmax are solved. The others are marked
+        # converged here and set to NaN after the loop.
         active = Tavg_chunk <= Tmax_chunk
-        # Initialize arrays for iteration
-        converged = ~active  # Already converged if inactive (will set NaN)
+        converged = ~active
 
-        # Newton iteration
         for it in range(max_iter):
             if not np.any(active & ~converged):
                 break
             idx = active & ~converged
-            # Compute temperature at current depth
             Tz = _temperature_profile(Tavg_chunk[idx], dT[idx], z[idx], zs, Q, k)
             pv = water_psat_vectorized(Tz)
             f = _F1(J0, Tz, z[idx], l, pv)
             fp = _F2(J0, Tz, z[idx], l, dT[idx], pv, zs, Q, k)
-            # Newton step
-            # Protect against division by extremely small fp
+            # Newton step, with |f'| kept above 1e-30 and the step limited to 0.5 m
             fp_safe = np.where(np.abs(fp) < 1e-30, np.sign(fp) * 1e-30, fp)
             dz = -f / fp_safe
-            # Step damping to avoid wild excursions
             dz = np.clip(dz, -0.5, 0.5)
             z[idx] += dz
-            # Enforce bounds
             np.clip(z[idx], z_min, z_max, out=z[idx])
-            # Convergence check
             newly_converged = np.abs(dz) <= delta
             converged_idx = np.where(idx)[0][newly_converged]
             converged[converged_idx] = True
             if return_iterations:
                 iters[start:end][idx] = it + 1
-        # Mark any non-converged active cells as NaN (did not reach tolerance)
+        # Elements that did not reach the tolerance in max_iter iterations
         not_converged_active = active & ~converged
         if np.any(not_converged_active):
             z[not_converged_active] = np.nan
-        # Assign results
         z[~active] = np.nan
         depths[start:end] = z
 
     return (depths.reshape(tavg.shape), iters.reshape(tavg.shape) if return_iterations else None)
 
-# ===================== Numba Backend =====================
+# --- Numba backend -----------------------------------------------------------
 if NUMBA_AVAILABLE:
     @njit(parallel=True, fastmath=True)
     def _compute_chunk_numba(Tavg, Tmax, J0, delta, z0, l, zs, Q, k, max_iter):
+        """Solve one chunk in parallel, element by element, in float64.
+
+        Same iteration, bounds and convergence test as
+        :func:`compute_ice_depths_vectorized`. Returns the depths [m] and
+        the iteration counts, which are 0 for elements that did not converge.
+        """
         N = Tavg.size
         depths = np.empty(N, dtype=np.float64)
         iters = np.zeros(N, dtype=np.int32)
@@ -256,10 +266,18 @@ def compute_ice_depths_numba(
     return_iterations: bool = False,
     dtype = np.float64,
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-    """Numba-parallel backend for ice depth computation.
+    """Ice stability depth computed in parallel with Numba.
 
-    Falls back to vectorized NumPy implementation if numba unavailable.
-    Interface mirrors compute_ice_depths_vectorized.
+    Parameters and returns are those of :func:`compute_ice_depths_vectorized`.
+    The solution is computed in float64 with fast-math and cast to ``dtype``.
+    Iteration counts are 0 where the iteration did not converge. Without
+    Numba the call is passed to :func:`compute_ice_depths_vectorized`
+    without a message.
+
+    Raises
+    ------
+    ValueError
+        If ``tavg`` and ``tmax`` differ in shape.
     """
     if not NUMBA_AVAILABLE:
         return compute_ice_depths_vectorized(
@@ -295,10 +313,31 @@ def compute_ice_depths(
     backend: Literal['numpy','numba'] = 'numpy',
     **kwargs
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-    """Dispatcher to chosen backend.
+    """Ice stability depth with the chosen backend.
 
-    backend='numpy'  -> compute_ice_depths_vectorized
-    backend='numba'  -> compute_ice_depths_numba (falls back if unavailable)
+    Parameters
+    ----------
+    tavg, tmax : numpy.ndarray
+        Mean and maximum surface temperature [K].
+    J0 : float
+        Vapor mass flux at which ice is taken as stable [kg m^-2 s^-1].
+    backend : {'numpy', 'numba'}, optional
+        :func:`compute_ice_depths_vectorized` or
+        :func:`compute_ice_depths_numba`. Default 'numpy'.
+    **kwargs
+        Passed to the backend.
+
+    Returns
+    -------
+    depths : numpy.ndarray
+        Ice stability depth [m].
+    iters : numpy.ndarray or None
+        Iteration counts, when requested.
+
+    Raises
+    ------
+    ValueError
+        If ``backend`` is neither 'numpy' nor 'numba'.
     """
     if backend == 'numpy':
         return compute_ice_depths_vectorized(tavg, tmax, J0, **kwargs)
@@ -307,11 +346,10 @@ def compute_ice_depths(
     else:
         raise ValueError(f"Unknown backend: {backend}")
 
-# Simple self-test when run directly
+# Run directly: print the depths for three elements, the last with Tavg > Tmax
 if __name__ == '__main__':
-    # Small synthetic test
     Tavg = np.array([90.0, 100.0, 120.0])
-    Tmax = np.array([120.0, 140.0, 110.0])  # last should produce NaN
+    Tmax = np.array([120.0, 140.0, 110.0])
     depths, iters = compute_ice_depths_vectorized(Tavg, Tmax, J0=3e-14, return_iterations=True)
     print('Depths:', depths)
     print('Iterations:', iters)

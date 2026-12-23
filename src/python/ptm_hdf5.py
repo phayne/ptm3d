@@ -1,32 +1,20 @@
-"""
-PTM3D HDF5 Reader
+"""Read HDF5 files written by the PTM3D GUI export.
 
-Reads HDF5 files exported by the PTM3D GUI and provides convenient access
-to both regridded (regular lat/lon grid) and unstructured (per-face) data,
-along with geographic coordinates and time series extraction.
+The file holds ``/mesh`` (per-facet ``latitudes`` and ``longitudes``,
+``vertices``, ``faces``), ``/time`` (``utc_labels``, ``elapsed_seconds``),
+``/data`` (one per-facet dataset per field, shape (n_steps, n_faces)) and,
+when the export was regridded, ``/regridded`` (grid ``latitudes`` and
+``longitudes``, ``x`` and ``y`` for a stereographic grid, one dataset per
+field of shape (n_steps, n_rows, n_cols), and the attributes
+``projection``, ``body_radius_m``, ``resolution_degrees`` and ``proj4``).
+Datasets carry ``units`` and ``description`` attributes. The ``statistics``
+and ``regridded_statistics`` groups are not read here. Requires h5py.
 
-The HDF5 format contains:
-  /mesh/       - Original unstructured triangular mesh geometry
-  /time/       - Timestep labels and elapsed seconds
-  /data/       - Per-face unstructured data for each field
-  /regridded/  - Regridded data on a regular lat/lon grid (if exported)
+Usage::
 
-Usage:
-    from ptm_hdf5 import read_hdf5, read_hdf5_field, list_hdf5_fields, sample_points
-
-    # List available fields
-    fields = list_hdf5_fields("simulation.h5")
-
-    # Read one field (returns dict compatible with ptm_geotiff reader)
+    from ptm_hdf5 import list_hdf5_fields, read_hdf5_field, sample_points
     data = read_hdf5_field("simulation.h5", "temperature")
-    print(data['values'].shape)   # (n_timesteps, n_lat, n_lon)
-
-    # Read everything (all fields, mesh, unstructured + regridded)
-    full = read_hdf5("simulation.h5")
-
-    # Extract time series at specific lat/lon points
-    pts = [(61.5, 180.2), (62.0, 179.8)]
-    ts = sample_points(data, pts)  # (n_points, n_timesteps)
+    series = sample_points(data, [(lat, lon)])   # (n_points, n_steps)
 """
 
 import numpy as np
@@ -40,6 +28,7 @@ except ImportError:
 
 
 def _require_h5py():
+    """Raise RuntimeError if h5py is not installed."""
     if not H5PY_AVAILABLE:
         raise RuntimeError("h5py is required: pip install h5py")
 
@@ -49,19 +38,24 @@ def _require_h5py():
 # ---------------------------------------------------------------------------
 
 def list_hdf5_fields(path):
-    """List the available data fields in a PTM3D HDF5 file.
+    """Field names in the ``/data`` and ``/regridded`` groups.
 
-    Returns field names found in both /data/ (unstructured) and
-    /regridded/ (gridded) groups.
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        HDF5 file.
 
-    Args:
-        path: Path to a .h5 file
+    Returns
+    -------
+    dict
+        ``unstructured``: names in ``/data``. ``regridded``: names in
+        ``/regridded`` other than ``latitudes``, ``longitudes``, ``x`` and
+        ``y``. A missing group gives an empty list.
 
-    Returns:
-        dict with keys:
-            unstructured: list of str (field names in /data/)
-            regridded:    list of str (field names in /regridded/, excluding
-                          coordinate datasets)
+    Raises
+    ------
+    RuntimeError
+        If h5py is not installed.
     """
     _require_h5py()
     coord_names = {'latitudes', 'longitudes', 'x', 'y'}
@@ -78,42 +72,44 @@ def list_hdf5_fields(path):
 # ---------------------------------------------------------------------------
 
 def read_hdf5_field(path, field):
-    """Read a single field from a PTM3D HDF5 file.
+    """Read one field, regridded if the file has it, otherwise per facet.
 
-    Returns a dict with the same keys as ptm_geotiff.read_geotiff_folder(),
-    making it a drop-in replacement for plotting and analysis code.
+    The result has the keys of :func:`ptm_geotiff.read_geotiff_folder`
+    except ``crs_wkt``, plus ``elapsed_seconds`` and ``source``.
 
-    Uses the regridded data if available, otherwise falls back to
-    unstructured face data.
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        HDF5 file.
+    field : str
+        Field name, for example 'temperature'.
 
-    Args:
-        path: Path to a .h5 file
-        field: Field name (e.g. 'temperature', 'illumination')
+    Returns
+    -------
+    dict
+        ``values``: shape (n_steps, n_rows, n_cols) regridded, or
+        (n_steps, n_faces). ``latitudes``, ``longitudes`` [deg]: 1-D for an
+        equirectangular grid, 2-D for a stereographic one, or per facet
+        (n_faces,) from ``/mesh``. ``x``, ``y``: projected coordinates [m],
+        empty unless stored. ``time_labels``: UTC labels. ``elapsed_seconds``:
+        time of each step [s]. ``field``. ``units``: the ``units`` attribute.
+        ``projection``: 'eqc', 'stere' or ``''`` for per-facet data.
+        ``body_radius``: [m], 0.0 for per-facet data. ``source``:
+        'regridded' or 'unstructured'.
 
-    Returns:
-        dict with keys:
-            values:      ndarray (n_timesteps, n_lat, n_lon) or (n_timesteps, n_faces)
-            latitudes:   ndarray, 1D (eqc) or 2D (stere) for regridded;
-                         1D (n_faces,) for unstructured
-            longitudes:  ndarray, same as latitudes
-            x:           ndarray, 1D projected x (meters), or empty array
-            y:           ndarray, 1D projected y (meters), or empty array
-            time_labels: list of str (UTC time labels)
-            elapsed_seconds: ndarray (n_timesteps,) of float64
-            field:       str (field name)
-            units:       str (e.g. 'K', 'W/m2')
-            projection:  str ('eqc', 'stere', or '')
-            body_radius: float (meters)
-            source:      str ('regridded' or 'unstructured')
+    Raises
+    ------
+    RuntimeError
+        If h5py is not installed.
+    KeyError
+        If the field is in neither group. The message lists the fields.
     """
     _require_h5py()
     path = Path(path)
 
     with h5py.File(str(path), 'r') as f:
-        # Time information
         time_labels, elapsed = _read_time(f)
 
-        # Try regridded first
         if 'regridded' in f and field in f['regridded']:
             rg = f['regridded']
             values = rg[field][:]
@@ -173,45 +169,38 @@ def read_hdf5_field(path, field):
 # ---------------------------------------------------------------------------
 
 def read_hdf5(path):
-    """Read all data from a PTM3D HDF5 file.
+    """Read the mesh, times and every field of the file.
 
-    Returns a dict with the complete file contents organized hierarchically:
-    mesh geometry, time arrays, per-field unstructured and regridded data,
-    and projection metadata.
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        HDF5 file.
 
-    Args:
-        path: Path to a .h5 file
+    Returns
+    -------
+    dict
+        ``mesh``: ``latitudes``, ``longitudes``, ``vertices`` and ``faces``,
+        or ``{}`` without ``/mesh``. ``time_labels``, ``elapsed_seconds``
+        [s]. ``fields``: for each field name, ``values`` (regridded, or
+        None), ``face_values`` (per facet, or None), and ``units`` and
+        ``description``, taken from the regridded dataset when there is one.
+        ``latitudes``, ``longitudes`` [deg], ``x``, ``y`` [m]: grid
+        coordinates, empty without a grid. ``projection``, ``body_radius``
+        [m], ``resolution`` [deg] and ``proj4`` from the ``/regridded``
+        attributes, or ``''`` and 0.0. ``format_version``: root attribute.
 
-    Returns:
-        dict with keys:
-            mesh: dict with 'latitudes', 'longitudes', 'vertices', 'faces'
-            time_labels:      list of str (UTC labels)
-            elapsed_seconds:  ndarray (n_timesteps,)
-            fields: dict mapping field_name -> {
-                'values':      regridded ndarray (n_t, n_lat, n_lon) or None
-                'face_values': unstructured ndarray (n_t, n_faces) or None
-                'units': str
-                'description': str
-            }
-            latitudes:   ndarray (regridded grid coords, or empty)
-            longitudes:  ndarray (regridded grid coords, or empty)
-            x:           ndarray (projected x, meters, or empty)
-            y:           ndarray (projected y, meters, or empty)
-            projection:  str ('eqc', 'stere', or '')
-            body_radius: float (meters)
-            resolution:  float (grid resolution in degrees, or 0)
-            proj4:       str (PROJ4 string, or '')
-            format_version: str
+    Raises
+    ------
+    RuntimeError
+        If h5py is not installed.
     """
     _require_h5py()
     path = Path(path)
     coord_names = {'latitudes', 'longitudes', 'x', 'y'}
 
     with h5py.File(str(path), 'r') as f:
-        # Root attributes
         fmt_ver = _decode(f.attrs.get('format_version', ''))
 
-        # Mesh
         mesh = {}
         if 'mesh' in f:
             mg = f['mesh']
@@ -222,10 +211,8 @@ def read_hdf5(path):
                 'faces': mg['faces'][:] if 'faces' in mg else np.array([]),
             }
 
-        # Time
         time_labels, elapsed = _read_time(f)
 
-        # Unstructured data (/data/)
         unstruct = {}
         if 'data' in f:
             for name in f['data']:
@@ -236,7 +223,6 @@ def read_hdf5(path):
                     'description': _decode(ds.attrs.get('description', '')),
                 }
 
-        # Regridded data (/regridded/)
         regridded = {}
         grid_lats = np.array([])
         grid_lons = np.array([])
@@ -267,7 +253,7 @@ def read_hdf5(path):
                         'description': _decode(ds.attrs.get('description', '')),
                     }
 
-        # Merge into per-field dict
+        # One entry per field name in either group
         all_fields = set(list(unstruct.keys()) + list(regridded.keys()))
         fields = {}
         for name in sorted(all_fields):
@@ -302,38 +288,45 @@ def read_hdf5(path):
 # ---------------------------------------------------------------------------
 
 def sample_point(data, lat, lon):
-    """Extract the time series at the nearest grid pixel to (lat, lon).
+    """Series at the pixel or facet nearest to a latitude and longitude.
 
-    Works with dicts returned by read_hdf5_field(). For unstructured data
-    (no regular grid), finds the nearest face center.
+    On a 1-D grid the row and column are the nearest latitude and longitude.
+    On a 2-D grid and for per-facet data the nearest point minimizes
+    (dlat^2 + dlon^2) in degrees, with no wrap of longitude.
 
-    Args:
-        data: dict returned by read_hdf5_field()
-        lat: target latitude (degrees)
-        lon: target longitude (degrees)
+    Parameters
+    ----------
+    data : dict
+        Output of :func:`read_hdf5_field`.
+    lat, lon : float
+        Location [deg].
 
-    Returns:
-        1D ndarray of shape (n_timesteps,), or scalar for single-timestep data
+    Returns
+    -------
+    numpy.ndarray
+        Series of shape (n_steps,).
+
+    Raises
+    ------
+    ValueError
+        If the coordinate and value shapes match none of the three layouts.
     """
     lats = data['latitudes']
     lons = data['longitudes']
     vals = data['values']
 
     if lats.ndim == 1 and vals.ndim == 3:
-        # Regular 1D grid (eqc regridded): independent lat/lon axes
         row = int(np.argmin(np.abs(lats - lat)))
         col = int(np.argmin(np.abs(lons - lon)))
         return vals[:, row, col]
 
     elif lats.ndim == 2 and vals.ndim == 3:
-        # 2D coordinate grid (stere regridded): brute-force 2D search
         dist = (lats - lat)**2 + (lons - lon)**2
         idx = np.nanargmin(dist)
         row, col = np.unravel_index(idx, lats.shape)
         return vals[:, int(row), int(col)]
 
     elif lats.ndim == 1 and vals.ndim == 2:
-        # Unstructured face data: nearest face center
         dist = (lats - lat)**2 + (lons - lon)**2
         face = int(np.argmin(dist))
         return vals[:, face]
@@ -345,29 +338,38 @@ def sample_point(data, lat, lon):
 
 
 def sample_points(data, points):
-    """Extract time series at multiple lat/lon points.
+    """Series at several points, see :func:`sample_point`.
 
-    Args:
-        data: dict returned by read_hdf5_field()
-        points: list of (lat, lon) tuples
+    Parameters
+    ----------
+    data : dict
+        Output of :func:`read_hdf5_field`.
+    points : list of tuple of float
+        Locations as (lat, lon) [deg].
 
-    Returns:
-        2D ndarray of shape (n_points, n_timesteps)
+    Returns
+    -------
+    numpy.ndarray
+        Shape (n_points, n_steps).
     """
     results = [sample_point(data, lat, lon) for lat, lon in points]
     return np.array(results)
 
 
 def get_coordinate_at_pixel(data, row, col):
-    """Get the (lat, lon) at a specific pixel index in the regridded grid.
+    """Latitude and longitude of a pixel of the regridded grid.
 
-    Args:
-        data: dict returned by read_hdf5_field() (regridded source)
-        row: row index (0 = southernmost for lat-ascending data)
-        col: column index
+    Parameters
+    ----------
+    data : dict
+        Output of :func:`read_hdf5_field` with regridded data.
+    row, col : int
+        Pixel indices, row 0 at the south.
 
-    Returns:
-        (lat, lon) tuple in degrees
+    Returns
+    -------
+    tuple of float
+        (lat, lon) [deg].
     """
     lats = data['latitudes']
     lons = data['longitudes']
@@ -382,14 +384,14 @@ def get_coordinate_at_pixel(data, row, col):
 # ---------------------------------------------------------------------------
 
 def _decode(val):
-    """Decode bytes to str if needed (h5py attribute values)."""
+    """Attribute value as str: bytes decoded, None as ``''``."""
     if isinstance(val, bytes):
         return val.decode()
     return str(val) if val is not None else ''
 
 
 def _read_time(f):
-    """Read time group from an open h5py File, returning (labels, elapsed)."""
+    """UTC labels and elapsed seconds from ``/time``, empty when absent."""
     time_labels = []
     elapsed = np.array([])
     if 'time' in f:

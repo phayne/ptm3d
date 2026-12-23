@@ -1,13 +1,9 @@
-"""Compatibility shim -- the implementation moved to ``ptm.results``.
+"""Names of the regridding and field catalog of ``ptm.results``, under the old module name.
 
-Scripts that reach this module by putting ``src/python`` on ``sys.path``
-(``from ptm_regridder import read_ply_mesh_minimal``) keep working unchanged.
-New code should import from the package instead::
-
-    from ptm.results import read_ply_mesh_minimal
-
-There is no second copy of anything here: every name below is the one object
-defined in ``ptm/results.py``.
+Scripts that put ``src/python`` on ``sys.path`` import these names from
+here, for example ``from ptm_regridder import MeshRegridder``. Every name
+is the object defined in ``ptm/results.py``. New code imports from
+``ptm.results``.
 """
 
 from ptm.results import (  # noqa: F401

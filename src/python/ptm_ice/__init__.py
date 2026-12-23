@@ -1,11 +1,10 @@
-"""ptm_ice package
+"""Ice stability depth from surface temperature statistics.
 
-Provides thermal/ice table utilities and pipeline for processing PTM3D outputs.
-
-Primary modules:
-- ice_table: Simple scalar mass-balance approximation
-- ice_table_vectorized: Vectorized Newton solver (NumPy/Numba backends)
-- ice_depth_pipeline: End-to-end pipeline for PTM3D temperature outputs
+``ice_table_vectorized`` solves for the depth at which buried water ice
+is stable, given the mean and maximum surface temperature of each facet.
+``ice_depth_pipeline`` reads those statistics from PTM3D outputs, runs the
+solver and writes the depths. ``ice_table`` holds a simple scalar mass
+balance used in tests.
 """
 
 from .ice_table import IceTable, compute_ice_table

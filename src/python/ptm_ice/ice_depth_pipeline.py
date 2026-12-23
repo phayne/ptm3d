@@ -1,49 +1,28 @@
-"""Ice Depth Pipeline
+"""Ice stability depth for every facet from PTM3D temperature outputs.
 
-Reads PTM3D temperature outputs (precomputed statistics VTU, binary timeseries, or
-legacy VTK ASCII), aggregates per-face statistics (mean / max / min), and computes
-ice depths using the vectorized solver (`compute_ice_depths`) provided in
-`ice_table_vectorized.py`.
+The mean and maximum surface temperature of each facet are taken from
+statistics VTU files (``statistics_avg.vtu``, ``statistics_max.vtu`` and
+optionally ``statistics_min.vtu``, CellData array ``temperature``) when
+present, and otherwise accumulated from per-step binary files
+``temperature_<index>.bin`` or legacy ASCII VTK files. The depths come from
+:func:`ptm_ice.ice_table_vectorized.compute_ice_depths`. The output directory
+receives ``ice_depth.csv``, and optionally ``ice_depth.h5`` (``--hdf5``) and
+``ice_depth.vtu`` with ``ice_depth.pvd`` (``--pvd``). Errors are raised as
+exceptions, so the command exits with status 1 and a traceback.
 
-Design goals:
-- Prefer already exported PTM3D statistics (statistics_avg.vtu, statistics_max.vtu,
-    statistics_min.vtu) when present for zero recomputation.
-- Memory efficient streaming for large face counts (>= 1e7) via chunked read when
-    computing statistics from raw binary timeseries.
-- Optional use of Numba backend if available (leverages existing dispatcher).
-- Graceful degradation: if h5py missing, skip HDF5 output.
-- Avoid loading full time-face matrix when not required (two-pass mean/max).
+Usage::
 
-Binary format assumptions (temperature_XXXX.bin):
-- Each file contains contiguous float32 or float64 temperatures for all faces.
-- File naming pattern: temperature_<index>.bin (>= 6 digits from current engines,
-  4 from older ones), read in NUMERIC index order
-- All files same dtype & length; first file determines face count.
+    python -m ptm_ice.ice_depth_pipeline --source-dir <run>/temperature
+        --out-dir ice_depth_results [--format {binary,vtk}] [--hdf5]
 
-Legacy VTK assumptions:
-- One VTK file per timestep OR combined file containing multiple SCALARS blocks.
-- We parse only lines after 'SCALARS temperature_' and before next 'SCALARS' or EOF.
-- Temperatures stored as ASCII floats, one per line.
+The binary reader takes each file as a headerless array of one value per
+facet. Per-step files written by the current engine begin with a 4-byte
+facet count, which this reader does not skip.
 
-Outputs:
-- ice_depth.csv: columns: face_index, T_mean, T_max, T_min(optional), ice_depth
-- Optional HDF5: dataset /ice_depth (float32), /T_mean, /T_max, /T_min (if available)
-- Optional VTU + PVD: `ice_depth.vtu` containing added CellData arrays (ice_depth, ice_T_mean, ice_T_max, ice_T_min) and a one-step `ice_depth.pvd` referencing it for ParaView consumption.
-
-CLI usage example:
-    python -m ptm_ice.ice_depth_pipeline \
-        --source-dir /path/to/output/temperature \
-        --format binary \
-        --timesteps 720 \
-        --dtype float32 \
-        --backend auto \
-        --out-dir /path/to/ice_depth_results
-
-Parameter mapping to solver:
-    T_avg -> mean temperature (K)
-    T_peak -> max temperature (K)
-    Other physical parameters exposed with defaults; adjust via CLI.
-
+The default parameters ``l`` = 2.83e6, ``zs`` = 4000 and ``k`` = 205 are
+not regolith values of a mean free path [m], a skin depth [m] and a
+conductivity [W m^-1 K^-1]. Give ``J0``, ``l``, ``zs``, ``Q`` and ``k``
+explicitly for a physical result.
 """
 from __future__ import annotations
 import os
@@ -55,7 +34,9 @@ from typing import Iterable, Tuple, List, Optional, Dict
 import numpy as np
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
-try:  # optional tqdm progress bar
+# Optional dependencies: tqdm (progress bars), h5py (HDF5 output), meshio and
+# vtk (binary VTU input and VTU output)
+try:
     from tqdm import tqdm  # type: ignore
     HAS_TQDM = True
 except Exception:  # pragma: no cover
@@ -88,11 +69,12 @@ if NUMBA_AVAILABLE:
         numba = None
 
 # ---------------------------------------------------------------------------
-# Numba-assisted parallel accumulation (faces axis), optional
+# Parallel accumulation over facets (Numba, optional)
 # ---------------------------------------------------------------------------
 if NUMBA_AVAILABLE:
     @numba.njit(parallel=True)
     def _accumulate_face_stats_parallel(T_sum: np.ndarray, T_max: np.ndarray, data: np.ndarray) -> None:  # pragma: no cover (numba compiled)
+        """Add one step's values to ``T_sum`` and raise ``T_max`` where exceeded, in place."""
         for i in prange(data.size):
             val = data[i]
             T_sum[i] += val
@@ -105,21 +87,39 @@ if NUMBA_AVAILABLE:
 # ---------------------------------------------------------------------------
 
 def _parse_vtu_celldata_fast(file_path: str, target_name: Optional[str] = None, *, progress: bool = False) -> Optional[np.ndarray]:
-    """Fast path: extract CellData DataArray from VTU with appended or inline ascii/binary encoding.
+    """Read one Float32 or Float64 CellData array from a VTU file without VTK.
 
-        Supports:
-            - format="appended" with offsets (uncompressed)
-            - format="appended" with offsets + compressor="vtkZLibDataCompressor" (zlib blocks)
-            - format="ascii"
-            - format="binary" (base64 with block header) for Float32/Float64
-    Returns None if unsupported or parsing fails so caller can fallback.
+    Appended data is read raw or zlib-compressed, with a UInt32 or UInt64
+    header. For a multi-component array the first component is returned.
+
+    Parameters
+    ----------
+    file_path : str
+        VTU file.
+    target_name : str, optional
+        Name of the array. If it is absent or None, the first CellData
+        array is read.
+    progress : bool, optional
+        Not used.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        The array as float64, shape (n_cells,), or None if the file cannot
+        be read this way.
+
+    Notes
+    -----
+    The ascii and inline binary branches search for the tag with
+    ``bytes.find`` of a regular-expression pattern, which never matches, so
+    they return None and only appended data is read here.
     """
     try:
         with open(file_path, 'rb') as f:
             raw = f.read()
     except Exception:
         return None
-    # Quick rejection if file clearly huge and not worth scanning header (we still try)
+    # The XML header ends at <AppendedData>, or is taken as the first 4 MB
     header_scan_limit = min(len(raw), 4_000_000)
     app_idx = raw.find(b'<AppendedData')
     header = raw[:app_idx if app_idx != -1 else header_scan_limit]
@@ -135,7 +135,7 @@ def _parse_vtu_celldata_fast(file_path: str, target_name: Optional[str] = None, 
         return None
     celldata_block = header[celldata_start:celldata_end]
 
-    # Collect DataArray tags and associated content boundaries for ascii/binary
+    # Name, format, type, component count and offset of each CellData array
     tag_iter = list(re.finditer(rb'<DataArray[^>]*>', celldata_block))
     if not tag_iter:
         return None
@@ -156,7 +156,6 @@ def _parse_vtu_celldata_fast(file_path: str, target_name: Optional[str] = None, 
         offset = int(off_m.group(1)) if off_m else None
         arrays_meta.append((name, fmt, vtype, ncomp, offset))
 
-    # Filter by target name if provided
     selected: Optional[Tuple[str,str,str,int,Optional[int]]] = None
     if target_name:
         for meta in arrays_meta:
@@ -171,16 +170,11 @@ def _parse_vtu_celldata_fast(file_path: str, target_name: Optional[str] = None, 
         'Float64': '<f8', 'Float32': '<f4'
     }
     if vtype not in type_map:
-        return None  # Only support float types fast path
+        return None  # Float32 and Float64 only
     np_dt = np.dtype(type_map[vtype])
 
-    # format handlers
     if fmt == 'ascii':
-        # Extract numeric tokens between opening and closing tag within celldata_block slice
-        # Reconstruct full slice from raw (we rely on celldata_block only)
-        # Simpler: find closing tag from current tag position relative to celldata_block
-        start_rel = m.start()  # last iter variable m would be final; recompute properly
-        # Re-find the tag for selected name to get its relative position
+        start_rel = m.start()
         tag_pattern = rf'<DataArray[^>]*Name="{name}"[^>]*>'.encode('utf-8')
         tag_pos = celldata_block.find(tag_pattern)
         if tag_pos == -1:
@@ -189,12 +183,10 @@ def _parse_vtu_celldata_fast(file_path: str, target_name: Optional[str] = None, 
         if close_pos == -1:
             return None
         data_slice = celldata_block[tag_pos:close_pos]
-        # Remove tag portion
         gt_idx = data_slice.find(b'>')
         if gt_idx == -1:
             return None
         payload = data_slice[gt_idx+1:]
-        # Split tokens
         vals = []
         for tok in re.findall(rb'[-+]?\d*\.\d+(?:[eE][-+]?\d+)?|[-+]?\d+', payload):
             try:
@@ -206,7 +198,7 @@ def _parse_vtu_celldata_fast(file_path: str, target_name: Optional[str] = None, 
             return None
         return arr[:n_cells]
     elif fmt == 'appended' and offset is not None:
-        # Determine header integer size and compressor
+        # Width of the block-size integers and the compressor, from the file header
         header_type_match = re.search(rb'header_type="(UInt64|UInt32)"', header)
         header_type = header_type_match.group(1).decode('ascii') if header_type_match else 'UInt32'
         int_nbytes = 8 if header_type == 'UInt64' else 4
@@ -225,7 +217,7 @@ def _parse_vtu_celldata_fast(file_path: str, target_name: Optional[str] = None, 
         pos = appended_start + offset
         if pos + int_nbytes > len(raw):
             return None
-        # Uncompressed appended: first integer is payload length
+        # Uncompressed: one integer with the payload length, then the payload
         if not compressor or compressor.lower() == 'none':
             block_len = int.from_bytes(raw[pos:pos+int_nbytes], 'little')
             payload_start = pos + int_nbytes
@@ -235,25 +227,22 @@ def _parse_vtu_celldata_fast(file_path: str, target_name: Optional[str] = None, 
             payload = memoryview(raw)[payload_start:payload_end]
             arr = np.frombuffer(payload, dtype=np_dt)
         else:
-            # Compressed appended (zlib): layout per VTK XML: [nblocks][block_size][last_block]
-            # followed by [nblocks x compressed_sizes] and concatenated compressed blocks
-            import zlib  # local import to avoid overhead if not needed
+            # Compressed (zlib): [nblocks][block_size][last_block_size], then the
+            # compressed size of each block, then the blocks
+            import zlib
             cursor = pos
-            # number of blocks
             nblocks = int.from_bytes(raw[cursor:cursor+int_nbytes], 'little')
             cursor += int_nbytes
             if nblocks <= 0 or cursor + 2*int_nbytes > len(raw):
                 return None
             block_size = int.from_bytes(raw[cursor:cursor+int_nbytes], 'little'); cursor += int_nbytes
             last_block = int.from_bytes(raw[cursor:cursor+int_nbytes], 'little'); cursor += int_nbytes
-            # compressed sizes per block
             comp_sizes = []
             for _ in range(nblocks):
                 if cursor + int_nbytes > len(raw):
                     return None
                 comp_sizes.append(int.from_bytes(raw[cursor:cursor+int_nbytes], 'little'))
                 cursor += int_nbytes
-            # Decompress each block
             out_chunks: List[bytes] = []
             for bi in range(nblocks):
                 csz = comp_sizes[bi]
@@ -265,14 +254,13 @@ def _parse_vtu_celldata_fast(file_path: str, target_name: Optional[str] = None, 
                     decomp = zlib.decompress(comp_blob)
                 except Exception:
                     return None
-                # Validate uncompressed size per block
+                # A block one integer longer than expected is taken to carry a
+                # leading length and is trimmed. Any other size mismatch is kept.
                 expected_u = last_block if bi == (nblocks - 1) else block_size
                 if expected_u > 0 and len(decomp) != expected_u:
-                    # Some VTK variants include a leading 4-byte length; strip if present
                     if len(decomp) - int_nbytes == expected_u:
                         decomp = decomp[int_nbytes:]
                     else:
-                        # Fallback: accept as-is to avoid hard failure
                         pass
                 out_chunks.append(decomp)
             payload = b''.join(out_chunks)
@@ -287,8 +275,7 @@ def _parse_vtu_celldata_fast(file_path: str, target_name: Optional[str] = None, 
                 arr = arr.ravel()[:n_cells]
         return arr.astype('float64')
     elif fmt == 'binary':
-        # Need to locate inline base64 between tags in full file (not just celldata_block because payload may be outside slice)
-        # Simple approach: find opening tag in raw then closing tag
+        # Inline base64: a length header, then the values
         tag_regex = rf'<DataArray[^>]*Name="{name}"[^>]*>'.encode('utf-8')
         tag_pos = raw.find(tag_regex)
         if tag_pos == -1:
@@ -300,14 +287,12 @@ def _parse_vtu_celldata_fast(file_path: str, target_name: Optional[str] = None, 
         if gt_idx == -1 or gt_idx > close_pos:
             return None
         b64_payload = raw[gt_idx+1:close_pos].strip()
-        # Base64 may include newlines/spaces
         b64_payload = b''.join(b64_payload.split())
         import base64
         try:
             decoded = base64.b64decode(b64_payload)
         except Exception:
             return None
-        # First header_len bytes length header (UInt32 default)
         header_type_match = re.search(rb'header_type="(UInt64|UInt32)"', header)
         header_type = header_type_match.group(1).decode('ascii') if header_type_match else 'UInt32'
         header_len = 8 if header_type == 'UInt64' else 4
@@ -329,9 +314,22 @@ def _parse_vtu_celldata_fast(file_path: str, target_name: Optional[str] = None, 
 
 
 def _parse_vtu_celldata_vtk(file_path: str, target_name: Optional[str] = None, *, progress: bool = False) -> Optional[np.ndarray]:
-    """Fast VTU CellData reader using VTK-Python library.
+    """Read one CellData array from a VTU file with the VTK Python library.
 
-    Returns None if not available or parsing fails.
+    Parameters
+    ----------
+    file_path : str
+        VTU file.
+    target_name : str, optional
+        Name of the array. If None, the first CellData array is read.
+    progress : bool, optional
+        Not used.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        The array (first component) as float64, or None if VTK is not
+        installed, the array is absent or reading fails.
     """
     if not HAS_VTK:
         return None
@@ -351,7 +349,6 @@ def _parse_vtu_celldata_vtk(file_path: str, target_name: Optional[str] = None, *
         else:
             arr_vtk = cell_data.GetArray(0)
         arr = vtk_to_numpy(arr_vtk)
-        # If multi-component, take first component
         if arr.ndim > 1:
             arr = arr[:, 0]
         return arr.astype('float64')
@@ -363,16 +360,43 @@ _DATAARRAY_TAG_RE = re.compile(r"<DataArray[^>]*>")
 _NAME_ATTR_RE = re.compile(r"Name=\"([^\"]+)\"")
 
 def _parse_vtu_scalar(file_path: str, target_name: Optional[str] = None, *, progress: bool = False, fast_only: bool = False) -> np.ndarray:
-    """Parse a VTU file and extract a scalar DataArray by name.
+    """Read one CellData array from a VTU file, trying several readers in turn.
 
-    Attempts ASCII line parse first; if that fails (UnicodeDecodeError or no arrays)
-    and meshio is available, falls back to meshio which supports appended/binary VTU.
+    The readers are: a line-by-line parse of ASCII arrays,
+    :func:`_parse_vtu_celldata_fast`, :func:`_parse_vtu_celldata_vtk`, and
+    finally meshio. Exceptions from the second and third are discarded.
+
+    Parameters
+    ----------
+    file_path : str
+        VTU file.
+    target_name : str, optional
+        Name of the array. If None, the array whose name sorts first is
+        returned by the ASCII and meshio readers, and the first array in the
+        file by the other two.
+    progress : bool, optional
+        Report meshio progress on stderr every 10 s.
+    fast_only : bool, optional
+        Raise instead of falling back to meshio.
+
+    Returns
+    -------
+    numpy.ndarray
+        The array as float64.
+
+    Raises
+    ------
+    ValueError
+        If the ASCII parse finds arrays but not ``target_name``, if
+        ``fast_only`` is set and the fast readers fail, if meshio is needed
+        but not installed, or if meshio finds no array or not
+        ``target_name``.
     """
     try:
         with open(file_path, 'r') as f:
             lines = f.readlines()
     except UnicodeDecodeError:
-        lines = []  # trigger meshio fallback
+        lines = []  # not text: skip the ASCII parse
 
     if lines:
         in_cell = False
@@ -419,14 +443,13 @@ def _parse_vtu_scalar(file_path: str, target_name: Optional[str] = None, *, prog
                 return found_arrays[target_name]
             first_key = sorted(found_arrays.keys())[0]
             return found_arrays[first_key]
-    # Try fast path(s) first unless disabled
+    # Binary or appended encoding: the fast reader, then VTK, then meshio
     try:
         fast = _parse_vtu_celldata_fast(file_path, target_name=target_name, progress=progress)
         if fast is not None:
             return fast
     except Exception:
         pass
-    # Try VTK-Python reader (fast, robust)
     try:
         vtk_arr = _parse_vtu_celldata_vtk(file_path, target_name=target_name, progress=progress)
         if vtk_arr is not None:
@@ -435,20 +458,20 @@ def _parse_vtu_scalar(file_path: str, target_name: Optional[str] = None, *, prog
         pass
     if fast_only:
         raise ValueError(f"Fast VTU parse failed for {file_path}; retry without --stats-fast to use meshio fallback.")
-    # Fallback: meshio
     if not HAS_MESHIO:
         raise ValueError(f"Failed ASCII parse and meshio not installed for {file_path}")
-    # Timed, progressive feedback for potentially large binary VTU
+    # meshio reads the whole file. With progress set, a thread reports the
+    # elapsed time while it runs.
     import sys, threading, time
     file_size = os.path.getsize(file_path)
     start_time = time.time()
     stop_event = threading.Event()
 
     def _progress_printer():  # pragma: no cover
+        """Print the elapsed read time to stderr every 10 s until stopped."""
         last_report = -1
         while not stop_event.is_set():
             elapsed = time.time() - start_time
-            # Print every ~10 seconds
             if int(elapsed) // 10 > last_report:
                 last_report = int(elapsed) // 10
                 print(f"[meshio] Loading {os.path.basename(file_path)} | size={file_size/1e6:.1f} MB | elapsed={elapsed:.0f}s", file=sys.stderr, flush=True)
@@ -461,11 +484,9 @@ def _parse_vtu_scalar(file_path: str, target_name: Optional[str] = None, *, prog
     stop_event.set()
     if progress:
         print(f"[meshio] Completed {os.path.basename(file_path)} in {(time.time()-start_time):.1f}s, cells={sum(len(block.data) for block in mesh.cells)}", file=sys.stderr, flush=True)
-    # Gather cell data arrays (may be list per cell block)
-    # Flatten blocks if multiple; choose by target_name or first
+    # meshio holds one array per cell block: join them in block order
     aggregated: Dict[str, np.ndarray] = {}
     for name, data_list in mesh.cell_data.items():  # meshio: dict[str, List[np.ndarray]]
-        # Concatenate across cell blocks
         try:
             concatenated = np.concatenate(data_list).astype('float64')
         except Exception:
@@ -481,18 +502,44 @@ def _parse_vtu_scalar(file_path: str, target_name: Optional[str] = None, *, prog
     return aggregated[first_key]
 
 def statistics_available(source_dir: str) -> bool:
+    """True if ``source_dir`` holds both ``statistics_avg.vtu`` and ``statistics_max.vtu``."""
     return all(os.path.isfile(os.path.join(source_dir, f)) for f in (
         'statistics_avg.vtu', 'statistics_max.vtu'))
 
 def load_statistics_arrays(source_dir: str, *, progress: bool = False, fast_only: bool = False) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
-    """Load precomputed mean / max / optional min temperature arrays from statistics VTU files.
+    """Mean, maximum and minimum temperature from statistics VTU files.
 
-    Files expected:
-        statistics_avg.vtu  -> mean temperatures (CellData array named 'temperature')
-        statistics_max.vtu  -> max temperatures (CellData array named 'temperature')
-        statistics_min.vtu  -> (optional) min temperatures (CellData array named 'temperature')
-    Returns (T_mean, T_max, T_min_or_None)
-    Automatically converts Celsius to Kelvin if negative temperatures detected.
+    The CellData array ``temperature`` is read from ``statistics_avg.vtu``,
+    ``statistics_max.vtu`` and, if present and readable, ``statistics_min.vtu``.
+    If any value is negative, all three are taken to be in degrees Celsius
+    and converted to kelvin, with a warning. Warnings are also printed for
+    a mean or maximum outside 2.7-1000 K, and when the maximum is within
+    0.1 K of the mean on 95 % of facets, a sign that the files hold single
+    steps rather than statistics. A summary of the ranges goes to stderr.
+
+    Parameters
+    ----------
+    source_dir : str
+        Directory with the statistics files.
+    progress : bool, optional
+        Passed to :func:`_parse_vtu_scalar`.
+    fast_only : bool, optional
+        Passed to :func:`_parse_vtu_scalar`.
+
+    Returns
+    -------
+    T_mean, T_max : numpy.ndarray
+        Mean and maximum temperature [K], shape (n_faces,).
+    T_min : numpy.ndarray or None
+        Minimum temperature [K], or None.
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``statistics_avg.vtu`` or ``statistics_max.vtu`` is missing.
+    ValueError
+        If the arrays differ in shape. Errors in reading an array come from
+        :func:`_parse_vtu_scalar`.
     """
     import sys
     avg_path = os.path.join(source_dir, 'statistics_avg.vtu')
@@ -500,8 +547,7 @@ def load_statistics_arrays(source_dir: str, *, progress: bool = False, fast_only
     min_path = os.path.join(source_dir, 'statistics_min.vtu')
     if not (os.path.isfile(avg_path) and os.path.isfile(max_path)):
         raise FileNotFoundError("Required statistics_avg.vtu or statistics_max.vtu missing")
-    # Each statistics VTU file contains multiple CellData arrays (temperature, illumination, etc.)
-    # We need to explicitly request the 'temperature' array
+    # The files hold several CellData arrays, so the temperature array is named
     T_mean = _parse_vtu_scalar(avg_path, target_name='temperature', progress=progress, fast_only=fast_only)
     T_max = _parse_vtu_scalar(max_path, target_name='temperature', progress=progress, fast_only=fast_only)
     T_min: Optional[np.ndarray] = None
@@ -512,25 +558,22 @@ def load_statistics_arrays(source_dir: str, *, progress: bool = False, fast_only
             T_min = None
     if T_mean.shape != T_max.shape or (T_min is not None and T_min.shape != T_mean.shape):
         raise ValueError("Statistics VTU arrays have inconsistent shapes")
-    # Auto-detect Celsius and convert to Kelvin
     if np.any(T_mean < 0) or np.any(T_max < 0) or (T_min is not None and np.any(T_min < 0)):
         print(f"[WARNING] Negative temperatures detected (min T_mean={T_mean.min():.2f}, T_max={T_max.min():.2f}); assuming Celsius and converting to Kelvin.", file=sys.stderr, flush=True)
         T_mean = T_mean + 273.15
         T_max = T_max + 273.15
         if T_min is not None:
             T_min = T_min + 273.15
-    # Sanity check: temperatures should be physically reasonable
     if np.any(T_mean < 2.7) or np.any(T_mean > 1000.0) or np.any(T_max < 2.7) or np.any(T_max > 1000.0):
         print(f"[WARNING] Unreasonable temperatures detected. Check that 'temperature' array contains actual temperatures, not other data.", file=sys.stderr, flush=True)
         print(f"          T_mean range: {T_mean.min():.2f} - {T_mean.max():.2f} K", file=sys.stderr, flush=True)
         print(f"          T_max range:  {T_max.min():.2f} - {T_max.max():.2f} K", file=sys.stderr, flush=True)
-    # Diagnostic output
     print(f"Loaded statistics for {T_mean.size:,} faces:", file=sys.stderr, flush=True)
     print(f"  T_mean: {T_mean.min():.2f} K .. {T_mean.max():.2f} K (mean={T_mean.mean():.2f} K)", file=sys.stderr, flush=True)
     print(f"  T_max:  {T_max.min():.2f} K .. {T_max.max():.2f} K (mean={T_max.mean():.2f} K)", file=sys.stderr, flush=True)
     if T_min is not None:
         print(f"  T_min:  {T_min.min():.2f} K .. {T_min.max():.2f} K (mean={T_min.mean():.2f} K)", file=sys.stderr, flush=True)
-    # Check if mean ≈ max everywhere (bad statistics)
+    # A maximum equal to the mean on nearly every facet suggests a single step
     diff = np.abs(T_max - T_mean)
     if np.percentile(diff, 95) < 0.1:
         print(f"[WARNING] T_mean ≈ T_max for >95% of faces (max diff={diff.max():.3e} K). Statistics files may contain single-timestep snapshots instead of aggregates.", file=sys.stderr, flush=True)
@@ -542,13 +585,35 @@ def load_statistics_arrays(source_dir: str, *, progress: bool = False, fast_only
 # ---------------------------------------------------------------------------
 
 def _enumerate_binary_files(source_dir: str) -> List[str]:
-    # NUMERIC order: 4-digit names from older engines roll over to 5 digits at
-    # frame 10,000 and sort out of order alphabetically.
+    """Paths of ``temperature_<index>.bin`` in ``source_dir``, in order of index.
+
+    The index is compared as an integer, because names zero-padded to four
+    digits do not sort as text beyond 10,000 frames.
+    """
     names = [n for n in os.listdir(source_dir) if re.match(r"temperature_\d+\.bin$", n)]
     names.sort(key=lambda n: int(n[len("temperature_"):-4]))
     return [os.path.join(source_dir, n) for n in names]
 
 def infer_binary_layout(first_file: str, dtype: str) -> int:
+    """Number of values in a headerless binary file.
+
+    Parameters
+    ----------
+    first_file : str
+        Binary file.
+    dtype : str
+        Value type, 'float32' or 'float64'.
+
+    Returns
+    -------
+    int
+        File size divided by the item size.
+
+    Raises
+    ------
+    ValueError
+        If the size is not a multiple of the item size.
+    """
     dt = np.dtype(dtype)
     size_bytes = os.path.getsize(first_file)
     if size_bytes % dt.itemsize != 0:
@@ -559,6 +624,41 @@ def stream_binary_mean_max(source_dir: str, timesteps: int, dtype: str = 'float3
                            chunk_faces: int = 1_000_000,
                            threads: int = 1,
                            progress: bool = False) -> Tuple[np.ndarray, np.ndarray]:
+    """Mean and maximum over time of per-step binary temperature files.
+
+    The files are read one at a time and accumulated in float64. Each file is
+    taken as a headerless array of ``dtype`` values, one per facet, and the
+    first file sets the facet count.
+
+    Parameters
+    ----------
+    source_dir : str
+        Directory with ``temperature_<index>.bin`` files.
+    timesteps : int
+        Number of files to use, from the lowest index. 0 or less uses all.
+    dtype : str, optional
+        Value type, 'float32' (default) or 'float64'.
+    chunk_faces : int, optional
+        Not used.
+    threads : int, optional
+        With Numba and more than one thread, the accumulation runs in
+        parallel over facets. Default 1.
+    progress : bool, optional
+        Show a tqdm bar, or one line without tqdm.
+
+    Returns
+    -------
+    T_mean, T_max : numpy.ndarray
+        Mean and maximum temperature, float64, shape (n_faces,).
+
+    Raises
+    ------
+    FileNotFoundError
+        If there are no ``temperature_<index>.bin`` files.
+    ValueError
+        If a file size is not a multiple of the item size, or a file holds a
+        different number of values than the first.
+    """
     files = _enumerate_binary_files(source_dir)
     if not files:
         raise FileNotFoundError(f"No temperature_XXXX.bin files in {source_dir}")
@@ -567,11 +667,10 @@ def stream_binary_mean_max(source_dir: str, timesteps: int, dtype: str = 'float3
     n_steps = len(files)
     n_faces = infer_binary_layout(files[0], dtype)
 
-    # Streaming accumulation to avoid storing full matrix
+    # Running sum and maximum, so only one step is in memory
     T_sum = np.zeros(n_faces, dtype='float64')
     T_max = np.full(n_faces, -np.inf, dtype='float64')
 
-    # Read faces in chunks across timesteps (opt for fewer large IO ops)
     dt = np.dtype(dtype)
     iterator = files
     if progress:
@@ -580,7 +679,7 @@ def stream_binary_mean_max(source_dir: str, timesteps: int, dtype: str = 'float3
         else:
             print(f"Streaming {len(files)} binary temperature files (no tqdm installed)...")
 
-    # Parallelization strategy: parallelize accumulation across faces using numba if available; IO remains sequential.
+    # Reading is sequential. Only the accumulation over facets is parallel.
     use_numba_parallel = NUMBA_AVAILABLE and threads > 1 and numba is not None
     if use_numba_parallel:
         try:
@@ -603,12 +702,18 @@ def stream_binary_mean_max(source_dir: str, timesteps: int, dtype: str = 'float3
 # ---------------------------------------------------------------------------
 # Legacy VTK ASCII reader
 # ---------------------------------------------------------------------------
+#: Header line of one temperature block, ``SCALARS temperature_<n> <type>``.
 VTK_SCALARS_RE = re.compile(r"SCALARS\s+temperature_\d+\s+\w+")
 
 def _extract_temperature_block(lines: List[str], start_idx: int) -> List[float]:
+    """Values of one SCALARS block, one per line, from ``lines[start_idx]`` on.
+
+    An optional LOOKUP_TABLE line is skipped and blank lines are ignored. The
+    block ends at the next SCALARS, POINT_DATA or CELL_DATA line or the
+    first line that is not a single number.
+    """
     vals: List[float] = []
     i = start_idx
-    # Skip optional LOOKUP_TABLE line if present
     if i < len(lines) and lines[i].strip().startswith('LOOKUP_TABLE'):
         i += 1
     while i < len(lines):
@@ -618,18 +723,33 @@ def _extract_temperature_block(lines: List[str], start_idx: int) -> List[float]:
             continue
         if line.startswith('SCALARS'):
             break
-        # Terminating sections that may appear
         if line.startswith('POINT_DATA') or line.startswith('CELL_DATA'):  # new section
             break
         try:
             vals.append(float(line))
         except ValueError:
-            # Non-numeric line -> end of block
             break
         i += 1
     return vals
 
 def read_vtk_temperatures(file_path: str) -> List[np.ndarray]:
+    """Every ``SCALARS temperature_<n>`` block of an ASCII legacy VTK file.
+
+    Parameters
+    ----------
+    file_path : str
+        Legacy VTK file.
+
+    Returns
+    -------
+    list of numpy.ndarray
+        One float64 array per block, in file order.
+
+    Raises
+    ------
+    ValueError
+        If the file has no temperature block, or the blocks differ in length.
+    """
     with open(file_path, 'r') as f:
         lines = f.readlines()
     temps: List[np.ndarray] = []
@@ -639,7 +759,6 @@ def read_vtk_temperatures(file_path: str) -> List[np.ndarray]:
             temps.append(np.asarray(block, dtype='float64'))
     if not temps:
         raise ValueError(f"No temperature blocks found in {file_path}")
-    # Validate consistent face counts
     n_faces = temps[0].size
     for arr in temps:
         if arr.size != n_faces:
@@ -647,9 +766,34 @@ def read_vtk_temperatures(file_path: str) -> List[np.ndarray]:
     return temps
 
 def stream_vtk_mean_max(source_dir: str, timesteps: int = 0, *, threads: int = 1, progress: bool = False) -> Tuple[np.ndarray, np.ndarray]:
+    """Mean and maximum over every temperature block of the ``*.vtk`` files.
+
+    Parameters
+    ----------
+    source_dir : str
+        Directory with legacy VTK files, read in name order.
+    timesteps : int, optional
+        Number of files to use. 0 (default) or less uses all. A file may hold
+        several blocks, and every block counts as one step.
+    threads : int, optional
+        Not used.
+    progress : bool, optional
+        Show a tqdm bar, or one line without tqdm.
+
+    Returns
+    -------
+    T_mean, T_max : numpy.ndarray
+        Mean and maximum temperature, float64, shape (n_faces,).
+
+    Raises
+    ------
+    FileNotFoundError
+        If there are no ``.vtk`` files (the message names any ``.vtu`` files).
+    ValueError
+        From :func:`read_vtk_temperatures`.
+    """
     files = [os.path.join(source_dir, f) for f in sorted(os.listdir(source_dir)) if f.endswith('.vtk')]
     if not files:
-        # Check for common mistake: user specified --format vtk but directory has .vtu files
         vtu_files = [f for f in os.listdir(source_dir) if f.endswith('.vtu')]
         if vtu_files:
             raise FileNotFoundError(
@@ -671,7 +815,7 @@ def stream_vtk_mean_max(source_dir: str, timesteps: int = 0, *, threads: int = 1
         else:
             print(f"Streaming {len(files)} VTK files (no tqdm installed)...")
     for fp in iterator:
-        blocks = read_vtk_temperatures(fp)  # may contain multiple timesteps
+        blocks = read_vtk_temperatures(fp)
         for arr in blocks:
             if T_sum is None:
                 T_sum = np.zeros_like(arr, dtype='float64')
@@ -694,9 +838,44 @@ def compute_ice_depth_from_stats(T_mean: np.ndarray, T_max: np.ndarray, *,
                                  l: float = 2.83e6, zs: float = 4000.0,
                                  Q: float = 1e-3, k: float = 205.0,
                                  chunk_size: int = 500_000) -> np.ndarray:
+    """Ice stability depth of each facet from its mean and maximum temperature.
+
+    See the module docstring on the defaults.
+
+    Parameters
+    ----------
+    T_mean, T_max : numpy.ndarray
+        Mean and maximum surface temperature [K].
+    backend : {'auto', 'numpy', 'numba'}, optional
+        'auto' (default) uses Numba when it is installed.
+    J0 : float, optional
+        Vapor mass flux at which ice is taken as stable [kg m^-2 s^-1].
+        Default 1e-5.
+    delta : float, optional
+        Convergence tolerance on the Newton step [m]. Default 0.05.
+    l : float, optional
+        Molecular mean free path [m]. Default 2.83e6.
+    zs : float, optional
+        Skin depth of the temperature variation [m]. Default 4000.0.
+    Q : float, optional
+        Interior heat flow [W m^-2]. Default 1e-3.
+    k : float, optional
+        Thermal conductivity [W m^-1 K^-1]. Default 205.0.
+    chunk_size : int, optional
+        Elements solved at a time. Default 500,000.
+
+    Returns
+    -------
+    numpy.ndarray
+        Ice stability depth [m], NaN where there is no solution.
+
+    Raises
+    ------
+    ValueError
+        If ``T_mean`` and ``T_max`` differ in shape.
+    """
     if T_mean.shape != T_max.shape:
         raise ValueError("T_mean and T_max shape mismatch")
-    # Resolve 'auto' backend selection
     if backend == 'auto':
         backend = 'numba' if NUMBA_AVAILABLE else 'numpy'
     depths, _ = compute_ice_depths(
@@ -718,6 +897,22 @@ def compute_ice_depth_from_stats(T_mean: np.ndarray, T_max: np.ndarray, *,
 # ---------------------------------------------------------------------------
 
 def write_csv(out_path: str, T_mean: np.ndarray, T_max: np.ndarray, depths: np.ndarray, T_min: Optional[np.ndarray] = None) -> None:
+    """Write one row per facet: ``face,T_mean,T_max[,T_min],ice_depth``.
+
+    Temperatures [K] are written with six decimals and depths [m] with
+    eight. A NaN depth is written as ``nan``.
+
+    Parameters
+    ----------
+    out_path : str
+        CSV file to write.
+    T_mean, T_max : numpy.ndarray
+        Mean and maximum temperature [K].
+    depths : numpy.ndarray
+        Ice stability depth [m].
+    T_min : numpy.ndarray, optional
+        Minimum temperature [K]. The column is written only when given.
+    """
     with open(out_path, 'w', newline='') as f:
         w = csv.writer(f)
         header = ['face', 'T_mean', 'T_max']
@@ -734,6 +929,27 @@ def write_csv(out_path: str, T_mean: np.ndarray, T_max: np.ndarray, depths: np.n
 
 
 def write_hdf5(out_path: str, T_mean: np.ndarray, T_max: np.ndarray, depths: np.ndarray, T_min: Optional[np.ndarray] = None) -> None:
+    """Write the depths and temperatures as gzip-compressed float32 HDF5 datasets.
+
+    The root datasets are ``ice_depth`` [m], ``T_mean`` and ``T_max`` [K],
+    and ``T_min`` [K] when given. No units attributes are written.
+
+    Parameters
+    ----------
+    out_path : str
+        HDF5 file to write.
+    T_mean, T_max : numpy.ndarray
+        Mean and maximum temperature [K].
+    depths : numpy.ndarray
+        Ice stability depth [m].
+    T_min : numpy.ndarray, optional
+        Minimum temperature [K].
+
+    Raises
+    ------
+    RuntimeError
+        If h5py is not installed.
+    """
     if not HAS_H5PY:
         raise RuntimeError("h5py not available")
     with h5py.File(out_path, 'w') as h5:
@@ -748,17 +964,44 @@ def write_hdf5(out_path: str, T_mean: np.ndarray, T_max: np.ndarray, depths: np.
 # ---------------------------------------------------------------------------
 
 def _format_dataarray(name: str, data: np.ndarray, dtype: str = 'Float64') -> List[str]:
-    """Create XML lines for a CellData DataArray in ASCII format."""
-    # Single line of space-separated values (ParaView handles large lines; chunking optional)
+    """XML lines of an ASCII CellData DataArray, all values on one line to 12 significant digits."""
     values_line = ' '.join(f"{v:.12g}" for v in data.astype('float64'))
     return [f'    <DataArray type="{dtype}" Name="{name}" format="ascii">', f'      {values_line}', '    </DataArray>']
 
 def write_vtu_with_ice_depth(template_vtu: str, out_vtu: str, depths: np.ndarray,
                               T_mean: np.ndarray, T_max: np.ndarray, T_min: Optional[np.ndarray]) -> None:
-    """Create an output VTU with ice depth & temperature stats.
+    """Write a copy of a mesh VTU with the ice depth and temperatures as CellData.
 
-    If meshio is available, use it to robustly load binary/appended VTU and write a
-    fresh VTU containing new CellData arrays. Otherwise attempt in-place ASCII injection.
+    The arrays are ``ice_depth``, ``ice_T_mean``, ``ice_T_max`` and, when
+    given, ``ice_T_min``. With meshio the template is read in any encoding
+    and written anew. Without meshio the arrays are inserted as ASCII text
+    into the template's CellData block (or a new block after ``<Piece>``).
+    That path needs a template without arrays of these names: for a name
+    already in the block only the opening tag is left out, and the result
+    is not valid XML.
+
+    Parameters
+    ----------
+    template_vtu : str
+        Mesh VTU with one cell per facet, in facet order.
+    out_vtu : str
+        VTU file to write.
+    depths : numpy.ndarray
+        Ice stability depth [m].
+    T_mean, T_max : numpy.ndarray
+        Mean and maximum temperature [K].
+    T_min : numpy.ndarray or None
+        Minimum temperature [K].
+
+    Raises
+    ------
+    FileNotFoundError
+        If the template does not exist.
+    ValueError
+        If the arrays differ in size, or (with meshio) the template cell
+        count differs from it.
+    RuntimeError
+        If the ASCII insertion finds no ``<Piece>`` element.
     """
     if not os.path.isfile(template_vtu):
         raise FileNotFoundError(f"Template VTU not found: {template_vtu}")
@@ -766,11 +1009,10 @@ def write_vtu_with_ice_depth(template_vtu: str, out_vtu: str, depths: np.ndarray
         raise ValueError("Inconsistent array sizes for VTU export")
     if HAS_MESHIO:
         mesh = meshio.read(template_vtu)
-        # Determine total cell count
         total_cells = sum(len(block.data) for block in mesh.cells)
         if total_cells != depths.size:
             raise ValueError(f"Template cell count {total_cells} != depths size {depths.size}")
-        # Split depths across cell blocks preserving order
+        # meshio holds one array per cell block, so each field is split in block order
         split_arrays: List[np.ndarray] = []
         start = 0
         for block in mesh.cells:
@@ -778,6 +1020,7 @@ def write_vtu_with_ice_depth(template_vtu: str, out_vtu: str, depths: np.ndarray
             split_arrays.append(depths[start:end])
             start = end
         def split_stat(stat: np.ndarray) -> List[np.ndarray]:
+            """Split a per-cell array into one part per cell block."""
             parts = []
             s = 0
             for block in mesh.cells:
@@ -795,7 +1038,7 @@ def write_vtu_with_ice_depth(template_vtu: str, out_vtu: str, depths: np.ndarray
         mesh.cell_data.update(cell_data)
         meshio.write(out_vtu, mesh, file_format='vtu')
         return
-    # ASCII fallback injection
+    # Without meshio: insert ASCII arrays into the template text
     with open(template_vtu, 'r') as f:
         lines = f.readlines()
     cell_start = None
@@ -836,7 +1079,22 @@ def write_vtu_with_ice_depth(template_vtu: str, out_vtu: str, depths: np.ndarray
         f.writelines(lines)
 
 def write_pvd(pvd_path: str, vtu_files: List[str], times: Optional[List[float]] = None) -> None:
-    """Write a minimal PVD file referencing one or more VTU files."""
+    """Write a PVD collection that lists VTU files by base name.
+
+    Parameters
+    ----------
+    pvd_path : str
+        PVD file to write.
+    vtu_files : list of str
+        VTU files, taken to be in the same directory as the PVD file.
+    times : list of float, optional
+        Time value of each file. Default 0.0 for all.
+
+    Raises
+    ------
+    ValueError
+        If ``times`` and ``vtu_files`` differ in length.
+    """
     if times is None:
         times = [0.0] * len(vtu_files)
     if len(times) != len(vtu_files):
@@ -869,9 +1127,67 @@ def run_pipeline(source_dir: str, fmt: str, timesteps: int, out_dir: str, *,
                  threads: int = 1,
                  progress: bool = False,
                  fast_stats: bool = False) -> str:
+    """Read temperature statistics, solve for the ice depth and write the outputs.
+
+    Statistics VTU files are used when ``prefer_statistics`` is set and both
+    ``statistics_avg.vtu`` and ``statistics_max.vtu`` exist. If they cannot
+    be read, a warning is printed and the raw files are used. ``T_min`` is
+    available only from the statistics files. The physical parameters are
+    those of :func:`compute_ice_depth_from_stats` (see the module docstring
+    on their defaults).
+
+    Parameters
+    ----------
+    source_dir : str
+        Directory with the statistics or per-step files.
+    fmt : {'binary', 'vtk'} or None
+        Raw format. None detects ``temperature_<index>.bin`` first, then
+        ``*.vtk``.
+    timesteps : int
+        Number of raw files to use, 0 for all. Also the PVD time when
+        ``pvd_time`` is None and ``timesteps`` > 0.
+    out_dir : str
+        Output directory, created if needed.
+    dtype : str, optional
+        Value type of the binary files. Default 'float32'.
+    backend : {'auto', 'numpy', 'numba'}, optional
+        Solver backend. Default 'auto'.
+    J0, delta, l, zs, Q, k, chunk_size
+        Passed to :func:`compute_ice_depth_from_stats`.
+    hdf5 : bool, optional
+        Also write ``ice_depth.h5``. Skipped without a message when h5py is
+        not installed.
+    prefer_statistics : bool, optional
+        Use the statistics VTU files when present. Default True.
+    pvd : bool, optional
+        Also write ``ice_depth.vtu`` and ``ice_depth.pvd``.
+    mesh_vtu : str, optional
+        Template mesh VTU, required with ``pvd``.
+    pvd_time : float, optional
+        Time value of the PVD entry.
+    threads : int, optional
+        Threads for the binary accumulation and the Numba solver. Default 1.
+    progress : bool, optional
+        Print progress messages.
+    fast_stats : bool, optional
+        Read the statistics without meshio, and stop if that fails.
+
+    Returns
+    -------
+    str
+        Path of ``ice_depth.csv``.
+
+    Raises
+    ------
+    RuntimeError
+        If ``fast_stats`` is set and the fast statistics read fails, or no
+        raw files are found when ``fmt`` is None.
+    ValueError
+        If ``fmt`` is not 'binary' or 'vtk', or ``pvd`` is set without
+        ``mesh_vtu``. Errors of the readers and writers are passed on.
+    """
     os.makedirs(out_dir, exist_ok=True)
     T_min: Optional[np.ndarray] = None
-    # Attempt statistics first if requested and format not forcing raw
     if prefer_statistics and statistics_available(source_dir):
         if progress:
             print("Loading precomputed statistics from VTU files...")
@@ -886,12 +1202,12 @@ def run_pipeline(source_dir: str, fmt: str, timesteps: int, out_dir: str, *,
                     "Rerun without --stats-fast to allow meshio (slower) fallback, or provide raw binary temperature files."
                 )
             print(f"Warning: failed to load statistics VTU files ({e}); attempting raw fallback")
-            T_mean = T_max = None  # trigger fallback
+            T_mean = T_max = None
     else:
         T_mean = T_max = None
 
     if T_mean is None or T_max is None:
-        # Runtime format fallback if statistics failed and fmt is None
+        # Raw files, detected by name when fmt is None
         if fmt is None:
             bin_files = _enumerate_binary_files(source_dir)
             if bin_files:
@@ -914,7 +1230,6 @@ def run_pipeline(source_dir: str, fmt: str, timesteps: int, out_dir: str, *,
         else:
             raise ValueError(f"Unsupported format: {fmt}")
 
-    # Attempt to configure numba threads for solver if applicable
     resolved_backend = backend
     if resolved_backend == 'auto':
         resolved_backend = 'numba' if NUMBA_AVAILABLE else 'numpy'
@@ -941,7 +1256,7 @@ def run_pipeline(source_dir: str, fmt: str, timesteps: int, out_dir: str, *,
             raise ValueError("mesh_vtu template path required when pvd=True")
         out_vtu = os.path.join(out_dir, 'ice_depth.vtu')
         write_vtu_with_ice_depth(mesh_vtu, out_vtu, depths, T_mean, T_max, T_min)
-        # Single aggregated result -> one time entry; use provided pvd_time or timesteps count if >0
+        # One entry, at pvd_time, else the number of steps, else 0
         time_val = pvd_time if pvd_time is not None else (float(timesteps) if timesteps > 0 else 0.0)
         pvd_path = os.path.join(out_dir, 'ice_depth.pvd')
         write_pvd(pvd_path, [out_vtu], [time_val])
@@ -952,6 +1267,7 @@ def run_pipeline(source_dir: str, fmt: str, timesteps: int, out_dir: str, *,
 # ---------------------------------------------------------------------------
 
 def _build_arg_parser() -> argparse.ArgumentParser:
+    """Command-line options of :func:`main`."""
     p = argparse.ArgumentParser(description="Compute ice depths from PTM temperature outputs")
     p.add_argument('--source-dir', required=True, help='Directory with temperature files (binary or VTK)')
     p.add_argument('--format', choices=['binary', 'vtk'], default=None, help='Input format: binary or vtk. If omitted, auto-detects statistics VTU files (statistics_avg.vtu, statistics_max.vtu).')
@@ -963,7 +1279,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument('--threads', type=int, default=1, help='Thread count for parallel accumulation & numba backend')
     p.add_argument('--progress', action='store_true', help='Show progress bars (requires tqdm) or simple status messages')
     p.add_argument('--hdf5', action='store_true', help='Write HDF5 outputs if h5py available')
-    # Physical parameters (advanced overrides)
+    # Physical parameters of compute_ice_depth_from_stats, in SI units
     p.add_argument('--J0', type=float, default=1e-5)
     p.add_argument('--delta', type=float, default=0.05)
     p.add_argument('--l', type=float, default=2.83e6)
@@ -979,22 +1295,26 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> None:
+    """Run the pipeline from the command line and print the paths written.
+
+    Raises ValueError when ``--format`` is not given and ``--source-dir``
+    holds no statistics VTU, binary or VTK files.
+    """
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
     
-    # Auto-detect format if not specified
+    # Without --format: statistics files, then binary, then VTK. With
+    # statistics present the format is set to 'binary', which is used only if
+    # the statistics cannot be read.
     fmt = args.format
     if fmt is None:
-        # Check for statistics VTU files first (preferred fast path)
         if statistics_available(args.source_dir):
-            fmt = 'binary'  # arbitrary choice; run_pipeline will use statistics regardless
+            fmt = 'binary'
         else:
-            # Check for binary temperature files
             binary_files = _enumerate_binary_files(args.source_dir)
             if binary_files:
                 fmt = 'binary'
             else:
-                # Check for legacy VTK files
                 vtk_files = [f for f in os.listdir(args.source_dir) if f.endswith('.vtk')]
                 if vtk_files:
                     fmt = 'vtk'

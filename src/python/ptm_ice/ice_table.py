@@ -1,15 +1,10 @@
-"""Ice table solver utilities
+"""Scalar radiative mass balance of surface ice, without dependencies.
 
-This module provides a lightweight, dependency-free port of key functions
-from `diviner_ice-table_solver-v2.ipynb` into a reusable API.
-
-Public API:
-- IceTable: dataclass to hold configuration parameters.
-- compute_ice_table(surface_temp_timeseries, params) -> dict with results
-
-Notes:
-- This is a self-contained, numpy-free implementation for portability. If you
-  prefer vectorized operations use the numpy-based variant.
+The mass change rate at each sample is the difference between the thermal
+emission at a fixed reference temperature of 200 K and at the surface
+temperature, divided by the latent heat. This is a simple energy argument,
+not a vapor-transport model. The ice stability depth is computed by
+:mod:`ptm_ice.ice_table_vectorized`.
 """
 from dataclasses import dataclass
 from typing import Sequence, Tuple, Dict, List
@@ -17,17 +12,29 @@ import math
 
 @dataclass
 class IceTable:
-    """Configuration for the ice table solver.
+    """Parameters of :func:`compute_ice_table`.
 
-    Attributes:
-    - thermal_inertia: float, in J m^-2 K^-1 s^-1/2 (optional naming preserved)
-    - albedo: float, unitless
-    - emissivity: float, unitless
-    - diffusivity: float, m^2/s (if needed)
-    - density: float, kg/m^3
-    - specific_heat: float, J/(kg K)
-    - latent_heat: float, J/kg
-    - time_step: float, seconds for internal solver (default: 3600s)
+    Only ``emissivity``, ``latent_heat`` and ``time_step`` are used. The
+    other attributes are stored and not read.
+
+    Attributes
+    ----------
+    thermal_inertia : float
+        Thermal inertia [J m^-2 K^-1 s^-1/2]. Not used.
+    albedo : float
+        Albedo. Not used.
+    emissivity : float
+        Infrared emissivity.
+    diffusivity : float
+        Thermal diffusivity [m^2 s^-1]. Not used.
+    density : float
+        Density [kg m^-3]. Not used.
+    specific_heat : float
+        Specific heat capacity [J kg^-1 K^-1]. Not used.
+    latent_heat : float
+        Latent heat that converts the net flux to a mass rate [J kg^-1].
+    time_step : float
+        Interval between temperature samples [s].
     """
     thermal_inertia: float = 50.0
     albedo: float = 0.2
@@ -40,36 +47,39 @@ class IceTable:
 
 
 def _blackbody_flux(temp_k: float, emissivity: float = 1.0) -> float:
+    """Thermal emission eps sigma T^4 [W m^-2] at temperature ``temp_k`` [K]."""
     sigma = 5.670374419e-8
     return emissivity * sigma * (temp_k ** 4)
 
 
 def _kelvin(t_c: float) -> float:
+    """Temperature in kelvin from degrees Celsius."""
     return t_c + 273.15
 
 
 def compute_ice_table(surface_temps_c: Sequence[float], params: IceTable) -> Dict[str, object]:
-    """Compute a simple ice table/time-integrated mass balance from surface temperatures.
+    """Mass change rate and cumulative mass change from a temperature series.
 
-    This is a simplified port of the notebook's higher-fidelity solver. It
-    approximates net sublimation/condensation by comparing emitted thermal
-    flux to a reference and integrating a naive mass change using latent heat.
+    At each sample the rate is (eps sigma 200^4 - eps sigma T^4) / L, with T
+    the surface temperature in kelvin and L ``params.latent_heat``. A
+    positive rate is a gain. The cumulative change is the sum of rate times
+    ``params.time_step``.
 
-    Args:
-      surface_temps_c: sequence of surface temperatures in Celsius sampled
-          at regular intervals (we assume uniform spacing in time).
-      params: IceTable dataclass with physical parameters.
+    Parameters
+    ----------
+    surface_temps_c : sequence of float
+        Surface temperatures at uniform intervals of ``params.time_step``
+        [deg C].
+    params : IceTable
+        Emissivity, latent heat and time step.
 
-    Returns:
-      A dict with keys:
-        - 'times_s': list of times in seconds (relative, starting at 0)
-        - 'surface_temps_c': input temperatures as list
-        - 'mass_change_kg_m2': cumulative mass change (kg/m^2)
-        - 'rates_kg_m2_s': list of instantaneous mass change rates
-
-    Notes:
-      - This routine is intentionally simple. It's useful for unit tests and
-        as a building block for a more advanced solver.
+    Returns
+    -------
+    dict
+        ``times_s``: sample times from 0 [s]. ``surface_temps_c``: the input
+        as a list [deg C]. ``mass_change_kg_m2``: cumulative mass change
+        [kg m^-2], 0.0 for an empty input. ``rates_kg_m2_s``: rate at each
+        sample [kg m^-2 s^-1].
     """
     n = len(surface_temps_c)
     if n == 0:
@@ -83,11 +93,11 @@ def compute_ice_table(surface_temps_c: Sequence[float], params: IceTable) -> Dic
     for t_c in surface_temps_c:
         t_k = _kelvin(t_c)
         emitted = _blackbody_flux(t_k, params.emissivity)
-        # approximate incoming radiative flux from a reference: use Stefan-Boltzmann at 200 K
+        # The absorbed flux is taken as the emission at 200 K, so the net flux
+        # is positive (a gain) below 200 K
         ref_flux = _blackbody_flux(200.0, params.emissivity)
-        net_flux = ref_flux - emitted  # positive -> net gain (condensation), negative -> loss (sublimation)
+        net_flux = ref_flux - emitted
 
-        # Convert flux to mass rate via latent heat. flux (W/m2) -> kg/m2/s
         rate = net_flux / params.latent_heat
         rates.append(rate)
         mass_change += rate * dt
@@ -101,10 +111,12 @@ def compute_ice_table(surface_temps_c: Sequence[float], params: IceTable) -> Dic
 
 
 class SimpleSolver:
-    """A small stateful solver wrapper around `compute_ice_table`.
+    """Incremental form of :func:`compute_ice_table`, one sample at a time.
 
-    Provides incremental update ability similar to a class-based solver in the
-    original notebook.
+    Parameters
+    ----------
+    params : IceTable
+        Emissivity, latent heat and time step.
     """
     def __init__(self, params: IceTable):
         self.params = params
@@ -113,12 +125,21 @@ class SimpleSolver:
         self.mass_change: float = 0.0
 
     def step(self, temp_c: float) -> Tuple[float, float]:
-        """Advance solver by one internal timestep with given surface temp.
+        """Add one temperature sample and advance by one time step.
 
-        Returns (rate, cumulative_mass_change)
+        Parameters
+        ----------
+        temp_c : float
+            Surface temperature [deg C].
+
+        Returns
+        -------
+        rate : float
+            Mass change rate at this sample [kg m^-2 s^-1].
+        mass_change : float
+            Cumulative mass change [kg m^-2].
         """
         res = compute_ice_table([temp_c], self.params)
-        # single step results
         rate = res['rates_kg_m2_s'][0]
         self.times.append(0.0 if not self.times else self.times[-1] + self.params.time_step)
         self.temps.append(temp_c)
@@ -127,6 +148,7 @@ class SimpleSolver:
 
 
 def _example_usage():
+    """Print the mass change for one day of hourly samples about -150 deg C."""
     params = IceTable()
     temps = [ -150.0 + 10.0 * math.sin(2 * math.pi * i / 24.0) for i in range(24) ]
     res = compute_ice_table(temps, params)

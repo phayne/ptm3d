@@ -1,34 +1,16 @@
 #!/usr/bin/env python3
-"""Resolved-facet population helpers for threshold fractions and counts.
+"""Fractions and counts over the facets that have a value.
 
-Paul's ruling, 2026-09-15, verbatim:
-
-    "If a facet has no value, then it should leave the denominator and the
-     numerator"
-
-A facet whose value is not finite -- NaN, +inf or -inf -- is UNRESOLVED. It is
-never counted as qualifying and never counted as not-qualifying: it leaves the
-population entirely. Every fraction built with these helpers therefore reads
-"of the facets we could actually evaluate, what fraction qualifies", not "of
-all facets".
-
-Two traps these helpers exist to close:
-
-  * A bare comparison is NOT a finiteness test. ``NaN < 110.0`` is False, so a
-    facet with no value is silently reported as "not a cold trap"; ``-inf <
-    110.0`` is True, so a corrupt facet is silently reported AS a cold trap;
-    and ``+inf > 400.0`` is True, so a corrupt facet joins a hot-face count.
-    Use ``resolved_mask()``, never ``np.isnan()``.
-  * A fraction over a shrinking denominator is not interpretable on its own.
-    Report ``population_note()`` (or the ``n_resolved`` this module returns)
-    next to every fraction that is printed, written to a file, or drawn on a
-    figure.
-
-Arithmetic note: these helpers do not cast. ``area_fraction`` sums the caller's
-array in the caller's dtype and, when every facet is resolved, the boolean
-index produces a contiguous copy of the same values in the same order -- so the
-pairwise summation is bit-for-bit the one the unguarded expression performed.
-That is what makes the guard provably inert on clean data.
+A facet whose value is not finite (NaN, +inf or -inf) is unresolved and
+leaves both the numerator and the denominator, so a fraction reads "of the
+facets that could be evaluated". A bare comparison is not a finiteness
+test: ``NaN < 110.0`` is False, so a facet without a value would count as
+not qualifying, and ``-inf < 110.0`` and ``+inf > 400.0`` are True. Use
+:func:`resolved_mask`, not ``numpy.isnan``, and report
+:func:`population_note` (or the number of resolved facets) beside every
+fraction that is printed, written or plotted. Areas are summed in the
+caller's dtype, so with every facet resolved :func:`area_fraction` equals
+the unguarded sum.
 """
 from __future__ import annotations
 
@@ -47,10 +29,25 @@ __all__ = [
 
 
 def resolved_mask(*fields) -> np.ndarray:
-    """Boolean mask, True where EVERY field has a value (is finite).
+    """True where every field is finite.
 
-    Pass every field the fraction depends on -- including the area weights for
-    an area-weighted fraction. A facet is resolved only if all of them are.
+    Pass every field the fraction depends on, including the areas of an
+    area-weighted fraction.
+
+    Parameters
+    ----------
+    *fields : array_like
+        Per-facet arrays of one shape.
+
+    Returns
+    -------
+    numpy.ndarray of bool
+        Resolved facets.
+
+    Raises
+    ------
+    ValueError
+        If no field is given or the shapes differ.
     """
     if not fields:
         raise ValueError("resolved_mask() needs at least one field")
@@ -66,13 +63,28 @@ def resolved_mask(*fields) -> np.ndarray:
 
 
 def resolved_values(field, resolved) -> np.ndarray:
-    """The field restricted to the facets that have a value.
+    """Values of the resolved facets, for the median, mean, minimum and maximum.
 
-    For the order statistics -- median, mean, min, max -- that sit next to
-    these fractions. Leaving them over the full population lets one NaN facet
-    turn a reported number into NaN and one +inf facet turn a maximum into
-    Infinity, which `json.dump` then writes as a bare `NaN`/`Infinity` literal
-    that is not valid JSON.
+    Over all facets, one NaN would make a mean NaN and one +inf a maximum
+    infinite, and ``json.dump`` writes those as ``NaN`` and ``Infinity``,
+    which are not valid JSON.
+
+    Parameters
+    ----------
+    field : array_like
+        Per-facet values.
+    resolved : numpy.ndarray of bool
+        Output of :func:`resolved_mask`, same shape.
+
+    Returns
+    -------
+    numpy.ndarray
+        The values of the resolved facets.
+
+    Raises
+    ------
+    ValueError
+        If the shapes differ or no facet is resolved.
     """
     field = np.asarray(field)
     if field.shape != np.asarray(resolved).shape:
@@ -88,10 +100,21 @@ def resolved_values(field, resolved) -> np.ndarray:
 
 
 def warn_if_unresolved(label: str, resolved: np.ndarray, stream=None) -> int:
-    """Warn loudly when any facet leaves the population; return how many did.
+    """Print a warning when any facet is unresolved.
 
-    Silence is not an option here: a fraction whose denominator quietly shrank
-    would otherwise be indistinguishable from one computed over every facet.
+    Parameters
+    ----------
+    label : str
+        Name of the quantity, at the start of the warning.
+    resolved : numpy.ndarray of bool
+        Output of :func:`resolved_mask`.
+    stream : file-like, optional
+        Destination of the warning. Default ``sys.stderr``.
+
+    Returns
+    -------
+    int
+        Number of unresolved facets.
     """
     stream = sys.stderr if stream is None else stream
     n_total = int(np.asarray(resolved).size)
@@ -106,6 +129,7 @@ def warn_if_unresolved(label: str, resolved: np.ndarray, stream=None) -> int:
 
 
 def _population_size(resolved: np.ndarray, label: str) -> int:
+    """Number of resolved facets. Raises ValueError when there are none."""
     n_res = int(np.count_nonzero(resolved))
     if n_res == 0:
         raise ValueError(
@@ -115,11 +139,10 @@ def _population_size(resolved: np.ndarray, label: str) -> int:
 
 
 def _as_mask(qualifying, resolved) -> np.ndarray:
-    """Coerce `qualifying` to a boolean mask and AND it with `resolved`.
+    """``qualifying`` as a boolean mask, restricted to the resolved facets.
 
-    The cast is not cosmetic: a caller passing an integer array would get a
-    silent bitwise AND (wrong answer, no error) and one passing floats a
-    TypeError, and this is the shared entry point for every call site.
+    The cast to bool is needed: ``&`` on an integer array is a bitwise AND,
+    and on a float array a TypeError.
     """
     qualifying = np.asarray(qualifying)
     if qualifying.dtype != bool:
@@ -128,15 +151,58 @@ def _as_mask(qualifying, resolved) -> np.ndarray:
 
 
 def count_fraction(qualifying, resolved, label: str = "count fraction") -> float:
-    """COUNT fraction of qualifying facets among the RESOLVED facets."""
+    """Fraction of the resolved facets that qualify, by count.
+
+    Parameters
+    ----------
+    qualifying : array_like
+        Per-facet condition, cast to bool.
+    resolved : numpy.ndarray of bool
+        Output of :func:`resolved_mask`.
+    label : str, optional
+        Name used in the error message.
+
+    Returns
+    -------
+    float
+        Fraction in [0, 1].
+
+    Raises
+    ------
+    ValueError
+        If no facet is resolved.
+    """
     n_res = _population_size(resolved, label)
     return float(np.count_nonzero(_as_mask(qualifying, resolved)) / n_res)
 
 
 def area_fraction(qualifying, resolved, area, label: str = "area fraction") -> float:
-    """AREA-weighted fraction of qualifying area among the RESOLVED area.
+    """Fraction of the resolved area that qualifies.
 
-    The unresolved facets' area leaves the total as well as the numerator.
+    The area of unresolved facets leaves the total as well as the numerator.
+    The sums are taken in the dtype of ``area``.
+
+    Parameters
+    ----------
+    qualifying : array_like
+        Per-facet condition, cast to bool.
+    resolved : numpy.ndarray of bool
+        Output of :func:`resolved_mask`, which should include ``area``.
+    area : array_like
+        Facet areas, any unit.
+    label : str, optional
+        Name used in the error messages.
+
+    Returns
+    -------
+    float
+        Fraction in [0, 1].
+
+    Raises
+    ------
+    ValueError
+        If no facet is resolved, or the resolved area is not a positive
+        finite number.
     """
     _population_size(resolved, label)
     area = np.asarray(area)
@@ -147,7 +213,22 @@ def area_fraction(qualifying, resolved, area, label: str = "area fraction") -> f
 
 
 def population_note(resolved: np.ndarray, area=None) -> str:
-    """One-line disclosure of the population a fraction was computed over."""
+    """One line naming the population of a fraction.
+
+    For example ``N=980 resolved of 1000 (20 unresolved, excluded)``,
+    followed by the resolved and the total area when ``area`` is given.
+
+    Parameters
+    ----------
+    resolved : numpy.ndarray of bool
+        Output of :func:`resolved_mask`.
+    area : array_like, optional
+        Facet areas.
+
+    Returns
+    -------
+    str
+    """
     n_total = int(np.asarray(resolved).size)
     n_res = int(np.count_nonzero(resolved))
     note = f"N={n_res} resolved of {n_total}"
