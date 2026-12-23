@@ -508,9 +508,8 @@ $\ell = 1.128\thinspace [\phi_{\mathrm{lag}}/(1-\phi_{\mathrm{lag}})]\thinspace 
 defaults ($r$ = 5 µm, $\phi_{\mathrm{lag}}$ = 0.6, $\tau$ = 2). **Sputtering is not
 barriered** (energetic ions reach cm depths; default since 2026-09-24). Deposition offsets a
 face's net loss (the lag then tends to $d^{\ast} = \ell\thinspace [J_0 f/(B - J_{\mathrm{sput}} f) - 1]$,
-where the face stops being a net source); deposition above the free-frost loss builds an
-unbarriered frost veneer; in between
-the face recycles what lands on it. Deposition never removes lag. The lag darkens the
+where the face stops being a net source). Deposition above the free-frost loss builds an
+unbarriered frost veneer. In between, the face recycles what lands on it. Deposition never removes lag. The lag darkens the
 face, $A = A_{\mathrm{lag}} + (A_{\mathrm{mix}} - A_{\mathrm{lag}})\thinspace e^{-d/\delta_{\mathrm{opt}}}$
 ($\delta_{\mathrm{opt}}$ = 10 µm; $A_{\mathrm{lag}}$ = the non-ice endmember). Each step is
 integrated in closed form ($d + d^2/2\ell = \beta J_0 f t$ without deposition). At $t = 0$
