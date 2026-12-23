@@ -8164,7 +8164,7 @@ static void exportSweepStats(int sweep, const std::vector<std::vector<double>>& 
     if (have_ir) ok = ok && writeU32F32(dir + "/" + irname + "_max.bin", imax) && writeU32F32(dir + "/" + irname + "_avg.bin", iavg);
     if (ok) std::cerr << "[sweep-export] sweep " << sweep << " window stats (T max/avg/min" << (have_ir ? (std::string(", ") + irname + " max/avg") : std::string())
                       << "; steps [" << win_lo << ", " << (win_lo + win_n) << ")) -> " << dir << std::endl;
-    else std::cerr << "[sweep-export] WARNING: sweep " << sweep << " window stats not fully written (results unaffected). Do not use them: write to " << dir << " FAILED" << std::endl;
+    else std::cerr << "[sweep-export] WARNING: sweep " << sweep << " window stats not fully written (results unaffected). Do not use them. Write to " << dir << " FAILED" << std::endl;
 }
 // ---- Cold-trap mask for the [residual] line ------------------------------------------------------------------------
 /// Facets whose window T_max in a companion run is below tk [K]. ok is false when no mask was loaded.
