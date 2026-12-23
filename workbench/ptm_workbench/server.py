@@ -1,0 +1,322 @@
+"""Loopback HTTP server of the workbench.
+
+The server binds to 127.0.0.1 only. Each launch makes a random token, and
+every request under ``/api/`` must carry it in the header ``X-PTM-Token``.
+The page learns the token from the URL printed at launch. Requests whose
+``Host`` header is not this server's loopback address, or whose ``Origin``
+header names another site, are refused, so a web page open in the same
+browser cannot read the run data. Only GET and HEAD are served.
+
+Endpoints (JSON unless marked binary, formats in :mod:`ptm_workbench.formats`)::
+
+    GET /                                         the page
+    GET /static/<file>                            scripts, styles, vendored three.js
+    GET /api/runs[?rescan=1]                      run library of the root folder
+    GET /api/run/<id>                             one run, with its time axis
+    GET /api/run/<id>/geometry                    binary: local mesh
+    GET /api/run/<id>/range/<field>               default color limits
+    GET /api/run/<id>/frame/<field>/<step>        binary: one frame
+        [?dtype=f32|u16][&pad=W]
+    GET /api/run/<id>/series/<field>/<face>       binary: one facet, all written steps
+
+Errors are JSON ``{"error": "<message>"}`` with no absolute path in the text.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import mimetypes
+import re
+import secrets
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Dict, Optional
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import numpy as np
+
+from ptm import runs
+
+from . import __version__, formats
+from .library import Library, scrub_paths
+
+__all__ = ["STATIC_DIR", "TOKEN_HEADER", "WorkbenchServer"]
+
+#: Folder of the page, its scripts and the vendored libraries.
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+#: Request header that carries the launch token.
+TOKEN_HEADER = "X-PTM-Token"
+
+#: Largest texture width a client may ask the frame to be padded to.
+MAX_PAD = 65536
+
+_SECURITY_HEADERS = {
+    "Content-Security-Policy": ("default-src 'self'; script-src 'self'; style-src 'self'; "
+                                "img-src 'self' data: blob:; connect-src 'self'; "
+                                "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+
+_STATIC_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json",
+    ".md": "text/plain; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    "": "text/plain; charset=utf-8",
+}
+
+_NAME = r"[A-Za-z0-9_.\-]+"
+_ROUTES = [
+    ("runs", re.compile(r"^/api/runs$")),
+    ("detail", re.compile(r"^/api/run/(?P<id>[0-9a-f]+)$")),
+    ("geometry", re.compile(r"^/api/run/(?P<id>[0-9a-f]+)/geometry$")),
+    ("range", re.compile(rf"^/api/run/(?P<id>[0-9a-f]+)/range/(?P<field>{_NAME})$")),
+    ("frame", re.compile(rf"^/api/run/(?P<id>[0-9a-f]+)/frame/(?P<field>{_NAME})/(?P<step>\d+)$")),
+    ("series", re.compile(rf"^/api/run/(?P<id>[0-9a-f]+)/series/(?P<field>{_NAME})/(?P<face>\d+)$")),
+]
+
+
+class HTTPError(Exception):
+    """An error reply with a status code and a message."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+class WorkbenchServer(ThreadingHTTPServer):
+    """Threaded HTTP server on 127.0.0.1 serving one run library.
+
+    Parameters
+    ----------
+    library : Library
+        Run folders to serve.
+    port : int, optional
+        TCP port, 0 for any free port. Default 0.
+    token : str, optional
+        Access token. Default a new random token.
+    """
+
+    daemon_threads = True
+
+    #: Print one line per failed request on standard error.
+    log_failures = True
+
+    def __init__(self, library: Library, port: int = 0, token: Optional[str] = None):
+        super().__init__(("127.0.0.1", int(port)), Handler)
+        self.library = library
+        self.token = token or secrets.token_urlsafe(32)
+        self.port = int(self.server_address[1])
+        self.allowed_hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
+        self.allowed_origins = {f"http://{h}" for h in self.allowed_hosts}
+
+    @property
+    def url(self) -> str:
+        """Address of the page, carrying the token."""
+        return f"http://127.0.0.1:{self.port}/?token={self.token}"
+
+
+class Handler(BaseHTTPRequestHandler):
+    """Request handler: access checks, then static files or the API."""
+
+    server: WorkbenchServer
+    protocol_version = "HTTP/1.1"
+    server_version = f"ptm-workbench/{__version__}"
+    sys_version = ""
+
+    # --- replies --------------------------------------------------------------
+
+    def log_request(self, code="-", size="-") -> None:
+        """Log failed requests only, without the query string."""
+        failed = isinstance(code, int) and code >= 400 or str(code)[:1] in ("4", "5")
+        if failed and self.server.log_failures:
+            sys.stderr.write(f"{self.command} {urlsplit(self.path).path} -> {code}\n")
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        """Silence the default access log (see :meth:`log_request`)."""
+
+    def _start(self, status: int, content_type: str, length: int,
+               headers: Optional[Dict[str, str]] = None, cache: bool = False) -> None:
+        self._started = True
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-cache" if cache else "no-store")
+        for key, value in _SECURITY_HEADERS.items():
+            self.send_header(key, value)
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+
+    def _send(self, status: int, body: bytes, content_type: str,
+              headers: Optional[Dict[str, str]] = None, cache: bool = False) -> None:
+        self._start(status, content_type, len(body), headers, cache)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, obj, status: int = 200) -> None:
+        self._send(status, json.dumps(obj, allow_nan=False).encode("utf-8"),
+                   "application/json")
+
+    def _error(self, status: int, message: str) -> None:
+        self._json({"error": scrub_paths(message, self.server.library.root)}, status)
+
+    # --- request entry points -------------------------------------------------
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._started = False
+        try:
+            self._dispatch()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception as exc:                      # noqa: BLE001
+            if self._started:
+                # Headers are out, so no error reply can follow: drop the connection.
+                self.close_connection = True
+            elif isinstance(exc, HTTPError):
+                self._error(exc.status, exc.message)
+            else:
+                self._error(500, f"{type(exc).__name__}: {exc}")
+
+    do_HEAD = do_GET
+
+    def _refuse_method(self) -> None:
+        # The request body is not read, so the connection cannot carry another request.
+        self.close_connection = True
+        self._started = False
+        self._error(405, f"{self.command} is not served. The workbench API is read-only.")
+
+    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _refuse_method
+
+    def _check_access(self, api: bool) -> None:
+        """Refuse foreign hosts and origins always, and a missing token on the API."""
+        host = self.headers.get("Host", "")
+        if host not in self.server.allowed_hosts:
+            raise HTTPError(403, f"Host {host!r} is not this server's loopback address.")
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in self.server.allowed_origins:
+            raise HTTPError(403, f"Origin {origin!r} is not this server.")
+        if api:
+            token = self.headers.get(TOKEN_HEADER, "")
+            if not hmac.compare_digest(token.encode("utf-8"), self.server.token.encode("utf-8")):
+                raise HTTPError(401, f"Missing or wrong {TOKEN_HEADER}. Open the URL "
+                                     f"printed when the workbench started.")
+
+    def _dispatch(self) -> None:
+        parts = urlsplit(self.path)
+        path = unquote(parts.path)
+        api = path.startswith("/api/")
+        self._check_access(api)
+        if not api:
+            return self._static(path)
+        query = {k: v[-1] for k, v in parse_qs(parts.query).items()}
+        for name, pattern in _ROUTES:
+            match = pattern.match(path)
+            if match:
+                return self._api(name, match.groupdict(), query)
+        raise HTTPError(404, f"no API endpoint {path}")
+
+    # --- static files ---------------------------------------------------------
+
+    def _static(self, path: str) -> None:
+        if path in ("/", "/index.html"):
+            relative = "index.html"
+        elif path.startswith("/static/"):
+            relative = path[len("/static/"):]
+        else:
+            raise HTTPError(404, f"no page {path}")
+        target = (STATIC_DIR / relative).resolve()
+        if STATIC_DIR not in target.parents or not target.is_file():
+            raise HTTPError(404, f"no static file {relative}")
+        content_type = _STATIC_TYPES.get(target.suffix) or (
+            mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+        self._send(200, target.read_bytes(), content_type, cache=True)
+
+    # --- API ------------------------------------------------------------------
+
+    def _api(self, name: str, args: Dict[str, str], query: Dict[str, str]) -> None:
+        library = self.server.library
+        try:
+            if name == "runs":
+                return self._runs(query)
+            if name == "detail":
+                return self._json(library.detail(args["id"]))
+            if name == "geometry":
+                return self._send(200, library.geometry_body(args["id"]),
+                                  "application/octet-stream")
+            if name == "range":
+                return self._json(library.value_range(args["id"], args["field"]))
+            if name == "frame":
+                return self._frame(args["id"], args["field"], int(args["step"]), query)
+            if name == "series":
+                return self._series(args["id"], args["field"], int(args["face"]))
+        except runs.FrameNotWrittenError as exc:
+            raise HTTPError(404, str(exc)) from None
+        except KeyError as exc:
+            raise HTTPError(404, str(exc.args[0]) if exc.args else "not found") from None
+        except IndexError as exc:
+            raise HTTPError(404, str(exc)) from None
+        except LookupError as exc:
+            raise HTTPError(409, str(exc)) from None
+        except runs.FrameFormatError as exc:
+            raise HTTPError(422, str(exc)) from None
+        except (ValueError, TypeError) as exc:
+            raise HTTPError(400, str(exc)) from None
+        raise HTTPError(404, f"no API endpoint {name}")
+
+    def _runs(self, query: Dict[str, str]) -> None:
+        library = self.server.library
+        entries = library.scan() if query.get("rescan") == "1" else library.entries()
+        counts = {"run": 0, "refused": 0, "not_a_run": 0}
+        for entry in entries:
+            counts[entry.status] += 1
+        self._json({"runs": [library.summary(e) for e in entries], "counts": counts,
+                    "truncated": library.truncated, "version": __version__})
+
+    def _frame(self, entry_id: str, field: str, step: int, query: Dict[str, str]) -> None:
+        dtype = query.get("dtype", "f32")
+        if dtype not in ("f32", "u16"):
+            raise HTTPError(400, f"dtype must be f32 or u16, got {dtype!r}")
+        try:
+            pad = int(query.get("pad", "1"))
+        except ValueError:
+            raise HTTPError(400, f"pad must be an integer, got {query.get('pad')!r}") from None
+        if not 1 <= pad <= MAX_PAD:
+            raise HTTPError(400, f"pad must be in 1..{MAX_PAD}, got {pad}")
+        run = self.server.library.run(entry_id)
+        frame = run.frame(field, step, dtype=dtype)
+        headers = {"X-PTM-Dtype": dtype, "X-PTM-Faces": str(run.n_faces),
+                   "X-PTM-Step": str(step), "X-PTM-Field": field}
+        if dtype == "f32":
+            data = np.ascontiguousarray(frame, dtype="<f4")
+        else:
+            data = np.ascontiguousarray(frame.codes, dtype="<u2")
+            headers.update({"X-PTM-Offset": repr(float(frame.offset)),
+                            "X-PTM-Scale": repr(float(frame.scale)),
+                            "X-PTM-Quantization": "lossy, for display only"})
+        padding = (formats.padded_length(run.n_faces, pad) - run.n_faces) * data.itemsize
+        self._start(200, "application/octet-stream", data.nbytes + padding, headers)
+        if self.command != "HEAD":
+            self.wfile.write(memoryview(data).cast("B"))
+            if padding:
+                self.wfile.write(bytes(padding))
+        del frame, data
+
+    def _series(self, entry_id: str, field: str, face: int) -> None:
+        run = self.server.library.run(entry_id)
+        steps = run.field(field).steps
+        values = run.series(field, face, steps=steps)
+        self._send(200, formats.encode_series(np.asarray(steps), values),
+                   "application/octet-stream",
+                   {"X-PTM-Field": field, "X-PTM-Face": str(face)})

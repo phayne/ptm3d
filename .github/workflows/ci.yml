@@ -137,7 +137,7 @@ jobs:
               case "$f" in
                 docs/*|*.md|LICENSE|CITATION.cff) kind=docs ;;
                 src/cpp/*|third_party/*|cmake/*|CMakeLists.txt|rebuild.sh) kind=cpp ;;
-                src/python/*|gui/*|*.ipynb|pyproject.toml|requirements.txt) kind=python ;;
+                src/python/*|workbench/*|gui/*|*.ipynb|pyproject.toml|requirements.txt) kind=python ;;
                 *) kind=other ;;
               esac
               printf '  %-7s %s\n' "$kind" "$f"
@@ -294,6 +294,12 @@ jobs:
       # and the errors for wrong counts, missing frames and mismatched chunks.
       - name: Run-folder reader (ptm.runs)
         run: python3 src/python/tests/test_runs.py
+
+      # The workbench server over loopback HTTP, against run folders written
+      # in a temporary directory: token, Host and Origin checks, binary
+      # layouts, and values equal to ptm.runs bit for bit.
+      - name: Workbench server (workbench/ptm_workbench)
+        run: python3 workbench/tests/test_workbench.py
 
       # statistics/ice_depth.bin meant the flux depth before the retention
       # criterion and the retention depth since; readers verify which from

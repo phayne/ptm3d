@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PTM3D workbench</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/app.css">
+<script type="module" src="/static/js/main.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <a href="#/" class="brand">PTM3D workbench</a>
+  <span id="crumb" class="crumb"></span>
+  <span class="spacer"></span>
+  <label class="toggle"><input type="checkbox" id="dark"> Dark</label>
+</header>
+<div id="alert" class="alert" role="alert" hidden></div>
+
+<main id="page-runs" class="page" hidden>
+  <div class="bar">
+    <h1>Runs</h1>
+    <button id="rescan" type="button">Rescan</button>
+    <span id="runs-count" class="muted"></span>
+  </div>
+  <table class="table">
+    <thead><tr><th>Run</th><th class="num">Facets</th><th class="num">Steps</th><th>Per-step fields</th>
+      <th>First output (UTC)</th><th>Last output (UTC)</th><th>Layout</th></tr></thead>
+    <tbody id="runs-body"></tbody>
+  </table>
+  <p id="runs-empty" class="muted" hidden>No run folder opened under the root folder.</p>
+  <section id="refused-section" hidden>
+    <h2>Folders that look like runs but did not open (<span id="refused-count"></span>)</h2>
+    <table class="table"><thead><tr><th>Folder</th><th>Reason</th></tr></thead><tbody id="refused-body"></tbody></table>
+  </section>
+  <details id="other-section" hidden>
+    <summary>Other folders, not run folders (<span id="other-count"></span>)</summary>
+    <table class="table"><thead><tr><th>Folder</th><th>Reason</th></tr></thead><tbody id="other-body"></tbody></table>
+  </details>
+</main>
+
+<main id="page-run" class="page page-run" hidden>
+  <div class="run-layout">
+    <div id="view" class="view"><div id="view-message" class="view-message" hidden></div></div>
+    <aside class="panel">
+      <h1 id="run-name"></h1>
+      <p id="run-facts" class="muted"></p>
+      <label class="row">Field <select id="field"></select></label>
+      <p id="field-note" class="note" hidden></p>
+      <label class="row">Colormap <select id="colormap"></select></label>
+      <div class="row limits">
+        <label>Min <input id="lo" type="number" step="any"></label>
+        <label>Max <input id="hi" type="number" step="any"></label>
+        <button id="auto" type="button">Auto</button>
+      </div>
+      <canvas id="colorbar" class="colorbar"></canvas>
+      <p id="limits-method" class="muted small"></p>
+      <label class="row"><input type="checkbox" id="shading"> Shading</label>
+      <p class="muted small">Shading darkens facets that face away from the eye to show the relief. With it on, colors do not match the colorbar.</p>
+      <p class="muted small">Drag to rotate. Right-drag or shift-drag to pan. Scroll to zoom. Double-click to reset the view. Arrow keys step, space plays.</p>
+      <p id="renderer-info" class="muted small"></p>
+    </aside>
+  </div>
+  <div class="stepbar">
+    <button id="first" type="button" title="First step">|&lt;</button>
+    <button id="prev" type="button" title="Previous step">&lt;</button>
+    <button id="play" type="button" class="play">Play</button>
+    <button id="next" type="button" title="Next step">&gt;</button>
+    <button id="last" type="button" title="Last step">&gt;|</button>
+    <input id="step" type="range" min="0" max="0" value="0" step="1" aria-label="Step">
+    <span id="step-label" class="step-label"></span>
+    <label>Speed <select id="speed"></select></label>
+  </div>
+</main>
+</body>
+</html>
