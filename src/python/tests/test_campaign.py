@@ -5,7 +5,9 @@ The fake engine is the one of test_jobs.py, which reads its configuration
 here: each facet's temperature is 200 + step + 10 * albedo_override + 0.5 *
 facet index, so two cells differ by a known amount, and ``thermal.threads:
 3`` makes it exit nonzero while the file named by ``PTM_FAKE_FAIL_FLAG``
-exists.
+exists. With ``PTM_FAKE_HOLD_FILE`` set, it does not finish before that file
+exists, so a test that looks at a running job does not race the job's end on
+a loaded machine.
 
 What is checked:
 
@@ -17,7 +19,8 @@ What is checked:
    configuration keeps the base configuration's scalars as written.
 3. Resume runs only cells that are not DONE; a job whose heartbeat is late
    (UNKNOWN while its processes run) is waited for, not taken as finished; FAILED and LOST cells run again
-   only with retry, and the earlier job folder is kept.
+   only with retry, and the earlier job folder is kept. A FAILED job whose
+   supervisor still runs keeps its slot and is not retried.
 4. The ETA is unknown until a cell is DONE, then measured from wall times.
 5. No more jobs than the limit run at once; a cell whose view-factor file
    another cell is building is HELD.
@@ -39,7 +42,9 @@ from __future__ import annotations
 
 import decimal
 import json
+import os
 import shutil
+import socket
 import sys
 import tempfile
 import time
@@ -102,6 +107,15 @@ if mode == "die":
 for pct in range(0, 101, 20):
     bar(pct)
     time.sleep(step_s)
+hold = os.environ.get("PTM_FAKE_HOLD_FILE", "")
+if hold:
+    # The test creates the file once it has looked at the running job
+    until = time.time() + 600
+    while not os.path.exists(hold):
+        if time.time() > until:
+            print("FATAL: the test never released the engine", flush=True)
+            sys.exit(4)
+        time.sleep(0.02)
 sys.stderr.write("\n")
 if threads == 3 and flag and os.path.exists(flag):
     print("FATAL: synthetic failure", flush=True)
@@ -194,6 +208,25 @@ def states(camp):
     return {s.name: s.state for s in camp.status()}
 
 
+def held(tmp, **env):
+    """Engine environment that keeps each job running until :func:`release`."""
+    return dict(env, PTM_FAKE_HOLD_FILE=str(Path(tmp).resolve() / "release.flag"))
+
+
+def release(tmp):
+    """Let the engines started with :func:`held` finish."""
+    (Path(tmp).resolve() / "release.flag").write_text("go")
+
+
+def wait_until_gone(camp, name):
+    """Wait until no process of the cell's current job runs. Returns True if none does."""
+    run_dir = next(s.run_dir for s in camp.status() if s.name == name)
+    deadline = time.time() + WAIT_S
+    while campaign._job_alive(run_dir) and time.time() < deadline:   # noqa: SLF001
+        time.sleep(0.05)
+    return not campaign._job_alive(run_dir)                          # noqa: SLF001
+
+
 def expect_refused(fragment, call):
     """Call and require CampaignRefused whose message has ``fragment``."""
     try:
@@ -277,25 +310,63 @@ def test_resume_reruns_only_cells_not_done_and_retry_is_explicit(tmp):
     cells = {"ok": {}, "bad": {"thermal.threads": 3}}
     camp = make(tmp, cells, env={"PTM_FAKE_FAIL_FLAG": str(flag)})
     settle(camp, max_concurrent=2)
-    assert states(camp) == {"ok": "DONE", "bad": "FAILED"}
+    assert states(camp) == {"ok": "DONE", "bad": "FAILED"}, camp.table()
+    # run() returns only once the failed job's supervisor has written its record
+    assert (camp.outdir / "cells/bad/run/job/complete.json").is_file(), camp.table()
     done_job = json.loads((camp.outdir / "cells/ok/run/job/job.json").read_text())["job_id"]
 
     # Reopened from the folder: nothing is submitted without retry
     again = campaign.load(camp.outdir)
-    assert again.advance(max_concurrent=2) == []
-    assert states(again) == {"ok": "DONE", "bad": "FAILED"}
+    assert again.advance(max_concurrent=2) == [], again.table()
+    assert states(again) == {"ok": "DONE", "bad": "FAILED"}, again.table()
 
     # With retry the failed cell runs again in a fresh folder; the old one is kept
     flag.unlink()
-    assert again.advance(max_concurrent=2, retry=True) == ["bad"]
+    assert again.advance(max_concurrent=2, retry=True) == ["bad"], again.table()
     settle(again, max_concurrent=2)
     assert states(again) == {"ok": "DONE", "bad": "DONE"}, again.table()
-    assert (again.outdir / "cells/bad/run.attempt-1/job/complete.json").is_file()
+    first = again.outdir / "cells/bad/run.attempt-1/job/complete.json"
+    assert first.is_file(), "the first attempt's completion record is missing"
+    assert json.loads(first.read_text())["exit_code"] == 3, first.read_text()
     rec = json.loads((again.outdir / "campaign.json").read_text())
     bad = next(c for c in rec["cells"] if c["name"] == "bad")
-    assert len(bad["attempts"]) == 2 and bad["attempts"][0]["final_state"] == "FAILED"
+    assert len(bad["attempts"]) == 2 and bad["attempts"][0]["final_state"] == "FAILED", bad
     assert json.loads((again.outdir / "cells/ok/run/job/job.json").read_text()
                       )["job_id"] == done_job, "a DONE cell must never run again"
+
+
+def test_failed_job_is_not_retried_while_its_supervisor_runs(tmp):
+    # A job reads FAILED from its exit record while its supervisor still runs
+    # the output checks. Its folder must not be renamed for a retry then (the
+    # supervisor would write its completion record into the next attempt's
+    # folder), and it keeps its slot. The supervisor is made to look alive by
+    # naming this test's own process in the job's process record.
+    flag = Path(tmp) / "fail.flag"
+    flag.write_text("x")
+    camp = make(tmp, {"bad": {"thermal.threads": 3},
+                      "next": {"thermophysical.albedo_override": 0.1}},
+                env={"PTM_FAKE_FAIL_FLAG": str(flag)})
+    assert camp.advance(max_concurrent=1) == ["bad"]
+    assert wait_until_gone(camp, "bad"), camp.table()
+    record = camp.outdir / "cells/bad/run/job/process.json"
+    dead = record.read_text()
+    me = {"pid": os.getpid(), "start": jobs._process_start(os.getpid()),    # noqa: SLF001
+          "host": socket.gethostname()}
+    record.write_text(json.dumps(dict(json.loads(dead), supervisor=me)))
+    assert states(camp)["bad"] == "FAILED", camp.table()
+    assert camp.advance(max_concurrent=1, retry=True) == [], camp.table()
+    assert not (camp.outdir / "cells/bad/run.attempt-1").exists(), \
+        "a job folder was renamed while its supervisor runs"
+    # Its supervisor gone, the failed cell frees its slot and runs again on request
+    record.write_text(dead)
+    assert camp.advance(max_concurrent=1) == ["next"], camp.table()
+    settle(camp)
+    flag.unlink()
+    assert camp.advance(max_concurrent=1, retry=True) == ["bad"], camp.table()
+    settle(camp)
+    assert states(camp) == {"bad": "DONE", "next": "DONE"}, camp.table()
+    assert json.loads((camp.outdir / "cells/bad/run.attempt-1/job/complete.json")
+                      .read_text())["exit_code"] == 3
 
 
 def test_lost_cell_needs_retry(tmp):
@@ -310,11 +381,13 @@ def test_lost_cell_needs_retry(tmp):
 
 
 def test_eta_is_unknown_until_a_cell_is_done_then_measured(tmp):
-    camp = make(tmp, {f"c{i}": {"thermophysical.albedo_override": 0.1 * i} for i in range(3)})
+    camp = make(tmp, {f"c{i}": {"thermophysical.albedo_override": 0.1 * i} for i in range(3)},
+                env=held(tmp))
     eta = camp.eta()
     assert eta.seconds is None and eta.text == "unknown until the first cell completes", eta
     camp.advance(max_concurrent=1)
     assert camp.eta().seconds is None, "a running cell gives no ETA before one is DONE"
+    release(tmp)
     deadline = time.time() + WAIT_S
     while states(camp)["c0"] != "DONE" and time.time() < deadline:
         time.sleep(0.05)
@@ -328,33 +401,37 @@ def test_eta_is_unknown_until_a_cell_is_done_then_measured(tmp):
 
 def test_concurrency_limit_and_view_factor_hold(tmp):
     camp = make(tmp, {f"c{i}": {"thermophysical.albedo_override": 0.1 * i} for i in range(4)},
-                env={"PTM_FAKE_STEP_S": "0.3"})
+                env=held(tmp))
     assert len(camp.advance(max_concurrent=2)) == 2
     assert camp.advance(max_concurrent=2) == [], "the limit counts the running jobs"
     running = sum(s.state in ("RUNNING", "UNKNOWN", "EXITED") for s in camp.status())
     assert running == 2, camp.table()
+    release(tmp)
     settle(camp, max_concurrent=2)
     assert set(states(camp).values()) == {"DONE"}, camp.table()
 
     # Two cells naming the same absent view-factor file: one builds it, the other waits
     base = BASE + "  view_factor_file: vf.bin\n"
-    held = make(tmp, {"v0": {}, "v1": {"thermophysical.albedo_override": 0.2}}, name="vf",
-                base=base, env={"PTM_FAKE_STEP_S": "0.3"})
-    cfg = campaign._load_text((held.outdir.parent / "base.yaml").read_text())
+    (Path(tmp) / "release.flag").unlink()
+    hold = make(tmp, {"v0": {}, "v1": {"thermophysical.albedo_override": 0.2}}, name="vf",
+                base=base, env=held(tmp))
+    cfg = campaign._load_text((hold.outdir.parent / "base.yaml").read_text())
     assert cfg["radiation"]["view_factor_file"] == "vf.bin"
-    assert held.advance(max_concurrent=2) == ["v0"]
-    st = {s.name: s for s in held.status()}
+    assert hold.advance(max_concurrent=2) == ["v0"]
+    st = {s.name: s for s in hold.status()}
     assert st["v1"].state == "HELD" and "'v0'" in st["v1"].reason, st["v1"]
-    text = (held.outdir / "cells/v0/config.yaml").read_text()
+    text = (hold.outdir / "cells/v0/config.yaml").read_text()
     assert f"view_factor_file: {Path(tmp).resolve() / 'vf.bin'}" in text, text
-    settle(held, max_concurrent=2)
+    release(tmp)
+    settle(hold, max_concurrent=2)
+    assert set(states(hold).values()) == {"DONE"}, hold.table()
 
 
 def test_late_heartbeat_does_not_end_the_campaign(tmp):
     # A job whose heartbeat is late reads UNKNOWN while it runs. run() must wait for
     # it, and the ETA must count it, rather than take it for a finished cell.
     camp = make(tmp, {"slow": {}, "next": {"thermophysical.albedo_override": 0.1}},
-                env={"PTM_FAKE_STEP_S": "0.4"})
+                env=held(tmp))
     real = jobs.Job.status
 
     def late(self, *args, **kwargs):
@@ -368,6 +445,7 @@ def test_late_heartbeat_does_not_end_the_campaign(tmp):
         camp.advance()
         assert states(camp)["slow"] == "UNKNOWN", camp.table()
         assert camp.eta().cells_left == 2, camp.eta()
+        release(tmp)
         settle(camp)
     finally:
         jobs.Job.status = real
@@ -395,7 +473,7 @@ def test_changed_base_cell_or_engine_is_refused(tmp):
 def test_held_while_the_writer_runs_even_once_the_file_exists(tmp):
     base = BASE + "  view_factor_file: vf.bin\n"
     camp = make(tmp, {"v0": {}, "v1": {"thermophysical.albedo_override": 0.2}},
-                base=base, env={"PTM_FAKE_STEP_S": "0.4", "PTM_FAKE_WRITE_VF": "1"})
+                base=base, env=held(tmp, PTM_FAKE_WRITE_VF="1"))
     vf = Path(tmp).resolve() / "vf.bin"
     # Within one advance(): v0's engine has opened the file by the time v1 is
     # considered, which must still hold v1
@@ -416,7 +494,39 @@ def test_held_while_the_writer_runs_even_once_the_file_exists(tmp):
     assert vf.exists() and states(camp)["v0"] in ("RUNNING", "UNKNOWN"), camp.table()
     assert states(camp)["v1"] == "HELD", camp.table()
     assert camp.advance(max_concurrent=2) == [], "a file still being written must not be read"
+    release(tmp)
     settle(camp, max_concurrent=2)
+    assert states(camp) == {"v0": "DONE", "v1": "DONE"}, camp.table()
+
+
+def test_run_submits_a_held_cell_whose_writer_ended_meanwhile(tmp):
+    # status() marks a cell HELD while the writer's process runs; the writer can
+    # end before run() looks at the slots. run() must then submit the cell, not
+    # return with it PENDING. Here status() reports v1 HELD twice after v0 ended.
+    base = BASE + "  view_factor_file: vf.bin\n"
+    camp = make(tmp, {"v0": {}, "v1": {"thermophysical.albedo_override": 0.2}},
+                base=base, env=held(tmp, PTM_FAKE_WRITE_VF="1"))
+    assert camp.advance(max_concurrent=2) == ["v0"]
+    release(tmp)
+    deadline = time.time() + WAIT_S
+    while states(camp)["v0"] != "DONE" and time.time() < deadline:
+        time.sleep(0.05)
+    assert wait_until_gone(camp, "v0"), camp.table()
+    real = campaign.Campaign._mark_held
+    stale = [2]
+
+    def looked_while_v0_ran(self, statuses):
+        if stale[0] > 0:
+            stale[0] -= 1
+            return [campaign.CellStatus(s.name, "HELD", "waits for cell 'v0'", 0)
+                    if s.name == "v1" else s for s in statuses]
+        return real(self, statuses)
+    campaign.Campaign._mark_held = looked_while_v0_ran
+    try:
+        settle(camp, max_concurrent=2)
+    finally:
+        campaign.Campaign._mark_held = real
+    assert stale[0] == 0, "the test did not exercise the stale HELD state"
     assert states(camp) == {"v0": "DONE", "v1": "DONE"}, camp.table()
 
 
@@ -442,6 +552,9 @@ def test_a_dead_job_frees_its_slot_and_can_be_retried(tmp):
     deadline = time.time() + WAIT_S
     while states(camp)["x"] != "DONE" and time.time() < deadline:
         time.sleep(0.05)
+    # DONE is read from the completion record, which the supervisor writes just
+    # before it exits; a dead job is one whose processes are gone
+    assert wait_until_gone(camp, "x"), camp.table()
     # The job record stays and every later file is gone: no heartbeat was ever
     # written, as when a supervisor fails at its start
     for name in ("heartbeat.json", "exit.json", "complete.json"):
