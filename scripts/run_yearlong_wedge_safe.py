@@ -16,10 +16,13 @@ epoch. ptm_merge_chunks then merges the raw statistics of all chunks into
 
 After each attempt the engine log is checked for the illumination settings
 this driver expects (true normals, rise-epsilon k = 0.20, absolute self-relief
-floor 0, and --expect-hole-seal-count sealed holes). After each chunk, with
---gates coupled, the log must show view factors loaded from a file (not built)
-and replaced by PTM_HMATRIX_VF_REPLACE with row sums at most 1, and with
---gates radoff it must show no view-factor or radiosity activity. A restored
+floor 0, and --expect-hole-seal-count sealed holes). After each chunk of a
+coupled run (--gates coupled, or the default auto with radiation on or not
+set), the log must show view factors loaded from a file (not built) and
+replaced by a matrix supplied through PTM_HMATRIX_VF_REPLACE, with row sums at
+most 1. A coupled run that uses the standard sparse view-factor matrix fails
+this check. With --gates radoff the log must show no view-factor or radiosity
+activity. A restored
 chunk must report a verified checkpoint trailer and no epoch warning. A
 nonzero exit is retried (--retries) after 120 s, 240 s, 480 s, then 600 s. A
 timeout or a failed log check on a clean exit is not retried. Progress is
@@ -214,7 +217,15 @@ def gate_check_radiation(log_path: Path) -> list[str]:
     The view factors must be loaded from a file, with no build started, and
     the engine must report that PTM_HMATRIX_VF_REPLACE replaced the H-matrix
     with a per-partner matrix, with largest row sum at most 1 + 1e-6 and no
-    row above 1. The log must also contain "mesh-hash OK".
+    row above 1. The log must also contain "mesh-hash OK". Only a matrix
+    supplied through PTM_HMATRIX_VF_REPLACE (assembled offline by
+    tools/vf_referee/assemble_vf.py) passes. A run with the standard sparse
+    view-factor matrix does not.
+
+    Parameters
+    ----------
+    log_path : Path
+        Engine log.
 
     Returns
     -------
@@ -252,6 +263,11 @@ def gate_check_radoff(log_path: Path) -> list[str]:
     A run without inter-facet radiation loads, builds and replaces no view
     factors and runs no radiosity, so any such message in the log is a
     problem. The illumination checks are in gate_check_common.
+
+    Parameters
+    ----------
+    log_path : Path
+        Engine log.
 
     Returns
     -------
@@ -501,9 +517,14 @@ def gate_check_handoff(log_path: Path) -> list[str]:
     """Problems with the state restore reported in a restored chunk's log.
 
     The log must report a verified checkpoint identity trailer and no epoch
-    warning. The engine refuses a restore more than one cadence off
-    the run's first epoch but only warns at one cadence, the gap of a
-    state written without the look-ahead, so the warning is a failure here.
+    warning. The engine stops on a restore more than one cadence off the
+    run's first epoch but only warns at one cadence, the gap of a state
+    written without the look-ahead, so the warning is a failure here.
+
+    Parameters
+    ----------
+    log_path : Path
+        Engine log.
 
     Returns
     -------
@@ -730,7 +751,11 @@ def mode_calibrate(args):
     overhead_per_batch_s = other_s / n_batches
 
     real_eq_steps = args.real_orbits * 120
-    real_total_cycles = 2  # one equilibration cycle plus the final cycle
+    # Kernel cycles charged per timestep of the full equilibration. The
+    # engine runs equilibration_orbits x samples-per-cycle steps in total,
+    # split into thermal.equilibration_cycles passes (default 1), so a
+    # factor of 2 doubles the projected kernel time.
+    real_total_cycles = 2  # twice the engine's equilibration work
     kernel_s_per_batch_real = (ms_per_step_per_batch * real_total_cycles * real_eq_steps) / 1000.0
     projected_s = n_batches * (kernel_s_per_batch_real + overhead_per_batch_s)
 

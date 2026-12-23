@@ -410,10 +410,11 @@ def parse_iso8601(s: str) -> dt.datetime:
 
 
 def fmt_iso8601(t: dt.datetime) -> str:
-    """Time as ISO 8601 with microseconds, for the chunk plan printout.
+    """Time as ISO 8601 with microseconds.
 
-    The engine receives a chunk's start as start_time_offset_seconds, not as
-    this string.
+    Used for printouts and time stamps, and by run_yearlong_wedge_safe.py
+    as the calibrate probe's simulation.start_time. Chunk starts reach the
+    engine as start_time_offset_seconds, not as this string.
     """
     return t.strftime("%Y-%m-%dT%H:%M:%S.%f")
 
