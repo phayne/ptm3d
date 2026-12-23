@@ -45,7 +45,7 @@ const char* kUsage =
 "    Prints the header, dimensions and structural validity of one or more\n"
 "    banked PTMT thermal states, plus per-layer temperature statistics and the\n"
 "    non-finite / unphysical counts that tell an all-zero cold-start column\n"
-"     apart from a real integrated one.\n"
+"    apart from a real integrated one.\n"
 "\n"
 "    A PTMT v2 file carries an IDENTITY TRAILER -- the depth grid, the epoch,\n"
 "    the body, the grid parameters, a mesh geometry hash, a physics hash and\n"
@@ -66,8 +66,8 @@ const char* kUsage =
 "    geothermal flux read back out of the state's own bottom boundary\n"
 "    condition. Qb_from_state is MEASURED from the column, not configured, so\n"
 "    it is the way to tell whether a state was integrated with the Qb its\n"
-"    config claims (`geothermal_heat_flow` was inert on every\n"
-"    solver entry point for a whole campaign).\n"
+"    config claims. A mismatch means the column was integrated with a\n"
+"    different Qb.\n"
 "\n"
 "OPTIONS\n"
 "    --per-layer            Print the full per-layer statistics table.\n"
@@ -584,7 +584,7 @@ int main(int argc, char** argv) {
                     (unsigned long long)all.n_below_cmb,
                     (unsigned long long)all.n_exact_zero);
         if (all.n_exact_zero > 0)
-            std::printf("  NOTE: exact zeros are the  signature -- a\n"
+            std::printf("  NOTE: exact zeros are the signature of a\n"
                         "        checkpoint banked from a column that was never filled.\n");
         if (all.n_nonfinite > 0)
             std::printf("  NOTE: a non-finite value poisons every face it restores into.\n");
@@ -605,10 +605,10 @@ int main(int argc, char** argv) {
             // Already counted in bad above
             std::printf("\nGRID MISMATCH  body=%s m=%d n=%d b=%d builds %d layers; "
                         "this file has %u.\n"
-                        "               The format does NOT record its own depth "
-                        "grid, so the layer\n"
-                        "               count is the only cross-check available -- "
-                        "and it just failed.\n"
+                        "               A restore under these settings fails on "
+                        "the layer count.\n"
+                        "               The depth grid is compared only when the "
+                        "layer counts agree.\n"
                         "               Fix --body/--m/--n/--b or the property "
                         "overrides.\n",
                         o.body.c_str(), o.m, o.n, o.b, grid.n_layers,
@@ -629,9 +629,9 @@ int main(int argc, char** argv) {
                 std::printf("                    %llu face(s) gave no usable value\n",
                             (unsigned long long)qb_degenerate);
             std::printf("  Qb_from_state is MEASURED out of the state's own bottom BC\n"
-                        "  (T[n-1] = T[n-2] + Qb*dz/k[n-2]; pre-PTM-853 states read ~1e-3 low). If it disagrees with the Qb\n"
-                        "  the config claims, the config is not what was integrated --\n"
-                        "  that is , which was inert for a whole campaign.\n");
+                        "  (T[n-1] = T[n-2] + Qb*dz/k[n-2]; a state written with k at the deeper node reads about 1e-3 low). If it disagrees with the Qb\n"
+                        "  the config claims, the column was integrated with a different\n"
+                        "  Qb.\n");
         }
 
         // The identity trailer, when the file has one
@@ -699,14 +699,14 @@ int main(int argc, char** argv) {
                 std::printf("  NOTE: batch_partial is set. A restore REFUSES "
                             "this file; it covers\n"
                             "        only the faces one device had finished.\n");
-            std::printf("  W(0) swing    NOT RECORDED by this engine version, on "
-                        "purpose. It is\n"
-                        "                an input to the warm-start "
-                        "admissibility rule, and a field\n"
-                        "                that is a measurement on some solver "
-                        "paths and a\n"
-                        "                coincidence on others is worse than "
-                        "an absent one.\n");
+            std::printf("  W(0) swing    not recorded. It is an input to the "
+                        "warm-start\n"
+                        "                admissibility rule, and only some "
+                        "solver paths\n"
+                        "                compute it, so one recorded value "
+                        "would not mean\n"
+                        "                the same thing on "
+                        "every path.\n");
 
             // The recorded grid against the grid the --body settings build,
             // computed above the output branch
@@ -732,10 +732,10 @@ int main(int argc, char** argv) {
         if (!have_tr) {
             std::printf("\nNOT RECORDED BY THE v1 FORMAT (each one is a known gap of v1):\n"
                         "  depth grid z[]      no  -- a restore onto a different grid with the\n"
-                        "                             same layer count is accepted in silence\n"
-                        "                             (unchecked depth grid)\n"
+                        "                             same layer count is accepted without\n"
+                        "                             notice\n"
                         "  epoch / time        no  -- a wrong-epoch restore is undetectable\n"
-                        "                             (unrecorded epoch)\n"
+                        "                             (no epoch to compare)\n"
                         "  body, properties    no      mesh identity      no\n"
                         "  post-coupling flag  no  -- whether this state is pre- or\n"
                         "                             post-radiation-coupling\n"

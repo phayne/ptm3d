@@ -513,8 +513,8 @@ bool merge_ice_stability_impl(const std::vector<fs::path>& chunk_dirs,
             std::cerr << "[merge] WARNING: --ell-um " << cli.ell_m * 1e6 << " OVERRIDES the "
                          "chunks' configured hop length " << rec0.hop_length_m * 1e6 << " um.\n";
     } else if (!cli.J0_given || !cli.ell_given) {
-        std::cerr << "[merge] WARNING: the chunks do not record their ice criterion "
-                     "(written before 2026-11); using J0 = " << J0 << " kg/m2/s and l = "
+        std::cerr << "[merge] WARNING: the chunks do not record their ice criterion, so "
+                     "the merge uses J0 = " << J0 << " kg/m2/s and l = "
                   << ell_m * 1e6 << " um" << (cli.J0_given && cli.ell_given ? "" : " (defaults)")
                   << ". Pass --J0 / --ell-um if the run was configured otherwise.\n";
     }
@@ -808,7 +808,7 @@ bool merge_ice_stability(const std::vector<fs::path>& chunk_dirs,
 /// Print the usage text to standard error.
 void usage(const char* argv0) {
     std::cerr <<
-"Usage: " << argv0 << " --chunks DIR1 DIR2 ... --output OUTDIR [options]\n"
+"Usage: " << argv0 << " --chunks DIR1 DIR2 ... --output OUTDIR [--allow-nonstandard-names] [options]\n"
 "\n"
 "Combine per-chunk statistics from a chunked PTM3D run into a single set\n"
 "of merged statistics. Reads each chunk's statistics/_raw/ to combine\n"
@@ -914,9 +914,9 @@ int main(int argc, char** argv) {
             if (!is_canonical(base)) {
                 std::cerr << "ERROR: chunk dir '" << cd.string()
                           << "' has a non-canonical name (expected chunk_<NNN>). "
-                             "This is the shell-glob-swept-a-quarantine-dir footgun "
-                             "(e.g. chunk_*_GARBAGE); refusing to merge it into the "
-                             "statistics. Pass an explicit canonical chunk list, or "
+                             "A shell glob such as chunk_* also matches set-aside "
+                             "directories (e.g. chunk_001_BAD), so the merge stops here and writes "
+                             "nothing. Pass an explicit canonical chunk list, or "
                              "--allow-nonstandard-names to override.\n";
                 bad = true;
             }
