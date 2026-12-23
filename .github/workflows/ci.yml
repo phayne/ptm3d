@@ -269,6 +269,12 @@ jobs:
       - name: Campaigns and gates (ptm.campaign, fake engine)
         run: python3 src/python/tests/test_campaign.py
 
+      # The workbench's monitor page over loopback HTTP, against fake job and
+      # campaign records: states as ptm.jobs and ptm.campaign judge them, gate
+      # results, alerts, the event stream, and no stop without the token.
+      - name: Workbench monitor (workbench/ptm_workbench/monitor)
+        run: python3 workbench/tests/test_monitor.py
+
       # Discovery and the run preflight: the report names the right fetch command for each
       # missing kernel set (the Europa kernel and the Moon kernels need different ones).
       - name: Paths and preflight (ptm.paths)
