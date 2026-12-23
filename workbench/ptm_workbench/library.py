@@ -193,20 +193,25 @@ def frames_summary(frames: List[dict], written: Dict[str, List[int]]) -> dict:
     -------
     dict
         ``incomplete`` (True if any field lacks a frame), ``lines`` (one
-        line per field with some frames missing, one line naming the fields
-        with no frame at all, one line naming the complete fields), and
-        ``missing`` (per field with some frames written: its missing steps
-        as ranges, for a list shown on request). A stride is stated only
-        when the written steps are exactly an arithmetic sequence.
+        line naming the complete fields, one line per field with some
+        frames missing, one line naming the fields with no frame at all),
+        and ``missing`` (per field with some frames: its missing steps as
+        ranges, for a list shown on request). A stride is stated only when
+        the stored steps are exactly an arithmetic sequence.
+
+    Notes
+    -----
+    The lines say "stored", not "written": they describe the frames in the
+    folder now, and frames may have been removed after the run.
     """
-    partial, none_written, complete, missing = [], [], [], []
+    partial, none_stored, complete, missing = [], [], [], []
     for f in frames:
         name, found, expected = f["field"], f["found"], f["expected"]
         steps = sorted(written.get(name, ()))
         if found == expected:
             complete.append(name)
         elif found == 0:
-            none_written.append(name)
+            none_stored.append(name)
         else:
             if len(steps) == found:
                 pattern = _written_pattern(steps)
@@ -214,16 +219,19 @@ def frames_summary(frames: List[dict], written: Dict[str, List[int]]) -> dict:
                 pattern = "gaps listed"           # the two counts disagree: claim no pattern
             sep = ", " if pattern == "gaps listed" else " ("
             end = "" if pattern == "gaps listed" else ")"
-            partial.append(f"{name}: {found} of {expected} steps written{sep}{pattern}{end}")
+            partial.append(f"{name}: {found} of {expected} steps{sep}{pattern}{end}")
             missing.append({"field": name, "ranges": f["missing"]})
-    lines = list(partial)
-    if none_written:
-        expected = {f["expected"] for f in frames if f["field"] in none_written}
+    lines = []
+    if complete and (partial or none_stored):
+        expected = {f["expected"] for f in frames if f["field"] in complete}
+        steps = f" {expected.pop()}" if len(expected) == 1 else ""
+        lines.append(f"{', '.join(complete)}: all{steps} steps")
+    lines.extend(partial)
+    if none_stored:
+        expected = {f["expected"] for f in frames if f["field"] in none_stored}
         of = f" (0 of {expected.pop()} steps)" if len(expected) == 1 else ""
-        lines.append(f"not written{of}: {', '.join(none_written)}")
-    if complete and (partial or none_written):
-        lines.append(f"all steps written: {', '.join(complete)}")
-    return {"incomplete": bool(partial or none_written), "lines": lines, "missing": missing}
+        lines.append(f"Not stored{of}: {', '.join(none_stored)}")
+    return {"incomplete": bool(partial or none_stored), "lines": lines, "missing": missing}
 
 
 def _profile_fields(run: runs.Run) -> Tuple[List[runs.FieldSpec], Optional[str]]:

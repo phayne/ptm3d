@@ -18,6 +18,10 @@ What is checked:
    bit for bit, padding, uint16 codes with offset and scale, series bodies;
 4. values: frames, series and default limits equal what :mod:`ptm.runs`
    reads, across chunk boundaries and for fields written at some steps;
+   the run record says in one short line per field how many of its steps
+   are stored, claims "every Nth step" only for steps exactly N apart,
+   groups the fields with no frame in one line, and keeps the missing
+   steps for a list shown on request;
 5. the vendored three.js files match the hashes recorded in VENDOR.md;
 6. the longitude-latitude map covers the sphere once, whatever the poles
    and the date line cut, each point in the facet a ray from the center
@@ -30,11 +34,7 @@ What is checked:
 9. exports: written by :mod:`ptm.export` into a folder outside the served
    folder, the provenance record returned equal to the file, every bad
    request refused with a reason, a movie refused loudly without
-   imageio-ffmpeg and, with it, holding one frame per step;
-10. the run record says in one short line per field how many of its steps
-    were written, claims "every Nth step" only for steps exactly N apart,
-    groups the fields with no frame in one line, and keeps the missing
-    steps for a list shown on request.
+   imageio-ffmpeg and, with it, holding one frame per step.
 
 Run directly (no pytest needed)::
 
@@ -392,6 +392,88 @@ def test_step_without_frame_is_a_quiet_note(tmp):
     for path in sorted((STATIC_DIR / "js").glob("*.js")):
         text = path.read_text()
         assert not re.search(r"\bconsole\.(log|warn|error|info)\(|\balert\(|\bconfirm\(", text), path.name
+
+
+def test_record_frames_summary(tmp):
+    """Incomplete runs are summarized in short lines, a stride stated only when exact."""
+    globe = icosphere(RADIUS_M, levels=1)
+    root = tmp / "library"
+    n = 501
+    fields = ("temperature", "direct_solar", "illumination")
+    # The polar case: every 4th step from step 1, none of the last three steps.
+    make_run(root / "stride", *globe, n_steps=n, fields=fields,
+             steps_of={"direct_solar": range(1, 498, 4), "illumination": [3, 5, 7]})
+    # Irregular gaps: one step off the stride of 4 is no stride at all.
+    make_run(root / "irregular", *globe, n_steps=n, fields=fields,
+             steps_of={"direct_solar": [0, 4, 8, 13, 16], "illumination": [10, 11, 12]})
+    # Declared by the engine, no frame written: grouped in one line.
+    make_run(root / "none", *globe, n_steps=n, fields=("temperature",))
+    with open(root / "none" / "metadata.txt", "a") as handle:
+        handle.write("components=temperature,indirect_ir,primary_ir,illumination\n")
+    make_run(root / "complete", *globe, n_steps=4, fields=fields)
+    server = start(root)
+    try:
+        client = Client(server)
+        ids = {name: r["id"] for name, r in entry_ids(client).items()}
+
+        rec = client.json(f"/api/run/{ids['stride']}/record")
+        summary = rec["frames_summary"]
+        assert summary["incomplete"] and not rec["complete"]
+        # Complete fields first, then one line per field with some frames.
+        assert summary["lines"][0] == "temperature: all 501 steps", summary["lines"]
+        assert sorted(summary["lines"][1:]) == [
+            "direct_solar: 125 of 501 steps (every 4th step, steps 1 to 497)",
+            "illumination: 3 of 501 steps (every 2nd step, steps 3 to 7)"], summary["lines"]
+        by_field = {m["field"]: m["ranges"] for m in summary["missing"]}
+        assert by_field["direct_solar"].startswith("0, 2-4, 6-8") and by_field["direct_solar"].endswith("494-496, 498-500")
+        assert by_field["illumination"] == "0-2, 4, 6, 8-500"
+        assert max(len(line) for line in summary["lines"]) < 80, "a summary line is as long as the list"
+
+        summary = client.json(f"/api/run/{ids['irregular']}/record")["frames_summary"]
+        assert sorted(summary["lines"][1:]) == [
+            "direct_solar: 5 of 501 steps, gaps listed",
+            "illumination: 3 of 501 steps (steps 10 to 12 only)"], summary["lines"]
+        assert not any("every" in line for line in summary["lines"]), summary["lines"]
+        assert {m["field"] for m in summary["missing"]} == {"direct_solar", "illumination"}
+
+        summary = client.json(f"/api/run/{ids['none']}/record")["frames_summary"]
+        assert summary["incomplete"]
+        assert summary["lines"] == [
+            "temperature: all 501 steps",
+            "Not stored (0 of 501 steps): illumination, indirect_ir, primary_ir"], summary["lines"]
+        assert summary["missing"] == [], "fields with no frame need no list of missing steps"
+
+        rec = client.json(f"/api/run/{ids['complete']}/record")
+        assert rec["complete"] and rec["frames_summary"] == {"incomplete": False, "lines": [], "missing": []}
+
+        # The page shows the lines, the missing steps behind a toggle a keyboard reaches.
+        status, _, script = client.get("/static/js/viewer.js", token=False)
+        assert b"frames_summary" in script and b"show missing steps" in script
+        # The note under the colorbar at a step without a frame points here, the one place
+        # that lists the missing frames.
+        assert b"see the run record" in script
+        assert b"createElement('details')" in script and b"createElement('summary')" in script
+        status, _, page = client.get("/", token=False)
+        assert b'<div id="run-record"' in page
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_written_pattern_claims_stride_only_when_exact(tmp):
+    """The stride rule on its own: exact arithmetic sequences only, three steps or more."""
+    from ptm_workbench.library import _written_pattern, frames_summary
+    assert _written_pattern([5]) == "step 5 only"
+    assert _written_pattern([2, 9]) == "steps 2 and 9 only"
+    assert _written_pattern([0, 1, 2, 3]) == "steps 0 to 3 only"
+    assert _written_pattern([0, 3, 6, 9]) == "every 3rd step, steps 0 to 9"
+    assert _written_pattern(list(range(0, 300, 11))) == "every 11th step, steps 0 to 297"
+    assert _written_pattern(list(range(0, 300, 21))) == "every 21st step, steps 0 to 294"
+    assert _written_pattern([0, 3, 6, 10]) == "gaps listed"
+    assert _written_pattern([0, 2, 4, 6, 8, 9]) == "gaps listed"
+    # The record's count and the steps on disk disagree: no pattern is claimed.
+    frames = [{"field": "a", "found": 3, "expected": 10, "missing": "1-2, 4-5, 7-9"}]
+    assert frames_summary(frames, {"a": [0, 3]})["lines"] == ["a: 3 of 10 steps, gaps listed"]
 
 
 def test_start_does_no_name_lookup(tmp):
@@ -1217,7 +1299,7 @@ def test_export_endpoints(tmp):
             (dict(body, name="../escape"), "file name"),
             (dict(body, name=".hidden"), "file name"),
             (dict(body, field="no_such_field"), "no field"),
-            (dict(body, step=99), "not written at step 99"),
+            (dict(body, step=99), "no stored frame at step 99"),
             (dict(body, limits=[300.0, 200.0]), "must be above"),
             (dict(body, cmap="jet"), "color map must be one of"),
             (dict(body, view="globe"), "view must be"),
@@ -1295,90 +1377,14 @@ def test_export_endpoints(tmp):
         server.server_close()
 
 
-def test_record_frames_summary(tmp):
-    """Incomplete runs are summarized in short lines, a stride stated only when exact."""
-    globe = icosphere(RADIUS_M, levels=1)
-    root = tmp / "library"
-    n = 501
-    fields = ("temperature", "direct_solar", "illumination")
-    # The polar case: every 4th step from step 1, none of the last three steps.
-    make_run(root / "stride", *globe, n_steps=n, fields=fields,
-             steps_of={"direct_solar": range(1, 498, 4), "illumination": [3, 5, 7]})
-    # Irregular gaps: one step off the stride of 4 is no stride at all.
-    make_run(root / "irregular", *globe, n_steps=n, fields=fields,
-             steps_of={"direct_solar": [0, 4, 8, 13, 16], "illumination": [10, 11, 12]})
-    # Declared by the engine, no frame written: grouped in one line.
-    make_run(root / "none", *globe, n_steps=n, fields=("temperature",))
-    with open(root / "none" / "metadata.txt", "a") as handle:
-        handle.write("components=temperature,indirect_ir,primary_ir,illumination\n")
-    make_run(root / "complete", *globe, n_steps=4, fields=fields)
-    server = start(root)
-    try:
-        client = Client(server)
-        ids = {name: r["id"] for name, r in entry_ids(client).items()}
-
-        rec = client.json(f"/api/run/{ids['stride']}/record")
-        summary = rec["frames_summary"]
-        assert summary["incomplete"] and not rec["complete"]
-        assert sorted(summary["lines"][:2]) == [
-            "direct_solar: 125 of 501 steps written (every 4th step, steps 1 to 497)",
-            "illumination: 3 of 501 steps written (every 2nd step, steps 3 to 7)"], summary["lines"]
-        assert summary["lines"][2:] == ["all steps written: temperature"], summary["lines"]
-        by_field = {m["field"]: m["ranges"] for m in summary["missing"]}
-        assert by_field["direct_solar"].startswith("0, 2-4, 6-8") and by_field["direct_solar"].endswith("494-496, 498-500")
-        assert by_field["illumination"] == "0-2, 4, 6, 8-500"
-        assert max(len(line) for line in summary["lines"]) < 80, "a summary line is as long as the list"
-
-        summary = client.json(f"/api/run/{ids['irregular']}/record")["frames_summary"]
-        assert sorted(summary["lines"][:2]) == [
-            "direct_solar: 5 of 501 steps written, gaps listed",
-            "illumination: 3 of 501 steps written (steps 10 to 12 only)"], summary["lines"]
-        assert not any("every" in line for line in summary["lines"]), summary["lines"]
-        assert {m["field"] for m in summary["missing"]} == {"direct_solar", "illumination"}
-
-        summary = client.json(f"/api/run/{ids['none']}/record")["frames_summary"]
-        assert summary["incomplete"]
-        assert summary["lines"] == [
-            "not written (0 of 501 steps): illumination, indirect_ir, primary_ir",
-            "all steps written: temperature"], summary["lines"]
-        assert summary["missing"] == [], "fields with no frame need no list of missing steps"
-
-        rec = client.json(f"/api/run/{ids['complete']}/record")
-        assert rec["complete"] and rec["frames_summary"] == {"incomplete": False, "lines": [], "missing": []}
-
-        # The page shows the lines, the missing steps behind a toggle a keyboard reaches.
-        status, _, script = client.get("/static/js/viewer.js", token=False)
-        assert b"frames_summary" in script and b"show missing steps" in script
-        assert b"createElement('details')" in script and b"createElement('summary')" in script
-        status, _, page = client.get("/", token=False)
-        assert b'<div id="run-record"' in page
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
-def test_written_pattern_claims_stride_only_when_exact(tmp):
-    """The stride rule on its own: exact arithmetic sequences only, three steps or more."""
-    from ptm_workbench.library import _written_pattern, frames_summary
-    assert _written_pattern([5]) == "step 5 only"
-    assert _written_pattern([2, 9]) == "steps 2 and 9 only"
-    assert _written_pattern([0, 1, 2, 3]) == "steps 0 to 3 only"
-    assert _written_pattern([0, 3, 6, 9]) == "every 3rd step, steps 0 to 9"
-    assert _written_pattern(list(range(0, 300, 11))) == "every 11th step, steps 0 to 297"
-    assert _written_pattern(list(range(0, 300, 21))) == "every 21st step, steps 0 to 294"
-    assert _written_pattern([0, 3, 6, 10]) == "gaps listed"
-    assert _written_pattern([0, 2, 4, 6, 8, 9]) == "gaps listed"
-    # The record's count and the steps on disk disagree: no pattern is claimed.
-    frames = [{"field": "a", "found": 3, "expected": 10, "missing": "1-2, 4-5, 7-9"}]
-    assert frames_summary(frames, {"a": [0, 3]})["lines"] == ["a: 3 of 10 steps written, gaps listed"]
-
-
 TESTS = [
     test_geometry_layout_and_local_frame,
     test_series_layout,
     test_scrub_paths_and_labels,
     test_vendored_files_match_vendor_record,
     test_step_without_frame_is_a_quiet_note,
+    test_record_frames_summary,
+    test_written_pattern_claims_stride_only_when_exact,
     test_start_does_no_name_lookup,
     test_access_checks,
     test_library_listing_and_no_paths,
@@ -1395,8 +1401,6 @@ TESTS = [
     test_compare_solar_geometry,
     test_compare_sun_elevation_and_missing_record,
     test_export_endpoints,
-    test_record_frames_summary,
-    test_written_pattern_claims_stride_only_when_exact,
 ]
 
 

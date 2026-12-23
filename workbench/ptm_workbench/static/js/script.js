@@ -40,7 +40,7 @@ export function buildScript(state) {
     L.push('values = run.frame(FIELD, STEP)  # float32, one value per facet, the values behind the colors');
     if (field.note) L.push(...commentLines(field.note));
   } else {
-    L.push(`values = None  # ${field.name} was not written at this step`);
+    L.push(`values = None  # ${field.name} has no stored frame at this step`);
   }
   const how = limits ? limits.charAt(0).toLowerCase() + limits.slice(1) : 'as shown';
   L.push(`LO, HI = ${pyFloat(lo)}, ${pyFloat(hi)}  # color limits (${how}); colormap ${py(colormap)}`);
