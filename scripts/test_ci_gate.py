@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
 """Self-test for ``scripts/ci_gate.py``: the truth table of the ``ci gate`` job.
 
-Every row replays the gate's verdict on the REAL ``.github/workflows/ci.yml``
-with a mocked ``needs`` context and mocked per-leg results from the Actions
-API, so the cases are the job sets each kind of event actually creates (the
-``changes`` job's classes). A gate that cannot fail is not a gate, so most
-rows are failures: a Linux leg failing or canceled, a non-matrix job failing,
-``changes`` failing (both matrix jobs skipped), the API unreadable on a
-non-success aggregate, and the self-checks (a job missing from ``needs``, a
-job-level ``if:``, an unknown continue-on-error form).
-
-The macOS rows are run twice: on ci.yml as it is, where the macOS legs are
-non-blocking exactly when the two ``continue-on-error`` lines are present,
-and on a copy with those lines deleted, where a macOS failure must fail the
-gate. Both possible ways GitHub may report a failed continue-on-error leg in
-the aggregate (``success`` or ``failure``) are covered.
+Each row runs the gate's verdict on the repository's own
+``.github/workflows/ci.yml`` with a mocked ``needs`` context and mocked
+per-leg results from the Actions API, for the job sets each kind of event
+creates. Most rows must fail: a Linux leg failing or canceled, a non-matrix
+job failing, ``changes`` failing (both matrix jobs skipped), the API
+unreadable with a non-success aggregate, and the workflow checks (a job
+missing from ``needs``, a job-level ``if:``, an unknown ``continue-on-error``
+form). The macOS rows run on ci.yml as it is and on a copy without the
+``continue-on-error`` lines, where a macOS failure must fail the gate, with
+the failed leg reported in the aggregate as ``success`` and as ``failure``.
+The ci-gate job's ``needs:`` list in ci.yml and the command-line exit codes
+are checked too.
 
 Run directly::
 
@@ -57,11 +55,28 @@ failures = 0
 
 
 def event(py_os, cpu_os, leg=None, agg=None, single=None, api=True):
-    """needs + API legs for one event.
+    """Mocked ``needs`` context and API legs for one event.
 
-    py_os/cpu_os: the OS lists `changes` planned. leg: {(job, os): concl}
-    overrides (default success). agg: {job: result} overrides of the
-    aggregate. single: {job: result} for the non-matrix jobs.
+    Parameters
+    ----------
+    py_os, cpu_os : list of str
+        OS legs planned for ``python-layer`` and ``build-and-test``.
+    leg : dict, optional
+        ``{(job, os): conclusion}`` overrides. Other legs conclude
+        ``success``.
+    agg : dict, optional
+        ``{job: result}`` overrides of a matrix job's aggregate result.
+    single : dict, optional
+        ``{job: result}`` for the non-matrix jobs. Default ``success``.
+    api : bool, optional
+        If False, the legs are returned as None (API unreadable).
+
+    Returns
+    -------
+    needs : dict
+        The mocked ``needs`` context.
+    legs : list of dict or None
+        Mocked API jobs, including the gate's own job with no conclusion.
     """
     leg, agg, single = leg or {}, agg or {}, single or {}
     needs, legs = {}, []
@@ -81,6 +96,12 @@ def event(py_os, cpu_os, leg=None, agg=None, single=None, api=True):
 
 
 def row(label, expect, needs, legs, wf=WF, want_warning=None):
+    """Print one truth-table row and count it as failed if it does not hold.
+
+    The row holds when the gate's verdict equals ``expect`` ("PASS" or
+    "FAIL") and, if ``want_warning`` is not None, when the gate warned if and
+    only if ``want_warning`` is True.
+    """
     global failures
     errors, warnings, _ = ci_gate.evaluate(needs, wf, legs)
     got = "FAIL" if errors else "PASS"
@@ -179,8 +200,8 @@ wf_coe = ci_gate.parse_workflow(WF_TEXT.replace(
 row("an unknown continue-on-error form", "FAIL", *event(BOTH, BOTH),
     wf=wf_coe)
 
-# The ci-gate job's literal `needs:` list in ci.yml covers every job, so a
-# forgotten job is caught here, before any run, as well as at run time.
+# The ci-gate job's literal `needs:` list in ci.yml must name every other
+# job, so a missing job is caught here as well as at run time.
 m = re.search(r"^  ci-gate:\n(?:    .*\n|\n)*?    needs:\s*\[([^\]]*)\]",
               WF_TEXT, re.M)
 listed = {s.strip() for s in m.group(1).split(",")} if m else set()
@@ -192,7 +213,7 @@ if not m or listed != want:
 else:
     print(f"  [ok ] ci-gate needs in ci.yml list all {len(want)} jobs")
 
-# The command line: exit codes and offline replay.
+# The command line: offline replay exits 0 on a pass and 1 on a fail.
 with tempfile.TemporaryDirectory() as td:
     for label, (needs, legs), code in (
         ("CLI replay, all green", event(BOTH, BOTH), 0),

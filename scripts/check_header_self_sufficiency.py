@@ -1,47 +1,34 @@
 #!/usr/bin/env python3
-"""Every listed header must compile ALONE, and every listed file must include
+"""Every listed header must compile alone, and every listed file must include
 what it uses.
 
-Why this exists: libstdc++ and libc++ disagree about what a standard header
-pulls in transitively. This repo is developed on macOS/libc++ and built in CI on
-Linux/libstdc++, so a header that quietly relies on `<vector>` dragging in
-`<cstdint>` compiles here and fails there. That is a CI round-trip per missing
-include, and this branch spent one on exactly `uint64_t`.
+libstdc++ and libc++ differ in which standard headers each header pulls in.
+Code developed against libc++ on macOS can rely on, for example, <vector>
+providing <cstdint>, and then fail to compile with libstdc++ on Linux. Two
+checks find this without a Linux build:
 
-Two checks, because neither alone is sufficient:
+1. Standalone compile. For each file in HEADERS, a one-line translation unit
+   that includes only that header is compiled with
+   ``clang++ -std=c++17 -fsyntax-only``. This finds a header that depends on
+   its includer's includes. libc++ is lenient, so passing here is not enough.
 
-1. STANDALONE COMPILE. A one-line translation unit that includes only the
-   header. This catches a header that depends on its includer's includes --
-   the failure mode that hits every consumer, not just the strict compiler.
-   Necessary but NOT sufficient: libc++ is lenient, so a header can pass here
-   and still fail on libstdc++.
+2. Symbol audit. The std:: and C-library names each file in FILES uses
+   (comments, string literals and #include lines removed) are matched
+   against the headers the C++ standard requires for them (NEED), not against
+   what the local library happens to provide.
 
-2. SYMBOL AUDIT. Each file's std:: and C-library usages are matched against the
-   headers the STANDARD requires for them, not against what the local library
-   happens to provide. This is the part that catches the libstdc++-only
-   failures without having libstdc++.
-
-The GPU translation units (2026-08-22). Everything under src/cpp/gpu is
-compiled ONLY with PTM_ENABLE_GPU=ON, and until the gpu-portable-isa CI job
-existed that combination had never been built on Linux at all -- so this whole
-subtree carried its libc++-transitive includes unchallenged for years.
-src/cpp/gpu/thermal_gpu_pool.cpp used std::this_thread::sleep_for with no
-<thread>, and its first Linux compile failed on exactly that. Those files are
-now in FILES.
-
-GPU_REGION_FILES is a third mode for the shared translation units --
-radiation_exchange.cpp, ptm_thermal_sim.cpp, the GPU tests -- that compile in
-BOTH configurations. Only the text inside their `#ifdef PTM_GPU_OPENCL` blocks
-is audited. That is deliberate: what those blocks use is invisible to the
-CPU-only Linux CI leg, whereas the rest of each file is already proven against
-libstdc++ every time that leg goes green. Auditing them whole would drag in
-pre-existing include-what-you-use debt that no compiler has ever objected to,
-and a gate that reports things nobody will fix is a gate people switch off.
+The sources under src/cpp/gpu compile only with PTM_ENABLE_GPU=ON, which the
+CPU-only Linux CI legs never build, so they are audited whole (GPU_FILES).
+The translation units in GPU_REGION_FILES compile in both configurations. Only
+their ``#ifdef PTM_GPU_OPENCL`` branches are audited, because the CPU Linux
+leg already compiles the rest against libstdc++.
 
 Usage:
     python3 scripts/check_header_self_sufficiency.py            # default file set
     python3 scripts/check_header_self_sufficiency.py FILE...    # explicit
-Exit code is the number of files with findings, so it is usable as a gate.
+FILE paths are relative to the repository root. A FILE is compiled standalone
+only if it is also in HEADERS. The exit status is the number of failed
+standalone compiles plus the number of files with missing includes (0 clean).
 """
 
 import os
@@ -60,9 +47,8 @@ HEADERS = [
     "src/cpp/radiation/radiosity_reconstruction.h",
 ]
 
-# Everything under src/cpp/gpu: compiled only with PTM_ENABLE_GPU=ON, so the
-# CPU-only CI legs never see it. Listed explicitly rather than globbed, so that
-# a new GPU source has to be added here consciously.
+# Everything under src/cpp/gpu, compiled only with PTM_ENABLE_GPU=ON. Listed
+# rather than globbed, so a new GPU source is added here by hand.
 GPU_FILES = [
     "src/cpp/gpu/bvh_gpu_pool.cpp",
     "src/cpp/gpu/bvh_gpu_pool.h",
@@ -91,8 +77,8 @@ GPU_FILES = [
     "src/cpp/gpu/thermal_opencl.h",
 ]
 
-# Shared translation units: audited ONLY inside their #ifdef PTM_GPU_OPENCL
-# blocks (see the module docstring for why the rest is left alone).
+# Shared translation units, audited only inside their PTM_GPU_OPENCL blocks
+# (module docstring).
 GPU_REGION_FILES = [
     "src/cpp/illumination/illumination_model.cpp",
     "src/cpp/illumination/illumination_model.h",
@@ -115,10 +101,10 @@ FILES = HEADERS + [
     "src/cpp/radiation/vf_dump_sparse.cpp",
 ] + GPU_FILES + GPU_REGION_FILES
 
-# symbol pattern -> the header(s) the STANDARD requires. A tuple means any one
-# of them satisfies the usage (std::exception is declared in <exception>, and
-# <stdexcept> is required to include it; std::abs has integer and
-# floating-point overloads in <cstdlib> and <cmath> respectively).
+# Symbol pattern -> the header(s) the C++ standard requires. A tuple means any
+# one of them satisfies the usage: std::exception is declared in <exception>,
+# which <stdexcept> is required to include, and std::abs has integer and
+# floating-point overloads in <cstdlib> and <cmath>.
 NEED = {
     r'\bstd::string\b|\bstd::to_string\b|\bstd::sto[dilf]\w*\b|\bstd::getline\b'
     r'|\bstd::string_view\b': 'string',
@@ -189,7 +175,10 @@ NEED = {
 
 
 def strip_noncode(src):
-    """Remove comments and string literals -- a word in prose is not a usage."""
+    """Source text without comments, and with string literals emptied.
+
+    A name in a comment or a string is not a usage.
+    """
     src = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
     src = re.sub(r'//[^\n]*', '', src)
     src = re.sub(r'"(\\.|[^"\\])*"', '""', src)
@@ -197,6 +186,20 @@ def strip_noncode(src):
 
 
 def standalone(header):
+    """Compile a translation unit that includes only ``header``.
+
+    Parameters
+    ----------
+    header : str
+        Path under ``src/cpp/``, relative to the repository root.
+
+    Returns
+    -------
+    ok : bool
+        True if clang++ accepted it.
+    stderr : str
+        The compiler's diagnostics.
+    """
     with tempfile.TemporaryDirectory() as d:
         tu = os.path.join(d, "t.cpp")
         rel = header.split("src/cpp/", 1)[1]
@@ -211,15 +214,22 @@ def standalone(header):
 
 
 def gpu_regions(body):
-    """Just the text inside `#ifdef PTM_GPU_OPENCL` ... matching `#endif`.
+    """Lines inside ``#if``/``#ifdef`` blocks that test PTM_GPU_OPENCL.
 
-    Nested #if/#endif are tracked so a guard inside the block does not end it
-    early. Two exclusions keep the result honest:
-      * `#ifndef PTM_GPU_OPENCL` is the CPU-only fallback, not GPU code.
-      * an `#else`/`#elif` at the block's own depth ends the GPU branch; the
-        text after it is the CPU fallback and the CPU CI leg already compiles
-        it. Collecting it would let a symbol used only in the fallback be
-        reported as a GPU-only include gap -- a false positive.
+    Nested conditionals are tracked, so an inner ``#endif`` does not end the
+    block. ``#ifndef PTM_GPU_OPENCL`` blocks are not collected, and collection
+    stops at an ``#else`` or ``#elif`` at the block's own depth: both are the
+    CPU code, which the CPU CI leg already compiles.
+
+    Parameters
+    ----------
+    body : str
+        Source text, comments already removed.
+
+    Returns
+    -------
+    str
+        The collected lines, joined by newlines.
     """
     lines = body.split('\n')
     out, i, n = [], 0, len(lines)
@@ -244,6 +254,22 @@ def gpu_regions(body):
 
 
 def audit(path, gpu_regions_only=False):
+    """Standard headers a file uses but does not include.
+
+    Parameters
+    ----------
+    path : str
+        File relative to the repository root.
+    gpu_regions_only : bool, optional
+        Audit only the PTM_GPU_OPENCL branches (:func:`gpu_regions`).
+        Default False.
+
+    Returns
+    -------
+    list of tuple
+        Sorted ``(header, first matching usage)`` pairs. For a NEED entry
+        satisfied by any of several headers, the first is named.
+    """
     src = open(os.path.join(REPO, path)).read()
     incs = set(re.findall(r'#include\s*<([^>]+)>', src))
     body = strip_noncode(src)
@@ -261,6 +287,7 @@ def audit(path, gpu_regions_only=False):
 
 
 def main():
+    """Run both checks and return the number of findings (the exit status)."""
     files = sys.argv[1:] or FILES
     bad = 0
     print("--- standalone header compile ---")

@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""Self-test for the GitHub math checkers. No pytest, no deps.
+"""Self-test for the GitHub math checkers. No pytest, no dependencies.
 
     python3 scripts/test_check_github_math.py
 
-Covers scripts/check_github_math.py (run in CI), tools/check_markdown_math.py and the
-shared macro list tools/github_math_macros.{py,txt}. The cases that matter:
+Covers scripts/check_github_math.py (run in CI), tools/check_markdown_math.py
+and the shared macro list tools/github_math_macros.{py,txt}. Checked here:
 
-  * Both checkers passed docs/thermal-model.md while GitHub showed 15 of its equations
-    broken: \\thickspace was printed in red and every \\tag{...} equation collapsed into a
-    column of symbols. They only modeled the Markdown stage. The blocked-macro cases below
-    pin that the renderer stage is checked too, in $...$, $$...$$, $`...`$ and ```math.
-  * The fixed forms (operator alone, \\thinspace before a unit, \\qquad \\text{(B1)}) must
-    pass, or the checkers would push authors back to the broken ones.
-  * A macro not yet seen working on GitHub is a warning, not an error: exit status 0.
-  * The allow list is derived from a saved GitHub page; --derive must report red nodes and
-    labeled rows (mlabeledtr) as failures, not as allowed macros.
+  * Both checkers flag a blocked macro (\\thickspace, \\tag) in $...$,
+    $$...$$, $`...`$ and ```math.
+  * The corrected forms (the operator alone, \\thinspace before a unit,
+    \\qquad \\text{(B1)}) produce no finding and no warning.
+  * A macro on neither list is a warning naming the macro, with exit status 0.
+    A blocked macro gives exit status 1.
+  * Deriving the lists from a saved GitHub page (``derive``) reports red nodes
+    and labeled rows (mlabeledtr) as failures, not as allowed macros.
+  * The data file blocks \\thickspace and \\tag, and no macro is both allowed
+    and blocked.
+
+Exit 0 when every case holds, 1 otherwise.
 """
 
 import importlib.util
@@ -28,6 +31,7 @@ ROOT = os.path.dirname(HERE)
 
 
 def load(name, path):
+    """Import the module at ``path`` under ``name``."""
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -42,6 +46,7 @@ _fail = 0
 
 
 def check(cond, what):
+    """Print ok or FAIL for one case and count failures."""
     global _fail
     print(("ok   " if cond else "FAIL ") + what)
     if not cond:
@@ -49,6 +54,7 @@ def check(cond, what):
 
 
 def write(tmp, name, text):
+    """Write ``text`` to ``tmp/name`` and return the path."""
     path = os.path.join(tmp, name)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(text)
@@ -61,7 +67,7 @@ BROKEN = {
     "thickspace inline": "Where $S_0 = 1361\\thickspace\\text{W m}^{-2}$ is used.\n",
     "thickspace in $`...`$": "Where $`a \\thickspace b`$ is used.\n",
     "tag in ```math": "Text.\n\n```math\nx = y \\tag{2}\n```\n\nMore.\n",
-    # The first display equation of docs/thermal-model.md as it was on main.
+    # An equation from docs/thermal-model.md written with blocked macros.
     "thermal-model B1": (
         "$$\\rho(z)\\thinspace c_p(T)\\thinspace \\frac{\\partial T}{\\partial t} "
         "\\thickspace=\\thickspace \\frac{\\partial}{\\partial z}\\negthinspace\\left[\\thinspace "
@@ -121,7 +127,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("\\alpha" in ok and "\\beta" in ok and "\\tag" not in ok and "\\thickspace" not in ok,
           f"derive: allowed = {sorted(ok)}")
 
-# The data file must keep the two measured failures blocked.
+# The data file must keep the two known failures blocked.
 allow, block = ghm.load()
 check({"\\thickspace", "\\tag"} <= set(block), "data file blocks \\thickspace and \\tag")
 check(not (allow & set(block)), "no macro is both allowed and blocked")

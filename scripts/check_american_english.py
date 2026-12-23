@@ -2,36 +2,28 @@
 """Check the repository for British spellings in prose, comments and UI text.
 
 PTM3D is written in American English: documentation, tutorials, code comments,
-docstrings and anything a user can see. This checker is the ratchet that keeps
-it that way, in the same spirit as ``scripts/check_github_math.py``.
+docstrings and anything a user can see. This checker reports a British
+spelling (``RULES``) anywhere in a text file, except where the British form is
+the correct text:
 
-It reports a British spelling anywhere in a text file, with two escape hatches
-for the cases where the British form is the correct text:
+1. ``ALLOW``, a table of (path suffix, substring) pairs for external strings
+   (OGC WKT unit names, quoted paper titles) and for code identifiers that
+   cannot be renamed without breaking callers or saved data.
+2. The end-of-line marker ``american-english: allow`` on the line.
+3. Lines between ``american-english: allow-begin`` and
+   ``american-english: allow-end`` markers, for documentation that quotes the
+   spellings it forbids (in Markdown, inside an HTML comment).
 
-1. ``ALLOW`` below -- an explicit (path, substring) table for external strings
-   we do not own (OGC WKT unit names, quoted paper titles) and for code
-   identifiers that cannot be renamed without breaking callers or saved data.
-2. An end-of-line marker ``american-english: allow`` on the offending line, for
-   one-off cases in files that do not yet have an ALLOW entry. For a run of
-   lines -- documentation that has to quote the spellings it forbids -- bracket
-   them with ``american-english: allow-begin`` and ``american-english:
-   allow-end`` (in a comment, so an HTML comment in Markdown).
+This file and its self-test are not scanned: the rule table and the test
+fixtures are lists of British spellings. Binary and SPICE kernel extensions,
+third_party/ and the SPICE data directories are skipped. Jupyter notebooks are
+parsed as JSON and only cell sources and textual outputs are read, because
+base64 image data matches these patterns by chance. A notebook that cannot be
+parsed is reported on stderr and not scanned.
 
-This file and its self-test exempt themselves: the rule table and the test
-fixtures *are* lists of British spellings.
-
-Jupyter notebooks are parsed as JSON, not scanned as text: only cell sources
-and *textual* outputs are read. A prose spelling a notebook prints is a real
-hit and is reported; base64 image data is never scanned, because random bytes
-match these patterns and the hits move every time a figure is redrawn.
-
-`scripts/test_check_american_english.py` pins all of that, including the exit
-code. Run it after touching this file.
-
-A word that is correct in American English must never enter ``RULES``. Two that
-bite people: ``cancellation`` keeps its double L in American usage (only
-``canceled``/``canceling`` drop one), and ``analyses`` is the ordinary plural of
-``analysis``. Both are absent from the table on purpose.
+A word that is correct in American English must never enter ``RULES``:
+``cancellation`` keeps its double L, and ``analyses`` is the plural of
+``analysis``.
 
 Usage::
 
@@ -39,11 +31,11 @@ Usage::
     python3 scripts/check_american_english.py PATH ...   # specific paths
     python3 scripts/check_american_english.py --exclude docs/tutorials/notebooks/
 
-Exits 1 if any un-allowed British spelling is found, and 2 on a usage error --
-including an unrecognized flag. The argument parser is deliberately STRICT: a
-hand-rolled loop used to treat anything that was not ``--exclude`` as a PATH, so
-``--help`` was opened as a file, found missing, skipped, and reported
-``check_american_english: clean`` with exit 0. Every typo'd flag "passed".
+Exit status: 0 clean (also when --exclude removes every PATH named), 1 when a
+British spelling is found, 2 on a usage error such as an unrecognized flag,
+and 3 when the default scan has nothing to scan (git could not list the
+tracked files, listed none, or --exclude removed them all).
+``scripts/test_check_american_english.py`` tests these cases.
 """
 
 import argparse
@@ -54,8 +46,8 @@ import subprocess
 import sys
 
 # --- the rule table ---------------------------------------------------------
-# (regex, suggestion). Matched case-insensitively with word boundaries; the
-# regex body is the *interior* of the word, so a rule fires on inflections too.
+# (regex, suggestion). Each regex is matched case-insensitively between word
+# boundaries. Most include \w* on either side, so they match inflections too.
 RULES = [
     # -our -> -or
     (r"\w*colour\w*", "color"),
@@ -79,11 +71,8 @@ RULES = [
     (r"(theatre|calibre|sombre|sceptre|spectre|lustre|meagre|manoeuvre)\w*",
      "-er"),
     # -ise / -isation / -yse -> -ize / -ization / -yze
-    # `optimis` carries a lookahead the rest of this row does not need:
-    # bare `\w*optimis\w*` also matches OPTIMISTIC, which is correct American
-    # English (opt-imis-tic). That is exactly the class of false positive the
-    # module docstring warns against, and it fires on ordinary numerics prose
-    # ("optimistic by 8.8x"). The verb forms are still caught.
+    # `optimis` takes a lookahead so that "optimistic", which is correct
+    # American English, does not match. The verb forms still do.
     (r"\w*(normalis|initialis|optimis(?=e|ed|es|ing|ation|er|ers)"
      r"|minimis|maximis|summaris|recognis"
      r"|organis|discretis|parameteris|visualis|utilis|stabilis|synchronis"
@@ -97,8 +86,8 @@ RULES = [
      r"|characteris(?=e|ed|es|ing|ation)|realis(?=e|ed|es|ing)"
      r"|polaris(?=e|ed|es|ing|ation)|emphasis(?=e|ed|es|ing)"
      r"|synthesis(?=e|ed|es|ing)|hypothesis(?=e|ed|es|ing))\w*", "-ize"),
-    # NOTE: `analyses` is deliberately absent -- it is the ordinary American
-    # plural of `analysis`. Only the verb forms are British here.
+    # `analyses` is excluded: it is the plural of `analysis`. Only the verb
+    # forms are British.
     (r"\w*(analyse(?!s)|analysed|analysing|analyser|paralys(e(?!s)|ed|ing)"
      r"|catalys(e(?!s)|ed|ing)|hydrolys(e(?!s)|ed|ing))\w*", "-yze"),
     # doubled consonant before a suffix
@@ -133,13 +122,13 @@ RULES = [
 _COMPILED = [(re.compile(r"\b(?:" + pat + r")\b", re.IGNORECASE), hint)
              for pat, hint in RULES]
 
-# --- deliberate exceptions --------------------------------------------------
+# --- exceptions ----------------------------------------------------------------
 # (path suffix, substring that must appear on the line, why).
 # A line matches an entry only if BOTH the path and the substring match, so an
 # allowlist entry cannot accidentally silence an unrelated hit in the same file.
 ALLOW = [
-    # OGC WKT / EPSG spell the SI base unit "metre". These strings are parsed
-    # by GDAL and by other people's tools; they are not our prose.
+    # OGC WKT and EPSG spell the SI base unit "metre". GDAL and other tools
+    # parse these strings, so they stay as written.
     ("gui/gui_core/data_exporter.py", 'UNIT["metre",1]',
      "OGC WKT unit name"),
     ("src/python/ptm_cog.py", 'UNIT["metre",1]',
@@ -149,8 +138,7 @@ ALLOW = [
      "quoted paper title"),
     ("docs/appendix-d-exosphere-model-full.md", "Murphy, D.M. & Koop",
      "quoted paper title"),
-    # Code identifiers. Renaming these breaks callers or saved data, so the
-    # British spelling stays until someone does a deliberate API change.
+    # Code identifiers. Renaming these would break callers or saved data.
     ("src/cpp/gpu/bvh_gpu_pool.cpp", "honourPause",
      "function identifier; never renamed"),
     ("gui/gui_core/data_exporter.py", "self._cancelled",
@@ -169,9 +157,8 @@ INLINE_ALLOW = "american-english: allow"
 BLOCK_BEGIN = "american-english: allow-begin"
 BLOCK_END = "american-english: allow-end"
 
-# Two files are, by construction, corpora of British spellings: this one (its
-# rule table) and its self-test (its fixtures). Scanning either is meaningless,
-# and allow-listing line by line would rot on the next edit.
+# This file (its rule table) and its self-test (its fixtures) are lists of
+# British spellings, so they are not scanned.
 SELF_EXEMPT = {
     os.path.abspath(__file__),
     os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -191,22 +178,27 @@ SKIP_PREFIXES = ("third_party/", "data/spice/", "data/kernels/")
 class GitUnavailable(RuntimeError):
     """git could not list the tracked files, so the default scan cannot run.
 
-    NOT the same thing as a clean tree, and the difference used to be invisible:
-    `tracked_files()` returned `[]` on every git failure, `main` printed
-    "no files to check" and returned 0, and a gate that had scanned NOTHING was
-    indistinguishable at the exit code from one that had scanned 1,100 files and
-    found nothing wrong. On this machine that is a live path, not a hypothetical:
-    `/usr/bin/git` is the xcrun shim and exits 1, and the checkout sits on
-    OneDrive, where the working tree can be evicted out from under a command.
+    ``main`` turns this into exit status 3, which is distinct from a clean
+    result.
     """
 
 
 def tracked_files():
-    """Every tracked file, via the git binary that works on this machine.
+    """Every tracked file of the repository in the current directory.
 
-    Raises :class:`GitUnavailable` -- with what each candidate said -- rather
-    than returning an empty list. A caller that wants the old behavior has to
-    ask for it in as many words.
+    The CommandLineTools git is tried first, then ``git`` on PATH, because on
+    some macOS machines ``/usr/bin/git`` is a shim that exits 1.
+
+    Returns
+    -------
+    list of str
+        Paths relative to the repository root. May be empty.
+
+    Raises
+    ------
+    GitUnavailable
+        If no candidate git ran successfully. The message holds what each
+        one reported.
     """
     attempts = []
     for git in ("/Library/Developer/CommandLineTools/usr/bin/git", "git"):
@@ -226,6 +218,10 @@ def tracked_files():
 
 
 def walk(paths):
+    """Yield each file path, and every file under each directory path.
+
+    ``.git`` and ``__pycache__`` directories are not entered.
+    """
     for p in paths:
         if os.path.isdir(p):
             for root, dirs, names in os.walk(p):
@@ -237,6 +233,7 @@ def walk(paths):
 
 
 def allowed(path, line):
+    """True if ``ALLOW`` or the inline marker exempts this line of ``path``."""
     for suffix, needle, _why in ALLOW:
         if path.endswith(suffix) and needle in line:
             return True
@@ -244,23 +241,23 @@ def allowed(path, line):
 
 
 # --- notebooks --------------------------------------------------------------
-# A .ipynb is JSON, and a re-executed one carries megabytes of base64 image
-# data on single lines. Scanning it raw finds "British spellings" in PNG bytes
-# -- `...SfACrGReYZMCj...` matches `grey` -- and those hits move every time the
-# figure is redrawn, so they can never be allow-listed away. Parse the JSON and
-# read only the parts a human wrote or the kernel printed.
-#
-# Output MIME types are ALLOW-listed, not block-listed: a new binary bundle
-# (image/webp, application/vnd.plotly.v1+json) must default to "not scanned".
+# A notebook carries base64 image data on single lines, in which these
+# patterns match by chance (`...SfACrGReYZMCj...` contains `grey`), and such
+# hits move each time the figure is redrawn. Only the text a person wrote or
+# the kernel printed is read. Output MIME types are listed as textual, so any
+# other bundle (image/webp, application/vnd.plotly.v1+json) is not scanned.
 TEXTUAL_MIME = ("text/plain", "text/html", "text/markdown", "text/latex")
 
-# text/html legitimately carries <img src="data:image/png;base64,...">, so
-# strip embedded data URIs even from the textual bundles.
+# text/html can carry <img src="data:image/png;base64,...">, so data URIs are
+# removed from the textual bundles too.
 _DATA_URI = re.compile(r"data:[\w.+-]+/[\w.+-]+;base64,[A-Za-z0-9+/=\s]*")
 
 
 def _as_lines(value):
-    """nbformat stores multi-line text as a list of strings, or as one string."""
+    """Lines of an nbformat text field, stored as one string or a list of strings.
+
+    Any other value gives an empty list.
+    """
     if isinstance(value, str):
         return value.split("\n")
     if isinstance(value, list):
@@ -273,14 +270,27 @@ def _as_lines(value):
 
 
 def notebook_lines(text):
-    """Prose-bearing lines of a notebook, in file order.
+    """Text lines of a notebook, in file order.
 
-    Yields the cell sources and the *textual* outputs -- a printed British
-    spelling is a real hit and must still be caught. Image, PDF and any other
-    non-textual output bundle is skipped entirely.
+    Yields cell sources, stream outputs, the ``TEXTUAL_MIME`` entries of
+    execute_result and display_data outputs (data URIs removed), and the name,
+    value and traceback of error outputs. A British spelling a notebook prints
+    is a hit.
 
-    Raises ValueError if the file is not a notebook we understand, so the
-    caller can fall back rather than silently scanning nothing.
+    Parameters
+    ----------
+    text : str
+        Contents of the .ipynb file.
+
+    Yields
+    ------
+    str
+        One line of text.
+
+    Raises
+    ------
+    ValueError
+        If the text is not JSON (json.JSONDecodeError) or has no ``cells``.
     """
     nb = json.loads(text)
     if not isinstance(nb, dict) or "cells" not in nb:
@@ -311,13 +321,24 @@ def notebook_lines(text):
 
 
 def _number_against_source(lines, raw):
-    """Best-effort raw-file line numbers for text pulled out of a notebook.
+    """Approximate raw-file line numbers for text taken from a notebook.
 
     nbformat writes each source line as its own JSON string on its own file
-    line, so the escaped text can be found in the raw file. The pointer only
-    advances, because notebook order is file order. Falls back to 0 -- shown as
-    a bare path -- when a line cannot be located, which is honest about the
-    fact that the number is a convenience, not a parse position.
+    line, so the JSON-escaped text is searched for in the raw file. The search
+    only moves forward, because notebook order is file order. A blank line, or
+    one that cannot be found, gets line number 0.
+
+    Parameters
+    ----------
+    lines : list of str
+        Output of :func:`notebook_lines`.
+    raw : str
+        Contents of the .ipynb file.
+
+    Returns
+    -------
+    list of tuple
+        ``(line number, line)`` for each entry of ``lines``.
     """
     raw_lines = raw.split("\n")
     out, ptr = [], 0
@@ -334,6 +355,22 @@ def _number_against_source(lines, raw):
 
 
 def check(path):
+    """British spellings in one file.
+
+    Parameters
+    ----------
+    path : str
+        File to scan.
+
+    Returns
+    -------
+    list of tuple
+        ``(line number, matched word, suggestion, first 120 characters of
+        the stripped line)``, each distinct word once per line. Empty for this
+        file and its self-test, skipped extensions and prefixes, a file that
+        cannot be opened, a file with a NUL byte in its first 4096
+        characters, and a notebook that cannot be parsed.
+    """
     if os.path.abspath(path) in SELF_EXEMPT:
         return []
     if os.path.splitext(path)[1].lower() in SKIP_EXTENSIONS:
@@ -353,8 +390,8 @@ def check(path):
         try:
             lines = list(notebook_lines(text))
         except (ValueError, json.JSONDecodeError) as exc:
-            # Never fall through to a raw scan of a notebook we could not
-            # parse -- that is the base64 false-positive path. Fail loudly.
+            # A raw scan would report base64 matches, so the notebook is
+            # reported on stderr and skipped. The exit status is unaffected.
             print(f"{norm}: cannot parse as a notebook ({exc}); NOT scanned",
                   file=sys.stderr)
             return []
@@ -373,9 +410,8 @@ def check(path):
             continue
         if in_block or allowed(norm, line):
             continue
-        # Dedupe on the EXACT text, not a case-folded key: "Cancelled" and
-        # "cancelled" on one line are two separate things to fix, and folding
-        # them together hides the second one.
+        # Repeats are removed on the exact text, so "Cancelled" and
+        # "cancelled" on one line are reported separately.
         seen = set()
         for rx, hint in _COMPILED:
             for m in rx.finditer(line):
@@ -387,6 +423,7 @@ def check(path):
 
 
 def _parser():
+    """The command-line parser."""
     p = argparse.ArgumentParser(
         prog="check_american_english.py",
         description="Report British spellings in prose, comments and UI text.",
@@ -407,23 +444,14 @@ def _parser():
 
 
 def main(argv):
-    # STRICT. argparse exits 2 with a usage message on an unrecognized flag and
-    # 0 on --help; the loop this replaced silently filed both under "a path to
-    # check" and then printed "clean". A gate that cannot be misinvoked loudly
-    # is a gate that reports success for arguments it never understood.
-    #
-    # `parse_intermixed_args`, not `parse_args`: the hand-rolled loop accepted
-    # flags and paths in any order, and callers use that
-    # (`... a.py --exclude docs/ b.py`). Plain `parse_args` rejects the trailing
-    # path with the SAME exit code as a typo, which would turn this from a
-    # strictness fix into a broken CI gate.
+    """Scan the named paths or the tracked tree and return the exit status."""
+    # argparse exits 2 on an unrecognized flag, so a mistyped flag is never
+    # taken for a path. parse_intermixed_args accepts flags and paths in any
+    # order (`a.py --exclude docs/ b.py`), which parse_args would reject.
     args = _parser().parse_intermixed_args(argv[1:])
     excludes = args.exclude
-    # The DEFAULT scan is the whole tracked tree, and "I could not get that
-    # list" has to be told apart from "I got it and it was clean". Both used to
-    # be exit 0 with a line on stderr; a wrapper reading only $? could not see
-    # the difference, and neither could CI. Exit 3, its own code, so a caller
-    # can act on it without parsing text.
+    # The default scan is the whole tracked tree. Failing to list it is exit
+    # status 3, distinct from a clean result.
     if args.paths:
         paths = args.paths
         scanning_tracked_tree = False
@@ -446,10 +474,9 @@ def main(argv):
                  if not any(p.replace(os.sep, "/").startswith(x)
                             for x in excludes if x)]
     if not paths:
-        # Reachable two ways, and only one of them is the caller's own doing:
-        # --exclude that filters everything out. That stays exit 0 -- the user
-        # asked for it and the message says what happened -- but a DEFAULT scan
-        # emptied by --exclude scanned nothing it was asked to, and says so.
+        # --exclude removed every path. For PATHs named on the command line
+        # that is the caller's choice (exit 0). For the default scan nothing
+        # was checked (exit 3).
         if scanning_tracked_tree:
             print("check_american_english: FAILED TO RUN -- --exclude removed "
                   "every tracked file, so NOTHING was checked.", file=sys.stderr)

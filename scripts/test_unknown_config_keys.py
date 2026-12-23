@@ -5,15 +5,18 @@ Runs `ptm_thermal_sim --validate-config` (parse only: no mesh, no SPICE, no
 simulation) on small generated configs and checks four things:
 
   K1  a misspelled key (thermal.equilibration_orbit) and an unknown section are
-      each named in a WARNING, and the run is still accepted (rc 0);
+      each named as an unknown key, and the config is still accepted, with
+      warnings (rc 0);
   K2  an unrecognized command-line flag and a stray positional argument are each
-      named in a WARNING;
-  K3  the shipped quickstart config, which uses only real keys, produces no
-      unknown-key warning (no false alarm);
+      named as unrecognized;
+  K3  examples/quickstart_moon_diurnal.yaml, which uses only real keys, is
+      accepted (rc 0) with no unknown-key warning;
   K4  keys the parser reads directly rather than through its default helper
       (sequences, sub-maps) are not reported as unknown.
 
 Usage: python3 scripts/test_unknown_config_keys.py [--binary build/bin/ptm_thermal_sim]
+
+Exit 0 when every check passes, 1 when one fails or the binary cannot be run.
 """
 import argparse
 import subprocess
@@ -25,12 +28,31 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 def validate(binary, cfg, extra=()):
+    """Run ``--validate-config`` on one config from the repository root.
+
+    Parameters
+    ----------
+    binary : str or pathlib.Path
+        The ptm_thermal_sim executable.
+    cfg : str or pathlib.Path
+        Config file.
+    extra : sequence of str, optional
+        Further command-line arguments.
+
+    Returns
+    -------
+    rc : int
+        Exit status of the engine.
+    output : str
+        Its stdout followed by its stderr.
+    """
     p = subprocess.run([str(binary), "--config", str(cfg), "--validate-config", *extra],
                        cwd=REPO, capture_output=True, text=True, timeout=120)
     return p.returncode, p.stdout + p.stderr
 
 
 def main():
+    """Run checks K1-K4 and exit 0 if all pass, 1 otherwise."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--binary", default=str(REPO / "build/bin/ptm_thermal_sim"))
@@ -38,6 +60,7 @@ def main():
     fails = 0
 
     def check(name, ok, detail=""):
+        """Print PASS or FAIL for one check, with ``detail`` on a failure."""
         nonlocal fails
         print(f"  [{name}] {'PASS' if ok else 'FAIL'}" + (f"  {detail}" if detail and not ok else ""))
         fails += not ok

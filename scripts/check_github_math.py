@@ -24,13 +24,12 @@ Use the letter-only equivalents instead, which pass through unchanged:
     \\{  -> \\lbrace           \\}  -> \\rbrace
     \\|  -> \\lVert / \\rVert
 
-Surviving the Markdown stage is not enough: GitHub's math renderer has its own macro set,
-smaller than stock MathJax's. tools/github_math_macros.txt lists what was measured on a real
-GitHub file view. A blocked macro is an error (\\thickspace prints in red; \\tag collapses the
-equation into a column, write \\qquad \\text{(B1)}); a macro not on the allow list is printed
-as a warning and does not change the exit status. This checker once suggested \\thickspace and
-\\medspace and passed pages that GitHub showed broken, because it modeled only the Markdown
-stage.
+GitHub's math renderer also has its own macro set, smaller than stock
+MathJax's. tools/github_math_macros.txt lists the macros seen to render, and
+seen to fail, on a GitHub file view (read through tools/github_math_macros.py).
+A blocked macro is an error: \\thickspace prints in red, and \\tag collapses
+the equation into a column (write \\qquad \\text{(B1)} instead). A macro on
+neither list is printed as a warning and does not change the exit status.
 
 For percent signs and underscores, move the character outside the math span.
 For multi-row environments, put each `\\\\` at the end of its own line inside a
@@ -45,9 +44,12 @@ Two further mistakes are reported:
     $|x|$ in a table row         the bare `|` ends the table cell; use \\lvert x \\rvert
 
 Usage:
-    python3 scripts/check_github_math.py [PATH ...]     # default: docs/ and *.md
+    python3 scripts/check_github_math.py [PATH ...]
 
-Exits 1 if any hostile sequence is found.
+A PATH is a Markdown file or a directory searched for *.md. Paths that do not
+exist are skipped. The default is docs/, README.md, INSTALL.md, CHANGELOG.md
+and src/cpp/exosphere/README.md. Exits 1 if any of the problems above is
+found, 0 otherwise.
 """
 
 import os
@@ -84,7 +86,11 @@ SUGGESTION = {
 
 
 def mask_code(text):
-    """Blank fenced code blocks and inline code spans, preserving offsets."""
+    """Blank fenced code blocks and inline code spans, preserving offsets.
+
+    ```math fences are blanked too. Their contents pass through Markdown
+    unescaped and are checked only for glued and blocked macros (``scan``).
+    """
     out = []
     in_fence = False
     fence_tok = None
@@ -105,7 +111,19 @@ def mask_code(text):
 
 
 def math_spans(masked):
-    """Yield (start, end) offsets of math content, blocks first."""
+    """Offsets of the math content of every ``$$`` block and ``$`` span.
+
+    Parameters
+    ----------
+    masked : str
+        Document text from :func:`mask_code`.
+
+    Returns
+    -------
+    list of tuple
+        ``(start, end)`` of the text between the delimiters, ``$$`` blocks
+        first. An inline span overlapping a block is skipped.
+    """
     spans = []
     taken = bytearray(len(masked))
     for m in MATH_BLOCK.finditer(masked):
@@ -120,6 +138,23 @@ def math_spans(masked):
 
 
 def scan(path):
+    """Problems GitHub would render wrongly in one Markdown file.
+
+    Parameters
+    ----------
+    path : str
+        Markdown file.
+
+    Returns
+    -------
+    findings : list of tuple
+        Sorted ``(line, token, context)``. ``token`` is the hostile
+        backslash sequence, ``"|"`` for a bare bar in a table-row math span,
+        ``"glued"`` for a glued control word, or ``"macro"`` for a blocked
+        macro (``context`` then holds the macro and the reason).
+    warnings : list of tuple
+        ``(line, macro)`` for macros on neither list.
+    """
     text = open(path, encoding="utf-8", errors="replace").read()
     masked = mask_code(text)
     findings = []
@@ -156,6 +191,7 @@ def scan(path):
 
 
 def collect(paths):
+    """Sorted Markdown files named in ``paths`` or found under its directories."""
     files = []
     for p in paths:
         if os.path.isdir(p):
@@ -168,6 +204,7 @@ def collect(paths):
 
 
 def main(argv):
+    """Scan the named or default paths and return the exit status."""
     paths = argv[1:] or ["docs", "README.md", "INSTALL.md", "CHANGELOG.md",
                          "src/cpp/exosphere/README.md"]
     files = collect([p for p in paths if os.path.exists(p)])
