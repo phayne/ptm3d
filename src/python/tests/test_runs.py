@@ -902,7 +902,8 @@ def test_record_view_factors_rebuilt_after_a_failed_load(tmp):
     write_log(root / "engine.log", root, [
         "Computing view factors for 80 faces...", "Sparse view factors computed:",
         "  Non-zeros: 2222",
-        "ERROR: Failed to save view factors to: /vf/a.vf (check path, permissions, disk space)",
+        "WARNING: view factors not saved, a later stage or run recomputes them: /vf/a.vf"
+        " (check path, permissions, disk space)",
         "Computing view factors for 80 faces...", "Sparse view factors computed:",
         "  Non-zeros: 3333"])
     vf = runs.open(root).record().view_factors

@@ -5254,7 +5254,7 @@ bool exportLocationIllumination(
                             location_names.push_back(name);
                             continue;
                         } catch (...) {
-                            std::cerr << "[ERROR] Error parsing location: " << line << std::endl;
+                            std::cerr << "WARNING: skipped unparseable locations line (no output for it): " << line << std::endl;
                             continue;
                         }
                     }
@@ -5269,11 +5269,11 @@ bool exportLocationIllumination(
                         location_names.push_back(name_ss.str());
                         continue;
                     } catch (...) {
-                        std::cerr << "[ERROR] Error parsing location: " << line << std::endl;
+                        std::cerr << "WARNING: skipped unparseable locations line (no output for it): " << line << std::endl;
                         continue;
                     }
                 }
-                std::cerr << "[ERROR] Error parsing location: " << line << std::endl;
+                std::cerr << "WARNING: skipped unparseable locations line (no output for it): " << line << std::endl;
                 continue;
             }
             // Rest of line is name (optional)
@@ -8055,11 +8055,11 @@ static bool fsyncPath(const std::string& p) {
 static void writeSweepInfo(const std::string& path, const std::string& body) {
     const std::string tmp = path + ".info.tmp";
     FILE* fp = std::fopen(tmp.c_str(), "w");
-    if (!fp) { std::cerr << "[sweep-export] ERROR: cannot write " << tmp << std::endl; return; }
+    if (!fp) { std::cerr << "[sweep-export] WARNING: .info left stale (results unaffected), cannot write " << tmp << std::endl; return; }
     std::fprintf(fp, "%s\n", body.c_str());
     std::fflush(fp); const int fd = ::fileno(fp); if (fd >= 0) ::fsync(fd); std::fclose(fp);
     if (std::rename(tmp.c_str(), (path + ".info").c_str()) != 0)
-        std::cerr << "[sweep-export] ERROR: cannot rename " << tmp << " -> " << path << ".info" << std::endl;
+        std::cerr << "[sweep-export] WARNING: .info left stale (results unaffected), cannot rename " << tmp << " -> " << path << ".info" << std::endl;
 }
 /**
  * @brief Export the indirect-flux series of one coupling sweep (PTM_INDIRECT_SERIES_LATEST, else no-op).
@@ -8095,8 +8095,8 @@ static void exportSweepSeries(int sweep, const std::vector<std::vector<double>>&
         std::remove(tmp.c_str());
         info << "STALE: the sweep-" << sweep << " export FAILED at " << ts << "; " << path
              << " (if present) holds an EARLIER sweep -- do not resume from it as sweep " << sweep;
-        std::cerr << "[sweep-export] ERROR: sweep " << sweep << " export to " << path << " FAILED (disk full?); the run "
-                     "continues, " << path << ".info is marked STALE." << std::endl;
+        std::cerr << "[sweep-export] WARNING: sweep " << sweep << " export to " << path << " failed (disk full?). That file "
+                     "keeps an earlier sweep, if any. Results are unaffected and " << path << ".info is marked STALE." << std::endl;
     }
     writeSweepInfo(path, info.str());
 }
@@ -8142,7 +8142,7 @@ static void exportSweepStats(int sweep, const std::vector<std::vector<double>>& 
     std::error_code ec; std::filesystem::create_directories(dir, ec);
     const size_t nF = T.size();
     if (win_n <= 0 || nF == 0) {
-        std::cerr << "[sweep-export] ERROR: sweep " << sweep << " stats skipped: integration window not set (" << win_lo
+        std::cerr << "[sweep-export] WARNING: sweep " << sweep << " window stats not written (results unaffected), integration window not set (" << win_lo
                   << ", " << win_n << ")" << std::endl;
         return;
     }
@@ -8164,7 +8164,7 @@ static void exportSweepStats(int sweep, const std::vector<std::vector<double>>& 
     if (have_ir) ok = ok && writeU32F32(dir + "/" + irname + "_max.bin", imax) && writeU32F32(dir + "/" + irname + "_avg.bin", iavg);
     if (ok) std::cerr << "[sweep-export] sweep " << sweep << " window stats (T max/avg/min" << (have_ir ? (std::string(", ") + irname + " max/avg") : std::string())
                       << "; steps [" << win_lo << ", " << (win_lo + win_n) << ")) -> " << dir << std::endl;
-    else std::cerr << "[sweep-export] ERROR: sweep " << sweep << " window stats to " << dir << " FAILED" << std::endl;
+    else std::cerr << "[sweep-export] WARNING: sweep " << sweep << " window stats not saved (results unaffected), write to " << dir << " FAILED" << std::endl;
 }
 // ---- Cold-trap mask for the [residual] line ------------------------------------------------------------------------
 /// Facets whose window T_max in a companion run is below tk [K]. ok is false when no mask was loaded.
@@ -16540,7 +16540,7 @@ bool exportLocationIlluminationAndTemperature(
                             location_names.push_back(name);
                             continue;
                         } catch (...) {
-                            std::cerr << "[ERROR] Error parsing location: " << line << std::endl;
+                            std::cerr << "WARNING: skipped unparseable locations line (no output for it): " << line << std::endl;
                             continue;
                         }
                     }
@@ -16555,11 +16555,11 @@ bool exportLocationIlluminationAndTemperature(
                         location_names.push_back(name_ss.str());
                         continue;
                     } catch (...) {
-                        std::cerr << "[ERROR] Error parsing location: " << line << std::endl;
+                        std::cerr << "WARNING: skipped unparseable locations line (no output for it): " << line << std::endl;
                         continue;
                     }
                 }
-                std::cerr << "[ERROR] Error parsing location: " << line << std::endl;
+                std::cerr << "WARNING: skipped unparseable locations line (no output for it): " << line << std::endl;
                 continue;
             }
             std::string name;
@@ -22701,7 +22701,7 @@ int main(int argc, char** argv) {
                     std::cout << "Saved view factors to: " << rad_view_factor_file << std::endl;
                     view_factors_precomputed = true;
                 } else {
-                    std::cerr << "ERROR: Failed to save view factors to: " << rad_view_factor_file
+                    std::cerr << "WARNING: view factors not saved, a later stage or run recomputes them: " << rad_view_factor_file
                               << " (check path, permissions, disk space)" << std::endl;
                     // Not marked as precomputed, so the coupling stage rebuilds the
                     // view factors instead of loading a missing file
@@ -26590,7 +26590,7 @@ int main(int argc, char** argv) {
                     if (wrote) {
                         std::cout << "Saved view factors to: " << rad_view_factor_file << std::endl;
                     } else {
-                        std::cerr << "ERROR: Failed to save view factors to: "
+                        std::cerr << "WARNING: view factors not saved, a later stage or run recomputes them: "
                                   << rad_view_factor_file
                                   << " (check path, permissions, disk space)" << std::endl;
                     }
