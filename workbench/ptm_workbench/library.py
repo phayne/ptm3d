@@ -15,6 +15,7 @@ import hashlib
 import os
 import re
 import threading
+import warnings
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +23,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from ptm import runs
+from ptm import results, runs
 
 from . import formats, maps
 
@@ -65,6 +66,12 @@ _FIELD_NOTES = {
     "indirect_ir": ("Absorbed flux: already multiplied by the emissivity, so "
                     "it cannot be added to the incident fluxes."),
 }
+
+#: Per-step field of the surface temperature, drawn at depth 0 on a profile.
+SURFACE_FIELD = "temperature"
+
+# Steps of each field sampled for the fixed axis of a facet's profile.
+_PROFILE_RANGE_STEPS = 48
 
 # Number of steps and values per step sampled for the default color limits.
 _RANGE_STEPS = 8
@@ -142,6 +149,14 @@ def display_label(spec: runs.FieldSpec) -> str:
 def field_notes(name: str) -> Optional[str]:
     """Interpretation note of a field, or None."""
     return _FIELD_NOTES.get(name)
+
+
+def _profile_fields(run: runs.Run) -> Tuple[List[runs.FieldSpec], Optional[str]]:
+    """Depth fields of a run, shallowest first, and its surface temperature field or None."""
+    depth = sorted((s for s in run.fields() if s.depth_m is not None), key=lambda s: s.depth_m)
+    names = {s.name for s in run.fields()}
+    surface = SURFACE_FIELD if SURFACE_FIELD in names and run.field(SURFACE_FIELD).units == "K" else None
+    return depth, surface
 
 
 def _run_id(relative: str) -> str:
@@ -383,7 +398,137 @@ class Library:
             times = entry.run.times()
             out["utc"] = list(times.utc)
             out["elapsed_hours"] = [float(h) for h in times.elapsed_hours]
+            if out.get("status") == STATUS_RUN:
+                out["depth"] = self.depth_summary(entry.run)
         return out
+
+    def depth_summary(self, run: runs.Run) -> dict:
+        """Fields of a run that make a temperature profile, and their depths.
+
+        The depth fields are the per-step subsurface temperature frames the
+        engine writes with ``output.map_depths_per_step``, one field per
+        depth, named ``temperature_z<depth>m`` with the depth sampled on the
+        grid, rounded to 1 mm (:attr:`ptm.runs.FieldSpec.depth_m`). The
+        surface temperature field is added at depth 0 when the run has it.
+        The engine's manifest ``statistics/depth_map_z.json``, when found,
+        gives the depth requested for each field and whether it was moved to
+        a grid node.
+
+        Returns
+        -------
+        dict
+            ``fields`` (depth field names, shallowest first), ``depth_m``
+            (their depths [m]), ``surface`` (the surface field or None),
+            ``manifest`` (``{field: {requested_m, resolved_m, residual_m,
+            on_node}}``, possibly empty) and ``manifest_note``.
+        """
+        depth, surface = _profile_fields(run)
+        out = {"fields": [s.name for s in depth], "depth_m": [s.depth_m for s in depth],
+               "surface": surface, "manifest": {}, "manifest_note": None}
+        if not depth:
+            return out
+        folders = [run.path] + [segment.path for segment in run.segments]
+        found = None
+        for folder in folders:
+            stats = folder / "statistics"
+            if (stats / results.DEPTH_MANIFEST_NAME).is_file():
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    entries = results.depth_entries(stats)
+                unreadable = [w for w in caught if "could not be read" in str(w.message)]
+                if unreadable:
+                    out["manifest_note"] = scrub_paths(str(unreadable[0].message), self.root)
+                found = entries
+                break
+        if found is None:
+            out["manifest_note"] = ("No depth manifest (statistics/depth_map_z.json) was found, so "
+                                    "the depth asked for each field is not known. The depths shown "
+                                    "are those in the field names.")
+            return out
+        keys = ("requested_m", "resolved_m", "residual_m", "on_node")
+        for name in out["fields"]:
+            entry = found.get(name)
+            if isinstance(entry, dict):
+                out["manifest"][name] = {k: entry.get(k) for k in keys}
+        missing = [n for n in out["fields"] if n not in out["manifest"]]
+        if missing and not out["manifest_note"]:
+            out["manifest_note"] = (f"The depth manifest does not list {', '.join(missing)}; the "
+                                    f"depths shown for them are those in the field names.")
+        return out
+
+    def profile_range(self, entry_id: str, face: int) -> dict:
+        """Temperature range of one facet's profile through the run, for a fixed axis.
+
+        The minimum and maximum of the finite values of the surface and depth
+        fields at up to 48 written steps of each, spaced evenly through the
+        run. A value outside it at another step widens the axis on the page.
+
+        Returns
+        -------
+        dict
+            ``lo``, ``hi`` (None if no sampled value is finite) and ``method``.
+
+        Raises
+        ------
+        LookupError
+            If the run has no depth fields.
+        """
+        run = self.run(entry_id)
+        depth, surface = _profile_fields(run)
+        if not depth:
+            raise LookupError("This run wrote no depth frames, so it has no temperature profile.")
+        if not 0 <= face < run.n_faces:
+            raise IndexError(f"face index outside 0..{run.n_faces - 1}: {face}")
+        specs = ([run.field(surface)] if surface else []) + depth
+        lo, hi, counts = np.inf, -np.inf, []
+        for spec in specs:
+            written = np.asarray(spec.steps)
+            picks = np.unique(written[np.linspace(0, written.size - 1,
+                                                  min(_PROFILE_RANGE_STEPS, written.size)).astype(int)])
+            values = run.series(spec.name, face, steps=[int(s) for s in picks]).astype(np.float64)
+            values = values[np.isfinite(values)]
+            counts.append(picks.size)
+            if values.size:
+                lo, hi = min(lo, float(values.min())), max(hi, float(values.max()))
+        method = (f"minimum to maximum of this facet's values at up to {_PROFILE_RANGE_STEPS} "
+                  f"steps of each of the {len(specs)} fields ({sum(counts)} values read)")
+        if not np.isfinite(lo):
+            return {"lo": None, "hi": None, "method": method}
+        return {"lo": lo, "hi": hi, "method": method}
+
+    def profile(self, entry_id: str, face: int, step: int) -> Tuple[List[str], np.ndarray, np.ndarray]:
+        """Values of one facet at one step in the surface and depth fields.
+
+        Returns
+        -------
+        names : list of str
+            The surface field, if any, then the depth fields, shallowest first.
+        written : numpy.ndarray of bool
+            Whether each field was written at the step.
+        values : numpy.ndarray of float32
+            The values as the engine wrote them, NaN where not written.
+
+        Raises
+        ------
+        LookupError
+            If the run has no depth fields.
+        """
+        run = self.run(entry_id)
+        depth, surface = _profile_fields(run)
+        if not depth:
+            raise LookupError("This run wrote no depth frames, so it has no temperature profile.")
+        if not 0 <= face < run.n_faces:
+            raise IndexError(f"face index outside 0..{run.n_faces - 1}: {face}")
+        if not 0 <= step < run.n_steps:
+            raise IndexError(f"step outside 0..{run.n_steps - 1}: {step}")
+        names = ([surface] if surface else []) + [s.name for s in depth]
+        written = np.zeros(len(names), dtype=bool)
+        values = np.full(len(names), np.nan, dtype=np.float32)
+        for i, name in enumerate(names):
+            if step in run.field(name).steps:
+                written[i] = True
+                values[i] = run.series(name, face, steps=[step])[0]
+        return names, written, values
 
     # --- data -----------------------------------------------------------------
 

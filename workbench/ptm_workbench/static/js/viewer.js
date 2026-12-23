@@ -9,6 +9,7 @@ import { M4, MapCamera, OrbitCamera } from './camera.js';
 import { AXES_BOTTOM, AXES_LEFT, drawMapAxes } from './mapaxes.js';
 import { drawColorbar } from './colorbar.js';
 import { drawSeries } from './series.js';
+import { drawProfile } from './profile.js';
 import { createRenderer, TEXTURE_WIDTH } from './renderer.js';
 
 const SPEEDS = [['1', 1], ['2', 2], ['5', 5], ['10', 10], ['30', 30], ['as loaded', 0]];
@@ -161,6 +162,7 @@ export class RunViewer {
     this._on(els.play, 'click', () => { this.playing = !this.playing; this._syncPlay(); });
     this._on(els.speed, 'change', () => { this.speed = parseFloat(els.speed.value); });
     this._on(els.pickClear, 'click', () => this.clearPick());
+    this._on(els.profileFit, 'change', () => this._drawProfile());
     this._on(els.view3d, 'click', () => this.setView('3d').catch(e => this.onError(e)));
     this._on(els.view2d, 'click', () => this.setView('2d').catch(e => this.onError(e)));
     this._on(window, 'keydown', e => {
@@ -411,6 +413,7 @@ export class RunViewer {
     const hours = d.elapsed_hours[s];
     this.els.stepLabel.textContent = `Step ${s} / ${d.steps - 1}   ${d.utc[s]} UTC   ${hours.toFixed(hours < 100 ? 3 : 2)} h after step 0`;
     this._drawPick();
+    this._requestProfile();
   }
 
   // --- facet pick and its time series ------------------------------------------------------------
@@ -443,6 +446,9 @@ export class RunViewer {
     this.renderer.setHighlight(-1);
     this.els.pickSection.hidden = true;
     this.els.pickMarker.hidden = true;
+    this.profile = null;
+    this.profileWant = this.profileShown = null;
+    this.els.profileNone.hidden = true;
     this.els.pickHint.textContent = 'Click a facet to show its values through the run.';
     this.dirty = true;
   }
@@ -474,6 +480,7 @@ export class RunViewer {
     this.series = { ...series, hours, index, lo, hi, nonFinite };
     els.pickHint.textContent = '';
     this._drawPick();
+    this._requestProfile();
   }
 
   _drawPick() {
@@ -492,6 +499,119 @@ export class RunViewer {
       (nonFinite ? `, ${nonFinite} not finite.` : '.');
     drawSeries(els.seriesPlot, { hours: series.hours, values: series.values, ylabel: this.fieldSpec.axis_label,
       marker: { hours: this.detail.elapsed_hours[this.step], value } });
+  }
+
+  // --- temperature profile of the picked facet -----------------------------------------------
+
+  // Asks for the profile at the picked facet and the step on screen. One request at a time; a
+  // newer facet or step replaces the one waiting, so scrubbing never queues old profiles.
+  _requestProfile() {
+    const els = this.els, depth = this.detail.depth;
+    if (this.face < 0) return;
+    if (!depth || !depth.fields.length) {
+      els.profileSection.hidden = true;
+      els.profileNone.hidden = false;
+      els.profileNone.textContent = 'This run wrote no depth frames (per-step temperature_z<depth>m fields, '
+        + 'written with output.map_depths_per_step), so no temperature profile is shown.';
+      return;
+    }
+    els.profileNone.hidden = true;
+    els.profileSection.hidden = false;
+    if (this.profileRangeFace !== this.face) this._loadProfileRange(this.face);
+    this.profileWant = `${this.face}/${this.step}`;
+    if (!this.profileBusy) this._pumpProfile();
+  }
+
+  // The facet's range through the run, so the temperature axis holds still while scrubbing.
+  async _loadProfileRange(face) {
+    this.profileRangeFace = face;
+    this.profileRange = null;
+    try {
+      const range = await api.profileRange(this.id, face);
+      if (this.closed || this.profileRangeFace !== face) return;
+      this.profileRange = range;
+    } catch (e) {
+      if (this.closed || this.profileRangeFace !== face) return;
+      this.profileRange = { lo: null, hi: null, method: `not read (${e.message || e}); the axis is fitted to each step` };
+    }
+    this._drawProfile();
+  }
+
+  async _pumpProfile() {
+    this.profileBusy = true;
+    try {
+      while (this.profileWant && this.profileWant !== this.profileShown && !this.closed) {
+        const key = this.profileWant, [face, step] = key.split('/').map(Number);
+        let profile = null, error = null;
+        try {
+          profile = await api.profile(this.id, face, step);
+        } catch (e) {
+          error = e;
+        }
+        if (this.closed) return;
+        // A reply for a facet other than the picked one is dropped and not marked shown, so
+        // picking that facet again asks again.
+        if (face !== this.face) continue;
+        this.profileShown = key;
+        this.profile = profile;
+        if (error) {
+          const els = this.els;
+          els.profileStep.textContent = `Facet ${face.toLocaleString('en-US')} at step ${step}.`;
+          els.profileBody.replaceChildren();
+          els.profileNote.textContent = `Could not read the profile: ${error.message || error}`;
+          drawProfile(els.profilePlot, { points: [], xlabel: 'Temperature (K)' });
+          continue;
+        }
+        this._drawProfile();
+      }
+    } finally {
+      this.profileBusy = false;
+    }
+  }
+
+  _drawProfile() {
+    const p = this.profile, els = this.els, depth = this.detail.depth;
+    if (!p || p.face !== this.face) return;
+    const rows = [], points = [];
+    p.names.forEach((name, i) => {
+      const surface = name === depth.surface;
+      const v = p.values[i], written = p.written[i] === 1;
+      const m = depth.manifest[name];
+      // The manifest's sampled depth is exact; the field name rounds it to 1 mm.
+      const z = surface ? 0 : (m && typeof m.resolved_m === 'number' ? m.resolved_m : depth.depth_m[depth.fields.indexOf(name)]);
+      let why = surface ? (v === 50 ? 'surface temperature field; may be the 50 K fill' : 'surface temperature field') : '';
+      if (m && typeof m.requested_m === 'number' && typeof m.resolved_m === 'number' && Math.abs(m.residual_m) > 0) {
+        why = `asked for ${+m.requested_m.toPrecision(4)} m; sampled at the grid node at ${+m.resolved_m.toPrecision(4)} m`;
+      } else if (m && m.on_node === false) {
+        why = 'interpolated between grid nodes';
+      } else if (m && m.on_node === true && z !== 0) {
+        why = 'at a grid node';
+      }
+      if (!surface && z === 0 && !why) why = 'depth field at 0 m, the surface node';
+      if (!written) why = 'not written at this step';
+      else if (!isFinite(v)) why = `${v} in the file`;
+      else points.push({ depth: z, value: v, surface });
+      rows.push([String(+z.toPrecision(4)), written ? formatValue(v) : '\u2014', why]);
+    });
+    els.profileStep.textContent = `Facet ${this.face.toLocaleString('en-US')} at step ${p.step}.`;
+    const fit = els.profileFit.checked || !this.profileRange || this.profileRangeFace !== this.face
+      || this.profileRange.lo === null;
+    const widened = drawProfile(els.profilePlot, { points, xlabel: 'Temperature (K)', range: fit ? null : this.profileRange });
+    els.profileBody.replaceChildren(...rows.map(([z, v, why]) => {
+      const tr = document.createElement('tr');
+      for (const [text, cls] of [[z, 'num'], [v, 'num'], [why, 'why']]) {
+        const td = document.createElement('td'); td.textContent = text; td.className = cls; tr.appendChild(td);
+      }
+      return tr;
+    }));
+    const axis = fit ? 'The temperature axis is fitted to this step.'
+      : `The temperature axis spans the ${this.profileRange.method}`
+        + (widened ? ', widened at this step to a value outside it.' : '.');
+    els.profileNote.textContent = `${axis} Depths are those the engine sampled, from its depth manifest or else the field names (to 1 mm). `
+      + 'The dashed lines only join the written depths; the run holds no values between them. '
+      + 'Depth frames are written only where the solver stored every facet and step, so they hold '
+      + 'no fill values; the surface field may hold the 50 K fill.'
+      + (depth.manifest_note ? ` ${depth.manifest_note}` : '');
   }
 
   _center(f) {
