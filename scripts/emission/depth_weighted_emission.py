@@ -1,37 +1,34 @@
 #!/usr/bin/env python3
-"""
-Depth-weighted emission: a subsurface temperature profile → brightness temperature.
+"""Brightness temperature of a subsurface temperature profile.
 
-Turns a PTM3D subsurface temperature profile T(z) into the brightness
-temperature a radiometer would measure, by integrating the plane-parallel
-radiative transfer equation through the profile. Because the absorption
-coefficient of the regolith is finite, the measurement is a weighted average
-over depth rather than a reading of the surface temperature — which is what
-makes it sensitive to subsurface structure, and therefore to thermal inertia.
+Integrates the plane-parallel radiative transfer equation through a profile
+T(z) to give the brightness temperature a radiometer would measure. The
+absorption length of the regolith is finite, so the result is a weighted
+average of temperature over depth and depends on the subsurface temperatures,
+and through them on thermal inertia. Scattering inside the regolith is not
+included. For radiation leaving the surface at emission angle θ,
 
-The radiative transfer integral, for radiation leaving the surface at
-emission angle θ:
     I_ν = t(θ) ∫₀^∞ B_ν(T(z)) (κ_a / μ_t) exp(-τ(z)/μ_t) dz,
-    τ(z) = ∫₀^z κ_a(ν, T(z')) dz',   μ_t = sqrt(1 - sin²θ / n'²)
+    τ(z) = ∫₀^z κ_a(ν, T(z')) dz',   μ_t = sqrt(1 - sin²θ / n'²),
 
-where κ_a is the power absorption coefficient of the porous ice regolith,
-n' its real refractive index, μ_t the cosine of the refracted angle inside it,
-and t(θ) = 1 - R(θ) the Fresnel transmissivity of the surface. All come from
-``dielectric_mixing.py``. ``brightness_temperature`` evaluates this integral
-and returns the Planck and Rayleigh-Jeans brightness temperatures of I_ν.
+with κ_a the power absorption coefficient, n' the real refractive index, μ_t
+the cosine of the refracted angle and t(θ) = 1 - R(θ) the Fresnel
+transmissivity, all from ``dielectric_mixing.py``. ``brightness_temperature``
+evaluates this integral. ``radiative_transfer_1d``, ``radiative_transfer_batch``
+and ``radiative_transfer_emission_angle`` integrate T(z) in place of B_ν(T(z))
+(the Rayleigh-Jeans approximation). With a surface emissivity t, their
+result lies below the Planck brightness temperature of the integral by about
+(1 - t) hν/2k, 0.1-0.2 K for the Fresnel t of about 0.97 and 1.3-1.9 K at
+233-343.5 GHz for t = 0.75, and above its Rayleigh-Jeans brightness
+temperature by about t hν/2k.
 
-``radiative_transfer_1d``, ``radiative_transfer_batch`` and
-``radiative_transfer_emission_angle`` evaluate the same integral with T(z) in
-place of B_ν(T(z)), which is the Rayleigh-Jeans approximation. They differ
-from the Rayleigh-Jeans brightness temperature of the exact integral by a
-fraction of a kelvin for diurnal profiles at millimeter wavelengths.
-Scattering inside the regolith is not included.
-
-This module is instrument-independent: the observing frequency is an argument
-in GHz, and no observatory, receiver band, or observing program is assumed.
+Run as a script, it computes the brightness temperature of every profile in an
+.npz file, or of a synthetic profile with ``--demo``, and prints a summary. The
+command line uses ``--emissivity`` (default 0.75) as the surface emissivity in
+place of the Fresnel value. The exit status is 0.
 
 Usage:
-  python depth_weighted_emission.py profiles.npz --freq 233 --porosity 0.5
+  python depth_weighted_emission.py profiles.npz --freq 233 --porosity 0.5 -o out
   python depth_weighted_emission.py --demo
 """
 
@@ -39,7 +36,7 @@ import argparse
 import numpy as np
 from pathlib import Path
 
-# Import local modules
+# dielectric_mixing.py is imported from this script's directory
 import sys
 sys.path.insert(0, str(Path(__file__).parent))
 from collections import namedtuple
@@ -50,20 +47,32 @@ from dielectric_mixing import (
 )
 
 def column_weights(z, kappa_slant):
-    """Weights w (one per node, plus the half-space below) with
-    ∫₀^∞ f(z) κ e^{-τ(z)} dz = Σ_i w_i f_i + w_bottom f_N exactly, for f linear
-    between nodes and constant below the deepest one.
+    """Quadrature weights of the emission integral on a depth grid.
 
-    ``kappa_slant`` is the absorption coefficient along the ray (κ/μ_t), at
-    each node. Within a cell it is taken as the mean of its two nodes, so τ is
-    linear in z and each cell integrates in closed form. The weights sum to 1,
-    so an isothermal column returns its temperature exactly, whatever the
-    column depth. Returns ``(w, w_bottom, tau_max)``, where ``w_bottom`` =
-    exp(-tau_max) is the weight given to the deepest temperature for
-    everything below the column.
+    The weights satisfy ∫₀^∞ f(z) κ e^{-τ(z)} dz = Σ_i w_i f_i + w_bottom f_N
+    without discretization error for f linear between nodes and constant below
+    the deepest node. Within a cell κ is the mean of its two nodes, so τ is
+    linear in z and each cell integrates in closed form. The weights and
+    w_bottom sum to 1, so an isothermal column returns its own temperature
+    whatever its depth.
 
-    ``kappa_slant`` may carry leading axes (many columns on one depth grid,
-    shape (..., n)), and the results then carry the same leading axes.
+    Parameters
+    ----------
+    z : ndarray, shape (n,)
+        Node depths [m], increasing.
+    kappa_slant : ndarray, shape (..., n)
+        Absorption coefficient along the ray, κ/μ_t, at each node [m^-1].
+        Leading axes hold many columns on the same depth grid.
+
+    Returns
+    -------
+    w : ndarray, shape (..., n)
+        Weight of each node.
+    w_bottom : float or ndarray, shape (...)
+        exp(-tau_max), the weight of the deepest temperature for everything
+        below the column.
+    tau_max : float or ndarray, shape (...)
+        Optical depth of the column along the ray.
     """
     z = np.asarray(z, dtype=float)
     k = np.asarray(kappa_slant, dtype=float)
@@ -87,8 +96,8 @@ def column_weights(z, kappa_slant):
 
 
 def _warn_if_shallow(tau_max):
-    """The deepest temperature stands in for everything below the column. Warn
-    when that carries more than exp(-7) of the signal."""
+    """Warn (UserWarning) when the half-space below the column carries more
+    than exp(-7) of the signal, that is when ``tau_max`` < 7."""
     if tau_max < 7.0:
         import warnings
         warnings.warn(
@@ -100,7 +109,20 @@ def _warn_if_shallow(tau_max):
 
 
 def planck_nu(T, freq_hz):
-    """Planck spectral radiance B_ν(T) in W m⁻² Hz⁻¹ sr⁻¹."""
+    """Planck spectral radiance B_ν(T) = (2hν³/c²) / (exp(hν/kT) - 1).
+
+    Parameters
+    ----------
+    T : float or ndarray
+        Temperature [K].
+    freq_hz : float
+        Frequency [Hz].
+
+    Returns
+    -------
+    float or ndarray
+        Spectral radiance [W m^-2 Hz^-1 sr^-1].
+    """
     T = np.asarray(T, dtype=float)
     return (2.0 * H_PLANCK * freq_hz ** 3 / C_LIGHT ** 2
             / np.expm1(H_PLANCK * freq_hz / (K_BOLTZ * T)))
@@ -110,33 +132,39 @@ def emergent_intensity(z, T_z, freq_hz, kappa, n_real, emission_angle_deg,
                        transmissivity, warn_shallow=True):
     """Emergent intensity of a column, I_ν = t ∫ B_ν(T) (κ/μ_t) e^{-τ/μ_t} dz.
 
-    The core of ``brightness_temperature``, with the electrical properties
-    given directly so that callers holding many columns (a disk integral)
-    share this one implementation.
+    The integral of ``brightness_temperature`` with the electrical properties
+    given directly, so that callers with many columns (a disk integral) use
+    the same quadrature (``column_weights``).
 
     Parameters
     ----------
     z : ndarray, shape (n,)
-        Depth (m, from 0) of the nodes.
+        Node depths [m], increasing from 0.
     T_z : ndarray, shape (..., n)
-        Temperature (K) at the nodes, with leading axes for many columns.
+        Node temperatures [K], with leading axes for many columns.
     freq_hz : float
+        Frequency [Hz].
     kappa : float or ndarray
-        Power absorption coefficient at nadir (1/m), constant or per node
-        (broadcast against T_z).
+        Power absorption coefficient [m^-1], constant or per node (broadcast
+        against ``T_z``).
     n_real : float or ndarray
-        Real refractive index, constant or per node (broadcast against T_z).
+        Real refractive index, constant or per node (broadcast against
+        ``T_z``).
     emission_angle_deg : float or ndarray, shape (...)
-        Emission angle outside the surface, per column.
+        Emission angle outside the surface, per column [deg].
     transmissivity : float or ndarray, shape (...)
         Surface transmissivity t at that angle, per column.
+    warn_shallow : bool, optional
+        Warn through ``_warn_if_shallow`` for a single column, default True.
 
     Returns
     -------
-    (intensity, w_bottom, tau_max), each with T_z's leading shape:
-    W m⁻² Hz⁻¹ sr⁻¹, the weight given to the deepest temperature for
-    everything below the column, and the column's optical depth along the
-    refracted ray.
+    intensity : float or ndarray, shape (...)
+        Emergent intensity [W m^-2 Hz^-1 sr^-1].
+    w_bottom : float or ndarray, shape (...)
+        Weight of the deepest temperature for everything below the column.
+    tau_max : float or ndarray, shape (...)
+        Optical depth of the column along the refracted ray.
     """
     z = np.asarray(z, dtype=float)
     T_z = np.asarray(T_z, dtype=float)
@@ -156,44 +184,48 @@ def emergent_intensity(z, T_z, freq_hz, kappa, n_real, emission_angle_deg,
     return intensity, w_bottom, tau_max
 
 
-#: ``planck`` and ``rayleigh_jeans`` brightness temperatures (K) of the
-#: emergent intensity ``intensity`` (W m⁻² Hz⁻¹ sr⁻¹), and ``transmissivity`` the
-#: surface t(θ) used.
+#: Planck and Rayleigh-Jeans brightness temperatures [K] of the emergent
+#: ``intensity`` [W m^-2 Hz^-1 sr^-1], and the surface ``transmissivity`` t(θ)
+#: used.
 BrightnessTemperature = namedtuple(
     "BrightnessTemperature", "planck rayleigh_jeans intensity transmissivity")
 
 
 def brightness_temperature(z, T_z, freq_ghz, porosity, emission_angle_deg=0.0,
                            emissivity="fresnel", mixing="maxwell_garnett"):
-    """Brightness temperature of a T(z) profile, integrating the Planck function.
+    """Brightness temperature of a T(z) profile from the Planck integral.
 
     Evaluates I_ν = t ∫ B_ν(T) (κ/μ_t) exp(-τ/μ_t) dz along the refracted ray
-    (see the module docstring) and converts it two ways: the Planck
-    brightness temperature B_ν⁻¹(I_ν) and the Rayleigh-Jeans brightness
-    temperature c² I_ν / (2 k ν²). At 233 GHz they differ by about
-    hν/2k = 5.6 K.
+    (see the module docstring), with κ and n' at each node's temperature and
+    porosity, and converts I_ν two ways: the Planck brightness temperature
+    B_ν⁻¹(I_ν) and the Rayleigh-Jeans brightness temperature
+    c² I_ν / (2 k ν²). At 233 GHz they differ by about hν/2k = 5.6 K.
+    Warns when the column is optically thin along the ray (``_warn_if_shallow``).
 
     Parameters
     ----------
-    z, T_z : ndarray
-        Depth (m, increasing from 0) and temperature (K).
+    z, T_z : ndarray, shape (n,)
+        Node depths [m], increasing from 0, and temperatures [K].
     freq_ghz : float
-        Observing frequency in GHz.
+        Observing frequency [GHz].
     porosity : float or ndarray
-        Porosity, uniform or at each depth.
-    emission_angle_deg : float
-        Emission angle outside the surface, degrees from the surface normal.
-    emissivity : float or "fresnel"
+        Volume fraction of vacuum, uniform or one value per node.
+    emission_angle_deg : float, optional
+        Emission angle from the surface normal, outside [deg], default 0.0.
+    emissivity : float or "fresnel", optional
         Surface transmissivity t. "fresnel" (default) uses the
-        polarization-averaged Fresnel value at the emission angle. A number
-        replaces it. Do not use an emissivity fitted with a surface-only model
-        here, because that value already absorbs the subsurface effect.
-    mixing : str
-        Dielectric mixing model.
+        polarization-averaged Fresnel value at the emission angle, evaluated
+        at the temperature and porosity of the top node. A number replaces
+        it. An emissivity fitted with a surface-only model does not belong
+        here, because it already contains the subsurface contribution.
+    mixing : str, optional
+        Mixing rule, "maxwell_garnett" (default) or "bruggeman".
 
     Returns
     -------
     BrightnessTemperature
+        Planck and Rayleigh-Jeans brightness temperatures [K], intensity
+        [W m^-2 Hz^-1 sr^-1] and the transmissivity used.
     """
     z = np.asarray(z, dtype=float)
     T_z = np.asarray(T_z, dtype=float)
@@ -222,36 +254,35 @@ def brightness_temperature(z, T_z, freq_ghz, porosity, emission_angle_deg=0.0,
 
 def radiative_transfer_1d(z, T_z, freq_ghz, porosity, emissivity="fresnel",
                           mixing="maxwell_garnett"):
-    """Temperature-weighted brightness temperature of a T(z) profile, at nadir.
+    """Temperature-weighted brightness temperature of a T(z) profile at nadir.
 
-    Evaluates the plane-parallel radiative transfer integral with T in place
-    of B_ν(T) (the Rayleigh-Jeans approximation):
-        Tb = ε ∫ T(z) κ(z) exp(-τ(z)) dz
-    For the Planck integral and both brightness temperatures, use
-    ``brightness_temperature``.
-
-    where τ(z) = ∫₀^z κ(z') dz' is the optical depth.
+    Evaluates the radiative transfer integral with T in place of B_ν(T) (the
+    Rayleigh-Jeans approximation), Tb = e ∫ T(z) κ(z) exp(-τ(z)) dz with
+    τ(z) = ∫₀^z κ(z') dz', using ``column_weights``. The deepest temperature
+    stands for the half-space below the column, and a warning is issued when
+    the column optical depth is below 7. ``brightness_temperature`` gives the
+    Planck integral and both brightness temperatures.
 
     Parameters
     ----------
-    z : ndarray
-        Depth array in meters (monotonically increasing, starting near 0).
-    T_z : ndarray
-        Temperature at each depth point (K).
+    z : ndarray, shape (n,)
+        Node depths [m], increasing from 0.
+    T_z : ndarray, shape (n,)
+        Node temperatures [K].
     freq_ghz : float
-        Observing frequency in GHz.
+        Observing frequency [GHz].
     porosity : float or ndarray
-        Porosity at each depth (scalar for uniform, array for depth-varying).
-    emissivity : float or "fresnel"
-        Surface emissivity.  "fresnel" (default) computes the nadir
-        Fresnel emissivity from the dielectric model.
-    mixing : str
-        Dielectric mixing model.
+        Volume fraction of vacuum, uniform or one value per node.
+    emissivity : float or "fresnel", optional
+        Surface emissivity e. "fresnel" (default) uses the nadir Fresnel
+        value at the temperature and porosity of the top node.
+    mixing : str, optional
+        Mixing rule, "maxwell_garnett" (default) or "bruggeman".
 
     Returns
     -------
     float
-        Brightness temperature Tb in K.
+        Brightness temperature [K].
     """
     z = np.asarray(z, dtype=float)
     T_z = np.asarray(T_z, dtype=float)
@@ -262,7 +293,6 @@ def radiative_transfer_1d(z, T_z, freq_ghz, porosity, emissivity="fresnel",
     else:
         porosity = np.asarray(porosity, dtype=float)
 
-    # Resolve emissivity
     if emissivity == "fresnel":
         T_surf = float(T_z[0]) if len(T_z) > 0 else 100.0
         eps = fresnel_emissivity(freq_ghz, T_surf, float(porosity[0]),
@@ -270,7 +300,7 @@ def radiative_transfer_1d(z, T_z, freq_ghz, porosity, emissivity="fresnel",
     else:
         eps = float(emissivity)
 
-    # Compute absorption coefficient at each depth
+    # Absorption coefficient at each node's temperature and porosity
     kappa = np.array([
         absorption_coefficient(freq_ghz, T_z[i], porosity[i], mixing)
         for i in range(n)
@@ -285,27 +315,29 @@ def radiative_transfer_1d(z, T_z, freq_ghz, porosity, emissivity="fresnel",
 
 def radiative_transfer_batch(z, T_profiles, freq_ghz, porosity,
                              emissivity=1.0, mixing="maxwell_garnett"):
-    """Compute Tb for multiple T(z) profiles (e.g., all mesh faces).
+    """Nadir brightness temperature of many profiles on one depth grid.
+
+    Calls ``radiative_transfer_1d`` for each profile.
 
     Parameters
     ----------
     z : ndarray, shape (n_depth,)
-        Common depth grid in meters.
+        Node depths [m], increasing from 0.
     T_profiles : ndarray, shape (n_faces, n_depth)
-        Temperature profiles for each face.
+        Temperature profiles [K].
     freq_ghz : float
-        Frequency in GHz.
+        Frequency [GHz].
     porosity : float or ndarray
-        Porosity (scalar or shape (n_depth,) for depth-varying).
-    emissivity : float
-        Surface emissivity.
-    mixing : str
-        Mixing model.
+        Volume fraction of vacuum, uniform or shape (n_depth,).
+    emissivity : float or "fresnel", optional
+        Surface emissivity, default 1.0.
+    mixing : str, optional
+        Mixing rule, "maxwell_garnett" (default) or "bruggeman".
 
     Returns
     -------
     ndarray, shape (n_faces,)
-        Brightness temperature for each face.
+        Brightness temperature of each profile [K].
     """
     n_faces = T_profiles.shape[0]
     Tb = np.zeros(n_faces)
@@ -323,35 +355,30 @@ def radiative_transfer_emission_angle(z, T_z, freq_ghz, porosity,
                                       mixing="maxwell_garnett"):
     """Temperature-weighted brightness temperature at an emission angle.
 
-    The Rayleigh-Jeans approximation of ``brightness_temperature``: T(z)
-    replaces B_ν(T(z)) in the integral.
-
-    Radiation leaving the surface at emission angle θ traveled inside the
-    regolith at the refracted angle θ_t, sin θ_t = sin θ / n', so the path
-    through each layer is sec(θ_t), not sec(θ):
-        τ_eff(z) = ∫₀^z κ(z') / cos θ_t(z') dz',
-        cos θ_t(z) = sqrt(1 - sin²θ / n'(z)²)
-    with n'(z) = Re(√ε_eff) at each depth (Snell's law across plane-parallel
-    layers). The Fresnel emissivity, by contrast, depends on the outside
-    angle θ.
+    The Rayleigh-Jeans approximation of ``brightness_temperature``, with T(z)
+    in place of B_ν(T(z)). Radiation leaving the surface at emission angle θ
+    traveled inside the regolith at the refracted angle θ_t, with
+    sin θ_t = sin θ / n', so the path through each layer is sec θ_t:
+    τ_eff(z) = ∫₀^z κ(z') / cos θ_t(z') dz' and
+    cos θ_t(z) = sqrt(1 - sin²θ / n'(z)²), with n'(z) = Re(sqrt(ε_eff)) at
+    each node (Snell's law across plane-parallel layers). The Fresnel
+    emissivity depends on the outside angle θ.
 
     Parameters
     ----------
     z, T_z, freq_ghz, porosity, mixing :
-        Same as radiative_transfer_1d.
+        As in ``radiative_transfer_1d``.
     emission_angle_deg : float
-        Emission angle in degrees (0 = nadir, 90 = limb).
-    emissivity : float or "fresnel"
-        Surface emissivity.  "fresnel" (default) computes the
-        angle-dependent Fresnel emissivity from the dielectric model,
-        which is the physically correct choice for a full RT integral.
-        A scalar value overrides it (e.g. 0.75, to reproduce a published
-        surface-only fit).
+        Emission angle outside the surface [deg], 0 at nadir.
+    emissivity : float or "fresnel", optional
+        Surface emissivity. "fresnel" (default) uses the Fresnel value at the
+        emission angle, at the temperature and porosity of the top node. A
+        number replaces it, for example to reproduce a surface-only fit.
 
     Returns
     -------
     float
-        Brightness temperature in K.
+        Brightness temperature [K].
     """
     z = np.asarray(z, dtype=float)
     T_z = np.asarray(T_z, dtype=float)
@@ -364,9 +391,8 @@ def radiative_transfer_emission_angle(z, T_z, freq_ghz, porosity,
 
     sin_theta = np.sin(np.radians(emission_angle_deg))
 
-    # Resolve emissivity
+    # Fresnel emissivity at the top node's temperature and porosity
     if emissivity == "fresnel":
-        # Use representative surface temperature for dielectric calc
         T_surf = float(T_z[0]) if len(T_z) > 0 else 100.0
         p_surf = float(porosity_arr[0])
         eps = fresnel_emissivity(freq_ghz, T_surf, p_surf,
@@ -374,7 +400,6 @@ def radiative_transfer_emission_angle(z, T_z, freq_ghz, porosity,
     else:
         eps = float(emissivity)
 
-    # Compute absorption coefficient at each depth
     kappa = np.array([
         absorption_coefficient(freq_ghz, T_z[i], porosity_arr[i], mixing)
         for i in range(n)
@@ -396,63 +421,60 @@ def radiative_transfer_emission_angle(z, T_z, freq_ghz, porosity,
 
 def beam_convolve(Tb_map, lat_map, lon_map, beam_fwhm_arcsec,
                   ang_diam_arcsec, sub_obs_lon, sub_obs_lat):
-    """Convolve a model Tb map with a 2D Gaussian instrument beam.
+    """Smooth a model Tb map on its latitude-longitude grid with a Gaussian beam.
 
-    Projects the model map to the observer's plane-of-sky, convolves
-    with the beam, then maps back to lat/lon. Use this when comparing a
-    model against a spatially resolved observation whose angular
-    resolution is coarser than the model grid.
+    The map is not projected to the sky. A Gaussian filter is applied on the
+    grid itself, with σ = FWHM / 2.355 converted to grid cells by taking one
+    grid step as ``ang_diam_arcsec`` times the step in radians. The major
+    axis acts along latitude and the minor axis along longitude, whatever
+    the beam orientation, σ is at least 0.5 cell on each axis, and both axes
+    wrap around (``mode='wrap'``). The sub-observer point is not used.
 
     Parameters
     ----------
     Tb_map : ndarray, shape (n_lat, n_lon)
-        Model brightness temperature on a regular lat/lon grid.
+        Model brightness temperature on a regular grid [K].
     lat_map, lon_map : ndarray
-        1D arrays of latitude and longitude values (degrees).
+        Grid latitudes and longitudes [deg], one dimensional.
     beam_fwhm_arcsec : float or tuple
-        Beam FWHM in arcseconds (scalar for circular, tuple (major, minor)).
+        Beam FWHM [arcsec], a scalar for a circular beam or (major, minor).
     ang_diam_arcsec : float
-        Angular diameter of the body in arcseconds.
+        Angular diameter of the body [arcsec].
     sub_obs_lon, sub_obs_lat : float
-        Sub-observer point in degrees.
+        Sub-observer point [deg], not used.
 
     Returns
     -------
-    ndarray
-        Beam-convolved Tb map (same shape as input).
+    ndarray, shape (n_lat, n_lon)
+        Smoothed map [K].
     """
     from scipy.ndimage import gaussian_filter
 
     n_lat = len(lat_map)
     n_lon = len(lon_map)
 
-    # Angular size of Europa in the sky
     radius_arcsec = ang_diam_arcsec / 2.0
 
-    # Pixel scale on the sky: approximate using the angular extent
-    # covered by the lat/lon grid
+    # Mean grid steps [deg]
     dlat = np.mean(np.diff(lat_map))
     dlon = np.mean(np.diff(lon_map))
 
-    # Convert beam FWHM to sigma (FWHM = 2.355 × σ)
     if np.isscalar(beam_fwhm_arcsec):
         beam_maj = beam_min = beam_fwhm_arcsec
     else:
         beam_maj, beam_min = beam_fwhm_arcsec
 
-    # Approximate: 1 degree of latitude ≈ radius_arcsec * π/180 arcsec
+    # arcsec_per_deg_lat is not used below
     arcsec_per_deg_lat = radius_arcsec * np.pi / 180.0 * 2.0 / np.pi
-    # This is approximate. A proper convolution would project to plane-of-sky
 
-    # For a simple approach: compute sigma in grid units
+    # sigma in grid cells, with one step taken as the angular diameter times
+    # the step in radians
     sigma_lat = (beam_maj / 2.355) / (abs(dlat) * ang_diam_arcsec / 180.0 * np.pi)
     sigma_lon = (beam_min / 2.355) / (abs(dlon) * ang_diam_arcsec / 180.0 * np.pi)
 
-    # Clamp to reasonable values
     sigma_lat = max(sigma_lat, 0.5)
     sigma_lon = max(sigma_lon, 0.5)
 
-    # Apply Gaussian smoothing
     Tb_smooth = gaussian_filter(Tb_map, sigma=[sigma_lat, sigma_lon],
                                 mode='wrap')
 
@@ -462,27 +484,35 @@ def beam_convolve(Tb_map, lat_map, lon_map, beam_fwhm_arcsec,
 def project_model_to_image(face_tb, face_lat, face_lon,
                            nx, ny, pixel_scale_arcsec, ang_diam_arcsec,
                            sub_obs_lon, sub_obs_lat):
-    """Project face-resolved Tb onto an image plane matching an observation.
+    """Project facet brightness temperatures onto an image of the disk.
+
+    Facet centers on the visible hemisphere (cos c > 0 from the sub-observer
+    point) are placed by the orthographic projection
+    x = cos(lat) sin(dlon), y = cos(lat0) sin(lat) - sin(lat0) cos(lat) cos(dlon),
+    with dlon = lon - lon0, at pixel (nx/2 + x R, ny/2 + y R) rounded to the
+    nearest integer, R being the disk radius in pixels. Facets that land in
+    the same pixel are averaged.
 
     Parameters
     ----------
     face_tb : ndarray, shape (n_faces,)
-        Brightness temperature for each mesh face.
+        Brightness temperature of each facet [K].
     face_lat, face_lon : ndarray, shape (n_faces,)
-        Face center latitude and longitude (degrees).
+        Facet center latitude and longitude [deg].
     nx, ny : int
-        Output image dimensions in pixels.
+        Image width and height [pixels].
     pixel_scale_arcsec : float
-        Image pixel scale (arcsec/pixel).
+        Pixel scale [arcsec per pixel].
     ang_diam_arcsec : float
-        Angular diameter of the body (arcsec).
+        Angular diameter of the body [arcsec].
     sub_obs_lon, sub_obs_lat : float
-        Sub-observer point (degrees).
+        Sub-observer longitude lon0 and latitude lat0 [deg].
 
     Returns
     -------
     ndarray, shape (ny, nx)
-        Tb image. NaN for off-disk pixels.
+        Brightness temperature image [K], NaN in pixels that no visible facet
+        reaches.
     """
     radius_arcsec = ang_diam_arcsec / 2.0
     radius_pix = radius_arcsec / pixel_scale_arcsec
@@ -490,26 +520,25 @@ def project_model_to_image(face_tb, face_lat, face_lon,
     center_x = nx / 2.0
     center_y = ny / 2.0
 
-    # Convert face lat/lon to observer-frame coordinates
     lat_rad = np.radians(face_lat)
     delta_lon_rad = np.radians(face_lon - sub_obs_lon)
     sub_lat_rad = np.radians(sub_obs_lat)
 
-    # Check visibility: face must be on the near side
+    # A facet is visible when its angular distance c from the sub-observer
+    # point is below 90 deg
     cos_c = (np.sin(sub_lat_rad) * np.sin(lat_rad) +
              np.cos(sub_lat_rad) * np.cos(lat_rad) * np.cos(delta_lon_rad))
     visible = cos_c > 0
 
-    # Orthographic projection to observer plane
+    # Orthographic projection onto the sky plane, in units of the disk radius
     x_obs = np.cos(lat_rad) * np.sin(delta_lon_rad)
     y_obs = (np.cos(sub_lat_rad) * np.sin(lat_rad) -
              np.sin(sub_lat_rad) * np.cos(lat_rad) * np.cos(delta_lon_rad))
 
-    # Convert to pixel coordinates
     px = center_x + x_obs * radius_pix
     py = center_y + y_obs * radius_pix
 
-    # Build output image by nearest-neighbor assignment
+    # Each facet goes to its nearest pixel, and a pixel keeps the running mean
     image = np.full((ny, nx), np.nan)
     weight = np.zeros((ny, nx))
 
@@ -523,7 +552,6 @@ def project_model_to_image(face_tb, face_lat, face_lon,
                 image[iy, ix] = face_tb[i]
                 weight[iy, ix] = 1.0
             else:
-                # Average if multiple faces map to same pixel
                 w = weight[iy, ix]
                 image[iy, ix] = (image[iy, ix] * w + face_tb[i]) / (w + 1)
                 weight[iy, ix] = w + 1
@@ -534,36 +562,41 @@ def project_model_to_image(face_tb, face_lat, face_lon,
 def process_ptm3d_output(npz_path, freq_ghz=233.0, porosity=0.5,
                          emissivity=0.75, mixing="maxwell_garnett",
                          output_dir=None):
-    """Process a PTM3D output file to produce predicted Tb.
+    """Nadir brightness temperature of every profile in an .npz file.
+
+    The file holds ``depth_grid`` (n_depth,) [m] and ``temperatures``
+    (n_faces, n_depth) [K], and optionally ``face_lat`` and ``face_lon``
+    (n_faces,) [deg], which are copied to the result. Each profile goes
+    through ``radiative_transfer_1d``. The penetration depth at the mean top-node
+    temperature is printed, with a warning when the grid is not deeper than
+    three penetration depths. The result is also written to
+    ``<output_dir>/<stem>_Tb_<freq>GHz.npz`` when ``output_dir`` is given.
 
     Parameters
     ----------
-    npz_path : str or Path
-        Path to PTM3D output .npz file containing T(z) profiles.
-    freq_ghz : float
-        Observing frequency in GHz.
-    porosity : float or ndarray
-        Porosity (uniform or depth-varying).
-    emissivity : float
-        Surface emissivity.
-    mixing : str
-        Dielectric mixing model.
-    output_dir : str or Path, optional
-        Directory for output files.
+    npz_path : str or pathlib.Path
+        Input .npz file.
+    freq_ghz : float, optional
+        Observing frequency [GHz], default 233.0.
+    porosity : float, optional
+        Volume fraction of vacuum, default 0.5.
+    emissivity : float, optional
+        Surface emissivity, default 0.75.
+    mixing : str, optional
+        Mixing rule, "maxwell_garnett" (default) or "bruggeman".
+    output_dir : str or pathlib.Path, optional
+        Directory for the output file, created if needed. Nothing is written
+        when None (default).
 
     Returns
     -------
-    dict
-        Predicted Tb values and metadata.
+    dict or None
+        ``Tb`` [K] of each profile, the settings, ``penetration_depth_m`` and
+        the facet coordinates when present. None, with a printed warning, if
+        the file has no ``depth_grid``.
     """
     npz_path = Path(npz_path)
     data = np.load(str(npz_path))
-
-    # Expected arrays from PTM3D output:
-    # - depth_grid: shape (n_depth,) in meters
-    # - temperatures: shape (n_faces, n_depth)
-    # - face_lat, face_lon: shape (n_faces,)
-    # - (optional) face_areas: shape (n_faces,)
 
     if "depth_grid" not in data:
         print("  WARNING: No depth_grid found in PTM3D output.")
@@ -582,12 +615,11 @@ def process_ptm3d_output(npz_path, freq_ghz=233.0, porosity=0.5,
     print(f"  Frequency: {freq_ghz:.1f} GHz, Porosity: {porosity*100:.0f}%")
     print(f"  Emissivity: {emissivity:.2f}")
 
-    # Check depth coverage vs. penetration depth
+    # Depth coverage against the penetration depth
     L = penetration_depth(freq_ghz, np.mean(T_profiles[:, 0]), porosity, mixing)
     print(f"  Penetration depth: {L*100:.2f} cm "
           f"({'OK' if z[-1] > 3*L else 'WARNING: profile too shallow'})")
 
-    # Compute Tb for each face
     Tb = radiative_transfer_batch(z, T_profiles, freq_ghz, porosity,
                                   emissivity, mixing)
 
@@ -607,7 +639,6 @@ def process_ptm3d_output(npz_path, freq_ghz=233.0, porosity=0.5,
         result["face_lat"] = face_lat
         result["face_lon"] = face_lon
 
-    # Save output
     if output_dir is not None:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -621,45 +652,49 @@ def process_ptm3d_output(npz_path, freq_ghz=233.0, porosity=0.5,
 def compute_disk_averaged_tb(z, T_profiles, face_lat, freq_ghz, porosity,
                              emissivity=0.75, mixing="maxwell_garnett",
                              sub_obs_lat=0.0):
-    """Compute disk-averaged brightness temperature.
+    """Weighted mean of the nadir brightness temperatures of many profiles.
 
-    Weights each face by its projected area as seen from the observer:
-        <Tb> = Σ Tb_i × cos(emission_i) / Σ cos(emission_i)
-
-    This is useful for comparison with spatially-unresolved or
-    disk-integrated measurements.
+    <Tb> = Σ Tb_i w_i / Σ w_i with w_i = max(cos(lat_i - lat0), 0), lat0 the
+    sub-observer latitude. The weight depends on latitude only. It is not the
+    cosine of the emission angle, it ignores longitude and facet area, and
+    every Tb is computed at nadir.
 
     Parameters
     ----------
-    z : ndarray
-        Depth grid (m).
+    z : ndarray, shape (n_depth,)
+        Node depths [m].
     T_profiles : ndarray, shape (n_faces, n_depth)
-        Temperature profiles.
-    face_lat : ndarray
-        Face latitudes (degrees).
+        Temperature profiles [K].
+    face_lat : ndarray, shape (n_faces,)
+        Facet latitudes [deg].
     freq_ghz : float
-        Frequency (GHz).
-    porosity, emissivity, mixing : as above.
-    sub_obs_lat : float
-        Sub-observer latitude (degrees).
+        Frequency [GHz].
+    porosity, mixing :
+        As in ``radiative_transfer_batch``.
+    emissivity : float or "fresnel", optional
+        Surface emissivity, default 0.75.
+    sub_obs_lat : float, optional
+        Sub-observer latitude lat0 [deg], default 0.0.
 
     Returns
     -------
     float
-        Disk-averaged Tb in K.
+        Weighted mean brightness temperature [K].
     """
     Tb = radiative_transfer_batch(z, T_profiles, freq_ghz, porosity,
                                   emissivity, mixing)
 
-    # Weight by cosine of latitude (proxy for projected area)
+    # Latitude-only weight, zero beyond 90 deg of the sub-observer latitude
     cos_lat = np.cos(np.radians(face_lat - sub_obs_lat))
-    cos_lat = np.maximum(cos_lat, 0)  # Only visible hemisphere
+    cos_lat = np.maximum(cos_lat, 0)
 
     Tb_avg = np.average(Tb, weights=cos_lat)
     return float(Tb_avg)
 
 
 def main():
+    """Command-line entry point. Prints help when no input is given. The exit
+    status is 0."""
     parser = argparse.ArgumentParser(
         description="Subsurface T(z) → depth-weighted brightness temperature"
     )
@@ -682,14 +717,14 @@ def main():
     freq_ghz = args.freq
 
     if args.demo:
-        # Generate a synthetic T(z) profile for testing
+        # Synthetic profile T = T_deep + (T_surface - T_deep) exp(-z/skin_depth)
+        # on 100 nodes from 0 to 0.5 m
         print("\n  Running demo with a synthetic icy-surface T(z) profile...")
-        z = np.linspace(0, 0.5, 100)  # 0 to 50 cm
+        z = np.linspace(0, 0.5, 100)
 
-        # Typical icy-surface diurnal profile: warm surface, cold subsurface
-        T_surface = 110.0  # K (subsolar point)
-        T_deep = 95.0      # K (diurnal mean)
-        skin_depth = 0.02   # 2 cm thermal skin depth
+        T_surface = 110.0  # [K]
+        T_deep = 95.0      # [K]
+        skin_depth = 0.02  # [m]
 
         T_z = T_deep + (T_surface - T_deep) * np.exp(-z / skin_depth)
 
@@ -703,7 +738,7 @@ def main():
             print(f"  {freq:6.1f} GHz: Tb = {Tb:.2f} K, "
                   f"L_e = {L*100:.2f} cm")
 
-        # Test emission angle dependence
+        # Dependence on emission angle at 233 GHz
         print(f"\n  Emission angle dependence (233 GHz):")
         for angle in [0, 20, 40, 60, 75]:
             Tb = radiative_transfer_emission_angle(

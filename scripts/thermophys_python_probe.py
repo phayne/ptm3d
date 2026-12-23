@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
-"""Probe the Python API's thermophysical channels for silence.
+"""Check which ways of naming a thermophysical property through ``ptm.Sweep`` work.
 
-Question: with ``ptm.Sweep``, which ways of naming a thermophysical property
-reach the solver, and which ones fail quietly? Runs the engine for the routes
-that are supposed to work, and only constructs (never runs) the ones being
-checked for validation behavior.
+Part A constructs a ``Sweep`` for named axes, dotted config keys, misspelled
+keys and a plain key the engine does not read, without running the engine,
+and prints whether the constructor raised and which keys
+``ptm.engine_config.unknown_keys`` reports. Parts B to F run the engine on the
+Moon quickstart example: a thermal-inertia axis, a ``ks_override`` axis, the
+plain ``thermophysical.ks`` key, a misspelled ``thermal`` key and
+``thermal.geothermal_heat_flow``. Each prints the number of distinct MD5
+hashes of ``temperature_max.bin`` over its points (equal hashes mean the value
+did not reach the solver). Part D also prints the engine log warnings, and
+part E the number of log lines that name the key. Runs go under ``--outdir``.
+``--no-run`` stops after part A. The exit status is 0, and an engine or file
+error raises.
 
-    python3 scripts/thermophys_python_probe.py --exe build-cpu/bin/ptm_thermal_sim
+    python3 scripts/thermophys_python_probe.py --exe build-cpu/bin/ptm_thermal_sim --outdir <dir>
 """
 
 from __future__ import annotations
@@ -27,6 +35,11 @@ from ptm.engine_config import unknown_keys  # noqa: E402
 
 
 def tstat(rundir, which="max"):
+    """Per-face ``temperature_<which>`` statistic of a run as float64 [K].
+
+    The file is a uint32 count followed by float32 values. A file whose length
+    does not match its count is read as float32 from the first byte.
+    """
     data = (Path(rundir) / "statistics" / f"temperature_{which}.bin").read_bytes()
     count = struct.unpack("<I", data[:4])[0]
     arr = (np.frombuffer(data[4:], dtype="<f4") if len(data) == 4 + count * 4
@@ -35,18 +48,36 @@ def tstat(rundir, which="max"):
 
 
 def md5(path):
+    """MD5 hex digest of a file."""
     return hashlib.md5(Path(path).read_bytes()).hexdigest()
 
 
 def check_construct(label, **kwargs):
-    """Construct a Sweep and report whether it complained."""
+    """Construct a ``Sweep`` without running it and print the outcome.
+
+    Prints REFUSED with the exception when the constructor raises, otherwise
+    ACCEPTED and the keys of the first point's config that
+    ``ptm.engine_config.unknown_keys`` reports.
+
+    Parameters
+    ----------
+    label : str
+        Label of the printed line.
+    **kwargs
+        Arguments of ``ptm.Sweep``.
+
+    Returns
+    -------
+    ptm.Sweep or None
+        The sweep, or None if the constructor raised.
+    """
     try:
         s = Sweep(**kwargs)
     except Exception as exc:  # noqa: BLE001 - reporting, not handling
         print(f"  {label:52s} REFUSED  {type(exc).__name__}: "
               f"{str(exc).splitlines()[0][:90]}")
         return None
-    # does anything downstream name the key?
+    # Keys of the generated config that the engine does not read
     cfg = s.points[0].config()
     dead = unknown_keys(cfg)
     verdict = "ACCEPTED"
@@ -57,6 +88,7 @@ def check_construct(label, **kwargs):
 
 
 def main(argv=None):
+    """Command-line entry point. Returns 0."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default="build-cpu/bin/ptm_thermal_sim")
     ap.add_argument("--outdir", default=str(Path.home() / "projects/thermophys-audit/python"))
