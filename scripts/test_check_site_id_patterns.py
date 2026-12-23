@@ -1,43 +1,32 @@
 #!/usr/bin/env python3
 """Self-test for ``scripts/check_site_id_patterns.py``.
 
-A hygiene gate that cannot fail is a hygiene gate nobody should trust, and this
-project has already paid for that lesson twice: the deny-list check skips on a
-machine with no local list (which is every CI runner), and a pull request
-merged 61 site-identifier hits through it. So the shape-only check that
-replaces it in CI gets its own gate, run as a CI step BEFORE the check itself,
-exactly like ``scripts/test_check_american_english.py``.
+CI runs this before the check itself. It tests that:
 
-What is pinned here:
+* each shape is found in a file, in a file name and in lower case, and
+  ordinary text and near misses are not.
+* ``ALLOW_LINES`` exempts only the same line in the same file and counts the
+  exemption, and the inline marker and ``ALLOW_PATHS`` exempt what they name.
+* commit messages are checked (``--message-file``, ``--commits``,
+  ``--github-event``), an event scans only the commits it adds, comment lines
+  of a message being edited are ignored, and annotated tag messages are
+  scanned.
+* the exit status is 0 clean, 1 on a hit, and 2 when git, a named file, the
+  event or the range cannot be read, or on a usage error.
+* the output names the place and the shape, never the matching text.
+* notebook image data is not scanned as text, while text in a notebook and
+  in image metadata is.
+* the checker, this file and the commit-msg hook match no pattern, with no
+  exemption.
 
-* the checker finds a planted identifier shape, and does not find one in a
-  clean file (so it can fail, and it does not fire on everything);
-* every shape is caught, not just the first, including the short form
-  (PTM-820) in a file, in a file NAME, and in lower case;
-* the ``ALLOW_LINES`` table exempts exactly its lines -- same path and same
-  content -- and nothing else, and its exemptions are counted, not silent;
-* commit MESSAGES are checked (``--message-file``, ``--commits``,
-  ``--github-event``), only new commits are scanned for an event, comment
-  lines of a message being edited are ignored, and a range that cannot be
-  listed is exit 2;
-* the exit codes: 0 clean, 1 on a hit, **2 when git cannot answer** -- the last
-  one is the whole point, because reporting clean on a broken git is how a
-  gate learns to say yes;
-* the inline escape hatch and the ALLOW_PATHS table both actually exempt;
-* the checker does not print the matching text, only the line and the shape;
-* the checker's own files (and the commit-msg hook) are clean under the
-  checker, with ALLOW_PATHS empty and no ALLOW_LINES entry for them -- so the
-  gate is not exempting itself to pass.
-
-**Every shaped string in this file is assembled at run time from fragments.**
-Written out whole, they would be literals in a tracked file, and the checker
-would flag its own self-test -- correctly. Assembling them is not a trick to
-get around the gate; it is the demonstration that the gate works on the file
-that plants them.
+Every shaped string here is assembled at run time from fragments, so this
+file carries no literal of any shape.
 
 Run directly::
 
     python3 scripts/test_check_site_id_patterns.py
+
+Exit 0 when every check passes, 1 otherwise.
 """
 
 from __future__ import annotations
@@ -58,30 +47,27 @@ import check_site_id_patterns as C                            # noqa: E402
 
 REPO_ROOT = HERE.parent
 
-#: A catalog-shaped identifier, assembled so this file contains no literal of
-#: that shape. It is not a real identifier: the region code and number are
-#: invented, and the gate cannot tell the difference -- which is correct, since
-#: shape is all it knows.
+#: A string of the catalog form, assembled so this file holds no literal of
+#: that shape. The region code and number are invented.
 PLANTED_ID = "A03" + "ZZ" + "9999"
 
-#: A site-filename-shaped coordinate field, likewise assembled. 89.999 S is not
-#: a place this project works on; it is a shape.
+#: A string of the file-name coordinate form, likewise assembled and invented.
 PLANTED_COORD = "_8" + "9.999S" + "_"
 
-#: A short-form identifier (PTM-820), likewise assembled. The number is
-#: invented; the gate cannot tell, and should not.
+#: A string of the short form, likewise assembled and invented.
 PLANTED_SHORT = "MP0" + "99"
 
-#: A tag of the kind the tests are supposed to use instead -- invented, and
-#: deliberately NOT of any of the shapes.
+#: An invented tag of the kind tests should use, matching none of the shapes.
 SAFE_TAG = "TESTSITE01"
 
 
 class Failure(AssertionError):
+    """A failed check."""
     pass
 
 
 def _git():
+    """The first git binary that runs (CommandLineTools git, then ``git``), or None."""
     for git in ("/Library/Developer/CommandLineTools/usr/bin/git", "git"):
         try:
             subprocess.run([git, "--version"], capture_output=True, check=True)
@@ -92,7 +78,7 @@ def _git():
 
 
 def _commit(root: Path, message: str, name: str = "f.txt") -> str:
-    """Commit one file change with ``message``; returns the new sha."""
+    """Commit one file change with ``message`` and return the new sha."""
     git = _git()
     target = root / name
     target.write_text((target.read_text() if target.exists() else "") + "x\n")
@@ -124,12 +110,10 @@ def _repo(tmp: Path, files: dict) -> Path:
 
 
 def _run(argv, cwd=None):
-    """``(exit code, stdout, stderr)`` from the checker's own main().
+    """``(exit code, stdout, stderr)`` from the checker's main().
 
-    ``SystemExit`` counts as an exit code, because to a CI step it IS one:
-    argparse raises it for an unrecognized flag, and a harness that let it
-    escape would report the strictness arm as a crash rather than as the
-    exit 2 the shell actually sees.
+    A ``SystemExit`` (argparse raises one on a usage error) is returned as
+    its exit code, as the shell would see it.
     """
     out, err = io.StringIO(), io.StringIO()
     previous = os.getcwd()
@@ -149,7 +133,7 @@ def _run(argv, cwd=None):
 # --------------------------------------------------------------------------
 
 def check_a_planted_catalog_identifier_is_found():
-    """The load-bearing arm: it can fail."""
+    """A planted catalog-form string is found, and an invented safe tag is not."""
     with tempfile.TemporaryDirectory() as td:
         root = _repo(Path(td), {
             "dirty.py": f'MESH = "{PLANTED_ID}_R3km.ply"\n',
@@ -166,7 +150,7 @@ def check_a_planted_catalog_identifier_is_found():
 
 
 def check_a_planted_coordinate_field_is_found():
-    """The second shape is live too, not decoration next to the first."""
+    """The file-name coordinate form is found in a file's contents."""
     with tempfile.TemporaryDirectory() as td:
         root = _repo(Path(td), {
             "paths.md": f"the mesh is at core{PLANTED_COORD}R3km_linear.ply\n",
@@ -178,7 +162,7 @@ def check_a_planted_coordinate_field_is_found():
 
 
 def check_the_exit_code_is_1_on_a_hit_and_0_when_clean():
-    """A checker that prints hits and returns 0 cannot gate anything."""
+    """A hit exits 1 and names the file and line. A clean tree exits 0 and says clean."""
     with tempfile.TemporaryDirectory() as td:
         root = _repo(Path(td), {"dirty.py": f"# {PLANTED_ID}\n"})
         code, out, _err = _run(["--root", str(root)], cwd=str(root))
@@ -197,10 +181,9 @@ def check_the_exit_code_is_1_on_a_hit_and_0_when_clean():
 
 
 def check_git_failure_exits_2_and_never_reports_clean():
-    """The failure mode this whole file exists for.
+    """Outside a repository the scan exits 2, does not report clean and gives the reason on stderr.
 
-    The gate it replaces reports a SKIP when it cannot run, which in CI is
-    indistinguishable from a pass. This one must be unable to do that.
+    ``tracked_files`` raises GitUnavailable there instead of returning a list.
     """
     with tempfile.TemporaryDirectory() as td:
         # A directory that is not a repository: git exits non-zero.
@@ -214,7 +197,7 @@ def check_git_failure_exits_2_and_never_reports_clean():
         if "will NOT report clean" not in err:
             raise Failure(f"the reason was not stated on stderr: {err!r}")
 
-    # And the same through the API, so a future caller cannot get [] instead.
+    # The function itself raises rather than returning a list.
     with tempfile.TemporaryDirectory() as td:
         try:
             C.tracked_files(td)
@@ -226,12 +209,10 @@ def check_git_failure_exits_2_and_never_reports_clean():
 
 
 def check_a_site_shaped_FILENAME_is_found():
-    """The likeliest leak of all: a file named after the run it came from.
+    """A .ply and a text file whose names carry a shape are found by name.
 
-    A first draft scanned contents only, and a tracked mesh whose filename
-    carried both a catalog identifier and a coordinate field reported clean --
-    doubly so, because a .ply is never opened. The contents here are innocent
-    on purpose: the name is the whole hit.
+    Their contents are clean, the name hit says it is in the NAME, and a clean
+    file is not flagged.
     """
     mesh = f"{PLANTED_ID}{PLANTED_COORD}R3km_linear.ply"
     with tempfile.TemporaryDirectory() as td:
@@ -257,11 +238,7 @@ def check_a_site_shaped_FILENAME_is_found():
 
 
 def check_the_patterns_are_case_insensitive():
-    """The deny list matches case-insensitively; this half must agree.
-
-    Where they disagree is exactly where this half is the only gate that runs,
-    so a lowercased filename or a ``str.lower()``-ed fixture key would ship.
-    """
+    """Lowercased shapes are found, as the deny list ignores case too."""
     lowered = PLANTED_ID.lower() + PLANTED_COORD.lower() + "r3km.ply"
     with tempfile.TemporaryDirectory() as td:
         root = _repo(Path(td), {"paths.md": f"see {lowered}\n"})
@@ -272,12 +249,9 @@ def check_the_patterns_are_case_insensitive():
 
 
 def check_an_unreadable_named_path_exits_2():
-    """Naming a path that cannot be read must not report clean.
+    """A named path that does not exist exits 2, does not report clean and gives the reason.
 
-    Explicit-path mode is how a pre-commit hook or a changed-files CI step
-    would call this. A typo'd or renamed path used to be swallowed and counted
-    as one clean file -- the same "learned to say yes" failure as a broken git,
-    on a different road.
+    ``check`` raises Unreadable for it instead of returning a list.
     """
     with tempfile.TemporaryDirectory() as td:
         code, out, err = _run(["--root", td, "does/not/exist.py"], cwd=td)
@@ -289,7 +263,7 @@ def check_an_unreadable_named_path_exits_2():
         if "could not open" not in err and "could not be read" not in err:
             raise Failure(f"the reason was not stated: {err!r}")
 
-    # And through the API, so a future caller cannot get [] instead.
+    # The function itself raises rather than returning a list.
     with tempfile.TemporaryDirectory() as td:
         try:
             C.check("does/not/exist.py", td)
@@ -300,12 +274,7 @@ def check_an_unreadable_named_path_exits_2():
 
 
 def check_one_line_with_both_shapes_is_reported_once():
-    """The count has to mean what it says.
-
-    A site-named path carries both shapes, which is the common case, and both
-    patterns firing on it used to report the same line twice -- "2 lines in 1
-    file" about one line.
-    """
+    """A line that matches two shapes is reported once."""
     with tempfile.TemporaryDirectory() as td:
         root = _repo(Path(td), {
             "notes.md": f"the mesh is {PLANTED_ID}{PLANTED_COORD}R3km.ply\n"})
@@ -317,10 +286,9 @@ def check_one_line_with_both_shapes_is_reported_once():
 
 
 def check_spice_text_kernels_are_read_as_text():
-    """.tf/.tpc are TEXT kernels, and a frame kernel can name a site frame.
+    """``.tf`` and ``.tpc`` are not binary suffixes, and a shape in a .tf file is found.
 
-    The deny-list check's own suffix table calls them binary; this one does
-    not, and that difference is deliberate rather than an oversight.
+    SPICE text kernels are text, and a frame kernel can name a site frame.
     """
     for suffix in (".tf", ".tpc"):
         if suffix in C.BINARY_SUFFIXES:
@@ -335,6 +303,7 @@ def check_spice_text_kernels_are_read_as_text():
 
 
 def check_the_inline_escape_hatch_exempts_one_line():
+    """The inline marker exempts its own line and not the next one."""
     with tempfile.TemporaryDirectory() as td:
         root = _repo(Path(td), {
             "note.md": f"a coincidence {PLANTED_ID}  <!-- {C.INLINE_ALLOW} -->\n"
@@ -347,6 +316,7 @@ def check_the_inline_escape_hatch_exempts_one_line():
 
 
 def check_allow_paths_exempts_a_named_file():
+    """An ``ALLOW_PATHS`` entry exempts the file it names."""
     with tempfile.TemporaryDirectory() as td:
         root = _repo(Path(td), {"vendor.py": f"# {PLANTED_ID}\n"})
         saved = dict(C.ALLOW_PATHS)
@@ -361,7 +331,7 @@ def check_allow_paths_exempts_a_named_file():
 
 
 def check_the_report_never_prints_the_matching_text():
-    """A gate against publishing an identifier must not publish it in the log."""
+    """A name hit is printed as ``<site-id>``, and the matching text is in neither stdout nor stderr."""
     with tempfile.TemporaryDirectory() as td:
         root = _repo(Path(td), {"dirty.py": f'SITE = "{PLANTED_ID}"\n',
                                 f"mesh_{PLANTED_ID}.ply": "clean\n"})
@@ -375,12 +345,9 @@ def check_the_report_never_prints_the_matching_text():
 
 
 def check_the_checker_and_this_file_are_clean_with_no_exemptions():
-    """The gate is not passing by exempting itself.
+    """The checker, this file and the commit-msg hook match no pattern, with no exemption.
 
-    ``ALLOW_PATHS`` is empty on purpose: a regex for a shape does not have that
-    shape, and strings assembled at run time are not literals. If either file
-    ever needs an exemption to pass, that is a design change and this arm is
-    the one that will say so.
+    ``ALLOW_PATHS`` is empty and ``ALLOW_LINES`` has no entry for these files.
     """
     if C.ALLOW_PATHS:
         raise Failure(f"ALLOW_PATHS is not empty: {sorted(C.ALLOW_PATHS)}; "
@@ -398,19 +365,17 @@ def check_the_checker_and_this_file_are_clean_with_no_exemptions():
 
 
 def check_ordinary_text_does_not_match():
-    """The patterns are narrow enough to survive contact with the repository.
+    """Near misses are not flagged.
 
-    A gate that fires on normal prose gets switched off, and the switching-off
-    is quiet. These are the near-misses worth pinning: a version-like token, a
-    northern coordinate field, and the catalog prefix followed by punctuation
-    rather than a region code.
+    They are the catalog prefix alone or followed by punctuation or by digits
+    without a region code, a northern coordinate field, a decimal number, and
+    the safe tag with a zero southern coordinate.
     """
     benign = [
         "A03 is the catalog, not an identifier",
         "the prefix A03-something appears in prose",
-        # Northern hemisphere, and so not the shape. The degree value is
-        # invented: writing a REAL one here would pass this shape-only gate and
-        # fail the deny-list one, which is what happened on the first draft.
+        # A northern field does not have the shape. The value is invented,
+        # because a real one would fail the deny-list check.
         "core_89.999N_R3km_linear.ply",
         "a duration of 8.5 days",
         "version A0300 of the format",       # digits with no region code
@@ -425,7 +390,10 @@ def check_ordinary_text_does_not_match():
 
 
 def check_the_short_form_is_found_in_contents_names_and_lower_case():
-    """PTM-820: the short form, in each of the places it actually lands."""
+    """The short form is found in contents, in lower case and in a file name.
+
+    The run exits 1, does not quote the text, and does not flag a clean file.
+    """
     with tempfile.TemporaryDirectory() as td:
         root = _repo(Path(td), {
             "comment.cpp": f"// profile of the {PLANTED_SHORT} window\n",
@@ -449,7 +417,7 @@ def check_the_short_form_is_found_in_contents_names_and_lower_case():
 
 
 def check_the_short_form_has_no_false_positives_on_near_misses():
-    """Bounded on both sides, so a longer word or number is not a hit."""
+    """The short form does not match after a letter, before a digit, with too few digits, or as the prefix alone."""
     benign = [
         "TE" + PLANTED_SHORT + " is a longer word",      # letter before it
         "a" + PLANTED_SHORT.lower() + " token",           # letter before it
@@ -466,7 +434,11 @@ def check_the_short_form_has_no_false_positives_on_near_misses():
 
 
 def check_allow_lines_exempts_exactly_its_lines_and_counts_them():
-    """Same path AND same content, or it is a hit. Never silent."""
+    """An ``ALLOW_LINES`` entry exempts only the same line in the same file.
+
+    The same line in another file and an edited copy are hits. The exemption
+    is counted and reported, and the run exits 0.
+    """
     line = f"    // measured on {PLANTED_SHORT} (2026-11-04)"
     with tempfile.TemporaryDirectory() as td:
         root = _repo(Path(td), {
@@ -497,7 +469,10 @@ def check_allow_lines_exempts_exactly_its_lines_and_counts_them():
 
 
 def check_allow_lines_entries_are_the_grandfathered_ones_only():
-    """The table is the PTM-820 ruling and nothing else."""
+    """Each ``ALLOW_LINES`` entry carries the expected reason tag, a src/cpp/ path and a 64-character digest.
+
+    There are at most five entries.
+    """
     for (path, digest), why in C.ALLOW_LINES.items():
         if "PTM-820" not in why:
             raise Failure(f"ALLOW_LINES entry for {path} does not cite the "
@@ -510,14 +485,18 @@ def check_allow_lines_entries_are_the_grandfathered_ones_only():
 
 
 def check_a_commit_message_file_is_checked():
-    """The commit-msg hook's mode: a synthetic message with the short form."""
+    """``--message-file`` exits 1 on a short form and names the line without quoting it.
+
+    It exits 0 when a shape appears only in comment lines or below the
+    scissors line, and 2 for a missing file.
+    """
     with tempfile.TemporaryDirectory() as td:
         dirty = Path(td) / "dirty.txt"
         dirty.write_text(f"perf: faster store loop\n\nMeasured on the "
                          f"{PLANTED_SHORT} production window.\n")
         clean = Path(td) / "clean.txt"
-        # The comment block git appends names the branch and the files; a
-        # site-shaped NAME there is the tree check's job, not the message's.
+        # The comment block git appends names the branch and the files. A
+        # shaped name there is for the tree check, not the message check.
         clean.write_text(f"perf: faster store loop\n\nMeasured on a "
                          f"production window.\n# On branch {PLANTED_SHORT}\n"
                          f"# ------------------------ >8 ------------------\n"
@@ -539,7 +518,11 @@ def check_a_commit_message_file_is_checked():
 
 
 def check_a_commit_range_is_checked_and_only_that_range():
-    """Old history outside the range can never fail; the range always can."""
+    """Only commits in the range are scanned, including one with a GitHub merge message.
+
+    ``--commits`` exits 1 on a dirty range without quoting it, 0 on an empty
+    range, and 2 on a range that does not resolve.
+    """
     with tempfile.TemporaryDirectory() as td:
         root = _repo(Path(td), {"README.md": "x\n"})
         old = _commit(root, f"old: carries {PLANTED_SHORT} (already on main)")
@@ -568,11 +551,17 @@ def check_a_commit_range_is_checked_and_only_that_range():
 
 
 def check_the_github_event_range_is_new_commits_only():
-    """PR -> base..head; push -> before..after; no range -> tip, warned."""
+    """Each event gives the range of the commits it adds.
+
+    Pull request: base..head. Push: before..after. A push with no usable
+    ``before`` and no remote: the tip alone, with a warning. Other events:
+    ``HEAD^!``, with a warning. Through ``--github-event``, a clean push range
+    exits 0 despite dirty older history, a range holding the dirty commit
+    exits 1, and an unreadable or missing payload exits 2.
+    """
     with tempfile.TemporaryDirectory() as td:
         root = _repo(Path(td), {"README.md": "x\n"})
-        # A parent for ``old``, so ``old~1`` below is a real before..after
-        # range and not an unresolvable sha.
+        # A parent for ``old``, so that ``old~1`` below resolves.
         _commit(root, "clean: first")
         old = _commit(root, f"old: carries {PLANTED_SHORT}")
         base = _commit(root, "clean")
@@ -585,8 +574,8 @@ def check_the_github_event_range_is_new_commits_only():
             "push", {"before": base, "after": head}, str(root))
         if rng != f"{base}..{head}" or "WARNING" in why:
             raise Failure(f"push range: {rng} ({why})")
-        # This fixture has no remote, so there is no default branch to measure
-        # against: the tip ALONE is scanned (``^!``), never all of history.
+        # This fixture has no remote, so there is no default branch to compare
+        # against and only the tip is scanned (``^!``).
         for before in (C.NULL_SHA, "1" * 40):
             rng, why = C.range_from_github_event(
                 "push", {"before": before, "after": head}, str(root))
@@ -638,7 +627,7 @@ def check_the_github_event_range_is_new_commits_only():
 
 
 def _sh(root, *args):
-    """Run git in ``root`` with a fixed identity; returns stdout."""
+    """Run git in ``root`` with a fixed identity and return its stdout."""
     ident = ["-c", "user.name=t", "-c", "user.email=t@example.invalid",
              "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
              "-c", "core.hooksPath=/dev/null", "-c", "init.defaultBranch=main"]
@@ -648,9 +637,10 @@ def _sh(root, *args):
 
 
 def _clone_with_dirty_main(tmp: Path):
-    """``(clone, old dirty sha, main tip)``: an upstream whose main carries
-    a short-form message in its OLD history, cloned the way CI checks out
-    (full depth, so ``refs/remotes/origin/main`` is present)."""
+    """``(clone, old dirty sha, main tip)`` of an upstream with a short form in old history.
+
+    The clone has full depth, so ``refs/remotes/origin/main`` is present.
+    """
     up = tmp / "upstream"
     up.mkdir()
     _sh(up, "init", "-q")
@@ -683,14 +673,17 @@ def _event_run(root, event: dict, tmp: Path):
 
 
 def _created(ref, after):
+    """A push event payload that creates ``ref`` at ``after``."""
     return {"ref": ref, "before": C.NULL_SHA, "after": after,
             "created": True, "repository": {"default_branch": "main"}}
 
 
 def check_a_tag_push_on_main_does_not_scan_old_history():
-    """A release tag on a commit already on main adds nothing new: it passes
-    and says so, however dirty the old history. Annotated and lightweight
-    alike; the annotated tag's own clean message is scanned too."""
+    """A tag on a commit already on main scans no commits, exits 0 and says so.
+
+    Annotated and lightweight tags alike. The annotated tag's own message is
+    scanned.
+    """
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         clone, old, tip = _clone_with_dirty_main(tmp)
@@ -714,8 +707,7 @@ def check_a_tag_push_on_main_does_not_scan_old_history():
 
 
 def check_a_new_branch_push_scans_exactly_its_own_commits():
-    """A new branch on top of dirty old history fails on its one dirty new
-    commit and on nothing older."""
+    """A new branch push scans its own two commits and fails on the dirty one only."""
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         clone, old, tip = _clone_with_dirty_main(tmp)
@@ -735,8 +727,7 @@ def check_a_new_branch_push_scans_exactly_its_own_commits():
 
 
 def check_an_annotated_tag_message_is_scanned():
-    """The tag annotation is published text: a shape in it fails, reported
-    by the tag object's sha and line, never by its text."""
+    """A shape in an annotated tag message exits 1, reported by tag sha and line, not by text."""
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         clone, old, tip = _clone_with_dirty_main(tmp)
@@ -750,9 +741,11 @@ def check_an_annotated_tag_message_is_scanned():
 
 
 def check_a_ref_creating_push_without_a_base_scans_only_the_peeled_tip():
-    """No default branch to compare against (shallow clone, no remote, or
-    the pushed ref is the default branch itself): the PEELED tip commit
-    alone, warned -- not the tag object's whole history."""
+    """Without a default branch to compare against, only the peeled tip commit is scanned, with a warning.
+
+    Covered: a shallow clone, a clone without a remote, and a push that
+    creates the default branch itself.
+    """
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         clone, old, tip = _clone_with_dirty_main(tmp)
@@ -783,7 +776,7 @@ def check_a_ref_creating_push_without_a_base_scans_only_the_peeled_tip():
 
 
 def check_the_commit_msg_hook_refuses_and_accepts():
-    """The hook end to end, through a real ``git commit``."""
+    """A real ``git commit`` with a short-form message fails in the hook, and a clean one is committed."""
     hook = REPO_ROOT / ".githooks" / "commit-msg"
     if not os.access(hook, os.X_OK):
         raise Failure(f"{hook} is missing or not executable")
@@ -833,11 +826,10 @@ def _png(chunks):
 
 
 def _png_with_shape_in_base64():
-    """Base64 of a valid PNG whose ENCODED text contains a planted shape.
+    """Base64 of a valid PNG whose encoded text contains a planted shape.
 
-    The shape is base64 characters, so it is placed in the encoding directly:
-    the bytes it decodes to go in a private chunk, aligned so the encoder
-    reproduces it. The decoded image carries no text chunk at all.
+    The bytes the shape decodes to go in a private chunk, aligned to a base64
+    group so the encoder reproduces the shape. The image has no text chunk.
     """
     import base64
     encoded = PLANTED_ID + "AAA"                     # 12 base64 characters
@@ -853,25 +845,28 @@ def _png_with_shape_in_base64():
 
 
 def _notebook(cells):
+    """JSON text of an nbformat 4 notebook holding ``cells``."""
     return json.dumps({"cells": cells, "metadata": {}, "nbformat": 4,
                        "nbformat_minor": 5}, indent=1)
 
 
 def _code_cell(source="x = 1\n", outputs=()):
+    """A code cell with ``source`` and ``outputs``."""
     return {"cell_type": "code", "execution_count": 1, "metadata": {},
             "source": [source], "outputs": list(outputs)}
 
 
 def _image_output(b64, mime="image/png"):
+    """A display_data output holding an image and a text/plain entry."""
     return {"output_type": "display_data", "metadata": {},
             "data": {mime: b64, "text/plain": ["<Figure>"]}}
 
 
 def check_a_notebook_image_payload_is_not_scanned_as_text():
-    """The base64 of a plotted figure is data, not text.
+    """A shape inside base64 image data, in an output or an attachment, does not fail a notebook.
 
-    The same payload scanned as raw lines IS flagged -- that is what failed the
-    tutorial notebooks -- so this arm is discriminating, not vacuous.
+    The same payload scanned as raw lines does match, which the check
+    confirms first.
     """
     b64 = _png_with_shape_in_base64()
     body = _notebook([_code_cell(outputs=[_image_output(b64)])])
@@ -893,7 +888,13 @@ def check_a_notebook_image_payload_is_not_scanned_as_text():
 
 
 def check_a_notebook_shape_in_text_is_still_found():
-    """Source, text outputs, PNG text chunks: each still fails, by place."""
+    """A shape in notebook text or PNG text chunks is found and located by place.
+
+    Covered: code and Markdown sources, stream and text/plain outputs, tEXt,
+    zTXt and iTXt chunks, a payload that is not an image, and a notebook that
+    is not JSON. A clean notebook is not flagged, the run exits 1, and the
+    text is not quoted.
+    """
     import base64
     import zlib
     clean_png = base64.b64encode(_png([])).decode("ascii")
@@ -954,6 +955,7 @@ def check_a_notebook_shape_in_text_is_still_found():
 
 
 def check_a_usage_error_exits_2():
+    """An unknown flag, two message modes, or a PATH with a message mode exits 2."""
     code, _out, _err = _run(["--nonsense"])
     if code != 2:
         raise Failure(f"expected exit 2 on an unrecognized flag, got {code}")
@@ -999,13 +1001,14 @@ CHECKS = [
 
 
 def main() -> int:
+    """Run every check, print PASS or FAIL for each, and return 1 if any failed."""
     failed = 0
     for fn in CHECKS:
         try:
             fn()
         except SystemExit as exc:
-            # argparse exits on --nonsense; _run catches the code, so a
-            # SystemExit escaping here is a real defect, not the usage arm.
+            # _run catches argparse's SystemExit, so one reaching here is a
+            # defect in the checker.
             failed += 1
             print(f"FAIL {fn.__name__}: escaped SystemExit({exc.code})")
         except AssertionError as exc:

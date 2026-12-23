@@ -1,77 +1,48 @@
 #!/usr/bin/env python3
-"""Refuse the SHAPE of a landing-site identifier in the tracked tree.
+"""Refuse the shape of a private site identifier in the tracked tree.
 
-PTM3D works on lunar landing-site candidates whose identifiers, coordinates and
-region names are not published with the model. They are kept out of the tracked
-tree, and ``src/python/tests/test_tracked_tree_hygiene.py`` is the check that
-keeps them out -- against a deny list of the actual terms, which deliberately
-lives OUTSIDE the repository (``~/.ptm3d/sensitive_identifiers.json``).
+PTM3D is used on sites whose identifiers, coordinates and region names are
+not published with the model. ``src/python/tests/test_tracked_tree_hygiene.py``
+checks the tree against a deny list of the actual terms, kept outside the
+repository (``~/.ptm3d/sensitive_identifiers.json``), and skips on a machine
+without that list, which includes every CI runner. This check carries no
+identifiers, only their shapes, so it runs anywhere:
 
-That design has one hole, and it is not hypothetical. **A machine with no local
-list cannot run that check**, so the check SKIPS -- honestly, by name, but it
-skips. Continuous-integration runners have no local list and never will, so the
-one gate that would have caught the leak does not run in the place where merges
-are decided. A pull request reintroduced 61 site-identifier hits across three
-files in September 2026 and merged green for exactly this reason.
+* the catalog form: a fixed three-character prefix, one to three letters of
+  region code, and two to four digits.
+* the file-name form: an underscore, a southern latitude in degrees between
+  80 and 90 with three decimals, ``S``, and an underscore.
+* the short form: a two-letter prefix, a zero and two digits, with no letter
+  or digit before it and no digit after it.
 
-This file is the half of the check that CAN run anywhere, because it carries no
-identifiers at all -- only their *shape*:
-
-* the catalog identifier form: the three-character catalog prefix, one to three
-  letters of region code, two to four digits;
-* the site-filename form these meshes and matrices are named with: an
-  underscore, a high-southern-latitude degree value to three decimals, ``S``,
-  an underscore;
-* the SHORT site form used in run names and in conversation: the two-letter
-  ``MP`` prefix, a zero, two digits, standing alone (not inside a longer word
-  or number). Added 2026-11-04 (PTM-820) after that form reached commit
-  messages and code comments; it carries no location, but it is still a site
-  identifier, and this project does not publish those.
-
-The same shapes are also checked in COMMIT MESSAGES, which the tracked-tree
-scan cannot see (PTM-820: the short form was found in seven commit messages
-on main while every tracked file was clean):
-
-* ``--commits RANGE`` scans the message of every commit in a git revision
-  range (``BASE..HEAD``);
-* ``--github-event`` derives that range from the GitHub Actions event (the PR
-  range, or the push ``before..after``), so CI scans only NEW commits and the
-  history already on main cannot fail it. A push that creates a ref (a
-  release tag, a new branch) scans the commits it adds that are not already
-  on the default branch -- none, for a tag on a commit already there -- and
-  the message of an annotated tag; if the clone cannot say what is already
-  on the default branch, it scans the tagged commit alone and warns. It never
-  scans the whole history;
-* ``--message-file FILE`` scans one message before it is committed, which is
-  what ``.githooks/commit-msg`` runs.
-
-Jupyter notebooks are read as notebooks, not as lines of text. A plotted figure
-is stored in the notebook as base64-encoded image data, often hundreds of
-kilobytes on a single line, and in that much base64 the short shapes above
-occur by chance. So for a ``.ipynb`` file the check parses the JSON and scans
-every piece of text in it -- cell sources, text and HTML outputs, tracebacks,
-metadata, attachment names -- but not the encoded pixels of an ``image/png``,
-``image/jpeg`` or ``image/gif`` entry. What it scans in an image instead is the
-only place in one where readable text can live: its text metadata (PNG text
-chunks, JPEG comment and application segments, GIF comment and application
-blocks), after decoding. A notebook that is not valid JSON, or an image entry
-that does not decode as the format it claims, is scanned as plain text, so
-nothing is skipped because it could not be parsed. A notebook hit is reported
-by its place in the notebook (cell, output, field, line) rather than a file
-line number.
-
-Neither pattern is or contains a real identifier, a real coordinate or a real
-place name, so both are safe in a tracked file -- which is the entire reason
-this check exists as a separate file rather than as more entries on the local
-list. It is strictly WEAKER than the deny-list check: it cannot see a bare
-region code used as a Python identifier, an unprefixed site number, or a
-northern-hemisphere coordinate. It is not a replacement. It is the part that
-runs in CI, and it is sized to catch the way these identifiers actually come
-back -- pasted in whole, as a path or a fixture name.
-
-Run the local deny-list check too, whenever the machine has the list::
+Matching ignores case. Neither the patterns nor this file contain a real
+identifier, coordinate or place name. The check is weaker than the deny list:
+it cannot see a bare region code, an unprefixed site number or a northern
+coordinate. Run the deny-list check too on a machine that has the list::
 
     python3 src/python/tests/test_tracked_tree_hygiene.py
+
+The same shapes are checked in commit messages, which the tree scan cannot
+see:
+
+* ``--commits RANGE`` scans the message of every commit in a git revision
+  range (``BASE..HEAD``).
+* ``--github-event`` derives the range from the GitHub Actions event (the pull
+  request's commits, or the push's ``before..after``), so CI scans only new
+  commits. A push that creates a ref scans the commits not already on the
+  default branch, or, if the clone cannot tell, the pushed commit alone with a
+  warning. The message of an annotated tag in a push is scanned too.
+* ``--message-file FILE`` scans one message before it is committed, as
+  ``.githooks/commit-msg`` does.
+
+A Jupyter notebook is parsed as JSON and every string in it is scanned,
+except the base64 data of ``image/png``, ``image/jpeg`` and ``image/gif``
+entries, where short shapes occur by chance. Of an image, only its text
+metadata is scanned (PNG text chunks, JPEG comment and application segments,
+GIF comment and application blocks). A notebook that is not valid JSON, or an
+image entry that does not decode as its format, is scanned as plain text. A
+notebook hit is reported by its place in the notebook (cell, output, field,
+line).
 
 Usage::
 
@@ -81,14 +52,11 @@ Usage::
     python3 scripts/check_site_id_patterns.py --github-event   # in CI
     python3 scripts/check_site_id_patterns.py --message-file .git/COMMIT_EDITMSG
 
-Exits 0 clean, 1 on a hit, and 2 on a usage error OR when the tracked file list
-(or the commit range) cannot be obtained. That last one matters: a checker that reports "clean"
-because git failed is a checker that has learned to say yes, and this one
-replaced a gate that was already failing by not running.
-
-``scripts/test_check_site_id_patterns.py`` pins all of that, including the exit
-codes and the fact that this file's own patterns do not match this file. Run it
-after touching this one.
+Exit 0 clean, 1 on a hit, and 2 on a usage error or when the tracked file
+list, a named file, the message file, the GitHub event or the commit range
+cannot be read.
+``scripts/test_check_site_id_patterns.py`` tests these cases, including that
+this file does not match its own patterns.
 """
 
 from __future__ import annotations
@@ -105,14 +73,9 @@ import sys
 import zlib
 
 # --- the patterns -----------------------------------------------------------
-# Shapes only. Nothing here names a site, a coordinate or a region: read this
-# table aloud and it tells you the FORM of the identifiers this project keeps
-# private, not one of them. Anything that would name one belongs on the local
-# deny list instead, which is not in this repository.
-#
-# Kept deliberately narrow. A pattern that also matched ordinary text would be
-# switched off by the first person it inconvenienced, and a gate that gets
-# switched off is worse than no gate, because the switching-off is quiet.
+# Shapes only: nothing here names a site, a coordinate or a region. Actual
+# terms belong on the local deny list, which is not in this repository. The
+# patterns are narrow so that ordinary text does not match.
 PATTERNS = [
     (
         r"A03[A-Z]{1,3}[0-9]{2,4}",
@@ -122,94 +85,80 @@ PATTERNS = [
         r"_8[0-9]\.[0-9]{3}S_",
         "a site-mesh filename's high-southern-latitude coordinate field",
     ),
-    # Bounded on both sides so it cannot fire inside a longer token: a word
-    # ending in "...mp" followed by digits, or a run of base64 text (an
-    # unbounded case-insensitive form matches base64 easily). An underscore is NOT a
-    # boundary character here on purpose: a "<tag>_" or "_<tag>" filename
-    # field is the likeliest way the short form is committed.
+    # No letter or digit may precede it and no digit may follow it, so it does
+    # not match inside a longer word, number or run of base64 text. An
+    # underscore does not block a match, so a "<tag>_" or "_<tag>" file-name
+    # field is caught.
     (
         r"(?<![A-Za-z0-9])MP0[0-9]{2}(?![0-9])",
         "a short landing-site identifier (MP prefix + zero + two digits)",
     ),
 ]
 
-#: Specific LINES exempt by content, keyed on ``(path, sha256 of the line with
-#: surrounding whitespace stripped)``. Hashes, not text, so this table does not
-#: itself carry the identifier, and content rather than line number, so an
-#: entry survives edits elsewhere in the file and dies the moment its own line
-#: is edited (an edited line is a new line and must not carry the form).
-#:
-#: The table is empty, and keeping it empty is the goal: every entry is a hole
-#: in the gate. Fix the text instead of adding a line here. If an entry is ever
-#: added, remove it once its line is gone; the whole-tree scan names stale ones.
+#: Lines exempt by content, keyed on ``(path, sha256 of the stripped line)``.
+#: A hash keeps the identifier out of this table, and keying on content means
+#: an entry stops applying once its line is edited. The table is empty: fix the
+#: text instead of adding an entry. The whole-tree scan names stale entries.
 ALLOW_LINES: dict[tuple[str, str], str] = {}
 
 
 def line_key(path, line):
-    """The ``ALLOW_LINES`` key for one line of one tracked file."""
+    """The ``ALLOW_LINES`` key ``(path with / separators, sha256 hex)`` for one line."""
     return (path.replace(os.sep, "/"),
             hashlib.sha256(line.strip().encode("utf-8")).hexdigest())
 
-#: Files exempt by path, each with the reason it is exempt. It is EMPTY, and
-#: keeping it empty is the goal: every entry is a hole in the gate.
-#:
-#: In particular this gate does not exempt itself, and does not need to. A
-#: regex for the shape does not have the shape -- ``A03`` followed by ``[`` is
-#: not ``A03`` followed by a letter -- so the pattern table above does not match
-#: the pattern table above, and the self-test pins that rather than leaving it
-#: to luck. The self-test likewise plants its shaped strings by assembling them
-#: at run time, so it carries no literal either. Both files are scanned like
-#: any other, which is what makes this check trustworthy on itself.
+#: Files exempt by path, each with its reason. The table is empty. This file
+#: and its self-test are scanned like any other: a regex for a shape does not
+#: have the shape (a character class follows each fixed part), and the
+#: self-test assembles its shaped strings at run time.
 ALLOW_PATHS: dict[str, str] = {}
 
-#: Never opened as text. A binary that happens to contain these bytes is not
-#: the failure this guards against.
-#:
-#: This affects CONTENTS only -- the PATH of a binary is still checked, and has
-#: to be, because a mesh or matrix named after its site is the single most
-#: likely way one of these identifiers gets committed. ``.ply`` is in this set
-#: and a site-named ``.ply`` is exactly the case.
-#:
-#: ``.tf`` and ``.tpc`` are deliberately ABSENT although the equivalent table in
-#: ``src/python/tests/test_tracked_tree_hygiene.py`` has them: SPICE text
-#: kernels are text (only ``.bsp``/``.bpc`` are binary), and a frame kernel
-#: defining a site-fixed frame is a plausible place for one of these to land.
+#: Suffixes whose contents are not read. The path of such a file is still
+#: checked, because a mesh or matrix named after its site is a likely way an
+#: identifier is committed. ``.tf`` and ``.tpc`` are absent, unlike in the
+#: table of ``src/python/tests/test_tracked_tree_hygiene.py``: SPICE text
+#: kernels are text, and a frame kernel can define a site-fixed frame.
 BINARY_SUFFIXES = {
     ".png", ".jpg", ".jpeg", ".gif", ".pdf", ".bsp", ".bpc",
     ".bin", ".fits", ".ply", ".vtk", ".obj", ".h5", ".hdf5", ".npy", ".npz",
     ".tif", ".tiff", ".zip", ".gz", ".ico", ".icns", ".woff", ".woff2",
 }
 
-#: End-of-line escape hatch, for the case this cannot anticipate: a genuine
-#: coincidence in text that must stay. It has to be visible on the line, so a
-#: reviewer sees the claim being made. There is deliberately no equivalent for
-#: a PATH: a file whose NAME carries one of these shapes has to be renamed.
+#: Marker that exempts the line it is on, for a coincidental match in text
+#: that must stay. There is no marker for a path: a file whose name carries
+#: one of these shapes has to be renamed.
 INLINE_ALLOW = "site-id-shape: allow"
 
-#: ``re.IGNORECASE`` because the deny list this stands in for matches
-#: case-insensitively (``test_tracked_tree_hygiene.py``), and the two halves
-#: disagreeing on case would leave the gap open on exactly the axis where this
-#: half is the only one that runs: a lowercased filename, a URL slug or a
-#: ``str.lower()``-ed fixture key would ship past CI and be caught only on a
-#: machine that has the local list.
+#: Case-insensitive, as is the deny list in ``test_tracked_tree_hygiene.py``,
+#: so a lowercased file name or fixture key is caught in CI too.
 COMPILED = [(re.compile(p, re.IGNORECASE), why) for p, why in PATTERNS]
 
 
 class GitUnavailable(RuntimeError):
-    """The tracked file list could not be obtained. Never a pass."""
+    """The tracked file list could not be obtained (exit status 2)."""
 
 
 def tracked_files(root="."):
-    """Every tracked path, via whichever git works here.
+    """Every tracked path in the repository at ``root``.
 
-    The CommandLineTools path first because on this project's Mac Pro
-    ``/usr/bin/git`` is the xcrun shim, which exits 1 -- the same code it uses
-    for "not a repository" -- so a caller that trusted the first git on PATH
-    would read a broken git as an empty tree. On a CI runner that path does not
-    exist and plain ``git`` is correct.
+    ``PTM3D_GIT`` names the git binary if set. Otherwise the CommandLineTools
+    git is tried first, then ``git`` on PATH, because on some macOS machines
+    ``/usr/bin/git`` is a shim that exits 1, as it does outside a repository.
 
-    Raises rather than returning an empty list: "no files" and "could not ask"
-    are the same value and opposite meanings.
+    Parameters
+    ----------
+    root : str, optional
+        Repository directory. Default the current directory.
+
+    Returns
+    -------
+    list of str
+        Tracked paths relative to ``root``, never empty.
+
+    Raises
+    ------
+    GitUnavailable
+        If no candidate git listed at least one file.
     """
     override = os.environ.get("PTM3D_GIT", "").strip()
     candidates = [override] if override else [
@@ -233,38 +182,42 @@ def tracked_files(root="."):
         "and will NOT report clean: " + "; ".join(problems))
 
 
-#: ``check()`` uses line number 0 for a hit in the file's own PATH, which has
-#: no line. Named rather than written as a bare 0 at three call sites.
+#: Line number ``check()`` reports for a hit in the file's own path.
 PATH_LINE = 0
 
 
 class Unreadable(RuntimeError):
-    """A path was named but could not be read. Never a pass."""
+    """A path was named but could not be read (exit status 2)."""
 
 
 def check(path, root=".", grandfathered=None):
-    """``[(line number, why), ...]`` for one file. Line 0 means the PATH.
+    """Hits in one file's path and contents.
 
-    For a Jupyter notebook the "line number" is a string naming where in the
-    notebook the hit is (``notebook_text``), because nearly all of a notebook's
-    bytes sit on a few very long lines of base64 image data.
+    The path is always checked, and reported as line ``PATH_LINE``. Contents
+    are not read for a ``BINARY_SUFFIXES`` file or a file that is not UTF-8.
+    A notebook is scanned through :func:`notebook_text`. Only the place and
+    the shape that matched are returned, never the matching text, because CI
+    logs are public.
 
-    Reports the line and what SHAPE matched -- never the matching text. A gate
-    against publishing an identifier must not print the identifier into a CI
-    log, which is public to everyone who can read the build.
+    Parameters
+    ----------
+    path : str
+        File path relative to ``root``.
+    root : str, optional
+        Repository directory. Default the current directory.
+    grandfathered : list, optional
+        If given, receives the ``ALLOW_LINES`` key of every exempted line.
 
-    **The path is checked first, and always.** A file NAMED after a site is the
-    likeliest way one of these identifiers is committed -- a mesh, a matrix, a
-    per-site config -- and the contents of such a file are usually innocent
-    numbers. A first draft of this checker scanned contents only: a tracked
-    mesh whose filename carried both a catalog identifier and a coordinate
-    field reported ``clean``, doubly so because ``.ply`` skips the read. The
-    path has no line to point at, so it is reported as line ``PATH_LINE`` (0).
+    Returns
+    -------
+    list of tuple
+        ``(line, why)``. ``line`` is an int for a text file and a string
+        naming the place for a notebook. At most one hit per line.
 
-    Raises ``Unreadable`` rather than returning ``[]`` when a named path cannot
-    be opened. "I found nothing" and "I could not look" are the same value and
-    opposite meanings, and this file exists because a check that could not run
-    was mistaken for one that passed.
+    Raises
+    ------
+    Unreadable
+        If the file cannot be opened.
     """
     hits = []
     normalized = path.replace(os.sep, "/")
@@ -280,7 +233,7 @@ def check(path, root=".", grandfathered=None):
         with open(full, "r", encoding="utf-8") as handle:
             text = handle.read()
     except UnicodeDecodeError:
-        # Genuinely not text after all. The path was still checked above.
+        # Not text. The path was checked above.
         return hits
     except OSError as exc:
         raise Unreadable(f"{path} could not be read ({exc})") from exc
@@ -297,7 +250,11 @@ def check(path, root=".", grandfathered=None):
 
 
 def _check_lines(path, text, grandfathered):
-    """``[(line number, why), ...]`` for the lines of one piece of text."""
+    """``[(line number, why), ...]`` for the lines of one piece of text.
+
+    Lines carrying ``INLINE_ALLOW`` or listed in ``ALLOW_LINES`` are skipped,
+    and each line is reported at most once.
+    """
     hits = []
     for number, line in enumerate(text.splitlines(), start=1):
         if INLINE_ALLOW in line:
@@ -306,14 +263,11 @@ def _check_lines(path, text, grandfathered):
             if rx.search(line):
                 key = line_key(path, line)
                 if key in ALLOW_LINES:
-                    # Exempt, but never silently: the caller counts these and
-                    # the report says how many lines were let through.
+                    # Exempt. The caller counts these and reports the number.
                     if grandfathered is not None:
                         grandfathered.append(key)
                     break
-                # One report per line. A site-shaped path on a line matches
-                # BOTH patterns, and counting it twice made the summary say
-                # "2 lines in 1 file" about a single line.
+                # One report per line, even when several patterns match.
                 hits.append((number, why))
                 break
     return hits
@@ -321,10 +275,9 @@ def _check_lines(path, text, grandfathered):
 
 # --- Jupyter notebooks ---------------------------------------------------------
 
-#: Output and attachment entries whose value is a base64-encoded image. The
-#: value is binary data, not text: scanned as text, hundreds of kilobytes of
-#: base64 contain these short shapes by chance. Only the image's own text
-#: metadata is scanned (see ``image_text``).
+#: Output and attachment entries whose value is a base64-encoded image. Only
+#: the image's text metadata is scanned (``image_text``), because long base64
+#: text contains these short shapes by chance.
 IMAGE_MIMES = {"image/png", "image/jpeg", "image/gif"}
 
 
@@ -336,18 +289,25 @@ def _join(value):
 
 
 def notebook_text(text):
-    """``[(where, text), ...]`` for every piece of text in a notebook.
+    """Every piece of text in a notebook, with its place.
 
-    ``None`` if ``text`` is not a JSON notebook; the caller then scans the raw
-    lines instead, so a broken notebook is never skipped.
+    Every string value and every dictionary key is returned, except the value
+    of an ``IMAGE_MIMES`` entry, for which the text metadata of the image is
+    returned instead (or the value itself if it does not decode as that
+    image).
 
-    Every string is returned -- cell sources, text and HTML outputs, error
-    tracebacks, metadata, attachment names -- and every dictionary KEY, except
-    the VALUE of an ``IMAGE_MIMES`` entry. For those, the text metadata inside
-    the image is returned instead. ``where`` is a path into the JSON, with
-    zero-based indices (``cells[3].outputs[0].data["text/plain"]``), so a hit
-    can be found without a line number in a file that is mostly one-line
-    base64.
+    Parameters
+    ----------
+    text : str
+        Contents of the .ipynb file.
+
+    Returns
+    -------
+    list of tuple or None
+        ``(where, text)``, where ``where`` is a path into the JSON with
+        zero-based indices (``notebook.cells[3].outputs[0].data["text/plain"]``).
+        None if ``text`` is not a JSON object, so the caller scans the raw
+        lines.
     """
     try:
         nb = json.loads(text)
@@ -375,7 +335,7 @@ def notebook_text(text):
                 found = image_text(key, payload)
                 if found is None:
                     # Not decodable as the image it claims to be: scan it as
-                    # text, exactly as before this parser existed.
+                    # text.
                     pieces.append((here, payload))
                 else:
                     for label, chunk in found:
@@ -386,18 +346,32 @@ def notebook_text(text):
 
 
 def image_text(mime, payload):
-    """``[(label, text), ...]``: the human-readable metadata in one image.
+    """The text metadata in one base64-encoded image.
 
-    ``payload`` is base64. Returns ``None`` if it does not decode to the format
-    ``mime`` names, so the caller falls back to scanning it as text.
+    PNG: the ``tEXt``, ``zTXt`` and ``iTXt`` chunks (keyword and text,
+    decompressed where compressed). JPEG: comment (``COM``) and application
+    (``APPn``) segments before the start of scan, which carry EXIF and XMP
+    text. GIF: comment and application extension blocks. Pixel data is not
+    returned.
 
-    * PNG: the ``tEXt``, ``zTXt`` and ``iTXt`` chunks (keyword and text,
-      decompressed where compressed);
-    * JPEG: comment (``COM``) and application (``APPn``) segments, which carry
-      EXIF and XMP text;
-    * GIF: comment and application extension blocks.
+    Parameters
+    ----------
+    mime : str
+        One of ``IMAGE_MIMES``. Any value other than PNG or JPEG is parsed as
+        GIF.
+    payload : str
+        Base64 text, whitespace allowed.
 
-    Pixel data is not text and is not returned.
+    Returns
+    -------
+    list of tuple or None
+        ``(label, text)`` per metadata block, or None if the payload does not
+        decode as that format.
+
+    Raises
+    ------
+    zlib.error
+        A PNG compressed text chunk does not inflate.
     """
     try:
         data = base64.b64decode("".join(payload.split()), validate=True)
@@ -414,6 +388,11 @@ def image_text(mime, payload):
 
 
 def _png_text(data):
+    """``[(chunk type, text)]`` of the text chunks of a PNG.
+
+    Raises ValueError if malformed, zlib.error if a compressed chunk does not
+    inflate.
+    """
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError("not a PNG")
     found, pos = [], 8
@@ -450,6 +429,7 @@ def _png_text(data):
 
 
 def _jpeg_text(data):
+    """``[(label, text)]`` of the COM and APPn segments of a JPEG. Raises ValueError if malformed."""
     if data[:2] != b"\xff\xd8":
         raise ValueError("not a JPEG")
     found, pos = [], 2
@@ -471,6 +451,7 @@ def _jpeg_text(data):
 
 
 def _gif_text(data):
+    """``[(label, text)]`` of the comment and application blocks of a GIF. Raises ValueError if malformed."""
     if data[:6] not in (b"GIF87a", b"GIF89a"):
         raise ValueError("not a GIF")
     found = []
@@ -478,6 +459,7 @@ def _gif_text(data):
     pos = 13 + (3 * 2 ** ((flags & 7) + 1) if flags & 0x80 else 0)
 
     def blocks(p):
+        """Concatenated GIF data sub-blocks from ``p`` and the offset after them."""
         out = bytearray()
         while data[p]:
             out += data[p + 1:p + 1 + data[p]]
@@ -506,9 +488,8 @@ def _gif_text(data):
 def redact(text):
     """``text`` with every matching span replaced by ``<site-id>``.
 
-    For PRINTING a path: a hit in a file's NAME used to print the name whole,
-    i.e. the identifier, into the CI log this check exists to keep it out of.
-    The rest of the path is kept so the file can still be found.
+    Used to print a path whose name matched, so the identifier stays out of
+    the log and the rest of the path still locates the file.
     """
     for rx, _why in COMPILED:
         text = rx.sub("<site-id>", text)
@@ -516,10 +497,26 @@ def redact(text):
 
 
 def scan(paths, root=".", grandfathered=None):
-    """``[(path, line number, why), ...]`` over the given tracked paths.
+    """Hits over the given paths, in sorted path order.
 
-    ``grandfathered``, if a list, receives the ``ALLOW_LINES`` key of every
-    line that matched and was exempted by that table.
+    Parameters
+    ----------
+    paths : iterable of str
+        Paths relative to ``root``. Paths in ``ALLOW_PATHS`` are skipped.
+    root : str, optional
+        Repository directory. Default the current directory.
+    grandfathered : list, optional
+        If given, receives the ``ALLOW_LINES`` key of every exempted line.
+
+    Returns
+    -------
+    list of tuple
+        ``(path, line, why)``, as from :func:`check`.
+
+    Raises
+    ------
+    Unreadable
+        If a path cannot be opened.
     """
     hits = []
     for path in sorted(set(paths)):
@@ -530,7 +527,7 @@ def scan(paths, root=".", grandfathered=None):
     return hits
 
 
-# --- commit messages (PTM-820) -----------------------------------------------
+# --- commit messages ---------------------------------------------------------
 
 #: The hash git reports for "no commit": the ``before`` of a push that created
 #: a ref. There is no range to scan from it.
@@ -542,13 +539,14 @@ class RangeUnavailable(RuntimeError):
 
 
 def _git_candidates():
+    """git binaries to try: ``PTM3D_GIT`` if set, else CommandLineTools git, then ``git``."""
     override = os.environ.get("PTM3D_GIT", "").strip()
     return [override] if override else [
         "/Library/Developer/CommandLineTools/usr/bin/git", "git"]
 
 
 def _git(args, root="."):
-    """stdout of the first git that runs ``args``; raises RangeUnavailable."""
+    """stdout of the first git that runs ``args``. Raises RangeUnavailable if none does."""
     problems = []
     for git in _git_candidates():
         try:
@@ -566,12 +564,12 @@ def _git(args, root="."):
 
 
 def message_lines(text):
-    """The lines git would actually store for a message being edited.
+    """The lines git would store for a message being edited.
 
-    Drops ``#`` comment lines and everything below a ``--verbose`` scissors
-    line, as git's default cleanup does. Those lines name the branch and the
-    changed files, so scanning them would make the hook refuse a commit whose
-    file NAMES the tree check already refuses, and report the wrong thing.
+    ``#`` comment lines become empty lines (so line numbers match the
+    editor), and everything from the ``--verbose`` scissors line on is
+    dropped, as git's default cleanup does. Those lines name the branch and
+    the changed files, which the tree scan covers.
     """
     kept = []
     for line in text.splitlines():
@@ -585,10 +583,9 @@ def message_lines(text):
 
 
 def check_message(lines):
-    """``[(line number, why), ...]`` for one commit message.
+    """``[(line number, why), ...]`` for the lines of one commit message.
 
-    There is no inline escape hatch for a message, unlike a file: a message is
-    rewritten before it is merged, never annotated. Only shapes are reported.
+    Unlike a file, a message has no inline exemption: it is reworded instead.
     """
     hits = []
     for number, line in enumerate(lines, start=1):
@@ -600,13 +597,31 @@ def check_message(lines):
 
 
 def scan_commits(rev_range, root="."):
-    """``(n commits, [(sha, line number, why), ...])`` for a revision range.
+    """Hits in the messages of the commits in a revision range.
 
-    ``rev_range`` is anything ``git rev-list`` accepts as one argument
-    (``A..B``, ``A^!`` for one commit) or a list of such arguments
-    (``[TIP, "^BASE"]``). A bare sha is NOT one commit: ``git rev-list SHA``
-    lists everything reachable from it. Merge commits are included: GitHub's
-    "Merge pull request #N from owner/branch" message carries the branch NAME.
+    A bare sha is not one commit: ``git rev-list SHA`` lists everything
+    reachable from it, so use ``SHA^!``. Merge commits are included, because
+    GitHub's merge message carries the branch name.
+
+    Parameters
+    ----------
+    rev_range : str or list of str
+        One ``git rev-list`` argument (``A..B``, ``A^!``) or a list of them
+        (``[TIP, "^BASE"]``).
+    root : str, optional
+        Repository directory. Default the current directory.
+
+    Returns
+    -------
+    n_commits : int
+        Number of commits scanned.
+    hits : list of tuple
+        ``(sha, line number, why)``.
+
+    Raises
+    ------
+    RangeUnavailable
+        If git cannot list the range or read a message.
     """
     revs = list(rev_range) if isinstance(rev_range, (list, tuple)) \
         else [rev_range]
@@ -635,15 +650,26 @@ def _peel_to_commit(obj, root="."):
 
 
 def _comparison_base(event, root="."):
-    """``(base commit sha, ref name)`` that a ref-creating push is measured
-    against, or ``(None, reason)`` when there is none to trust.
+    """Base commit against which a ref-creating push is compared.
 
-    The base is the repository's default branch as this clone's remote sees
-    it (``refs/remotes/origin/<default>``, the default taken from the event
-    payload, else ``main``). Only the default branch is used, not every other
-    ref in the clone: a branch or tag pushed in the same ``git push`` is
-    already in the clone when this runs, and excluding it would let that
-    push's new commits go unscanned by both events.
+    The base is ``refs/remotes/origin/<default>``, with the default branch
+    taken from the event payload, else ``main``. Other refs in the clone are
+    not used: a branch or tag pushed in the same ``git push`` is already in
+    the clone, and excluding its commits would leave them unscanned.
+
+    Parameters
+    ----------
+    event : dict
+        The push event payload.
+    root : str, optional
+        Repository directory. Default the current directory.
+
+    Returns
+    -------
+    tuple
+        ``(base sha, ref name)``, or ``(None, reason)`` when the pushed ref is
+        the default branch, the clone is shallow or git cannot say whether it
+        is, or the remote ref is missing.
     """
     default = ((event.get("repository") or {}).get("default_branch")
                or "main")
@@ -667,8 +693,11 @@ def _comparison_base(event, root="."):
 
 
 def _new_ref_range(event, after, reason, root="."):
-    """The range for a push with no usable ``before``: what is new to the
-    default branch, or the peeled tip alone (warned) when that is unknown."""
+    """``(range, explanation)`` for a push with no usable ``before``.
+
+    The range is the commits not on the default branch, or the peeled tip
+    alone, with an explanation starting "WARNING", when there is no base.
+    """
     tip = _peel_to_commit(after, root)
     base, where = _comparison_base(event, root)
     if base is None:
@@ -679,28 +708,45 @@ def _new_ref_range(event, after, reason, root="."):
 
 
 def range_from_github_event(event_name, event, root="."):
-    """``(revision range, explanation)`` for one GitHub Actions event.
+    """Revision range of the commits one GitHub Actions event adds.
 
-    Only commits this event ADDS are scanned, so history already on the
-    default branch (which carries the short form in a few older messages that
-    stay as they are) never fails, and a genuinely new commit always is:
+    Only added commits are scanned, so older messages on the default branch
+    never fail the check.
 
-    * ``pull_request``: ``base.sha..head.sha``, the PR's own commits;
-    * ``push``: ``before..after``;
-    * a push that CREATED the ref (``before`` is all zeros: a new tag or
-      branch), or whose ``before`` is not in the clone (a force push): the
-      pushed object is peeled to its commit, and the commits reachable from
-      it but not from the default branch are scanned. A tag on a commit that
-      is already on the default branch therefore scans nothing, and says so.
-      When the default branch cannot serve as the base (the clone is shallow,
-      the remote ref is missing, or the pushed ref is the default branch
-      itself), only the peeled tip commit is scanned, with a warning -- never
-      the whole history;
-    * anything else (``workflow_dispatch``): the checked-out commit alone,
-      likewise stated.
+    * ``pull_request``: ``base.sha..head.sha``.
+    * ``push``: ``before..after``.
+    * A push that created the ref (``before`` all zeros), or whose ``before``
+      is not in the clone (a force push): the commits reachable from the
+      peeled ``after`` but not from the default branch. A tag on a commit
+      already on the default branch scans nothing. Without a usable base
+      (:func:`_comparison_base`), the peeled tip commit alone, with a warning.
+    * Any other event: ``HEAD^!``, with a warning.
 
-    The message of an annotated tag is published text too; ``tag_messages``
-    covers it, and ``--github-event`` scans it alongside the commits.
+    Annotated tag messages are scanned separately (:func:`tag_messages`).
+
+    Parameters
+    ----------
+    event_name : str
+        ``GITHUB_EVENT_NAME``.
+    event : dict
+        The event payload.
+    root : str, optional
+        Repository directory. Default the current directory.
+
+    Returns
+    -------
+    rev_range : str or list of str
+        Argument(s) for :func:`scan_commits`.
+    explanation : str
+        What is scanned. Starts with "WARNING" when only one commit is
+        scanned for lack of a range.
+
+    Raises
+    ------
+    RangeUnavailable
+        For a pull request without base or head sha, a push without an
+        ``after`` sha (a deleted ref), or a pushed object that does not
+        resolve to a commit.
     """
     if event_name == "pull_request":
         pr = event.get("pull_request") or {}
@@ -730,10 +776,13 @@ def range_from_github_event(event_name, event, root="."):
 
 
 def tag_messages(obj, root="."):
-    """``[(tag sha, message lines), ...]`` for every annotated tag object
-    met while peeling ``obj`` to a commit; empty for a commit or a
-    lightweight tag. A signature block below the message is not scanned (it
-    is base64, where short shapes occur by chance)."""
+    """Messages of the annotated tags met while peeling ``obj`` to a commit.
+
+    Returns ``[(tag sha, message lines), ...]``, empty for a commit or a
+    lightweight tag. A signature block below the
+    message is not returned, because short shapes occur by chance in its
+    base64.
+    """
     found, seen = [], set()
     while obj not in seen:
         seen.add(obj)
@@ -756,11 +805,13 @@ def tag_messages(obj, root="."):
 
 
 def _describe(rev_range):
+    """A revision range as one printable string."""
     return " ".join(rev_range) if isinstance(rev_range, (list, tuple)) \
         else rev_range
 
 
 def _report_message_hits(hits, label):
+    """Print each message hit, labeled by ``label(where)``, and a summary."""
     for where, number, why in hits:
         print(f"{label(where)} message line {number}: matches {why}")
     print(f"\n{len(hits)} commit-message line(s) carry the SHAPE of a "
@@ -772,6 +823,7 @@ def _report_message_hits(hits, label):
 
 
 def _parser():
+    """The command-line parser."""
     p = argparse.ArgumentParser(
         prog="check_site_id_patterns.py",
         description="Refuse landing-site identifier SHAPES in the tracked tree.")
@@ -793,6 +845,7 @@ def _parser():
 
 
 def _main_messages(args):
+    """Run a commit-message mode and return the exit status (0, 1 or 2)."""
     if args.message_file:
         try:
             with open(args.message_file, "r", encoding="utf-8",
@@ -852,9 +905,9 @@ def _main_messages(args):
 
 
 def main(argv):
-    # STRICT, for the same reason check_american_english.py is: a hand-rolled
-    # loop that files an unrecognized flag under "a path" reports clean for
-    # arguments it never understood.
+    """Run the tree scan or a commit-message mode and return the exit status."""
+    # argparse exits 2 on an unrecognized flag, so a mistyped flag is never
+    # taken for a path.
     args = _parser().parse_intermixed_args(argv[1:])
     if args.commits or args.github_event or args.message_file:
         if args.paths:
@@ -899,10 +952,10 @@ def main(argv):
 
 
 def _report_grandfathered(seen, whole_tree):
-    """Report how many lines ALLOW_LINES let through, and name stale entries.
+    """Report how many lines ALLOW_LINES exempted, and name stale entries.
 
-    An entry is stale when its line is not in the tree. This is a
-    notice, never a failure, so a stale entry is seen and removed.
+    An entry is stale when its line was not found in a whole-tree scan. This
+    is a notice and does not change the exit status.
     """
     if seen:
         print(f"check_site_id_patterns: {len(seen)} matching line(s) exempted "

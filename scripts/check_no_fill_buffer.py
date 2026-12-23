@@ -1,28 +1,22 @@
 #!/usr/bin/env python3
-"""Refuse any OpenCL fill call (clEnqueueFillBuffer and kin) in the repository (PTM-1060).
+"""Refuse any OpenCL fill call (clEnqueueFillBuffer and kin) in the repository.
 
-On the AMD Radeon PRO W6800X under Apple OpenCL 1.2, clEnqueueFillBuffer returns
-CL_SUCCESS and leaves the buffer holding a garbage pattern. This was measured
-on 2026-08-16 in the radiosity solver: a buffer seeded to 12345.0 came back as
--1.57e6. A comment in radiosity_opencl.h warned against the call, but it came
-back in a development version of the compensated thermal column's T_lo reset
-(2026-12). Every CPU check passed there, because the OpenCL CPU device fills
-correctly. On the GPU it
-started each equilibration from a uniform garbage T_lo: -7e-16 on one die and
-about 6e+31 on a two-die pool. The two-die result was up to 18.9 K wrong on
-every face. A comment did not keep the call out, so this check does.
-
-Zero a buffer with a blocking clEnqueueWriteBuffer of host zeros, or with
-clEnqueueCopyBuffer from a buffer that was zeroed that way.
+Under Apple OpenCL 1.2 on an AMD GPU, clEnqueueFillBuffer can return
+CL_SUCCESS and leave the buffer holding a garbage pattern. The OpenCL CPU
+device fills correctly, so CPU checks do not see the fault and only the GPU
+results are wrong. Zero a buffer with a blocking clEnqueueWriteBuffer of host
+zeros, or with clEnqueueCopyBuffer from a buffer zeroed that way. At GPU
+initialization the engine also checks that its own zeroing method zeroes
+(OpenCLContext::verifyBufferZeroing).
 
 Scans every C, C++, Objective-C, OpenCL and Python source in the repository
-(build trees, third_party and .git excepted): the engine, its tests and tools, the
-GUI and the scripts. It refuses clEnqueueFillBuffer and clEnqueueFillImage (same
-driver entry point, never validated here), and PyOpenCL's enqueue_fill_buffer /
-enqueue_fill_image. Mentions in comments are allowed; a call (the name followed by
-an opening parenthesis, outside a comment) is not. At GPU initialization the engine
-also checks that its own zeroing method zeroes (OpenCLContext::verifyBufferZeroing).
-Exit 0 = clean, 1 = a call was found (each one printed as file:line).
+(directories named build*, third_party, node_modules, __pycache__ and .git
+excepted, and this file). It reports calls to clEnqueueFillBuffer,
+clEnqueueFillImage, and PyOpenCL's enqueue_fill_buffer and enqueue_fill_image.
+A mention in a comment is allowed. A call (the name followed by an opening
+parenthesis, outside a comment) is not. Exit 0 clean, 1 when a call is found (each one
+printed as file:line). --self-test checks the matcher and the file coverage,
+exits 0 on success and raises AssertionError (exit 1) otherwise.
 
 Usage: python3 scripts/check_no_fill_buffer.py [--self-test]
 """
@@ -38,7 +32,23 @@ CALL = re.compile(r"\b(clEnqueueFillBuffer|clEnqueueFillImage|enqueue_fill_buffe
 
 
 def strip_comments(text, python=False):
-    """Remove comments, keeping line structure (string literals are rare here and not special-cased)."""
+    """Remove comments and keep the line numbering.
+
+    String literals are not recognized, so a comment marker inside a string
+    removes the rest of that line.
+
+    Parameters
+    ----------
+    text : str
+        Source text.
+    python : bool, optional
+        True for ``#`` comments, False (default) for ``/* */`` and ``//``.
+
+    Returns
+    -------
+    str
+        The text without comments, with the same number of lines.
+    """
     if python:
         return re.sub(r"#[^\n]*", "", text)
     text = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
@@ -46,11 +56,12 @@ def strip_comments(text, python=False):
 
 
 def calls_in(text, python=False):
+    """Line numbers (1-based) of fill calls outside comments in ``text``."""
     return [i + 1 for i, line in enumerate(strip_comments(text, python).split("\n")) if CALL.search(line)]
 
 
 def sources(root):
-    """Every C-family, OpenCL and Python source under root, outside build trees and vendored code."""
+    """Every C-family, OpenCL and Python source under ``root``, except build trees, vendored code and this file."""
     for path in sorted(root.rglob("*")):
         rel = path.relative_to(root).parts
         if any(p in SKIP_DIRS or p.startswith("build") for p in rel[:-1]):
@@ -61,6 +72,7 @@ def sources(root):
 
 
 def self_test():
+    """Check the matcher on C, OpenCL and Python snippets and that the scan covers the OpenCL sources."""
     bad = "void f() {\n  // clEnqueueFillBuffer( is fine in a comment\n  clEnqueueFillBuffer(q, b, &z, 4, 0, n, 0, 0, 0);\n}\n"
     good = "/* clEnqueueFillBuffer(q, ...) */\nvoid f() { clEnqueueWriteBuffer(q, b, CL_TRUE, 0, n, z, 0, 0, 0); }\n"
     assert calls_in(bad) == [3], calls_in(bad)
@@ -79,6 +91,7 @@ def self_test():
 
 
 def main():
+    """Scan the repository (or run the self-test). Returns the exit status."""
     if "--self-test" in sys.argv:
         self_test()
         return 0

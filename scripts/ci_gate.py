@@ -1,47 +1,47 @@
 #!/usr/bin/env python3
 """The verdict of the ``ci gate`` job: one status check for the whole workflow.
 
-Why this exists. Branch protection can only require a check by its NAME, and
-the matrix legs of ``python-layer`` and ``build-and-test`` are names that the
-``changes`` job may legitimately not create for a pull request (it drops the
-macOS leg a diff cannot affect). A required check that is never created waits
-forever ("Expected -- Waiting for status to be reported"). The ``ci gate`` job
-always runs, needs every other job, and is the one check main requires.
+Branch protection requires a check by its name, and the ``changes`` job may
+leave a matrix leg uncreated for a pull request (it drops a macOS leg the diff
+cannot affect). A required check that is never created waits indefinitely, so
+main requires only the ``ci gate`` job, which always runs and needs every other
+job. This script decides that job's result from the ``needs`` context, the
+per-leg conclusions read from the Actions API, and ``.github/workflows/ci.yml``
+itself.
 
-The rule, per needed job (``needs.<job>.result``):
+The gate passes only if none of the following holds.
 
-* ``success`` -> pass.
-* anything else -> FAIL, with one exception: a matrix job whose only
-  non-successful legs are legs the workflow itself marks non-blocking. A leg
-  is non-blocking exactly when its job carries
-  ``continue-on-error: ${{ matrix.os == 'macos-latest' }}`` (the 2026-11-04
-  runner-capacity TODO in ci.yml) and the leg is the macos-latest one. That is
-  read from ci.yml itself, so deleting those two lines makes macOS blocking in
-  the gate too, with nothing else to edit.
-* ``skipped`` is never acceptable: no job in ci.yml has a job-level ``if:``,
-  so a skipped job means something it depends on failed (``changes`` failing
-  skips both matrix jobs) -- fail closed.
+* Workflow checks: a job defined in ci.yml is missing from the gate's
+  ``needs``, or ``needs`` names a job ci.yml does not define. A job has a
+  job-level ``if:``. A job has a ``continue-on-error`` value other than
+  ``${{ matrix.os == 'macos-latest' }}``, or has one but a name without
+  ``${{ matrix.os }}``.
+* A job whose name has no ``${{ matrix.os }}`` has a result other than
+  ``success``. Any job with a result other than ``success``, ``failure`` or
+  canceled (``CANCELED``) fails, ``skipped`` included: no job has a job-level
+  ``if:``, so a skipped job means a job it depends on failed.
+* A matrix job whose legs could not be read from the API has a result other
+  than ``success``. With ``success`` it passes, with a warning if the job has
+  a non-blocking macOS leg.
+* A matrix job whose legs were read has a leg that did not conclude
+  ``success`` and is blocking, has no legs matching its name, or has a result
+  other than ``success`` while every leg succeeded. Every leg is blocking,
+  except the ``macos-latest`` leg of a job carrying the ``continue-on-error``
+  line above. Each failed non-blocking leg is reported as a warning.
 
-Per-leg results come from the Actions API (``filter=latest``), because the
-aggregate ``needs.<job>.result`` of a matrix job cannot say which leg failed.
-Whether GitHub reports a failed continue-on-error leg in that aggregate as
-``success`` or as ``failure`` does not matter: if the aggregate is ``success``
-the legs are still read, and a failed non-blocking leg is reported as a
-::warning:: (never silently); if the aggregate is not ``success`` the gate
-passes only when the API shows every non-successful leg to be non-blocking.
-When the API cannot be read, a non-success aggregate FAILS (fail closed), and
-a success aggregate passes with a ::warning:: that the legs could not be read.
+Removing the ``continue-on-error`` lines from ci.yml makes the macOS legs
+blocking here too, with no change to this script.
 
-Self-check: every job defined in ci.yml must be in the gate's ``needs``, so a
-job added later cannot be left out of the required verdict; and a job-level
-``if:`` or a continue-on-error form this script does not understand is a
-failure until someone decides what the gate should make of it.
-
-Run in CI with NEEDS_JSON='${{ toJSON(needs) }}'. Offline replay::
+In CI, run with NEEDS_JSON='${{ toJSON(needs) }}', GH_TOKEN, GITHUB_REPOSITORY
+and GITHUB_RUN_ID set. The verdict table is printed and appended to
+GITHUB_STEP_SUMMARY when that is set. Offline replay from the repository root::
 
     python3 scripts/ci_gate.py --needs-file needs.json --jobs-file jobs.json
 
-Exit 0 pass, 1 fail. Self-test: ``python3 scripts/test_ci_gate.py``.
+Exit 0 pass, 1 fail. Exit 1 also when no job could be parsed from the workflow,
+or when the workflow file, the --needs-file or NEEDS_JSON cannot be read. An
+unreadable --jobs-file or API counts as "legs could not be read" above.
+Self-test: ``python3 scripts/test_ci_gate.py``.
 """
 
 import argparse
@@ -67,12 +67,25 @@ IF_RE = re.compile(r"^    if:\s*(.+?)\s*$")
 
 
 def parse_workflow(text):
-    """Job ids, display names and continue-on-error of a workflow file.
+    """Job ids, display names, ``continue-on-error`` and ``if:`` of a workflow.
 
-    Returns {job_id: {"name": str|None, "coe": str|None,
-    "leg_re": compiled regex for a matrix-on-os name, or None}}. Line-based
-    on purpose (no PyYAML on a bare runner): job ids are the two-space keys
-    under the top-level ``jobs:``, job keys the four-space keys below them.
+    The file is read line by line, because PyYAML is not installed on a bare
+    runner. Job ids are the two-space keys under the top-level ``jobs:``, and
+    job keys are the four-space keys below them.
+
+    Parameters
+    ----------
+    text : str
+        Contents of the workflow file.
+
+    Returns
+    -------
+    dict
+        ``{job_id: {"name", "coe", "if", "leg_re"}}``. ``name`` is the first
+        job-level ``name:``, ``coe`` and ``if`` the raw job-level values, each
+        None when absent. ``leg_re`` matches the leg names of a job whose name
+        contains ``${{ matrix.os }}``, with the OS in group ``os``, and is None
+        otherwise.
     """
     jobs, cur, in_jobs = {}, None, False
     for line in text.splitlines():
@@ -111,16 +124,33 @@ def parse_workflow(text):
 
 
 def evaluate(needs, wf, legs, self_id=GATE_JOB_ID):
-    """Return (errors, warnings, rows). Pass iff errors is empty.
+    """Apply the gate's rule (module docstring) to one workflow run.
 
-    needs: the ``needs`` context ({job_id: {"result": ...}}).
-    wf:    parse_workflow() of ci.yml.
-    legs:  [{"name", "conclusion"}] from the Actions API, or None if it
-           could not be read.
+    Parameters
+    ----------
+    needs : dict
+        The ``needs`` context, ``{job_id: {"result": str, ...}}``.
+    wf : dict
+        :func:`parse_workflow` of ci.yml.
+    legs : list of dict or None
+        ``[{"name", "conclusion"}]`` for every job of the run from the
+        Actions API, or None if it could not be read.
+    self_id : str, optional
+        Job id of the gate itself, excluded from the workflow checks.
+        Default ``GATE_JOB_ID``.
+
+    Returns
+    -------
+    errors : list of str
+        One entry per failed condition. The gate passes when this is empty.
+    warnings : list of str
+        Non-blocking legs that failed, or legs that could not be read.
+    rows : list of tuple
+        ``(job_id, result, verdict)`` for the summary table.
     """
     errors, warnings, rows = [], [], []
 
-    # Self-check: the gate needs every job the file defines, and nothing else.
+    # Workflow checks: the gate needs every job ci.yml defines, and no other.
     defined = set(wf) - {self_id}
     for jid in sorted(defined - set(needs)):
         errors.append(f"job '{jid}' is defined in ci.yml but is not in the "
@@ -158,7 +188,7 @@ def evaluate(needs, wf, legs, self_id=GATE_JOB_ID):
 
         matrix_ok_states = ("success", "failure", CANCELED)
         if leg_re is None or result not in matrix_ok_states:
-            # A single job, or a matrix job that did not run (skipped, ...).
+            # A job without OS legs, or a matrix job that did not run.
             if result == "success":
                 rows.append((jid, result, "pass"))
             else:
@@ -166,8 +196,8 @@ def evaluate(needs, wf, legs, self_id=GATE_JOB_ID):
                 rows.append((jid, result, "FAIL"))
             continue
 
-        # A matrix job that ran. The legs decide; the aggregate cannot say
-        # which leg failed, and a blocking leg that failed always fails.
+        # A matrix job that ran. The aggregate cannot say which leg failed,
+        # so the legs decide, and a failed blocking leg always fails.
         if mine is None:
             if result != "success":
                 errors.append(f"{jid}: result '{result}' and the per-leg "
@@ -200,7 +230,24 @@ def evaluate(needs, wf, legs, self_id=GATE_JOB_ID):
 
 
 def fetch_legs():
-    """Latest-attempt jobs of this run from the Actions API."""
+    """Name and conclusion of every job in this run, latest attempt only.
+
+    Reads ``GITHUB_API_URL`` (default ``https://api.github.com``),
+    ``GITHUB_REPOSITORY``, ``GITHUB_RUN_ID`` and ``GH_TOKEN``, and pages
+    through ``/actions/runs/<id>/jobs?filter=latest`` 100 jobs at a time.
+
+    Returns
+    -------
+    list of dict
+        ``[{"name": str, "conclusion": str or None}]``.
+
+    Raises
+    ------
+    KeyError
+        If one of the three required environment variables is unset.
+    urllib.error.URLError
+        If the API cannot be reached.
+    """
     api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
     repo, run_id = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"]
     token = os.environ["GH_TOKEN"]
@@ -221,6 +268,7 @@ def fetch_legs():
 
 
 def main(argv=None):
+    """Print the verdict table and return 0 (pass) or 1 (fail)."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--workflow", default=WORKFLOW)
     ap.add_argument("--needs-file", help="needs JSON (default: $NEEDS_JSON)")
@@ -245,7 +293,7 @@ def main(argv=None):
                 legs = json.load(f)
         else:
             legs = fetch_legs()
-    except Exception as e:  # reported; the verdict decides whether it matters
+    except Exception as e:  # printed. evaluate() decides whether it matters
         print(f"per-leg results unavailable: {e!r}")
         legs = None
 

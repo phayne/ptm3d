@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
-"""Self-test for scripts/check_american_english.py. No pytest, no deps.
+"""Self-test for scripts/check_american_english.py. No pytest, no dependencies.
 
-The cases that matter, in the order they cost us something:
+The cases run at import and print ok or FAIL each:
 
-  * A notebook is JSON with megabytes of base64 image data on single lines.
-    Scanning it raw reports British spellings that are really PNG bytes --
-    `...SfACrGReYZMCj...` matches `grey` -- and those hits move whenever the
-    figure is redrawn, so they can never be allow-listed away. Four of them
-    were live on 2026-08-09.
-  * The opposite failure is worse and quieter: "fixing" that by not reading
-    notebooks at all. A British spelling a notebook *prints* is a real hit.
-    Several cases below exist only to prove the scanner still reads.
-  * `cancellation` and `analyses` are already correct American English.
-    A naive rule "corrects" them, which is a regression, not a fix.
-  * The exit code has to be non-zero when there are hits. A gate that prints
-    and returns 0 trains people to ignore it.
+  * British spellings in Markdown and Python comments are reported, and
+    ``cancellation``, ``analyses``, ``canceled`` and ``canceling`` are not.
+  * Base64 image data in a notebook is not scanned (it contains ``GReY``),
+    while the same bytes in a plain text file are reported.
+  * Markdown and code cells, stream, text/plain, text/html and error outputs
+    of a notebook are still read. Non-textual and unknown MIME bundles and
+    data URIs are not, and an unparsable notebook is not raw-scanned.
+  * The inline and block allow markers suppress only their lines, and the
+    checker and this file are exempt.
+  * Exit status: 0 clean, 1 on a hit, 2 on an unrecognized flag, 0 for
+    --help, 3 when the tracked files cannot be listed. --exclude works in
+    both spellings and with paths after it.
 
 Usage:  python3 scripts/test_check_american_english.py
+
+Exit 0 when every case holds, 1 otherwise. Under pytest,
+``test_american_english_checker`` asserts the same result.
 """
 
 import importlib.util
@@ -37,6 +40,7 @@ _fail = 0
 
 
 def check(cond, what):
+    """Print ok or FAIL for one case and count failures."""
     global _fail
     print(("ok:   " if cond else "FAIL: ") + what)
     if not cond:
@@ -44,6 +48,7 @@ def check(cond, what):
 
 
 def write(tmp, name, text):
+    """Write ``text`` to ``tmp/name`` (creating directories) and return the path."""
     path = os.path.join(tmp, name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
@@ -52,25 +57,29 @@ def write(tmp, name, text):
 
 
 def hits(path):
+    """Matched words the checker reports for ``path``."""
     return [h[1] for h in chk.check(path)]
 
 
 def notebook(cells):
+    """JSON text of an nbformat 4 notebook holding ``cells``."""
     return json.dumps({"cells": cells, "metadata": {}, "nbformat": 4,
                        "nbformat_minor": 5}, indent=1)
 
 
 def md_cell(source):
+    """A Markdown cell with ``source``."""
     return {"cell_type": "markdown", "metadata": {}, "source": source}
 
 
 def code_cell(source, outputs=None):
+    """A code cell with ``source`` and ``outputs``."""
     return {"cell_type": "code", "metadata": {}, "execution_count": 1,
             "source": source, "outputs": outputs or []}
 
 
-# A real base64 PNG prefix plus the exact byte run that produced the live
-# false positive. "GReY" is inside it; there is no British spelling here.
+# A base64 PNG prefix and a byte run that contains "GReY", which the rule
+# for "grey" matches when the payload is scanned as text.
 B64_WITH_GREY = (
     "iVBORw0KGgoAAAANSUhEUgAABdsAAAGHCAYAAABI74s6AAAAOXRFWHRTb2Z0d2FyZQBN"
     "YXRwbG90bGliIHZlcnNpb24zLjcuNSwgaHR0cH"
@@ -111,8 +120,8 @@ check(hits(p) == [],
 check("GReY" in B64_WITH_GREY,
       "  (guard: the payload really does contain the byte run that fired)")
 
-# the same bytes, scanned as if it were a plain text file, DO fire --
-# this proves the case above is the notebook parser working, not a weak rule
+# The same bytes in a plain text file are reported, so the case above tests
+# the notebook parser and not a weak rule.
 p_raw = write(tmp, "payload.txt", B64_WITH_GREY + "\n")
 check(len(hits(p_raw)) > 0,
       "  (guard: those same bytes DO fire when not parsed as a notebook)")
@@ -178,7 +187,7 @@ p = write(tmp, "nb_html.ipynb", notebook([code_cell(
 check([h.lower() for h in hits(p)] == ["colour"],
       "  (guard: real prose in text/html IS still reported)")
 
-# --- 6. a notebook we cannot parse is refused, not raw-scanned --------------
+# --- 6. an unparsable notebook is skipped, not raw-scanned -----------------
 p = write(tmp, "nb_broken.ipynb", "{not json at all " + B64_WITH_GREY)
 check(hits(p) == [],
       "an unparseable .ipynb is not raw-scanned (no base64 false positives)")
@@ -198,12 +207,11 @@ check(len(hits(p)) == 2, "allow-begin/allow-end suppresses only the block")
 check(chk.check(TARGET) == [],
       "the checker exempts its own rule table")
 
-# This file is a corpus of British spellings by construction. If it is not
-# exempt, the gate fails on its own fixtures -- which it did, once.
+# This file's fixtures are British spellings, so it must be exempt.
 check(chk.check(os.path.abspath(__file__)) == [],
       "the checker exempts this self-test's fixtures")
 
-# --- 8. exit codes (end to end, no pipeline to confuse $?) ------------------
+# --- 8. exit codes (the checker run as a subprocess) ------------------------
 clean = write(tmp, "exit_clean.md", "color, gray, normalized\n")
 dirty = write(tmp, "exit_dirty.md", "colour\n")
 rc_clean = subprocess.run([sys.executable, TARGET, clean],
@@ -220,10 +228,8 @@ check(b"colour" in out.stdout and out.returncode == 1,
       "the run that PRINTS a hit also FAILS (prints and returns 0 is the bug)")
 
 # --- 9. the argument parser is strict --------------------------------------
-# An unrecognized flag used to be filed as a PATH: the file did not exist, was
-# skipped, and the run printed "check_american_english: clean" and returned 0.
-# `--help` "passed" the gate. Measured on origin/main 2baf6bb before this was
-# argparse: `--help` and `--bogus` both rc=0, both printing "clean".
+# --help prints usage and an unrecognized flag exits 2. Neither may be taken
+# for a PATH and reported clean.
 out = subprocess.run([sys.executable, TARGET, "--help"], capture_output=True)
 check(out.returncode == 0 and b"usage:" in out.stdout,
       f"--help prints usage and exits 0 (got {out.returncode})")
@@ -238,7 +244,8 @@ check(b"usage:" in out.stderr and b"--bogus" in out.stderr,
 check(b"check_american_english: clean" not in out.stdout,
       "an unrecognized flag never reports a clean tree")
 
-# ...and the negative controls: the ordinary invocations are unchanged.
+# --exclude in both spellings. Both files are under the excluded directory,
+# so nothing is scanned and the exit status is 0.
 rc = subprocess.run([sys.executable, TARGET, "--exclude", os.path.dirname(dirty),
                      clean, dirty], capture_output=True).returncode
 check(rc == 0, f"--exclude <dir> still excludes (got {rc})")
@@ -247,9 +254,7 @@ rc = subprocess.run([sys.executable, TARGET,
                     capture_output=True).returncode
 check(rc == 0, f"--exclude=<dir> still excludes (got {rc})")
 
-# Flags and paths INTERLEAVED, which the hand-rolled loop accepted and plain
-# `parse_args` rejects with the same exit code as a typo. This is why the
-# parser uses `parse_intermixed_args`.
+# Flags and paths interleaved, which parse_intermixed_args accepts.
 out = subprocess.run([sys.executable, TARGET, clean, "--exclude", "nowhere/",
                       dirty], capture_output=True)
 check(out.returncode == 1 and b"colour" in out.stdout,
@@ -257,14 +262,8 @@ check(out.returncode == 1 and b"colour" in out.stdout,
       f"(got {out.returncode})")
 
 # --- 10. "I could not look" is not "nothing to find" ------------------------
-# `tracked_files()` returned [] on every git failure. `main` then printed
-# "no files to check" and returned 0 -- so a run that scanned NOTHING and a
-# clean tracked tree were indistinguishable at the exit code. On this machine
-# that is a live path: `/usr/bin/git` is the xcrun shim and exits 1, and the
-# checkout lives on OneDrive, where the working tree can be evicted.
-#
-# Both directions, because either one alone proves nothing: the failure path
-# must be loud AND the success path must still find the tree.
+# Outside a repository the default scan exits 3 and says nothing was
+# checked. Inside one, the same call lists the tracked tree.
 norepo = tempfile.mkdtemp()
 out = subprocess.run([sys.executable, TARGET], cwd=norepo, capture_output=True)
 check(out.returncode == 3,
@@ -275,11 +274,8 @@ check(b"clean" not in out.stdout,
 check(b"NOTHING was checked" in out.stderr,
       "...and says so, in the message, not only in the exit code")
 
-# The positive control for the same code path, from a real checkout. Without
-# this, a `tracked_files` that raised unconditionally would pass the arm above.
-# `tracked_files` reads the PROCESS cwd, so the directory is what selects the
-# repository -- hence the chdir, restored in `finally` because everything after
-# this point would otherwise resolve against the wrong tree.
+# tracked_files reads the process working directory, so change into the
+# repository and restore the directory afterward.
 repo = os.path.dirname(HERE)
 _was = os.getcwd()
 try:
@@ -295,9 +291,8 @@ check(len(listed) > 100
       f"from a real checkout the same call lists the tracked tree, including "
       f"the checker itself (got {len(listed)} file(s))")
 
-# `--exclude` that empties an EXPLICIT path list is the caller's own doing and
-# stays exit 0 (arms 9 above depend on it). `--exclude` that empties the
-# DEFAULT whole-tree scan is a run that checked nothing it was asked to.
+# --exclude does not turn a failed tree listing into exit 0. (An explicit
+# path list emptied by --exclude exits 0, section 9.)
 out = subprocess.run([sys.executable, TARGET, "--exclude", ""], cwd=norepo,
                      capture_output=True)
 check(out.returncode == 3,
@@ -311,13 +306,11 @@ else:
 
 
 def test_american_english_checker():
-    """The verdict, for a collector rather than a shell.
+    """Every case above held (the result for pytest).
 
-    Everything above runs at import. Calling ``sys.exit`` there too raised
-    ``SystemExit`` inside pytest's collector, which aborts the whole session
-    with an INTERNALERROR -- and the session then reports "no tests ran",
-    which reads as green. The exit code stays under ``__main__`` for the
-    shell (CI runs this file directly); pytest gets an assertion.
+    The cases run at import, and ``sys.exit`` is called only under
+    ``__main__``, because a SystemExit during collection aborts a pytest
+    session.
     """
     assert _fail == 0, f"{_fail} American-English checker self-test(s) failed"
 
