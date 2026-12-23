@@ -162,7 +162,6 @@ void analyzeMatrixForArtifacts(const Eigen::SparseMatrix<double>& matrix,
                                const std::string& method_name) {
 
     size_t n = matrix.rows();
-    double R = constants::EUROPA_RADIUS;
 
     std::vector<double> row_sums(n, 0.0);
     std::vector<double> col_sums(n, 0.0);

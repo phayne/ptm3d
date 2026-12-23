@@ -152,6 +152,12 @@
   fill call in the repository, and at context creation the engine checks once per device that a
   blocking write of zeros zeroes a buffer, and stops with an error if it does not
   (`docs/dev/gpu-wedge-guardrails.md` §2c).
+- **Removed: unused code in the mesh, viewshed, camera, exosphere and tools modules:** two
+  angle constants and a PLY type-size helper in `mesh_utils.cpp`, a helper of the ellipsoid mesh
+  test, a tolerance constant and three vector lambdas in `viewshed_analyzer.cpp`, and unused
+  local variables (where a local held the result of a call that prints or computes something,
+  the call stays). The compiled programs are unchanged apart from the removed code.
+
 - **Behavior change: Earth's reflected light now follows Earth's measured phase curve by
   default** (`illumination.primary_phase_function: auto | lambert | earth_empirical`; `auto`, the
   default, is `earth_empirical` when the primary is Earth and `lambert` for every other primary).

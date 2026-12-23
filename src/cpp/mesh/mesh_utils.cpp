@@ -212,10 +212,6 @@ void ptm::MeshUtils::exportMeshToFile(
 namespace constants = ptm_thermal::constants;
 
 namespace {
-    // Not used
-    const double PI = 3.14159265358979323846;
-    const double RAD_TO_DEG_LOCAL = 180.0 / PI;
-
     // True on a little-endian host
     bool is_little_endian() {
         const uint16_t value = 0x0001;
@@ -254,21 +250,6 @@ namespace {
         if (type_str == "float") return PLYPropertyType::FLOAT;
         if (type_str == "double") return PLYPropertyType::DOUBLE;
         return PLYPropertyType::UNKNOWN;
-    }
-    
-    // Get size of PLY property type
-    size_t getPLYPropertyTypeSize(PLYPropertyType type) {
-        switch (type) {
-            case PLYPropertyType::CHAR: return sizeof(char);
-            case PLYPropertyType::UCHAR: return sizeof(unsigned char);
-            case PLYPropertyType::SHORT: return sizeof(short);
-            case PLYPropertyType::USHORT: return sizeof(unsigned short);
-            case PLYPropertyType::INT: return sizeof(int);
-            case PLYPropertyType::UINT: return sizeof(unsigned int);
-            case PLYPropertyType::FLOAT: return sizeof(float);
-            case PLYPropertyType::DOUBLE: return sizeof(double);
-            default: return 0;
-        }
     }
     
     // Read one value of a PLY scalar type as a double, swapping bytes when the file and

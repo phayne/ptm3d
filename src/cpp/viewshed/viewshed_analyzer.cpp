@@ -47,7 +47,6 @@ static bool writeVTU_UnstructuredGrid(
 constexpr double MOON_RADIUS = 1737400.0;  // Default reference radius [m]
 constexpr double DEG_TO_RAD = M_PI / 180.0;
 constexpr double RAD_TO_DEG = 180.0 / M_PI;
-constexpr double EPSILON = 1e-10;
 
 // Vector helpers
 namespace {
@@ -559,22 +558,6 @@ void ViewshedAnalyzer::computeSingleViewshed(
               << " with max range " << params.max_range_km << " km" << std::endl;
     std::cout << "Angular resolution: " << params.angular_resolution << " deg" << std::endl;
     
-    // Not used. The code below calls vec_norm, vec_dot and vec_cross.
-    auto norm3 = [](const std::array<double,3>& v){
-        double L = std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
-        return (L > 0.0) ? std::array<double,3>{v[0]/L, v[1]/L, v[2]/L} : std::array<double,3>{0.0,0.0,1.0};
-    };
-    auto dot3 = [](const std::array<double,3>& a, const std::array<double,3>& b){
-        return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
-    };
-    auto cross3 = [](const std::array<double,3>& a, const std::array<double,3>& b){
-        return std::array<double,3>{
-            a[1]*b[2] - a[2]*b[1],
-            a[2]*b[0] - a[0]*b[2],
-            a[0]*b[1] - a[1]*b[0]
-        };
-    };
-
     // Radial direction at the observer, or +z in LOCAL_ENU
     std::array<double,3> r_hat = (coord_frame_ == CoordFrame::ECEF)
     ? vec_norm(observer_pos)

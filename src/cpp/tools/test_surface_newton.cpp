@@ -330,7 +330,7 @@ int main(int argc, char** argv)
     // Emissivities of the built-in Moon and Europa
     const std::vector<double> eps_list = {0.95, 0.90};
 
-    const bool eqfix_on = thermal::solverEqFixEnabled();
+    thermal::solverEqFixEnabled();
     double worst_ship = -1.0,  worst_old = -1.0,  worst_emul = -1.0;
     Case  worst_ship_case{}, worst_old_case{};
     long  n_cases = 0, n_old_bad_1K = 0, n_old_bad_001K = 0, n_ship_bad_001K = 0;
