@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Generate a spherical-cap bowl-crater mesh (+ flat apron, + optional fractal
-roughness) as a binary PLY with outward vertex normals, for the controlled
-view-factor estimator harness. Known analytic floor terrain VF (Ingersoll):
-the floor center sees its rim at elevation beta_c = atan(2 d / D), so
-F_terrain(center) = sin^2(beta_c)  (= 1 - F_sky).
+"""Spherical bowl-crater mesh with a flat apron, written as a binary PLY.
+
+The bowl is a spherical cap of diameter D and depth d = dd D, set into a flat
+apron at rim height that reaches out to flat_extent times the rim radius.
+Every point of a spherical bowl sees the same fraction of the bowl,
+F = sin^2(beta_c) = 4 (d/D)^2 / (1 + 4 (d/D)^2), where beta_c = atan(2 d / D)
+is the elevation of the rim seen from the floor center (Ingersoll, Svitek and
+Murray, 1992). The mesh is a test geometry for view factors against this
+value, which the script prints. Optional Gaussian roughness perturbs the bowl.
 
 Usage:
-  make_bowl.py --dd 0.05 --diameter 20000 --n-rings 72 --n-az 192 \
-               --rough-deg 0 --out /tmp/bowl.ply
+  make_bowl.py --dd 0.05 --diameter 20000 --n-rings 72 --n-az 192 --out bowl.ply
 """
 from __future__ import annotations
 import argparse
@@ -16,6 +19,42 @@ import numpy as np
 
 
 def build(dd, D, n_rings, n_az, n_flat_rings, flat_extent, rough_deg, seed):
+    """Vertices, faces and vertex normals of the bowl and apron.
+
+    The bowl has a center vertex and n_rings rings of n_az vertices, equally
+    spaced in polar angle on the sphere, the last ring being the rim. The apron
+    adds n_flat_rings rings at z = 0, equally spaced in radius out to
+    flat_extent times the rim radius. The floor center is at z = -d.
+
+    Parameters
+    ----------
+    dd : float
+        Depth-to-diameter ratio d/D, > 0.
+    D : float
+        Rim diameter [mesh length unit].
+    n_rings, n_az : int
+        Number of vertex rings in the bowl and of vertices per ring.
+    n_flat_rings : int
+        Number of vertex rings in the apron.
+    flat_extent : float
+        Outer radius of the apron in units of the rim radius, > 1.
+    rough_deg : float
+        Roughness parameter [deg]. 0 gives a smooth bowl.
+    seed : int
+        Seed of the roughness random generator.
+
+    Returns
+    -------
+    V : numpy.ndarray
+        Vertices, shape (1 + (n_rings + n_flat_rings) n_az, 3).
+    Fc : numpy.ndarray of int64
+        Triangles, shape (n_az (2 n_rings - 1) + 2 n_az n_flat_rings, 3).
+    vn : numpy.ndarray
+        Unit vertex normals, same shape as V.
+    info : dict
+        ``beta_c``, the rim elevation from the floor center [rad], and
+        ``F_terrain``, the analytic view factor sin^2(beta_c).
+    """
     r_rim = D / 2.0
     d = dd * D
     R = (r_rim**2 + d**2) / (2.0 * d)
@@ -38,7 +77,7 @@ def build(dd, D, n_rings, n_az, n_flat_rings, flat_extent, rough_deg, seed):
             V.append(np.array([sc * np.cos(phi), sc * np.sin(phi), 0.0]))
     V = np.array(V)
 
-    # faces
+    # Faces: a fan around the floor center, then two triangles per quad between rings
     Fc = []
     for j in range(n_az):
         Fc.append((0, 1 + j, 1 + (j + 1) % n_az))
@@ -57,19 +96,21 @@ def build(dd, D, n_rings, n_az, n_flat_rings, flat_extent, rough_deg, seed):
             Fc.append((bi + j, bo + j1, bi + j1))
     Fc = np.array(Fc, np.int64)
 
-    # Facet-scale roughness: per-vertex Gaussian z-noise with std proportional to
-    # the LOCAL mesh spacing, so adjacent facets tilt by ~rough_deg RMS regardless
-    # of resolution (finer mesh -> smaller bumps, same slope). Reproduces the
-    # constant-RMS-slope, resolution-dependent grazing-occlusion regime of Haworth.
+    # Roughness: Gaussian z noise on every vertex with rho <= r_rim, with standard
+    # deviation 0.5 s tan(rough_deg) and s = r_rim/n_rings, so the bumps shrink
+    # with the ring spacing. The resulting RMS facet tilt is not rough_deg: it is
+    # about twice rough_deg at the default ring and azimuth counts.
     if rough_deg > 0:
         rng = np.random.default_rng(seed)
         rho = np.hypot(V[:, 0], V[:, 1])
-        spacing = r_rim / n_rings                         # radial vertex spacing
+        spacing = r_rim / n_rings                         # mean radial vertex spacing
         std = 0.5 * spacing * np.tan(np.deg2rad(rough_deg))
         inside = rho <= r_rim
         V[inside, 2] += rng.normal(0.0, std, inside.sum())
 
-    # face normals (orient outward = +z up out of the cavity) -> vertex normals
+    # Face normals are flipped to point up (+z), out of the cavity, and each vertex
+    # normal is the normalized sum of the adjacent face normals. The vertex order
+    # of the faces is not changed.
     p0, p1, p2 = V[Fc[:, 0]], V[Fc[:, 1]], V[Fc[:, 2]]
     fn = np.cross(p1 - p0, p2 - p0)
     fn /= (np.linalg.norm(fn, axis=1, keepdims=True) + 1e-30)
@@ -82,6 +123,22 @@ def build(dd, D, n_rings, n_az, n_flat_rings, flat_extent, rough_deg, seed):
 
 
 def write_ply(path, V, Fc, vn):
+    """Write the mesh as a little-endian binary PLY.
+
+    Each vertex is six float32 values (x, y, z, nx, ny, nz). Each face is a
+    uchar count of 3 followed by three int32 vertex indices.
+
+    Parameters
+    ----------
+    path : str
+        Output file.
+    V : numpy.ndarray
+        Vertices, shape (n_vertices, 3).
+    Fc : numpy.ndarray
+        Triangles, shape (n_faces, 3).
+    vn : numpy.ndarray
+        Vertex normals, shape (n_vertices, 3).
+    """
     with open(path, "wb") as f:
         hdr = ("ply\nformat binary_little_endian 1.0\n"
                f"element vertex {len(V)}\n"
@@ -98,6 +155,7 @@ def write_ply(path, V, Fc, vn):
 
 
 def main():
+    """Write the mesh given on the command line and print the analytic view factor."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--dd", type=float, default=0.05)
     ap.add_argument("--diameter", type=float, default=20000.0)
