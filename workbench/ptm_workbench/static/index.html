@@ -65,6 +65,15 @@
         <p id="pick-value"></p>
         <canvas id="series-plot" class="series-plot"></canvas>
         <p id="pick-stats" class="muted small"></p>
+        <div id="profile-section" class="profile" hidden>
+          <h2>Temperature with depth</h2>
+          <p id="profile-step" class="muted small"></p>
+          <label class="small muted"><input type="checkbox" id="profile-fit"> Fit the temperature axis to each step</label>
+          <canvas id="profile-plot" class="profile-plot"></canvas>
+          <table class="table profile-table"><thead><tr><th class="num">Depth (m)</th><th class="num">Temperature (K)</th><th></th></tr></thead><tbody id="profile-body"></tbody></table>
+          <p id="profile-note" class="muted small"></p>
+        </div>
+        <p id="profile-none" class="muted small" hidden></p>
         <p class="muted small">The picked facet is drawn in cyan, with a ring at its center while it is in view.</p>
       </section>
       <label class="row"><input type="checkbox" id="shading"> Shading</label>

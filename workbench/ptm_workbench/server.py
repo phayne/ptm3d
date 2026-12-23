@@ -21,6 +21,9 @@ Endpoints (JSON unless marked binary, formats in :mod:`ptm_workbench.formats`)::
     GET /api/run/<id>/frame/<field>/<step>        binary: one frame
         [?dtype=f32|u16][&pad=W]
     GET /api/run/<id>/series/<field>/<face>       binary: one facet, all written steps
+    GET /api/run/<id>/profile/<face>/<step>       binary: one facet, one step, surface and
+                                                  depth fields
+    GET /api/run/<id>/profilerange/<face>         range of one facet's profile through the run
 
 Errors are JSON ``{"error": "<message>"}`` with no absolute path in the text.
 """
@@ -86,6 +89,8 @@ _ROUTES = [
     ("mapmesh", re.compile(r"^/api/run/(?P<id>[0-9a-f]+)/mapmesh$")),
     ("range", re.compile(rf"^/api/run/(?P<id>[0-9a-f]+)/range/(?P<field>{_NAME})$")),
     ("frame", re.compile(rf"^/api/run/(?P<id>[0-9a-f]+)/frame/(?P<field>{_NAME})/(?P<step>\d+)$")),
+    ("profilerange", re.compile(r"^/api/run/(?P<id>[0-9a-f]+)/profilerange/(?P<face>\d+)$")),
+    ("profile", re.compile(r"^/api/run/(?P<id>[0-9a-f]+)/profile/(?P<face>\d+)/(?P<step>\d+)$")),
     ("series", re.compile(rf"^/api/run/(?P<id>[0-9a-f]+)/series/(?P<field>{_NAME})/(?P<face>\d+)$")),
 ]
 
@@ -296,6 +301,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._frame(args["id"], args["field"], int(args["step"]), query)
             if name == "series":
                 return self._series(args["id"], args["field"], int(args["face"]))
+            if name == "profilerange":
+                return self._json(library.profile_range(args["id"], int(args["face"])))
+            if name == "profile":
+                names, written, values = library.profile(args["id"], int(args["face"]), int(args["step"]))
+                return self._send(200, formats.encode_profile(written, values), "application/octet-stream",
+                                  {"X-PTM-Fields": ",".join(names), "X-PTM-Face": args["face"],
+                                   "X-PTM-Step": args["step"]})
         except runs.FrameNotWrittenError as exc:
             raise HTTPError(404, str(exc)) from None
         except KeyError as exc:

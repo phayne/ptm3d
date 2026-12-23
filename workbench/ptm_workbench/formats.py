@@ -39,6 +39,17 @@ Frame (``GET /api/run/<id>/frame/<field>/<step>``)
     multiple of W values, so it can fill a texture W values wide without a
     copy. The padding is not data.
 
+Profile (``GET /api/run/<id>/profile/<face>/<step>``)
+    The values of one facet at one step in each field of a temperature
+    profile, in the order of the response header ``X-PTM-Fields`` (comma
+    separated names)::
+
+        offset  type        content
+        0       uint32      N, the number of fields
+        4       uint32[N]   1 if the field was written at the step, else 0
+        4 + 4N  float32[N]  values, bit for bit as in the frame files; NaN
+                            where the field was not written
+
 Series (``GET /api/run/<id>/series/<field>/<face>``)
     The values of one facet at every step at which the field was written::
 
@@ -60,8 +71,10 @@ __all__ = [
     "GEOMETRY_MAGIC",
     "FLAG_ROTATED",
     "decode_geometry",
+    "decode_profile",
     "decode_series",
     "encode_geometry",
+    "encode_profile",
     "encode_series",
     "is_regional",
     "local_frame",
@@ -248,3 +261,45 @@ def decode_series(body: bytes) -> Tuple[np.ndarray, np.ndarray]:
     steps = np.frombuffer(body, dtype="<u4", count=n, offset=4)
     values = np.frombuffer(body, dtype="<f4", count=n, offset=4 + 4 * n)
     return steps, values
+
+
+def encode_profile(written: np.ndarray, values: np.ndarray) -> bytes:
+    """Profile body: count, written flags, float32 values.
+
+    Parameters
+    ----------
+    written : array_like of bool
+        Whether each field was written at the step.
+    values : numpy.ndarray of float32
+        One value per field, NaN where not written.
+
+    Returns
+    -------
+    bytes
+    """
+    written = np.ascontiguousarray(written, dtype="<u4")
+    values = np.ascontiguousarray(values, dtype="<f4")
+    if written.shape != values.shape or written.ndim != 1:
+        raise ValueError(f"written {written.shape} and values {values.shape} must be equal 1-D shapes")
+    return struct.pack("<I", written.size) + written.tobytes() + values.tobytes()
+
+
+def decode_profile(body: bytes) -> Tuple[np.ndarray, np.ndarray]:
+    """Read a profile body back, for tests and scripts.
+
+    Returns
+    -------
+    written : numpy.ndarray of bool
+    values : numpy.ndarray of float32
+
+    Raises
+    ------
+    ValueError
+        If the length does not match the count.
+    """
+    (n,) = struct.unpack_from("<I", body)
+    if len(body) != 4 + 8 * n:
+        raise ValueError(f"profile body is {len(body)} bytes, count {n} needs {4 + 8 * n}")
+    written = np.frombuffer(body, dtype="<u4", count=n, offset=4).astype(bool)
+    values = np.frombuffer(body, dtype="<f4", count=n, offset=4 + 4 * n)
+    return written, values

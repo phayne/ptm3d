@@ -94,6 +94,19 @@ export const api = {
     return { steps: new Uint32Array(buffer, 4, n), values: new Float32Array(buffer, 4 + 4 * n, n), field, face };
   },
 
+  profileRange: (id, face) => getJson(`/api/run/${enc(id)}/profilerange/${face}`),
+
+  // One facet at one step in the surface and depth fields: uint32 N, uint32 written[N],
+  // float32 values[N], in the order of the X-PTM-Fields header.
+  async profile(id, face, step) {
+    const { buffer, headers } = await getBinary(`/api/run/${enc(id)}/profile/${face}/${step}`);
+    const n = new DataView(buffer).getUint32(0, true);
+    if (buffer.byteLength !== 4 + 8 * n) throw new Error(`profile is ${buffer.byteLength} bytes, count ${n} needs ${4 + 8 * n}`);
+    const names = (headers.get('X-PTM-Fields') || '').split(',').filter(Boolean);
+    if (names.length !== n) throw new Error(`profile names ${names.length} fields for ${n} values`);
+    return { names, written: new Uint32Array(buffer, 4, n), values: new Float32Array(buffer, 4 + 4 * n, n), face, step };
+  },
+
   // One frame as float32, followed by zeros up to a multiple of `pad` values.
   async frame(id, field, step, pad) {
     const { buffer, headers } = await getBinary(`/api/run/${enc(id)}/frame/${enc(field)}/${step}?pad=${pad}`);

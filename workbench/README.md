@@ -49,6 +49,11 @@ and nothing from the network. There is no build step.
   and a facet at a pole reaches the pole line (see `ptm_workbench/maps.py`).
   A regional run gets a plan view from above, in meters from the center of
   the mesh, with no coordinates.
+- **Pick**: click a facet to show its values through the run, and, if the
+  run wrote per-step depth frames (`output.map_depths_per_step`), its
+  temperature against depth at the step on screen, with the depth each was
+  asked for when the engine moved it to a grid node. A run without depth
+  frames says so.
 
 Values are the float32 values the engine wrote, sent unchanged. The mesh is
 moved into a local frame for display: its bounding box is centered on the

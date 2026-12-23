@@ -21,7 +21,9 @@ What is checked:
 5. the vendored three.js files match the hashes recorded in VENDOR.md;
 6. the longitude-latitude map covers the sphere once, whatever the poles
    and the date line cut, each point in the facet a ray from the center
-   meets or one next to it, and a regional run gets a plan view in meters.
+   meets or one next to it, and a regional run gets a plan view in meters;
+7. a facet's temperature profile: the surface and depth fields in depth
+   order, values bit for bit, steps a field was not written at marked.
 
 Run directly (no pytest needed)::
 
@@ -742,6 +744,68 @@ def test_local_origin_patch_gets_no_2d_view(tmp):
     assert info["kind"] == "none" and "inside the terrain" in info["reason"], info
 
 
+def test_profile_endpoint(tmp):
+    root = tmp / "library"
+    vertices, faces = icosphere(RADIUS_M, levels=1)
+    # Depth order (0.01, 2, 10 m) differs from name order (z0p010m, z10p000m, z2p000m).
+    depth_fields = ("temperature_z10p000m", "temperature_z0p010m", "temperature_z2p000m")
+    make_run(root / "deep", vertices, faces, n_steps=4, fields=("temperature",) + depth_fields,
+             steps_of={"temperature_z2p000m": [0, 2]})
+    (root / "deep" / "statistics").mkdir()
+    (root / "deep" / "statistics" / "depth_map_z.json").write_text(json.dumps({"depths": [
+        {"field": "temperature_z0p010m", "requested_m": 0.012, "resolved_m": 0.01,
+         "residual_m": -0.002, "on_node": True},
+        {"field": "temperature_z10p000m", "requested_m": 10.0, "resolved_m": 10.0,
+         "residual_m": 0.0, "on_node": True}]}))
+    make_run(root / "shallow", vertices, faces, n_steps=2)
+    server = start(root)
+    try:
+        client = Client(server)
+        ids = {name: r["id"] for name, r in entry_ids(client).items()}
+        depth = client.json(f"/api/run/{ids['deep']}")["depth"]
+        assert depth["fields"] == ["temperature_z0p010m", "temperature_z2p000m", "temperature_z10p000m"]
+        assert depth["depth_m"] == [0.01, 2.0, 10.0] and depth["surface"] == "temperature"
+        assert depth["manifest"]["temperature_z0p010m"]["requested_m"] == 0.012
+        assert "temperature_z2p000m" in depth["manifest_note"], depth["manifest_note"]
+        run = runs.open(root / "deep")
+        names = ["temperature"] + depth["fields"]
+        for face, step in ((0, 0), (17, 1), (79, 3)):
+            status, headers, body = client.get(f"/api/run/{ids['deep']}/profile/{face}/{step}")
+            assert status == 200 and headers["X-PTM-Fields"] == ",".join(names), headers
+            (n,) = struct.unpack_from("<I", body)
+            assert n == 4 and len(body) == 4 + 8 * n
+            written = np.frombuffer(body, "<u4", n, 4)
+            values = np.frombuffer(body, "<f4", n, 4 + 4 * n)
+            for i, name in enumerate(names):
+                if step in run.field(name).steps:
+                    assert written[i] == 1 and same_bits(values[i:i + 1], run.frame(name, step)[face:face + 1]), (name, step)
+                else:
+                    assert written[i] == 0 and np.isnan(values[i]), (name, step)
+            assert formats.decode_profile(body)[0].tolist() == written.astype(bool).tolist()
+        # The NaN and +inf of the surface field at step 1 come through as written.
+        _, _, body = client.get(f"/api/run/{ids['deep']}/profile/3/1")
+        assert np.isnan(np.frombuffer(body, "<f4", 4, 20)[0])
+        _, _, body = client.get(f"/api/run/{ids['deep']}/profile/5/1")
+        assert np.frombuffer(body, "<f4", 4, 20)[0] == np.inf
+        # The fixed axis of a facet: every written step here (fewer than 48), all four fields.
+        for face in (0, 5):
+            got = client.json(f"/api/run/{ids['deep']}/profilerange/{face}")
+            values = np.concatenate([run.series(n, face, steps=run.field(n).steps) for n in names])
+            values = values[np.isfinite(values)].astype(np.float64)
+            assert (got["lo"], got["hi"]) == (values.min(), values.max()), (face, got)
+        # Out of range is refused, and a run with no depth frames says so.
+        assert client.get(f"/api/run/{ids['deep']}/profile/80/0")[0] == 404
+        assert client.get(f"/api/run/{ids['deep']}/profile/0/4")[0] == 404
+        shallow = client.json(f"/api/run/{ids['shallow']}")["depth"]
+        assert shallow["fields"] == [] and shallow["manifest"] == {}
+        status, _, body = client.get(f"/api/run/{ids['shallow']}/profile/0/0")
+        assert status == 409 and b"wrote no depth frames" in body, (status, body)
+        assert client.get(f"/api/run/{ids['shallow']}/profilerange/0")[0] == 409
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 TESTS = [
     test_geometry_layout_and_local_frame,
     test_series_layout,
@@ -757,6 +821,7 @@ TESTS = [
     test_lonlat_map_covers_sphere_once,
     test_map_endpoints,
     test_local_origin_patch_gets_no_2d_view,
+    test_profile_endpoint,
 ]
 
 

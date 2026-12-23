@@ -94,3 +94,10 @@ details summary { cursor: pointer; margin: 22px 0 6px; font-family: var(--serif)
 .segmented button:last-child { border-radius: 0 4px 4px 0; border-left: none; }
 .segmented button.on { background: var(--accent); color: var(--bg); border-color: var(--accent); }
 .segmented button:disabled { color: var(--muted); cursor: default; }
+.profile { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 6px; }
+.profile h2 { font-size: 15px; margin: 0 0 2px; }
+.profile-plot { width: 100%; height: 220px; display: block; margin: 4px 0; }
+.profile-table { font-size: 12.5px; }
+.profile-table td:first-child { font-family: var(--sans); font-size: 12.5px; }
+.profile-table td { padding: 2px 8px 2px 0; font-variant-numeric: tabular-nums; }
+.profile-table td.why { color: var(--muted); font-size: 11.5px; }
