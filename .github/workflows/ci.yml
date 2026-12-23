@@ -20,7 +20,7 @@
 # lines from this file, so it needs no edit.
 #
 # CSPICE has no apt or brew package and is fetched from NAIF. The BUILD_TESTS option adds a
-# tests/ directory that does not exist, so test programs are built by target name.
+# tests/ subdirectory that does not exist, so CI builds the test programs by target name.
 
 name: ci
 
@@ -49,7 +49,7 @@ jobs:
   # Writes the `os` lists for python-layer and build-and-test. Any event other than a
   # pull_request gets the full matrix, and so does a PR whose diff cannot be computed or is
   # empty. A PR into a branch other than main gets the Linux legs only. For a PR into main,
-  # a macOS leg is dropped only when every changed file is in a class that leg cannot see:
+  # a macOS leg is dropped only when every changed file is in a class that leg does not test:
   #   * macOS Python layer: dropped when the PR changes only C++ (src/cpp, third_party,
   #     cmake, CMakeLists.txt, rebuild.sh) and docs. The Python tests that read C++ sources
   #     still run on ubuntu.
@@ -130,7 +130,7 @@ jobs:
           echo "python_os=$py" >> "$GITHUB_OUTPUT"
           echo "cpu_os=$cpu" >> "$GITHUB_OUTPUT"
 
-  # Commit messages carry no site-identifier shapes, which the tree checks cannot see. Only
+  # Commit messages carry no site-identifier shapes, which the tree checks do not scan. Only
   # the event's new commits are scanned (the PR range, or the push before..after), so history
   # already on main cannot fail this job. fetch-depth 0 because both ends of the range and
   # origin/<default branch> must be in the clone: a missing end exits 2. Standard library only.
@@ -174,8 +174,8 @@ jobs:
             requirements.txt
 
       # Docs checks, standard library only, so they run before the pip install. American English
-      # (exceptions in the checker's ALLOW table) and GitHub-renderable math (tools/
-      # github_math_macros.txt). Each self-test runs first and pins the exit codes and, for
+      # (exceptions in the checker's ALLOW table) and GitHub-renderable math
+      # (tools/github_math_macros.txt). Each self-test runs first and pins the exit codes and, for
       # American English, the notebook parser that skips base64 image data.
       - name: Docs check -- American English checker self-test
         run: python3 scripts/test_check_american_english.py
@@ -237,8 +237,9 @@ jobs:
       - name: Paths and preflight (ptm.paths)
         run: python3 src/python/tests/test_paths.py
 
-      # The data fetcher against file:// URLs: per-dataset records, checksum and placeholder
-      # refusals, and the europa-terrain manifest entry. No network. The staged-archive arm skips.
+      # The data fetcher against file:// URLs: per-dataset records, rejection of bad checksums
+      # and placeholders, and the europa-terrain manifest entry. No network. The staged-archive
+      # arm skips.
       - name: Data fetcher (file:// URLs, no network)
         run: python3 src/python/tests/test_fetch_data.py
 
@@ -251,7 +252,8 @@ jobs:
       - name: Parameter sweeps (ptm.sweep, stub engine)
         run: python3 src/python/tests/test_sweep.py
 
-      # D*(T) against published lunar values, thresholds and Martinez coefficients re-read from
+      # D*(T) against the lunar regolith values of Hayne et al. (2027), JGR-Planets, and the
+      # engine test's pinned numbers, thresholds and Martinez coefficients re-read from
       # the C++ headers, verdicts on synthetic meshes, and `ptm advise`.
       - name: Lateral-conduction advisor (ptm.lateral_advisor)
         run: python3 src/python/tests/test_lateral_advisor.py
@@ -273,7 +275,7 @@ jobs:
         run: python3 src/python/tests/test_observe_fp_flags.py
 
       # Temperatures at depth (--depth-m) on a synthetic run holding the periodic conduction
-      # solution: stored levels exact, second-order interpolation, refusals.
+      # solution: stored levels exact, second-order interpolation, rejected requests.
       - name: Temperatures at depth (ptm.observe)
         run: python3 src/python/tests/test_observe_depth.py
 
@@ -309,7 +311,7 @@ jobs:
 
       # 3D viewer camera invariants. PyVista is not installed, so only section 1 runs: `ast` over
       # the panel source, checking that a method that replaces the plotter clears the flag that
-      # says a camera is framed (otherwise the canvas is dark after an animation export).
+      # marks a camera as framed (otherwise the canvas is dark after an animation export).
       - name: 3D viewer camera invariants (ast; PyVista arms skip here)
         env:
           QT_QPA_PLATFORM: offscreen
@@ -324,7 +326,7 @@ jobs:
         run: python3 src/python/tests/test_gui_latlon_readout.py
 
       # COG export invariants. Section 1 (`ast` over the dialog and worker) runs: a format the
-      # worker cannot produce is refused with a message. The raster arms need scipy, rasterio and
+      # worker cannot produce is rejected with a message. The raster arms need scipy, rasterio and
       # GDAL and skip.
       - name: COG export invariants (ast; raster arms skip here)
         env:
@@ -558,7 +560,7 @@ jobs:
       # The in-engine sparse builder and the offline Monte Carlo estimate (mc_ref_pp +
       # assemble_vf.py) on one synthetic cap, matrices differenced: a defect can pass the
       # closed-form checks of one implementation alone. ubuntu only (needs numpy).
-      # --nrays 100000 is sized so arm [X0] finds its minimum of 1,000 entries with
+      # --nrays 100000 is sized so arm [X0] finds well above its minimum of 1,000 entries with
       # NRAYS F_ij >= 50. Do not lower it without checking [X0]. The next step reinstates the
       # offline divisor defect (--referee-divisor hits), which must fail the test.
       - name: Cross-agreement -- in-engine builder vs offline referee
@@ -647,8 +649,8 @@ jobs:
           grep -q '\[test_equilibration_dt\] PASS' eq_dt.log \
             || { echo '::error::test_equilibration_dt printed no PASS verdict'; exit 1; }
 
-      # The depth-map pair: test_depth_map_plan triggers every refusal in
-      # thermal/depth_map_plan.h, and test_config_shape the list-shape refusals of
+      # The depth-map pair: test_depth_map_plan triggers every error check in
+      # thermal/depth_map_plan.h, and test_config_shape the list-shape checks of
       # ConfigParser::loadFromYAML (a scalar `map_depths_m: 0.05` must not load). Seconds, no
       # mesh, SPICE or GPU. The steps grep the verdict line (the pipe into tee hides the exit
       # status).
@@ -692,8 +694,8 @@ jobs:
           if [ "$rc" = 77 ]; then grep -q '^test_occultation_spice: SKIPPED' occultation_spice.log || exit 1;
           else [ "$rc" = 0 ] && grep -q '^test_occultation_spice: PASSED (0 failures)' occultation_spice.log || exit 1; fi
 
-      # The flux-cube post-solve pass on synthetic callbacks (closed forms and refusals) and the
-      # radiosity reconstruction it depends on. Under a second each, no mesh, SPICE or GPU.
+      # The flux-cube post-solve pass on synthetic callbacks (closed forms and rejected inputs)
+      # and the radiosity reconstruction it depends on. Under a second each, no mesh, SPICE or GPU.
       - name: Build + run flux-cube pass and reconstruction tests
         run: |
           cmake --build build --target test_flux_cube_pass test_flux_cube_identity -j2
@@ -704,8 +706,9 @@ jobs:
           grep -q 'STAGE 0 VERDICT: PASS' flux_cube_identity.log \
             || { echo '::error::test_flux_cube_identity printed no PASS verdict'; exit 1; }
 
-      # Primary-body disk geometry and photometry (illumination/primary_disk.h): the Lambert sphere,
-      # the finite disk, the sample budget, and the earth_empirical phase law and its Lambert limit.
+      # Primary-body disk geometry and photometry (illumination/primary_disk.h): the Lambert
+      # sphere, the finite disk, the sample budget, and the earth_empirical phase law and its
+      # Lambert limit.
       # Header-only: no mesh, SPICE or GPU.
       - name: Build + run primary-disk geometry and phase-law test
         run: |
@@ -745,8 +748,8 @@ jobs:
           [ -x ./build/bin/test_exosphere_physics ] && ./build/bin/test_exosphere_physics || true
 
       # Ballistic hop kernel: closed form, a fixed-seed Monte Carlo of the launch law, and the mean
-      # hop of every transport path on an icosphere. A kernel weighted by hop-length density instead
-      # of landing density per unit area fails it (mean hop about 50% high).
+      # hop of every transport path on an icosphere. A kernel weighted by hop-length density
+      # instead of landing density per unit area fails it (mean hop about 50% high).
       - name: Build + run exosphere hop-kernel test
         run: |
           set -o pipefail
@@ -758,8 +761,10 @@ jobs:
       # --- End-to-end smoke: global Moon diurnal on an ico3 sphere (CPU) -----
       # Runs the shipped quickstart config as a new user would, with the Moon SPICE core from NAIF
       # (about 44 MB), and checks the per-face temperature statistics.
-      # Kernel cache: fetch_kernels.py skips files present with the right size and pinned SHA-256,
-      # so a warm restore makes the fetch a verify-only pass. Bump -v1 to force a refetch.
+      # Kernel cache: on a warm restore nothing is downloaded. fetch_kernels.py still asks NAIF
+      # for each file's size (an HTTP HEAD) and skips a file whose size matches, checking the
+      # pinned SHA-256 where one is recorded, so the step still fails if NAIF does not answer.
+      # Bump -v1 to force a refetch.
       - name: Cache SPICE kernels (Moon/Mercury core)
         uses: actions/cache@v4
         with:
@@ -777,7 +782,8 @@ jobs:
 
       # The ice-stability depth of a radiation-coupled run comes from the coupled temperatures. On
       # the synthetic 80N crater the walls warm the shadowed floor, so the coupled ice is never
-      # shallower, and its <E(z)> sums match the recorded depth series. Two one-lunation CPU runs.
+      # shallower, and its <E(z)> sums match the recorded depth series. Three one-lunation CPU
+      # runs: a radiation-off run for the node depths, then the off and coupled runs.
       - name: Ice depth from the radiation-coupled solution (synthetic crater, CPU)
         run: |
           python3 scripts/test_ice_depth_coupled_radiation.py --threads 2 | tee ice_coupled.log
@@ -856,9 +862,9 @@ jobs:
           grep -q '^\[test_flux_cube_analytic\] PASS' flux_cube_analytic.log \
             || { echo '::error::test_flux_cube_analytic printed no PASS verdict'; exit 1; }
 
-      # illumination.primary_phase_function: config refusals, and the engine's Earth flux against
-      # an independent spiceypy evaluation over one synodic month (both laws, 1e-6). ubuntu only
-      # (numpy, spiceypy). The engine arms must run, so a skip fails the step.
+      # illumination.primary_phase_function: rejected config values, and the engine's Earth flux
+      # against an independent spiceypy evaluation over one synodic month (both laws, 1e-6).
+      # ubuntu only (numpy, spiceypy). The engine arms must run, so a skip fails the step.
       - name: Primary phase law, config and engine vs SPICE (Moon, CPU)
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -920,7 +926,7 @@ jobs:
           grep -E '^\s+\[A[12]\]|^\s+\[B[12]\]|^\s+\[C[12]\]' vf_assembler.log
 
   # ==========================================================================
-  # GPU=ON with the portable ISA, which the CPU-only legs cannot see.
+  # GPU=ON with the portable ISA, which the CPU-only legs do not build.
   # ==========================================================================
   # With -DPTM_ENABLE_GPU=ON -DPTM_ARCH_NATIVE=OFF (INSTALL.md section 4), a compile flag
   # that widens the ISA of some targets gives them a different Eigen ABI (allocator and
@@ -1012,7 +1018,7 @@ jobs:
             exit 1
           }
 
-      # -DPTM_ARCH_NATIVE=OFF promises a generic x86-64 binary: no AVX or AVX-512 register may
+      # -DPTM_ARCH_NATIVE=OFF must give a generic x86-64 binary: no AVX or AVX-512 register may
       # appear in the disassembly, or the binary fails with SIGILL on a host without them.
       - name: Assert the portable binary contains no AVX/AVX-512 instructions
         run: |
@@ -1129,7 +1135,8 @@ jobs:
           fi
           echo "OK: 2x far-field inflation rejected (exit $rc)."
 
-      # Same kernel cache as the CPU job: a warm restore makes the fetch verify-only.
+      # Same kernel cache as the CPU job: a warm restore downloads nothing, but the file sizes
+      # still come from NAIF.
       - name: Cache SPICE kernels (Moon core)
         uses: actions/cache@v4
         with:
@@ -1167,8 +1174,9 @@ jobs:
   # Branch protection requires checks by name, and `changes` may drop a macOS matrix leg, so a
   # rule naming a leg would wait forever. This job always runs (if: always()), needs every job
   # in the file, and passes only if (scripts/ci_gate.py, self-tested first):
-  #   * every needed job is `success`. `skipped` fails: no job has a job-level `if:`, so a skip
-  #     means a dependency failed.
+  #   * every needed job is `success`, and for a matrix job the API reports its legs and every
+  #     blocking leg is `success`. `skipped` fails: no other job has a job-level `if:`, so a
+  #     skip means a dependency failed.
   #   * the only exception is the macos-latest leg of a job with
   #     `continue-on-error: ${{ matrix.os == 'macos-latest' }}`, read from this file. A failed
   #     or canceled non-blocking leg is a ::warning::. Such a job's name must contain
