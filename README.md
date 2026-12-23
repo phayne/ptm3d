@@ -38,7 +38,7 @@ and thermal emission included.*
 site (84.79°S), seen from directly above (east to the right, north up; the scale bar applies to both panels):
 (a) time-averaged surface temperature over one synodic month with
 face-to-face radiation exchange; (b) the warming that radiation exchange adds relative to an
-otherwise identical run without it. (Same data as Fig. 12 of Hayne et al., JGR Planets, in revision, which shows an oblique view.)*
+otherwise identical run without it. (Same data as Fig. 12 of Hayne et al. (2027), JGR-Planets, which shows an oblique view.)*
 
 ## Obtaining the code
 
