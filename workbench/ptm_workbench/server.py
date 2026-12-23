@@ -29,6 +29,10 @@ Endpoints (JSON unless marked binary, formats in :mod:`ptm_workbench.formats`)::
                                                   depth fields
     GET /api/run/<id>/profilerange/<face>         range of one facet's profile through the run
     GET /api/run/<id>/record                      what the folder records about how the run was made
+    GET /api/run/<id>/ice                         ice products the Ice stability page shows
+                                                  (ptm_workbench.ice), refusals with reasons
+    GET /api/run/<id>/ice/<product>[?pad=W]       binary: one ice product as Run.stat reads it;
+                                                  409 with Run.stat's reason when it refuses
     GET /api/compare/<a>/<b>[?rule=R&tol=X|&sa=I&sb=J]
                                                   can A and B be compared, how their steps
                                                   pair by rule R (ptm.pairing; default the
@@ -64,9 +68,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import numpy as np
 
-from ptm import runs
+from ptm import ice_products, runs
 
-from . import __version__, actions, diagnostics, formats
+from . import __version__, actions, diagnostics, formats, ice
 from .library import Library, scrub_paths
 
 __all__ = ["STATIC_DIR", "TOKEN_HEADER", "WorkbenchServer"]
@@ -116,6 +120,8 @@ _ROUTES = [
     ("profile", re.compile(r"^/api/run/(?P<id>[0-9a-f]+)/profile/(?P<face>\d+)/(?P<step>\d+)$")),
     ("series", re.compile(rf"^/api/run/(?P<id>[0-9a-f]+)/series/(?P<field>{_NAME})/(?P<face>\d+)$")),
     ("record", re.compile(r"^/api/run/(?P<id>[0-9a-f]+)/record$")),
+    ("ice", re.compile(r"^/api/run/(?P<id>[0-9a-f]+)/ice$")),
+    ("icevalues", re.compile(rf"^/api/run/(?P<id>[0-9a-f]+)/ice/(?P<field>{_NAME})$")),
     ("compare", re.compile(r"^/api/compare/(?P<a>[0-9a-f]+)/(?P<b>[0-9a-f]+)$")),
     ("compareframe", re.compile(rf"^/api/compare/(?P<a>[0-9a-f]+)/(?P<b>[0-9a-f]+)/frame/"
                                 rf"(?P<field>{_NAME})/(?P<sa>\d+)/(?P<sb>\d+)$")),
@@ -430,6 +436,10 @@ class Handler(BaseHTTPRequestHandler):
                                    "X-PTM-Step": args["step"]})
             if name == "record":
                 return self._json(library.record(args["id"]))
+            if name == "ice":
+                return self._json(ice.ice_summary(library, args["id"]))
+            if name == "icevalues":
+                return self._ice_values(args["id"], args["field"], query)
             if name == "compare":
                 rule, param = actions.parse_pair_query(query)
                 return self._json(actions.compare_check(library, args["a"], args["b"], rule, param))
@@ -444,9 +454,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"jobs": [j.to_json() for j in self.server.jobs.all()]})
             if name == "job":
                 return self._json(self.server.jobs.get(args["job"]).to_json())
-        except actions.RefusedError as exc:
+        except (actions.RefusedError, ice_products.IceProvenanceError) as exc:
             raise HTTPError(409, str(exc)) from None
         except runs.FrameNotWrittenError as exc:
+            raise HTTPError(404, str(exc)) from None
+        except FileNotFoundError as exc:
             raise HTTPError(404, str(exc)) from None
         except KeyError as exc:
             raise HTTPError(404, str(exc.args[0]) if exc.args else "not found") from None
@@ -518,6 +530,18 @@ class Handler(BaseHTTPRequestHandler):
         headers = {"X-PTM-Faces": str(data.size), "X-PTM-Field": args["field"],
                    "X-PTM-Diff": json.dumps(info, separators=(",", ":"), allow_nan=False)}
         self._start(200, "application/octet-stream", data.nbytes + padding, headers)
+        if self.command != "HEAD":
+            self.wfile.write(memoryview(data).cast("B"))
+            if padding:
+                self.wfile.write(bytes(padding))
+
+    def _ice_values(self, entry_id: str, field: str, query: Dict[str, str]) -> None:
+        pad = self._pad(query)
+        data = np.ascontiguousarray(ice.ice_values(self.server.library, entry_id, field), dtype="<f4")
+        padding = (formats.padded_length(data.size, pad) - data.size) * data.itemsize
+        self._start(200, "application/octet-stream", data.nbytes + padding,
+                    {"X-PTM-Faces": str(data.size), "X-PTM-Field": field,
+                     "X-PTM-Age-Gyr": repr(ice.AGE_GYR)})
         if self.command != "HEAD":
             self.wfile.write(memoryview(data).cast("B"))
             if padding:

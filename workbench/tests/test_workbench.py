@@ -30,7 +30,11 @@ What is checked:
 9. exports: written by :mod:`ptm.export` into a folder outside the served
    folder, the provenance record returned equal to the file, every bad
    request refused with a reason, a movie refused loudly without
-   imageio-ffmpeg and, with it, holding one frame per step.
+   imageio-ffmpeg and, with it, holding one frame per step;
+10. ice: each product of the Ice stability page bit for bit what
+    ``Run.stat`` reads at 1 Gyr, class counts and areas, and a legacy
+    product, a product for another age, a stale file and a run without
+    ice products each refused or reported absent with the reason.
 
 Run directly (no pytest needed)::
 
@@ -1291,6 +1295,178 @@ def test_export_endpoints(tmp):
         server.server_close()
 
 
+# --- the Ice stability page ------------------------------------------------------
+
+ICE_FILES = ("ice_depth", "ice_table_layer", "ice_retention_class", "ice_toplayer_lifetime",
+             "ice_column_lifetime", "ice_exposed_loss_tau")
+Z_BOT = 2.51003
+
+
+def ice_arrays(n_faces):
+    """Retention products with every class: 0 top, 3 top (rate underflow), 1 at depth,
+    2 none within the column (depth = z_bot, layer -1), 255 not evaluated (NaN)."""
+    codes = np.array([0, 3, 1, 2, 255] * (n_faces // 5 + 1), dtype=np.float32)[:n_faces]
+    rng = np.random.default_rng(7)
+    depth = np.where(codes == 1, rng.uniform(0.002, 2.4, n_faces), rng.uniform(0.0, 0.0016, n_faces))
+    depth = depth.astype(np.float32)
+    depth[codes == 2] = np.float32(Z_BOT)
+    depth[codes == 255] = np.nan
+    layer = np.where(codes == 1, 5.0, 0.0).astype(np.float32)
+    layer[codes == 2] = -1.0
+    layer[codes == 255] = np.nan
+    other = rng.uniform(0.1, 9.0, n_faces).astype(np.float32)
+    # Class 3 has a surface rate of 0, so no exposed ice is lost there.
+    return {"ice_depth": depth, "ice_table_layer": layer, "ice_retention_class": codes,
+            "ice_toplayer_lifetime": other, "ice_column_lifetime": other + 1,
+            "ice_exposed_loss_tau": np.where(codes == 3, 0.0, other / 100).astype(np.float32)}
+
+
+def write_ice(run_dir, n_faces, age="1", record=True, crc=True):
+    """Retention products and ``ice_retention.txt`` as writeIceRetentionProducts writes them."""
+    stats = run_dir / "statistics"
+    arrays = ice_arrays(n_faces)
+    for name in ICE_FILES:
+        write_frame(stats / f"{name}.bin", arrays[name])
+    if not record:
+        return arrays
+    codes = arrays["ice_retention_class"]
+    count = {c: int((codes == c).sum()) for c in (0, 1, 2, 3, 255)}
+    lines = ["criterion: ice retention after an age (retention-v2)", "body: Moon",
+             f"age_gyr: {age}", "inventory: pore_filling (ice fills the pore space)",
+             f"grid: 43 nodes, z_1 = 3.30791 mm, z_bot = {Z_BOT} m; top layer 0 to 1.65395 mm",
+             "n_samples: 6",
+             f"classes: {count[0]} top layer, {count[1]} at depth, {count[2]} none within the column "
+             f"(censored), {count[3]} top layer with surface rate below float range, {count[255]} not evaluated",
+             "files: ice_depth.bin (m; ice-table depth at the age, z_bot where none), ice_table_layer.bin "
+             "(layer index, -1 none), ice_retention_class.bin (0 top layer, 1 at depth, 2 none within the "
+             "column, 3 top layer with surface rate below float range, 255 not evaluated); all uint32 N + N float32"]
+    if crc:
+        for name in ICE_FILES:
+            data = (stats / f"{name}.bin").read_bytes()
+            lines.append(f"file_crc32: {name}.bin {zlib.crc32(data):08x}")
+    (stats / "ice_retention.txt").write_text("\n".join(lines) + "\n")
+    return arrays
+
+
+def make_ice_library(tmp):
+    """Runs with valid, legacy, other-age, stale and missing ice products."""
+    root = tmp / "library"
+    globe = icosphere(RADIUS_M, levels=1)
+    n = len(globe[1])
+    for name in ("valid", "legacy", "age_0p1", "stale_class", "missing", "counts_off"):
+        make_run(root / name, *globe)
+    write_ice(root / "valid", n)
+    # The record's class counts differ from the file (the checksums still match): flagged.
+    write_ice(root / "counts_off", n)
+    record = root / "counts_off" / "statistics" / "ice_retention.txt"
+    text = record.read_text()
+    record.write_text(text.replace("classes: 16 top layer", "classes: 15 top layer", 1))
+    assert record.read_text() != text
+    write_frame(root / "valid" / "statistics" / "ice_depth_flux.bin", np.ones(n, np.float32))
+    # Legacy: an ice_depth.bin from before the retention criterion, no record beside it.
+    write_frame(root / "legacy" / "statistics" / "ice_depth.bin", np.full(n, 0.3, np.float32))
+    write_ice(root / "age_0p1", n, age="0.1")
+    write_ice(root / "stale_class", n)
+    write_frame(root / "stale_class" / "statistics" / "ice_retention_class.bin",
+                np.zeros(n, np.float32))              # rewritten after its record: stale
+    write_frame(root / "missing" / "statistics" / "temperature_avg.bin", np.ones(n, np.float32))
+    return root
+
+
+def test_ice_endpoints(tmp):
+    root = make_ice_library(tmp)
+    server = start(root)
+    client = Client(server)
+    try:
+        ids = {name: r["id"] for name, r in entry_ids(client).items()}
+        n = len(icosphere(RADIUS_M, levels=1)[1])
+
+        # Valid: every product shown, values bit for bit what Run.stat reads, counts checked.
+        summary = client.json(f"/api/run/{ids['valid']}/ice")
+        run = runs.open(root / "valid")
+        assert summary["age_gyr"] == 1.0 and summary["volatile"] == "water ice (H2O)", summary
+        assert [p["status"] for p in summary["products"]] == ["shown"] * 4, summary["products"]
+        for item in summary["products"]:
+            stat = run.stat(item["field"], age_gyr=1.0)
+            assert item["label"] == stat.spec.label and item["units"] == stat.spec.units
+            assert item["provenance"]["criterion"] == "retention" and item["provenance"]["age_gyr"] == "1"
+            status, headers, body = client.get(f"/api/run/{ids['valid']}/ice/{item['field']}?pad=8")
+            assert status == 200, (status, body[:200])
+            assert len(body) == 4 * formats.padded_length(n, 8)
+            assert same_bits(np.frombuffer(body, "<f4", n), stat.values), f"{item['field']}: not Run.stat's values"
+            assert not np.any(np.frombuffer(body, "<f4")[n:]), "padding is not zero"
+            assert headers["X-PTM-Age-Gyr"] == "1.0"
+        assert summary["z_bot_m"] == Z_BOT and summary["top_layer_mm"] == 1.65395
+        assert summary["record"]["age_gyr"] == "1" and summary["record"]["body"] == "Moon"
+        counts = summary["counts"]
+        assert counts["agree_with_record"] and counts["unknown_codes"] == 0, counts
+        codes = ice_arrays(n)["ice_retention_class"]
+        areas = run.geometry().areas
+        for c in counts["classes"]:
+            mask = codes == c["code"]
+            assert c["facets"] == int(mask.sum()), c
+            assert c["area_fraction"] == float(areas[mask].sum() / areas.sum()), c
+        assert summary["legacy_flux"] is True
+        # Not a product of this page: the legacy flux depth and the lifetimes are not served here.
+        for field in ("ice_depth_flux", "ice_column_lifetime", "temperature_avg"):
+            status, _, body = client.get(f"/api/run/{ids['valid']}/ice/{field}")
+            assert status == 404, (field, status, body[:200])
+
+        # Class counts that differ from the record are flagged, the map still shown.
+        summary = client.json(f"/api/run/{ids['counts_off']}/ice")
+        assert summary["counts"]["recorded"] and not summary["counts"]["agree_with_record"], summary["counts"]
+
+        # Legacy ice_depth.bin without a record: refused with Run.stat's reason, never drawn.
+        summary = client.json(f"/api/run/{ids['legacy']}/ice")
+        depth = summary["products"][0]
+        assert depth["status"] == "refused" and "flux threshold it was made with is not recorded" in depth["reason"], depth
+        assert [p["status"] for p in summary["products"][1:]] == ["absent"] * 3
+        assert summary["record"] == {} and summary["counts"] is None and summary["z_bot_m"] is None
+        status, _, body = client.get(f"/api/run/{ids['legacy']}/ice/ice_depth")
+        assert status == 409 and b"flux threshold" in body, (status, body[:300])
+
+        # A retention product for another age: refused, the age named; no record stated.
+        summary = client.json(f"/api/run/{ids['age_0p1']}/ice")
+        assert all(p["status"] == "refused" and "age of 0.1 Gyr" in p["reason"] and "not 1 Gyr" in p["reason"]
+                   for p in summary["products"]), summary["products"]
+        assert summary["record"] == {} and summary["counts"] is None
+        status, _, body = client.get(f"/api/run/{ids['age_0p1']}/ice/ice_retention_class")
+        assert status == 409 and b"0.1 Gyr" in body, (status, body[:300])
+
+        # A class file rewritten after its record: refused by checksum; the others still shown.
+        summary = client.json(f"/api/run/{ids['stale_class']}/ice")
+        status_of = {p["field"]: p for p in summary["products"]}
+        assert status_of["ice_retention_class"]["status"] == "refused", status_of
+        assert "checksum" in status_of["ice_retention_class"]["reason"]
+        assert status_of["ice_depth"]["status"] == "shown" and summary["counts"] is None
+        status, _, _ = client.get(f"/api/run/{ids['stale_class']}/ice/ice_retention_class")
+        assert status == 409
+
+        # No ice products at all: each absent, with the reason.
+        summary = client.json(f"/api/run/{ids['missing']}/ice")
+        assert [p["status"] for p in summary["products"]] == ["absent"] * 4, summary
+        assert summary["legacy_flux"] is False
+        status, _, body = client.get(f"/api/run/{ids['missing']}/ice/ice_depth")
+        assert status == 404, (status, body[:200])
+
+        # No response carries an absolute path.
+        for name in ids:
+            status, _, body = client.get(f"/api/run/{ids[name]}/ice")
+            assert str(tmp) not in body.decode() and str(root) not in body.decode(), name
+            for field in ("ice_depth", "ice_retention_class"):
+                status, _, body = client.get(f"/api/run/{ids[name]}/ice/{field}")
+                if status != 200:
+                    assert str(tmp) not in body.decode(), (name, field, body[:300])
+        # The page offers the Ice stability tab and the script that draws it.
+        status, _, page = client.get("/", token=False)
+        assert b'id="ice-show"' in page and b'id="ice-legend"' in page
+        status, _, script = client.get("/static/js/ice.js", token=False)
+        assert status == 200 and b"class IceViewer" in script
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 TESTS = [
     test_geometry_layout_and_local_frame,
     test_series_layout,
@@ -1313,6 +1489,7 @@ TESTS = [
     test_compare_solar_geometry,
     test_compare_sun_elevation_and_missing_record,
     test_export_endpoints,
+    test_ice_endpoints,
 ]
 
 
