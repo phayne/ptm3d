@@ -12,7 +12,7 @@ Results are in the mesh's own length unit. The exit code is 1 when an
 ``--expect-*`` check on the first model fails or a file holds no vertices or
 facets, else 0.
 
-Closure is decided as ``IlluminationModel::initializeScene`` decides it: an
+Closure follows the rule of ``IlluminationModel::initializeScene``: an
 undirected edge, keyed by its two vertex indices, used by exactly one facet is
 a boundary edge, and a mesh with none is closed. A surface that is closed in
 space but has duplicate vertices along a seam therefore counts as open, as it
@@ -39,9 +39,9 @@ import sys
 import numpy as np
 
 # Constants of the engine's mesh length-unit guard (inspectMeshLengthUnit in
-# ptm_thermal_sim.cpp), copied to predict its verdict. The engine decides: a
-# median |face center| above UNIT_DISCRIMINATOR means meters, and within a
-# factor AMBIGUOUS_FACTOR of it the body radius must confirm the unit.
+# ptm_thermal_sim.cpp), copied to predict its result. A median |face center|
+# above UNIT_DISCRIMINATOR means meters, and within a factor AMBIGUOUS_FACTOR
+# of it the body radius must confirm the unit.
 UNIT_DISCRIMINATOR = 10000.0
 AMBIGUOUS_FACTOR = 50.0
 
@@ -255,7 +255,7 @@ def geometry(vertices, faces):
 def predict_units(face_center_median, body_radius_km):
     """Predict the engine's mesh length-unit verdict for this mesh.
 
-    A prediction only: the engine's guard decides, so run the engine to
+    A prediction only. The engine's guard sets the unit, so run the engine to
     confirm. The body radius confirms kilometers when the median face-center
     radius over R_body is within 0.5-2, and meters when that ratio over 1000
     is. The engine also stops when the radius contradicts the verdict, which

@@ -5,9 +5,10 @@ A core-plus-ring model (docs/extended-occluder-architecture.md) pairs a
 thermally solved core mesh with a coarse DEM annulus that enters only the
 shadow-ray BVH, so clipping a ring again needs no view-factor rebuild. A ring
 face that lies over the core in plan view casts a false shadow on the core's
-edge faces at grazing sun. A hole cut by a nominal circle around the triangle
-centroids leaves such faces, because the core's outer boundary is not that
-circle and a kept triangle's inner vertex can reach inside it.
+edge faces at grazing sun. A hole cut by keeping the triangles whose centroids
+lie outside a nominal circle about the site leaves such faces, because the
+core's outer boundary is not that circle and a kept triangle's inner vertex
+can reach inside it.
 ``build_lola_ring.py`` therefore clips the ring against the core's actual
 outer boundary, held as a radial profile r(azimuth) about the site
 (``CoreBoundary``), and checks the written ring with ``registration_report``

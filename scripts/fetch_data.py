@@ -11,9 +11,10 @@ and unpacked into the directory the manifest names (for example
 data/topo/moon/). The exit code is 1 when nothing or an unknown dataset is
 selected or any file fails to download or verify.
 
-A dataset URL holding the ZENODO_PLACEHOLDER marker (a record not yet
-published) is refused with a message. --base-url replaces the base URLs
-with a staging copy (https://... or file:///...).
+A dataset whose URL holds the ZENODO_PLACEHOLDER marker (a record not yet
+published) is not downloaded. The script prints a message and counts the
+dataset as failed. --base-url replaces the base URLs with a staging copy
+(https://... or file:///...).
 
 Usage (from the repository root):
 
@@ -84,7 +85,7 @@ def dataset_base_url(ds, cli_base_url, manifest_base_url):
     """Base URL of a dataset's files.
 
     ``--base-url`` comes first, then the dataset's own "base_url", then the
-    manifest-level one. A file entry with its own "url" ignores all three.
+    manifest-level one. A file entry's own "url" overrides all three.
     """
     return cli_base_url or ds.get("base_url") or manifest_base_url
 

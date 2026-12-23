@@ -149,7 +149,8 @@ def run_fetch(args):
 
     The kernel goes to ``--out``, else build/probe_spk/<id>.bsp, and must start
     with the DAF/SPK header. With ``--verify`` the coverage is read with spkcov
-    and one position is computed with spkpos. Returns 0.
+    and one position is computed with spkpos. The spkpos step is skipped without
+    the leapseconds kernel, and both are skipped without spiceypy. Returns 0.
     """
     from horizons.horizons_client import HorizonsClient, small_body_spk_command
 
@@ -179,8 +180,8 @@ def run_fetch(args):
               "interpreter")
         return 0
 
-    # The leapseconds kernel is needed only to print UTC dates. Without it the
-    # coverage is printed as TDB calendar dates (etcal).
+    # Reading the coverage needs no leapseconds kernel. Without it the coverage
+    # is printed as TDB calendar dates (etcal) and the spkpos probe is skipped.
     lsk = REPO / "data" / "kernels" / "lsk" / "naif0012.tls"
     have_lsk = lsk.exists()
     if have_lsk:
@@ -210,7 +211,7 @@ def run_fetch(args):
     # a state. A Horizons small-body SPK is centered on the Sun (body 10)
     # whatever CENTER was requested, so a position relative to the solar
     # system barycenter (0) needs de440s.bsp loaded as well. Without it the
-    # observer is the Sun, and the printed line says which was used.
+    # observer is the Sun, and the printed line names the observer used.
     spiceypy.furnsh(str(target))
     if not have_lsk:
         print("spkpos probe SKIPPED: no leapseconds kernel to build an epoch")

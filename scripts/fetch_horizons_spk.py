@@ -5,8 +5,10 @@ Queries the Horizons API for geocentric (CENTER 500@399) state vectors of the
 spacecraft and of the Moon (301) on the same time grid, subtracts the Moon's
 state, and writes a SPICE SPK type 9 segment (Lagrange interpolation) in the
 J2000 frame [km, km s^-1]. Options add an Earth-centered SPK and a text table
-for the camera simulator's Horizons trajectory reader. The SPK is read back at
-its middle record and the position error printed. The exit code is 1 when a
+in the layout of the camera simulator's Horizons trajectory reader. The table
+holds J2000 states, while that reader takes body-fixed ones, so use the SPK
+there. The SPK is read back at its middle record and the position error
+printed. The exit code is 1 when a
 Horizons query or the SPK write fails. A failed read-back only prints a
 message. Needs spiceypy, requests and numpy.
 
@@ -208,8 +210,9 @@ def write_spk(output_path, naif_id, center_id, records, frame='J2000', degree=7)
         states[i, 4] = rec['vy']
         states[i, 5] = rec['vz']
 
-    # spkopn needs a new file
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+
+    # spkopn needs a new file
     if os.path.exists(output_path):
         os.remove(output_path)
 
@@ -391,7 +394,8 @@ def main():
 
     # =========================================================================
     # Optional: text table "ET X Y Z VX VY VZ" between $$SOE and $$EOE, the
-    # format the camera simulator reads with --traj-format horizons
+    # layout --traj-format horizons reads. The states are J2000, not the
+    # body-fixed frame that reader assumes.
     # =========================================================================
     if args.text_output:
         print(f"\n--- Writing text vectors ---")

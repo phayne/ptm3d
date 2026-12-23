@@ -220,7 +220,8 @@ def main():
     vd = sun_vectors(run(exe, c, wd, "orbit_epoch_perihelion")[0])
     r0 = math.hypot(*vd[0])
     expect = A_AU * (1.0 - ecc) * AU_KM
-    # body_positions.csv carries 6 significant digits, hence the 2e-6 tolerance.
+    # body_positions.csv carries 6 significant digits, which limits |r| to a
+    # few parts in 1e6, the scale of this tolerance.
     check(abs(r0 / expect - 1.0) < 2e-6,
           "D orbit.epoch honored: |r(frame 0)| = %.6g km, a(1-e) = %.6g km (rel %.1e)"
           % (r0, expect, r0 / expect - 1.0))

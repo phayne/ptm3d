@@ -5,8 +5,8 @@ The builder reads a DEM window of half-size about R_ext around the site and
 clips each axis to the raster on its own. The test runs the builder's main()
 on a flat synthetic polar stereographic DEM, served by an in-memory stand-in
 for osgeo.gdal (no GDAL needed), with the site 50 km from the +x raster edge
-and R_ext = 100 km. Along +x the ring must stop at the raster edge (within
-1 km). Along +y and -y, inside a 20 km strip through the site, it must reach
+and R_ext = 100 km. Along +x the ring must not extend more than 1 km past the
+raster edge. Along +y and -y, inside a 20 km strip through the site, it must reach
 at least 0.95 R_ext. The read window must lie inside the raster. The test
 exits 0 when all checks pass and 1 otherwise.
 
