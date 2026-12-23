@@ -25,7 +25,8 @@ free one from 8780), `--depth N` how many levels of folders are searched
 below the root (default 2), and `--open` opens the page in the default
 browser. Stop the server with Ctrl-C.
 
-The server needs Python 3.8 or later and numpy, and nothing else. The page
+The server needs Python 3.8 or later and numpy; figures need matplotlib and
+movies imageio-ffmpeg (`pip install -e '.[export]'`). The page
 loads three.js from `ptm_workbench/static/third_party/` (see `VENDOR.md` there)
 and nothing from the network. There is no build step.
 
@@ -54,6 +55,29 @@ and nothing from the network. There is no build step.
   temperature against depth at the step on screen, with the depth each was
   asked for when the engine moved it to a grid node. A run without depth
   frames says so.
+- **Run record**: what the folder records about how the run was made
+  (`ptm.runs.Run.record`): frames found against frames expected per field,
+  with an incomplete run labeled INCOMPLETE, the engine version and git sha,
+  and the view-factor route, each UNKNOWN with the reason when the run does
+  not record it.
+- **Figure... and Animation...**: `ptm.export.figure` (PNG, PDF, caption
+  draft) and `ptm.export.animation` (MP4) run in the server and write into a
+  folder named on the page, which must exist and lie outside the served
+  folder and outside every run folder. The page lists the files, shows the
+  provenance record as written, and the same call as a script. A movie needs
+  imageio-ffmpeg in the server's Python; without it the page says so and
+  nothing is written. One export runs at a time; it goes on if the page is
+  closed, and the page lists it again when reopened.
+- **Compare...**: B - A of one field on run A's mesh (`ptm.compare`), with a
+  diverging colormap and limits symmetric about 0, and the statistics of the
+  difference at each step. Runs on different meshes are refused with
+  ptm.compare's reason. Steps pair one to one only when the two time axes
+  are equal; otherwise the page shows ptm.compare's reason and draws nothing
+  until a pair of steps is given, which then moves both runs together. A
+  picked facet shows both runs' series.
+- **Restored view**: field, step, colormap, limits set by hand, 2-D or 3-D,
+  and the picked facet are kept per run in the browser, and the Runs page
+  links the page last open, so a closed browser picks up where it was.
 
 Values are the float32 values the engine wrote, sent unchanged. The mesh is
 moved into a local frame for display: its bounding box is centered on the
@@ -68,7 +92,10 @@ local frame alone.
 The server listens on 127.0.0.1 only. Every API request must carry the
 launch token. Requests whose `Host` is not the loopback address, or whose
 `Origin` is another site, are refused, so other web pages open in the same
-browser cannot read run data. The API is read-only.
+browser cannot read run data. The API reads runs and never writes to the
+served folder; the only POST requests are the two exports, which need the
+token, a JSON body, and an output folder outside the served folder and the
+run folders.
 
 ## Layout
 
@@ -78,6 +105,7 @@ browser cannot read run data. The API is read-only.
 | `ptm_workbench/library.py` | run folders under the root, opened through `ptm.runs` |
 | `ptm_workbench/formats.py` | binary formats of the geometry, frame and series endpoints |
 | `ptm_workbench/maps.py` | longitude-latitude map mesh of a global run, and which 2-D view a run gets |
+| `ptm_workbench/actions.py` | exports (checked requests, one background job at a time) and comparisons |
 | `ptm_workbench/static/` | page, styles, scripts; `js/renderer.js` is the renderer interface and `js/renderer_three.js` its three.js implementation |
 | `tests/test_workbench.py` | HTTP tests against run folders written in a temporary directory (`python3 workbench/tests/test_workbench.py`) |
 | `tests/test_ptm_import.py` | which `ptm` is imported when an older one is first on the path: this checkout's, or a refusal naming the one imported (`python3 workbench/tests/test_ptm_import.py`) |

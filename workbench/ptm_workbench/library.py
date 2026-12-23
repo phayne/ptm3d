@@ -662,3 +662,33 @@ class Library:
             if generation == self._generation:
                 self._ranges[key] = out
         return out
+
+    def record(self, entry_id: str) -> dict:
+        """What the run folder records about how it was made (:meth:`ptm.runs.Run.record`).
+
+        Returns
+        -------
+        dict
+            ``complete`` (every field has the frames the run expected),
+            ``frames`` (per field: found, expected, missing steps),
+            ``engine`` (version and git sha as recorded, or UNKNOWN with the
+            reason), ``view_factors`` (the route line), ``markers``, and
+            ``lines``, the record's summary, absolute paths removed.
+        """
+        rec = self.run(entry_id).record()
+        frames = [{"field": name, "found": int(c.found), "expected": int(c.expected),
+                   "missing": c.missing or ""}
+                  for name, c in rec.completeness["fields"].items()]
+        vf = rec.view_factors
+        clean = lambda text: scrub_paths(str(text), self.root)          # noqa: E731
+        return {
+            "complete": all(f["found"] == f["expected"] for f in frames),
+            "frames": frames,
+            "engine": clean(f"version {rec.engine['version']}, git sha {rec.engine['git_sha']}"),
+            "view_factors": clean(f"{vf.source}; nnz {vf.nnz}; mesh hash {vf.mesh_hash}"),
+            "markers": list(rec.markers),
+            "unknown": len(rec.unknown),
+            "lines": [clean(line) for line in rec.summary().splitlines()[1:]
+                      if "command_line" not in line],
+        }
+

@@ -23,7 +23,14 @@ What is checked:
    and the date line cut, each point in the facet a ray from the center
    meets or one next to it, and a regional run gets a plan view in meters;
 7. a facet's temperature profile: the surface and depth fields in depth
-   order, values bit for bit, steps a field was not written at marked.
+   order, values bit for bit, steps a field was not written at marked;
+8. comparisons: B - A equal to :func:`ptm.compare.compare` bit for bit,
+   different meshes refused with its message, different time axes paired
+   only by an explicit pair of steps;
+9. exports: written by :mod:`ptm.export` into a folder outside the served
+   folder, the provenance record returned equal to the file, every bad
+   request refused with a reason, a movie refused loudly without
+   imageio-ffmpeg and, with it, holding one frame per step.
 
 Run directly (no pytest needed)::
 
@@ -57,7 +64,8 @@ sys.path.insert(0, str(REPO_ROOT / "src" / "python"))
 import numpy as np                                              # noqa: E402
 
 from ptm import runs                                            # noqa: E402
-from ptm_workbench import formats, maps                         # noqa: E402
+from ptm import compare as ptm_compare                          # noqa: E402
+from ptm_workbench import actions, formats, maps                # noqa: E402
 from ptm_workbench.library import Library, axis_label, field_notes, scrub_paths  # noqa: E402
 from ptm_workbench.server import STATIC_DIR, TOKEN_HEADER, WorkbenchServer  # noqa: E402
 
@@ -217,13 +225,13 @@ class Client:
     def __init__(self, server):
         self.server = server
 
-    def get(self, path, token=True, headers=None, method="GET"):
+    def get(self, path, token=True, headers=None, method="GET", body=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=20)
         all_headers = {}
         if token:
             all_headers[TOKEN_HEADER] = self.server.token if token is True else token
         all_headers.update(headers or {})
-        conn.request(method, path, headers=all_headers)
+        conn.request(method, path, body=body, headers=all_headers)
         response = conn.getresponse()
         body = response.read()
         conn.close()
@@ -233,6 +241,12 @@ class Client:
         status, _, body = self.get(path)
         assert status == 200, f"{path}: HTTP {status} {body[:300]!r}"
         return json.loads(body)
+
+    def post(self, path, obj, token=True, content_type="application/json"):
+        data = json.dumps(obj).encode()
+        status, headers, body = self.get(path, token=token, method="POST", body=data,
+                                         headers={"Content-Type": content_type})
+        return status, json.loads(body) if body else None
 
 
 def start(root):
@@ -854,6 +868,243 @@ def test_copy_as_script_calls_exist(tmp):
     assert 'ROOT = Path("/path/to/the/root/folder")' in text
 
 
+# --- tests: compare and export ---------------------------------------------------------
+
+def make_compare_library(tmp):
+    """Run A, run B on the same mesh and times with other values, run C one window
+    later on the same mesh, and a regional run on another mesh."""
+    root = tmp / "library"
+    globe = icosphere(RADIUS_M, levels=1)
+    make_run(root / "run_a", *globe)
+    make_run(root / "run_b", *globe)
+    for field in ("temperature", "direct_solar"):
+        for step in range(5):
+            values = field_values(field, step, len(globe[1]), salt=("b", step))
+            write_frame(root / "run_b" / field / f"{field}_{step:06d}.bin", values)
+    make_run(root / "run_c", *globe, first_et=START_ET + 5 * CADENCE_S + 900.0)
+    make_run(root / "regional", *regional_patch(RADIUS_M, (0.3, -0.2, -0.93)))
+    return root
+
+
+def test_compare_endpoints(tmp):
+    root = make_compare_library(tmp)
+    server = start(root)
+    client = Client(server)
+    try:
+        ids = {name: r["id"] for name, r in entry_ids(client).items()}
+        a, b, c, reg = ids["run_a"], ids["run_b"], ids["run_c"], ids["regional"]
+
+        check = client.json(f"/api/compare/{a}/{b}")
+        assert check["times_equal"] and check["times_reason"] is None, check
+        assert check["fields"] == ["direct_solar", "temperature"], check["fields"]
+        assert check["offset_hours"] == 0.0
+        geo = runs.open(root / "run_a").geometry()
+        assert check["mesh_sha256"] == ptm_compare.mesh_digest(geo)
+
+        for field, step in (("temperature", 1), ("temperature", 3), ("direct_solar", 4)):
+            status, headers, body = client.get(f"/api/compare/{a}/{b}/frame/{field}/{step}/{step}?pad=8")
+            assert status == 200, (status, body[:200])
+            n = len(geo.faces)
+            assert len(body) == 4 * formats.padded_length(n, 8)
+            got = np.frombuffer(body, "<f4", n)
+            want = ptm_compare.compare(root / "run_a", root / "run_b", field, step=step)
+            assert same_bits(got, want.values.astype(np.float32)), f"{field} step {step}: not ptm.compare's B - A"
+            assert not np.any(np.frombuffer(body, "<f4")[n:]), "padding is not zero"
+            info = json.loads(headers["X-PTM-Diff"])
+            assert info["selection"] == f"step {step}" and info["dt_seconds"] == 0.0
+            assert info["n_finite"] == want.stats.n_finite and info["max_abs"] == want.stats.max_abs
+            assert info["median"] == want.stats.median
+            finite = np.abs(want.values[np.isfinite(want.values)])
+            assert info["limit"] == float(np.percentile(finite, 99.0))
+            assert info["n_beyond_limit"] == int((finite > info["limit"]).sum())
+            if field == "temperature":
+                assert info["n_at_fill_a"] == int((want.a == 50.0).sum())
+            else:
+                assert info["n_at_fill_a"] is None
+        # Step 1 of the temperature holds a NaN and an inf in both runs: no finite difference there.
+        info = json.loads(client.get(f"/api/compare/{a}/{b}/frame/temperature/1/1")[1]["X-PTM-Diff"])
+        assert info["n_nonfinite"] == 2 and info["n_nonfinite_a"] == 2, info
+
+        # Different meshes: refused, with ptm.compare's reason and no path.
+        status, _, body = client.get(f"/api/compare/{a}/{reg}")
+        message = json.loads(body)["error"]
+        assert status == 409 and "Refused by ptm.compare" in message and "facets" in message, (status, message)
+        assert str(tmp) not in message and "/" + "library" not in message, message
+        status, _, body = client.get(f"/api/compare/{a}/{reg}/frame/temperature/0/0")
+        assert status == 409 and "Refused by ptm.compare" in json.loads(body)["error"]
+
+        # Consecutive windows: not refused outright, but no step pairs until a pair is given.
+        check = client.json(f"/api/compare/{a}/{c}")
+        assert not check["times_equal"] and "time axes differ" in check["times_reason"], check
+        assert abs(check["offset_hours"] - (5 * CADENCE_S + 900.0) / 3600.0) < 1e-12
+        status, _, body = client.get(f"/api/compare/{a}/{c}/frame/temperature/2/2")
+        message = json.loads(body)["error"]
+        assert status == 409 and "Pass step=(step_a, step_b)" in message, (status, message)
+        # A pair given by hand on unequal axes may be (s, s): it is passed as a pair, not refused.
+        status, headers, body = client.get(f"/api/compare/{a}/{c}/frame/temperature/2/2?explicit=1")
+        assert status == 200, (status, body[:300])
+        info = json.loads(headers["X-PTM-Diff"])
+        assert info["selection"] == "step 2 (A) vs step 2 (B)" and info["dt_seconds"] == 5 * CADENCE_S + 900.0, info
+        want = ptm_compare.compare(root / "run_a", root / "run_c", "temperature", step=(2, 2))
+        assert same_bits(np.frombuffer(body, "<f4"), want.values.astype(np.float32))
+        status, headers, body = client.get(f"/api/compare/{a}/{c}/frame/temperature/4/0")
+        assert status == 200, body[:200]
+        want = ptm_compare.compare(root / "run_a", root / "run_c", "temperature", step=(4, 0))
+        assert same_bits(np.frombuffer(body, "<f4"), want.values.astype(np.float32))
+        info = json.loads(headers["X-PTM-Diff"])
+        assert info["selection"] == "step 4 (A) vs step 0 (B)" and info["dt_seconds"] == CADENCE_S + 900.0, info
+
+        status, _, body = client.get(f"/api/compare/{a}/{a}")
+        assert status == 409 and "same run" in json.loads(body)["error"]
+        status, _, _ = client.get(f"/api/compare/{a}/{b}/frame/temperature/9/9")
+        assert status == 404
+        status, _, _ = client.get(f"/api/compare/{a}/ffffffffffff")
+        assert status == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def snapshot(folder):
+    """Every file below a folder with its digest."""
+    return {p.relative_to(folder).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+def wait_job(client, job_id, seconds=120.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        job = client.json(f"/api/job/{job_id}")
+        if job["state"] in ("done", "failed"):
+            return job
+        time.sleep(0.1)
+    raise AssertionError(f"export {job_id} did not finish in {seconds} s")
+
+
+def test_export_endpoints(tmp):
+    root = make_compare_library(tmp)
+    out = tmp / "exports"
+    out.mkdir()
+    server = start(root)
+    client = Client(server)
+    try:
+        a = entry_ids(client)["run_a"]["id"]
+        before = snapshot(root)
+        caps = client.json("/api/export/capabilities")
+        assert caps["figure"] is True, caps
+
+        body = {"run": a, "field": "temperature", "step": 2, "folder": str(out), "name": "fig_a",
+                "cmap": "viridis", "limits": [200.0, 300.0]}
+        status, job = client.post("/api/export/figure", body)
+        assert status == 202 and job["state"] in ("queued", "running", "done"), (status, job)
+        job = wait_job(client, job["id"])
+        assert job["state"] == "done", job
+        names = sorted(Path(f).name for f in job["files"])
+        assert names == ["fig_a.caption.md", "fig_a.pdf", "fig_a.png", "fig_a.provenance.json"], names
+        sidecar = json.loads((out / "fig_a.provenance.json").read_text())
+        assert job["sidecar"] == str((out / "fig_a.provenance.json").resolve()), job["sidecar"]
+        assert job["provenance"] == sidecar, "the page is shown another record than the file"
+        (out / "fig_a.provenance.json").write_text("{}")
+        assert client.json(f"/api/job/{job['id']}")["provenance"] == sidecar, "the record shown changed with the file"
+        assert sidecar["call"]["step"] == 2 and sidecar["call"]["cmap"] == "viridis"
+        assert sidecar["rendered"]["limits"] == [200.0, 300.0]
+        frame = root / "run_a" / "temperature" / "temperature_000002.bin"
+        assert sidecar["inputs"][0]["sha256"] == hashlib.sha256(frame.read_bytes()).hexdigest()
+        assert str(root) not in json.dumps(sidecar), "the run folder's path is in the record"
+        listed = client.json("/api/jobs")["jobs"]
+        assert listed[0]["id"] == job["id"] and listed[0]["state"] == "done"
+
+        # The same name again: ptm.export refuses to overwrite, and the job says so.
+        status, job = client.post("/api/export/figure", body)
+        job = wait_job(client, job["id"])
+        assert job["state"] == "failed" and "already exist" in job["error"], job
+
+        refusals = [
+            (dict(body, folder=str(root / "run_a")), "inside the folder the workbench serves"),
+            (dict(body, folder=str(root)), "inside the folder the workbench serves"),
+            (dict(body, folder=str(out / "missing")), "does not exist"),
+            (dict(body, folder="relative/path"), "absolute path"),
+            (dict(body, name="../escape"), "file name"),
+            (dict(body, name=".hidden"), "file name"),
+            (dict(body, field="no_such_field"), "no field"),
+            (dict(body, step=99), "not written at step 99"),
+            (dict(body, limits=[300.0, 200.0]), "must be above"),
+            (dict(body, cmap="jet"), "color map must be one of"),
+            (dict(body, view="globe"), "view must be"),
+        ]
+        for request, expect in refusals:
+            status, reply = client.post("/api/export/figure", request)
+            assert status == 409 and expect in reply["error"], (request, status, reply)
+        # A run listed through a symbolic link lives outside the served folder; still refused.
+        outside = tmp / "outside_run"
+        make_run(outside, *icosphere(RADIUS_M, levels=1), n_steps=2)
+        (root / "linked").symlink_to(outside, target_is_directory=True)
+        client.json("/api/runs?rescan=1")
+        (outside / "sub").mkdir()
+        for folder in (outside, outside / "sub"):
+            status, reply = client.post("/api/export/figure", dict(body, folder=str(folder)))
+            assert status == 409 and "inside the run folder linked" in reply["error"], (folder, status, reply)
+        status, reply = client.post("/api/export/figure", dict(body, run="ffffffffffff"))
+        assert status == 404, (status, reply)
+        assert snapshot(root) == before, "an export changed the served folder"
+
+        status, reply = client.post("/api/export/figure", body, token=False)
+        assert status == 401, status
+        status, reply = client.post("/api/export/figure", body, content_type="text/plain")
+        assert status == 415, (status, reply)
+        status, _, _ = client.get("/api/runs", method="POST", body=b"{}", headers={"Content-Type": "application/json"})
+        assert status == 405
+        status, _, _ = client.get("/api/export/figure", method="POST", body=b"{}",
+                                  headers={"Content-Type": "application/json", "Origin": "http://evil.example",
+                                           TOKEN_HEADER: server.token})
+        assert status == 403
+
+        movie = {"run": a, "field": "temperature", "first": 0, "last": 4, "stride": 2, "fps": 5,
+                 "folder": str(out), "name": "movie_a"}
+        # Without imageio-ffmpeg the movie is refused before anything runs, naming the package.
+        saved = sys.modules.get("imageio_ffmpeg", "absent")
+        sys.modules["imageio_ffmpeg"] = None
+        try:
+            caps = client.json("/api/export/capabilities")
+            assert caps["movie"] is False and "imageio-ffmpeg" in caps["movie_reason"], caps
+            status, reply = client.post("/api/export/animation", movie)
+            assert status == 409 and "imageio-ffmpeg" in reply["error"], (status, reply)
+            assert not list(out.glob("movie_a*")), "a refused movie left files"
+        finally:
+            if saved == "absent":
+                del sys.modules["imageio_ffmpeg"]
+            else:
+                sys.modules["imageio_ffmpeg"] = saved
+        status, reply = client.post("/api/export/animation", dict(movie, last=40))
+        assert status == 409 and "first <= last" in reply["error"], reply
+        if actions.export_capabilities()["movie"]:
+            status, job = client.post("/api/export/animation", movie)
+            assert status == 202, (status, job)
+            job = wait_job(client, job["id"])
+            assert job["state"] == "done", job
+            record = json.loads((out / "movie_a.provenance.json").read_text())
+            assert record["call"]["steps"] == [0, 2, 4] and record["rendered"]["frames_counted"] == 3, record
+            assert job["provenance"] == record
+        else:
+            print("     note: imageio-ffmpeg is not installed; the movie was checked as refused only")
+
+        # One export at a time.
+        jobs = actions.ExportJobs(server.library)
+        gate = threading.Event()
+        request = actions.parse_export_request("figure", dict(body, name="slow"), server.library)
+        jobs.submit(request, runner=lambda r: gate.wait(10))
+        try:
+            jobs.submit(request, runner=lambda r: None)
+            raise AssertionError("a second export started while one was running")
+        except actions.BusyError:
+            pass
+        finally:
+            gate.set()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 TESTS = [
     test_geometry_layout_and_local_frame,
     test_series_layout,
@@ -872,6 +1123,8 @@ TESTS = [
     test_local_origin_patch_gets_no_2d_view,
     test_profile_endpoint,
     test_copy_as_script_calls_exist,
+    test_compare_endpoints,
+    test_export_endpoints,
 ]
 
 
