@@ -106,7 +106,7 @@ async function showRun(id) {
   const els = {
     view: $('view'), viewMessage: $('view-message'), name: $('run-name'), facts: $('run-facts'),
     field: $('field'), fieldNote: $('field-note'), colormap: $('colormap'), lo: $('lo'), hi: $('hi'),
-    auto: $('auto'), limitsMethod: $('limits-method'), colorbar: $('colorbar'), shading: $('shading'),
+    auto: $('auto'), limitsMethod: $('limits-method'), colorbar: $('colorbar'), frameNote: $('frame-note'), shading: $('shading'),
     rendererInfo: $('renderer-info'), slider: $('step'), stepLabel: $('step-label'), play: $('play'),
     first: $('first'), prev: $('prev'), next: $('next'), last: $('last'), speed: $('speed'),
     pickSection: $('pick-section'), pickFace: $('pick-face'), pickValue: $('pick-value'),

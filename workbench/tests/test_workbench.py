@@ -36,6 +36,7 @@ import http.client
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -342,6 +343,32 @@ def test_vendored_files_match_vendor_record(tmp):
 
 
 # --- tests: over HTTP ------------------------------------------------------------
+
+def test_step_without_frame_is_a_quiet_note(tmp):
+    """A step with no stored frame: no colors, one steady note under the colorbar, no overlay."""
+    viewer = (STATIC_DIR / "js" / "viewer.js").read_text()
+    # The branch of the frame pump for a step the field has no frame at.
+    branch = re.search(r"if \(this\.writtenSteps && !this\.writtenSteps\.has\(step\)\) \{(.*?)\} else \{",
+                       viewer, re.S)
+    assert branch, "frame pump branch for a step without a frame not found"
+    body = branch.group(1)
+    assert "setNoData(true)" in body, "a step without a frame must be drawn without colors, not interpolated"
+    assert "this._frameNote(true)" in body
+    assert re.search(r"this\._message\(null\)", body) and not re.search(r"this\._message\((?!null)", body), \
+        "a step without a frame must not put a message over the view"
+    # The note's text depends on the field only, so it does not change from step to step.
+    note = re.search(r"\n  _frameNote\(noFrame\) \{(.*?)\n  \}", viewer, re.S)
+    assert note and "this.step" not in note.group(1) and "visibility" in note.group(1), "note must be steady"
+    # Fields with every frame stored hide it.
+    assert "!this.writtenSteps" in note.group(1)
+    page = (STATIC_DIR / "index.html").read_text()
+    assert re.search(r'<canvas id="colorbar"[^>]*></canvas>\s*<p id="frame-note" class="muted small[^"]*" hidden>',
+                     page), "the note sits under the colorbar"
+    # Nothing in the page's own scripts logs to the console or opens a dialog.
+    for path in sorted((STATIC_DIR / "js").glob("*.js")):
+        text = path.read_text()
+        assert not re.search(r"\bconsole\.(log|warn|error|info)\(|\balert\(|\bconfirm\(", text), path.name
+
 
 def test_start_does_no_name_lookup(tmp):
     # http.server looks up the host name of 127.0.0.1 when it binds, which took 35 s on a
@@ -747,6 +774,7 @@ TESTS = [
     test_series_layout,
     test_scrub_paths_and_labels,
     test_vendored_files_match_vendor_record,
+    test_step_without_frame_is_a_quiet_note,
     test_start_does_no_name_lookup,
     test_access_checks,
     test_library_listing_and_no_paths,

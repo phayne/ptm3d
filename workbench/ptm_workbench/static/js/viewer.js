@@ -237,6 +237,7 @@ export class RunViewer {
     this.fieldSpec = spec;
     this.writtenSteps = spec.complete ? null : new Set(spec.steps);
     this.prefetched.clear();
+    this._frameNote(false);
     this.range = null;
     this.els.fieldNote.textContent = spec.note || '';
     this.els.fieldNote.hidden = !spec.note;
@@ -484,11 +485,11 @@ export class RunViewer {
     const units = this.fieldSpec.units === null ? ' (units unknown)'
       : this.fieldSpec.units_display ? ` ${this.fieldSpec.units_display}` : '';
     els.pickValue.textContent = value === null
-      ? `Not written at step ${this.step}.`
+      ? `No stored frame at step ${this.step}.`
       : `${this.fieldSpec.label} at step ${this.step}: ${formatValue(value)}${units}`;
     const { lo, hi, nonFinite } = series;
     els.pickStats.textContent = (hi >= lo ? `Minimum ${formatValue(lo)}${units}, maximum ${formatValue(hi)}${units}` : 'No finite value') +
-      ` over ${series.values.length} written step${series.values.length === 1 ? '' : 's'}` +
+      ` over ${series.values.length} stored step${series.values.length === 1 ? '' : 's'}` +
       (nonFinite ? `, ${nonFinite} not finite.` : '.');
     drawSeries(els.seriesPlot, { hours: series.hours, values: series.values, ylabel: this.fieldSpec.axis_label,
       marker: { hours: this.detail.elapsed_hours[this.step], value } });
@@ -571,10 +572,12 @@ export class RunViewer {
         const field = this.fieldSpec.name, step = this.step, key = `${field}/${step}`;
         if (key === this.shownKey || this.closed) break;
         if (this.writtenSteps && !this.writtenSteps.has(step)) {
+          // No frame stored: draw nothing, and say so only in the note under the colorbar, so
+          // nothing pops up or repeats over the view while scrubbing or playing.
           this.renderer.setNoData(true);
           this.shownValues = null;
-          this._message(`${this.fieldSpec.label} was not written at step ${step} ` +
-            `(written at ${this.fieldSpec.written} of ${this.detail.steps} steps).`);
+          this._message(null);
+          this._frameNote(true);
         } else {
           let frame;
           try {
@@ -585,6 +588,7 @@ export class RunViewer {
             this.renderer.setNoData(true);
             this.shownValues = null;
             this._message(e instanceof ApiError ? e.message : String(e));
+            this._frameNote(false);
             this.shownKey = key;
             this.dirty = true;
             continue;
@@ -594,6 +598,7 @@ export class RunViewer {
           this.renderer.setValues(frame.values);
           this.shownValues = frame.values;
           this._message(null);
+          this._frameNote(false);
         }
         this.prefetched.delete(key);
         this.shownKey = key;
@@ -653,6 +658,21 @@ export class RunViewer {
   _message(text) {
     this.els.viewMessage.textContent = text || '';
     this.els.viewMessage.hidden = !text;
+  }
+
+  // The note under the colorbar for a field that lacks frames. Its text depends on the field
+  // only, and its space is kept while the field is shown, so playing does not shift the panel.
+  _frameNote(noFrame) {
+    const note = this.els.frameNote, spec = this.fieldSpec;
+    if (!note) return;
+    if (!spec || !this.writtenSteps) {
+      note.hidden = true;
+      return;
+    }
+    note.textContent = `No stored frame at this step (${spec.label}: ${spec.written} of ${this.detail.steps} ` +
+      'steps stored). The view is drawn without colors; nothing is interpolated.';
+    note.hidden = false;
+    note.style.visibility = noFrame ? 'visible' : 'hidden';
   }
 }
 
