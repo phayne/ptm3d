@@ -1,56 +1,24 @@
 #!/usr/bin/env python3
-"""``psr_mask.tif`` must not answer "not permanently shadowed" for a facet that
-has no value.
+"""Tests that ``psr_mask.tif`` writes no data, not a class, for a facet with no value.
 
-⛔⛔ THE DEFECT THIS EXISTS TO STOP -- MEASURED, NOT INFERRED.
-
-``scripts/ptm3d_stats_to_cog.py`` derived the permanent-shadow layer with
-
-    psr = dmax < args.psr_threshold
-
-over ``direct_solar_max``. In IEEE arithmetic ``NaN < 1.0`` is ``False``, so a
-facet carrying NO value -- never evaluated, or a zero-contribution face in a
-merged product -- fell out of that comparison as ``False`` and was written to
-the product as **0 = not permanently shadowed**. That inverts the exact
-quantity the layer exists to report, silently, for the population a PSR map is
-read for. An unresolved facet is neither class; it is no data.
-
-Section 1 is the falsifying arm. It builds a synthetic polar patch with a known
-permanently-shadowed block, poisons a known subset of that block with ``NaN``,
-runs the real converter, and reads the raster back with **rasterio** -- a
-different GDAL build from the ``osgeo.gdal`` the writer uses. On the unfixed
-converter those pixels come back holding a finite value below 0.5, i.e. "lit".
-They must come back as nodata.
-
-Section 2 is the do-no-harm arm: with no non-finite face the two classes are
-still 1 and 0 and the raster carries no nodata over the patch, so Section 1
-cannot be passing because the layer went blank.
-
-Section 3 checks the nodata value itself cannot be read as either class by a
-consumer that ignores the nodata declaration, under BOTH nodata conventions the
-converter offers.
-
-Section 4 is the IDW arm. ``--interpolation idw`` drops a non-finite facet
-instead of spreading it, so the NaN alone is NOT enough: the pixel is refilled
-from the resolved facets around it and the class comes straight back. Measured
-on this file's own fixture before the stamp was added: 100 of 100 unresolved
-facets held 0.0 while the converter's console line said "100 no data".
-
-Section 5 is the unit arm over the classification itself, including the two
-infinities. It runs on numpy alone -- no rasterio, no GDAL -- so the rule stays
-enforceable where the raster stack is not installed.
-
-Section 6 covers the two ways the answer could be preserved or discarded
-without anyone noticing: ``--resume`` over a mask the old rule wrote, and a
-non-finite ``--psr-threshold``.
-
-⛔ Every fixture here is synthetic. No site identifier and no real site
-coordinate appears in this file, under the 2026-09-03 standing ruling.
+``scripts/ptm3d_stats_to_cog.py`` classifies ``direct_solar_max`` against
+``--psr-threshold``. A bare ``dmax < threshold`` turns NaN into 0 (not
+permanently shadowed), so the classifier ``ptm_cog.psr_mask_values`` must
+return NaN for every non-finite input and the raster must hold nodata there.
+The checks build a synthetic 60 x 60 vertex patch at an invented polar
+location with a shadowed central block, set 100 facets inside the block to
+NaN, run the converter in-process, and read ``psr_mask.tif`` back with
+rasterio (the writer uses osgeo.gdal). They cover unresolved facets (linear and
+idw interpolation), a clean patch that still carries both classes, the raw
+nodata value under both nodata conventions, the classifier on numpy alone,
+``--resume`` over a stale mask, and refusal of non-finite or negative
+threshold and clip-radius options. A check that lacks numpy, rasterio, scipy
+or the converter is reported as SKIP. The script prints PASS, SKIP or FAIL per
+check and exits 1 if any check failed, 0 otherwise.
 
 Run directly::
 
-    python3 \
-        src/python/tests/test_psr_mask_nodata.py
+    python3 src/python/tests/test_psr_mask_nodata.py
 """
 
 from __future__ import annotations
@@ -67,33 +35,27 @@ sys.path.insert(0, str(REPO_ROOT / "src" / "python"))
 
 CONVERTER = REPO_ROOT / "scripts" / "ptm3d_stats_to_cog.py"
 
-#: Lunar radius, in meters. A body constant, not a site. Passed to the
-#: converter explicitly so the fixture never depends on body auto-detection.
+#: Lunar radius [m], passed to the converter so body detection plays no part.
 BODY_RADIUS_M = 1737400.0
 
-#: Where the synthetic patch sits. INVENTED round numbers, south of the 70 deg
-#: polar threshold so the converter takes its polar stereographic branch, and
-#: away from the pole itself so the meridian is a real number rather than a
-#: wrap artifact. Under the 2026-09-03 standing ruling no real site coordinate
-#: may appear in the tracked tree.
+#: Invented patch center [deg]. Poleward of 70 deg so the converter uses its
+#: polar stereographic grid, and off the pole so longitudes are well defined.
 FIXTURE_LAT_DEG = -80.0
 FIXTURE_LON_DEG = 20.0
 
-#: Grid side of the synthetic patch, its half-width in meters, and the pixel
-#: size the converter is driven at. The pixel is an order of magnitude finer
-#: than the face spacing (~51 m), so the pixel over a facet centroid is
-#: dominated by that facet and the barycentric blend with its neighbors cannot
-#: be what decides the assertion.
+#: Vertices per side, half-width of the patch [m] and raster pixel size [m].
+#: The vertex spacing is about 51 m, so a 5 m pixel over a facet centroid
+#: takes its value from that facet and not from a blend with its neighbors.
 PATCH_N = 60
 PATCH_HALF_M = 1500.0
 PIXEL_M = 5.0
 
-#: Flux written on a lit facet and on a permanently shadowed one, in W/m^2,
-#: either side of the converter's default 1.0 threshold by a wide margin.
+#: direct_solar_max on lit and on shadowed facets [W m^-2], far on either
+#: side of the default 1.0 threshold.
 LIT_W_M2 = 500.0
 SHADOWED_W_M2 = 0.0
 
-#: How many of the shadowed facets are poisoned with the sentinel.
+#: Number of shadowed facets set to NaN.
 N_POISONED = 100
 
 
@@ -107,6 +69,18 @@ PASSES: list = []
 
 
 def check(name, fn, *args):
+    """Run one check, print PASS, SKIP or FAIL, and record it.
+
+    Parameters
+    ----------
+    name : str
+        Label printed and recorded.
+    fn : callable
+        Check function. Its return value is printed as the PASS detail.
+        :class:`Skip` records a skip, any other exception a failure.
+    *args
+        Passed to ``fn``.
+    """
     try:
         detail = fn(*args)
     except Skip as exc:
@@ -124,6 +98,7 @@ def check(name, fn, *args):
 
 
 def _need(module):
+    """Import and return ``module``, or raise :class:`Skip` if it cannot be imported."""
     try:
         return __import__(module)
     except Exception as exc:                                    # noqa: BLE001
@@ -131,17 +106,15 @@ def _need(module):
 
 
 def _rule():
-    """``ptm_cog.psr_mask_values``, on numpy alone.
+    """Return ``ptm_cog.psr_mask_values``, imported with numpy alone.
 
-    Imported from the module rather than from the converter script: the script
-    exits 2 at import without rasterio, which would have made the one check
-    here that needs nothing installed skip everywhere it matters most.
+    The converter script exits 2 at import without rasterio, so the classifier
+    is taken from ``ptm_cog`` instead. Missing numpy is a skip. A failed
+    ``ptm_cog`` import or a missing function is an AssertionError.
     """
     _need("numpy")
-    # ⛔ NOT a Skip. This arm is the one that runs where the raster stack is
-    # not installed -- CI -- so a Skip here would leave that step green having
-    # enforced nothing, which is precisely how the hygiene gate went quiet in
-    # 2026-09. numpy is the only thing that could legitimately be missing.
+    # A failure, not a skip: this is the check that runs where the raster
+    # stack is not installed, so skipping it would leave the rule unchecked.
     try:
         import ptm_cog
     except Exception as exc:                                    # noqa: BLE001
@@ -158,10 +131,10 @@ def _rule():
 
 
 def _converter():
-    """The real converter module, imported from its path.
+    """Import ``scripts/ptm3d_stats_to_cog.py`` as a module and return it.
 
-    Imported rather than shelled out to, so the check drives the same code the
-    campaign tooling drives and a traceback points at a line.
+    Raises :class:`Skip` without rasterio, without the script, or when the
+    script exits at import.
     """
     _need("rasterio")
     if not CONVERTER.is_file():
@@ -181,19 +154,27 @@ def _converter():
 # ---------------------------------------------------------------------------
 
 def _patch(root, poison=True):
-    """A results directory holding one statistics map on a polar patch.
+    """Write a synthetic results directory: ascii ``mesh.ply`` and ``statistics/direct_solar_max.bin``.
 
-    ``direct_solar_max`` is LIT_W_M2 everywhere except a contiguous central
-    block at SHADOWED_W_M2 -- the permanently shadowed population. When
-    ``poison`` is set, N_POISONED facets INSIDE that block are overwritten with
-    ``NaN``: facets that are known to be shadowed and that the product must
-    nonetheless decline to classify, because their value is absent.
+    ``direct_solar_max`` is LIT_W_M2 except on the central block (|east| and
+    |north| < 700 m), which is SHADOWED_W_M2. With ``poison``, N_POISONED
+    facets inside |east|, |north| < 450 m are set to NaN.
 
-    Returns ``(mesh_path, stats_dir, lat, lon, shadowed_idx, poisoned_idx,
-    interior_lit_idx)`` -- the last being facets that are lit, far from
-    the shadowed block AND far from the patch rim, so neither the
-    barycentric blend across the class boundary nor the edge of the mesh
-    can be what a do-no-harm assertion about them is measuring.
+    Parameters
+    ----------
+    root : str or Path
+        Directory to write into.
+    poison : bool, optional
+        Set the selected shadowed facets to NaN. Default True.
+
+    Returns
+    -------
+    tuple
+        ``(mesh_path, stats_dir, lat, lon, shadowed_idx, poisoned_idx,
+        lit_interior)``. ``lat`` and ``lon`` are facet centroid coordinates
+        [deg]. ``poisoned_idx`` is empty when ``poison`` is False.
+        ``lit_interior`` are lit facets in the ring 950 m < max(|east|,
+        |north|) < 1250 m, away from both the block edge and the patch rim.
     """
     np = _need("numpy")
     root = Path(root)
@@ -203,9 +184,8 @@ def _patch(root, poison=True):
     X, Y = np.meshgrid(u, u)
     elev = 120.0 * np.sin(X / 700.0) * np.cos(Y / 900.0)
 
-    # Local east/north/up at the synthetic center, rotated into the
-    # body-centered frame, so the patch is a real piece of a sphere and its
-    # latitudes and longitudes form a narrow band as a site mesh's do.
+    # Place the local east/north/up grid tangent to the sphere at the patch
+    # center, in body-centered coordinates [m].
     lat0 = math.radians(FIXTURE_LAT_DEG)
     lon0 = math.radians(FIXTURE_LON_DEG)
     east = np.array([-math.sin(lon0), math.cos(lon0), 0.0])
@@ -232,10 +212,8 @@ def _patch(root, poison=True):
     lat = np.degrees(np.arcsin(cen[:, 2] / rad))
     lon = np.degrees(np.arctan2(cen[:, 1], cen[:, 0]))
 
-    # The shadowed block: facets whose centroid sits inside a square well away
-    # from the patch boundary, so every poisoned facet is surrounded by other
-    # shadowed facets and the barycentric neighborhood of its pixel is entirely
-    # inside the block.
+    # Shadowed block: centroids within 700 m of the center in east and north,
+    # well inside the 1500 m patch edge.
     local_e = (cen - up * BODY_RADIUS_M) @ east
     local_n = (cen - up * BODY_RADIUS_M) @ north
     block = (np.abs(local_e) < 700.0) & (np.abs(local_n) < 700.0)
@@ -246,9 +224,8 @@ def _patch(root, poison=True):
     dmax = np.full(nf, LIT_W_M2, dtype="<f4")
     dmax[shadowed_idx] = SHADOWED_W_M2
 
-    # Poison from the INTERIOR of the block (every 7th, starting well inside),
-    # not its rim, so an unresolved pixel can never be explained by the
-    # block boundary.
+    # Poison evenly spaced facets within 450 m of the center, away from the
+    # block edge, so no unresolved pixel borders the lit region.
     interior = shadowed_idx[(np.abs(local_e[shadowed_idx]) < 450.0)
                             & (np.abs(local_n[shadowed_idx]) < 450.0)]
     poisoned_idx = interior[::max(1, len(interior) // N_POISONED)][:N_POISONED]
@@ -283,7 +260,23 @@ def _patch(root, poison=True):
 
 
 def _convert(mod, mesh_path, stats_dir, out_dir, extra=()):
-    """Drive the converter's own CLI entry point."""
+    """Run the converter's ``main()`` with a constructed argv and return the ``psr_mask.tif`` path.
+
+    Parameters
+    ----------
+    mod : module
+        The converter module from :func:`_converter`.
+    mesh_path, stats_dir, out_dir : Path
+        ``--mesh``, ``--stats`` and ``--output``.
+    extra : tuple of str, optional
+        Further command-line arguments.
+
+    Raises
+    ------
+    AssertionError
+        If the converter exits with a nonzero or message code (the message is
+        included) or writes no ``psr_mask.tif``.
+    """
     argv = sys.argv
     sys.argv = ["ptm3d_stats_to_cog.py",
                 "--mesh", str(mesh_path),
@@ -296,8 +289,8 @@ def _convert(mod, mesh_path, stats_dir, out_dir, extra=()):
         mod.main()
     except SystemExit as exc:
         if exc.code:
-            # `sys.exit("message")` carries the message as the code, and the
-            # message is what says WHICH refusal this was.
+            # sys.exit("message") carries the message as the code, which
+            # identifies the refusal.
             raise AssertionError(f"the converter exited {exc.code}")
     finally:
         sys.argv = argv
@@ -307,10 +300,19 @@ def _convert(mod, mesh_path, stats_dir, out_dir, extra=()):
 
 
 def _forward_south_polar_stereo(lat_deg, lon_deg, center_lon_deg, radius):
-    """Forward south-polar stereographic, written out here on purpose.
+    """Project to south-polar stereographic (x, y) [m], independent of ``ptm.results``.
 
-    NOT ``ptm.results._forward_polar_stereo``: that is the code the raster was
-    built with, and checking a projection against itself proves nothing.
+    rho = 2 R tan(pi/4 + lat/2), x = rho sin(dlon), y = rho cos(dlon). Written
+    out here so the raster is not checked against the projection that built it.
+
+    Parameters
+    ----------
+    lat_deg, lon_deg : float
+        Point [deg].
+    center_lon_deg : float
+        Central meridian [deg].
+    radius : float
+        Sphere radius [m].
     """
     rho = 2.0 * radius * math.tan(math.pi / 4.0 + math.radians(lat_deg) / 2.0)
     dlon = math.radians(lon_deg - center_lon_deg)
@@ -318,7 +320,10 @@ def _forward_south_polar_stereo(lat_deg, lon_deg, center_lon_deg, radius):
 
 
 def _pixels_at(ds, lat, lon, idx):
-    """(row, col) of each facet in ``idx``, from its own coordinates."""
+    """Return the raster (row, col) of each facet in ``idx``, asserting each lies inside the raster.
+
+    The central meridian is taken as 0 deg.
+    """
     from rasterio.transform import rowcol
     out = []
     for f in idx:
@@ -333,11 +338,11 @@ def _pixels_at(ds, lat, lon, idx):
 
 
 # ---------------------------------------------------------------------------
-# Section 1 -- the falsifying arm
+# Unresolved facets under the default (linear) interpolation
 # ---------------------------------------------------------------------------
 
 def check_an_unresolved_facet_is_not_stamped_lit(tmp):
-    """A facet with no direct_solar_max must not read "not PSR"."""
+    """All 100 NaN facets read as nodata in psr_mask.tif and none reads below 0.5."""
     np = _need("numpy")
     rasterio = _need("rasterio")
     _need("scipy")
@@ -370,14 +375,13 @@ def check_an_unresolved_facet_is_not_stamped_lit(tmp):
 
 
 # ---------------------------------------------------------------------------
-# Section 2 -- do no harm
+# A patch with no non-finite facet
 # ---------------------------------------------------------------------------
 
 def check_a_resolved_patch_still_carries_both_classes(tmp):
-    """With nothing non-finite, the mask is still a mask.
+    """With no NaN facet, sampled shadowed facets read >= 0.5 and sampled lit facets <= 0.5, none nodata.
 
-    Without this, Section 1 would also pass on a converter that wrote an empty
-    raster, or that stamped the whole shadowed block out.
+    Samples are every 13th shadowed facet and every 37th facet of the lit ring.
     """
     np = _need("numpy")
     rasterio = _need("rasterio")
@@ -398,7 +402,7 @@ def check_a_resolved_patch_still_carries_both_classes(tmp):
     assert not bad, (
         f"{len(bad)} of {len(pix)} genuinely shadowed facets did not read as "
         f"permanently shadowed on a source with no non-finite face")
-    # And the lit population is still 0, not blank.
+    # The lit facets read 0, not nodata.
     lit_faces = lit[::37]
     with rasterio.open(out) as ds:
         lpix = _pixels_at(ds, lat, lon, lit_faces)
@@ -413,12 +417,11 @@ def check_a_resolved_patch_still_carries_both_classes(tmp):
 
 
 # ---------------------------------------------------------------------------
-# Section 3 -- the nodata value cannot be read as a class
+# The raw nodata value
 # ---------------------------------------------------------------------------
 
 def check_nodata_cannot_be_mistaken_for_either_class(tmp):
-    """A reader that ignores the nodata declaration must not silently receive
-    "PSR" or "not PSR"."""
+    """Under the default and the ``nan`` nodata value, the raster declares nodata and no raw value at a NaN facet lies within 0.5 of 0 or 1."""
     np = _need("numpy")
     rasterio = _need("rasterio")
     _need("scipy")
@@ -433,7 +436,7 @@ def check_nodata_cannot_be_mistaken_for_either_class(tmp):
                        Path(tmp) / f"raw_cog_{tag}", extra=extra)
         with rasterio.open(out) as ds:
             pix = _pixels_at(ds, lat, lon, poisoned)
-            raw = ds.read(1)          # NOT masked: the careless reader
+            raw = ds.read(1)          # unmasked, as a reader ignoring nodata sees it
             declared = ds.nodata
         vals = np.array([raw[r, c] for (r, c) in pix], dtype=np.float64)
         assert declared is not None, (
@@ -449,18 +452,15 @@ def check_nodata_cannot_be_mistaken_for_either_class(tmp):
 
 
 # ---------------------------------------------------------------------------
-# Section 4 -- the inverse-distance path
+# Inverse-distance interpolation
 # ---------------------------------------------------------------------------
 
 def check_idw_cannot_refill_an_unresolved_pixel(tmp):
-    """`--interpolation idw` must not put the class back.
+    """With ``--interpolation idw`` on an all-lit patch, every NaN facet still reads as nodata.
 
-    ⛔ The NaN alone does not survive this path. `MeshRegridder.regrid` zeroes
-    the weight of every non-finite neighbor, so the unresolved facet is DROPPED
-    and its pixel is filled from the resolved facets around it. On this exact
-    fixture, before `export_field` was given the unresolved population to stamp
-    with, 100 of 100 unresolved facets came back holding 0.0 while the
-    converter's own console line said "100 no data".
+    ``MeshRegridder.regrid`` gives a non-finite facet zero weight, so the pixel
+    would be filled from its lit neighbors unless the converter passes the
+    unresolved facets to ``export_field``, which writes nodata there.
     """
     np = _need("numpy")
     rasterio = _need("rasterio")
@@ -484,11 +484,11 @@ def check_idw_cannot_refill_an_unresolved_pixel(tmp):
 
 
 # ---------------------------------------------------------------------------
-# Section 5 -- the classification itself
+# The classifier on numpy alone
 # ---------------------------------------------------------------------------
 
 def check_the_classifier_refuses_every_non_finite_input():
-    """Unit arm. Both infinities are no data too: neither is a flux."""
+    """psr_mask_values at threshold 1.0 gives 1, 1, 0, 0 for 0, 0.5, 1, 2 and NaN for NaN, +inf and -inf."""
     np = _need("numpy")
     fn = _rule()
     src = np.array([0.0, 0.5, 1.0, 2.0, np.nan, np.inf, -np.inf])
@@ -502,13 +502,19 @@ def check_the_classifier_refuses_every_non_finite_input():
 
 
 def _relight(stats_dir, n_faces, poisoned):
-    """Make the whole patch LIT except the poisoned facets.
+    """Rewrite direct_solar_max.bin as LIT_W_M2 everywhere and NaN on the poisoned facets.
 
-    The poisoned facets' resolved NEIGHBORS then all say "not permanently
-    shadowed", so an interpolation that refills their pixels from those
-    neighbors reinstates the original defect exactly -- 0 where the truth is
-    "no value". With the block shadowed instead, the same leak would produce
-    1 and could be mistaken for a correct answer.
+    A pixel refilled from lit neighbors then reads 0 (not permanently
+    shadowed), the wrong class, rather than 1.
+
+    Parameters
+    ----------
+    stats_dir : str or Path
+        Statistics directory.
+    n_faces : int
+        Facet count.
+    poisoned : array_like of int
+        Facets set to NaN.
     """
     np = _need("numpy")
     d = np.full(n_faces, LIT_W_M2, dtype="<f4")
@@ -519,13 +525,15 @@ def _relight(stats_dir, n_faces, poisoned):
 
 
 # ---------------------------------------------------------------------------
-# Section 6 -- the answer cannot be preserved or discarded quietly
+# --resume and invalid options
 # ---------------------------------------------------------------------------
 
 def check_resume_does_not_keep_a_mask_written_by_the_old_rule(tmp):
-    """`--resume` over an existing psr_mask.tif must re-export it when the
-    source has facets with no value; a mask the old rule wrote reports them as
-    "not permanently shadowed" and would otherwise be kept forever."""
+    """``--resume`` redoes an all-zero psr_mask.tif when the source has NaN facets, then skips the corrected one.
+
+    After the redo every NaN facet reads as nodata. The second resume must
+    print "skip  psr_mask".
+    """
     np = _need("numpy")
     rasterio = _need("rasterio")
     _need("scipy")
@@ -537,7 +545,7 @@ def check_resume_does_not_keep_a_mask_written_by_the_old_rule(tmp):
     out_dir = Path(tmp) / "resume_cog"
     out = _convert(mod, mesh_path, stats_dir, out_dir)
 
-    # Stand in for a mask the OLD rule wrote: every pixel a class, no nodata.
+    # Overwrite the mask with zeros and no nodata pixels, as a bare comparison would write.
     with rasterio.open(out) as ds:
         profile = ds.profile
         stale = np.zeros((ds.height, ds.width), dtype=np.float32)
@@ -559,10 +567,8 @@ def check_resume_does_not_keep_a_mask_written_by_the_old_rule(tmp):
         f"--resume kept a psr_mask.tif that reports {len(classed)} of "
         f"{len(pix)} unresolved facets as a class")
 
-    # ...and only once. A correct mask declares the same unresolved population
-    # in PTM_FACES_NAN, so the next resume must SKIP it -- the campaign watcher
-    # resumes on every pass, and re-exporting a multi-million-face mask forever
-    # would be a defect introduced by the fix.
+    # A corrected mask declares the unresolved count in its PTM_FACES_NAN tag,
+    # so the next resume must skip it rather than re-export on every pass.
     log = _io.StringIO()
     with contextlib.redirect_stdout(log):
         _convert(mod, mesh_path, stats_dir, out_dir, extra=("--resume",))
@@ -574,9 +580,7 @@ def check_resume_does_not_keep_a_mask_written_by_the_old_rule(tmp):
 
 
 def check_a_non_finite_threshold_or_radius_is_refused(tmp):
-    """Every comparison against a non-finite threshold or clip radius is
-    False, so either would have written a silent "nothing here is permanently
-    shadowed" map from a fully resolved run."""
+    """``--psr-threshold nan``, ``--psr-clip-radius-km nan`` and ``--psr-clip-radius-km -1`` each stop the converter with a message naming the option."""
     _need("numpy")
     _need("rasterio")
     _need("scipy")
@@ -592,10 +596,8 @@ def check_a_non_finite_threshold_or_radius_is_refused(tmp):
             _convert(mod, mesh_path, stats_dir, out_dir,
                      extra=(flag, value))
         except AssertionError as exc:
-            # ⛔ On the MESSAGE, not merely on "it raised": `_convert` also
-            # raises when no psr_mask.tif appears, so accepting any
-            # AssertionError would pass a build that took the flag and then
-            # failed to write the layer for an unrelated reason.
+            # Check the message: _convert also raises when no psr_mask.tif is
+            # written, which would pass here for an unrelated failure.
             assert want in str(exc), (
                 f"{flag} {value} was refused, but for the wrong reason: {exc}")
             seen.append(f"{flag} {value}")
@@ -608,6 +610,7 @@ def check_a_non_finite_threshold_or_radius_is_refused(tmp):
 
 
 def main():
+    """Run every check in a temporary directory, print a summary, and return 1 if any failed, else 0."""
     tmp = tempfile.mkdtemp(prefix="ptm_psr_nodata_gate_")
     check("test_an_unresolved_facet_is_not_stamped_lit",
           check_an_unresolved_facet_is_not_stamped_lit, tmp)

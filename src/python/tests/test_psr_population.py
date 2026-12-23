@@ -1,20 +1,14 @@
-"""Unresolved facets must leave BOTH the numerator and the denominator.
+"""Tests that facets with no value leave both numerator and denominator of a fraction.
 
-Paul's ruling, 2026-09-15, verbatim:
-
-    "If a facet has no value, then it should leave the denominator and the
-     numerator"
-
-Every arm below is built to FAIL on the pre-ruling code, not to skip: a skip
-would be green-by-nothing, which is how this defect survived a sweep once
-already. The arms use numpy and the standard library only, so nothing here can
-be silenced by a missing plotting, Qt or mesh dependency -- the single
-end-to-end arm that genuinely needs pyvista says so explicitly.
-
-The fixture injects non-finite values at KNOWN indices and is deliberately
-built so the unguarded answer differs materially from the guarded one: -inf
-sails through `< threshold` into the numerator, NaN and +inf pad the
-denominator, and the unresolved facets carry most of the area.
+A facet whose field value is non-finite (NaN, +inf or -inf) has no value and
+is dropped from the population before any fraction or order statistic is
+taken. The tests cover ``ptm_population`` (src/python), the two numpy helpers
+of the GUI thermal-analysis panel (lifted from the source by AST, so PyQt6 is
+not imported) and a source-text check that the unguarded threshold expressions
+are gone. They need numpy and pytest only and fail, not skip, when a helper
+is missing. The fixture has 100 facets: 10 NaN, 5 +inf, 5 -inf, 40 below the
+threshold and 40 above. A bare ``field < threshold`` counts the -inf facets as
+qualifying and keeps all 20 unresolved facets in the denominator.
 """
 from __future__ import annotations
 
@@ -42,17 +36,17 @@ IDX_UNRESOLVED = IDX_NAN + IDX_POSINF + IDX_NEGINF
 N_RESOLVED = N_FACES - len(IDX_UNRESOLVED)          # 80
 PSR_THRESH = 1.0
 
-# Of the 80 resolved facets, exactly 40 sit below the PSR threshold.
+# Of the 80 resolved facets, 40 lie below the PSR threshold.
 IDX_DARK = list(range(20, 60))
-TRUE_COUNT_FRACTION = len(IDX_DARK) / N_RESOLVED    # 0.50 -- the honest answer
-# The unguarded answer: NaN < 1.0 and +inf < 1.0 are both False, but
-# -inf < 1.0 is True, so 5 corrupt facets join the numerator and all 20 pad
-# the denominator: (40 + 5) / 100 = 0.45.
+TRUE_COUNT_FRACTION = len(IDX_DARK) / N_RESOLVED    # 40/80 = 0.50
+# Unguarded: NaN < 1.0 and +inf < 1.0 are False but -inf < 1.0 is True, so the
+# 5 -inf facets join the numerator and all 20 stay in the denominator:
+# (40 + 5) / 100 = 0.45.
 UNGUARDED_COUNT_FRACTION = (len(IDX_DARK) + len(IDX_NEGINF)) / N_FACES
 
 
 def make_field():
-    """direct-solar-max-like field with the injected non-finite facets."""
+    """Field of 100 facets: 500.0, 0.0 on IDX_DARK, and NaN, +inf, -inf on the unresolved indices."""
     field = np.full(N_FACES, 500.0, dtype=np.float64)
     field[IDX_DARK] = 0.0
     field[IDX_NAN] = np.nan
@@ -62,17 +56,17 @@ def make_field():
 
 
 def make_areas():
-    """Areas with teeth: the unresolved facets carry most of the total."""
+    """Facet areas: 1.0 on resolved facets and 100.0 on the 20 unresolved ones."""
     area = np.full(N_FACES, 1.0, dtype=np.float64)
     area[IDX_UNRESOLVED] = 100.0
     return area
 
 
 # ---------------------------------------------------------------------------
-# Arm 1 -- the shared helper. Absent on the pre-ruling tree, so this FAILS
-# there rather than skipping.
+# Shared helper ptm_population. A missing module fails the test, not skips it.
 # ---------------------------------------------------------------------------
 def _load_ptm_population():
+    """Import src/python/ptm_population.py, asserting the file exists."""
     path = SRC_PYTHON / "ptm_population.py"
     assert path.is_file(), (
         f"{path} does not exist: this tree has no shared definition of the "
@@ -86,44 +80,48 @@ def _load_ptm_population():
 
 
 def test_resolved_mask_is_a_finiteness_test_not_an_isnan_test():
+    """resolved_mask keeps 80 facets and drops every NaN, +inf and -inf facet."""
     pop = _load_ptm_population()
     field = make_field()
     resolved = pop.resolved_mask(field)
     assert int(resolved.sum()) == N_RESOLVED
     for i in IDX_UNRESOLVED:
         assert not resolved[i], f"facet {i} has no value but stayed in the population"
-    # An isnan-only test would have kept the 10 infinite facets.
+    # An isnan-only test would keep the 10 infinite facets.
     assert int((~np.isnan(field)).sum()) == N_FACES - len(IDX_NAN)
 
 
 def test_count_fraction_drops_unresolved_from_numerator_and_denominator():
+    """count_fraction gives 0.50, more than 0.04 from the unguarded 0.45 that np.mean gives."""
     pop = _load_ptm_population()
     field = make_field()
     resolved = pop.resolved_mask(field)
     frac = pop.count_fraction(field < PSR_THRESH, resolved)
     assert frac == pytest.approx(TRUE_COUNT_FRACTION), (
         "the count fraction was not taken over the resolved population")
-    # and it is materially different from what the unguarded expression gives
+    # The fixture separates the guarded and unguarded answers.
     assert abs(frac - UNGUARDED_COUNT_FRACTION) > 0.04
     assert float(np.mean(field < PSR_THRESH)) == pytest.approx(
         UNGUARDED_COUNT_FRACTION), "fixture lost its teeth"
 
 
 def test_area_fraction_removes_unresolved_area_from_the_total():
+    """area_fraction gives 40/80, more than 0.2 from the unguarded (40 + 500)/2080."""
     pop = _load_ptm_population()
     field, area = make_field(), make_areas()
     resolved = pop.resolved_mask(field, area)
     frac = pop.area_fraction(field < PSR_THRESH, resolved, area)
-    # 40 qualifying facets of unit area, out of 80 resolved facets of unit area
+    # 40 qualifying facets of unit area out of 80 resolved facets of unit area
     assert frac == pytest.approx(40.0 / 80.0)
-    # The unguarded area fraction divides by the FULL area, 80 + 20*100 = 2080,
-    # and lets the five -inf facets (100 m^2 each) into the numerator.
+    # Unguarded, the denominator is the full area 80 + 20*100 = 2080 and the
+    # five -inf facets (area 100 each) enter the numerator.
     unguarded = float(area[field < PSR_THRESH].sum() / area.sum())
     assert unguarded == pytest.approx((40.0 + 5 * 100.0) / 2080.0)
     assert abs(frac - unguarded) > 0.2, "fixture lost its teeth"
 
 
 def test_empty_population_is_undefined_not_zero():
+    """count_fraction and area_fraction raise ValueError when no facet has a value."""
     pop = _load_ptm_population()
     field = np.full(8, np.nan)
     resolved = pop.resolved_mask(field)
@@ -134,12 +132,11 @@ def test_empty_population_is_undefined_not_zero():
 
 
 def test_order_statistics_also_leave_the_unresolved_facets():
-    """Median/mean/max next to these fractions must use the same population.
+    """resolved_values returns the 80 finite values, so the median and maximum are finite.
 
-    Unguarded they are worse than wrong: np.median goes NaN, max goes
-    Infinity, and json.dump writes both as bare literals that are not valid
-    JSON -- while every NaN comparison downstream is False, so a tolerance
-    gate built on them reports "within tolerance" and exits 0.
+    The unguarded median and maximum are NaN, and with the NaN facets replaced
+    the maximum is +inf (written by json.dump as ``Infinity``, not valid JSON).
+    resolved_values raises ValueError for an all-NaN field.
     """
     pop = _load_ptm_population()
     field = make_field()
@@ -148,10 +145,9 @@ def test_order_statistics_also_leave_the_unresolved_facets():
     assert vals.size == N_RESOLVED
     assert np.isfinite(vals).all()
     assert np.isfinite(np.median(vals)) and np.isfinite(vals.max())
-    # unguarded: NaN dominates both the median and the maximum
+    # Unguarded, NaN propagates to both the median and the maximum.
     assert np.isnan(np.median(field)) and np.isnan(field.max())
-    # and with no NaN at all, a single +inf turns the maximum into Infinity,
-    # which json.dump writes as a bare `Infinity` literal (not valid JSON)
+    # With no NaN, a single +inf makes the maximum infinite.
     inf_only = np.where(np.isnan(field), 500.0, field)
     assert np.isinf(inf_only.max())
     assert np.isfinite(pop.resolved_values(inf_only,
@@ -161,6 +157,7 @@ def test_order_statistics_also_leave_the_unresolved_facets():
 
 
 def test_a_non_boolean_mask_is_not_silently_bitwise_anded():
+    """count_fraction gives 0.50 for an int8 and a float64 qualifying mask as for a boolean one."""
     pop = _load_ptm_population()
     field = make_field()
     resolved = pop.resolved_mask(field)
@@ -171,6 +168,7 @@ def test_a_non_boolean_mask_is_not_silently_bitwise_anded():
 
 
 def test_warn_if_unresolved_cannot_be_silent():
+    """warn_if_unresolved returns 20 and writes a line containing WARNING and 20."""
     pop = _load_ptm_population()
     import io
 
@@ -183,12 +181,24 @@ def test_warn_if_unresolved_cannot_be_silent():
 
 
 # ---------------------------------------------------------------------------
-# Arm 2 -- the GUI classifier, exercised WITHOUT importing PyQt6.
-# The two helpers are pure numpy; they are lifted out of the source text by
-# AST so this arm runs anywhere numpy does and fails loudly when they are
-# missing (which is the case on the pre-ruling tree).
+# GUI classifier, tested without importing PyQt6. The two numpy helpers are
+# lifted from the source text by AST. A missing helper fails the test.
 # ---------------------------------------------------------------------------
 def _exec_functions(path: Path, names):
+    """Execute the named top-level functions of a source file in a fresh namespace.
+
+    Parameters
+    ----------
+    path : Path
+        Python source file.
+    names : list of str
+        Top-level function names to lift. Each must exist.
+
+    Returns
+    -------
+    dict
+        Namespace holding the functions, with ``np`` and ``sys`` bound.
+    """
     assert path.is_file(), f"{path} is missing"
     tree = ast.parse(path.read_text())
     wanted = {n: None for n in names}
@@ -200,16 +210,15 @@ def _exec_functions(path: Path, names):
         f"{path.name} defines no {missing}: this tree still classifies facets "
         "with a bare threshold comparison, so a facet with no value is "
         "silently reported as qualifying or not-qualifying.")
-    # _WARNED is the module-level dedupe registry the lifted helpers use to
-    # avoid a warning storm; seed a fresh one per call so each arm sees the
-    # warning path exactly once.
-    ns = {"np": np, "sys": sys, "_WARNED": set()}
+    # The lifted helpers reference np only. _WARNED is not used by either.
+    ns ={"np": np, "sys": sys, "_WARNED": set()}
     mod = ast.Module(body=[wanted[n] for n in names], type_ignores=[])
     exec(compile(ast.fix_missing_locations(mod), str(path), "exec"), ns)
     return ns
 
 
 def test_gui_thermal_analysis_classifies_over_the_resolved_population():
+    """classify_at_or_below reports 40 qualifying of 80 resolved of 100 and no -inf facet in the mask."""
     ns = _exec_functions(
         REPO / "gui" / "module_adapters" / "thermal_analysis.py",
         ["resolved_population", "classify_at_or_below"])
@@ -225,21 +234,18 @@ def test_gui_thermal_analysis_classifies_over_the_resolved_population():
 
 
 # ---------------------------------------------------------------------------
-# Arm 3 -- static gate. The pre-ruling expressions must be gone from every
-# file the ruling touches. Unskippable: source text only.
+# Source-text check: the unguarded threshold expressions must not appear.
 # ---------------------------------------------------------------------------
 FORBIDDEN = [
     ("gui/module_adapters/thermal_analysis.py", "psr_mask = data <= threshold"),
     ("gui/module_adapters/thermal_analysis.py", "ct_mask = data <= threshold"),
-    # The same gate over the analysis and figure scripts this ruling touched
-    # (the Moon3D paper set, the Europa cold-trap plots) lives with those
-    # scripts in the research repository.
 ]
 
 
 @pytest.mark.parametrize("rel,expr", FORBIDDEN,
                          ids=[f"{i}:{r.split('/')[-1]}" for i, (r, _) in enumerate(FORBIDDEN)])
 def test_no_unguarded_threshold_fraction_remains(rel, expr):
+    """The file exists and does not contain the unguarded expression."""
     path = REPO / rel
     assert path.is_file(), f"{path} is missing"
     text = path.read_text()

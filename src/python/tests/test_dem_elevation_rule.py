@@ -1,28 +1,19 @@
 #!/usr/bin/env python3
-"""DEM tools agree on how a stored raster value becomes a height in meters.
+"""Tests that the DEM tools turn a stored raster value into the same height in meters.
 
-The rule lives in scripts/dem_elevation.py and, line for line, in
-src/cpp/tools/dem_elevation.h. Three groups of checks:
-
-* **The rule** (always runs, no GDAL). Every case in scripts/dem_elevation_cases.tsv
-  through the Python rule, and through build/bin/test_dem_elevation (the C++ rule)
-  when that is built.
-
-* **dtm_to_ply_delaunay end to end** (needs the binary and GDAL's Python bindings).
-  Synthetic south-polar GeoTIFFs: an Int16 LOLA-style raster with scale 0.5 and a
-  reference radius 600 m above the body radius must give |XYZ| = R + DN*0.5 + 600
-  at every vertex; the same with the radius equal to R gives R + DN*0.5; a Float32
-  raster in meters is unchanged; a raster in kilometers that does not say so stops
-  with an error instead of writing a mesh.
-
-* **dem_mesh_generator end to end** (same needs). A global Float32 raster of
-  1000 m with no metadata must give vertex heights of 1000 m (the old blanket
-  default of 0.5 halved it); an Int16 raster with scale 0.5 metadata gives the
-  same; an Int16 raster with no scale metadata stops with an error.
-
-The binaries are taken from build/bin, or from $PTM_DEM_TOOLS_BIN_DIR (to run
-these checks against another build). Missing prerequisites SKIP, naming what is
-missing.
+The rule is implemented in scripts/dem_elevation.py and in
+src/cpp/tools/dem_elevation.h. The rule checks run every case of
+scripts/dem_elevation_cases.tsv and scripts/dem_elevation_pds_cases.tsv through
+the Python rule (no GDAL needed) and through the C++ test binary
+test_dem_elevation. The end-to-end checks write synthetic GeoTIFFs with GDAL
+and run dtm_to_ply_delaunay (south-polar 120 x 120 rasters with Int16, Float32
+meter, unlabeled kilometer and PDS JPEG 2000 label inputs) and
+dem_mesh_generator (global 36 x 72 rasters, Float32 meters, Int16 with and
+without a scale). Binaries come from build/bin or from
+``$PTM_DEM_TOOLS_BIN_DIR``. A missing binary, GDAL or numpy makes a check SKIP
+with the reason. Run directly, the script prints ok, SKIP or FAIL per check and
+exits 1 if any check failed. It also runs under pytest, where a skip becomes
+``pytest.skip``.
 
     python3 src/python/tests/test_dem_elevation_rule.py
 """
@@ -52,10 +43,12 @@ R = 1737400.0
 
 
 class Skip(Exception):
+    """A check that cannot run here, as distinct from one that failed."""
     pass
 
 
 def _bin(name):
+    """Return the path of executable ``name`` in BIN_DIR, or raise :class:`Skip`."""
     p = BIN_DIR / name
     if not p.is_file() or not os.access(p, os.X_OK):
         raise Skip(f"missing binary: {p}. Build it with 'cmake --build build --target {name}'.")
@@ -63,6 +56,7 @@ def _bin(name):
 
 
 def _gdal():
+    """Return ``(gdal, osr, numpy)`` with GDAL exceptions on, or raise :class:`Skip`."""
     try:
         from osgeo import gdal, osr
         import numpy as np
@@ -73,6 +67,7 @@ def _gdal():
 
 
 def _cases():
+    """Return the rows of dem_elevation_cases.tsv as lists of 11 strings, skipping blanks and comments."""
     out = []
     for line in CASES.read_text().splitlines():
         if not line.strip() or line.startswith("#"):
@@ -85,6 +80,7 @@ def _cases():
 
 # ---------------------------------------------------------------- the rule
 def test_python_rule_matches_the_case_table():
+    """dem_elevation.resolve gives each table row's scale and offset (relative 1e-9) or raises for ERROR rows."""
     o = (lambda s: None if s == "-" else float(s))
     bad = []
     for c in _cases():
@@ -102,6 +98,7 @@ def test_python_rule_matches_the_case_table():
 
 
 def test_python_pds_keywords_match_the_case_table():
+    """pds_number_from_json gives each PDS table row's value (to 1e-9), None for NONE, or raises for ERROR."""
     bad = []
     for line in PDS_CASES.read_text().splitlines():
         if not line.strip() or line.startswith("#"):
@@ -120,6 +117,7 @@ def test_python_pds_keywords_match_the_case_table():
 
 
 def test_cpp_rule_matches_the_case_table():
+    """test_dem_elevation exits 0 on both tables and prints PASS with the total case count."""
     exe = _bin("test_dem_elevation")
     proc = subprocess.run([str(exe), str(CASES), str(PDS_CASES)], capture_output=True, text=True,
                           timeout=60)
@@ -129,15 +127,20 @@ def test_cpp_rule_matches_the_case_table():
 
 
 # ------------------------------------------------------ dtm_to_ply_delaunay
-N, PX = 120, 20.0      # 2.4 km square at the south pole
+N, PX = 120, 20.0      # pixels per side and pixel size [m]: a 2.4 km square at the south pole
 
 
 def _dn_grid(np):
+    """Return an N x N Int16 test pattern of stored values from 162 to 1052."""
     xx, yy = np.meshgrid(np.arange(N), np.arange(N))
     return (400 + 3 * xx - 2 * yy + 50 * ((xx * yy) % 7)).astype(np.int16)
 
 
 def _write_polar(path, array, gdal_type, scale=None, offset=None, nodata=None):
+    """Write ``array`` as a south-polar stereographic GeoTIFF centered on the pole.
+
+    Band scale, offset and nodata are set only when given.
+    """
     gdal, osr, np = _gdal()
     ds = gdal.GetDriverByName("GTiff").Create(str(path), N, N, 1, gdal_type)
     ds.SetGeoTransform((-N / 2 * PX, PX, 0.0, N / 2 * PX, 0.0, -PX))
@@ -157,18 +160,45 @@ def _write_polar(path, array, gdal_type, scale=None, offset=None, nodata=None):
 
 
 def _convert(src, out, extra=()):
+    """Run dtm_to_ply_delaunay on ``src`` with ``--body-radius R --no-qc`` and return the CompletedProcess."""
     exe = _bin("dtm_to_ply_delaunay")
     return subprocess.run([str(exe), str(src), str(out), "--body-radius", str(R), "--no-qc"]
                           + list(extra), capture_output=True, text=True, timeout=600)
 
 
 def _check_radii(mesh, label):
+    """Assert |XYZ| = R + elevation to 1e-3 m at every vertex."""
     bad = [i for i in range(mesh.n_vertices)
            if abs(mesh.radius[i] - (R + mesh.elev[i])) > 1e-3]
     assert not bad, f"{label}: |XYZ| != R + elevation at {len(bad)} vertices"
 
 
 def _dtm_case(tag, array, gdal_type, scale, offset, expected_shift, extra=()):
+    """Convert a polar raster and compare vertex heights with stored * scale + shift.
+
+    The converter must exit 0, the radii must pass :func:`_check_radii`, and
+    the sorted vertex heights must match the sorted expected heights to 1e-2 m.
+
+    Parameters
+    ----------
+    tag : str
+        File stem and label.
+    array : ndarray
+        Stored values.
+    gdal_type : int
+        GDAL band data type.
+    scale, offset : float or None
+        Band metadata written to the file. A None scale counts as 1.
+    expected_shift : float
+        Height added to stored * scale in the expected result [m].
+    extra : sequence of str, optional
+        Further converter arguments.
+
+    Returns
+    -------
+    subprocess.CompletedProcess
+        The converter run.
+    """
     gdal, _, np = _gdal()
     with tempfile.TemporaryDirectory() as td:
         src, out = Path(td) / f"{tag}.tif", Path(td) / f"{tag}.ply"
@@ -190,8 +220,7 @@ def _dtm_case(tag, array, gdal_type, scale, offset, expected_shift, extra=()):
 
 
 def test_dtm_reference_radius_above_the_body_radius_is_kept():
-    """A reference radius 600 m above the body radius raises every height by 600 m;
-    the offset is not dropped."""
+    """Int16, scale 0.5 and offset R + 600 m give heights DN * 0.5 + 600 m, and the log names the file-metadata scale."""
     gdal, _, np = _gdal()
     proc = _dtm_case("lola_r_plus_600", _dn_grid(np), gdal.GDT_Int16, 0.5, R + 600.0, 600.0)
     assert "Elevation: height (m) = stored value * 0.5 [file metadata]" in proc.stdout, \
@@ -199,16 +228,23 @@ def test_dtm_reference_radius_above_the_body_radius_is_kept():
 
 
 def test_dtm_lola_style_label_is_unchanged():
+    """Int16, scale 0.5 and offset R give heights DN * 0.5."""
     gdal, _, np = _gdal()
     _dtm_case("lola_r", _dn_grid(np), gdal.GDT_Int16, 0.5, R, 0.0)
 
 
 def test_dtm_float_meters_without_metadata_is_unchanged():
+    """A Float32 raster with no scale or offset gives its stored values as heights."""
     gdal, _, np = _gdal()
     _dtm_case("float_m", _dn_grid(np).astype(np.float32) * 0.5, gdal.GDT_Float32, None, None, 0.0)
 
 
 def test_dtm_kilometers_without_a_unit_stop_with_an_error():
+    """Kilometer heights with offset 1737.4 and no unit exit nonzero, write no mesh and name kilometers.
+
+    With ``--elev-scale 1000 --elev-offset 0`` the same file converts to the
+    heights in meters (to 1e-2 m).
+    """
     gdal, _, np = _gdal()
     with tempfile.TemporaryDirectory() as td:
         src, out = Path(td) / "km.tif", Path(td) / "km.ply"
@@ -218,7 +254,7 @@ def test_dtm_kilometers_without_a_unit_stop_with_an_error():
             f"a kilometer raster without a unit was converted (exit {proc.returncode}); "
             f"its heights would be 1000x too small\n{proc.stdout[-800:]}")
         assert "kilometers" in proc.stderr, proc.stderr
-        # ... and converts correctly with an explicit scale and offset
+        # An explicit scale and offset convert it.
         proc = _convert(src, out, ["--elev-scale", "1000", "--elev-offset", "0"])
         assert proc.returncode == 0, proc.stderr[-800:]
         mesh = tdt._read_ply(out)
@@ -277,7 +313,12 @@ END
 
 
 def test_dtm_jpeg2000_label_keywords_are_read():
-    """A LOLA *_jp2.lbl: GDAL reports no band scale/offset, the label's keywords apply."""
+    """A PDS label over a JPEG 2000 file with scale 0.5 and offset R + 600 m gives heights DN * 0.5 + 600 m.
+
+    Skips when GDAL has no JP2OpenJPEG driver, or after the height check when
+    GDAL reads the label scale itself, since then the label-keyword fallback
+    was not exercised.
+    """
     gdal, _, np = _gdal()
     if gdal.GetDriverByName("JP2OpenJPEG") is None:
         raise Skip("GDAL has no JP2OpenJPEG driver, so the JPEG 2000 file cannot be written")
@@ -302,8 +343,8 @@ def test_dtm_jpeg2000_label_keywords_are_read():
     want = np.sort(dn.astype(np.float64).ravel() * 0.5 + 600.0)
     err = np.abs(np.sort(np.asarray(mesh.elev)) - want).max()
     assert err < 1e-2, f"jp2 label: heights differ from DN*0.5 + 600 by up to {err:.3f} m"
-    # GDAL 3.13 reads the scale and offset from this label itself, so the heights above are
-    # right but the fallback to the label keywords was not exercised. Say so instead of passing.
+    # Newer GDAL reads the scale and offset from this label itself, so the
+    # fallback to the label keywords was not exercised: report a skip.
     if gdal_scale is not None:
         raise Skip(f"GDAL {gdal.__version__} reports the label scale ({gdal_scale}) itself; "
                    "heights checked, but the label-keyword fallback was not exercised")
@@ -311,6 +352,7 @@ def test_dtm_jpeg2000_label_keywords_are_read():
 
 # ------------------------------------------------------- dem_mesh_generator
 def _write_global(path, array, gdal_type, scale=None, offset=None):
+    """Write ``array`` as a global GeoTIFF covering longitude 0-360 and latitude 90 to -90 deg."""
     gdal, _, _ = _gdal()
     ny, nx = array.shape
     ds = gdal.GetDriverByName("GTiff").Create(str(path), nx, ny, 1, gdal_type)
@@ -326,6 +368,11 @@ def _write_global(path, array, gdal_type, scale=None, offset=None):
 
 
 def _read_topo(path):
+    """Read a PTMTOPO file and return ``(vertices (n, 3) [m], elevation (n,) [m])``.
+
+    Layout read: "PTMTOPO", uint64 vertex and face counts at byte 11, float64
+    vertices from byte 27, int32 face triples, then float64 elevations.
+    """
     import numpy as np
     raw = Path(path).read_bytes()
     assert raw[:7] == b"PTMTOPO", f"{path}: not a PTMTOPO file"
@@ -338,6 +385,16 @@ def _read_topo(path):
 
 
 def _dem_mesh(tag, array, gdal_type, scale=None, offset=None, extra=()):
+    """Run dem_mesh_generator on a global raster at minimum and maximum resolution 2.
+
+    Arguments are ``<tif> <outdir> 2 2 R`` plus ``extra`` (elevation scale and
+    offset). The temporary directory is removed at exit.
+
+    Returns
+    -------
+    tuple
+        ``(CompletedProcess, path of topo_moon_ico2.bin)``.
+    """
     exe = _bin("dem_mesh_generator")
     td = tempfile.mkdtemp(prefix="ptm_dem_mesh_")
     _TMP.append(td)
@@ -349,6 +406,7 @@ def _dem_mesh(tag, array, gdal_type, scale=None, offset=None, extra=()):
 
 
 def _assert_heights(tag, proc, topo, want_m):
+    """Assert exit 0, stored heights equal ``want_m`` and vertex radii equal R + ``want_m``, both to 1e-6 m."""
     import numpy as np
     assert proc.returncode == 0, f"{tag}: exit {proc.returncode}\n{proc.stdout[-1500:]}{proc.stderr[-800:]}"
     verts, elev = _read_topo(topo)
@@ -360,8 +418,7 @@ def _assert_heights(tag, proc, topo, want_m):
 
 
 def test_dem_mesh_float_meters_are_not_halved():
-    """A Float32 raster in meters with no scale metadata keeps its heights; no
-    default factor of 0.5 is applied."""
+    """A Float32 raster of 1000 m with no scale metadata gives heights of 1000 m."""
     _, _, np = _gdal()
     gdal = _gdal()[0]
     proc, topo = _dem_mesh("float_m", np.full((36, 72), 1000.0, np.float32), gdal.GDT_Float32)
@@ -369,12 +426,14 @@ def test_dem_mesh_float_meters_are_not_halved():
 
 
 def test_dem_mesh_scaled_integers_use_the_file_scale():
+    """Int16 value 2000 with scale 0.5 and offset R gives heights of 1000 m."""
     gdal, _, np = _gdal()
     proc, topo = _dem_mesh("int_scaled", np.full((36, 72), 2000, np.int16), gdal.GDT_Int16, 0.5, R)
     _assert_heights("int_scaled", proc, topo, 1000.0)
 
 
 def test_dem_mesh_integers_without_a_scale_stop_with_an_error():
+    """Int16 with no scale exits nonzero and writes no topo file. With elevation_scale 0.5 it gives 1000 m."""
     gdal, _, np = _gdal()
     proc, topo = _dem_mesh("int_bare", np.full((36, 72), 2000, np.int16), gdal.GDT_Int16)
     assert proc.returncode != 0 and not topo.exists(), (
@@ -401,6 +460,7 @@ TESTS = [
 
 
 def _pytest_wrap():
+    """Under pytest, replace each test with a wrapper that turns :class:`Skip` into ``pytest.skip``."""
     try:
         import pytest
     except ImportError:
@@ -423,6 +483,7 @@ _pytest_wrap()
 
 
 def main():
+    """Run every test, print ok, SKIP or FAIL and a summary, and return 1 if any failed, else 0."""
     fails = skips = 0
     for t in TESTS:
         try:

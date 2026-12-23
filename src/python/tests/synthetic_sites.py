@@ -1,40 +1,15 @@
 #!/usr/bin/env python3
-"""SYNTHETIC curated lunar sites, invented for the suite and nothing else.
+"""Synthetic curated lunar sites for the test suite.
 
-**Every site, coordinate, file name and number in this module is made up.** The
-keys are prefixed ``SYN-`` and the coordinates are equatorial far-side points
-chosen so they cannot be confused with anywhere a mission would land. Nothing
-here describes a real site, a real terrain product, or a real campaign.
-
-Why the suite needs its own sites
---------------------------------
-
-``gui_core.curated_sites`` ships an EMPTY table: the real entries are lunar
-landing-site candidates and live in a local overlay outside the repository
-(that module's docstring, "The local overlay"). A suite that only exercised the
-shipped table would therefore pass vacuously on every machine -- which is the
-one outcome worth avoiding, because the registry's whole job is refusing bad
-combinations and a registry with no rows refuses nothing.
-
-So the checks that are about the MACHINERY -- lookup exactness, the
-not-placed sentinel, the provenance text, the refusal list, the status probes
--- run against these synthetic entries, on real files this module writes into a
-temporary directory. They now run everywhere, including on a checkout with no
-overlay and no site artifacts at all, which is strictly more coverage than the
-hard-coded table gave.
-
-The checks that are about REAL FILES -- "every recorded number is re-read off
-the file it describes" -- still run against the overlay when one is installed,
-and skip by name when it is not. A synthetic site cannot stand in for those:
-their subject is whether the registry has drifted from artifacts on this disk.
-
-Written through the overlay's own reader
-----------------------------------------
-
-:func:`install` writes JSON and calls ``curated_sites.reload_registry`` on it,
-rather than constructing the classes directly. The overlay's parsing is the
-part that breaks in the field, so the fixtures go through it: a suite that
-built the objects by hand would exercise a path no user takes.
+Every site, coordinate, file name and number in this module is invented. The
+keys start with ``SYN-``. ``gui_core.curated_sites`` ships an empty table and
+reads its real entries from a local overlay outside the repository, so tests of
+the registry machinery (lookup, the not-placed sentinel, provenance text, the
+refusal list, status probes) run on these entries instead. :func:`install`
+writes the files and an overlay JSON under a given directory and loads them
+through ``curated_sites.reload_registry``, the same parser a user's overlay
+goes through. Tests that compare the registry with real files on disk still
+need an installed overlay.
 """
 from __future__ import annotations
 
@@ -42,16 +17,22 @@ import json
 import struct
 from pathlib import Path
 
-#: The current H-matrix magic and version an empty base stub must carry.
+#: H-matrix file magic ("HMAT") and format version written into the empty base stub.
 HMAT_MAGIC = 0x484D4154
 HMAT_VERSION = 2
 
 
 def _write_ply(path, vertices, faces):
-    """A binary PLY whose header declares these counts. Header only.
+    """Write a binary PLY header declaring the given counts, then 32 zero bytes.
 
-    The registry reads headers and never the body, so a header plus a token
-    payload is a faithful subject for it and costs nothing.
+    The suite reads only the header, so no vertex or face data is written.
+
+    Parameters
+    ----------
+    path : str or Path
+        Output file.
+    vertices, faces : int
+        Counts declared in the header.
     """
     header = (f"ply\nformat binary_little_endian 1.0\n"
               f"element vertex {vertices}\n"
@@ -63,11 +44,23 @@ def _write_ply(path, vertices, faces):
 
 
 def _write_csr(path, n_faces, nnz, geomhash):
-    """A replacement CSR of exactly the length its own header implies.
+    """Write a replacement CSR file whose length matches its header.
 
-    ``12 + 8*(n+1) + 8 + 8*nnz`` -- the same arithmetic
-    ``CuratedSiteViewFactors.disk_bytes`` does, written out so the truncation
-    check has a file that is genuinely NOT truncated to compare against.
+    The file is 12 + 8 (n + 1) + 8 + 8 nnz bytes: int32 face count and float64
+    geometry hash, int64 row offsets 0..n, int64 nonzero count, and nnz zeroed
+    8-byte entries. This is the size ``CuratedSiteViewFactors.disk_bytes``
+    expects, so the truncation check sees a complete file.
+
+    Parameters
+    ----------
+    path : str or Path
+        Output file.
+    n_faces : int
+        Row count n.
+    nnz : int
+        Number of nonzero entries.
+    geomhash : float
+        Geometry hash stored in the header.
     """
     blob = struct.pack("<id", n_faces, geomhash)
     blob += struct.pack(f"<{n_faces + 1}q", *range(n_faces + 1))
@@ -77,7 +70,7 @@ def _write_csr(path, n_faces, nnz, geomhash):
 
 
 def _write_stub(path, rows):
-    """An 80-byte empty H-matrix stub in the CURRENT format."""
+    """Write an 80-byte empty H-matrix stub: magic, version, ``rows`` rows and columns, then zeros."""
     blob = struct.pack("<II", HMAT_MAGIC, HMAT_VERSION)
     blob += struct.pack("<QQ", rows, rows)
     blob += b"\0" * (80 - 8 - 16 - 8)
@@ -87,6 +80,7 @@ def _write_stub(path, rows):
 
 
 def _write_receipt(path, verdict):
+    """Write a prune-receipt JSON with the given verdict text."""
     Path(path).write_text(json.dumps({
         "radiance_prune_eps_Wm2": 1e-3,
         "verdict": verdict,
@@ -96,17 +90,23 @@ def _write_receipt(path, verdict):
 def build(root):
     """Write a synthetic site set under ``root`` and return the overlay payload.
 
-    Three sites, chosen to carry the three properties the machinery has to
-    handle and nothing else:
+    ``SYN-ALPHA01`` has three occluder rings on disk (20, 27 and 81 km) and
+    wires the 27 km one. Its superseded list holds a pruned CSR with a FAIL
+    receipt and two CSR paths that do not exist. ``SYN-BETA02`` has fewer core
+    faces and more nonzeros and one ring. ``SYN-GAMMA03`` is the coarse case: 16
+    core faces and a mesh source naming a fallback base map. The payload also lists three
+    ``SYN-ORPHAN`` names under ``not_curated`` and ``defective_view_factors``.
+    Subdirectories ``meshes``, ``vf_build`` and ``base_vf`` are created.
 
-    * ``SYN-ALPHA01`` -- the ordinary case, and the one with THREE rings on
-      disk of which the entry wires the middle one. Its superseded list names
-      the other two plus a pruned experiment carrying a FAIL receipt and a
-      matrix that was deleted on purpose.
-    * ``SYN-BETA02`` -- fewer faces, more nonzeros, one ring used for both
-      jobs.
-    * ``SYN-GAMMA03`` -- the coarse case: a tiny core from a fallback base map,
-      declaring the resolution gap in its own notes.
+    Parameters
+    ----------
+    root : str or Path
+        Directory to write into.
+
+    Returns
+    -------
+    dict
+        Overlay payload with schema ``ptm3d.curated_sites_local/1``.
     """
     root = Path(root)
     meshes = root / "meshes"
@@ -147,10 +147,9 @@ def build(root):
         superseded = []
         notes = []
         if key == "SYN-ALPHA01":
-            # Three rings, and the entry wires the middle one. This is the
-            # shape the provenance text has to explain, because the largest
-            # ring is the offline sweep's ray blocker and NOT the run-time
-            # occluder, and picking by size gets it wrong.
+            # Three rings with the middle one wired. The largest is the
+            # offline sweep's ray blocker, not the run-time occluder, so the
+            # provenance text cannot pick the ring by size.
             small = meshes / f"{key}_ring_Rcore3_Rext20km.ply"
             sweep = meshes / f"{key}_ring_Rcore3_Rext81km.ply"
             _write_ply(small, 128, 64)
@@ -275,8 +274,25 @@ def build(root):
 def install(curated_sites, root):
     """Write the fixtures under ``root``, load them, and return the payload.
 
-    Goes through ``reload_registry`` so the entries arrive by the same route a
-    user's overlay does. Call :func:`restore` to put the module back.
+    The payload is written to ``root/curated_sites_local.json`` and loaded with
+    ``curated_sites.reload_registry``. Call :func:`restore` afterward.
+
+    Parameters
+    ----------
+    curated_sites : module
+        The ``gui_core.curated_sites`` module.
+    root : str or Path
+        Directory to write into.
+
+    Returns
+    -------
+    dict
+        The payload from :func:`build`.
+
+    Raises
+    ------
+    AssertionError
+        If the registry reports that the overlay did not load.
     """
     payload = build(root)
     path = Path(root) / "curated_sites_local.json"
@@ -289,5 +305,5 @@ def install(curated_sites, root):
 
 
 def restore(curated_sites):
-    """Reload whatever overlay this machine really has."""
+    """Reload the registry from its default overlay location and return the result."""
     return curated_sites.reload_registry()

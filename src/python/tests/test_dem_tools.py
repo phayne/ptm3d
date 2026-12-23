@@ -1,43 +1,23 @@
 #!/usr/bin/env python3
-"""DEM tools: the binary does what the GUI asks, and the GUI asks for flags that exist.
+"""Tests of the DTM converter dtm_to_ply_delaunay and the GUI runner that calls it.
 
-Covers the compiled DTM converter (``src/cpp/tools/dtm_to_ply_delaunay.cpp``)
-and the GUI wrapper that runs it (``gui/dem_core/dem_runner.py``). See
-``docs/dem-to-mesh-workflow.md``.
-
-This file **builds nothing**. Three groups of checks, with different needs:
-
-* **Argv coverage** (no binaries, no GDAL, no Qt -- always runs). Every
-  ``--flag`` the GUI emits must be one the C++ ``main()`` actually parses. This
-  is a source-level cross-check because the failure mode it guards against is
-  silent: the tool ignores an argument it does not recognize, so a renamed or
-  dropped flag changes the mesh with nothing in the log. ``--south-pole-coords``
-  is known-dead and asserted to still carry its warning, so that implementing it
-  forces a deliberate edit here.
-
-* **Synthetic-DTM smoke** (needs ``build/bin/dtm_to_ply_delaunay`` and the GDAL
-  Python bindings). Generates its own south-polar lunar GeoTIFF -- no fixture
-  data -- converts it with and without ROI flags, and *inspects the meshes*. A
-  zero exit code proves nothing here: what is checked is that faces are real
-  triangles with in-range indices, that vertex radii match ``body_radius +
-  elevation``, that ``--roi-radius`` genuinely bounds the extent, that
-  ``--roi-max-points`` is honored, and that ``--roi-core-frac`` /
-  ``--density-exp`` really do grade the point density from core to rim.
-
-* **Refusal, and staying removed.** A request that cannot be honored must fail
-  rather than write an empty mesh. And ``dtm_advanced_processor`` -- the
-  adaptive refiner that was never implemented, wrote a 432-byte 0-vertex PLY,
-  printed "Processing completed successfully!" and exited 0 -- was **removed
-  from the repository** by Paul's ruling. A tripwire here keeps it removed: a
-  button that shells out to a binary that does not exist is the defect class
-  this whole change closes, so it must not come back by accident.
-
-Missing prerequisites SKIP, naming exactly what is missing; a skip is printed
-and reported, never counted as a pass. Run directly::
+Covers ``src/cpp/tools/dtm_to_ply_delaunay.cpp`` and
+``gui/dem_core/dem_runner.py`` (see ``docs/dem-to-mesh-workflow.md``). The
+source-text checks need no binary, GDAL or Qt: every flag the GUI emits is
+parsed by the converter, the no-op ``--south-pole-coords`` still warns, the
+removed adaptive refiner stays out of the source, CMake and GUI, the DEM panel's
+page list matches its stack, and the runner looks in build/bin first. The
+smoke checks need ``build/bin/dtm_to_ply_delaunay`` and the GDAL Python
+bindings: they write a synthetic south-polar GeoTIFF, convert it with and
+without ROI options, and check the PLY (triangles, index range, radii, ROI
+extent, point count, density grading, repeatability) and the refusal of an ROI
+that selects no points. The file builds nothing. A missing prerequisite is a
+SKIP with the reason, never a pass. Run directly, the script exits 1 if any
+check failed or raised, 0 otherwise::
 
     python3 src/python/tests/test_dem_tools.py
 
-or under pytest (use ``-rs`` to see skip reasons)::
+or under pytest (``-rs`` shows skip reasons)::
 
     python3 -m pytest src/python/tests/test_dem_tools.py -rs
 """
@@ -61,7 +41,7 @@ CONVERT_BIN = REPO_ROOT / "build" / "bin" / "dtm_to_ply_delaunay"
 CONVERT_SRC = REPO_ROOT / "src" / "cpp" / "tools" / "dtm_to_ply_delaunay.cpp"
 RUNNER_PY = REPO_ROOT / "gui" / "dem_core" / "dem_runner.py"
 
-# Removed by Paul's ruling (never implemented). See
+# Source of the removed, never-implemented adaptive refiner. See
 # test_the_unimplemented_refiner_stays_removed.
 REMOVED_REFINER_SRC = REPO_ROOT / "src" / "cpp" / "tools" / "dtm_advanced_processor.cpp"
 
@@ -76,8 +56,8 @@ _ROI_RADIUS_KM = 2.0
 _ROI_MAX_POINTS = 8000
 _ROI_CORE_FRAC = 0.3
 
-# South-polar-stereographic CRS on a 1737400 m sphere, as a literal so the
-# fixture never depends on a working proj.db. See _write_synthetic_dtm().
+# South-polar stereographic CRS on a 1737400 m sphere, as a literal so the
+# fixture does not need a working proj.db. See _write_synthetic_dtm().
 _POLAR_STEREO_WKT = (
     'PROJCS["unknown",GEOGCS["unknown",DATUM["unknown",'
     'SPHEROID["unknown",1737400,0]],PRIMEM["Reference meridian",0],'
@@ -85,8 +65,8 @@ _POLAR_STEREO_WKT = (
     'PROJECTION["Polar_Stereographic"],'
     'PARAMETER["latitude_of_origin",-90],PARAMETER["central_meridian",0],'
     'PARAMETER["scale_factor",1],PARAMETER["false_easting",0],'
-    # The OGC WKT linear-unit name is the British spelling. It is a format
-    # literal, not prose -- GDAL will not parse the American one here.
+    # The OGC WKT linear-unit name uses the British spelling. GDAL does not
+    # parse the American one here.
     'PARAMETER["false_northing",0],UNIT["metre",1],'  # american-english: allow
     'AXIS["Easting",NORTH],AXIS["Northing",NORTH]]'
 )
@@ -100,15 +80,15 @@ _SCRATCH: Path | None = None
 
 
 def _cleanup_scratch():
+    """Remove the scratch directory if one was created."""
     if _SCRATCH is not None:
         shutil.rmtree(_SCRATCH, ignore_errors=True)
 
 
 def _scratch() -> Path:
-    """Temporary working directory, removed at interpreter exit.
+    """Return the temporary working directory, created on first use.
 
-    Registered with atexit rather than cleaned up only in main(), so a pytest
-    run does not leave the synthetic DTM and its meshes behind in /tmp.
+    Removal is registered with atexit, so pytest runs also clean up.
     """
     global _SCRATCH
     if _SCRATCH is None:
@@ -122,7 +102,7 @@ def _scratch() -> Path:
 # ---------------------------------------------------------------------------
 
 def _implemented_flags(cpp_path: Path) -> set[str]:
-    """Flags a tool's main() actually compares argv against."""
+    """Return the ``--flags`` a C++ source compares with ``arg == "..."``, or raise :class:`Skip` if it is missing."""
     if not cpp_path.is_file():
         raise Skip(f"source not found: {cpp_path}")
     text = cpp_path.read_text(encoding="utf-8", errors="replace")
@@ -130,11 +110,9 @@ def _implemented_flags(cpp_path: Path) -> set[str]:
 
 
 def _emitted_flags(runner_path: Path) -> set[str]:
-    """Flags DEMConvertThread puts on dtm_to_ply_delaunay's command line.
+    """Return every quoted ``"--flag"`` from ``class DEMConvertThread`` to the end of the runner source.
 
-    Scoped to the thread class rather than the whole module, so a flag named
-    only in a docstring or a help string is never credited as emitted. Both
-    ``cmd.extend([...])`` and ``cmd.append(...)`` forms count.
+    Raises :class:`Skip` if the runner is missing.
     """
     if not runner_path.is_file():
         raise Skip(f"runner not found: {runner_path}")
@@ -144,6 +122,11 @@ def _emitted_flags(runner_path: Path) -> set[str]:
 
 
 def test_every_flag_the_gui_emits_is_implemented_by_the_converter():
+    """At least one flag is found in DEMConvertThread and every one is parsed by the converter.
+
+    The converter ignores unknown arguments, so an unparsed flag would change
+    the mesh without any message.
+    """
     emitted = _emitted_flags(RUNNER_PY)
     implemented = _implemented_flags(CONVERT_SRC)
     assert emitted, "parsed no flags out of DEMConvertThread -- parser is broken"
@@ -156,12 +139,10 @@ def test_every_flag_the_gui_emits_is_implemented_by_the_converter():
 
 
 def test_the_dead_flag_still_announces_itself():
-    """--south-pole-coords is parsed and never used.
+    """The converter source still holds the warning that ``--south-pole-coords`` is not implemented.
 
-    It is wired to a GUI checkbox, so a user can switch it on and get no
-    effect. The only honest state is a warning. If someone implements it, this
-    arm fails and forces the warning (and docs/dem-to-mesh-workflow.md) to be
-    updated deliberately rather than left behind as a lie.
+    The flag is parsed and never used but has a GUI checkbox. Implementing it
+    means updating this test and docs/dem-to-mesh-workflow.md.
     """
     convert = CONVERT_SRC.read_text(encoding="utf-8", errors="replace")
     assert "--south-pole-coords is accepted but NOT IMPLEMENTED" in convert, (
@@ -172,17 +153,12 @@ def test_the_dead_flag_still_announces_itself():
 
 
 def test_the_unimplemented_refiner_stays_removed():
-    """dtm_advanced_processor was removed; nothing may reach for it again.
+    """The unimplemented refiner dtm_advanced_processor is absent everywhere.
 
-    Paul's ruling. It was never implemented -- three comment stubs in main(),
-    an elevation callback returning 0.0 for every query -- and it wrote a
-    432-byte 0-vertex PLY while printing "Processing completed successfully!"
-    and exiting 0. A GUI button that shells out to a binary that does not exist
-    is the defect class this change closes, so the button went with the binary.
-
-    This arm is a tripwire, not a style check: reintroducing the source, the
-    CMake target or the GUI thread without also implementing the pipeline puts
-    the silent failure straight back.
+    Its source file does not exist, src/cpp/tools/CMakeLists.txt and the runner
+    do not name it, the runner defines no DEMRefineThread, and the DEM config
+    panel holds no Refine page code. The refiner wrote an empty PLY and exited
+    0, so it may return only with a real implementation and tests.
     """
     assert not REMOVED_REFINER_SRC.exists(), (
         f"{REMOVED_REFINER_SRC} is back. If the adaptive refiner has actually "
@@ -216,11 +192,10 @@ def test_the_unimplemented_refiner_stays_removed():
 
 
 def test_the_nav_rail_still_offers_the_three_surviving_pages():
-    """Removing a page must not leave the rail and the stack out of step.
+    """The nav rail lists Preview, Convert, Inspect and _init_ui adds three widgets to the stack.
 
-    The rail is a plain QListWidget whose row index is fed straight to
-    QStackedWidget.setCurrentIndex, so a name list and a widget list that
-    disagree in length silently mis-route clicks rather than raising.
+    The rail row index goes directly to QStackedWidget.setCurrentIndex, so a
+    length mismatch routes clicks to the wrong page without an error.
     """
     panel = (REPO_ROOT / "gui" / "dem_panels" / "dem_config_panel.py").read_text(
         encoding="utf-8", errors="replace")
@@ -241,11 +216,9 @@ def test_the_nav_rail_still_offers_the_three_surviving_pages():
 
 
 def test_the_runner_prefers_the_in_repo_build_directory():
-    """build/bin must be searched before the legacy standalone dtm/ directory.
+    """``_find_executable`` names "build" before "dtm", so build/bin is searched before the standalone dtm/ directory.
 
-    The legacy binaries predate the port and can be built for another CPU
-    architecture; finding one first means the GUI runs code that is not in this
-    checkout.
+    Binaries in dtm/ are not built from this checkout.
     """
     text = RUNNER_PY.read_text(encoding="utf-8", errors="replace")
     block = text[text.index("def _find_executable"):text.index("def _missing_executable_message")]
@@ -258,6 +231,7 @@ def test_the_runner_prefers_the_in_repo_build_directory():
 
 
 def test_the_missing_binary_message_names_the_build_target_and_gdal():
+    """The runner's missing-executable message mentions "cmake --build", "GDAL" and "INSTALL.md"."""
     text = RUNNER_PY.read_text(encoding="utf-8", errors="replace")
     block = text[text.index("def _missing_executable_message"):text.index("def _require_posix_pipes")]
     for needle in ("cmake --build", "GDAL", "INSTALL.md"):
@@ -272,7 +246,13 @@ def test_the_missing_binary_message_names_the_build_target_and_gdal():
 # ---------------------------------------------------------------------------
 
 def _write_synthetic_dtm(path: Path) -> None:
-    """A south-polar-stereographic lunar GeoTIFF: sloping plain + bowl crater."""
+    """Write a 400 x 400 Float32 south-polar stereographic GeoTIFF at 20 m per pixel.
+
+    Heights [m] are a slope of 0.02 along x, a 50 m sinusoidal relief and a
+    300 m deep paraboloidal bowl of radius 1500 m at the center. Nodata is
+    -9999. Raises :class:`Skip` without GDAL or numpy, or if the CRS cannot be
+    parsed or does not survive the write.
+    """
     try:
         from osgeo import gdal, osr
     except ImportError as exc:
@@ -297,18 +277,11 @@ def _write_synthetic_dtm(path: Path) -> None:
     z = z + np.where(r < 1500.0, -300.0 * (1.0 - (r / 1500.0) ** 2), 0.0)
     z = z.astype(np.float32)
 
-    # The CRS is not optional here. Without it the converter falls back to
-    # treating projected meters as degrees, and every geometric check below
-    # would silently measure the WRONG code path -- the polar-stereographic
-    # inverse is never entered, and GDAL accepts SetProjection('') without
-    # complaint.
-    #
-    # The WKT is a LITERAL rather than built with ImportFromProj4, because that
-    # call needs a working proj.db and returns 5 with an empty WKT on any host
-    # whose PROJ database does not match its PROJ library -- a common state, and
-    # one that produced a projection-less fixture that then blamed the tool.
-    # A literal needs no database. This is byte-for-byte what GDAL 3.4.1 wrote
-    # from the equivalent +proj=stere definition.
+    # Without a CRS the converter treats projected meters as degrees and the
+    # polar stereographic path is never tested, and GDAL accepts an empty
+    # projection without error. The WKT is a literal because ImportFromProj4
+    # needs a working proj.db and returns an empty WKT when the PROJ database
+    # and library do not match.
     srs = osr.SpatialReference()
     rc = srs.ImportFromWkt(_POLAR_STEREO_WKT)
     wkt = srs.ExportToWkt() if rc == 0 else ""
@@ -329,7 +302,7 @@ def _write_synthetic_dtm(path: Path) -> None:
     ds.FlushCache()
     del ds
 
-    # Read it back: SetProjection() does not report failure either.
+    # Read the CRS back, since SetProjection() does not report failure.
     check = gdal.Open(str(path))
     written = check.GetProjection() or ""
     del check
@@ -349,6 +322,18 @@ class Mesh:
 
 
 def _read_ply(path: Path) -> Mesh:
+    """Read a binary little-endian PLY written by dtm_to_ply_delaunay.
+
+    Vertex records are float64 x, y, z [m], float32 normal, float64 latitude,
+    longitude [deg] and elevation [m]. Face records are a uchar count and three
+    int32 indices.
+
+    Raises
+    ------
+    AssertionError
+        If the header has no terminator or element count, or the file length
+        differs from the length the counts imply.
+    """
     raw = path.read_bytes()
     marker = b"end_header\n"
     at = raw.find(marker)
@@ -367,7 +352,7 @@ def _read_ply(path: Path) -> Mesh:
     m.n_vertices = count("vertex")
     m.n_faces = count("face")
 
-    # Vertex record: 3x float64 xyz, 3x float32 normal, 3x float64 lat/lon/elev
+    # Vertex record: 3 float64 xyz, 3 float32 normal, 3 float64 lat/lon/elev
     vsize = 3 * 8 + 3 * 4 + 3 * 8
     m.lat, m.lon, m.elev, m.radius = [], [], [], []
     for i in range(m.n_vertices):
@@ -379,7 +364,7 @@ def _read_ply(path: Path) -> Mesh:
         m.elev.append(elev)
         m.radius.append(math.sqrt(x * x + y * y + z * z))
 
-    # Face record: uchar count + 3x int32
+    # Face record: uchar count and 3 int32
     foff = body_at + m.n_vertices * vsize
     m.face_indices, m.face_counts = [], []
     for i in range(m.n_faces):
@@ -400,6 +385,7 @@ def _read_ply(path: Path) -> Mesh:
 
 
 def _geodesic_km(lat1, lon1, lat2, lon2, radius_m=MOON_RADIUS_M):
+    """Return the haversine great-circle distance [km] between two points [deg] on a sphere of radius ``radius_m`` [m]."""
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dlat = p2 - p1
     dlon = math.radians(lon2 - lon1)
@@ -408,6 +394,16 @@ def _geodesic_km(lat1, lon1, lat2, lon2, radius_m=MOON_RADIUS_M):
 
 
 def _run_convert(args, out_name):
+    """Convert the synthetic DTM with ``args`` into ``out_name`` in the scratch directory.
+
+    Writes the DTM on first use. Raises :class:`Skip` without the binary and
+    AssertionError on a nonzero exit or a missing output.
+
+    Returns
+    -------
+    tuple
+        ``(output path, CompletedProcess)``.
+    """
     if not CONVERT_BIN.is_file() or not os.access(CONVERT_BIN, os.X_OK):
         raise Skip(
             f"missing binary: {CONVERT_BIN}. Build it with "
@@ -434,12 +430,17 @@ def _run_convert(args, out_name):
 
 
 def test_a_whole_dtm_converts_to_a_sane_mesh():
+    """At --downsample 2 the converter reports a polar stereographic CRS and writes a valid mesh.
+
+    The mesh has more than 1000 vertices, more faces than vertices, triangles
+    only, indices in range, a radius spread within 1 m of the elevation
+    spread, radii within 2000 m of the body radius and every latitude at or
+    below -89 deg.
+    """
     out, proc = _run_convert(
         ["--downsample", 2, "--body-radius", MOON_RADIUS_M], "full.ply"
     )
-    # Prove the projected code path was taken. If the CRS were missing the
-    # tool would treat projected meters as degrees and every check below would
-    # be measuring the unprojected fallback instead.
+    # The projected path must be taken, not the unprojected fallback.
     assert "Detected POLAR STEREOGRAPHIC projection" in proc.stdout, (
         "the converter did not recognize the fixture's CRS, so this ran the "
         "unprojected fallback path:\n" + proc.stdout[:1500]
@@ -459,8 +460,8 @@ def test_a_whole_dtm_converts_to_a_sane_mesh():
         f"face indices span [{lo}, {hi}] against {m.n_vertices} vertices"
     )
 
-    # Vertices sit at body_radius + elevation, so the radius spread must match
-    # the elevation spread -- catches a unit or datum slip.
+    # Vertices lie at body_radius + elevation, so the radius spread equals the
+    # elevation spread unless a unit or datum is wrong.
     r_span = max(m.radius) - min(m.radius)
     e_span = max(m.elev) - min(m.elev)
     assert abs(r_span - e_span) < 1.0, (
@@ -476,6 +477,12 @@ def test_a_whole_dtm_converts_to_a_sane_mesh():
 
 
 def test_roi_flags_actually_restrict_the_extent_and_grade_the_density():
+    """The ROI options bound the mesh, cap the points and grade the density.
+
+    Every ROI vertex lies within 2 km (+1e-6 km) of the ROI center while the
+    full mesh reaches beyond 3 km, the vertex count is at most 8000, and the
+    vertex density inside 0.6 km exceeds 10 times the density at 1.5-2 km.
+    """
     full, _ = _run_convert(
         ["--downsample", 2, "--body-radius", MOON_RADIUS_M], "full.ply"
     )
@@ -499,7 +506,7 @@ def test_roi_flags_actually_restrict_the_extent_and_grade_the_density():
         f"vertex is {max(dist):.4f} km out"
     )
 
-    # The cutoff has to actually cut: the full mesh must reach past it.
+    # The full mesh must reach past the cutoff for the bound to mean anything.
     dist_full = [_geodesic_km(_ROI_LAT, _ROI_LON, la, lo)
                  for la, lo in zip(mf.lat, mf.lon)]
     assert max(dist_full) > _ROI_RADIUS_KM * 1.5, (
@@ -511,8 +518,8 @@ def test_roi_flags_actually_restrict_the_extent_and_grade_the_density():
         f"--roi-max-points {_ROI_MAX_POINTS} exceeded: {mr.n_vertices} vertices"
     )
 
-    # Density grading: --roi-core-frac 0.3 of 2 km protects the inner 0.6 km at
-    # full resolution, and --density-exp (default 2.0) thins outward from there.
+    # --roi-core-frac 0.3 of 2 km keeps the inner 0.6 km at full resolution,
+    # and --density-exp (default 2.0) thins the points outward from there.
     core_r = _ROI_RADIUS_KM * _ROI_CORE_FRAC
     rim_lo, rim_hi = _ROI_RADIUS_KM * 0.75, _ROI_RADIUS_KM
     core_n = sum(1 for d in dist if d < core_r)
@@ -528,7 +535,7 @@ def test_roi_flags_actually_restrict_the_extent_and_grade_the_density():
 
 
 def test_the_same_command_twice_gives_the_same_mesh():
-    """Thinning is probabilistic but seeded (rng_(42)); reruns must match."""
+    """Two runs with the same ROI arguments write identical files (the thinning RNG has a fixed seed)."""
     args = [
         "--downsample", 1,
         "--body-radius", MOON_RADIUS_M,
@@ -546,12 +553,10 @@ def test_the_same_command_twice_gives_the_same_mesh():
 
 
 def test_conversion_refuses_instead_of_writing_an_empty_mesh():
-    """An ROI that misses the raster must fail, not produce a 360-byte PLY.
+    """An ROI centered at 45 N on the south-polar raster exits nonzero, writes no file, says "empty" and prints no "nan".
 
-    A wrong latitude sign on a polar DEM is the obvious way in. The tool used
-    to sample zero points, triangulate nothing, write a 0-vertex / 0-face PLY,
-    print "Success!" and exit 0 -- and the GUI, which keys on the exit code,
-    would load that empty mesh and emit it downstream as a converted result.
+    The GUI keys on the exit code, so an empty mesh written with exit 0
+    would be loaded as a converted result.
     """
     if not CONVERT_BIN.is_file() or not os.access(CONVERT_BIN, os.X_OK):
         raise Skip(
@@ -570,7 +575,7 @@ def test_conversion_refuses_instead_of_writing_an_empty_mesh():
         [
             str(CONVERT_BIN), str(dtm), str(out),
             "--body-radius", str(MOON_RADIUS_M),
-            # NORTHERN latitude against a south-polar raster: no points at all.
+            # A northern latitude on a south-polar raster selects no points.
             "--roi-center", "45.0", "30.0",
             "--roi-radius", "1.0",
         ],
@@ -594,14 +599,14 @@ def test_conversion_refuses_instead_of_writing_an_empty_mesh():
 
 
 TESTS = [
-    # 1. flag coverage and wiring -- no binaries, no GDAL, no Qt
+    # 1. flag coverage and wiring: no binaries, no GDAL, no Qt
     test_every_flag_the_gui_emits_is_implemented_by_the_converter,
     test_the_dead_flag_still_announces_itself,
     test_the_unimplemented_refiner_stays_removed,
     test_the_nav_rail_still_offers_the_three_surviving_pages,
     test_the_runner_prefers_the_in_repo_build_directory,
     test_the_missing_binary_message_names_the_build_target_and_gdal,
-    # 2. synthetic-DTM smoke -- needs build/bin + osgeo
+    # 2. synthetic-DTM smoke: needs build/bin and osgeo
     test_a_whole_dtm_converts_to_a_sane_mesh,
     test_roi_flags_actually_restrict_the_extent_and_grade_the_density,
     test_the_same_command_twice_gives_the_same_mesh,
@@ -611,7 +616,7 @@ TESTS = [
 
 
 def _pytest_wrap():
-    """Turn Skip into a real pytest skip, so it is reported and never a pass."""
+    """Under pytest, replace each test with a wrapper that turns :class:`Skip` into ``pytest.skip``."""
     try:
         import pytest
     except ImportError:
@@ -634,6 +639,7 @@ _pytest_wrap()
 
 
 def main():
+    """Run every test, print PASS, SKIP, FAIL or ERROR and a summary, and return 1 on any failure, else 0."""
     failures = skipped = 0
     # TESTS holds the unwrapped originals (it is built before _pytest_wrap
     # rebinds the module globals), so Skip arrives here as an exception.

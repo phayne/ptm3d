@@ -1,36 +1,17 @@
 #!/usr/bin/env python3
-"""Subsurface temperature maps reach a georeferenced raster, carrying their depth.
+"""Tests that subsurface temperature maps reach a GeoTIFF together with their depth.
 
-The engine writes one per-facet file per depth per statistic, named
-``temperature_z<meters, '.' -> 'p'>m_<stat>.bin``, plus a sidecar
-``statistics/depth_map_z.json`` recording, for each one, the depth that was
-ASKED FOR and the depth that was actually SAMPLED. Those two differ whenever
-the run moved a request to the nearest depth it solves on, which is the
-default.
-
-Three things have to hold for that to survive into a raster, and each of them
-has failed somewhere in this project before:
-
-* **The exporter has to find the files at all.** ``STATISTICS_FIELDS`` is a
-  fixed table and cannot hold these -- the name carries the depth, so the set
-  belongs to the run -- so the enumeration is by discovery. Without it a run
-  that asked for depth maps would export only its surface products and say
-  nothing about the rest.
-
-* **The header is uint32.** A per-facet statistics file is a 4-byte
-  little-endian UNSIGNED facet count followed by that many float32. Reading it
-  as signed, or reading a file whose length does not match its header, does not
-  raise -- it lands in a neighboring value and returns numbers. Section 2
-  checks the length as well as the count, because a count alone passes a
-  truncated file.
-
-* **The depth has to travel with the pixels.** A GeoTIFF outlives the run
-  directory it came from. A raster holding 0.298 m, named for a request of
-  0.30 m, with nothing on the band saying which is which, is a number that will
-  be quoted as the depth requested.
-
-Needs numpy for the arithmetic; ``rasterio``/``osgeo`` and a mesh for the
-raster arms, which skip without them. Run directly::
+The engine writes one per-facet file per depth and statistic, named
+``temperature_z<depth>m_<stat>.bin`` (three decimals, '.' written as 'p'), and
+a manifest ``statistics/depth_map_z.json`` giving for each depth the requested
+and the sampled (resolved) value. The checks cover discovery of these files by
+``ptm.results`` and the exporter, the uint32 facet-count header and the
+file-length check, the band tags and description written by ``ptm_cog``, and
+an end-to-end export of a synthetic run on the shipped crater mesh with
+``scripts/ptm3d_stats_to_cog.py``. numpy is required. The raster checks need
+rasterio, osgeo.gdal and the mesh and skip without them. Run directly, the
+script prints PASS, SKIP, FAIL or ERROR per check and exits 1 if any check
+failed or raised, 0 otherwise::
 
     python3 src/python/tests/test_depth_map_cog.py
 """
@@ -47,15 +28,14 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "src" / "python"))
 
-#: Shipped with the repository, 12,800 facets, and the same mesh
-#: ``examples/validation/baseline_crater80N_*.yaml`` runs. No site identifier.
+#: Crater mesh shipped with the repository (12,800 facets), also used by
+#: ``examples/validation/baseline_crater80N_*.yaml``.
 CRATER = REPO_ROOT / "data" / "meshes" / "lunar_crater_80N.ply"
 
 EXPORTER = REPO_ROOT / "scripts" / "ptm3d_stats_to_cog.py"
 
-#: The two depths the fixture writes. The second is the interesting one: it was
-#: REQUESTED at 0.30 m and SAMPLED at 0.298 m, so a reader who sees only the
-#: file name learns the wrong number by 2 mm.
+#: (requested, resolved) depths the fixture writes [m]. The second resolves
+#: 2 mm above its request, so the file name alone gives the wrong requested depth.
 FIXTURE_DEPTHS = ((0.05, 0.05), (0.30, 0.298))
 
 
@@ -64,6 +44,7 @@ class Skip(Exception):
 
 
 def _numpy():
+    """Return numpy, or raise :class:`Skip` if it cannot be imported."""
     try:
         import numpy as np
     except ImportError as exc:                       # pragma: no cover
@@ -72,11 +53,10 @@ def _numpy():
 
 
 def _write_stat_file(path, values):
-    """A per-facet statistics binary, in the engine's own format.
+    """Write a per-facet statistics file: little-endian uint32 count, then that many float32.
 
-    ``<I`` -- little-endian UNSIGNED 32-bit -- then that many float32. Written
-    here rather than borrowed from a reader, so this fixture cannot inherit a
-    reader's mistake about the header.
+    Written here, not through a reader, so a reader's header error cannot
+    carry into the fixture.
     """
     np = _numpy()
     values = np.asarray(values, dtype="<f4")
@@ -86,7 +66,25 @@ def _write_stat_file(path, values):
 
 
 def _fixture(directory, with_manifest=True):
-    """A run directory carrying surface products AND two depth maps."""
+    """Write a synthetic statistics directory with surface and depth maps on the crater mesh.
+
+    For avg, max and min it writes ``temperature_<stat>.bin`` and one depth
+    file per entry of FIXTURE_DEPTHS, named from the resolved depth. With
+    ``with_manifest`` it also writes ``depth_map_z.json``. Raises
+    :class:`Skip` if the mesh is absent.
+
+    Parameters
+    ----------
+    directory : str or Path
+        Run directory. ``statistics/`` is created inside it.
+    with_manifest : bool, optional
+        Write the depth manifest. Default True.
+
+    Returns
+    -------
+    tuple
+        ``(statistics directory, number of facets)``.
+    """
     np = _numpy()
     if not CRATER.is_file():
         raise Skip(f"{CRATER} is not in this checkout")
@@ -96,7 +94,7 @@ def _fixture(directory, with_manifest=True):
     stats = Path(directory) / "statistics"
     stats.mkdir(parents=True, exist_ok=True)
 
-    # A smooth, deterministic field so a raster arm can compare numbers.
+    # Smooth deterministic field [K] that varies with facet latitude.
     lat = np.asarray(mesh["face_latitudes"], dtype=np.float64)
     base = 100.0 + 40.0 * np.cos(np.radians(lat * 4.0))
 
@@ -130,10 +128,11 @@ def _fixture(directory, with_manifest=True):
 
 
 # ==========================================================================
-# 1. Discovery -- the exporter can see the files
+# 1. Discovery of the depth files
 # ==========================================================================
 
 def test_a_depth_field_name_is_read_back_to_a_depth():
+    """depth_of_field returns the depth for four valid names and None for five non-depth or malformed names."""
     from ptm.results import depth_of_field
     for name, meters in (("temperature_z0p000m", 0.0),
                          ("temperature_z0p050m", 0.05),
@@ -149,21 +148,11 @@ def test_a_depth_field_name_is_read_back_to_a_depth():
 
 
 def test_the_two_python_mirrors_of_the_naming_rule_agree():
-    """⛔ THERE ARE TWO, and nothing else compares them.
+    """A name from ``gui_core.depth_maps.field_name`` reads back through ``ptm.results.depth_of_field`` to the depth rounded to 1 mm (within 5e-7 m).
 
-    The panel writes a depth name FORWARD (``gui_core.depth_maps.field_name``,
-    so it can show what a run will produce before the run exists) and the
-    raster exporter reads one BACKWARD (``ptm.results.DEPTH_FIELD_RE``, so it
-    can label a file it finds). Each is separately anchored to the engine's
-    header -- but only in its own suite, and each suite is blind to the other
-    module. Measured: changing the panel to two decimals fails two arms in the
-    GUI suite and NONE here; changing the pattern here fails eleven here and
-    none there. Drift them the same way and both suites stay green while the
-    application names files nothing on disk matches.
-
-    Skips rather than fails where the GUI package is unavailable: this arm is
-    about two modules agreeing, and it cannot say anything when only one of
-    them can be imported.
+    The GUI writes depth names and the exporter parses them, and this is the
+    only test that compares the two. Skips when the GUI package cannot be
+    imported.
     """
     gui_root = REPO_ROOT / "gui"
     if not gui_root.is_dir():                        # pragma: no cover
@@ -189,6 +178,7 @@ def test_the_two_python_mirrors_of_the_naming_rule_agree():
 
 
 def test_the_depth_maps_are_discovered_from_a_run_directory():
+    """discover_depth_fields finds both depth fields, with depth 0.298 m, units K and requested depth 0.30 m from the manifest."""
     with tempfile.TemporaryDirectory() as scratch:
         stats, _n = _fixture(scratch)
         from ptm.results import discover_depth_fields
@@ -203,7 +193,7 @@ def test_the_depth_maps_are_discovered_from_a_run_directory():
 
 
 def test_discovery_finds_nothing_in_a_run_that_asked_for_no_depths():
-    """The control. Every existing run in the archive is this one."""
+    """A directory holding only temperature_avg.bin yields no depth fields and lists only (temperature, avg)."""
     with tempfile.TemporaryDirectory() as scratch:
         stats = Path(scratch) / "statistics"
         stats.mkdir()
@@ -216,6 +206,7 @@ def test_discovery_finds_nothing_in_a_run_that_asked_for_no_depths():
 
 
 def test_the_statistics_listing_includes_the_depth_maps():
+    """detect_available_statistics lists all six depth files and temperature_avg."""
     with tempfile.TemporaryDirectory() as scratch:
         stats, _n = _fixture(scratch)
         from ptm.results import detect_available_statistics
@@ -231,7 +222,7 @@ def test_the_statistics_listing_includes_the_depth_maps():
 
 
 def test_a_missing_manifest_costs_the_requested_depth_and_nothing_else():
-    """No manifest is not an error, and it must not become an invented depth."""
+    """Without the manifest, depth_entries is empty, both fields are still found with depth 0.298 m, and no requested depth is given."""
     with tempfile.TemporaryDirectory() as scratch:
         stats, _n = _fixture(scratch, with_manifest=False)
         from ptm.results import discover_depth_fields, depth_entries
@@ -244,6 +235,10 @@ def test_a_missing_manifest_costs_the_requested_depth_and_nothing_else():
 
 
 def test_the_exporter_enumerates_the_depth_maps():
+    """The exporter's _expected_field_files maps each 0.298 m depth file and keeps temperature_avg and ice_depth.
+
+    Skips when the exporter exits at import (no rasterio).
+    """
     with tempfile.TemporaryDirectory() as scratch:
         stats, _n = _fixture(scratch)
         sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -268,20 +263,16 @@ def test_the_exporter_enumerates_the_depth_maps():
 
 
 # ==========================================================================
-# 2. The header discipline
+# 2. File header and length
 # ==========================================================================
 
 def test_the_facet_count_is_read_as_an_unsigned_32_bit_header():
-    """A per-facet file is `uint32` then that many float32, little-endian.
+    """ptm/results.py reads the count as ``'<I'`` at least twice and never as ``'<i'``, and a mismatched count is refused.
 
-    Two separate claims, and this arm makes both rather than one:
-
-    * the readers SPELL the header unsigned. Checked against the source,
-      because a header above 2^31 needs an 8 GB file and cannot be built here,
-      so no round trip at this scale can tell `<I` from `<i`;
-    * a header the readers cannot reconcile with the file's own length is
-      refused rather than acted on -- which is what actually happens if the
-      spelling is ever changed, and is the behavior a caller depends on.
+    A 64-value file reads back unchanged. With its header set to 0x80000001
+    (negative if read as signed), read_binary_data returns None. The source
+    check is needed because a round trip cannot tell signed from unsigned
+    below 2^31 facets.
     """
     np = _numpy()
     source = (REPO_ROOT / "src" / "python" / "ptm" / "results.py").read_text()
@@ -299,9 +290,7 @@ def test_the_facet_count_is_read_as_an_unsigned_32_bit_header():
         assert got is not None and len(got) == 64
         assert np.array_equal(got, values)
 
-        # The header a signed reader would report as negative. Whatever it is
-        # read as, it does not match this file, and the reader must say so
-        # instead of returning the bytes that follow it.
+        # A count that does not match the file length must be refused.
         with open(path, "r+b") as handle:
             handle.seek(0)
             handle.write(struct.pack("<I", 0x80000001))
@@ -311,7 +300,7 @@ def test_the_facet_count_is_read_as_an_unsigned_32_bit_header():
 
 
 def test_a_truncated_depth_file_is_refused():
-    """A count alone passes a truncated file -- the LENGTH is what catches it."""
+    """A depth file cut 100 values short is not listed, and its sibling temperature_z0p050m_avg still is."""
     np = _numpy()
     from ptm.results import detect_available_statistics
     with tempfile.TemporaryDirectory() as scratch:
@@ -328,6 +317,7 @@ def test_a_truncated_depth_file_is_refused():
 
 
 def test_an_all_nan_depth_file_is_not_offered():
+    """An all-NaN depth file is not listed by detect_available_statistics."""
     np = _numpy()
     from ptm.results import detect_available_statistics
     with tempfile.TemporaryDirectory() as scratch:
@@ -344,6 +334,7 @@ def test_an_all_nan_depth_file_is_not_offered():
 # ==========================================================================
 
 def test_the_band_tags_name_the_depth_and_the_one_that_was_asked_for():
+    """depth_band_tags gives depth_m "0.298", depth_requested_m "0.3", depth_residual_m "-0.002" and depth_on_solved_node "true"."""
     with tempfile.TemporaryDirectory() as scratch:
         stats, _n = _fixture(scratch)
         from ptm.results import depth_entries
@@ -359,12 +350,9 @@ def test_the_band_tags_name_the_depth_and_the_one_that_was_asked_for():
 
 
 def test_the_band_depth_is_the_measured_one_not_the_rounded_file_name():
-    """A file name carries three decimals; the run knows more than that.
+    """depth_m is the manifest's resolved depth "0.0527243", not the file name's "0.053".
 
-    MEASURED on a real lunar run: a 0.05 m request resolved to 0.052724 m and
-    the file was named ``z0p053m`` -- 276 um coarser. Reporting the name's
-    value on the band would hand a reader a depth 276 um from the one the
-    pixels hold, which is the kind of number that gets quoted.
+    Without a manifest the tag is the file-name value "0.053".
     """
     from ptm_cog import depth_band_tags
     entries = {"temperature_z0p053m": {"requested_m": 0.05,
@@ -375,12 +363,12 @@ def test_the_band_depth_is_the_measured_one_not_the_rounded_file_name():
     assert tags["depth_m"] == "0.0527243", (
         f"the band reports {tags['depth_m']!r}, which is the file name's "
         f"rounding and not the depth the run sampled")
-    # ...and with no manifest, the name is all there is, and that is what is
-    # reported -- not a fabricated extra digit.
+    # Without a manifest the file name is the only source.
     assert depth_band_tags("temperature_z0p053m_avg")["depth_m"] == "0.053"
 
 
 def test_a_surface_field_gets_no_depth_tags():
+    """depth_band_tags returns {} for four surface fields."""
     from ptm_cog import depth_band_tags
     for field in ("temperature_avg", "direct_solar_max", "ice_depth",
                   "psr_mask"):
@@ -389,6 +377,7 @@ def test_a_surface_field_gets_no_depth_tags():
 
 
 def test_the_band_description_carries_the_depth():
+    """field_metadata gives units K and a band description with "0.298 m" and "Maximum", and no "depth" for temperature_max."""
     from ptm_cog import field_metadata
     units, file_desc, band_desc = field_metadata("temperature_z0p298m_max")
     assert units == "K"
@@ -401,8 +390,10 @@ def test_the_band_description_carries_the_depth():
 
 
 def test_extra_tags_cannot_overwrite_a_computed_statistic():
-    """A depth quietly replacing STATISTICS_MEAN would be a wrong number in a
-    field name every reader trusts."""
+    """export_field raises ValueError naming STATISTICS_MEAN when extra_tags would overwrite it.
+
+    Skips without osgeo.gdal.
+    """
     try:
         from ptm_cog import export_field, GDAL_AVAILABLE
     except ImportError as exc:                       # pragma: no cover
@@ -426,10 +417,15 @@ def test_extra_tags_cannot_overwrite_a_computed_statistic():
 
 
 # ==========================================================================
-# 4. End to end -- the raster on disk
+# 4. End to end: the raster on disk
 # ==========================================================================
 
 def _run_exporter(stats, out_dir):
+    """Run the exporter on the crater mesh at 6 m resolution and return its combined output.
+
+    Raises :class:`Skip` without rasterio, osgeo.gdal or the mesh, and
+    AssertionError on a nonzero exit.
+    """
     try:
         import rasterio  # noqa: F401
     except ImportError as exc:
@@ -452,7 +448,13 @@ def _run_exporter(stats, out_dir):
 
 
 def test_a_depth_map_opens_as_a_georeferenced_raster_carrying_its_depth():
-    from osgeo import gdal  # noqa: F401  (skip handled in _run_exporter)
+    """temperature_z0p298m_max.tif opens with a projection, a positive pixel size and the depth tags.
+
+    Its band carries depth_m "0.298", depth_requested_m "0.3",
+    depth_residual_m "-0.002", "0.298 m" in the description, dataset units K
+    and STATISTICS_VALID_PERCENT above 50. temperature_max.tif is also written.
+    """
+    from osgeo import gdal  # noqa: F401  (raises before _run_exporter can skip)
     with tempfile.TemporaryDirectory() as scratch:
         stats, _n = _fixture(scratch)
         out_dir = Path(scratch) / "cog"
@@ -488,6 +490,7 @@ def test_a_depth_map_opens_as_a_georeferenced_raster_carrying_its_depth():
 
 
 def test_the_exporter_says_how_many_depth_bands_it_found():
+    """The exporter output contains "subsurface temperature maps: 6 band(s)"."""
     with tempfile.TemporaryDirectory() as scratch:
         stats, _n = _fixture(scratch)
         out_dir = Path(scratch) / "cog"
@@ -498,8 +501,7 @@ def test_the_exporter_says_how_many_depth_bands_it_found():
 
 
 def test_without_a_manifest_the_raster_still_says_which_depth_it_holds():
-    """A run directory that lost its sidecar still yields an honest raster:
-    the depth in the file name, and no claim about what was requested."""
+    """Without the manifest the raster carries depth_m "0.298" and no depth_requested_m, and the output reports "no depth_map_z.json"."""
     with tempfile.TemporaryDirectory() as scratch:
         stats, _n = _fixture(scratch, with_manifest=False)
         out_dir = Path(scratch) / "cog"
@@ -539,6 +541,7 @@ TESTS = [
 
 
 def main():
+    """Run every test, print PASS, SKIP, FAIL or ERROR and a summary, and return 1 on any failure, else 0."""
     failures = skipped = 0
     for test in TESTS:
         try:
