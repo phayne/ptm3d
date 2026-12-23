@@ -51,8 +51,9 @@ _DISPLAY_LABELS = {"illumination": "Illumination (direct solar + primary reflect
 #: What a reader of each field must know to interpret its values.
 _FIELD_NOTES = {
     "temperature": ("Values as the engine wrote them. A temperature that was "
-                    "missing, not finite, or outside (0, 10000) K is written "
-                    "as 50 K, with no mark in the file."),
+                    "missing, not finite, below 0 K or above 10000 K is "
+                    "written as 50 K, with no mark in the file; an exact 0 K "
+                    "is kept."),
     "illumination": ("Incident flux, direct solar plus primary reflected as "
                      "the engine sums them. It does not include thermal "
                      "infrared or the indirect bands."),

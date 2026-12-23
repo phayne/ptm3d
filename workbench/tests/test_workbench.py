@@ -341,6 +341,9 @@ def test_scrub_paths_and_labels(tmp):
                  "indirect_solar", "indirect_ir"):
         assert field_notes(name), f"no note for {name}"
     assert "primary body" in field_notes("primary_ir") and "50 K" in field_notes("temperature")
+    # The engine fills below 0 and above 10000 K; an exact 0 K is written as 0.
+    assert "below 0 K or above 10000 K" in field_notes("temperature"), field_notes("temperature")
+    assert "exact 0 K is kept" in field_notes("temperature"), field_notes("temperature")
 
 
 def test_vendored_files_match_vendor_record(tmp):
