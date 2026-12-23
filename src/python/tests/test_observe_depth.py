@@ -1,35 +1,27 @@
 #!/usr/bin/env python3
-"""Checks of the temperatures at depth of ptm.observe (``--depth-m``).
+"""Tests of temperatures at depth in ``ptm.observe`` (``--depth-m``).
 
     python3 src/python/tests/test_observe_depth.py
 
-A synthetic run directory is written with the layout the engine uses
-(mesh.ply, time_steps.txt, per-step frames, statistics/depth_map_z.json). Its
-frames hold the periodic conduction solution
+A synthetic run directory is written in the engine's layout (mesh.ply,
+time_steps.txt, per-step frames, statistics/depth_map_z.json). Its frames hold
+the periodic conduction solution
 
     T(z, t) = T0 + A exp(-z/d) cos(w t - z/d + phase of the face),
 
-so every check is against a closed form, never against the module itself.
-No SPICE kernels or engine runs are needed.
-
-1. depth 0 is the surface temperature frame, value for value, at an output
-   step and between two steps, and with or without depth frames in the run;
-2. a requested depth equal to a stored level returns that level's values
-   exactly;
-3. at depths and times between the stored ones the analytic profile is
-   recovered within the stated bound A h^2 exp(-z/d) / (4 d^2) for level
-   spacing h, plus the time-interpolation bound A (w dt)^2 / 8, and the
-   largest error falls by a factor of about 4 each time the spacing is halved;
-4. several depths in one call equal separate single-depth calls, value for
-   value, and the disk mean at depth 0 equals mean_temperature_k of
-   band_emission;
-5. errors: a depth below the surface in a run without depth frames (naming
-   output.map_depths_per_step and output.map_depths_m), a depth below the
-   deepest stored level (naming the range), a negative or repeated depth;
-6. the command line (--depth-m, --csv, --faces-csv, --depths-npz,
-   --list-depths) writes the values the API returns;
-7. mutation: an off-by-one in the choice of the stored level below a depth
-   makes check 3 fail, so the check can fail.
+so every check compares with a closed form. Group 1 requires depth 0 to equal
+the surface frame, at a step, between steps and in a run without depth
+frames. Group 2 requires a stored level to be returned exactly. In group 3,
+between stored depths and times, the error must stay within
+A h^2 exp(-z/d) / (4 d^2) for level spacing h, plus A (w dt)^2 / 8 between
+steps, plus 1e-4 K, and fall by a factor between 3.3 and 4.5 each time h is
+halved. Group 4 requires several depths in one call to equal single-depth
+calls, and the disk mean at depth 0 to equal ``mean_temperature_k`` of
+``band_emission``. Group 5 covers error cases. Group 6 covers the command
+line options ``--depth-m``, ``--csv``, ``--faces-csv``, ``--depths-npz`` and
+``--list-depths``. Group 7 requires an off-by-one in the choice of the stored
+level to make the checks of groups 2 and 3 fail. No SPICE kernels or engine
+runs are needed. The exit code is 1 if any check fails.
 """
 
 import contextlib
@@ -57,31 +49,34 @@ from test_observe import icosphere  # noqa: E402
 
 FAILS = []
 R_KM = 1560.8
-T0, A = 100.0, 20.0           # K
-DELTA = 0.02                  # skin depth, m
-PERIOD = 3.0 * 3600.0         # s
+T0, A = 100.0, 20.0           # mean and amplitude [K]
+DELTA = 0.02                  # skin depth [m]
+PERIOD = 3.0 * 3600.0         # [s]
 OMEGA = 2.0 * math.pi / PERIOD
-DT = 60.0                     # output step, s
+DT = 60.0                     # output step [s]
 N_STEPS = 40
 ET0 = 789000000.0
 
 
 def check(name, ok, detail=""):
+    """Print PASS or FAIL for one check and record a failure."""
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
     if not ok:
         FAILS.append(name)
 
 
 def analytic(z, t, phase):
-    """T(z, t) for every face (phase per face)."""
+    """Analytic temperature at depth ``z`` [m] and time ``t`` [s] for each face phase [rad]."""
     return T0 + A * np.exp(-z / DELTA) * np.cos(OMEGA * t - z / DELTA + phase)
 
 
 def field_name(z):
+    """Name of the depth field for ``z`` [m], e.g. ``temperature_z0p005m``."""
     return f"temperature_z{int(z)}p{int(round((z - int(z)) * 1000)):03d}m"
 
 
 def write_frame(path, values):
+    """Write a frame: an int32 count, then float32 values."""
     values = np.asarray(values, dtype=np.float32)
     with open(path, "wb") as handle:
         handle.write(struct.pack("<i", values.size))
@@ -89,8 +84,23 @@ def write_frame(path, values):
 
 
 def write_run(root, levels, mesh_level=2):
-    """A run directory with depth frames at ``levels`` (meters, may include
-    0). Returns the per-face phase."""
+    """Write a synthetic run with surface frames and depth frames.
+
+    Parameters
+    ----------
+    root : str or pathlib.Path
+        Run directory, created if absent.
+    levels : list of float
+        Depths of the stored depth fields [m]. With an empty list no depth
+        frames or manifest are written.
+    mesh_level : int, optional
+        Icosphere subdivision level. Default 2.
+
+    Returns
+    -------
+    numpy.ndarray
+        Phase of each face [rad], equal to its longitude.
+    """
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     mesh = icosphere(mesh_level, R_KM)
@@ -148,18 +158,26 @@ def write_run(root, levels, mesh_level=2):
 
 
 def geometry_between(k0, w1):
-    """A geometry at the time fraction ``w1`` between steps k0 and k0 + 1, as
-    observer_geometry builds it with time_match='interpolate'."""
+    """Geometry at time fraction ``w1`` between steps ``k0`` and ``k0 + 1``.
+
+    The steps and weights are set as ``observer_geometry`` sets them with
+    ``time_match="interpolate"``.
+    """
     g = observe.explicit_geometry(10.0, 30.0, 6.3e8)
     g.steps, g.weights, g.step = (k0, k0 + 1), (1.0 - w1, w1), k0
     return g
 
 
 def stored_frame(run, name, g):
+    """Field ``name`` at the time of geometry ``g``."""
     return observe.temperature_at(run, g, name)
 
 
 def test_surface_and_levels(run, levels):
+    """Depth 0 equals the surface frame, and each stored level is returned exactly, unflagged.
+
+    Both hold at step 7 and at fraction 0.37 between steps 7 and 8.
+    """
     print("1-2. depth 0 and stored levels")
     for g, what in ((observe.explicit_geometry(0, 0, 6.3e8, run=run, step=7), "at a step"),
                     (geometry_between(7, 0.37), "between steps")):
@@ -175,8 +193,26 @@ def test_surface_and_levels(run, levels):
 
 
 def max_error(run, phase, levels, times):
-    """Largest error against the analytic profile at the midpoints between
-    stored levels, and the bound there."""
+    """Largest error at the midpoints between stored levels, and its excess over the bound.
+
+    Parameters
+    ----------
+    run : ptm.results.Results
+        Synthetic run.
+    phase : numpy.ndarray
+        Phase of each face [rad].
+    levels : list of float
+        Stored depths [m]. Depth 0 is added in front.
+    times : list of tuple
+        ``(k0, w1)`` pairs, a step and a time fraction after it.
+
+    Returns
+    -------
+    err : float
+        Largest absolute error [K].
+    over : float
+        Largest ratio of error to bound where the bound is exceeded, else 0.
+    """
     zs = np.concatenate([[0.0], levels])
     mids = 0.5 * (zs[:-1] + zs[1:])
     err, bound = 0.0, 0.0
@@ -196,6 +232,12 @@ def max_error(run, phase, levels, times):
 
 
 def test_analytic(tmp):
+    """Interpolated depths stay within the bound, and the error is second order in the spacing.
+
+    For 6, 12, 24 and 48 levels down to 3 skin depths, no error exceeds the
+    bound at steps or between steps, and the error at steps falls by a factor
+    between 3.3 and 4.5 for each halving of the spacing.
+    """
     print("3. analytic profile between stored depths and times")
     errs = []
     for n in (6, 12, 24, 48):
@@ -203,7 +245,7 @@ def test_analytic(tmp):
         root = Path(tmp) / f"grid{n}"
         phase = write_run(root, levels, mesh_level=1)
         run = Results(root, mesh_units="km")
-        # At output steps (depth error alone) and between them.
+        # At output steps (depth error alone) and between them
         e_step, over_step = max_error(run, phase, levels, [(5, 0.0), (20, 0.0)])
         e_mid, over_mid = max_error(run, phase, levels, [(5, 0.5), (21, 0.3)])
         errs.append(e_step)
@@ -218,6 +260,12 @@ def test_analytic(tmp):
 
 
 def test_multiple_and_mean(run):
+    """Several depths in one call equal separate calls, and the disk means are consistent.
+
+    The interpolated flags are set only for the two unstored depths. The
+    disk mean at depth 0 equals ``band_emission``'s ``mean_temperature_k``
+    exactly, and an isothermal 123 K field has that disk mean to 1e-12 K.
+    """
     print("4. several depths in one call; disk mean")
     g = geometry_between(11, 0.62)
     z = [0.0, 0.0031, 0.01, 0.017, 0.04]
@@ -238,6 +286,14 @@ def test_multiple_and_mean(run):
 
 
 def test_errors(tmp, run):
+    """Error cases of ``temperature_at_depths``.
+
+    Without depth frames depth 0 still works, and a deeper depth raises
+    FileNotFoundError naming ``map_depths_per_step: true`` and
+    ``map_depths_m: [0.01]``. A depth below the deepest level raises
+    ValueError naming "from 0 to 0.04 m". Negative, repeated, NaN and empty
+    depth lists raise ValueError.
+    """
     print("5. errors")
     root = Path(tmp) / "nodepth"
     write_run(root, [], mesh_level=1)
@@ -270,6 +326,7 @@ def test_errors(tmp, run):
 
 
 def run_cli(argv):
+    """Run ``ptm`` with ``argv`` and return the exit code, stdout and stderr."""
     out, err = io.StringIO(), io.StringIO()
     code = 0
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -281,6 +338,14 @@ def run_cli(argv):
 
 
 def test_cli(tmp, root, run):
+    """``ptm observe --depth-m`` writes the values the API returns.
+
+    The run exits 0 without a band and names the interpolated depth. The
+    ``--csv`` disk means match to 1e-9 K, ``--faces-csv`` has one row per
+    visible face and step with values within 5e-5 K, and ``--depths-npz``
+    holds the API arrays exactly. ``--list-depths`` lists the levels and the
+    surface. Without ``--depth-m`` a band or frequency is required (exit 2).
+    """
     print("6. command line")
     tmp = Path(tmp)
     z = [0.0, 0.004, 0.02]
@@ -325,6 +390,12 @@ def test_cli(tmp, root, run):
 
 
 def test_mutation(tmp):
+    """With an off-by-one in the stored-level choice, the analytic and stored-level checks fail.
+
+    The mutant replaces the level below a depth with the one above it,
+    capped at the second-to-last level. Failures recorded while it runs are
+    discarded.
+    """
     print("7. mutation: off-by-one in the stored level below a depth")
     src = inspect.getsource(observe.temperature_at_depths)
     original = 'int(np.searchsorted(levels, zi, side="right")) - 1'
@@ -357,6 +428,7 @@ def test_mutation(tmp):
 
 
 def main():
+    """Run all checks. Return 1 if any fails, else 0."""
     with tempfile.TemporaryDirectory() as tmp:
         levels = [0.005, 0.01, 0.02, 0.03, 0.04]
         root = Path(tmp) / "run"

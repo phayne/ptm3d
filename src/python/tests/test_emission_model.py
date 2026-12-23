@@ -1,55 +1,21 @@
 #!/usr/bin/env python3
-"""The depth-weighted emission model reproduces its reference values exactly.
+"""Tests of the depth-weighted microwave emission model in ``scripts/emission/``.
 
-``scripts/emission/`` was carved out of an older, instrument-specific analysis
-directory. The move was meant to be a pure relocation plus a docstring rewrite:
-the physics — Maxwell-Garnett/Bruggeman mixing, the Hufford/Maetzler ice
-permittivity, Fresnel emissivity and the plane-parallel emission integral — was
-not supposed to change by one bit. A rename that quietly perturbs a number is
-exactly the failure this file exists to catch, so the comparison below is
-``==`` and not ``math.isclose``.
-
-The expected values were generated from the pre-move module and are pasted in
-literally. ``repr`` of a Python float round-trips through the parser exactly,
-so these are the original doubles, not a rounded copy of them.
+The permittivity, absorption coefficient, nadir Fresnel emissivity and
+brightness temperatures of the modules are compared with reference values
+pinned in this file with ``==``. The values are Python float literals, which
+round-trip exactly. Independent checks compare the absorption coefficient
+with the intensity decay of a plane wave, bracket the refracted-path result,
+check the Planck integral against the Rayleigh-Jeans form, and test the depth
+integral against closed forms. The exit code is 1 if any check fails::
 
     python3 src/python/tests/test_emission_model.py
 
-Runs on the repository's declared numpy floor (>=1.20) and upward.
-
-Deliberate physics changes since the move, each with its own commit, and
-each re-pinning only the values it moves:
-
-* 2026-11-12: ``absorption_coefficient`` returned k0 Im(n), the attenuation
-  rate of the FIELD amplitude, while the transfer integral needs the
-  INTENSITY rate 2 k0 Im(n) (the function's own docstring gave the low-loss
-  power form). Every ``kappa`` literal below is exactly twice its previous
-  value (doubling is exact in binary), and every ``Tb`` row was regenerated.
-  ``physics_checks`` tests the coefficient against the plane-wave intensity
-  decay directly, so this file no longer only compares the module with
-  itself.
-* 2026-11-12: ``radiative_transfer_emission_angle`` stretched the optical
-  depth by 1/cos of the OUTSIDE emission angle; the ray inside the regolith
-  travels at the refracted angle, sin(theta_t) = sin(theta)/n'. The angled
-  ``Tb`` rows were regenerated; ``physics_checks`` brackets the angled result
-  between nadir results on depth grids stretched by the extreme refracted
-  path factors of the profile.
-* 2026-11-12: the depth integral used the trapezoid rule on the
-  exponential kernel (weights summing to about 1.014 on the reference grid)
-  and dropped the half-space below the column once its optical depth
-  reached 5 (an isothermal 100 K column jumped from 100.00 to 99.39 K as
-  tau_max crossed 5). Each cell is now integrated exactly and the half-space
-  is always included, so an isothermal column returns t T to 1e-12 at any
-  depth. Every ``Tb`` row was regenerated; ``physics_checks`` adds the
-  isothermal, linear-profile, periodic-profile and thin-skin limits.
-
-The ``==`` above is exact, and exactness is not portable across math-library
-backends. Measured: 306/306 reproduce on an MKL-backed numpy 1.26.4 and on
-numpy 2.2.6/2.4.3, while an OpenBLAS-backed numpy 1.26.4 and 1.24.4 move 27 of
-them by 1-3 ULP. The movement is in the ``dielectric_mixing`` permittivity,
-upstream of the emission integral, so a handful of last-bit deltas here is a
-backend difference; anything larger, or anything confined to the ``Tb`` rows,
-is this module changing.
+Exact equality depends on the math library. On some OpenBLAS-backed numpy
+builds about 35 values move by 1 to 4 ULP, starting in the permittivity and
+carried into the absorption coefficient and the brightness temperatures.
+That is a backend difference. A larger change, or one confined to the
+brightness-temperature rows, is a change in the model.
 """
 
 import sys
@@ -64,6 +30,9 @@ import dielectric_mixing as dielectric              # noqa: E402
 import depth_weighted_emission as emission          # noqa: E402
 
 
+#: Reference dielectric states: frequency [GHz], temperature [K], porosity,
+#: mixing rule, Re(eps), Im(eps), absorption coefficient [m^-1] and nadir
+#: Fresnel emissivity.
 DIELECTRIC = [
     (97.5, 80.0, 0.0, 'maxwell_garnett', 3.0126334999999997, 0.0040555958654052, 4.774690262448833, 0.92767978782399),
     (97.5, 80.0, 0.0, 'bruggeman', 3.0126335, 0.004055595865405199, 4.774690262448832, 0.92767978782399),
@@ -138,6 +107,9 @@ DIELECTRIC = [
     (343.5, 132.0, 0.7, 'maxwell_garnett', 1.4173782507745856, 0.0020951049359380835, 12.669185237512721, 0.9924341340491535),
     (343.5, 132.0, 0.7, 'bruggeman', 1.451253445919756, 0.0026119961653755857, 15.60941524692299, 0.9913809214164779),
 ]
+#: Reference profiles: profile index, frequency [GHz], porosity, emissivity
+#: ("fresnel" or a value), mixing rule, emission angle [deg], and brightness
+#: temperature at nadir and at that angle [K].
 PROFILES = [
     (0, 97.5, 0.0, 'fresnel', 'maxwell_garnett', 0.0, 88.39473061520377, 88.39473061520377),
     (1, 233.0, 0.35, 0.75, 'bruggeman', 30.0, 73.74232108880177, 73.83191679968131),
@@ -148,15 +120,42 @@ PROFILES = [
 ]
 
 def profile(index):
-    """The depth grid and T(z) the reference values were generated from."""
+    """Depth grid and temperature profile of reference profile ``index``.
+
+    Parameters
+    ----------
+    index : int
+        Profile index, 0 to 5.
+
+    Returns
+    -------
+    z : numpy.ndarray
+        Depths [m]: 0, then 23 points spaced geometrically from 2e-3 to 1.5.
+    temperature : numpy.ndarray
+        95 + 4 (index + 1) exp(-z / (0.02 (index + 1))) [K].
+    """
     z = np.concatenate([[0.0], np.geomspace(2e-3, 1.5, 23)])
     return z, 95.0 + (index + 1) * 4.0 * np.exp(-z / (0.02 * (index + 1)))
 
 
 def physics_checks(failures):
-    """Independent of the module's own numbers: the absorption coefficient is
-    the e-folding rate of a plane wave's intensity |exp(i k0 n z)|^2, and it
-    matches the low-loss form 2 pi nu sqrt(eps') tan(delta) / c."""
+    """Check the emission model against physics instead of pinned values.
+
+    For each dielectric state the absorption coefficient equals the
+    e-folding rate of the intensity |exp(i k0 n z)|^2 of a plane wave to a
+    relative 1e-9, and the low-loss form 2 pi nu sqrt(eps') tan(delta) / c to
+    a relative 1e-4. The other checks are described in the comments below.
+
+    Parameters
+    ----------
+    failures : list of str
+        A message is appended for each failed check.
+
+    Returns
+    -------
+    int
+        Number of checks made.
+    """
     for freq, temp, por, mixing, *_ in DIELECTRIC:
         eps = complex(dielectric.porous_ice_permittivity(freq, temp, por, mixing))
         k0 = 2.0 * np.pi * freq * 1e9 / dielectric.C_LIGHT
@@ -177,10 +176,10 @@ def physics_checks(failures):
     # Refraction. With a fixed emissivity and depth-independent properties,
     # substituting u = z / cos(theta_t) turns the slant integral into a nadir
     # integral of the same profile on depths stretched by 1/cos(theta_t). Here
-    # n' varies slightly with temperature, so the angled result must lie
-    # between the nadir results on grids stretched by the smallest and largest
-    # 1/cos(theta_t) in the column. An outside-angle law (factor
-    # 1/cos(theta) = 2 at 60 deg) lands far outside that bracket.
+    # n' varies slightly with temperature, so the angled result (emissivity
+    # 0.9) must lie within 1e-9 K of the range of the nadir results on grids
+    # stretched by the smallest and largest 1/cos(theta_t) in the column. A
+    # path factor of 1/cos(theta), 2 at 60 deg, lies far outside that range.
     n_bracket = 0
     for index, freq, por, emis, mixing, angle, *_ in PROFILES:
         if angle == 0.0:
@@ -203,10 +202,12 @@ def physics_checks(failures):
                             f" {tb!r} outside [{lo!r}, {hi!r}]")
         n_bracket += 1
 
-    # The Planck integral (brightness_temperature). Its refracted path obeys
-    # the same bracket, and its Rayleigh-Jeans brightness temperature sits
-    # below the temperature-weighted result by t (h nu/2k - (h nu/k)^2/12T),
-    # the Planck curvature, which a temperature-weighted integral cannot show.
+    # The Planck integral (brightness_temperature). Its Rayleigh-Jeans
+    # brightness temperature lies below the temperature-weighted result by
+    # t (x/2 - x^2/(12 T)), x = h nu/k, with t = 0.9 and T taken as the
+    # temperature-weighted result over t. The offset must match to a relative
+    # 1e-3, and the Planck brightness temperature must exceed the
+    # Rayleigh-Jeans one.
     n_planck = 0
     for index, freq, por, emis, mixing, angle, *_ in PROFILES:
         z, temperature = profile(index)
@@ -216,7 +217,6 @@ def physics_checks(failures):
             z, temperature, freq, por, angle, 0.9, mixing)
         x = dielectric.H_PLANCK * freq * 1e9 / dielectric.K_BOLTZ
         expected = 0.9 * (x / 2.0 - x ** 2 / (12.0 * tw / 0.9))
-        # A temperature-weighted integral would give an offset of zero.
         if abs((tw - bt.rayleigh_jeans) / expected - 1.0) > 1e-3:
             failures.append(f"Planck integral [profile {index}]: T-weighted - RJ "
                             f"= {tw - bt.rayleigh_jeans!r}, expected "
@@ -226,12 +226,13 @@ def physics_checks(failures):
                             f"{bt.planck!r} not above RJ {bt.rayleigh_jeans!r}")
         n_planck += 2
 
-    # The depth integral itself, against closed forms.
+    # The depth integral against closed forms.
     import warnings
     n_col = 0
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore")   # shallow columns are tested on purpose
-        # Isothermal: t T exactly for any column optical depth, both forms.
+        warnings.simplefilter("ignore")   # warnings for the shallow columns tested here
+        # Isothermal 100 K column at any optical depth: 90 K at nadir and the
+        # Rayleigh-Jeans value of 0.9 B(100 K) at 45 deg, both to 1e-10 K.
         kap = float(dielectric.absorption_coefficient(233.0, 100.0, 0.5))
         for tau_max in (0.01, 0.5, 4.9, 5.1, 7.0, 50.0):
             z = np.geomspace(1e-4, tau_max / kap, 40)
@@ -248,7 +249,7 @@ def physics_checks(failures):
                                 f"90.0 and {rj_exact!r}")
             n_col += 1
         # Linear profile, constant kappa, column to depth Z with the half-space
-        # below at T(Z): T0 + g (1 - exp(-kappa Z)) / kappa.
+        # below at T(Z): T0 + g (1 - exp(-kappa Z)) / kappa, to a relative 1e-12.
         k, T0, g = 14.6, 90.0, 40.0
         for Z in (0.05, 0.3, 2.0):
             z = np.concatenate([[0.0], np.geomspace(1e-4, Z, 30)])
@@ -259,7 +260,8 @@ def physics_checks(failures):
                 failures.append(f"linear profile, Z {Z}: {got!r} vs {want!r}")
             n_col += 1
         # Periodic conduction profile T0 + A e^{-z/l} cos(wt - z/l): response
-        # amplitude 1/sqrt((1+b)^2 + b^2), lag atan(b/(1+b)), b = L_e/l.
+        # amplitude 1/sqrt((1+b)^2 + b^2) and lag atan(b/(1+b)), b = L_e/l,
+        # both to 1e-6.
         l, A = 0.05, 20.0
         for L_e in (0.01, 0.0684, 0.2):
             k = 1.0 / L_e
@@ -277,8 +279,9 @@ def physics_checks(failures):
                 failures.append(f"periodic profile, L_e/l {b:.3f}: amplitude "
                                 f"{amp!r}, lag {lag!r}")
             n_col += 1
-        # Thin electrical skin (L_e = 1 um) recovers the surface: for
-        # 100 + 30 exp(-z/d) the exact result is 100 + 30 k d / (k d + 1).
+        # A thin electrical skin (L_e = 1 um) recovers the surface: for
+        # 100 + 30 exp(-z/d) the exact result is 100 + 30 k d / (k d + 1),
+        # matched to 1e-6 K.
         z = np.concatenate([[0.0], np.geomspace(1e-9, 1.0, 400)])
         k, d = 1e6, 0.05
         w, wb, _ = emission.column_weights(z, np.full_like(z, k))
@@ -292,9 +295,14 @@ def physics_checks(failures):
 
 
 def main():
+    """Compare every pinned value with ``==`` and run the physics checks.
+
+    Returns 1 if any value moved or any physics check failed, else 0.
+    """
     failures = []
 
     def check(label, got, expected):
+        """Record a failure unless ``got == expected``."""
         if got != expected:
             failures.append(f"{label}: got {got!r}, expected {expected!r} "
                             f"(delta {got - expected!r})")
@@ -323,8 +331,7 @@ def main():
                   z, temperature, freq, por, angle, emis, mixing),
               tb_angle)
 
-    # radiative_transfer_batch must agree with the scalar path face by face,
-    # which is the only property of it the callers rely on.
+    # radiative_transfer_batch must equal the scalar path for each profile.
     z, temperature = profile(2)
     stack = np.vstack([profile(i)[1] for i in range(6)])
     batch = emission.radiative_transfer_batch(z, stack, 233.0, 0.4, 0.9,

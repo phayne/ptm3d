@@ -1,25 +1,13 @@
 #!/usr/bin/env python3
-"""Per-step frame names: old (4-digit) and new (>= 6-digit) runs both load.
+"""Tests of per-step frame file names with four-digit and six-digit indices.
 
-Frame-name width. Engines before the fix zero-padded the frame index to FOUR
-digits -- a minimum width, so frame 10000 was written ``10000`` -- and an
-alphabetical sort of a run with more than 10,000 frames came out
-0000 ... 1000, 10000, 10001, ..., 1001. That scrambled a Justitia TWG Case 4
-reduction. Current engines pad to max(6, digits(n_frames - 1)).
-
-Asserted:
-
-1. ``ptm.readers.sorted_frame_files`` returns NUMERIC order on a legacy run
-   that crosses 10,000 frames (the exact case that broke), on a new run, and
-   ignores same-prefix non-frame files;
-2. ``ptm.readers.frame_path`` resolves frame k under either naming and names
-   the current-rule path for a missing frame;
-3. ``ptm.results.Results.steps`` / ``.field`` read both generations and agree
-   frame by frame;
-4. a directory holding the same index under two widths is REFUSED, not
-   silently deduplicated.
-
-No engine, no SPICE. Run directly (no pytest needed)::
+Older engines zero-padded the frame index to at least four digits, which does
+not sort as text beyond 10,000 frames. Current engines pad to
+max(6, digits(n_frames - 1)). These tests check that ``ptm.readers`` and
+``ptm.results.Results`` order and find frames by their parsed index under
+either width, and that a directory holding one index under two widths raises
+ValueError. No engine or SPICE is needed. Run directly. The exit code is 1 if
+any test fails::
 
     python3 src/python/tests/test_frame_naming.py
 """
@@ -42,6 +30,7 @@ from ptm import readers                                          # noqa: E402
 
 
 def _write_bin(path, values):
+    """Write ``values`` as a uint32 count followed by little-endian float32."""
     path.parent.mkdir(parents=True, exist_ok=True)
     values = np.asarray(values, dtype="<f4")
     with open(path, "wb") as handle:
@@ -50,24 +39,31 @@ def _write_bin(path, values):
 
 
 def _legacy_name(k):
-    return f"temperature_{k:04d}.bin"          # what pre-fix engines wrote
+    """File name of frame ``k`` with the older four-digit minimum width."""
+    return f"temperature_{k:04d}.bin"
 
 
 def _new_name(k, n):
+    """File name of frame ``k`` in a run of ``n`` frames, current width."""
     return f"temperature_{k:0{readers.frame_index_width(n)}d}.bin"
 
 
-# Indices straddling the 10,000 rollover. The frame VALUE is its index, so any
-# misordering is visible in the data, not only in the names.
+# Indices on both sides of 10,000. Each frame holds its own index as its value,
+# so a misordering shows in the data as well as in the names.
 INDICES = [0, 1, 999, 1000, 1001, 9998, 9999, 10000, 10001, 10002]
 
 
 def test_sorted_frame_files_legacy_rollover():
+    """Four-digit names across 10,000 come back in numeric index order.
+
+    A control asserts that a text sort puts 10000 before 1001, and the summary
+    file ``temperature_z0p05m_max.bin`` is excluded from the result.
+    """
     with tempfile.TemporaryDirectory() as d:
         tdir = Path(d) / "temperature"
         for k in INDICES:
             _write_bin(tdir / _legacy_name(k), [float(k)])
-        # A same-prefix companion that is NOT a frame must be ignored.
+        # A summary file with the same prefix is not a frame.
         _write_bin(tdir / "temperature_z0p05m_max.bin", [-1.0])
         names = [p.name for p in sorted(tdir.glob("temperature_*.bin"))]
         assert names.index("temperature_10000.bin") < names.index("temperature_1001.bin"), \
@@ -77,6 +73,7 @@ def test_sorted_frame_files_legacy_rollover():
 
 
 def test_sorted_frame_files_new_naming():
+    """Six-digit names come back in index order, which is also their text order."""
     n = 10003
     with tempfile.TemporaryDirectory() as d:
         tdir = Path(d) / "temperature"
@@ -84,18 +81,22 @@ def test_sorted_frame_files_new_naming():
             _write_bin(tdir / _new_name(k, n), [float(k)])
         files = readers.sorted_frame_files(tdir)
         assert [readers.frame_index(p) for p in files] == INDICES
-        # New names need no special reader: alphabetical == numeric.
         assert sorted(p.name for p in files) == [p.name for p in files]
         assert files[0].name == "temperature_000000.bin"
 
 
 def test_frame_path_both_generations():
+    """``frame_path`` finds frames under four, six and seven digits.
+
+    For a missing frame it returns the name the engine would write for
+    2,000,000 frames (seven digits), and that file does not exist.
+    """
     with tempfile.TemporaryDirectory() as d:
         tdir = Path(d) / "temperature"
-        _write_bin(tdir / "temperature_0012.bin", [12.0])        # legacy
-        _write_bin(tdir / "temperature_10000.bin", [10000.0])    # legacy rollover
-        _write_bin(tdir / "temperature_000013.bin", [13.0])      # new
-        _write_bin(tdir / "temperature_1234567.bin", [1.0])      # new, 7 digits
+        _write_bin(tdir / "temperature_0012.bin", [12.0])        # four digits
+        _write_bin(tdir / "temperature_10000.bin", [10000.0])    # four-digit width, five digits
+        _write_bin(tdir / "temperature_000013.bin", [13.0])      # six digits
+        _write_bin(tdir / "temperature_1234567.bin", [1.0])      # seven digits
         assert readers.frame_path(tdir, "temperature", 12).name == "temperature_0012.bin"
         assert readers.frame_path(tdir, "temperature", 10000).name == "temperature_10000.bin"
         assert readers.frame_path(tdir, "temperature", 13).name == "temperature_000013.bin"
@@ -105,12 +106,18 @@ def test_frame_path_both_generations():
 
 
 def test_results_api_reads_both_generations():
+    """``Results`` reads a four-digit and a six-digit copy of one run alike.
+
+    Both give steps 0-5, and their temperature frames are equal element by
+    element.
+    """
     from test_results_api import make_run                        # 4-digit writer
     from ptm.results import Results
     tmp = Path(tempfile.mkdtemp(prefix="ptm_frames_"))
     try:
         old = make_run(tmp / "old", n_steps=6)
         new = make_run(tmp / "new", n_steps=6)
+        # Rename the second run's frames to six digits.
         for sub in ("temperature", "direct_solar"):
             for p in list((new / sub).glob(f"{sub}_*.bin")):
                 k = readers.frame_index(p)
@@ -125,6 +132,7 @@ def test_results_api_reads_both_generations():
 
 
 def test_mixed_width_duplicate_is_refused():
+    """Frame 7 under both four and six digits raises ValueError naming "more than one"."""
     with tempfile.TemporaryDirectory() as d:
         tdir = Path(d) / "temperature"
         _write_bin(tdir / "temperature_0007.bin", [7.0])

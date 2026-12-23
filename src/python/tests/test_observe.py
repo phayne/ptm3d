@@ -1,34 +1,26 @@
 #!/usr/bin/env python3
-"""Checks of ptm.observe: disk-integrated thermal emission at an observer.
+"""Tests of ``ptm.observe``: disk-integrated thermal emission at an observer.
 
     python3 src/python/tests/test_observe.py [run_dir]
 
-Every check is against a closed form, a hand calculation, or a direct SPICE
-call, never against the module itself:
+Each check compares with a closed form, a hand calculation or a direct SPICE
+call. Group 1 takes an isothermal sphere: its projected solid angle and
+brightness temperature converge at second order, and its flux at a finite
+distance is pi R^2 e B / D^2. Group 2 compares a latitude temperature law
+seen from the equator and the pole with Gauss-Legendre quadrature. Group 3
+compares the sub-Earth point on Europa at 00:00 UTC on 1 January 2025 with
+SPICE ``subpnt`` and pinned values, the occultation flag on 8 January 2025
+with an angular classification, and the Sun direction of a Europa run with
+SPICE. Group 4 compares the Planck function and a flux density with a hand
+calculation. Group 5 matches a time to the output steps. Group 6 requires
+open, dented and two-piece meshes to raise NonConvexMeshError.
 
-1. isothermal sphere: the projected solid angle of an icosphere converges to
-   pi R^2 / D^2 at second order, the brightness temperature of an emissivity-1
-   sphere converges to its temperature, and the flux of a sphere at a finite
-   distance converges to pi R^2 e B / D^2;
-2. a latitude temperature law seen from the equator and from the pole agrees
-   with one-dimensional integrals evaluated by Gauss-Legendre quadrature, with
-   second-order convergence;
-3. (SPICE) the sub-Earth point on Europa at 2025-01-01T00:00:00 UTC matches a
-   direct subpnt call and the values recorded when this module was designed,
-   and the Sun direction a Europa run recorded matches SPICE; on a second
-   date, 2025-01-08, the occultation flag agrees with an independent
-   classification from the Earth-Europa and Earth-Jupiter vectors and the
-   bodies' radii, before, during and after Jupiter hides Europa;
-4. units: the Planck function and a Europa-sized flux density match a hand
-   calculation, and the frequency and wavelength routes agree;
-5. time matching: nearest step, reported offset, refusal outside the run;
-6. meshes that are open, dented, or in two pieces are refused.
-
-Checks 3 and 5 need the Europa kernels (python3 scripts/fetch_kernels.py
---bodies europa); 3b and 5 also need a run of
-examples/quickstart_europa_diurnal.yaml, by default in
-output/quickstart_europa_diurnal. Missing prerequisites are reported as SKIP
-and make the script exit 2, so a skip is never mistaken for a pass.
+Groups 3 and 5 need the Europa kernels
+(``python3 scripts/fetch_kernels.py --bodies europa``). The run checks in
+group 3 and all of group 5 also need a run of
+``examples/quickstart_europa_diurnal.yaml``, by default in
+``output/quickstart_europa_diurnal``. The exit code is 1 if any check fails,
+2 if none fails but a check was skipped, and 0 otherwise.
 """
 
 import math
@@ -51,12 +43,24 @@ SKIPS = []
 
 
 def check(name, ok, detail=""):
+    """Print PASS or FAIL for one check and record a failure.
+
+    Parameters
+    ----------
+    name : str
+        Check label.
+    ok : bool
+        Whether the check passed.
+    detail : str, optional
+        Text printed after the label.
+    """
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
     if not ok:
         FAILS.append(name)
 
 
 def skip(name, why):
+    """Print SKIP for one check with the reason, and record it."""
     print(f"  SKIP  {name}  ({why})")
     SKIPS.append(name)
 
@@ -64,7 +68,20 @@ def skip(name, why):
 # ---------------------------------------------------------------------------
 
 def icosphere(level, radius=1.0):
-    """Icosphere with outward winding, vertices on the sphere."""
+    """Icosphere with outward winding and vertices on the sphere.
+
+    Parameters
+    ----------
+    level : int
+        Number of subdivisions. The mesh has 20 * 4**level faces.
+    radius : float, optional
+        Sphere radius, in the caller's length unit. Default 1.0.
+
+    Returns
+    -------
+    dict
+        ``"vertices"`` ``(n_vertices, 3)`` and ``"faces"`` ``(n_faces, 3)``.
+    """
     t = (1.0 + 5 ** 0.5) / 2.0
     v = [(-1, t, 0), (1, t, 0), (-1, -t, 0), (1, -t, 0),
          (0, -1, t), (0, 1, t), (0, -1, -t), (0, 1, -t),
@@ -94,11 +111,13 @@ def icosphere(level, radius=1.0):
 
 
 def face_latitudes(mesh):
+    """Latitude of each face centroid [rad], ``(n_faces,)``."""
     c = mesh["vertices"][mesh["faces"]].mean(axis=1)
     return np.arcsin(c[:, 2] / np.linalg.norm(c, axis=1))
 
 
 def orders(errors):
+    """Observed convergence orders log2(|e_k| / |e_k+1|) between successive levels."""
     e = np.abs(np.asarray(errors))
     return np.log2(e[:-1] / e[1:])
 
@@ -109,6 +128,14 @@ LEVELS = [2, 3, 4, 5, 6]
 
 
 def test_isothermal():
+    """Isothermal 100 K sphere far away and at a distance of three radii.
+
+    At level 6, flux over the projected solid angle equals e B(T) to a
+    relative 1e-12. The solid-angle deficit and the emissivity-1 brightness
+    temperature error converge at order 2 within 0.1, and that brightness
+    temperature equals B^-1(B(T) Omega_projected / Omega_nominal) to 1e-9 K.
+    At D = 3 R the flux is pi R^2 e B / D^2 to a relative 1e-4.
+    """
     print("1. isothermal sphere")
     T, eps = 100.0, 0.8
     nu = NU_GHZ * 1e9
@@ -119,7 +146,7 @@ def test_isothermal():
         em = observe.disk_emission(mesh, np.full(len(mesh["faces"]), T), far,
                                    emissivity=eps, frequency_ghz=NU_GHZ,
                                    length_unit="km")
-        # Flux over the mesh's own solid angle is e B(T) exactly.
+        # Flux over the mesh's own projected solid angle is e B(T).
         I_proj = em.flux_density_jy * observe.JANSKY / em.omega_projected_sr
         exact = observe.planck_nu(T, nu) * eps
         if lv == LEVELS[-1]:
@@ -131,7 +158,7 @@ def test_isothermal():
                                     length_unit="km")
         tb_err.append(em1.tb_planck_k - T)
         # For an isothermal body the only error is the mesh's solid-angle
-        # deficit: B(Tb) = B(T) * Omega_projected / Omega_nominal exactly.
+        # deficit: B(Tb) = B(T) * Omega_projected / Omega_nominal.
         pred = float(observe.planck_nu_temperature(
             observe.planck_nu(T, nu) * em1.omega_projected_sr / em1.omega_nominal_sr, nu))
         tb_pred.append(abs(em1.tb_planck_k - pred))
@@ -145,8 +172,8 @@ def test_isothermal():
     check("emissivity-1 Planck brightness temperature -> T at second order",
           np.all(np.abs(orders(tb_err) - 2) < 0.1),
           f"errors {['%.1e' % e for e in tb_err]} K")
-    # A finite distance: the flux of an isothermal sphere is still
-    # pi R^2 e B / D^2 exactly (it radiates like a point source).
+    # At a finite distance the flux of an isothermal sphere is still
+    # pi R^2 e B / D^2.
     D = 3.0 * R_KM
     mesh = icosphere(6, R_KM)
     near = observe.explicit_geometry(0.0, 0.0, D)
@@ -160,10 +187,15 @@ def test_isothermal():
 
 
 def test_latitude_law():
+    """T = 60 + 70 cos(lat) seen from the equator and the pole matches 400-point quadrature.
+
+    From the second pair of levels on, the order is 2 within 0.25, and the
+    relative error at level 6 is below 2e-4.
+    """
     print("2. latitude law T = 60 + 70 cos(lat), seen from the equator and the pole")
     nu = NU_GHZ * 1e9
     eps = 0.9
-    D = 1.0e8 * R_KM          # parallel-ray limit to ~1e-8
+    D = 1.0e8 * R_KM          # R/D = 1e-8, effectively parallel rays
     x, w = np.polynomial.legendre.leggauss(400)
 
     def B(lat):
@@ -192,6 +224,14 @@ def test_latitude_law():
 
 
 def test_units():
+    """Planck function and flux density against a hand calculation.
+
+    B_nu(100 K, 233 GHz) is 1.5750e-15 W m^-2 Hz^-1 sr^-1 to a relative 1e-3,
+    and a 100 K sphere of radius 1560.8 km at 6.27e8 km gives 3.066 Jy to a
+    relative 2e-3. A mesh in meters and the wavelength route give the same
+    flux to a relative 1e-12, and the Planck minus Rayleigh-Jeans brightness
+    temperature matches its series to 2e-3 K.
+    """
     print("4. units by hand")
     # Hand calculation, constants typed independently to four digits:
     # h nu / k T = 6.626e-34 * 2.33e11 / (1.381e-23 * 100) = 0.11179
@@ -200,7 +240,7 @@ def test_units():
     B = float(observe.planck_nu(100.0, 233e9))
     check("B_nu(100 K, 233 GHz) = 1.575e-15 W m^-2 Hz^-1 sr^-1",
           abs(B / 1.5750e-15 - 1) < 1e-3, f"{B:.5e}")
-    # Omega = pi (1560.8 / 6.27e8)^2 = 1.9467e-11 sr; F = B Omega = 3.066e-26 = 3.066 Jy
+    # Omega = pi (1560.8 / 6.27e8)^2 = 1.9467e-11 sr. F = B Omega = 3.066e-26 = 3.066 Jy
     mesh = icosphere(6, R_KM)
     g = observe.explicit_geometry(0, 0, 6.27e8)
     em = observe.disk_emission(mesh, np.full(len(mesh["faces"]), 100.0), g,
@@ -229,6 +269,10 @@ def test_units():
 
 
 def test_guards():
+    """Open, dented and two-piece meshes raise NonConvexMeshError.
+
+    An inward-wound mesh gives the same flux as the outward-wound one.
+    """
     print("6. meshes that can hide faces are refused")
     mesh = icosphere(3, R_KM)
     g = observe.explicit_geometry(0, 0, 1e6)
@@ -264,12 +308,26 @@ def test_guards():
 # ---------------------------------------------------------------------------
 
 def kernels_present():
+    """Whether the four Europa kernels exist, the kernel directory, and their paths in it."""
     k = REPO / "data" / "kernels"
     need = ["lsk/naif0012.tls", "pck/pck00011.tpc", "spk/de440s.bsp", "spk/jup365.bsp"]
     return all((k / n).exists() for n in need), k, need
 
 
 def test_spice(run_dir):
+    """Sub-Earth point and step weights from SPICE, occultation flags, and a run's Sun direction.
+
+    At 00:00 UTC on 1 January 2025 all time weight falls on step 1 to 1e-9,
+    the nearest step is 1 with an offset below 1e-3 s, the sub-observer point
+    equals ``subpnt`` to 1e-9 deg and rounds to 2.7552 N, 77.6484 E with a
+    light time of 2091.64 s. With a run, its Sun direction agrees with SPICE
+    to 1e-3 deg at three epochs. Skipped without the kernels.
+
+    Parameters
+    ----------
+    run_dir : pathlib.Path or None
+        Europa quickstart run, or None to skip the run check.
+    """
     print("3. SPICE geometry")
     ok, kdir, need = kernels_present()
     if not ok:
@@ -333,11 +391,25 @@ def test_spice(run_dir):
 
 
 def _occultation_by_angles(sp, et_rx):
-    """Classify Europa against Jupiter from Earth with no call to occult:
-    light-time-corrected vectors from spkpos and the bodies' radii from
-    bodvrd. "clear" and "total" are decided with the planet's largest and
-    smallest radius, so they hold for the ellipsoid. Anything between is
-    "edge"."""
+    """Classify Europa against Jupiter as seen from Earth without ``occult``.
+
+    Light-time-corrected vectors come from ``spkpos`` and radii from
+    ``bodvrd``. "clear" and "total" use Jupiter's largest and smallest radius
+    respectively, so they hold for the ellipsoid. Anything between is
+    "edge", and Europa nearer than Jupiter is "in front".
+
+    Parameters
+    ----------
+    sp : module
+        ``spiceypy`` with the kernels loaded.
+    et_rx : float
+        Receive epoch, ephemeris seconds past J2000 [s].
+
+    Returns
+    -------
+    str
+        "in front", "total", "clear" or "edge".
+    """
     e, _ = sp.spkpos("EUROPA", et_rx, "J2000", "CN", "EARTH")
     j, _ = sp.spkpos("JUPITER", et_rx, "J2000", "CN", "EARTH")
     de, dj = float(np.linalg.norm(e)), float(np.linalg.norm(j))
@@ -355,9 +427,18 @@ def _occultation_by_angles(sp, et_rx):
 
 
 def test_occultation_second_date(files):
-    """Jupiter hides Europa from Earth from about 19:31 to 22:11 UTC
-    (received) on 2025-01-08, totally from 19:42 to 22:01 by the angular
-    classification below."""
+    """The occultation flag agrees with an angular classification at five epochs.
+
+    Jupiter hides Europa from Earth from about 19:31 to 22:11 UTC (received)
+    on 8 January 2025, totally from 19:42 to 22:01. The classification at the
+    five epochs must be clear, edge, total, edge, clear, and the flags of
+    ``observer_geometry`` must match it.
+
+    Parameters
+    ----------
+    files : list of str
+        Kernel paths to load.
+    """
     import spiceypy as sp
     expect = {"clear": "visible", "total": "totally occulted",
               "edge": "partially occulted"}
@@ -391,6 +472,24 @@ def test_occultation_second_date(files):
 
 
 def test_time(run_dir):
+    """Matching an observation time to the steps of a Europa run.
+
+    The default mode brackets the emission epoch with steps 25 and 26, with
+    weights that match that epoch to 1e-12 and sum to 1, blends the two
+    temperature frames exactly, and does not warn. The nearest mode picks
+    step 26, 430.1 s away to 1 s, with a rotation offset equal to the
+    rotation rate times the offset to a relative 1e-3, and one warning with
+    ``warn_rotation_deg=0.1`` but none by default. The reported observation time falls on the
+    step to 0.01 s, with the same sub-observer longitude to 1e-6 deg. An
+    epoch occulted by Jupiter is flagged "totally occulted" with a warning, a
+    visible one is flagged "visible", and times outside the run raise
+    ObservationTimeError. Skipped without the kernels or a run.
+
+    Parameters
+    ----------
+    run_dir : pathlib.Path or None
+        Europa quickstart run.
+    """
     print("5. matching a time to the output steps")
     if not kernels_present()[0] or run_dir is None:
         skip("time matching", "needs the Europa kernels and a Europa run")
@@ -410,7 +509,7 @@ def test_time(run_dir):
             sp.unload(f)
     et = run.times().et
 
-    # Default: the requested time is kept; temperatures are interpolated.
+    # Default: the requested time is kept and temperatures are interpolated.
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         g = observe.observer_geometry(run, "2025-01-01T12:00:00")
@@ -449,8 +548,8 @@ def test_time(run_dir):
           again.step == gn.step and abs(again.step_offset_s) < 0.01
           and abs(again.sub_observer_lon - gn.sub_observer_lon) < 1e-6,
           f"{again.step_offset_s:.4f} s")
-    # Jupiter hides Europa from Earth near 19:10 UTC on 2025-01-01 (receive
-    # time) and not at 20:40; checked independently with SPICE occult.
+    # Jupiter hides Europa from Earth at 19:10 UTC (receive time) on the
+    # same day and not at 20:40, as SPICE occult also gives.
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         hidden = observe.observer_geometry(run, "2025-01-01T19:10:00")
@@ -472,6 +571,7 @@ def test_time(run_dir):
 
 
 def main():
+    """Run all checks. Return 1 on a failure, 2 if a check was skipped, else 0."""
     run_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else (
         REPO / "output" / "quickstart_europa_diurnal")
     if not (run_dir / "temperature").is_dir():

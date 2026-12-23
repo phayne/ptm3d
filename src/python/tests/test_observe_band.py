@@ -1,36 +1,23 @@
 #!/usr/bin/env python3
-"""Checks of the thermal-infrared band mode of ptm.observe.
+"""Tests of the thermal-infrared band mode of ``ptm.observe``.
 
     python3 src/python/tests/test_observe_band.py
 
-Every check is against a closed form or an independent quadrature, never
-against the module itself:
-
-1. band radiance: the Gauss-Legendre quadrature over a top-hat band agrees
-   with the closed-form series for the integral of the Planck function, and
-   a tabulated triangular response agrees with a fine trapezoid sum, both to
-   better than 1e-6 relative from 20 K to the temperature of the Sun;
-2. band brightness temperature: inverting the band radiance returns the
-   temperature, and a narrow band reproduces the monochromatic Planck
-   brightness temperature, converging at second order in the band width;
-3. isothermal sphere: the band brightness temperature of an emissivity-1
-   icosphere equals its temperature at every resolution, and its flux
-   converges at second order to e pi (R/D)^2 times the band radiance;
-4. sphere in instantaneous radiative equilibrium at zero phase
-   (T = T_ss cos(i)^(1/4) on the day side): the thermal and reflected
-   fluxes converge with mesh resolution to one-dimensional integrals over
-   the emission cosine (thermal: Gauss-Legendre; reflected: the Lambert
-   sphere's 2/3);
-5. the existing single-frequency calculation is unchanged: its face fluxes
-   equal, bit for bit, those of the original expressions written out here;
-6. inputs that cannot be used are refused;
-7. reflected sunlight at nonzero phase (30, 90 and 150 degrees, where the
-   incidence and emission cosines differ) converges with mesh resolution to
-   the Lambert sphere's phase law [sin a + (pi - a) cos a] / pi;
-8. a sunlit face with zero thermal band radiance gives a NaN ratio of
-   reflected to thermal radiance, with a warning, never inf.
-
-No SPICE kernels or model runs are needed.
+Each check compares with a closed form or an independent quadrature. Group 1
+compares the band radiance of top-hat bands with the series for the Planck
+integral from 20 to 5772 K, and that of a tabulated triangular response with
+a fine trapezoid sum from 20 to 1000 K, both to a relative 1e-6. Group 2
+checks the band brightness temperature, its inverse and its narrow-band
+limit. Group 3 takes an isothermal sphere. Group 4 takes a sphere in
+instantaneous radiative equilibrium at zero phase, T = T_ss cos(i)^(1/4) on
+the day side, against one-dimensional integrals. Group 5 compares the
+single-frequency face fluxes with the same expressions written out here, bit
+for bit. Group 6 requires unusable inputs to raise ValueError or TypeError.
+Group 7 compares reflected sunlight at phase angles of 30, 90 and 150 deg
+with the Lambert sphere phase law [sin a + (pi - a) cos a] / pi. Group 8
+checks the ratio of reflected to thermal radiance when the thermal band
+radiance is zero. No SPICE kernels or model runs are needed. The exit code
+is 1 if any check fails.
 """
 
 import math
@@ -53,22 +40,51 @@ FAILS = []
 
 
 def check(name, ok, detail=""):
+    """Print PASS or FAIL for one check and record a failure."""
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
     if not ok:
         FAILS.append(name)
 
 
 def series_tail(x, terms=4000):
-    """Integral from x to infinity of u^3 / (e^u - 1) du, by the series
-    sum_n e^(-n x) (x^3/n + 3 x^2/n^2 + 6 x/n^3 + 6/n^4)."""
+    """Integral of u^3 / (e^u - 1) from x to infinity, by its series.
+
+    The series is sum_n e^(-n x) (x^3/n + 3 x^2/n^2 + 6 x/n^3 + 6/n^4),
+    summed over n = 1 to ``terms``.
+
+    Parameters
+    ----------
+    x : float
+        Lower limit, h c / (lambda k T).
+    terms : int, optional
+        Number of terms. Default 4000.
+
+    Returns
+    -------
+    float
+        The integral.
+    """
     n = np.arange(1, terms + 1, dtype=np.float64)
     return float(np.sum(np.exp(-n * x) * (x ** 3 / n + 3 * x ** 2 / n ** 2
                                           + 6 * x / n ** 3 + 6 / n ** 4)))
 
 
 def series_band(T, lo_um, hi_um):
-    """Integral of B_lam(T) from lo to hi micrometers, W m^-2 sr^-1."""
-    x_lo = H * C / (lo_um * 1e-6 * K * T)       # the larger x
+    """Integral of the Planck function B_lambda(T) over a wavelength band.
+
+    Parameters
+    ----------
+    T : float
+        Temperature [K].
+    lo_um, hi_um : float
+        Band limits [um].
+
+    Returns
+    -------
+    float
+        Band radiance [W m^-2 sr^-1].
+    """
+    x_lo = H * C / (lo_um * 1e-6 * K * T)       # the larger of the two
     x_hi = H * C / (hi_um * 1e-6 * K * T)
     return 2 * K ** 4 * T ** 4 / (H ** 3 * C ** 2) * (series_tail(x_hi) - series_tail(x_lo))
 
@@ -77,6 +93,14 @@ TEMPS = [20.0, 50.0, 80.0, 100.0, 130.0, 200.0, 300.0, 1000.0, 5772.0]
 
 
 def test_band_radiance():
+    """Band radiance against the Planck series, Stefan-Boltzmann and a trapezoid sum.
+
+    Three top-hat bands match the series from 20 to 5772 K to a relative
+    1e-6. A band from 0.5 um to 10 cm at 300 K gives sigma T^4 / pi to a
+    relative 1e-6. A 5772 K blackbody Sun gives 1361 W m^-2 at 1 au to
+    1 W m^-2. A triangular response read from a file matches a 700,001-point
+    trapezoid sum from 20 to 1000 K to a relative 1e-6.
+    """
     print("1. band radiance against closed forms")
     worst = 0.0
     for lo, hi in ((8.0, 14.0), (10.5, 11.5), (3.0, 50.0)):
@@ -86,7 +110,7 @@ def test_band_radiance():
             worst = max(worst, abs(band.radiance(T) / ref - 1))
     check("top hat vs series, 3 bands x 20-5772 K", worst < 1e-6, f"max rel {worst:.1e}")
 
-    # Stefan-Boltzmann: a band covering essentially all of the emission.
+    # Stefan-Boltzmann: a band holding nearly all of the emission.
     T = 300.0
     full = observe.Band.top_hat(0.5, 1.0e5).radiance(T) * math.pi
     sb = observe.STEFAN_BOLTZMANN * T ** 4
@@ -113,6 +137,13 @@ def test_band_radiance():
 
 
 def test_brightness_temperature():
+    """Band brightness temperature inverts the band radiance and has the right narrow-band limit.
+
+    The inverse returns the temperature to 1e-9 K, zero radiance gives NaN,
+    and for widths from 0.8 to 0.05 um around 10 um the error against the
+    monochromatic Planck brightness temperature converges at order 2 within
+    0.05, ending below 1e-4 K.
+    """
     print("2. band brightness temperature")
     band = observe.Band.top_hat(8.0, 14.0)
     T = np.array([25.0, 60.0, 90.0, 110.0, 130.0, 250.0, 400.0])
@@ -144,6 +175,13 @@ LEVELS = [2, 3, 4, 5, 6]
 
 
 def test_isothermal():
+    """Isothermal 120 K sphere in the 8-14 um band.
+
+    With emissivity 1 the band brightness temperature equals T to 1e-9 K at
+    every level. With emissivity 0.9 the flux converges at order 2 within 0.1
+    to e pi (R/D)^2 times the band radiance, with relative error below 1e-4
+    at level 6.
+    """
     print("3. isothermal sphere")
     band = observe.Band.top_hat(8.0, 14.0)
     T, e = 120.0, 0.9
@@ -170,6 +208,12 @@ def test_isothermal():
 
 
 def test_radiative_equilibrium():
+    """Sphere in instantaneous radiative equilibrium seen at zero phase.
+
+    The thermal and reflected fluxes approach their one-dimensional
+    references with an error that falls at every level and is below a
+    relative 1e-3 at level 6.
+    """
     print("4. sphere in radiative equilibrium at zero phase")
     band = observe.Band.top_hat(8.0, 14.0)
     e, S, T_ss = 0.9, 50.0, 130.0
@@ -183,8 +227,9 @@ def test_radiative_equilibrium():
     L = np.array([series_band(T_ss * m ** 0.25, 8.0, 14.0) for m in mu])
     omega_scale = 2 * math.pi * (R_KM / D_KM) ** 2
     F_th_ref = omega_scale * e * float(np.sum(0.5 * w * L * mu))
-    # Reflected: a Lambert sphere at zero phase reflects (2/3) of a disk of
-    # the same reflectance facing the Sun.
+    # Reflected: a Lambert sphere at zero phase reflects 2/3 of what a disk of
+    # the same reflectance facing the Sun reflects. The reflectance is 1 - e,
+    # and f_sun is the fraction of the solar flux in the band.
     f_sun = math.pi * series_band(observe.SUN_TEMPERATURE_K, 8.0, 14.0) / (
         observe.STEFAN_BOLTZMANN * observe.SUN_TEMPERATURE_K ** 4)
     F_r_ref = (2.0 / 3.0) * (1 - e) * f_sun * S * (R_KM / D_KM) ** 2
@@ -218,6 +263,10 @@ def test_radiative_equilibrium():
 
 
 def test_single_frequency_unchanged():
+    """Single-frequency face fluxes and solid angle equal the written-out expressions.
+
+    Equality is bit for bit, for one distant geometry and one at four radii.
+    """
     print("5. single-frequency surface mode unchanged")
     mesh = icosphere(4, R_KM)
     rng = np.random.default_rng(7)
@@ -227,7 +276,7 @@ def test_single_frequency_unchanged():
         geom = observe.explicit_geometry(lat, lon, d)
         em = observe.disk_emission(mesh, T, geom, emissivity=0.9,
                                    frequency_ghz=233.0, length_unit="km")
-        # The original expressions, written out.
+        # Projected solid angle and flux of each face, written out.
         dm = observe.disk_mesh(mesh, length_unit="km")
         P = np.asarray(geom.observer_km, dtype=np.float64) * 1000.0
         D = float(np.linalg.norm(P))
@@ -245,6 +294,12 @@ def test_single_frequency_unchanged():
 
 
 def test_refusals():
+    """Five unusable inputs raise ValueError or TypeError.
+
+    They are reflected light without ``direct_solar``, emissivity 1.2,
+    reversed band limits, response wavelengths not increasing, and a response
+    that is zero everywhere.
+    """
     print("6. refusals")
     mesh = icosphere(2, R_KM)
     n = len(mesh["faces"])
@@ -275,6 +330,11 @@ def test_refusals():
 
 
 def test_reflected_phase():
+    """Reflected flux at 30, 90 and 150 deg phase approaches the Lambert phase law.
+
+    At each phase the error falls at every level from 3 to 6 and is below a
+    relative 1e-3 at level 6.
+    """
     print("7. reflected sunlight at nonzero phase: Lambert sphere phase law")
     band = observe.Band.top_hat(8.0, 14.0)
     e, S = 0.9, 50.0
@@ -308,6 +368,14 @@ def test_reflected_phase():
 
 
 def test_zero_thermal_radiance():
+    """The reflected-to-thermal ratio is NaN, with one warning, when the thermal radiance is zero.
+
+    The band radiance at 1 K is zero. All faces sunlit at 1 K give NaN face
+    maximum and disk ratios, one "zero thermal" warning, and no infinite
+    face brightness temperature. One unlit face at 1 K gives finite ratios
+    and no warning. With reflected light off, the ratios are 0 with no
+    warning.
+    """
     print("8. reflected/thermal ratio when the thermal radiance is zero")
     band = observe.Band.top_hat(8.0, 14.0)
     mesh = icosphere(2, R_KM)
@@ -340,6 +408,7 @@ def test_zero_thermal_radiance():
 
 
 def main():
+    """Run all checks. Return 1 if any fails, else 0."""
     test_band_radiance()
     test_brightness_temperature()
     test_isothermal()

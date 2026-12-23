@@ -1,24 +1,16 @@
 #!/usr/bin/env python3
-"""What an ice file in statistics/ is: verified from its record, never assumed.
+"""Tests that the kind of an ice file in statistics/ is read from its record.
 
-``statistics/ice_depth.bin`` was the flux-threshold depth before the retention
-criterion and is the retention depth since. A run into a reused directory, or
-a merge into one, could leave one next to the other's record, and every reader
-presented it as the retention depth. ``ptm.ice_products`` decides from
-``ice_retention.txt`` and the bytes on disk. Both directions are asserted:
-
-1. a retention product whose files match the record's checksums is accepted
-   as such by ``ptm.ice_products``, ``Results.stat`` (no warning), the site
-   lookup script and the viewer label;
-2. an ``ice_depth.bin`` with no record (an engine before the retention
-   criterion) is the legacy flux depth: ``Results.stat`` warns and says so,
-   the lookup and the label call it the flux-threshold depth;
-3. a file that does not match the record (a stale flux file next to a newer
-   record), a record without checksums, and a companion without a record are
-   refused: ``Results.stat`` raises, the lookup withholds the value, the label
-   says "Criterion Unverified".
-
-No engine, no GPU. Run directly::
+``statistics/ice_depth.bin`` holds the flux-threshold depth when written by an
+engine without the retention criterion and the retention depth otherwise.
+``ptm.ice_products`` determines which from ``ice_retention.txt`` and the CRC-32
+of the files on disk. The tests check that a retention product matching its
+record is accepted by ``ptm.ice_products``, ``Results.stat``, the site lookup
+script and the viewer label, that an ``ice_depth.bin`` with no record is
+labeled the flux-threshold depth with a warning, and that a file not matching
+the record, a record without checksums and a companion without a record are
+all unverified. The viewer label is checked only where PyQt6 is installed. No
+engine is needed. Run directly. The exit code is 1 if any test fails::
 
     python3 src/python/tests/test_ice_products.py
 """
@@ -48,12 +40,25 @@ LOOKUP = REPO_ROOT / "scripts" / "property_maps" / "lookup_face_at_site.py"
 
 
 def _bin_bytes(values):
+    """Bytes of a statistics file: uint32 count, then little-endian float32."""
     values = np.asarray(values, dtype="<f4")
     return struct.pack("<I", values.size) + values.tobytes()
 
 
 def write_retention(stats, n, depth=0.05, checksums=True):
-    """The six retention files and their record, as the engine writes them."""
+    """Write the six retention files and their ``ice_retention.txt`` record.
+
+    Parameters
+    ----------
+    stats : pathlib.Path
+        Statistics directory, created if absent.
+    n : int
+        Number of faces.
+    depth : float, optional
+        Value of every ``ice_depth.bin`` entry [m]. Default 0.05.
+    checksums : bool, optional
+        Add a ``file_crc32`` line per file to the record. Default True.
+    """
     stats.mkdir(parents=True, exist_ok=True)
     files = {
         "ice_depth.bin": np.full(n, depth),
@@ -74,9 +79,23 @@ def write_retention(stats, n, depth=0.05, checksums=True):
 
 
 def _plain_ply(path):
-    """The input-mesh layout the lookup script reads: float32 xyz, faces with
-    no extra properties (it cannot read the engine's mesh.ply, whose faces
-    carry latitude and longitude)."""
+    """Write a lunar-radius icosphere as a PLY the lookup script can read.
+
+    Vertices are float32 x, y, z [m] and each face is a uchar count and three
+    int32 indices with no other property. The lookup script reads 13-byte face
+    records, so it cannot read the engine's mesh.ply, whose faces also carry
+    latitude and longitude.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        Output file.
+
+    Returns
+    -------
+    pathlib.Path
+        ``path``.
+    """
     v, f = _icosphere(2)
     v = v * 1737.4e3
     with open(path, "wb") as h:
@@ -91,6 +110,19 @@ def _plain_ply(path):
 
 
 def lookup(run):
+    """Run the lookup script at latitude 0, longitude 0 and return its ice_depth line.
+
+    Parameters
+    ----------
+    run : pathlib.Path
+        Run directory with a ``statistics`` subdirectory.
+
+    Returns
+    -------
+    str
+        The first output line starting with ``ice_depth``. The script must
+        exit with code 0.
+    """
     mesh = _plain_ply(run / "plain.ply")
     r = subprocess.run([sys.executable, str(LOOKUP), "--mesh", str(mesh),
                         "--stats-dir", str(run / "statistics"), "--lat", "0", "--lon", "0"],
@@ -110,6 +142,13 @@ def _gui_label():
 
 
 def test_verified_retention_is_accepted(tmp):
+    """Retention files matching their checksums are accepted by every reader.
+
+    Each file has the retention criterion, ``Results.stat`` returns 0.05 with
+    no warning, ``ice_provenance()`` is verified, the lookup line contains
+    "ice table at depth after the retention age" and 0.05000 m, and the label
+    is "Ice Table Depth (m)".
+    """
     run = make_run(tmp / "verified")
     res = Results(run)
     write_retention(run / "statistics", res.n_faces)
@@ -131,6 +170,13 @@ def test_verified_retention_is_accepted(tmp):
 
 
 def test_no_record_is_the_legacy_flux_depth(tmp):
+    """An ``ice_depth.bin`` without a record is read as the flux-threshold depth.
+
+    The criterion is the legacy flux one, ``Results.stat`` returns 0.02 with a
+    warning containing "NOT the ice-table depth", the lookup line contains
+    "flux-threshold depth" and 0.02000 m, and the label is
+    "Ice Depth, Flux Criterion, Legacy Run (m)".
+    """
     run = make_run(tmp / "legacy")
     res = Results(run)
     (run / "statistics" / "ice_depth.bin").write_bytes(_bin_bytes(np.full(res.n_faces, 0.02)))
@@ -151,11 +197,18 @@ def test_no_record_is_the_legacy_flux_depth(tmp):
 
 
 def test_stale_file_next_to_a_record_is_refused(tmp):
+    """An ``ice_depth.bin`` that does not match its record checksum is unverified.
+
+    The reason names the checksum, ``Results.stat`` and ``require_retention``
+    raise IceProvenanceError, the lookup line contains "UNVERIFIED" and
+    "withheld" without the value 0.30000, the label ends
+    in "[Criterion Unverified]", and the unchanged retention class file stays
+    verified.
+    """
     run = make_run(tmp / "stale")
     res = Results(run)
     write_retention(run / "statistics", res.n_faces)
-    # A later run with an engine from before the retention criterion writes
-    # its flux ice_depth.bin over the retention one and leaves the record.
+    # Overwrite ice_depth.bin with a flux depth and keep the retention record.
     (run / "statistics" / "ice_depth.bin").write_bytes(_bin_bytes(np.full(res.n_faces, 0.3)))
     p = ice_products.provenance(run / "statistics")
     assert p.criterion == ice_products.UNVERIFIED and "checksum" in p.reason, p
@@ -180,6 +233,10 @@ def test_stale_file_next_to_a_record_is_refused(tmp):
 
 
 def test_record_without_checksums_is_unverified(tmp):
+    """With no checksum lines in the record, every retention file is unverified.
+
+    ``Results.stat("ice_retention_class")`` raises IceProvenanceError.
+    """
     run = make_run(tmp / "nochecksum")
     res = Results(run)
     write_retention(run / "statistics", res.n_faces, checksums=False)
@@ -194,6 +251,11 @@ def test_record_without_checksums_is_unverified(tmp):
 
 
 def test_companion_without_record_is_unverified(tmp):
+    """A retention class file without a record is unverified.
+
+    With no ``ice_depth.bin``, ``provenance`` returns None, and the lookup
+    line for ice_depth contains "missing".
+    """
     run = make_run(tmp / "orphan")
     res = Results(run)
     (run / "statistics" / "ice_retention_class.bin").write_bytes(_bin_bytes(np.ones(res.n_faces)))
@@ -205,6 +267,7 @@ def test_companion_without_record_is_unverified(tmp):
 
 
 def test_non_ice_fields_are_untouched(tmp):
+    """A temperature statistic reads with no warning and keeps its label."""
     run = make_run(tmp / "plain")
     res = Results(run)
     with warnings.catch_warnings():
@@ -224,6 +287,7 @@ TESTS = [
 
 
 def main():
+    """Run every test in a temporary directory. Return 1 if any fails, else 0."""
     tmp = Path(tempfile.mkdtemp(prefix="ptm_ice_products_"))
     failures = 0
     try:
