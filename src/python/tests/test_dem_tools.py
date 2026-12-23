@@ -10,8 +10,8 @@ page list matches its stack, and the runner looks in build/bin first. The
 smoke checks need ``build/bin/dtm_to_ply_delaunay`` and the GDAL Python
 bindings: they write a synthetic south-polar GeoTIFF, convert it with and
 without ROI options, and check the PLY (triangles, index range, radii, ROI
-extent, point count, density grading, repeatability) and the refusal of an ROI
-that selects no points. The file builds nothing. A missing prerequisite is a
+extent, point count, density grading, repeatability) and the error exit for an
+ROI that selects no points. The file builds nothing. A missing prerequisite is a
 SKIP with the reason, never a pass. Run directly, the script exits 1 if any
 check failed or raised, 0 otherwise::
 
@@ -102,7 +102,10 @@ def _scratch() -> Path:
 # ---------------------------------------------------------------------------
 
 def _implemented_flags(cpp_path: Path) -> set[str]:
-    """Return the ``--flags`` a C++ source compares with ``arg == "..."``, or raise :class:`Skip` if it is missing."""
+    """Return the ``--flags`` a C++ source compares with ``arg == "..."``.
+
+    Raises :class:`Skip` if the source is missing.
+    """
     if not cpp_path.is_file():
         raise Skip(f"source not found: {cpp_path}")
     text = cpp_path.read_text(encoding="utf-8", errors="replace")
@@ -110,7 +113,9 @@ def _implemented_flags(cpp_path: Path) -> set[str]:
 
 
 def _emitted_flags(runner_path: Path) -> set[str]:
-    """Return every quoted ``"--flag"`` from ``class DEMConvertThread`` to the end of the runner source.
+    """Return every quoted ``"--flag"`` in the runner source.
+
+    The search runs from ``class DEMConvertThread`` to the end of the file.
 
     Raises :class:`Skip` if the runner is missing.
     """
@@ -139,7 +144,7 @@ def test_every_flag_the_gui_emits_is_implemented_by_the_converter():
 
 
 def test_the_dead_flag_still_announces_itself():
-    """The converter source still holds the warning that ``--south-pole-coords`` is not implemented.
+    """The converter source still warns that ``--south-pole-coords`` is not implemented.
 
     The flag is parsed and never used but has a GUI checkbox. Implementing it
     means updating this test and docs/dem-to-mesh-workflow.md.
@@ -216,9 +221,10 @@ def test_the_nav_rail_still_offers_the_three_surviving_pages():
 
 
 def test_the_runner_prefers_the_in_repo_build_directory():
-    """``_find_executable`` names "build" before "dtm", so build/bin is searched before the standalone dtm/ directory.
+    """``_find_executable`` names "build" before "dtm".
 
-    Binaries in dtm/ are not built from this checkout.
+    So build/bin is searched before the standalone dtm/ directory. Binaries
+    in dtm/ are not built from this checkout.
     """
     text = RUNNER_PY.read_text(encoding="utf-8", errors="replace")
     block = text[text.index("def _find_executable"):text.index("def _missing_executable_message")]
@@ -231,7 +237,10 @@ def test_the_runner_prefers_the_in_repo_build_directory():
 
 
 def test_the_missing_binary_message_names_the_build_target_and_gdal():
-    """The runner's missing-executable message mentions "cmake --build", "GDAL" and "INSTALL.md"."""
+    """The runner's missing-executable message names the build command, GDAL and INSTALL.md.
+
+    The checked strings are "cmake --build", "GDAL" and "INSTALL.md".
+    """
     text = RUNNER_PY.read_text(encoding="utf-8", errors="replace")
     block = text[text.index("def _missing_executable_message"):text.index("def _require_posix_pipes")]
     for needle in ("cmake --build", "GDAL", "INSTALL.md"):
@@ -385,7 +394,10 @@ def _read_ply(path: Path) -> Mesh:
 
 
 def _geodesic_km(lat1, lon1, lat2, lon2, radius_m=MOON_RADIUS_M):
-    """Return the haversine great-circle distance [km] between two points [deg] on a sphere of radius ``radius_m`` [m]."""
+    """Return the haversine great-circle distance [km] between two points [deg].
+
+    The sphere has radius ``radius_m`` [m].
+    """
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dlat = p2 - p1
     dlon = math.radians(lon2 - lon1)
@@ -434,8 +446,8 @@ def test_a_whole_dtm_converts_to_a_sane_mesh():
 
     The mesh has more than 1000 vertices, more faces than vertices, triangles
     only, indices in range, a radius spread within 1 m of the elevation
-    spread, radii within 2000 m of the body radius and every latitude at or
-    below -89 deg.
+    spread, a smallest vertex radius within 2000 m of the body radius and
+    every latitude at or below -89 deg.
     """
     out, proc = _run_convert(
         ["--downsample", 2, "--body-radius", MOON_RADIUS_M], "full.ply"
@@ -535,7 +547,10 @@ def test_roi_flags_actually_restrict_the_extent_and_grade_the_density():
 
 
 def test_the_same_command_twice_gives_the_same_mesh():
-    """Two runs with the same ROI arguments write identical files (the thinning RNG has a fixed seed)."""
+    """Two runs with the same ROI arguments write identical files.
+
+    The thinning RNG has a fixed seed.
+    """
     args = [
         "--downsample", 1,
         "--body-radius", MOON_RADIUS_M,
@@ -553,8 +568,10 @@ def test_the_same_command_twice_gives_the_same_mesh():
 
 
 def test_conversion_refuses_instead_of_writing_an_empty_mesh():
-    """An ROI centered at 45 N on the south-polar raster exits nonzero, writes no file, says "empty" and prints no "nan".
+    """An ROI that selects no points fails the conversion and writes no file.
 
+    The ROI is centered at 45 N on the south-polar raster. The converter exits
+    nonzero, its output contains "empty" and no "nan", and no file is written.
     The GUI keys on the exit code, so an empty mesh written with exit 0
     would be loaded as a converted result.
     """
@@ -616,7 +633,10 @@ TESTS = [
 
 
 def _pytest_wrap():
-    """Under pytest, replace each test with a wrapper that turns :class:`Skip` into ``pytest.skip``."""
+    """Under pytest, replace each test with a wrapper.
+
+    The wrapper turns :class:`Skip` into ``pytest.skip``.
+    """
     try:
         import pytest
     except ImportError:
@@ -639,7 +659,10 @@ _pytest_wrap()
 
 
 def main():
-    """Run every test, print PASS, SKIP, FAIL or ERROR and a summary, and return 1 on any failure, else 0."""
+    """Run every test, print PASS, SKIP, FAIL or ERROR and a summary.
+
+    Returns 1 on any failure, else 0.
+    """
     failures = skipped = 0
     # TESTS holds the unwrapped originals (it is built before _pytest_wrap
     # rebinds the module globals), so Skip arrives here as an exception.

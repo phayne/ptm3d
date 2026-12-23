@@ -98,7 +98,11 @@ class Skip(unittest.SkipTest):
 
 
 def deny_list_path():
-    """Return ``$PTM3D_SENSITIVE_IDENTIFIERS`` if set, else ``~/.ptm3d/sensitive_identifiers.json``."""
+    """Return the deny-list path.
+
+    This is ``$PTM3D_SENSITIVE_IDENTIFIERS`` if set, else
+    ``~/.ptm3d/sensitive_identifiers.json``.
+    """
     override = os.environ.get("PTM3D_SENSITIVE_IDENTIFIERS", "").strip()
     if override:
         return Path(override).expanduser()
@@ -132,7 +136,10 @@ def load_deny_list():
 
 
 def tracked_files(root=REPO_ROOT):
-    """Return every path ``git ls-files`` lists under ``root``, or raise :class:`Skip` if git is missing or fails."""
+    """Return every path ``git ls-files`` lists under ``root``.
+
+    Raises :class:`Skip` if git is missing or fails.
+    """
     if not Path(GIT).exists():                            # pragma: no cover
         raise Skip(f"the working git binary is not at {GIT}")
     result = subprocess.run([GIT, "-C", str(root), "ls-files", "-z"],
@@ -304,7 +311,10 @@ def test_no_sensitive_identifier_is_in_the_tracked_tree():
 
 
 def test_the_check_can_actually_fail():
-    """A planted literal in a tracked file is found, a clean file is not, and ``allow_paths`` exempts the planted file."""
+    """A planted literal in a tracked file is found and a clean file is not.
+
+    ``allow_paths`` exempts the planted file.
+    """
     literals, regexes, _allow = load_deny_list()
     term = literals[0] if literals else None
     if term is None:
@@ -331,8 +341,9 @@ def test_the_check_can_actually_fail():
 
 
 def test_a_file_NAME_carrying_a_term_is_found():
-    """A ``.ply`` whose name contains a literal is reported at line 0, and a generically named one is not.
+    """A ``.ply`` whose name contains a literal is reported at line 0.
 
+    A generically named one is not.
     The ``.ply`` contents are never read, so only the name check can find it.
     Skips when no literal is a legal file-name fragment.
     """
@@ -365,8 +376,10 @@ def test_a_file_NAME_carrying_a_term_is_found():
 
 
 def test_a_coordinate_written_SHORT_is_found_and_a_longer_number_is_not():
-    """A listed coordinate truncated or rounded to three decimals is found, in contents and in a file name.
+    """A listed coordinate shortened to three decimals is found.
 
+    Truncated to three decimals it is found in contents and in a file name,
+    rounded to three decimals in contents.
     A longer number that begins with the same three decimals is not reported
     by a short-form pattern. The values are built from the list at run time.
     Skips when every multi-decimal literal already has its three-decimal form
@@ -376,8 +389,9 @@ def test_a_coordinate_written_SHORT_is_found_and_a_longer_number_is_not():
     listed = {str(t).strip() for t in literals}
 
     def _shortenable(t):
-        """True for a decimal literal with more than three decimals whose three-decimal truncation is not itself listed.
+        """True for a decimal literal with more than three decimals.
 
+        Its three-decimal truncation must not itself be listed.
         A listed short form would be found by the plain literal matcher, and
         the test would then pass without the derived patterns.
         """
@@ -470,7 +484,10 @@ def test_the_known_benign_files_stay_unreported():
 
 
 def test_a_spice_text_kernel_is_read():
-    """A literal inside ``.tf`` and ``.tpc`` text kernels is found by content, and inside ``.bsp`` and ``.bpc`` it is not."""
+    """A literal inside ``.tf`` and ``.tpc`` text kernels is found by content.
+
+    Inside ``.bsp`` and ``.bpc`` it is not.
+    """
     literals, regexes, _allow = load_deny_list()
     term = literals[0] if literals else None
     if term is None:
@@ -494,9 +511,9 @@ def test_a_spice_text_kernel_is_read():
 
 
 def test_the_untracked_working_tree_is_not_scanned():
-    """A literal in an untracked file of the checkout produces no hit.
+    """In a throwaway repository, a literal in an untracked file produces no hit.
 
-    Local overlays and run directories inside the checkout may hold the terms.
+    Local overlays and run directories inside a checkout may hold the terms.
     """
     literals, regexes, _allow = load_deny_list()
     term = literals[0] if literals else None
@@ -524,7 +541,10 @@ CHECKS = [
 
 
 def main():
-    """Run every check, print PASS, SKIP or FAIL and a summary, and return 1 if any failed, else 0."""
+    """Run every check, print PASS, SKIP or FAIL and a summary.
+
+    Returns 1 if any check failed, else 0.
+    """
     failed = skipped = 0
     for check in CHECKS:
         try:

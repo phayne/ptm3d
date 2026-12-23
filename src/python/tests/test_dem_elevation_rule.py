@@ -67,7 +67,10 @@ def _gdal():
 
 
 def _cases():
-    """Return the rows of dem_elevation_cases.tsv as lists of 11 strings, skipping blanks and comments."""
+    """Return the rows of dem_elevation_cases.tsv as lists of 11 strings.
+
+    Blank lines and comment lines are skipped.
+    """
     out = []
     for line in CASES.read_text().splitlines():
         if not line.strip() or line.startswith("#"):
@@ -80,7 +83,10 @@ def _cases():
 
 # ---------------------------------------------------------------- the rule
 def test_python_rule_matches_the_case_table():
-    """dem_elevation.resolve gives each table row's scale and offset (relative 1e-9) or raises for ERROR rows."""
+    """dem_elevation.resolve gives each table row's scale and offset, or raises for ERROR rows.
+
+    Values match to 1e-9 times max(1, |expected|).
+    """
     o = (lambda s: None if s == "-" else float(s))
     bad = []
     for c in _cases():
@@ -98,7 +104,10 @@ def test_python_rule_matches_the_case_table():
 
 
 def test_python_pds_keywords_match_the_case_table():
-    """pds_number_from_json gives each PDS table row's value (to 1e-9), None for NONE, or raises for ERROR."""
+    """pds_number_from_json gives each PDS table row's value, None for NONE, or raises for ERROR.
+
+    Values match to 1e-9.
+    """
     bad = []
     for line in PDS_CASES.read_text().splitlines():
         if not line.strip() or line.startswith("#"):
@@ -160,7 +169,10 @@ def _write_polar(path, array, gdal_type, scale=None, offset=None, nodata=None):
 
 
 def _convert(src, out, extra=()):
-    """Run dtm_to_ply_delaunay on ``src`` with ``--body-radius R --no-qc`` and return the CompletedProcess."""
+    """Run dtm_to_ply_delaunay on ``src`` and return the CompletedProcess.
+
+    The arguments are ``--body-radius R --no-qc`` followed by ``extra``.
+    """
     exe = _bin("dtm_to_ply_delaunay")
     return subprocess.run([str(exe), str(src), str(out), "--body-radius", str(R), "--no-qc"]
                           + list(extra), capture_output=True, text=True, timeout=600)
@@ -220,7 +232,10 @@ def _dtm_case(tag, array, gdal_type, scale, offset, expected_shift, extra=()):
 
 
 def test_dtm_reference_radius_above_the_body_radius_is_kept():
-    """Int16, scale 0.5 and offset R + 600 m give heights DN * 0.5 + 600 m, and the log names the file-metadata scale."""
+    """Int16, scale 0.5 and offset R + 600 m give heights DN * 0.5 + 600 m.
+
+    The log names the scale as coming from the file metadata.
+    """
     gdal, _, np = _gdal()
     proc = _dtm_case("lola_r_plus_600", _dn_grid(np), gdal.GDT_Int16, 0.5, R + 600.0, 600.0)
     assert "Elevation: height (m) = stored value * 0.5 [file metadata]" in proc.stdout, \
@@ -240,7 +255,9 @@ def test_dtm_float_meters_without_metadata_is_unchanged():
 
 
 def test_dtm_kilometers_without_a_unit_stop_with_an_error():
-    """Kilometer heights with offset 1737.4 and no unit exit nonzero, write no mesh and name kilometers.
+    """Kilometer heights with offset 1737.4 and no unit stop with an error.
+
+    The converter exits nonzero, writes no mesh and names kilometers.
 
     With ``--elev-scale 1000 --elev-offset 0`` the same file converts to the
     heights in meters (to 1e-2 m).
@@ -313,7 +330,9 @@ END
 
 
 def test_dtm_jpeg2000_label_keywords_are_read():
-    """A PDS label over a JPEG 2000 file with scale 0.5 and offset R + 600 m gives heights DN * 0.5 + 600 m.
+    """A PDS label over a JPEG 2000 file gives heights DN * 0.5 + 600 m.
+
+    The label carries scale 0.5 and offset R + 600 m.
 
     Skips when GDAL has no JP2OpenJPEG driver, or after the height check when
     GDAL reads the label scale itself, since then the label-keyword fallback
@@ -406,7 +425,11 @@ def _dem_mesh(tag, array, gdal_type, scale=None, offset=None, extra=()):
 
 
 def _assert_heights(tag, proc, topo, want_m):
-    """Assert exit 0, stored heights equal ``want_m`` and vertex radii equal R + ``want_m``, both to 1e-6 m."""
+    """Assert exit 0 and heights of ``want_m`` in the topo file.
+
+    Stored heights equal ``want_m`` and vertex radii equal R + ``want_m``,
+    both to 1e-6 m.
+    """
     import numpy as np
     assert proc.returncode == 0, f"{tag}: exit {proc.returncode}\n{proc.stdout[-1500:]}{proc.stderr[-800:]}"
     verts, elev = _read_topo(topo)
@@ -433,7 +456,10 @@ def test_dem_mesh_scaled_integers_use_the_file_scale():
 
 
 def test_dem_mesh_integers_without_a_scale_stop_with_an_error():
-    """Int16 with no scale exits nonzero and writes no topo file. With elevation_scale 0.5 it gives 1000 m."""
+    """Int16 with no scale exits nonzero and writes no topo file.
+
+    With an elevation_scale argument of 0.5 the same file gives 1000 m.
+    """
     gdal, _, np = _gdal()
     proc, topo = _dem_mesh("int_bare", np.full((36, 72), 2000, np.int16), gdal.GDT_Int16)
     assert proc.returncode != 0 and not topo.exists(), (
@@ -460,7 +486,10 @@ TESTS = [
 
 
 def _pytest_wrap():
-    """Under pytest, replace each test with a wrapper that turns :class:`Skip` into ``pytest.skip``."""
+    """Under pytest, replace each test with a wrapper.
+
+    The wrapper turns :class:`Skip` into ``pytest.skip``.
+    """
     try:
         import pytest
     except ImportError:

@@ -5,7 +5,8 @@ Every site, coordinate, file name and number in this module is invented. The
 keys start with ``SYN-``. ``gui_core.curated_sites`` ships an empty table and
 reads its real entries from a local overlay outside the repository, so tests of
 the registry machinery (lookup, the not-placed sentinel, provenance text, the
-refusal list, status probes) run on these entries instead. :func:`install`
+not-curated and defective-view-factor lists, status probes) run on these
+entries instead. :func:`install`
 writes the files and an overlay JSON under a given directory and loads them
 through ``curated_sites.reload_registry``, the same parser a user's overlay
 goes through. Tests that compare the registry with real files on disk still
@@ -49,7 +50,7 @@ def _write_csr(path, n_faces, nnz, geomhash):
     The file is 12 + 8 (n + 1) + 8 + 8 nnz bytes: int32 face count and float64
     geometry hash, int64 row offsets 0..n, int64 nonzero count, and nnz zeroed
     8-byte entries. This is the size ``CuratedSiteViewFactors.disk_bytes``
-    expects, so the truncation check sees a complete file.
+    expects, so the truncation check has a complete file to compare against.
 
     Parameters
     ----------
@@ -70,7 +71,11 @@ def _write_csr(path, n_faces, nnz, geomhash):
 
 
 def _write_stub(path, rows):
-    """Write an 80-byte empty H-matrix stub: magic, version, ``rows`` rows and columns, then zeros."""
+    """Write an 80-byte empty H-matrix stub.
+
+    The stub holds the magic, the version, ``rows`` rows and columns, then
+    zeros.
+    """
     blob = struct.pack("<II", HMAT_MAGIC, HMAT_VERSION)
     blob += struct.pack("<QQ", rows, rows)
     blob += b"\0" * (80 - 8 - 16 - 8)

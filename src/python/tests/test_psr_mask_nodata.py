@@ -11,8 +11,9 @@ NaN, run the converter in-process, and read ``psr_mask.tif`` back with
 rasterio (the writer uses osgeo.gdal). They cover unresolved facets (linear and
 idw interpolation), a clean patch that still carries both classes, the raw
 nodata value under both nodata conventions, the classifier on numpy alone,
-``--resume`` over a stale mask, and refusal of non-finite or negative
-threshold and clip-radius options. A check that lacks numpy, rasterio, scipy
+``--resume`` over a stale mask, and rejection of a non-finite
+``--psr-threshold`` and of a non-finite or negative
+``--psr-clip-radius-km``. A check that lacks numpy, rasterio, scipy
 or the converter is reported as SKIP. The script prints PASS, SKIP or FAIL per
 check and exits 1 if any check failed, 0 otherwise.
 
@@ -154,7 +155,9 @@ def _converter():
 # ---------------------------------------------------------------------------
 
 def _patch(root, poison=True):
-    """Write a synthetic results directory: ascii ``mesh.ply`` and ``statistics/direct_solar_max.bin``.
+    """Write a synthetic results directory with ``mesh.ply`` and ``direct_solar_max.bin``.
+
+    The mesh is ascii PLY and the statistic lies under ``statistics/``.
 
     ``direct_solar_max`` is LIT_W_M2 except on the central block (|east| and
     |north| < 700 m), which is SHADOWED_W_M2. With ``poison``, N_POISONED
@@ -290,7 +293,7 @@ def _convert(mod, mesh_path, stats_dir, out_dir, extra=()):
     except SystemExit as exc:
         if exc.code:
             # sys.exit("message") carries the message as the code, which
-            # identifies the refusal.
+            # names the option that was rejected.
             raise AssertionError(f"the converter exited {exc.code}")
     finally:
         sys.argv = argv
@@ -320,7 +323,9 @@ def _forward_south_polar_stereo(lat_deg, lon_deg, center_lon_deg, radius):
 
 
 def _pixels_at(ds, lat, lon, idx):
-    """Return the raster (row, col) of each facet in ``idx``, asserting each lies inside the raster.
+    """Return the raster (row, col) of each facet in ``idx``.
+
+    Asserts that each lies inside the raster.
 
     The central meridian is taken as 0 deg.
     """
@@ -379,7 +384,9 @@ def check_an_unresolved_facet_is_not_stamped_lit(tmp):
 # ---------------------------------------------------------------------------
 
 def check_a_resolved_patch_still_carries_both_classes(tmp):
-    """With no NaN facet, sampled shadowed facets read >= 0.5 and sampled lit facets <= 0.5, none nodata.
+    """With no NaN facet, both classes appear and no sampled facet is nodata.
+
+    Sampled shadowed facets read >= 0.5 and sampled lit facets <= 0.5.
 
     Samples are every 13th shadowed facet and every 37th facet of the lit ring.
     """
@@ -421,7 +428,11 @@ def check_a_resolved_patch_still_carries_both_classes(tmp):
 # ---------------------------------------------------------------------------
 
 def check_nodata_cannot_be_mistaken_for_either_class(tmp):
-    """Under the default and the ``nan`` nodata value, the raster declares nodata and no raw value at a NaN facet lies within 0.5 of 0 or 1."""
+    """The raw nodata value cannot be read as either class.
+
+    Under the default and the ``nan`` nodata value the raster declares nodata,
+    and no raw value at a NaN facet lies within 0.5 of 0 or 1.
+    """
     np = _need("numpy")
     rasterio = _need("rasterio")
     _need("scipy")
@@ -436,7 +447,7 @@ def check_nodata_cannot_be_mistaken_for_either_class(tmp):
                        Path(tmp) / f"raw_cog_{tag}", extra=extra)
         with rasterio.open(out) as ds:
             pix = _pixels_at(ds, lat, lon, poisoned)
-            raw = ds.read(1)          # unmasked, as a reader ignoring nodata sees it
+            raw = ds.read(1)          # unmasked, as read by a program that ignores nodata
             declared = ds.nodata
         vals = np.array([raw[r, c] for (r, c) in pix], dtype=np.float64)
         assert declared is not None, (
@@ -488,7 +499,11 @@ def check_idw_cannot_refill_an_unresolved_pixel(tmp):
 # ---------------------------------------------------------------------------
 
 def check_the_classifier_refuses_every_non_finite_input():
-    """psr_mask_values at threshold 1.0 gives 1, 1, 0, 0 for 0, 0.5, 1, 2 and NaN for NaN, +inf and -inf."""
+    """psr_mask_values gives NaN for every non-finite input.
+
+    At threshold 1.0 it gives 1, 1, 0, 0 for 0, 0.5, 1, 2 and NaN for NaN,
+    +inf and -inf.
+    """
     np = _need("numpy")
     fn = _rule()
     src = np.array([0.0, 0.5, 1.0, 2.0, np.nan, np.inf, -np.inf])
@@ -529,7 +544,9 @@ def _relight(stats_dir, n_faces, poisoned):
 # ---------------------------------------------------------------------------
 
 def check_resume_does_not_keep_a_mask_written_by_the_old_rule(tmp):
-    """``--resume`` redoes an all-zero psr_mask.tif when the source has NaN facets, then skips the corrected one.
+    """``--resume`` redoes an all-zero psr_mask.tif when the source has NaN facets.
+
+    It then skips the corrected one.
 
     After the redo every NaN facet reads as nodata. The second resume must
     print "skip  psr_mask".
@@ -580,7 +597,11 @@ def check_resume_does_not_keep_a_mask_written_by_the_old_rule(tmp):
 
 
 def check_a_non_finite_threshold_or_radius_is_refused(tmp):
-    """``--psr-threshold nan``, ``--psr-clip-radius-km nan`` and ``--psr-clip-radius-km -1`` each stop the converter with a message naming the option."""
+    """A non-finite threshold or a non-finite or negative clip radius stops the converter.
+
+    ``--psr-threshold nan``, ``--psr-clip-radius-km nan`` and
+    ``--psr-clip-radius-km -1`` each fail with a message naming the option.
+    """
     _need("numpy")
     _need("rasterio")
     _need("scipy")
@@ -610,7 +631,10 @@ def check_a_non_finite_threshold_or_radius_is_refused(tmp):
 
 
 def main():
-    """Run every check in a temporary directory, print a summary, and return 1 if any failed, else 0."""
+    """Run every check in a temporary directory and print a summary.
+
+    Returns 1 if any check failed, else 0.
+    """
     tmp = tempfile.mkdtemp(prefix="ptm_psr_nodata_gate_")
     check("test_an_unresolved_facet_is_not_stamped_lit",
           check_an_unresolved_facet_is_not_stamped_lit, tmp)

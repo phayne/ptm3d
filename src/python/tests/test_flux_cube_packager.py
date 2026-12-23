@@ -2,7 +2,7 @@
 """Tests of the flux-cube HDF5 packager and the geometry hash it copies.
 
 The checks cover ``scripts/ptm_flux_cubes_to_hdf5.py`` (statistics files read
-past their uint32 face-count header and refused on a length or face-count
+past their uint32 face-count header and rejected on a length or face-count
 mismatch, the PLY face count, the nadir emission-floor QA against a synthetic
 geometry cache) and the engine line in ``ptm_thermal_sim.cpp`` that writes
 ``geomhash_core``, compiled with a local C++ compiler to confirm that the
@@ -145,7 +145,7 @@ def test_a_ply_face_count_is_read_from_the_header():
 
 # --------------------------------------------------------------- geometry hash precision
 def _extract_geomhash_formatting():
-    """Return the stream name and the single ptm_thermal_sim.cpp line that streams ``geomhash_core``.
+    """Return the stream name and the ptm_thermal_sim.cpp line that streams ``geomhash_core``.
 
     Taken from the source rather than retyped, so the compiled check tests
     the engine's own expression. Raises AssertionError if there is not exactly
@@ -170,9 +170,10 @@ def _extract_geomhash_formatting():
 
 
 def _working_cxx():
-    """Return the first candidate C++ compiler that compiles a program including <sstream>, or None.
+    """Return the first candidate C++ compiler that compiles a program with <sstream>, or None.
 
-    CommandLineTools clang++ is tried first, then clang++, c++ and g++ on PATH.
+    CommandLineTools clang++ is tried first, then /usr/bin/clang++ and
+    clang++, c++ and g++ on PATH.
     A candidate that cannot be executed (OSError) is skipped.
     """
     candidates = ["/Library/Developer/CommandLineTools/usr/bin/clang++",
@@ -208,7 +209,10 @@ def _cxx_env():
 
 
 def test_the_engine_renders_the_geomhash_at_round_trip_precision():
-    """The engine's geomhash line, compiled with CORE_GEOMHASH, prints a value that reads back exactly as a float and as JSON.
+    """The engine's geomhash line prints a value that round-trips exactly.
+
+    Compiled with CORE_GEOMHASH, the printed value reads back exactly as a
+    float and as JSON.
 
     Skips without a working C++ compiler.
     """
@@ -243,7 +247,7 @@ def test_the_engine_renders_the_geomhash_at_round_trip_precision():
 
 
 def test_six_significant_digits_is_a_provenance_loss_not_a_gate_failure():
-    """Six significant digits give 31904700.0, which differs from CORE_GEOMHASH by less than 1e-3 relative.
+    """Six significant digits give 31904700.0, within 1e-3 relative of CORE_GEOMHASH.
 
     So a six-digit hash still passes the engine's 1e-3 match tolerance and
     loses only the exact value.
@@ -298,7 +302,10 @@ _ROW = [(7, 0.0857), (8, 0.2447), (9, 0.6696)]
 
 
 def _synthetic_product(face_id=7):
-    """Return a one-cube, six-patch, three-step product dict for ``qa`` with the facet beneath ``face_id``."""
+    """Return a one-cube, six-patch, three-step product dict for ``qa``.
+
+    The facet beneath the cube is ``face_id``.
+    """
     temps = [{7: 300.0, 8: 300.0, 9: 300.0},
              {7: 300.0, 8: 100.0, 9: 100.0},
              {7: 300.0, 8: 300.0, 9: 300.0}]
@@ -317,7 +324,25 @@ def _synthetic_product(face_id=7):
 
 
 def _write_fcg(path, face_id=7, height=1.2):
-    """Write a one-cube geometry cache (.fcg) in the layout of flux_cube_format.h, with the nadir row _ROW."""
+    """Write a one-cube geometry cache (.fcg) with the nadir row _ROW.
+
+    The layout is that of flux_cube_format.h.
+
+    Parameters
+    ----------
+    path : Path
+        Output file.
+    face_id : int, optional
+        Facet beneath the cube. Default 7.
+    height : float, optional
+        Cube height [m], written to the header and the cube record. The QA
+        requires it to match the product's height_m. Default 1.2.
+
+    Returns
+    -------
+    Path
+        ``path``.
+    """
     pk = packager()
     hdr = struct.pack(pk.FCG_HDR, b"FCG1", 1, 1, 6, len(_ROW), 1.0, 3, 0,
                       0.0, 0.0, 25.0, -1.0, height, 0.5, 16384, 1, 0, 0.0,
@@ -338,7 +363,10 @@ def _write_fcg(path, face_id=7, height=1.2):
 
 
 def test_the_nadir_floor_uses_the_facet_beneath_and_passes_correct_data():
-    """qa with the cache reports no failure and nothing not run, while an f_max floor at step 1 would exceed the data."""
+    """qa with the cache reports no failure and an empty not-run list.
+
+    An f_max floor at step 1 would exceed the data.
+    """
     pk = packager()
     d = _synthetic_product()
     # At step 1 the data lie below an f_max floor (ratio < 1).
@@ -361,7 +389,11 @@ def test_without_the_cache_the_floor_is_reported_not_run():
 
 
 def test_a_facet_beneath_missing_from_its_nadir_row_fails():
-    """qa fails with "do not see the facet beneath" when product and cache name facet 5, absent from the nadir row."""
+    """qa fails when the facet beneath is absent from its nadir row.
+
+    Product and cache name facet 5, and the failure contains "do not see the
+    facet beneath".
+    """
     pk = packager()
     fcg = pk.read_fcg_rows(str(_write_fcg(scratch() / "misindex.fcg", face_id=5)))
     fails = pk.qa(_synthetic_product(face_id=5), fcg, [])
@@ -369,7 +401,11 @@ def test_a_facet_beneath_missing_from_its_nadir_row_fails():
 
 
 def test_a_corrupt_cache_is_refused_not_a_traceback():
-    """read_fcg_rows raises ValueError containing "runs past" when the nadir row offset is 99 against 3 entries."""
+    """read_fcg_rows raises ValueError for a nadir row that runs past its entries.
+
+    The row offset is 99 against 3 entries and the message contains "runs
+    past".
+    """
     pk = packager()
     path = _write_fcg(scratch() / "corrupt.fcg")
     blob = bytearray(path.read_bytes())
@@ -386,7 +422,11 @@ def test_a_corrupt_cache_is_refused_not_a_traceback():
 
 
 def test_a_cache_from_another_product_fails():
-    """qa fails with "not this product's cache" when the cache names facet 8 and the product facet 7."""
+    """qa fails when the cache names a different facet beneath than the product.
+
+    The cache names facet 8 and the product facet 7, and the failure contains
+    "not this product's cache".
+    """
     pk = packager()
     fcg = pk.read_fcg_rows(str(_write_fcg(scratch() / "other.fcg", face_id=8)))
     fails = pk.qa(_synthetic_product(face_id=7), fcg, [])
@@ -410,7 +450,10 @@ TESTS = [
 
 
 def main():
-    """Run every test, print PASS, SKIP, FAIL or ERROR and a summary, and return 1 on any failure, else 0."""
+    """Run every test, print PASS, SKIP, FAIL or ERROR and a summary.
+
+    Returns 1 on any failure, else 0.
+    """
     failures = skipped = 0
     for test in TESTS:
         try:

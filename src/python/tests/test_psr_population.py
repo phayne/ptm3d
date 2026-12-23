@@ -46,7 +46,11 @@ UNGUARDED_COUNT_FRACTION = (len(IDX_DARK) + len(IDX_NEGINF)) / N_FACES
 
 
 def make_field():
-    """Field of 100 facets: 500.0, 0.0 on IDX_DARK, and NaN, +inf, -inf on the unresolved indices."""
+    """Return the field of 100 facets.
+
+    Values are 500.0 except 0.0 on IDX_DARK, and NaN, +inf, -inf on the
+    unresolved indices.
+    """
     field = np.full(N_FACES, 500.0, dtype=np.float64)
     field[IDX_DARK] = 0.0
     field[IDX_NAN] = np.nan
@@ -211,14 +215,18 @@ def _exec_functions(path: Path, names):
         "with a bare threshold comparison, so a facet with no value is "
         "silently reported as qualifying or not-qualifying.")
     # The lifted helpers reference np only. _WARNED is not used by either.
-    ns ={"np": np, "sys": sys, "_WARNED": set()}
+    ns = {"np": np, "sys": sys, "_WARNED": set()}
     mod = ast.Module(body=[wanted[n] for n in names], type_ignores=[])
     exec(compile(ast.fix_missing_locations(mod), str(path), "exec"), ns)
     return ns
 
 
 def test_gui_thermal_analysis_classifies_over_the_resolved_population():
-    """classify_at_or_below reports 40 qualifying of 80 resolved of 100 and no -inf facet in the mask."""
+    """classify_at_or_below counts over the resolved population.
+
+    It reports 40 qualifying of 80 resolved of 100 and no -inf facet in the
+    mask.
+    """
     ns = _exec_functions(
         REPO / "gui" / "module_adapters" / "thermal_analysis.py",
         ["resolved_population", "classify_at_or_below"])
