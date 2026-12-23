@@ -789,7 +789,7 @@ def _source_problem(src: Mapping[str, Any], exe: Path) -> Optional[str]:
     if not src["built_from_head"]:
         return (f"{exe} does not hold the commit {src['head_sha'][:10]} of its checkout "
                 f"{src['checkout']}: it was built from another commit, or from changes "
-                f"since committed. Rebuild it to have its source recorded.")
+                f"since committed. Rebuild it to have its source recorded")
     return None
 
 

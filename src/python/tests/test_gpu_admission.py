@@ -497,7 +497,8 @@ def test_refuse_dirty_engine_refuses_what_otherwise_warns(tmp):
     assert not (tmp / "out").exists()
     # Committed after the build: the binary holds the old commit
     git(repo, "commit", "-q", "-am", "change")
-    expect_refused("Rebuild it", lambda: admission(tmp, exe, config, policy))
+    exc = expect_refused("Rebuild it", lambda: admission(tmp, exe, config, policy))
+    assert ".." not in str(exc), exc       # one sentence end, not two
     build_engine(repo)
     assert admission(tmp, exe, config, policy)["engine_source"]["built_from_head"] is True
     # A binary outside any checkout has no known source
