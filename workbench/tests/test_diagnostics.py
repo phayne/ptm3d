@@ -36,6 +36,7 @@ import http.client
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -337,6 +338,19 @@ def test_browser_names_and_page_loads_module(tmp):
     assert "console." not in diag_js
 
 
+def test_each_page_module_declares_a_name_once(tmp):
+    """Two branches that each add the same helper merge without a conflict and leave it
+    declared twice, which stops the whole page with a SyntaxError that no Python test sees."""
+    pattern = re.compile(r"^(?:export\s+)?(?:async\s+)?(?:function\*?|class|const|let|var)\s+([A-Za-z_$][\w$]*)", re.M)
+    bad = []
+    for path in sorted((STATIC_DIR / "js").glob("*.js")):
+        names = pattern.findall(path.read_text())
+        dupes = sorted({n for n in names if names.count(n) > 1})
+        if dupes:
+            bad.append(f"{path.name}: {', '.join(dupes)}")
+    assert not bad, "declared more than once at the top level: " + "; ".join(bad)
+
+
 TESTS = [
     test_valid_record_printed_and_logged,
     test_without_session_log_stderr_only,
@@ -346,6 +360,7 @@ TESTS = [
     test_record_limit_and_failed_append,
     test_session_log_in_missing_folder_stops_start,
     test_browser_names_and_page_loads_module,
+    test_each_page_module_declares_a_name_once,
 ]
 
 

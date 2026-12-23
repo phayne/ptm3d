@@ -179,7 +179,6 @@ export function startDiagnostics(getViewer) {
     resizeTimer = setTimeout(() => send('resize'), RESIZE_SETTLE_MS);
   });
 
-  window.addEventListener('pagehide', flush);
 
   send('load');
 }

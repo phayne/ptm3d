@@ -32,6 +32,16 @@ async function request(path) {
   return response;
 }
 
+export async function postJson(path, body) {
+  const token = sessionStorage.getItem(TOKEN_KEY) || '';
+  const response = await fetch(path, { method: 'POST', cache: 'no-store', body: JSON.stringify(body),
+    headers: { 'X-PTM-Token': token, 'Content-Type': 'application/json' } });
+  let data = null;
+  try { data = await response.json(); } catch (e) { /* body was not JSON */ }
+  if (!response.ok) throw new ApiError(response.status, (data && data.error) || `HTTP ${response.status}`);
+  return data;
+}
+
 export async function getJson(path) {
   return (await request(path)).json();
 }
@@ -39,19 +49,6 @@ export async function getJson(path) {
 export async function getBinary(path) {
   const response = await request(path);
   return { buffer: await response.arrayBuffer(), headers: response.headers };
-}
-
-// POST a small JSON body. keepalive lets a record sent as the page closes still arrive.
-export async function postJson(path, body) {
-  const token = sessionStorage.getItem(TOKEN_KEY) || '';
-  const response = await fetch(path, { method: 'POST', cache: 'no-store', keepalive: true,
-    headers: { 'X-PTM-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  if (!response.ok) {
-    let message = `HTTP ${response.status}`;
-    try { message = (await response.json()).error || message; } catch (e) { /* body was not JSON */ }
-    throw new ApiError(response.status, message);
-  }
-  return response.json();
 }
 
 const enc = encodeURIComponent;
