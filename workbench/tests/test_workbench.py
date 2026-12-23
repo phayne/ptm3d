@@ -27,15 +27,19 @@ Run directly (no pytest needed)::
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.client
+import io
 import json
 import os
 import shutil
+import socket
 import struct
 import sys
 import tempfile
 import threading
+import time
 import zlib
 from pathlib import Path
 
@@ -531,6 +535,25 @@ def test_root_that_is_a_run(tmp):
         server.server_close()
 
 
+def test_closed_connection_prints_no_traceback(tmp):
+    server = start(make_library(tmp))
+    captured = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(captured):
+            # A client that sends part of a request line and resets the connection.
+            sock = socket.create_connection(("127.0.0.1", server.port))
+            sock.sendall(b"GET /api/ru")
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            sock.close()
+            time.sleep(0.5)
+            status, _, _ = Client(server).get("/api/runs")
+        assert status == 200, status
+        assert "Traceback" not in captured.getvalue(), captured.getvalue()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_refused_root_still_lists_runs_below(tmp):
     root = tmp / "campaign"
     make_run(root / "run_a", *icosphere(RADIUS_M))
@@ -554,6 +577,7 @@ TESTS = [
     test_binary_endpoints_are_exact,
     test_root_that_is_a_run,
     test_refused_root_still_lists_runs_below,
+    test_closed_connection_prints_no_traceback,
 ]
 
 

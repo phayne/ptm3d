@@ -119,6 +119,17 @@ class WorkbenchServer(ThreadingHTTPServer):
         self.allowed_hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
         self.allowed_origins = {f"http://{h}" for h in self.allowed_hosts}
 
+    def handle_error(self, request, client_address) -> None:
+        """Ignore a client that closed its connection, and report other errors in one line.
+
+        A browser closes idle keep-alive connections at will, which the
+        standard server would print as a traceback.
+        """
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError)):
+            return
+        sys.stderr.write(f"workbench: error while serving a request: {type(exc).__name__}: {exc}\n")
+
     @property
     def url(self) -> str:
         """Address of the page, carrying the token."""
