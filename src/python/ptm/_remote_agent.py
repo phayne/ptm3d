@@ -255,8 +255,28 @@ def _status(outdir: str, tail: int) -> Dict[str, Any]:
             "log_tail": job.log_tail(tail) if tail else []}
 
 
+def _hash_once(jobs: Any) -> None:
+    """Have ptm.jobs hash each file once in this process, keyed by path, size and mtime.
+
+    resolve() and jobs.submit() hash the same inputs; large view-factor
+    files would otherwise be read twice per submit. A file changed in
+    between has another key and is hashed again.
+    """
+    plain = jobs._sha256
+    memo: Dict[Any, str] = {}
+
+    def cached(path: Path) -> str:
+        st = os.stat(path)
+        key = (str(Path(path).resolve()), st.st_size, st.st_mtime_ns)
+        if key not in memo:
+            memo[key] = plain(path)
+        return memo[key]
+    jobs._sha256 = cached
+
+
 def _submit(req: Mapping[str, Any]) -> Dict[str, Any]:
     from ptm import jobs
+    _hash_once(jobs)
     host = resolve(req["config"], req.get("exe"), req.get("cwd"), req.get("env"))
     differences = compare(req["reference"], host)
     blocking = [d for d in differences if not d["acceptable"]]
@@ -292,6 +312,8 @@ def _receive(req: Mapping[str, Any], data: BinaryIO) -> Dict[str, Any]:
     """Append the data to the partial file, then verify and place it when complete."""
     partial, final = Path(req["partial"]), Path(req["path"])
     final.parent.mkdir(parents=True, exist_ok=True)
+    if req.get("restart") and partial.exists():
+        partial.unlink()
     have = partial.stat().st_size if partial.exists() else 0
     if have != req["offset"]:
         raise Refusal(f"{partial} holds {have} bytes, and the sender resumes at "
@@ -310,8 +332,8 @@ def _receive(req: Mapping[str, Any], data: BinaryIO) -> Dict[str, Any]:
         partial.unlink()
         raise Refusal(f"the received file is {size} bytes with sha256 {digest}, and the "
                       f"sent one is {req['size_bytes']} bytes with sha256 {req['sha256']}. "
-                      f"The partial file was removed. Push again.")
-    if final.exists() and not req.get("overwrite"):
+                      f"The partial file is deleted, so push again.")
+    if final.exists() and (not final.is_file() or not req.get("overwrite")):
         partial.unlink()
         raise Refusal(f"{final} appeared during the transfer and is kept. Nothing was "
                       f"replaced.")
@@ -322,8 +344,12 @@ def _receive(req: Mapping[str, Any], data: BinaryIO) -> Dict[str, Any]:
 
 def _file_state(req: Mapping[str, Any]) -> Dict[str, Any]:
     path, partial = Path(req["path"]).expanduser(), Path(req["partial"]).expanduser()
+    if path.exists() and not path.is_file():
+        raise Refusal(f"{path} exists and is not a file. Give the path of the file to write.")
     out: Dict[str, Any] = {"path": str(path), "exists": path.is_file(),
                            "partial_bytes": partial.stat().st_size if partial.is_file() else 0}
+    if out["partial_bytes"]:
+        out["partial_sha256"] = _sha256(partial)
     if path.is_file():
         out["size_bytes"] = path.stat().st_size
         if out["size_bytes"] == req.get("size_bytes"):
@@ -378,7 +404,8 @@ def _main() -> None:
     except Refusal as exc:
         answer = {"ok": False, "refused": True, "message": str(exc)}
     except Exception as exc:                                    # noqa: BLE001
-        refused = type(exc).__name__ == "JobRefused"
+        loaded = sys.modules.get("ptm.jobs")
+        refused = loaded is not None and isinstance(exc, loaded.JobRefused)
         answer = {"ok": False, "refused": refused, "message": f"{type(exc).__name__}: {exc}",
                   "traceback": None if refused else traceback.format_exc(limit=5)}
     sys.stdout.write("\n" + MARKER + " " + json.dumps(answer, default=str) + "\n")

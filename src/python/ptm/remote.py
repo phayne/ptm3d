@@ -88,7 +88,7 @@ class Host:
     Attributes
     ----------
     name : str
-        Label used in messages and records. It is not used to connect.
+        Label for messages and records. ssh does not connect with it.
     ssh_target : str
         What ``ssh`` connects to, e.g. ``user@address`` or a ``Host`` entry
         of ``~/.ssh/config``.
@@ -157,38 +157,50 @@ class Host:
             timer.daemon = True
             timer.start()
         try:
-            proc.stdin.write(head)
-            for block in data or ():
-                if expired.is_set():
-                    break
-                proc.stdin.write(block)
-        except (BrokenPipeError, ValueError):
-            pass
-        finally:
             try:
-                proc.stdin.close()
+                proc.stdin.write(head)
+                for block in data or ():
+                    if expired.is_set():
+                        break
+                    proc.stdin.write(block)
             except (BrokenPipeError, ValueError):
                 pass
-        proc.wait()
-        if timer is not None:
-            timer.cancel()
-        if expired.is_set():
-            raise RemoteError(f"{self.name}: {op!r} did not finish within {timeout_s:g} s, "
-                              f"and ssh was stopped. The request may have been carried "
-                              f"out in part on the host.")
+            finally:
+                try:
+                    proc.stdin.close()
+                except (BrokenPipeError, ValueError):
+                    pass
+            proc.wait()
+        except BaseException:
+            # A local read error or an interrupt leaves no ssh behind
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            if timer is not None:
+                timer.cancel()
         for reader in readers:
             reader.join()
         out, err = b"".join(chunks["out"]), b"".join(chunks["err"])
         text = out.decode("utf-8", errors="replace")
         line = next((s for s in reversed(text.splitlines())
                      if s.startswith(agent.MARKER + " ")), None)
+        # A complete answer counts even when the time limit ran out after it
+        if line is None and expired.is_set():
+            raise RemoteError(f"{self.name}: {op!r} did not finish within {timeout_s:g} s, "
+                              f"and ssh was stopped. The request may have been carried "
+                              f"out in part on the host.")
         if line is None:
             what = ("ssh could not connect" if proc.returncode == 255
                     else f"the host gave no answer (exit status {proc.returncode})")
             tail = (err.decode("utf-8", errors="replace").strip()
                     or text.strip())[-1500:]
             raise RemoteError(f"{self.name}: {what} for {op!r}: {tail}")
-        answer = json.loads(line[len(agent.MARKER) + 1:])
+        try:
+            answer = json.loads(line[len(agent.MARKER) + 1:])
+        except ValueError as exc:
+            raise RemoteError(f"{self.name}: the answer to {op!r} is not complete JSON "
+                              f"({exc}): {line[:300]}") from None
         if answer.get("ok"):
             return answer["result"]
         if answer.get("refused"):
@@ -287,12 +299,12 @@ class RemoteJob:
     def status(self, timeout_s: float = SMALL_REQUEST_S) -> jobs.JobStatus:
         """State of the job, judged on the host from its files and processes.
 
-        When the host cannot be reached the state is ``UNKNOWN`` and the
-        reason says so. Nothing is inferred.
+        When the host cannot be reached or does not answer, the state is
+        ``UNKNOWN`` and the reason says why. Nothing is inferred.
         """
         try:
             found = self.host._request("status", timeout_s, outdir=self.outdir)
-        except RemoteError as exc:
+        except (RemoteError, jobs.JobRefused) as exc:
             return jobs.JobStatus("UNKNOWN", f"could not read the job on {self.host.name}: "
                                              f"{exc}")
         if not found["exists"]:
@@ -348,7 +360,12 @@ def _reference(config: Union[str, Path], reference: Any, env: Optional[Mapping[s
 
 def _host_side(host: Host, config: Union[str, Path], host_config: Optional[str],
                env: Optional[Mapping[str, str]], host_cwd: Optional[str]) -> Dict[str, Any]:
-    return {"config": host_config or str(Path(config).expanduser().resolve()),
+    if host_config is None:
+        # The same path as given here. A leading ~ is expanded on the host, and
+        # symbolic links are not resolved on this machine.
+        given = str(config)
+        host_config = given if given.startswith("~") else os.path.abspath(given)
+    return {"config": host_config,
             "exe": host.engine, "cwd": host_cwd, "env": dict(env or {})}
 
 
@@ -396,7 +413,9 @@ def submit(config: Union[str, Path], outdir: str, host: Host, *,
         Output folder on the host. It must be absent or empty.
     host : Host
     host_config : str, optional
-        Path of the configuration on the host. Default: the same path as here.
+        Path of the configuration on the host. Default: ``config`` as given,
+        made absolute without resolving links; a leading ``~`` is the
+        host's home.
     host_cwd : str, optional
         Engine working folder on the host. None lets the host's ``ptm`` choose.
     env : mapping, optional
@@ -446,14 +465,29 @@ def submit(config: Union[str, Path], outdir: str, host: Host, *,
     return RemoteJob(host, answer["outdir"])
 
 
+def _prefix_sha256(path: Path, n: int) -> str:
+    """SHA-256 of the first ``n`` bytes of a file."""
+    import hashlib
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while n > 0:
+            block = handle.read(min(n, _PUSH_BLOCK))
+            if not block:
+                break
+            digest.update(block)
+            n -= len(block)
+    return digest.hexdigest()
+
+
 def push(host: Host, local: Union[str, Path], remote: str, overwrite: bool = False,
          timeout_s: Optional[float] = None) -> Dict[str, Any]:
     """Copy one file to the host and verify its SHA-256 there.
 
     The file goes to ``remote + '.ptm-partial'`` and is renamed to
     ``remote`` only when its size and SHA-256 equal this file's. An
-    interrupted push resumes from the partial file the next time, and the
-    whole file is still verified. A file already at ``remote`` with the same
+    interrupted push resumes from the partial file the next time, when the
+    partial file's SHA-256 equals that of the same first bytes here (else
+    it starts over), and the whole file is still verified. A file already at ``remote`` with the same
     SHA-256 is not sent again; one with other contents is kept unless
     ``overwrite``. The permission bits are kept, so an engine build stays
     executable.
@@ -500,11 +534,10 @@ def push(host: Host, local: Union[str, Path], remote: str, overwrite: bool = Fal
             raise RemoteRefused(f"{host.name}: {remote} exists with other contents "
                                 f"({state.get('size_bytes')} bytes). It is kept. Pass "
                                 f"overwrite=True to replace it.")
-    offset = state["partial_bytes"] if state["partial_bytes"] <= size else 0
-    if offset != state["partial_bytes"]:
-        raise RemoteRefused(f"{host.name}: {partial} is larger than {local}. Remove it on "
-                            f"the host and push again.")
-
+    offset = state["partial_bytes"]
+    if offset > size or (offset and state.get("partial_sha256") != _prefix_sha256(local, offset)):
+        # A partial file of another version of this file is started over
+        offset = 0
     def blocks():
         with open(local, "rb") as handle:
             handle.seek(offset)
@@ -513,7 +546,8 @@ def push(host: Host, local: Union[str, Path], remote: str, overwrite: bool = Fal
 
     started = time.time()
     done = host._request("receive", timeout_s, data=blocks(), path=remote, partial=partial,
-                         offset=offset, size_bytes=size, sha256=digest, overwrite=overwrite,
+                         offset=offset, restart=offset == 0, size_bytes=size, sha256=digest,
+                         overwrite=overwrite,
                          mode=local.stat().st_mode & 0o777)
     seconds = time.time() - started
     if not done["placed"]:

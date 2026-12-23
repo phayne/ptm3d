@@ -88,6 +88,12 @@ spec = json.loads(os.environ.get("FAKE_SSH_HOSTS", "{}")).get(target, {})
 for name in spec.get("unset", []):
     env.pop(name, None)
 env.update(spec.get("set", {}))
+if spec.get("pidfile"):
+    with open(spec["pidfile"], "w") as h:
+        h.write(str(os.getpid()))
+if spec.get("answer"):
+    sys.stdout.write(spec["answer"] + "\n")
+    sys.exit(0)
 if spec.get("stall_s"):
     import time
     time.sleep(spec["stall_s"])
@@ -136,14 +142,16 @@ def go(host, local, there, name="out", **kw):
                          local_cwd=str(local), env=env, heartbeat_s=BEAT, **kw)
 
 
-def wait_for(rjob, states, timeout=30.0):
+def wait_for(rjob, states, timeout=120.0):
+    # Each poll starts a Python through the fake ssh, so polls are spaced to
+    # leave the supervisor the processor
     deadline = time.time() + timeout
     status = rjob.status()
     while time.time() < deadline:
         status = rjob.status()
         if status.state in states:
             return status
-        time.sleep(0.1)
+        time.sleep(0.5)
     raise AssertionError(f"still {status.state} ({status.reason}), wanted {states}")
 
 
@@ -374,11 +382,23 @@ def test_push_verifies_skips_keeps_and_resumes(tmp):
     got = host.push(data, target2)
     assert got["sent_bytes"] == data.stat().st_size - 1000, got
     assert Path(target2).read_bytes() == data.read_bytes()
-    # A corrupt partial file is caught by the checksum and removed
+    # A partial file of other contents is started over, not completed
     target3 = str(there / "inputs" / "mesh3.bin")
     Path(target3 + ".ptm-partial").write_bytes(b"X" * 1000)
-    refused("sha256", lambda: host.push(data, target3))
-    assert not Path(target3).exists() and not Path(target3 + ".ptm-partial").exists()
+    got = host.push(data, target3)
+    assert got["sent_bytes"] == data.stat().st_size, got
+    assert Path(target3).read_bytes() == data.read_bytes()
+    # A file that arrives different is refused and its partial file removed
+    target4 = str(there / "inputs" / "mesh4.bin")
+    refused("sha256", lambda: host._request(
+        "receive", None, data=iter([b"abc"]), path=target4, partial=target4 + ".ptm-partial",
+        offset=0, size_bytes=3, sha256="0" * 64))
+    assert not Path(target4).exists() and not Path(target4 + ".ptm-partial").exists()
+    # A folder at the destination is refused before anything is sent
+    (there / "inputs" / "adir").mkdir()
+    refused("is not a file", lambda: host.push(data, str(there / "inputs" / "adir"),
+                                               overwrite=True))
+    assert not Path(str(there / "inputs" / "adir") + ".ptm-partial").exists()
     try:
         host.push(data, "relative/path")
     except ValueError:
@@ -441,6 +461,61 @@ def test_host_side_refusal_is_reported(tmp):
     (there / "out").mkdir()
     (there / "out" / "keep.txt").write_text("not a job\n")
     refused("is not an empty folder", lambda: go(make_host(ssh, exe), local, there))
+
+
+def test_status_never_raises_and_bad_answers_are_errors(tmp):
+    ssh, exe, local, there = make_world(tmp, {"garbled": {"answer": "PTM_REMOTE_RESULT {\"ok\": tr"}})
+    bad = make_host(ssh, exe, repo_or_install=str(tmp))
+    status = bad.attach(str(there / "out")).status()
+    assert status.state == "UNKNOWN" and "holds no ptm package" in status.reason, status
+    garbled = make_host(ssh, exe, target="garbled")
+    try:
+        garbled.probe()
+    except remote.RemoteError as exc:
+        assert "not complete JSON" in str(exc), exc
+    else:
+        raise AssertionError("a broken answer must be a RemoteError")
+    assert garbled.attach("/x").status().state == "UNKNOWN"
+
+
+def test_local_read_error_leaves_no_ssh_behind(tmp):
+    pidfile = Path(tmp) / "ssh.pid"
+    ssh, exe, local, there = make_world(tmp, {"stalled": {"stall_s": 30,
+                                                          "pidfile": str(pidfile)}})
+    host = make_host(ssh, exe, target="stalled")
+
+    def failing():
+        yield b"x" * 1000
+        while not pidfile.exists():
+            time.sleep(0.05)
+        raise OSError("local file not available")
+    try:
+        host._request("receive", None, data=failing(), path="/nowhere", partial="/nowhere.p",
+                      offset=0, size_bytes=1, sha256="0")
+    except OSError:
+        pass
+    else:
+        raise AssertionError("the local error must reach the caller")
+    pid = int(pidfile.read_text())
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    raise AssertionError(f"ssh process {pid} is still running")
+
+
+def test_host_config_default_is_the_path_as_given(tmp):
+    host = remote.Host("h", "t", "/r")
+    side = remote._host_side(host, "~/runs/a.yaml", None, None, None)
+    assert side["config"] == "~/runs/a.yaml", side
+    with tempfile.TemporaryDirectory() as real:
+        link = Path(real).parent / (Path(real).name + "_link")
+        link.symlink_to(real)
+        try:
+            side = remote._host_side(host, str(link / "a.yaml"), None, None, None)
+            assert side["config"] == str(link / "a.yaml"), "a local link must not be resolved"
+        finally:
+            link.unlink()
 
 
 # --- 8. listing and stop ---------------------------------------------------------------------
