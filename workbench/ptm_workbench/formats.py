@@ -63,6 +63,7 @@ __all__ = [
     "decode_series",
     "encode_geometry",
     "encode_series",
+    "is_regional",
     "local_frame",
     "padded_length",
 ]
@@ -72,6 +73,20 @@ GEOMETRY_HEADER_BYTES = 32
 FLAG_ROTATED = 1
 
 _GEOMETRY_HEADER = struct.Struct("<8sIII3f")
+
+
+def is_regional(vertices: np.ndarray) -> bool:
+    """True if a mesh does not enclose the body center (see :func:`local_frame`).
+
+    The center of the bounding box lies farther from the origin than the
+    half diagonal of the box.
+    """
+    v = np.asarray(vertices, dtype=np.float64)
+    if v.size == 0:
+        return False
+    lo, hi = v.min(axis=0), v.max(axis=0)
+    distance = float(np.linalg.norm(0.5 * (lo + hi)))
+    return distance > 0.5 * float(np.linalg.norm(hi - lo)) and distance > 0.0
 
 
 def local_frame(vertices: np.ndarray) -> Tuple[np.ndarray, bool]:
@@ -105,9 +120,8 @@ def local_frame(vertices: np.ndarray) -> Tuple[np.ndarray, bool]:
         return v.reshape(0, 3).copy(), False
     lo, hi = v.min(axis=0), v.max(axis=0)
     center = 0.5 * (lo + hi)
-    half_diagonal = 0.5 * float(np.linalg.norm(hi - lo))
     distance = float(np.linalg.norm(center))
-    if distance <= half_diagonal or distance == 0.0:
+    if not is_regional(v):
         return v - center, False
 
     # Rodrigues rotation taking the unit vector `up` onto +z.

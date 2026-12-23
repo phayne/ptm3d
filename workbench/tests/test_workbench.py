@@ -18,7 +18,10 @@ What is checked:
    bit for bit, padding, uint16 codes with offset and scale, series bodies;
 4. values: frames, series and default limits equal what :mod:`ptm.runs`
    reads, across chunk boundaries and for fields written at some steps;
-5. the vendored three.js files match the hashes recorded in VENDOR.md.
+5. the vendored three.js files match the hashes recorded in VENDOR.md;
+6. the longitude-latitude map covers the sphere once, whatever the poles
+   and the date line cut, each point in the facet a ray from the center
+   meets or one next to it, and a regional run gets a plan view in meters.
 
 Run directly (no pytest needed)::
 
@@ -51,7 +54,7 @@ sys.path.insert(0, str(REPO_ROOT / "src" / "python"))
 import numpy as np                                              # noqa: E402
 
 from ptm import runs                                            # noqa: E402
-from ptm_workbench import formats                               # noqa: E402
+from ptm_workbench import formats, maps                         # noqa: E402
 from ptm_workbench.library import Library, axis_label, field_notes, scrub_paths  # noqa: E402
 from ptm_workbench.server import STATIC_DIR, TOKEN_HEADER, WorkbenchServer  # noqa: E402
 
@@ -569,6 +572,159 @@ def test_refused_root_still_lists_runs_below(tmp):
         server.server_close()
 
 
+def rotation_to_z(direction):
+    """Rotation matrix taking ``direction`` onto +z."""
+    u = np.asarray(direction, dtype=float) / np.linalg.norm(direction)
+    axis = np.cross(u, [0.0, 0.0, 1.0])
+    s, c = np.linalg.norm(axis), u[2]
+    k = axis / s
+    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return np.eye(3) + s * K + (1 - c) * K @ K
+
+
+def ray_facets(vertices, faces, directions):
+    """Facet met by a ray from the origin along each direction (Moller-Trumbore)."""
+    p = vertices[faces]
+    e1, e2 = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]
+    h = np.cross(directions[:, None, :], e2[None])
+    det = np.einsum("pfk,fk->pf", h, e1)
+    s = -p[:, 0]
+    u = np.einsum("fk,pfk->pf", s, h) / det
+    q = np.cross(s, e1)
+    w = np.einsum("pk,fk->pf", directions, q) / det
+    t = np.einsum("fk,fk->f", e2, q)[None] / det
+    hit = (u >= -1e-12) & (w >= -1e-12) & (u + w <= 1 + 1e-12) & (t > 0)
+    assert hit.any(axis=1).all()
+    return np.argmax(hit, axis=1)
+
+
+def test_lonlat_map_covers_sphere_once(tmp):
+    vertices, faces = icosphere(RADIUS_M, levels=3)
+    rng = np.random.default_rng(7)
+    n = 3000
+    lon = rng.uniform(-180.0, 180.0, n)
+    lat = np.degrees(np.arcsin(rng.uniform(-1.0, 1.0, n)))
+    # Points on the frame edges and at the poles, where the special cases are.
+    lon[:6] = [-180.0, 179.999, -179.999, 0.0, 90.0, -90.0]
+    lat[:6] = [10.0, -20.0, 30.0, 89.999, -89.999, 89.9]
+    points = np.column_stack([lon, lat])
+    directions = np.column_stack([np.cos(np.radians(lat)) * np.cos(np.radians(lon)),
+                                  np.cos(np.radians(lat)) * np.sin(np.radians(lon)),
+                                  np.sin(np.radians(lat))])
+    # As built (vertices on the polar axis), turned so a pole is inside a facet, and
+    # turned so a vertex is at the pole and a facet edge lies along the date line.
+    cases = {"axis vertices": np.eye(3),
+             "tilted": rotation_to_z([0.3, 0.1, 1.0]),
+             "vertex at pole": rotation_to_z(vertices[0]),
+             "vertex at pole, float32": rotation_to_z(vertices[0])}
+    seen = {}
+    for name, rotation in cases.items():
+        v = vertices @ rotation.T
+        if "float32" in name:
+            # A mesh built in float32 puts its pole vertex about 6e-8 R off the axis.
+            v = (v / RADIUS_M).astype(np.float32).astype(np.float64) * RADIUS_M
+            v[np.argmax(v[:, 2])] += [RADIUS_M * 4e-8, -RADIUS_M * 3e-8, 0.0]
+        mesh = maps.lonlat_mesh(v, faces)
+        c = mesh.counts
+        assert c["plain"] + c["seam"] + c["pole_vertex"] + c["pole_enclosing"] + c["not_drawn"] == len(faces), c
+        assert c["not_drawn"] == 0 and c["seam"] > 0, (name, c)
+        seen[name] = c
+        # Every facet is drawn, and each copy is inside the frame once clipped.
+        assert set(np.unique(mesh.face_of)) == set(range(len(faces))), name
+        tri = mesh.corners[:, :, :2]
+        a, b, cc = tri[:, 0], tri[:, 1], tri[:, 2]
+
+        def cross(o, s, q):
+            return ((s[None, :, 0] - o[None, :, 0]) * (q[:, None, 1] - o[None, :, 1])
+                    - (s[None, :, 1] - o[None, :, 1]) * (q[:, None, 0] - o[None, :, 0]))
+
+        d1, d2, d3 = cross(a, b, points), cross(b, cc, points), cross(cc, a, points)
+        inside = ((d1 >= 0) & (d2 >= 0) & (d3 >= 0)) | ((d1 <= 0) & (d2 <= 0) & (d3 <= 0))
+        owners = [np.unique(mesh.face_of[row]) for row in inside]
+        # Points exactly on a shared edge belong to both facets; elsewhere one facet owns a point.
+        interior = np.array([o.size for o in owners])
+        assert (interior >= 1).all(), f"{name}: {np.count_nonzero(interior == 0)} points on no facet"
+        assert np.count_nonzero(interior > 1) <= 6, f"{name}: {np.count_nonzero(interior > 1)} points on two facets"
+        expected = ray_facets(v, faces, directions)
+        exact = np.array([expected[i] in owners[i] for i in range(n)])
+        near = np.array([exact[i] or any(set(faces[o]) & set(faces[expected[i]]) for o in owners[i])
+                         for i in range(n)])
+        assert near.all(), f"{name}: {np.count_nonzero(~near)} points on a facet not next to the ray's"
+        assert exact.mean() > 0.93, f"{name}: map facet equals the ray's facet at only {exact.mean():.3f}"
+        # The center of each facet is that of ptm.runs.Geometry.
+        centers = v[faces].mean(axis=1)
+        r = np.linalg.norm(centers, axis=1)
+        assert np.allclose(mesh.centers[:, 1], np.degrees(np.arcsin(centers[:, 2] / r)))
+        assert np.allclose(mesh.centers[:, 0], np.degrees(np.arctan2(centers[:, 1], centers[:, 0])))
+    assert seen["axis vertices"]["pole_vertex"] > 0 and seen["axis vertices"]["pole_enclosing"] == 0
+    assert seen["tilted"]["pole_enclosing"] == 2 and seen["tilted"]["pole_vertex"] == 0
+    assert seen["vertex at pole"]["pole_vertex"] == 10
+    assert seen["vertex at pole, float32"]["pole_vertex"] == 10, seen["vertex at pole, float32"]
+
+
+def test_map_endpoints(tmp):
+    root = make_library(tmp)
+    server = start(root)
+    try:
+        client = Client(server)
+        ids = {name: r["id"] for name, r in entry_ids(client).items()}
+        info = client.json(f"/api/run/{ids['global_run']}/map")
+        assert info["kind"] == "lonlat" and info["frame"].startswith("Moon"), info
+        assert info["x_label"] == "East longitude (deg)" and info["y_label"] == "Latitude (deg)"
+        assert "counts" not in info   # the info is cheap: the mesh is built only when asked for
+        status, headers, body = client.get(f"/api/run/{ids['global_run']}/mapmesh")
+        assert status == 200 and headers["Content-Type"] == "application/octet-stream"
+        counts = json.loads(headers["X-PTM-Map-Counts"])
+        assert sum(counts[k] for k in ("plain", "seam", "pole_vertex", "pole_enclosing",
+                                       "not_drawn")) == counts["faces"] == 80
+        magic, n_tri, n_faces = struct.unpack_from("<8sII", body)
+        assert magic == b"PTMWMAP1" and n_faces == 80 and len(body) == 16 + 40 * n_tri + 8 * n_faces
+        corners, face_of, centers = maps.decode_map_mesh(body)
+        assert np.array_equal(face_of, np.frombuffer(body, "<u4", n_tri, 16 + 36 * n_tri))
+        geometry = runs.open(root / "global_run").geometry()
+        assert np.allclose(centers[:, 0], geometry.lon, atol=1e-4)
+        assert np.allclose(centers[:, 1], geometry.lat, atol=1e-4)
+        expected = maps.lonlat_mesh(geometry.vertices, geometry.faces)
+        assert same_bits(corners, expected.corners.astype(np.float32))
+        assert np.array_equal(face_of, expected.face_of)
+
+        plan = client.json(f"/api/run/{ids['group/regional_run']}/map")
+        assert plan["kind"] == "plan" and plan["meters_per_unit"] == 1.0, plan
+        assert plan["x_label"] == "x (m)" and "not north" in " ".join(plan["notes"])
+        assert "lat" not in json.dumps(plan).lower().replace("translat", ""), plan
+        status, _, body = client.get(f"/api/run/{ids['group/regional_run']}/mapmesh")
+        assert status == 409 and b"no longitude-latitude map" in body, (status, body)
+
+        # The cached view is dropped on a rescan, and no response names the root.
+        client.json("/api/runs?rescan=1")
+        for name in ("global_run", "group/regional_run"):
+            _, _, body = client.get(f"/api/run/{ids[name]}/map")
+            assert str(root).encode() not in body and str(Path.home()).encode() not in body
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_local_origin_patch_gets_no_2d_view(tmp):
+    # A 400 km DEM in its own frame, its near corner 17 km from the origin (within 5 % of its
+    # extent), elevations near 900 m. Every facet center is beyond 10 km, so its unit is
+    # meters by the engine's rule, and its box center lies outside its half diagonal, so
+    # without the guard it would get a plan view whose "radial" is 45 deg from vertical. No
+    # 2-D view is offered, and the page is told why.
+    n = 12
+    x, y = np.meshgrid(np.linspace(12000, 412000, n), np.linspace(12000, 412000, n))
+    z = 900.0 + 20.0 * np.sin(x / 45000.0)
+    vertices = np.column_stack([x.ravel(), y.ravel(), z.ravel()])
+    faces = []
+    for i in range(n - 1):
+        for j in range(n - 1):
+            a, b, c, d = i * n + j, i * n + j + 1, (i + 1) * n + j, (i + 1) * n + j + 1
+            faces += [(a, b, d), (a, d, c)]
+    make_run(tmp / "dem", vertices, np.array(faces, dtype=np.int32), n_steps=2)
+    info = maps.describe_map(runs.open(tmp / "dem"))
+    assert info["kind"] == "none" and "inside the terrain" in info["reason"], info
+
+
 TESTS = [
     test_geometry_layout_and_local_frame,
     test_series_layout,
@@ -580,6 +736,9 @@ TESTS = [
     test_root_that_is_a_run,
     test_refused_root_still_lists_runs_below,
     test_closed_connection_prints_no_traceback,
+    test_lonlat_map_covers_sphere_once,
+    test_map_endpoints,
+    test_local_origin_patch_gets_no_2d_view,
 ]
 
 

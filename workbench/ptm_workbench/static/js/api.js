@@ -66,6 +66,26 @@ export const api = {
     };
   },
 
+  map: id => getJson(`/api/run/${enc(id)}/map`),
+
+  // Longitude-latitude map mesh (ptm_workbench.maps): magic, uint32 n_triangles, uint32 n_faces,
+  // float32 corners[9 n_triangles], uint32 facet[n_triangles], float32 centers[2 n_faces].
+  async mapMesh(id) {
+    const { buffer, headers } = await getBinary(`/api/run/${enc(id)}/mapmesh`);
+    const magic = new TextDecoder().decode(new Uint8Array(buffer, 0, 8));
+    if (magic !== 'PTMWMAP1') throw new Error(`map mesh starts with "${magic}", expected PTMWMAP1`);
+    const head = new DataView(buffer, 8, 8);
+    const nTri = head.getUint32(0, true), nFaces = head.getUint32(4, true);
+    const expected = 16 + 40 * nTri + 8 * nFaces;
+    if (buffer.byteLength !== expected) throw new Error(`map mesh is ${buffer.byteLength} bytes, header declares ${expected}`);
+    return {
+      corners: new Float32Array(buffer, 16, 9 * nTri),
+      faceOf: new Uint32Array(buffer, 16 + 36 * nTri, nTri),
+      centers: new Float32Array(buffer, 16 + 40 * nTri, 2 * nFaces),
+      nTri, nFaces, counts: JSON.parse(headers.get('X-PTM-Map-Counts') || '{}'),
+    };
+  },
+
   // Values of one facet at every written step: uint32 N, uint32 steps[N], float32 values[N].
   async series(id, field, face) {
     const { buffer } = await getBinary(`/api/run/${enc(id)}/series/${enc(field)}/${face}`);

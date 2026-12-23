@@ -108,3 +108,80 @@ export class OrbitCamera {
     for (let i = 0; i < 3; i++) this.target[i] += s * (-dx * right[i] + dy * up[i]);
   }
 }
+
+// Orthographic camera looking down -z at the x-y plane, for the map and the plan view. One unit
+// of x and one of y take the same number of pixels. Drag pans, scroll zooms; there is no orbit.
+// The highest z is drawn on top (the outermost surface of a map, the highest of a plan).
+export class MapCamera {
+  // bounds: [x0, x1, y0, y1] of the whole view; zRange: [zmin, zmax] of the drawn points.
+  constructor(bounds, zRange) {
+    this.bounds = bounds;
+    const pad = Math.max(1e-6, 0.01 * (zRange[1] - zRange[0]) + 1e-6 * Math.max(Math.abs(zRange[0]), Math.abs(zRange[1])));
+    this.zmin = zRange[0] - pad;
+    this.zmax = zRange[1] + pad;
+    this.fov = 0;
+    this.reset();
+  }
+
+  // Fits the bounds, with a 4 % margin, into a view of the given aspect. With `frame`
+  // ({ w, h, left, bottom } in CSS px), they fit the part of the view right of `left` and above
+  // `bottom`, where the axes are not.
+  reset(aspect, frame) {
+    const [x0, x1, y0, y1] = this.bounds;
+    this.fitAspect = aspect || this.fitAspect || 1;
+    const f = frame || this.frame || { w: this.fitAspect, h: 1, left: 0, bottom: 0 };
+    this.frame = f;
+    const uw = Math.max(1e-9, f.w - f.left), uh = Math.max(1e-9, f.h - f.bottom);
+    const pixel = 1.04 * Math.max((x1 - x0) / uw, (y1 - y0) / uh);
+    this.half = 0.5 * pixel * f.h;
+    this.center = [0.5 * (x0 + x1) - 0.5 * f.left * pixel, 0.5 * (y0 + y1) - 0.5 * f.bottom * pixel];
+    this.fullHalf = this.half;
+    this.distance = this.half;   // read by the pick ring to notice a zoom
+  }
+
+  eye() {
+    return [this.center[0], this.center[1], this.zmax + 1e3 * Math.max(this.fullHalf, this.zmax - this.zmin)];
+  }
+
+  // Visible world rectangle [x0, x1, y0, y1] for a view of the given aspect.
+  visible(aspect) {
+    const hx = this.half * aspect;
+    return [this.center[0] - hx, this.center[0] + hx, this.center[1] - this.half, this.center[1] + this.half];
+  }
+
+  matrices(aspect) {
+    const out = new Float32Array(16), zr = this.zmax - this.zmin;
+    out[0] = 1 / (this.half * aspect); out[12] = -this.center[0] * out[0];
+    out[5] = 1 / this.half; out[13] = -this.center[1] * out[5];
+    // Depth: z = zmax is the near plane, z = zmin the far one.
+    out[10] = -2 / zr; out[14] = 1 + 2 * this.zmin / zr;
+    out[15] = 1;
+    return { viewProj: out, eye: this.eye() };
+  }
+
+  // World length of one CSS pixel.
+  pixelSize(viewHeightCss) { return 2 * this.half / viewHeightCss; }
+
+  orbit(dx, dy, viewHeightCss) { this.pan(dx, dy, viewHeightCss); }
+
+  zoom(factor) {
+    this.half = Math.min(this.fullHalf * 2, Math.max(this.fullHalf * 1e-5, this.half * factor));
+    this.distance = this.half;
+  }
+
+  // Zooms about the CSS pixel (px, py) of a w x h view, which keeps its world point.
+  zoomAt(factor, px, py, w, h) {
+    const [x0, , , y1] = this.visible(w / h), before = this.pixelSize(h);
+    const wx = x0 + px * before, wy = y1 - py * before;
+    this.zoom(factor);
+    const after = this.pixelSize(h);
+    this.center[0] = wx - (px - w / 2) * after;
+    this.center[1] = wy + (py - h / 2) * after;
+  }
+
+  pan(dx, dy, viewHeightCss) {
+    const s = this.pixelSize(viewHeightCss);
+    this.center[0] -= dx * s;
+    this.center[1] += dy * s;
+  }
+}

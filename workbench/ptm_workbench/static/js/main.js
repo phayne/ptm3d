@@ -112,6 +112,7 @@ async function showRun(id) {
     pickSection: $('pick-section'), pickFace: $('pick-face'), pickValue: $('pick-value'),
     pickStats: $('pick-stats'), seriesPlot: $('series-plot'), pickClear: $('pick-clear'),
     pickHint: $('pick-hint'), pickMarker: $('pick-marker'),
+    view3d: $('view-3d'), view2d: $('view-2d'), mapNotes: $('map-notes'), mapAxes: $('map-axes'),
   };
   const own = new RunViewer(els, colormaps, { onError: showAlert, dark: document.body.classList.contains('dark') });
   viewer = own;

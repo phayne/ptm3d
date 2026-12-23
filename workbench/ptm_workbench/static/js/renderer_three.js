@@ -4,6 +4,11 @@
 // is gl_VertexID / 3. Facet values live in a float32 texture TEXTURE_WIDTH texels wide, read with
 // texelFetch, so a new step replaces the texture contents and nothing else. Colormaps are rows of
 // one 256-wide RGBA8 texture, so changing the colormap or the limits changes only uniforms.
+//
+// The longitude-latitude map is a second mesh drawn with the same value texture and uniforms. Its
+// triangles are not one per facet (a facet on the date line or at a pole has several), so each
+// vertex carries its facet in an integer attribute, and fragments outside the map are discarded.
+// The plan view draws the 3-D mesh itself through an orthographic camera.
 
 import * as THREE from '../third_party/three.module.js';
 import { M4 } from './camera.js';
@@ -21,6 +26,28 @@ void main() {
   gl_Position = uViewProj * vec4(position, 1.0);
 }`;
 
+const MAP_VERTEX_SHADER = `
+precision highp float;
+precision highp int;
+in vec3 position;
+in uint aFace;
+uniform mat4 uViewProj;
+flat out int vFace;
+out vec3 vPosition;
+void main() {
+  vFace = int(aFace);
+  vPosition = position;
+  gl_Position = uViewProj * vec4(position, 1.0);
+}`;
+
+// Discards fragments outside uClipRect (x0, y0, x1, y1) when uClip is 1: the map frame.
+const CLIP = `
+uniform int uClip;
+uniform vec4 uClipRect;
+bool outsideClip(vec3 p) {
+  return uClip == 1 && (p.x < uClipRect.x || p.x > uClipRect.z || p.y < uClipRect.y || p.y > uClipRect.w);
+}`;
+
 const FRAGMENT_SHADER = `
 precision highp float;
 precision highp int;
@@ -33,7 +60,9 @@ uniform vec3 uEye, uNoDataColor, uNaNColor, uHighlightColor;
 flat in int vFace;
 in vec3 vPosition;
 out vec4 outColor;
+${CLIP}
 void main() {
+  if (outsideClip(vPosition)) discard;
   float v = texelFetch(uValues, ivec2(vFace % uWidth, vFace / uWidth), 0).r;
   // NaN tested on the bits, which fast-math compilers cannot remove as they can isnan().
   bool notANumber = (floatBitsToUint(v) & 0x7fffffffu) > 0x7f800000u;
@@ -59,7 +88,9 @@ precision highp int;
 flat in int vFace;
 in vec3 vPosition;
 out vec4 outColor;
+${CLIP}
 void main() {
+  if (outsideClip(vPosition)) discard;
   uint id = uint(vFace + 1);
   outColor = vec4(float(id & 255u), float((id >> 8) & 255u), float((id >> 16) & 255u), float(id >> 24)) / 255.0;
 }`;
@@ -98,6 +129,9 @@ export class ThreeRenderer {
     this.pickScene = new THREE.Scene();
     this.pickTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.UnsignedByteType, format: THREE.RGBAFormat, depthBuffer: true });
     this.pickPixel = new Uint8Array(4);
+    this.mapScene = new THREE.Scene();
+    this.mapPickScene = new THREE.Scene();
+    this.mode = '3d';
   }
 
   _dataTexture(data, width, height, format, type) {
@@ -151,6 +185,7 @@ export class ThreeRenderer {
       uNaNColor: { value: new THREE.Color(1, 0, 1) },
       uHighlight: { value: -1 },
       uHighlightColor: { value: new THREE.Color(0, 1, 1) },
+      uClip: { value: 0 }, uClipRect: { value: new THREE.Vector4() },
     };
     this.material = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: VERTEX_SHADER,
       fragmentShader: FRAGMENT_SHADER, uniforms: this.uniforms, side: THREE.DoubleSide });
@@ -159,7 +194,8 @@ export class ThreeRenderer {
     this.geometry = geometry;
     this.scene.add(this.mesh);
 
-    this.pickUniforms = { uViewProj: { value: new THREE.Matrix4() } };
+    this.pickUniforms = { uViewProj: { value: new THREE.Matrix4() }, uClip: { value: 0 },
+      uClipRect: { value: new THREE.Vector4() } };
     this.pickMaterial = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: VERTEX_SHADER,
       fragmentShader: PICK_SHADER, uniforms: this.pickUniforms, side: THREE.DoubleSide });
     this.pickMesh = new THREE.Mesh(geometry, this.pickMaterial);
@@ -167,15 +203,62 @@ export class ThreeRenderer {
     this.pickScene.add(this.pickMesh);
   }
 
+  // Longitude-latitude map: corners Float32Array (9 per triangle: x, y, depth for each corner),
+  // faceOf Uint32Array (1 per triangle), clip [x0, y0, x1, y1] of the map frame. The map shares
+  // the value texture and the uniforms of the 3-D mesh, except that it is never shaded.
+  setMapMesh(corners, faceOf, clip) {
+    this._disposeMap();
+    const nTri = faceOf.length;
+    if (corners.length !== 9 * nTri) throw new Error(`map has ${corners.length} coordinates for ${nTri} triangles`);
+    const perVertex = new Uint32Array(3 * nTri);
+    for (let t = 0; t < nTri; t++) perVertex[3 * t] = perVertex[3 * t + 1] = perVertex[3 * t + 2] = faceOf[t];
+    const geometry = new THREE.BufferGeometry();
+    const position = new THREE.BufferAttribute(corners, 3);
+    const face = new THREE.BufferAttribute(perVertex, 1);
+    position.onUpload(function () { this.array = null; });
+    face.onUpload(function () { this.array = null; });
+    geometry.setAttribute('position', position);
+    geometry.setAttribute('aFace', face);
+    geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(), Infinity);
+    const rect = new THREE.Vector4(clip[0], clip[1], clip[2], clip[3]);
+    this.mapUniforms = { ...this.uniforms, uShade: { value: 0 }, uClip: { value: 1 }, uClipRect: { value: rect } };
+    this.mapMaterial = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: MAP_VERTEX_SHADER,
+      fragmentShader: FRAGMENT_SHADER, uniforms: this.mapUniforms, side: THREE.DoubleSide });
+    this.mapPickUniforms = { uViewProj: { value: new THREE.Matrix4() }, uClip: { value: 1 }, uClipRect: { value: rect } };
+    this.mapPickMaterial = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: MAP_VERTEX_SHADER,
+      fragmentShader: PICK_SHADER, uniforms: this.mapPickUniforms, side: THREE.DoubleSide });
+    this.mapGeometry = geometry;
+    this.mapMesh = new THREE.Mesh(geometry, this.mapMaterial);
+    this.mapPickMesh = new THREE.Mesh(geometry, this.mapPickMaterial);
+    this.mapMesh.frustumCulled = this.mapPickMesh.frustumCulled = false;
+    this.mapScene.add(this.mapMesh);
+    this.mapPickScene.add(this.mapPickMesh);
+  }
+
+  hasMapMesh() { return !!this.mapMesh; }
+
+  // '3d' and 'plan' draw the 3-D mesh, 'map' the longitude-latitude mesh.
+  setMode(mode) {
+    if (mode === 'map' && !this.mapMesh) throw new Error('no map mesh');
+    this.mode = mode;
+  }
+
+  _scenes() {
+    return this.mode === 'map'
+      ? { scene: this.mapScene, pick: this.mapPickScene, pickUniforms: this.mapPickUniforms, uniforms: this.mapUniforms }
+      : { scene: this.scene, pick: this.pickScene, pickUniforms: this.pickUniforms, uniforms: this.uniforms };
+  }
+
   // Renders facet IDs into a 1 x 1 target that sees only the pixel under (x, y), and reads it back.
   pick(camera, x, y) {
-    if (!this.pickMesh) return -1;
+    if (!this.pickMesh || (this.mode === 'map' && !this.mapPickMesh)) return -1;
     const m = camera.matrices(this.cssWidth / this.cssHeight);
     const region = M4.pickRegion(x, y, this.cssWidth, this.cssHeight);
-    this.pickUniforms.uViewProj.value.fromArray(M4.multiply(region, m.viewProj));
+    const s = this._scenes();
+    s.pickUniforms.uViewProj.value.fromArray(M4.multiply(region, m.viewProj));
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.setRenderTarget(this.pickTarget);
-    this.renderer.render(this.pickScene, this.camera);
+    this.renderer.render(s.pick, this.camera);
     this.renderer.readRenderTargetPixels(this.pickTarget, 0, 0, 1, 1, this.pickPixel);
     this.renderer.setRenderTarget(null);
     const b = this.pickPixel;
@@ -202,10 +285,11 @@ export class ThreeRenderer {
   render(camera) {
     if (!this.mesh) return;
     const m = camera.matrices(this.cssWidth / this.cssHeight);
+    // uViewProj and uEye are shared with the map's uniforms.
     this.uniforms.uViewProj.value.fromArray(m.viewProj);
     this.uniforms.uEye.value.set(m.eye[0], m.eye[1], m.eye[2]);
     this.renderer.setClearColor(this.background, 1);
-    this.renderer.render(this.scene, this.camera);
+    this.renderer.render(this._scenes().scene, this.camera);
   }
 
   resize(cssWidth, cssHeight, dpr) {
@@ -226,7 +310,15 @@ export class ThreeRenderer {
     this.mesh = this.geometry = this.valueTexture = this.material = null;
   }
 
+  _disposeMap() {
+    if (this.mapMesh) this.mapScene.remove(this.mapMesh);
+    if (this.mapPickMesh) this.mapPickScene.remove(this.mapPickMesh);
+    for (const o of [this.mapGeometry, this.mapMaterial, this.mapPickMaterial]) if (o) o.dispose();
+    this.mapMesh = this.mapPickMesh = this.mapGeometry = this.mapMaterial = this.mapPickMaterial = null;
+  }
+
   dispose() {
+    this._disposeMap();
     this._disposeMesh();
     if (this.colormapTexture) this.colormapTexture.dispose();
     if (this.pickTarget) this.pickTarget.dispose();
