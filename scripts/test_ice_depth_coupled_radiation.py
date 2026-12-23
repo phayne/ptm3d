@@ -1,58 +1,47 @@
 #!/usr/bin/env python3
 """The ice-stability depth must be computed from the radiation-coupled temperatures.
 
-``thermal.compute_ice_stability`` accumulates the time mean <E(z)> of the
-sublimation rate at every node of every column, and solves the stability depth
-from it. In a run with radiation exchange, every face that receives indirect
-flux (scattered sunlight and thermal emission from the surrounding terrain) is
-re-solved by the coupling re-thermal, and its reported temperatures come from
-that re-solve. Until 2026-11 the accumulator was filled only by the whole-mesh
-solve, before the coupling, so ice_depth.bin ignored the indirect flux on every
-face (PTM-629).
+With ``thermal.compute_ice_stability`` the engine accumulates the time mean <E(z)>
+of the sublimation rate at every node of every column and solves the stability
+depth from it. In a run with radiation exchange, every face that receives indirect
+flux is re-solved by the coupling re-thermal, and the accumulator must hold the
+re-solved temperatures.
 
-The case is the public synthetic bowl crater `data/meshes/lunar_crater_80N.ply`
-(1 km across, 200 m deep, at 80N), one lunation on the CPU. The shadowed floor
-is warmed almost only by the crater walls. Two runs share every setting except
-radiation exchange:
+The case is the synthetic bowl crater data/meshes/lunar_crater_80N.ply (1 km
+across, 200 m deep, at 80 N), one lunation on the CPU, with one site on the
+shadowed floor and one on the sunlit plain. Two runs differ only in radiation
+exchange: off, and coupled (re-thermal of every face carrying indirect flux). Both
+pin the spin-up (``seed_anchor: warm``, ``seed_indirect: off``) and the coupled run
+sets ``eq_indirect_source: off``, so the whole-mesh solve is the same in both runs
+and any difference comes from the coupling. Both set
+``checkpoint_lookahead_steps: 1`` so that every sample of the accumulation window
+is a recorded frame of the depth series. A first radiation-off run gives the node
+depths at which those series are recorded.
 
-  off      radiation exchange off;
-  coupled  radiation exchange on, coupling re-thermal of every face carrying
-           indirect flux.
+Checks, in the order printed:
 
-Both pin the spin-up (``seed_anchor: warm``, ``seed_indirect: off``) and the
-coupled run sets ``eq_indirect_source: off``, so the whole-mesh solve is the
-same integration in both runs and any difference comes from the coupling alone.
-Both set ``checkpoint_lookahead_steps: 1`` so that every sample of the
-accumulation window is a recorded frame of the floor site's depth series.
+  1. The floor face's mean surface temperature rises by more than 10 K with coupling.
+  2. No <E(z)> sum of the coupled run is lower than in the off run (relative
+     1e-5), no stability depth is shallower, and at least 100 faces are deeper.
+  3. At the floor site of the coupled run, <E(z_j)> from ice_depth_sum_E.bin equals
+     the mean of E(T(z_j, t)) over the recorded depth series of the same window at
+     every node below the surface that is warmer than 30 K at some time, to 1e-4
+     relative (float32 sums, six-decimal CSV), with at least 10 nodes compared.
+  4. The same at the plain site in both runs. With radiation off the floor stays
+     below the 30 K cutoff of E, so the plain is where the off run compares
+     nonzero numbers.
+  5. provenance.txt records ice_depth_temperatures as whole_mesh_solve in the off
+     run and radiation_coupled in the coupled run.
+  6. At the surface node of the coupled run, the accumulator and the recorded
+     surface temperature give the same mean E to 1 % at both sites, and both are
+     nonzero. The tolerance is looser because the accumulator samples the solved
+     surface node and the series holds the re-evaluated output surface.
 
-Gates:
-  G1  the coupled temperatures differ from the uncoupled ones (the case is not
-      vacuous): the floor site's mean surface temperature rises by > 10 K;
-  G2  the coupled ice product differs from the uncoupled one, in the direction
-      physics requires: indirect flux only adds energy, so no <E(z)> sum
-      decreases (relative 1e-5), no stability depth becomes shallower, and at
-      least 100 faces become deeper. With the defect the two products are
-      byte-identical;
-  G3  the accumulator describes the integration the temperatures come from: at
-      the floor site (a re-solved face), <E(z_j)> from ice_depth_sum_E.bin
-      equals the mean of E(T(z_j, t)) over the recorded depth series of the
-      same window, at every node below the surface, to 1e-4 relative (float32
-      sums, six-decimal CSV). With the defect this fails by orders of magnitude;
-  G4  the same reconstruction holds at a sunlit site on the plain in both runs
-      (the floor is below the 30 K cutoff of E with radiation off, so the
-      reconstruction is checked where it compares nonzero numbers);
-  G5  provenance.txt records which temperatures the product was built from;
-  G6  the SURFACE node, which decides the surface class: <E(0)> from the
-      accumulator equals the mean E of the recorded surface temperature to 1%
-      at the floor (coupled) and the plain. Not 1e-4: the accumulator samples
-      the column's solved surface node, the series the re-evaluated output
-      surface (measured 0.1-0.2%, about 0.005 K); a lost, zeroed or
-      wrong-window node 0 is off by orders of magnitude.
+Needs the Moon SPICE kernels (python3 scripts/fetch_kernels.py --bodies moon) and
+build/bin/ptm_thermal_sim. Standard library only. Exits 0 when every check passes
+and 1 otherwise. The work directory is removed on success unless --keep is given.
 
-Needs the Moon SPICE kernels (python3 scripts/fetch_kernels.py --bodies moon)
-and build/bin/ptm_thermal_sim. Standard library only. About 25 s with 4 threads.
-
-  python3 scripts/test_ice_depth_coupled_radiation.py [--threads N] [--keep DIR]
+  python3 scripts/test_ice_depth_coupled_radiation.py [--engine PATH] [--threads N] [--keep DIR]
 """
 import argparse
 import json
@@ -66,12 +55,28 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+# Mesh, output steps over one lunation, and the floor and plain sites [deg]
 MESH = REPO / "data/meshes/lunar_crater_80N.ply"
 STEPS = 118
 LOCATIONS = "name,lat_deg,lon_deg\nfloor,80.0,0.0\nplain,80.023085,0.0\n"
 
 
 def config(work, label, threads, radiation, depths_file=None):
+    """Write the config of run ``label`` to ``work`` and return its path.
+
+    Parameters
+    ----------
+    work : pathlib.Path
+        Work directory, which holds the output, the sites file and the view factors.
+    label : str
+        Run name.
+    threads : int
+        Thermal and view-factor threads.
+    radiation : bool
+        Turn on radiation exchange with coupling re-thermal.
+    depths_file : pathlib.Path, optional
+        Depths at which the site series are recorded.
+    """
     cfg = {
         "simulation": {"start_time": "2026-04-05T00:00:00", "duration_days": 29.53,
                        "timesteps": STEPS, "body": "Moon"},
@@ -107,6 +112,13 @@ def config(work, label, threads, radiation, depths_file=None):
 
 
 def run(exe, cfg, log):
+    """Run the engine on ``cfg`` with its output in ``log``, and return the log text.
+
+    Raises
+    ------
+    SystemExit
+        If the engine exits with a nonzero code (the end of the log is printed).
+    """
     with open(log, "w") as fh:
         r = subprocess.run([exe, "--config", str(cfg)], cwd=REPO, stdout=fh,
                            stderr=subprocess.STDOUT)
@@ -118,12 +130,18 @@ def run(exe, cfg, log):
 
 
 def read_bin(path):
+    """Values of a statistics file (uint32 count, then float32 values)."""
     b = Path(path).read_bytes()
     n = struct.unpack_from("<I", b, 0)[0]
     return struct.unpack_from("<%df" % n, b, 4)
 
 
 def read_raw(rundir):
+    """Raw ice accumulator of a run.
+
+    Returns the layer and face counts, the layer-major float32 sums of E from
+    ice_depth_sum_E.bin, the number of samples, and the node depths [m].
+    """
     raw = Path(rundir) / "statistics" / "_raw"
     b = (raw / "ice_depth_sum_E.bin").read_bytes()
     nl, nf = struct.unpack_from("<II", b, 0)
@@ -135,19 +153,25 @@ def read_raw(rundir):
 
 
 def sublimation_e(t):
-    """The engine's E(T) (iceAccumulateBatchColumn), in double precision."""
+    """Sublimation rate E(T) as in iceAccumulateBatchColumn, in double precision.
+
+    E = A p_v(T) / sqrt(T) with p_v = 611.657 Pa exp(-6139.06 K (1/T - 1/273.16 K))
+    and A = 6.21e23, and 0 at or below 30 K.
+    """
     if t <= 30.0:
         return 0.0
     return 6.21e23 * 611.657 * math.exp(-6139.06 * (1.0 / t - 1.0 / 273.16)) / math.sqrt(t)
 
 
 def depth_series(rundir, site):
+    """Rows of locations/<site>_depths.csv as lists of node temperatures [K], no time column."""
     rows = [ln for ln in (Path(rundir) / "locations" / (site + "_depths.csv")).read_text()
             .splitlines() if ln and not ln.startswith("#")]
     return [[float(x) for x in r.split(",")[1:]] for r in rows[1:]]
 
 
 def site_face(log, site):
+    """Face index of ``site`` from the engine log. Raises SystemExit if the log lacks it."""
     for ln in log.splitlines():
         if ln.startswith("[location-columns] site '%s' -> face " % site):
             return int(ln.rsplit(" ", 1)[1])
@@ -157,14 +181,27 @@ def site_face(log, site):
 
 
 def worst_reconstruction(rundir, site, face, n_eq):
-    """Largest relative gap between <E(z_j)> from the accumulator and from the
-    recorded series, over nodes j >= 1, and the number of nodes compared (a node
-    where both are 0, i.e. colder than 30 K all window, compares nothing). Node 0
-    is skipped: under the default column step the accumulator holds the solved
-    surface node, the series the re-evaluated output surface."""
+    """Largest relative gap between <E(z_j)> from the accumulator and from the recorded series.
+
+    Nodes j >= 1 are compared. A node where both are 0 (colder than 30 K for the
+    whole window) is not counted. Node 0 is skipped, since the accumulator holds
+    the solved surface node and the series the re-evaluated output surface.
+
+    Returns
+    -------
+    worst : float
+        Largest relative gap.
+    n_compared : int
+        Number of nodes compared.
+
+    Raises
+    ------
+    SystemExit
+        If the series has fewer recorded frames than the accumulator has samples.
+    """
     nl, nf, sum_e, n_samples, _ = read_raw(rundir)
     series = depth_series(rundir, site)
-    # Interval t ends at frame t + 1; the window is [n_eq, n_eq + n_samples).
+    # Interval t ends at frame t + 1, and the window is intervals [n_eq, n_eq + n_samples)
     frames = series[n_eq + 1:n_eq + 1 + n_samples]
     if len(frames) != n_samples:
         raise SystemExit("[test_ice_depth_coupled_radiation] FAIL: %d recorded frames for %d "
@@ -180,6 +217,7 @@ def worst_reconstruction(rundir, site, face, n_eq):
 
 
 def main():
+    """Run the three cases and the six checks. Returns 0 on pass and 1 on fail."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--engine", default=str(REPO / "build/bin/ptm_thermal_sim"))
     ap.add_argument("--threads", type=int, default=2)
@@ -197,8 +235,8 @@ def main():
     (work / "locs.csv").write_text(LOCATIONS)
     os.environ["OMP_NUM_THREADS"] = str(a.threads)
 
-    # A first radiation-off run without a depth list gives the node depths, so
-    # that the depth series of the gated runs is recorded exactly at the nodes.
+    # A first radiation-off run without a depth list gives the node depths, so that
+    # the depth series of the compared runs are recorded at the nodes
     run(a.engine, config(work, "grid", a.threads, False), work / "grid.log")
     _, _, _, _, z = read_raw(work / "grid")
     depths = work / "depths.txt"
@@ -211,6 +249,7 @@ def main():
     if site_face(log_off, "floor") != face or site_face(log_off, "plain") != face_plain:
         raise SystemExit("[test_ice_depth_coupled_radiation] FAIL: the sites map to different "
                          "faces in the two runs")
+    # First interval of the accumulation window, from the engine log
     n_eq = None
     for ln in log_on.splitlines():
         if ln.startswith("[Ice stability] CPU SIMD-batch accumulator armed: <E(z)> over output "
@@ -222,6 +261,7 @@ def main():
     fails = []
 
     def gate(name, ok, detail):
+        """Print one check line and record a failure."""
         print("  %-3s %-74s %s" % (name, detail, "PASS" if ok else "FAIL"))
         if not ok:
             fails.append(name)
@@ -255,6 +295,7 @@ def main():
          % (n_off, n_pl, w_off, w_pl))
 
     def provenance(label):
+        """Value of ice_depth_temperatures in provenance.txt of run ``label``, or ''."""
         for ln in (work / label / "provenance.txt").read_text().splitlines():
             if ln.startswith("ice_depth_temperatures="):
                 return ln.split("=", 1)[1]
@@ -264,6 +305,7 @@ def main():
          "provenance: off '%s', coupled '%s'" % (p_off[:16], p_on[:17]))
 
     def node0_gap(rundir, site, face):
+        """Relative gap in surface-node mean E, accumulator vs series, and the accumulator mean."""
         nl, nf, sum_e, n_samples, _ = read_raw(rundir)
         frames = depth_series(rundir, site)[n_eq + 1:n_eq + 1 + n_samples]
         want = sum_e[face] / n_samples

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""
-Time the CPU and GPU thermal solvers with and without a per-face H map.
+"""Time the CPU and GPU thermal solvers with and without a per-face property map.
 
-For each of {CPU, GPU} × {map enabled, map disabled}, runs the simulation
-N times, captures wall-clock from the simulator's own "Thermal computation
-completed in ..." line, and reports mean ± std. Surface temperatures are
-not compared here (see cpu_gpu_regression.py for that).
-
-Default config: examples/moon_ico6_perf.yaml (ico6, 81920 faces).
+Runs build/bin/ptm_thermal_sim --repeats times (default 3) for each of CPU and GPU
+with thermal.use_default_property_map off and on, on --config relative to --repo.
+The default config, examples/moon_ico6_perf.yaml, is not in the repository, so pass
+--config. Configs go to /tmp/ptm_propmap_yaml_perf and output to
+/tmp/ptm_propmap_perf. It prints the mean and standard deviation of the wall time
+and of the solver time the engine reports in its log, and the wall-time ratio with
+and without the map. Temperatures are not compared (see cpu_gpu_regression.py).
+A failed engine run raises RuntimeError.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ from pathlib import Path
 import yaml
 
 
+# Solver time lines of the engine log [s], and the GPU solve line [ms]
 TIMING_RE = re.compile(
     r"(?:SIMD Batch thermal computation|GPU.*?completed.*?in|Thermal computation completed in)\s*([0-9.]+)\s*(?:s|seconds)",
     re.IGNORECASE,
@@ -35,6 +37,8 @@ GPU_TIMING_RE = re.compile(
 
 def write_variant(src: Path, dst: Path, out_dir: Path,
                   use_gpu: bool, use_map: bool) -> None:
+    """Write a copy of ``src`` with thermal.use_gpu, thermal.use_default_property_map
+    and output.directory set."""
     cfg = yaml.safe_load(src.read_text())
     cfg.setdefault("thermal", {})
     cfg["thermal"]["use_gpu"] = use_gpu
@@ -45,7 +49,7 @@ def write_variant(src: Path, dst: Path, out_dir: Path,
 
 
 def parse_timing(text: str) -> float | None:
-    """Extract simulator-reported solver wall time, in seconds."""
+    """Solver time [s] from the last matching line of an engine log, or None if there is none."""
     matches = TIMING_RE.findall(text)
     if matches:
         try:
@@ -62,6 +66,13 @@ def parse_timing(text: str) -> float | None:
 
 
 def run_once(repo: Path, yaml_path: Path) -> tuple[float, float | None]:
+    """Run the engine once and return the wall time and the logged solver time [s].
+
+    Raises
+    ------
+    RuntimeError
+        If the engine exits with a nonzero code (the end of its stderr is printed).
+    """
     cmd = [str(repo / "build" / "bin" / "ptm_thermal_sim"),
            "--config", str(yaml_path)]
     t0 = time.monotonic()
@@ -75,6 +86,7 @@ def run_once(repo: Path, yaml_path: Path) -> tuple[float, float | None]:
 
 
 def main() -> int:
+    """Time the four variants and print the summary. Returns 0."""
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", default="examples/moon_ico6_perf.yaml")
     ap.add_argument("--repeats", type=int, default=3)

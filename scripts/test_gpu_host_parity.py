@@ -1,31 +1,31 @@
 #!/usr/bin/env python3
-"""The GPU illumination path must repeat the CPU path's lit/dark decisions (PTM-794 drift gate).
+"""Check that the GPU illumination path makes the same lit/dark decisions as the CPU path.
 
-The GPU direct-solar path (`calculateDirectSolarBatchWithFiniteDiskGPU`) is a
-hand-written mirror of the CPU (Embree) path: ray origins, near-distance
-cutoff, center-ray fallback to disk sampling, disk pattern, rise-epsilon. Any
-edit to one side that is not made on the other reopens PTM-794. This gate runs
-the engine twice on a small core+ring case built from the shipped synthetic
-crater (`data/meshes/lunar_crater_80N.ply`) plus a generated occluder ring that
-rises away from the crater and shadows it at low Sun:
+The GPU direct-solar path (calculateDirectSolarBatchWithFiniteDiskGPU) repeats the
+logic of the CPU (Embree) path: ray origins, near-distance cutoff, center-ray
+fallback to disk sampling, disk pattern and rise epsilon. A change made to one and
+not the other shows up here. The engine runs 36 frames over one lunation on the
+synthetic crater data/meshes/lunar_crater_80N.ply with a generated occluder ring
+that rises away from the crater and shadows it at low Sun, in two ways:
 
   CPU   illumination.use_gpu: false                      (CPU Embree)
   HOST  illumination.use_gpu: true, PTM_BVH_HOST_KERNEL=1, PTM_OPENCL_DEVICE_TYPE=cpu
-        (the GPU path's host logic AND its kernel text, executed on the CPU;
-        no GPU is used)
+        (the GPU path's host logic and kernel text, executed on the CPU)
 
-in two illumination environments (the validated fine-mesh recipe, and the
-default), and requires:
+in two environments (the PTM_ILLUM_* settings in RECIPE, and the default), and
+checks:
 
-  P1  0 lit/dark disagreements in direct_solar between CPU and HOST, every
-      frame, every face, in both environments;
-  P2  the case is not vacuous: lit face-frames exist, and the ring shadows
-      core face-frames that a ring-less CPU run lights (control run NORING);
-  P3  every run exits 0 and writes all its frames; HOST says the GPU tracer
-      ran (not a silent CPU fallback), and provenance.txt records 0 fallbacks.
+  P1  no lit/dark disagreement in direct_solar between CPU and HOST in any frame
+      or face, and at least one lit face-frame, in both environments.
+  P2  with RECIPE, the ring shadows at least 100 core face-frames that a CPU run
+      without the ring lights.
+  P3  every run exits 0 and writes all frames, the HOST log shows the GPU tracer
+      on the host kernel with no fallback, and provenance.txt records
+      illumination_gpu_fallback_pass=none.
 
-Needs a GPU (OpenCL) build of ptm_thermal_sim and the lunar SPICE kernels; it
-never touches a GPU. A CPU-only build exits 2 (SKIP), loudly.
+Needs an OpenCL build of ptm_thermal_sim and the Moon SPICE kernels. No GPU is
+used. A binary without OpenCL support prints SKIP and exits 2. Exits 0 when every
+check passes and 1 otherwise.
 
 Usage: python3 scripts/test_gpu_host_parity.py [--binary build/bin/ptm_thermal_sim] [--keep DIR]
 """
@@ -40,6 +40,7 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+# Core mesh, the illumination settings of the RECIPE environment, and frames per run
 CORE = REPO / "data/meshes/lunar_crater_80N.ply"
 RECIPE = {"PTM_ILLUM_TRUE_NORMALS": "1", "PTM_ILLUM_RISE_EPS": "1", "PTM_ILLUM_RISE_KEPS": "0.2",
           "PTM_ILLUM_RISE_HABS": "0", "PTM_ILLUM_SEAL_HOLES": "1"}
@@ -47,6 +48,7 @@ FRAMES = 36
 
 
 def read_core_vertices():
+    """Vertex coordinates of the ASCII core mesh, as a list of (x, y, z) [m]."""
     lines = CORE.read_text().split("end_header\n", 1)[1].split("\n")
     head = CORE.read_text().split("end_header\n", 1)[0]
     nv = int(head.split("element vertex ")[1].split()[0])
@@ -54,7 +56,19 @@ def read_core_vertices():
 
 
 def write_ring(path, verts):
-    """A coarse annulus 1.5-8 km from the crater center that rises 450 m outward."""
+    """Write an ASCII PLY occluder ring around the crater.
+
+    The annulus spans 1.5-8 km from the mean vertex position, in 16 rings of 64
+    points, and rises from 20 m above the local sphere at its inner edge to 470 m
+    at its outer edge.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        Output PLY file.
+    verts : list of tuple
+        Core mesh vertices [m].
+    """
     n = len(verts)
     c = [sum(v[k] for v in verts) / n for k in range(3)]
     R = math.sqrt(sum(x * x for x in c))
@@ -89,6 +103,8 @@ def write_ring(path, verts):
 
 
 def config(out, ring, use_gpu):
+    """YAML text of an illumination-only run: 36 frames over 29.53 days, output to ``out``,
+    with the occluder ``ring`` if given and illumination.use_gpu from ``use_gpu``."""
     occ = f"  occluder_file: {ring}\n" if ring else ""
     return ("simulation:\n  start_time: '2026-04-05T00:00:00'\n  duration_days: 29.53\n"
             f"  timesteps: {FRAMES}\n  body: Moon\n"
@@ -101,6 +117,7 @@ def config(out, ring, use_gpu):
 
 
 def frames(run):
+    """direct_solar frames of ``run``: file name -> tuple of per-face values [W m^-2]."""
     out = {}
     for p in sorted((run / "direct_solar").glob("*.bin")):
         b = p.read_bytes()
@@ -110,6 +127,7 @@ def frames(run):
 
 
 def main():
+    """Run the CPU, HOST and ring-less cases, check P1-P3, and exit 0, 1 or 2 (SKIP)."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--binary", default=str(REPO / "build/bin/ptm_thermal_sim"))

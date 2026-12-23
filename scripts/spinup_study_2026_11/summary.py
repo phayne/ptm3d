@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""Markdown summary table of spin-up arms vs truth (Ada 2026-11-08). usage: summary.py TRUTH L8 ARM [ARM ...]
-Columns per class (never-lit / lit-earlier / lit-now): max and p99 of |e| over surface T_min, T_avg, T_max
-(the worst of the three quantities); 7 cm T_avg max / p99; class flips 54/110 K; ice max |dz|; never-worse vs L8."""
+"""Print a Markdown table of spin-up runs scored against a reference run.
+
+usage: summary.py TRUTH REF_RUN RUN [RUN ...] [--cls CLASS_RUN]
+
+Scores each RUN against TRUTH with score.score, with REF_RUN as the reference of
+the no-worse fraction. Each row gives, per face class, the largest max and p99
+error over surface T_min, T_avg and T_max, then the 0.071 m mean-temperature error,
+the counts of faces crossing 54 K and 110 K, the largest ice-depth change [cm], the
+no-worse fraction and the pass flag. A missing run gets a "missing" row.
+"""
 import sys, os
 sys.path.insert(0, '/Users/paha3326/projects/spinup_2026-11-08/tools')
 import score as S
 
 args = sys.argv[1:]
 cls_run = None
-if '--cls' in args:   # radiation-on: E_abs includes indirect flux, so classes come from the radiation-off truth
+if '--cls' in args:   # with radiation on E_abs includes indirect flux, so take the classes from a radiation-off run
     i = args.index('--cls'); cls_run = args[i + 1]; del args[i:i + 2]
 truth, l8 = args[0], args[1]
 T = f'{S.R}/{truth}'; cls = S.classes(f'{S.R}/{cls_run}' if cls_run else T)

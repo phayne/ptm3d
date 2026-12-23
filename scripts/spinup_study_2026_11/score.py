@@ -1,31 +1,42 @@
 #!/usr/bin/env python3
-"""Spin-up decisive-test scorer (Ada 2026-11-08).
+"""Score spin-up runs against a reference run over the same output window.
 
-score.py TRUTH ARM [ARM ...] [--L8 L8ARM] [--json out.json]
-Per ARM vs TRUTH (same output window):
-  surface T_min/T_avg/T_max per-face max |e| and p99 |e|, split by class:
-    never-lit   : E_abs == 0 over the truth run's WHOLE history (64 eq lunations + window), from the truth ledger
-    lit-earlier : E_abs > 0 in the history but == 0 in the window
-    lit-now     : E_abs > 0 in the window
-  7 cm T_avg max/p99 (all faces); class flips at 54 / 110 K on surface T_max; ice max |dz| [cm] and node changes;
-  never-worse vs L8 (fraction of faces where max_q |e_arm| <= max_q |e_L8| + 0.02 K).
-PASS bars (Sagan/Fermi): surface max <= 0.5 and p99 <= 0.25 per class; 7 cm T_avg max <= 0.5; 0 flips;
-ice max|dz| <= 0.1 cm.
-Stats: '<f4' with a one-word header (dropped).
+usage: score.py TRUTH RUN [RUN ...] [--L8 REF_RUN] [--json OUT.json]
+
+Run names are directories under runs/ in the study directory. Faces are classed
+from the reference run's energy ledger (TRUTH.ledger.csv, written with
+PTM_ENERGY_LEDGER) by the absorbed energy E_abs: never lit in the whole run, lit
+only before the output window, or lit in the window. For each run the script prints
+the largest and 99th-percentile error of the surface T_min, T_avg and T_max per
+class, the same for the mean temperature at 0.071 m when that depth map exists, the
+number of faces whose T_max falls on the other side of 54 K or of 110 K, the
+largest change of ice_depth [cm] and the number of faces whose ice depth moves to
+another grid layer, and with --L8 the fraction of faces whose worst error is at
+most 0.02 K above that of REF_RUN. A run passes when every class has max <= 0.5 K
+and p99 <= 0.25 K, the 0.071 m error is at most 0.5 K or the map is absent, no face
+crosses 54 K or 110 K, and the ice depth changes by at most 0.1 cm. --json writes
+the scores as a list of dicts.
 """
 import sys, os, json, numpy as np
 
 R = '/Users/paha3326/projects/spinup_2026-11-08/runs'
 
 
+# Per-face values of statistics/<q>.bin in run d, without the leading count word
 def st(d, q): return np.fromfile(f'{d}/statistics/{q}.bin', '<f4')[1:].astype(float)
 
 
 def grid(d):
+    """Node depths [m] of run ``d`` from statistics/_raw/depth_grid.bin."""
     raw = open(f'{d}/statistics/_raw/depth_grid.bin', 'rb').read(); return np.frombuffer(raw[4:], '<f8')
 
 
 def classes(truth):
+    """Boolean face masks 'never-lit', 'lit-earlier' and 'lit-now' from the ledger of run ``truth``.
+
+    E_abs is summed per face over all ledger rows, and over the output-window rows
+    (cycle >= 1000).
+    """
     import csv
     nf = len(st(truth, 'temperature_avg'))
     tot = np.zeros(nf); win = np.zeros(nf)
@@ -35,10 +46,29 @@ def classes(truth):
     return {'never-lit': tot == 0, 'lit-earlier': (tot > 0) & (win == 0), 'lit-now': win > 0}
 
 
+# Statistic q of run a minus that of run t
 def err(a, t, q): return st(a, q) - st(t, q)
 
 
 def score(truth, arm, cls, l8=None):
+    """Errors of run ``arm`` against run ``truth`` and the pass flag.
+
+    Parameters
+    ----------
+    truth, arm : str
+        Run directories.
+    cls : dict of ndarray
+        Face classes from :func:`classes`.
+    l8 : str, optional
+        Run directory of a reference spin-up for the no-worse fraction.
+
+    Returns
+    -------
+    dict
+        '<class>:T<q>' tuples (max |e|, p99 |e|, mean e) [K], '7cm:Tavg' (NaN without
+        the depth map), 'flips54', 'flips110', 'ice_dz_cm', 'ice_nodechg' (-1 without
+        a depth grid), 'noworse_vs_L8' with ``l8``, and 'PASS'.
+    """
     out = {'arm': os.path.basename(arm)}
     worst = np.zeros(len(st(truth, 'temperature_avg')))
     for q in ('min', 'avg', 'max'):
@@ -72,6 +102,7 @@ def score(truth, arm, cls, l8=None):
 
 
 def fmt(o, cls):
+    """One-line text summary of a score dict."""
     s = f"{o['arm']:16s}"
     for nm in cls:
         mx = max(o[f'{nm}:T{q}'][0] for q in ('min', 'avg', 'max'))

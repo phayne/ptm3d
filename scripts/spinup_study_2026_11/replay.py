@@ -1,24 +1,32 @@
 #!/usr/bin/env python3
-"""Real-year REPLAY pre-march, Python prototype (Ada 2026-11-08). Alternative to the (season x local-time) torus.
+"""Build a spin-up seed by replaying the engine's own forcing of the preceding years.
 
-  replay.py WIN NFINE [--years-block 1|2] [--replays R] [--no-project] [--tag TAG]
+usage: replay.py WIN NFINE [--years-block B] [--replays R] [--no-project] [--tag TAG] [--coarse M]
 
-Block = the engine's own composed forcing (PTM_DUMP_ABSORBED of an eq-24 run) over the last B eclipse years
-before the window, ON THE RUN'S OWN EQ GRID (so the samples are the truth's samples: no quadrature mismatch).
-The block is replayed as a periodic forcing (one seam per block, linear over one step) R times from a plain
-conductive seed at the block-mean flux, with an Aitken projection of the whole column at the block boundaries
-(exact for periodic forcing: the slow mode decays geometrically from boundary to boundary), then marched from
-the block start to t_inj = W - NFINE*P and written into a copy of TRD<N>_<win>.bin for the engine (eq NFINE).
+Reads the absorbed flux of a run with 24 equilibration lunations (a PTMFLXR1 file
+written with PTM_DUMP_ABSORBED, with its .et epochs) and takes the last B eclipse
+years of its equilibration grid before the window as a block (default B = 1). The
+block is replayed R times (default 4) as a periodic forcing, with the seam from its
+last to its first sample spanning one step, starting from a conductive profile in
+radiative balance with the block-mean flux. After replay R-1 the changes of the deep
+node over the last two replays give rho = d2/d1. Where 0 < rho < 0.9 and
+|d1| > 1e-6 K the whole column is extrapolated by rho/(1 - rho) times its last change
+(Aitken) and held at or above T_geo (skipped with --no-project). After the last
+replay the columns are marched from the block start to t_inj = W - NFINE synodic
+months, and the state is written into a copy of the reference state for t_inj as
+states/<TAG><NFINE>_<WIN>.bin, with a JSON summary. --coarse M keeps every M-th
+sample of the block before t_inj and every sample after it.
 """
 import sys, time, json, argparse, numpy as np
 sys.path.insert(0, '/Users/paha3326/projects/spinup_2026-11-08/tools')
 import col_engine as C, score as S
 
 K = '/Users/paha3326/projects/spinup_2026-11-08'
-PYR = 346.62 * 86400.0
+PYR = 346.62 * 86400.0            # eclipse year [s]
 
 
 def main():
+    """Replay the block, project, march to t_inj, and write the state file and its JSON summary."""
     ap = argparse.ArgumentParser()
     ap.add_argument('win'); ap.add_argument('nfine', type=int)
     ap.add_argument('--years-block', type=int, default=1); ap.add_argument('--replays', type=int, default=4)
@@ -28,17 +36,17 @@ def main():
     raw = open(f'{K}/tables/abs_E24_{a.win}.bin', 'rb').read(); ns, nf = np.frombuffer(raw[8:24], '<u8')
     F = np.frombuffer(raw[24:], '<f8').reshape(ns, nf); et = np.fromfile(f'{K}/tables/abs_E24_{a.win}.bin.et', '<f8')
     neq = 2880; dt = et[1] - et[0]
-    nb = int(round(a.years_block * PYR / dt))            # block length in eq steps
+    nb = int(round(a.years_block * PYR / dt))            # block length in equilibration steps
     i0 = neq - nb
     assert i0 >= 0
-    if a.coarse > 1:   # coarse cadence on the part of the block older than t_inj (the fine N lunations stay exact)
+    if a.coarse > 1:   # coarse cadence before t_inj, every sample of the last NFINE lunations
         k_inj = nb - 120 * a.nfine
         keep = list(range(0, k_inj, a.coarse)) + list(range(k_inj, nb))
         ts = np.array(keep, float)
         Fb = np.vstack([F[i0 + np.array(keep)], F[i0:i0 + 1]]); dts = np.diff(np.append(ts, nb)) * dt
         print(f'  coarse: {len(keep)} block samples ({k_inj // a.coarse} coarse + {120 * a.nfine} fine) of {nb}')
     else:
-        Fb = np.vstack([F[i0:neq], F[i0:i0 + 1]])            # nb intervals, periodic (seam: last sample -> first)
+        Fb = np.vstack([F[i0:neq], F[i0:i0 + 1]])            # nb intervals, the last from the last sample to the first
         dts = np.full(nb, dt)
     z = S.grid(f'{K}/runs/TR64_{a.win}'); G = C.Grid(z, 0.022)
     Fm = F[i0:neq].mean(0)
@@ -50,7 +58,7 @@ def main():
         print(f'  replay {r+1}/{a.replays}: boundary change max {np.abs(d).max():.4f} p99 {np.percentile(np.abs(d), 99):.4f} K '
               f'({time.time()-t0:.0f} s)', flush=True)
         if (not a.no_project) and r == a.replays - 2 and len(hist) >= 3:
-            d1 = (hist[-2] - hist[-3])[:, -1]; d2 = (hist[-1] - hist[-2])[:, -1]   # deep node sets the ratio
+            d1 = (hist[-2] - hist[-3])[:, -1]; d2 = (hist[-1] - hist[-2])[:, -1]   # ratio from the deep node
             with np.errstate(divide='ignore', invalid='ignore'):
                 rho = d2 / d1
             ok = np.isfinite(rho) & (rho > 0) & (rho < 0.9) & (np.abs(d1) > 1e-6)
@@ -58,7 +66,7 @@ def main():
             T = np.maximum(T + ext[:, None] * (hist[-1] - hist[-2]), G.Tgeo)
             info = dict(n_projected=int(ok.sum()), rho_med=float(np.median(rho[ok])) if ok.any() else None,
                         shift_max=float(np.abs(ext[:, None] * (hist[-1] - hist[-2])).max()))
-    # final partial pass: block start -> t_inj (= index neq - 120*N)
+    # Final partial pass from the block start to t_inj (index neq - 120 NFINE)
     k = (nb - 120 * a.nfine) if a.coarse == 1 else len(range(0, nb - 120 * a.nfine, a.coarse))
     T = C.advance(G, T, Fb[:k + 1], dts[:k])
     tmpl = open(f'{K}/states/TRD{a.nfine}_{a.win}.bin', 'rb').read()

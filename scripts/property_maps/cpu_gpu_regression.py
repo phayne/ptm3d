@@ -1,30 +1,16 @@
 #!/usr/bin/env python3
-"""
-Regression: confirm CPU and GPU thermal solvers respond to a per-face H map
-the same way (within tolerance), and confirm the map produces a measurable
-effect on temperatures.
+"""Check that the CPU and GPU thermal solvers respond alike to a per-face property map.
 
-Runs four simulations:
-  cpu_map     CPU + property map enabled
-  cpu_no_map  CPU + map disabled (baseline)
-  gpu_map     GPU + property map enabled
-  gpu_no_map  GPU + map disabled (baseline)
-
-Reports:
-  effect_cpu     = |T_cpu_map - T_cpu_no_map|   (per-face H impact on CPU)
-  effect_gpu     = |T_gpu_map - T_gpu_no_map|   (per-face H impact on GPU)
-  cross         = |effect_cpu - effect_gpu|     (consistency)
-
-Pass criteria:
-  1. effect_cpu.max  > 1 K   (the map must measurably change CPU temperatures)
-  2. effect_gpu.max  > 1 K   (same for GPU)
-  3. cross.mean      < 0.1 K (CPU and GPU agree on the H-driven shift)
-  4. cross.max       < 5 K   (worst-face cross-discrepancy bounded by the
-                              pre-existing CPU/GPU radiative-BC baseline gap)
-
-The 50 K pre-existing CPU/GPU disagreement on cold polar faces (linearized
-radiative BC vs Newton iteration) is a separate issue and is excluded from
-the per-face H validation.
+Runs build/bin/ptm_thermal_sim four times on --config (default
+examples/moon_ico4_propmap_long.yaml, relative to --repo): on the CPU and on the
+GPU, each with thermal.use_default_property_map on and off. Configs go to
+/tmp/ptm_propmap_yaml and output to /tmp/ptm_propmap_regr. From the per-step
+surface temperatures it forms the map effect |T_map - T_no_map| of each solver and
+the absolute difference between the two effects. It passes when each effect exceeds
+--effect-min-K (default 1 K) somewhere, and the difference has a mean below
+--cross-mean-K (default 0.1 K) and a maximum below --cross-max-K (default 5 K).
+Exits 0 on pass, 1 on fail, and 2 when an engine run fails. The GPU runs need an
+OpenCL build of the engine.
 """
 from __future__ import annotations
 
@@ -40,6 +26,8 @@ import yaml
 
 def write_yaml(src_yaml: Path, dst_yaml: Path,
                output_dir: Path, use_gpu: bool, use_map: bool) -> None:
+    """Write a copy of ``src_yaml`` with thermal.use_gpu, thermal.use_default_property_map
+    and output.directory set."""
     cfg = yaml.safe_load(src_yaml.read_text())
     cfg.setdefault("thermal", {})
     cfg["thermal"]["use_gpu"] = use_gpu
@@ -50,6 +38,7 @@ def write_yaml(src_yaml: Path, dst_yaml: Path,
 
 
 def run(repo: Path, yaml_path: Path) -> int:
+    """Run the engine in ``repo`` on ``yaml_path``, output discarded, and return its exit code."""
     cmd = [str(repo / "build" / "bin" / "ptm_thermal_sim"),
            "--config", str(yaml_path)]
     print(f"$ {' '.join(cmd)}")
@@ -59,6 +48,16 @@ def run(repo: Path, yaml_path: Path) -> int:
 
 
 def load_temps(d: Path) -> np.ndarray:
+    """Per-step temperature frames of run ``d`` in index order, shape (n_steps, n_values).
+
+    Each file is read whole, so the first value of each row is the frame's count
+    word and not a temperature.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the run wrote no temperature frames.
+    """
     files = sorted((d / "temperature").glob("temperature_*.bin"), key=lambda p: int(str(p).rsplit("_", 1)[1][:-4]))
     if not files:
         raise FileNotFoundError(f"no temperature_*.bin in {d}/temperature")
@@ -66,6 +65,7 @@ def load_temps(d: Path) -> np.ndarray:
 
 
 def main() -> int:
+    """Run the four cases and compare them. Returns 0 on pass, 1 on fail, 2 if a run fails."""
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", default="examples/moon_ico4_propmap_long.yaml")
     ap.add_argument("--repo", default=".")
