@@ -4853,9 +4853,9 @@ bool IlluminationModel::runDirectSolarGPU(const std::vector<std::array<double, 3
         ++gpu_direct_passes_on_gpu_;
         return true;
     } catch (const std::exception& e) {
-        std::cerr << "[Illum GPU] ERROR: GPU direct-solar trace failed (" << e.what()
-                  << "). Disabling GPU ray tracing for the rest of this run; this and all "
-                     "later frames use the CPU (Embree) path." << std::endl;
+        std::cerr << "[Illum GPU] WARNING: GPU direct-solar trace failed (" << e.what()
+                  << "). Disabling GPU ray tracing for the rest of this run. This and all later frames use "
+                     "the same model on the CPU (Embree) path, more slowly. provenance.txt records the switch." << std::endl;
         recordGpuFallback(std::string("GPU direct-solar trace failed: ") + e.what());
         use_gpu_ray_tracer_ = false;
         return false;
