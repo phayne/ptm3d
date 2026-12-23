@@ -5,10 +5,11 @@ in a session of its own. It forks once so that the submitting process can
 reap its child at once, and the copy that stays runs the engine of
 ``JOB_DIR/job.json`` with the recorded command, folder and environment.
 
-For a GPU job it takes the GPU lock before the engine starts, reads the die
-temperatures into the heartbeat, stops the engine's process group at the
-policy's limits, and records the release and removes the lock after the
-engine has exited (:mod:`ptm.gpu_admission`).
+For a GPU job it takes the GPU lock (and the machine policy's external lock)
+before the engine starts, and records the release and removes the locks
+after the engine has exited. Under a machine policy with a monitor, it reads
+the die temperatures into the heartbeat and stops the engine's process group
+at the policy's limits (:mod:`ptm.gpu_admission`).
 """
 
 from __future__ import annotations
@@ -111,22 +112,30 @@ class _GpuWatch:
     """Temperature readings and the time limit of a GPU job, for the heartbeat."""
 
     def __init__(self, gpu: Dict[str, Any], started: float):
-        self.policy = gpu_admission.Policy.from_dict(gpu["policy"])
-        self.watch = gpu_admission.TemperatureWatch(self.policy)
+        raw = gpu.get("machine_policy")
+        self.policy = None if raw is None else gpu_admission.Policy.from_dict(raw)
+        self.watch = (None if self.policy is None or self.policy.monitor is None
+                      else gpu_admission.TemperatureWatch(self.policy))
         self.limit_s = (None if gpu.get("time_limit_h") is None
                         else float(gpu["time_limit_h"]) * 3600.0)
         self.started = started
         self.next_read = 0.0
         self.state: Dict[str, Any] = {"temperatures_c": None, "read_unix": None,
-                                      "monitor_error": None}
+                                      "monitor_error": None,
+                                      "machine_policy": gpu.get("machine_policy_note")}
+
+    @property
+    def tick_s(self) -> Optional[float]:
+        """Interval between monitor readings [s], None without a monitor."""
+        return None if self.watch is None else self.policy.monitor_every_s
 
     def poll(self, now: float) -> Optional[str]:
         """Read the monitor when due. Returns a stop reason or None."""
         if self.limit_s is not None and now - self.started >= self.limit_s:
             return (f"time stop: the job ran {(now - self.started) / 3600.0:.4g} h, and a GPU "
                     f"job without an approval note is stopped after "
-                    f"{self.limit_s / 3600.0:.4g} h (require_attended_over_h)")
-        if now < self.next_read:
+                    f"{self.limit_s / 3600.0:.4g} h (require_approval_over_h)")
+        if self.watch is None or now < self.next_read:
             return None
         self.next_read = now + self.policy.monitor_every_s
         try:
@@ -151,8 +160,8 @@ def _watch(engine: subprocess.Popen, job_dir: Path, outdir: Path, reader: _LogRe
     forced_at: Optional[float] = None
     stop_reason = None
     tick = min(1.0, interval / 4.0)
-    if gpu is not None:
-        tick = min(tick, gpu.policy.monitor_every_s / 4.0)
+    if gpu is not None and gpu.tick_s is not None:
+        tick = min(tick, gpu.tick_s / 4.0)
     while True:
         now = time.time()
         code = engine.poll()
@@ -220,25 +229,26 @@ def supervise(job_dir: Path) -> int:
         return _not_launched(job_dir, "stopped at a boundary: the stop was requested "
                                       "before the engine started")
     gpu_rec = record.get("gpu") or {}
-    policy = None
+    taken: List[str] = []
     released: List[str] = []
 
     def release() -> Optional[str]:
-        """Record the release and remove the GPU lock, once. Returns what was done."""
-        if policy is None or released:
+        """Record the release and remove the GPU locks, once. Returns what was done."""
+        if not taken or released:
             return None
-        released.append(gpu_admission.release_lock(policy, record["job_id"]))
+        released.append(gpu_admission.release_locks(gpu_rec["lock"], taken,
+                                                    record["job_id"], str(outdir)))
         with open(job_dir / "supervisor.log", "a") as handle:
             handle.write(released[0] + "\n")
         return released[0]
 
     if gpu_rec.get("requested"):
-        policy = gpu_admission.Policy.from_dict(gpu_rec["policy"])
-        refused = gpu_admission.acquire_lock(policy, dict(
+        refused, got = gpu_admission.acquire_locks(gpu_rec["lock"], dict(
             me, job_id=record["job_id"], outdir=str(outdir), time_utc=jobs._utc(),
             taken_by="ptm.jobs"))
         if refused:
             return _not_launched(job_dir, f"GPU lock not taken: {refused}")
+        taken.extend(got)
     try:
         return _launch(record, job_dir, outdir, me, interval, started, gpu_rec, release)
     finally:
@@ -305,7 +315,8 @@ def _launch(record: Dict[str, Any], job_dir: Path, outdir: Path, me: Dict[str, A
     complete = dict(exit_record, checks=checks,
                     passed=code == 0 and not stop_reason and all(c["passed"] for c in checks))
     if gpu is not None:
-        complete["gpu"] = {"peak_c": gpu.watch.peak_c, "last": gpu.state}
+        complete["gpu"] = {"peak_c": None if gpu.watch is None else gpu.watch.peak_c,
+                           "last": gpu.state}
     jobs._write_json(job_dir / "complete.json", complete)
     return 0
 

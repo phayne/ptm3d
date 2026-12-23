@@ -1,34 +1,36 @@
 #!/usr/bin/env python3
 """GPU job admission in ptm.jobs, with a fake engine and fake monitor and preflight commands.
 
-No GPU, no engine binary and no machine policy of the host are used. Each
-test writes its own policy, lock folder and release record in a temporary
-folder. The fake engine is the one of ``test_jobs.py``, placed under
-``build/bin`` of a small git checkout with the checkout's commit written into
-it, as the engine build compiles the commit into the binary. The fake monitor
-prints the die temperatures listed in a file, one per call, the last repeated.
+No GPU, no engine binary, and no settings, policy or lock of the host are
+used. Each test writes its own user settings (with the lock folder in a
+temporary folder) and, where a test needs one, its own machine policy. The
+fake engine is the one of ``test_jobs.py``, placed under ``build/bin`` of a
+small git checkout with the checkout's commit written into it, as the engine
+build compiles the commit into the binary. The fake monitor prints the die
+temperatures listed in a file, one per call, the last repeated.
 
 What is checked:
 
-1. No policy: a GPU job is refused with a message on how to write one, and a
-   CPU job runs to DONE with no policy and with the GPU lock held by another.
-2. A policy with an unknown key, too short an idle time, more than one job
-   at a time or a soft limit above the hard one is refused.
-3. A held lock is refused with its owner shown (a ptm.jobs owner or another
-   tool's files); a stale lock is refused and left in place.
-4. A GPU job takes the lock before the engine starts, writes the
-   temperatures into the heartbeat and the preflight output into its record,
-   and records the release and removes the lock after the engine exits.
-5. The idle time since the last release is checked against an injected clock.
-6. An engine whose checkout has uncommitted changes to tracked files, or that
-   was built from another commit, is refused; untracked files do not count.
-7. A preflight command that does not exit 0, or a monitor that cannot be
-   read, refuses the job.
-8. A reading at stop_c, and readings above the soft limit for its time, stop
+1. No policy: a GPU job is admitted, takes the package's lock while it runs
+   (a second GPU job is refused meanwhile) and releases it; a dirty engine
+   tree gives a warning, recorded in the job; the status reads "no machine
+   policy". A CPU job reads no settings or policy and ignores the GPU lock.
+2. require_machine_policy with no policy file refuses GPU jobs; a policy
+   that exists but is invalid refuses them; invalid settings refuse them.
+3. Held, stale and external locks are refused with the owner shown, and a
+   stale lock is left in place; max_concurrent allows that many jobs.
+4. Under a policy, a GPU job takes both locks, writes the temperatures into
+   the heartbeat and the preflight output into its record, and records the
+   release; the idle time since the last release is checked (injected clock).
+5. refuse_dirty_engine refuses a dirty, rebuilt or unknown engine that
+   otherwise only warns; untracked files do not count.
+6. A preflight command that does not exit 0, or a monitor that cannot be
+   read, refuses the job with the reason.
+7. A reading at stop_c, and readings above the soft limit for its time, stop
    the engine's process group, children included, and no other process;
    the job is FAILED with "temperature stop", even when the engine then exits 0
    with good output.
-9. Without an approval note a GPU job is stopped at require_attended_over_h;
+8. Without an approval note a GPU job is stopped at require_approval_over_h;
    with one it runs to DONE and the note is in the record.
 
 Run directly (no pytest needed)::
@@ -38,6 +40,7 @@ Run directly (no pytest needed)::
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
@@ -46,6 +49,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -67,14 +71,21 @@ except ImportError:
     pass
 
 BEAT = 0.1          # heartbeat and monitor interval of the test jobs [s]
+WAIT_S = 120.0      # longest wait for a test job, for a loaded runner [s]
 
 # Modes added in front of the fake engine of test_jobs.py.
 # hang_child: start a child in the engine's process group, then hang.
 # term_good: on SIGTERM, run again in good mode, so the engine exits 0 with
 # good output after a stop.
 # PTM_FAKE_READY_FILE: touched once the child or the handler is in place.
+# PTM_FAKE_HOLD_FILE: the engine waits for this file before it starts work.
 ENGINE_PREFIX = r'''
-import os, signal, subprocess, sys
+import os, signal, subprocess, sys, time
+_hold = os.environ.get("PTM_FAKE_HOLD_FILE")
+if _hold:
+    _until = time.time() + 600
+    while not os.path.exists(_hold) and time.time() < _until:
+        time.sleep(0.02)
 _mode = os.environ.get("PTM_FAKE_MODE", "good")
 if _mode == "hang_child":
     _child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
@@ -142,27 +153,34 @@ def build_engine(repo):
 
 
 def policy_text(tmp, **gpu):
-    """A machine policy of the test as YAML, with ``gpu`` keys replaced or added."""
+    """A machine policy of the test as YAML, with ``gpu`` keys replaced or added (None drops)."""
     py = shlex.quote(sys.executable)
     base = {
-        "lock_path": str(tmp / "gpu.lock"),
-        "max_concurrent": 1,
         "preflight": [f"{py} {shlex.quote(str(tmp / 'preflight.py'))} "
                       f"{shlex.quote(str(tmp))} {{config}}"],
         "monitor": f"{py} {shlex.quote(str(tmp / 'monitor.py'))} {shlex.quote(str(tmp))}",
         "monitor_every_s": BEAT,
         "stop_c": 90,
         "soft_stop": {"above_c": 80, "for_s": 0.5},
-        "require_attended_over_h": 1.0,
+        "require_approval_over_h": 1.0,
         "min_idle_s": 120,
+        "external_lock": str(tmp / "tools.lock"),
+        "refuse_dirty_engine": True,
     }
     base.update(gpu)
     base = {k: v for k, v in base.items() if v is not None}
     return json.dumps({"gpu": base})            # JSON is YAML
 
 
-def gpu_setup(tmp, temps="40", preflight_rc=0, **gpu):
-    """Engine checkout, GPU configuration, policy, monitor and preflight of one test."""
+def settings_text(tmp, **extra):
+    """User settings of the test: the lock folder in ``tmp/state``, plus ``extra``."""
+    data = {"state_dir": str(tmp / "state")}
+    data.update(extra)
+    return json.dumps(data)
+
+
+def gpu_setup(tmp, temps="40", preflight_rc=0, policy=True, **gpu):
+    """Engine checkout, GPU configuration, settings, and (with ``policy``) policy of one test."""
     tmp = Path(tmp)
     repo = tmp / "engine"
     repo.mkdir()
@@ -179,24 +197,55 @@ def gpu_setup(tmp, temps="40", preflight_rc=0, **gpu):
     (tmp / "preflight.py").write_text(PREFLIGHT)
     (tmp / "temps.txt").write_text(temps)
     (tmp / "preflight_rc").write_text(str(preflight_rc))
-    policy = tmp / "machine_policy.yaml"
-    policy.write_text(policy_text(tmp, **gpu))
-    return repo, exe, config, policy
+    (tmp / "settings.yaml").write_text(settings_text(tmp))
+    path = tmp / "machine_policy.yaml"
+    if policy:
+        path.write_text(policy_text(tmp, **gpu))
+    return repo, exe, config, path
 
 
 def gpu_submit(tmp, exe, config, policy, mode="good", name="out", env=None, **kwargs):
-    """Submit a GPU job of the fake engine under the test policy."""
+    """Submit a GPU job of the fake engine under the test settings and policy path."""
     tmp = Path(tmp)
     full_env = {"PTM_FAKE_MODE": mode}
     full_env.update(env or {})
     return jobs.submit(config, tmp / name, exe=exe, cwd=tmp, env=full_env,
-                       heartbeat_s=BEAT, machine_policy=policy, **kwargs)
+                       heartbeat_s=BEAT, machine_policy=policy,
+                       user_settings=tmp / "settings.yaml", **kwargs)
 
 
 def admission(tmp, exe, config, policy, **kwargs):
     """The dry-run admission of the test job."""
     return jobs.gpu_admission(config, exe=exe, cwd=Path(tmp), machine_policy=policy,
-                              **kwargs)
+                              user_settings=Path(tmp) / "settings.yaml", **kwargs)
+
+
+def quiet(call):
+    """Call with warnings recorded. Returns (result, list of warning texts)."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = call()
+    return result, [str(w.message) for w in caught]
+
+
+def owner_file(tmp, name="owner.json"):
+    """owner.json of the package's first GPU lock in the test."""
+    return Path(tmp) / "state" / "gpu-0.lock" / name
+
+
+def live_owner(job_id):
+    """An owner.json for a lock held by this (live) test process."""
+    return json.dumps({"job_id": job_id, "pid": os.getpid(),
+                       "start": jobs._process_start(os.getpid()),
+                       "host": __import__("socket").gethostname()})
+
+
+def dead_owner(job_id):
+    """An owner.json for a lock whose owner process is gone."""
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    return json.dumps({"job_id": job_id, "pid": dead.pid, "start": "Thu Jan  1 00:00:00 1970",
+                       "host": __import__("socket").gethostname()})
 
 
 def gone(pid, timeout=15.0):
@@ -213,114 +262,200 @@ wait_for = test_jobs.wait_for
 expect_refused = test_jobs.expect_refused
 
 
-# --- no policy, a bad policy, CPU jobs --------------------------------------------------
+# --- no policy: the generic defaults --------------------------------------------------
 
-def test_no_policy_refuses_gpu_jobs_and_cpu_jobs_run(tmp):
+def test_no_policy_admits_with_the_generic_lock_and_warns_on_a_dirty_tree(tmp):
     tmp = Path(tmp)
-    _, exe, config, _ = gpu_setup(tmp)
-    exc = expect_refused("GPU jobs need a machine policy", lambda: gpu_submit(
-        tmp, exe, config, tmp / "absent.yaml"))
-    assert "machine_policy.example.yaml" in str(exc) and "absent.yaml" in str(exc), exc
-    assert not (tmp / "out").exists(), "a refused job writes nothing"
-    # A CPU job reads no policy and ignores the GPU lock
-    (tmp / "gpu.lock").mkdir()
+    repo, exe, config, policy = gpu_setup(tmp, policy=False)
+    assert not policy.exists()
+    status = gpu_admission.machine_policy_status(policy, tmp / "settings.yaml")
+    assert status["state"] == "none" and status["text"] == "no machine policy", status
+    assert status["gpu_jobs"] == "allowed", status
+    # A dirty tree: admitted with a warning, which the record keeps
+    (repo / "source.txt").write_text("engine source, changed\n")
+    hold = tmp / "go"
+    job, caught = quiet(lambda: gpu_submit(tmp, exe, config, policy,
+                                           env={"PTM_FAKE_HOLD_FILE": str(hold)}))
+    assert any("uncommitted changes" in w and "source.txt" in w for w in caught), caught
+    gpu = job.record["gpu"]
+    assert gpu["machine_policy"] is None and gpu["machine_policy_note"] == "no machine policy"
+    assert gpu["engine_source"]["dirty"] is True and gpu["engine_warnings"], gpu
+    assert gpu["preflight"] == [] and gpu["monitor_at_submit_c"] is None, gpu
+    assert gpu["time_limit_h"] is None and "no time limit" in gpu["time_limit_note"], gpu
+    assert gpu["requests"] == ["thermal.use_gpu = True"], gpu
+    # The engine identity: md5 of the binary, and its commit and dirty flag above
+    assert job.record["engine"]["md5"] == hashlib.md5(exe.read_bytes()).hexdigest(), \
+        job.record["engine"]
+    # The lock is held while the engine runs; a second GPU job is refused meanwhile
+    owner = json.loads(owner_file(tmp).read_text())
+    assert owner["job_id"] == job.record["job_id"] and owner["taken_by"] == "ptm.jobs"
+    exc = expect_refused("GPU lock(s) are held", lambda: quiet(
+        lambda: gpu_submit(tmp, exe, config, policy, name="second")))
+    assert job.record["job_id"] in str(exc), exc
+    assert not (tmp / "second").exists(), "a refused job writes nothing"
+    hold.write_text("go")
+    status = wait_for(job, ("DONE", "FAILED"), timeout=WAIT_S)
+    assert status.state == "DONE", status
+    assert not (tmp / "state" / "gpu-0.lock").exists(), "the lock is removed after the engine"
+    released = json.loads((tmp / "state" / "gpu.released.json").read_text())
+    assert released["job_id"] == job.record["job_id"], released
+    # No idle time is asked without a policy: the next GPU job is admitted at once
+    nxt, _ = quiet(lambda: gpu_submit(tmp, exe, config, policy, name="next"))
+    assert wait_for(nxt, ("DONE", "FAILED"), timeout=WAIT_S).state == "DONE"
+    # A CPU job reads no settings or policy and ignores the GPU lock
+    owner_file(tmp).parent.mkdir(parents=True)
+    (tmp / "settings.yaml").write_text("not: [valid")
     cpu_config = tmp / "cpu.yaml"
     cpu_config.write_text("simulation:\n  duration_days: 1\nradiation:\n  enabled: false\n"
                           "thermal:\n  use_gpu: false\n")
     job = jobs.submit(cpu_config, tmp / "cpu", exe=exe, cwd=tmp,
                       env={"PTM_FAKE_MODE": "good"}, heartbeat_s=BEAT,
-                      machine_policy=tmp / "absent.yaml")
-    assert wait_for(job, ("DONE", "FAILED")).state == "DONE", job.status()
+                      machine_policy=tmp / "absent.yaml",
+                      user_settings=tmp / "settings.yaml")
+    assert wait_for(job, ("DONE", "FAILED"), timeout=WAIT_S).state == "DONE", job.status()
     assert job.record["gpu"]["requested"] is False
-    assert (tmp / "gpu.lock").is_dir() and not list((tmp / "gpu.lock").iterdir())
-    assert not (tmp / "gpu.lock.released").exists()
     assert jobs.gpu_admission(cpu_config, exe=exe, cwd=tmp)["requested"] is False
+
+
+def test_max_concurrent_setting_allows_that_many_gpu_jobs(tmp):
+    tmp = Path(tmp)
+    _, exe, config, policy = gpu_setup(tmp, policy=False)
+    (tmp / "settings.yaml").write_text(settings_text(tmp, gpu={"max_concurrent": 2}))
+    first = tmp / "state" / "gpu-0.lock"
+    first.mkdir(parents=True)
+    (first / "owner.json").write_text(live_owner("first1"))
+    ok = admission(tmp, exe, config, policy)
+    assert ok["lock"]["free_at_submit"].endswith("gpu-1.lock"), ok["lock"]
+    second = tmp / "state" / "gpu-1.lock"
+    second.mkdir()
+    (second / "owner.json").write_text(live_owner("second2"))
+    exc = expect_refused("2 GPU job(s) at a time", lambda: admission(tmp, exe, config, policy))
+    assert "first1" in str(exc) and "second2" in str(exc), exc
+
+
+# --- settings and policy files ---------------------------------------------------------
+
+def test_require_machine_policy_refuses_without_a_policy(tmp):
+    tmp = Path(tmp)
+    _, exe, config, policy = gpu_setup(tmp, policy=False)
+    (tmp / "settings.yaml").write_text(settings_text(tmp, require_machine_policy=True))
+    exc = expect_refused("require_machine_policy: true", lambda: quiet(
+        lambda: gpu_submit(tmp, exe, config, policy)))
+    assert str(policy) in str(exc) and "machine_policy.example.yaml" in str(exc), exc
+    assert not (tmp / "out").exists()
+    status = gpu_admission.machine_policy_status(policy, tmp / "settings.yaml")
+    assert status["state"] == "none" and status["gpu_jobs"] == "refused", status
+    assert status["text"].startswith("no machine policy"), status
+    # With the policy in place the same job is admitted
+    policy.write_text(policy_text(tmp))
+    assert admission(tmp, exe, config, policy)["machine_policy"]["path"] == str(policy.resolve())
+    assert gpu_admission.machine_policy_status(policy, tmp / "settings.yaml")["state"] == \
+        "active"
 
 
 def test_the_shipped_example_policy_is_valid(tmp):
     example = REPO_ROOT / "docs" / "machine_policy.example.yaml"
     policy = gpu_admission.load_policy(example)
-    assert policy.lock_path == "/tmp/ptm3d_gpu.lock", policy.lock_path
     assert (policy.stop_c, policy.soft_above_c, policy.soft_for_s, policy.min_idle_s,
-            policy.monitor_every_s) == (90.0, 80.0, 120.0, 120.0, 30.0), policy
-    assert policy.release_record == policy.lock_path + ".released"
+            policy.monitor_every_s, policy.require_approval_over_h,
+            policy.max_concurrent) == (90.0, 80.0, 120.0, 120.0, 30.0, 4.0, 1), policy
+    assert policy.refuse_dirty_engine is True and policy.external_lock, policy
 
 
-def test_bad_policies_are_refused(tmp):
+def test_invalid_policy_or_settings_refuse_gpu_jobs(tmp):
     tmp = Path(tmp)
     _, exe, config, policy = gpu_setup(tmp)
-    for change, fragment in (({"stopc": 85}, "unknown key(s) gpu.stopc"),
-                             ({"min_idle_s": 60}, "at least 120 s"),
-                             ({"max_concurrent": 2}, "Only 1"),
+    for change, fragment in (({"stopc": 85}, "unknown key(s) stopc"),
+                             ({"monitor": None}, "gpu.monitor"),
+                             ({"stop_c": None}, "without gpu.stop_c"),
+                             ({"max_concurrent": 0}, "at least 1"),
+                             ({"refuse_dirty_engine": "yes"}, "true or false"),
                              ({"soft_stop": {"above_c": 95, "for_s": 10}}, "must be below"),
-                             ({"monitor": None}, "gpu.monitor missing"),
-                             ({"stop_c": "hot"}, "gpu.stop_c must be a number")):
+                             ({"min_idle_s": -1}, "min_idle_s must be at least 0"),
+                             ({"stop_c": "hot"}, "stop_c must be a number")):
         policy.write_text(policy_text(tmp, **change))
         expect_refused(fragment, lambda: admission(tmp, exe, config, policy))
+    # stop limits without a monitor
+    policy.write_text(policy_text(tmp, monitor=None, soft_stop=None, stop_c=None,
+                                  monitor_every_s=None))
+    assert admission(tmp, exe, config, policy)["monitor_at_submit_c"] is None
+    policy.write_text(policy_text(tmp, monitor=None, monitor_every_s=None))
+    expect_refused("need gpu.monitor", lambda: admission(tmp, exe, config, policy))
     policy.write_text("gpu: [1, 2]\n")
     expect_refused("must hold one mapping", lambda: admission(tmp, exe, config, policy))
+    policy.write_text("gpu: {stop_c: [\n")
+    exc = expect_refused("is not valid YAML", lambda: admission(tmp, exe, config, policy))
+    status = gpu_admission.machine_policy_status(policy, tmp / "settings.yaml")
+    assert status["state"] == "invalid" and status["gpu_jobs"] == "refused", status
+    # Settings: a misspelled key and a value of the wrong kind
+    policy.unlink()
+    (tmp / "settings.yaml").write_text(settings_text(tmp, require_machine_polcy=True))
+    expect_refused("unknown key(s) require_machine_polcy",
+                   lambda: admission(tmp, exe, config, policy))
+    (tmp / "settings.yaml").write_text(settings_text(tmp, require_machine_policy="yes"))
+    expect_refused("true or false", lambda: admission(tmp, exe, config, policy))
 
 
-# --- the lock -------------------------------------------------------------------------------
+# --- the locks -------------------------------------------------------------------------------
 
-def test_held_and_stale_locks_are_refused_with_the_owner(tmp):
+def test_held_stale_and_external_locks_are_refused_with_the_owner(tmp):
     tmp = Path(tmp)
     _, exe, config, policy = gpu_setup(tmp)
-    lock = tmp / "gpu.lock"
-    lock.mkdir()
-    (lock / "owner.json").write_text(json.dumps({
-        "job_id": "abc123", "pid": os.getpid(), "start": jobs._process_start(os.getpid()),
-        "host": __import__("socket").gethostname()}))
-    exc = expect_refused("is held", lambda: gpu_submit(tmp, exe, config, policy))
+    lock = tmp / "state" / "gpu-0.lock"
+    lock.mkdir(parents=True)
+    (lock / "owner.json").write_text(live_owner("abc123"))
+    exc = expect_refused("are held", lambda: gpu_submit(tmp, exe, config, policy))
     assert "abc123" in str(exc), exc
     assert not (tmp / "out").exists()
-    # Another tool's lock: its files are shown
-    shutil.rmtree(lock)
-    lock.mkdir()
-    (lock / "info").write_text(f"pid={os.getpid()} owner=other-tool soak\n")
-    exc = expect_refused("is held", lambda: admission(tmp, exe, config, policy))
-    assert "other-tool soak" in str(exc), exc
     # A stale lock: its owner process is gone. Refused and left in place
-    dead = subprocess.Popen([sys.executable, "-c", "pass"])
-    dead.wait()
-    shutil.rmtree(lock)
-    lock.mkdir()
-    (lock / "owner.json").write_text(json.dumps({
-        "job_id": "old999", "pid": dead.pid, "start": "Thu Jan  1 00:00:00 1970",
-        "host": __import__("socket").gethostname()}))
+    (lock / "owner.json").write_text(dead_owner("old999"))
     exc = expect_refused("is stale", lambda: admission(tmp, exe, config, policy))
     assert "old999" in str(exc) and "remove" in str(exc), exc
     assert (lock / "owner.json").is_file(), "a stale lock is never taken over"
+    shutil.rmtree(lock)
+    # Another tool's lock named by the policy: its files are shown
+    tools = tmp / "tools.lock"
+    tools.mkdir()
+    (tools / "info").write_text(f"pid={os.getpid()} owner=other-tool soak\n")
+    exc = expect_refused("(external_lock) is held", lambda: admission(tmp, exe, config, policy))
+    assert "other-tool soak" in str(exc), exc
+    (tools / "info").unlink()
+    (tools / "owner.json").write_text(dead_owner("gone42"))
+    expect_refused("is stale", lambda: admission(tmp, exe, config, policy))
+    shutil.rmtree(tools)
+    assert admission(tmp, exe, config, policy)["lock"]["external_lock"] == str(tools)
 
 
-def test_gpu_job_takes_and_releases_the_lock(tmp):
+def test_gpu_job_under_a_policy_takes_and_releases_both_locks(tmp):
     tmp = Path(tmp)
     _, exe, config, policy = gpu_setup(tmp, temps="55 56 57")
-    job = gpu_submit(tmp, exe, config, policy, env={"PTM_FAKE_STEP_S": "0.3"})
-    owner = json.loads((tmp / "gpu.lock" / "owner.json").read_text())
-    assert owner["job_id"] == job.record["job_id"] and owner["taken_by"] == "ptm.jobs"
-    status = wait_for(job, ("DONE", "FAILED"))
+    hold = tmp / "go"
+    job = gpu_submit(tmp, exe, config, policy, env={"PTM_FAKE_HOLD_FILE": str(hold)})
+    for path in (owner_file(tmp), tmp / "tools.lock" / "owner.json"):
+        assert json.loads(path.read_text())["job_id"] == job.record["job_id"], path
+    hold.write_text("go")
+    status = wait_for(job, ("DONE", "FAILED"), timeout=WAIT_S)
     assert status.state == "DONE", status
-    assert not (tmp / "gpu.lock").exists(), "the lock is removed after the engine exits"
-    released = json.loads((tmp / "gpu.lock.released").read_text())
+    assert not (tmp / "tools.lock").exists() and not owner_file(tmp).parent.exists()
+    released = json.loads((tmp / "state" / "gpu.released.json").read_text())
     assert released["job_id"] == job.record["job_id"]
     # Released when the engine exited, before the output checks
     exited = json.loads((job.job_dir / "exit.json").read_text())
     assert "released" in exited.get("gpu_lock", ""), exited
     gpu = job.record["gpu"]
-    assert gpu["requested"] and gpu["requests"] == ["thermal.use_gpu = True"], gpu
+    assert gpu["machine_policy_note"].startswith("machine policy "), gpu
     assert gpu["devices"] == {"thermal": {"use_gpu": True, "gpu_devices": 2}}, gpu["devices"]
     pre = gpu["preflight"][0]
     assert pre["exit_code"] == 0 and f"preflight checked {config.resolve()}" in pre["output"], pre
     assert gpu["engine_source"]["dirty"] is False and gpu["engine_source"]["built_from_head"]
-    assert gpu["approval"] is None and gpu["time_limit_h"] == 1.0
+    assert gpu["engine_warnings"] == [] and gpu["time_limit_h"] == 1.0, gpu
     assert gpu["monitor_at_submit_c"] == [55.0, 40.0], gpu["monitor_at_submit_c"]
     beat = json.loads((job.job_dir / "heartbeat.json").read_text())
     assert beat["gpu"]["temperatures_c"] and beat["gpu"]["monitor_error"] is None, beat["gpu"]
     complete = json.loads((job.job_dir / "complete.json").read_text())
     assert complete["passed"] and complete["gpu"]["peak_c"] >= 56.0, complete
     # The next GPU job within the idle time is refused, saying how long to wait
-    exc = expect_refused("must pass between GPU processes",
+    exc = expect_refused("between GPU processes",
                          lambda: gpu_submit(tmp, exe, config, policy, name="next"))
     assert "Submit again in" in str(exc), exc
 
@@ -329,7 +464,8 @@ def test_idle_time_after_a_release_uses_the_clock(tmp):
     tmp = Path(tmp)
     _, exe, config, policy = gpu_setup(tmp)
     t0 = 1.9e9
-    (tmp / "gpu.lock.released").write_text(json.dumps({
+    (tmp / "state").mkdir()
+    (tmp / "state" / "gpu.released.json").write_text(json.dumps({
         "released_unix": t0, "released_utc": "2030-03-17T17:46:40Z", "job_id": "prev01"}))
     exc = expect_refused("ended 60 s ago", lambda: admission(
         tmp, exe, config, policy, clock=lambda: t0 + 60))
@@ -343,27 +479,25 @@ def test_idle_time_after_a_release_uses_the_clock(tmp):
     expect_refused("Submit again in 300 s", lambda: admission(
         tmp, exe, config, policy, clock=lambda: t0 + 300))
     # No release recorded: allowed, and the record says what is not known
-    (tmp / "gpu.lock.released").unlink()
+    (tmp / "state" / "gpu.released.json").unlink()
     note = admission(tmp, exe, config, policy)["idle"]["note"]
     assert "not seen" in note, note
 
 
 # --- the engine's source ----------------------------------------------------------------
 
-def test_dirty_or_rebuilt_engine_tree_is_refused(tmp):
+def test_refuse_dirty_engine_refuses_what_otherwise_warns(tmp):
     tmp = Path(tmp)
     repo, exe, config, policy = gpu_setup(tmp)
     (repo / "notes.txt").write_text("untracked\n")
     assert admission(tmp, exe, config, policy)["engine_source"]["dirty"] is False
     (repo / "source.txt").write_text("engine source, changed\n")
-    exc = expect_refused("commit engine work before any GPU job",
-                         lambda: gpu_submit(tmp, exe, config, policy))
+    exc = expect_refused("refuse_dirty_engine", lambda: gpu_submit(tmp, exe, config, policy))
     assert "source.txt" in str(exc), exc
     assert not (tmp / "out").exists()
     # Committed after the build: the binary holds the old commit
     git(repo, "commit", "-q", "-am", "change")
-    expect_refused("Rebuild it before a GPU job",
-                   lambda: admission(tmp, exe, config, policy))
+    expect_refused("Rebuild it", lambda: admission(tmp, exe, config, policy))
     build_engine(repo)
     assert admission(tmp, exe, config, policy)["engine_source"]["built_from_head"] is True
     # A binary outside any checkout has no known source
@@ -371,29 +505,35 @@ def test_dirty_or_rebuilt_engine_tree_is_refused(tmp):
     loose.parent.mkdir()
     shutil.copy2(exe, loose)
     expect_refused("cannot be established", lambda: admission(tmp, loose, config, policy))
+    # Without refuse_dirty_engine the same binary is admitted with a warning
+    policy.write_text(policy_text(tmp, refuse_dirty_engine=None))
+    ok, caught = quiet(lambda: admission(tmp, loose, config, policy))
+    assert any("cannot be established" in w for w in caught), caught
+    assert ok["engine_warnings"] and "cannot be established" in ok["engine_warnings"][0], ok
 
 
 # --- preflight and monitor ------------------------------------------------------------------
 
-def test_preflight_failure_and_unreadable_monitor_refuse(tmp):
+def test_failing_preflight_or_unreadable_monitor_refuse_with_the_reason(tmp):
     tmp = Path(tmp)
     _, exe, config, policy = gpu_setup(tmp, preflight_rc=3)
     exc = expect_refused("exited 3", lambda: gpu_submit(tmp, exe, config, policy))
     assert f"preflight checked {config.resolve()}" in str(exc), exc
+    assert str(policy.resolve()) in str(exc), exc
     assert not (tmp / "out").exists()
     (tmp / "preflight_rc").write_text("0")
     (tmp / "temps.txt").write_text("fail")
-    exc = expect_refused("temperature monitor cannot be read",
+    exc = expect_refused("temperature monitor of the machine policy cannot be read",
                          lambda: admission(tmp, exe, config, policy))
     assert "sensor unreadable" in str(exc), exc
-    assert not (tmp / "gpu.lock").exists()
+    assert not owner_file(tmp).parent.exists()
 
 
 # --- stops while running ------------------------------------------------------------------
 
 def _stopped(job, fragment):
     """Wait for the job to end, require FAILED with ``fragment``. Returns complete.json."""
-    status = wait_for(job, ("FAILED", "DONE"))
+    status = wait_for(job, ("FAILED", "DONE"), timeout=WAIT_S)
     assert status.state == "FAILED", status
     assert fragment in status.reason, status.reason
     # FAILED shows from the exit record; the completion record follows the output checks
@@ -424,7 +564,7 @@ def test_temperature_stop_ends_only_the_job_process_group(tmp):
         assert complete["gpu"]["peak_c"] == 95.0, complete["gpu"]
         assert gone(int(child_file.read_text())), "the engine's child outlived the stop"
         assert bystander.poll() is None, "a process outside the job was signaled"
-        assert not (tmp / "gpu.lock").exists()
+        assert not owner_file(tmp).parent.exists()
     finally:
         bystander.kill()
         bystander.wait()
@@ -453,7 +593,7 @@ def test_a_stopped_job_is_never_done(tmp):
     (tmp / "wait_ready").touch()
     job = gpu_submit(tmp, exe, config, policy, mode="term_good",
                      env={"PTM_FAKE_READY_FILE": str(tmp / "engine_ready")})
-    wait_for(job, ("FAILED", "DONE"))
+    wait_for(job, ("FAILED", "DONE"), timeout=WAIT_S)
     deadline = time.time() + 20
     while not (job.job_dir / "complete.json").exists() and time.time() < deadline:
         time.sleep(0.05)
@@ -468,7 +608,7 @@ def test_monitor_failing_while_running_stops_the_job(tmp):
     tmp = Path(tmp)
     _, exe, config, policy = gpu_setup(tmp)
     job = gpu_submit(tmp, exe, config, policy, mode="hang")
-    wait_for(job, ("RUNNING",))
+    wait_for(job, ("RUNNING",), timeout=WAIT_S)
     (tmp / "temps.txt").write_text("fail")
     _stopped(job, "the monitor failed 3 times in a row")
 
@@ -477,39 +617,26 @@ def test_monitor_failing_while_running_stops_the_job(tmp):
 
 def test_long_gpu_work_needs_an_approval_note(tmp):
     tmp = Path(tmp)
-    _, exe, config, policy = gpu_setup(tmp, require_attended_over_h=0.5 / 3600)
+    _, exe, config, policy = gpu_setup(tmp, require_approval_over_h=0.5 / 3600)
     slow = {"PTM_FAKE_STEP_S": "0.3"}           # about 2 s, over the 0.5 s limit
     job = gpu_submit(tmp, exe, config, policy, env=slow)
     assert "stopped after" in job.record["gpu"]["time_limit_note"]
     _stopped(job, "time stop")
-    released = json.loads((tmp / "gpu.lock.released").read_text())
+    record = tmp / "state" / "gpu.released.json"
+    released = json.loads(record.read_text())
     released["released_unix"] -= 1000           # the idle time is not under test here
-    (tmp / "gpu.lock.released").write_text(json.dumps(released))
+    record.write_text(json.dumps(released))
     expect_refused("approval note is empty", lambda: gpu_submit(
         tmp, exe, config, policy, name="blank", gpu_approval="  "))
     job = gpu_submit(tmp, exe, config, policy, name="approved", env=slow,
                      gpu_approval="overnight run, cleared with the project lead")
-    assert wait_for(job, ("DONE", "FAILED")).state == "DONE", job.status()
+    assert wait_for(job, ("DONE", "FAILED"), timeout=WAIT_S).state == "DONE", job.status()
     note = job.record["gpu"]["approval"]
     assert note["note"] == "overnight run, cleared with the project lead" and note["by_user"]
     assert job.record["gpu"]["time_limit_h"] is None
 
 
-TESTS = [
-    test_no_policy_refuses_gpu_jobs_and_cpu_jobs_run,
-    test_the_shipped_example_policy_is_valid,
-    test_bad_policies_are_refused,
-    test_held_and_stale_locks_are_refused_with_the_owner,
-    test_gpu_job_takes_and_releases_the_lock,
-    test_idle_time_after_a_release_uses_the_clock,
-    test_dirty_or_rebuilt_engine_tree_is_refused,
-    test_preflight_failure_and_unreadable_monitor_refuse,
-    test_temperature_stop_ends_only_the_job_process_group,
-    test_soft_stop_after_its_time_above_the_limit,
-    test_a_stopped_job_is_never_done,
-    test_monitor_failing_while_running_stops_the_job,
-    test_long_gpu_work_needs_an_approval_note,
-]
+TESTS = [v for k, v in list(globals().items()) if k.startswith("test_") and callable(v)]
 
 
 def main():

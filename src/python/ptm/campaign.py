@@ -20,8 +20,8 @@ it. Each gate has a version, and its definition is recorded with the
 results.
 
 Only CPU jobs are run. A cell whose configuration asks for a GPU is refused:
-a GPU job is submitted on its own with :func:`ptm.jobs.submit`, under the
-machine's GPU policy (:mod:`ptm.gpu_admission`).
+a GPU job is submitted on its own with :func:`ptm.jobs.submit`, which runs
+one GPU job at a time (:mod:`ptm.gpu_admission`).
 """
 
 from __future__ import annotations
@@ -1050,7 +1050,7 @@ class Campaign:
                 raise CampaignRefused(
                     f"cell {cell.name!r} asks for a GPU ({'; '.join(gpu)}). Campaigns run "
                     f"CPU cells only. Submit a GPU job on its own with ptm.jobs.submit, "
-                    f"which admits it under the machine's GPU policy.")
+                    f"which runs one GPU job at a time.")
         seen: Dict[str, List[str]] = {}
         for cell in given:
             seen.setdefault(json.dumps(cell.as_dict()["overrides"], sort_keys=True),

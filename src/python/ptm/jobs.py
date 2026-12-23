@@ -7,10 +7,10 @@ writes ``job/exit.json`` and then ``job/complete.json`` with the output
 checks. The job outlives the process that submitted it. :func:`attach` opens
 a job from its folder, and :meth:`Job.status` judges its state from these
 files alone. A job is ``DONE`` only when its completion record exists and
-every output check passed. A GPU job is admitted only under the local
-machine policy, one at a time per machine, and is stopped at its temperature
-limits (:mod:`ptm.gpu_admission`); :func:`gpu_admission` runs those checks
-without launching anything.
+every output check passed. GPU jobs run one at a time per machine by
+default, with the engine's source recorded; a machine policy, when the
+machine has one, adds its rules (:mod:`ptm.gpu_admission`).
+:func:`gpu_admission` runs those checks without launching anything.
 """
 
 from __future__ import annotations
@@ -682,7 +682,8 @@ def submit(config: Union[str, Path], outdir: Union[str, Path], host: Optional[st
            heartbeat_s: float = HEARTBEAT_S, stall_minutes: float = STALL_MINUTES,
            start_timeout_s: float = 60.0,
            machine_policy: Optional[Union[str, Path]] = None,
-           gpu_approval: Optional[str] = None) -> "Job":
+           gpu_approval: Optional[str] = None,
+           user_settings: Optional[Union[str, Path]] = None) -> "Job":
     """Launch the engine on one configuration as a detached job.
 
     The job record ``outdir/job/job.json`` is written before anything is
@@ -720,12 +721,15 @@ def submit(config: Union[str, Path], outdir: Union[str, Path], host: Optional[st
     start_timeout_s : float, optional
         Time allowed for the supervisor to start the engine [s].
     machine_policy : str or pathlib.Path, optional
-        Machine policy for a GPU job. Default
+        Machine policy for a GPU job, if the machine has one. Default
         :data:`ptm.gpu_admission.DEFAULT_POLICY`. Not read for a CPU job.
     gpu_approval : str, optional
         Approval note for a GPU job that may run longer than the policy's
-        ``require_attended_over_h``, recorded in the job record. Without it
-        a GPU job is stopped after that many hours.
+        ``require_approval_over_h``, recorded in the job record. Without it
+        such a job is stopped after that many hours.
+    user_settings : str or pathlib.Path, optional
+        User settings for GPU jobs. Default
+        :data:`ptm.gpu_admission.DEFAULT_SETTINGS`. Not read for a CPU job.
 
     Returns
     -------
@@ -748,7 +752,8 @@ def submit(config: Union[str, Path], outdir: Union[str, Path], host: Optional[st
     Warns
     -----
     UserWarning
-        For each input file the configuration names that does not exist.
+        For each input file the configuration names that does not exist, and
+        for a GPU job whose engine source is dirty, rebuilt or unknown.
     """
     import yaml
     if host is not None:
@@ -790,7 +795,8 @@ def submit(config: Union[str, Path], outdir: Union[str, Path], host: Optional[st
         from . import gpu_admission as admission
         gpu_record = dict(admission.admit(
             config, cfg, exe, gpu, libraries=_project_libraries(identity),
-            policy_path=machine_policy, approval=gpu_approval), keys_read=list(_GPU_KEYS))
+            policy_path=machine_policy, approval=gpu_approval,
+            settings_path=user_settings), keys_read=list(_GPU_KEYS))
     elif gpu_approval is not None:
         warnings.warn("gpu_approval is given for a CPU job and is not used", stacklevel=2)
 
@@ -868,20 +874,22 @@ def gpu_admission(config: Union[str, Path], *, exe: Optional[Union[str, Path]] =
                   cwd: Optional[Union[str, Path]] = None, extra_args: Sequence[str] = (),
                   machine_policy: Optional[Union[str, Path]] = None,
                   gpu_approval: Optional[str] = None,
+                  user_settings: Optional[Union[str, Path]] = None,
                   clock: Optional[Any] = None) -> Dict[str, Any]:
     """The admission checks of a GPU job, without taking the lock or starting anything.
 
     The same checks :func:`submit` makes for a GPU job, in the same order
-    (:func:`ptm.gpu_admission.admit`): the machine policy, the GPU lock, the
-    idle time since the last GPU process, the engine's source, the
-    temperature monitor and the preflight commands. The preflight commands are
-    run, so a dry run is only as free of effects as they are.
+    (:func:`ptm.gpu_admission.admit`): the user settings, the machine policy
+    if there is one, the GPU locks, the policy's idle time, the engine's
+    source, the policy's temperature monitor and its preflight commands. The
+    preflight commands are run, so a dry run is only as free of effects as
+    they are.
 
     Parameters
     ----------
     config : str or pathlib.Path
         YAML configuration.
-    exe, cwd, extra_args, machine_policy, gpu_approval
+    exe, cwd, extra_args, machine_policy, gpu_approval, user_settings
         As for :func:`submit`.
     clock : callable, optional
         Present time [s since the epoch]. Default :func:`time.time`.
@@ -912,7 +920,7 @@ def gpu_admission(config: Union[str, Path], *, exe: Optional[Union[str, Path]] =
     return admission.admit(config, cfg, exe, requests,
                            libraries=_project_libraries(identity),
                            policy_path=machine_policy, approval=gpu_approval,
-                           clock=clock or time.time)
+                           settings_path=user_settings, clock=clock or time.time)
 
 
 # --- reading a job --------------------------------------------------------------
