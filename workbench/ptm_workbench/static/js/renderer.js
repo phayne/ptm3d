@@ -11,6 +11,8 @@
 //   setShading(on)               light the facets from the eye
 //   setBackground(dark)
 //   render(camera)               camera.matrices(aspect) -> { viewProj, eye }
+//   pick(camera, x, y) -> int    facet under the CSS pixel (x, y) of the view, or -1
+//   setHighlight(face)           draw one facet in the highlight color (cyan), -1 for none
 //   resize(cssWidth, cssHeight, dpr)
 //   info() -> { api, gpu }
 //   dispose()

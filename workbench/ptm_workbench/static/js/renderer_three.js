@@ -6,6 +6,7 @@
 // one 256-wide RGBA8 texture, so changing the colormap or the limits changes only uniforms.
 
 import * as THREE from '../third_party/three.module.js';
+import { M4 } from './camera.js';
 
 const VERTEX_SHADER = `
 precision highp float;
@@ -27,8 +28,8 @@ precision highp sampler2D;
 uniform sampler2D uValues;
 uniform sampler2D uColormaps;
 uniform float uLo, uHi, uShade;
-uniform int uRow, uWidth, uNoData;
-uniform vec3 uEye, uNoDataColor, uNaNColor;
+uniform int uRow, uWidth, uNoData, uHighlight;
+uniform vec3 uEye, uNoDataColor, uNaNColor, uHighlightColor;
 flat in int vFace;
 in vec3 vPosition;
 out vec4 outColor;
@@ -36,6 +37,7 @@ void main() {
   float v = texelFetch(uValues, ivec2(vFace % uWidth, vFace / uWidth), 0).r;
   // NaN tested on the bits, which fast-math compilers cannot remove as they can isnan().
   bool notANumber = (floatBitsToUint(v) & 0x7fffffffu) > 0x7f800000u;
+  if (vFace == uHighlight) { outColor = vec4(uHighlightColor, 1.0); return; }
   if (uNoData == 1) { outColor = vec4(uNoDataColor, 1.0); return; }
   if (notANumber) { outColor = vec4(uNaNColor, 1.0); return; }
   float t = clamp((v - uLo) / (uHi - uLo), 0.0, 1.0);
@@ -48,6 +50,18 @@ void main() {
     c *= 0.35 + 0.65 * lambert;
   }
   outColor = vec4(c, 1.0);
+}`;
+
+// Facet index + 1 in the four bytes of an RGBA8 pixel; 0 is no facet.
+const PICK_SHADER = `
+precision highp float;
+precision highp int;
+flat in int vFace;
+in vec3 vPosition;
+out vec4 outColor;
+void main() {
+  uint id = uint(vFace + 1);
+  outColor = vec4(float(id & 255u), float((id >> 8) & 255u), float((id >> 16) & 255u), float(id >> 24)) / 255.0;
 }`;
 
 export class ThreeRenderer {
@@ -81,6 +95,9 @@ export class ThreeRenderer {
     this.scene = new THREE.Scene();
     this.camera = new THREE.Camera();   // required by three.js; the shaders take uViewProj
     this.background = new THREE.Color(0xffffff);
+    this.pickScene = new THREE.Scene();
+    this.pickTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.UnsignedByteType, format: THREE.RGBAFormat, depthBuffer: true });
+    this.pickPixel = new Uint8Array(4);
   }
 
   _dataTexture(data, width, height, format, type) {
@@ -132,6 +149,8 @@ export class ThreeRenderer {
       uEye: { value: new THREE.Vector3() },
       uNoDataColor: { value: new THREE.Color(0.62, 0.62, 0.62) },
       uNaNColor: { value: new THREE.Color(1, 0, 1) },
+      uHighlight: { value: -1 },
+      uHighlightColor: { value: new THREE.Color(0, 1, 1) },
     };
     this.material = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: VERTEX_SHADER,
       fragmentShader: FRAGMENT_SHADER, uniforms: this.uniforms, side: THREE.DoubleSide });
@@ -139,7 +158,31 @@ export class ThreeRenderer {
     this.mesh.frustumCulled = false;
     this.geometry = geometry;
     this.scene.add(this.mesh);
+
+    this.pickUniforms = { uViewProj: { value: new THREE.Matrix4() } };
+    this.pickMaterial = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: VERTEX_SHADER,
+      fragmentShader: PICK_SHADER, uniforms: this.pickUniforms, side: THREE.DoubleSide });
+    this.pickMesh = new THREE.Mesh(geometry, this.pickMaterial);
+    this.pickMesh.frustumCulled = false;
+    this.pickScene.add(this.pickMesh);
   }
+
+  // Renders facet IDs into a 1 x 1 target that sees only the pixel under (x, y), and reads it back.
+  pick(camera, x, y) {
+    if (!this.pickMesh) return -1;
+    const m = camera.matrices(this.cssWidth / this.cssHeight);
+    const region = M4.pickRegion(x, y, this.cssWidth, this.cssHeight);
+    this.pickUniforms.uViewProj.value.fromArray(M4.multiply(region, m.viewProj));
+    this.renderer.setClearColor(0x000000, 0);
+    this.renderer.setRenderTarget(this.pickTarget);
+    this.renderer.render(this.pickScene, this.camera);
+    this.renderer.readRenderTargetPixels(this.pickTarget, 0, 0, 1, 1, this.pickPixel);
+    this.renderer.setRenderTarget(null);
+    const b = this.pickPixel;
+    return (b[0] + (b[1] << 8) + (b[2] << 16) + b[3] * 16777216) - 1;
+  }
+
+  setHighlight(face) { if (this.uniforms) this.uniforms.uHighlight.value = face; }
 
   setValues(values) {
     if (values.length < this.valueLength) {
@@ -174,6 +217,9 @@ export class ThreeRenderer {
 
   _disposeMesh() {
     if (this.mesh) this.scene.remove(this.mesh);
+    if (this.pickMesh) this.pickScene.remove(this.pickMesh);
+    if (this.pickMaterial) this.pickMaterial.dispose();
+    this.pickMesh = this.pickMaterial = null;
     if (this.geometry) this.geometry.dispose();
     if (this.valueTexture) this.valueTexture.dispose();
     if (this.material) this.material.dispose();
@@ -183,6 +229,7 @@ export class ThreeRenderer {
   dispose() {
     this._disposeMesh();
     if (this.colormapTexture) this.colormapTexture.dispose();
+    if (this.pickTarget) this.pickTarget.dispose();
     if (this.renderer) {
       this.renderer.dispose();
       this.renderer.forceContextLoss();

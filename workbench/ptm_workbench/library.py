@@ -26,7 +26,8 @@ from ptm import runs
 
 from . import formats
 
-__all__ = ["Entry", "Library", "axis_label", "display_label", "field_notes", "scrub_paths"]
+__all__ = ["Entry", "Library", "axis_label", "display_label", "field_notes", "scrub_paths",
+           "units_display"]
 
 #: Statuses of a library entry.
 STATUS_RUN = "run"
@@ -125,7 +126,12 @@ def axis_label(spec: runs.FieldSpec) -> str:
         return f"{label} (units unknown)"
     if spec.units == "":
         return label
-    return f"{label} ({_UNITS_DISPLAY.get(spec.units, spec.units)})"
+    return f"{label} ({units_display(spec)})"
+
+
+def units_display(spec: runs.FieldSpec) -> str:
+    """Units of a field as the page writes them, ``''`` if dimensionless or unknown."""
+    return _UNITS_DISPLAY.get(spec.units, spec.units) if spec.units else ""
 
 
 def display_label(spec: runs.FieldSpec) -> str:
@@ -359,6 +365,7 @@ class Library:
     def field_summary(self, spec: runs.FieldSpec) -> dict:
         """JSON-ready description of a field."""
         return {"name": spec.name, "label": display_label(spec), "units": spec.units,
+                "units_display": units_display(spec),
                 "axis_label": axis_label(spec), "flux": spec.flux,
                 "depth_m": spec.depth_m, "written": len(spec.steps),
                 "complete": spec.complete, "note": field_notes(spec.name),

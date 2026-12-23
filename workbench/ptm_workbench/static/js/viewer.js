@@ -2,8 +2,9 @@
 // step slider with playback. A new step replaces the facet values only; the mesh stays on the GPU.
 
 import { api, ApiError } from './api.js';
-import { OrbitCamera } from './camera.js';
+import { M4, OrbitCamera } from './camera.js';
 import { drawColorbar } from './colorbar.js';
+import { drawSeries } from './series.js';
 import { createRenderer, TEXTURE_WIDTH } from './renderer.js';
 
 const SPEEDS = [['1', 1], ['2', 2], ['5', 5], ['10', 10], ['30', 30], ['as loaded', 0]];
@@ -76,6 +77,10 @@ export class RunViewer {
     await this.renderer.init(canvas, { cssWidth: w, cssHeight: h, dpr: Math.min(window.devicePixelRatio || 1, MAX_DPR),
       colormaps: this.colormaps });
     this.renderer.setMesh(geometry.vertices, geometry.faces);
+    // The indexed mesh (12 bytes per vertex and per facet) is kept for facet centers: the pick
+    // ring and its occlusion test need the center of any facet. The expanded copy is not kept.
+    this.meshArrays = { vertices: geometry.vertices, faces: geometry.faces };
+    this.face = -1;
     this.renderer.setColormap(this.colormapRow);
     this.renderer.setShading(els.shading.checked);
     this.renderer.setBackground(this.dark);
@@ -147,6 +152,7 @@ export class RunViewer {
     this._on(els.next, 'click', () => this.requestStep(this.step + 1));
     this._on(els.play, 'click', () => { this.playing = !this.playing; this._syncPlay(); });
     this._on(els.speed, 'change', () => { this.speed = parseFloat(els.speed.value); });
+    this._on(els.pickClear, 'click', () => this.clearPick());
     this._on(window, 'keydown', e => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
       // A focused button already acts on space and Enter.
@@ -154,6 +160,7 @@ export class RunViewer {
       if (e.key === 'ArrowRight') { this.requestStep(this.step + 1); e.preventDefault(); }
       else if (e.key === 'ArrowLeft') { this.requestStep(this.step - 1); e.preventDefault(); }
       else if (e.key === ' ') { this.playing = !this.playing; this._syncPlay(); e.preventDefault(); }
+      else if (e.key === 'Escape') this.clearPick();
     });
   }
 
@@ -162,23 +169,42 @@ export class RunViewer {
     this._on(canvas, 'contextmenu', e => e.preventDefault());
     this._on(canvas, 'pointerdown', e => {
       canvas.setPointerCapture(e.pointerId);
-      down = { x: e.clientX, y: e.clientY, pan: e.button !== 0 || e.shiftKey };
+      down = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, button: e.button,
+               pan: e.button !== 0 || e.shiftKey, moved: false };
     });
     this._on(canvas, 'pointermove', e => {
       if (!down) return;
       const dx = e.clientX - down.x, dy = e.clientY - down.y;
+      if (Math.abs(e.clientX - down.x0) + Math.abs(e.clientY - down.y0) > 3) down.moved = true;
+      if (!down.moved) return;
       if (down.pan) this.camera.pan(dx, dy, this._viewSize()[1]);
       else this.camera.orbit(dx, dy);
       down.x = e.clientX; down.y = e.clientY;
       this.dirty = true;
     });
-    this._on(canvas, 'pointerup', () => { down = null; });
+    // A click that does not move the view picks the facet under the pointer.
+    this._on(canvas, 'pointerup', e => {
+      if (down && !down.moved && down.button === 0) {
+        // The pick held before a run of clicks, restored if the clicks were a double-click.
+        const now = performance.now();
+        if (now - (this.lastClickAt || 0) > 500) this.pickBeforeClicks = this.face;
+        this.lastClickAt = now;
+        const r = canvas.getBoundingClientRect();
+        this.pickAt(e.clientX - r.left, e.clientY - r.top).catch(err => this.onError(err));
+      }
+      down = null;
+    });
     this._on(canvas, 'wheel', e => {
       e.preventDefault();
       this.camera.zoom(Math.exp(e.deltaY * 0.0012));
       this.dirty = true;
     }, { passive: false });
-    this._on(canvas, 'dblclick', () => { this.camera.reset(); this.dirty = true; });
+    // Double-click resets the view and keeps the pick held before it.
+    this._on(canvas, 'dblclick', () => {
+      this.camera.reset();
+      this.dirty = true;
+      this._restorePick(this.pickBeforeClicks === undefined ? -1 : this.pickBeforeClicks).catch(err => this.onError(err));
+    });
   }
 
   _syncPlay() {
@@ -212,6 +238,7 @@ export class RunViewer {
     this._applyRange();
     this.shownKey = null;
     this.requestStep(this.step);
+    if (this.face >= 0) await this._loadSeries();
   }
 
   _applyRange() {
@@ -255,6 +282,7 @@ export class RunViewer {
     this.dark = dark;
     if (this.renderer) { this.renderer.setBackground(dark); this.dirty = true; }
     this._colorbar();
+    this._drawPick();
   }
 
   // --- steps -----------------------------------------------------------------------------------
@@ -271,6 +299,139 @@ export class RunViewer {
     const d = this.detail, s = this.step;
     const hours = d.elapsed_hours[s];
     this.els.stepLabel.textContent = `Step ${s} / ${d.steps - 1}   ${d.utc[s]} UTC   ${hours.toFixed(hours < 100 ? 3 : 2)} h after step 0`;
+    this._drawPick();
+  }
+
+  // --- facet pick and its time series ------------------------------------------------------------
+
+  async pickAt(x, y) {
+    const face = this.renderer.pick(this.camera, x, y);
+    this.dirty = true;
+    if (face < 0) {
+      this.els.pickHint.textContent = 'No facet under the pointer.';
+      return -1;
+    }
+    this.face = face;
+    this.renderer.setHighlight(face);
+    await this._loadSeries();
+    return face;
+  }
+
+  async _restorePick(face) {
+    if (face === this.face) return;
+    if (face < 0) { this.clearPick(); return; }
+    this.face = face;
+    this.renderer.setHighlight(face);
+    this.dirty = true;
+    await this._loadSeries();
+  }
+
+  clearPick() {
+    this.face = -1;
+    this.series = null;
+    this.renderer.setHighlight(-1);
+    this.els.pickSection.hidden = true;
+    this.els.pickMarker.hidden = true;
+    this.els.pickHint.textContent = 'Click a facet to show its values through the run.';
+    this.dirty = true;
+  }
+
+  async _loadSeries() {
+    const face = this.face, field = this.fieldSpec.name, els = this.els;
+    this.series = null;
+    els.pickSection.hidden = false;
+    els.pickFace.textContent = `Facet ${face.toLocaleString('en-US')}`;
+    els.pickValue.textContent = 'Reading its values ...';
+    els.pickStats.textContent = '';
+    els.seriesPlot.getContext('2d').clearRect(0, 0, els.seriesPlot.width, els.seriesPlot.height);
+    let series;
+    try {
+      series = await api.series(this.id, field, face);
+    } catch (e) {
+      if (this.closed || this.face !== face || this.fieldSpec.name !== field) return;
+      els.pickValue.textContent = `Could not read the values of this facet: ${e.message || e}`;
+      throw e;
+    }
+    if (this.closed || this.face !== face || this.fieldSpec.name !== field) return;
+    const hours = Float64Array.from(series.steps, s => this.detail.elapsed_hours[s]);
+    const index = new Map();
+    series.steps.forEach((s, i) => index.set(s, i));
+    let lo = Infinity, hi = -Infinity, nonFinite = 0;
+    for (const v of series.values) {
+      if (isFinite(v)) { if (v < lo) lo = v; if (v > hi) hi = v; } else nonFinite++;
+    }
+    this.series = { ...series, hours, index, lo, hi, nonFinite };
+    els.pickHint.textContent = '';
+    this._drawPick();
+  }
+
+  _drawPick() {
+    const series = this.series, els = this.els;
+    if (!series || series.face !== this.face || !this.fieldSpec || series.field !== this.fieldSpec.name) return;
+    const i = series.index.get(this.step);
+    const value = i === undefined ? null : series.values[i];
+    const units = this.fieldSpec.units === null ? ' (units unknown)'
+      : this.fieldSpec.units_display ? ` ${this.fieldSpec.units_display}` : '';
+    els.pickValue.textContent = value === null
+      ? `Not written at step ${this.step}.`
+      : `${this.fieldSpec.label} at step ${this.step}: ${formatValue(value)}${units}`;
+    const { lo, hi, nonFinite } = series;
+    els.pickStats.textContent = (hi >= lo ? `Minimum ${formatValue(lo)}${units}, maximum ${formatValue(hi)}${units}` : 'No finite value') +
+      ` over ${series.values.length} written step${series.values.length === 1 ? '' : 's'}` +
+      (nonFinite ? `, ${nonFinite} not finite.` : '.');
+    drawSeries(els.seriesPlot, { hours: series.hours, values: series.values, ylabel: this.fieldSpec.axis_label,
+      marker: { hours: this.detail.elapsed_hours[this.step], value } });
+  }
+
+  _center(f) {
+    const { vertices, faces } = this.meshArrays, c = [0, 0, 0];
+    for (let k = 0; k < 3; k++) {
+      const v = faces[3 * f + k] * 3;
+      c[0] += vertices[v] / 3; c[1] += vertices[v + 1] / 3; c[2] += vertices[v + 2] / 3;
+    }
+    return c;
+  }
+
+  // Keeps the ring over the picked facet's center as the view moves. Once the view has been
+  // still for a moment, the ring is hidden if the facet is behind other terrain.
+  _placeMarker() {
+    const els = this.els;
+    clearTimeout(this.occlusionTimer);
+    if (this.face < 0) { els.pickMarker.hidden = true; return; }
+    const [w, h] = this._viewSize();
+    const p = M4.project(this.camera.matrices(w / h).viewProj, this._center(this.face), w, h);
+    els.pickMarker.hidden = !p;
+    if (!p) return;
+    els.pickMarker.style.transform = `translate(${p[0]}px, ${p[1]}px)`;
+    // Tested again only when the view or the pick changed, not on a new step.
+    const key = `${this.face} ${p[0]} ${p[1]} ${this.camera.distance}`;
+    if (key !== this.occlusionKey) {
+      els.pickMarker.hidden = false;
+      this.occlusionTimer = setTimeout(() => { this.occlusionKey = key; this._checkOcclusion(p); }, 150);
+    } else {
+      els.pickMarker.hidden = this.occlusionHidden;
+    }
+  }
+
+  // The facet seen at the ring's pixel must be the picked one, or within a few facet sizes or
+  // pixels of it (a facet smaller than a pixel may not own the pixel at its own center).
+  _checkOcclusion(p) {
+    if (this.closed || this.face < 0) return;
+    const seen = this.renderer.pick(this.camera, p[0], p[1]);
+    this.occlusionHidden = false;
+    if (seen === this.face) { this.els.pickMarker.hidden = false; return; }
+    const a = this._center(this.face), b = seen >= 0 ? this._center(seen) : null;
+    const { vertices, faces } = this.meshArrays, f = this.face;
+    let edge = 0;
+    for (let k = 0; k < 3; k++) {
+      const i = faces[3 * f + k] * 3, j = faces[3 * f + (k + 1) % 3] * 3;
+      edge = Math.max(edge, Math.hypot(vertices[i] - vertices[j], vertices[i + 1] - vertices[j + 1], vertices[i + 2] - vertices[j + 2]));
+    }
+    const eye = this.camera.eye(), [, h] = this._viewSize();
+    const pixel = 2 * Math.hypot(a[0] - eye[0], a[1] - eye[1], a[2] - eye[2]) * Math.tan(this.camera.fov / 2) / h;
+    const near = b && Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) <= Math.max(3 * edge, 3 * pixel);
+    this.occlusionHidden = !near;
+    this.els.pickMarker.hidden = !near;
   }
 
   _fetch(field, step) {
@@ -343,6 +504,7 @@ export class RunViewer {
     if (this.dirty && this.renderer) {
       this.dirty = false;
       this.renderer.render(this.camera);
+      this._placeMarker();
     }
   }
 
@@ -350,7 +512,7 @@ export class RunViewer {
 
   _viewSize() {
     const r = this.els.view.getBoundingClientRect();
-    return [Math.max(200, Math.floor(r.width)), Math.max(150, Math.floor(r.height))];
+    return [Math.max(1, Math.floor(r.width)), Math.max(1, Math.floor(r.height))];
   }
 
   _resize() {
@@ -364,4 +526,10 @@ export class RunViewer {
     this.els.viewMessage.textContent = text || '';
     this.els.viewMessage.hidden = !text;
   }
+}
+
+// Seven significant digits, about the precision of a float32 value.
+function formatValue(v) {
+  if (!isFinite(v)) return String(v);
+  return Math.abs(v) >= 1e6 || (v !== 0 && Math.abs(v) < 1e-3) ? v.toExponential(6) : String(+v.toPrecision(7));
 }

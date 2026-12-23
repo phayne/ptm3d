@@ -21,6 +21,25 @@ export const M4 = {
     return out;
   },
 
+  // Maps the CSS pixel (px, py) of a w x h view (origin top left) onto the whole clip space, so
+  // that a 1 x 1 render target sees only that pixel.
+  pickRegion(px, py, w, h) {
+    const cx = 2 * (px + 0.5) / w - 1, cy = 1 - 2 * (py + 0.5) / h;
+    const out = new Float32Array(16);
+    out[0] = w; out[5] = h; out[10] = 1; out[15] = 1;
+    out[12] = -w * cx; out[13] = -h * cy;
+    return out;
+  },
+
+  // Screen position [CSS px] of a point, or null behind the eye.
+  project(viewProj, p, w, h) {
+    const x = viewProj[0] * p[0] + viewProj[4] * p[1] + viewProj[8] * p[2] + viewProj[12];
+    const y = viewProj[1] * p[0] + viewProj[5] * p[1] + viewProj[9] * p[2] + viewProj[13];
+    const ww = viewProj[3] * p[0] + viewProj[7] * p[1] + viewProj[11] * p[2] + viewProj[15];
+    if (!(ww > 0)) return null;
+    return [(x / ww + 1) * 0.5 * w, (1 - y / ww) * 0.5 * h];
+  },
+
   lookAt(eye, center, up) {
     let zx = eye[0] - center[0], zy = eye[1] - center[1], zz = eye[2] - center[2];
     let l = Math.hypot(zx, zy, zz); zx /= l; zy /= l; zz /= l;

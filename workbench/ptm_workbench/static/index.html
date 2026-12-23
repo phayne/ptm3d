@@ -41,7 +41,7 @@
 
 <main id="page-run" class="page page-run" hidden>
   <div class="run-layout">
-    <div id="view" class="view"><div id="view-message" class="view-message" hidden></div></div>
+    <div id="view" class="view"><div id="view-message" class="view-message" hidden></div><div id="pick-marker" class="pick-marker" hidden></div></div>
     <aside class="panel">
       <h1 id="run-name"></h1>
       <p id="run-facts" class="muted"></p>
@@ -55,9 +55,17 @@
       </div>
       <canvas id="colorbar" class="colorbar"></canvas>
       <p id="limits-method" class="muted small"></p>
+      <p id="pick-hint" class="muted small">Click a facet to show its values through the run.</p>
+      <section id="pick-section" class="pick" hidden>
+        <div class="pick-head"><h2 id="pick-face"></h2><button id="pick-clear" type="button" title="Clear the pick (Esc)">Clear</button></div>
+        <p id="pick-value"></p>
+        <canvas id="series-plot" class="series-plot"></canvas>
+        <p id="pick-stats" class="muted small"></p>
+        <p class="muted small">The picked facet is drawn in cyan, with a ring at its center while it is in view.</p>
+      </section>
       <label class="row"><input type="checkbox" id="shading"> Shading</label>
       <p class="muted small">Shading darkens facets that face away from the eye to show the relief. With it on, colors do not match the colorbar.</p>
-      <p class="muted small">Drag to rotate. Right-drag or shift-drag to pan. Scroll to zoom. Double-click to reset the view. Arrow keys step, space plays.</p>
+      <p class="muted small">Drag to rotate. Right-drag or shift-drag to pan. Scroll to zoom. Double-click to reset the view. Click a facet to pick it, Esc to clear. Arrow keys step, space plays.</p>
       <p id="renderer-info" class="muted small"></p>
     </aside>
   </div>

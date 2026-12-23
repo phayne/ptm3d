@@ -408,6 +408,8 @@ def test_library_listing_and_no_paths(tmp):
         fields = {f["name"]: f for f in run["fields"]}
         assert fields["temperature"]["complete"] and fields["temperature"]["steps"] is None
         assert fields["temperature"]["axis_label"] == "Temperature (K)"
+        assert fields["temperature"]["units_display"] == "K"
+        assert fields["direct_solar"]["units_display"] == "W m\u207b\u00b2"
         assert "50 K" in fields["temperature"]["note"]
         assert fields["direct_solar"]["written"] == 3 and fields["direct_solar"]["steps"] == [0, 2, 4]
         assert fields["direct_solar"]["flux"] == "incident"

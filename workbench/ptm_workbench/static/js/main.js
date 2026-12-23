@@ -109,6 +109,9 @@ async function showRun(id) {
     auto: $('auto'), limitsMethod: $('limits-method'), colorbar: $('colorbar'), shading: $('shading'),
     rendererInfo: $('renderer-info'), slider: $('step'), stepLabel: $('step-label'), play: $('play'),
     first: $('first'), prev: $('prev'), next: $('next'), last: $('last'), speed: $('speed'),
+    pickSection: $('pick-section'), pickFace: $('pick-face'), pickValue: $('pick-value'),
+    pickStats: $('pick-stats'), seriesPlot: $('series-plot'), pickClear: $('pick-clear'),
+    pickHint: $('pick-hint'), pickMarker: $('pick-marker'),
   };
   const own = new RunViewer(els, colormaps, { onError: showAlert, dark: document.body.classList.contains('dark') });
   viewer = own;
