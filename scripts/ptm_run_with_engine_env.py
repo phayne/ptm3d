@@ -1,26 +1,18 @@
 #!/usr/bin/env python3
-"""Run ptm_thermal_sim with the ``engine_env:`` block of its OWN config applied.
+"""Run ptm_thermal_sim with the ``engine_env:`` block of its config exported.
 
-PTM3D configs may carry an ``engine_env:`` mapping recording the environment
-variables a run needs (``PTM_ILLUM_TRUE_NORMALS``, ``PTM_ILLUM_RISE_HABS``, ...).
+A config may carry an ``engine_env:`` mapping of environment variables the run
+needs (for example ``PTM_ILLUM_TRUE_NORMALS``). The engine applies that block
+itself, but lets a variable already set in the process environment win and only
+logs the conflict. This runner stops instead (exit message, status 1) when a
+variable is already set to a different value, so two runs compared with each
+other cannot differ in an unseen setting. Any binary that takes --config can
+be given with --bin. Arguments it does not recognize are passed to the binary, and the
+exit status is the binary's.
 
-**Since 2026-08-04 the engine reads and applies that block itself**
-(``ConfigParser::applyEngineEnv``), so for ``ptm_thermal_sim`` this
-runner is no longer required.  It is kept because it still does two things the
-engine deliberately does not:
+Usage::
 
-* it **refuses to run** on a conflicting pre-set variable, where the engine
-  lets the process environment win and only logs the conflict; and
-* it applies the block to *any* binary or wrapper, not just ``ptm_thermal_sim``.
-
-Before that change the block was documentation only, so a regression pair
-launched by hand could silently end up with two different illumination
-configurations while looking identical on paper -- which is exactly how a
-do-no-harm comparison turns into a false positive.
-
-Usage
------
-    python scripts/ptm_run_with_engine_env.py CONFIG.yaml [--bin PATH] [-- ARGS...]
+    python scripts/ptm_run_with_engine_env.py CONFIG.yaml [--bin PATH] [--log FILE] [-- ARGS...]
 """
 
 import argparse
@@ -32,8 +24,22 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def read_engine_env(path):
-    """Return the engine_env mapping. Uses PyYAML when available, else a small
-    indentation-aware fallback so the runner works without extra deps."""
+    """Read the ``engine_env:`` mapping of a config file.
+
+    PyYAML is used when installed. Without it, a line-based reader takes the
+    ``key: value`` lines indented under a top-level ``engine_env:`` line and
+    strips quotes from the values.
+
+    Parameters
+    ----------
+    path : str
+        Config file.
+
+    Returns
+    -------
+    dict
+        Variable name to value, both as strings. Empty when there is no block.
+    """
     try:
         import yaml
         with open(path) as fh:
@@ -59,14 +65,15 @@ def read_engine_env(path):
 
 
 def main(argv=None):
+    """Export the config's engine_env, run the binary, and return its exit status."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("config")
     ap.add_argument("--bin", default=os.path.join(REPO, "build", "bin", "ptm_thermal_sim"))
     ap.add_argument("--log", default=None, help="write stdout+stderr here")
-    # parse_known_args (not REMAINDER): the runner's own flags must work on
-    # either side of the config path, and anything it does not recognize is
-    # forwarded verbatim to ptm_thermal_sim.
+    # parse_known_args (not REMAINDER) lets the runner's own flags stand on
+    # either side of the config path. Unrecognized arguments go to the binary,
+    # with any "--" dropped.
     args, extra = ap.parse_known_args(argv)
     args.extra = extra
 

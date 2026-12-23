@@ -1,68 +1,33 @@
 #!/usr/bin/env python3
-"""
-Chunked-run orchestrator for long PTM3D simulations.
+"""Run a long PTM3D simulation as consecutive chunks and merge their statistics.
 
-Splits a long simulation (e.g. an 18-yr lunar nodal cycle on a multi-
-million-face mesh) into N consecutive segments small enough to fit in
-RAM, runs each via ``ptm_thermal_sim``, and combines the per-chunk
-statistics with ``ptm_merge_chunks`` into a single set of final
-statistics mathematically equivalent to a hypothetical single-shot run.
+The run is split into chunks small enough for RAM, each run by
+``ptm_thermal_sim`` from a config written to ``<output-dir>/chunk_NNN/``, and
+``ptm_merge_chunks`` combines the per-chunk raw statistics into
+``<output-dir>/statistics/``, equivalent to one run over the whole window.
+mesh.ply (from chunk 0) and the concatenated time_steps.txt are placed in the
+output directory. The exit status is 0 on success and 1 with a message on an
+error: a missing input or binary, a chunk that fails after its retries, a
+missing or invalid checkpoint, or a failed merge.
 
-Epoch grid
-----------
-The output grid is HALF-OPEN. With a cadence ``dt = duration_days /
-timesteps`` from the base config, the single-shot run samples epochs
-``t0 + i*dt`` for ``i`` in ``[0, N_total)``. Chunk ``k`` is handed the
-sub-range ``[c_k, c_k + N_k)`` of that same grid: it starts at
-``t0 + c_k*dt``, exports and reduces exactly ``N_k`` frames, and the
-chunk boundaries therefore partition the single-shot epochs with no
-duplicate and no gap.
-
-The checkpoint needs one more grid point than the export does. The solver
-integrates ``total_time_steps - 1`` intervals, so a chunk that stopped at
-its last exported frame would hand off a state one cadence short of where
-the next chunk begins. Every chunk is therefore run with
-``thermal.checkpoint_lookahead_steps: 1``: it integrates ``N_k`` intervals
-over ``N_k + 1`` grid points, exports and reduces only the first ``N_k``,
-and writes ``final_state_file`` at the extra point — which is the next
-chunk's frame 0. Both properties hold at once.
-
-Each chunk inherits the base config but with:
-- ``simulation.start_time_offset_seconds`` = the cumulative chunk offset in
-  ET seconds (an integer step count times the cadence). ``start_time`` itself
-  is left untouched; see make_chunk_yaml for why the offset is not folded
-  into the UTC string.
-- ``simulation.duration_days`` and ``timesteps`` set for that chunk
-  (cadence = base ``timesteps`` / ``duration_days`` is preserved).
-- ``thermal.initial_state_file`` = previous chunk's final-state file.
-  Chunk 0 runs full equilibration unless the BASE config supplies its own
-  ``thermal.initial_state_file``, in which case chunk 0 warm-starts from it
-  (announced on stdout) and the whole run skips equilibration.
-- ``thermal.final_state_file`` = this chunk's final-state file.
-- ``thermal.checkpoint_lookahead_steps: 1`` (see above).
-- ``output.write_raw_stats: true`` so per-chunk sums/counts and the
-  Schorghofer accumulator are persisted for the merge step.
-- ``output.skip_time_series: true`` (per-step files would be huge and
-  aren't needed for the merged-stats workflow; users who want
-  animations should run a separate single-chunk job).
-- ``output.directory`` pointed at ``<outdir>/chunk_NNN/``.
-
-After all chunks succeed, the orchestrator invokes ``ptm_merge_chunks``
-to combine per-chunk raw stats into ``<outdir>/statistics/`` and
-copies/concatenates the metadata files (mesh.ply, time_steps.txt) into
-the parent output dir for downstream consumers (the GUI, lookup
-helpers).
+Epoch grid: with the base cadence dt = duration_days / timesteps, a single run
+samples t0 + i dt for i in [0, N). Chunk k covers [c_k, c_k + N_k) of that grid,
+so the chunks partition it without gaps or duplicates. Each chunk runs with
+``thermal.checkpoint_lookahead_steps: 1``: it integrates one step past its
+last exported frame and writes ``thermal.final_state_file`` at the next chunk's
+first epoch, which the next chunk reads as ``thermal.initial_state_file``.
+Chunk 0 equilibrates, unless the base config sets its own
+``thermal.initial_state_file``, in which case it starts from that state.
+Chunk configs carry the offset as ``simulation.start_time_offset_seconds``,
+set ``output.write_raw_stats: true`` and ``output.skip_time_series: true``,
+and only chunk 0 writes mesh.ply.
 
 Usage::
 
     python3 scripts/run_chunked_simulation.py \\
-        --config examples/<your-18-year-config>.yaml \\
-        --total-days 6798.5 \\
-        --output-dir output/mm_site1_18yr \\
+        --config examples/<config>.yaml --total-days 6798.5 \\
+        --output-dir output/<run> \\
         [--ram-budget-gb 384] [--chunks 4] [--resume] [--dry-run]
-
-ETA: each chunk's wall time is recorded; after chunk i of N completes
-we print the average so far and ``ETA = (N - i - 1) × avg``.
 """
 from __future__ import annotations
 
@@ -84,7 +49,7 @@ try:
 except ImportError:
     sys.exit("error: PyYAML is required (pip install pyyaml)")
 
-# psutil is used only to probe RAM; we have a sysctl fallback for macOS.
+# psutil is used only to probe RAM. Without it, vm_stat, sysctl or /proc/meminfo is read.
 try:
     import psutil
     _HAS_PSUTIL = True
@@ -97,19 +62,18 @@ except ImportError:
 # --------------------------------------------------------------------------
 
 def available_ram_gb() -> float:
-    """Best-effort *currently available* RAM in GiB.
+    """RAM available to a new process [GiB].
 
-    Other processes (OneDrive, browsers, thumbnail caches) can claim a
-    significant chunk of total RAM, so probing 'total' over-estimates
-    what PTM3D can actually use. Prefer the OS's available-memory
-    figure when possible, with a sysctl-based fallback on macOS that
-    subtracts the in-use pages.
+    Available rather than total memory is used because other processes hold
+    part of the total. The sources, in order, are psutil, then on macOS the
+    free, inactive and speculative pages from ``vm_stat`` or else the total
+    from ``sysctl hw.memsize``, then the first of MemAvailable or MemTotal in
+    /proc/meminfo. When nothing can be read, 64 GiB is assumed with a warning.
     """
     if _HAS_PSUTIL:
         return psutil.virtual_memory().available / (1024 ** 3)
     if platform.system() == "Darwin":
-        # Free + inactive + speculative pages are reasonable proxies for
-        # 'available', mirroring what `vm_stat` reports.
+        # Free, inactive and speculative pages approximate available memory.
         try:
             out = subprocess.check_output(["vm_stat"]).decode()
             page_size = 4096
@@ -129,7 +93,7 @@ def available_ram_gb() -> float:
             return int(out) / (1024 ** 3)
         except Exception:
             pass
-    # Linux fallback
+    # Linux. MemTotal precedes MemAvailable in /proc/meminfo, so this returns the total.
     try:
         with open("/proc/meminfo") as f:
             for line in f:
@@ -145,8 +109,19 @@ def available_ram_gb() -> float:
 
 
 def read_n_faces(mesh_file: Path) -> int:
-    """Read 'element face N' from a PLY header to size the chunk
-    estimator. Falls back to 0 if the file isn't a recognized PLY."""
+    """Facet count from the ``element face N`` line of a PLY header.
+
+    Parameters
+    ----------
+    mesh_file : Path
+        PLY mesh.
+
+    Returns
+    -------
+    int
+        Number of faces, or 0 when the file cannot be read or has no such
+        line within its header (first 200 lines).
+    """
     try:
         with open(mesh_file, "rb") as f:
             for _ in range(200):  # PLY headers are short
@@ -167,53 +142,58 @@ def estimate_max_chunk_timesteps(n_faces: int, ram_gb: float,
                                  safety: float = 0.7,
                                  overhead_gb: float = 10.0,
                                  bytes_per_facestep: int = 40) -> int:
-    """Conservatively estimate the largest output-timestep count that
-    fits in RAM for the given mesh.
+    """Largest number of output steps per chunk that fits in RAM.
 
-    The peak memory footprint occurs *during* the chunked-storage →
-    flat-array extraction transition, when both copies coexist:
-      3 illum-component flat arrays  (3 × 8 B/face-step, float64)
-      1 surface_temps                (1 × 8 B/face-step, float64)
-      1 transient chunked storage    (1 × 8 B/face-step, released after extraction)
-    Total: 40 B/face-step at peak. ``overhead_gb`` accounts for mesh,
-    BVH, GPU buffers, and other constants; ``safety`` keeps headroom
-    so the OS doesn't start paging.
+    Memory peaks when the per-step storage is copied into flat arrays and both
+    exist: three illumination components, the surface temperatures, and the
+    transient storage, each float64, give 40 bytes per facet and step.
+
+    Parameters
+    ----------
+    n_faces : int
+        Number of facets. <= 0 means unknown.
+    ram_gb : float
+        RAM available [GiB].
+    safety : float, optional
+        Fraction of RAM used, default 0.7, which leaves room against paging.
+    overhead_gb : float, optional
+        Memory not proportional to steps (mesh, BVH, GPU buffers) [GiB],
+        default 10.0.
+    bytes_per_facestep : int, optional
+        Bytes per facet and step, default 40.
+
+    Returns
+    -------
+    int
+        max(1, (ram_gb safety - overhead_gb) / (n_faces bytes_per_facestep))
+        with the RAM term in bytes and floored at 0, or -1 when n_faces <= 0.
     """
     if n_faces <= 0:
-        return -1  # unknown, caller will fall back to user-provided value
+        return -1  # unknown. The caller then requires --chunks
     budget = max(0.0, ram_gb * safety - overhead_gb) * (1024 ** 3)
     raw = budget / (n_faces * bytes_per_facestep)
     return max(1, int(raw))
 
 
 # --------------------------------------------------------------------------
-# GPU-wedge guardrails (see docs/dev/gpu-wedge-guardrails.md)
-#
-# Three defaults that used to live only in the campaign drivers, so a CLI or
-# GUI user got none of them:
-#   * an inter-chunk GPU cool-down,
-#   * a heartbeat-staleness abort (generalized from the orchestrator's
-#     --window-stall-min, one level down),
-#   * per-attempt logs that are ROTATED, not overwritten.
-# The last one is not a nicety: a rerun overwriting the previous attempt's log
-# destroyed the entire forensic record of the 2026-08-20 wedge within 16 h.
+# GPU hang guards (docs/dev/gpu-wedge-guardrails.md): a cool-down between
+# chunks, a kill after a period with no engine output, and per-attempt logs
+# that a rerun moves aside instead of overwriting.
 # --------------------------------------------------------------------------
 
-#: Inter-chunk cool-down for a GPU run on the wedge-prone platform (macOS+AMD).
-#: Prophylaxis against the documented PROGRESSIVE wedge (memory
-#: gpu_hang_amd_macos: ~30 clean windows, then degradation). Cool-downs do not
-#: clear a degraded driver; they slow its accumulation. NOT a proven fix.
+#: Pause between chunks of a GPU run on macOS [s]. On macOS GPU drivers a hang
+#: can follow many clean runs. A pause slows that degradation but does not
+#: prevent or clear it.
 DEFAULT_GPU_COOLDOWN_S = 300
 
-#: Silence (no engine output at all) after which a GPU chunk is presumed
-#: wedged and killed. Generous on purpose: a healthy run writes progress
-#: continuously, and the cost of a false kill is a wasted chunk while the cost
-#: of no watchdog is an overnight batch that sits on a dead GPU until morning.
+#: Minutes without any engine output after which a GPU chunk is taken as hung
+#: and killed. A healthy run prints progress continuously, so the limit is
+#: generous: a false kill costs one attempt.
 DEFAULT_GPU_STALL_MIN = 45.0
 
 
 def config_uses_gpu(cfg: dict) -> bool:
-    """True if any solver in this config asks for the GPU."""
+    """True when thermal, radiation or illumination sets use_gpu in the config."""
     for section in ("thermal", "radiation", "illumination"):
         if bool((cfg.get(section) or {}).get("use_gpu", False)):
             return True
@@ -221,22 +201,34 @@ def config_uses_gpu(cfg: dict) -> bool:
 
 
 def host_is_wedge_prone() -> bool:
-    """macOS is the platform the AMD GPU wedge was measured on. The engine
-    refines this with the device vendor; here only the OS is known, so the
-    gate is the OS. Elsewhere the GPU-specific defaults stay off."""
+    """True on macOS, where GPU dispatch hangs occur.
+
+    The engine also checks the device vendor. Only the operating system is
+    known here, and elsewhere the GPU cool-down default is off.
+    """
     return platform.system() == "Darwin"
 
 
 def utc_stamp() -> str:
+    """Current UTC time as YYYYMMDDTHHMMSSZ."""
     return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
 def rotate_log_dir(log_dir: Path) -> Optional[Path]:
-    """Move a non-empty log directory aside to ``logs.prev-<UTC>``.
+    """Rename a nonempty log directory to ``<name>.prev-<UTC>``.
 
-    Per-attempt log names restart at attempt 0 on a rerun, so without this a
-    rerun overwrites exactly the record you need when the previous attempt is
-    the one that failed. Returns the path it moved the old logs to, or None.
+    Per-attempt log names restart at attempt 0 on a rerun, which would
+    otherwise overwrite the logs of the failed run.
+
+    Parameters
+    ----------
+    log_dir : Path
+        Log directory.
+
+    Returns
+    -------
+    Path or None
+        New path of the old logs, or None when there was nothing to move.
     """
     if not log_dir.is_dir() or not any(log_dir.iterdir()):
         return None
@@ -253,8 +245,11 @@ _CURRENT_ENGINE: Optional[subprocess.Popen] = None
 
 
 def _kill_process_group(proc: subprocess.Popen) -> None:
-    """SIGTERM then SIGKILL the child's whole process group. The engine runs in
-    its own session, so a bare proc.kill() would orphan anything it spawned."""
+    """Send SIGTERM, then SIGKILL after 15 s, to the child's process group.
+
+    The engine runs in its own session, so killing only its pid would leave
+    any process it started running.
+    """
     try:
         pgid = os.getpgid(proc.pid)
     except (ProcessLookupError, OSError):
@@ -272,13 +267,17 @@ def _kill_process_group(proc: subprocess.Popen) -> None:
 
 
 def _terminate_engine(*_args) -> None:
+    """Kill the process group of the running engine, if any."""
     if _CURRENT_ENGINE is not None and _CURRENT_ENGINE.poll() is None:
         _kill_process_group(_CURRENT_ENGINE)
 
 
 def _engine_signal_cleanup(signum, _frame) -> None:
-    """The engine runs in its own session, so Ctrl-C at the terminal no longer
-    reaches it. Forward the teardown explicitly, then die conventionally."""
+    """Signal handler: kill the engine, then re-raise the signal with its default action.
+
+    The engine runs in its own session, so Ctrl-C at the terminal does not
+    reach it.
+    """
     _terminate_engine()
     signal.signal(signum, signal.SIG_DFL)
     os.kill(os.getpid(), signum)
@@ -287,18 +286,30 @@ def _engine_signal_cleanup(signum, _frame) -> None:
 def run_engine_supervised(cmd: list[str], log_path: Optional[Path],
                           timeout_s: Optional[float],
                           stall_s: Optional[float]) -> tuple[Optional[int], str]:
-    """Run the engine, teeing its output, under two independent watchdogs.
+    """Run the engine with a wall-clock limit and a no-output limit.
 
-    Returns ``(returncode, reason)``; ``returncode`` is None when the process
-    was killed, and ``reason`` is one of ``"exit"``, ``"timeout"``, ``"stall"``.
+    Output is copied as raw bytes to stdout and to the log, so carriage
+    returns of a progress bar survive and the log's modification time
+    advances while the engine writes. An outer watchdog can read that time
+    as a heartbeat. The limits are checked every 5 s.
 
-      timeout_s  total wall-clock cap for this attempt (--chunk-timeout-min)
-      stall_s    silence cap: no output at all for this long => presumed wedged
+    Parameters
+    ----------
+    cmd : list of str
+        Engine command line. The engine runs in a new session.
+    log_path : Path or None
+        Per-attempt log, overwritten. None writes no log.
+    timeout_s : float or None
+        Wall-clock limit of the attempt [s] (--chunk-timeout-min), None for none.
+    stall_s : float or None
+        Limit on time without any output [s] (--stall-min), None for none.
 
-    Output is teed as RAW BYTES to both this process's stdout and the per-
-    attempt log, so a progress bar's carriage returns survive and the log's
-    mtime advances continuously -- an outer watchdog (the orchestrator) reads
-    that mtime as its own heartbeat.
+    Returns
+    -------
+    returncode : int or None
+        Exit code of the engine, None when it was killed.
+    reason : str
+        "exit", "timeout" or "stall".
     """
     global _CURRENT_ENGINE
     log_fh = open(log_path, "wb") if log_path is not None else None
@@ -367,6 +378,7 @@ def run_engine_supervised(cmd: list[str], log_path: Optional[Path],
 # --------------------------------------------------------------------------
 
 def fmt_duration(seconds: float) -> str:
+    """Duration as "42s", "3m 7s" or "2h5m", and "?" when negative or NaN."""
     if seconds < 0 or seconds != seconds:  # NaN-safe
         return "?"
     if seconds < 60:
@@ -380,7 +392,13 @@ def fmt_duration(seconds: float) -> str:
 
 
 def parse_iso8601(s: str) -> dt.datetime:
-    """Accept either '2026-01-01T00:00:00' or '2026-01-01 00:00:00'."""
+    """Parse YYYY-MM-DDTHH:MM:SS, or with a space for T, with optional fractional seconds.
+
+    Raises
+    ------
+    ValueError
+        When no format matches.
+    """
     s = s.strip()
     for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S",
                 "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%d %H:%M:%S.%f"):
@@ -392,15 +410,11 @@ def parse_iso8601(s: str) -> dt.datetime:
 
 
 def fmt_iso8601(t: dt.datetime) -> str:
-    """ISO-8601 with MICROSECOND precision.
+    """Time as ISO 8601 with microseconds.
 
-    Chunk k's start time has to land on the single-shot epoch grid, and it
-    reaches the engine only as this string (SPICE str2et_c parses it back).
-    Whole-second formatting quantized every chunk boundary to 1 s, which is a
-    real gap/overlap in the merged epoch grid; a chunk cadence is ~2e4 s, so a
-    0.5 s error is 2.3e-5 of a step but it is not zero and it shows up as a
-    non-tiling grid. Microseconds put the round-trip below the ~1e-7 s
-    resolution of a double at J2000+1e9 s, i.e. below the floor.
+    Used for printouts and time stamps, and by run_yearlong_wedge_safe.py
+    as the calibrate probe's simulation.start_time. Chunk starts reach the
+    engine as start_time_offset_seconds, not as this string.
     """
     return t.strftime("%Y-%m-%dT%H:%M:%S.%f")
 
@@ -409,18 +423,14 @@ def fmt_iso8601(t: dt.datetime) -> str:
 # Per-chunk YAML generation
 # --------------------------------------------------------------------------
 
-# Extra output steps each chunk integrates past its exported window, so that
-# thermal.final_state_file is the state at the NEXT chunk's first epoch rather
-# than at this chunk's last exported frame. 1 is the only value that makes
-# sense here; see the "Epoch grid" note in the module docstring.
+# Steps each chunk integrates past its exported window, so that
+# thermal.final_state_file is the state at the next chunk's first epoch. Only 1
+# matches the epoch grid in the module docstring.
 CHECKPOINT_LOOKAHEAD_STEPS = 1
 
 
 def chunk_is_complete(chunk_dir: Path) -> bool:
-    """A chunk is considered complete if it has the per-datatype raw
-    sum/count files in statistics/_raw/, plus the depth_grid + ice_depth
-    accumulator (only if compute_ice_stability was on; we test depth_grid
-    as a proxy)."""
+    """True when statistics/_raw/temperature_{sum,count}.bin both exist and exceed 4 bytes."""
     raw = chunk_dir / "statistics" / "_raw"
     if not raw.is_dir():
         return False
@@ -429,16 +439,18 @@ def chunk_is_complete(chunk_dir: Path) -> bool:
     return all(p.exists() and p.stat().st_size > 4 for p in must_have)
 
 
-# PTMT thermal-state checkpoint magic (little-endian "TMTP" → 0x50544d54).
-# See runThermalModelsForAllFaces_GPU_Persistent in ptm_thermal_sim.cpp.
+# Magic of a PTMT thermal-state checkpoint: the uint32 0x50544D54 written
+# little-endian, the bytes "TMTP" (src/cpp/thermal/thermal_state_io.h).
 _CHECKPOINT_MAGIC = b"\x54\x4d\x54\x50"
 
 
 def is_valid_checkpoint(p: Path) -> bool:
-    """Cheap sanity check on a thermal_state_after_chunk_NNN.bin file:
-    nonzero size and PTMT magic readable in the first 4 bytes. Catches
-    OneDrive lazy-fetch corruption (correct size, zero contents) that
-    would otherwise blow up the next chunk on load."""
+    """True when p is a file of at least 8 bytes that starts with the PTMT magic.
+
+    This catches a file of the right size whose contents are zero, as a cloud
+    synchronized folder can leave before it downloads the data, before the next
+    chunk spends time on illumination and then fails to load it.
+    """
     try:
         if not p.is_file() or p.stat().st_size < 8:
             return False
@@ -456,15 +468,46 @@ def make_chunk_yaml(base_cfg: dict, chunk_dir: Path,
                     initial_state_file: Path | None,
                     final_state_file: Path,
                     checkpoint_lookahead_steps: int) -> Path:
-    """Render an isolated chunk config and write it to chunk_dir/config.yaml."""
+    """Write the config of one chunk to ``chunk_dir/config.yaml``.
+
+    Parameters
+    ----------
+    base_cfg : dict
+        Base config, not modified.
+    chunk_dir : Path
+        Output directory of the chunk, created if missing.
+    chunk_index : int
+        Chunk number. Only chunk 0 writes mesh.ply.
+    chunk_start_offset_s : float
+        simulation.start_time_offset_seconds [s].
+    chunk_duration_days : float
+        simulation.duration_days [d].
+    chunk_timesteps : int
+        simulation.timesteps.
+    initial_state_file : Path or None
+        thermal.initial_state_file, removed from the config when None.
+    final_state_file : Path
+        thermal.final_state_file.
+    checkpoint_lookahead_steps : int
+        thermal.checkpoint_lookahead_steps.
+
+    Returns
+    -------
+    Path
+        The config file written.
+
+    Raises
+    ------
+    SystemExit
+        When the base config enables shadow_depth with write_frames: true,
+        since chunks write no per-step frames.
+    """
     cfg = _deep_copy(base_cfg)
 
-    # simulation. start_time is left EXACTLY as the base config has it and the
-    # chunk offset is carried in ET seconds: the grid cadence is a count of ET
-    # seconds, but start_time is a UTC string, and shifting the string is not
-    # the same shift (TDB - UTC has a ~1.7 ms annual periodic term and jumps a
-    # whole second at a leap second). Offsetting in UTC put a 29.5-day chunk
-    # boundary 2.2e-4 s off the single-shot grid.
+    # start_time stays as in the base config and the offset is given in ET
+    # seconds. The cadence is a count of ET seconds, and a shift of the UTC
+    # string is a different shift (TDB - UTC has a periodic term of about
+    # 1.7 ms and steps at leap seconds).
     sim = cfg.setdefault("simulation", {})
     sim["start_time_offset_seconds"] = float(chunk_start_offset_s)
     sim["duration_days"] = float(chunk_duration_days)
@@ -477,30 +520,18 @@ def make_chunk_yaml(base_cfg: dict, chunk_dir: Path,
     else:
         th.pop("initial_state_file", None)
     th["final_state_file"]   = str(final_state_file)
-    # Integrate one grid point PAST this chunk's exported window and write the
-    # checkpoint there, so it is the state at the NEXT chunk's first epoch.
-    # Without it the handoff state is one cadence stale and the chunks have to
-    # overlap by a sample to stay continuous. See config_parser.h.
+    # The checkpoint is written one step past the exported window, at the next
+    # chunk's first epoch (config_parser.h).
     th["checkpoint_lookahead_steps"] = int(checkpoint_lookahead_steps)
 
     # output
     out = cfg.setdefault("output", {})
     out["directory"]        = str(chunk_dir)
     out["write_raw_stats"]  = True
-    # Per-step time-series files would be huge for long chunked runs.
-    # Force-skip them -- the orchestrator workflow only needs stats.
-    #
-    # ⛔ BUT NOT WHEN THE CONFIG ASKED FOR A PER-EPOCH PRODUCT. This line is
-    # unconditional in the original and it is a silent substitution: a chunked
-    # production run with `shadow_depth.write_frames: true` would cast every ray
-    # of a ~1e8-ray-per-epoch search and then write ZERO frames, exit 0, and
-    # report success. The operator gets a directory with statistics and no field
-    # vs time, having paid the whole cost for it.
-    #
-    # The rule is the standing one: when something cannot be done as asked, fail
-    # -- do not do something else quietly. Skipping the time series is the
-    # DEFAULT here, not an override, so a config that explicitly wants frames is
-    # refused rather than overruled.
+    # Chunks write no per-step frames, which would be large for long runs and
+    # are not needed for merged statistics. A config that asks for shadow-depth
+    # frames stops here instead, since its frames would not be written. A base
+    # output.skip_time_series: false is overridden without a message.
     wants_frames = bool(
         (base_cfg.get("shadow_depth") or {}).get("write_frames", False)
         and (base_cfg.get("shadow_depth") or {}).get("enabled", False)
@@ -517,12 +548,10 @@ def make_chunk_yaml(base_cfg: dict, chunk_dir: Path,
             "Refusing rather than dropping the product you asked for."
         )
     out["skip_time_series"] = True
-    # Chunk 0 writes mesh.ply once for the orchestrator to propagate to the
-    # parent dir; chunks 1+ skip the redundant per-chunk mesh write (~hundreds
-    # of MB each). Keyed on the CHUNK INDEX, not on whether a checkpoint is
-    # loaded: chunk 0 warm-starts whenever the base config supplies its own
-    # thermal.initial_state_file, and keying on the state file silently
-    # suppressed mesh.ply for the whole run in exactly that case.
+    # Only chunk 0 writes mesh.ply, which is linked into the output directory
+    # after the merge. The test is the chunk index, not the presence of an
+    # initial state, because chunk 0 also starts from a state file when the base
+    # config gives one.
     out["skip_mesh"]        = (chunk_index > 0)
 
     chunk_dir.mkdir(parents=True, exist_ok=True)
@@ -538,12 +567,10 @@ def flux_cubes_enabled(cfg: dict) -> bool:
 
 
 def flux_cube_split_warning(n_chunks: int) -> str:
-    """The launch-time warning for a chunked window with flux cubes on (PTM-598).
+    """Launch-time warning that each of n_chunks chunks writes its own flux-cube files.
 
-    Each chunk runs its own flux-cube pass over its own part of the window and
-    writes its own .fcb, and nothing in this repository combines them:
-    ptm_merge_chunks merges statistics only. Said before any compute is spent,
-    so the operator can stop and run the window unchunked instead.
+    ptm_merge_chunks merges statistics only, and no tool in this repository
+    combines flux-cube files. The warning is printed before any chunk runs.
     """
     return (f"[chunked] WARNING: flux_cubes.enabled is true and this window runs "
             f"as {n_chunks} chunks. Each chunk writes its own flux-cube product "
@@ -554,12 +581,20 @@ def flux_cube_split_warning(n_chunks: int) -> str:
 
 
 def flux_cube_pieces_report(plan: list) -> Optional[str]:
-    """End-of-run listing of the per-chunk flux-cube files (PTM-598).
+    """End-of-run listing of the flux-cube files under each chunk directory.
 
-    Returns None when no chunk wrote a flux-cube output. Otherwise names every
-    .fcb file and per-cube CSV directory with the chunk and the output-step
-    range it covers, so the pieces cannot be mistaken for a merged product or
-    overlooked under chunk_NNN/.
+    Parameters
+    ----------
+    plan : list of dict
+        Chunk plan entries with keys idx, ts (output steps) and chunk_dir.
+
+    Returns
+    -------
+    str or None
+        None when no chunk has a flux_cubes directory with a .fcb file or a
+        ``csv*`` directory. Otherwise one line per such file or directory with
+        its chunk and output-step range, headed by a warning that the product
+        is not merged when there is more than one chunk.
     """
     rows = []
     for p in plan:
@@ -595,8 +630,7 @@ def flux_cube_pieces_report(plan: list) -> Optional[str]:
 
 
 def _deep_copy(d):
-    """Tiny dict deep-copy that handles the (str/int/float/list/dict/None)
-    YAML universe without pulling in copy.deepcopy."""
+    """Deep copy of nested dicts and lists, as loaded from YAML. Other values are shared."""
     if isinstance(d, dict):
         return {k: _deep_copy(v) for k, v in d.items()}
     if isinstance(d, list):
@@ -605,10 +639,11 @@ def _deep_copy(d):
 
 
 # --------------------------------------------------------------------------
-# Orchestrator
+# Driver
 # --------------------------------------------------------------------------
 
 def main():
+    """Plan the chunks, run them, merge the statistics and the epoch list. Exit 1 on failure."""
     p = argparse.ArgumentParser(
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=__doc__)
@@ -718,12 +753,11 @@ def main():
         sys.exit("error: base config has invalid duration_days or timesteps.")
     output_steps_per_day = base_timesteps / base_duration_days
 
-    # Try to peek at the mesh to size chunks. Look for mesh.import_file
-    # in the base config; otherwise we'll need the user to override.
+    # The facet count of mesh.import_file sizes the chunks. Without it,
+    # --chunks is required.
     mesh_path_str = str(base_cfg.get("mesh", {}).get("import_file", ""))
     n_faces_est = read_n_faces(Path(mesh_path_str)) if mesh_path_str else 0
 
-    # RAM probing.
     ram_gb = args.ram_budget_gb if args.ram_budget_gb else available_ram_gb()
     print(f"[chunked] available RAM: {ram_gb:.1f} GiB")
     print(f"[chunked] mesh '{Path(mesh_path_str).name or '?'}' "
@@ -756,14 +790,9 @@ def main():
         sys.exit(f"error: {total_output_steps} output steps cannot be split "
                  f"across {n_chunks} chunks (some chunk would get 0 steps).")
 
-    # Print the plan.
-    #
-    # The epoch grid is HALF-OPEN: chunk k covers epochs
-    #   t_k + i*dt,  i in [0, N_k),   dt = 1 day / output_steps_per_day
-    # and chunk k+1 starts at t_k + N_k*dt. Offsets are accumulated as INTEGER
-    # step counts and converted once, so no chunk boundary inherits a running
-    # floating-point sum, and every chunk start lands on a single-shot grid
-    # epoch by construction.
+    # Chunk k covers epochs t_k + i dt for i in [0, N_k), and chunk k+1 starts
+    # at t_k + N_k dt. Offsets are accumulated as integer step counts and
+    # converted once, so no chunk start carries a running floating-point sum.
     print("\n[chunked] chunk plan:")
     plan = []
     cum_steps = 0
@@ -787,10 +816,8 @@ def main():
           f"integrates one extra step and checkpoints there "
           f"(thermal.checkpoint_lookahead_steps: 1).")
 
-    # A warm start supplied by the BASE config applies to chunk 0. Say so:
-    # chunk 0 then skips equilibration entirely, which is a large physics
-    # difference from the usual cold chunk 0, and it used to be dropped
-    # silently by make_chunk_yaml.
+    # A state file in the base config is chunk 0's initial state, and the run
+    # then has no equilibration. That is announced.
     base_initial_state = str(base_cfg.get("thermal", {})
                              .get("initial_state_file", "") or "")
     if base_initial_state:
@@ -804,11 +831,8 @@ def main():
     if flux_cubes_enabled(base_cfg) and n_chunks > 1:
         print(flux_cube_split_warning(n_chunks), file=sys.stderr, flush=True)
 
-    # ----------------------------------------------------------------------
-    # GPU-wedge guardrails: resolve the three defaults and SAY what was chosen
-    # and why. An automatic default that changes how long a run takes has to
-    # be visible in the log, not inferred from the source.
-    # ----------------------------------------------------------------------
+    # Resolve the cool-down and stall defaults and print each choice with its
+    # reason, since they change how long a run takes.
     gpu_run = config_uses_gpu(base_cfg)
     wedge_prone = host_is_wedge_prone()
     if args.gpu_cooldown_s >= 0:
@@ -846,10 +870,8 @@ def main():
     state_dir = args.output_dir / "_thermal_state"
     state_dir.mkdir(parents=True, exist_ok=True)
 
-    # Per-attempt engine logs. Rotate FIRST, before anything can be written
-    # into the directory, so a rerun never overwrites the record of the
-    # attempt that failed (2026-08-20: gen2_driver overwrote the wedge log
-    # within 16 h of the event and it is gone for good).
+    # Move old logs aside before anything is written to the log directory, so
+    # a rerun does not overwrite the logs of a failed attempt.
     if not args.no_log_rotate:
         moved = rotate_log_dir(log_dir)
         if moved is not None:
@@ -858,9 +880,7 @@ def main():
     runner_log = log_dir / "runner.log"
 
     def note(msg: str) -> None:
-        """Print AND persist a guardrail decision. stdout may be redirected by
-        a caller that later loses the file; the run's own directory is the one
-        place the record is sure to survive."""
+        """Print msg and append it, with a UTC time stamp, to runner.log in the log directory."""
         print(msg, flush=True)
         try:
             with open(runner_log, "a") as fh:
@@ -873,26 +893,25 @@ def main():
          f"cooldown={cooldown_s:g}s, stall={stall_min:g}min, "
          f"chunk_timeout={args.chunk_timeout_min:g}min, retries={args.retries}")
 
-    # The engine now runs in its own session so a stalled one can be killed as
-    # a group; that also means an interactive Ctrl-C no longer reaches it.
-    # Forward the teardown explicitly rather than leaving a GPU job orphaned.
+    # The engine runs in its own session so that a stalled one can be killed as
+    # a group. Ctrl-C then does not reach it, so exit and signal handlers kill it.
     atexit.register(_terminate_engine)
     for _sig in (signal.SIGINT, signal.SIGTERM):
         try:
             signal.signal(_sig, _engine_signal_cleanup)
         except (ValueError, OSError):
-            pass    # not on the main thread, or the platform disallows it
+            pass    # not on the main thread, or not allowed on this platform
 
-    # Optional thermal-monitor sidecar. Logs per-GPU temperature/power
-    # to <output-dir>/thermal.csv and maintains <output-dir>/thermal.flag
-    # while any GPU is above --thermal-hot-c. We poll the flag at chunk
-    # boundaries below to enforce cool-downs without ever suspending the
-    # active worker (SIGSTOP on a process holding OpenCL command queues
-    # is exactly the failure mode we are mitigating).
+    # Optional GPU temperature monitor: scripts/gpu_thermal_monitor.py logs to
+    # <output-dir>/thermal.csv and holds <output-dir>/thermal.flag while a GPU
+    # is above --thermal-hot-c. The flag is read only between chunks, since
+    # suspending an engine that holds OpenCL command queues can hang the GPU.
+    # That script is not in this repository, so --thermal-monitor exits with
+    # an error.
     flag_path = args.output_dir / "thermal.flag"
     therm_proc: Optional[subprocess.Popen] = None
     if args.thermal_monitor:
-        # Reset any stale flag from a prior run.
+        # Remove a flag left by an earlier run.
         try:
             flag_path.unlink()
         except FileNotFoundError:
@@ -914,6 +933,7 @@ def main():
               f"flag {flag_path}")
 
         def _stop_monitor() -> None:
+            """Terminate the monitor, or kill it after 5 s."""
             if therm_proc is None or therm_proc.poll() is not None:
                 return
             try:
@@ -937,19 +957,15 @@ def main():
             chunk_walltimes.append(0.0)
             continue
 
-        # Inter-chunk GPU cool-down. Between chunks that actually RAN: a
-        # resumed/skipped chunk did no GPU work, so there is nothing to cool.
+        # Cool-down only after a chunk that ran. A chunk skipped on --resume
+        # did no GPU work.
         if ran_a_chunk and cooldown_s > 0:
             note(f"[chunked] chunk {i:03d}: GPU cool-down {cooldown_s:g}s "
                  f"before launch (wedge guardrail; {cooldown_why})")
             time.sleep(cooldown_s)
 
-        # Thermal gate. If the sidecar has the hot-flag up, hold here
-        # until the GPUs cool below --thermal-cool-c (capped by
-        # --thermal-max-wait-s). We only check between chunks because
-        # the active worker holds OpenCL command queues mid-chunk and
-        # SIGSTOPing it tends to provoke the very gpusKillClient hang
-        # we are trying to avoid.
+        # While thermal.flag exists, wait for the monitor to clear it, at most
+        # --thermal-max-wait-s.
         if args.thermal_monitor and flag_path.exists():
             t_wait_start = time.time()
             announced = False
@@ -972,12 +988,9 @@ def main():
                 print(f"[chunked] chunk {i:03d}: GPUs cool after {cooled:.0f}s; "
                       f"resuming.", flush=True)
 
-        # Wire up checkpoint files. Validate the previous chunk's
-        # checkpoint magic up-front: OneDrive's lazy-fetch can leave a
-        # 200-MB file with the right size but zeroed contents, which
-        # ptm_thermal_sim catches as "bad magic" only after the chunk's
-        # ~3 min illumination phase. Refuse to launch if the file is bad
-        # so the user (or an outer driver) can clean and resume.
+        # Check the initial state before launch. The engine would find a bad
+        # magic only after the chunk's illumination phase. A missing or invalid
+        # state stops the run so it can be cleaned and resumed.
         prev_state = state_dir / f"thermal_state_after_chunk_{i-1:03d}.bin"
         this_state = state_dir / f"thermal_state_after_chunk_{i:03d}.bin"
         if i == 0:
@@ -995,9 +1008,8 @@ def main():
                      f"and {cd.parent}/chunk_{i-1:03d}/, then re-run with --resume "
                      f"to regenerate.")
 
-        # One renderer for this chunk, called again verbatim by the
-        # retry-after-cleanup path below -- which exists precisely to put back
-        # the config that rmtree deleted, so it must reproduce it exactly.
+        # The retry after a cleanup below calls this again to rewrite the config
+        # the cleanup deleted, so both calls give the same file.
         def render_cfg(_cd=cd, _i=i, _info=info,
                        _init=initial_state, _final=this_state) -> Path:
             return make_chunk_yaml(base_cfg, _cd, _i,
@@ -1011,10 +1023,8 @@ def main():
 
         print(f"\n[chunked] === chunk {i+1}/{n_chunks}: "
               f"{info['ts']} ts × {info['duration_days']:.3f} d  ===")
-        # Retry loop for transient AMD/macOS OpenCL GPU hangs
-        # (signal-6 abort with gpusKillClientExt). Up to args.retries
-        # additional attempts before giving up on this chunk. Between
-        # attempts we sleep briefly to let the GPU driver release state.
+        # Up to --retries further attempts after a failure, timeout or stall,
+        # mainly for transient GPU hangs (the engine aborts with signal 6).
         attempt = 0
         ret = None
         last_failure = "?"
@@ -1024,20 +1034,16 @@ def main():
         t0 = time.time()
         while attempt <= args.retries:
             if attempt > 0:
-                # Exponential-ish back-off: 120s, 240s, 480s, ... capped at 600s.
-                # On macOS+AMD the command-buffer pool sometimes stays wedged
-                # for several minutes after a kernel hang; the previous 30/60s
-                # base was too short — three quick retries all hit the same
-                # degraded driver state on lunar 1.8M-face workloads
-                # (lunar polar site K Y05_winter / Y09_summer, 2026-05-13).
+                # Wait 120 s, 240 s, 480 s, then 600 s. A GPU driver can stay
+                # hung for several minutes after a kernel hang, and shorter
+                # waits retried into the same state.
                 cooldown = min(600, 120 * (2 ** (attempt - 1)))
                 print(f"[chunked] chunk {i:03d}: retry {attempt}/{args.retries} "
                       f"after {last_failure}; "
                       f"waiting {cooldown}s for GPU to settle...",
                       flush=True)
                 time.sleep(cooldown)
-            # One log per ATTEMPT: attempt 1's log must still be there after
-            # attempt 2 overwrites nothing.
+            # One log per attempt, so a retry keeps the log of the failed attempt.
             attempt_log = log_dir / f"chunk_{i:03d}_attempt_{attempt}.log"
             rc, reason = run_engine_supervised(
                 [str(args.ptm_bin), "--config", str(cfg_path)],
@@ -1052,9 +1058,8 @@ def main():
                 attempt += 1
                 continue
             if reason == "stall":
-                # Silence, not slowness: the engine wrote nothing at all for
-                # --stall-min. On macOS+AMD that is the wedge signature, and
-                # waiting out the full chunk timeout only holds the GPU longer.
+                # No output at all for --stall-min is the sign of a GPU hang.
+                # Waiting for the full timeout would only hold the GPU longer.
                 ret = None
                 last_failure = (f"no output for --stall-min "
                                 f"({stall_min:g} min) -- presumed GPU wedge")
@@ -1066,12 +1071,9 @@ def main():
                 args=[str(args.ptm_bin), "--config", str(cfg_path)],
                 returncode=rc if rc is not None else -1)
             if ret.returncode == 0 and chunk_is_complete(cd):
-                # Post-write checkpoint validation. If the OS or OneDrive
-                # corrupted the new state file (right size, wrong magic),
-                # treat it as a transient failure: clear the half-baked
-                # outputs and retry. Catches the failure mode where chunk
-                # i exits clean but chunk i+1 immediately blows up on
-                # load.
+                # A new state file with a bad magic is a transient failure: the
+                # state file and the chunk directory are deleted and the chunk
+                # is retried. The last chunk's state is not checked.
                 if i < n_chunks - 1 and not is_valid_checkpoint(this_state):
                     last_failure = (f"checkpoint magic check failed on "
                                     f"{this_state.name}")
@@ -1085,13 +1087,8 @@ def main():
                     except Exception as e:
                         print(f"[chunked] chunk {i:03d}: cleanup warning: {e}",
                               flush=True)
-                    # rmtree just deleted chunk_dir/config.yaml,
-                    # which is the very file the retry passes to --config. Every
-                    # retry after this branch was therefore guaranteed to fail —
-                    # and before the malformed-config fix it failed INVISIBLY, because a
-                    # missing config was downgraded to a warning and the binary
-                    # ran a full simulation on built-in defaults into the default
-                    # output/ directory. Regenerate it, and prove it is there.
+                    # rmtree deleted chunk_dir/config.yaml, the file the retry
+                    # passes to --config. Rewrite it and check that it exists.
                     cfg_path = render_cfg()
                     if not cfg_path.is_file():
                         sys.exit(f"[chunked] chunk {i:03d}: could not regenerate "
@@ -1119,7 +1116,7 @@ def main():
                      "produce expected statistics/_raw/ output. Check the "
                      "chunk log; aborting.")
 
-        # ETA: rolling average of *attempted* chunks (excludes resumed).
+        # ETA from the mean wall time of the chunks run here (resumed chunks excluded).
         actual = [w for w in chunk_walltimes if w > 0]
         avg = sum(actual) / max(1, len(actual))
         remaining = (n_chunks - i - 1) * avg
@@ -1128,7 +1125,7 @@ def main():
              f"ETA for remaining {n_chunks - i - 1} chunk(s): "
              f"{fmt_duration(remaining)}")
 
-    # Merge.
+    # Merge the raw statistics of all chunks into <output-dir>/statistics/.
     print(f"\n[chunked] merging {n_chunks} chunk(s) into {args.output_dir}/statistics/ ...")
     chunks_arg = [str(p["chunk_dir"]) for p in plan]
     cmd = [str(args.merge_bin), "--chunks", *chunks_arg,
@@ -1137,7 +1134,8 @@ def main():
     if ret.returncode != 0:
         sys.exit("[chunked] merge failed.")
 
-    # Mesh + time_steps for the parent dir (downstream tools expect them).
+    # Link chunk 0's mesh.ply into the output directory unless one is there, or
+    # copy it when linking fails.
     chunk0 = plan[0]["chunk_dir"]
     src_mesh = chunk0 / "mesh.ply"
     if src_mesh.exists():
@@ -1148,15 +1146,16 @@ def main():
             except OSError:
                 import shutil; shutil.copy2(src_mesh, dst)
     elif not (args.output_dir / "mesh.ply").exists():
-        # Downstream consumers (the GUI, ptm.Results, the VTK converter) need
-        # mesh.ply next to statistics/. Never skip this quietly.
+        # Readers of the output directory (the GUI, ptm.Results, the VTK
+        # converter) need mesh.ply next to statistics/, so its absence is reported.
         print(f"[chunked] WARNING: {src_mesh} was not written, so "
               f"{args.output_dir}/mesh.ply is MISSING. Every downstream "
               f"consumer that reads geometry from the output directory will "
               f"fail or fall back. Check chunk 000's output.skip_mesh.",
               file=sys.stderr)
 
-    # Concatenate time_steps.txt across chunks (header from chunk 0).
+    # Concatenate time_steps.txt across chunks, with the comment header of the
+    # first chunk that has the file.
     ts_out = args.output_dir / "time_steps.txt"
     epochs: list[float] = []
     try:
@@ -1189,10 +1188,9 @@ def main():
         print(f"[chunked] warning: could not write {ts_out}: {e}",
               file=sys.stderr)
 
-    # Verify the merged grid actually partitions: N_total rows, strictly
-    # increasing, one uniform cadence end to end. This is cheap and it is the
-    # property the whole chunk construction exists to guarantee, so check it
-    # rather than assert it in a comment.
+    # Check the merged epoch list: the expected number of rows, strictly
+    # increasing, every interval within 1e-3 s of the cadence. A failure is a
+    # warning and does not change the exit status.
     expected_epochs = sum(p_["ts"] for p_ in plan)
     if len(epochs) == expected_epochs and len(epochs) > 1:
         gaps = [epochs[k + 1] - epochs[k] for k in range(len(epochs) - 1)]
@@ -1210,14 +1208,13 @@ def main():
         print(f"[chunked] WARNING: merged time_steps.txt has {len(epochs)} "
               f"rows, expected {expected_epochs}.", file=sys.stderr)
 
-    # Flux cubes are not merged (PTM-598): name the pieces next to DONE, where
-    # the operator reads, and in stderr, where a warning belongs.
+    # Flux-cube files are not merged. They are listed before the final line,
+    # on stderr when there is more than one chunk.
     fc_report = flux_cube_pieces_report(plan)
     if fc_report is not None:
         print("\n" + fc_report, file=sys.stderr if n_chunks > 1 else sys.stdout,
               flush=True)
 
-    # Final summary.
     total_wall = sum(chunk_walltimes)
     print(f"\n[chunked] DONE. {n_chunks} chunk(s), "
           f"total wall time {fmt_duration(total_wall)}, "

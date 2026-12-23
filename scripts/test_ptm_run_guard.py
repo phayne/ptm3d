@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/ptm_run_guard.py (Phase R, R3 + R5).
+"""Unit tests for scripts/ptm_run_guard.py.
 
-Pure-python, no GPU, no sim binary -- runnable anytime:
+The checks run at import and print one ok or FAIL line each: required
+environment, derived timeouts, the stall watchdog, launch consistency with a
+GPU profile, and the retry ladder. No GPU and no engine binary are needed. Run
+directly, the exit status is 1 when any check failed and 0 otherwise. Under
+pytest, test_ptm_run_guard asserts the same.
+
+Usage::
+
     python3 scripts/test_ptm_run_guard.py
 """
 import sys
@@ -14,6 +21,7 @@ _fail = 0
 
 
 def check(cond, msg):
+    """Print ok or FAIL for msg and count a failure when cond is false."""
     global _fail
     if cond:
         print(f"ok:   {msg}")
@@ -23,6 +31,7 @@ def check(cond, msg):
 
 
 def expect_raises(fn, msg):
+    """Call fn and count a failure when it does not raise."""
     try:
         fn()
     except Exception:
@@ -33,7 +42,7 @@ def expect_raises(fn, msg):
     _fail += 1
 
 
-# --- R3a env-completeness ---------------------------------------------------
+# --- Required environment ---------------------------------------------------
 env_ok = {
     "PTM_ILLUM_TRUE_NORMALS": "1",
     "PTM_ILLUM_RISE_KEPS": "0.2",
@@ -53,8 +62,7 @@ check(len(g.check_env_completeness({"PTM_ILLUM_TRUE_NORMALS": None,
 expect_raises(lambda: g.assert_env_complete(["PTM_ABSENT"], env_ok),
               "assert_env_complete raises on incomplete env")
 
-# The exact 07-20 incident: a bare relaunch with an EMPTY env must be caught
-# pre-launch, not post-hoc.
+# A relaunch with an empty environment reports every required variable.
 incident_required = {
     "PTM_ILLUM_TRUE_NORMALS": "1",
     "PTM_ILLUM_RISE_KEPS": "0.2",
@@ -64,7 +72,7 @@ incident_required = {
 check(len(g.check_env_completeness(incident_required, {})) == 4,
       "empty env (the 4.3h-burn relaunch) flags ALL required physics vars")
 
-# --- R3b derived timeout ----------------------------------------------------
+# --- Derived timeout --------------------------------------------------------
 check(g.derive_timeout_s(3600, k=3.0, floor_s=600) == 10800,
       "timeout = k*estimate above floor")
 check(g.derive_timeout_s(60, k=3.0, floor_s=600) == 600,
@@ -74,17 +82,17 @@ expect_raises(lambda: g.derive_timeout_s(10800, hand_set_s=5400),
 check(g.derive_timeout_s(3600, k=2.0, hand_set_s=99999) == 99999,
       "hand-set timeout above derived is honored")
 
-# --- R3c stall watchdog -----------------------------------------------------
+# --- Stall watchdog ---------------------------------------------------------
 w = g.StallWatchdog(stall_limit_s=600, now=0.0)
 check(w.update(10, now=10) is True, "first/advancing progress not a stall")
 check(w.update(20, now=100) is True, "further progress advances")
 check(w.update(20, now=300) is False, "no progress => update returns False")
 check(w.is_stalled(now=200) is False, "not stalled before limit")
 check(w.is_stalled(now=750) is True, "stalled after limit with no advance")
-w.update(30, now=800)  # progress resumes
+w.update(30, now=800)
 check(w.is_stalled(now=900) is False, "resumed progress clears the stall")
 
-# --- R3d launch consistency -------------------------------------------------
+# --- Launch consistency -----------------------------------------------------
 prof = {"max_timesteps_per_dispatch": 400, "recommended_batch_size": 8000}
 check(g.preflight_consistency(timeout_s=10800, est_runtime_s=3600,
                               batch_size=8000, max_timesteps_per_dispatch=300,
@@ -103,13 +111,13 @@ expect_raises(lambda: g.assert_launch_consistent(
                   max_timesteps_per_dispatch=300, profile=prof),
               "assert_launch_consistent raises on contradiction")
 
-# no profile -> conservative defaults are used
+# Without a profile the conservative limits 300 and 8000 apply.
 check(len(g.preflight_consistency(timeout_s=10800, est_runtime_s=3600,
                                   batch_size=9000, max_timesteps_per_dispatch=301,
                                   profile=None)) == 2,
       "no profile uses conservative 300/8000 ceilings")
 
-# F6: batch != profile's batch_size_probe -> caveat
+# A batch size other than the profile's batch_size_probe is reported.
 prof6 = {"max_timesteps_per_dispatch": 400, "recommended_batch_size": 16000,
          "batch_size_probe": 8000}
 check(len(g.preflight_consistency(timeout_s=10800, est_runtime_s=3600,
@@ -121,7 +129,7 @@ check(g.preflight_consistency(timeout_s=10800, est_runtime_s=3600,
                               profile=prof6) == [],
       "F6: batch == batch_size_probe is clean")
 
-# --- R5 retry ladder --------------------------------------------------------
+# --- Retry ladder -----------------------------------------------------------
 check(g.is_abort_class(134) and g.is_abort_class(139),
       "134/139 recognized as abort-class")
 check(not g.is_abort_class(0) and not g.is_abort_class(1),
@@ -138,13 +146,13 @@ check(seq == [8000, 4000, 2000], f"ladder de-escalates on abort-class: {seq}")
 check(all(seq[i] > seq[i+1] for i in range(len(seq)-1)),
       "ladder is strictly decreasing (no identical-parameter retry)")
 
-# non-abort rc does not de-escalate (transient) but still advances the attempt
+# A failure that is not abort-class keeps the batch and counts the attempt.
 ladder2 = g.RetryLadder(initial_batch=8000, retries=3)
 ladder2.record_failure(1)
 check(ladder2.current_batch == 8000 and ladder2.attempt == 1,
       "non-abort rc keeps batch, advances attempt")
 
-# floor + still aborting -> give up rather than loop identically
+# An abort at the floor batch raises instead of repeating the same batch.
 ladder3 = g.RetryLadder(initial_batch=500, retries=5, floor=500)
 expect_raises(lambda: ladder3.record_failure(134),
               "abort at the batch floor raises instead of looping identically")
@@ -156,13 +164,10 @@ else:
 
 
 def test_ptm_run_guard():
-    """The verdict, for a collector rather than a shell.
+    """Every check above, run at import, passed (no FAIL counted).
 
-    Everything above runs at import. Calling ``sys.exit`` there too raised
-    ``SystemExit`` inside pytest's collector, which aborts the whole session
-    with an INTERNALERROR -- and the session then reports "no tests ran",
-    which reads as green. The exit code stays under ``__main__`` for the
-    shell (CI runs this file directly); pytest gets an assertion.
+    The exit code is set only under ``__main__``. A ``sys.exit`` at import
+    would end pytest collection with an internal error and no test run.
     """
     assert _fail == 0, f"{_fail} run-guard self-test(s) failed"
 

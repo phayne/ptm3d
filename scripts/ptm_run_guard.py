@@ -1,36 +1,16 @@
 #!/usr/bin/env python3
-"""
-Phase R runtime-robustness helpers for the PTM3D wedge-safe runners.
+"""Launch checks and retry rules for long PTM3D runs.
 
-This module packages the runner-side half of the Phase R crash-prevention
-package (plan §Phase R, items R3 + R5) as small, dependency-free, unit-tested
-functions so every long-run driver (run_yearlong_wedge_safe.py,
-run_chunked_simulation.py, the campaign orchestrator) enforces the SAME gates:
-
-  R3a  check_env_completeness  -- the pre-launch ENV-COMPLETENESS gate. The
-       07-20 incident burned 4.3 h because a bare relaunch dropped the physics
-       env (PTM_ILLUM_TRUE_NORMALS / RISE_* / SEAL_HOLES ...); the ledger's log
-       banners caught it only POST-hoc. This moves that check to BEFORE launch:
-       refuse to start a multi-hour run whose required physics env is missing.
-
-  R3b  derive_timeout_s        -- wall-clock ceilings are ONLY k x the planner's
-       own runtime estimate, never hand-set below it (the 90-min-timeout-vs-3-h-
-       chunk contradiction the plan calls out).
-
-  R3c  StallWatchdog           -- the PRIMARY kill signal is a progress stall
-       (no step / cputime advance for N minutes), so a healthy-but-slow run is
-       timer-unkillable.
-
-  R3d  preflight_consistency   -- estimate runtime / dispatch shape / batch vs
-       the machine profile and ABORT LOUDLY at t=0 on a contradiction.
-
-  R5   RetryLadder / deescalate_batch_size -- on an abort-class failure
-       (rc=134 SIGABRT and the SIG* family) retries must STRICTLY reduce the
-       batch/dispatch parameters; identical-parameter retries are forbidden.
-
-Design rule (Phase R family): "compute what you're about to do, check it's
-sane, refuse loudly if not." Nothing here silently substitutes a default; every
-gate returns explicit problems or raises.
+Small dependency-free functions a run driver calls before and during a long
+run: check_env_completeness (required environment variables set, optionally to
+given values), derive_timeout_s (a wall-clock limit derived from the runtime
+estimate), StallWatchdog (a stall is a progress signal that stops advancing,
+not elapsed time), preflight_consistency (timeout, timesteps per GPU dispatch
+and batch size against the host's GPU profile), and RetryLadder (each retry
+after an abort-class exit uses a strictly smaller batch). Every check returns
+its problems as a list or raises, and none substitutes a default value.
+run_yearlong_wedge_safe.py uses check_env_completeness, load_machine_profile and
+preflight_consistency. scripts/test_ptm_run_guard.py tests the module.
 """
 from __future__ import annotations
 
@@ -42,22 +22,30 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
 
 # ---------------------------------------------------------------------------
-# R3a: pre-launch env-completeness gate
+# Required environment before launch
 # ---------------------------------------------------------------------------
 
 def check_env_completeness(
     required: Union[Sequence[str], Mapping[str, Optional[str]]],
     env: Optional[Mapping[str, str]] = None,
 ) -> List[str]:
-    """Return a list of problems ([] == complete) for the required physics env.
+    """Problems with the environment variables a run requires.
 
-    `required` is either:
-      * a sequence of env-var NAMES     -> each must be set and non-empty, or
-      * a mapping name -> expected value:
-          - expected is None  -> name must be set and non-empty (any value)
-          - expected is a str -> name must be set AND equal that exact string
-                                 (this is how you pin PTM_ILLUM_RISE_KEPS=0.2
-                                  etc. so a dropped-or-wrong value fails LOUD).
+    Parameters
+    ----------
+    required : sequence of str or mapping of str to str or None
+        Variable names, each of which must be set and nonempty, or a mapping
+        from name to expected value. A value of None requires only that the
+        variable is set and nonempty. A string requires equality as strings,
+        which pins a value such as ``PTM_ILLUM_RISE_KEPS=0.2``.
+    env : mapping, optional
+        Environment to check, default os.environ.
+
+    Returns
+    -------
+    list of str
+        One message per missing, empty or mismatched variable. Empty when
+        the environment is complete.
     """
     if env is None:
         env = os.environ
@@ -80,8 +68,18 @@ def assert_env_complete(
     required: Union[Sequence[str], Mapping[str, Optional[str]]],
     env: Optional[Mapping[str, str]] = None,
 ) -> None:
-    """Raise RuntimeError listing every missing/mismatched var. Call this at the
-    top of a runner BEFORE any multi-hour launch."""
+    """Raise when check_env_completeness finds a problem.
+
+    Parameters
+    ----------
+    required, env
+        As for check_env_completeness.
+
+    Raises
+    ------
+    RuntimeError
+        Listing every missing, empty or mismatched variable.
+    """
     problems = check_env_completeness(required, env)
     if problems:
         raise RuntimeError(
@@ -91,7 +89,7 @@ def assert_env_complete(
 
 
 # ---------------------------------------------------------------------------
-# R3b: derived timeouts (single source of truth = the planner estimate)
+# Timeouts derived from the runtime estimate
 # ---------------------------------------------------------------------------
 
 def derive_timeout_s(
@@ -100,12 +98,31 @@ def derive_timeout_s(
     floor_s: float = 600.0,
     hand_set_s: Optional[float] = None,
 ) -> float:
-    """timeout = max(k * planner_estimate_s, floor_s).
+    """Wall-clock timeout of a run, max(k planner_estimate_s, floor_s).
 
-    If `hand_set_s` is provided it is a REQUEST, not an override: a hand-set
-    value BELOW the planner estimate is the 90-min-vs-3-h contradiction and
-    raises. A hand-set value above the derived timeout is honored (more slack
-    is always allowed)."""
+    Parameters
+    ----------
+    planner_estimate_s : float
+        Estimated runtime [s], > 0.
+    k : float, optional
+        Multiple of the estimate, default 3.0.
+    floor_s : float, optional
+        Smallest timeout [s], default 600.0.
+    hand_set_s : float or None, optional
+        Requested timeout [s]. It may lengthen the derived timeout but may not
+        be shorter than the estimate, since the run would then be killed while
+        healthy. Default None.
+
+    Returns
+    -------
+    float
+        Timeout [s]: the derived value, or max(derived, hand_set_s).
+
+    Raises
+    ------
+    ValueError
+        When planner_estimate_s <= 0 or hand_set_s < planner_estimate_s.
+    """
     if planner_estimate_s <= 0:
         raise ValueError("planner_estimate_s must be > 0 (it is the single "
                          "source of truth for the timeout)")
@@ -122,15 +139,28 @@ def derive_timeout_s(
 
 
 # ---------------------------------------------------------------------------
-# R3c: stall-based watchdog (primary kill signal)
+# Stall watchdog
 # ---------------------------------------------------------------------------
 
 class StallWatchdog:
-    """Track a monotonic progress signal; report a stall when it has not
-    advanced for `stall_limit_s`. Feed it completed-step count, growing
-    cputime, or output-file byte size -- anything that only increases while the
-    run makes progress. A healthy-but-slow run keeps advancing the signal and
-    is therefore timer-unkillable."""
+    """Detector of a progress signal that has stopped advancing.
+
+    The signal is anything that grows while the run makes progress: completed
+    steps, CPU time, or output size. A slow but healthy run keeps advancing it
+    and is never reported, whatever its elapsed time.
+
+    Parameters
+    ----------
+    stall_limit_s : float
+        Time without an advance after which the run counts as stalled [s], > 0.
+    now : float or None, optional
+        Start time [s since the epoch], default time.time().
+
+    Raises
+    ------
+    ValueError
+        When stall_limit_s <= 0.
+    """
 
     def __init__(self, stall_limit_s: float, now: Optional[float] = None):
         if stall_limit_s <= 0:
@@ -140,8 +170,21 @@ class StallWatchdog:
         self._last_advance_t = now if now is not None else time.time()
 
     def update(self, progress_value: float, now: Optional[float] = None) -> bool:
-        """Record the latest progress value. Returns True if progress advanced
-        (or this is the first sample), False if it stagnated."""
+        """Record a progress value.
+
+        Parameters
+        ----------
+        progress_value : float
+            Current value of the progress signal.
+        now : float or None, optional
+            Time of the sample [s since the epoch], default time.time().
+
+        Returns
+        -------
+        bool
+            True for the first sample or a value above the previous maximum,
+            False otherwise.
+        """
         t = now if now is not None else time.time()
         if self._last_progress is None or progress_value > self._last_progress:
             self._last_progress = progress_value
@@ -150,22 +193,35 @@ class StallWatchdog:
         return False
 
     def seconds_since_progress(self, now: Optional[float] = None) -> float:
+        """Time since the last advance, or since construction before any [s]."""
         t = now if now is not None else time.time()
         return t - self._last_advance_t
 
     def is_stalled(self, now: Optional[float] = None) -> bool:
+        """True when seconds_since_progress(now) >= stall_limit_s."""
         return self.seconds_since_progress(now) >= self.stall_limit_s
 
 
 # ---------------------------------------------------------------------------
-# R3d: launch-time consistency check (abort at t=0 on contradictions)
+# Launch-time consistency with the GPU profile
 # ---------------------------------------------------------------------------
 
 def load_machine_profile(path: Optional[str] = None) -> Optional[dict]:
-    """Read the per-host GPU profile written by `ptm_thermal_sim
-    --calibrate-gpu` (or $PTM_MACHINE_PROFILE / ~/.ptm3d/machine_profile.json).
-    Returns None if absent -- callers then fall back to conservative defaults
-    (and should WARN, per the Phase R design rule)."""
+    """Read the host's GPU profile written by ``ptm_thermal_sim --calibrate-gpu``.
+
+    Parameters
+    ----------
+    path : str or None, optional
+        Profile file. None (default) uses $PTM_MACHINE_PROFILE, else
+        $HOME/.ptm3d/machine_profile.json.
+
+    Returns
+    -------
+    dict or None
+        The profile, or None when the file is missing, cannot be parsed, or
+        has no positive max_timesteps_per_dispatch. A caller then uses the
+        conservative limits below and should warn.
+    """
     if path is None:
         path = os.environ.get("PTM_MACHINE_PROFILE")
         if not path:
@@ -182,7 +238,9 @@ def load_machine_profile(path: Optional[str] = None) -> Optional[dict]:
     return prof
 
 
-# Conservative defaults consumed when no profile exists (mirror machine_profile.h).
+# Limits used when no profile exists. The batch size equals the engine's
+# conservative default (MachineProfile in src/cpp/gpu/machine_profile.h), but
+# the engine's timestep ceiling there is 50, not 300.
 CONSERVATIVE_MAX_TIMESTEPS_PER_DISPATCH = 300
 CONSERVATIVE_RECOMMENDED_BATCH = 8000
 
@@ -195,13 +253,34 @@ def preflight_consistency(
     max_timesteps_per_dispatch: int,
     profile: Optional[dict] = None,
 ) -> List[str]:
-    """Return a list of contradictions ([] == consistent) that should ABORT the
-    launch at t=0. Catches the failure classes in the plan's crash taxonomy:
+    """Contradictions between a planned launch and the host's GPU profile.
 
-      * timeout below the estimated runtime (the 90-min-vs-3-h self-kill),
-      * a per-dispatch timestep count above the machine's watchdog ceiling
-        (would wedge the GPU deterministically),
-      * a batch size above the machine's proven-safe recommendation.
+    A problem is reported when the timeout is below the estimated runtime, when
+    the timesteps per dispatch exceed the profile's max_timesteps_per_dispatch
+    (a longer dispatch risks the GPU watchdog), when the batch size exceeds the
+    profile's recommended_batch_size, and when the profile was calibrated at a
+    different batch size (batch_size_probe), since kernel cost per dispatch
+    depends on the batch.
+
+    Parameters
+    ----------
+    timeout_s : float
+        Wall-clock timeout [s].
+    est_runtime_s : float
+        Estimated runtime [s].
+    batch_size : int
+        GPU batch size (facets per batch).
+    max_timesteps_per_dispatch : int
+        Timesteps per GPU dispatch requested.
+    profile : dict or None, optional
+        Profile from load_machine_profile. None (default) uses
+        CONSERVATIVE_MAX_TIMESTEPS_PER_DISPATCH and
+        CONSERVATIVE_RECOMMENDED_BATCH.
+
+    Returns
+    -------
+    list of str
+        One message per contradiction. Empty when the launch is consistent.
     """
     problems: List[str] = []
     max_ts_ceiling = (profile or {}).get(
@@ -223,8 +302,8 @@ def preflight_consistency(
             f"gpu_batch_size {batch_size} exceeds the host's proven-safe "
             f"recommendation {rec_batch}; the 200000-batch stage-B wedge on "
             f"2026-07-20 is exactly this")
-    # F6 (caveat): the profiled ceiling/overhead were measured AT batch_size_probe;
-    # a different batch changes per-batch kernel cost, so the profile may not apply.
+    # The profiled ceiling and overhead hold at batch_size_probe. A different
+    # batch changes the kernel cost per dispatch.
     probe_batch = (profile or {}).get("batch_size_probe", 0)
     if probe_batch and batch_size != probe_batch:
         problems.append(
@@ -236,7 +315,7 @@ def preflight_consistency(
 
 
 def assert_launch_consistent(**kw) -> None:
-    """Raise on any launch-time contradiction. See preflight_consistency."""
+    """Raise RuntimeError listing the problems preflight_consistency(**kw) finds, if any."""
     problems = preflight_consistency(**kw)
     if problems:
         raise RuntimeError(
@@ -245,24 +324,41 @@ def assert_launch_consistent(**kw) -> None:
 
 
 # ---------------------------------------------------------------------------
-# R5: de-escalating retry ladder
+# Retries with a decreasing batch size
 # ---------------------------------------------------------------------------
 
-# Return codes that indicate an abort-class crash (SIGABRT/SIGSEGV/SIGBUS and
-# the 128+signal shell convention). rc=134 (128+6, SIGABRT) is the macOS+AMD
-# gpusKillClientExt class the retry ladder de-escalates against.
+# Exit codes of a process killed by SIGABRT (6), SIGKILL (9), SIGBUS (10 on
+# macOS) or SIGSEGV (11), both as 128 + signal (shell) and as -signal
+# (subprocess). A GPU driver that kills a long dispatch aborts the engine, which
+# then exits with 134.
 ABORT_CLASS_RCS = frozenset({134, 139, 138, 137, -6, -11, -10, -9})
 
 
 def is_abort_class(rc: Optional[int]) -> bool:
+    """True when rc is in ABORT_CLASS_RCS."""
     return rc is not None and rc in ABORT_CLASS_RCS
 
 
 def deescalate_batch_size(batch_size: int, factor: float = 0.5,
                           floor: int = 500) -> int:
-    """Reduce the batch for the next attempt. Never below `floor`, and always
-    STRICTLY smaller than the input (so an identical-parameter retry is
-    impossible) until the floor is reached."""
+    """Batch size for the next attempt after an abort-class failure.
+
+    Parameters
+    ----------
+    batch_size : int
+        Batch size of the failed attempt.
+    factor : float, optional
+        Reduction factor, default 0.5. A factor >= 1 still reduces the batch
+        by one.
+    floor : int, optional
+        Smallest batch size returned, default 500.
+
+    Returns
+    -------
+    int
+        max(floor, int(batch_size factor)), strictly smaller than batch_size
+        while batch_size > floor, and floor when batch_size <= floor.
+    """
     if batch_size <= floor:
         return floor
     nxt = int(batch_size * factor)
@@ -272,20 +368,31 @@ def deescalate_batch_size(batch_size: int, factor: float = 0.5,
 
 
 class RetryLadder:
-    """Enforce the Phase R retry discipline: on an abort-class rc the next
-    attempt MUST use strictly de-escalated parameters; an identical-parameter
-    retry is forbidden (raises). Non-abort-class failures may retry once at the
-    same parameters (transient I/O etc.), but the ladder still tracks the
-    parameter history to forbid infinite identical loops.
+    """Attempt counter that reduces the batch size after each abort-class failure.
 
-    Usage:
+    After an abort-class exit the next attempt uses a strictly smaller batch,
+    and a repeat at the same batch raises. After any other failure the batch is
+    kept. The total number of attempts is retries + 1.
+
+    Parameters
+    ----------
+    initial_batch : int
+        Batch size of the first attempt.
+    retries : int, optional
+        Retries after the first attempt, default 2.
+    factor, floor : optional
+        As for deescalate_batch_size, defaults 0.5 and 500.
+
+    Examples
+    --------
+    ::
+
         ladder = RetryLadder(initial_batch=8000, retries=3)
         while ladder.should_try():
-            batch = ladder.current_batch
-            rc = run(batch=batch)
+            rc = run(batch=ladder.current_batch)
             if rc == 0:
                 break
-            ladder.record_failure(rc)   # de-escalates batch on abort-class rc
+            ladder.record_failure(rc)
     """
 
     def __init__(self, initial_batch: int, retries: int = 2,
@@ -298,12 +405,23 @@ class RetryLadder:
         self._history = [int(initial_batch)]  # batch used per attempt index
 
     def should_try(self) -> bool:
+        """True while attempts remain (attempt <= retries)."""
         return self.attempt <= self.retries
 
     def record_failure(self, rc: Optional[int]) -> None:
-        """Advance to the next attempt, de-escalating on abort-class rc. Raises
-        if the next attempt would repeat the previous parameters after an
-        abort-class failure (identical-parameter retry -- forbidden)."""
+        """Count a failed attempt and choose the batch size of the next one.
+
+        Parameters
+        ----------
+        rc : int or None
+            Exit code of the failed attempt.
+
+        Raises
+        ------
+        RuntimeError
+            After an abort-class failure when the batch cannot be reduced,
+            including when it is already at the floor.
+        """
         self.attempt += 1
         prev = self.current_batch
         if is_abort_class(rc):
@@ -321,4 +439,5 @@ class RetryLadder:
 
     @property
     def history(self) -> List[int]:
+        """Batch size of every attempt so far, the next one included."""
         return list(self._history)

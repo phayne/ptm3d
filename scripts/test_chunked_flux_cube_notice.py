@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
-"""Test: a chunked run names its unmerged flux-cube pieces (PTM-598).
+"""Test that a chunked run reports flux-cube files that are not merged across chunks.
 
-Under scripts/run_chunked_simulation.py each chunk runs its own flux-cube pass
-and writes its own .fcb, and ptm_merge_chunks merges statistics only. Before
-this check existed a 2-chunk window ended with "[chunked] DONE." and the
-per-chunk products sat in chunk_NNN/flux_cubes/ with no mention anywhere.
+Under scripts/run_chunked_simulation.py each chunk writes its own flux-cube
+files, and ptm_merge_chunks merges statistics only. The test checks
+flux_cubes_enabled, the launch-time warning for more than one chunk, and the
+end-of-run listing of every .fcb file and per-cube CSV directory with the
+output-step range each covers: a warning for two chunks, a plain locator for
+one, and nothing when no chunk wrote cubes. No engine is run. The runner
+imports PyYAML. Exit status 0 when every check passes, 1 otherwise.
 
-The arms exercise the two messages the runner prints:
-  * the launch-time warning, when flux_cubes.enabled and more than one chunk;
-  * the end-of-run listing of every .fcb and per-cube CSV directory, with the
-    output-step range each covers, as a WARNING for more than one chunk and as
-    a plain locator for one chunk; nothing at all when no chunk wrote cubes.
+Usage::
 
-No engine is run. Needs PyYAML (the runner imports it).
-  python3 scripts/test_chunked_flux_cube_notice.py
+    python3 scripts/test_chunked_flux_cube_notice.py
 """
 import importlib.util
 import sys
@@ -24,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 
 
 def load_runner():
+    """Import scripts/run_chunked_simulation.py as a module."""
     spec = importlib.util.spec_from_file_location(
         "run_chunked_simulation", HERE / "run_chunked_simulation.py")
     mod = importlib.util.module_from_spec(spec)
@@ -32,6 +31,7 @@ def load_runner():
 
 
 def make_plan(root: Path, steps):
+    """Chunk plan entries (idx, ts, chunk_dir) under root, one per output-step count in steps."""
     plan = []
     for i, ts in enumerate(steps):
         plan.append({"idx": i, "ts": ts, "chunk_dir": root / f"chunk_{i:03d}"})
@@ -39,11 +39,13 @@ def make_plan(root: Path, steps):
 
 
 def touch(path: Path):
+    """Write a 4-byte placeholder file, creating its parent directories."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"FCB1")
 
 
 def main():
+    """Run the checks, print PASS or FAIL for each, and return 1 if any failed, else 0."""
     rc = load_runner()
     fails = 0
 
