@@ -340,6 +340,23 @@ def test_vendored_files_match_vendor_record(tmp):
 
 # --- tests: over HTTP ------------------------------------------------------------
 
+def test_start_does_no_name_lookup(tmp):
+    # http.server looks up the host name of 127.0.0.1 when it binds, which took 35 s on a
+    # Mac the first time in a process. The workbench binds without it.
+    calls = []
+    real = socket.getfqdn
+    socket.getfqdn = lambda *a, **k: calls.append(a) or real(*a, **k)
+    try:
+        started = time.monotonic()
+        server = WorkbenchServer(Library(make_library(tmp)), port=0)
+        elapsed = time.monotonic() - started
+        server.server_close()
+    finally:
+        socket.getfqdn = real
+    assert calls == [], f"the server looked up a host name: {calls}"
+    assert server.server_name == "127.0.0.1" and elapsed < 5.0, (server.server_name, elapsed)
+
+
 def test_access_checks(tmp):
     server = start(make_library(tmp))
     client = Client(server)
@@ -572,6 +589,7 @@ TESTS = [
     test_series_layout,
     test_scrub_paths_and_labels,
     test_vendored_files_match_vendor_record,
+    test_start_does_no_name_lookup,
     test_access_checks,
     test_library_listing_and_no_paths,
     test_binary_endpoints_are_exact,

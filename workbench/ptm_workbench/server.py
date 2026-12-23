@@ -29,6 +29,7 @@ import json
 import mimetypes
 import re
 import secrets
+import socketserver
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -118,6 +119,18 @@ class WorkbenchServer(ThreadingHTTPServer):
         self.port = int(self.server_address[1])
         self.allowed_hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
         self.allowed_origins = {f"http://{h}" for h in self.allowed_hosts}
+
+    def server_bind(self) -> None:
+        """Bind to the address without looking up its host name.
+
+        The standard server stores ``socket.getfqdn(host)``, a reverse DNS
+        lookup that nothing here uses. On a Mac it took 35 s for 127.0.0.1
+        the first time in a process, so the workbench was slow to start.
+        """
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
     def handle_error(self, request, client_address) -> None:
         """Ignore a client that closed its connection, and report other errors in one line.
