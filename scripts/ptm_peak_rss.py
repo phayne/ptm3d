@@ -1,30 +1,23 @@
 #!/usr/bin/env python3
-"""Measure the PEAK resident set size of a PTM3D run (or any child process).
+"""Measure the peak resident set size of a command and all its descendants.
 
-Why this exists
----------------
-Memory claims about the engine ("this refactor drops N GB of host transient")
-are only believable if somebody measured the peak, and a peak is easy to MISS:
-a transient that lives for four seconds is invisible to a sampler polling every
-five. This tool polls fast (50 ms by default), records every sample, and can
-stop the child as soon as the phase under test has provably happened -- so a
-load-phase measurement does not have to sit through the whole simulation.
+The command runs in its own process group. Every --interval seconds (default
+0.05) one ``ps`` call gives the resident set size of the whole process tree,
+since a runner script and the engine it launches are separate processes. A
+brief allocation peak can fall between slower samples. With --stop-on the tree
+is killed --stop-delay seconds after the command's output first matches a
+regex, so a measurement of an early phase does not wait for the whole run.
+The JSON written by --json holds the peak, its time, and every sample. The
+exit status is 0 when --stop-on stopped the command ("stopped_on_marker": true
+in the JSON), otherwise the command's return code (a negative code, such as -9
+after a --timeout kill, becomes 256 plus the code).
 
-It samples the child AND every descendant, because ptm_thermal_sim's chunked
-runner and merge steps are separate processes.
+The command follows the options, optionally after ``--``.
 
-Usage
------
-    ptm_peak_rss.py --json out.json -- ptm_thermal_sim config.yaml
+Usage::
 
-    # stop 10 s after the run's stdout first matches a regex
-    ptm_peak_rss.py --json out.json \
-        --stop-on 'ROUTE = (GPU|CPU)' --stop-delay 10 \
-        -- ptm_thermal_sim config.yaml
-
-Exit status is the child's, except when --stop-on fired (then 0 with
-"stopped_on_marker": true in the JSON, so a caller cannot mistake a deliberate
-early stop for a clean completion).
+    ptm_peak_rss.py --json out.json ptm_thermal_sim config.yaml
+    ptm_peak_rss.py --json out.json --stop-on 'ROUTE = (GPU|CPU)' ptm_thermal_sim config.yaml
 """
 
 import argparse
@@ -38,10 +31,22 @@ import time
 
 
 def descendants(root_pid):
-    """Every pid in root_pid's process tree, root included.
+    """Resident set size of every process in a process tree.
 
-    One `ps` call, then a walk -- cheaper than the recursive `pgrep -P` chain,
-    which at a 50 ms cadence costs more than the thing being measured.
+    One ``ps`` call lists all processes, and the tree is walked from root_pid.
+    A chain of ``pgrep -P`` calls would cost more than the 50 ms sampling
+    interval allows.
+
+    Parameters
+    ----------
+    root_pid : int
+        Process id at the root of the tree.
+
+    Returns
+    -------
+    dict
+        Map of pid to resident set size [KiB] for root_pid and its descendants.
+        Empty when ``ps`` fails or root_pid is gone.
     """
     try:
         out = subprocess.run(["ps", "-eo", "pid=,ppid=,rss="],
@@ -72,6 +77,7 @@ def descendants(root_pid):
 
 
 def main():
+    """Run the command, sample its memory, write the summary, and return the exit status."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--json", help="write the sample summary here")
@@ -96,17 +102,15 @@ def main():
     logf = open(args.log, "w") if args.log else None
 
     t0 = time.time()
-    # Own a process GROUP, so the stop paths below can kill the whole tree. The
-    # thing being measured is usually a runner script whose ptm_thermal_sim
-    # GRANDCHILD holds the GPU and the tens of GB; killing only the direct child
-    # would orphan it with no handle left to reap it.
+    # A new session gives the command its own process group, so the stop paths
+    # below kill the whole tree. A runner script's engine grandchild holds most
+    # of the memory, and killing only the direct child would orphan it.
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1,
                             start_new_session=True)
 
-    # The output reader has to be non-blocking relative to the sampler, or a
-    # quiet child would freeze sampling for minutes. A thread is the simplest
-    # thing that cannot deadlock on a full pipe buffer either.
+    # Output is read on a thread so that a quiet child does not stall sampling
+    # and a full pipe buffer cannot block the child.
     import threading
     state = {"marker_at": None}
 
@@ -146,10 +150,8 @@ def main():
 
     rc = proc.poll()
     if rc is None:
-        # SIGKILL the whole process GROUP, not just the child: SIGTERM is no good
-        # because ptm_thermal_sim installs handlers that can take a while to
-        # unwind a multi-GB run, and pid-only would leave the grandchildren
-        # running. We already took the sample we came for.
+        # SIGKILL the whole process group. The engine's SIGTERM handlers can take
+        # a long time to unwind a large run, and the samples are already taken.
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         except OSError:
@@ -160,10 +162,8 @@ def main():
         proc.wait()
         rc = proc.returncode
 
-    # Join the pump BEFORE closing the log: the child may still have been
-    # writing when we broke out of the sampling loop, and closing under it
-    # either raises out of the daemon thread or truncates the tail of the very
-    # log the measurement is justified from.
+    # Join the reader thread before closing the log, or its last lines are lost
+    # or the thread raises on a closed file.
     th.join(timeout=10)
     if logf:
         logf.close()

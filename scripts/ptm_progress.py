@@ -1,29 +1,26 @@
 #!/usr/bin/env python3
-"""ptm_progress.py — the heartbeat every long PTM3D job must write.
+"""Heartbeat file for long PTM3D jobs.
 
-Why
----
-On 2026-07-06 a render was declared stalled because a `ps` snapshot showed no worker and the
-output directory's mtime had not moved. It was writing frames to a temp directory and only
-lands an MP4 when each render completes. It was healthy the whole time.
+A job writes ``<out_dir>/progress.json`` after each unit of work, so that a
+watcher can tell a stalled job from a busy one by whether the heartbeat
+advances. A process listing or the modification time of the output directory
+cannot: a job may work for a long time before it writes any visible file. The
+file holds the unit count, a label, the time of the last advance (UTC), the pid,
+and whether the job finished or failed. It is replaced atomically, and the last
+beat stays on disk at exit. ``python3 scripts/ptm_qa.py liveness <out_dir>
+--stall-min 60`` reads it and reports RUNNING, DONE, FAILED, SIM_DOWN (pid gone
+before finishing) or WEDGE_SUSPECT (no advance within --stall-min minutes).
+Run as a script, it writes a three-unit demonstration heartbeat to the
+directory given (default the current one).
 
-A job is stalled ONLY if its own heartbeat has not advanced. `ps` + mtime cannot distinguish
-"hung" from "busy on work that produces no visible file yet". So every long job writes
-`<out_dir>/progress.json`, atomically, after each unit of work, and the watcher reads THAT.
+Usage::
 
-Read it back with:  `python3 scripts/ptm_qa.py liveness <out_dir> --stall-min 60`
-
-Usage
------
     from ptm_progress import Heartbeat
 
     with Heartbeat(out_dir, unit_total=len(cells)) as hb:
         for i, cell in enumerate(cells, 1):
             run(cell)
-            hb.beat(i, label=cell.name)     # <- rewrites progress.json atomically
-
-A crash leaves the last beat on disk, so `liveness` reports WEDGE_SUSPECT (pid alive, no
-advance) or SIM_DOWN (pid gone) rather than UNKNOWN.
+            hb.beat(i, label=cell.name)
 """
 from __future__ import annotations
 
@@ -34,6 +31,18 @@ from datetime import datetime, timezone
 
 
 class Heartbeat:
+    """Writer of ``progress.json`` for one job, usable as a context manager.
+
+    Parameters
+    ----------
+    out_dir : str
+        Directory for ``progress.json``, created if missing.
+    unit_total : int or None, optional
+        Total number of units of work, default None (unknown).
+    label : str, optional
+        Initial label of the current unit, default "".
+    """
+
     def __init__(self, out_dir: str, unit_total: int | None = None, label: str = ""):
         os.makedirs(out_dir, exist_ok=True)
         self.path = os.path.join(out_dir, "progress.json")
@@ -42,19 +51,20 @@ class Heartbeat:
         self.unit = 0
 
     def _write(self, finished: bool = False, failed: str | None = None):
+        """Replace progress.json with the current state through a temporary file."""
         payload = {
             "unit": self.unit,
             "unit_total": self.unit_total,
             "unit_label": self.label,
             "last_advance_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "pid": os.getpid(),
-            # Without this, a job that finished cleanly is indistinguishable from one that
-            # died: in both cases the pid is gone and the heartbeat stops. A watchdog would
-            # then "recover" a completed run. Found while testing the liveness states.
+            # A finished job and a dead one both have no pid and no advance. Only
+            # these fields tell them apart, so a watchdog does not restart a
+            # completed run.
             "finished": finished,
             "failed": failed,
         }
-        # Atomic: a watcher must never read a half-written heartbeat and call it corrupt.
+        # Atomic replace, so a watcher never reads a half-written file.
         d = os.path.dirname(self.path)
         fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
         try:
@@ -67,19 +77,29 @@ class Heartbeat:
             raise
 
     def beat(self, unit: int | None = None, label: str | None = None):
+        """Record progress and rewrite progress.json.
+
+        Parameters
+        ----------
+        unit : int or None, optional
+            Units completed. None (default) adds one to the current count.
+        label : str or None, optional
+            New label of the current unit. None (default) keeps the old one.
+        """
         self.unit = self.unit + 1 if unit is None else unit
         if label is not None:
             self.label = label
         self._write()
 
     def __enter__(self):
+        """Write the first heartbeat and return self."""
         self._write()
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        # Leave the final beat on disk. Do NOT delete it: a missing heartbeat is
-        # indistinguishable from a job that never wrote one, and `liveness` would
-        # have to answer UNKNOWN instead of telling you how far it got.
+        """Write the final beat, finished or failed with the exception. Exceptions propagate."""
+        # The final beat stays on disk. Without it, liveness reports UNKNOWN
+        # instead of how far the job got.
         self._write(finished=exc_type is None,
                     failed=None if exc_type is None else f"{exc_type.__name__}: {exc}")
         return False

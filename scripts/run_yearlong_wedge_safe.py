@@ -1,130 +1,47 @@
 #!/usr/bin/env python3
-"""
-Wedge-safe two-stage driver for the Moon3D native year-long coupled run.
+"""Two-stage chunked driver for a long GPU coupled run with a heavy equilibration.
 
-ROOT CAUSE (verified in source, not assumed — see SESSION-NOTES-2026-07-20-
-moon3d-yearlong-wedge-redesign.md for the full citation trail):
+A run restored from a thermal state file does no equilibration, so the
+equilibration cannot be spread over chunks: it runs in full in the first
+chunk. Stage A (chunk_000) runs the base config's equilibration and a short
+output window (--stage-a-output-steps, default 20) at a reduced GPU batch size
+(--stage-a-batch-size), which shortens each GPU dispatch and so keeps it under
+the GPU driver's watchdog limit. Stage B (chunk_001 onward, --stage-b-nchunks)
+starts from the previous chunk's state file and runs the remaining output
+steps. Each chunk gets ``thermal.checkpoint_lookahead_steps: 1`` and an ET
+offset ``simulation.start_time_offset_seconds`` on the half-open epoch grid of
+run_chunked_simulation.py, so every hand-off lands on the next chunk's first
+epoch. ptm_merge_chunks then merges the raw statistics of all chunks into
+``<output-dir>/statistics/``, and chunk 0's mesh.ply is linked next to it.
 
-  ThermalOpenCLSolver::solvePersistentMultipleCycles (thermal_opencl.cpp)
-  submits `n_equil_cycles + 1` back-to-back clEnqueueNDRangeKernel calls with
-  ZERO host synchronization between them -- a single clFinish() only at the
-  very end. Each "cycle" runs the FULL requested timestep count continuously.
-  For the equilibration phase this means ALL of
-  `equilibration_orbits * equilibration_samples_per_diurnal_cycle` timesteps
-  execute inside ONE unbroken GPU dispatch. The year-long config's 13 orbits
-  x 120 samples = 1560 equilibration timesteps, at n_layers=50 (thermal_b=32),
-  is a ~6.5x-timestep x ~1.7x-layer (~11x combined) heavier single dispatch
-  than the proven-safe lunation baseline (240 steps, n_layers=30, 3.9s/cycle,
-  run dozens of times without incident) -- and it hit the documented macOS+
-  AMD gpusKillClientExt command-buffer watchdog (memory gpu_hang_amd_macos.md)
-  partway through Phase 1, before any output was ever written.
+After each attempt the engine log is checked for the illumination settings
+this driver expects (true normals, rise-epsilon k = 0.20, absolute self-relief
+floor 0, and --expect-hole-seal-count sealed holes). After each chunk, with
+--gates coupled, the log must show view factors loaded from a file (not built)
+and replaced by PTM_HMATRIX_VF_REPLACE with row sums at most 1, and with
+--gates radoff it must show no view-factor or radiosity activity. A restored
+chunk must report a verified checkpoint trailer and no epoch warning. A
+nonzero exit is retried (--retries) after 120 s, 240 s, 480 s, then 600 s. A
+timeout or a failed log check on a clean exit is not retried. Progress is
+recorded in ``<output-dir>/chunk_ledger.json``.
 
-KEY LIMITATION DISCOVERED (this blocks the obvious fix of just chunking the
-output window with the existing scripts/run_chunked_simulation.py):
-  ptm_thermal_sim.cpp:9490 and :10383 both FORCE
-  equilibration_orbits/equilibration_steps to ZERO whenever
-  `thermal.initial_state_file` is set ("the loaded T(z) is already
-  equilibrated by the previous chunk"). There is NO mechanism to load a
-  partially-equilibrated checkpoint and continue equilibrating -- a single
-  invocation either does ALL of the requested equilibration in one
-  continuous dispatch, or none at all. run_chunked_simulation.py's chunk 0
-  ALWAYS gets the full base-config equilibration_orbits (its own i==0 guard
-  unconditionally sets initial_state_file=None) -- so naively chunking the
-  output window would still force the SAME 1560-step dispatch into chunk 0
-  and reproduce the exact wedge. This script does NOT modify
-  run_chunked_simulation.py (a shared, validated tool); it implements a
-  parallel, purpose-built two-stage chain using the identical, already-
-  proven mechanisms (TMTP-magic checkpoint file, retry/cooldown pattern,
-  ptm_merge_chunks) it imports from that module.
+Calibrate mode runs a short probe (--probe-orbits of equilibration) at
+--candidate-batch-size, projects the time per batch of the full equilibration
+(--real-orbits), and writes calibration_report.json. It exits 0 when the
+projection is within --safe-ceiling-s and 1 otherwise. Run mode exits 0 on
+success and 1 with a message on any failure. The base configs this driver was
+written for are not part of PTM3D.
 
-CONTINUITY GUARANTEE: the state handoff between stages is the SAME
-mechanism the equilibration paper documents as already load-bearing and
-validated within a single process: "T(z,t) at the end of the equilibration
-phase is the natural starting point for the radiation-coupling Picard
-iteration... the same post-equilibration profile is reused as the initial
-condition for every radiation-coupling iteration" (docs/equilibration-
-paper.md Sec.7, "Coupling to inter-face radiation"). That in-memory reuse
-and this cross-process reuse via thermal_state_after_*.bin (TMTP magic,
-validated on load, ptm_thermal_sim.cpp:3316-3356) serialize/deserialize the
-IDENTICAL T(z) array -- there is no approximation or interpolation in the
-handoff, just a disk round-trip of the same floats. This is the same
-checkpoint format scripts/run_chunked_simulation.py already relies on for
-production polar landing-site chunked+radiation-coupled runs.
+Usage::
 
-TWO STAGES (chunk numbering continues run_chunked_simulation.py's
-`chunk_NNN` convention for downstream-tool compatibility):
-  Stage A (chunk_000): FULL 13-orbit equilibration (1560 steps, unavoidably
-    one continuous dispatch) + a SMALL real output slice (default 20
-    timesteps, ~4.9 days) that also counts toward the final merged stats.
-    gpu_batch_size is EXPLICITLY REDUCED (this script's one wedge-safety
-    lever, per the documented mitigation in memory/gpu_hang_amd_macos.md:
-    "gpu_batch_size_override ... lets the user shrink batches (watchdog
-    mitigation on macOS+AMD)"). Run `--mode calibrate` first to measure the
-    actual ms/cycle at the candidate batch size on a CHEAP 2-orbit probe
-    before committing to the full 13-orbit stage.
-  Stage B (chunk_001): the REMAINING output timesteps (default 1464),
-    loaded from chunk_000's checkpoint (equilibration auto-forced to 0 by
-    the code above), STANDARD gpu_batch_size (this phase carries no
-    equilibration burden -- estimated ~18s persistent-kernel dispatch,
-    comfortably inside the proven-safe envelope; see the design note).
-
-Both stages write raw per-chunk stats (write_raw_stats, skip_time_series)
-exactly as run_chunked_simulation.py does, so the existing ptm_merge_chunks
-binary combines them into a single, standard statistics/ directory
-mathematically equivalent to an unchunked run.
-
-EPOCH GRID / HAND-OFF (2026-10-12). The output grid is half-open: chunk k
-exports epochs t0 + (S_k + i)*dt for i in [0, N_k), where S_k is the integer
-count of output steps before it and dt = duration_days*86400/timesteps. Two
-things make the hand-off land EXACTLY on the successor's first epoch, the
-same two run_chunked_simulation.py uses:
-  * thermal.checkpoint_lookahead_steps = 1 on every chunk: the engine
-    integrates one grid point past the export window (not exported, not
-    reduced) and writes final_state_file THERE. Without it the state was the
-    last EXPORTED frame, one cadence stale.
-  * simulation.start_time is left as the base config has it, and the chunk
-    start is carried as simulation.start_time_offset_seconds = S_k*dt in ET
-    seconds. Shifting the UTC string instead is off the ET grid by the
-    TDB-UTC periodic term (measured 0.57 ms at the Jan-21 seam of the Stage-1
-    Haworth run, and a whole second across a leap second).
-Before this fix the engine refused the hand-off (the 1-cadence-stale gap plus
-the 0.57 ms UTC error exceeded its one-cadence warn band). Older engines took
-the stale state silently, so every earlier run of this driver carries a
-1-cadence seam at each chunk boundary.
-
-PICARD CAP (2026-08-15). Every radiation knob is inherited from the base config
-byte for byte, so a k_max chosen once by habit propagates silently to every
-later generation of that config. The moon3d year-long lineage carried
-`radiation.max_coupling_iterations: 5` from 2026-07 through the V2 launch --
-half the then-default 10, and a third of what that mesh needs (measured
-truncation on the 509k flagship at 5 sweeps: +26.2 K on the worst face,
-one-signed cold; the increment first falls below 1 K at sweep 16). The engine
-default is now 16 and this driver PRINTS the effective cap on every coupled
-launch and WARNS when the base config pins it lower. It does not override --
-see check_coupling_iterations().
-
-⚠️ The base configurations of the run this driver was written for (the Moon3D
-paper's year-long coupled and radiation-off pair) are research inputs and do
-not ship with PTM3D. A campaign's inputs living outside version control is how
-one dataset was lost in 2026-08: keep yours under version control, and treat
-the launch warning above as the only guard until they are.
-
-Usage:
-    # 1. Calibrate (cheap, ~a few minutes): measures ms/cycle at n_layers=50
-    #    for a 2-orbit probe at the candidate batch size, extrapolates to
-    #    the real 13-orbit dispatch, and recommends proceed/shrink-further.
     python3 scripts/run_yearlong_wedge_safe.py --mode calibrate \\
-        --config <base_coupled>.yaml --expect-hole-seal-count <N> \\
-        --candidate-batch-size 8000 --output-dir <scratch>/calibrate
-
-    # 2. Run (only after calibrate recommends PROCEED, and only after the
-    #    GPU health-check gate passes):
+        --config <base>.yaml --ptm-bin <ptm_thermal_sim> \\
+        --expect-hole-seal-count <N> --candidate-batch-size 8000 \\
+        --output-dir <scratch>/calibrate
     python3 scripts/run_yearlong_wedge_safe.py --mode run \\
-        --config <base_coupled>.yaml --expect-hole-seal-count <N> \\
-        --output-dir <output-parent>/coupled \\
-        --stage-a-batch-size <calibrated value> --stage-a-output-steps 20 \\
-        --stage-b-batch-size 200000 \\
-        --ptm-bin <bin> --merge-bin <bin>
+        --config <base>.yaml --expect-hole-seal-count <N> \\
+        --output-dir <output>/coupled --stage-a-batch-size <calibrated> \\
+        --ptm-bin <ptm_thermal_sim> --merge-bin <ptm_merge_chunks>
 """
 from __future__ import annotations
 
@@ -148,16 +65,26 @@ from run_chunked_simulation import (  # noqa: E402
     fmt_duration, parse_iso8601, fmt_iso8601, is_valid_checkpoint,
     _deep_copy, chunk_is_complete, CHECKPOINT_LOOKAHEAD_STEPS,
 )
-# Phase R (R3/R5): shared runtime-robustness gates. Kept OPT-IN here so this
-# script's default behavior is byte-for-byte the same as before -- the gate
-# only engages when --require-env / --strict-preflight are passed on the
-# NEXT launch (never mid-flight).
+# Launch checks shared with other drivers. The environment check runs only
+# with --require-env, and a preflight problem stops the run only with
+# --strict-preflight.
 import ptm_run_guard as guard  # noqa: E402
 
 
 def _parse_require_env(spec: str):
-    """Parse a --require-env spec 'NAME,NAME2=VAL,...' into the manifest that
-    ptm_run_guard.check_env_completeness accepts (dict name->expected|None)."""
+    """Parse a --require-env value 'NAME,NAME2=VAL,...'.
+
+    Parameters
+    ----------
+    spec : str
+        Comma-separated names, each optionally with ``=value``.
+
+    Returns
+    -------
+    dict
+        Name to required value, or to None when any nonempty value is accepted,
+        as ptm_run_guard.check_env_completeness takes it.
+    """
     manifest = {}
     for tok in (spec or "").split(","):
         tok = tok.strip()
@@ -181,9 +108,16 @@ NLAYERS_RE = re.compile(r"n_layers=(\d+)")
 # --------------------------------------------------------------------------
 
 class Ledger:
-    """Chunk-progress ledger -- JSON, appended-to after every stage/attempt,
-    so a watcher (ptm-monitor or a human) can see exactly where a long
-    unattended run stands without re-parsing raw sim logs."""
+    """Progress record of the run as a JSON list, rewritten after every event.
+
+    A watcher can read where a long run stands without parsing engine logs.
+    An existing file is extended, and one that cannot be parsed is replaced.
+
+    Parameters
+    ----------
+    path : Path
+        Ledger file.
+    """
 
     def __init__(self, path: Path):
         self.path = path
@@ -195,6 +129,7 @@ class Ledger:
                 self.entries = []
 
     def record(self, **kw):
+        """Append the fields with a local time stamp ``ts``, rewrite the file, print the entry."""
         kw["ts"] = fmt_iso8601(dt.datetime.now())
         self.entries.append(kw)
         self.path.write_text(json.dumps(self.entries, indent=2))
@@ -202,15 +137,27 @@ class Ledger:
 
 
 # --------------------------------------------------------------------------
-# Per-attempt log scraping (mirrors the addon-driver gate checks used
-# elsewhere in this campaign, applied here per-stage rather than shell grep)
+# Engine log checks
 # --------------------------------------------------------------------------
 
 def scrape_cycle_stats(log_path: Path):
-    """Return list of (total_cycles, n_timesteps, ms) tuples found in the
-    log, plus n_layers if reported. Used both for calibration and for
-    post-hoc confirmation that a stage's dispatch stayed inside its
-    intended shape."""
+    """GPU persistent-kernel timings and layer count reported in an engine log.
+
+    Parameters
+    ----------
+    log_path : Path
+        Engine log.
+
+    Returns
+    -------
+    cycles : list of tuple
+        (total_cycles, n_timesteps, time [ms]) for every "Persistent kernel:"
+        line.
+    nlayers : int or None
+        The first ``n_layers=`` value in the log.
+    hung : bool
+        True when the log contains "GPU hang occurred" or "gpusKillClientExt".
+    """
     text = log_path.read_text(errors="replace")
     cycles = [(int(a), int(b), float(c)) for a, b, c in CYCLE_RE.findall(text)]
     nlayers_m = NLAYERS_RE.search(text)
@@ -220,19 +167,26 @@ def scrape_cycle_stats(log_path: Path):
 
 
 def gate_check_common(log_path: Path, expect_hole_seal_count: int | None = 30) -> list[str]:
-    """Same illumination/VF banners the other addon drivers gate on.
-    Returns a list of problems (empty = clean).
+    """Problems with the mesh, view-factor and illumination messages of an engine log.
 
-    `expect_hole_seal_count`: interior-hole-seal count is MESH-SPECIFIC
-    (2026-07-21 finding: moon3d seals 30, haworth_radcore_r32c legitimately
-    seals 140 -- verified via a dedicated hole-census probe before launch, not
-    guessed). The original hardcoded "sealed 30" gate false-failed a healthy
-    Haworth chunk_000 that had already completed correctly (rc=0), which would
-    have burned a full ~18-min retry loop for nothing. Pass the mesh's OWN
-    verified count here; default 30 preserves prior behavior for moon3d
-    callers that don't pass this. None = skip the hole-seal check entirely
-    (accept ENABLED with any positive count) if the count hasn't been
-    independently verified for a new mesh.
+    The log must not report a view-factor size mismatch, an empty matrix, or a
+    fallback to the default icosphere, and it must report true normals,
+    rise-epsilon k = 0.20, the absolute self-relief floor h_eps = 0, and the
+    interior hole seal.
+
+    Parameters
+    ----------
+    log_path : Path
+        Engine log.
+    expect_hole_seal_count : int or None, optional
+        Number of sealed interior holes the log must report, default 30. The
+        count depends on the mesh, so it should be taken from a probe run of
+        the same mesh. None accepts any count but still requires the message.
+
+    Returns
+    -------
+    list of str
+        One entry per problem. Empty when the log passes.
     """
     text = log_path.read_text(errors="replace")
     problems = []
@@ -255,6 +209,18 @@ def gate_check_common(log_path: Path, expect_hole_seal_count: int | None = 30) -
 
 
 def gate_check_radiation(log_path: Path) -> list[str]:
+    """Problems with the view-factor messages of a coupled run's log.
+
+    The view factors must be loaded from a file, with no build started, and
+    the engine must report that PTM_HMATRIX_VF_REPLACE replaced the H-matrix
+    with a per-partner matrix, with largest row sum at most 1 + 1e-6 and no
+    row above 1. The log must also contain "mesh-hash OK".
+
+    Returns
+    -------
+    list of str
+        One entry per problem. Empty when the log passes.
+    """
     text = log_path.read_text(errors="replace")
     problems = []
     if not re.search(r"Loaded view factors from:|Loaded H-matrix view factors:", text):
@@ -265,13 +231,9 @@ def gate_check_radiation(log_path: Path) -> list[str]:
         problems.append("VF_REPLACE did not engage")
     if "mesh-hash OK" not in text:
         problems.append("corrected-VF mesh-hash NOT OK")
-    # 2026-07-21 fix: the old regex hardcoded "max ΣF=1(.0+)?" -- true for moon3d
-    # (whose tight concave micro-crater geometry saturates at least one row against
-    # the ΣF<=1 cap) but NOT a general invariant. Haworth's r32c core is much more
-    # open (mostly sky-facing) and legitimately never approaches the cap (observed
-    # max ΣF=0.2067, rows>1=0) -- the OLD regex false-failed that healthy build.
-    # The actual invariants are: rows>1=0 (no cap violation) AND max ΣF<=1
-    # (numerically, not exactly "==1"). Parse and check both directly.
+    # The conditions are max row sum <= 1 and no row above 1. A row sum of
+    # 1 is not required: an open, mostly sky-facing mesh has row sums
+    # well below 1.
     m = re.search(r"REPLACED H-matrix .*max ΣF=([\d.]+),\s*rows>1=(\d+)", text)
     if not m:
         problems.append("corrected-VF invariants (max SigmaF<=1, rows>1=0) not confirmed")
@@ -285,13 +247,17 @@ def gate_check_radiation(log_path: Path) -> list[str]:
 
 
 def gate_check_radoff(log_path: Path) -> list[str]:
-    """RADOFF gate: a radiation-disabled run NEVER loads/builds/replaces a view
-    factor matrix, so the coupled VF/two-band checks are STRUCTURALLY
-    inapplicable (they aborted a healthy radoff chunk on 2026-07-21). Instead we
-    assert radiation is GENUINELY off -- none of the coupling machinery engaged
-    -- and rely on gate_check_common (already run per-attempt) for the
-    illumination banners. Anything radiation-y appearing here means the run was
-    NOT actually radoff (a misconfigured config), which we DO want to catch."""
+    """Problems showing that a run meant to have radiation off used it.
+
+    A run without inter-facet radiation loads, builds and replaces no view
+    factors and runs no radiosity, so any such message in the log is a
+    problem. The illumination checks are in gate_check_common.
+
+    Returns
+    -------
+    list of str
+        One entry per problem. Empty when the log passes.
+    """
     text = log_path.read_text(errors="replace")
     problems = []
     if re.search(r"Loaded view factors from:|Loaded H-matrix view factors:", text):
@@ -306,10 +272,22 @@ def gate_check_radoff(log_path: Path) -> list[str]:
 
 
 def resolve_gate_mode(gates: str, base_cfg: dict) -> str:
-    """Return 'coupled' or 'radoff'. In 'auto', read whether inter-face
-    radiation is enabled from the config (radiation.enabled, or the legacy
-    radiation.enable_radiation_exchange). Defaults to 'coupled' (strict) when
-    the key is absent so an unknown config is never under-gated."""
+    """Log-check set for the run: 'coupled' or 'radoff'.
+
+    Parameters
+    ----------
+    gates : str
+        --gates value. 'coupled' and 'radoff' are returned as given. 'auto'
+        reads radiation.enabled, else radiation.enable_radiation_exchange, and
+        gives 'coupled' when neither key is set.
+    base_cfg : dict
+        Base config.
+
+    Returns
+    -------
+    str
+        'coupled' or 'radoff'.
+    """
     if gates in ("coupled", "radoff"):
         return gates
     rad = base_cfg.get("radiation", {}) or {}
@@ -318,19 +296,17 @@ def resolve_gate_mode(gates: str, base_cfg: dict) -> str:
 
 
 def gate_check_by_mode(mode: str, log_path: Path) -> list[str]:
+    """gate_check_radoff for mode 'radoff', gate_check_radiation otherwise."""
     return gate_check_radoff(log_path) if mode == "radoff" \
         else gate_check_radiation(log_path)
 
 
 def _engine_default_coupling_iterations() -> int | None:
-    """The engine's own default for radiation.max_coupling_iterations.
+    """Engine default of radiation.max_coupling_iterations, or None if it cannot be read.
 
-    Read from src/python/ptm/engine_defaults.py, which is GENERATED from
-    src/cpp/tools/config_parser.{h,cpp} and re-derived by
-    src/python/tests/test_config_parity.py on every run -- so this number
-    cannot drift away from the compiled default the way a literal here would.
-    Returns None if the package is not importable; the caller then says so
-    rather than silently skipping the check.
+    The value comes from src/python/ptm/engine_defaults.py, which is generated
+    from src/cpp/tools/config_parser and checked against it by
+    src/python/tests/test_config_parity.py.
     """
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "python"))
@@ -342,20 +318,28 @@ def _engine_default_coupling_iterations() -> int | None:
 
 
 def check_coupling_iterations(base_cfg: dict, gate_mode: str) -> tuple[int | None, list[str]]:
-    """Report the base config's Picard cap and WARN when it is below the engine
-    default.
+    """Compare the config's radiation.max_coupling_iterations with the engine default.
 
-    A campaign inherits every radiation knob from its base config byte for byte,
-    so a k_max chosen once by habit propagates to every later generation of that
-    config unnoticed. The moon3d year-long lineage carried
-    `max_coupling_iterations: 5` from 2026-07 through the V2 launch -- HALF the
-    then-default 10, and a third of what that mesh needs: measured truncation on
-    the 509k flagship at 5 sweeps is +26.2 K on the worst face, one-signed cold.
+    Every chunk inherits the base config's cap on radiation coupling
+    iterations. A cap below what the mesh needs truncates the iteration and
+    leaves the most enclosed facets too cold. The value is reported, not
+    changed. The engine itself prints the number of sweeps the view-factor
+    matrix needs.
 
-    This warns and returns; it does not override. The engine prints the
-    spectrum-derived sweep count for the actual view-factor operator, which is
-    the authoritative check -- this one fires at launch, before 3 hours of GPU
-    time, on the value the config chose.
+    Parameters
+    ----------
+    base_cfg : dict
+        Base config.
+    gate_mode : str
+        'coupled' or 'radoff'. For 'radoff' nothing is checked.
+
+    Returns
+    -------
+    k : int or None
+        The configured cap, None when unset or for 'radoff'.
+    notes : list of str
+        Warnings: the cap is below the engine default, is unset, or the
+        default could not be read.
     """
     if gate_mode == "radoff":
         return None, []
@@ -384,8 +368,8 @@ def check_coupling_iterations(base_cfg: dict, gate_mode: str) -> tuple[int | Non
 
 
 # --------------------------------------------------------------------------
-# Chunk YAML generation (mirrors run_chunked_simulation.make_chunk_yaml,
-# plus the per-stage gpu_batch_size override that script doesn't support)
+# Chunk configs: as run_chunked_simulation.make_chunk_yaml, with a GPU batch
+# size per stage
 # --------------------------------------------------------------------------
 
 def make_stage_yaml(base_cfg: dict, chunk_dir: Path, start_time: dt.datetime,
@@ -395,15 +379,44 @@ def make_stage_yaml(base_cfg: dict, chunk_dir: Path, start_time: dt.datetime,
                     skip_time_series: bool = True,
                     start_time_offset_s: float | None = None,
                     checkpoint_lookahead_steps: int = 0) -> Path:
-    """`start_time_offset_s` not None: leave simulation.start_time as the base
-    config has it and place the chunk with simulation.start_time_offset_seconds
-    (ET seconds, absolute -- it REPLACES any base offset; the caller folds the
-    base offset in). None: legacy UTC-string placement via `start_time`, still
-    used by the calibrate probe, which has no successor.
+    """Write the config of one stage chunk to ``chunk_dir/config.yaml``.
 
-    `checkpoint_lookahead_steps`: written to thermal.checkpoint_lookahead_steps
-    (config_parser.cpp:702) so final_state_file is the state at the NEXT
-    chunk's first epoch. 0 leaves the key out entirely."""
+    Parameters
+    ----------
+    base_cfg : dict
+        Base config, not modified.
+    chunk_dir : Path
+        Output directory of the chunk, created if missing.
+    start_time : datetime
+        Written as simulation.start_time only when start_time_offset_s is None.
+    duration_days : float
+        simulation.duration_days [d].
+    timesteps : int
+        simulation.timesteps.
+    equilibration_orbits : float or None
+        thermal.equilibration_orbits. None keeps the base value.
+    gpu_batch_size : int
+        thermal.gpu_batch_size.
+    initial_state_file : Path or None
+        thermal.initial_state_file, removed when None. When set, the chunk
+        does not write mesh.ply.
+    final_state_file : Path
+        thermal.final_state_file.
+    skip_time_series : bool, optional
+        output.skip_time_series, default True (no per-step frames).
+    start_time_offset_s : float or None, optional
+        simulation.start_time_offset_seconds [s], which replaces any base
+        offset, so the caller includes it. start_time then stays as in the
+        base config. None (default) shifts start_time instead, as the
+        calibrate probe does.
+    checkpoint_lookahead_steps : int, optional
+        thermal.checkpoint_lookahead_steps. 0 (default) removes the key.
+
+    Returns
+    -------
+    Path
+        The config file written.
+    """
     cfg = _deep_copy(base_cfg)
     sim = cfg.setdefault("simulation", {})
     if start_time_offset_s is None:
@@ -430,14 +443,8 @@ def make_stage_yaml(base_cfg: dict, chunk_dir: Path, start_time: dt.datetime,
     out = cfg.setdefault("output", {})
     out["directory"] = str(chunk_dir)
     out["write_raw_stats"] = True
-    # 2026-07-21: was hardcoded True unconditionally -- silently
-    # discarded a base config's own `output.skip_time_series: false` with NO
-    # warning, which would have defeated a rigorous (per-step-frame) Diviner
-    # comparison run without any indication the frames were never written.
-    # Default True preserves every existing caller's behavior exactly
-    # (moon3d yearlong, Haworth production both rely on the old hardcoded
-    # True); pass skip_time_series=False (via the new --keep-time-series CLI
-    # flag) to retain per-step frames for BOTH stages.
+    # Per-step frames are skipped unless --keep-time-series is given. The base
+    # config's own output.skip_time_series is replaced either way.
     out["skip_time_series"] = bool(skip_time_series)
     out["skip_mesh"] = (initial_state_file is not None)
 
@@ -449,14 +456,28 @@ def make_stage_yaml(base_cfg: dict, chunk_dir: Path, start_time: dt.datetime,
 
 
 def resume_epoch_problems(chunk_dir: Path, offset_s: float, lookahead: int) -> list[str]:
-    """Why a COMPLETE chunk on disk must not be reused by this plan.
+    """Reasons a complete chunk on disk does not fit this plan.
 
-    A chunk written by the pre-2026-10-12 driver has no look-ahead and a
-    UTC-shifted start: its checkpoint is one cadence stale. Reusing it would
-    hand that stale state to the successor, which the engine only WARNS about
-    when the gap is exactly one cadence -- i.e. the seam would come back with
-    nothing but a log line. So the resume path compares the chunk's own
-    config.yaml against this plan and refuses on any difference."""
+    A chunk written without the look-ahead or on another epoch grid has a
+    state file that does not land on its successor's first epoch. The engine
+    only warns when the gap is one cadence, so the chunk's config.yaml is
+    compared with the plan here.
+
+    Parameters
+    ----------
+    chunk_dir : Path
+        Chunk directory.
+    offset_s : float
+        start_time_offset_seconds this plan gives the chunk [s].
+    lookahead : int
+        checkpoint_lookahead_steps this plan gives the chunk.
+
+    Returns
+    -------
+    list of str
+        One entry per mismatch (missing config, look-ahead differs, offset
+        differs by more than 1e-6 s). Empty when the chunk fits.
+    """
     cfg_path = chunk_dir / "config.yaml"
     if not cfg_path.is_file():
         return [f"{cfg_path} missing -- cannot verify how this chunk was placed"]
@@ -477,11 +498,18 @@ def resume_epoch_problems(chunk_dir: Path, offset_s: float, lookahead: int) -> l
 
 
 def gate_check_handoff(log_path: Path) -> list[str]:
-    """A warm-started chunk must have restored its predecessor's state with the
-    epoch clause passing OUTRIGHT. The engine refuses a gap of more than one
-    cadence, but only WARNS on exactly one cadence (thermal_state_io.h, the
-    'epoch clause'); that warning is the stale seam this driver used to
-    produce, so here it is a failure."""
+    """Problems with the state restore reported in a restored chunk's log.
+
+    The log must report a verified checkpoint identity trailer and no epoch
+    warning. The engine refuses a restore more than one cadence off
+    the run's first epoch but only warns at one cadence, the gap of a
+    state written without the look-ahead, so the warning is a failure here.
+
+    Returns
+    -------
+    list of str
+        One entry per problem. Empty when the restore is clean.
+    """
     text = log_path.read_text(errors="replace")
     problems = []
     if "identity trailer verified" not in text:
@@ -493,21 +521,45 @@ def gate_check_handoff(log_path: Path) -> list[str]:
 
 
 # --------------------------------------------------------------------------
-# Retry-wrapped invocation (same backoff schedule as run_chunked_simulation.py)
+# Engine runs with retries (waits as in run_chunked_simulation.py)
 # --------------------------------------------------------------------------
 
 def run_with_retry(ptm_bin: Path, cfg_path: Path, log_path: Path,
                     retries: int, timeout_min: float, ledger: Ledger, label: str,
                     expect_hole_seal_count: int | None = 30):
-    """NOTE (2026-07-20, post-mortem on the batch=200000 stage-B wedge): each
-    attempt's log is now written to a PER-ATTEMPT file (log_path with
-    '_attemptN' inserted before the suffix) and log_path itself is left
-    pointing at the LATEST attempt (copied, not just referenced) -- the
-    original version overwrote log_path on every retry, which destroyed
-    attempt 0's diagnostic content before it could be inspected (exactly
-    what happened live: attempt 0's crash detail was unrecoverable, and we
-    only had attempt 1's because it happened to still be running when
-    checked). This is the fix for that gap, not just this run's fallback."""
+    """Run the engine on one chunk config, retrying a nonzero exit.
+
+    Each attempt writes its own log, ``<stem>_attempt<N><suffix>`` beside
+    log_path, and a copy of the latest attempt's log is placed at log_path.
+    An attempt succeeds when the engine exits 0 and gate_check_common finds
+    no problem. A nonzero exit is retried after 120 s, 240 s, 480 s, then
+    600 s. A timeout, or a log problem after exit 0, gives up at once, since
+    a retry of the same job would end the same way.
+
+    Parameters
+    ----------
+    ptm_bin : Path
+        Engine binary.
+    cfg_path : Path
+        Chunk config.
+    log_path : Path
+        Log of the latest attempt.
+    retries : int
+        Attempts after the first.
+    timeout_min : float
+        Wall-clock limit per attempt [min]. <= 0 for none.
+    ledger : Ledger
+        Progress record.
+    label : str
+        Chunk name for messages and the ledger.
+    expect_hole_seal_count : int or None, optional
+        As for gate_check_common, default 30.
+
+    Returns
+    -------
+    bool
+        True when an attempt succeeded.
+    """
     attempt = 0
     timeout_s = timeout_min * 60.0 if timeout_min and timeout_min > 0 else None
     t0 = time.time()
@@ -525,12 +577,8 @@ def run_with_retry(ptm_bin: Path, cfg_path: Path, log_path: Path,
                 ret = subprocess.run([str(ptm_bin), "--config", str(cfg_path)],
                                      stdout=lf, stderr=subprocess.STDOUT, timeout=timeout_s)
         except subprocess.TimeoutExpired:
-            # A timeout is NOT a GPU fault: the job was still computing when the
-            # wall-clock budget ran out. Retrying the identical job cannot
-            # succeed (2026-10-13: three 90-min timeouts of a healthy ~1.9 h
-            # Moon3D annual chunk_000 burned ~4.5 h). Fail fast so the caller
-            # re-plans the budget from measured rates; retries stay reserved
-            # for real failures (rc != 0 / gate problems).
+            # A timeout means the job was still computing, so the same job
+            # would time out again. The time limit has to be raised instead.
             ledger.record(stage=label, event="attempt_timeout", attempt=attempt,
                           log=str(attempt_log), timeout_min=timeout_min,
                           retry="not retried: timeout is not a GPU fault")
@@ -547,11 +595,9 @@ def run_with_retry(ptm_bin: Path, cfg_path: Path, log_path: Path,
         ledger.record(stage=label, event="attempt_failed", attempt=attempt,
                       rc=ret.returncode, problems=problems, log=str(attempt_log))
         if ret.returncode == 0 and problems:
-            # rc=0 + a failed log gate is DETERMINISTIC: the same binary, config
-            # and mesh print the same banners every time, so a retry cannot pass
-            # (2026-10-13: a wrong --expect-hole-seal-count rejected three
-            # identical, healthy Moon3D chunk_000 runs, ~3.3 h). Fail fast; fix
-            # the expectation or the config. Retries stay reserved for rc != 0.
+            # The same binary, config and mesh print the same messages every
+            # time, so a log problem after exit 0 recurs on a retry. The
+            # expectation or the config has to be fixed instead.
             ledger.record(stage=label, event="gate_failure_not_retried", attempt=attempt,
                           problems=problems,
                           retry="not retried: deterministic log-gate failure on an rc=0 run")
@@ -567,15 +613,18 @@ def run_with_retry(ptm_bin: Path, cfg_path: Path, log_path: Path,
 # --------------------------------------------------------------------------
 
 def _export_radiance_prune_eps(base_cfg: dict) -> None:
-    """Propagate radiation.radiance_prune_eps from the config into the environment
-    as PTM_RADIANCE_PRUNE_EPS so any VF-ASSEMBLY step this runner invokes
-    (tools/vf_referee/assemble_vf.py reads that env var as its default)
-    sees it. The sim itself does not prune -- it only logs the value.
+    """Export radiation.radiance_prune_eps as PTM_RADIANCE_PRUNE_EPS when it is positive.
 
-    Precedence: an already-set env var WINS over the config (require-env
-    compatible); we fill it from the config ONLY when unset. To keep the default
-    case byte-for-byte unchanged we export NOTHING when the config value is 0.0
-    (off). Every override/mismatch is reported so the choice is never silent.
+    tools/vf_referee/assemble_vf.py takes that variable as its default. The
+    engine only logs the value. A variable already set in the environment is
+    kept, and a note is printed when it differs from a positive config value.
+    Nothing is exported for a value of 0 (off), and a value that is not a
+    number is ignored with a warning.
+
+    Parameters
+    ----------
+    base_cfg : dict
+        Base config.
     """
     rad = base_cfg.get("radiation", {}) or {}
     try:
@@ -603,6 +652,21 @@ def _export_radiance_prune_eps(base_cfg: dict) -> None:
 
 
 def mode_calibrate(args):
+    """Run a short probe and project the GPU time per batch of the full equilibration.
+
+    The probe uses --probe-orbits of equilibration and --probe-output-steps at
+    --candidate-batch-size. Its ``Persistent kernel:`` timings give the kernel
+    time per cycle and timestep for one batch, and the rest of its wall time,
+    divided by the number of batches, is taken as an upper bound on the
+    overhead per batch. The projection for --real-orbits is compared with
+    --safe-ceiling-s and written to calibration_report.json.
+
+    Returns
+    -------
+    int
+        0 for PROCEED, 1 for SHRINK. Exits 1 when the log has no
+        ``Persistent kernel:`` line.
+    """
     with open(args.config) as f:
         base_cfg = yaml.safe_load(f)
     _export_radiance_prune_eps(base_cfg)
@@ -638,10 +702,10 @@ def mode_calibrate(args):
         print(f"  reported: {tc} cycles x {nt} timesteps in {ms:.0f} ms "
               f"({ms/max(1,tc):.1f} ms/cycle)")
 
-    # Use the EQUILIBRATION-phase report (the one whose n_timesteps matches
-    # the probe's equilibration step count) to get ms/cycle at n_layers.
-    probe_eq_steps = int(round(probe_orbits * 120))  # matches
-    # equilibration_samples_per_diurnal_cycle=120 in this project's configs
+    # The equilibration report is the one whose timestep count matches the
+    # probe's equilibration steps. 120 samples per cycle is assumed, not read
+    # from thermal.equilibration_samples_per_diurnal_cycle.
+    probe_eq_steps = int(round(probe_orbits * 120))
     eq_reports = [c for c in cycles if c[1] == probe_eq_steps]
     if not eq_reports:
         print("[calibrate] WARNING: could not isolate the equilibration-phase "
@@ -650,45 +714,23 @@ def mode_calibrate(args):
     tc, nt, ms = eq_reports[0]
     ms_per_step_per_batch = ms / tc / nt  # ms per (cycle-equivalent, timestep), ONE batch
 
-    # --- FIX (2026-07-20, post-mortem on the live stage-B wedge) ---
-    # The original version stopped here and reported `ms_per_step_per_batch
-    # * real_total_cycles * real_eq_steps` as "the projected dispatch
-    # duration" -- that is the kernel time for ONE batch's dispatch, silently
-    # assuming a single batch covers the whole mesh. It does not: at
-    # candidate_batch_size=8000 the 509,337-face mesh needs
-    # ceil(n_faces/batch) batches, and empirically (stage A's real,
-    # completed run) each batch ALSO carries substantial per-batch overhead
-    # that has nothing to do with kernel time (uploading/packing per-batch
-    # buffers, thread-pool bookkeeping, etc.) -- measured directly from
-    # chunk_000.log: 64 batches, kernel time summed across all batches
-    # =687.7 s, but TOTAL GPU-thermal-phase wall time implied by the
-    # attempt's 3833.7 s minus its own ~167 s illumination and ~small
-    # radiation-coupling-for-20-steps tail was closer to ~3600 s -- i.e.
-    # ~46.5 s/batch of non-kernel overhead. This calibration mode's own
-    # PROCEED verdict on THIS run (8.9 s projected) was checked against a
-    # probe whose OWN measured wall time was 616 s for the same 64 batches
-    # -- a ~69x discrepancy that should have been the tell. Fixed here: the
-    # projection now (a) multiplies by n_batches, and (b) adds a per-batch
-    # overhead term measured from the PROBE's own wall time (not the
-    # broken single-batch kernel estimate), rather than pretending overhead
-    # is zero.
-    n_faces_total = 509337  # this mesh; the probe estimator doesn't need the
-                             # exact mesh path parsed, this campaign is fixed
+    # The stage time is n_batches (kernel time per batch + overhead per
+    # batch). Each batch carries host overhead (buffer packing and upload)
+    # beyond its kernel time, so kernel time alone underestimates it.
+    # The facet count is a constant here, not read from the mesh.
+    n_faces_total = 509337
     n_batches = -(-n_faces_total // args.candidate_batch_size)  # ceil div
     probe_kernel_ms_all_batches = sum(m for tc_, nt_, m in eq_reports)
     probe_kernel_s = probe_kernel_ms_all_batches / 1000.0
-    # Attribute everything in probe_wall_s that ISN'T eq-phase kernel time
-    # to "other" (illumination + radiation-coupling-for-the-tiny-output-
-    # slice + per-batch overhead, all lumped) -- we cannot cleanly separate
-    # per-batch overhead from illumination/coupling in a probe this small,
-    # so this is a CONSERVATIVE (upper-bound-ish for overhead, since some of
-    # "other" is fixed illum/coupling cost that does NOT scale with
-    # timesteps) per-batch overhead estimate. State this explicitly.
+    # All probe wall time outside the equilibration kernels (illumination,
+    # coupling of the short output window, and per-batch overhead) is charged
+    # to the batches. Part of it is a fixed cost, so this overestimates the
+    # overhead per batch.
     other_s = max(0.0, wall - probe_kernel_s)
     overhead_per_batch_s = other_s / n_batches
 
     real_eq_steps = args.real_orbits * 120
-    real_total_cycles = 2  # matches the observed n_equil_cycles=1 pattern
+    real_total_cycles = 2  # one equilibration cycle plus the final cycle
     kernel_s_per_batch_real = (ms_per_step_per_batch * real_total_cycles * real_eq_steps) / 1000.0
     projected_s = n_batches * (kernel_s_per_batch_real + overhead_per_batch_s)
 
@@ -725,8 +767,9 @@ def mode_calibrate(args):
 
 
 def mode_run(args):
-    # Phase R (R3): pre-launch ENV-COMPLETENESS gate. Runs BEFORE any launch so
-    # a bare relaunch that dropped the physics env fails at t=0, not 4.3 h in.
+    """Plan, run and merge stage A and the stage B chunks. Return 0, or exit 1 with a message."""
+    # With --require-env, a missing or mismatched variable stops the run
+    # before any launch.
     manifest = _parse_require_env(getattr(args, "require_env", ""))
     if manifest:
         print(f"[run] ENV-COMPLETENESS gate: requiring {sorted(manifest)}", flush=True)
@@ -746,10 +789,8 @@ def mode_run(args):
     output_steps_per_day = float(total_output_steps) / float(sim.get("duration_days"))
     eq_orbits = base_cfg.get("thermal", {}).get("equilibration_orbits")
 
-    # Post-chunk radiation gate mode. 'auto' reads radiation.enabled from the
-    # config: a radoff run loads no VF, so the coupled VF/two-band gates are
-    # structurally inapplicable and must be skipped (they aborted a healthy
-    # radoff chunk on 2026-07-21).
+    # Log-check set after each chunk. A run without radiation loads no view
+    # factors, so the coupled checks do not apply to it.
     gate_mode = resolve_gate_mode(getattr(args, "gates", "auto"), base_cfg)
     print(f"[run] radiation gate mode: {gate_mode} "
           f"(--gates {getattr(args, 'gates', 'auto')})", flush=True)
@@ -757,9 +798,8 @@ def mode_run(args):
     args.output_dir.mkdir(parents=True, exist_ok=True)
     ledger = Ledger(args.output_dir / "chunk_ledger.json")
 
-    # Picard cap disclosure. Printed for every coupled launch, warned about when
-    # the config pins it below the engine default, and recorded either way so a
-    # finished campaign carries the number it actually ran with.
+    # The coupling-iteration cap is printed for a coupled run, with a warning
+    # when it is below the engine default, and recorded in the ledger.
     k_cap, k_notes = check_coupling_iterations(base_cfg, gate_mode)
     if gate_mode != "radoff":
         print(f"[run] radiation.max_coupling_iterations: "
@@ -780,25 +820,20 @@ def mode_run(args):
     a_days = a_out_steps / output_steps_per_day
     b_out_steps_total = total_output_steps - a_out_steps
 
-    # Half-open ET grid (see "EPOCH GRID / HAND-OFF" in the module docstring).
-    # Offsets are INTEGER step counts times one cadence, converted once, so no
-    # chunk start inherits a running floating-point sum. A base config's own
-    # start_time_offset_seconds is folded in, not overwritten.
+    # Half-open ET grid. Offsets are integer step counts times one cadence, so
+    # no chunk start carries a running floating-point sum. The base config's
+    # own start_time_offset_seconds is added.
     cadence_s = float(sim.get("duration_days")) * 86400.0 / total_output_steps
     base_offset_s = float(sim.get("start_time_offset_seconds", 0.0) or 0.0)
     lookahead = CHECKPOINT_LOOKAHEAD_STEPS
 
     def offset_for(steps_before: int) -> float:
+        """start_time_offset_seconds of a chunk preceded by steps_before output steps [s]."""
         return base_offset_s + steps_before * cadence_s
 
-    # Stage B is split into N sequential sub-chunks (chunk_001..chunk_00N),
-    # each chained via the SAME checkpoint mechanism as stage A -> stage B,
-    # each using stage_b_batch_size (default now 8000 -- the PROVEN-safe
-    # value from stage A's own successful run, not the 200000 that wedged
-    # the FIRST batch of a single-chunk stage B twice in a row, deterministically,
-    # at ~213-214s both times -- see the 2026-07-20 post-mortem in the
-    # session note). N>1 also bounds the blast radius of any future wedge to
-    # 1/N of stage B's work instead of losing the whole stage.
+    # Stage B is split into --stage-b-nchunks chunks (chunk_001 onward), each
+    # starting from the previous state file. More chunks lose less work to a
+    # failure but each pays the per-batch overhead again.
     nb = max(1, args.stage_b_nchunks)
     base_steps = b_out_steps_total // nb
     extra = b_out_steps_total - base_steps * nb
@@ -814,7 +849,7 @@ def mode_run(args):
         days = steps / output_steps_per_day
         off = offset_for(cum_steps)
         b_plan.append((i + 1, steps, days, off))
-        # The UTC string is DISPLAY ONLY; the engine is placed by the ET offset.
+        # The UTC time is printed only. The engine is placed by the ET offset.
         st = start + dt.timedelta(seconds=off)
         print(f"[run] plan: chunk_{i+1:03d} = {steps} output ts ({days:.3f} d, steps "
               f"[{cum_steps}, {cum_steps + steps}), start +{off:.6f} s ET "
@@ -834,11 +869,9 @@ def mode_run(args):
                   cadence_s=cadence_s, checkpoint_lookahead_steps=lookahead,
                   start_offsets_s=[a_offset_s] + [p[3] for p in b_plan])
 
-    # Phase R (R3d): launch-time consistency check vs the host machine profile.
-    # The solver's own self-chunking (R2) enforces the timestep ceiling, so here
-    # we only flag batch sizes above the host's proven-safe recommendation
-    # (the 200000-batch stage-B wedge class). Advisory by default; --strict-
-    # preflight makes it fatal.
+    # Check each stage's batch size against the host's GPU profile. The engine
+    # limits timesteps per dispatch itself, so only the batch size is checked.
+    # A problem is printed, and with --strict-preflight it stops the run.
     prof = guard.load_machine_profile()
     if prof is None:
         print("[run] no GPU machine profile found (run `ptm_thermal_sim "
@@ -847,7 +880,7 @@ def mode_run(args):
                          ("stage-b", args.stage_b_batch_size)):
         problems = guard.preflight_consistency(
             timeout_s=args.chunk_timeout_min * 60.0,
-            est_runtime_s=0.0,  # per-chunk runtime not modeled here; batch is the lever
+            est_runtime_s=0.0,  # runtime per chunk is not estimated here
             batch_size=batch, max_timesteps_per_dispatch=0, profile=prof)
         for pr in problems:
             msg = f"[run] PREFLIGHT ({label}): {pr}"
@@ -859,9 +892,9 @@ def mode_run(args):
     if args.dry_run:
         return 0
 
-    # --- Resume consistency (before ANY launch) ---
-    # A complete chunk on disk is reused only if it was placed on THIS plan's
-    # epoch grid with the look-ahead; otherwise its checkpoint is stale.
+    # --- Resume check, before any launch ---
+    # A complete chunk on disk is reused only when it was placed on this plan's
+    # epoch grid with the look-ahead.
     resume_bad = []
     for cdir, off in [(chunk_a, a_offset_s)] + [
             (args.output_dir / f"chunk_{idx:03d}", off) for idx, _s, _d, off in b_plan]:
@@ -879,7 +912,7 @@ def mode_run(args):
     # --- Stage A ---
     if not (chunk_is_complete(chunk_a) and is_valid_checkpoint(state_a)):
         if chunk_a.exists() and not any(chunk_a.iterdir()):
-            pass  # empty stub from a prior crashed attempt -- fine to reuse
+            pass  # an empty directory from an earlier attempt is reused
         cfg_a = make_stage_yaml(base_cfg, chunk_a, start, a_days, a_out_steps,
                                 equilibration_orbits=eq_orbits,
                                 gpu_batch_size=args.stage_a_batch_size,
@@ -921,8 +954,7 @@ def mode_run(args):
             prev_state = this_state
             continue
         cfg_b = make_stage_yaml(base_cfg, cdir, start, days, steps,
-                                equilibration_orbits=None,  # inherited but will be
-                                                            # force-zeroed by the code
+                                equilibration_orbits=None,  # unused after a restore
                                 gpu_batch_size=args.stage_b_batch_size,
                                 initial_state_file=prev_state, final_state_file=this_state,
                                 skip_time_series=not args.keep_time_series,
@@ -952,7 +984,8 @@ def mode_run(args):
         sys.exit("[run] merge FAILED.")
     ledger.record(event="merge_done")
 
-    # mesh.ply + time_steps.txt for downstream consumers (mirrors run_chunked_simulation.py)
+    # Link chunk_000's mesh.ply into the output directory, or copy it. No
+    # merged time_steps.txt is written: each chunk keeps its own.
     src_mesh = chunk_a / "mesh.ply"
     dst_mesh = args.output_dir / "mesh.ply"
     if src_mesh.exists() and not dst_mesh.exists():
@@ -969,6 +1002,7 @@ def mode_run(args):
 
 
 def main():
+    """Parse the arguments and run calibrate or run mode. Return its exit status."""
     p = argparse.ArgumentParser(formatter_class=argparse.RawDescriptionHelpFormatter,
                                 description=__doc__)
     p.add_argument("--mode", required=True, choices=["calibrate", "run"])
@@ -979,13 +1013,10 @@ def main():
     p.add_argument("--retries", type=int, default=2)
     p.add_argument("--chunk-timeout-min", type=float, default=90.0)
     p.add_argument("--dry-run", action="store_true")
-    # Phase R (R3): pre-launch ENV-COMPLETENESS gate. Comma-separated list of
-    # required physics env vars; a token 'NAME=VAL' pins the exact value. Empty
-    # (default) = gate OFF = current behavior. RECOMMENDED for this campaign:
-    #   --require-env PTM_ILLUM_TRUE_NORMALS,PTM_ILLUM_RISE_KEPS=0.2,\
-    #                 PTM_ILLUM_RISE_HABS=0,PTM_ILLUM_SEAL_HOLES=30
-    # This is the pre-launch form of the log-banner gate in gate_check_common;
-    # it stops the 2026-07-20 dropped-physics-env relaunch BEFORE it burns hours.
+    # Required environment variables, checked before launch. A NAME=VAL entry
+    # pins the value. Empty (default) checks nothing. It is the launch-time
+    # counterpart of the log checks in gate_check_common, for example
+    # PTM_ILLUM_TRUE_NORMALS,PTM_ILLUM_RISE_KEPS=0.2,PTM_ILLUM_RISE_HABS=0.
     p.add_argument("--require-env", type=str, default="",
                    help="comma-separated required physics env (NAME or NAME=VAL); "
                         "refuses to launch if any are missing/mismatched")
@@ -1012,7 +1043,7 @@ def main():
                         "'radoff' = a radiation-disabled run loads no VF, so assert "
                         "radiation is genuinely OFF and SKIP the VF gates; 'auto' "
                         "(default) reads radiation.enabled from the config.")
-    # calibrate-mode args
+    # Calibrate mode
     p.add_argument("--candidate-batch-size", type=int, default=8000)
     p.add_argument("--probe-orbits", type=float, default=2.0)
     p.add_argument("--probe-output-steps", type=int, default=10)
@@ -1030,18 +1061,11 @@ def main():
                         "gpu_hang_amd_macos.md is WRONG and cost a run on "
                         "2026-08-16 (a 5.0 s launch was killed with "
                         "gpusKillClientExt).")
-    # run-mode args
+    # Run mode
     p.add_argument("--stage-a-output-steps", type=int, default=20)
     p.add_argument("--stage-a-batch-size", type=int, default=8000)
-    # 2026-07-20 post-mortem: 200000 (the old default, extrapolated from a
-    # 360-step/n_layers=30 baseline never validated at n_layers=50) wedged
-    # the FIRST batch of a single-chunk stage B TWICE, deterministically, at
-    # ~213-214s both times, with zero "Persistent kernel:" completion lines
-    # -- illumination finished at 157s and the process never got past batch
-    # 1/3 before the watchdog killed it. 8000 is now the default because it
-    # is the ONE value proven safe on this exact config (stage A succeeded
-    # with an even heavier 1560-step x 2-cycle dispatch shape at that batch
-    # size). Do not raise this without a fresh calibration probe.
+    # A larger stage B batch lengthens each GPU dispatch and can exceed the
+    # driver's watchdog. Raise it only after a calibration probe.
     p.add_argument("--stage-b-batch-size", type=int, default=8000)
     p.add_argument("--stage-b-nchunks", type=int, default=1,
                    help="Split stage B's output steps into this many "
@@ -1062,7 +1086,7 @@ def main():
                         "minutes -- it is not needed to fix the wedge itself.")
     args = p.parse_args()
     if args.expect_hole_seal_count is not None and args.expect_hole_seal_count < 0:
-        args.expect_hole_seal_count = None  # -1 sentinel -> skip this specific check
+        args.expect_hole_seal_count = None  # a negative count skips the hole-seal count check
 
     if not args.ptm_bin.is_file():
         sys.exit(f"error: ptm_thermal_sim not found at {args.ptm_bin}")

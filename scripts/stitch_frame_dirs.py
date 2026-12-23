@@ -1,29 +1,19 @@
 #!/usr/bin/env python3
-"""Stitch per-step frame files from N sequential wedge-safe-runner chunk dirs
-into a single continuously-numbered directory.
+"""Stitch per-step frame files from sequential chunk directories into one sequence.
 
-CONTEXT: `run_yearlong_wedge_safe.py --keep-time-series` writes real per-step
-binary frames (e.g. <chunk>/temperature/temperature_NNNN.bin) into EACH chunk
-dir separately, each chunk restarting its own local numbering at 0000.
-`ptm_merge_chunks` only merges statistics/_raw accumulators (max/min/sum/
-count) into a single statistics/ dir -- it does NOT stitch per-step frames
-across chunks, so a consumer expecting `<run_dir>/<field>/<field>_NNNN.bin`
-(e.g. a Diviner comparison script) finds nothing at the
-top-level merged output dir.
+With --keep-time-series, run_yearlong_wedge_safe.py writes per-step frames
+``<chunk>/<field>/<field>_<n>.bin`` into each chunk directory, numbered from
+zero in each chunk. ptm_merge_chunks merges only the statistics, so this script
+links every frame of the chunks, in the order the directories are given, to
+``<out-dir>/<field>/<field>_<n>.bin`` with one increasing index. Frames are
+hard-linked, or copied when the link fails (for example across file systems),
+and an existing file of the same name is replaced. A chunk without the field
+directory is skipped with a warning. The exit status is 0.
 
-This script concatenates the frame sequence from multiple chunk dirs (in the
-order given -- normally chunk_000, chunk_001, ...) into
-`<out-dir>/<field>/<field>_NNNN.bin` with globally-increasing indices
-(hardlinked, not copied, for speed/disk -- falls back to a copy across
-filesystems). Numbering preserves temporal order across chunks for anyone
-who cares about it; note that a rigorous max-over-time comparison does NOT
-depend on order (np.maximum is commutative), only on including every frame
-exactly once.
+Usage::
 
-Usage:
     python3 scripts/stitch_frame_dirs.py --field temperature \\
-        --chunk-dirs .../coupled/chunk_000 .../coupled/chunk_001 \\
-        --out-dir .../coupled
+        --chunk-dirs RUN/chunk_000 RUN/chunk_001 --out-dir RUN
 """
 from __future__ import annotations
 import argparse
@@ -33,6 +23,7 @@ from pathlib import Path
 
 
 def main() -> int:
+    """Link or copy the frames of every chunk into the output directory and return 0."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--field", required=True,
@@ -51,6 +42,8 @@ def main() -> int:
     dst_dir = a.out_dir / a.field
     dst_dir.mkdir(parents=True, exist_ok=True)
 
+    # The default width follows the engine: at least 6 digits, enough for the
+    # last index, so a lexicographic sort is the numeric order.
     if a.width <= 0:
         n_all = sum(1 for cd in a.chunk_dirs if (cd / a.field).is_dir()
                     for p in (cd / a.field).glob(f"{a.field}_*.bin")

@@ -1,47 +1,34 @@
 #!/usr/bin/env python3
-"""Regression test: a chunked run must equal the unchunked run at EVERY frame.
+"""Test that a run split into two chunks gives the same frames as one unsplit run.
 
-The chunked workflow (``scripts/run_chunked_simulation.py``) hands a thermal
-state from one chunk to the next through ``thermal.final_state_file`` /
+The chunked workflow (scripts/run_chunked_simulation.py) hands the thermal
+state from one chunk to the next through ``thermal.final_state_file`` and
 ``thermal.initial_state_file`` with ``thermal.checkpoint_lookahead_steps: 1``,
-so chunk k+1 starts at exactly the epoch where chunk k stopped exporting. The
-contract is that the concatenated frames are the single-shot frames. Before
-the warm-start seam fix the first frame of every restored chunk was not: the solver
-filed the restored column's raw surface node under output index 0 instead of
-re-solving the massless surface at that frame's own epoch, the way it does for
-every other frame (fix/frame-forcing-epoch). Measured 0.31 K on Justitia.
+so chunk k+1 starts at the epoch after the last frame of chunk k. The first
+frame of a restored chunk must re-solve the surface node at its own epoch, like
+every other frame.
 
-What is compared
-----------------
-Both arms start from the SAME warm state S0 (a short spin-up run, banked with
-lookahead 1), so neither arm involves an equilibration seed and the only
-difference between them is the seam:
+Both arms start from one warm state S0, written by a short spin-up run, so
+neither involves an equilibration seed and the seam is the only difference::
 
-    straight  : S0 -> N steps
-    split     : S0 -> N/2 steps (lookahead 1, banks S1) ; S1 -> N/2 steps
+    straight : S0 -> N steps
+    split    : S0 -> N/2 steps (writes S1), then S1 -> N/2 steps
 
-Every temperature frame of the split arm is compared against the straight
-arm's frame at the same epoch. The epoch grids themselves (time_steps.txt) are
-compared too, so a seam that is off by one step fails loudly instead of
-comparing the wrong frames.
+The epoch grids (time_steps.txt) must be equal, and every temperature frame of
+the split arm must match the straight arm's frame at the same epoch within
+--tol (default 1e-4 K). The checkpoint stores float32, so the restored column
+differs from the live float64 column by up to half a float32 ulp, about 1e-5 K
+at 200 K. The CPU SIMD batch solver and the CPU scalar solver
+(``--no-simd-batch``) are run. The CPU streamed driver (selected by a memory
+threshold) and the GPU solver are not. The test runs the engine binary
+given by --exe and needs only the standard library. Exit status 0 when every
+compared frame is within tolerance on every solver, 1 otherwise or on an
+engine failure.
 
-The tolerance is set by the checkpoint, not by the physics: a PTMT state is
-FLOAT32, so the restored column differs from the live double-precision column
-by up to half an ulp of float32 (~1e-5 K at 200 K). Frames are float32 too.
+Usage::
 
-Solver paths exercised: CPU SIMD batch (the default) and CPU scalar
-(``--no-simd-batch``). The CPU streamed driver shares the scalar per-face
-integrator (runThermalModelWithMatchedTimes -> Model::run) but is selected by a
-memory threshold, so it is NOT separately exercised here. The GPU persistent
-solver is not exercised either (see the warm-start seam fix for its status).
-
-Usage
------
     python3 scripts/test_chunk_seam_equivalence.py \\
-        --exe build/bin/ptm_thermal_sim --workdir <scratch dir outside /tmp>
-
-Exit status 0 = every compared frame within tolerance on every path; 1 = not.
-Stdlib only.
+        --exe build/bin/ptm_thermal_sim --workdir <scratch dir>
 """
 from __future__ import annotations
 
@@ -59,10 +46,10 @@ import sys
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_REPO, "src", "python"))
 
-# 2 rotations of a 5 h asteroid at 96 samples/rotation, as in
+# A 5 h asteroid sampled 96 times per rotation, as in
 # examples/quickstart_asteroid_diurnal.yaml, on a 320-face icosphere. chi is
-# NONZERO on purpose: with chi = 0 the conductivity is constant and a seam that
-# restores the wrong k(T) would be invisible.
+# nonzero so that k depends on T, and a seam that restored the wrong k(T) would
+# show.
 STEPS_PER_ROT = 96
 PERIOD_H = 5.0
 DT_S = PERIOD_H * 3600.0 / STEPS_PER_ROT
@@ -107,6 +94,7 @@ BASE = {
 
 
 def read_frame(path):
+    """Values of one frame file: int32 count, then float32 values. Exit on a size mismatch."""
     with open(path, "rb") as fh:
         raw = fh.read()
     n = struct.unpack("<i", raw[:4])[0]
@@ -117,9 +105,10 @@ def read_frame(path):
 
 
 def frames(rundir):
+    """Every temperature frame of a run directory in index order. Exit if there is none."""
     try:
         from ptm.readers import sorted_frame_files
-    except ImportError:          # older tree: fall back to a numeric sort here
+    except ImportError:          # without the ptm package, sort by the numeric index
         sorted_frame_files = None
     if sorted_frame_files is not None:
         files = sorted_frame_files(os.path.join(rundir, "temperature"), "temperature")
@@ -133,7 +122,7 @@ def frames(rundir):
 
 
 def epochs(rundir):
-    """ET of every exported frame, from time_steps.txt (one per line)."""
+    """First column of every data line of time_steps.txt (ephemeris time per frame), as text."""
     path = os.path.join(rundir, "time_steps.txt")
     out = []
     with open(path) as fh:
@@ -146,6 +135,25 @@ def epochs(rundir):
 
 
 def run(exe, cfg, workdir, label, extra):
+    """Run the engine on cfg in ``workdir/label`` and return that directory.
+
+    The config is written as ``<label>.yaml`` (JSON, which is valid YAML) and
+    the engine output as ``<label>.log``. Exits with a message when the engine
+    returns nonzero.
+
+    Parameters
+    ----------
+    exe : str
+        Engine binary.
+    cfg : dict
+        Config. output.directory is set here.
+    workdir : str
+        Directory for the config, log and run directory.
+    label : str
+        Run name.
+    extra : list of str
+        Extra command-line arguments for the engine.
+    """
     rundir = os.path.join(workdir, label)
     shutil.rmtree(rundir, ignore_errors=True)
     os.makedirs(rundir)
@@ -156,7 +164,7 @@ def run(exe, cfg, workdir, label, extra):
         json.dump(cfg, fh, indent=1)        # JSON is valid YAML
     log = os.path.join(workdir, label + ".log")
     with open(log, "w") as lf:
-        # cwd = repository root: the default leap-second kernel path is repo-relative.
+        # Run from the repository root: the default leap-second kernel path is relative to it.
         rc = subprocess.call([exe, "--config", cpath] + extra, stdout=lf, cwd=_REPO,
                              stderr=subprocess.STDOUT)
     if rc != 0:
@@ -165,6 +173,21 @@ def run(exe, cfg, workdir, label, extra):
 
 
 def window(offset_steps, n, init_state, final_state, lookahead, eq_orbits=0.0):
+    """Config for n steps starting offset_steps steps after the start time.
+
+    Parameters
+    ----------
+    offset_steps, n : int
+        Start offset and length of the window [steps of DT_S].
+    init_state : str or None
+        State file to start from, or None for a fresh start.
+    final_state : str
+        State file written at the end.
+    lookahead : int
+        thermal.checkpoint_lookahead_steps.
+    eq_orbits : float, optional
+        thermal.equilibration_orbits, default 0.0.
+    """
     c = copy.deepcopy(BASE)
     s = c["simulation"]
     s["start_time_offset_seconds"] = float(offset_steps * DT_S)
@@ -180,6 +203,31 @@ def window(offset_steps, n, init_state, final_state, lookahead, eq_orbits=0.0):
 
 
 def check_path(exe, workdir, path_label, extra, n, tol):
+    """Run spin-up, straight and split arms for one solver and compare them.
+
+    The spin-up runs half a rotation with 20 equilibration orbits and writes S0.
+
+    Parameters
+    ----------
+    exe : str
+        Engine binary.
+    workdir : str
+        Scratch directory. The runs go in ``workdir/path_label``.
+    path_label : str
+        Solver name used in messages ("simd" or "scalar").
+    extra : list of str
+        Engine arguments that select the solver.
+    n : int
+        Frames per arm, even.
+    tol : float
+        Largest allowed temperature difference [K].
+
+    Returns
+    -------
+    int
+        0 when frame counts, epoch grids and every frame agree within tol,
+        1 otherwise.
+    """
     wd = os.path.join(workdir, path_label)
     os.makedirs(wd, exist_ok=True)
     s0 = os.path.join(wd, "S0.ptmt")
@@ -224,6 +272,7 @@ def check_path(exe, workdir, path_label, extra, n, tol):
 
 
 def main():
+    """Run check_path for each solver in --paths and return 1 if any failed, else 0."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--exe", default=os.path.join(_REPO, "build", "bin", "ptm_thermal_sim"))
     ap.add_argument("--workdir", required=True,
