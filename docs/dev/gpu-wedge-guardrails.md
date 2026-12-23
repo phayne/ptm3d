@@ -36,9 +36,8 @@ rest on is summarized here.)
 - The job's log stops mid-phase and never resumes; the process is still
   alive and consuming little or no CPU.
 - `ps` shows `ptm_thermal_sim` present; the output directory stops growing.
-- The OS may keep logging for tens of minutes after the compute freezes. In the
-  2026-08-20 event the last system event of any kind, 36 minutes later, was
-  `Display is turned off`.
+- The OS may keep logging for tens of minutes after the compute freezes. The
+  last system event before the power-off can be `Display is turned off`.
 - After the reboot, `pmset -g log | grep -i "shutdown cause"` reports a negative
   SMC code. `-108`, `-128` and `-112` are community-attributed to memory-related
   causes; Apple publishes no table, and `powerd` prints the code with an empty
@@ -154,17 +153,16 @@ When the radiosity replica will be resident, the GPU thermal pool would share
 those devices, and the post-fit margin is below `gpu.placement_margin_gib`
 (default 4.0), the engine hands the two pools disjoint device sets
 (radiation `[0,1]`, thermal `[2,3]` on a 4-die box). No device then holds the
-replica and a thermal working set at the same time, which is the one condition
-common to both wedges. The decision is printed on the `[Radiosity] ACTIVE RUNG`
-line.
+replica and a thermal working set at the same time, a co-residency that can
+wedge AMD GPUs on macOS (section 1). The decision is printed on the
+`[Radiosity] ACTIVE RUNG` line.
 
-Cost: derived, not measured. Both pools lose devices, roughly +7-10 min on
-a ~30 min polar-site window (radiosity sweeps go from N=4 to N=2, ~+2 min; the
-thermal phases likewise, ~+5-8 min).
+Cost: a longer wall time, since both pools lose devices (on a 4-die host the
+radiosity sweeps and the thermal phases each run on two devices instead of four).
 
-Two deliberate refusals:
+Two cases are not separated:
 
-- `auto` will not overrule explicitly pinned `gpu_device_ids` on either
+- `auto` does not override explicitly pinned `gpu_device_ids` on either
   side. It warns and leaves the operator's choice alone. Use `disjoint` to
   override.
 - The single-GPU radiosity rung does not choose its own device (OpenCL does),
@@ -180,10 +178,9 @@ have been moved off dies the radiosity solver never left.
 ### G4: macOS power-settings advisory
 
 *Engine, macOS only, advisory always.* Before a GPU run the engine reads
-`pmset -g custom` (unprivileged, read-only) and warns loudly when `displaysleep`
+`pmset -g custom` (unprivileged, read-only) and warns when `displaysleep`
 or `sleep` is nonzero, because a display or system sleep transition issues a GPU
-modeset, the documented trigger of the 2026-06-23 `-128` wedge on this
-hardware, and the last logged event before the 2026-08-20 one.
+modeset, which can wedge an AMD GPU on macOS (the SMC `-128` wedge).
 
 Fix, once, with sudo:
 
@@ -347,11 +344,11 @@ OpenCL CPU device behaves correctly in every case below, so CPU tests cannot see
 
 | Behavior | Effect | Guard |
 |---|---|---|
-| `clEnqueueFillBuffer` returns `CL_SUCCESS` and leaves the buffer holding garbage (measured 2026-08-16: a buffer seeded to 12345.0 read back -1.57e6) | A buffer that should start at zero starts at a garbage value. In a 2026-12 development version of the compensated GPU column (PTM-1060), the low part of the column state started every equilibration at -7e-16 on one die and about 6e+31 on a two-die pool, and the two-die result was up to 18.9 K wrong on every face. No released version called it | `scripts/check_no_fill_buffer.py` (CI) refuses any OpenCL fill call in C, C++, OpenCL or Python source. At context creation, `OpenCLContext::verifyBufferZeroing` checks once per device that a buffer created from host data reads back that data and that a blocking write of zeros zeroes it, and stops the run with a FATAL message if not. Zero buffers with a blocking `clEnqueueWriteBuffer` of host zeros, `CL_MEM_COPY_HOST_PTR`, or a device copy from a buffer zeroed that way |
+| `clEnqueueFillBuffer` returns `CL_SUCCESS` and leaves the buffer holding garbage | A buffer that should start at zero starts at a garbage value, and the GPU results computed from it are wrong without an error | `scripts/check_no_fill_buffer.py` (CI) refuses any OpenCL fill call in C, C++, OpenCL or Python source. At context creation, `OpenCLContext::verifyBufferZeroing` checks once per device that a buffer created from host data reads back that data and that a blocking write of zeros zeroes it, and stops the run with a FATAL message if not. Zero buffers with a blocking `clEnqueueWriteBuffer` of host zeros, `CL_MEM_COPY_HOST_PTR`, or a device copy from a buffer zeroed that way |
 | The device reports 32-bit addressing (`CL_DEVICE_ADDRESS_BITS` = 32), and a kernel that indexes a single buffer of 2^31 bytes or more aborts the process (SIGABRT, not catchable) | A view-factor CSR of 2 GiB or more crashes the radiosity solve | The CSR is split on row boundaries into sub-buffers below the limit (`radiosity_opencl.cpp`, `uploadViewFactors`) |
 | The driver kills a kernel that runs for more than about 2-3 s | `gpusKillClientExt`; at worst a wedge (section 1) | Dispatch self-chunking, and at most 200 substeps per output interval in the thermal kernel (section 2, G7) |
 | `-cl-fast-relaxed-math` permits reassociation, which may fold an error-free sum to zero | The compensated GPU column would run as plain float32 under a "compensated" label | Each build of the compensated program runs a Fast2Sum probe and refuses to run if the compensation did not survive |
-| The OpenCL CPU device (not a GPU) mis-executes the BVH shadow kernel (PTM-797) | Wrong shadows if the CPU device runs GPU illumination | The multi-device pools enumerate GPU devices only (the test override `PTM_OPENCL_DEVICE_TYPE=cpu` warns). The single-device path still falls back to the CPU device on a host with no GPU (PTM-1062, open): there, use the default CPU illumination (Embree) |
+| On macOS the OpenCL CPU device (not a GPU) can mis-execute the BVH shadow kernel | Blocked rays reported clear, so wrong shadows if the CPU device runs GPU illumination | The multi-device pools enumerate GPU devices only (the test override `PTM_OPENCL_DEVICE_TYPE=cpu` warns, and points to `PTM_BVH_HOST_KERNEL=1` for a host reference of the GPU illumination path). The single-device path still falls back to the CPU device on a host with no GPU: there, use the default CPU illumination (Embree) |
 
 ## 3. Platform-gating table
 
