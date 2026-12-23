@@ -62,17 +62,20 @@ def epsilon_real_ice(T):
 def epsilon_imag_ice(freq_ghz, T):
     """Imaginary part of the permittivity of pure ice.
 
-    ε'' = α/f + β f, with f in GHz and θ = 300/T - 1 (Hufford, 1991, as
-    given by Mätzler, 2006). The Debye relaxation term has
+    ε'' = α/f + β f, with f in GHz and θ = 300/T - 1 (Hufford, 1991,
+    Eqs. 4, 5 and 7). The Debye relaxation term has
     α = (0.00504 + 0.0062 θ) exp(-22.1 θ) and is negligible at millimeter
     wavelengths. The absorption term has β = β1 + β2, with
     β2 = 0.542e-6 ((1 + θ)/(θ + 0.0073))^2 and, as coded,
     β1 = 1e-4 (0.502 - 0.131 θ/(1 + θ)), held at 0 or above.
 
-    Hufford (1991) writes β1 = 1e-4 (0.502 - 0.131 θ)/(1 + θ). The coded β1
-    is larger, and at 80-130 K the coded ε'' is 3 to 9 times the value of
-    the published form. The published form agrees within 10% with the
-    alternative β of Mätzler (2006) at these temperatures.
+    Hufford (1991, Eq. 11) writes β1 = 1e-4 (0.502 - 0.131 θ)/(1 + θ), and
+    his Eq. 10, in degrees Celsius, gives the same values (0.445e-4 at
+    0 °C, where the coded form gives 0.490e-4). The coded β1 is larger, and
+    at 80-130 K the coded ε'' is 3 to 9 times the value of the published
+    form. Hufford fitted 233-273 K, so at icy-satellite temperatures both
+    forms are extrapolations. There the published form agrees within 10%
+    with the β of Mätzler (2006).
 
     Parameters
     ----------

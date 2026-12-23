@@ -46,6 +46,7 @@ MARIA = [  # expected dark
     (20.0, 302.0),  # Oceanus Procellarum
     (8.5, 31.4),    # Mare Tranquillitatis
 ]
+# Aristarchus is not used: it is smaller than a 1 deg pixel and samples dark.
 HIGHLANDS = [  # expected bright
     (0.0, 180.0),    # farside highlands (anti-sub-Earth)
     (-4.4, 202.6),   # Korolev region (farside highlands)
@@ -175,7 +176,7 @@ def geographic_report(alb, flat, flon, area=None):
     # (d) Apollo sites. Point sites are a fair test only where facet centers
     # fall inside the site disk. On a coarse mesh the nearest facet is reported
     # as advisory and does not count, since it mixes mare with the brighter rim,
-    # and tests (a)-(c) decide.
+    # and the result rests on tests (a)-(c).
     fv = unit_vecs(flat, lon_s)
     cos_r = np.cos(np.radians(SITE_RADIUS_DEG))
     for name, la, lo in APOLLO_SITES:
@@ -366,7 +367,7 @@ def main(argv=None):
                 ok = False
 
         if data is None:
-            # Without a FITS map the maria-dark test decides alone
+            # Without a FITS map the maria-dark contrast is the only point test
             contrast_ok = contrast > 0.02
             if not contrast_ok:
                 ok = False

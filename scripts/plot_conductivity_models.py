@@ -7,13 +7,15 @@ docs/figures/conductivity) the figures ``fig_conductivity_models`` (k against
 T) and ``fig_conductivity_ratio`` (their ratio), each as PNG and PDF, and
 ``conductivity_models.json`` with the coefficients and a table of both laws at
 30-400 K. The curves are computed from the published coefficients,
-independently of the C++ implementation (thermal/conductivity_model.h), which
-tools/test_conductivity_model.cpp checks against the same published values.
+independently of the C++ implementation
+(src/cpp/thermal/conductivity_model.h), which
+src/cpp/tools/test_conductivity_model.cpp checks against the same published
+values.
 
 Martinez, A., and Siegler, M. A. (2021), A global thermal conductivity model
 for lunar regolith at low temperatures, JGR Planets 126, e2021JE006829,
-Eqs. 9 and 10. Hayne, P. O., et al. (2017), JGR Planets 122, 2371, Eqs. A3 and
-A4, with ks = 7.4e-4 and kd = 3.4e-3 W m^-1 K^-1, rhos = 1100 and rhod =
+Eqs. 9 and 10. Hayne, P. O., et al. (2017), JGR Planets 122, 2371, Eqs. A4 and
+A5, with ks = 7.4e-4 and kd = 3.4e-3 W m^-1 K^-1, rhos = 1100 and rhod =
 1800 kg m^-3 and chi = 2.7, the engine's lunar values.
 
 Usage:  python3 scripts/plot_conductivity_models.py --outdir docs/figures/conductivity
@@ -78,7 +80,7 @@ def k_martinez(T, rho):
 def kc_hayne(rho):
     """Contact conductivity kc = kd - (kd - ks)(rhod - rho)/(rhod - rhos) [W m^-1 K^-1].
 
-    Hayne et al. (2017, Eq. A3) relate kc to the local density, so the depth
+    Hayne et al. (2017, Eq. A5) relate kc to the local density, so the depth
     profile is not needed.
     """
     df = (RHOD - np.asarray(rho, float)) / (RHOD - RHOS)

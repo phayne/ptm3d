@@ -16,9 +16,11 @@ the cosine of the refracted angle and t(θ) = 1 - R(θ) the Fresnel
 transmissivity, all from ``dielectric_mixing.py``. ``brightness_temperature``
 evaluates this integral. ``radiative_transfer_1d``, ``radiative_transfer_batch``
 and ``radiative_transfer_emission_angle`` integrate T(z) in place of B_ν(T(z))
-(the Rayleigh-Jeans approximation). At millimeter wavelengths their result is
-within a fraction of a kelvin of the Planck brightness temperature of the
-integral, and above its Rayleigh-Jeans brightness temperature by about hν/2k.
+(the Rayleigh-Jeans approximation). With a surface emissivity t, their
+result lies below the Planck brightness temperature of the integral by about
+(1 - t) hν/2k, 0.1-0.2 K for the Fresnel t of about 0.97 and 1.3-1.9 K at
+233-343.5 GHz for t = 0.75, and above its Rayleigh-Jeans brightness
+temperature by about t hν/2k.
 
 Run as a script, it computes the brightness temperature of every profile in an
 .npz file, or of a synthetic profile with ``--demo``, and prints a summary. The

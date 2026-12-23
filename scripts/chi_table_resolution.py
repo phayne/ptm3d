@@ -162,6 +162,16 @@ def build_table(ns, ne, npsi, w, M, Wt):
     Unreachable cells hold 1. This is the cos_psi indexing, not the cos_phi
     indexing of smith::buildChiTable (see ``build_table_cphi``).
 
+    Parameters
+    ----------
+    ns, ne, npsi : int
+        Number of cells along cos_sun and cos_e on [0, 1] and along cos_psi on
+        [-1, 1].
+    w : float
+        Slope standard deviation [rad].
+    M, Wt : ndarray
+        Normals and weights from ``micro``.
+
     Returns
     -------
     ndarray, shape (ns, ne, npsi)
@@ -184,6 +194,21 @@ def eval_table(tab, cs, ce, cp):
 
     The third coordinate is whatever the table is indexed by, on [-1, 1].
     Returns 1 where cos_sun <= 0 or cos_e <= 0.
+
+    Parameters
+    ----------
+    tab : ndarray, shape (ns, ne, n3)
+        Table from ``build_table`` or ``build_table_cphi``.
+    cs, ce : ndarray
+        cos_sun and cos_e of each point.
+    cp : ndarray
+        Third coordinate of each point on [-1, 1], cos_psi or cos_phi to match
+        the table.
+
+    Returns
+    -------
+    ndarray
+        chi at each point, shape of ``cs``.
     """
     ns, ne, npsi = tab.shape
     out = np.ones_like(cs)
@@ -267,8 +292,25 @@ def main(nsamp=4000):
 # cos_phi = 1. On (cos_sun, cos_e, cos_phi) every cell is reachable.
 # ---------------------------------------------------------------------------
 def build_table_cphi(ns, ne, nph, w, M, Wt):
-    """Table of chi at cell centers of a regular (cos_sun, cos_e, cos_phi) grid
-    (smith::buildChiTable), shape (ns, ne, nph)."""
+    """Table of chi at cell centers of a regular (cos_sun, cos_e, cos_phi) grid.
+
+    This is the indexing of smith::buildChiTable.
+
+    Parameters
+    ----------
+    ns, ne, nph : int
+        Number of cells along cos_sun and cos_e on [0, 1] and along cos_phi on
+        [-1, 1].
+    w : float
+        Slope standard deviation [rad].
+    M, Wt : ndarray
+        Normals and weights from ``micro``.
+
+    Returns
+    -------
+    ndarray, shape (ns, ne, nph)
+        chi.
+    """
     tab = np.ones((ns, ne, nph))
     for i_s in range(ns):
         cs = (i_s + 0.5) / ns
@@ -293,6 +335,18 @@ def eval_table_cphi(tab, cs, ce, cp):
 
     cos_phi is computed from cos_psi. The result is 1 where
     sin_sun sin_e <= 1e-9, |cos_phi| > 1, cos_sun <= 0 or cos_e <= 0.
+
+    Parameters
+    ----------
+    tab : ndarray, shape (ns, ne, nph)
+        Table from ``build_table_cphi``.
+    cs, ce, cp : ndarray
+        cos_sun, cos_e and cos_psi of each point.
+
+    Returns
+    -------
+    ndarray
+        chi at each point, shape of ``cs``.
     """
     ss = np.sqrt(np.maximum(0.0, 1.0 - cs * cs))
     se = np.sqrt(np.maximum(0.0, 1.0 - ce * ce))

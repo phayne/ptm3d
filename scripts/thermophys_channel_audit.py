@@ -211,7 +211,7 @@ CASES = [
     # ---- reference arms -----------------------------------------------------
     C("moon_base", MOON_BASE, ref=None, note="Moon ico3 CPU reference"),
 
-    # ---- thermophysical: keys the parser READS on a built-in body -----------
+    # ---- thermophysical: keys the parser reads on a built-in body -----------
     C("ks_override", MOON_BASE, {"thermophysical.ks_override": 0.00296},
       note="4x Moon ks (7.4e-4)"),
     C("kd_override", MOON_BASE, {"thermophysical.kd_override": 0.014},
@@ -326,7 +326,7 @@ CASES = [
        "thermophysical.albedo_override": 0.30},
       ref="moon_map_base", note="scalar override vs a loaded map (rule 7 warning)"),
 
-    # ---- GENERIC BODY: generic_body.surface.* -------------------------------
+    # ---- generic body: generic_body.surface.* -------------------------------
     C("ast_base", AST_BASE, ref=None, note="Quickstart Asteroid reference"),
     C("gb_albedo", AST_BASE, {"generic_body.surface.albedo": 0.30}, ref="ast_base"),
     C("gb_emissivity", AST_BASE, {"generic_body.surface.emissivity": 0.80},
