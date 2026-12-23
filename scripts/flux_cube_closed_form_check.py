@@ -1,40 +1,40 @@
 #!/usr/bin/env python3
-"""Closed-form validation of the flux-cube GEOMETRY (design section 10.1).
+"""Closed-form checks of the flux-cube geometry tool on analytic planes.
 
-Builds analytic meshes whose sky fractions and view-factor row sums are known
-in closed form, runs ptm_flux_cube_geom on them, and scores the result against
-the analytic value using the estimator's OWN a-priori error bar. Nothing here
-is a hand-set tolerance.
+Builds flat PLY meshes in ``--workdir``, runs ptm_flux_cube_geom on them and
+compares the sky fractions and view-factor rows it writes (.fcg) with closed
+forms. A nonzero exit of the tool counts as a failed check, and the exit
+status is the number of failed checks.
 
-ARM 1 -- INFINITE FLAT PLANE.  Cube at h above a plane so large it fills the
-lower hemisphere. Exact:
+Arm 1, infinite plane: cubes on a 50 m lattice within 100 m of the center,
+0.1 m above an 800 m square. The exact f_sky is 1 on the zenith face, 0 on the
+nadir face and 1/2 on the four side faces. Each face's mean over the cubes must
+lie within max(3 sigma, 3/n_rays) of it, with
+sigma = sqrt(p (1 - p)/n_rays), and the closure residual must be below 1e-6.
+This tests the frame handedness, the face order and the split between sky and
+terrain.
 
-      face        f_sky   sum_j F
-      zenith        1        0
-      nadir         0        1
-      N/S/E/W      1/2      1/2
+Arm 2, finite square: one cube at h = 5 m above the center of a square of
+half-width L = 10 m. The nadir row sum must match the exact view factor from a
+differential element to a coaxial parallel square,
+F = (2/pi) [X/sqrt(1+X^2) atan(Y/sqrt(1+X^2)) + Y/sqrt(1+Y^2) atan(X/sqrt(1+Y^2))]
+with X = Y = L/h, to 3e-3 relative, and lie between the inscribed and
+circumscribed disk values L^2/(L^2+h^2) = 0.800 and 2L^2/(2L^2+h^2) = 0.889. A
+sampler uniform in solid angle would give 1 - h/sqrt(L^2+h^2) = 0.553 for the
+inscribed disk, so this arm tests the cosine weighting. The zenith f_sky must
+be 1 to within max(3/n_rays, 1e-6).
 
-  Falsifies: frame handedness, the (E,N,U) construction, which face is 'nadir',
-  and the terrain/sky channel split.
+Arm 3, flush limit: as a cube in a facet interior is lowered from 1 m to
+0.01 m, the nadir f_max must not decrease and must exceed 0.99 at 0.01 m.
 
-ARM 2 -- FINITE SQUARE PLANE, two-sided analytic bracket.  For a downward
-patch at height h above a DISK of radius a, the cosine-weighted view factor is
-exactly a^2/(a^2+h^2). A square of half-width L has an inscribed disk of radius
-L and a circumscribed disk of radius L*sqrt(2), so
-
-      L^2/(L^2+h^2)  <=  sum_j F(nadir)  <=  2L^2/(2L^2+h^2)
-
-  This is the arm that falsifies the COSINE WEIGHTING itself. A sampler that
-  drew uniformly over the hemisphere instead of cosine-weighted would report
-  1 - h/sqrt(L^2+h^2) for the inscribed disk -- 0.553 at L=10, h=5, far outside
-  the bracket [0.800, 0.889]. Getting the 1/pi normalization wrong lands outside
-  it too. Arm 1 alone cannot see either error, because at h -> 0 every weighting
-  gives 1.
+Arm 4, cube on a mesh vertex: at 0.01 m above a vertex shared by six facets,
+the nadir view is split among them (about 1/4 for each of the two facets
+with a right angle at the vertex, about 1/8 for the other four), and f_max
+must stay below 0.5, so that f_max reveals a cube sitting on a vertex.
 
 Usage:
   python3 scripts/flux_cube_closed_form_check.py \\
       --bin build/bin/ptm_flux_cube_geom --workdir /tmp/fcvalidate --n-rays 16384
-Exit code = number of failures.
 """
 
 import argparse
@@ -44,7 +44,7 @@ import struct
 import subprocess
 import sys
 
-R_BODY = 1737400.0  # m; places the analytic patches at a plausible planetary radius
+R_BODY = 1737400.0  # Radius at which the planes are placed [m]
 
 # --- on-disk layouts, mirroring src/cpp/fluxcubes/flux_cube_format.h (packed) ---
 HDR_FMT = "<4sIIIQdQQddddddIIQdddd12ddII"
@@ -54,6 +54,7 @@ FACE_NAMES = ["zenith", "nadir", "north", "south", "east", "west"]
 
 
 def write_ply(path, verts, faces):
+    """Write a binary little-endian PLY of float32 vertices and int32 triangles."""
     with open(path, "wb") as f:
         f.write(b"ply\n")
         f.write(b"format binary_little_endian 1.0\n")
@@ -69,10 +70,27 @@ def write_ply(path, verts, faces):
 
 
 def make_plane(path, half_extent, cell, offset=0.0):
-    """Flat square patch tangent to the body at lat=0, lon=0 (surface normal +x).
+    """Write a flat square patch tangent to the body at lat 0, lon 0 (normal +x).
 
-    Vertices are emitted at radius R_BODY so the tool's outward-normal test
-    (dot with the radial direction) resolves exactly as it does on a real mesh.
+    The vertices lie in the plane x = R_BODY, so the tool's outward-normal
+    test against the radial direction resolves as on a real mesh.
+
+    Parameters
+    ----------
+    path : str
+        PLY file to write.
+    half_extent : float
+        Half-width of the square [m].
+    cell : float
+        Grid spacing [m]. Each cell is split into two triangles.
+    offset : float, optional
+        Shift of the grid along both in-plane axes [m]. Default 0.0 puts a
+        vertex at the lattice origin.
+
+    Returns
+    -------
+    tuple of int
+        Number of vertices and of triangles.
     """
     n = int(round(2 * half_extent / cell)) + 1
     verts, faces = [], []
@@ -93,6 +111,12 @@ def make_plane(path, half_extent, cell, offset=0.0):
 
 
 def read_fcg(path):
+    """Read the header and patch records of a .fcg cache.
+
+    Returns a dict with n_cubes, n_faces, total_nnz, height_m [m], n_rays and
+    patches, a list of dicts with row_len, f_sky, f_ring, f_max, closure and
+    tv per patch (cube-major, face-minor).
+    """
     with open(path, "rb") as f:
         blob = f.read()
     hdr_size = struct.calcsize(HDR_FMT)
@@ -113,6 +137,32 @@ def read_fcg(path):
 
 
 def run_geom(binpath, core, out, height, spacing, radius, n_rays, extra=None):
+    """Run ptm_flux_cube_geom centered at lat 0, lon 0, cube edge 0.1 m, 8 threads.
+
+    Parameters
+    ----------
+    binpath : str
+        The ptm_flux_cube_geom executable.
+    core : str
+        Mesh PLY.
+    out : str
+        Geometry cache (.fcg) to write.
+    height : float
+        Cube height above the surface [m].
+    spacing : float
+        Lattice spacing [m].
+    radius : float
+        Lattice radius about the center [m].
+    n_rays : int
+        Rays per cube face.
+    extra : list of str, optional
+        Further command-line arguments.
+
+    Returns
+    -------
+    subprocess.CompletedProcess
+        With captured stdout and stderr.
+    """
     cmd = [binpath, "--core", core, "--out", out,
            "--center-lat", "0", "--center-lon", "0",
            "--spacing", str(spacing), "--radius", str(radius),
@@ -124,7 +174,7 @@ def run_geom(binpath, core, out, height, spacing, radius, n_rays, extra=None):
 
 
 def arm1(binpath, workdir, n_rays, fails):
-    """Infinite plane: exact f_sky per face orientation."""
+    """Arm 1: f_sky per face above an 800 m plane against 1, 0 and 1/2."""
     plane = os.path.join(workdir, "plane_big.ply")
     nv, nf = make_plane(plane, 400.0, 1.0)
     out = os.path.join(workdir, "plane_big.fcg")
@@ -159,22 +209,18 @@ def arm1(binpath, workdir, n_rays, fails):
 
 
 def arm2(binpath, workdir, n_rays, fails):
-    """Finite square plane: two-sided analytic bracket on the nadir row sum."""
+    """Arm 2: nadir row sum above a 20 m square against the exact view factor."""
     L, h = 10.0, 5.0
     plane = os.path.join(workdir, "plane_small.ply")
     nv, nf = make_plane(plane, L, 0.25)
     out = os.path.join(workdir, "plane_small.fcg")
-    # One cube only, at the plane center, so the bracket is exact (an off-center
-    # cube would see an asymmetric square and the inscribed-disk bound would not
-    # apply).
+    # One cube only, at the plane center: the closed form and the disk bounds
+    # hold for a coaxial square.
     r = run_geom(binpath, plane, out, h, 100.0, 1.0, n_rays)
-    # EXACT closed form (minor 9): differential planar element to a coaxial,
-    # directly-opposed square 2L x 2L at height h --
-    #   F = (2/pi) [ X/sqrt(1+X^2) * atan(Y/sqrt(1+X^2))
-    #              + Y/sqrt(1+Y^2) * atan(X/sqrt(1+Y^2)) ],  X = Y = L/h.
-    # The inscribed/circumscribed disk BRACKET below is retained only as a sanity
-    # frame; quoting a bracket where an exact value exists under-claims the test
-    # by ~2 orders of magnitude.
+    # View factor from a differential element to a coaxial parallel square
+    # 2L x 2L at height h, four times the corner-rectangle form:
+    #   F = (2/pi) [X/sqrt(1+X^2) atan(Y/sqrt(1+X^2)) + Y/sqrt(1+Y^2) atan(X/sqrt(1+Y^2))]
+    # with X = Y = L/h. The inscribed and circumscribed disk values bound it.
     X = Y = L / h
     rx = math.sqrt(1.0 + X * X)
     ry = math.sqrt(1.0 + Y * Y)
@@ -198,7 +244,7 @@ def arm2(binpath, workdir, n_rays, fails):
     sumF = 1.0 - nad["f_sky"] - nad["f_ring"]
     zen = fcg["patches"][0]
     rel = abs(sumF - exact) / exact
-    ok = rel < 3e-3          # scored against the EXACT value, not the bracket
+    ok = rel < 3e-3          # Tolerance on the exact value
     if not ok:
         fails.append("arm2: nadir sum_j F = %.6f vs exact %.6f (rel %.2e)" % (sumF, exact, rel))
     print("  EXACT closed form (differential element -> coaxial square): %.6f" % exact)
@@ -219,16 +265,11 @@ def arm2(binpath, workdir, n_rays, fails):
 
 
 def arm3(binpath, workdir, n_rays, fails):
-    """FLUSH LIMIT (design section 10.4), in its geometric form.
+    """Arm 3: nadir f_max rises toward 1 as the cube is lowered onto one facet.
 
-    As the patch is lowered onto a facet, its ray-traced view-factor row must
-    converge to that single facet: f_max -> 1 and n_faces_50pct -> 1. This is
-    the one arm that compares the cube's ray-traced row against the real
-    triangulation rather than against an analytic surface, and it is monotone
-    or it is wrong.
-
-    The plane is deliberately OFFSET by a third of a cell so the lattice origin
-    lands in a triangle INTERIOR. See arm 4 for why that matters.
+    Heights 1, 0.1 and 0.01 m over a plane of 1 m cells shifted by 0.37 m, so
+    the cube lies in a triangle interior. f_max must not decrease with falling
+    height and must exceed 0.99 at 0.01 m.
     """
     L, cell = 50.0, 1.0
     plane = os.path.join(workdir, "plane_offset.ply")
@@ -263,21 +304,13 @@ def arm3(binpath, workdir, n_rays, fails):
 
 
 def arm4(binpath, workdir, n_rays, fails):
-    """VERTEX DEGENERACY -- a disclosure test, not a defect test.
+    """Arm 4: nadir f_max stays below 0.5 for a cube on a mesh vertex.
 
-    On a REGULAR mesh a lattice-aligned cube grid can land exactly on a mesh
-    vertex. The nadir patch is then a 4-way average of the facets meeting there
-    and f_max saturates at ~1/4 no matter how far the cube is lowered -- it never
-    becomes the single-facet sensor the height factor is chosen to produce.
-
-    This is not a bug in the estimator: the answer is correct for that geometry.
-    It is a property a consumer must be able to SEE, which is exactly why f_max
-    and n_faces_50pct are emitted per patch. This arm asserts that the
-    diagnostic actually reveals it, so the disclosure cannot quietly stop
-    working.
-
-    lunar polar site A is an irregular Delaunay triangulation and does not show this
-    (measured nadir f_max p50 = 0.85), but a regularly-gridded DEM might.
+    On a regular mesh a lattice cube can sit on a vertex, where the nadir row
+    is shared among the facets meeting there, the largest share being about
+    1/4 on this grid, however low the cube is. The result is correct for that
+    geometry, and f_max is the per-patch diagnostic that shows it. The cube is
+    0.01 m above a vertex of an unshifted 1 m grid.
     """
     L, cell = 50.0, 1.0
     plane = os.path.join(workdir, "plane_aligned.ply")
@@ -301,6 +334,7 @@ def arm4(binpath, workdir, n_rays, fails):
 
 
 def main():
+    """Run the four arms and return the number of failed checks."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
     ap.add_argument("--workdir", required=True)

@@ -1,30 +1,23 @@
 #!/usr/bin/env python3
-"""Read a PTM3D flux-cube binary (.fcb), QA it, and package it as HDF5.
+"""Read a PTM3D flux-cube output file (.fcb), check it, and write it as HDF5.
 
-The engine writes .fcb; HDF5 is produced here rather than in C++ because the
-repo declares HDF5 OFF by default in-tree "to avoid link issues on macOS/Conda"
-(src/cpp/viewshed/CMakeLists.txt), and adding an HDF5 link to the production
-binary mid-campaign would change its provenance for every remaining site run in
-order to serve a file format. The requirement -- CSV and HDF5 -- is met; only
-the producer moves.
+The engine writes the .fcb (layout in src/cpp/fluxcubes/flux_cube_format.h).
+This script prints a summary of the file, runs the checks below with ``--qa``,
+and with ``--out`` writes the same content as HDF5 (needs h5py and NumPy). The
+exit status is 1 if the input is not an FCB1 file, a check fails or the
+``--fcg`` cache cannot be read, and 0 otherwise.
 
-QA is not optional decoration. `--qa` runs checks that can FAIL:
+Checks run by ``--qa``: total equals the sum of the five components to
+1e-9 W m^-2. No value is NaN, Inf or below -1e-12. The median over cubes and
+steps of nadir terrain_ir / (0.95 sigma T_face^4 (1 - f_sky - f_ring)) lies in
+[0.95, 1.05] (not run without NumPy). With ``--fcg``, nadir terrain_ir >=
+0.90 sigma T_face^4 F_own at every cube and step, where F_own is the view factor
+of the facet beneath the cube in its own nadir row. This last check fails on a
+wrong cube-to-facet mapping, and without ``--fcg`` it is reported as not run.
 
-  * total == sum of the five components, exactly (the writer builds it that way,
-    so any drift means the file is corrupt or mis-strided);
-  * f_sky + sum_j F + f_ring == 1 per patch;
-  * no NaN or negative irradiance anywhere;
-  * nadir terrain_ir >= eps*sigma*T_face^4 * F_own, i.e. the face beneath cannot
-    contribute less than its own emission times its own view factor F_own, read
-    from the geometry cache given with --fcg (without it this check is reported
-    as NOT RUN). This is the check that catches a mis-indexed cube -> face
-    mapping, which every purely structural check would pass.
-
-IMPORTANT, and carried into every output file: terrain_vis and terrain_ir are
-CORE-MESH ONLY. The occluder ring is a shadow-only body with no thermal
-solution and therefore no radiosity, so its contribution is absent. The omitted
-irradiance on a patch is bounded by f_ring * sigma*T_ring^4 for any assumed
-ring temperature; f_ring is stored per patch so a consumer can apply that bound.
+terrain_vis and terrain_ir include the core mesh only. The occluder ring has no
+thermal solution and therefore no radiosity, so the irradiance omitted on a
+patch is f_ring B_ring for a ring radiosity B_ring. f_ring is stored per patch.
 
 Usage:
   python3 scripts/ptm_flux_cubes_to_hdf5.py <run>/flux_cubes/flux_cubes.fcb \\
@@ -95,14 +88,10 @@ MATRIX_NOTE = (
     "against the cold sink should use this generation, not the pre-fix one."
 )
 
-# v3 is archived rather than deleted, same reason as v1 and v2: a superseded
-# statement has to be recognizable in copies already circulating.
-# american-english: allow-begin -- ARCHIVED SUMMARY, VERBATIM. These strings
-# reproduce text that has already been shipped in earlier files, and their
-# whole purpose is that a reader holding a circulating copy can match it
-# against this one. Americanizing the spelling would break exactly that
-# match, so the checker is told to leave them alone rather than the text
-# being edited to satisfy it.
+# Earlier versions of the summary, written to every file so that a copy of a
+# superseded summary can be recognized. Each is the text as first written, so
+# its spelling is exempt from the American English check.
+# american-english: allow-begin (verbatim archived summary)
 SUMMARY_V3 = (
     "SUPERSEDED by v4 -- do not forward. v3 was correct in substance (it already withdrew the "
     "zenith flag and named the assembler defect) but it described data computed against the "
@@ -111,15 +100,7 @@ SUMMARY_V3 = (
     "and replaced.")
 # american-english: allow-end
 
-# v2 is archived rather than deleted, for the same reason v1 was: a caveat that
-# has been WITHDRAWN must be recognizable in copies already in circulation, and
-# a sibling attribute does not travel with a pasted sentence.
-# american-english: allow-begin -- ARCHIVED SUMMARY, VERBATIM. These strings
-# reproduce text that has already been shipped in earlier files, and their
-# whole purpose is that a reader holding a circulating copy can match it
-# against this one. Americanizing the spelling would break exactly that
-# match, so the checker is told to leave them alone rather than the text
-# being edited to satisfy it.
+# american-english: allow-begin (verbatim archived summary)
 SUMMARY_V2 = (
     "SUPERSEDED -- do not forward. This v2 sentence flagged the zenith terrain_ir column as "
     "'NOT ENGINEERING-GRADE ... use that one column as indicative only', attributing a 0.51x "
@@ -130,18 +111,7 @@ SUMMARY_V2 = (
     "Retained only so a copy already in circulation can be recognised and replaced by v3.")
 # american-english: allow-end
 
-# v1 is archived in the file rather than deleted. The physics review's reason for replacing it
-# is the reason it is archived and not silently dropped: a sibling caveat
-# attribute does not travel with a copy-pasted sentence, so v1 -- which is now
-# false in three places, including telling the reader to carry margin in ONE
-# direction on a term that is now two-sided -- must be visibly superseded rather
-# than left to circulate.
-# american-english: allow-begin -- ARCHIVED SUMMARY, VERBATIM. These strings
-# reproduce text that has already been shipped in earlier files, and their
-# whole purpose is that a reader holding a circulating copy can match it
-# against this one. Americanizing the spelling would break exactly that
-# match, so the checker is told to leave them alone rather than the text
-# being edited to satisfy it.
+# american-english: allow-begin (verbatim archived summary)
 SUMMARY_V1 = (
     "SUPERSEDED -- do not forward. This v1 sentence predates the finite-solar-disk fix and the "
     "FC-08 measurement. It is false in three places: it calls the direct-solar term a binary "
@@ -173,6 +143,30 @@ UNITS_NOTE = (
 
 
 def read_fcb(path):
+    """Read a flux-cube output file (.fcb) into a dict.
+
+    Parameters
+    ----------
+    path : str
+        The .fcb file.
+
+    Returns
+    -------
+    dict
+        The header fields (n_cubes, n_faces, n_comp, n_steps,
+        equilibration_steps, total_time_steps, height_m, edge_m, spacing_m,
+        radius_m, frame_origin, frame_east, frame_north, frame_up) and the
+        blocks: flux (flat, indexed by :func:`idx`) [W m^-2], t_face
+        (cube-major, n_cubes * n_steps) [K], penumbral, f_sky, f_ring, f_max
+        (each n_cubes * n_faces), cubes (CubeRecord tuples), et [s past
+        J2000], utc, meta (the parsed header JSON, {} if absent or
+        unparsable) and names ([] if the file has no names block).
+
+    Raises
+    ------
+    SystemExit
+        If the magic is not FCB1.
+    """
     with open(path, "rb") as f:
         blob = f.read()
     hs = struct.calcsize(FCB_HDR)
@@ -224,12 +218,19 @@ def read_fcb(path):
 def read_provenance(path):
     """Parse a run's provenance.txt into a dict.
 
-    The engine did not populate PassInputs::provenance_json for the two
-    delivered products, so their .fcb headers carry no engine identity at all.
-    Rather than re-run 40 minutes of GPU to fix a header, the packager can be
-    pointed at the run's own provenance.txt and config_used.yaml and inject the
-    same fields. Future runs get it from the engine directly; this path exists
-    so an already-delivered product can be made self-describing.
+    Used to write the engine identity into the HDF5 file when the .fcb header
+    JSON does not carry it. Blank lines, lines starting with '#' and lines
+    without '=' are skipped.
+
+    Parameters
+    ----------
+    path : str
+        The provenance.txt of the run that wrote the .fcb.
+
+    Returns
+    -------
+    dict
+        Key to value, both stripped strings. Empty if the file cannot be read.
     """
     out = {}
     try:
@@ -245,6 +246,7 @@ def read_provenance(path):
 
 
 def file_md5(path):
+    """MD5 hex digest of a file, or None if it cannot be read."""
     import hashlib
     h = hashlib.md5()
     try:
@@ -257,7 +259,7 @@ def file_md5(path):
 
 
 def ply_face_count(path):
-    """`element face <n>` from a PLY header, or None if it cannot be read."""
+    """Face count from the ``element face <n>`` line of a PLY header, or None."""
     import re as _re
     try:
         with open(path, "rb") as f:
@@ -273,28 +275,34 @@ def ply_face_count(path):
 
 
 def read_face_stat_bin(path, expect_faces=None, expect_source=""):
-    """Read one `statistics/*.bin`: a uint32 face count, then that many float32.
+    """Read one ``statistics/*.bin``: a uint32 face count, then that many float32.
 
-    Flux-cube statistics header. This function existed here as a bare
-    ``np.fromfile(path, dtype=float32)``, which reads the 4-byte face-count
-    HEADER as if it were the first face's value and shifts every face by one
-    index -- the statistics-header off-by-one bug class, recurring in a script written after that bug was
-    fixed in `ptm_qa.py`. On the site A product it reported "2397891 faces" for a
-    2,397,890-face mesh, and every temperature it then reduced belonged to the
-    face before it. The consumer here takes a median over 2.4M faces, so the
-    delivered number was unharmed; the next consumer need not be.
+    The file length must be ``4 + 4 n`` bytes for the count n in its header,
+    which catches a truncated file or one of another format. When
+    ``expect_faces`` is given, n must equal it, which catches a statistics file
+    from another run or mesh.
 
-    Two independent checks, because the header alone cannot catch a truncated
-    or foreign file:
+    Parameters
+    ----------
+    path : str
+        The statistics file, e.g. ``<run>/statistics/temperature_max.bin``.
+    expect_faces : int, optional
+        Face count of the product's core mesh. Not checked when None.
+    expect_source : str, optional
+        Where ``expect_faces`` came from, for the error message.
 
-    * **length**, which is the check the flux-cube reader learned the hard way
-      (a wrong record size does not raise -- it lands in a neighboring block and
-      returns plausible numbers). The file must be exactly ``4 + 4*n`` bytes.
-    * **identity**, against the face count this product says its core mesh has.
-      A statistics file from a different run is a silent wrong answer otherwise.
+    Returns
+    -------
+    numpy.ndarray
+        The n float32 values, shape (n,).
 
-    Raises ValueError on either. A packager that cannot verify its input should
-    refuse, not average it.
+    Raises
+    ------
+    ValueError
+        If the file is shorter than 4 bytes, its length does not match the
+        header, or the face count differs from ``expect_faces``.
+    OSError
+        If the file cannot be read.
     """
     import os as _os
 
@@ -323,12 +331,28 @@ def read_face_stat_bin(path, expect_faces=None, expect_source=""):
 
 
 def idx(d, cu, fa, co, st):
+    """Index of (cube, face, component, step) in the flat flux array of :func:`read_fcb`."""
     return ((cu * d["n_faces"] + fa) * d["n_comp"] + co) * d["n_steps"] + st
 
 
 def qa(d, fcg=None, not_run=None):
-    """Run the QA checks. Returns the list of failures; checks that could not
-    run are appended to `not_run` (a list) when one is given."""
+    """Run the ``--qa`` checks and print each result.
+
+    Parameters
+    ----------
+    d : dict
+        The product, from :func:`read_fcb`.
+    fcg : dict, optional
+        The geometry cache, from :func:`read_fcg_rows`. Without it the
+        emission-floor check of the facet beneath is not run.
+    not_run : list, optional
+        Names of checks that could not run are appended here.
+
+    Returns
+    -------
+    list of str
+        One message per failed check, empty when all checks that ran passed.
+    """
     if not_run is None:
         not_run = []
     fails = []
@@ -360,13 +384,9 @@ def qa(d, fcg=None, not_run=None):
     if n_neg:
         fails.append("%d negative flux values" % n_neg)
 
-    # Minor 8: the ONE-SIDED check below pads eps to 0.90 against a model eps of
-    # 0.95, so its "margin" is mostly the padding -- at the model's own eps the
-    # one-sided ratio is 1.0025, a near-tautology. The TWO-SIDED ratio
-    #     tIR_nadir / (eps*sigma*T_face^4 * sum_j F)
-    # is the meaningful statistic: it is the flush limit in disguise, and it
-    # should sit at 1 when the nadir patch is dominated by the facet beneath.
-    # Reported first, and it is not padded.
+    # Two-sided nadir ratio tIR_nadir / (eps sigma T_face^4 sum_j F) at eps = 0.95,
+    # with sum_j F = 1 - f_sky - f_ring. It is near 1 when the facet beneath
+    # dominates the nadir view, so its median must lie in [0.95, 1.05].
     try:
         import numpy as _np
         Fl = _np.asarray(d["flux"], dtype=_np.float64).reshape(nc, nf, d["n_comp"], ns)
@@ -386,16 +406,12 @@ def qa(d, fcg=None, not_run=None):
     except ImportError:
         pass
 
-    # The emission floor of the facet beneath (PTM-609). T_face is the
-    # temperature of the DROP-RAY facet, so the floor must use THAT facet's own
-    # view factor F_own from the nadir row. The previous check multiplied it by
-    # f_max, the largest entry in the row whoever owns it; once the cube is high
-    # enough for the nadir row to widen (h >~ 0.6 m on a 1 m mesh) the two are
-    # different facets and correct data FAILED. F_own is in the geometry cache,
-    # not the .fcb, so the check needs --fcg. Without it the check is NOT RUN,
-    # and the report says so.
-    eps_lo = 0.90          # PADDED floor; see the note above -- retained only as
-                           # a crude one-sided guard, not quoted as a margin
+    # One-sided emission floor of the facet beneath. T_face belongs to the facet
+    # hit by the vertical ray below the cube, so the floor uses that facet's own
+    # view factor F_own from the nadir row. f_max is not used: once the nadir
+    # row widens, its largest entry can belong to another facet. F_own is in
+    # the geometry cache, not the .fcb, so the check needs --fcg.
+    eps_lo = 0.90          # Emissivity padded below 0.95, a one-sided bound
     if fcg is None:
         print("  nadir terrain_ir >= eps*sigma*T^4*F_own   NOT RUN: needs --fcg <cache>, "
               "which holds the view factor of the facet beneath (F_own)")
@@ -435,8 +451,27 @@ PATCH_FMT = "<QIIffffff"
 
 
 def read_fcg_rows(path):
-    """The parts of a .fcg geometry cache the QA needs: header fields, the cube
-    records, and each patch's view-factor row (flux_cube_format.h)."""
+    """Read the parts of a .fcg geometry cache that the QA needs.
+
+    Parameters
+    ----------
+    path : str
+        The .fcg file (layout in flux_cube_format.h).
+
+    Returns
+    -------
+    dict
+        n_cubes, n_faces, height_m [m], cubes (CubeRecord tuples), patches
+        (PatchRecord tuples) and the concatenated view-factor rows cols
+        (facet indices) and vals.
+
+    Raises
+    ------
+    ValueError
+        If the magic is not FCG1 or a patch row runs past the stored entries.
+    struct.error
+        If the file is shorter than its header and records require.
+    """
     with open(path, "rb") as f:
         blob = f.read()
     hs = struct.calcsize(FCG_HDR)
@@ -463,10 +498,25 @@ def read_fcg_rows(path):
 
 
 def fcg_own_nadir_vf(d, fcg, fails):
-    """F_own[cube]: the view factor of the facet beneath each cube in its nadir
-    row. Returns None (with a FAIL recorded) when the cache does not describe
-    this product, or when a facet beneath is absent from its own nadir row --
-    which is what a mis-indexed cube -> face mapping looks like."""
+    """View factor F_own of the facet beneath each cube, from its nadir row.
+
+    Parameters
+    ----------
+    d : dict
+        The product, from :func:`read_fcb`.
+    fcg : dict
+        The geometry cache, from :func:`read_fcg_rows`.
+    fails : list
+        A failure message is appended here when None is returned.
+
+    Returns
+    -------
+    list of float or None
+        F_own per cube. None if the cache has another cube or face count,
+        other facets beneath or another height than the product, or if a
+        facet beneath is absent from its own nadir row (a wrong cube-to-facet
+        mapping).
+    """
     nc, nf = d["n_cubes"], d["n_faces"]
     if fcg["n_cubes"] != nc or fcg["n_faces"] != nf:
         fails.append("--fcg describes %d cubes x %d faces, the .fcb %d x %d: not this "
@@ -500,6 +550,7 @@ def fcg_own_nadir_vf(d, fcg, fails):
 
 
 def summarize(d):
+    """Print the header, per-face component maxima, T_face range, penumbral count and f_ring."""
     nc, nf, ns = d["n_cubes"], d["n_faces"], d["n_steps"]
     print("\n--- file ---")
     print("  cubes %d, faces %d, components %d, output steps %d"
@@ -540,6 +591,28 @@ def summarize(d):
 
 
 def write_hdf5(d, out, prov=None, core_B_p50=None, extra=None):
+    """Write the product as HDF5, with units, definitions and provenance attributes.
+
+    Parameters
+    ----------
+    d : dict
+        The product, from :func:`read_fcb`.
+    out : str
+        HDF5 file to write.
+    prov : dict, optional
+        Parsed provenance.txt (:func:`read_provenance`). Without it the root
+        carries a ``provenance_warning`` attribute.
+    core_B_p50 : float, optional
+        Median core radiosity [W m^-2]. When given, /geometry/missing_ring_flux_Wm2
+        = f_ring core_B_p50 is written.
+    extra : dict, optional
+        Root attributes written last, so they take precedence over ``prov``.
+
+    Returns
+    -------
+    bool
+        True if written, False if h5py or NumPy cannot be imported.
+    """
     try:
         import h5py
         import numpy as np
@@ -581,9 +654,8 @@ def write_hdf5(d, out, prov=None, core_B_p50=None, extra=None):
         g = h.create_group("geometry")
         for name, key in (("f_sky", "f_sky"), ("f_ring", "f_ring"), ("f_max", "f_max")):
             g.create_dataset(name, data=np.asarray(d[key], np.float32).reshape(nc, nf))
-        # Finding 5 minor: every geometry dataset gets a definition, including
-        # the fact that f_sky is COSINE-weighted -- an unlabeled "sky fraction"
-        # invites a solid-angle reading, which is a different number.
+        # Each geometry dataset carries a definition. f_sky is cosine-weighted,
+        # which differs from a solid-angle fraction.
         g["f_sky"].attrs["units"] = "dimensionless"
         g["f_sky"].attrs["definition"] = (
             "COSINE-WEIGHTED fraction of the patch hemisphere that escapes to space. "
@@ -595,8 +667,8 @@ def write_hdf5(d, out, prov=None, core_B_p50=None, extra=None):
             "ring, which carries no thermal solution and therefore contributes no flux.")
         g["f_ring"].attrs["note"] = RING_NOTE
         g["f_max"].attrs["units"] = "dimensionless"
-        # Finding 4: emit the missing ring flux per patch, anchored on the CORE
-        # mesh's own measured radiosity rather than on a guessed temperature.
+        # Missing ring flux per patch, scaled from the core mesh's own median
+        # radiosity (--temperature-max).
         if core_B_p50:
             miss = np.asarray(d["f_ring"], np.float64).reshape(nc, nf) * float(core_B_p50)
             ds2 = g.create_dataset("missing_ring_flux_Wm2", data=miss.astype(np.float32))
@@ -667,7 +739,7 @@ def write_hdf5(d, out, prov=None, core_B_p50=None, extra=None):
         h.attrs["summary_v3"] = SUMMARY_V3
         h.attrs["summary_version"] = 4
         h.attrs["matrix_note"] = MATRIX_NOTE
-        # --- Finding 3: the normative orientation frame, in the file itself ---
+        # --- Face and component order, and the site frame ---
         h.attrs["face_order"] = [x.encode() for x in FACE_NAMES]
         h.attrs["component_order"] = [x.encode() for x in COMP_NAMES]
         h.attrs["frame"] = (
@@ -679,13 +751,12 @@ def write_hdf5(d, out, prov=None, core_B_p50=None, extra=None):
                       ("frame_north", "frame_north_unit"), ("frame_up", "frame_up_unit")):
             if k in d:
                 h.attrs[nm] = np.asarray(d[k], dtype=np.float64)
-        # --- Finding 3: engine / config / mesh identity ---
+        # --- Engine, config and mesh identity ---
         if prov:
             for k in ("engine_git_sha", "engine_binary_md5", "config_md5", "config_used_path",
                       "engine_build_type", "engine_working_tree", "hostname", "run_started_utc"):
-                # `extra` is applied AFTER this block and deliberately wins: an
-                # explicit --engine-sha is a correction of what the binary
-                # recorded, so it must not be overwritten by the wrong value.
+                # Keys in `extra` are written below and take precedence, so
+                # --engine-sha replaces the sha the binary recorded.
                 if k in prov and k not in (extra or {}):
                     h.attrs[k] = prov[k]
             h.attrs["provenance_source"] = "run provenance.txt (injected by the packager)"
@@ -706,6 +777,10 @@ def write_hdf5(d, out, prov=None, core_B_p50=None, extra=None):
 
 
 def main():
+    """Summarize, check and package one .fcb.
+
+    Returns 1 if a check failed or the --fcg cache could not be read, else 0.
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument("fcb")
     ap.add_argument("--out", default=None, help="HDF5 output path")
@@ -750,6 +825,8 @@ def main():
         extra["fcg_path"] = a.fcg
         extra["fcg_md5"] = file_md5(a.fcg) or "unavailable"
     if a.matrix_csr:
+        # Record the CSR header (n, geometry hash, nnz) and the file size, not
+        # an MD5 of the whole matrix.
         import os as _os, struct as _st
         extra["matrix_csr_path"] = a.matrix_csr
         try:
@@ -772,10 +849,9 @@ def main():
         extra["engine_tree_state"] = a.engine_tree_state
     core_B = None
     if a.temperature_max:
-        # The face count to check the statistics file against, in order of
-        # authority: the core PLY the caller named, then the count the engine
-        # wrote into this product's own provenance JSON. Neither is required --
-        # the length check inside read_face_stat_bin always runs.
+        # Face count to check the statistics file against: the core PLY given
+        # with --core-mesh, else n_faces_core from the .fcb header JSON. With
+        # neither, only the length check of read_face_stat_bin runs.
         expect, src = None, ""
         if a.core_mesh:
             expect = ply_face_count(a.core_mesh)
@@ -797,9 +873,8 @@ def main():
                   % (core_B, a.emissivity, T.size, n_all,
                      "" if expect is None else ", face count checked against %s" % src))
         except (OSError, ValueError, ImportError) as e:
-            # Narrower than the `except Exception` this replaced: a malformed
-            # or foreign statistics file, a missing one, or no NumPy. A defect
-            # in the arithmetic below is no longer swallowed as "could not read".
+            # A missing, malformed or foreign statistics file, or no NumPy,
+            # omits the ring estimate. Any other error propagates.
             print("  could not read --temperature-max (%s); ring bound will be omitted" % e)
     summarize(d)
     not_run = []

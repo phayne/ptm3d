@@ -1,45 +1,52 @@
 #!/usr/bin/env python3
-"""Primary phase law (illumination.primary_phase_function): config and engine gates.
+"""Primary phase law (illumination.primary_phase_function): config and engine checks.
 
-Runs ``ptm_thermal_sim`` on small generated configs and checks:
+Runs ``ptm_thermal_sim`` on small generated configs in a temporary directory
+(or ``--keep DIR``) and checks:
 
-  P1  the Python mirror of EARTH_EMPIRICAL_PHASE_COEFFS
-      (scripts/ptm_primary_flux_check.py) equals the C++ header's, so the
-      acceptance harness cannot drift from the engine;
-  C1  an unknown law is refused by --validate-config (rc 1, named);
-  C2  auto, lambert and earth_empirical are accepted by --validate-config;
-  C3  earth_empirical on a body whose primary is not Earth (Europa: Jupiter)
-      is refused at launch, before SPICE, with a message naming the override;
-  C4  with primary_phase_function_force_any_primary: true it is not refused,
-      and the run warns that Earth's curve is applied to another primary;
-  E1  engine vs an independent SPICE evaluation (spiceypy, the engine's own
-      kernels and ephemeris convention) on the Moon over one synodic month at
-      1 h cadence: on every face whose view of Earth is clear (whole disk above
-      the face plane at every step), primary_reflected agrees with the closed
-      form to 1e-6 relative at every step with E > 1e-6 W m^-2, for both
-      `lambert` and `earth_empirical`;
-  E2  the run-mean ratio earth_empirical / lambert over those faces equals the
-      independent ratio to 1e-3;
-  E3  only Earth's reflected light changes: direct_solar is byte-identical
-      between the two laws; primary_ir is byte-identical with the per-face ray
-      budget off (PTM_PRIMARY_DISK_BUDGET=0) and, with it on, differs only inside
-      the budget (|dIR| <= 2 dq; the budget prices the disk's visibility against
-      the face's full Earth flux, reflected light included); every face-step
-      whose primary_reflected differs has Earth above its horizon;
-  E4  provenance.txt records the requested and resolved law;
-  E5  the default: a Moon run that does not set the key (auto) is
-      byte-identical to `earth_empirical` in every per-step flux and every
-      statistics file, and its provenance says auto resolves to
-      earth_empirical; the same config with `--primary-phase-function lambert`
-      is byte-identical to `lambert` (the kill switch for comparisons across
-      the change of default);
-  C5  an unknown --primary-phase-function value is refused by
-      --validate-config (rc 1, named).
+  P1  EARTH_EMPIRICAL_PHASE_COEFFS in scripts/ptm_primary_flux_check.py equals
+      the array in src/cpp/illumination/primary_disk.h.
+  C1  --validate-config exits 1 on an unknown law and names the value.
+  C2  auto, lambert and earth_empirical are accepted by --validate-config.
+  C3  A run with earth_empirical on Europa, whose primary is Jupiter, exits 1
+      with a message naming the primary and the override key
+      primary_phase_function_force_any_primary.
+  C4  With that key set to true the C3 message is absent and the run warns
+      that Earth's phase curve and Bond albedo 0.294 are applied to JUPITER.
+  C5  --validate-config exits 1 on an unknown --primary-phase-function value
+      and names the value.
+  E1  Four Moon runs over one synodic month (709 steps, about 1 h apart), each
+      law with the per-face ray budget on and off, must complete (E0). The two
+      runs with the budget on are compared with an independent closed-form
+      evaluation from spiceypy
+      geometry (the engine's kernels and its LT+S, IAU_MOON convention, no
+      engine code). On every face whose view of Earth is clear at every step
+      (cosine to Earth above sin(alpha_max) + 0.02, alpha_max the largest
+      angular radius of Earth), primary_reflected agrees to 1e-6 relative
+      wherever the evaluation exceeds 1e-6 W m^-2, for both laws. At least 5
+      such faces are required.
+  E2  The run-mean ratio earth_empirical / lambert over those faces matches
+      the independent ratio to 1e-3.
+  E3  Only Earth's reflected light changes with the law. direct_solar is
+      identical byte for byte between the laws with the per-face ray budget
+      on and off. primary_ir is identical with the budget off
+      (PTM_PRIMARY_DISK_BUDGET=0), and with it on it differs by at most 2 dq,
+      where dq is the flux of a 0.163 K rise above the geothermal floor
+      temperature. primary_reflected changes only at face-steps where
+      primary_ir is positive.
+  E4  provenance.txt records the requested law and has a
+      primary_phase_function_effect line.
+  E5  A Moon run that does not set the key (auto) writes every .bin file
+      identical to the earth_empirical run, and its provenance records that
+      auto resolved to earth_empirical. The same config run with
+      --primary-phase-function lambert matches the lambert run and its
+      provenance records lambert.
 
 E1-E5 need the Moon SPICE kernels (python3 scripts/fetch_kernels.py --bodies
-moon) and spiceypy; without either they are SKIPPED with the reason printed,
-and the verdict line says so. Nothing here reads a path outside the repository
-and a temporary directory.
+moon) and spiceypy. Without either they are skipped with the reason printed,
+and the verdict line reports the skip. The last line is "[test_earth_phase_function]"
+followed by PASS or FAIL. The exit status is 1 if any check fails and 0
+otherwise.
 
 Usage: python3 scripts/test_earth_phase_function.py [--binary build/bin/ptm_thermal_sim]
                                                     [--threads N] [--keep DIR]
@@ -59,26 +66,52 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 import ptm_primary_flux_check as pfc  # noqa: E402
 
-# Engine constants (src/cpp/constants/constants.cpp), restated: the point of
-# E1 is an evaluation that does not call engine code.
+# Engine constants (src/cpp/constants/constants.cpp), restated here so that the
+# independent evaluation of E1 does not call engine code.
 S0, KM_PER_AU, R_EARTH, A_BOND_EARTH = 1361.0, 149597870.7, 6371.0, 0.306
 FAILS = []
 SKIPS = []
 
 
 def check(name, ok, detail=""):
+    """Print one check result and record a failure."""
     print(f"  [{name}] {'PASS' if ok else 'FAIL'}" + (f"  {detail}" if detail else ""))
     if not ok:
         FAILS.append(name)
 
 
 def header_coeffs():
+    """EARTH_EMPIRICAL_PHASE_COEFFS as written in primary_disk.h."""
     text = (REPO / "src/cpp/illumination/primary_disk.h").read_text()
     m = re.search(r"EARTH_EMPIRICAL_PHASE_COEFFS\[3\]\s*=\s*\{([^}]*)\}", text)
     return tuple(float(x) for x in m.group(1).split(","))
 
 
 def write_cfg(path, body, law=None, force=False, days=2.0, steps=4, out="out"):
+    """Write a minimal config: ico level 2 mesh, no thermal model or radiation.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        Config file to write.
+    body : str
+        simulation.body.
+    law : str, optional
+        illumination.primary_phase_function. Not written when None.
+    force : bool, optional
+        Write primary_phase_function_force_any_primary: true. Default False.
+    days : float, optional
+        simulation.duration_days. Default 2.0.
+    steps : int, optional
+        simulation.timesteps. Default 4.
+    out : str, optional
+        output.directory. Default "out".
+
+    Returns
+    -------
+    pathlib.Path
+        ``path``.
+    """
     il = "illumination:\n  include_primary_reflection: true\n  use_albedo_map: false\n"
     if law is not None:
         il += f"  primary_phase_function: {law}\n"
@@ -96,6 +129,12 @@ def write_cfg(path, body, law=None, force=False, days=2.0, steps=4, out="out"):
 
 
 def run(binary, cfg, extra=(), threads=None, timeout=900, env_extra=None):
+    """Run the engine on a config from the repository root.
+
+    Returns the exit code and the combined stdout and stderr. ``threads`` sets
+    OMP_NUM_THREADS and ``env_extra`` adds environment variables. The timeout
+    is in seconds.
+    """
     env = dict(os.environ)
     env.update(env_extra or {})
     if threads:
@@ -106,6 +145,7 @@ def run(binary, cfg, extra=(), threads=None, timeout=900, env_extra=None):
 
 
 def read_frames(run_dir, comp):
+    """All frames of a component, as an array (n_steps, n_faces) and as raw bytes per file."""
     d = Path(run_dir) / comp
     files = sorted(d.glob(f"{comp}_*.bin"))
     out = []
@@ -117,6 +157,7 @@ def read_frames(run_dir, comp):
 
 
 def read_ets(run_dir):
+    """Ephemeris times [s past J2000] from the first column of time_steps.txt."""
     ets = []
     for line in (Path(run_dir) / "time_steps.txt").read_text().splitlines():
         if line.startswith("#") or not line.strip():
@@ -126,7 +167,32 @@ def read_ets(run_dir):
 
 
 def independent(spice, ets, cent, norm, law):
-    """Closed-form reflected irradiance from spiceypy geometry; [step, face]."""
+    """Closed-form reflected irradiance from spiceypy geometry.
+
+    E = F (2/3) A (R_E/d)^2 Phi_L(a) max(cos theta, 0), with A = 0.306 for
+    lambert and the apparent albedo A*(a) for earth_empirical.
+
+    Parameters
+    ----------
+    spice : module
+        spiceypy, with the Moon metakernel loaded.
+    ets : sequence of float
+        Ephemeris times [s past J2000].
+    cent : numpy.ndarray
+        Face centroids in IAU_MOON [km], shape (n_faces, 3).
+    norm : numpy.ndarray
+        Unit face normals, shape (n_faces, 3).
+    law : str
+        "lambert", or any other value for earth_empirical.
+
+    Returns
+    -------
+    E : numpy.ndarray
+        Irradiance [W m^-2], shape (n_steps, n_faces).
+    cth : numpy.ndarray
+        cos theta between the face normal and the direction to Earth's
+        center, same shape.
+    """
     c0, c1, c2 = pfc.EARTH_EMPIRICAL_PHASE_COEFFS
     E = np.zeros((len(ets), len(cent)))
     cth_all = np.zeros_like(E)
@@ -156,6 +222,7 @@ def independent(spice, ets, cent, norm, law):
 
 
 def engine_arms(a, work):
+    """Run the Moon runs and checks E1-E5, or record why they are skipped."""
     try:
         import spiceypy as spice
     except ImportError:
@@ -191,10 +258,10 @@ def engine_arms(a, work):
         cent, _ = pfc.read_mesh(str(runs["lambert"] / "mesh.ply"))
         if np.linalg.norm(cent[0]) > 10000.0:
             cent = cent / 1000.0
-        # The engine's icosphere uses ANALYTIC RADIAL normals, the direction of
-        # the face centroid (mesh_utils.cpp, analytic_radial_normals), not the
-        # facet's geometric normal; the two differ by up to a few degrees on
-        # ico2, worth ~1 % in cos theta.
+        # The engine's icosphere uses the radial direction of each centroid as
+        # the face normal (mesh_utils.cpp, analytic_radial_normals). The
+        # geometric normal differs from it by up to about 1.2 deg on ico2,
+        # which changes cos theta by up to 0.02.
         norm = cent / np.linalg.norm(cent, axis=1)[:, None]
         pred = {law: independent(spice, ets, cent, norm, law) for law in runs}
     finally:
@@ -223,13 +290,12 @@ def engine_arms(a, work):
     ri = pred["earth_empirical"][0][:, clear].mean() / pred["lambert"][0][:, clear].mean()
     check("E2 run-mean new/old, engine vs independent", abs(rn / ri - 1.0) <= 1e-3,
           f"engine {rn:.6f}, independent {ri:.6f}")
-    # E3 only Earth's reflected light changes. The law reaches primary_ir in one
-    # way only: the per-face ray budget (primary_disk.h) prices the disk's
-    # visibility against the face's full Earth flux, reflected light included,
-    # so a different law can buy a different number of terrain rays on a face
-    # whose disk is partly hidden. With the budget off, primary_ir must be
-    # byte-identical; with it on, every difference must stay inside what the
-    # budget allows each law, |dIR| <= 2 dq.
+    # E3 only Earth's reflected light changes. The law reaches primary_ir only
+    # through the per-face ray budget (primary_disk.h), which sets the number
+    # of terrain rays from the face's full Earth flux, reflected light
+    # included. With the budget off, primary_ir must be identical byte for
+    # byte. With it on, every difference must stay within what the budget
+    # allows each law, |dIR| <= 2 dq.
     for comp in ("direct_solar", "primary_ir"):
         _, b0 = read_frames(runs_nb["lambert"], comp)
         _, b1 = read_frames(runs_nb["earth_empirical"], comp)
@@ -275,7 +341,17 @@ def engine_arms(a, work):
 
 
 def run_bytes_equal(run_a, run_b):
-    """Every per-step flux and statistics file of two runs, byte for byte."""
+    """Compare every .bin file of two runs byte for byte.
+
+    Returns
+    -------
+    same : bool
+        True if both runs have the same .bin files with the same bytes.
+    n : int
+        Number of .bin files in ``run_b``.
+    detail : str
+        The first differing file or the two file counts, "" if same.
+    """
     rel = sorted(str(f.relative_to(run_b)) for f in Path(run_b).rglob("*.bin"))
     for r in rel:
         fa = Path(run_a) / r
@@ -288,6 +364,7 @@ def run_bytes_equal(run_a, run_b):
 
 
 def main():
+    """Run the checks, print the verdict and exit 1 if any check failed, else 0."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--binary", default=str(REPO / "build/bin/ptm_thermal_sim"))

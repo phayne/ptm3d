@@ -1,36 +1,45 @@
 #!/usr/bin/env python3
-"""End-to-end analytic gates for the flux-cube product on the synthetic 80N crater.
+"""End-to-end analytic checks of the flux-cube output on the synthetic 80N crater.
 
-The unit test (test_flux_cube_pass) checks the pass arithmetic on synthetic
-callbacks. This test checks what the engine actually delivers: temperatures,
-illumination and the radiosity solution flowing through to cube fluxes, on the
-public synthetic bowl crater `data/meshes/lunar_crater_80N.ply` (1 km across,
-200 m deep, at 80N 0E, on a ~2 km square plain).
+The unit test test_flux_cube_pass checks the flux-cube arithmetic on synthetic
+inputs. This test runs the engine and checks what it writes: illumination,
+temperatures and the radiosity solution carried through to the cube fluxes. It
+uses the bowl crater data/meshes/lunar_crater_80N.ply (1 km across, 200 m
+deep, at 80N 0E, in a plain 2 km square).
 
-It builds two geometry caches (cube heights 0.35 m and 2.0 m) at five named
-locations -- the bowl-floor center and four points on the flat plain 700 m from
-the center -- runs one lunation (118 output steps) with two-band radiation on
-the CPU, and checks these limits:
+Two geometry caches (cube heights 0.35 m and 2.0 m) hold five named cubes: the
+center of the bowl floor and four points on the plain 700 m north, south, east
+and west of it. The engine runs one lunation (29.53 d, 118 output steps) on the
+CPU with two-band radiation. For each height six checks run, printed in this
+order:
 
-  plain (slope 0, sky fraction 1 / 0 / 0.5 on the zenith / nadir / side faces)
-    G1  direct on every face = S(t) * max(0, n.s) whenever the Sun is clearly up
-        and the cube is not penumbral (one shared visibility per cube);
-    G2  nadir terrain_ir = eps*sigma*T_face^4 (an infinite plane sees no terrain
-        from below the horizon, so its indirect flux is ~0);
-    G3  side / nadir terrain_ir = 0.5 (side faces see half the plane);
-    G4  side / nadir terrain_vis = 0.5 at sunlit steps;
-    G5  zenith terrain_ir and terrain_vis = 0 exactly (the zenith face sees sky);
-  bowl floor (slope ~1 deg, shadowed for much of the lunation)
-    G6  zenith terrain_ir = the facet beneath's incident indirect infrared from
-        the engine's own view-factor solution (indirect_ir / eps), median ratio.
+1. Plain: direct = S max(0, n.s) on all six faces to 5e-5 S, with
+   S = 1361 W m^-2 (1 AU / r)^2, at every step where the Sun is more than
+   0.5 deg above the site horizontal and the cube is not penumbral (at least
+   40 such cube-steps).
+2. Plain: the median of nadir terrain_ir / (eps sigma T_face^4) is within
+   2e-3 of 1, with eps = 0.95. The plain receives almost no indirect flux, so
+   its radiosity is its own emission.
+3. Plain: the median of side / nadir terrain_ir is within 0.01 of 0.5, since
+   a side face sees half of the plain.
+4. Plain: the median of side / nadir terrain_vis is within 0.01 of 0.5 at
+   steps with nadir terrain_vis > 1 W m^-2 (at least 100 ratios).
+5. Plain: zenith terrain_ir and terrain_vis are 0 and zenith f_sky is 1.
+6. Bowl floor: the median of zenith terrain_ir / (Q_ir / eps) is within 0.05
+   of 1 over the steps with Q_ir / eps > 0.05 W m^-2 (at least 50), where Q_ir
+   is the absorbed indirect infrared of the facet beneath (indirect_ir frames).
 
-G1-G5 are closed forms independent of PTM3D. G6 compares two parts of the
-same engine (the cube's ray-traced view-factor row against the run's H-matrix
-view factors), so it is a consistency check, not a validation.
+Checks 1-5 compare with closed forms. Check 6 compares the cube's ray-traced
+view-factor row with the run's own view factors (this config builds them with
+the H-matrix option), so it is a consistency check between two parts of the
+engine.
 
-Needs the Moon SPICE kernels (python3 scripts/fetch_kernels.py --bodies moon),
-build/bin/ptm_thermal_sim and build/bin/ptm_flux_cube_geom. Standard library
-only. About 30 s with 4 threads.
+Needs build/bin/ptm_thermal_sim, build/bin/ptm_flux_cube_geom and the Moon
+SPICE kernels (python3 scripts/fetch_kernels.py --bodies moon). Standard
+library only. Exits 0 with "[test_flux_cube_analytic] PASS" when every check
+passes and 1 otherwise. A missing binary or kernel, or a failed engine or tool
+run, also exits 1 with a FAIL line. The work directory is a temporary
+directory removed on success, or ``--keep DIR``, which is kept.
 
   python3 scripts/test_flux_cube_analytic.py [--threads N] [--keep DIR]
 """
@@ -47,9 +56,9 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 SIGMA = 5.670374419e-8
-S_1AU = 1361.0                 # constants.cpp SOLAR_CONSTANT_1AU
+S_1AU = 1361.0                 # constants.cpp SOLAR_CONSTANT_1AU [W m^-2]
 KM_PER_AU = 149597870.7
-EPS = 0.95                     # lunar default emissivity
+EPS = 0.95                     # Lunar default emissivity
 LOCATIONS = """name,lat_deg,lon_deg
 floor,80.0,0.0
 plain_n,80.023085,0.0
@@ -119,8 +128,10 @@ flux_cubes:
 
 
 def load_packager():
-    """The .fcb reader of scripts/ptm_flux_cubes_to_hdf5.py, so the layout is
-    spelled in one place. Standard library only."""
+    """Load scripts/ptm_flux_cubes_to_hdf5.py as a module, for its .fcb reader.
+
+    The .fcb layout is then defined in one place.
+    """
     spec = importlib.util.spec_from_file_location(
         "_fc_packager", REPO / "scripts" / "ptm_flux_cubes_to_hdf5.py")
     mod = importlib.util.module_from_spec(spec)
@@ -129,6 +140,7 @@ def load_packager():
 
 
 def read_fcb(pk, path):
+    """Read a .fcb with the packager's reader into the short keys used here."""
     d = pk.read_fcb(str(path))
     return dict(nf=d["n_faces"], ncomp=d["n_comp"], ns=d["n_steps"], flux=d["flux"],
                 tf=d["t_face"], pen=d["penumbral"], fsky=d["f_sky"], cubes=d["cubes"],
@@ -137,26 +149,31 @@ def read_fcb(pk, path):
 
 
 def F(d, cu, fa, co, st):
+    """Flux of cube cu, face fa, component co at step st [W m^-2]."""
     return d["flux"][((cu * d["nf"] + fa) * d["ncomp"] + co) * d["ns"] + st]
 
 
 def dot(a, b):
+    """Dot product of two 3-vectors."""
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
 def median(xs):
+    """Median of a list, or NaN if it is empty."""
     s = sorted(xs)
     n = len(s)
     return 0.5 * (s[(n - 1) // 2] + s[n // 2]) if n else float("nan")
 
 
 def read_frame(path):
+    """Values of one per-step frame: a uint32 count, then that many float32."""
     b = Path(path).read_bytes()
     n = struct.unpack_from("<I", b, 0)[0]
     return struct.unpack_from("<%df" % n, b, 4)
 
 
 def run(cmd, log, cwd):
+    """Run a command with its output in ``log``. Exits 1 with the log tail if it fails."""
     with open(log, "w") as fh:
         r = subprocess.run(cmd, cwd=cwd, stdout=fh, stderr=subprocess.STDOUT)
     if r.returncode != 0:
@@ -166,6 +183,7 @@ def run(cmd, log, cwd):
 
 
 def main():
+    """Build the caches, run the engine and the checks. Returns 0 if all pass, else 1."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--engine", default=str(REPO / "build/bin/ptm_thermal_sim"))
     ap.add_argument("--geom", default=str(REPO / "build/bin/ptm_flux_cube_geom"))
@@ -203,6 +221,7 @@ def main():
     pk = load_packager()
 
     def gate(name, ok, detail):
+        """Print one check result and record a failure."""
         print("  %-4s %-62s %s" % (name, detail, "PASS" if ok else "FAIL"))
         if not ok:
             fails.append(name)
@@ -218,7 +237,7 @@ def main():
         idx = {n: k for k, n in enumerate(d["names"])}
         print("\n--- height %.2f m: %d output steps ---" % (d["h"], ns))
 
-        # G1: direct = S max(0, n.s) on all six faces when clearly lit.
+        # Check 1: direct = S max(0, n.s) on all six faces when clearly lit.
         worst, n_lit = 0.0, 0
         for nm in PLAIN:
             cu = idx[nm]
@@ -236,7 +255,7 @@ def main():
         gate("G1", n_lit >= 40 and worst <= 5e-5,
              "direct = S max(0,n.s): %d lit cube-steps, worst |d|/S %.1e" % (n_lit, worst))
 
-        # G2-G5 on the plain.
+        # Checks 2-5 on the plain.
         r_nad, r_ir, r_vis, zen_max = [], [], [], 0.0
         for nm in PLAIN:
             cu = idx[nm]
@@ -264,7 +283,7 @@ def main():
         gate("G5", fsky_zen == 1.0 and zen_max == 0.0,
              "zenith terrain = 0: max %.3g W/m^2, zenith f_sky %.4f" % (zen_max, fsky_zen))
 
-        # G6: bowl floor zenith terrain_ir vs the engine's own indirect IR.
+        # Check 6: bowl-floor zenith terrain_ir against the engine's indirect IR.
         cu = idx["floor"]
         face = d["cubes"][cu][7]
         r = []

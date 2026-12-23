@@ -1,31 +1,22 @@
 #!/usr/bin/env python3
-"""Discriminator for named-location flux cubes: the named path must reproduce
-the lattice path BIT FOR BIT at the same point.
+"""Check that a cube placed by name reproduces the lattice cube at the same point.
 
-A cube placed by name at the site's own lat/lon and a cube placed by the
-lattice at its origin describe the same physical fixture. If the two placement
-routines are genuinely one routine, every recorded field except the grid
-indices -- which are meant to differ, the named cube carrying a sentinel -- and
-every ray-traced view-factor entry must be identical to the last bit.
+Runs ptm_flux_cube_geom twice on ``--core`` with the site center at
+``--lat``/``--lon``: once with a one-point lattice (``--radius 0``) and once
+with no lattice (``--radius -1``) and a single named location at the center.
+The two caches are written to ``--workdir`` and compared bit for bit. The named
+cube must carry the sentinel grid index -2147483648, every other field of its
+cube record must equal the lattice cube's, and the six patch records, the
+view-factor column indices and values, and nnz must be identical. Both
+placements take the direction from the same function (dirFromLatLon in
+flux_cube_geom.cpp), so any difference, even in the last bit, means the two
+paths have diverged.
 
-This is a strong test precisely because it is easy to fail by a hair and still
-look right. Getting it to pass required three real fixes, each of which a
-tolerance would have hidden:
-
-  1. `d * r_mean - org` subtracts two ~1.7e6 m vectors to get ~0 m --
-     catastrophic cancellation, ~1e-11 m residue. Difference the DIRECTIONS
-     first, then scale.
-  2. The same three trig lines written in two places are not the same
-     computation: the optimizer may contract them differently. One shared
-     noinline dirFromLatLon() for both callers.
-  3. Even then the site frame normalized the direction TWICE (U = unit(C) where
-     C was already unit) while the named path normalized once. Same formula,
-     different SEQUENCE, one ulp apart. Both paths now do the same thing.
+The exit status is the number of failed checks, or 1 if a geometry run fails.
 
 Usage:
-  python3 scripts/flux_cube_location_check.py --bin build/bin/ptm_flux_cube_geom \
+  python3 scripts/flux_cube_location_check.py --bin build/bin/ptm_flux_cube_geom \\
       --core data/meshes/lunar_crater_80N.ply --lat 80 --lon 0 --workdir /tmp/fcloc
-Exit code = number of failures.
 """
 
 import argparse
@@ -42,6 +33,7 @@ FIELDS = ["grid_i", "grid_j", "x_m", "y_m", "cx", "cy", "cz", "face_id",
 
 
 def load(path):
+    """Read a .fcg cache: header tuple, cube records, patch records, VF columns and values."""
     b = open(path, "rb").read()
     hs = struct.calcsize(HDR)
     v = struct.unpack_from(HDR, b, 0)
@@ -58,6 +50,7 @@ def load(path):
 
 
 def main():
+    """Build the lattice and named caches, compare them and return the number of failures."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
     ap.add_argument("--core", required=True)
