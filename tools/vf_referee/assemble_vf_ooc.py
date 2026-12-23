@@ -1,32 +1,36 @@
 #!/usr/bin/env python3
-"""Out-of-core twin of assemble_vf.py: same inputs, same CLI, and a
-BYTE-IDENTICAL output contract (<csr>, <csr>.rowsum.npy, <csr>.provenance.json keys), with peak
-RAM set by --ram-gib instead of by nnz. Built for the sky-side Moon3D 509k matrix (~5.5e9 directed entries, ~9.5e9 nnz, ~76 GB CSR), which the in-core assembler would need
-~570 GB of RAM to build (60 B/nnz measured).
+"""Out-of-core version of assemble_vf.py, with peak memory set by --ram-gib.
 
-How byte-identity is kept (every floating-point operation is the in-core one, in the in-core
-order; only the data movement changes):
-  A count pass: per-lo directed-entry counts and sweep coverage (the in-core gate, verbatim).
-     lo-range BUCKETS are cut so each fits the RAM budget.
-  B spill pass: each chunk file is parsed exactly as in-core (keep = f >= FTHR, S = area[I]*V),
-     lo/hi/S are appended to their bucket's spill files IN FILE-READ ORDER, so a stable sort
-     inside a bucket equals the in-core global stable sort restricted to that key range.
-  C symmetrize per bucket in key order. The in-core prefix sum csum is GLOBAL; it is carried
-     across buckets exactly (carry added to the bucket's first element, then a sequential
-     cumsum -- the same additions in the same order). Pairs (a, b, Ssym) go to pair spill files.
-  D cap: the in-core row sums are np.add.at(rs, concat(a-halves, b-halves), F) -- every a-half
-     contribution in global pair order, THEN every b-half one. Reproduced with np.add.at over the
-     a-halves of all buckets in order, then the b-halves (bincount would change the summation
-     order and is NOT used). F = Ssym / area[...] exactly as in-core; scaled F is spilled only if
-     the cap actually scales.
-  E write in row blocks. In-core, a stable argsort of rows over concat(a-half, b-half) puts, in
-     each row r, its a-half entries (cols > r ascending) before its b-half ones (cols < r
-     ascending). Here the b-half is transposed into row-block spill files in global pair order
-     and merged after the a-half with a stable sort per block: the same sequence. cols / float32
-     values are written at their final offsets, indptr from the integer per-row counts.
-Scratch disk (default next to the output): ~16 B per directed entry, then ~16 B per pair plus a
-12 B per pair transpose, each released as the next stage consumes it (see the plan banner).
-Not supported here (FATAL, use the in-core assembler): --floor-idx, --radiance-prune-eps > 0.
+Takes the same positional arguments as assemble_vf.py and writes the same <csr>
+and <csr>.rowsum.npy bit for bit, and a <csr>.provenance.json with the same keys
+plus assembler_mode. The in-core assembler needs about 60 bytes of RAM per
+nonzero. Here every floating-point operation is the in-core one, in the in-core
+order, and only the data movement differs:
+  A  Count pass: sweep coverage (as in core) and directed entries per lower face
+     index lo. Ranges of lo are cut into buckets that fit the memory budget.
+  B  Spill pass: chunk files are parsed as in core and (lo, hi, S = A_i V_ij) are
+     appended to their bucket's files in file-read order, so a stable sort within
+     a bucket equals the in-core stable sort restricted to that range.
+  C  Symmetrize each bucket in key order. The in-core prefix sum is global, so its
+     running total is carried into the next bucket (added to its first element
+     before a sequential cumsum). Pairs (a, b, Ssym) go to pair files.
+  D  Cap: row sums add every a-half contribution in global pair order, then every
+     b-half one, with np.add.at as in core (np.bincount would change the
+     summation order and the bits). Scaled F is spilled only when the cap
+     scales.
+  E  Write in row blocks. Within a row the a-half entries (cols > row, ascending)
+     precede the b-half entries (cols < row, ascending), as the in-core stable sort
+     gives. Columns and float32 values are written at their final offsets.
+Scratch disk (default <out_csr>.ooc_scratch, which must be empty or absent):
+about 16 B per directed entry, then 16 B per pair plus 12 B per pair for the
+transpose, each freed as the next stage consumes it. Not supported (exit 1, use
+assemble_vf.py): --floor-idx, --symmetrize-divisor pooled, --radiance-prune-eps > 0.
+Exits 1 on the same input errors as assemble_vf.py.
+
+usage: assemble_vf_ooc.py <mesh.ply> <chunks_glob> <nrays> <min_hits> <out.csr>
+           [--symmetrize-divisor tried|hits] [--sweep-logs GLOB] [--ram-gib 96]
+           [--allow-incomplete-sweep] [--scratch DIR] [--keep-scratch]
+           [--vf-stats full|nospectral|off]
 """
 import argparse, glob, json, os, shutil, struct, sys, time
 from pathlib import Path
@@ -42,12 +46,33 @@ B_ROW = 40          # peak RAM bytes per output entry inside one row block (writ
 
 
 def log(msg):
+    """Print a progress line with the [assemble-ooc] prefix."""
     print(f"[assemble-ooc] {msg}", flush=True)
 
 
 def parse_file(p, N, FTHR, seen, truncated):
-    """One chunk file, parsed exactly as the in-core loop does. Returns I, J, V (kept entries,
-    file order). Updates seen / truncated in place."""
+    """Parse one mc_ref_pp chunk file as the in-core assembler does.
+
+    Parameters
+    ----------
+    p : str
+        Chunk file.
+    N : int
+        Number of mesh faces.
+    FTHR : float
+        Keep threshold min_hits / nrays on the hit fraction.
+    seen : ndarray of int32, shape (N,)
+        Records per source face, incremented in place.
+    truncated : list of str
+        The file name is appended when the last record is incomplete.
+
+    Returns
+    -------
+    I, J : ndarray of int32
+        Source and partner faces of the kept entries, in file order.
+    V : ndarray of float32
+        Their hit fractions.
+    """
     raw = np.frombuffer(open(p, "rb").read(), dtype=np.uint8)
     b = memoryview(raw); q = 0; L = len(raw)
     Is, Js, Vs = [], [], []
@@ -72,8 +97,24 @@ def parse_file(p, N, FTHR, seen, truncated):
 
 
 def cut_blocks(counts, budget, align=None):
-    """Contiguous index ranges [B_k, B_k+1) whose summed counts stay <= budget (a single index
-    above budget gets its own range). If align is given, ranges never straddle its boundaries."""
+    """Cut 0..len(counts) into contiguous ranges whose summed counts stay within budget.
+
+    An index whose own count exceeds the budget gets a range of its own.
+
+    Parameters
+    ----------
+    counts : array_like of int, shape (N,)
+        Entries per index.
+    budget : int
+        Largest summed count per range.
+    align : array_like of int, optional
+        Indices where a range must start, so that no range straddles them.
+
+    Returns
+    -------
+    ndarray of int64
+        Range boundaries [B_0 = 0, B_1, ..., N]. Range k is [B_k, B_k+1).
+    """
     N = len(counts)
     cuts = [0]; acc = 0
     hard = set(int(x) for x in (align if align is not None else []))
@@ -88,31 +129,48 @@ def cut_blocks(counts, budget, align=None):
 
 
 class Spill:
-    """Append-only typed spill files; one set per bucket."""
+    """Append-only spill files, one file per field and bucket, named <name>_<k:04d>.<field>.
+
+    Parameters
+    ----------
+    root : str or Path
+        Scratch directory.
+    name : str
+        File name prefix.
+    fields : list of (str, str)
+        Field names and their numpy dtypes.
+    """
     def __init__(self, root, name, fields):
+        """Store the directory, prefix and field list."""
         self.root = Path(root); self.name = name; self.fields = fields
     def path(self, k, f):
+        """Path of field f of bucket k."""
         return self.root / f"{self.name}_{k:04d}.{f}"
     def append(self, k, **arrs):
+        """Append one array per field to bucket k."""
         for f, dt in self.fields:
             with open(self.path(k, f), "ab") as fh:
                 fh.write(np.ascontiguousarray(arrs[f], dtype=dt).tobytes())
     def load(self, k):
+        """Fields of bucket k as a dict of arrays (empty arrays for missing files)."""
         out = {}
         for f, dt in self.fields:
             p = self.path(k, f)
             out[f] = np.fromfile(p, dtype=dt) if p.exists() else np.zeros(0, dt)
         return out
     def drop(self, k):
+        """Delete the files of bucket k."""
         for f, _ in self.fields:
             p = self.path(k, f)
             if p.exists():
                 p.unlink()
     def bytes(self):
+        """Total size of this spill set on disk [B]."""
         return sum(p.stat().st_size for p in self.root.glob(f"{self.name}_*"))
 
 
 def main():
+    """Command-line entry: run stages A to E and write the CSR and its sidecars."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mesh"); ap.add_argument("chunks_glob"); ap.add_argument("nrays", type=int)
     ap.add_argument("min_hits", type=float); ap.add_argument("out_csr")
@@ -156,7 +214,7 @@ def main():
     assert files, f"no chunk files matched {a.chunks_glob}"
     budget = int(a.ram_gib * GiB)
 
-    # ---- A: count pass (coverage gate + per-lo counts) ----
+    # ---- A: count pass (sweep coverage and entries per lo) ----
     seen = np.zeros(N, dtype=np.int32); truncated = []; cnt_lo = np.zeros(N, dtype=np.int64)
     n_dir = 0
     for p in files:
@@ -196,7 +254,7 @@ def main():
             D.append(int(k), lo=lo[sl], hi=hi[sl], S=S[sl])
     log(f"spilled {D.bytes()/1e9:.2f} GB  {time.time()-t0:.0f}s")
 
-    # ---- C: symmetrize per bucket, carrying the GLOBAL prefix sum ----
+    # ---- C: symmetrize per bucket, carrying the global prefix sum ----
     P = Spill(scratch, "pair", [("a", "<i4"), ("b", "<i4"), ("Ssym", "<f8")])
     carry = 0.0; n_pairs = 0
     cnt_a = np.zeros(N, np.int64); cnt_b = np.zeros(N, np.int64)
@@ -229,12 +287,14 @@ def main():
     scaled = False
 
     def F_of(k):
+        """F of the a-halves and b-halves of bucket k, and its pair arrays."""
         if scaled:
             f = FS.load(k); return f["Fa"], f["Fb"], P.load(k)
         pr = P.load(k)
         return pr["Ssym"] / area[pr["a"]], pr["Ssym"] / area[pr["b"]], pr
 
     def rowsums():
+        """Row sums of F, all a-halves first and then all b-halves, as in core."""
         rs = np.zeros(N)
         for k in range(K):
             Fa, _, pr = F_of(k); np.add.at(rs, pr["a"], Fa)
@@ -266,6 +326,9 @@ def main():
         f"mean={rs.mean():.4f}  {time.time()-t0:.0f}s")
 
     # ---- E: write in row blocks ----
+    # The header and indptr are written first and the file is extended to full size, then
+    # each row block's columns and values go to their final offsets. Row blocks never
+    # straddle a bucket boundary (align=LB).
     counts = cnt_a + cnt_b
     nnz = int(counts.sum()); assert nnz == 2 * n_pairs
     indptr = np.concatenate(([0], np.cumsum(counts))).astype(np.int64)
@@ -344,6 +407,8 @@ def main():
         json.dump(prov, fh, indent=2)
     log(f"provenance -> {out}.provenance.json")
 
+    # Statistics on the written CSR through memory maps. 'full' lets vf_stats compute the
+    # spectral radius when nnz is within its cap, 'nospectral' never computes it.
     if a.vf_stats != "off":
         import vf_stats
         ip = np.memmap(out, dtype="<i8", mode="r", offset=12, shape=(N + 1,))

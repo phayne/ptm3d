@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Write-check regression test: mc_ref_pp must exit nonzero when its output cannot be written.
+"""Test that mc_ref_pp exits with status 4 when its partner file cannot be written.
 
-Three arms on the 3-face closed-form mesh from ensure_mc_ref_pp (24-byte .bin):
-  [W0] control: unrestricted write -> rc 0, 24-byte record.
-  [W1] SHORT WRITE: RLIMIT_FSIZE = 16 bytes with SIGXFSZ ignored, so the kernel
-       returns EFBIG instead of killing the process -- the same failure a full disk
-       (ENOSPC) produces at the same call. Must exit nonzero with a FATAL line.
-       (Before the write checks the binary exited 0 here and left a truncated 16-byte file.)
-  [W2] UNOPENABLE OUTPUT: the .bin path is inside a non-existent directory. Must exit
-       nonzero with a FATAL line (before: fwrite on a NULL FILE*).
+Three runs on the 3-face smoke geometry of ensure_mc_ref_pp (2,000 rays, one
+24-byte record):
+  [W0] Control, no limit: exit 0 and a 24-byte file.
+  [W1] Short write: RLIMIT_FSIZE of 16 bytes with SIGXFSZ ignored, so the write
+       fails with EFBIG at the call where a full disk would fail with ENOSPC. Exit 4
+       and " failed for " on stderr.
+  [W2] Output path in a directory that does not exist: exit 4 and
+       "fopen failed for" on stderr.
+Prints a verdict line and exits 0 when all three pass, 1 otherwise. The binary
+is --mc-ref-pp, or a build from ensure_mc_ref_pp.resolve_current().
 
   test_mc_ref_pp_write_errors.py [--mc-ref-pp BIN]
 """
@@ -26,15 +28,34 @@ import ensure_mc_ref_pp as E  # noqa: E402
 
 
 def run(binary, work, outb, fsize=None):
+    """Run mc_ref_pp on the smoke geometry, writing partners to outb.
+
+    Parameters
+    ----------
+    binary : str
+        Referee binary.
+    work : Path
+        Directory for the inputs.
+    outb : Path
+        Partner file.
+    fsize : int, optional
+        File size limit for the child process [B]. Default None (no limit).
+
+    Returns
+    -------
+    subprocess.CompletedProcess
+        The finished run, with text stdout and stderr.
+    """
     ply, tmax, fl = E._write_smoke_inputs(work)
 
     def limit():
+        """Child-side setup: ignore SIGXFSZ and set RLIMIT_FSIZE when fsize is given."""
         if fsize is not None:
             signal.signal(signal.SIGXFSZ, signal.SIG_IGN)   # inherited across exec
             resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
-    # The smoke inputs are a closed-form local-frame geometry, not a body-centered
-    # mesh, so the shared surface-side rule orientation rule would refuse them (exit 5) before any
-    # write happens. Trace the raw winding, as ensure_mc_ref_pp's own smoke test does.
+    # The smoke geometry is in a local frame, where the engine's orientation rule would
+    # stop the run with exit 5 before any write. Trace the raw winding, as
+    # ensure_mc_ref_pp's own smoke test does.
     env = dict(os.environ, PTM_PP_ORIENT="raw")
     return subprocess.run([str(binary), str(ply), str(tmax), str(fl), "2000", "1e-4", "0.2",
                            "1", str(outb)], capture_output=True, text=True,
@@ -42,6 +63,7 @@ def run(binary, work, outb, fsize=None):
 
 
 def main():
+    """Run W0 to W2 and exit 0 when all pass, 1 otherwise."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mc-ref-pp", default=None, help="binary under test (default: fresh build)")

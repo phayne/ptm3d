@@ -1,117 +1,53 @@
 #!/usr/bin/env python3
-"""Cross-agreement gate: the IN-ENGINE view-factor builder against the OFFLINE referee.
+"""Compare the engine's sparse view-factor matrix with the offline Monte Carlo referee.
 
-WHY THIS EXISTS
----------------
-PTM3D computes view factors by two entirely separate implementations and, until
-2026-08-23, never compared their answers:
+The engine side is built by vf_dump_sparse, the in-engine sparse calculator. The
+referee side is mc_ref_pp (cosine-weighted Halton rays from each face centroid)
+assembled by assemble_vf.py. Both are computed on one spherical cap (depth
+d = 0.2 D, D = 100 m, normals into the bowl), whose terrain view factor
+f = d^2/(d^2 + r^2) is the same for every face (Ingersoll et al., 1992).
+Every face sees every other face, so the whole matrix is compared.
 
-  * IN-ENGINE src/cpp/radiation/view_factor.cpp -- analytic pair integrals,
-                Embree occlusion, M1 centroid far field + M2 double-area near
-                field. Gated against closed forms by test_vf_production.
-  * OFFLINE tools/vf_referee/mc_ref_pp.cpp + assemble_vf.py --
-                cosine-weighted Halton ray gather, then a symmetrized assembly.
-                Gated against closed forms by test_vf_assembler_gate.py.
+The referee is swept at NRAYS (--nrays) and 2 NRAYS with keps = --keps, at
+2 NRAYS with keps = --keps-production, and at --nrays-fc08 rays. The engine
+side is compared with the 2 NRAYS sweep. Per-entry statistics use only entries
+with lambda = n F >= --lambda-floor, with n the ray budget of the comparison
+(2 NRAYS for engine against referee, NRAYS for the referee against itself) and
+F the larger of the two values, since an entry with few expected hits is
+dominated by sampling noise.
+  [X0]  At least --min-significant entries pass the lambda cut.
+  [X1]  Mean |row-sum difference| <= --disc-factor x the larger of the two sides'
+        |mean row sum - f|.
+  [X2]  Worst |row-sum difference| <= 2 x --disc-factor x the same scale.
+  [X3]  p99 per-entry relative difference <= --noise-factor x the p99 of the
+        referee against itself at NRAYS and 2 NRAYS.
+  [X4a] [X4b]  Each side's mean row sum within --closed-form-tol-pct percent of f.
+  [X5]  The referee at keps-production differs from keps by at most
+        --keps-deficit-max-pct percent in mean row sum.
+  [X6]  At --nrays-fc08 rays (lambda of order 1) the referee's mean row sum is
+        within --fc08-tol-pct percent of the engine's.
+Row sums are scored against the discretization scale, not the ray noise: the
+referee estimates the point view factor at each centroid, the engine integrates
+over the face area, and on a curved faceted surface the two differ by an amount
+that shrinks as the facets are refined. [X4] bounds both sides against f, so this tolerance
+cannot grow without limit. [X6] checks for the 'hits' divisor bias, which is
+absent when lambda >> 1 and inflates entries by up to 2x when lambda is of
+order 1. --referee-divisor hits runs that estimator as a negative control
+that must fail. The keps of 0.2 that other callers pass removes real near-field
+partners on a smooth surface, so the comparison sweeps use 0.01 and [X5]
+bounds the effect. mc_ref_pp uses one fixed Halton sequence, so the referee's
+noise is estimated by doubling the ray budget, not by repeating with another
+seed.
+Not covered: the near-field estimator (a centroid launch cannot score an
+area-integrated near-field entry, so test_vf_production covers it), the
+H-matrix and Monte Carlo in-engine builders, neighbor truncation, and
+occlusion (all pairs on the cap are mutually visible).
 
-Each gate is necessary and neither is sufficient, and the project has now paid
-for that twice in one week:
-
-  the view-factor divisor fix (2026-08-19) the offline assembler inflated the far field by up to
-      exactly 2x. Reciprocity passed. Sum_j F_ij <= 1 passed. The Ingersoll
-      bowl gate passed -- it never calls that pipeline at all.
-  M2 (2026-08-23) the in-engine near-field estimator read -21.7 percent on
-      edge/vertex-touching pairs. Reciprocity failed, but only after somebody
-      thought to look; no gate scored the MAGNITUDE of a near-field entry.
-
-Either defect would have been loud the moment the two matrices were subtracted.
-This gate subtracts them.
-
-THE TOLERANCE IS MEASURED, NOT CHOSEN
--------------------------------------
-The offline side is a quadrature over a finite ray budget, so it disagrees with
-ITSELF at two budgets. That self-disagreement is the floor below which no
-cross-comparison can mean anything, and it is what sets the tolerance here: the
-gate assembles the SAME sweep geometry at NRAYS and 2 x NRAYS, measures the
-spread, and requires the engine-vs-referee difference to sit within
---noise-factor times it. Nothing in this file is a hand-picked epsilon.
-
-mc_ref_pp draws from a DETERMINISTIC Halton sequence with no seed, identical for
-every face, so a repeat-seed or split-half spread does not exist to be measured
--- the estimator has no run-to-run randomness at all. Its error is QMC
-discrepancy, which is a function of the ray budget, and the budget doubling is
-therefore the right and only handle on it. (This also makes the noise arm a
-free re-run of the assembler gate's ray-budget-invariance check: an estimator
-whose weight depends on whether a direction happened to register a hit (the
-divisor defect) is not budget-invariant, and shows up here as a large "noise" that then
-swallows the tolerance. So the gate also prints the noise, and a noise figure
-that has grown is itself a finding.)
-
-Per-ENTRY comparison is restricted to entries the referee actually resolved.
-The control variable is lambda = NRAYS * F_ij, the expected hit count: at
-lambda = 100 the referee's own relative standard error is 10 percent, and below
-a few tens an entry is a coin flip, not a measurement. Comparing those would
-report on the ray budget, not on either estimator. The cut is stated, applied
-to BOTH sides symmetrically, and the number of entries it removes is printed.
-
-  [X0] the per-entry population is not empty (a vacuous arm is not a PASS)
-  [X1] mean row-sum (terrain view factor) difference
-  [X2] worst per-face row-sum difference
-  [X3] p99 per-entry relative difference over lambda-resolved entries
-  [X4] BOTH sides against the Ingersoll closed form -- an absolute anchor, so
-        the gate cannot be satisfied by two implementations agreeing on the
-        same wrong answer
-  [X5] the referee's own self-relief filter, scored rather than assumed away
-  [X6] the same cross-comparison at a LOW ray budget, where the divisor defect lives
-
-THE DIVISOR DEFECT IS INVISIBLE IN THE WELL-SAMPLED REGIME, SO THE GATE GOES LOOKING FOR IT
-------------------------------------------------------------------------------
-The assembler divisor defect divides the symmetrized pair by the number of ray
-directions that HIT rather than by 2, so its inflation factor is
-2 - (p1 + p2)/2, p_k = P(direction k registers at least one hit). The control
-variable is lambda = NRAYS * F_ij. At lambda >> 1 both directions always hit,
-the factor is exactly 1, and THE DEFECT DOES NOT EXIST. Arms [X1] to [X4] run
-at NRAYS = 400,000 on a cap whose largest F_ij is 8.7e-4, i.e. lambda ~ 80
-everywhere -- measured 2026-08-23, reinstating the defect
-(--referee-divisor hits) moves the mean row sum by 4e-8 and every one of those
-arms still PASSES. That is the same blindness the Ingersoll bowl gate has, and
-shipping it unremarked would be the divisor-defect story a second time.
-
-[X6] therefore repeats the row-sum comparison at --nrays-fc08 (default 2,000),
-where lambda ~ 0.4 and the defect is at its full strength. The correct
-estimator is unbiased at EVERY budget -- that is what makes it correct -- so the
-engine and the referee still agree there; the defective one inflates by ~2x and
-[X6] turns red. It is the only arm in this file whose tolerance is loose, and
-deliberately: it is separating 1x from 2x, not measuring an accuracy.
-
-TWO SCALES, AND THEY ARE NOT INTERCHANGEABLE
---------------------------------------------
-Ray-budget noise is the right scale for a PER-ENTRY comparison and the wrong
-one for a ROW SUM. The row sums carry a systematic, convergent difference that
-has nothing to do with the ray budget: the referee launches its rays from the
-face CENTROID, while the in-engine builder integrates over the launch face's
-AREA, and on a curved faceted surface those are different quantities at first
-order in the facet size. Measured on this cap at NRAYS = 400,000, keps = 0.01:
-
-    faces engine referee gap (1e-3) engine vs f referee vs f
-      342 0.141417 0.139674 1.743 +2.527% +1.264%
-      648 0.139915 0.138817 1.098 +1.438% +0.642%
-     1404 0.138797 0.138197 0.600 +0.628% +0.193%
-
-The gap falls like the mesh refines and both sides converge on the closed form,
-so it is discretization, not a scale error -- a divisor-shaped defect would hold
-its size (or grow with lambda) instead. So [X1] and [X2] are scored against the
-DISCRETIZATION scale, self-calibrated per mesh as
-    --disc-factor x max(|engine - f|, |referee - f|)
-i.e. the two implementations may not disagree with EACH OTHER by more than they
-each disagree with the truth. The measured ratio is 0.50 / 0.55 / 0.69 across a
-4x range of mesh resolution, so 1.5 is roughly 2x headroom and shrinks nothing.
-That tolerance cannot run away, because [X4] independently caps each side's
-closed-form error at 2 percent.
-
-Geometry: a spherical cap (Ingersoll & Svitek 1992), whose terrain view factor
-f = d^2/(d^2 + r^2) is uniform over the whole cap and known exactly. Every face
-exchanges with every other, so the comparison is over a full matrix rather than
-one privileged row.
+vf_dump_sparse is --vf-dump-sparse, $PTM_VF_DUMP_SPARSE, or build/bin or
+build-gpu/bin in the repository. Exits 1 if it is missing. Prints the verdicts
+and a PASS or FAILED line, and exits 0 when every verdict passes, 1 otherwise.
+The work directory (default $TMPDIR/vf_xagree) is deleted at the end unless
+--keep is given.
 
 Usage:
   test_vf_cross_agreement.py [--work DIR] [--jobs N] [--nrays N]
@@ -132,43 +68,55 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-# Reuse the referee driver wholesale. A second copy of "how to run mc_ref_pp"
-# is a second thing to keep in step with mc_ref_pp.
-# sweep() runs mc_ref_pp with PTM_PP_ORIENT=raw: these test meshes are local-frame, wound raw by design.
+# The referee driver is shared with test_vf_assembler_gate.py. sweep() runs mc_ref_pp
+# with PTM_PP_ORIENT=raw, since the cap is in a local frame and wound into the bowl.
 from test_vf_assembler_gate import (           # noqa: E402
     assemble, read_csr, sweep, write_binary_ply, write_tmax,
 )
-# find_or_build_mc_ref_pp itself lives in ensure_mc_ref_pp.py -- the single
-# source of truth shared with run_pp_sweep.sh's staleness guard.
 from ensure_mc_ref_pp import find_or_build_mc_ref_pp  # noqa: E402
 
 REPO = HERE.parent.parent
 
-# Cap geometry. d/D and the diameter match arm [I] of test_vf_production, so the
-# two gates score the same closed form on the same shape.
+# Cap geometry. d/D matches arm [I] of test_vf_production (which uses D = 1 m), so both
+# tests score the same closed form on the same shape. View factors do not depend on scale.
 CAP_DD = 0.2
-CAP_DIAMETER = 100.0
+CAP_DIAMETER = 100.0                           # [m]
 
 
 def make_cap_mesh(path, n_rings, n_az):
-    """A pure spherical cap of depth d = CAP_DD * D and rim radius D/2, opening
-    upward, normals pointing INTO the bowl. No apron: the apron in
-    bowl_crater_ptm.cpp is needed for a thermal sweep and destroys the
-    uniform-f property near the rim, and this gate scores every face."""
+    """Write a spherical cap of depth d = CAP_DD D and rim radius D/2, opening upward.
+
+    Rings are uniform in polar angle and the apex is at z = -d, as in
+    buildSphericalCap() of test_vf_production.cpp. Normals point into the bowl.
+    There is no flat apron around the rim, since an apron would break the
+    uniform view factor that every face is scored against.
+
+    Parameters
+    ----------
+    path : Path
+        Output PLY.
+    n_rings, n_az : int
+        Rings from apex to rim and azimuthal divisions.
+
+    Returns
+    -------
+    n_faces : int
+        n_az (2 n_rings - 1).
+    f_closed : float
+        Terrain view factor d^2/(d^2 + r^2).
+
+    Raises
+    ------
+    SystemExit
+        When a face is degenerate or a normal points out of the bowl.
+    """
     d = CAP_DD * CAP_DIAMETER
     r_rim = 0.5 * CAP_DIAMETER
     R = (r_rim * r_rim + d * d) / (2.0 * d)
     z_c = R - d                                    # sphere center on +z
     theta_max = np.arcsin(r_rim / R)
 
-    # Rings uniform in POLAR ANGLE, and the apex at z = z_c - R = -d. Both are
-    # copied from buildSphericalCap() in test_vf_production.cpp on purpose, so
-    # the two gates score the same closed form on the same shape rather than on
-    # two shapes that are each "a cap". (The apex is not a free choice: putting
-    # it at z = 0 while ring 1 sits at -d builds a bowl with a d-tall SPIKE in
-    # the middle. Both pipelines then measure the spike, agree that the mean
-    # terrain view factor is 0.1785 instead of 0.1379, and arm [X4] correctly
-    # turns red -- which is how this comment came to be written.)
+    # Apex at z = z_c - R = -d, on the sphere. Rings uniform in polar angle.
     V = [[0.0, 0.0, z_c - R]]
     ring_start = [0]
     for k in range(1, n_rings + 1):
@@ -199,8 +147,8 @@ def make_cap_mesh(path, n_rings, n_az):
         raise SystemExit("FATAL: cap mesh has a degenerate face")
     n = n / ln[:, None]
     c = (p0 + p1 + p2) / 3.0
-    # Every face must look at the sphere center, or the two pipelines are being
-    # handed different surfaces and nothing below means anything.
+    # Every normal must point toward the sphere center. Both vf_dump_sparse and
+    # mc_ref_pp use the winding normal, so the winding is fixed here, not flipped.
     to_center = np.array([0.0, 0.0, z_c])[None, :] - c
     bad = int((np.einsum("ij,ij->i", n, to_center) <= 0).sum())
     if bad:
@@ -217,6 +165,7 @@ def make_cap_mesh(path, n_rings, n_az):
 
 
 def dense_from_csr(path, n_expect):
+    """Dense float64 (n, n) matrix from a CSR file. Exits 1 if n differs from n_expect."""
     n, indptr, cols, data = read_csr(path)
     if n != n_expect:
         raise SystemExit(f"FATAL: {path} has N={n}, expected {n_expect}")
@@ -228,11 +177,26 @@ def dense_from_csr(path, n_expect):
 
 
 def compare(a, b, lam_floor, nrays):
-    """Row-sum and per-entry differences between two dense F matrices.
+    """Row-sum and per-entry differences between two dense view-factor matrices.
 
-    `lam_floor` is a cut on lambda = NRAYS * F, the referee's expected hit count
-    for the entry. It is applied to the MAXIMUM of the two sides, so neither
-    implementation can hide an entry by reporting it as zero."""
+    Parameters
+    ----------
+    a, b : ndarray, shape (n, n)
+        Matrices. Relative row-sum figures are taken against b.
+    lam_floor : float
+        Entries enter the per-entry statistics when nrays max(a, b) >= lam_floor.
+        Taking the larger side means neither side can drop an entry by
+        reporting it as zero.
+    nrays : int
+        Ray budget for lambda.
+
+    Returns
+    -------
+    dict
+        row_mean_abs, row_worst_abs, row_mean_rel, entry_p99_rel and
+        entry_max_rel (|a - b| / max(a, b) over the selected entries, 0 when
+        none), n_significant and n_nonzero.
+    """
     rs_a, rs_b = a.sum(1), b.sum(1)
     row_abs = np.abs(rs_a - rs_b)
     m = np.maximum(a, b)
@@ -251,6 +215,7 @@ def compare(a, b, lam_floor, nrays):
 
 
 def verdict(tag, what, measured, limit, results, unit=""):
+    """Print one verdict line and record in results[tag] whether the value is within the limit."""
     ok = measured <= limit
     print(f"  [{tag}] {what:<52} measured {measured:.6g}{unit}  limit {limit:.6g}{unit}   "
           f"{'PASS' if ok else 'FAILED'}")
@@ -258,6 +223,7 @@ def verdict(tag, what, measured, limit, results, unit=""):
 
 
 def main():
+    """Build both matrices, score X0 to X6, and return 0 when all pass, 1 otherwise."""
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--work", default="")
@@ -312,10 +278,8 @@ def main():
     work = Path(a.work) if a.work else Path(os.environ.get("TMPDIR", "/tmp")) / "vf_xagree"
     work.mkdir(parents=True, exist_ok=True)
 
-    # An EXPLICITLY named binary that cannot be used is fatal, for the same
-    # reason it is in the assembler gate: naming one is how you gate a specific
-    # build, and quietly substituting another returns a PASS about the wrong
-    # thing.
+    # An explicitly named vf_dump_sparse that cannot be run stops the test, so that a
+    # result never describes a different build than the one named
     dump = a.vf_dump_sparse or os.environ.get("PTM_VF_DUMP_SPARSE") or ""
     if dump and not (Path(dump).is_file() and os.access(dump, os.X_OK)):
         raise SystemExit(f"FATAL: --vf-dump-sparse {dump} is missing or not executable.")
@@ -408,9 +372,8 @@ def main():
     r_err = abs(100.0 * (Rhi.sum(1).mean() / f_closed - 1.0))
     print(f"  tolerances are {k:g} x the MEASURED referee self-disagreement above")
 
-    # A per-entry arm with nothing in its population is not a PASS, it is a
-    # measurement that did not happen -- and "0 <= 0 PASS" is exactly the silent
-    # green this project keeps paying for. It is checked FIRST and it is fatal.
+    # A per-entry check over an empty population would pass trivially, so too few
+    # entries is a failure of its own
     if cross["n_significant"] < a.min_significant:
         print(f"  [X0] per-entry population                              measured "
               f"{cross['n_significant']} entries  minimum {a.min_significant}   FAILED")
@@ -424,9 +387,8 @@ def main():
               f"{cross['n_significant']} entries  minimum {a.min_significant}   PASS")
         results["X0"] = True
 
-    # Row sums: the discretization scale (see the module docstring). Printed as
-    # a ratio too, because that ratio is the quantity the docstring's
-    # convergence table tracks and the thing a future reader should re-measure.
+    # Row sums against the discretization scale (module docstring), also printed as
+    # the ratio gap / scale
     e_abs = abs(E.sum(1).mean() - f_closed)
     r_abs = abs(Rhi.sum(1).mean() - f_closed)
     disc = max(e_abs, r_abs)
@@ -442,26 +404,17 @@ def main():
     verdict("X3", "per-entry p99 relative difference", cross["entry_p99_rel"],
             k * noise["entry_p99_rel"], results)
 
-    # X4 is the anchor: two implementations that agree with each other and
-    # disagree with the closed form are two implementations that are both wrong.
+    # X4: agreement between the two sides means little if both miss the closed form
     verdict("X4a", "engine mean terrain VF vs Ingersoll closed form", e_err,
             a.closed_form_tol_pct, results, "%")
     verdict("X4b", "referee mean terrain VF vs Ingersoll closed form", r_err,
             a.closed_form_tol_pct, results, "%")
 
-    # [X5] The referee's rise-march self-relief filter, scored rather than
-    # avoided. mc_ref_pp dismisses a hit whose out-of-plane rise from the launch
-    # face is below keps * edge as the face's own local relief. On a DEM that is
-    # what it is for. On a smoothly curved surface adjacent facets are
-    # near-coplanar and there IS no self-relief, so the filter deletes real
-    # near-field partners: measured on this cap, mean terrain VF -5.798% at
-    # keps = 0.2 (what run_pp_sweep.sh and test_vf_assembler_gate.py both pass),
-    # -0.832% at 0.05, +0.626% at 0.01, +0.874% at 0.001 -- monotone, and
-    # INDEPENDENT of ray budget, so it is a filter bias and not noise. This arm
-    # bounds it so it cannot grow unnoticed. It does NOT license reading the
-    # number off onto a production DEM run: severity is a property of how
-    # coplanar the neighbors are, and a real heightfield is the opposite end of
-    # that scale from an analytic sphere.
+    # X5: mc_ref_pp skips a hit whose rise from the launch face is below keps times the
+    # median edge, as the face's own relief. On a smooth curved surface neighbors are
+    # nearly coplanar, so the filter removes real near-field partners. The bias does not
+    # shrink with the ray budget. Its size depends on how coplanar the neighbors are, so
+    # the value on this cap does not carry over to a terrain mesh.
     pk_err = 100.0 * (Rpk.sum(1).mean() / Rhi.sum(1).mean() - 1.0)
     print(f"  referee at production keps = {a.keps_production:g} reads "
           f"{pk_err:+.3f}% against the same sweep at keps = {a.keps:g}")

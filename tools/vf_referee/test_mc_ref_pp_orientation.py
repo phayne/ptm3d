@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""Shared surface-side rule regression test: mc_ref_pp traces the ENGINE's surface side, never the raw winding alone.
+"""Test that mc_ref_pp traces the engine's surface side of each face, not the raw winding.
 
-Synthetic, no external data: a 1.2 m bowl (depth 0.25 m, ~2,400 faces) placed on the lunar
-surface at 85 deg S, written twice -- wound OUTWARD (sky side) and wound INWARD (the inward-wound Moon3D mesh
-Moon3D 509k situation). The current referee (ensure_mc_ref_pp.resolve_current) must:
-  O1  outward mesh: 0 faces reversed under both rules, and partner records BYTE-IDENTICAL to
-      PTM_PP_ORIENT=raw (the pre-fix behavior) -> outward-wound meshes are unaffected.
-  O2  inward mesh, no acknowledgment: exit 5 before tracing, no partner .bin written.
-  O3  inward mesh + PTM_ILLUM_TRUE_NORMALS=1 + PTM_PP_ORIENT_EXPECT_REVERSAL=1: every face
-      reversed, and kept partners / SumF equal to the outward mesh to round-off (the two
-      differ only in vertex order: centroid summation order and Embree's triangle).
-  O4  inward mesh + PTM_PP_ORIENT=raw: the UNDERSIDE -- far fewer partners (this is the bug).
-  O5  the ORIENTATION line and the STATS orientation keys are present and agree.
-Exit 0 on PASS. Run: python3 tools/vf_referee/test_mc_ref_pp_orientation.py
+A synthetic bowl (radius 0.5 m, depth 0.25 m, in a 1.2 m square patch of 2,450
+faces) is placed on the lunar sphere at 85 S, 30 E and written twice, wound
+outward (toward the sky) and wound inward. Every 7th face is swept with 20,000
+rays by the binary from ensure_mc_ref_pp.resolve_current(). Checks:
+  O1  Outward mesh, radial_per_face and winding_majority rules: exit 0,
+      "reversed=0/" and the rule name in the ORIENTATION line, and partner
+      records identical to those of PTM_PP_ORIENT=raw.
+  O2  Inward mesh with PTM_ILLUM_TRUE_NORMALS=1 and no acknowledgment: exit 5
+      and no partner file.
+  O3  Inward mesh with PTM_ILLUM_TRUE_NORMALS=1 and
+      PTM_PP_ORIENT_EXPECT_REVERSAL=1: every face reversed, mean kept partners
+      within 0.1 percent and SumF within 2e-4 of the outward mesh (the meshes
+      differ only in vertex order).
+  O4  Inward mesh with PTM_PP_ORIENT=raw traces the underside and keeps fewer
+      than half the partners of the outward mesh.
+  O5  The STATS line reports the same rule, 0 reversed faces and the digest of
+      the ORIENTATION line.
+Prints PASS and exits 0, or lists the failures and exits 1.
+Run: python3 tools/vf_referee/test_mc_ref_pp_orientation.py
 """
 import json, os, re, struct, subprocess, sys, tempfile
 from pathlib import Path
@@ -27,8 +34,23 @@ NRAYS = 20000
 
 
 def bowl_mesh(n=36):
-    """Local grid over [-0.6, 0.6]^2 m with a spherical-cap bowl, then placed tangent to the Moon
-    at 85 S, 30 E. Returns body-centered vertices and OUTWARD-wound faces."""
+    """Bowl on an n x n grid over [-0.6, 0.6]^2 m, placed tangent to the Moon at 85 S, 30 E.
+
+    Inside r = 0.5 m the surface is the paraboloid z = -0.25 (1 - (r/0.5)^2) m.
+
+    Parameters
+    ----------
+    n : int, optional
+        Grid points per side. Default 36.
+
+    Returns
+    -------
+    P : ndarray, shape (n*n, 3)
+        Body-centered vertices [m].
+    F : ndarray, shape (2 (n-1)^2, 3)
+        Faces, wound so that every normal has a positive component along the
+        local vertical.
+    """
     xs = np.linspace(-0.6, 0.6, n)
     X, Y = np.meshgrid(xs, xs)
     r = np.hypot(X, Y)
@@ -43,7 +65,7 @@ def bowl_mesh(n=36):
             a, b, c, d = i * n + j, i * n + j + 1, (i + 1) * n + j, (i + 1) * n + j + 1
             F += [(a, b, d), (a, d, c)]
     F = np.array(F)
-    # make the winding outward (normal . up > 0) on every face of this height field
+    # Wind every face outward (normal . up > 0)
     nrm = np.cross(P[F[:, 1]] - P[F[:, 0]], P[F[:, 2]] - P[F[:, 0]])
     flip = nrm @ up < 0
     F[flip] = F[flip][:, [0, 2, 1]]
@@ -51,6 +73,7 @@ def bowl_mesh(n=36):
 
 
 def write_ply(path, P, F):
+    """Write a binary little-endian PLY with double vertices and uchar/int32 faces."""
     hdr = (f"ply\nformat binary_little_endian 1.0\nelement vertex {len(P)}\nproperty double x\n"
            f"property double y\nproperty double z\nelement face {len(F)}\n"
            "property list uchar int vertex_indices\nend_header\n")
@@ -62,6 +85,39 @@ def write_ply(path, P, F):
 
 
 def run(binary, work, ply, tag, env):
+    """Sweep every 7th face of a mesh with mc_ref_pp, with PTM_* variables replaced by env.
+
+    Parameters
+    ----------
+    binary : str
+        Referee binary.
+    work : Path
+        Scratch directory.
+    ply : Path
+        Mesh.
+    tag : str
+        Name of the partner file <tag>.bin.
+    env : dict
+        PTM_* variables for this run.
+
+    Returns
+    -------
+    rc : int
+        Exit status.
+    rows : dict
+        Face index -> (SumF, nkept).
+    bin : bytes or None
+        Partner file contents, None if not written.
+    orient : str or None
+        The ORIENTATION line from stderr.
+    stats : dict or None
+        The parsed STATS line.
+
+    Raises
+    ------
+    SystemExit
+        When the stdout rows have no nkept column.
+    """
     nf = int(open(ply, "rb").read(400).split(b"element face ")[1].split(b"\n")[0])
     tmax = work / "tmax.bin"
     tmax.write_bytes(struct.pack("<i", nf) + np.zeros(nf, "<f4").tobytes())
@@ -84,6 +140,7 @@ def run(binary, work, ply, tag, env):
 
 
 def main():
+    """Run checks O1 to O5. Returns 0 on PASS, 1 on any failure."""
     binary = ensure_mc_ref_pp.resolve_current()
     fails = []
     with tempfile.TemporaryDirectory(prefix="mc_ref_pp_orient_") as w:
@@ -117,7 +174,7 @@ def main():
         if rc != 0 or f"reversed={nf}/{nf}" not in (orient or "") or \
                 abs(k_in.mean() / k_out.mean() - 1) > 1e-3 or np.abs(s_in - s_out).max() > 2e-4:
             fails.append(f"O3: rc={rc} orient={orient} kept {None if k_in is None else k_in.mean():} vs {k_out.mean():.2f}")
-        # O4 (documents the bug: the underside of a bowl sees far less)
+        # O4: the underside of a bowl sees far less terrain
         rc, rows_u, _, _, _ = run(binary, work, in_ply, "o4", {"PTM_PP_ORIENT": "raw"})
         k_u = np.array([rows_u[f][1] for f in sorted(rows_raw)])
         if rc != 0 or not k_u.mean() < 0.5 * k_out.mean():

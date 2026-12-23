@@ -1,41 +1,64 @@
 #!/usr/bin/env python3
-"""Assemble the per-partner referee sweep into a symmetric (reciprocal) sparse VF for
-any mesh (generalizes an earlier assembler that was hard-coded to one 509,337-face
-mesh and its anchor files).
+"""Assemble mc_ref_pp partner records into a reciprocal sparse view-factor matrix.
 
-Same algorithm as that earlier assembler: MIN-HIT filter (drop <MIN_HITS-ray survivors) +
-symmetric ΣF<=1 cap (reciprocity-preserving congruence) + geometry-hash header. The
-MIN-HIT filter here is applied on the RAW hit-fraction already written by mc_ref_pp
-(which itself now applies an ABSOLUTE min-hit keep-rule, 2026-07-21 fix) -- for the
-Haworth build this script is invoked with MIN_HITS matching what the sweep used (1),
-so this second filter is a no-op safety net, not a re-introduction of the old bug: it
-uses the SAME NRAYS the sweep actually ran at (passed explicitly, no silent default).
-
-Symmetrization divides each undirected pair by the 2 ray directions that were TRIED, not
-by the number that happened to hit (2026-08-19) -- see the comment at the
-symmetrize block and tools/vf_referee/test_vf_assembler_gate.py.
+The offline Monte Carlo sweep (mc_ref_pp) writes, per face i, the directed hit
+fractions V_ij = h_ij / NR. This script keeps entries with V_ij >= min_hits / nrays,
+symmetrizes each pair so that A_i F_ij = A_j F_ji, scales rows symmetrically so that
+sum_j F_ij <= 1, and writes the matrix in CSR form. The result is an offline
+estimate for cross-checking view factors. Outputs: <out.csr>,
+<out>.rowsum.npy (the .csr suffix replaced), <out.csr>.provenance.json,
+<out.csr>.vf_stats.json, and <out.csr>.prune_receipt.json when pruning.
+Exits 1 when no chunk file matches, on inconsistent sweep logs, on an incomplete
+sweep (unless --allow-incomplete-sweep), on min_hits > 1 with the 'tried'
+divisor, and on pruning without --radiance-weight.
 
 Usage: assemble_vf.py <mesh.ply> <sweep_chunks_glob> <nrays> <min_hits> <out.csr>
-  [--floor-idx floor_idx.npy]   # for the before/after floor-far-wall-aggregate report
+           [--symmetrize-divisor tried|hits|pooled] [--sweep-logs GLOB]
+           [--allow-incomplete-sweep] [--radiance-prune-eps EPS --radiance-weight SRC]
+           [--floor-idx floor_idx.npy]
 """
 import numpy as np, glob, time, sys, argparse, os, json, re
 from pathlib import Path
 
-SIGMA = 5.670374419e-8  # Stefan-Boltzmann
+SIGMA = 5.670374419e-8  # Stefan-Boltzmann constant [W m^-2 K^-4]
 
 
 def load_radiance_weight(path, N, albedo):
-    """Per-face radiance R_j (W/m^2) for radiance-weighted pruning. Two documented
-    input paths:
-      - a stats DIR from a prior run: R = sigma*T_max^4 + albedo*direct_solar_max
-        (reads temperature_max.bin + direct_solar_max.bin);
-      - a .npy or raw float32/float64 .bin of per-face R (e.g. a cheap
-        illumination-proxy: R ~= sigma*T_eq^4 + albedo*direct_solar_max).
-    Returns (R, T_face_or_None); T_face (the receiving-face temperature, for the
-    dT-bound) is available only from the stats-dir path."""
+    """Per-face radiance R_j for radiance-weighted pruning.
+
+    Parameters
+    ----------
+    path : str
+        Either the statistics directory of a prior run, from which
+        R = sigma T_max^4 + albedo direct_solar_max is formed (files
+        temperature_max.bin and direct_solar_max.bin), or a .npy file or a raw
+        float32 .bin of per-face R [W m^-2].
+    N : int
+        Number of mesh faces.
+    albedo : float
+        Albedo applied to direct_solar_max.
+
+    Returns
+    -------
+    R : ndarray of float64, shape (N,)
+        Radiance weight [W m^-2].
+    T_face : ndarray of float64, shape (N,), or None
+        T_max [K] from a statistics directory, otherwise None.
+
+    Raises
+    ------
+    SystemExit
+        When a length differs from N.
+
+    Notes
+    -----
+    A .bin of N + 1 float32 words is read as a count header followed by the
+    values.
+    """
     p = Path(path)
 
     def _rd(fp):
+        """float32 file as float64, dropping a leading count word when the file holds N + 1 words."""
         d = np.fromfile(fp, dtype=np.float32)
         return (d[1:] if len(d) == N + 1 else d).astype(np.float64)
 
@@ -55,16 +78,47 @@ def load_radiance_weight(path, N, albedo):
 
 
 def radiance_prune(rows, cols, F, N, eps, R, Tface, area, out_csr):
-    """Keep entry (i,j) iff F_ij * R_j >= eps (W/m^2). Returns (keep_mask, receipt).
-    Writes the receipt sidecar json AND prints it -- the user sees the trade before
-    the run. Discarded contribution and dT bound are per RECEIVING face i (=rows)."""
-    contrib = F * R[cols]                       # W/m^2 each partner contributes to i
+    """Select the entries kept by radiance-weighted pruning and report what is dropped.
+
+    Entry (i, j) is kept when F_ij R_j >= eps. Kept entries are not renormalized.
+    For each receiving face i the dropped flux D_i = sum of F_ij R_j over dropped j
+    gives the bound dT_i = D_i / (4 sigma T_b^3), with T_b = max(T_i, 20 K) and
+    T_i = 40 K when no face temperatures are given. The bound is loose: it uses
+    each partner's maximum radiance regardless of timing.
+
+    Parameters
+    ----------
+    rows, cols : ndarray, shape (nnz,)
+        Row (receiving face) and column indices of the entries.
+    F : ndarray, shape (nnz,)
+        View factors.
+    N : int
+        Number of faces.
+    eps : float
+        Threshold [W m^-2].
+    R : ndarray, shape (N,)
+        Radiance weight [W m^-2].
+    Tface : ndarray, shape (N,), or None
+        Face temperature [K] for the bound.
+    area : ndarray, shape (N,)
+        Face areas [m^2]. Not used.
+    out_csr : str
+        Output CSR path. The receipt is written to <out_csr>.prune_receipt.json.
+
+    Returns
+    -------
+    keep : ndarray of bool, shape (nnz,)
+        Entries to keep.
+    receipt : dict
+        Counts, the dropped flux and the dT bound (max, p99, mean), also printed.
+    """
+    contrib = F * R[cols]                       # flux each partner contributes to i [W m^-2]
     keep = contrib >= eps
     dropped = ~keep
-    disc = np.zeros(N)                           # per-receiving-face discarded flux (W/m^2)
+    disc = np.zeros(N)                           # dropped flux per receiving face [W m^-2]
     np.add.at(disc, rows[dropped], contrib[dropped])
     Tb = np.maximum(Tface if Tface is not None else np.full(N, 40.0), 20.0)
-    dT = disc / (4.0 * SIGMA * Tb ** 3)          # a-priori (loose) dT bound, K
+    dT = disc / (4.0 * SIGMA * Tb ** 3)          # linearized temperature bound [K]
     nnz0 = int(len(F)); nnz1 = int(keep.sum())
     receipt = {
         "radiance_prune_eps_Wm2": float(eps),
@@ -97,6 +151,7 @@ def radiance_prune(rows, cols, F, N, eps, R, Tface, area, out_csr):
     print("  CAUTION: measured AGT site A 3.2x -> PSR floor mean 3.3 K / max 22.6 K (verdict.json).")
     return keep, receipt
 
+# PLY scalar type -> little-endian numpy dtype
 _PLY_NP = {"float": "<f4", "float32": "<f4", "double": "<f8", "float64": "<f8",
            "int": "<i4", "int32": "<i4", "uint": "<u4", "uint32": "<u4",
            "char": "i1", "uchar": "u1", "int8": "i1", "uint8": "u1",
@@ -104,14 +159,25 @@ _PLY_NP = {"float": "<f4", "float32": "<f4", "double": "<f8", "float64": "<f8",
 
 
 def narrow_perm(p, name):
-    """Store an argsort permutation as int32 when its own length fits, else keep int64.
+    """Store an argsort permutation as int32 when its length allows, else keep int64.
 
-    A permutation's values are indices into itself, so the bound is len(p), not the face
-    count -- and len(p) here is a NONZERO count, which is not bounded by 2**31 (the
-    worst-case polar landing site, 1e7 faces, reaches ~2.4e10 nonzeros). int32 halves the array;
-    int64 is kept, with a warning on stderr, whenever it would not be exact. Indexing
-    with the narrowed permutation is value-for-value identical to indexing with the
-    original, so this never changes a computed number -- only the footprint."""
+    The values of a permutation index the permuted array, so the bound is len(p),
+    a nonzero count that can exceed 2**31 on meshes of about 1e7 faces. int32
+    halves the memory. int64 is kept, with a warning on stderr, when int32 would
+    not hold every index. Indexing with either gives the same values.
+
+    Parameters
+    ----------
+    p : ndarray of int64
+        Permutation from np.argsort.
+    name : str
+        Label for the warning.
+
+    Returns
+    -------
+    ndarray
+        p as int32 when len(p) < 2**31, otherwise p unchanged.
+    """
     if len(p) < 2 ** 31:
         return p.astype(np.int32, copy=False)
     print(f"[assemble] *** WARNING: permutation '{name}' has len={len(p)} >= 2**31, so its "
@@ -121,16 +187,31 @@ def narrow_perm(p, name):
 
 
 def read_ply_geometry(path):
-    """Header-aware PLY vertex+face reader (PLY face order), reading vertices in
-    their NATIVE precision widened to float64.
+    """Read vertices and triangles of a binary little-endian PLY in file order.
 
-    Geometry-hash fix: the old path used pyvista's ``mesh.points``, which VTK downcasts
-    to float32; the resulting float32 areas made the VF_REPLACE geomhash
-    (Sum_i area_i + (i+1)*area_i*1e-9) differ from the C++ sim's float64
-    ``areas_`` by ~1e-4 (lunar polar site A: 1.37e-4 of the 1e-3 gate) -- fine here but
-    liable to trip the gate on a larger/higher-area mesh. Reading float64 in the
-    same PLY face order the C++ loader uses makes the two hashes agree to
-    round-off. Also drops the pyvista/VTK dependency (runs in the base python)."""
+    Vertex coordinates are read in their stored precision and widened to float64,
+    so face areas and the geometry hash sum_i A_i + 1e-9 sum_i (i + 1) A_i match the
+    engine's float64 values to round-off. The header is not checked for the
+    format line, and face scalar properties are assumed to follow the
+    vertex_indices list.
+
+    Parameters
+    ----------
+    path : str
+        PLY file.
+
+    Returns
+    -------
+    xyz : ndarray of float64, shape (n_vertices, 3)
+        Vertex positions, in the units of the file.
+    faces : ndarray of int64, shape (n_faces, 3)
+        Vertex indices of each triangle.
+
+    Raises
+    ------
+    AssertionError
+        When a face is not a triangle.
+    """
     raw = open(path, "rb").read()
     he = raw.find(b"end_header")
     he = raw.index(b"\n", he) + 1
@@ -175,10 +256,35 @@ ORIENT_RE = re.compile(r"^# ORIENTATION rule=(\S+) requested=(\S+) reversed=(\d+
 
 
 def sweep_orientation(sweep_logs_glob, n_faces):
-    """The shared surface-side rule: the face-orientation rule every chunk of the sweep traced with. All chunks must
-    agree exactly (rule, digest, counts); the result goes into the CSR provenance, and the engine
-    refuses a CSR whose recorded orientation differs from its own. No sweep logs, or logs from a
-    pre-fix referee, are recorded as such (never silently as 'fine')."""
+    """Face-orientation rule the sweep traced with, from the ORIENTATION line of each chunk log.
+
+    Every chunk must report the same rule, digest and counts. The result goes into
+    the CSR provenance, and the engine stops (unless overridden) when the recorded
+    orientation digest differs from its own.
+
+    Parameters
+    ----------
+    sweep_logs_glob : str or None
+        Glob of the mc_ref_pp chunk logs.
+    n_faces : int
+        Number of mesh faces.
+
+    Returns
+    -------
+    dict
+        orientation_rule and, when the logs carry ORIENTATION lines,
+        orientation_rule_requested, orientation_n_reversed, orientation_n_faces,
+        orientation_inconsistent_half_edges, orientation_fell_back and
+        orientation_digest. Without logs the rule is 'unknown_no_sweep_logs', and
+        with logs that carry no ORIENTATION line 'raw_winding_legacy', each with
+        a warning on stderr.
+
+    Raises
+    ------
+    SystemExit
+        When only some logs carry the line, when chunks disagree, or when the
+        face count differs from n_faces.
+    """
     if not sweep_logs_glob:
         print("[assemble] *** WARNING: no --sweep-logs: the face-orientation rule of this sweep is "
               "UNKNOWN. The engine will treat this CSR as legacy (raw winding) and accept it only "
@@ -219,8 +325,27 @@ REFEREE_RE = re.compile(r"^# CORRECTED referee: offset=(\S+) m\s+keps=(\S+)\s+nr
 
 
 def sweep_referee_params(sweep_logs_glob):
-    """The referee settings every chunk swept with (offset, keps, nrays), from its own banner. All
-    chunks must agree; recorded in the provenance (keps changes the matrix; a follow-up of the inward-wound Moon3D mesh fix)."""
+    """Referee settings (offset, keps, nrays) from the banner line of each chunk log.
+
+    All chunks must agree. The values are recorded in the provenance, since keps
+    changes the matrix.
+
+    Parameters
+    ----------
+    sweep_logs_glob : str or None
+        Glob of the mc_ref_pp chunk logs.
+
+    Returns
+    -------
+    dict
+        sweep_keps, sweep_offset_m [m] and sweep_nrays_banner, or sweep_keps and
+        sweep_offset_m set to None when there are no logs or no banner.
+
+    Raises
+    ------
+    SystemExit
+        When chunks report different settings.
+    """
     if not sweep_logs_glob:
         return {"sweep_keps": None, "sweep_offset_m": None}
     found = set()
@@ -238,6 +363,22 @@ def sweep_referee_params(sweep_logs_glob):
 
 
 def face_areas(mesh_path):
+    """Face areas, centroids and vertex indices of a PLY mesh.
+
+    Parameters
+    ----------
+    mesh_path : str
+        Binary little-endian PLY file.
+
+    Returns
+    -------
+    area : ndarray of float64, shape (n_faces,)
+        Triangle areas [m^2 for a mesh in meters].
+    ctr : ndarray of float64, shape (n_faces, 3)
+        Centroids.
+    f : ndarray of int64, shape (n_faces, 3)
+        Vertex indices.
+    """
     v, f = read_ply_geometry(mesh_path)
     p0, p1, p2 = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
     area = 0.5 * np.linalg.norm(np.cross(p1 - p0, p2 - p0), axis=1)
@@ -246,6 +387,7 @@ def face_areas(mesh_path):
 
 
 def main():
+    """Command-line entry: assemble, cap, optionally prune and write the CSR and its sidecars."""
     ap = argparse.ArgumentParser()
     ap.add_argument("mesh")
     ap.add_argument("chunks_glob")
@@ -293,9 +435,8 @@ def main():
     t0 = time.time()
     area, ctr, faces = face_areas(a.mesh)
     N = len(area)
-    # Face-bounded index arrays (lo/hi/a_idx/b_idx/rows/cols) are held as int32: each
-    # element is a face index in [0, N), so int32 is exact for any N < 2**31 and halves
-    # the footprint of the six largest index arrays. Fail loud rather than truncate.
+    # Face index arrays (lo, hi, a_idx, b_idx, rows, cols) are int32, exact for N < 2**31,
+    # which halves the six largest arrays. A larger mesh stops here.
     if N >= 2 ** 31:
         raise SystemExit(
             f"FATAL: mesh has N={N} faces; the int32 face-index arrays this assembler uses "
@@ -303,7 +444,7 @@ def main():
     print(f"[assemble] mesh={a.mesh}  N={N} faces  total_area={area.sum():.3f} m^2")
     GEOMHASH = float(area.sum()) + float((area * np.arange(1, N + 1)).sum()) * 1e-9
 
-    ORIENT = sweep_orientation(a.sweep_logs, N)   # before any heavy work (fails fast)
+    ORIENT = sweep_orientation(a.sweep_logs, N)   # read before any heavy work, so it fails fast
     REFEREE = sweep_referee_params(a.sweep_logs)
     print(f"[assemble] referee settings from the sweep logs: {REFEREE}")
 
@@ -312,13 +453,12 @@ def main():
     assert files, f"no chunk files matched {a.chunks_glob}"
     print(f"[assemble] {len(files)} chunk file(s), NRAYS={a.nrays}, MIN_HITS={a.min_hits} (FTHR={FTHR:.3g})")
 
-    # Divisor 2 is unbiased only because BOTH ray directions of every pair were tried.
-    # An assembler-side MIN-HIT filter with min_hits > 1 breaks that: it discards a
-    # direction that DID fire, and the divisor then counts it as a measured zero. The
-    # reverse direction of an unequal-area pair fires ~A_i/A_j times less often, so it is
-    # the one systematically filtered -- an up-to-2x UNDER-estimate, the mirror image of
-    # the view-factor divisor bias. The sweep must also have run at min_hits=1 (mc_ref_pp applies its
-    # own absolute keep-rule); this script cannot verify that, so it is stated here.
+    # Divisor 2 is unbiased only when a direction without a kept entry truly had no hit.
+    # A filter with min_hits > 1 drops directions that did register hits, and the divisor
+    # then counts them as zeros. The direction from the larger face of an unequal-area pair
+    # hits about A_i/A_j times less often, so it is the one filtered, an underestimate of up
+    # to a factor of 2. The sweep itself must also have run with min_hits = 1, which this
+    # script does not check.
     if a.min_hits > 1 and a.symmetrize_divisor == "tried":
         raise SystemExit(
             f"FATAL: min_hits={a.min_hits} with --symmetrize-divisor tried. The filter drops "
@@ -328,16 +468,18 @@ def main():
 
     seen = np.zeros(N, dtype=np.int32)   # sweep coverage: records per source face
     Is, Js, Vs = [], [], []
-    Is_old, Js_old, Vs_old = [], [], []  # also track what the OLD fractional rule would have kept
-    want_old = bool(a.floor_idx)         # the OLD-rule arrays feed the --floor-idx report ONLY
+    Is_old, Js_old, Vs_old = [], [], []  # entries a fixed-fraction rule (--old-thr-frac) would keep
+    want_old = bool(a.floor_idx)         # used only by the --floor-idx report
     truncated = []
+    # Records: int32 source face, int32 count, then count (int32 j, float32 V_ij) pairs.
+    # A record that runs past the end of the file marks the file as truncated.
     for p in files:
         raw = np.frombuffer(open(p, "rb").read(), dtype=np.uint8)
         b = memoryview(raw); q = 0; L = len(raw)
         while q + 8 <= L:
             src = int(np.frombuffer(b[q:q+4], "<i4")[0]); nnz = int(np.frombuffer(b[q+4:q+8], "<i4")[0]); q += 8
             if nnz < 0 or q + nnz * 8 > L:
-                truncated.append(Path(p).name)   # a killed sweep leaves a parseable short file
+                truncated.append(Path(p).name)   # a killed sweep leaves a short last record
                 break
             if 0 <= src < N:
                 seen[src] += 1
@@ -354,12 +496,10 @@ def main():
                         Js_old.append(arr["j"][keep_old].copy()); Vs_old.append(arr["f"][keep_old].copy())
             q += nnz * 8
 
-    # ---- sweep-coverage gate ----
-    # Divisor 2 makes complete coverage a HARD precondition: a face missing from the sweep
-    # leaves every pair that touches it with one direction instead of two, and the result is
-    # silently HALVED. A face appearing twice (stale chunk files from an earlier sweep with a
-    # different chunk count) DOUBLES it. Under the old divisor both self-corrected, so this
-    # gate did not exist; it does now.
+    # ---- sweep coverage ----
+    # Divisor 2 requires every face to be swept exactly once. A missing face leaves each of
+    # its pairs with one direction and halves it. A face swept twice (for example stale chunk
+    # files from a sweep with another chunk count) doubles it.
     n_missing = int((seen == 0).sum()); n_dup = int((seen > 1).sum())
     print(f"[assemble] sweep coverage: {int((seen == 1).sum())}/{N} faces swept exactly once "
           f"(missing {n_missing}, duplicated {n_dup}, truncated chunks {len(truncated)})")
@@ -375,10 +515,12 @@ def main():
               "matrix below IS BIASED on those faces. ***", file=sys.stderr)
 
     I = np.concatenate(Is); J = np.concatenate(Js); V = np.concatenate(Vs)
-    del Is, Js, Vs                       # the per-chunk lists duplicate I/J/V; drop them now
+    del Is, Js, Vs                       # the per-chunk lists duplicate I, J and V
     print(f"[assemble] NEW rule directed nnz={len(I)} ({len(I)/1e6:.2f}M)  {time.time()-t0:.0f}s")
 
-    # ---- before/after floor-far-wall-aggregate report ----
+    # ---- --floor-idx report ----
+    # Sum of directed V_ij from the listed floor faces to partners at least 15,000 mesh units
+    # (m) away, kept by min_hits and by the fixed fraction --old-thr-frac. Printed only.
     if a.floor_idx:
         floor_idx = set(np.load(a.floor_idx).tolist())
         is_floor = np.isin(I, list(floor_idx))
@@ -394,28 +536,26 @@ def main():
               f"NEW-rule (min_hits={a.min_hits}) kept aggregate ΣF(far)={new_far_sum:.5f}  "
               f"ratio new/old={new_far_sum/max(old_far_sum,1e-12):.2f}x")
 
-    # ---- symmetrize: mean over the TWO ray directions that were TRIED ----
-    # S_ij = A_i F_ij carries two independent unbiased Monte-Carlo estimates, one per
-    # ray direction. Their plain mean -- divisor 2, with a direction that registered no
-    # hit counted as the measured ZERO it is -- is unbiased at every ray budget. The
-    # sweep visits every face in both roles (the run's coverage line proves it), so a
-    # missing direction is a measurement, not missing data.
-    #
-    # this line used to divide by the number of directions that
-    # HAPPENED TO REGISTER A HIT. That conditions on detection and inflates the result
-    # by E[assembled]/S_true = 2 - (p1+p2)/2, where p_k = P(direction k hits at least
-    # once): 1 where both directions are well sampled, and exactly 2 in the far field
-    # where neither fires reliably. Closed-form arbitration on a coaxial disk
-    # (F = a^2/(a^2+H^2) = 0.250000): raw MC 0.249965, old divisor 0.437889 (+75%),
-    # divisor 2 -> 0.251458. The old estimator is also ray-budget dependent; this one
-    # is not. See test_vf_assembler_gate.py, which measures
-    # both estimators.
+    # ---- symmetrize each undirected pair ----
+    # S_ij = A_i F_ij is estimated from both directions, by A_i V_ij and A_j V_ji. Each is an
+    # unbiased estimate of the view factor from its launch face's centroid, so on near pairs
+    # the two can differ from each other and from the area-averaged S_ij.
+    # tried:  S_ij = (A_i V_ij + A_j V_ji) / 2. A direction with no kept entry counts as
+    #         zero, since complete coverage means both directions were sampled. Its
+    #         expectation does not depend on the ray budget.
+    # hits:   the sum divided by the number of directions present (1 or 2). Conditioning on
+    #         detection inflates weakly sampled entries by up to a factor of 2 and makes the
+    #         result depend on the ray budget. Kept for test_vf_assembler_gate.py, which
+    #         checks that it is detected.
+    # pooled: S_ij = (V_ij + V_ji) / (1/A_i + 1/A_j) = (h_ij + h_ji) / (NR/A_i + NR/A_j),
+    #         the hits of both directions pooled in proportion to rays per unit area.
+    # In every case F_ij = S_ij / A_i and F_ji = S_ij / A_j, so A_i F_ij = A_j F_ji.
     pooled = a.symmetrize_divisor == "pooled"
-    # tried / hits: area-weighted directed estimates S = A_i F_ij, averaged per pair.
-    # pooled: the raw hit fractions V = h/NR are summed per pair and divided by sum(1/A).
     S = V.astype(np.float64) if pooled else area[I] * V.astype(np.float64)
     lo = np.minimum(I, J).astype(np.int32); hi = np.maximum(I, J).astype(np.int32)
-    key = np.multiply(lo, np.int64(N), dtype=np.int64)   # int64 accumulator: range ~N**2
+    # Group entries by pair key lo N + hi (int64, range about N^2) with a stable sort, and
+    # sum each group from a prefix sum
+    key = np.multiply(lo, np.int64(N), dtype=np.int64)
     key += hi
     o = narrow_perm(np.argsort(key, kind="stable"), "o")
     key = key[o]; S = S[o]; lo = lo[o]; hi = hi[o]
@@ -431,13 +571,13 @@ def main():
         ndir = 2.0
     a_idx = lo[gs]; b_idx = hi[gs]
     if pooled:
-        # every source face is swept with the same NR rays (mc_ref_pp), so n_i/A_i = NR/A_i
+        # mc_ref_pp sweeps every face with the same NR rays, so NR cancels from the weights
         Ssym = (csum[ge] - csum[gs]) / (1.0 / area[a_idx] + 1.0 / area[b_idx])
     else:
         Ssym = (csum[ge] - csum[gs]) / ndir
     print(f"[assemble] symmetrization divisor = {a.symmetrize_divisor} "
           f"({'2 (directions tried; unbiased)' if a.symmetrize_divisor == 'tried' else ('POOLED hits / (1/A_i + 1/A_j) (reciprocal, minimum variance)' if pooled else 'directions HIT -- DEFECTIVE, gate use only')})")
-    del S, lo, hi, key, o, csum, bnd, gs, ge   # grouping scratch; a_idx/b_idx/Ssym carry it now
+    del S, lo, hi, key, o, csum, bnd, gs, ge   # grouping arrays, replaced by a_idx, b_idx and Ssym
     print(f"[assemble] unique undirected pairs={len(a_idx)} ({len(a_idx)/1e6:.2f}M)  {time.time()-t0:.0f}s")
 
     rows = np.concatenate([a_idx, b_idx]); cols = np.concatenate([b_idx, a_idx]); Sd = np.concatenate([Ssym, Ssym])
@@ -445,8 +585,11 @@ def main():
     F = Sd / Aend
     del Sd, Aend                         # both were consumed by F
 
-    # ---- symmetric ΣF<=1 cap (reciprocity-preserving congruence) ----
-    cap_rows_scaled = 0                  # C4 stats: rows over 1 before the first sweep
+    # ---- symmetric cap sum_j F_ij <= 1 ----
+    # Each pass sets c_i = 1/rs_i on rows with rs_i > 1 (c_i = 1 elsewhere) and scales
+    # F_ij by sqrt(c_i c_j). The scaling of S_ij is symmetric, so reciprocity is kept.
+    # Up to 40 passes, stopping when max rs <= 1 + 1e-9. The final maximum is printed.
+    cap_rows_scaled = 0                  # rows above 1 before the first pass (statistics)
     for it in range(40):
         rs = np.zeros(N); np.add.at(rs, rows, F)
         if rs.max() <= 1.0 + 1e-9:
@@ -459,10 +602,9 @@ def main():
     print(f"[assemble] symmetric-cap sweeps={it+1} -> SigmaF max={rs.max():.4f} (#>1={(rs>1.0+1e-6).sum()}) "
           f"mean={rs.mean():.4f}  {time.time()-t0:.0f}s")
 
-    # ---- optional radiance-weighted pruning (Paul's adjustable knob; DEFAULT OFF) ----
-    # Applied to the FINAL symmetric, SigmaF<=1-capped operator so F values are the true
-    # view factors the sim uses. eps=0 -> untouched (byte-identical). Keeping true F (no
-    # renormalization); discarded mass is bounded and REPORTED in the receipt.
+    # ---- optional radiance-weighted pruning (off at eps = 0, the default) ----
+    # Applied to the final capped matrix. Kept entries are not renormalized, and the
+    # dropped flux is reported in the receipt.
     if a.radiance_prune_eps > 0.0:
         if not a.radiance_weight:
             raise SystemExit("--radiance-prune-eps > 0 requires --radiance-weight (stats dir or R file)")
@@ -473,6 +615,7 @@ def main():
         print(f"[radiance-prune] applied: kept nnz={len(F)}  post-prune SigmaF max={rs.max():.4f} "
               f"mean={rs.mean():.4f}  {time.time()-t0:.0f}s")
 
+    # Row-major order and the CSR file (layout in vf_stats.read_csr)
     o2 = narrow_perm(np.argsort(rows, kind="stable"), "o2")
     rows = rows[o2]; cols = cols[o2]; F = F[o2]
     indptr = np.zeros(N + 1, dtype=np.int64); np.add.at(indptr, rows + 1, 1); indptr = np.cumsum(indptr)
@@ -488,11 +631,9 @@ def main():
     np.save(str(Path(out).with_suffix(".rowsum.npy")), rs)
 
     # ---- provenance sidecar ----
-    # The CSR header carries only N and the mesh-identity geomhash, so nothing in the file
-    # itself distinguishes a matrix built with the corrected divisor from one built with the
-    # pre-2026-08-19 estimator. Every .csr already on disk predates the fix and loads
-    # silently. This sidecar makes the estimator, the ray budget and the sweep coverage
-    # readable after the fact; a .csr WITHOUT one was built before the view-factor divisor was fixed.
+    # The CSR header holds only N and the geometry hash. The sidecar records the estimator,
+    # ray budget, sweep coverage and face orientation. The engine reads the orientation
+    # digest from it.
     prov = {
         "estimator": {"tried": "FC-08 corrected", "pooled": "pooled-hit (rays per area)",
                       "hits": "PRE-FC-08 DEFECTIVE"}[a.symmetrize_divisor],
@@ -520,7 +661,7 @@ def main():
         json.dump(prov, fh, indent=2)
     print(f"[assemble] provenance -> {out}.provenance.json  (estimator: {prov['estimator']})")
 
-    # ---- C4 view-factor statistics sidecar (stats only; the CSR above is final) ----
+    # ---- statistics sidecar (reads the arrays, the CSR above is final) ----
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import vf_stats
     st = vf_stats.compute(indptr, cols, F.astype(np.float32), N, area=area, nrays=int(a.nrays),
