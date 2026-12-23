@@ -1,34 +1,36 @@
 """How PTM3D's DEM tools turn stored raster values into heights in meters.
 
-One rule, shared by scripts/build_lola_ring.py and mirrored line for line in
-src/cpp/tools/dem_elevation.h (dtm_to_ply_delaunay, dem_mesh_generator). Both
-are checked against the same case table, scripts/dem_elevation_cases.tsv, so the
-tools cannot disagree.
+scripts/build_lola_ring.py uses this rule, and src/cpp/tools/dem_elevation.h
+(dtm_to_ply_delaunay, dem_mesh_generator) implements the same rule in C++.
+src/python/tests/test_dem_elevation_rule.py runs both on the case table
+scripts/dem_elevation_cases.tsv. Change both implementations together.
 
     height_m = stored_value * scale + offset
 
-Scale (meters per stored unit):
-  1. the command line, if given (meaning unchanged: meters per stored unit);
-  2. else the file's scale metadata times its unit (a PDS label's
-     SCALING_FACTOR and UNIT; GDAL's band scale);
-  3. else 1 times the unit, for a floating-point raster;
-  4. else STOP: an integer raster without scale metadata is ambiguous (raw LOLA
-     DN are 0.5 m, other products store whole meters), so the user must say.
+A scale or offset of 0 in the metadata counts as absent.
 
-Offset (meters added to every height):
-  1. the command line, if given (meaning unchanged; a warning if it is larger
-     than 100 km, since that is a radius, not a height);
-  2. else the file's offset metadata times its unit:
-     - larger than 100 km: the radius of the DEM's reference sphere (PDS:
-       PLANETARY_RADIUS = DN * SCALING_FACTOR + OFFSET), so the offset is
-       (that radius - body radius). STOP if they differ by more than 20 km;
-     - equal to the body radius in kilometers (within 20 km): the file stores
-       kilometers without saying so. STOP and ask for an explicit scale/offset;
-     - otherwise a height offset, applied as is;
-  3. else 0.
+Scale (meters per stored unit), first that applies:
+  1. the command line value, used as given
+  2. the file's scale metadata times its unit (a PDS label's SCALING_FACTOR
+     and UNIT, or GDAL's band scale)
+  3. 1 times the unit, for a floating-point raster
+  4. otherwise an error: an integer raster without scale metadata may hold
+     0.5 m steps (LOLA) or whole meters, so the user must give the scale
 
-Missing data: a stored value equal to the declared NoData value, NaN, or with
-magnitude above 1e37 (float fill near FLT_MAX) is missing.
+Offset (meters added to every height), first that applies:
+  1. the command line value, used as given, with a warning when it exceeds
+     100 km (a radius, not a height)
+  2. the file's offset metadata times its unit. Above 100 km it is the radius
+     of the DEM's reference sphere (PDS: PLANETARY_RADIUS = DN * SCALING_FACTOR
+     + OFFSET), and the offset becomes that radius minus the body radius, or
+     an error when the two differ by more than 20 km. A value whose kilometer
+     reading lies within 20 km of the body radius means the file stores
+     kilometers without saying so, which is an error. Any other value is a
+     height offset, applied as is.
+  3. 0
+
+Missing data: a stored value equal to the declared NoData value, NaN, infinite,
+or with magnitude above 1e37 (float fill near FLT_MAX).
 """
 from __future__ import annotations
 
@@ -48,11 +50,24 @@ _PDS_NUMBER = r'"{}"\s*:\s*(-?[0-9][0-9.eE+-]*)'
 
 
 class DemElevationError(ValueError):
-    """The file's scale/offset cannot be interpreted without a user choice."""
+    """The file's scale or offset cannot be interpreted without a value from the user."""
 
 
 @dataclass
 class ElevationTransform:
+    """Resolved stored-value-to-height transform.
+
+    Attributes
+    ----------
+    scale : float
+        Meters per stored unit.
+    offset : float
+        Meters added to every height.
+    scale_source, offset_source : str
+        Where each value came from, for the log.
+    warnings : list of str
+        Messages for the caller to print.
+    """
     scale: float
     offset: float
     scale_source: str
@@ -60,11 +75,19 @@ class ElevationTransform:
     warnings: list = field(default_factory=list)
 
     def describe(self) -> str:
+        """One-line description of the transform and the source of each value."""
         return (f"height (m) = stored value * {self.scale:g} [{self.scale_source}] "
                 f"+ {self.offset:g} [{self.offset_source}]")
 
 
 def unit_factor(unit: str | None) -> float:
+    """Meters per elevation unit: 1 for none, M or METER(S), 1000 for KM or KILOMETER(S).
+
+    Raises
+    ------
+    DemElevationError
+        For any other unit name (case and surrounding spaces are ignored).
+    """
     key = (unit or "").strip().upper()
     if key not in _UNITS:
         raise DemElevationError(f"unknown elevation unit '{unit}' in the file metadata; "
@@ -83,10 +106,26 @@ def pds_unit_from_json(text: str | None) -> str:
 def pds_number_from_json(text: str | None, key: str):
     """A numeric PDS label keyword (SCALING_FACTOR, OFFSET) from GDAL's json:PDS domain.
 
-    GDAL reports a label's SCALING_FACTOR/OFFSET as the band scale/offset for an
-    uncompressed .IMG, but not when the label describes a JPEG 2000 file (LOLA
-    *_jp2.lbl); the keywords are still in the label. None if absent. A label
-    that gives the keyword twice with different values is an error.
+    GDAL reports a label's SCALING_FACTOR and OFFSET as the band scale and
+    offset for an uncompressed .IMG, but not when the label describes a JPEG
+    2000 file (LOLA ``*_jp2.lbl``). The keywords are then read from the label.
+
+    Parameters
+    ----------
+    text : str or None
+        The json:PDS metadata text.
+    key : str
+        Keyword name.
+
+    Returns
+    -------
+    float or None
+        The value, or None when the keyword is absent.
+
+    Raises
+    ------
+    DemElevationError
+        When the label gives the keyword more than once with different values.
     """
     if not text:
         return None
@@ -99,12 +138,39 @@ def pds_number_from_json(text: str | None, key: str):
 
 def resolve(meta_scale, meta_offset, meta_unit, is_integer, user_scale, user_offset,
             body_radius_m) -> ElevationTransform:
-    """Apply the rule in the module docstring. None means 'absent'."""
+    """Resolve the scale and offset by the rule in the module docstring.
+
+    Parameters
+    ----------
+    meta_scale, meta_offset : float or None
+        Scale and offset from the file metadata, in the file's unit. None or 0
+        means absent.
+    meta_unit : str or None
+        Elevation unit from the metadata (see ``unit_factor``). Read only
+        when a metadata value or the floating-point default needs it.
+    is_integer : bool
+        Whether the raster stores integers.
+    user_scale, user_offset : float or None
+        Command-line values [m per stored unit, m], or None.
+    body_radius_m : float
+        Body radius [m], for reference-radius offsets.
+
+    Returns
+    -------
+    ElevationTransform
+
+    Raises
+    ------
+    DemElevationError
+        For an integer raster with no scale, a reference radius more than
+        20 km from the body radius, an offset that reads as the body radius
+        in kilometers, or an unknown unit where one is needed.
+    """
     def u():
-        return unit_factor(meta_unit)          # raises only where the unit is needed
+        return unit_factor(meta_unit)          # called only where the unit is needed
     unit_note = f", unit {meta_unit.strip().upper()}" if (meta_unit or "").strip() else ""
     if meta_scale is not None and meta_scale == 0.0:
-        meta_scale = None                      # a zero scale is not a scale
+        meta_scale = None                      # a zero scale counts as absent
     if meta_offset is not None and meta_offset == 0.0:
         meta_offset = None
     warnings = []
@@ -150,7 +216,21 @@ def resolve(meta_scale, meta_offset, meta_unit, is_integer, user_scale, user_off
 
 
 def missing_mask(raw, nodata):
-    """Boolean array: True where a stored value is missing (see module docstring)."""
+    """True where a stored value is missing: non-finite, beyond 1e37, or ``nodata``.
+
+    Parameters
+    ----------
+    raw : array_like
+        Stored values.
+    nodata : float or None
+        Declared NoData value. None or non-finite is ignored (NaN is caught
+        as non-finite).
+
+    Returns
+    -------
+    ndarray of bool
+        Same shape as ``raw``.
+    """
     import numpy as np
     raw = np.asarray(raw, dtype=np.float64)
     miss = ~np.isfinite(raw) | (np.abs(raw) > FILL_ABS_MIN)
@@ -160,7 +240,23 @@ def missing_mask(raw, nodata):
 
 
 def gdal_band_metadata(ds, band, gdal):
-    """(scale, offset, unit, is_integer, nodata) of a GDAL band; None where absent."""
+    """Elevation metadata of a GDAL band, with PDS label values where GDAL gives none.
+
+    Parameters
+    ----------
+    ds : gdal.Dataset
+        Open dataset.
+    band : gdal.Band
+        Its elevation band.
+    gdal : module
+        The ``osgeo.gdal`` module, for the data type constants.
+
+    Returns
+    -------
+    tuple
+        (scale, offset, unit, is_integer, nodata), None where absent and ""
+        for no unit.
+    """
     scale, offset, unit = band.GetScale(), band.GetOffset(), band.GetUnitType() or ""
     if "json:PDS" in (ds.GetMetadataDomainList() or []):
         label = (ds.GetMetadata_List("json:PDS") or [""])[0]

@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""Build a LOLA occluder-ring PLY WITHOUT dtm_to_ply_delaunay (which is gone
-from the evicted dtm/ tree). Replicates the polar-site campaign ring builder's output:
-a coarse LOLA annulus [R_core, R_ext] around the site, Delaunay-triangulated
-in the south-polar-stereo plane, written in the exact dtm PLY schema
-(binary_le; dbl x,y,z / flt nx,ny,nz / dbl lat,lon,elev; faces uchar+int*3),
-in the selenocentric frame XYZ = (R+elev)*spherical(lat,lon) — verified to
-0.000 m against site A's dtm-built ring.
+"""Build a coarse occluder-ring PLY around a site from a south-polar LOLA DEM.
 
-  python3 build_lola_ring.py --lola <LOLA.tif> --site-lat -85.0 \
-      --site-lon 30.0 --r-core-km 3 --r-ext-km 81.6712 \
-      --max-points 80000 --core-ply core.ply --out ring.ply
+Reads a window of a south polar stereographic DEM (projection origin at the
+south pole, longitude 0 toward +y, sphere radius 1737.4 km, as the LOLA polar
+products use), converts stored values to heights with
+``dem_elevation.resolve``, and keeps the pixel centers within --r-ext-km of the
+site (great-circle distance), subsampled to --max-points with weight
+1/max(d, 1 km) so the near field, which sets the horizon, stays dense. The
+points are Delaunay-triangulated in the projection plane and written at
+(R + height) times the unit vector of (lat, lon), in the binary PLY layout of
+the DTM tools (double x, y, z, float nx, ny, nz, double latitude, longitude,
+elevation, faces as a uchar count and three int32 indices). Missing pixels give
+no vertex, and triangles across them are dropped. The inner hole is cut
+against the outer boundary of --core-ply (``ring_registration``), and the
+written ring is checked for overlap with the core. The exit code is 1, with
+the output deleted, when that check fails, and 1 with a message when
+--core-ply is missing without --allow-unregistered or the DEM scale and
+offset cannot be resolved.
 
-The inner hole is registered to the core mesh's ACTUAL outer boundary
-polygon (--core-ply). The legacy nominal-circle centroid clip kept every
-triangle whose centroid sat outside R_core, so its inward-most vertex could
-protrude ~130 m inside — laying coarse ring surface on top of the core's own
-terrain, which at grazing polar sun casts a spurious hard shadow on core edge
-faces. See scripts/ring_registration.py.
+    python3 build_lola_ring.py --lola <dem.tif or .LBL> --site-lat <deg> \\
+        --site-lon <deg> --r-ext-km <km> --core-ply core.ply --out ring.ply \\
+        [--max-points 80000] [--seam-margin-m 0]
 """
 from __future__ import annotations
 import argparse
@@ -30,14 +34,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ring_registration as rreg  # noqa: E402
 import dem_elevation  # noqa: E402
 
-R = 1737400.0  # Moon 2015 sphere radius (m), matches the LOLA base CRS
+R = 1737400.0  # lunar sphere radius [m] of the LOLA polar stereographic products
 
 def geodesic_m(slat, slon, lat, lon):
-    """Great-circle distance (m) on the R sphere; all args radians."""
+    """Great-circle distance [m] on the sphere of radius R, all angles [rad]."""
     ca = np.sin(slat)*np.sin(lat) + np.cos(slat)*np.cos(lat)*np.cos(lon-slon)
     return R * np.arccos(np.clip(ca, -1.0, 1.0))
 
 def main():
+    """Build the ring from the command-line options and write it to --out."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--lola", required=True)
     ap.add_argument("--site-lat", type=float, required=True)  # deg, south negative
@@ -80,25 +85,25 @@ def main():
     rng = np.random.default_rng(a.seed)
 
     slat, slon = np.radians(a.site_lat), np.radians(a.site_lon)
-    # site projected coords (south-polar stereo, lat_0=-90 lon_0=0):
-    #   rho = 2R tan(colat/2), x = rho sin(lon), y = rho cos(lon)
+    # Site in south polar stereographic coordinates (true scale at the pole):
+    # rho = 2 R tan(colat/2), x = rho sin(lon), y = rho cos(lon). The colatitude
+    # is taken from |lat|, so the site must be in the south.
     colat = np.radians(90.0 - abs(a.site_lat))
     rho = 2.0*R*np.tan(colat/2.0)
     x0, y0 = rho*np.sin(slon), rho*np.cos(slon)
 
     ds = gdal.Open(a.lola)
-    gt = ds.GetGeoTransform()      # (ulx, dx, 0, uly, 0, dy<0)
+    gt = ds.GetGeoTransform()      # (ulx, dx, 0, uly, 0, dy < 0), no rotation terms
     ulx, dx, _, uly, _, dyg = gt
     dy = abs(dyg)
     band = ds.GetRasterBand(1)
 
-    # read a window of half-size R_ext*1.05 around the site
+    # Window of half-size 1.05 R_ext (plus 2 pixels) around the site
     half = int(a.r_ext_km*1.05*1000.0/dx) + 2
     col0 = max(0, int((x0-ulx)/dx) - half)
     row0 = max(0, int((uly-y0)/dy) - half)
-    # Clip each axis to the raster on its own. A single square side clipped by
-    # min(x-room, y-room) let a site near ONE raster edge silently lose ring
-    # coverage on the OTHER axis too (scripts/test_build_lola_ring_window.py).
+    # Each axis is clipped to the raster on its own, so a site near one raster
+    # edge keeps full coverage along the other axis.
     ncol = min(2*half, ds.RasterXSize-col0)
     nrow = min(2*half, ds.RasterYSize-row0)
     want0c, want0r = int((x0-ulx)/dx) - half, int((uly-y0)/dy) - half
@@ -110,11 +115,10 @@ def main():
               f"{ds.RasterXSize} x {ds.RasterYSize}).")
     arr = band.ReadAsArray(col0, row0, ncol, nrow).astype(np.float64)
 
-    # Stored value -> height in meters, by the rule shared with the C++ DEM tools
-    # (scripts/dem_elevation.py). GDAL's ReadAsArray returns the stored values;
-    # a PDS label's SCALING_FACTOR/OFFSET/UNIT are metadata only. Using raw LOLA
-    # DN as meters once DOUBLED a ring; adding the label's OFFSET (the reference
-    # radius) once put one at 2 R.
+    # Stored value to height in meters by the rule shared with the C++ DEM tools
+    # (dem_elevation.py). ReadAsArray returns stored values, and a PDS label's
+    # SCALING_FACTOR, OFFSET and UNIT are metadata only. A label OFFSET is the
+    # reference radius, not a height.
     try:
         m_scale, m_offset, m_unit, m_int, nodata = dem_elevation.gdal_band_metadata(ds, band, gdal)
         tf = dem_elevation.resolve(m_scale, m_offset, m_unit, m_int,
@@ -126,8 +130,7 @@ def main():
         print(f"[build_lola_ring] WARNING: {w}")
     print(f"[build_lola_ring] elevation: {tf.describe()}")
     scale, offset = tf.scale, tf.offset
-    # Missing data (declared NoData, NaN, float fill) never becomes a vertex,
-    # and no triangle is laid across it (see below).
+    # Missing data (declared NoData, NaN, float fill) gives no vertex
     missing = dem_elevation.missing_mask(arr, nodata)
     arr = arr * scale + offset
 
@@ -140,39 +143,38 @@ def main():
     good = ~missing.ravel()
     px, py, el = px[good], py[good], el[good]
 
-    # pixel -> lat/lon (inverse polar stereo)
+    # Pixel center to latitude and longitude (inverse south polar stereographic)
     rho_p = np.sqrt(px*px + py*py)
     colat_p = 2.0*np.arctan2(rho_p, 2.0*R)
     lat = -(90.0 - np.degrees(colat_p))            # south negative, deg
     lon = np.degrees(np.arctan2(px, py))           # east, deg
     d = geodesic_m(slat, slon, np.radians(lat), np.radians(lon))
 
-    disk = d <= a.r_ext_km*1000.0                  # mesh the full disk, drop core later
+    disk = d <= a.r_ext_km*1000.0                  # the full disk, the hole is cut later
     px, py, el, lat, lon = px[disk], py[disk], el[disk], lat[disk], lon[disk]
     d = d[disk]
 
-    # subsample to the point budget. Weight prob ~ 1/dist so the near-field
-    # (which sets the shadowing horizon) stays dense, ~matching dtm's
-    # density-exp=1.0 linear falloff. (Uniform-area sampling under-resolves
-    # the near horizon and lets grazing sun leak -> validated-failing.)
+    # Subsample to the point budget with probability proportional to
+    # 1/max(d, 1 km), so the near field that sets the horizon stays dense.
+    # Uniform sampling would under-resolve the near horizon and let grazing sun
+    # through.
     if px.size > a.max_points:
         w = 1.0/np.maximum(d, 1000.0); w /= w.sum()
         sel = rng.choice(px.size, a.max_points, replace=False, p=w)
         px, py, el, lat, lon, d = px[sel], py[sel], el[sel], lat[sel], lon[sel], d[sel]
 
-    # selenocentric XYZ = (R+elev)*spherical(lat,lon)  [verified vs dtm: 0.000 m]
+    # Selenocentric XYZ = (R + height) (cos lat cos lon, cos lat sin lon, sin lat)
     la, lo = np.radians(lat), np.radians(lon)
     rr = R + el
     X = rr*np.cos(la)*np.cos(lo); Y = rr*np.cos(la)*np.sin(lo); Z = rr*np.sin(la)
 
-    # Delaunay in the projection plane (same as dtm tool)
+    # Delaunay triangulation in the projection plane, as in the DTM tools
     from scipy.spatial import Delaunay
     tri = Delaunay(np.column_stack([px, py]))
     faces = tri.simplices.astype(np.int64)
 
-    # Where data are missing the ring has a hole: drop every triangle whose
-    # centroid or an edge midpoint falls on a missing pixel, instead of letting
-    # Delaunay bridge the gap with heights the DEM does not have.
+    # Drop every triangle whose centroid or an edge midpoint falls on a missing
+    # pixel, so no triangle bridges a gap with heights the DEM does not have
     if missing.any():
         fx, fy = px[faces], py[faces]
         probes_x = np.column_stack([fx.mean(axis=1), (fx[:, 0]+fx[:, 1])/2,
@@ -186,7 +188,8 @@ def main():
               f"dropped {int(over_gap.sum())} of {faces.shape[0]} triangles that cross them")
         faces = faces[~over_gap]
 
-    # punch the inner hole
+    # Inner hole: clipped to the core's outer boundary, or with
+    # --allow-unregistered to a circle of radius --r-core-km around the site
     core = None
     if a.core_ply is not None:
         core = rreg.core_boundary_profile(Path(a.core_ply), a.site_lat,
@@ -205,18 +208,18 @@ def main():
               "nominal-circle centroid clip). Ring geometry will overlap the "
               "core mesh and cast spurious hard shadows on its edge faces. "
               "Do not use this for science.")
-        # drop triangles whose centroid is inside R_core (geodesic) -> annulus
+        # Keep triangles whose centroid lies at least R_core from the site
         clat = la[faces].mean(axis=1); clon = lo[faces].mean(axis=1)
         cd = geodesic_m(slat, slon, clat, clon)
         faces = faces[cd >= a.r_core_km*1000.0]
 
-    # renumber used vertices
+    # Keep only vertices used by a face and renumber them
     used = np.unique(faces)
     remap = np.full(px.size, -1, dtype=np.int64); remap[used] = np.arange(used.size)
     faces = remap[faces]
     X, Y, Z, lat, lon, el = X[used], Y[used], Z[used], lat[used], lon[used], el[used]
 
-    # outward radial normals (irrelevant to shadow BVH, but fill the schema)
+    # Outward radial normals. The shadow BVH does not use them, the PLY layout needs them.
     nrm = np.column_stack([X, Y, Z]); nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
 
     nv, nf = X.size, faces.shape[0]
@@ -244,16 +247,14 @@ def main():
           f"elev[{el.min():.0f},{el.max():.0f}] dist_km[{(geodesic_m(slat,slon,la[used] if False else np.radians(lat),np.radians(lon)).min())/1e3:.2f},"
           f"{geodesic_m(slat,slon,np.radians(lat),np.radians(lon)).max()/1e3:.2f}]")
 
-    # registration gate: re-measure what was actually written
+    # Check the written file for overlap with the core
     if core is not None:
         rlat, rlon, _, rtris = rreg.read_ply(Path(a.out))
         rep = rreg.registration_report(rlat, rlon, rtris, core,
                                        a.site_lat, a.site_lon, body_r_m=R)
         rreg.print_report(rep, name=Path(a.out).name)
         if not rreg.gate(rep, name=Path(a.out).name):
-            # Do not leave a rejected ring at the requested path: the caller
-            # sees exit 1, but anything that later globs for the file finds a
-            # ring that failed its own gate.
+            # Delete the rejected ring so no later step picks it up
             try:
                 Path(a.out).unlink()
                 print(f"[build_lola_ring] removed the rejected ring {a.out}")

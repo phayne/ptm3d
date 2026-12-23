@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""Regression test for scripts/build_lola_ring.py DEM-window clipping.
+"""Test of the DEM window clipping in scripts/build_lola_ring.py.
 
-The ring builder reads a DEM window of half-size ~R_ext around the site. It used
-to read a SQUARE window whose side was clipped by min(x-room, y-room), so a site
-near ONE raster edge silently lost ring coverage on the OTHER axis too (found on
-Amundsen, 84.5 S, with LDEM_80S_20M: the DEM edge 137 km away along x also cut
-the tangential y side to 137 km of the requested 200).
+The builder reads a DEM window of half-size about R_ext around the site and
+clips each axis to the raster on its own. The test runs the builder's main()
+on a flat synthetic polar stereographic DEM, served by an in-memory stand-in
+for osgeo.gdal (no GDAL needed), with the site 50 km from the +x raster edge
+and R_ext = 100 km. Along +x the ring must stop at the raster edge (within
+1 km). Along +y and -y, inside a 20 km strip through the site, it must reach
+at least 0.95 R_ext. The read window must lie inside the raster. The test
+exits 0 when all checks pass and 1 otherwise.
 
-This test runs the real main() on a synthetic flat polar-stereographic DEM (an
-in-memory stand-in for osgeo.gdal, so no GDAL install is needed) with the site
-50 km from the +x raster edge and R_ext = 100 km. Along x the ring must stop at
-the raster edge; along +/-y (fully inside the raster) it must reach ~R_ext.
-
-Pure-python, no GPU, no sim binary -- runnable anytime:
     python3 scripts/test_build_lola_ring_window.py
 """
 import sys
@@ -35,6 +32,11 @@ R_EXT_KM = 100.0
 
 
 def _fake_gdal():
+    """Stand-in for ``osgeo.gdal`` serving a flat Float32 raster.
+
+    Its ReadAsArray asserts that the requested window lies inside the raster.
+    Returns (osgeo package module, gdal module).
+    """
     g = types.ModuleType("osgeo.gdal")
     g.GDT_Byte, g.GDT_UInt16, g.GDT_Int16, g.GDT_UInt32, g.GDT_Int32, g.GDT_Float32 = 1, 2, 3, 4, 5, 6
     g.UseExceptions = lambda: None
@@ -65,6 +67,7 @@ def _fake_gdal():
 
 
 def _read_ply_latlon(path):
+    """Vertex latitudes and longitudes [deg] of a ring PLY."""
     b = Path(path).read_bytes()
     h = b.index(b"end_header\n") + 11
     nv = int(b[:h].decode().split("element vertex ")[1].split()[0])
@@ -75,6 +78,7 @@ def _read_ply_latlon(path):
 
 
 def main():
+    """Build the ring and check its reach. Returns 0 when all checks pass, else 1."""
     pkg, g = _fake_gdal()
     sys.modules["osgeo"] = pkg
     sys.modules["osgeo.gdal"] = g
@@ -94,7 +98,7 @@ def main():
         blr.main()
         lat, lon = _read_ply_latlon(out)
 
-    # back to projected coordinates relative to the site
+    # Back to projected coordinates relative to the site
     colat = np.radians(90.0 + lat)
     rho_v = 2.0 * R * np.tan(colat / 2.0)
     px = rho_v * np.sin(np.radians(lon)) - SITE_X

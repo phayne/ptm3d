@@ -1,37 +1,24 @@
 #!/usr/bin/env python3
 """Register an occluder ring's inner hole to the core mesh's real boundary.
 
-Background
-----------
-The polar landing-site and CP-22 sites use the core+ring architecture (`docs/extended-occluder-
-architecture.md`): a high-resolution thermally solved core PLY plus a coarse
-LOLA occluder ring that is added to the shadow-ray BVH only. The two meshes
-are built independently, and both ring builders used to punch the ring's
-inner hole with a **nominal circle** test on the **triangle centroid**:
+A core-plus-ring model (docs/extended-occluder-architecture.md) pairs a
+thermally solved core mesh with a coarse DEM annulus that enters only the
+shadow-ray BVH, so clipping a ring again needs no view-factor rebuild. A ring
+face that lies over the core in plan view casts a false shadow on the core's
+edge faces at grazing sun. A hole cut by a nominal circle around the triangle
+centroids leaves such faces, because the core's outer boundary is not that
+circle and a kept triangle's inner vertex can reach inside it.
+``build_lola_ring.py`` therefore clips the ring against the core's actual
+outer boundary, held as a radial profile r(azimuth) about the site
+(``CoreBoundary``), and checks the written ring with ``registration_report``
+and ``gate``.
 
-    keep face  <=>  geodesic(site_center, centroid(face)) >= R_core
+Run as a script, it checks an existing ring against its core and exits 0 when
+no ring face overlaps the core, 1 when one does, and 2 when either mesh cannot
+be read or the core boundary is unusable::
 
-That rule is wrong in a way that is invisible to every mesh-quality check:
-
-  * it is a statement about the *centroid*, so a kept triangle's inward-most
-    vertex still protrudes inside R_core by up to its centroid-to-vertex
-    distance -- which at LOLA ring resolution is 100-130 m; and
-  * R_core is a *nominal* radius, whereas the core mesh's actual outer
-    boundary is its own clipped polygon and does not lie on that circle.
-
-The result is ring surface lying planimetrically on top of core terrain. At
-lunar polar sun elevations (0-5 deg) that overlapping lip casts a hard,
-near-permanent spurious shadow on the core's edge faces. Measured at
-lunar polar site A: 2,730 core faces covered by ring geometry, P(severe cold) 0.165
-under the lip vs 0.031 clear, and no severely cold edge face anywhere more
-than 200 m from the lip. Same-order overlap at lunar polar site B and lunar polar site C.
-
-This module replaces the nominal circle with the core mesh's **actual outer
-boundary polygon**, and adds a registration gate that refuses to emit a ring
-that overlaps the core.
-
-The ring is shadow-only geometry: it never enters a view-factor matrix, so
-re-clipping a ring never requires a VF rebuild (the never-rebuild rule is untouched).
+    python3 scripts/ring_registration.py --core core.ply --ring ring.ply \\
+        --site-lat <deg> --site-lon <deg> [--az-bin-deg 5] [--no-profile]
 """
 from __future__ import annotations
 
@@ -41,8 +28,8 @@ from pathlib import Path
 
 import numpy as np
 
-BODY_R_M = 1737400.0          # Moon (2015) sphere, matches the DTM tools
-EDGE_SAMPLES = 64             # per triangle edge, for the exact overlap test
+BODY_R_M = 1737400.0          # lunar reference sphere radius [m], as in the DTM tools
+EDGE_SAMPLES = 64             # samples per triangle edge in the edge overlap test
 
 
 # --------------------------------------------------------------------------
@@ -50,7 +37,24 @@ EDGE_SAMPLES = 64             # per triangle edge, for the exact overlap test
 # --------------------------------------------------------------------------
 def site_polar(lat_deg, lon_deg, site_lat_deg, site_lon_deg,
                body_r_m: float = BODY_R_M):
-    """Great-circle distance (m) and azimuth (deg, 0=N, 90=E) from the site."""
+    """Great-circle distance and initial azimuth of points as seen from the site.
+
+    Parameters
+    ----------
+    lat_deg, lon_deg : array_like
+        Point latitudes and longitudes [deg].
+    site_lat_deg, site_lon_deg : float
+        Site center [deg].
+    body_r_m : float, optional
+        Sphere radius [m]. Default BODY_R_M.
+
+    Returns
+    -------
+    dist : ndarray
+        Haversine distance [m].
+    az : ndarray
+        Azimuth in [0, 360) [deg], 0 north, 90 east.
+    """
     slat = np.radians(site_lat_deg)
     slon = np.radians(site_lon_deg)
     la = np.radians(np.asarray(lat_deg, dtype=np.float64))
@@ -67,7 +71,7 @@ def site_polar(lat_deg, lon_deg, site_lat_deg, site_lon_deg,
 
 
 def boundary_edges(tris: np.ndarray) -> np.ndarray:
-    """Edges adjacent to exactly one face."""
+    """Edges used by exactly one face, as sorted vertex pairs, shape (n_edges, 2)."""
     e = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]],
                        axis=0)
     es = np.sort(e, axis=1)
@@ -80,11 +84,25 @@ def boundary_edges(tris: np.ndarray) -> np.ndarray:
 class CoreBoundary:
     """The core mesh's outer boundary as a radial profile r(azimuth).
 
-    Validated on construction: exactly one closed boundary loop, every
-    boundary vertex of degree 2, and single valued in azimuth about the site
-    center (i.e. star shaped). Anything else raises -- a core mesh with
-    interior holes or a re-entrant outer rim must not be silently registered
-    against, because r(az) would then under-report the overlap.
+    Built by ``core_boundary_profile``, which checks that the boundary is one
+    loop and close to single valued in azimuth about the site. r(azimuth) is
+    linear in azimuth between boundary vertices and periodic over 360 deg.
+
+    Parameters
+    ----------
+    az : ndarray
+        Boundary vertex azimuths [deg].
+    r : ndarray
+        Boundary vertex distances from the site [m].
+    n_loops : int
+        Number of boundary loops found (1 for a valid core).
+
+    Attributes
+    ----------
+    az, r : ndarray
+        The vertices sorted by azimuth.
+    n_loops : int
+        As given.
     """
 
     def __init__(self, az: np.ndarray, r: np.ndarray, n_loops: int):
@@ -92,22 +110,49 @@ class CoreBoundary:
         self.az = az[order]
         self.r = r[order]
         self.n_loops = n_loops
-        # wrapped pads so interpolation is continuous across 0/360
+        # Copies shifted by -360 and +360 deg make the interpolation periodic
         self._az_p = np.concatenate([self.az - 360.0, self.az, self.az + 360.0])
         self._r_p = np.concatenate([self.r, self.r, self.r])
 
     def radius_at(self, az_deg):
+        """Boundary distance from the site [m] at the given azimuths [deg]."""
         return np.interp(np.asarray(az_deg, dtype=np.float64) % 360.0,
                          self._az_p, self._r_p)
 
     @property
     def n_vertices(self):
+        """Number of boundary vertices."""
         return self.az.size
 
 
 def core_boundary_profile(core_ply: Path, site_lat: float, site_lon: float,
                           *, body_r_m: float = BODY_R_M) -> CoreBoundary:
-    """Extract and validate the core mesh's outer boundary polygon."""
+    """Extract the core mesh's outer boundary as a ``CoreBoundary``.
+
+    Parameters
+    ----------
+    core_ply : Path
+        Core mesh, binary little-endian PLY (see ``read_ply``).
+    site_lat, site_lon : float
+        Site center [deg].
+    body_r_m : float, optional
+        Sphere radius for distances [m]. Default BODY_R_M.
+
+    Returns
+    -------
+    CoreBoundary
+        Boundary vertex azimuths and distances from the site.
+
+    Raises
+    ------
+    ValueError
+        When the mesh has no boundary edges, a boundary vertex is not of
+        degree 2, the boundary is not exactly one loop, or more than 2 % of
+        neighboring boundary vertex pairs (in azimuth order) change in
+        distance by more than four times their separation along the arc (a
+        boundary that r(azimuth) cannot describe). Below that fraction such
+        pairs only produce a note on stderr.
+    """
     lat, lon, _, tris = read_ply(core_ply)
     dist, az = site_polar(lat, lon, site_lat, site_lon, body_r_m)
     be = boundary_edges(tris)
@@ -129,13 +174,10 @@ def core_boundary_profile(core_ply: Path, site_lat: float, site_lon: float,
             "(an outer rim with no interior holes). A core mesh with holes "
             "would let r(azimuth) under-report ring/core overlap. Refusing.")
     az_b, r_b = az[bv], dist[bv]
-    # Star-shapedness about the site center. r(azimuth) is only a faithful
-    # description of the boundary when it is single valued; on a re-entrant rim
-    # it interpolates ACROSS the notch and under-reports overlap there, so a
-    # ring lying in the notch would be neither clipped nor flagged. Refuse
-    # rather than certify something the test cannot see. The wrap-around pair
-    # (last vertex -> first) is included; a notch straddling azimuth 0 is
-    # otherwise never examined.
+    # The boundary must be single valued in azimuth about the site. On a
+    # re-entrant rim r(azimuth) interpolates across the notch, so a ring face
+    # in the notch would be neither clipped nor reported. The step from the
+    # last vertex to the first is included, so a notch at azimuth 0 is checked.
     o = np.argsort(az_b)
     azs, rs = az_b[o], r_b[o]
     daz = np.diff(np.concatenate([azs, azs[:1] + 360.0]))
@@ -163,7 +205,20 @@ def core_boundary_profile(core_ply: Path, site_lat: float, site_lon: float,
 
 
 def count_loops(be: np.ndarray, bv: np.ndarray) -> int:
-    """Number of connected components of the boundary edge graph."""
+    """Number of connected components of the boundary edge graph.
+
+    Parameters
+    ----------
+    be : ndarray, shape (n_edges, 2)
+        Boundary edges as vertex index pairs.
+    bv : ndarray
+        The distinct vertex indices in ``be``.
+
+    Returns
+    -------
+    int
+        Number of loops.
+    """
     index = {int(v): i for i, v in enumerate(bv)}
     adj: list[list[int]] = [[] for _ in bv]
     for a, b in be:
@@ -193,17 +248,35 @@ def count_loops(be: np.ndarray, bv: np.ndarray) -> int:
 def _edge_sample_penetration(dist, az, tris, core: CoreBoundary,
                              cand: np.ndarray, margin_m: float,
                              chunk: int = 50_000):
-    """Max penetration inside r_core(az)+margin along each candidate triangle's
-    three edges.
+    """Largest penetration of each candidate triangle's edges inside the core.
 
-    Chunked: an unbatched version allocates five (n_cand, EDGE_SAMPLES) float64
-    temporaries, which reaches ~6 GB on a 2.8 M-face ring and can take the
-    caller out with a MemoryError instead of a skipped site.
+    Vertices are placed in the azimuthal plane about the site
+    (x = dist sin(az), y = dist cos(az)), and each edge is sampled at
+    EDGE_SAMPLES points along a straight line there. Penetration is
+    r_core(az) + margin_m - r, positive inside. A core bulge that lies wholly
+    inside one triangle touches no edge, so callers also apply
+    ``_core_vertices_in_triangles``.
 
-    Edge sampling alone does not prove a triangle is clear -- a core-boundary
-    bulge entirely contained inside one ring triangle would touch no edge. The
-    callers pair this with `_core_vertices_in_triangles`, which closes exactly
-    that case."""
+    Parameters
+    ----------
+    dist, az : ndarray
+        Ring vertex distances [m] and azimuths [deg] from the site.
+    tris : ndarray, shape (n_faces, 3)
+        Ring triangles.
+    core : CoreBoundary
+        Core outer boundary.
+    cand : ndarray
+        Indices of the triangles to test.
+    margin_m : float
+        Clearance added to the core radius [m].
+    chunk : int, optional
+        Triangles per block, which bounds the temporary arrays. Default 50,000.
+
+    Returns
+    -------
+    ndarray, shape (len(cand),)
+        Largest penetration per candidate [m].
+    """
     if cand.size == 0:
         return np.zeros(0)
     t = np.linspace(0.0, 1.0, EDGE_SAMPLES)[None, :]
@@ -229,11 +302,28 @@ def _edge_sample_penetration(dist, az, tris, core: CoreBoundary,
 
 def _core_vertices_in_triangles(dist, az, tris, core: CoreBoundary,
                                 cand: np.ndarray) -> np.ndarray:
-    """Candidate triangles that planimetrically CONTAIN a core boundary vertex.
+    """Which candidate triangles contain a core boundary vertex in plan view.
 
-    Catches the one case edge sampling cannot: a bulge of the core rim sitting
-    entirely inside a single ring triangle, touching none of its three edges.
-    Without this the gate's verdict would be stronger than its test."""
+    Covers the case edge sampling misses: a bulge of the core rim inside one
+    ring triangle, touching none of its edges. A vertex on an edge counts as
+    inside.
+
+    Parameters
+    ----------
+    dist, az : ndarray
+        Ring vertex distances [m] and azimuths [deg] from the site.
+    tris : ndarray, shape (n_faces, 3)
+        Ring triangles.
+    core : CoreBoundary
+        Core outer boundary.
+    cand : ndarray
+        Indices of the triangles to test.
+
+    Returns
+    -------
+    ndarray of bool, shape (len(cand),)
+        True where the triangle contains at least one core boundary vertex.
+    """
     if cand.size == 0:
         return np.zeros(0, dtype=bool)
     ca = np.radians(core.az)
@@ -263,12 +353,30 @@ def _core_vertices_in_triangles(dist, az, tris, core: CoreBoundary,
 
 
 def _candidate_band(dist, az, tris, core: CoreBoundary, margin_m: float):
-    """Faces that could possibly reach the core rim.
+    """Indices of the ring faces that could reach the core rim.
 
-    The band is derived from the ring's OWN largest near-hole facet, not a
-    hardcoded constant: a ring built with a small point budget over a large
-    R_ext can carry kilometer-scale facets, and a fixed band would let one span
-    the hole unseen -- the original defect, certified clean."""
+    The rim radius r_rim is the largest core boundary distance plus the
+    margin. span is the largest radial extent of a face whose nearest vertex
+    is closer to the site than r_rim + 2 km. Faces whose nearest vertex is
+    closer than r_rim + max(2 span, 1 km) are candidates. Scaling with the
+    ring's own facet size keeps large facets of a sparse ring inside the band.
+
+    Parameters
+    ----------
+    dist, az : ndarray
+        Ring vertex distances [m] and azimuths [deg] (``az`` is not used).
+    tris : ndarray, shape (n_faces, 3)
+        Ring triangles.
+    core : CoreBoundary
+        Core outer boundary.
+    margin_m : float
+        Clearance [m]. Negative values count as 0.
+
+    Returns
+    -------
+    ndarray
+        Candidate face indices.
+    """
     vmin = dist[tris].min(axis=1)
     vmax = dist[tris].max(axis=1)
     r_rim = core.r.max() + max(margin_m, 0.0)
@@ -282,20 +390,45 @@ def clip_ring_to_core(lat, lon, tris, core: CoreBoundary,
                       site_lat: float, site_lon: float, *,
                       margin_m: float = 0.0,
                       body_r_m: float = BODY_R_M):
-    """Keep only ring faces that lie entirely outside the core boundary.
+    """Mask of the ring faces that lie wholly outside the core boundary.
 
-    Returns (keep_mask, dist, az)."""
+    Candidate faces (``_candidate_band``) are removed when a vertex lies
+    inside r_core(az) + margin_m, then when a sampled edge point does, then
+    when the face contains a core boundary vertex.
+
+    Parameters
+    ----------
+    lat, lon : ndarray
+        Ring vertex latitudes and longitudes [deg].
+    tris : ndarray, shape (n_faces, 3)
+        Ring triangles.
+    core : CoreBoundary
+        Core outer boundary.
+    site_lat, site_lon : float
+        Site center [deg].
+    margin_m : float, optional
+        Clearance beyond the core boundary [m]. Default 0.0.
+    body_r_m : float, optional
+        Sphere radius [m]. Default BODY_R_M.
+
+    Returns
+    -------
+    keep : ndarray of bool, shape (n_faces,)
+        True for faces to keep.
+    dist, az : ndarray
+        Vertex distances [m] and azimuths [deg] from the site.
+    """
     dist, az = site_polar(lat, lon, site_lat, site_lon, body_r_m)
     cand = _candidate_band(dist, az, tris, core, margin_m)
     keep = np.ones(tris.shape[0], dtype=bool)
-    # cheap pass: any vertex strictly inside r_core(az)+margin
+    # Vertex pass: any vertex strictly inside r_core(az) + margin
     v_pen = (core.radius_at(az[tris[cand]]) + margin_m) - dist[tris[cand]]
     keep[cand[(v_pen > 0.0).any(axis=1)]] = False
-    # exact pass: an edge of a surviving candidate still crossing inside
+    # Edge pass: a sampled edge point of a remaining candidate inside
     still = cand[keep[cand]]
     pen = _edge_sample_penetration(dist, az, tris, core, still, margin_m)
     keep[still[pen > 0.0]] = False
-    # containment pass: a surviving candidate that swallows a core rim vertex
+    # Containment pass: a remaining candidate that holds a core boundary vertex
     left = still[pen <= 0.0]
     keep[left[_core_vertices_in_triangles(dist, az, tris, core, left)]] = False
     return keep, dist, az
@@ -308,19 +441,50 @@ def registration_report(lat, lon, tris, core: CoreBoundary,
                         site_lat: float, site_lon: float, *,
                         az_bin_deg: float = 5.0,
                         body_r_m: float = BODY_R_M) -> dict:
-    """Measure ring-vs-core overlap and the per-azimuth seam gap."""
+    """Measure the ring's overlap with the core and the gap at the seam.
+
+    Overlap is tested with margin 0 by edge sampling and vertex containment
+    over the candidate band. The seam gap is the distance of each inner
+    boundary vertex of the ring beyond r_core(az). Inner boundary vertices are
+    ring boundary vertices within max(4 span, 500 m) of the core boundary,
+    where span is the largest radial extent of a face near the rim.
+
+    Parameters
+    ----------
+    lat, lon : ndarray
+        Ring vertex latitudes and longitudes [deg].
+    tris : ndarray, shape (n_faces, 3)
+        Ring triangles.
+    core : CoreBoundary
+        Core outer boundary.
+    site_lat, site_lon : float
+        Site center [deg].
+    az_bin_deg : float, optional
+        Azimuth bin width of the gap profile [deg]. Default 5.0.
+    body_r_m : float, optional
+        Sphere radius [m]. Default BODY_R_M.
+
+    Returns
+    -------
+    dict
+        n_ring_faces, n_overlapping_faces, n_vertices_inside_core (vertices
+        used by a face), max_overlap_m (0 when none), min_clearance_m (the
+        negative of the largest edge penetration, NaN without candidates),
+        n_inner_boundary_vertices, gap_min_m, gap_median_m, gap_max_m (NaN
+        without inner boundary vertices), az_bin_deg, gap_profile_m (minimum
+        gap per bin, NaN for empty bins), core_boundary_r_min_m,
+        core_boundary_r_max_m, core_boundary_vertices. Lengths in [m].
+    """
     dist, az = site_polar(lat, lon, site_lat, site_lon, body_r_m)
-    used = np.unique(tris)                 # ignore orphan vertices
+    used = np.unique(tris)                 # vertices used by a face
     v_inside = dist[used] < core.radius_at(az[used])
     cand = _candidate_band(dist, az, tris, core, 0.0)
     pen = _edge_sample_penetration(dist, az, tris, core, cand, 0.0)
     contained = _core_vertices_in_triangles(dist, az, tris, core, cand)
     bad = cand[(pen > 0.0) | contained]
 
-    # The ring's INNER hole boundary: boundary vertices near the core rim.
-    # Selecting by "r < 2 * R_core" instead misreads a ring whose outer radius
-    # is itself below 2 * R_core (the outer rim then reports as the seam) and
-    # silently reports nothing at all for a ring with no hole.
+    # Inner hole boundary: ring boundary vertices near the core rim. Selecting
+    # by distance to the rim keeps the outer rim of a narrow ring out of it.
     be = boundary_edges(tris)
     bv = np.unique(be.ravel())
     span = _near_hole_span(dist, tris, core)
@@ -355,7 +519,7 @@ def registration_report(lat, lon, tris, core: CoreBoundary,
 
 
 def _near_hole_span(dist, tris, core: CoreBoundary) -> float:
-    """Radial span of the ring's largest facet near the core rim (m)."""
+    """Largest radial extent [m] of a ring face with a vertex closer than the rim + 2 km."""
     vmin = dist[tris].min(axis=1)
     vmax = dist[tris].max(axis=1)
     near = vmin < core.r.max() + 2000.0
@@ -364,6 +528,19 @@ def _near_hole_span(dist, tris, core: CoreBoundary) -> float:
 
 def print_report(rep: dict, *, name: str = "", show_profile: bool = True,
                  stream=sys.stdout) -> None:
+    """Print a ``registration_report`` result, optionally with the gap profile by azimuth bin.
+
+    Parameters
+    ----------
+    rep : dict
+        Output of ``registration_report``.
+    name : str, optional
+        Ring name for the heading.
+    show_profile : bool, optional
+        Print the per-bin minimum gap, 12 bins per line. Default True.
+    stream : file-like, optional
+        Output stream. Default sys.stdout.
+    """
     p = lambda *a: print(*a, file=stream)          # noqa: E731
     p(f"[ring-registration] {name}")
     p(f"  core outer boundary : {rep['core_boundary_vertices']} vertices, "
@@ -396,7 +573,11 @@ def print_report(rep: dict, *, name: str = "", show_profile: bool = True,
 
 
 def gate(rep: dict, *, name: str = "", stream=sys.stdout) -> bool:
-    """True if the ring is registered (no overlap). Prints the verdict."""
+    """Pass/fail verdict on a ``registration_report`` result, printed to ``stream``.
+
+    Returns True when no ring face overlaps the core (n_overlapping_faces is
+    0 and max_overlap_m is not positive).
+    """
     ok = rep["n_overlapping_faces"] == 0 and rep["max_overlap_m"] <= 0.0
     if ok:
         print(f"[ring-registration] GATE PASS: no ring geometry lies inside "
@@ -413,19 +594,41 @@ def gate(rep: dict, *, name: str = "", stream=sys.stdout) -> bool:
 
 
 # --------------------------------------------------------------------------
-# PLY reader (binary_little_endian, the DTM tool's schema)
+# PLY reader (binary_little_endian, the DTM tools' layout)
 # --------------------------------------------------------------------------
 _PLY_T = {"double": "<f8", "float": "<f4", "int": "<i4", "uint": "<u4",
           "short": "<i2", "ushort": "<u2", "char": "|i1", "uchar": "|u1"}
 
 
 def read_ply(path: Path):
-    """Return (latitude, longitude, elevation, tris) from a binary PLY.
+    """Read vertex coordinates and triangles from a binary little-endian PLY.
 
-    Uses the per-vertex latitude/longitude the DTM tools write. If they are
-    absent the values are derived from the Cartesian coordinates, and that
-    substitution is announced -- it must never happen silently, because a
-    body-radius or frame mismatch there would silently mis-register the ring.
+    The per-vertex latitude and longitude written by the DTM tools are used
+    when present. Otherwise they are computed from the first three vertex
+    properties (taken as x, y, z) as asin(z/r) and atan2(y, x), with a note
+    on stderr. Each face record is read as a uchar count of 3 and three int32
+    indices, followed by any further face properties the header declares.
+
+    Parameters
+    ----------
+    path : Path
+        PLY file.
+
+    Returns
+    -------
+    latitude, longitude : ndarray
+        Per vertex [deg].
+    elevation : ndarray
+        Per-vertex elevation property [m], zeros when absent.
+    tris : ndarray of int64, shape (n_faces, 3)
+        Triangles.
+
+    Raises
+    ------
+    ValueError
+        When the file is not a PLY, the header is truncated, the format is
+        not binary_little_endian, the face block size does not match, or a
+        face is not a triangle.
     """
     path = Path(path)
     with open(path, "rb") as f:
@@ -492,6 +695,7 @@ def read_ply(path: Path):
 # CLI: check an existing ring
 # --------------------------------------------------------------------------
 def main() -> int:
+    """Check one ring against its core. Returns 0 (no overlap), 1 (overlap) or 2 (cannot check)."""
     ap = argparse.ArgumentParser(
         description="Measure (and gate on) an occluder ring's planimetric "
                     "registration to its core mesh's outer boundary.")
@@ -509,8 +713,7 @@ def main() -> int:
                                      body_r_m=a.body_radius_m)
         lat, lon, _, tris = read_ply(a.ring)
     except (ValueError, OSError) as e:
-        # Documented contract is a clear non-zero exit, not a stack trace at an
-        # operator running this as a routine pre-flight check.
+        # Unreadable meshes and unusable boundaries exit 2 with a message, not a traceback.
         print(f"[ring-registration] CANNOT CHECK: {e}", file=sys.stderr)
         return 2
     rep = registration_report(lat, lon, tris, core, a.site_lat, a.site_lon,

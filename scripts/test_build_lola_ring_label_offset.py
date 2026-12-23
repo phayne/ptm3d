@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
-"""Regression test for the elevation scale/offset handling in scripts/build_lola_ring.py.
+"""Test of the elevation scale and offset handling in scripts/build_lola_ring.py.
 
-A LOLA polar product opened through its PDS label (e.g. LDEM_85S_40M.LBL) reports
-Scale 0.5 and Offset 1737400 through GDAL. The label defines
+A LOLA polar product opened through its PDS label (for example
+LDEM_85S_40M.LBL) reports scale 0.5 and offset 1737400 through GDAL. The label
+defines HEIGHT = DN * SCALING_FACTOR and PLANETARY_RADIUS = DN * SCALING_FACTOR
++ OFFSET, so OFFSET is the reference sphere radius and must not be added to the
+height. The test runs the builder's main() on small synthetic polar
+stereographic rasters, served by an in-memory stand-in for osgeo.gdal (no GDAL
+needed), and checks every written vertex to 1e-6 m. It exits 0 when all cases
+pass and 1 otherwise.
 
-    HEIGHT           = DN * SCALING_FACTOR
-    PLANETARY_RADIUS = DN * SCALING_FACTOR + OFFSET   (OFFSET = reference sphere radius)
-
-The builder places vertices at XYZ = (R + height) * spherical(lat, lon), so adding the
-OFFSET to the height put every ring vertex near 2 R. This test runs the real main() on
-small synthetic polar-stereographic rasters (an in-memory stand-in for osgeo.gdal, so
-no GDAL install is needed) and checks the radial distance of every written vertex:
-
-  1. Int16, scale 0.5, offset 1737400 (label style), no options: |XYZ| = R + height.
-  2. The same raster with --elev-scale 0.5 --elev-offset 0: byte-identical to case 1.
-  3. Float32 meters, no scale/offset metadata: heights unchanged.
-  4. Float32 with a 100 m metadata offset (a height offset): applied as a height.
+  1. Int16, scale 0.5, offset 1737400 (label style), no options:
+     |XYZ| = R + height, and the log names the offset a reference radius.
+  2. The same raster with --elev-scale 0.5 --elev-offset 0: the same file,
+     byte for byte, as case 1.
+  3. Float32 meters, no scale or offset metadata: heights unchanged.
+  4. Float32 with a 100 m metadata offset: added as a height.
   5. Int16, scale 0.5, offset 1738000 (another lunar reference sphere): +600 m.
-  6. Offset 3396190 m (not a lunar radius): the builder refuses.
-  7. Explicit --elev-offset 1737400: still added to every height (override meaning kept).
+  6. Offset 3396190 m (not a lunar radius): the builder stops and writes no file.
+  7. Explicit --elev-offset 1737400: added to every height, with a warning.
 
-Pure-python, no GPU, no sim binary -- runnable anytime:
     python3 scripts/test_build_lola_ring_label_offset.py
 """
 import contextlib
@@ -35,7 +34,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 R = 1737400.0
 
-# 400 x 400 px at 500 m, centered on the pole (+/-100 km).
+# 400 x 400 px at 500 m, centered on the pole (+/-100 km)
 DX = 500.0
 NPX = 400
 ULX, ULY = -NPX * DX / 2, NPX * DX / 2
@@ -58,6 +57,18 @@ class _Raster:
 
 
 def _fake_gdal(cfg):
+    """Stand-in for ``osgeo.gdal`` serving one synthetic raster.
+
+    Parameters
+    ----------
+    cfg : _Raster
+        Data type, metadata scale and offset, and DN per meter of the raster.
+
+    Returns
+    -------
+    tuple
+        (osgeo package module, gdal module).
+    """
     g = types.ModuleType("osgeo.gdal")
     g.GDT_Byte, g.GDT_UInt16, g.GDT_Int16, g.GDT_UInt32, g.GDT_Int32, g.GDT_Float32 = 1, 2, 3, 4, 5, 6
     g.UseExceptions = lambda: None
@@ -91,6 +102,7 @@ def _fake_gdal(cfg):
 
 
 def _read_ply(path):
+    """Read the vertex records of a ring PLY. Returns (vertices, file bytes)."""
     b = Path(path).read_bytes()
     h = b.index(b"end_header\n") + 11
     nv = int(b[:h].decode().split("element vertex ")[1].split()[0])
@@ -111,7 +123,13 @@ def _true_height(lat, lon):
 
 
 def _run(blr, cfg, extra, out):
-    """Run the builder's main() on cfg; return (exit message or None, stdout)."""
+    """Run the builder's main() on a raster with extra options, unregistered hole.
+
+    Returns
+    -------
+    tuple
+        (SystemExit message or None, captured stdout).
+    """
     rho = np.hypot(SITE_X, SITE_Y)
     site_lat = float(-(90.0 - np.degrees(2.0 * np.arctan(rho / (2.0 * R)))))
     site_lon = float(np.degrees(np.arctan2(SITE_X, SITE_Y)))
@@ -131,6 +149,7 @@ def _run(blr, cfg, extra, out):
 
 
 def main():
+    """Run the seven cases. Returns 0 when all pass, else 1."""
     pkg, g = _fake_gdal(_Raster())
     sys.modules["osgeo"] = pkg
     sys.modules["osgeo.gdal"] = g
@@ -140,12 +159,13 @@ def main():
     fails = 0
 
     def check(ok, msg):
+        """Print one result and count a failure."""
         nonlocal fails
         print(("ok:   " if ok else "FAIL: ") + msg)
         fails += 0 if ok else 1
 
     def radial_case(name, cfg, extra, shift_m, td):
-        """Assert |XYZ| = R + true height + shift_m and el = true height + shift_m."""
+        """Check |XYZ| = R + true height + shift_m and el = true height + shift_m within 1e-6 m."""
         out = Path(td) / f"{name}.ply"
         err, log = _run(blr, cfg, extra, out)
         if err is not None:

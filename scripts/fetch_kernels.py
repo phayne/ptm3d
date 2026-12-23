@@ -1,53 +1,29 @@
 #!/usr/bin/env python3
 """Fetch the SPICE kernels PTM3D needs into data/kernels/.
 
-Standard-library only (urllib); no pip installs required.
+Standard-library only (urllib). The engine reads kernels from the directory
+compiled in as SPICE_KERNELS_DIR (CMake cache variable, default
+<repo>/data/kernels): lsk/naif0012.tls, which every run needs, one metakernel
+per body (moon.tm, europa.tm, mercury.tm, bennu.tm, shipped with the
+repository) and the pck/, spk/ and fk/ kernels the metakernels name. The
+metakernels set PATH_VALUES = 'data/kernels', which SPICE resolves against the
+working directory, so ptm_thermal_sim runs from the repository root (INSTALL.md,
+"SPICE kernel data"). Interrupted downloads resume from a .part file, the
+SHA-256 of every file is printed and checked against the pinned value where
+one exists, and the exit code is 1 when any kernel fails to download, verify or
+link.
 
-PTM3D loads SPICE data from the directory compiled in as SPICE_KERNELS_DIR
-(CMake cache variable; default: <repo>/data/kernels). Inside that directory it
-expects:
+The core set (Moon and Mercury, about 44 MB) is naif0012.tls, pck00011.tpc,
+de440s.bsp, moon_pa_de440_200625.bpc and moon_de440_250416.tf. europa.tm also
+needs jup365.bsp (1.1 GB) and bennu.tm needs sb-101955-118_long.bsp (80.7 MB).
+The default --bodies auto adds the body kernel of each of these metakernels
+present in the kernel directory, so a bare run fetches what the installed
+metakernels name (about 1.23 GB with both present). The engine's
+missing-kernel messages suggest that bare command.
 
-    lsk/naif0012.tls          leapseconds (always required, incl. Keplerian mode)
-    <body>.tm                 per-body metakernel (moon.tm, europa.tm, mercury.tm)
-    pck/, spk/, fk/           kernels referenced by the metakernels
-
-The metakernel templates shipped in data/kernels/ use PATH_VALUES relative to
-the repository root ('data/kernels'), so run ptm_thermal_sim FROM THE REPO
-ROOT (SPICE resolves relative metakernel paths against the current working
-directory). See INSTALL.md, section "SPICE kernel data".
-
-Core download set (Moon + Mercury capable, ~44 MB):
-    naif0012.tls, pck00011.tpc, de440s.bsp, moon_pa_de440_200625.bpc,
-    moon_de440_250416.tf
-Two body-specific extras exist: the Galilean ephemeris jup365.bsp
-(Jupiter/Europa position, 1.1 GB) that europa.tm requires, and Bennu's
-sb-101955-118_long.bsp (80.7 MB) that bennu.tm requires. Both metakernels ship
-with the repository, so the DEFAULT (--bodies auto) download is ~1.23 GB, not
-~44 MB; pass --bodies moon for the Moon/Mercury core alone.
-
-By default (--bodies auto) the script fetches the core set and, for each
-metakernel present in the kernel directory, the body kernel that metakernel
-names — so a bare `python3 scripts/fetch_kernels.py` pulls exactly what the
-installed metakernels need. This matters because the engine's "missing kernel"
-errors tell the user to run that bare command, and the Europa and Bennu configs
-ship metakernels whose body-kernel dependencies the Moon-only default would
-otherwise omit (leaving the run to fail on the same missing kernel again). Pass
---bodies moon/europa/bennu/all to force a set regardless of which .tm files are
-present.
-
-Downloads are resumable: an interrupted transfer leaves a .part file that is
-continued with an HTTP Range request on the next run; completed files whose
-size matches the server's are skipped. SHA-256 of every completed file is
-printed (and checked against a pinned value where one is recorded below).
-
-A git WORKTREE is the case this script did not cover until 2026-09-05.
-`data/kernels/{lsk,pck,spk,fk}` is gitignored (1.2 GB), so every fresh worktree
-starts with the metakernels and none of the kernels they name, and every
-simulation in it dies with `FATAL: SPICE initialization failed`. Re-downloading
-1.2 GB per worktree is the wrong answer when a verified copy is already on the
-same disk, so `--link-from <repo>` symlinks them from an existing checkout --
-after checking each pinned sha256, so a link is only ever made to bytes this
-script would have accepted from NAIF.
+The kernel subdirectories are gitignored, so a new git worktree has the
+metakernels but none of the kernels. --link-from symlinks them from another
+checkout after checking each pinned sha256.
 
 Usage:
     python3 scripts/fetch_kernels.py                 # auto: core + whatever the .tm files name
@@ -56,7 +32,7 @@ Usage:
     python3 scripts/fetch_kernels.py --bodies bennu  # force core + Bennu ephemeris
     python3 scripts/fetch_kernels.py --bodies all
     python3 scripts/fetch_kernels.py --dest /path/to/kernels
-    python3 scripts/fetch_kernels.py --link-from ~/Projects/ptm   # worktree: link, do not download
+    python3 scripts/fetch_kernels.py --link-from /path/to/ptm3d   # worktree: link, do not download
 """
 
 import argparse
@@ -67,33 +43,21 @@ import time
 import urllib.error
 import urllib.request
 
-# Bounded retry for transient NAIF failures (connect timeout, reset, 5xx).
-# Each retry resumes from the .part left by the previous attempt, and the
-# pinned-sha256 check below is unchanged, so this adds resilience without
-# weakening integrity. A genuine hash mismatch is not transient: it is still
-# reported and still fails after the attempts are exhausted.
+# Attempts per file for network failures (connect timeout, reset, HTTP error).
+# Each attempt resumes from the .part file. A sha256 mismatch is not retried.
 FETCH_RETRIES = 5
 FETCH_RETRY_DELAY = 10  # seconds between attempts
 
-#: Sent on every request this module makes. NOT cosmetic, and not politeness.
-#: `urllib` otherwise identifies itself as `Python-urllib/3.x`, and the PDS
-#: Small Bodies Node at PSI rejects exactly that string with a flat HTTP 403 --
-#: measured 2026-08-28: curl carrying `Python-urllib/3.14` gets 403 while curl's
-#: own default gets 206, and urllib carrying any other agent gets 200. The
-#: failure is worse than a refusal, because `download` classes 403 as transient
-#: and retries it five times over 40 seconds while printing "transient failure",
-#: so a permanently blocked agent looks like a flaky network.
-#:
-#: An honest agent string with a contact URL is also what an archive asks for;
-#: NAIF and PSI both serve automated clients on that basis.
+#: User-Agent header of every request. The PDS Small Bodies Node at PSI answers
+#: urllib's default agent (``Python-urllib/3.x``) with HTTP 403, which
+#: ``download`` would retry as a network failure.
 USER_AGENT = ("PTM3D/1.0 (planetary thermophysical model; "
               "https://github.com/phayne/ptm)")
 
 NAIF = "https://naif.jpl.nasa.gov/pub/naif/generic_kernels"
 
-# (subdir, filename, url, pinned sha256 or None)
-# Pinned hashes were recorded from naif.jpl.nasa.gov on 2026-07-29. NAIF
-# versioned filenames are immutable, so a mismatch means a corrupt download.
+# (subdir, filename, url, pinned sha256 or None). NAIF versioned filenames do
+# not change, so a mismatch means a corrupt download.
 KERNELS_CORE = [
     ("lsk", "naif0012.tls", f"{NAIF}/lsk/naif0012.tls",
      "678e32bdb5a744117a467cd9601cd6b373f0e9bc9bbde1371d5eee39600a039b"),
@@ -113,24 +77,14 @@ KERNELS_EUROPA = [
     ("spk", "jup365.bsp", f"{NAIF}/spk/satellites/jup365.bsp", None),
 ]
 
-# (101955) Bennu's heliocentric ephemeris, for bennu.tm.
+# (101955) Bennu's heliocentric ephemeris, for bennu.tm: JPL small-body
+# solution 118 (Farnocchia et al., 2021), long-span variant, body 2101955
+# relative to the Sun from 1900-01-01 to 2135-10-01, 80.7 MB. Horizons does not
+# generate an SPK for Bennu and points to this file instead. NAIF's copy of
+# solution 118 (sb-101955-118.bsp) covers only 2015-2023.
 #
-# JPL small-body solution 118 (Farnocchia et al. 2021, the final OSIRIS-REx
-# reconstruction), long-span variant: body 2101955 w.r.t. the Sun over
-# 1900-01-01 to 2135-10-01. 80.7 MB.
-#
-# This is the URL JPL Horizons itself prints when it declines to generate a
-# Bennu SPK on demand: Bennu's Horizons record is *SPECIAL*, sourced from
-# ORX_merged, and answers "SPK creation is not available for pre-computed
-# objects in the major body index". NAIF's own copy of solution 118
-# (pub/naif/ORX/kernels/spk/sb-101955-118.bsp) covers only 2015-2023 and so
-# cannot serve a present-day run; measured against this file over that
-# overlap the two agree to 0.4 mm.
-#
-# UNLIKE the NAIF entries above, /ftp/xfr/ is a transfer directory, not a
-# versioned archive path, so this filename is not documented as immutable. The
-# pinned hash is therefore load-bearing in a second way: a mismatch may mean
-# JPL published a different file under the same name.
+# /ftp/xfr/ is a transfer directory, not a versioned archive, so JPL may
+# replace the file under the same name. A sha256 mismatch can mean that.
 SSD_XFR = "https://ssd.jpl.nasa.gov/ftp/xfr"
 
 KERNELS_BENNU = [
@@ -138,18 +92,10 @@ KERNELS_BENNU = [
      "2e25094e62542f388071b43e6f7b794024ca3fa4e399306976ac62a1a5c3b48f"),
 ]
 
-#: The body-specific kernel sets, keyed by the ``--bodies`` selector that
-#: fetches them. THE SAME LIST OBJECTS as above, not copies: `select_kernels`
-#: reads this table and so does the GUI's curated-source registry
-#: (`gui/gui_core/curated_sources.py`), so the URL and the pinned sha256 for a
-#: body exist in exactly one place in this repository. A second copy of a
-#: pinned hash is a hash that goes stale silently, which is the whole failure
-#: mode the pin exists to prevent.
-#:
-#: Keyed by the selector rather than by body name on purpose: the key is what
-#: a user types after `--bodies`, so the message a card prints when a kernel
-#: is missing ("python3 scripts/fetch_kernels.py --bodies bennu") is built
-#: from the registry rather than written out again beside it.
+#: Body-specific kernel sets, keyed by the ``--bodies`` value that fetches them.
+#: The GUI's curated-source registry (``gui/gui_core/curated_sources.py``)
+#: imports this table, so each URL and pinned sha256 is kept only here, and the
+#: key is the ``--bodies`` value its missing-kernel message prints.
 BODY_KERNELS = {
     "europa": KERNELS_EUROPA,
     "bennu": KERNELS_BENNU,
@@ -157,6 +103,18 @@ BODY_KERNELS = {
 
 
 def human(nbytes):
+    """Format a byte count with binary prefixes, for example ``"1.1 GB"``.
+
+    Parameters
+    ----------
+    nbytes : int or float
+        Size [bytes].
+
+    Returns
+    -------
+    str
+        ``"<n> B"`` below 1024, else one decimal in KB, MB or GB (powers of 1024).
+    """
     for unit in ("B", "KB", "MB", "GB"):
         if nbytes < 1024.0 or unit == "GB":
             return f"{nbytes:.1f} {unit}" if unit != "B" else f"{int(nbytes)} B"
@@ -164,6 +122,18 @@ def human(nbytes):
 
 
 def sha256_of(path):
+    """SHA-256 of a file as a hex string, read in 1 MiB blocks.
+
+    Parameters
+    ----------
+    path : str
+        File to hash.
+
+    Returns
+    -------
+    str
+        Lowercase hex digest.
+    """
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -172,6 +142,23 @@ def sha256_of(path):
 
 
 def remote_size(url):
+    """Content-Length of a URL from an HTTP HEAD request.
+
+    Parameters
+    ----------
+    url : str
+        Remote file.
+
+    Returns
+    -------
+    int or None
+        Size [bytes], or None when the server sends no Content-Length.
+
+    Raises
+    ------
+    urllib.error.URLError, OSError
+        When the server cannot be reached or answers with an HTTP error.
+    """
     req = urllib.request.Request(url, method="HEAD",
                                  headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=60) as resp:
@@ -182,25 +169,37 @@ def remote_size(url):
 class ChecksumMismatch(Exception):
     """A complete file whose sha256 is not the pinned one.
 
-    Distinct from every other failure here because it is NOT transient: the
-    bytes are already on disk, and _download_once's "already present —
-    skipping download" short-circuit means a retry re-hashes the same bytes
-    and fails identically. Retrying it burns the delay four times over an
-    80 MB file and reports "transient failure", which is the opposite of true.
+    Not retried: the file is already complete on disk, so a retry would skip
+    the download and hash the same bytes again.
     """
 
 
 def download(url, dest, expected_sha=None,
              retries=FETCH_RETRIES, delay=FETCH_RETRY_DELAY):
-    """Download url -> dest with bounded retry on transient network failure.
+    """Download a file with resume, retry and an optional sha256 check.
 
-    Wraps _download_once, which already resumes from a .part file, so each
-    retry continues where the last left off rather than starting over.
+    Each attempt calls ``_download_once``, which resumes from ``dest + ".part"``.
+    A failed attempt is retried after ``delay`` seconds. A sha256 mismatch
+    stops at once and the file is renamed to ``dest + ".sha256-mismatch"``,
+    so the next run downloads it again instead of skipping it.
 
-    A pinned-sha256 mismatch is terminal, not retried: see ChecksumMismatch.
-    The bad file is moved aside rather than deleted (an 80 MB re-download is
-    not free, and the bytes are the evidence) and rather than left in place
-    (where the next run would skip the download and fail the same way).
+    Parameters
+    ----------
+    url : str
+        Source URL.
+    dest : str
+        Destination path.
+    expected_sha : str or None, optional
+        Pinned sha256 hex digest. None prints the digest without checking it.
+    retries : int, optional
+        Maximum number of attempts. Default FETCH_RETRIES (5).
+    delay : float, optional
+        Pause between attempts [s]. Default FETCH_RETRY_DELAY (10).
+
+    Returns
+    -------
+    bool
+        True when ``dest`` is complete and passes the check.
     """
     for attempt in range(1, retries + 1):
         try:
@@ -225,7 +224,35 @@ def download(url, dest, expected_sha=None,
 
 
 def _download_once(url, dest, expected_sha=None):
-    """Download url -> dest with .part resume. Returns True on success."""
+    """One download attempt with resume from ``dest + ".part"``.
+
+    A file already at ``dest`` whose size equals the remote size (or whose
+    remote size is unknown) is not downloaded again, only verified. A file of
+    another size is deleted and fetched again. A partial ``.part`` file is
+    continued with an HTTP Range request, or restarted when the server ignores
+    the range.
+
+    Parameters
+    ----------
+    url : str
+        Source URL.
+    dest : str
+        Destination path.
+    expected_sha : str or None, optional
+        Pinned sha256 hex digest, or None.
+
+    Returns
+    -------
+    bool
+        True on success. False when the server cannot be reached, the
+        transfer is interrupted or the byte count is short (the ``.part`` file
+        is kept for the next attempt).
+
+    Raises
+    ------
+    ChecksumMismatch
+        From ``verify`` when the complete file does not match ``expected_sha``.
+    """
     part = dest + ".part"
     try:
         total = remote_size(url)
@@ -249,13 +276,13 @@ def _download_once(url, dest, expected_sha=None):
         mode = "ab"
         print(f"  resuming at {human(offset)} of {human(total)}")
     elif offset:
-        offset = 0  # stale/complete .part with unknown remote size: restart
+        offset = 0  # remote size unknown, or .part not shorter: restart
 
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=120) as resp, open(part, mode) as out:
             if offset and resp.status != 206:
-                # Server ignored the Range request; start over.
+                # The server ignored the Range request. Start over.
                 out.seek(0)
                 out.truncate()
                 offset = 0
@@ -285,6 +312,25 @@ def _download_once(url, dest, expected_sha=None):
 
 
 def verify(dest, expected_sha):
+    """Print a file's size and sha256 and check it against a pinned digest.
+
+    Parameters
+    ----------
+    dest : str
+        File to check.
+    expected_sha : str or None
+        Pinned sha256 hex digest. None or empty skips the comparison.
+
+    Returns
+    -------
+    bool
+        True when the digest matches or no digest is pinned.
+
+    Raises
+    ------
+    ChecksumMismatch
+        When ``expected_sha`` is given and differs from the file's digest.
+    """
     digest = sha256_of(dest)
     size = os.path.getsize(dest)
     print(f"  {os.path.basename(dest)}: {human(size)}  sha256={digest}")
@@ -301,28 +347,33 @@ def verify(dest, expected_sha):
 
 
 def link_from(src_root, dest, kernels):
-    """Symlink already-downloaded kernels from another checkout into `dest`.
+    """Symlink downloaded kernels from another checkout into ``dest``.
 
-    For the gitignored-1.2-GB-per-worktree problem in the module docstring.
-    Three properties, each of which was a way to get this wrong:
+    Each requested kernel is taken from ``<src_root>/data/kernels/<subdir>/``.
+    A kernel with a pinned sha256 is linked only when its digest matches. Every
+    other regular file in the source lsk/, pck/, spk/ and fk/ directories is
+    linked as well, since a shipped metakernel may name a kernel that has no
+    pin. Those links are labeled UNPINNED with their digest. An existing file,
+    directory or symlink to another target at the destination is left in
+    place and counts as a failure. A symlink to the same target is accepted.
 
-    1. **Every pinned kernel is hashed before it is linked.** A link is a claim
-       that these are the right bytes; making that claim without checking is
-       how a corrupt or superseded file propagates into every worktree that
-       borrows it. A mismatch refuses the link for that file and fails the run.
-    2. **Files the pinned table does not know about are linked too, and said
-       out loud.** `pck/pck00010.tpc` and `pck/gm_de431.tpc` are on this
-       machine, are named by shipped metakernels, and are in no table here --
-       linking only the pinned five would leave a worktree that still cannot
-       run and would give no hint why. They are linked with their sha256
-       printed and an explicit UNPINNED label, because "verified" and
-       "copied" must not look alike.
-    3. **Nothing is clobbered.** An existing regular file or directory at the
-       destination stops the run; an existing symlink already pointing at the
-       same target is left alone and reported. Silently replacing a real file
-       with a link to somebody else's copy is not a repair.
+    Parameters
+    ----------
+    src_root : str
+        Root of the checkout that holds the kernels.
+    dest : str
+        Kernel directory to link into.
+    kernels : list of tuple
+        ``(subdir, filename, url, sha256 or None)`` entries from
+        ``select_kernels``.
 
-    Returns True when every requested kernel ended up resolvable in `dest`.
+    Returns
+    -------
+    bool
+        True when every requested kernel and every extra file was linked or
+        already linked. False when the source has no data/kernels, is the same
+        directory as ``dest``, lacks a requested kernel, fails a pinned digest,
+        or a destination path is taken.
     """
     src = os.path.join(src_root, "data", "kernels")
     if not os.path.isdir(src):
@@ -376,6 +427,24 @@ def link_from(src_root, dest, kernels):
 
 
 def _link_one(src_file, dest_file, label, digest, note):
+    """Symlink one kernel to the resolved source path, never replacing a file.
+
+    Parameters
+    ----------
+    src_file, dest_file : str
+        Source kernel and link path.
+    label : str
+        ``subdir/name`` for the printed line.
+    digest : str
+        sha256 of the source, printed.
+    note : str
+        Verification label printed with the link (verified or UNPINNED).
+
+    Returns
+    -------
+    bool
+        True when the link was made or already points at the same file.
+    """
     os.makedirs(os.path.dirname(dest_file), exist_ok=True)
     if os.path.islink(dest_file):
         if os.path.realpath(dest_file) == os.path.realpath(src_file):
@@ -395,18 +464,24 @@ def _link_one(src_file, dest_file, label, digest, note):
 
 
 def select_kernels(bodies, dest):
-    """Return the kernels to fetch for the requested --bodies mode.
+    """Kernels to fetch for a ``--bodies`` value.
 
-    bodies == "auto" (the default): the core set, plus the Galilean ephemeris
-    (jup365.bsp) when europa.tm is present in `dest`, plus Bennu's ephemeris
-    when bennu.tm is present -- i.e. fetch exactly what the installed
-    metakernels require. This lets a bare invocation satisfy a Europa or a
-    Bennu config (both metakernels ship) without the user having to know to add
-    --bodies europa/bennu; otherwise the run fails again on the same missing
-    kernel. Each auto-addition is announced, never silent.
+    "auto" gives the core set plus jup365.bsp when europa.tm is in ``dest`` and
+    sb-101955-118_long.bsp when bennu.tm is, and prints a line for each
+    addition. "moon", "europa", "bennu" and "all" give their set whatever .tm
+    files are present ("moon" is the core set alone).
 
-    An explicit bodies value (moon/europa/bennu/all) forces that set regardless
-    of which .tm files are present.
+    Parameters
+    ----------
+    bodies : {"auto", "moon", "europa", "bennu", "all"}
+        Selector from the command line.
+    dest : str
+        Kernel directory searched for europa.tm and bennu.tm.
+
+    Returns
+    -------
+    list of tuple
+        ``(subdir, filename, url, sha256 or None)`` entries, core set first.
     """
     kernels = list(KERNELS_CORE)
     if bodies in ("europa", "all"):
@@ -425,6 +500,7 @@ def select_kernels(bodies, dest):
 
 
 def main():
+    """Fetch or link the selected kernels. Returns 0 when all succeed, else 1."""
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--dest", default=os.path.join(repo_root, "data", "kernels"),
@@ -466,18 +542,14 @@ def main():
     if not tm_present:
         print("WARNING: no metakernel templates found — expected them to ship "
               "with the repo in data/kernels/.")
-    # europa.tm cannot resolve without the Galilean ephemeris; a Europa run that
-    # loses this race fails on the same missing kernel again. Do not let that
-    # gap pass silently even when the user forced a set that omits it.
+    # Warn when a shipped metakernel names a body kernel that is still missing,
+    # for example after --bodies moon. These warnings do not change the exit code.
     if "europa.tm" in tm_present and not os.path.exists(
             os.path.join(args.dest, "spk", "jup365.bsp")):
         print("WARNING: europa.tm is present but spk/jup365.bsp is missing — a "
               "Europa simulation will fail with an unresolved-kernel error.\n"
               "         Fetch it with:  python3 scripts/fetch_kernels.py "
               "--bodies europa")
-    # Same gap, same reasoning, for Bennu: bennu.tm names the body SPK, and a
-    # Bennu run without it stops on SPICE(NOSUCHFILE) rather than substituting
-    # anything. Say so here instead of letting the run be the messenger.
     if "bennu.tm" in tm_present and not os.path.exists(
             os.path.join(args.dest, "spk", "sb-101955-118_long.bsp")):
         print("WARNING: bennu.tm is present but spk/sb-101955-118_long.bsp is "

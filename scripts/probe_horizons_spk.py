@@ -1,35 +1,20 @@
 #!/usr/bin/env python3
-"""MANUAL LIVE PROBE of the HORIZONS SPK endpoint. NOT a test. NOT automated.
+"""Live probe of the Horizons SPK endpoint, run by hand (not a test).
 
-This makes REAL network calls to ssd.jpl.nasa.gov and ssd-api.jpl.nasa.gov.
-Nothing in ``src/python/tests`` may import it, and no gate runs it: a check
-that needs a network is a check that fails on a train, and a suite that is
-skipped whenever the machine is offline is a suite nobody trusts.  The unit
-tests use stubs built from the responses this script captured; run this when
-you want to know whether HORIZONS still behaves the way those stubs say.
+Sends real requests to ssd.jpl.nasa.gov to check how the Horizons SPK service
+answers each COMMAND form in ``FORMS``, or downloads one kernel through the
+production client (``horizons.HorizonsClient``). Nothing in the test suite
+imports or runs it. The unit tests use stubs built from these answers
+(src/python/tests/test_gui_body_autopopulate.py), and this probe shows whether
+Horizons still answers that way. The matrix run exits 1 when any form gives
+an answer other than the one recorded in ``FORMS``. A network failure, or a
+downloaded file without an SPK header, stops it with a traceback.
 
-It exists because the GUI's "Fetch kernel from HORIZONS" button failed on its
-first live click (2026-08-27) with a message blaming the network, while
-HORIZONS was up and had explained itself.  Reproducing that needed the real
-service, so the real service is probed here, once, deliberately, by hand.
-
-WHAT IT ESTABLISHED, 2026-08-27
--------------------------------
-
-1.  ``COMMAND='<SPK ID>;'`` is wrong and always was.  A bare number in front of
-    the semicolon is a small-body RECORD number, and those stop at 895910, so
-    ``'20000623;'`` and ``'2101955;'`` both answer ``DXREAD: requested IOBJ=
-    ... is out of bounds``.  This broke the fetch for EVERY numbered asteroid,
-    not only for Bennu.
-2.  ``COMMAND='623;'`` (IAU number) and ``COMMAND='DES=2000623;'`` (SPK ID as a
-    designation) both return a kernel.  JPL's own documentation says the same.
-3.  (101955) Bennu cannot be fetched at all.  Its HORIZONS record is marked
-    ``*SPECIAL*`` and sourced from ``ORX_merged``; SPK generation answers ``SPK
-    creation is not available for pre-computed objects in the major body
-    index`` for every designation form tried -- ``101955;``, ``DES=101955;``,
-    ``DES=2101955;``, ``DES=1999 RQ36;`` and the POST ``horizons_file.api``
-    endpoint -- while VECTORS for the same object are served normally.  That is
-    a property of the object, not of the request.
+Horizons reads a bare number before the semicolon as a small-body record
+number, which for a numbered asteroid is its IAU number (``'623;'``). An SPK
+ID in that slot is out of range and must carry ``DES=`` (``'DES=2000623;'``).
+(101955) Bennu is served pre-computed from the major-body index, so Horizons
+generates no SPK for it in any form, while VECTORS for it are served.
 
 Usage::
 
@@ -37,8 +22,8 @@ Usage::
     python3 scripts/probe_horizons_spk.py --fetch 623     # a real download
     python3 scripts/probe_horizons_spk.py --fetch 623 --verify   # + spkcov
 
-``--verify`` needs spiceypy; without it the coverage check is reported as
-skipped rather than passed.
+``--verify`` needs spiceypy. Without it the coverage check is reported as
+skipped.
 """
 
 from __future__ import annotations
@@ -56,9 +41,8 @@ if str(REPO / "src" / "python") not in sys.path:
 
 HORIZONS_API_URL = "https://ssd.jpl.nasa.gov/api/horizons.api"
 
-#: Every COMMAND form worth knowing the answer to, with what was measured on
-#: 2026-08-27 so a rerun says "unchanged" or "CHANGED" rather than just
-#: printing text again.
+#: (COMMAND, recorded answer, note) for each form probed. A rerun flags every
+#: form whose answer differs from the recorded one.
 FORMS = [
     ("'623;'", "kernel", "IAU record number -- the documented form"),
     ("'DES=2000623;'", "kernel", "SPK ID via DES=, 2000000+N convention"),
@@ -79,7 +63,22 @@ FORMS = [
 
 
 def ask(command, start="2025-01-01", stop="2025-02-01", timeout=60):
-    """One live SPK request. Returns the parsed JSON."""
+    """Send one SPK request to the Horizons API and return the parsed JSON.
+
+    Parameters
+    ----------
+    command : str
+        COMMAND value, including its quotes (for example ``"'623;'"``).
+    start, stop : str, optional
+        Time span. The defaults in the signature span one month.
+    timeout : float, optional
+        Socket timeout [s]. Default 60.
+
+    Returns
+    -------
+    dict
+        The JSON response. Network and HTTP errors propagate.
+    """
     params = {
         "format": "json", "COMMAND": command, "OBJ_DATA": "NO",
         "MAKE_EPHEM": "YES", "EPHEM_TYPE": "SPK", "CENTER": "'500@0'",
@@ -93,7 +92,19 @@ def ask(command, start="2025-01-01", stop="2025-02-01", timeout=60):
 
 
 def classify(payload):
-    """The outcome, in the same vocabulary the FORMS table uses."""
+    """Classify a Horizons SPK response with the labels used in ``FORMS``.
+
+    Parameters
+    ----------
+    payload : dict
+        JSON response from ``ask``.
+
+    Returns
+    -------
+    str
+        "kernel" when the response holds an "spk" field, else "out of bounds",
+        "pre-computed" or "no match" by the error text, else "UNCLASSIFIED".
+    """
     if payload.get("spk"):
         return "kernel"
     text = str(payload.get("error") or payload.get("result") or "")
@@ -107,6 +118,7 @@ def classify(payload):
 
 
 def run_matrix(args):
+    """Probe every form in ``FORMS``. Returns 1 when any answer differs from its record, else 0."""
     print(f"{'COMMAND':<20} {'measured':<14} {'2026-08-27':<14} note")
     drifted = 0
     for command, expected, note in FORMS:
@@ -133,16 +145,19 @@ def run_matrix(args):
 
 
 def run_fetch(args):
-    """A REAL download through the production client, then verify it."""
+    """Download one asteroid SPK with ``HorizonsClient`` and optionally check it.
+
+    The kernel goes to ``--out``, else build/probe_spk/<id>.bsp, and must start
+    with the DAF/SPK header. With ``--verify`` the coverage is read with spkcov
+    and one position is computed with spkpos. Returns 0.
+    """
     from horizons.horizons_client import HorizonsClient, small_body_spk_command
 
     command = small_body_spk_command(args.fetch, "asteroid")
     print(f"identifier {args.fetch!r} -> COMMAND='{command}'")
     print(f"window {args.start} to {args.stop}")
 
-    # The identifier is argv and lands in a filename, so it is reduced to
-    # characters that cannot leave the directory. A probe is still a program
-    # that writes files.
+    # The identifier becomes a file name: keep letters, digits, '-' and '_'.
     safe = "".join(c if (c.isalnum() or c in "-_") else "_"
                    for c in str(args.fetch))
     target = Path(args.out or (REPO / "build" / "probe_spk" / f"{safe}.bsp"))
@@ -164,9 +179,8 @@ def run_fetch(args):
               "interpreter")
         return 0
 
-    # A leapseconds kernel is needed to PRINT a calendar date, not to read the
-    # coverage. Without one the window is still reported, in TDB seconds and
-    # via etcal, rather than the check being silently skipped.
+    # The leapseconds kernel is needed only to print UTC dates. Without it the
+    # coverage is printed as TDB calendar dates (etcal).
     lsk = REPO / "data" / "kernels" / "lsk" / "naif0012.tls"
     have_lsk = lsk.exists()
     if have_lsk:
@@ -176,6 +190,7 @@ def run_fetch(args):
               f"than UTC")
 
     def when(seconds):
+        """Format an ephemeris time [s past J2000] as UTC, or TDB without a leapseconds kernel."""
         if have_lsk:
             return spiceypy.timout(seconds, "YYYY-MM-DDTHR:MN:SC ::UTC") + " UTC"
         return spiceypy.etcal(seconds) + " TDB"
@@ -191,16 +206,11 @@ def run_fetch(args):
             spans.append((begin, end))
             print(f"  spkcov body {body}: {when(begin)} to {when(end)}")
 
-    # Loadable, and it actually answers. spkcov says what the file DECLARES;
-    # this asks it for a state, which is the thing the run will do.
-    #
-    # A HORIZONS small-body SPK is centered on the SUN (body 10) whatever
-    # CENTER the request asked for -- the file's own header says "Center: 10".
-    # Asking for a position relative to the solar system barycenter therefore
-    # needs a planetary ephemeris loaded to chain 10 -> 0, and without one
-    # SPICE answers SPKINSUFFDATA. The engine's metakernels load de440s for
-    # exactly this reason; so does this probe, and it says which observer it
-    # ended up using rather than quietly picking the one that works.
+    # spkcov reports the declared coverage. spkpos checks that the file returns
+    # a state. A Horizons small-body SPK is centered on the Sun (body 10)
+    # whatever CENTER was requested, so a position relative to the solar
+    # system barycenter (0) needs de440s.bsp loaded as well. Without it the
+    # observer is the Sun, and the printed line says which was used.
     spiceypy.furnsh(str(target))
     if not have_lsk:
         print("spkpos probe SKIPPED: no leapseconds kernel to build an epoch")
@@ -213,9 +223,8 @@ def run_fetch(args):
     else:
         print(f"note: {planetary} is absent, so the probe asks for a position "
               f"relative to the Sun rather than the barycenter")
-    # The MIDDLE of what the kernel actually covers, not a fixed date: a fixed
-    # one falls outside a short window and SPICE then answers SPKINSUFFDATA,
-    # which reads like a broken kernel and is not one.
+    # Default epoch: the midpoint of the first coverage interval, which is
+    # inside the window whatever its length.
     if args.probe_epoch:
         epoch = spiceypy.str2et(args.probe_epoch)
         label = args.probe_epoch
@@ -232,6 +241,7 @@ def run_fetch(args):
 
 
 def main(argv=None):
+    """Run the matrix, or the download with --fetch. Returns the exit code."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--fetch", default="",
                         help="download a real kernel for this identifier")

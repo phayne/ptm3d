@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Regression test: scripts/build_lola_ring.py never builds terrain from missing data.
+"""Test that scripts/build_lola_ring.py builds no terrain from missing data.
 
-Synthetic polar-stereographic rasters (an in-memory stand-in for osgeo.gdal, so no
-GDAL install is needed) with a 10 km x 10 km block of missing pixels inside the
-ring:
+The builder's main() runs on synthetic polar stereographic rasters, served by
+an in-memory stand-in for osgeo.gdal (no GDAL needed), with a 10 km x 10 km
+block of missing pixels inside the ring. The test exits 0 when all checks pass
+and 1 otherwise.
 
   1. Int16, scale 0.5, reference radius 1737400 (a LOLA label), NoData -32768:
-     no vertex may come from a fill pixel (it would sit at -16384 m), and no
-     triangle may lie across the block (its heights would be invented).
-  2. Float32 meters with NaN in the block: the same.
-  3. The same Int16 raster without the block: every triangle is kept, and the
-     ring is byte-identical with and without a declared NoData value.
+     no vertex lies below -6000 m (a fill pixel would give -16384 m) or inside
+     the block, and no triangle centroid lies inside the block shrunk by one
+     pixel.
+  2. Float32 meters with NaN in the block: the same checks.
+  3. The same Int16 raster without the block: the ring is the same file, byte
+     for byte, with and without a declared NoData value, and no triangle is
+     dropped.
 
     python3 scripts/test_build_lola_ring_nodata.py
 """
@@ -30,17 +33,34 @@ NPX = 400
 ULX, ULY = -NPX * DX / 2, NPX * DX / 2
 SITE_X, SITE_Y = 20000.0, 10000.0
 R_EXT_KM = 60.0
-# Missing block: columns/rows of the raster (10 km x 10 km), about 25 km from the site.
+# Missing block: raster columns and rows (10 km x 10 km), about 25 km from the site
 BLOCK_C = (270, 290)
 BLOCK_R = (150, 170)
 
 
 def _height_m(rows, cols):
+    """Synthetic terrain [m], a multiple of 0.5 m so DN = 2 h is exact."""
     h = 3000.0 * np.sin(cols / 37.0) - 2500.0 * np.cos(rows / 53.0)
     return np.round(2.0 * h) / 2.0
 
 
 def _fake_gdal(dtype, scale, offset, nodata, block):
+    """Stand-in for ``osgeo.gdal`` serving one synthetic raster.
+
+    Parameters
+    ----------
+    dtype : {"Int16", "Float32"}
+        Stored type. Int16 stores DN = 2 h (0.5 m steps).
+    scale, offset, nodata : float or None
+        Band metadata.
+    block : bool
+        Fill the missing block with -32768 (Int16) or NaN (Float32).
+
+    Returns
+    -------
+    tuple
+        (osgeo package module, gdal module).
+    """
     g = types.ModuleType("osgeo.gdal")
     g.GDT_Byte, g.GDT_UInt16, g.GDT_Int16, g.GDT_UInt32, g.GDT_Int32, g.GDT_Float32 = 1, 2, 3, 4, 5, 6
     g.UseExceptions = lambda: None
@@ -82,6 +102,7 @@ def _fake_gdal(dtype, scale, offset, nodata, block):
 
 
 def _read_ply(path):
+    """Read a ring PLY. Returns (vertex records, triangles (n_faces, 3), file bytes)."""
     b = Path(path).read_bytes()
     h = b.index(b"end_header\n") + 11
     head = b[:h].decode()
@@ -95,11 +116,13 @@ def _read_ply(path):
 
 
 def _xy(lat, lon):
+    """South polar stereographic x, y [m] of latitude and longitude [deg]."""
     rho = 2.0 * R * np.tan(np.radians(90.0 + lat) / 2.0)
     return rho * np.sin(np.radians(lon)), rho * np.cos(np.radians(lon))
 
 
 def _run(blr, pkg_g, out):
+    """Run the builder's main() on the raster of ``pkg_g`` (unregistered hole). Returns stdout."""
     rho = np.hypot(SITE_X, SITE_Y)
     site_lat = float(-(90.0 - np.degrees(2.0 * np.arctan(rho / (2.0 * R)))))
     site_lon = float(np.degrees(np.arctan2(SITE_X, SITE_Y)))
@@ -115,18 +138,20 @@ def _run(blr, pkg_g, out):
 
 
 def main():
+    """Run the three cases. Returns 0 when all pass, else 1."""
     pkg, g = _fake_gdal("Int16", 0.5, R, -32768.0, True)
     sys.modules["osgeo"] = pkg
     sys.modules["osgeo.gdal"] = g
     sys.path.insert(0, str(HERE))
     import build_lola_ring as blr
 
-    # block bounds in projected meters
+    # Block bounds in projected meters
     bx0, bx1 = ULX + BLOCK_C[0] * DX, ULX + BLOCK_C[1] * DX
     by1, by0 = ULY - BLOCK_R[0] * DX, ULY - BLOCK_R[1] * DX
     fails = 0
 
     def check(ok, msg):
+        """Print one result and count a failure."""
         nonlocal fails
         print(("ok:   " if ok else "FAIL: ") + msg)
         fails += 0 if ok else 1
