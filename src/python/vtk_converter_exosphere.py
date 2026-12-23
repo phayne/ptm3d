@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""
-VTK Converter for PTM Exosphere Data
+"""Convert ptm_exosphere_main output to VTK files for ParaView.
 
-Converts binary exosphere simulation output to VTU format for ParaView visualization.
-Supports both diurnal and multi-timescale (geological evolution) modes.
+Reads ``mesh.ply``, one directory of per-snapshot frames per field
+(``<field>/<field>_<NNNN>.bin``: uint32 count, then that many float32
+values), and ``time_steps.txt``. Writes one zlib-compressed XML unstructured
+grid per snapshot (``exosphere_<NNNN>.vtu``, fields as cell data) and, for
+more than one snapshot, ``exosphere.pvd`` with the snapshot times [s]. Both
+the diurnal and the multi-timescale output layouts are read. Exit code 1
+when the mesh is missing or unreadable or no field or snapshot is found,
+otherwise 0.
 
-Usage:
-    python vtk_converter_exosphere.py --input-dir <binary_data_dir> --output-dir <output_dir>
+Usage::
 
-Binary format (per timestep file):
-    [uint32 face_count] [float32 data[face_count]]
-
-Output:
-    - Per-timestep .vtu files (VTK unstructured grid with face scalars)
-    - exosphere.pvd collection file for time-series animation in ParaView
+    python vtk_converter_exosphere.py --input-dir <exosphere_output> --output-dir <vtk_dir>
+        [--timesteps 0-10,100] [--test-mode]
 """
 
 import os
@@ -42,8 +42,9 @@ except ImportError as e:
 # Field registry
 # ============================================================================
 
-# Maps new field names (with units) to legacy names for backward compatibility.
-# If new-name directory exists, use it; otherwise fall back to legacy if available.
+#: Field directory names with units, each mapped to its older name without
+#: units (None when there is none). The directory with units is used when
+#: present, otherwise the older one. Fields are converted in this order.
 FIELD_MAPPING = {
     # Temperature
     'temperature_K': 'temperature',
@@ -83,7 +84,20 @@ FIELD_MAPPING = {
 # ============================================================================
 
 def parse_ply_header(file):
-    """Parse PLY header and return format info."""
+    """Parse a PLY header, leaving the file positioned at the first data byte.
+
+    Parameters
+    ----------
+    file : file object
+        PLY file opened in text or binary mode.
+
+    Returns
+    -------
+    dict
+        ``format`` (str), ``num_vertices`` and ``num_faces`` (int),
+        ``vertex_props`` as (type, name) tuples, and ``face_props`` as (type,
+        name) tuples or ('list', count type, index type, name) tuples.
+    """
     vertex_props = []
     face_props = []
     num_vertices = 0
@@ -133,11 +147,35 @@ def parse_ply_header(file):
 
 
 def read_binary_mesh(mesh_file):
-    """Read binary PLY mesh file.
+    """Read a binary PLY mesh with triangular faces.
 
-    Returns (vertices, faces, normals, latitudes, longitudes).
-    Uses numpy for vertex data and struct for per-face records (variable-size
-    list property prevents pure numpy parsing of the face block).
+    Each face record must be a uchar count, three 4-byte vertex indices and
+    then the scalar face properties. Latitude and longitude are read when a
+    face property is named ``latitude``, as the first two float32 scalars.
+    Without them they are computed from the facet centers. Without vertex
+    normals in the file, radial unit vectors are returned instead.
+
+    Parameters
+    ----------
+    mesh_file : str
+        Path to the PLY file.
+
+    Returns
+    -------
+    vertices : ndarray of float32, shape (n_vertices, 3)
+        Vertex coordinates, in the units of the file.
+    faces : ndarray of int32, shape (n_faces, 3)
+        Vertex indices of each triangle.
+    normals : ndarray of float32, shape (n_vertices, 3)
+        Vertex normals from the file, or vertex / |vertex|.
+    latitudes, longitudes : ndarray of float32, shape (n_faces,)
+        Facet center latitude and longitude [deg].
+
+    Raises
+    ------
+    ValueError
+        If the file is not binary PLY or has a vertex property that is not
+        float or double.
     """
     print(f"Reading mesh from {mesh_file}...")
 
@@ -153,7 +191,6 @@ def read_binary_mesh(mesh_file):
 
         endian = '<' if header['format'] == 'binary_little_endian' else '>'
 
-        # --- Vertices (numpy bulk read) ---
         vertex_dtype = []
         for prop_type, prop_name in header['vertex_props']:
             if prop_type == 'float':
@@ -179,8 +216,8 @@ def read_binary_mesh(mesh_file):
             normals[:, 1] = vertex_arr['ny']
             normals[:, 2] = vertex_arr['nz']
 
-        # --- Faces ---
-        # Determine per-face scalar properties (after the list property)
+        # Face records: the list, then the scalar properties (8 bytes for
+        # double, 4 for any other type)
         face_scalar_props = []
         for prop in header['face_props']:
             if prop[0] != 'list':
@@ -188,7 +225,6 @@ def read_binary_mesh(mesh_file):
 
         has_lat_lon = any(p[1] == 'latitude' for p in face_scalar_props)
 
-        # Compute bytes per face record: 1 (count) + 12 (3×uint32) + scalars
         scalar_bytes = 0
         for ptype, _ in face_scalar_props:
             scalar_bytes += 8 if ptype == 'double' else 4
@@ -202,7 +238,7 @@ def read_binary_mesh(mesh_file):
 
         offset = 0
         for i in range(header['num_faces']):
-            # Skip vertex count byte (always 3 for triangles)
+            # The count byte is not read: every face is taken as a triangle
             offset += 1
             faces[i] = struct.unpack_from(f'{endian}III', face_buf, offset)
             offset += 12
@@ -214,7 +250,6 @@ def read_binary_mesh(mesh_file):
             else:
                 offset += scalar_bytes
 
-        # Compute lat/lon from face centers if not embedded
         if latitudes is None:
             print("  Computing latitude/longitude from face centers...")
             centers = (vertices[faces[:, 0]] + vertices[faces[:, 1]] + vertices[faces[:, 2]]) / 3.0
@@ -223,7 +258,7 @@ def read_binary_mesh(mesh_file):
             latitudes = np.degrees(np.arcsin(centers[:, 2] / r)).astype(np.float32)
             longitudes = np.degrees(np.arctan2(centers[:, 1], centers[:, 0])).astype(np.float32)
 
-        # Compute normals if not in file
+        # Radial direction in place of missing normals (exact for a sphere)
         if normals is None:
             print("  Computing vertex normals...")
             norms = np.linalg.norm(vertices, axis=1, keepdims=True)
@@ -239,7 +274,21 @@ def read_binary_mesh(mesh_file):
 # ============================================================================
 
 def read_binary_timestep(file_path, expected_count=None):
-    """Read a single binary timestep file: [uint32 count][float32 data[count]]."""
+    """Read one frame: a little-endian uint32 count, then that many float32 values.
+
+    Parameters
+    ----------
+    file_path : str
+        Path to the ``.bin`` file.
+    expected_count : int, optional
+        Number of facets. A different count in the file prints a warning, and
+        the file's own count is returned.
+
+    Returns
+    -------
+    ndarray of float32 or None
+        The values, or None when the file is missing or cannot be read.
+    """
     if not os.path.exists(file_path):
         return None
 
@@ -256,19 +305,36 @@ def read_binary_timestep(file_path, expected_count=None):
 
 
 # ============================================================================
-# VTK grid construction (numpy_support for performance)
+# VTK grid construction
 # ============================================================================
 
 def create_vtk_grid(vertices, faces, normals, latitudes, longitudes):
-    """Create VTK unstructured grid using numpy_support for fast array transfer."""
+    """Triangle grid of the mesh with facet latitude and longitude as cell data.
+
+    Parameters
+    ----------
+    vertices : ndarray, shape (n_vertices, 3)
+        Vertex coordinates.
+    faces : ndarray, shape (n_faces, 3)
+        Vertex indices of each triangle.
+    normals : ndarray
+        Not used.
+    latitudes, longitudes : ndarray, shape (n_faces,), or None
+        Facet center coordinates [deg], stored as cell arrays ``latitude``
+        and ``longitude`` when given.
+
+    Returns
+    -------
+    vtk.vtkUnstructuredGrid
+        The grid.
+    """
     ugrid = vtk.vtkUnstructuredGrid()
 
-    # Points
     vtk_points = vtk.vtkPoints()
     vtk_points.SetData(numpy_support.numpy_to_vtk(vertices, deep=True))
     ugrid.SetPoints(vtk_points)
 
-    # Cells (triangles) — build connectivity array [3, v0, v1, v2, ...]
+    # Count-prefixed connectivity: [3, v0, v1, v2, 3, ...]
     cell_array = np.empty((len(faces), 4), dtype=np.int64)
     cell_array[:, 0] = 3
     cell_array[:, 1:4] = faces
@@ -277,7 +343,6 @@ def create_vtk_grid(vertices, faces, normals, latitudes, longitudes):
         cell_array.ravel(), deep=True, array_type=vtk.VTK_ID_TYPE))
     ugrid.SetCells(vtk.VTK_TRIANGLE, cells)
 
-    # Cell data: latitude and longitude
     if latitudes is not None:
         lat_arr = numpy_support.numpy_to_vtk(latitudes, deep=True)
         lat_arr.SetName("latitude")
@@ -292,7 +357,20 @@ def create_vtk_grid(vertices, faces, normals, latitudes, longitudes):
 
 
 def write_vtk_timestep(ugrid, data_dict, output_file):
-    """Add field arrays to grid, write .vtu, then remove arrays for reuse."""
+    """Write one snapshot as a zlib-compressed XML ``.vtu`` file.
+
+    Each field becomes a cell array named by its key, values unchanged. The
+    arrays are removed from the grid afterwards so it can be reused.
+
+    Parameters
+    ----------
+    ugrid : vtk.vtkUnstructuredGrid
+        Grid from create_vtk_grid.
+    data_dict : dict of str to ndarray or None
+        Per-facet values by field name. None entries are skipped.
+    output_file : str
+        Path of the ``.vtu`` file.
+    """
     for name, data in data_dict.items():
         if data is not None:
             vtk_arr = numpy_support.numpy_to_vtk(data, deep=False)
@@ -318,9 +396,20 @@ def write_vtk_timestep(ugrid, data_dict, output_file):
 # ============================================================================
 
 def discover_fields(input_dir):
-    """Find available data fields, preferring new names over legacy.
+    """Field directories present in the input directory.
 
-    Returns list of (field_name, dir_path) tuples.
+    For each FIELD_MAPPING entry the directory named with units is used when
+    it exists, otherwise the older name.
+
+    Parameters
+    ----------
+    input_dir : str or pathlib.Path
+        Exosphere output directory.
+
+    Returns
+    -------
+    list of (str, pathlib.Path)
+        Field name and its directory, in FIELD_MAPPING order.
     """
     input_dir = Path(input_dir)
     fields = []
@@ -342,10 +431,22 @@ def discover_fields(input_dir):
 
 
 def discover_timesteps(input_dir):
-    """Determine available timestep indices from a temperature field directory.
+    """Snapshot indices present in the first temperature directory found.
 
-    Handles both diurnal (temperature_K) and multiscale (temperature_mean_K) modes.
-    Returns (sorted list of timestep ints, field_name used for discovery).
+    ``temperature_K`` (diurnal output), ``temperature_mean_K``
+    (multi-timescale output) and ``temperature`` are tried in that order.
+
+    Parameters
+    ----------
+    input_dir : str or pathlib.Path
+        Exosphere output directory.
+
+    Returns
+    -------
+    indices : list of int
+        Sorted snapshot indices parsed from the file names, empty if none.
+    field_name : str or None
+        The directory used, None if none has frames.
     """
     input_dir = Path(input_dir)
     for temp_name in ('temperature_K', 'temperature_mean_K', 'temperature'):
@@ -361,11 +462,26 @@ def discover_timesteps(input_dir):
 
 
 def detect_timestep_width(fields, timesteps):
-    """Detect zero-padding width used in filenames (typically 4)."""
+    """Zero-padding width of the snapshot index in the file names.
+
+    Widths 4, 5, 6 and 3 are tried for the last snapshot of the first field.
+
+    Parameters
+    ----------
+    fields : list of (str, pathlib.Path)
+        Output of discover_fields.
+    timesteps : list of int
+        Sorted snapshot indices.
+
+    Returns
+    -------
+    int
+        The first width whose file exists, else 4 (the engine pads to four
+        digits).
+    """
     if not fields or not timesteps:
         return 4  # default
     field_name, field_dir = fields[0]
-    # Check the last timestep to find the widest number
     t = timesteps[-1]
     for width in (4, 5, 6, 3):
         candidate = field_dir / f"{field_name}_{t:0{width}d}.bin"
@@ -375,11 +491,21 @@ def detect_timestep_width(fields, timesteps):
 
 
 def read_time_steps_txt(input_dir):
-    """Read time_steps.txt written by C++ exosphere code.
+    """Read the snapshot times from the exosphere ``time_steps.txt``.
 
-    The file contains one time value per line (in seconds),
-    with optional comment lines starting with #.
-    Returns dict mapping timestep_index → time_in_seconds.
+    The file holds one value per line, time elapsed from the start [s], after
+    header lines starting with '#'. A read error prints a warning.
+
+    Parameters
+    ----------
+    input_dir : str or pathlib.Path
+        Exosphere output directory.
+
+    Returns
+    -------
+    dict of int to float
+        Line number among the data lines (0, 1, ...) to time [s]. Empty when
+        the file is missing or cannot be read.
     """
     ts_file = Path(input_dir) / "time_steps.txt"
     time_values = {}
@@ -404,6 +530,7 @@ def read_time_steps_txt(input_dir):
 # ============================================================================
 
 def main():
+    """Command-line entry point. Returns 1 when no mesh, field or snapshot is found, else 0."""
     parser = argparse.ArgumentParser(
         description='Convert PTM exosphere binary data to VTU format for ParaView',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -458,7 +585,6 @@ Examples:
         print("Error: no timestep data found (checked temperature_K, temperature_mean_K, temperature)")
         return 1
 
-    # Detect mode
     mode = "multiscale" if temp_field == "temperature_mean_K" else "diurnal"
     pad_width = detect_timestep_width(fields, available_timesteps)
 
@@ -467,7 +593,7 @@ Examples:
     print(f"Found {len(available_timesteps)} timesteps (padding: {pad_width} digits)")
     print(f"Available fields ({len(fields)}): {', '.join(field_names)}")
 
-    # ---- Select timesteps ----
+    # ---- Select timesteps: only indices present on disk are kept ----
     ts_set = set(available_timesteps)
     if args.test_mode:
         timesteps_to_process = [available_timesteps[0]]
@@ -520,10 +646,8 @@ Examples:
         print(f"\nCreating PVD file: {pvd_file}")
 
         time_values = read_time_steps_txt(input_dir)
-        # time_steps.txt lists one time per snapshot, in label order, so
-        # the k-th entry belongs to the k-th AVAILABLE label -- not to the label
-        # whose value happens to equal k (with labels 0, 2, 4, ... a label lookup
-        # gave label 2 the time of the third snapshot).
+        # The k-th time belongs to the k-th snapshot on disk, not to snapshot
+        # index k, since the indices need not be consecutive
         by_label = {}
         if len(time_values) == len(available_timesteps):
             by_label = {t: time_values[k] for k, t in enumerate(available_timesteps)}

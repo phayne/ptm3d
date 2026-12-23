@@ -1,8 +1,24 @@
 #!/usr/bin/env python3
-"""
-Optimized VTK Converter using VTK library with performance improvements
-Maintains 100% compatibility while achieving 2-3x speedup
-Now includes NumPy array export for Python-based analysis workflows
+"""Convert a PTM3D run directory to VTK, NumPy or HDF5 files.
+
+Reads ``mesh.ply``, ``time_steps.txt``, the per-step frames of illumination,
+direct_solar, primary_reflected, primary_ir and temperature, and the
+``statistics/<field>_{avg,max,min}.bin`` files of those fields. A field is
+read only when its frame directory exists, so for a run written with
+``output.skip_time_series`` no statistics are converted. Writes one XML unstructured
+grid per step (``simulation_<t>.vtu``, index padded to four digits) with a
+``simulation.pvd`` collection, ``statistics_{avg,max,min}.vtu`` with
+``statistics.pvd``, and on request ``.npz`` archives or
+``simulation_data.h5``. Values are cell data, one per facet. With
+``--format all`` each format goes to its own subdirectory (vtk, numpy, hdf5).
+Exit code 1 when ``mesh.ply`` is missing or cannot be read, or on an uncaught
+error such as a missing ``time_steps.txt``, otherwise 0.
+
+Usage::
+
+    python vtk_converter.py --input-dir RUN --output-dir OUT [--format vtk|numpy|hdf5|all]
+        [--timesteps 0-10,20] [--test-mode] [--parallel -1] [--batch-size 10]
+        [--no-statistics] [--numpy-separate-files] [--use-local-temp auto|yes|no]
 """
 
 import os
@@ -16,8 +32,8 @@ from pathlib import Path
 import time
 import numpy as np
 
-# Per-step frames under either naming generation: >= 6-digit
-# indices from current engines, 4-digit from older runs.
+# frame_path finds a per-step frame under either index width (six or more
+# digits, or the older four).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ptm.readers import frame_path as _frame_path  # noqa: E402
 import gc
@@ -44,28 +60,30 @@ try:
 except Exception:
     HDF5_AVAILABLE = False
 
-# Cloud storage path patterns
+#: Lower-case path substrings taken to mean a cloud-synchronized folder.
 CLOUD_STORAGE_PATTERNS = [
     'onedrive', 'icloud', 'dropbox', 'google drive', 'googledrive',
     'box sync', 'cloudstorage', 'creative cloud'
 ]
 
 def is_cloud_storage_path(path):
-    """Check if a path is on cloud storage (OneDrive, iCloud, Dropbox, etc.)"""
+    """True if the lower-cased path contains a CLOUD_STORAGE_PATTERNS entry."""
     path_lower = str(path).lower()
     return any(pattern in path_lower for pattern in CLOUD_STORAGE_PATTERNS)
 
 def get_available_memory_gb():
-    """Get available system memory in GB"""
+    """Available memory [GiB].
+
+    From psutil when installed, else free plus inactive pages from vm_stat
+    (macOS) or MemAvailable from /proc/meminfo (Linux), else 8.0.
+    """
     try:
         import psutil
         return psutil.virtual_memory().available / (1024**3)
     except ImportError:
-        # Fallback: try to read from /proc/meminfo (Linux) or sysctl (macOS)
         try:
             import subprocess
             if sys.platform == 'darwin':
-                # macOS: use vm_stat
                 result = subprocess.run(['vm_stat'], capture_output=True, text=True)
                 lines = result.stdout.split('\n')
                 page_size = 4096  # default
@@ -86,38 +104,64 @@ def get_available_memory_gb():
                             return int(line.split()[1]) / (1024**2)  # KB to GB
         except Exception:
             pass
-        # Conservative fallback: assume 8 GB available
+        # Neither source available: assume 8 GiB
         return 8.0
 
 def estimate_memory_per_worker_gb(num_faces, num_data_types):
-    """Estimate memory needed per parallel worker in GB"""
-    # Per-worker memory estimate:
-    # - VTK grid: ~100 bytes per face (vertices, connectivity, cell data)
-    # - Data arrays: 4 bytes per face per data type
-    # - Working buffers: ~2x overhead for VTK internals
+    """Estimated memory of one conversion worker.
+
+    Parameters
+    ----------
+    num_faces : int
+        Number of facets.
+    num_data_types : int
+        Number of fields written per step.
+
+    Returns
+    -------
+    float
+        num_faces * (100 + 8 num_data_types) bytes plus 0.3 GiB [GiB].
+    """
+    # About 100 bytes per facet for the grid, and 4 bytes per facet per field
+    # doubled for VTK working copies
     bytes_per_face = 100 + (4 * num_data_types * 2)
     mesh_memory_gb = (num_faces * bytes_per_face) / (1024**3)
-    # Add fixed overhead for VTK libraries, Python interpreter per process
+    # Interpreter and VTK libraries in each process
     fixed_overhead_gb = 0.3
     return mesh_memory_gb + fixed_overhead_gb
 
 def calculate_optimal_processes(num_faces, num_data_types, user_requested=None):
-    """Calculate optimal number of parallel processes based on system resources"""
+    """Number of worker processes for the VTK conversion.
+
+    Without a request, the smallest of the CPU count, 70 percent of available
+    memory divided by the per-worker estimate, and 12. A positive request is
+    returned unchanged, with a printed warning if it exceeds the memory limit.
+
+    Parameters
+    ----------
+    num_faces : int
+        Number of facets.
+    num_data_types : int
+        Number of fields written per step.
+    user_requested : int, optional
+        Requested number of processes. None or <= 0 selects automatically.
+
+    Returns
+    -------
+    int
+        Number of processes, at least 1.
+    """
     cpu_count = mp.cpu_count()
     available_memory = get_available_memory_gb()
     memory_per_worker = estimate_memory_per_worker_gb(num_faces, num_data_types)
 
-    # Calculate limits
-    max_by_cpu = cpu_count  # Use all cores if memory allows
-    max_by_memory = max(1, int(available_memory / memory_per_worker * 0.7))  # 70% of available
-
-    # Take the minimum of CPU and memory limits
+    max_by_cpu = cpu_count
+    max_by_memory = max(1, int(available_memory / memory_per_worker * 0.7))
     optimal = min(max_by_cpu, max_by_memory)
 
-    # Cap at reasonable maximum (diminishing returns beyond 8-12 for I/O bound work)
+    # The work is I/O bound, so more than 12 workers gains little
     optimal = min(optimal, 12)
 
-    # If user specified, use their value but warn if it might cause issues
     if user_requested is not None and user_requested > 0:
         if user_requested > max_by_memory:
             print(f"  Warning: {user_requested} processes may exceed available memory")
@@ -127,7 +171,15 @@ def calculate_optimal_processes(num_faces, num_data_types, user_requested=None):
     return max(1, optimal)
 
 def copy_directory_with_progress(src, dst, description="Copying"):
-    """Copy directory contents with progress reporting"""
+    """Copy the files and subdirectories of ``src`` into ``dst``, printing progress.
+
+    Parameters
+    ----------
+    src, dst : str or pathlib.Path
+        Source and destination directories. ``dst`` is created if needed.
+    description : str, optional
+        Verb at the start of the first progress line. Default "Copying".
+    """
     src = Path(src)
     dst = Path(dst)
     dst.mkdir(parents=True, exist_ok=True)
@@ -150,7 +202,20 @@ def copy_directory_with_progress(src, dst, description="Copying"):
     print(f"  Transfer complete: {total} files copied")
 
 def parse_ply_header(file):
-    """Parse PLY header and return format info"""
+    """Parse a PLY header, leaving the file positioned at the first data byte.
+
+    Parameters
+    ----------
+    file : file object
+        PLY file opened in text or binary mode.
+
+    Returns
+    -------
+    dict
+        ``format`` (str), ``num_vertices`` and ``num_faces`` (int),
+        ``vertex_props`` as (type, name) tuples, and ``face_props`` as (type,
+        name) tuples or ('list', count type, index type, name) tuples.
+    """
     header_lines = []
     vertex_props = []
     face_props = []
@@ -202,21 +267,43 @@ def parse_ply_header(file):
     }
 
 def read_binary_mesh_optimized(mesh_file):
-    """Read binary PLY mesh file with optimizations"""
+    """Read a binary PLY mesh in the layout the engine writes to ``mesh.ply``.
+
+    Each face record must be a uchar count, three 4-byte vertex indices and
+    float32 latitude and longitude. Only float and double vertex properties
+    are read, and any format other than ``binary_little_endian`` is read as
+    big-endian binary.
+
+    Parameters
+    ----------
+    mesh_file : str
+        Path to the PLY file.
+
+    Returns
+    -------
+    vertices : ndarray of float32, shape (n_vertices, 3)
+        Vertex coordinates, in the units of the file.
+    faces : ndarray of int32, shape (n_faces, 3)
+        Vertex indices of each triangle.
+    normals : ndarray of float32, shape (n_vertices, 3), or None
+        Vertex normals when the file has ``nx``, ``ny``, ``nz``. The engine
+        writes zeros.
+    latitudes, longitudes : ndarray of float32, shape (n_faces,)
+        Facet center latitude and longitude [deg].
+    """
     print(f"Reading mesh from {mesh_file}...")
-    
+
     with open(mesh_file, 'rb') as f:
-        # Parse header
         header = parse_ply_header(f)
-        
+
         print(f"  Format: {header['format']}")
         print(f"  Vertices: {header['num_vertices']:,}")
         print(f"  Faces: {header['num_faces']:,}")
-        
+
         is_little_endian = (header['format'] == 'binary_little_endian')
         endian = '<' if is_little_endian else '>'
-        
-        # Read all vertex data in one go
+
+        # Vertex records as one structured array
         vertex_dtype = []
         for prop_type, prop_name in header['vertex_props']:
             if prop_type == 'float':
@@ -228,8 +315,7 @@ def read_binary_mesh_optimized(mesh_file):
         vertex_size = vertex_dtype.itemsize
         vertex_buffer = f.read(header['num_vertices'] * vertex_size)
         vertex_array = np.frombuffer(vertex_buffer, dtype=vertex_dtype)
-        
-        # Extract coordinates efficiently
+
         vertices = np.empty((header['num_vertices'], 3), dtype=np.float32)
         vertices[:, 0] = vertex_array['x']
         vertices[:, 1] = vertex_array['y']
@@ -242,23 +328,20 @@ def read_binary_mesh_optimized(mesh_file):
             normals[:, 1] = vertex_array['ny']
             normals[:, 2] = vertex_array['nz']
         
-        # Read faces in bulk
+        # Fixed 21-byte face records: count byte, three indices, latitude, longitude
         face_data_size = 1 + 12 + 8  # 1 byte count + 3 ints + 2 floats
         face_buffer = f.read(header['num_faces'] * face_data_size)
-        
+
         faces = np.empty((header['num_faces'], 3), dtype=np.int32)
         latitudes = np.empty(header['num_faces'], dtype=np.float32)
         longitudes = np.empty(header['num_faces'], dtype=np.float32)
-        
-        # Parse face data
+
         offset = 0
         for i in range(header['num_faces']):
-            # Skip vertex count byte
+            # The count byte is not read: every face is taken as a triangle
             offset += 1
-            # Read indices
             faces[i] = struct.unpack_from(f'{endian}III', face_buffer, offset)
             offset += 12
-            # Read lat/lon
             latitudes[i] = struct.unpack_from(f'{endian}f', face_buffer, offset)[0]
             offset += 4
             longitudes[i] = struct.unpack_from(f'{endian}f', face_buffer, offset)[0]
@@ -268,7 +351,23 @@ def read_binary_mesh_optimized(mesh_file):
     return vertices, faces, normals, latitudes, longitudes
 
 def read_time_steps(time_file):
-    """Read time steps metadata"""
+    """Read ``time_steps.txt``.
+
+    Lines starting with '#' are skipped. Each other line holds the ephemeris
+    time and the UTC string separated by a tab.
+
+    Parameters
+    ----------
+    time_file : str
+        Path to ``time_steps.txt``.
+
+    Returns
+    -------
+    times : ndarray of float64, shape (n_steps,)
+        Ephemeris time, seconds past J2000 (TDB) [s].
+    time_strings : list of str
+        UTC time of each step.
+    """
     times = []
     time_strings = []
     
@@ -284,16 +383,30 @@ def read_time_steps(time_file):
     return np.array(times), time_strings
 
 def read_binary_timestep_vectorized(file_path, expected_count=None, max_retries=3):
-    """Read PTM3D per-timestep binary files.
+    """Read a per-step frame or statistics file.
 
-    Supported on-disk layouts:
-      (A) [uint32 count][float32 data[count]]  <-- preferred (matches C++ writer)
-      (B) [float32 data[expected_count]]       <-- legacy headerless fallback
+    The engine layout is a little-endian uint32 count followed by that many
+    float32 values. A headerless file of exactly ``expected_count`` float32
+    values is also accepted. A header count that disagrees with
+    ``expected_count`` gives its values padded with zeros or trimmed. Any
+    other file is read as float32 from its first byte, header included, and
+    padded or trimmed the same way.
 
-    Returns a float32 array of length expected_count if provided, else count.
-    On any inconsistency or error, returns zeros of expected_count (if given), else None.
+    Parameters
+    ----------
+    file_path : str
+        Path to the ``.bin`` file.
+    expected_count : int, optional
+        Number of facets. When given, the result always has this length.
+    max_retries : int, optional
+        Attempts on OSError, with sleeps of 0.5, 1.0, ... s between them.
+        Default 3.
 
-    Includes retry logic for cloud storage (OneDrive, iCloud, etc.) timeouts.
+    Returns
+    -------
+    ndarray of float32 or None
+        The values. A missing, short or unreadable file gives zeros of length
+        ``expected_count``, or None when ``expected_count`` is None.
     """
     if not os.path.exists(file_path):
         return None if expected_count is None else np.zeros(expected_count, dtype=np.float32)
@@ -303,7 +416,6 @@ def read_binary_timestep_vectorized(file_path, expected_count=None, max_retries=
         try:
             fsize = os.path.getsize(file_path)
             if fsize < 4:
-                # Too small for header; try legacy fallback if we have an expected_count
                 if expected_count is None:
                     return None
                 return np.zeros(expected_count, dtype=np.float32)
@@ -316,32 +428,29 @@ def read_binary_timestep_vectorized(file_path, expected_count=None, max_retries=
                 else:
                     count = 0
 
-                # Payload bytes available after header
                 payload_bytes = max(0, fsize - 4)
                 max_floats = payload_bytes // 4
 
+                # Headered file holding at least the count it declares
                 if count > 0 and max_floats >= count:
-                    # Normal headered path
                     data = np.frombuffer(f.read(count * 4), dtype='<f4', count=count)
                     if expected_count is None or data.size == expected_count:
                         return data if expected_count is None else data.astype(np.float32, copy=False)
-                    # Pad/trim to expected_count
                     out = np.zeros(expected_count, dtype=np.float32)
                     n = min(expected_count, data.size)
                     if n > 0:
                         out[:n] = data[:n]
                     return out
 
-                # Fallback: legacy headerless payload (if exact size matches)
+                # Headerless file of exactly expected_count values
                 if expected_count is not None and fsize == expected_count * 4:
                     f.seek(0)
                     return np.frombuffer(f.read(), dtype='<f4', count=expected_count)
 
-                # Best-effort fallback: read whatever we can and pad/trim
+                # Anything else: float32 from byte 0, padded or trimmed
                 f.seek(0)
                 raw = f.read()
                 if expected_count is None:
-                    # If divisible, decode; else None
                     return None if len(raw) % 4 != 0 else np.frombuffer(raw, dtype='<f4')
                 out = np.zeros(expected_count, dtype=np.float32)
                 if len(raw) >= 4:
@@ -350,45 +459,57 @@ def read_binary_timestep_vectorized(file_path, expected_count=None, max_retries=
                 return out
 
         except (OSError, IOError) as e:
-            # Handle cloud storage timeouts and I/O errors with retry
+            # Retry I/O errors, which cloud-synchronized folders raise on timeouts
             last_error = e
             if attempt < max_retries - 1:
-                time.sleep(0.5 * (attempt + 1))  # Exponential backoff
+                time.sleep(0.5 * (attempt + 1))  # Linear backoff
                 continue
             break
         except Exception as e:
             print(f"  Error reading {file_path}: {e}")
             return None if expected_count is None else np.zeros(expected_count, dtype=np.float32)
 
-    # All retries exhausted
     if last_error:
         print(f"  Error reading {file_path}: {last_error}")
     return None if expected_count is None else np.zeros(expected_count, dtype=np.float32)
 
 def create_vtk_grid_optimized(vertices, faces, normals, latitudes, longitudes):
-    """Create VTK unstructured grid with optimizations"""
+    """Triangle grid of the mesh with facet latitude and longitude as cell data.
+
+    Parameters
+    ----------
+    vertices : ndarray, shape (n_vertices, 3)
+        Vertex coordinates.
+    faces : ndarray, shape (n_faces, 3)
+        Vertex indices of each triangle.
+    normals : ndarray or None
+        Not used.
+    latitudes, longitudes : ndarray, shape (n_faces,), or None
+        Facet center coordinates [deg], stored as cell arrays ``latitude``
+        and ``longitude`` when given.
+
+    Returns
+    -------
+    vtk.vtkUnstructuredGrid
+        The grid.
+    """
     ugrid = vtk.vtkUnstructuredGrid()
-    
-    # Convert vertices to VTK format efficiently
+
     vtk_points = vtk.vtkPoints()
     vtk_points.SetData(numpy_support.numpy_to_vtk(vertices, deep=True))
     ugrid.SetPoints(vtk_points)
-    
-    # Create cells more efficiently
-    # Build connectivity array: [3, v0, v1, v2, 3, v0, v1, v2, ...]
+
+    # Count-prefixed connectivity: [3, v0, v1, v2, 3, v0, v1, v2, ...]
     cell_array = np.empty((len(faces), 4), dtype=np.int64)
     cell_array[:, 0] = 3  # Triangle has 3 vertices
     cell_array[:, 1:4] = faces
-    
-    # Convert to VTK cell array
+
     cells = vtk.vtkCellArray()
     cells.SetCells(len(faces), numpy_support.numpy_to_vtk(
         cell_array.ravel(), deep=True, array_type=vtk.VTK_ID_TYPE))
-    
-    # Set all cells as triangles
+
     ugrid.SetCells(vtk.VTK_TRIANGLE, cells)
-    
-    # Add cell data efficiently
+
     if latitudes is not None:
         lat_array = numpy_support.numpy_to_vtk(latitudes, deep=True)
         lat_array.SetName("latitude")
@@ -402,14 +523,28 @@ def create_vtk_grid_optimized(vertices, faces, normals, latitudes, longitudes):
     return ugrid
 
 def write_vtk_timestep_optimized(ugrid, data_dict, output_file):
-    """Write VTK timestep with optimizations"""
-    # Add arrays with validation to prevent "Bad table range" errors
+    """Write one step as a zlib-compressed XML ``.vtu`` file.
+
+    Each field becomes a cell array named by its key, with NaN and infinite
+    values replaced by 0. The file is written to ``<output_file>.tmp`` and
+    renamed, with up to six attempts. A final failure prints a warning and
+    does not raise. The arrays are removed from the grid afterwards.
+
+    Parameters
+    ----------
+    ugrid : vtk.vtkUnstructuredGrid
+        Grid from create_vtk_grid_optimized, reused across steps.
+    data_dict : dict of str to ndarray or None
+        Per-facet values by field name. None entries are skipped.
+    output_file : str
+        Path of the ``.vtu`` file.
+    """
     for name, data in data_dict.items():
         if data is not None:
-            # Replace NaN/Inf with zeros to avoid VTK range issues
+            # VTK color maps fail on a NaN range ("Bad table range")
             clean_data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
 
-            # Validate that we have a reasonable range (VTK requires min < max for colormaps)
+            # Cannot trigger after nan_to_num, kept as a guard
             data_min = np.min(clean_data)
             data_max = np.max(clean_data)
             if data_min > data_max:
@@ -427,7 +562,7 @@ def write_vtk_timestep_optimized(ugrid, data_dict, output_file):
     writer.SetCompressionLevel(1)
     writer.SetEncodeAppendedData(0)
 
-    # Retry logic
+    # Write to a temporary name and rename, retrying with linear backoff
     tmp_file = output_file + ".tmp"
     max_retries = 6
     delay = 0.4
@@ -445,42 +580,63 @@ def write_vtk_timestep_optimized(ugrid, data_dict, output_file):
     if not ok:
         print(f"[VTK] WARNING: Failed to write {output_file} after {max_retries} attempts")
 
-    # Cleanup arrays
     for name in list(data_dict.keys()):
         if data_dict[name] is not None:
             ugrid.GetCellData().RemoveArray(name)
 
 def process_batch_timesteps(batch_info):
-    """Process a batch of timesteps"""
+    """Convert steps ``start_idx`` to ``end_idx - 1`` in one worker process.
+
+    Parameters
+    ----------
+    batch_info : tuple
+        (start_idx, end_idx, input_dir, output_dir, data_types, num_faces,
+        vertices, faces, normals, latitudes, longitudes, times). Every index
+        in the half-open range is converted.
+
+    Returns
+    -------
+    int
+        Number of steps converted, ``end_idx - start_idx``.
+    """
     start_idx, end_idx, input_dir, output_dir, data_types, num_faces, vertices, faces, normals, latitudes, longitudes, times = batch_info
-    
-    # Create grid once per batch
+
     base_grid = create_vtk_grid_optimized(vertices, faces, normals, latitudes, longitudes)
-    
+
     for t in range(start_idx, end_idx):
-        # Read data
         data = {}
         for dtype in data_types:
             file_path = _frame_path(input_dir / dtype, dtype, t)
             data[dtype] = read_binary_timestep_vectorized(str(file_path), num_faces)
-        
-        # Write VTU
+
         output_file = output_dir / f"simulation_{t:04d}.vtu"
         write_vtk_timestep_optimized(base_grid, data, str(output_file))
     
     return end_idx - start_idx
 
 def read_statistics_files(stats_dir, data_types, num_faces):
-    """
-    Read statistics binary files for all available data types.
-    
-    Args:
-        stats_dir: Directory containing statistics files
-        data_types: List of available data types
-        num_faces: Expected number of faces
-        
-    Returns:
-        dict: Dictionary with structure {data_type: {'avg': array, 'max': array, 'min': array}}
+    """Read ``<field>_{avg,max,min}.bin`` and ``ice_depth_avg.bin``.
+
+    Each file is a uint32 count followed by that many float32 values. A count
+    that differs from ``num_faces`` prints a warning and the file's own count
+    is used. Missing or unreadable files are reported and skipped. Current
+    engines write the ice depth as ``ice_depth.bin``, which is not read here.
+
+    Parameters
+    ----------
+    stats_dir : str or pathlib.Path
+        The run's ``statistics`` directory.
+    data_types : list of str
+        Field names to look for.
+    num_faces : int
+        Number of facets in the mesh.
+
+    Returns
+    -------
+    dict
+        ``{field: {'avg': array, 'max': array, 'min': array}}`` with only the
+        statistics found, plus ``{'ice_depth': {'avg': array}}`` when
+        ``ice_depth_avg.bin`` exists. Empty if the directory does not exist.
     """
     import numpy as np
     from pathlib import Path
@@ -492,7 +648,6 @@ def read_statistics_files(stats_dir, data_types, num_faces):
         print(f"Statistics directory not found: {stats_dir}")
         return stats_data
     
-    # Read standard data types (temperature, illumination, etc.)
     for dtype in list(data_types):
         dtype_stats = {}
         for stat_type in ['avg', 'max', 'min']:
@@ -512,7 +667,7 @@ def read_statistics_files(stats_dir, data_types, num_faces):
         if dtype_stats:
             stats_data[dtype] = dtype_stats
 
-    # Read ice depth once (avg only). We'll propagate it to all timesteps later.
+    # Ice depth is a single map, so only its average is read
     ice_depth_file = stats_path / "ice_depth_avg.bin"
     if ice_depth_file.exists():
         try:
@@ -528,21 +683,26 @@ def read_statistics_files(stats_dir, data_types, num_faces):
     return stats_data
 
 def write_statistics_vtu(ugrid, stats_data, output_file, stat_type):
-    """
-    Write a statistics VTU file (for avg, max, or min).
-    
-    Args:
-        ugrid: Base VTK unstructured grid
-        stats_data: Dictionary of statistics data
-        output_file: Output VTU file path
-        stat_type: 'avg', 'max', or 'min'
+    """Write the statistic ``stat_type`` of every field to one ``.vtu`` file.
+
+    Each field becomes a cell array named by the field. ``ice_depth`` always
+    takes its average. The arrays are removed from the grid afterwards.
+
+    Parameters
+    ----------
+    ugrid : vtk.vtkUnstructuredGrid
+        Grid from create_vtk_grid_optimized.
+    stats_data : dict
+        Output of read_statistics_files.
+    output_file : str
+        Path of the ``.vtu`` file.
+    stat_type : {'avg', 'max', 'min'}
+        Statistic to write.
     """
     import vtk
     from vtk.util import numpy_support
     
-    # Add statistics arrays to the grid
     for data_name, stats in stats_data.items():
-        # For regular stats, add the requested stat_type; for ice_depth, always add 'avg'
         if data_name == 'ice_depth':
             if 'avg' in stats:
                 vtk_array = numpy_support.numpy_to_vtk(stats['avg'], deep=False)
@@ -554,7 +714,6 @@ def write_statistics_vtu(ugrid, stats_data, output_file, stat_type):
                 vtk_array.SetName(data_name)
                 ugrid.GetCellData().AddArray(vtk_array)
     
-    # Write the file
     writer = vtk.vtkXMLUnstructuredGridWriter()
     writer.SetFileName(output_file)
     writer.SetInputData(ugrid)
@@ -564,14 +723,20 @@ def write_statistics_vtu(ugrid, stats_data, output_file, stat_type):
     writer.SetEncodeAppendedData(0)
     writer.Write()
     
-    # Clean up arrays for next file
     for data_name in stats_data.keys():
         ugrid.GetCellData().RemoveArray(data_name)
 
 def create_statistics_pvd(output_dir):
-    """
-    Create a PVD file linking the statistics VTU files (avg, max, min).
-    The ice_depth field is included as a constant CellData in each VTU.
+    """Write ``statistics.pvd``, a collection of the three statistics files.
+
+    ``statistics_avg.vtu``, ``statistics_max.vtu`` and ``statistics_min.vtu``
+    are listed as time values 0, 1 and 2, so the ParaView time control steps
+    between them.
+
+    Parameters
+    ----------
+    output_dir : str or pathlib.Path
+        Directory holding the statistics ``.vtu`` files.
     """
     from pathlib import Path
     
@@ -585,8 +750,6 @@ def create_statistics_pvd(output_dir):
         f.write('<VTKFile type="Collection" version="0.1">\n')
         f.write('  <Collection>\n')
         
-        # Add the statistics files
-        # Use arbitrary timestep values to distinguish them in ParaView
         f.write(f'    <DataSet timestep="0" file="statistics_avg.vtu"/>\n')
         f.write(f'    <DataSet timestep="1" file="statistics_max.vtu"/>\n')
         f.write(f'    <DataSet timestep="2" file="statistics_min.vtu"/>\n')
@@ -597,15 +760,26 @@ def create_statistics_pvd(output_dir):
     print(f"Statistics PVD file created: {pvd_file}")
 
 def process_statistics(input_dir, output_dir, base_grid, data_types, num_faces):
-    """
-    Process and convert statistics files to VTK format.
-    
-    Args:
-        input_dir: Input directory containing statistics subdirectory
-        output_dir: Output directory for VTU files
-        base_grid: Base VTK unstructured grid
-        data_types: List of available data types
-        num_faces: Number of faces in mesh
+    """Convert ``<input_dir>/statistics`` to three ``.vtu`` files and a ``.pvd``.
+
+    Parameters
+    ----------
+    input_dir : str or pathlib.Path
+        Run directory.
+    output_dir : str or pathlib.Path
+        Directory for ``statistics_{avg,max,min}.vtu`` and ``statistics.pvd``.
+    base_grid : vtk.vtkUnstructuredGrid
+        Grid from create_vtk_grid_optimized.
+    data_types : list of str
+        Field names to look for.
+    num_faces : int
+        Number of facets.
+
+    Returns
+    -------
+    bool
+        False when there is no statistics directory or no file was read,
+        True otherwise.
     """
     from pathlib import Path
     
@@ -617,7 +791,6 @@ def process_statistics(input_dir, output_dir, base_grid, data_types, num_faces):
     
     print("\nProcessing statistics files...")
     
-    # Read all statistics files
     stats_data = read_statistics_files(stats_dir, data_types, num_faces)
     
     if not stats_data:
@@ -626,23 +799,20 @@ def process_statistics(input_dir, output_dir, base_grid, data_types, num_faces):
     
     print(f"Found statistics for: {', '.join(stats_data.keys())}")
     
-    # Create output directory
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
     
-    # If ice_depth is present (avg only), propagate it to all timesteps logically
+    # The ice depth map appears unchanged in all three files
     if 'ice_depth' in stats_data and 'avg' in stats_data['ice_depth']:
         ice = stats_data['ice_depth']['avg']
         stats_data['ice_depth']['max'] = ice
         stats_data['ice_depth']['min'] = ice
 
-    # Write three VTU files: avg, max, min (each includes ice_depth as constant field)
     for stat_type in ['avg', 'max', 'min']:
         output_file = output_path / f"statistics_{stat_type}.vtu"
         print(f"  Writing {output_file.name}...")
         write_statistics_vtu(base_grid, stats_data, str(output_file), stat_type)
     
-    # Create PVD file
     create_statistics_pvd(output_dir)
     
     print("Statistics conversion completed successfully!")
@@ -653,16 +823,24 @@ def process_statistics(input_dir, output_dir, base_grid, data_types, num_faces):
 # ============================================================================
 
 def export_mesh_to_numpy(output_file, vertices, faces, normals, latitudes, longitudes):
-    """
-    Export mesh geometry to NumPy .npz file.
-    
-    Args:
-        output_file: Output .npz file path
-        vertices: Vertex coordinates array (N, 3)
-        faces: Face indices array (M, 3)
-        normals: Normal vectors array (N, 3) or None
-        latitudes: Face latitude values (M,)
-        longitudes: Face longitude values (M,)
+    """Write the mesh to a compressed ``.npz`` archive.
+
+    Keys: ``vertices``, ``faces``, ``latitudes``, ``longitudes``, ``normals``
+    (only when given), and ``num_vertices`` and ``num_faces`` as one-element
+    arrays.
+
+    Parameters
+    ----------
+    output_file : str or pathlib.Path
+        Path of the ``.npz`` file.
+    vertices : ndarray, shape (n_vertices, 3)
+        Vertex coordinates.
+    faces : ndarray, shape (n_faces, 3)
+        Vertex indices of each triangle.
+    normals : ndarray, shape (n_vertices, 3), or None
+        Vertex normals.
+    latitudes, longitudes : ndarray, shape (n_faces,)
+        Facet center coordinates [deg].
     """
     print(f"Exporting mesh to NumPy format: {output_file}")
     
@@ -676,7 +854,6 @@ def export_mesh_to_numpy(output_file, vertices, faces, normals, latitudes, longi
     if normals is not None:
         data_dict['normals'] = normals
     
-    # Add metadata
     data_dict['num_vertices'] = np.array([len(vertices)])
     data_dict['num_faces'] = np.array([len(faces)])
     
@@ -685,21 +862,32 @@ def export_mesh_to_numpy(output_file, vertices, faces, normals, latitudes, longi
 
 def export_timesteps_to_numpy(output_file, input_dir, data_types, timesteps_to_process, 
                                times, time_strings, num_faces):
-    """
-    Export all timestep data to NumPy .npz file.
-    
-    Args:
-        output_file: Output .npz file path
-        input_dir: Input directory containing binary data
-        data_types: List of available data types
-        timesteps_to_process: List of timestep indices to export
-        times: Array of time values
-        time_strings: List of time strings
-        num_faces: Number of faces in mesh
+    """Write the selected steps of every field to one compressed ``.npz`` archive.
+
+    Keys: ``times``, ``time_strings`` and ``timestep_indices`` for the
+    selected steps, ``num_timesteps`` and ``num_faces`` as one-element arrays,
+    ``data_types``, and one array of shape (n_selected, n_faces) per field.
+    Missing frames are zeros.
+
+    Parameters
+    ----------
+    output_file : str or pathlib.Path
+        Path of the ``.npz`` file.
+    input_dir : pathlib.Path
+        Run directory holding one subdirectory of frames per field.
+    data_types : list of str
+        Field names.
+    timesteps_to_process : list of int
+        Step indices to export.
+    times : ndarray, shape (n_steps,)
+        Ephemeris time of every step [s].
+    time_strings : list of str
+        UTC time of every step.
+    num_faces : int
+        Number of facets.
     """
     print(f"Exporting timestep data to NumPy format: {output_file}")
     
-    # Initialize data dictionary
     data_dict = {
         'times': times[timesteps_to_process],
         'time_strings': np.array(time_strings)[timesteps_to_process],
@@ -709,7 +897,6 @@ def export_timesteps_to_numpy(output_file, input_dir, data_types, timesteps_to_p
         'data_types': np.array(data_types)
     }
     
-    # Read and store each data type as a 2D array (timesteps x faces)
     for dtype in data_types:
         print(f"  Reading {dtype}...")
         dtype_data = np.zeros((len(timesteps_to_process), num_faces), dtype=np.float32)
@@ -722,29 +909,31 @@ def export_timesteps_to_numpy(output_file, input_dir, data_types, timesteps_to_p
         
         data_dict[dtype] = dtype_data
     
-    # Save to compressed npz file
     np.savez_compressed(output_file, **data_dict)
     print(f"  Timestep data exported: {output_file}")
     print(f"  Total size: {Path(output_file).stat().st_size / (1024**2):.1f} MB")
 
 def export_statistics_to_numpy(output_file, stats_data):
-    """
-    Export statistics data to NumPy .npz file.
-    
-    Args:
-        output_file: Output .npz file path
-        stats_data: Dictionary of statistics data from read_statistics_files
+    """Write the statistics to a compressed ``.npz`` archive.
+
+    Keys: ``<field>_<stat>`` for every statistic read, ``data_types``, and
+    ``stat_types`` (always avg, max, min).
+
+    Parameters
+    ----------
+    output_file : str or pathlib.Path
+        Path of the ``.npz`` file.
+    stats_data : dict
+        Output of read_statistics_files.
     """
     print(f"Exporting statistics to NumPy format: {output_file}")
     
-    # Flatten the nested dictionary structure for npz format
     data_dict = {}
     for data_type, stats in stats_data.items():
         for stat_type, values in stats.items():
             key = f"{data_type}_{stat_type}"
             data_dict[key] = values
     
-    # Add metadata
     data_dict['data_types'] = np.array(list(stats_data.keys()))
     data_dict['stat_types'] = np.array(['avg', 'max', 'min'])
     
@@ -752,8 +941,25 @@ def export_statistics_to_numpy(output_file, stats_data):
     print(f"  Statistics exported: {output_file}")
 
 def export_to_hdf5(output_file, mesh_data, timestep_data, stats_data=None):
-    """
-    Export all data to HDF5 format for efficient large-scale analysis.
+    """Write the mesh, the selected steps and the statistics to one HDF5 file.
+
+    Groups: ``mesh`` (one dataset per key of ``mesh_data``, entries that
+    cannot be stored, such as None, are skipped), ``timesteps`` (``times`` as
+    float64, ``time_strings`` as UTF-8, ``timestep_indices`` when present),
+    ``data`` (one (n_selected, n_faces) dataset per field), and
+    ``statistics`` (``<field>_<stat>``) when ``stats_data`` is not empty.
+    Prints a message and returns without writing when h5py is not installed.
+
+    Parameters
+    ----------
+    output_file : str or pathlib.Path
+        Path of the ``.h5`` file.
+    mesh_data : dict
+        Mesh arrays by name.
+    timestep_data : dict
+        ``times``, ``time_strings`` and per-field arrays.
+    stats_data : dict, optional
+        Output of read_statistics_files.
     """
     if not HDF5_AVAILABLE:
         print("HDF5 export skipped: h5py not installed")
@@ -761,7 +967,6 @@ def export_to_hdf5(output_file, mesh_data, timestep_data, stats_data=None):
 
     print(f"Exporting to HDF5 format: {output_file}")
     with h5py.File(output_file, 'w') as f:
-        # Mesh
         mesh_grp = f.create_group('mesh')
         for key, value in mesh_data.items():
             try:
@@ -769,21 +974,17 @@ def export_to_hdf5(output_file, mesh_data, timestep_data, stats_data=None):
             except Exception:
                 pass
 
-        # Timesteps
         timesteps_grp = f.create_group('timesteps')
-        # times
         if 'times' in timestep_data:
             timesteps_grp.create_dataset('times', data=np.asarray(timestep_data['times'], dtype=np.float64), compression='gzip')
-        # time strings (robust utf-8 vlen)
+        # Variable-length UTF-8 strings
         if 'time_strings' in timestep_data:
             ts_list = timestep_data['time_strings']
             ts_np = np.asarray(ts_list, dtype=h5py.string_dtype(encoding='utf-8'))
             timesteps_grp.create_dataset('time_strings', data=ts_np)
-        # indices
         if 'timestep_indices' in timestep_data:
             timesteps_grp.create_dataset('timestep_indices', data=np.asarray(timestep_data['timestep_indices'], dtype=np.int32))
 
-        # Data arrays
         data_grp = f.create_group('data')
         faces = int(timestep_data.get('num_faces', [0])[0]) if 'num_faces' in timestep_data else None
         nsteps = int(timestep_data.get('num_timesteps', [0])[0]) if 'num_timesteps' in timestep_data else None
@@ -791,10 +992,8 @@ def export_to_hdf5(output_file, mesh_data, timestep_data, stats_data=None):
         for dtype in ('illumination','direct_solar','primary_reflected','primary_ir','temperature'):
             if dtype in timestep_data:
                 arr = np.asarray(timestep_data[dtype])
-                # Expect shape (timesteps, faces); compress per dataset
                 data_grp.create_dataset(dtype, data=arr, compression='gzip')
 
-        # Optional stats
         if stats_data:
             stats_grp = f.create_group('statistics')
             for name, d in stats_data.items():
@@ -806,6 +1005,10 @@ def export_to_hdf5(output_file, mesh_data, timestep_data, stats_data=None):
     print(f"  Total size: {Path(output_file).stat().st_size / (1024**2):.1f} MB")
 
 def main():
+    """Command-line entry point. Returns 1 when mesh.ply is missing or unreadable, else 0.
+
+    Other errors propagate.
+    """
     parser = argparse.ArgumentParser(
         description='Optimized VTK converter with NumPy export support',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -851,15 +1054,12 @@ Examples:
     input_dir = Path(args.input_dir)
     output_dir = Path(args.output_dir)
     
-    # Determine which formats to export
     export_vtk = args.format in ['vtk', 'all']
     export_numpy = args.format in ['numpy', 'all']
     export_hdf5 = args.format in ['hdf5', 'all']
     
-    # Create output directory
     output_dir.mkdir(parents=True, exist_ok=True)
     
-    # Read mesh
     mesh_file = input_dir / "mesh.ply"
     if not mesh_file.exists():
         print(f"Error: Mesh file not found at {mesh_file}")
@@ -873,11 +1073,10 @@ Examples:
     
     num_faces = len(faces)
     
-    # Read time steps
     time_file = input_dir / "time_steps.txt"
     times, time_strings = read_time_steps(str(time_file))
     
-    # Check available data types
+    # A field is converted when its frame directory exists
     data_types = []
     for dtype in ['illumination', 'direct_solar', 'primary_reflected', 'primary_ir', 'temperature']:
         dtype_dir = input_dir / dtype
@@ -887,7 +1086,8 @@ Examples:
     print(f"\nAvailable data types: {', '.join(data_types)}")
     print(f"Time steps in data: {len(times)}")
     
-    # Determine timesteps to process
+    # Step selection: "a-b" ranges are clipped to the number of steps, single
+    # indices are not
     if args.test_mode:
         timesteps_to_process = [0]
         print("Test mode: Converting only first timestep")
@@ -918,7 +1118,8 @@ Examples:
         vtk_final_dir = output_dir if args.format == 'vtk' else output_dir / 'vtk'
         vtk_final_dir.mkdir(parents=True, exist_ok=True)
 
-        # Determine if we should use local temp directory for cloud storage
+        # Output to a cloud-synchronized folder is written to a local temporary
+        # directory first and copied at the end
         output_is_cloud = is_cloud_storage_path(vtk_final_dir)
         use_local_temp = (
             (args.use_local_temp == 'auto' and output_is_cloud) or
@@ -930,23 +1131,22 @@ Examples:
             temp_dir_obj = tempfile.TemporaryDirectory(prefix='vtk_converter_')
             vtk_output_dir = Path(temp_dir_obj.name)
             print(f"Using local temp directory for faster parallel processing: {vtk_output_dir}")
-            # Calculate optimal processes based on CPU and memory
+            # --parallel 0 and -1 both select the automatic count here
             user_req = args.parallel if args.parallel > 0 else None
             num_processes = calculate_optimal_processes(num_faces, len(data_types), user_req)
         else:
             vtk_output_dir = vtk_final_dir
-            # Determine parallel processing based on storage type
+            # Automatic choice is sequential when writing straight to cloud storage
             if args.parallel == -1:
                 if output_is_cloud:
                     num_processes = 1
                     print("Cloud storage detected - using sequential processing to avoid timeouts")
                 else:
-                    # Calculate optimal based on resources
                     num_processes = calculate_optimal_processes(num_faces, len(data_types))
             elif args.parallel == 0:
                 num_processes = 1
             else:
-                # User specified - validate against resources
+                # The requested count is used, with a warning above the memory limit
                 num_processes = calculate_optimal_processes(num_faces, len(data_types), args.parallel)
 
         if num_processes > 1 and len(timesteps_to_process) > args.batch_size:
@@ -955,7 +1155,8 @@ Examples:
             print(f"Using {num_processes} parallel processes with batch size {args.batch_size}")
             print(f"  ({mem_per_worker:.2f} GB/worker estimated, {avail_mem:.1f} GB available)")
             
-            # Create batches
+            # Each batch spans from its first to its last selected index, so
+            # unselected indices inside that span are converted too
             batches = []
             for i in range(0, len(timesteps_to_process), args.batch_size):
                 batch_end = min(i + args.batch_size, len(timesteps_to_process))
@@ -967,7 +1168,6 @@ Examples:
                 )
                 batches.append(batch_info)
             
-            # Process batches in parallel
             with concurrent.futures.ProcessPoolExecutor(max_workers=num_processes) as executor:
                 futures = [executor.submit(process_batch_timesteps, batch) for batch in batches]
                 
@@ -977,7 +1177,6 @@ Examples:
                     completed += count
                     print(f"  Progress: {completed}/{len(timesteps_to_process)} timesteps")
         else:
-            # Sequential processing with optimizations
             print("\nProcessing timesteps:")
             base_grid = create_vtk_grid_optimized(vertices, faces, normals, latitudes, longitudes)
             
@@ -985,21 +1184,18 @@ Examples:
                 if idx % 10 == 0:
                     print(f"  Timestep {t} ({idx+1}/{len(timesteps_to_process)})")
                 
-                # Read data
                 data = {}
                 for dtype in data_types:
                     file_path = _frame_path(input_dir / dtype, dtype, t)
                     data[dtype] = read_binary_timestep_vectorized(str(file_path), num_faces)
                 
-                # Write VTU
                 output_file = vtk_output_dir / f"simulation_{t:04d}.vtu"
                 write_vtk_timestep_optimized(base_grid, data, str(output_file))
                 
-                # Periodic cleanup
                 if idx % 50 == 0:
                     gc.collect()
         
-        # Create PVD file
+        # Collection file with ephemeris time [s] as the time value
         if len(timesteps_to_process) > 1:
             pvd_file = vtk_output_dir / "simulation.pvd"
             print(f"\nCreating PVD file: {pvd_file}")
@@ -1016,7 +1212,7 @@ Examples:
                 f.write('  </Collection>\n')
                 f.write('</VTKFile>\n')
         
-        # Process statistics if requested
+        # A statistics failure is reported and the conversion continues
         if not args.no_statistics:
             try:
                 base_grid = create_vtk_grid_optimized(vertices, faces, normals, latitudes, longitudes)
@@ -1026,7 +1222,6 @@ Examples:
         else:
             print("\nStatistics conversion skipped (--no-statistics flag used)")
 
-        # Copy from local temp to cloud storage if needed
         if use_local_temp and temp_dir_obj is not None:
             print("\n" + "-"*70)
             vtk_elapsed = time.time() - start_time
@@ -1047,13 +1242,11 @@ Examples:
         numpy_output_dir = output_dir if args.format == 'numpy' else output_dir / 'numpy'
         numpy_output_dir.mkdir(parents=True, exist_ok=True)
         
-        # Export mesh
         mesh_file = numpy_output_dir / "mesh.npz"
         export_mesh_to_numpy(mesh_file, vertices, faces, normals, latitudes, longitudes)
         
-        # Export timestep data
+        # One <field>.npz per field, or one timesteps.npz
         if args.numpy_separate_files:
-            # Separate file for each data type
             for dtype in data_types:
                 dtype_file = numpy_output_dir / f"{dtype}.npz"
                 print(f"Exporting {dtype} data...")
@@ -1063,7 +1256,6 @@ Examples:
                     'timestep_indices': np.array(timesteps_to_process)
                 }
                 
-                # Read all timesteps for this data type
                 dtype_data = np.zeros((len(timesteps_to_process), num_faces), dtype=np.float32)
                 for idx, t in enumerate(timesteps_to_process):
                     file_path = _frame_path(input_dir / dtype, dtype, t)
@@ -1075,12 +1267,10 @@ Examples:
                 np.savez_compressed(dtype_file, **dtype_dict)
                 print(f"  Exported: {dtype_file}")
         else:
-            # Single file for all timestep data
             timesteps_file = numpy_output_dir / "timesteps.npz"
             export_timesteps_to_numpy(timesteps_file, input_dir, data_types, 
                                      timesteps_to_process, times, time_strings, num_faces)
         
-        # Export statistics if available
         if not args.no_statistics:
             stats_dir = input_dir / "statistics"
             if stats_dir.exists():
@@ -1097,6 +1287,7 @@ Examples:
         print("HDF5 EXPORT")
         print("="*70)
         
+        # Without h5py this prints an error and the exit code stays 0
         if not HDF5_AVAILABLE:
             print("ERROR: HDF5 export requested but h5py is not installed")
             print("Install with: pip install h5py")
@@ -1104,7 +1295,6 @@ Examples:
             hdf5_output_dir = output_dir if args.format == 'hdf5' else output_dir / 'hdf5'
             hdf5_output_dir.mkdir(parents=True, exist_ok=True)
             
-            # Prepare mesh data
             mesh_data = {
                 'vertices': vertices,
                 'faces': faces,
@@ -1113,14 +1303,12 @@ Examples:
                 'longitudes': longitudes
             }
             
-            # Prepare timestep data
             timestep_data = {
                 'times': times[timesteps_to_process],
                 'time_strings': np.array(time_strings)[timesteps_to_process],
                 'data_types': data_types
             }
             
-            # Read all timestep data
             for dtype in data_types:
                 print(f"  Reading {dtype} for HDF5...")
                 dtype_data = np.zeros((len(timesteps_to_process), num_faces), dtype=np.float32)
@@ -1131,14 +1319,12 @@ Examples:
                         dtype_data[idx, :] = data
                 timestep_data[dtype] = dtype_data
             
-            # Read statistics if available
             stats_data = None
             if not args.no_statistics:
                 stats_dir = input_dir / "statistics"
                 if stats_dir.exists():
                     stats_data = read_statistics_files(stats_dir, data_types, num_faces)
             
-            # Export to HDF5
             hdf5_file = hdf5_output_dir / "simulation_data.h5"
             export_to_hdf5(hdf5_file, mesh_data, timestep_data, stats_data)
     

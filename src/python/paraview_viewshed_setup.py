@@ -1,11 +1,16 @@
-"""
-ParaView Viewshed Animation Setup for ParaView 5.13.2
+"""ParaView macro that colors a loaded viewshed series and marks the viewpoint facet.
+
+Run inside ParaView (Macros or the Python shell) after opening a viewshed
+collection such as ``traverse_viewsheds.pvd``. It lists the cell arrays of
+the active source, colors it by the ``visibility`` cell array, and adds a
+Threshold of ``viewpoint_face`` between 0.5 and 1.5 drawn in solid red with
+yellow edges. Both arrays are written by the viewshed analyzer. Errors are
+printed and do not stop ParaView. Written for ParaView 5.13.
 """
 
 from paraview.simple import *
 import sys
 
-# Force output to be visible
 sys.stdout.flush()
 sys.stderr.flush()
 
@@ -24,10 +29,8 @@ try:
     else:
         print(f"Source class: {active_source.GetClassName()}")
         
-        # Try to get cell data arrays
         print("\nChecking for arrays...")
         try:
-            # Get output data
             output = active_source.GetClientSideObject().GetOutputDataObject(0)
             if output:
                 cell_data = output.GetCellData()
@@ -48,14 +51,13 @@ try:
             import traceback
             traceback.print_exc()
         
-        # Try basic coloring
         print("\nApplying visibility coloring...")
         view = GetActiveViewOrCreate('RenderView')
         display = Show(active_source, view)
         ColorBy(display, ('CELLS', 'visibility'))
         print("✓ Colored by visibility")
         
-        # Try to create threshold
+        # The threshold keeps only the viewpoint facet (mask value 1)
         print("\nAttempting to create viewpoint threshold...")
         try:
             threshold = Threshold(
@@ -66,7 +68,7 @@ try:
                 UpperThreshold=1.5
             )
             thresh_display = Show(threshold, view)
-            # Remove colormap - use solid red color instead
+            # Solid color without a color map
             thresh_display.SetScalarBarVisibility(view, False)
             ColorBy(thresh_display, None)  # Remove colormap
             thresh_display.DiffuseColor = [1.0, 0.0, 0.0]  # Solid red
