@@ -38,6 +38,9 @@ ptm = "ptm.cli:main"
 # Regridding a mesh to a raster (ptm.results.MeshRegridder) needs a KD-tree and
 # a Delaunay triangulation. Everything else in ptm.results works without it.
 regrid = ["scipy>=1.7"]
+# MP4 movies of a run field (ptm.export.animation) are encoded with the ffmpeg
+# binary that imageio-ffmpeg ships. Figures need only matplotlib.
+export = ["imageio-ffmpeg>=0.4"]
 
 [project.urls]
 Homepage = "https://github.com/phayne/ptm3d"

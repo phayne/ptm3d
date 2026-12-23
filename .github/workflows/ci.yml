@@ -214,6 +214,14 @@ jobs:
       - name: Config parity (Python layer vs config_parser.cpp)
         run: python3 src/python/tests/test_config_parity.py
 
+      # Figures and movies of synthetic runs on an Agg canvas: the files, the
+      # provenance records, map coverage, and the refusals. The movie checks
+      # need the export extra (imageio-ffmpeg).
+      - name: Figure and movie export (ptm.export)
+        run: |
+          python -m pip install -e '.[export]'
+          python3 src/python/tests/test_export.py
+
       - name: Run-directory API (ptm.results / ptm.readers / ptm.plots)
         run: python3 src/python/tests/test_results_api.py
 
