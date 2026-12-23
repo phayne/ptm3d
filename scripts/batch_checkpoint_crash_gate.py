@@ -1,47 +1,43 @@
 #!/usr/bin/env python3
-"""Crash-resume gate for thermal.batch_checkpoint (plan phase 1D').
+"""Crash-and-resume test for thermal.batch_checkpoint.
 
-WHAT THIS PROVES, AND WHY THE OTHER GATES CANNOT
-------------------------------------------------
-The acceptance test the design documents for batch-completion checkpointing is
-"on with an empty partial set is byte-identical to off".  That test would pass
-while banking un-solved faces, because an uninterrupted run never exercises the
-restore path at all.  The test that can actually falsify the feature is this
-one: kill the engine ABRUPTLY, several times, at different points; let it
-resume from whatever partials survived; and require the finished outputs to be
-BYTE-IDENTICAL to an uninterrupted control.
+Runs the engine once with checkpointing off as a control, then runs the same
+problem with checkpointing on, killing it with SIGKILL at each --kill-at time
+(seconds after launch) and restarting it until a run completes. The finished
+output must match the control byte for byte. SIGKILL is used rather than
+SIGTERM because a graceful stop lets the engine flush, and the failures
+sought are a partial written halfway and a manifest that names files not yet
+written. Compared are the files ending in .bin, .json, .csv, .ply or .vtk,
+except provenance.txt and config_used.yaml, in both directions, so a file
+left only in the resumed tree by a killed attempt also fails. With
+--refusal-probes the script instead runs the engine against altered copies of
+the partial set the crash test left behind and checks that each resume
+stops with the expected error message.
 
-SIGKILL, not SIGTERM.  A graceful stop would let the engine flush, which is
-precisely the behavior under test; the failure mode being hunted is a partial
-that was half-written, or a manifest that outran the files it names.
+Before it starts, the crash test deletes the output directories of both
+configs and the partial directory (thermal.batch_checkpoint_dir). It kills
+only the engine process and runs one engine at a time. Use a CPU,
+radiation-off configuration: batch checkpointing exists only on the CPU
+SIMD-batch solver, the engine stops with an error when it is set on other
+paths, and a SIGKILL while OpenCL work is in flight can wedge the GPU.
 
-WEDGE SAFETY -- read before pointing this at another config
------------------------------------------------------------
-This gate SIGKILLs the engine process and nothing else.  It never touches
-driver or device state, and it runs ONE engine at a time.
+Usage:
+    python3 scripts/batch_checkpoint_crash_gate.py --binary build/bin/ptm_thermal_sim
+        --control-config <config, checkpointing off>
+        --resume-config <same run, checkpointing on>
+        --kill-at 22 26 30 33 --log-dir <log directory>
+    python3 scripts/batch_checkpoint_crash_gate.py --binary build/bin/ptm_thermal_sim
+        --resume-config <same run, checkpointing on> --log-dir <log directory>
+        --refusal-probes
 
-It is written for a CPU, radiation-off configuration on purpose.  A SIGKILL
-with OpenCL command queues in flight is the documented compute-wedge class on
-this workstation (a hard wedge needs a reboot, and has powered the machine
-off).  The shipped default config here never creates an OpenCL context at all
--- verified with lsof: the only GPU-ish handle is the mapped libptm_gpu.dylib
-image, no framework handle and no device node -- so the wedge class is
-structurally excluded rather than merely avoided.
-
-⛔ If you re-point --config at a GPU or radiation-coupled run, this gate is NOT
-safe and the engine will refuse the combination anyway.  Batch checkpointing is
-implemented on the CPU SIMD-batch solver only in this engine version.
-
-USAGE
-    python3 scripts/batch_checkpoint_crash_gate.py \
-        --binary build/bin/ptm_thermal_sim \
-        --control-config <uninterrupted config, checkpointing OFF> \
-        --resume-config  <same run, checkpointing ON> \
-        --kill-at 22 26 30 33
-
-Exit 0 only if every compared output file is byte-identical AND at least one
-kill actually landed inside the thermal batch loop (a gate whose kills all
-missed would pass vacuously, so that is checked and reported).
+The crash test exits 0 when at least one file was compared, every compared
+file is identical, no file is missing or extra, the run was interrupted at
+least once, and at least one killed attempt had written a new partial. It
+exits 1 when one of these fails, and 2 when it cannot run: a config without
+output.directory or thermal.batch_checkpoint_dir, a failed control or
+resumed run, or no completion within --max-attempts (default 12). With
+--refusal-probes the exit status is 0 when every probe stops with the expected
+message, 1 otherwise, and 2 without a populated partial set.
 """
 
 import argparse
@@ -56,6 +52,7 @@ import time
 
 
 def sha256(path):
+    """SHA-256 hex digest of a file."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -64,9 +61,11 @@ def sha256(path):
 
 
 def read_output_dir(cfg_path):
-    """The output directory the config names. Deliberately a literal scan and
-    not a YAML parse: this gate must not depend on a YAML library being present
-    in whatever interpreter runs it."""
+    """Value of ``directory:`` in the ``output:`` block of a config, or None.
+
+    The config is read as text, so no YAML library is needed. The value is
+    taken as written, so quotes or a trailing comment would stay part of it.
+    """
     out, in_output = None, False
     for line in open(cfg_path):
         stripped = line.strip()
@@ -84,6 +83,7 @@ def read_output_dir(cfg_path):
 
 
 def read_partial_dir(cfg_path):
+    """Value of the first ``batch_checkpoint_dir:`` line of a config, as written, or None."""
     for line in open(cfg_path):
         s = line.strip()
         if s.startswith("batch_checkpoint_dir:"):
@@ -92,14 +92,31 @@ def read_partial_dir(cfg_path):
 
 
 def count_partials(d):
+    """Number of ``.ptmb`` partial files in a directory, 0 if it does not exist."""
     if not d or not os.path.isdir(d):
         return 0
     return len([n for n in os.listdir(d) if n.endswith(".ptmb")])
 
 
 def run_once(binary, cfg, log_path, kill_after=None):
-    """Launch the engine; SIGKILL it after `kill_after` seconds if it is still
-    alive.  Returns (killed, returncode, elapsed)."""
+    """Run the engine once, killing it with SIGKILL after a delay if it is still running.
+
+    Parameters
+    ----------
+    binary : str
+        Engine executable.
+    cfg : str
+        Config file.
+    log_path : str
+        File for the engine's stdout and stderr.
+    kill_after : float, optional
+        Seconds after launch to kill. None runs to completion.
+
+    Returns
+    -------
+    tuple of (bool, int, float)
+        Whether the process was killed, its exit code, and the elapsed time [s].
+    """
     with open(log_path, "wb") as log:
         t0 = time.time()
         proc = subprocess.Popen([binary, "--config", cfg],
@@ -113,7 +130,7 @@ def run_once(binary, cfg, log_path, kill_after=None):
                 return False, proc.returncode, time.time() - t0
             time.sleep(0.05)
         if proc.poll() is None:
-            # The ENGINE process only. Never a process group, never a device.
+            # The engine process only, never its process group.
             os.kill(proc.pid, signal.SIGKILL)
             proc.wait()
             return True, proc.returncode, time.time() - t0
@@ -121,16 +138,32 @@ def run_once(binary, cfg, log_path, kill_after=None):
 
 
 def compare_trees(a, b, suffixes=(".bin", ".json", ".csv", ".ply", ".vtk")):
-    """Every output file under `a` must exist under `b` with identical bytes.
-    Files whose content is EXPECTED to differ between two invocations (the
-    provenance stamp and the echoed config) are named, not skipped silently."""
+    """Compare the output files of a control tree and a resumed tree.
+
+    Files ending in one of ``suffixes`` are compared byte for byte, except
+    ``provenance.txt`` and ``config_used.yaml``, which differ between any two
+    invocations. Control files not compared are listed as skipped.
+
+    Parameters
+    ----------
+    a : str
+        Control output directory.
+    b : str
+        Resumed output directory.
+    suffixes : tuple of str, optional
+        File endings compared. Default ``(".bin", ".json", ".csv", ".ply",
+        ".vtk")``.
+
+    Returns
+    -------
+    tuple of list of str
+        Relative paths: same, differ, missing (in ``a`` only), skipped, and
+        extra (compared kinds found in ``b`` only).
+    """
     expected_to_differ = {"provenance.txt", "config_used.yaml"}
     same, differ, missing, skipped, extra = [], [], [], [], []
-    # ⛔ BOTH DIRECTIONS. Walking only the control tree would miss the case this
-    # gate exists for: a SIGKILLed attempt leaving a half-written product behind
-    # that the completing run never rewrites. That file is absent from the
-    # control, so a one-way walk reports byte identity over a directory
-    # containing garbage from a killed process.
+    # Both directions: a killed attempt can leave a half-written file that the
+    # completing run never rewrites and the control does not have.
     for root, _dirs, files in os.walk(b):
         for name in sorted(files):
             if name in {"provenance.txt", "config_used.yaml"}:
@@ -162,18 +195,30 @@ def compare_trees(a, b, suffixes=(".bin", ".json", ".csv", ".ply", ".vtk")):
 
 
 def rewrite(cfg, out_path, subs, section_subs=()):
-    """Copy a config with substitutions. Deliberately textual: this gate must
-    run without a YAML library.
+    """Write a copy of a config with text substitutions.
 
-    `subs` are whole-file replacements, used only for values that occur once
-    (paths). `section_subs` are `(section, key, value)` and rewrite the key ONLY
-    inside that top-level block.
+    The config is edited as text, so no YAML library is needed. A key such as
+    ``enabled`` appears in several blocks, and replacing it in the whole file
+    would turn on unrelated subsystems, so keys are rewritten per block.
 
-    ⛔ The distinction is load-bearing. A plain `str.replace("enabled: false",
-    "enabled: true")` turns on radiation, the depth map, ice stability and the
-    camera at once, so the radiation refusal probe would be scoring a
-    configuration nobody meant to run -- and would report FAIL against correct
-    engine code as soon as some other subsystem failed first."""
+    Parameters
+    ----------
+    cfg : str
+        Source config.
+    out_path : str
+        Config to write.
+    subs : list of tuple of str
+        ``(old, new)`` replacements over the whole text, for values that
+        occur once, such as paths.
+    section_subs : sequence of tuple of str, optional
+        ``(section, key, value)``: every ``key:`` line inside the top-level
+        block ``section`` becomes ``key: value``, with its indentation kept.
+
+    Returns
+    -------
+    str
+        ``out_path``.
+    """
     text = open(cfg).read()
     for a, b in subs:
         text = text.replace(a, b)
@@ -193,8 +238,31 @@ def rewrite(cfg, out_path, subs, section_subs=()):
 
 
 def expect_refusal(binary, cfg, log_path, needles, label, extra_args=()):
-    """The engine must exit non-zero AND say why. A refusal that fires for the
-    wrong reason is not the refusal under test, so the message is checked."""
+    """Run the engine and require it to stop with the expected error message.
+
+    A stop for another reason is not the one under test, so the log must
+    contain every needle as well as the exit code being non-zero.
+
+    Parameters
+    ----------
+    binary : str
+        Engine executable.
+    cfg : str
+        Config file.
+    log_path : str
+        File for the engine output.
+    needles : list of str
+        Texts the log must contain.
+    label : str
+        Description printed with the result.
+    extra_args : sequence of str, optional
+        Further engine arguments.
+
+    Returns
+    -------
+    bool
+        True when the run exited non-zero and the log has every needle.
+    """
     with open(log_path, "wb") as log:
         rc = subprocess.call([binary, "--config", cfg] + list(extra_args),
                              stdout=log, stderr=subprocess.STDOUT)
@@ -212,12 +280,29 @@ def expect_refusal(binary, cfg, log_path, needles, label, extra_args=()):
 
 
 def refusal_probes(args):
-    """Every engine-level refusal, fired against a REAL partial set.
+    """Check that each kind of invalid resume stops the engine, using a real partial set.
 
-    A refusal that has never been fired is a refusal that does not exist. These
-    arms exist because the failure they guard against -- a partial loading into
-    a run it does not belong to -- produces a plausible-looking wrong answer
-    that nothing downstream can detect."""
+    A partial loaded into a run it does not belong to gives a plausible wrong
+    result, so each such stop is triggered and its message checked. The probes
+    are a manifest naming an unknown partial, a partial with one corrupted
+    byte, a changed mesh (``mesh.scale_factor``), changed forcing
+    (``illumination.include_primary_reflection``), a partial given as
+    ``thermal.initial_state_file``, ``thermal.use_gpu``, the scalar solver
+    (``--no-simd-batch``), ``radiation.enabled``, and a
+    ``thermal.batch_checkpoint_max_gib`` below the projected size. Configs and
+    logs go to ``<log-dir>/refusals``.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Command-line options (``binary``, ``resume_config``, ``log_dir``).
+
+    Returns
+    -------
+    int
+        0 when every probe stops with the expected message, 1 otherwise, 2 when the
+        partial directory of the resume config holds no partial.
+    """
     work = os.path.join(args.log_dir, "refusals")
     os.makedirs(work, exist_ok=True)
     part_dir = read_partial_dir(args.resume_config)
@@ -231,6 +316,7 @@ def refusal_probes(args):
           % count_partials(part_dir))
 
     def cfg_for(name, new_part, new_out, more=(), section_subs=()):
+        """Copy of the resume config with its partial and output directories replaced."""
         return rewrite(args.resume_config, os.path.join(work, name + ".yaml"),
                        [(part_dir, new_part),
                         ("directory: " + out_dir,
@@ -252,8 +338,8 @@ def refusal_probes(args):
         ["REFUSING to resume", "manifest", "part_g9999_s999999.ptmb"],
         "a manifest naming an unverifiable partial refuses the resume")
 
-    # 2. A corrupt partial: right length, right magic, wrong bytes. This is the
-    #    cloud-storage placeholder class, and only the CRC catches it.
+    # 2. A corrupt partial: right length, right magic, wrong bytes, as a
+    #    cloud-storage placeholder can be. Only the CRC catches it.
     p6 = os.path.join(work, "p_corrupt")
     if os.path.isdir(p6):
         shutil.rmtree(p6)
@@ -278,10 +364,10 @@ def refusal_probes(args):
         ["REFUSING to resume", "DIFFERENT computation", "mesh_geomhash"],
         "a partial from a different mesh refuses, naming mesh_geomhash")
 
-    # 4. ⭐ The digest arm, and the one no identity hash could cover. Turning
-    #    primary reflection off changes the ABSORBED FLUX while leaving
-    #    config_identity_hash, the mesh, the grid and the epoch all identical --
-    #    exactly the class state_identity.h documents as outside its scope.
+    # 4. Changed forcing. Turning primary reflection off changes the absorbed
+    #    flux while config_identity_hash, the mesh, the grid and the epoch stay
+    #    the same (a case state_identity.h leaves out of its scope), so only the
+    #    input digest can catch it.
     ok &= expect_refusal(
         args.binary,
         cfg_for("forcing", part_dir, os.path.join(work, "o_forcing"),
@@ -291,8 +377,8 @@ def refusal_probes(args):
         ["input digest", "none of which the configuration hash covers"],
         "a partial whose FORCING moved refuses, though the config hash agrees")
 
-    # 5. A partial offered as a whole-mesh state. Different format, so it fails
-    #    at the magic -- a stronger guarantee than a flag bit.
+    # 5. A partial offered as a whole-mesh state. The formats differ, so it
+    #    fails at the magic number.
     ok &= expect_refusal(
         args.binary,
         rewrite(args.resume_config, os.path.join(work, "asstate.yaml"),
@@ -307,8 +393,8 @@ def refusal_probes(args):
         ["bad magic", "PTMT"],
         "a PARTIAL offered as thermal.initial_state_file refuses at the magic")
 
-    # 6-8. The capability gate: every unsupported solver path refuses rather
-    #      than running with the switch inert.
+    # 6-8. Every solver path without batch checkpointing stops with an error
+    #      rather than running with the option ignored.
     ok &= expect_refusal(
         args.binary,
         cfg_for("gpu", os.path.join(work, "p_unused_gpu"),
@@ -334,7 +420,7 @@ def refusal_probes(args):
         ["thermal.batch_checkpoint is enabled together with radiation"],
         "a radiation-coupled run refuses batch checkpointing")
 
-    # 9. The size ceiling, refused BEFORE the run rather than mid-window.
+    # 9. The size ceiling is enforced before the run, not partway through.
     ok &= expect_refusal(
         args.binary,
         cfg_for("ceiling", os.path.join(work, "p_unused_ceil"),
@@ -351,6 +437,7 @@ def refusal_probes(args):
 
 
 def main():
+    """Run the crash test, or the probes of ``--refusal-probes``, and return the exit status."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", required=True)
     ap.add_argument("--control-config", required=False)

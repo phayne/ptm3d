@@ -1,53 +1,30 @@
 #!/usr/bin/env python3
-"""Bank and verify PTM3D byte-identity validation baselines.
+"""Bank and verify PTM3D validation baselines by exact byte comparison.
 
-This is the tooling half of `docs/dev/validation-baselines.md`. The doctrine half
-explains *why*; this file is the part that runs.
+The suite runs a set of arms (configurations defined in
+scripts/validation_arms.json) and compares the md5 of every file under each
+run's statistics/ directory with a banked reference. There is no tolerance:
+one differing byte is a mismatch. The procedure is described in
+docs/dev/validation-baselines.md.
 
-Four subcommands:
+Subcommands:
+  run          run the arms into a run root, building the shared view-factor
+               inputs first if absent, and check each arm's log for the
+               dispatch path the arm exists to cover
+  bank         digest finished runs into a manifest that also records the
+               engine commit, binary md5, CMake flags, linked libraries,
+               thread counts, config md5s and each arm's recipe. With
+               --bank-dir the output bytes are copied into a protected bank.
+  verify       re-run the banked arms (--rerun) or take named run
+               directories (--arm NAME=RUNDIR), report provenance differences,
+               then compare bytes with the manifest. A banked run directory is
+               rejected, since it always matches its own manifest. A reference
+               config that changed counts as a mismatch.
+  equivalence  compare the statistics of two finished runs
 
-  run     Execute the arm set defined in `scripts/validation_arms.json` (or
-          replayed out of a manifest) with a named binary, into a run root you
-          choose. Builds the shared view-factor inputs if they are absent, and
-          checks each arm's log for the dispatch rung it is supposed to have
-          taken -- an arm that silently fell back to the CPU is a tautology,
-          not evidence.
-
-  bank    Walk a set of finished run directories, digest every output file the
-          suite compares, and write a single `baseline_manifest.json` that
-          records the digests together with the provenance that makes them
-          meaningful: engine commit, engine binary md5, the build's own CMake
-          flags (`PTM_ARCH_NATIVE` above all), every dynamic library the engine
-          links (Embree above all), the md5 of each config that produced an
-          arm, and -- since schema 3 -- the RECIPE for each arm, so the bank
-          can be re-run from itself.
-
-  verify  Run the arms FRESH and compare against a banked manifest, or compare
-          run directories you name. Any digest mismatch is a regression. Any
-          provenance mismatch (different config bytes, different Embree,
-          different engine) is reported FIRST and loudly, because comparing
-          bytes across a toolchain change answers a different question than
-          the one the suite is asking.
-
-  equivalence  Byte-compare two finished run directories directly.
-
-⛔ WHY `verify` NO LONGER ACCEPTS A BARE `--manifest`
-Until 2026-09-05, `verify --manifest M` with no `--arm` fell back to
-`{k: v["run_dir"] for k, v in manifest["arms"].items()}` -- the manifest's OWN
-recorded run directories. It re-digested the banked runs and compared them with
-themselves. It printed `330/330 files byte-identical across 13 arm(s)`, every
-arm `IDENTICAL`, `VERDICT: BYTE-IDENTICAL`, from a tree nine merges past the
-bank, including GPU arms the accompanying document calls unreproducible. That
-was the exact command `docs/dev/validation-baselines.md` section 5 printed and the
-`ptm-validate` skill called the fast path. A gate that cannot fail is worse
-than no gate, because it is reported as a pass.
-
-The self-comparison is now impossible rather than discouraged: `verify`
-requires either `--rerun` (run every arm fresh into a scratch directory and
-compare that) or explicit `--arm NAME=RUNDIR` pairs, and it REFUSES any run
-directory that resolves to a banked one. The bank is read-only input.
-
-Exit codes: 0 = match, 1 = mismatch or missing input, 2 = usage error.
+Exit codes: 0 = every compared file matches, 1 = a mismatch, a failed arm, or
+a missing input or run directory, 2 = a usage error or a rejected request (for
+example a run directory inside a bank).
 """
 
 from __future__ import annotations
@@ -64,40 +41,38 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
-# Output files the suite compares. Everything under `statistics/` (including
-# the `_raw/` subdirectory written by output.write_raw_stats) is in scope; the
-# skip list holds files whose bytes legitimately vary run to run.
+# Every file under `statistics/` is compared, including the `_raw/`
+# subdirectory written by output.write_raw_stats, except these names, whose
+# bytes vary from run to run.
 SKIP_NAMES = {
     "provenance.txt",   # records wall-clock time and the invoking command
-    "manifest.json",    # generated post hoc by ptm_qa.py
+    "manifest.json",    # written afterwards by ptm_qa.py
     ".DS_Store",
 }
 
-#: Manifest schema. /2 added `binaries[*].build_flags`; /3 adds `arms[*].recipe`
-#: and top-level `inputs`, which together are what let `verify --rerun` produce
-#: a fresh run instead of re-digesting the bank.
+#: Manifest schema. Version 2 added `binaries[*].build_flags`, version 3
+#: `arms[*].recipe` and the top-level `inputs`, which `verify --rerun` needs.
 MANIFEST_SCHEMA = "ptm3d-validation-baseline/3"
 SUITE_SCHEMA = "ptm3d-validation-suite/1"
 
-#: Written into every bank directory this tool creates. Its presence marks a
-#: directory as load-bearing, and `run`/`verify` refuse to write inside one.
-#: The previous bank (`postmerge-baseline-2026-08-24`) was deleted in a routine
-#: disk cleanup because nothing on disk said it was anything.
+#: Marker file written into every bank this tool creates. A directory holding
+#: it (with DO_NOT_DELETE_MARKER in its text) is a bank. `run` and
+#: `verify --rerun` exit with an error rather than write runs or inputs
+#: inside it, and `verify` rejects a run directory inside it.
 DO_NOT_DELETE = "DO-NOT-DELETE.md"
 DO_NOT_DELETE_MARKER = "PTM3D VALIDATION BASELINE BANK"
 
 
 class SuiteError(RuntimeError):
-    """An arm did not run correctly, or its inputs are absent.
+    """An arm did not run correctly, or its inputs are absent or wrong.
 
-    Distinct from the usage errors raised as ValueError because they mean
-    different things to a caller: a usage error is "you asked wrongly" (exit 2)
-    and this is "the thing you asked for did not work" (exit 1). Collapsing
-    them was how a failed suite could be read as a mistyped command.
+    Exits 1, while a ValueError (a usage error or a rejected request) exits 2,
+    so that a failed suite is not read as a mistyped command.
     """
 
 
 def md5_file(path: str) -> str:
+    """MD5 hex digest of a file."""
     h = hashlib.md5()
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
@@ -106,11 +81,27 @@ def md5_file(path: str) -> str:
 
 
 def digest_run(run_dir: str, subdir: str = "statistics") -> dict:
-    """Digest every comparable file in one run directory.
+    """Digest every comparable file under one subdirectory of a run.
 
-    Returns {relative_path: {"md5": ..., "bytes": ...}}. Walks recursively so
-    `statistics/_raw/` is covered; a suite that silently ignored a whole
-    subdirectory would pass while a regression sat inside it.
+    The walk is recursive, so ``statistics/_raw/`` is included. Files named in
+    SKIP_NAMES are left out.
+
+    Parameters
+    ----------
+    run_dir : str
+        Run output directory.
+    subdir : str, optional
+        Subdirectory to digest. Default ``"statistics"``.
+
+    Returns
+    -------
+    dict
+        ``{path relative to run_dir: {"md5": str, "bytes": int}}``.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the subdirectory is absent or holds no comparable file.
     """
     root = os.path.join(run_dir, subdir)
     if not os.path.isdir(root):
@@ -130,25 +121,27 @@ def digest_run(run_dir: str, subdir: str = "statistics") -> dict:
 
 
 def build_flags(binary: str) -> dict:
-    """The CMake cache variables that change the code the compiler generates.
+    """CMake cache variables of the build that produced a binary.
 
-    An engine binary md5 identifies a build but does not EXPLAIN it, and the
-    manifest previously recorded no build configuration at all. That gap cost a
-    month: `validate-baseline-2026-08-15` was cut from a `PTM_ARCH_NATIVE=ON`
-    build (AVX2 + AVX-512), every later worktree configured `OFF`, and the
-    resulting byte differences were read as unexplained physics drift for eight
-    days across four branches. Rebuilding `ecf635a` with `ON` reproduces the
-    banked lunar radiation-off arm 16/16; with `OFF` it does not, and the actual
-    physical difference is one face at 3.2e-20 -- a denormal.
+    These settings change the generated code without any source change.
+    ``PTM_ARCH_NATIVE`` alone changes output bytes, so a byte comparison
+    across builds configured differently is no test of the source. The
+    values are read from ``CMakeCache.txt`` in the parent of the binary's
+    directory (``<build>/bin/<exe>`` gives ``<build>/CMakeCache.txt``).
 
-    So the flags are read from the build's own `CMakeCache.txt` rather than
-    asked of the operator: a field that must be remembered is a field that will
-    be forgotten, and this one was.
+    Parameters
+    ----------
+    binary : str
+        Engine executable.
 
-    Returns `{"_cmake_cache": <path>, "<VAR>": "<value>", ...}`, or a record
-    carrying `_error` when the cache cannot be read. It never returns silently
-    empty -- a missing cache is reported, because "no flags recorded" and "flags
-    recorded as absent" are different claims.
+    Returns
+    -------
+    dict
+        ``{"_cmake_cache": path, VAR: value, ...}`` for CMAKE_BUILD_TYPE,
+        PTM_ARCH_NATIVE, PTM_ENABLE_GPU, GPU_BACKEND, PTM_USE_VTK_READER,
+        BUILD_SHARED_LIBS, CMAKE_CXX_COMPILER and CMAKE_CXX_FLAGS. Variables
+        not in the cache are listed under ``_absent_from_cache``. A cache that
+        is absent or unreadable gives an ``_error`` entry.
     """
     # <build>/bin/ptm_thermal_sim -> <build>/CMakeCache.txt
     build_dir = os.path.dirname(os.path.dirname(os.path.abspath(binary)))
@@ -178,15 +171,23 @@ def build_flags(binary: str) -> dict:
 
 
 def rpath_dirs(binary: str) -> list:
-    """The LC_RPATH search paths baked into `binary`, expanded.
+    """LC_RPATH search paths stored in a binary, with loader paths expanded.
 
-    Needed because `otool -L` reports the project's OWN libraries as
-    `@rpath/libthermal.dylib`, which `os.path.exists` cannot resolve -- so
-    before 2026-09-05 the manifest recorded `md5: null` for every one of them.
-    With `BUILD_SHARED_LIBS=ON` (the canonical configuration) that is the whole
-    engine: a thermal-only change moves `libthermal.dylib` and leaves
-    `ptm_thermal_sim`'s md5 untouched, and the provenance block said nothing
-    had changed. A provenance record that cannot see the code is not one.
+    ``otool -L`` lists the project's own libraries as ``@rpath/<name>``, and
+    these paths are needed to find them. With ``BUILD_SHARED_LIBS=ON`` most of
+    the engine lives in such libraries, so a change confined to one leaves the
+    executable's md5 unchanged.
+
+    Parameters
+    ----------
+    binary : str
+        Mach-O executable.
+
+    Returns
+    -------
+    list of str
+        Directories, with ``@loader_path`` and ``@executable_path`` replaced
+        by the binary's directory. Empty if ``otool -l`` fails.
     """
     dirs = []
     try:
@@ -211,19 +212,24 @@ def rpath_dirs(binary: str) -> list:
 
 
 def text_digest(path: str) -> str:
-    """md5 of the library's executable code, ignoring LC_UUID and LC_RPATH.
+    """MD5 of a library's ``__TEXT,__text`` section, the executable code.
 
-    Two builds of identical source at different absolute paths produce
-    dylibs that differ in exactly 48 bytes -- the LC_UUID and an LC_RPATH
-    carrying the build directory -- so a whole-file md5 comparison across two
-    worktrees reports a difference that is not a difference. Measured
-    2026-09-04 on `libthermal.dylib`.
+    Two builds of the same source in different directories give libraries
+    that differ in the LC_UUID and in an LC_RPATH holding the build directory.
+    The code section does not depend on the build directory, so this digest
+    separates "same code built elsewhere" from "different code". The
+    whole-file md5 is recorded beside it.
 
-    Hashing the `__TEXT,__text` section instead gives a digest that is stable
-    across the build path and still moves the instant any code does. Report
-    both: whole-file md5 for the same-path case (which is the strict one), and
-    this for the cross-worktree case, so "identical" and "identical apart from
-    where it was built" are distinguishable claims rather than one argument.
+    Parameters
+    ----------
+    path : str
+        Mach-O library.
+
+    Returns
+    -------
+    str
+        Hex digest of the section bytes as listed by ``otool -s``, or ``""``
+        when otool fails or lists no bytes.
     """
     try:
         out = subprocess.run(["otool", "-s", "__TEXT", "__text", path],
@@ -234,8 +240,8 @@ def text_digest(path: str) -> str:
     n = 0
     for line in out.splitlines():
         parts = line.split()
-        # "<address> <byte> <byte> ..." -- drop the address column, which moves
-        # with section layout rather than with code.
+        # Lines read "<address> <byte> <byte> ...". The address column moves
+        # with the section layout, not with the code, so it is dropped.
         if len(parts) < 2 or not re.fullmatch(r"[0-9a-f]{8,16}", parts[0]):
             continue
         body = parts[1:]
@@ -243,22 +249,30 @@ def text_digest(path: str) -> str:
             continue
         h.update("".join(body).encode())
         n += 1
-    # An empty digest must not look like a valid one: md5("") is a real hex
-    # string and would compare equal between two libraries this failed to read.
+    # md5("") would compare equal between two libraries that could not be read.
     return h.hexdigest() if n else ""
 
 
 def linked_libraries(binary: str) -> dict:
-    """md5 every dynamic library the engine links.
+    """Digest every dynamic library a binary links.
 
-    An engine binary md5 CANNOT cover a dynamic library that moves results.
-    Embree is the live example: swapping the SSE2 Homebrew build for a
-    multi-ISA one shifts lunar temperatures by ~0.009 K with the engine binary
-    completely unchanged. Record the libraries or the provenance is a lie.
+    A dynamic library can change results while the engine binary stays the
+    same. A different Embree build, for example, moves lunar temperatures by
+    about 0.009 K. Libraries listed as ``@rpath/...`` are found through the
+    binary's LC_RPATH entries (`rpath_dirs`).
 
-    Under `BUILD_SHARED_LIBS=ON` the engine's own physics also lives in
-    dylibs, reported by `otool -L` as `@rpath/...`; those are resolved through
-    the binary's LC_RPATH rather than recorded as unknown.
+    Parameters
+    ----------
+    binary : str
+        Engine executable.
+
+    Returns
+    -------
+    dict
+        ``{name as listed by otool -L: {"resolved": path, "md5": str or None,
+        "bytes": int, "text_md5": str}}``. ``md5`` is None, with no other
+        digest, for a library that cannot be found (system frameworks among
+        them). ``{"_error": message}`` if ``otool -L`` fails.
     """
     libs = {}
     try:
@@ -292,14 +306,26 @@ def linked_libraries(binary: str) -> dict:
 
 
 def engine_sha_from_runs(run_dirs) -> str:
-    """Read the engine commit from the runs' own `provenance.txt`.
+    """Engine commit recorded in the runs' ``provenance.txt`` files.
 
-    This is the authoritative source and the repository's HEAD is not: the sha
-    is baked in at BUILD time (`PTM_BUILD_GIT_SHA`), so a manifest banked after
-    a docs commit would otherwise record the docs commit and claim the arms
-    were produced by an engine that never ran them. Disagreement between arms
-    is fatal — it means the arms were not all produced by one engine, and a
-    manifest that averaged over that would be a fiction.
+    The commit is set when the engine is built (``PTM_BUILD_GIT_SHA``), so it
+    names the code that produced the runs, which the repository HEAD at
+    banking time may not.
+
+    Parameters
+    ----------
+    run_dirs : iterable of str
+        Run directories. Those without ``provenance.txt`` are skipped.
+
+    Returns
+    -------
+    str
+        The ``engine_git_sha`` value, or ``""`` when no run records one.
+
+    Raises
+    ------
+    ValueError
+        If the runs record different commits.
     """
     seen = {}
     for run_dir in run_dirs:
@@ -320,14 +346,22 @@ def engine_sha_from_runs(run_dirs) -> str:
 
 
 def run_threads(run_dir: str) -> dict:
-    """The thread count a run actually executed at, from its own provenance.
+    """Thread count a run executed with, from its ``provenance.txt``.
 
-    Statistics are thread-count dependent: several OpenMP reductions in the
-    solver and in the statistics accumulators sum in thread-partition order, so
-    the same binary on the same config at 8 and at 48 threads writes different
-    bytes. A manifest that does not record this compares two runs that were
-    never comparable, and the byte verdict below would be read as a physics
-    regression.
+    Several OpenMP reductions in the solver and in the statistics sum in
+    thread-partition order, so the same binary and config write different
+    bytes at different thread counts.
+
+    Parameters
+    ----------
+    run_dir : str
+        Run output directory.
+
+    Returns
+    -------
+    dict
+        ``omp_max_threads`` and ``omp_num_threads_env`` as recorded (strings),
+        or ``{}`` without ``provenance.txt``.
     """
     prov = os.path.join(run_dir, "provenance.txt")
     out = {}
@@ -341,6 +375,7 @@ def run_threads(run_dir: str) -> dict:
 
 
 def git_sha(repo: str) -> str:
+    """HEAD commit of a repository, or ``"unknown"`` if git fails."""
     git = "/Library/Developer/CommandLineTools/usr/bin/git"
     git = git if os.path.exists(git) else "git"
     try:
@@ -352,11 +387,27 @@ def git_sha(repo: str) -> str:
 
 
 def _binary_records(paths) -> dict:
-    """Key each binary by its build directory (`build_gpu`, `build_cpu`, ...).
+    """Provenance records of the engine binaries, keyed by build directory.
 
-    Raises on a key collision rather than letting one binary silently overwrite
-    another in the manifest — a manifest that quietly recorded only one of two
-    builds would make a later provenance check pass for the wrong reason.
+    The key is the name of the binary's grandparent directory
+    (``build_gpu/bin/ptm_thermal_sim`` gives ``build_gpu``). Warns when the
+    build flags cannot be read.
+
+    Parameters
+    ----------
+    paths : list of str
+        Engine executables.
+
+    Returns
+    -------
+    dict
+        ``{key: {"path", "md5", "build_flags", "libraries"}}``.
+
+    Raises
+    ------
+    ValueError
+        If two binaries give the same key, so that one record would replace
+        the other.
     """
     out = {}
     for path in paths:
@@ -378,22 +429,24 @@ def _binary_records(paths) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Running the arms. This is the half the file did not have.
-#
-# The module docstring used to say "Producing the run directories is the job of
-# the suite driver (scripts/run_validation_baseline.sh)". THAT FILE HAS NEVER
-# EXISTED in this repository. The only executable copy of the arm set lived in
-# an untracked shell script under ~/projects, which meant `verify` had nothing
-# to compare against except the bank itself -- which is exactly what it did.
-# The runner belongs here, next to the comparator, reading a tracked suite.
+# Running the arms, from the tracked suite file.
 # ---------------------------------------------------------------------------
 
 def bank_root_of(path: str):
-    """The banked directory `path` sits in, or None.
+    """Bank directory that contains a path, or None.
 
-    A bank is marked by its own DO-NOT-DELETE.md; that file is the ONLY thing
-    standing between a bank and the next disk cleanup, so it is also what this
-    tool keys its write-protection on.
+    A bank is a directory holding DO_NOT_DELETE whose text contains
+    DO_NOT_DELETE_MARKER. The path and each of its parents are tested.
+
+    Parameters
+    ----------
+    path : str
+        Path to test. Symlinks are resolved first.
+
+    Returns
+    -------
+    str or None
+        The bank directory, or None if the path is not inside a bank.
     """
     cur = os.path.realpath(path)
     while True:
@@ -411,7 +464,20 @@ def bank_root_of(path: str):
 
 
 def refuse_if_banked(path: str, what: str) -> None:
-    """Fatal if `path` would write inside a bank. Banks are read-only input."""
+    """Raise ValueError if ``path`` lies inside a bank, which is read-only input.
+
+    Parameters
+    ----------
+    path : str
+        Path that is about to be written.
+    what : str
+        Description of the path for the message.
+
+    Raises
+    ------
+    ValueError
+        If ``path`` resolves to a location inside a bank.
+    """
     root = bank_root_of(path)
     if root:
         raise ValueError(
@@ -423,6 +489,7 @@ def refuse_if_banked(path: str, what: str) -> None:
 
 
 def load_suite(path: str) -> dict:
+    """Read a suite file (JSON) and raise ValueError unless its schema is SUITE_SCHEMA."""
     with open(path) as fh:
         suite = json.load(fh)
     if suite.get("schema") != SUITE_SCHEMA:
@@ -432,12 +499,30 @@ def load_suite(path: str) -> dict:
 
 
 def resolve_args(argv, inputs_dir: str, self_path: str = "") -> list:
-    """Substitute `{input:NAME}` and `{self}` in an arm's argument list.
+    """Substitute ``{input:NAME}`` and ``{self}`` in an arm's argument list.
 
-    Placeholders rather than absolute paths because the view-factor matrices
-    are machine-local: a manifest that baked in `~/projects/<somebody>/vf/...`
-    would be unreplayable the moment that directory moved, which is how the
-    last bank became unusable.
+    The view-factor matrices are local files, so suites and manifests name
+    them by placeholder and the paths are supplied at run time.
+
+    Parameters
+    ----------
+    argv : list of str
+        Arguments. An element equal to ``{input:NAME}`` becomes
+        ``inputs_dir/NAME``, and one equal to ``{self}`` becomes ``self_path``.
+    inputs_dir : str
+        Directory of the shared inputs.
+    self_path : str, optional
+        Path of the input being built. Default ``""``.
+
+    Returns
+    -------
+    list of str
+        The arguments with placeholders replaced.
+
+    Raises
+    ------
+    ValueError
+        If an ``{input:...}`` placeholder appears and ``inputs_dir`` is empty.
     """
     out = []
     for a in argv:
@@ -456,12 +541,25 @@ def resolve_args(argv, inputs_dir: str, self_path: str = "") -> list:
 
 
 def check_kernels(repo: str, bodies) -> list:
-    """Which SPICE kernels the requested arms need and this checkout lacks.
+    """SPICE kernels the selected arms need that are missing from a checkout.
 
-    `data/kernels/{lsk,pck,spk,fk}` is gitignored, so a fresh worktree has the
-    metakernels and none of the kernels they name, and every arm dies with
-    `FATAL: SPICE initialization failed for body 'Moon'`. Report that BEFORE
-    burning a run on it, and name the one command that fixes it.
+    The kernels under ``data/kernels/{lsk,pck,spk,fk}`` are not tracked by
+    git, so a fresh worktree lacks them and every arm would stop at SPICE
+    initialization. The leapseconds, planetary constants, DE440s, lunar
+    orientation and lunar frame kernels are always required. ``europa`` adds
+    ``jup365.bsp`` and ``bennu`` adds ``sb-101955-118_long.bsp``.
+
+    Parameters
+    ----------
+    repo : str
+        Repository root.
+    bodies : set of str
+        Values of the arms' ``kernels`` field.
+
+    Returns
+    -------
+    list of str
+        Missing kernels as ``<kind>/<file>``.
     """
     need = [("lsk", "naif0012.tls"), ("pck", "pck00011.tpc"),
             ("spk", "de440s.bsp"), ("pck", "moon_pa_de440_200625.bpc"),
@@ -476,13 +574,25 @@ def check_kernels(repo: str, bodies) -> list:
 
 
 def check_log(log_path: str, arm: dict) -> list:
-    """Confirm the arm took the code path it exists to cover.
+    """Check from its log that an arm took the code path it exists to cover.
 
-    A GPU arm that quietly fell back to the CPU still writes a full statistics
-    directory and still compares byte-identical to another arm that fell back
-    the same way. That verdict is a fallback tautology. The suite records the
-    log line each rung prints; this checks for it, and a missing one is a
-    FAILURE of the arm, not a note.
+    A GPU arm that fell back to the CPU still writes a full statistics
+    directory, and would match another arm that fell back the same way. Each
+    arm therefore lists regular expressions its log must and must not match.
+
+    Parameters
+    ----------
+    log_path : str
+        Engine log of the arm.
+    arm : dict
+        Arm definition, with optional ``log_must_match`` and
+        ``log_must_not_match`` lists.
+
+    Returns
+    -------
+    list of str
+        Problems found, empty when the log is as expected. An unreadable log
+        is a problem.
     """
     try:
         text = open(log_path, errors="replace").read()
@@ -502,10 +612,33 @@ def check_log(log_path: str, arm: dict) -> list:
 
 def run_one(binary: str, repo: str, config: str, out_dir: str, extra,
             log_path: str, env=None) -> tuple:
-    """One engine invocation, from the repository root. Returns (rc, seconds).
+    """Run the engine once with the repository root as working directory.
 
-    cwd is the repository root deliberately: the shipped metakernels use
-    PATH_VALUES relative to it, so SPICE resolves nothing from anywhere else.
+    The shipped metakernels give PATH_VALUES relative to the repository root,
+    so SPICE finds the kernels only from there. The command line is written as
+    the first line of the log, followed by the engine's stdout and stderr.
+
+    Parameters
+    ----------
+    binary : str
+        Engine executable.
+    repo : str
+        Repository root.
+    config : str
+        Config file, relative to ``repo`` or absolute.
+    out_dir : str
+        Value of ``--output``.
+    extra : sequence of str
+        Further engine arguments.
+    log_path : str
+        Log file to write.
+    env : dict, optional
+        Environment. Default: inherited.
+
+    Returns
+    -------
+    tuple of (int, float)
+        Exit code and wall time [s].
     """
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
     cmd = [os.path.abspath(binary), "--config", config, "--output", out_dir] + list(extra)
@@ -521,12 +654,51 @@ def run_one(binary: str, repo: str, config: str, out_dir: str, extra,
 def run_suite(suite: dict, repo: str, binary: str, run_root: str,
               inputs_dir: str, names, threads: str = "48",
               build_inputs: bool = True, engine_args=()) -> dict:
-    """Run `names` into `run_root/<name>`. Returns {name: run_dir}. Raises on failure.
+    """Run the selected arms, each into ``run_root/<name>``.
 
-    Every failure here is fatal and loud. A run that returns non-zero, writes
-    no statistics, or whose log does not show the intended dispatch rung is NOT
-    banked and NOT compared: half a suite reported as a suite is how a green
-    verdict stops meaning anything.
+    Shared inputs that the arms load and that are absent are built first with
+    the same binary, so every arm reads identical input bytes. Each arm's
+    directory is deleted before it runs, its log goes to
+    ``run_root/logs/<name>.log``, and a line is appended to
+    ``run_root/STATUS.txt``. The first arm that exits non-zero, writes no
+    statistics, or fails `check_log` stops the suite.
+
+    Parameters
+    ----------
+    suite : dict
+        Suite with ``arms`` and ``inputs``.
+    repo : str
+        Repository root (working directory of the engine).
+    binary : str
+        Engine executable.
+    run_root : str
+        Directory for the runs. Must not lie in a bank.
+    inputs_dir : str
+        Directory of the shared view-factor inputs. Created if absent.
+    names : list of str
+        Arms to run.
+    threads : str, optional
+        OMP_NUM_THREADS for the engine. Default ``"48"``. Empty keeps the
+        inherited value.
+    build_inputs : bool, optional
+        Build absent inputs. Default True.
+    engine_args : sequence of str, optional
+        Arguments appended to every arm's command line.
+
+    Returns
+    -------
+    dict
+        ``{name: run directory}``.
+
+    Raises
+    ------
+    ValueError
+        For a run root in a bank, unknown or no arm names, or arms that need
+        inputs when ``inputs_dir`` is empty.
+    SuiteError
+        For missing SPICE kernels, an input that is absent and cannot be built
+        (undefined, ``build_inputs`` False, or the inputs directory in a bank),
+        a failed input build, or a failed arm.
     """
     refuse_if_banked(run_root, "the run root")
 
@@ -540,10 +712,8 @@ def run_suite(suite: dict, repo: str, binary: str, run_root: str,
                          "empty selection must not be mistaken for a suite "
                          "that passed.")
 
-    # Which shared matrices the selected arms load, resolved BEFORE anything
-    # runs. Deferring this meant a missing --inputs-dir let the engine build a
-    # multi-minute view-factor matrix into the repository root and only then
-    # abort on the argument that was missing all along.
+    # The shared matrices the selected arms load, resolved before anything
+    # runs, so that a missing --inputs-dir is reported before a matrix is built.
     needed_inputs = set()
     for n in names:
         for a in arms[n].get("args", []):
@@ -558,9 +728,8 @@ def run_suite(suite: dict, repo: str, binary: str, run_root: str,
             f"the right answer for a regression run) or at a scratch "
             f"directory to build them into.")
     if inputs_dir and not os.path.isdir(inputs_dir):
-        # Only create it when it does not exist, and only outside a bank: the
-        # bank is READ-ONLY input, and an input built into it would be adopted
-        # by every later run as if it were the banked reference.
+        # Created only outside a bank. An input built into a bank would be
+        # taken by every later run as the banked reference.
         root = bank_root_of(inputs_dir)
         if root:
             raise SuiteError(
@@ -590,9 +759,8 @@ def run_suite(suite: dict, repo: str, binary: str, run_root: str,
     if threads:
         env["OMP_NUM_THREADS"] = str(threads)
 
-    # The shared view-factor matrices, built once with THIS binary so that
-    # every arm below loads identical input bytes and the builder is not a
-    # variable in the comparison.
+    # Absent shared view-factor matrices are built once with this binary, so
+    # that every arm below loads identical input bytes.
     for name in sorted(needed_inputs):
         spec = suite.get("inputs", {}).get(name)
         if spec is None:
@@ -606,11 +774,9 @@ def run_suite(suite: dict, repo: str, binary: str, run_root: str,
         if not build_inputs:
             raise SuiteError(f"input {name} is absent from {inputs_dir} and "
                              f"--no-build-inputs was given")
-        # A REBUILT matrix is not the banked one, and a bank missing an input
-        # must be repaired deliberately, not topped up by the next regression
-        # run -- which would then compare every future change against a matrix
-        # nobody blessed. SuiteError, not the usage-level refusal: the operator
-        # asked correctly and the REFERENCE is incomplete.
+        # A rebuilt matrix is not the banked one, so a bank missing an input is
+        # not filled in here. SuiteError (exit 1): the request is valid and the
+        # reference is incomplete.
         root = bank_root_of(dest)
         if root:
             raise SuiteError(
@@ -642,18 +808,16 @@ def run_suite(suite: dict, repo: str, binary: str, run_root: str,
         refuse_if_banked(out, f"the output directory for arm {name}")
         shutil.rmtree(out, ignore_errors=True)
         log = os.path.join(run_root, "logs", name + ".log")
-        # engine_args: appended to EVERY arm (e.g. the indirect-aware spin-up seed legacy arm,
-        # --engine-arg=--seed-indirect --engine-arg=off). Recorded in STATUS.txt.
+        # engine_args are appended to every arm, for example
+        # --engine-arg=--seed-indirect --engine-arg=off.
         rc, secs = run_one(binary, repo, arm["config"], out,
                            resolve_args(arm.get("args", []), inputs_dir) + list(engine_args),
                            log, env)
         try:
             nfiles = len(digest_run(out))
         except FileNotFoundError:
-            # No statistics/ at all, or an empty one. Counted as zero and
-            # reported below rather than raised here, so the STATUS line for
-            # this arm still gets written -- a suite that dies without
-            # recording which arm died is harder to resume than one that does.
+            # No statistics, counted as zero so that the STATUS line for this
+            # arm is still written before the failure is raised.
             nfiles = 0
         problems = ([f"engine returned {rc}"] if rc else []) + \
                    ([] if nfiles else ["wrote NO statistics files"]) + \
@@ -671,6 +835,7 @@ def run_suite(suite: dict, repo: str, binary: str, run_root: str,
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    """Run the arms named by ``--arm``, or else those of ``--group``. Returns 0 when all ran."""
     suite = load_suite(args.suite)
     names = args.arm or [n for n, a in suite["arms"].items()
                          if args.group in ("all", a.get("group"))]
@@ -686,22 +851,27 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def copy_run_into_bank(run_dir: str, dest: str) -> None:
-    """Copy one arm's comparable output into the bank, and prove the copy.
+    """Copy one arm's output into the bank and verify the copy.
 
-    Banking a digest of a directory that then gets deleted is how
-    `postmerge-baseline-2026-08-24` became a manifest pointing at nothing. The
-    bank holds the bytes.
+    ``statistics/`` and, when present, ``provenance.txt`` and ``summary.json``
+    are copied to ``dest.incoming``, whose digest must equal the source's.
+    Only then is an existing ``dest`` moved aside and replaced, so a failed
+    copy leaves the previous bank whole, and files the new run lacks do not
+    survive from the old one.
 
-    The copy is verified against the source rather than trusted: a truncated
-    copy would otherwise be banked as the reference, and every later comparison
-    would be against the truncation.
+    Parameters
+    ----------
+    run_dir : str
+        Finished run directory.
+    dest : str
+        Bank directory of the arm, ``<bank>/runs/<arm>``.
 
-    It is staged and swapped rather than merged in place. Copying straight onto
-    an existing `<bank>/runs/<arm>` with `dirs_exist_ok` merges: files the old
-    bank had and the new run does not SURVIVE, files are overwritten one at a
-    time, and the digest check that would catch it runs afterwards -- so a
-    re-bank that failed would have already eaten part of the previous
-    reference. Verify first, then swap; a failure leaves the old bank whole.
+    Raises
+    ------
+    ValueError
+        If the copy does not digest the same as its source.
+    FileNotFoundError
+        If the run has no comparable statistics (`digest_run`).
     """
     staged = dest + ".incoming"
     shutil.rmtree(staged, ignore_errors=True)
@@ -725,6 +895,7 @@ def copy_run_into_bank(run_dir: str, dest: str) -> None:
 
 
 def write_do_not_delete(bank_dir: str, tag: str, manifests) -> None:
+    """Write the bank's DO-NOT-DELETE.md naming the tag and its manifests."""
     with open(os.path.join(bank_dir, DO_NOT_DELETE), "w") as fh:
         fh.write(f"""# {DO_NOT_DELETE_MARKER} — DO NOT DELETE
 
@@ -753,6 +924,28 @@ directory carrying this marker.
 
 
 def cmd_bank(args: argparse.Namespace) -> int:
+    """Digest finished runs into a baseline manifest.
+
+    For each ``--arm NAME=RUNDIR`` the run's thread count and file digests
+    are recorded, and with ``--suite`` its recipe. With ``--bank-dir`` the
+    output is first copied to ``<bank>/runs/<arm>`` (`copy_run_into_bank`)
+    and the files in ``--inputs-dir`` to ``<bank>/inputs/``, and the bank's
+    DO-NOT-DELETE.md is written. Without it the manifest points at the run
+    directories themselves, with a warning. Also records each
+    ``--config NAME=PATH`` md5, the engine binaries (`_binary_records`) and
+    the engine commit, taken from the runs' ``provenance.txt`` or, with a
+    warning, from the repository HEAD. ``--out`` is relative to the bank
+    directory when one is given.
+
+    Returns
+    -------
+    int
+        0 on success. 2 for a malformed ``--arm`` or ``--config`` or an arm
+        not in the suite. 1 when an input copy does not match its source.
+        Exceptions from the helpers (a failed arm copy, runs from different
+        engines, two binaries with one key) reach `main`, which maps them to
+        exit codes.
+    """
     suite = load_suite(args.suite) if args.suite else None
     bank_dir = os.path.abspath(args.bank_dir) if args.bank_dir else None
     if bank_dir:
@@ -795,10 +988,9 @@ def cmd_bank(args: argparse.Namespace) -> int:
         print(f"  banked {name}: {len(arms[name]['files'])} files"
               f"{', ' + threads['omp_max_threads'] + ' threads' if threads.get('omp_max_threads') else ''}")
 
-    # The shared view-factor matrices. Recorded by md5 and, when a bank
-    # directory is given, COPIED into it: an arm that loads a matrix is
-    # meaningless without the matrix, and these are gitignored machine-local
-    # multi-megabyte files that no clone has.
+    # The shared view-factor matrices are recorded by md5 and, with a bank
+    # directory, copied into it. They are not tracked by git, and an arm that
+    # loads one cannot be re-run without it.
     inputs = {}
     if args.inputs_dir:
         for name in sorted(os.listdir(args.inputs_dir)):
@@ -828,9 +1020,8 @@ def cmd_bank(args: argparse.Namespace) -> int:
         name, path = spec.split("=", 1)
         configs[name] = {"path": path, "md5": md5_file(os.path.join(args.repo, path))}
 
-    # The engine commit comes from the runs, not from HEAD -- HEAD moves with
-    # unrelated work (a docs commit) while the binary that produced the arms
-    # does not.
+    # The engine commit comes from the runs, since HEAD may have moved since
+    # the binary was built.
     engine_sha = engine_sha_from_runs(a["run_dir"] for a in arms.values())
     sha_source = "provenance.txt"
     if not engine_sha:
@@ -842,9 +1033,7 @@ def cmd_bank(args: argparse.Namespace) -> int:
               f"from -- verify it before trusting this manifest.")
 
     manifest = {
-        # /2 adds binaries[*].build_flags; /3 adds arms[*].recipe and inputs,
-        # which is what makes `verify --rerun` possible. `verify` reads older
-        # manifests and says what they cannot support rather than assuming.
+        # `verify` also reads older schemas and reports what they lack.
         "schema": MANIFEST_SCHEMA,
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "baseline_tag": args.tag,
@@ -880,28 +1069,49 @@ def cmd_bank(args: argparse.Namespace) -> int:
 
 def resolve_verify_arms(args: argparse.Namespace, manifest: dict,
                         scratch: list) -> dict:
-    """Decide WHICH run directories `verify` compares. The load-bearing fix.
+    """Run directories that ``verify`` compares with the manifest.
 
-    Exactly two ways to get here, and neither can be the bank:
+    There are two sources, and neither may be the bank itself. With
+    ``--rerun`` every banked arm (or each ``--only`` arm) is run again from the
+    recipe in the manifest, with the one ``--binary`` given, into
+    ``--run-root`` or a new temporary directory. With ``--arm NAME=RUNDIR``
+    the named directories are used. A directory that is an arm's banked copy,
+    the run it was copied from, or anything inside the bank is rejected,
+    since comparing the reference with itself always matches.
 
-      --rerun            run every banked arm fresh, from the recipe the
-                         manifest carries, into a scratch run root, with the
-                         binary the operator names. This is the honest default
-                         and the one the documentation now prints.
-      --arm NAME=RUNDIR  compare run directories the operator produced. Each is
-                         checked against the banked path and REFUSED if it is
-                         the same directory.
+    The rerun thread count is ``--threads``, or else the count all arms were
+    banked at, or else 48 when the manifest records none.
 
-    There is deliberately no third way. The old fallback -- no `--arm`, so
-    re-digest `manifest["arms"][*]["run_dir"]` -- compared the bank with
-    itself, returned `VERDICT: BYTE-IDENTICAL` on every arm from any tree, and
-    was the command both the skill and the document told people to run.
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Options of ``verify``.
+    manifest : dict
+        Baseline manifest.
+    scratch : list
+        Receives the temporary run root, if one is created, so that the
+        caller can delete it.
+
+    Returns
+    -------
+    dict
+        ``{arm name: run directory}``.
+
+    Raises
+    ------
+    ValueError
+        For both or neither of ``--arm`` and ``--rerun``, a malformed or
+        rejected ``--arm``, ``--rerun`` without exactly one ``--binary`` and a
+        ``--repo``, a manifest without recipes, an ``--only`` name not in the
+        manifest, or banked arms with different thread counts and no
+        ``--threads``. Errors of the rerun itself propagate from `run_suite`,
+        and the partial run root is kept.
+    SuiteError
+        If a banked input on disk has a different md5 from the manifest.
     """
-    # Both are directories whose bytes ARE the reference: `run_dir` is the
-    # bank's own copy, and `source_run_dir` is the scratch run it was copied
-    # from -- which the documented `run --keep` then `bank` workflow leaves
-    # lying around, and which the manifest names. Comparing either with the
-    # manifest is a self-comparison; only the first was refused at first.
+    # The banked copy (`run_dir`) and the run it was copied from
+    # (`source_run_dir`, often still on disk after `run` then `bank`) both
+    # hold the reference bytes.
     banked = {}
     for name, rec in manifest["arms"].items():
         banked[name] = {os.path.realpath(p)
@@ -975,10 +1185,8 @@ def resolve_verify_arms(args: argparse.Namespace, manifest: dict,
     suite = {"schema": SUITE_SCHEMA,
              "arms": recipes,
              "inputs": _suite_inputs_from_manifest(manifest, args)}
-    # A `--only` name that matches nothing must NOT quietly narrow the suite to
-    # zero arms: that reaches the byte loop with an empty set and prints
-    # `0/0 files byte-identical ... VERDICT: BYTE-IDENTICAL`, exit 0 -- the
-    # same vacuous pass this whole subcommand was rewritten to make impossible.
+    # An --only name not in the manifest is rejected, so that a filter cannot
+    # narrow the comparison to nothing.
     if args.only:
         bad = [n for n in args.only if n not in recipes]
         if bad:
@@ -995,10 +1203,8 @@ def resolve_verify_arms(args: argparse.Namespace, manifest: dict,
     inputs_dir = args.inputs_dir or os.path.join(
         manifest.get("bank_dir") or "", "inputs")
 
-    # The thread count is part of the baseline -- several OpenMP reductions sum
-    # in thread-partition order -- so a rerun defaults to the count the arms
-    # were BANKED at, not to this tool's own 48. Defaulting to 48 on a bank cut
-    # at any other count guarantees a MISMATCH that says nothing about the code.
+    # The thread count is part of the baseline (OpenMP reductions sum in
+    # thread-partition order), so a rerun defaults to the banked count.
     banked_threads = {(rec.get("threads") or {}).get("omp_max_threads")
                       for rec in manifest["arms"].values()} - {None}
     threads = args.threads or "48"
@@ -1025,10 +1231,7 @@ def resolve_verify_arms(args: argparse.Namespace, manifest: dict,
         return run_suite(suite, args.repo, binary, run_root, inputs_dir,
                          names, threads, build_inputs=True, engine_args=args.engine_arg)
     except Exception:
-        # Whatever went wrong, the partial runs and their logs are the only
-        # record of it. Say where they are; the caller only prints the
-        # exception, and a temporary run root nobody names is a run root
-        # nobody finds.
+        # The partial runs and logs are kept and their location printed.
         print(f"the partial run root is at {run_root} (kept)")
         if run_root in scratch:
             scratch.remove(run_root)
@@ -1036,30 +1239,45 @@ def resolve_verify_arms(args: argparse.Namespace, manifest: dict,
 
 
 def _suite_inputs_from_manifest(manifest: dict, args) -> dict:
-    """Input build recipes for a --rerun, and a hard check on the input bytes.
+    """Input build recipes for ``verify --rerun``, after checking the input bytes.
 
-    The bank's own copies of the view-factor matrices are the correct input:
-    rebuilding them would make the comparison a test of the builder rather than
-    of the change under test. If they are present, their md5 must match what
-    the manifest recorded, or the run is silently loading a different matrix
-    than the baseline did -- the failure mode the HMAT format cannot announce
-    for itself, because a stale H-matrix cache still reports version 2.
+    The rerun loads the bank's copies of the view-factor matrices (or those in
+    ``--inputs-dir``), so that the comparison tests the change and not the
+    matrix builder. Each input present must have the md5 the manifest
+    recorded. The H-matrix file format carries no identity that would expose
+    a different matrix.
+
+    Parameters
+    ----------
+    manifest : dict
+        Baseline manifest.
+    args : argparse.Namespace
+        Options of ``verify``. ``inputs_dir`` is used.
+
+    Returns
+    -------
+    dict
+        The manifest's ``suite_inputs``, or, when it records none,
+        _DEFAULT_INPUT_RECIPES with a printed note.
+
+    Raises
+    ------
+    SuiteError
+        If an input on disk has a different md5 from the manifest.
     """
     inputs_dir = args.inputs_dir or os.path.join(
         manifest.get("bank_dir") or "", "inputs")
     for name, rec in manifest.get("inputs", {}).items():
         path = os.path.join(inputs_dir, name)
         if os.path.exists(path) and md5_file(path) != rec["md5"]:
-            # SuiteError, not ValueError: the operator asked correctly and the
-            # REFERENCE is wrong (exit 1). A wrapper that reads this as exit 2
-            # would file a corrupted view-factor matrix as a typo.
+            # SuiteError (exit 1): the request is valid and the reference is wrong.
             raise SuiteError(
                 f"input {name} at {path} has md5 {md5_file(path)[:10]}, the "
                 f"manifest banked {rec['md5'][:10]}. Loading it would compare "
                 f"against a different view-factor matrix than the baseline "
                 f"used; the HMAT format cannot announce that for itself.")
-    # A rerun of a bank whose inputs are gone must rebuild them from the
-    # suite's own recipes, and say that the matrix is a rebuild.
+    # Recipes for rebuilding inputs that are absent. `run_suite` announces a
+    # rebuild.
     recorded = manifest.get("suite_inputs") or {}
     if recorded:
         return recorded
@@ -1070,9 +1288,9 @@ def _suite_inputs_from_manifest(manifest: dict, args) -> dict:
     return _DEFAULT_INPUT_RECIPES
 
 
-#: Fallback input recipes, used only when a bank's `inputs/` copies are missing
-#: and the matrices must be rebuilt. Kept in step with
-#: `scripts/validation_arms.json`; a rebuilt matrix is announced by `run_suite`.
+#: Fallback input recipes for a manifest that records none, used only to
+#: rebuild an input that is absent. Keep in step with the ``inputs`` of
+#: scripts/validation_arms.json.
 _DEFAULT_INPUT_RECIPES = {
     "crater80N_coupled.vf": {
         "config": "examples/tutorial04_crater80N_coupled.yaml",
@@ -1087,14 +1305,36 @@ _DEFAULT_INPUT_RECIPES = {
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
+    """Compare runs with a baseline manifest, file by file, after a provenance report.
+
+    Provenance comes first. With ``--repo``, an engine commit different from
+    the banked one is reported, and a reference config that is missing or has
+    a different md5 counts as a mismatch. With ``--binary``, a different
+    binary md5, build flags or linked-library md5 is reported (a library with
+    a matching code digest is reported as built elsewhere). These binary
+    differences are reported only. Then the runs from `resolve_verify_arms`
+    are digested (`digest_run`) and compared with the banked md5s. An arm is
+    IDENTICAL when no file differs, is missing or is extra. A thread count
+    different from the banked one is reported. With
+    ``--expect-differ-if-log REGEX``, an arm whose log (``<run>/../logs/<arm>.log``)
+    matches REGEX must differ from the bank and is left out of the byte
+    tally. An unknown arm name, an arm without statistics, and a comparison
+    of zero files are mismatches. The scratch run root is deleted unless
+    ``--keep`` is given or there is a mismatch.
+
+    Returns
+    -------
+    int
+        0 when every compared file matches, else 1.
+    """
     with open(args.manifest) as fh:
         manifest = json.load(fh)
 
     problems = 0
 
-    # --- Provenance first. A byte comparison across a changed toolchain or a
-    # changed config answers a different question than the suite is asking,
-    # and the operator must be told before they read the byte verdict.
+    # Provenance first: a byte comparison across a changed toolchain or config
+    # tests something other than the change, and the reader must see that
+    # before the byte verdict.
     if not args.repo:
         print("PROVENANCE SKIPPED: no --repo given, so the reference configs "
               "were NOT checked against the banked md5s. If one of them has "
@@ -1107,10 +1347,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if args.repo:
         sha = git_sha(args.repo)
         banked_sha = manifest.get("engine_git_sha") or "unknown"
-        # provenance.txt abbreviates the sha (10 chars) while `git rev-parse`
-        # returns 40. Comparing them raw makes this warning fire on EVERY run,
-        # including a perfect match -- which trains the operator to ignore the
-        # one line that is supposed to stop them.
+        # provenance.txt records 10 characters of the commit and git gives 40,
+        # so only the common prefix is compared.
         k = min(len(sha), len(banked_sha))
         if k == 0 or sha[:k] != banked_sha[:k]:
             print(f"PROVENANCE: engine commit differs -- banked "
@@ -1147,9 +1385,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
             print(f"PROVENANCE: engine binary {key} differs -- banked "
                   f"{brec.get('md5')}, now {md5_file(spec)}.")
 
-        # Build configuration, before the bytes. `PTM_ARCH_NATIVE` alone moves
-        # bytes with no source change at all, so a byte verdict taken across it
-        # is answering a different question.
+        # Build configuration, before the bytes. PTM_ARCH_NATIVE alone changes
+        # output bytes without any source change.
         was_flags = brec.get("build_flags")
         now_flags = build_flags(spec)
         if was_flags is None:
@@ -1174,11 +1411,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
             now_lib = libs.get(lib)
             if now_lib and was.get("md5") and now_lib.get("md5") and \
                     now_lib["md5"] != was["md5"]:
-                # Same code at a different absolute build path differs in 48
-                # bytes (LC_UUID + an LC_RPATH holding the build directory).
-                # Say which of the two it is; "the library changed" and "the
-                # library was built somewhere else" are different findings and
-                # only one of them can move a result.
+                # The same code built in another directory differs only in
+                # LC_UUID and LC_RPATH. Matching code digests identify that case.
                 same_code = (was.get("text_md5") and now_lib.get("text_md5")
                              and was["text_md5"] == now_lib["text_md5"])
                 verdict = ("SAME CODE, different build path -- __TEXT,__text "
@@ -1196,16 +1430,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
                       f"binary unchanged (Embree ISA moves lunar T by "
                       f"~0.009 K). Byte-identity is NOT expected across it.")
 
-    # --- Bytes. `resolve_verify_arms` is where the runs being compared come
-    # from, and it cannot return the bank's own directories.
+    # Bytes, for the runs from `resolve_verify_arms` (never the bank's own).
     scratch: list = []
     arms = resolve_verify_arms(args, manifest, scratch)
 
     total = ident = 0
     for name, run_dir in sorted(arms.items()):
         if name not in manifest["arms"]:
-            # A typo in --arm must NOT pass silently: that is the exact failure
-            # class this tool exists to prevent.
+            # A mistyped --arm name is a mismatch, not a skipped arm.
             print(f"FAIL {name}: no such arm in the manifest "
                   f"(it has {sorted(manifest['arms'])})")
             problems += 1
@@ -1238,9 +1470,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         status = "IDENTICAL" if not (diffs or missing or extra) else "DIFFERS"
         expect_differ = False
         if args.expect_differ_if_log:
-            # The arm's own engine log decides whether a CHANGE is expected (the
-            # Indirect-aware spin-up seed default arm: an arm whose log shows the new seed acting must
-            # differ from the legacy bank; every other arm must stay identical).
+            # Whether a change is expected is read from the arm's own engine log: an
+            # arm whose log shows the change under test acting must differ from
+            # the bank, and every other arm must stay identical.
             log = os.path.join(os.path.dirname(os.path.abspath(run_dir)), "logs", name + ".log")
             if not os.path.exists(log):
                 print(f"FAIL {name}: --expect-differ-if-log given but no log at {log}; "
@@ -1255,8 +1487,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
             print(f"{label:15s} {name}: {n_match}/{n} files match (log matches "
                   f"{args.expect_differ_if_log!r}: the change under test acts here)")
             if status == "IDENTICAL":
-                problems += 1     # it claims to act and changed nothing: that is a bug
-            continue              # not part of the byte-identity tally below
+                problems += 1     # the log shows the change acting, yet nothing changed
+            continue              # left out of the byte tally below
         total += n
         ident += n_match
         print(f"{status:9s} {name}: {n_match}/{n} files match")
@@ -1278,18 +1510,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
     for name, run_dir in sorted(arms.items()):
         print(f"    {name:32s} <- {run_dir}")
 
-    # A comparison that touched nothing is not a pass. `0/0 files
-    # byte-identical ... VERDICT: BYTE-IDENTICAL` reads exactly like a real
-    # green run, and is the same shape of lie as the self-comparison this
-    # subcommand was rewritten to prevent.
+    # A comparison of zero files is not a pass.
     if total == 0:
         print("\nVERDICT: NOTHING WAS COMPARED -- 0 files across 0 arms. That "
               "is not a pass; it is a suite that did not run.")
         problems += 1
 
     for d in scratch:
-        # Never delete the fresh runs when they disagree with the bank: they
-        # are the evidence, and reproducing them costs the whole suite again.
+        # Fresh runs that disagree with the bank are kept for inspection.
         if args.keep or problems:
             print(f"scratch run root kept at {d}"
                   f"{' (MISMATCH -- kept so you can diff it)' if problems and not args.keep else ''}")
@@ -1303,7 +1531,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def cmd_equivalence(args: argparse.Namespace) -> int:
-    """Compare two finished run directories directly (N=1 vs N=4, CPU vs GPU)."""
+    """Compare the statistics of two finished runs, for example CPU and GPU.
+
+    Every comparable file under each run's ``statistics/`` (`digest_run`) must
+    exist in both and have the same md5.
+
+    Returns
+    -------
+    int
+        0 when they match, 1 otherwise.
+    """
     a, b = args.a, args.b
     da, db = digest_run(a), digest_run(b)
     missing = sorted(set(da) ^ set(db))
@@ -1324,6 +1561,10 @@ def cmd_equivalence(args: argparse.Namespace) -> int:
 
 
 def main(argv=None) -> int:
+    """Parse the command line and run the subcommand.
+
+    SuiteError and FileNotFoundError exit 1, ValueError exits 2.
+    """
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1415,7 +1656,7 @@ def main(argv=None) -> int:
     except SuiteError as exc:          # an arm failed, or its input is absent
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    except ValueError as exc:          # usage errors raised by the helpers
+    except ValueError as exc:          # usage errors and rejected requests raised by the helpers
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     except FileNotFoundError as exc:   # a missing run directory is not a pass

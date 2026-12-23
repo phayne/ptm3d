@@ -1,36 +1,41 @@
 #!/usr/bin/env python3
-"""
-R2 self-chunking acceptance suite — TURNKEY for the GPU gap.
+"""Acceptance tests for sub-dispatch chunking in the GPU thermal solver.
 
-Runs ONLY when no ptm_thermal_sim is on the GPU (it refuses otherwise). The physics review's
-bar is BIT-IDENTICAL (0 differing bytes), not a tolerance. Tests:
+The GPU thermal solver splits each dispatch into launches of at most
+PTM_MAX_TIMESTEPS_PER_DISPATCH output steps. In the option names the build
+with this chunking is "r2" and the build before it "pre-r2". Each engine run
+gets a copy of the config with output.directory set to its own directory
+under --work-dir (this needs PyYAML, otherwise the config is copied
+unchanged), and runs are compared by one md5 over statistics/*.bin. Tests A
+and B require identical bytes, not agreement within a tolerance.
 
-  A) UNCHUNKED byte-regression vs a pre-R2 build. Runs the pre-R2 binary and the
-     R2 binary with PTM_MAX_TIMESTEPS_PER_DISPATCH huge (=> single dispatch,
-     t_offset==0 path). statistics/*.bin must be byte-for-byte identical. This
-     proves the kernel t_offset arg did not perturb codegen.
+  A) pre-r2 binary vs r2 binary with a ceiling of 1e9 steps (one launch per
+     dispatch): identical statistics, so adding the chunking leaves a
+     single-launch run unchanged.
+  B) r2 binary at ceilings 240, 50 and 7 vs 1e9: identical statistics. Use a
+     config whose step count is not a multiple of 7, with ice-stability
+     accumulation and several equilibration cycles.
+  C) test_bowl_crater with a ceiling of 7 and PTM_TEST_GPU=1 (unless already
+     set): exit 0, a "[test_bowl_crater] PASS" line, and no FAILED in its
+     standard output.
+  D) the production config at --ceiling (default 240) with
+     PTM_LOG_SUBDISPATCH=1: every logged launch at most --safe-ceiling-s
+     (default 25 s) and no GPU hang message in the log. A log without
+     [subdispatch] lines fails.
 
-  B) SPLIT-vs-UNSPLIT: the R2 binary at PTM_MAX_TIMESTEPS_PER_DISPATCH in
-     {huge, 240, 50, 7}. Every split run must be byte-identical to the huge
-     (unsplit) baseline. Use a config that exercises: ragged last chunk
-     (timesteps % 7 != 0), the Schorghofer/ice accumulator (accum boundary
-     crossing), and equilibration cycles (multi-cycle).
+Does not start (exit 1) while any process whose command line contains
+"ptm_thermal_sim --config" is running, unless --force is given. This
+script's own command line counts, so no argument of it may directly
+follow a ptm_thermal_sim path with --config. Exits 0 when every test that
+ran passed, else 1. C without --bowl-bin and D without --prod-config
+count as passed.
 
-  C) BOWL-CRATER with chunking forced ON (PTM_MAX_TIMESTEPS_PER_DISPATCH=7): the
-     analytic radiation gate must still PASS.
-
-  D) WEDGE-EFFICACY on the production config: run with the profiled ceiling and
-     PTM_LOG_SUBDISPATCH=1; assert every sub-dispatch wall stayed under the
-     safe ceiling (proves the wedge is actually prevented).
-
-Usage (after the year-long run + radoff finish, GPU free):
-    python3 scripts/ptm_r2_acceptance.py \
-        --r2-bin      build/bin/ptm_thermal_sim \
-        --pre-r2-bin  ~/projects/ptm-bin/ptm_thermal_sim \
-        --config      <small test config with eq cycles + ice accumulator, ts%7!=0> \
-        --bowl-bin    build/bin/test_bowl_crater \
-        --prod-config <production config> \
-        --work-dir    /tmp/r2_accept --tests ABCD
+Usage:
+    python3 scripts/ptm_r2_acceptance.py --config <test config>
+        --r2-bin build/bin/ptm_thermal_sim
+        --pre-r2-bin <pre-r2 build>/bin/ptm_thermal_sim
+        --bowl-bin build/bin/test_bowl_crater
+        --prod-config <production config> --work-dir /tmp/r2_accept --tests ABCD
 """
 from __future__ import annotations
 import argparse
@@ -46,6 +51,7 @@ HUGE = 1_000_000_000
 
 
 def gpu_busy() -> bool:
+    """True when ``pgrep -f "ptm_thermal_sim --config"`` finds a process, False also when pgrep fails."""
     try:
         out = subprocess.run(["pgrep", "-f", "ptm_thermal_sim --config"],
                              capture_output=True, text=True)
@@ -55,7 +61,19 @@ def gpu_busy() -> bool:
 
 
 def stats_digest(run_dir: Path) -> str | None:
-    """md5 over the sorted statistics/*.bin so two runs can be compared byte-exact."""
+    """One md5 over the names and bytes of ``statistics/*.bin``, in name order.
+
+    Parameters
+    ----------
+    run_dir : pathlib.Path
+        Run output directory.
+
+    Returns
+    -------
+    str or None
+        Hex digest, or None when there is no ``statistics/`` directory or no
+        ``.bin`` file in it.
+    """
     sdir = run_dir / "statistics"
     if not sdir.is_dir():
         return None
@@ -71,13 +89,35 @@ def stats_digest(run_dir: Path) -> str | None:
 
 def run_sim(bin_path: Path, config: Path, out_dir: Path, ceiling: int | None,
             log_sub: bool = False) -> int:
+    """Run the engine once into ``out_dir``, logging to ``out_dir/run.log``.
+
+    Parameters
+    ----------
+    bin_path : pathlib.Path
+        Engine executable.
+    config : pathlib.Path
+        Config, copied to ``out_dir/config.yaml`` with ``output.directory``
+        set to ``out_dir`` (`_rewrite_output_dir`).
+    out_dir : pathlib.Path
+        Run directory, created if absent.
+    ceiling : int or None
+        PTM_MAX_TIMESTEPS_PER_DISPATCH for the run. None leaves the inherited
+        environment as it is.
+    log_sub : bool, optional
+        Set PTM_LOG_SUBDISPATCH=1. Default False.
+
+    Returns
+    -------
+    int
+        Engine exit code.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     if ceiling is not None:
         env["PTM_MAX_TIMESTEPS_PER_DISPATCH"] = str(ceiling)
     if log_sub:
         env["PTM_LOG_SUBDISPATCH"] = "1"
-    # The config must point output at out_dir; we copy+rewrite output.directory.
+    # Each run gets its own config copy with output.directory set to out_dir.
     cfg = out_dir / "config.yaml"
     _rewrite_output_dir(config, cfg, out_dir)
     log = out_dir / "run.log"
@@ -87,17 +127,20 @@ def run_sim(bin_path: Path, config: Path, out_dir: Path, ceiling: int | None,
 
 
 def _rewrite_output_dir(src: Path, dst: Path, out_dir: Path):
+    """Write ``src`` to ``dst`` with ``output.directory`` set to ``out_dir``, or copy it unchanged without PyYAML."""
     try:
         import yaml
         cfg = yaml.safe_load(src.read_text())
         cfg.setdefault("output", {})["directory"] = str(out_dir)
         dst.write_text(yaml.safe_dump(cfg, sort_keys=False))
     except Exception:
-        # No yaml or unparseable -> copy verbatim and rely on the config's own dir.
+        # Without PyYAML, or for a config it cannot parse, the copy is
+        # unchanged and the run writes to the config's own output.directory.
         shutil.copy2(src, dst)
 
 
 def test_A(args, work: Path) -> bool:
+    """Test A: pre-r2 and r2 with one launch give identical statistics digests (False if missing)."""
     print("\n=== TEST A: unchunked byte-regression (R2 huge-ceiling) vs pre-R2 ===")
     pre = work / "A_pre_r2"
     r2 = work / "A_r2_unsplit"
@@ -111,6 +154,7 @@ def test_A(args, work: Path) -> bool:
 
 
 def test_B(args, work: Path) -> bool:
+    """Test B: r2 at ceilings 240, 50 and 7 gives the statistics digest of one launch."""
     print("\n=== TEST B: split-vs-unsplit (ceilings huge,240,50,7) ===")
     base = work / "B_huge"
     run_sim(Path(args.r2_bin), Path(args.config), base, ceiling=HUGE)
@@ -130,19 +174,18 @@ def test_B(args, work: Path) -> bool:
 
 
 def test_C(args, work: Path) -> bool:
+    """Test C: test_bowl_crater passes with a ceiling of 7. Returns True without --bowl-bin."""
     print("\n=== TEST C: bowl-crater with chunking forced ON (ceiling=7) ===")
     if not args.bowl_bin:
         print("  C: SKIP (no --bowl-bin)"); return True
     env = dict(os.environ); env["PTM_MAX_TIMESTEPS_PER_DISPATCH"] = "7"
-    # The GPU arm of test_bowl_crater is opt-in; this test exists to exercise it.
+    # The GPU arm of test_bowl_crater runs only on request, and it is the arm
+    # this test is for.
     env.setdefault("PTM_TEST_GPU", "1")
     r = subprocess.run([str(args.bowl_bin)], capture_output=True, text=True, env=env)
-    # test_bowl_crater now aggregates its sub-test verdicts and returns nonzero
-    # if any failed, so the exit code is the primary gate. Keep a log check too,
-    # because a future edit that drops the assertions would exit 0 again -- but
-    # match the one explicit verdict line rather than scanning the whole stream
-    # for the word "FAIL". The old heuristic upper-cased everything, so any
-    # summary phrased "0 failed" scored a green run as a failure.
+    # The exit code is the main verdict. The "[test_bowl_crater] PASS" line is
+    # also required, so that a test that stopped asserting would not pass, and
+    # FAILED anywhere in stdout fails. "0 failed" in a summary is not a failure.
     verdict_pass = any(l.startswith("[test_bowl_crater] PASS") for l in r.stdout.splitlines())
     saw_failed_verdict = "FAILED" in r.stdout  # a skipped GPU arm prints SKIPPED, never this
     passed = r.returncode == 0 and verdict_pass and not saw_failed_verdict
@@ -152,6 +195,12 @@ def test_C(args, work: Path) -> bool:
 
 
 def test_D(args, work: Path) -> bool:
+    """Test D: every logged launch of the production run is within the budget, with no GPU hang.
+
+    The budget is ``--safe-ceiling-s``. A hang is "gpusKillClientExt" or
+    "GPU hang" in the log. No ``[subdispatch]`` line gives False. Returns
+    True without ``--prod-config``.
+    """
     print("\n=== TEST D: wedge-efficacy on the production config ===")
     if not args.prod_config:
         print("  D: SKIP (no --prod-config)"); return True
@@ -176,6 +225,7 @@ def test_D(args, work: Path) -> bool:
 
 
 def main(argv=None):
+    """Run the tests named in ``--tests``. Returns 0 when every test that ran passed, else 1."""
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--r2-bin", required=True)

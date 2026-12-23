@@ -1,27 +1,15 @@
 #!/usr/bin/env python3
-"""Self-test for scripts/ptm_validate_baseline.py. No pytest, no deps, no engine.
+"""Self-test of scripts/ptm_validate_baseline.py on a synthetic bank.
 
-WHAT THIS FILE IS FOR
----------------------
-On 2026-09-04 the validation suite's own `verify` subcommand was found to be
-comparing the baseline with itself. With no `--arm`, it resolved the runs to
-compare as `{k: v["run_dir"] for k, v in manifest["arms"].items()}` -- the
-manifest's own recorded directories -- so it re-digested the banked runs and
-reported `330/330 files byte-identical across 13 arm(s)`, `VERDICT:
-BYTE-IDENTICAL`, from a tree nine merges past the bank. That was the command
-`docs/dev/validation-baselines.md` printed and the `ptm-validate` skill called the
-fast path. It could not fail, and it was read as a pass.
-
-A fix to a gate is worth nothing without an arm that fails when the gate does,
-so the load-bearing test here is `doctored_bank_copy_MISMATCHES`: take a
-scratch copy of a real bank, change ONE BYTE inside one output file, and demand
-a MISMATCH verdict and a non-zero exit. `vacuity_control` is its complement --
-it re-derives what the old code did, and shows it reports zero differences no
-matter what, which is what makes the doctored arm meaningful rather than
-decorative.
-
-Everything runs on a synthetic bank built in a temporary directory: no engine,
-no GPU, no science data.
+Builds a two-arm bank in a temporary directory (no engine, GPU or science
+data) and runs the tool as a subprocess, checking exit codes and output. The
+central case flips one bit in one output file and requires a MISMATCH verdict
+with exit 1. A control shows that comparing a manifest with its own run
+directories finds no difference whatever the files hold, which is why
+`verify` rejects those directories. The file also checks the bank's write
+protection, the rejected requests of `verify` and `run`, `equivalence`, the library
+code digest, and `fetch_kernels.link_from`. The checks run at import, print
+PASS or FAIL each, and the script exits 1 if any failed. Needs no pytest.
 
 Usage:  python3 scripts/test_ptm_validate_baseline.py
 """
@@ -41,6 +29,7 @@ KERNELS = os.path.join(HERE, "fetch_kernels.py")
 
 
 def _load(name, path):
+    """Import the module at ``path`` under ``name``."""
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -54,6 +43,7 @@ _fail = 0
 
 
 def check(cond, what):
+    """Print PASS or FAIL for one check and count the failures."""
     global _fail
     if cond:
         print(f"  PASS  {what}")
@@ -63,7 +53,7 @@ def check(cond, what):
 
 
 def run_tool(*argv):
-    """Invoke the tool as a subprocess: the exit code is part of the contract."""
+    """Run the tool as a subprocess and return (exit code, stdout + stderr)."""
     proc = subprocess.run([sys.executable, TARGET] + list(argv),
                           capture_output=True, text=True)
     return proc.returncode, proc.stdout + proc.stderr
@@ -73,6 +63,12 @@ def run_tool(*argv):
 # A synthetic bank: two arms, each with a statistics/ tree including _raw/.
 # ---------------------------------------------------------------------------
 def make_run(root, seed):
+    """Write a synthetic run directory whose file contents depend on ``seed``.
+
+    Three comparable files (one under ``statistics/_raw/``), plus
+    ``provenance.txt`` and ``statistics/manifest.json``, which are not
+    compared. Returns ``root``.
+    """
     os.makedirs(os.path.join(root, "statistics", "_raw"), exist_ok=True)
     for name in ("temperature_max.bin", "illumination_avg.bin"):
         with open(os.path.join(root, "statistics", name), "wb") as fh:
@@ -80,7 +76,7 @@ def make_run(root, seed):
     with open(os.path.join(root, "statistics", "_raw",
                            "temperature_sum.bin"), "wb") as fh:
         fh.write(b"\x20\x00\x00\x00" + (seed + "raw").encode() * 64)
-    # The two files digest_run must IGNORE, in the two places they appear.
+    # Two files digest_run must not count, one beside statistics/ and one in it.
     with open(os.path.join(root, "provenance.txt"), "w") as fh:
         fh.write("engine_git_sha=deadbeef01\nomp_max_threads=48\n"
                  f"wall_clock={seed}\n")
@@ -209,9 +205,9 @@ check("no such arm in the manifest" in out, "and says so")
 
 # ---------------------------------------------------------------------------
 print("\n=== vacuity control: what the OLD code compared ===")
-# Re-derive the old resolution rule and show it can never disagree: this is the
-# reason the doctored arm above is the real test and a green bare `verify`
-# never was.
+# Comparing the manifest's own run directories with it finds no difference
+# whatever the engine does. This is why verify rejects them, and why the
+# flipped bit above is the case that can fail.
 old_style = {k: v["run_dir"] for k, v in banked["arms"].items()}
 diffs = 0
 for name, run_dir in old_style.items():
@@ -262,9 +258,8 @@ check(rc == 1 and "NOT EQUIVALENT" in out,
 
 # ---------------------------------------------------------------------------
 print("\n=== a filter that matches nothing must not report a pass ===")
-# Found in review, and it is the SAME failure class as the bug above: with a
-# --only that matches no banked arm, the byte loop ran over zero arms and
-# printed `0/0 files byte-identical ... VERDICT: BYTE-IDENTICAL`, exit 0.
+# An --only that matches no banked arm must not leave an empty comparison
+# that reports a pass.
 rc, out = run_tool("verify", "--manifest", manifest, "--rerun",
                    "--binary", fake_binary, "--repo", repo,
                    "--only", "arm_alfa")
@@ -273,9 +268,8 @@ check("VERDICT: BYTE-IDENTICAL" not in out,
       "and never reports a pass over nothing")
 
 print("\n=== the run that PRODUCED the bank is a self-comparison too ===")
-# `bank` records source_run_dir, and the documented workflow (`run --keep`,
-# then `bank`) leaves that directory on disk. Comparing it with the manifest
-# is byte-identical by construction.
+# `bank` records source_run_dir, which `run` then `bank` leaves on disk. It
+# holds the reference bytes, so verify must reject it.
 source_dir = banked["arms"]["arm_alpha"]["source_run_dir"]
 check(os.path.realpath(source_dir) == os.path.realpath(
           os.path.join(src_root, "arm_alpha")),
@@ -285,8 +279,8 @@ rc, out = run_tool("verify", "--manifest", manifest,
 check(rc == 2, f"--arm pointed at the bank's SOURCE run exits 2 (got {rc})")
 
 print("\n=== re-banking must not eat the bank before it checks ===")
-# copy_run_into_bank stages and swaps. A re-bank of an arm with FEWER files
-# used to merge, leaving the old files in place and only then failing.
+# copy_run_into_bank stages and swaps, so re-banking an arm with fewer files
+# replaces it rather than merging into it.
 shrunk = os.path.join(tmp, "shrunk", "arm_alpha")
 shutil.copytree(os.path.join(src_root, "arm_alpha"), shrunk)
 os.remove(os.path.join(shrunk, "statistics", "illumination_avg.bin"))
@@ -312,9 +306,8 @@ check(rc == 0 and len(vb.digest_run(os.path.join(bank, "runs", "arm_alpha"))) ==
 os.remove(os.path.join(bank, "baseline_manifest_reshape.json"))
 
 print("\n=== a missing --inputs-dir is caught BEFORE anything is built ===")
-# `run` used to resolve {input:NAME} to a bare relative filename, BUILD the
-# view-factor matrix into the repository root (minutes to hours), and only then
-# raise on the argument that had been missing from the start.
+# `run` must reject a missing --inputs-dir before it builds any view-factor
+# matrix, and must write nothing into the repository root.
 suite_path = os.path.join(tmp, "suite.json")
 json.dump({"schema": vb.SUITE_SCHEMA,
            "inputs": {"thing.vf": {"config": "c.yaml", "args": ["-o", "{self}"]}},
@@ -365,9 +358,8 @@ check(rc == 1, f"a corrupted bank input exits 1 (the reference is wrong), "
 check("the manifest banked" in out, "and names both digests")
 
 print("\n=== the code digest must never manufacture a hash ===")
-# md5("") is a perfectly good-looking hex string, and two libraries this
-# failed to read would have compared EQUAL on it -- a provenance check that
-# passes precisely when it did not run.
+# md5("") would compare equal for two libraries that could not be read, so
+# the code digest of an unreadable file must be empty.
 check(vb.text_digest(os.path.join(tmp, "no-such-library.dylib")) == "",
       "text_digest of an unreadable file is empty, not md5('')")
 check(vb.text_digest(fake_binary) == "",
@@ -425,7 +417,7 @@ else:
 
 
 def test_ptm_validate_baseline():
-    """The verdict, for a collector rather than a shell."""
+    """Every check above passed. The checks run at import, and this reports them to pytest."""
     assert _fail == 0, f"{_fail} ptm_validate_baseline self-test(s) failed"
 
 

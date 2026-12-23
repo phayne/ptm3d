@@ -1,32 +1,27 @@
 #!/usr/bin/env python3
-"""ptm_qa.py — machine-readable correctness gates for PTM3D outputs.
+"""Correctness checks for PTM3D outputs, with machine-readable verdicts.
 
-Why this exists
----------------
-The crew's correctness rules were written down, repeatedly, and skimmed past. On
-2026-07-09 a runner agent was asked three times, with sharpened wording and the checks
-hoisted to the top of its brief, what it must verify before reporting a "noisy IR"
-product. All three times it missed the two decisive checks. A boolean fact must be
-**computed and cited**, never remembered.
+The check subcommands print one line per check (ok, warn or FAIL), write the
+same results as a JSON report, and exit non-zero when a check fails, so that a
+result can be cited from a file. The thresholds were set on archived runs, and
+`selftest` replays those runs against them.
 
-So: every check here emits JSON and a non-zero exit status on failure. Downstream skills
-(`ptm-analyze`, `ptm-validate`) refuse to report a product that has no passing artifact
-from this tool. The rule binds because the violation is detectable by someone other than
-the agent that broke it.
+Subcommands:
+  thermal   RUN_DIR               statistics/*.bin: face count, NaN, uncomputed
+                                  faces, Tmin bound, never-lit faces against the
+                                  indirect flux they absorb, inversions
+  derived   --parent P --derived D   a derived FITS product differs from its parent
+  signal    PATH                  an on-body FITS field is nonzero and varied
+  manifest  OUT_DIR               record commit, binary and library md5s
+  liveness  DIR                   job state from DIR/progress.json
+  figure    FIGURE                record, or --check, what produced a figure
+  precommit --snapshot | --verify   find staged hunks older than the snapshot
+  precommit-selftest              exercise precommit on scratch repositories
+  selftest                        run the checks on the archived runs
 
-Thresholds are DERIVED FROM REAL FIXTURES, not invented — see `--selftest`.
-
-Subcommands
------------
-  thermal   <run_dir>                 statistics/*.bin: coherence, inversions, ranges
-                                      (never-lit faces are judged against the
-                                       indirect flux they receive -- the never-lit coherence check)
-  derived   --parent P --derived D    a derived product must differ from its parent
-  signal    <fits|dir>                on-body field is non-zero; degeneracy metrics
-  manifest  <out_dir> --binary B      record what produced an output directory
-  selftest                            run every gate against the archived fixtures
-
-Exit status: 0 = all checks PASS (warnings allowed), 1 = at least one FAIL, 2 = usage.
+Exit status: 0 when every check passes (warnings allowed), 1 when a check fails,
+2 for a usage error or a precommit that could not run. liveness exits 0 for
+RUNNING and DONE, 1 for FAILED, SIM_DOWN and WEDGE_SUSPECT, and 3 for UNKNOWN.
 """
 from __future__ import annotations
 
@@ -42,7 +37,7 @@ from datetime import datetime, timezone
 
 try:
     import numpy as np
-except ModuleNotFoundError:  # actionable instead of a bare traceback
+except ModuleNotFoundError:  # exit 2 with an install hint
     sys.stderr.write(
         "ptm_qa.py needs NumPy, which is not installed in this interpreter\n"
         f"  ({sys.executable}).\n"
@@ -51,63 +46,81 @@ except ModuleNotFoundError:  # actionable instead of a bare traceback
     )
     raise SystemExit(2)
 
-# --- thresholds, each traceable to a measurement on an archived fixture -------------
-# never-lit faces receive zero direct solar; WITH NO INDIRECT FLUX their Tmin
-# must be nearly uniform. Measured on 623 Chimaera (18,304 faces, no radiation
-# coupling, no indirect-band statistics):
-#     broken binary 5bfbdbe -> std = 18.00 K      (scrambled shadow-face seeds)
-#     fixed  binary 79f091e -> std =  0.96 K
-# 3.0 K sits ~3x above the good run and ~6x below the broken one.
-#
-# this threshold is only meaningful on faces that receive NO indirect
-# flux. Applied to every never-lit face it fails valid radiation-coupled runs --
-# measured on the site A flux-cube run (2,397,890 faces, corrected VF v3): 10,707
-# never-lit faces, std 8.17 K, of which the 9 with identically zero indirect flux
-# have std 0.0020 K and the other 10,698 track their own indirect flux. Worse, it
-# fails in the WRONG DIRECTION: with an EMPTY view-factor matrix every never-lit
-# face sits at exactly T_geo, std 0.00 K, and this check PASSES. See
-# `_never_lit_checks`.
+# --- thresholds of the thermal checks ---------------------------------------------
+# Largest standard deviation of Tmin [K] allowed among never-lit faces that
+# receive no indirect flux. Such faces have identical forcing, so scatter among
+# them points to an initial-condition or forcing defect. On the 623 Chimaera
+# selftest run (no radiation coupling) a healthy field gives 0.96 K and a field
+# with scrambled shadowed-face seeds 18 K. Never-lit faces that do receive
+# indirect flux differ legitimately and are judged against their own
+# equilibrium bracket instead (`_never_lit_checks`). An empty view-factor
+# matrix gives zero scatter, so this threshold alone cannot detect it.
 COHERENCE_MAX_K = 3.0
-CMB_K = 2.7          # below this a temperature is not physical; treat as uncomputed
-TMAX_K = 500.0
-INVALID_FRAC_FAIL = 1e-3   # 1 invalid face in 18,304 is a warning, not a failure
-INVERSION_TOL_K = 0.5
+CMB_K = 2.7          # a face with Tmin at or below this [K] counts as uncomputed
+TMAX_K = 500.0       # a computed face with Tmin above this [K] fails
+INVALID_FRAC_FAIL = 1e-3   # uncomputed fraction at which the check fails (smaller warns)
+INVERSION_TOL_K = 0.5      # margin [K] of the inversion and bracket comparisons
 
-SIGMA = 5.670374419e-8     # Stefan-Boltzmann, W m-2 K-4
-#: Emissivity used to invert absorbed flux into an equilibrium temperature. The
-#: value the built-in bodies use. T_eq scales as eps^(-1/4), so the whole range
-#: 0.85-1.00 moves the bracket by under 3%; measured on site A the below-bracket
-#: count is 0 for every eps in that range and for every internal-flux choice
-#: from 0 to the lunar 0.018 W/m^2, i.e. the gate does not turn on this number.
+SIGMA = 5.670374419e-8     # Stefan-Boltzmann constant [W m^-2 K^-4]
+#: Emissivity for converting absorbed flux into an equilibrium temperature
+#: (--emissivity). T_eq scales at most as eps^(-1/4), so any value from 0.85 to
+#: 1.00 moves the bracket by less than 3 % from this default.
 DEFAULT_EMISSIVITY = 0.95
-#: A never-lit face counts as UNFORCED when the absorbed indirect flux it
-#: receives is zero at every step of the statistics window. Exactly zero, not
-#: "small": these are the faces the coherence threshold above was calibrated on,
-#: and any nonzero forcing is exactly what the bracket check below handles.
+#: A never-lit face is unforced when its largest absorbed indirect flux over
+#: the statistics window is at most this value [W m^-2], that is, zero at every
+#: step. Any nonzero forcing is handled by the bracket check.
 UNFORCED_FLUX_W = 0.0
-#: Fraction of forced never-lit faces allowed above the bracket before it is
-#: worth a warning. Above the high end is NOT energy-forbidden -- it is a face
-#: still cooling from a season when it was lit, the same lag that makes the
-#: inversion check below a WARN on a short window. Measured on site A: 9 of
-#: 10,694, 0.08%. A shuffled copy of the same field gives 6.0%.
+#: Fraction of forced never-lit faces above the high end of their bracket
+#: above which the bracket check warns. A face above the bracket is still cooling
+#: from an earlier lit period (thermal lag), which is not an energy violation.
 LAG_FRAC_WARN = 0.01
 
 
 class Report:
+    """Results of one subcommand, printed and written as a JSON report.
+
+    Parameters
+    ----------
+    subject : str
+        What is checked, for example a run directory.
+    kind : str
+        Report type stored in the JSON, for example ``"thermal-statistics"``.
+    """
+
     def __init__(self, subject: str, kind: str):
         self.d = {"tool": "ptm_qa", "kind": kind, "subject": subject,
                   "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                   "checks": []}
 
     def add(self, name, status, measured=None, threshold=None, note=""):
+        """Append one check result.
+
+        The arguments are the check name, its status (``"PASS"``, ``"WARN"``
+        or ``"FAIL"``), the value found and the threshold it was compared
+        with (both optional, printed as given), and a note printed under the
+        check.
+        """
         self.d["checks"].append({"check": name, "status": status, "measured": measured,
                                  "threshold": threshold, "note": note})
 
     @property
     def failed(self):
+        """Checks with status FAIL."""
         return [c for c in self.d["checks"] if c["status"] == "FAIL"]
 
     def finish(self, out_path):
+        """Set the verdict, write the JSON report and print every check.
+
+        Parameters
+        ----------
+        out_path : str or None
+            JSON file to write. None or empty writes no file.
+
+        Returns
+        -------
+        int
+            1 if any check failed, else 0.
+        """
         self.d["verdict"] = "FAIL" if self.failed else "PASS"
         self.d["n_fail"] = len(self.failed)
         if out_path:
@@ -125,6 +138,10 @@ class Report:
 
 # ------------------------------------------------------------------ helpers
 def mesh_face_count(run_dir):
+    """Face count from the ``element face`` line of ``run_dir/mesh.ply``.
+
+    Returns None when the file is absent or its header has no such line.
+    """
     p = os.path.join(run_dir, "mesh.ply")
     if not os.path.exists(p):
         return None
@@ -139,15 +156,30 @@ def mesh_face_count(run_dir):
 
 
 def stat(run_dir, name):
-    """Read a statistics binary.
+    """Read one per-face statistics file of a run.
 
-    FORMAT (see docs/KNOWN_LIMITATIONS.md):
-        [int32 n_faces][float32 x n_faces]
-    The naive `np.fromfile(p, dtype="<f4")` recipe -- which is what `ptm-analyze`'s
-    SKILL.md prescribed -- reads that 4-byte header as a *temperature* and shifts every
-    face by one index. Confirmed on 5/5 runs across both the generic-body and planetary
-    paths (Chimaera, Justitia, Ousha, polar landing sites, Moon3D). The header value equals the mesh
-    face count exactly, which is how the format was identified.
+    The file holds a 4-byte little-endian face count followed by that many
+    little-endian float32 values. The count is read here as int32. The engine
+    writes it as uint32, which has the same bytes for any count below 2^31.
+    Reading the file as float32 from the first byte would take the count for a
+    value and shift every face by one.
+
+    Parameters
+    ----------
+    run_dir : str
+        Run output directory.
+    name : str
+        File name under ``statistics/``, for example ``temperature_min.bin``.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        Values, shape ``(n_faces,)``, float32, or None if the file is absent.
+
+    Raises
+    ------
+    ValueError
+        If the count differs from the number of values.
     """
     p = os.path.join(run_dir, "statistics", name)
     if not os.path.exists(p):
@@ -160,11 +192,13 @@ def stat(run_dir, name):
 
 
 def stat_header(run_dir, name):
+    """Face count in the header of ``run_dir/statistics/name``, or None if absent."""
     p = os.path.join(run_dir, "statistics", name)
     return int(np.fromfile(p, dtype="<i4", count=1)[0]) if os.path.exists(p) else None
 
 
 def md5(path):
+    """MD5 hex digest of a file."""
     h = hashlib.md5()
     with open(path, "rb") as fh:
         for blk in iter(lambda: fh.read(1 << 20), b""):
@@ -173,18 +207,32 @@ def md5(path):
 
 
 def indirect_absorbed(run_dir, which):
-    """Absorbed indirect flux per face for `which` in {min, avg, max}, or None.
+    """Absorbed indirect flux per face, summed over the two radiosity bands.
 
-    ``indirect_solar`` and ``indirect_ir`` are the two radiosity bands, and the
-    engine stores them ABSORBED -- (1-A)*sum_j F_ij B^vis_j and eps*sum_j F_ij
-    B^ir_j -- not incident (ptm_thermal_sim.cpp:12429-12441). Their sum is
-    exactly the flux coupled into the surface boundary condition, which is what
-    makes the closed-form bracket below a statement about the same quantity the
-    solver used rather than a reconstruction of it.
+    The engine stores ``indirect_solar`` and ``indirect_ir`` as absorbed fluxes,
+    (1 - A) sum_j F_ij B_vis,j and eps sum_j F_ij B_ir,j, so their sum is the
+    indirect flux coupled into the surface boundary condition. Runs without
+    radiation exchange, gray runs, and runs whose multi-GPU pool returned no
+    bands do not write these files.
 
-    None when either band is absent: radiation-off, gray-radiosity and
-    multi-GPU-pool runs omit them by design (ptm_thermal_sim.cpp:21754), and a
-    run that did not record them cannot have its faces attributed.
+    Parameters
+    ----------
+    run_dir : str
+        Run output directory.
+    which : {"min", "avg", "max"}
+        Statistic to read.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        ``indirect_solar_<which>.bin + indirect_ir_<which>.bin``, shape
+        ``(n_faces,)``, float64 [W m^-2], or None if either file is absent.
+
+    Raises
+    ------
+    ValueError
+        If the two files hold different face counts, or a file's count
+        disagrees with its values.
     """
     s = stat(run_dir, f"indirect_solar_{which}.bin")
     i = stat(run_dir, f"indirect_ir_{which}.bin")
@@ -197,13 +245,23 @@ def indirect_absorbed(run_dir, which):
 
 
 def radiation_declared(run_dir):
-    """True/False if the run's own config says radiation was on, else None.
+    """Whether the configuration saved with a run enables radiation exchange.
 
-    A shallow read of the `radiation:` block -- the first `enabled:` under it --
-    rather than a YAML parse, because this tool has no YAML dependency and the
-    question is one boolean. None means "no config beside the output", which is
-    the case for the archived EMA fixtures; the caller says so rather than
-    assuming either answer.
+    Looks for ``config_used.yaml``, ``config.yaml`` and ``run_config.yaml`` in
+    the run directory, in that order, and reads the first indented
+    ``enabled:`` line under a top-level ``radiation:`` line. The file is read as
+    text, so no YAML library is needed. ``true``, ``yes``, ``on`` and ``1`` in
+    any case count as enabled.
+
+    Parameters
+    ----------
+    run_dir : str
+        Run output directory.
+
+    Returns
+    -------
+    bool or None
+        The setting, or None when no readable file has such a line.
     """
     for name in ("config_used.yaml", "config.yaml", "run_config.yaml"):
         p = os.path.join(run_dir, name)
@@ -228,25 +286,31 @@ def radiation_declared(run_dir):
 
 
 def equilibrium_bracket(f_lo, f_hi, floor_k, emissivity):
-    """[T_eq(min forcing), T_eq(max forcing)] for a face with no direct sun.
+    """Equilibrium temperatures of a face without direct sunlight at its lowest and highest forcing.
 
-    At equilibrium the surface radiates what it absorbs plus what conducts up
-    from below::
+    At equilibrium the surface emits what it absorbs plus the heat conducted
+    from below, eps sigma T^4 = F + Q_b, with Q_b written as
+    eps sigma T_floor^4, so T_eq(F) = (T_floor^4 + F/(eps sigma))^(1/4). The
+    surface relaxes toward the instantaneous T_eq. A minimum temperature below
+    T_eq of the lowest forcing therefore violates the energy balance once the
+    column has reached its periodic state. A column still colder than that
+    from its initial condition can also lie there. A minimum above T_eq of the
+    highest forcing is thermal lag, a face still cooling from an earlier lit
+    period or from a warmer column.
 
-        eps*sigma*T^4 = F_absorbed + Q_b,    Q_b = eps*sigma*T_floor^4
+    Parameters
+    ----------
+    f_lo, f_hi : numpy.ndarray
+        Lowest and highest absorbed flux of each face [W m^-2].
+    floor_k : float
+        T_floor [K].
+    emissivity : float
+        Surface emissivity.
 
-    so ``T_eq(F) = (T_floor^4 + F/(eps*sigma))^(1/4)``. The forcing varies over
-    the window, and the interval between its extremes is INVARIANT for the
-    surface: the solver drives T toward the instantaneous T_eq, so a face that
-    is inside cannot leave. Tmin therefore belongs inside the bracket.
-
-    The two ends are not equally strong, and the check treats them differently:
-
-    * BELOW the low end is energy-forbidden. A face cannot be colder than
-      equilibrium with the least forcing it ever receives.
-    * ABOVE the high end is thermal lag -- a face still cooling from a season
-      when it was lit, or from deeper in the column. Legitimate, and reported
-      as a count rather than a failure.
+    Returns
+    -------
+    tuple of numpy.ndarray
+        T_eq(f_lo) and T_eq(f_hi) [K].
     """
     a = emissivity * SIGMA
     base = float(floor_k) ** 4
@@ -254,12 +318,35 @@ def equilibrium_bracket(f_lo, f_hi, floor_k, emissivity):
 
 
 def _fits_frames(path):
+    """The ``*.fits`` files of a directory sorted by name, or ``[path]`` for a file."""
     if os.path.isdir(path):
         return sorted(glob.glob(os.path.join(path, "*.fits")))
     return [path]
 
 
 def _read(fp, ext):
+    """Read one HDU of a FITS frame, with its FACE_IDX HDU when present.
+
+    Parameters
+    ----------
+    fp : str
+        FITS file. Needs astropy.
+    ext : str
+        HDU name, for example ``"TEMP_K"``.
+
+    Returns
+    -------
+    data : numpy.ndarray
+        The HDU data as float.
+    face : numpy.ndarray or None
+        Facet index of each pixel (negative off the body), or None without a
+        FACE_IDX HDU.
+
+    Raises
+    ------
+    KeyError
+        If the file has no HDU named ``ext``.
+    """
     from astropy.io import fits
     with fits.open(fp) as h:
         names = [x.name for x in h]
@@ -272,45 +359,55 @@ def _read(fp, ext):
 
 # ------------------------------------------------------------------ thermal
 def _never_lit_checks(r, run, args, valid, tv, never):
-    """The never-lit coherence check. Judge never-lit faces against the forcing they actually get.
+    """Add the never-lit face checks to a thermal report.
 
-    The original check was one line -- ``std(Tmin) <= 3 K`` over every face with
-    ``direct_solar_max == 0`` -- and it was right about the run it was calibrated
-    on and wrong about every radiation-coupled one. On the site A flux-cube run it
-    measured 8.17 K and failed a product that 57 other checks passed. The scatter
-    was real and it was PHYSICS: those faces are lit by neighboring terrain, they
-    have different neighbors, so they sit at different temperatures.
+    Never-lit faces (``direct_solar_max == 0``) are judged against the indirect
+    flux they absorb, from the ``indirect_solar`` and ``indirect_ir`` statistics.
+    Faces whose largest absorbed indirect flux is zero (unforced) have identical
+    forcing, so the standard deviation of their Tmin must not exceed
+    ``args.coherence_max_k``. With fewer than 8 such faces this check gives a
+    WARN. Faces with indirect flux (forced) fail when Tmin lies more than
+    INVERSION_TOL_K below T_eq of their lowest forcing (`equilibrium_bracket`).
+    Temperatures computed without the indirect flux that the bands record
+    (flux recorded but not coupled into the boundary condition) put nearly
+    all of them there. An empty view-factor matrix gives zero bands, so
+    every never-lit face is then unforced. Forced faces
+    more than INVERSION_TOL_K above T_eq of their highest forcing are counted,
+    with a WARN when they exceed the fraction LAG_FRAC_WARN. T_floor is the
+    lowest Tmin of the unforced faces, or 0 K when there are none.
 
-    Raising the threshold would have been a clamp, and a clamp in the wrong
-    direction. With an EMPTY view-factor matrix every never-lit face sits at
-    exactly the geothermal floor, ``std = 0.00 K``, and the old check PASSES the
-    one failure it most needs to catch. So the fix is to ask a question the
-    forcing can answer:
+    The bracket uses the sum of the two bands' minima and the sum of their
+    maxima. These lie at or below the minimum, and at or above the maximum, of
+    the total, so the bracket is never narrower than the true one.
 
-    * faces with NO indirect flux must still agree with each other -- the
-      original detector, on the population it was calibrated for
-      (Chimaera 623: broken 18.00 K, fixed 0.96 K; site A's 9 unforced faces:
-      0.0020 K);
-    * faces WITH indirect flux must sit inside their own closed-form
-      equilibrium bracket, and may never sit below it.
+    Without usable band statistics (absent, or a face count different from
+    ``temperature_min.bin``) the result depends on the saved configuration
+    (`radiation_declared`). If radiation is enabled, the scatter of all
+    never-lit faces is reported as a WARN without a verdict. Otherwise every
+    never-lit face is taken as unforced and the coherence threshold applies to
+    all of them. Solar and IR band files that disagree on the face count give
+    a WARN, and a face whose band minimum exceeds its band maximum gives a
+    FAIL. In both cases no further never-lit check runs.
 
-    Measured on site A's 10,694 forced never-lit faces, and on scrambled copies
-    of the same field (the same seeds, so the comparison is like for like):
-
-        field                              inside    below the low end
-        REAL                               99.916%       0
-        shuffled among never-lit faces     89.166%     522
-        gaussian, std 18 K about the mean  73.345%   1,982
-        all at T_geo (an EMPTY VF)          7.238%   9,932
-
-    -- so the below-the-bracket count is the gate, it is zero on the real run,
-    and it catches the empty-VF case the old check waved through.
+    Parameters
+    ----------
+    r : Report
+        Report to add to.
+    run : str
+        Run output directory.
+    args : argparse.Namespace
+        Options of the ``thermal`` subcommand. ``coherence_max_k`` is used, and
+        ``emissivity`` when present (default DEFAULT_EMISSIVITY).
+    valid : numpy.ndarray of bool
+        Faces with a computed temperature, shape ``(n_faces,)``.
+    tv : numpy.ndarray
+        Tmin of the valid faces [K].
+    never : numpy.ndarray of bool
+        Never-lit mask over ``tv``.
     """
     t_never = tv[never].astype(np.float64)
     n_never = int(never.sum())
-    # `getattr`, like `strict_inversion` above: cmd_thermal is reachable from
-    # cmd_selftest through main(argv), and from any caller that builds its own
-    # namespace. A missing option is the documented default, not a crash.
+    # getattr: a caller may build a namespace without this option.
     emissivity = getattr(args, "emissivity", DEFAULT_EMISSIVITY)
 
     # The forcing, if the run recorded it. `valid` selects the same faces the
@@ -337,12 +434,9 @@ def _never_lit_checks(r, run, args, valid, tv, never):
         declared = radiation_declared(run)
         std = float(t_never.std())
         if declared:
-            # The one case where the honest answer is "cannot tell". A run that
-            # coupled indirect flux and did not record the bands -- radoff is
-            # not this, but gray radiosity and the multi-GPU pool are -- has
-            # never-lit faces whose scatter is unattributable. Failing it is
-            # what the never-lit coherence check was; passing it silently would be the same defect
-            # with the sign flipped.
+            # Radiation coupled but no bands recorded (gray radiosity, or a
+            # multi-GPU pool without bands): the scatter cannot be attributed
+            # to the forcing, so it is reported without a verdict.
             r.add("never-lit face coherence (std of Tmin)", "WARN",
                   measured=f"{std:.2f} K", threshold=f"<= {args.coherence_max_k} K",
                   note="this run declares radiation coupling but wrote no "
@@ -363,10 +457,8 @@ def _never_lit_checks(r, run, args, valid, tv, never):
         return
 
     fl, fh = f_lo[valid][never], f_hi[valid][never]
-    # `_min` over a window cannot exceed `_max` over the same window. If it
-    # does, the two files are not a matched pair and the bracket they imply is
-    # inverted -- which would score faces as both below and above it. Say so
-    # and stop, rather than reporting a number computed from a contradiction.
+    # A minimum above the maximum means the files are not from the same window,
+    # and the bracket they give is inverted.
     n_inverted = int((fl > fh).sum())
     if n_inverted:
         r.add("indirect-band min/max are a matched pair", "FAIL",
@@ -378,7 +470,7 @@ def _never_lit_checks(r, run, args, valid, tv, never):
     unforced = fh <= UNFORCED_FLUX_W
     forced = ~unforced
 
-    # -- 1. the unforced faces, on the threshold calibrated for them ---------
+    # 1. Unforced faces, on the coherence threshold.
     n_un = int(unforced.sum())
     if n_un >= 8:
         std = float(t_never[unforced].std())
@@ -397,13 +489,13 @@ def _never_lit_checks(r, run, args, valid, tv, never):
                    "the coherence threshold has too small a sample; the bracket "
                    "check below carries this run")
 
-    # -- 2. the forced faces, against their own equilibrium ------------------
+    # 2. Forced faces, against their own equilibrium bracket.
     n_fo = int(forced.sum())
     if n_fo == 0:
         return
-    # The floor the bracket sits on: this run's OWN unforced faces, which is
-    # the closed-form zero-forcing solution measured rather than assumed. With
-    # none to measure, 0 K -- a weaker bound, never a false failure, and said.
+    # T_floor is the coldest unforced never-lit face of this run, its
+    # zero-forcing temperature. Without one it is 0 K, which lowers the low end
+    # of the bracket and can only reduce the number of failures.
     if n_un:
         floor_k = float(t_never[unforced].min())
         floor_src = f"measured from this run's {n_un} unforced never-lit faces"
@@ -443,6 +535,34 @@ def _never_lit_checks(r, run, args, valid, tv, never):
 
 
 def cmd_thermal(args):
+    """Check the statistics of one run and write the JSON report.
+
+    Reads ``statistics/temperature_min.bin`` and ``direct_solar_max.bin``
+    (FAIL if either is absent) and ``mesh.ply`` when present. Checks that the
+    header face count equals the mesh face count (not checked without
+    ``mesh.ply``), that Tmin has no NaN or inf, that no
+    face is uncomputed (Tmin non-finite or at most CMB_K: WARN below the
+    fraction INVALID_FRAC_FAIL, FAIL at or above it), and that no computed face
+    has Tmin above TMAX_K. With at least 8 never-lit faces it adds the
+    never-lit checks (`_never_lit_checks`) and the inversion check: a lit face
+    colder than the coldest never-lit face by more than INVERSION_TOL_K is a
+    WARN, or a FAIL with ``--strict-inversion``. Fewer never-lit faces give a
+    WARN. Uncomputed faces are left out of the later checks. A file whose
+    header count differs from its number of values raises ValueError
+    (`stat`) before any report is written.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        ``run_dir``, ``out`` (default ``RUN_DIR/qa_thermal.json``),
+        ``coherence_max_k``, and optionally ``emissivity`` and
+        ``strict_inversion``.
+
+    Returns
+    -------
+    int
+        1 if any check failed, else 0.
+    """
     run = args.run_dir
     r = Report(run, "thermal-statistics")
 
@@ -481,12 +601,11 @@ def cmd_thermal(args):
 
         floor = float(tv[never].min())
         viol = int((tv[lit] < floor - INVERSION_TOL_K).sum())
-        # PRECONDITION, discovered by running this gate on Moon3D: `direct_solar_max == 0`
-        # means "not lit during THIS WINDOW", not "permanently shadowed". On a short window
-        # (Moon3D radoff: 67% of the globe is nightside) those faces are still warm from
-        # earlier insolation -- 64.8 K -- while genuinely-lit polar slopes reach 24 K. Five
-        # "inversions" there are correct physics, not a defect. The invariant only holds when
-        # the window covers >= 1 full rotation, so it is a WARN unless you assert that.
+        # `direct_solar_max == 0` means not lit during the statistics window, not
+        # permanently shadowed. On a window shorter than one rotation, night-side
+        # faces still warm from earlier sunlight can be warmer than lit polar
+        # slopes. The inversion is therefore a WARN unless --strict-inversion
+        # asserts that the window spans at least one full rotation.
         strict = getattr(args, "strict_inversion", False)
         status = "PASS" if viol == 0 else ("FAIL" if strict else "WARN")
         r.add("no forbidden inversion (lit face colder than the shadow floor)",
@@ -502,7 +621,19 @@ def cmd_thermal(args):
 
 # ------------------------------------------------------------------ derived
 def cmd_derived(args):
-    """A derived product MUST differ from its parent. max|delta| == 0 is a shipped no-op."""
+    """Check that a derived FITS product differs from its parent.
+
+    Frames of ``--parent`` and ``--derived`` are paired in name order, and the
+    first ``--max-frames`` pairs are compared in HDU ``--ext`` on on-body
+    pixels (FACE_IDX >= 0, or every pixel without FACE_IDX). FAIL when either
+    side has no frames, when the frame counts differ, or when any compared
+    frame is unchanged (max |delta| = 0, a transform that did nothing).
+
+    Returns
+    -------
+    int
+        1 if any check failed, else 0.
+    """
     r = Report(f"{args.derived} vs {args.parent}", "derived-product")
     pf, df = _fits_frames(args.parent), _fits_frames(args.derived)
     if not pf or not df:
@@ -535,6 +666,23 @@ def cmd_derived(args):
 
 # ------------------------------------------------------------------ signal
 def cmd_signal(args):
+    """Check that an on-body FITS field holds data.
+
+    Reads HDU ``--ext`` of the first ``--max-frames`` frames of PATH (a FITS
+    file or a directory of them). FAIL when there are no frames or every
+    on-body pixel is zero. WARN when no frame has at least ``--min-distinct``
+    distinct on-body values. With ``--degeneracy-ext``, that HDU of the first
+    frame is tested for values that are constant over each facet: for up to
+    200 facets (lowest index first) covering at least max(8, 95th percentile)
+    pixels, the number of distinct values per pixel is computed, and a median
+    below ``--quantization-ratio`` gives a WARN. A frame without FACE_IDX
+    gives a WARN for that test.
+
+    Returns
+    -------
+    int
+        1 if any check failed, else 0.
+    """
     r = Report(args.path, "signal")
     frames = _fits_frames(args.path)[: args.max_frames]
     if not frames:
@@ -585,11 +733,29 @@ def cmd_signal(args):
 
 # ------------------------------------------------------------------ manifest
 def cmd_manifest(args):
+    """Record what produced an output directory in ``OUT_DIR/manifest.json``.
+
+    Records the UTC time, the commit, branch and dirty state of the
+    repository (``$PTM``, or the parent of this script's directory), the
+    ``--cmdline`` text, the ``mesh.ply`` face count, and with ``--binary`` the
+    binary's md5. When the binary lies under a directory whose name starts with
+    ``build``, the md5s of up to 24 ``.dylib`` files below it (first in path
+    order) are recorded too. ``--expected-cells``, ``--expected-timesteps`` and
+    ``--expected-frames`` are stored as given. A git command that fails is
+    recorded as null, and as not dirty. Prints the manifest and warns on
+    stderr when the tree is dirty.
+
+    Returns
+    -------
+    int
+        0.
+    """
     out = os.path.join(args.out_dir, "manifest.json")
     git = "/Library/Developer/CommandLineTools/usr/bin/git"
     repo = os.environ.get("PTM", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
     def sh(cmd):
+        """Stdout of a command run in the repository, or None if empty or failed."""
         try:
             return subprocess.run(cmd, cwd=repo, capture_output=True, text=True,
                                   timeout=120).stdout.strip() or None
@@ -605,10 +771,9 @@ def cmd_manifest(args):
 
     if args.binary and os.path.exists(args.binary):
         man["binary"] = {"path": args.binary, "md5": md5(args.binary)}
-        # A thermal-only fix moves libthermal.dylib while the exe md5 is UNCHANGED, because the
-        # exe links it dynamically. Reporting only the exe md5 makes a "no change" claim false.
-        # `otool -L` would be authoritative, but it is broken on this machine (the Xcode shim,
-        # same class as the /usr/bin/git shim), so walk the build tree instead.
+        # The executable links the engine libraries dynamically, so a change
+        # confined to a library leaves its md5 unchanged. The libraries are
+        # found by walking the build tree rather than by asking otool.
         build = os.path.dirname(os.path.abspath(args.binary))
         while build != "/" and not os.path.basename(build).startswith("build"):
             build = os.path.dirname(build)
@@ -632,14 +797,32 @@ def cmd_manifest(args):
     return 0
 
 
-# ------------------------------------------------------------------ liveness (P7)
+# ------------------------------------------------------------------ liveness
 def cmd_liveness(args):
-    """A job is stalled ONLY if its own heartbeat has not advanced.
+    """Report the state of a job from its own heartbeat file.
 
-    Never infer a stall from `ps` + output-directory mtime. On 2026-07-06 a render writing
-    frames to a temp dir looked byte-identical to a hang -- no worker process at the instant
-    of the snapshot, no new files under the output dir -- and was declared stalled. It was
-    fine. If a job writes no heartbeat, the honest answer is UNKNOWN, not a guess.
+    Reads ``DIR/progress.json`` (written by ``scripts/ptm_progress.py``) and
+    prints a JSON record with the state, the progress counters, whether the
+    recorded pid exists, and the minutes since ``last_advance_utc``. A stall is
+    judged only from the heartbeat, never from process listings or file times.
+    The state is decided in this order:
+
+    UNKNOWN (exit 3): there is no ``progress.json``, so the job writes no
+    heartbeat and its state cannot be determined.
+    FAILED (exit 1): the ``failed`` field is set.
+    DONE (exit 0): the ``finished`` field is set.
+    SIM_DOWN (exit 1): a ``pid`` is recorded and no process has that pid.
+    WEDGE_SUSPECT (exit 1): ``last_advance_utc`` is more than ``--stall-min``
+    minutes old (default 60).
+    RUNNING (exit 0): otherwise, including when no pid is recorded.
+
+    A pid owned by another user counts as alive, and the pid is not checked to
+    belong to the job.
+
+    Returns
+    -------
+    int
+        The exit status above.
     """
     p = os.path.join(args.dir, "progress.json")
     if not os.path.exists(p):
@@ -662,8 +845,8 @@ def cmd_liveness(args):
         except PermissionError:
             alive = True
 
-    # A cleanly finished job has no pid and no advancing heartbeat -- exactly like a dead one.
-    # Only the job itself can tell them apart, so it records `finished` on clean exit.
+    # A finished job and a dead one both have a stopped heartbeat and no
+    # process. Only the job can tell them apart, through `finished` and `failed`.
     if hb.get("failed"):
         state, rc = "FAILED", 1
     elif hb.get("finished"):
@@ -684,8 +867,9 @@ def cmd_liveness(args):
     return rc
 
 
-# ------------------------------------------------------------------ figure provenance (P11)
+# ------------------------------------------------------------------ figure provenance
 def _sha256(path, limit=None):
+    """SHA-256 hex digest of a file. ``limit`` is not used."""
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         for blk in iter(lambda: fh.read(1 << 20), b""):
@@ -694,11 +878,23 @@ def _sha256(path, limit=None):
 
 
 def cmd_figure(args):
-    """Record (or verify) what produced a figure.
+    """Record, or check, what produced a figure.
 
-    `fit_curves.png` was reviewed and approved, then became unregenerable: its generator
-    imported a /tmp copy of a fitting script that no longer exists. A caption says what a
-    figure means; provenance says how to make it again.
+    Without ``--check``, writes ``FIGURE.provenance.json`` with the figure's
+    sha256, the UTC time, the repository commit and dirty state, the md5 of
+    ``--script`` and whether git tracks it, and the md5 and size of each
+    ``--input`` that exists (inputs that do not exist are left out). Warns on
+    stderr when the script is not tracked.
+
+    With ``--check``, compares the md5 of the recorded script and inputs with
+    the files now on disk. A recorded file that has been deleted is not
+    reported.
+
+    Returns
+    -------
+    int
+        1 if the figure does not exist (recording), or if the provenance file
+        is absent or a recorded file changed (checking), else 0.
     """
     prov = args.figure + ".provenance.json"
     if args.check:
@@ -727,6 +923,7 @@ def cmd_figure(args):
     repo = os.environ.get("PTM", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
     def sh(c):
+        """Stdout of a command run in the repository, or None if empty or failed."""
         try:
             return subprocess.run(c, cwd=repo, capture_output=True, text=True,
                                   timeout=120).stdout.strip() or None
@@ -752,19 +949,17 @@ def cmd_figure(args):
     return 0
 
 
-# ------------------------------------------------------------------ precommit (P11)
+# ------------------------------------------------------------------ precommit
 GIT = "/Library/Developer/CommandLineTools/usr/bin/git"
 
 
 def _git_env():
-    """The environment every git call here runs in, with `GIT_*` removed.
+    """Copy of ``os.environ`` without the ``GIT_*`` variables.
 
-    Measured: with `GIT_DIR`/`GIT_WORK_TREE` exported -- which is the ordinary
-    state inside a hook, `git rebase -x` or `git bisect run` --
-    `rev-parse --show-toplevel` returns the INHERITED repository no matter what
-    cwd it is given. The repo cross-check below then compares that answer with
-    itself, agrees, and diffs a tree nobody asked about. Stripping the
-    variables makes cwd mean what this tool assumes it means.
+    With ``GIT_DIR`` or ``GIT_WORK_TREE`` exported, as inside a hook,
+    ``git rebase -x`` or ``git bisect run``, git works on that repository
+    whatever directory it is run in. Every git call here uses this
+    environment, so the working directory selects the repository.
     """
     env = dict(os.environ)
     for k in [k for k in env if k.startswith("GIT_")]:
@@ -773,12 +968,28 @@ def _git_env():
 
 
 def _git(argv, cwd):
-    """Run git and RAISE on failure, instead of returning an empty answer.
+    """Run git and return its standard output.
 
-    `_hunks` used to read `.stdout` and ignore the return code, so every way git
-    could fail -- not a repository, no HEAD, a bad ref -- came back as "no
-    hunks", which `--verify` then reported as a PASS. A tool that cannot tell
-    "nothing changed" from "I could not look" is a tool that cannot fail.
+    A failure raises, so that a git error is never read as an empty diff.
+
+    Parameters
+    ----------
+    argv : list of str
+        git arguments.
+    cwd : str
+        Directory to run in.
+
+    Returns
+    -------
+    str
+        Standard output.
+
+    Raises
+    ------
+    RuntimeError
+        If git exits non-zero.
+    subprocess.TimeoutExpired
+        If git runs longer than 600 s.
     """
     out = subprocess.run([GIT] + argv, cwd=cwd, capture_output=True, text=True,
                          env=_git_env(), timeout=600)
@@ -790,11 +1001,31 @@ def _git(argv, cwd):
 
 
 def _hunks(argv, repo):
-    """Return {file: [hunk_md5, ...]} from a `git diff` invocation, at -U0 for stability."""
+    """Hash every hunk of a ``git diff``, per file.
+
+    Parameters
+    ----------
+    argv : list of str
+        ``git diff`` arguments. Callers pass ``-U0`` so that a hunk holds only
+        changed lines and its hash does not depend on the lines around it.
+    repo : str
+        Checkout to run in.
+
+    Returns
+    -------
+    dict
+        ``{path: [md5 of the hunk's added and removed lines, ...]}``.
+
+    Raises
+    ------
+    RuntimeError
+        If git fails (`_git`).
+    """
     out = _git(argv, repo)
     files, cur, buf = {}, None, []
 
     def flush():
+        """Store the md5 of the current hunk, if any."""
         if cur and buf:
             files.setdefault(cur, []).append(hashlib.md5("\n".join(buf).encode()).hexdigest())
 
@@ -804,10 +1035,8 @@ def _hunks(argv, repo):
             cur = line.split(" b/")[-1]
         elif line.startswith("@@"):
             flush(); buf = []
-        # NOT `line[:1] in "+-"`: for an empty line that is `"" in "+-"`, which is True in
-        # Python, so blank lines got folded into the hunk body. The same hunk then hashed
-        # differently depending on whether a trailing blank line followed it -- which is
-        # exactly the difference between `git diff -- <one file>` and a full-repo diff.
+        # A tuple, not `in "+-"`: `"" in "+-"` is True, which would fold empty
+        # lines into the hunk and make its hash depend on what follows it.
         elif line[:1] in ("+", "-") and not line.startswith(("+++", "---")):
             buf.append(line)
     flush()
@@ -815,22 +1044,23 @@ def _hunks(argv, repo):
 
 
 def _toplevel(path):
-    """`git rev-parse --show-toplevel` for `path`, or None if it is not a repo.
+    """Top-level directory of the git checkout that contains a path.
 
-    Two measured facts about the answer, both of which decide how it is used:
+    git returns the path as the file system stores it: symlinks resolved, and
+    on a case-insensitive volume the stored letter case, which can differ from
+    the spelling in ``$PTM``. Callers therefore compare directories with
+    ``os.path.samefile``, not with ``==``.
 
-    * git replies in the FILESYSTEM's own spelling. Asked about
-      `/Users/me/projects/ptm-x` on this case-insensitive volume it says
-      `/Users/me/Projects/ptm-x`, and it resolves symlinks (`/tmp` ->
-      `/private/tmp`) on the way. `os.path.abspath` and `os.path.realpath` do
-      NEITHER on macOS -- they hand back the case they were given -- so the raw
-      `$PTM` string and this answer routinely differ while naming one directory.
-    * because BOTH sides of the comparison in `_resolve_repo` come from here,
-      they arrive already canonical, and `==` would agree with `samefile` on
-      every case built so far. `samefile` is kept because it is the CORRECT
-      question ("is this the same directory") and cannot be wrong where `==`
-      can; the selftest's case arm is therefore a do-no-harm arm, not a proof
-      that `samefile` is load-bearing, and it says so.
+    Parameters
+    ----------
+    path : str
+        Directory to ask about.
+
+    Returns
+    -------
+    str or None
+        ``git rev-parse --show-toplevel``, or None if ``path`` is not a
+        directory inside a checkout or git fails.
     """
     if not path or not os.path.isdir(path):
         return None
@@ -844,14 +1074,21 @@ def _toplevel(path):
 
 
 def _resolve_repo():
-    """`(repo, note)` -- the checkout precommit will diff, or `(None, refusal)`.
+    """Checkout that precommit works on, cross-checked with the current directory.
 
-    The repo was taken from `$PTM`, or from the script's own parent
-    directory, and NEVER cross-checked against where the command was actually
-    run. From a worktree that silently snapshotted and diffed a DIFFERENT
-    checkout and printed a PASS about a tree it never looked at -- three
-    independent hits in one week. The fix is not to change which source wins;
-    it is to REFUSE when the two disagree, and to say which is which.
+    The checkout is ``$PTM``, or else the parent of this script's directory.
+    precommit stops (exit 2) when that directory is not a git checkout, when
+    the two checkouts cannot be compared, or when the current directory lies
+    in a different checkout, since a diff of one tree is no evidence about the
+    other. When the current directory is in no checkout, the named one is used
+    and the note states that it could not be cross-checked.
+
+    Returns
+    -------
+    repo : str or None
+        Top-level directory of the checkout, or None when precommit must stop.
+    note : str
+        The error message or the note, or ``""``.
     """
     env = os.environ.get("PTM")
     asked = env or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -863,8 +1100,8 @@ def _resolve_repo():
                       f"the working tree you mean.")
     here_top = _toplevel(os.getcwd())
     if here_top is None:
-        # Not run from inside any checkout. Nothing to cross-check against, so
-        # this is disclosed rather than refused -- but it is never silent.
+        # Not run from inside a checkout: nothing to cross-check, so proceed
+        # with a note.
         return asked_top, (f"NOTE: the current directory {os.getcwd()!r} is not "
                            f"inside a git checkout, so the repository below "
                            f"could not be cross-checked. Verifying {asked_top} "
@@ -888,19 +1125,26 @@ def _resolve_repo():
 
 
 def _git_path(repo, rel):
-    """Resolve a path inside the REAL git dir, worktree-safe.
+    """Path of a file inside the git directory of a checkout.
 
-    In a linked worktree, `<repo>/.git` is a gitfile (a text file), not a directory,
-    so `os.path.join(repo, ".git", rel)` writes into a "Not a directory" error. Ask git
-    for the actual git dir instead: `git rev-parse --git-path <rel>` returns the correct
-    location for both a normal checkout (`.git/<rel>`) and a worktree
-    (`<main>/.git/worktrees/<name>/<rel>`). Falls back to the naive join only if git is
-    unavailable (not a repo at all), preserving the prior behavior there.
+    In a linked worktree ``.git`` is a file, not a directory, so the location
+    is taken from ``git rev-parse --git-path`` (``.git/<rel>`` in a normal
+    checkout, ``<main>/.git/worktrees/<name>/<rel>`` in a worktree).
+
+    Parameters
+    ----------
+    repo : str
+        Checkout.
+    rel : str
+        Path relative to the git directory.
+
+    Returns
+    -------
+    str
+        The path git gives, joined to ``repo`` when relative, or
+        ``<repo>/.git/<rel>`` if git fails.
     """
     try:
-        # `env=_git_env()` for the same reason as everywhere else here: under an
-        # exported GIT_DIR this would site the snapshot inside the INHERITED
-        # repository's git dir rather than this checkout's.
         out = subprocess.run([GIT, "rev-parse", "--git-path", rel], cwd=repo,
                              capture_output=True, text=True,
                              env=_git_env(), timeout=60)
@@ -913,28 +1157,30 @@ def _git_path(repo, rel):
 
 
 def cmd_precommit(args):
-    """Catch pre-existing edits riding along in your commit.
+    """Find staged hunks that were already in the working tree before editing began.
 
-    On 2026-07-09 a commit swept in three uncommitted working-tree edits (use_gpu True->False,
-    chi 0.0->2.7 x2) under a message asserting "no behavior change to any simulation". The
-    edits were the user's, deliberately held back. `git add <explicit paths>` is not enough:
-    it stages everything already dirty in those paths.
+    ``git add <path>`` stages every change in that path, including changes
+    that were there before. ``--snapshot`` hashes every hunk of
+    ``git diff HEAD -U0`` (staged and unstaged changes) and stores the hashes,
+    with the checkout path, in ``ptm_precommit_snapshot.json`` in the git
+    directory, or in ``--snapshot-file``. ``--verify`` hashes the hunks of
+    ``git diff --cached -U0`` and reports, per file, the staged hunks whose hash
+    is in the snapshot. A hunk is known by its added and removed lines only, so
+    a pre-existing hunk that was edited further, or that an adjacent new edit
+    merged into, is not recognized.
 
-    Usage:  precommit --snapshot     (at the START of a session, before you edit anything)
-            precommit --verify       (after `git add`, before `git commit`)
+    Usage:  precommit --snapshot     before editing
+            precommit --verify       after ``git add``, before ``git commit``
 
-    Two ways this could not fail, both closed here and both exercised by
-    `precommit-selftest`:
-
-    * **An empty index passed.** With nothing staged, `git diff --cached`
-      returns nothing, no hunk could be foreign, and the tool printed
-      `"staged_files": 0` and PASS. That is a verdict about a commit that does
-      not exist -- and it is indistinguishable, in the output, from a real one.
-    * **The wrong checkout passed.** See `_resolve_repo`.
-
-    Exit status: 0 PASS, 1 the gate ran and the answer is no (foreign hunks, no
-    snapshot, an empty index), 2 the gate could not run at all (the repository
-    could not be identified, or git failed).
+    Returns
+    -------
+    int
+        0 when no pre-existing hunk is staged (including staged paths without
+        a content hunk, reported with a caveat), and after a snapshot. 1 when
+        pre-existing hunks are staged, there is no snapshot, or nothing is
+        staged. 2 when the checkout is rejected (`_resolve_repo`), the snapshot
+        was taken in another checkout or cannot be read or written, or git
+        fails.
     """
     repo, note = _resolve_repo()
     if repo is None:
@@ -945,7 +1191,7 @@ def cmd_precommit(args):
     snap = args.snapshot_file or _git_path(repo, "ptm_precommit_snapshot.json")
 
     def verdict(**kw):
-        """One JSON shape on EVERY path, so no consumer branches on a KeyError."""
+        """Print the verdict JSON, with every key present on every path."""
         d = {"repo": repo, "snapshot": snap, "staged_files": 0,
              "staged_paths": [], "staged_path_count": 0,
              "your_hunks": 0, "pre_existing_hunks_staged": {}}
@@ -970,11 +1216,9 @@ def cmd_precommit(args):
         with open(snap) as fh:
             recorded = json.load(fh)
         pre = recorded["pre_existing"]
-        # A snapshot belongs to ONE checkout. Without this, `--snapshot-file`
-        # -- the one flag that moves the file out of the per-repo git dir --
-        # let a baseline taken in tree A score tree B's staged hunks, which is
-        # the wrong-repo failure the resolver above exists to stop, one level
-        # down. Older snapshots carry no `repo` key and are accepted as before.
+        # A snapshot records its checkout, and one taken in another checkout
+        # (possible with --snapshot-file) gives exit 2. A snapshot without a
+        # `repo` key is accepted.
         snap_repo = recorded.get("repo")
         if snap_repo and not (os.path.isdir(snap_repo)
                               and os.path.samefile(snap_repo, repo)):
@@ -983,17 +1227,16 @@ def cmd_precommit(args):
                   f"tree's baseline says nothing about either. Take a snapshot "
                   f"in this checkout.", file=sys.stderr)
             return 2
-        # The INDEX first, and by name. `_hunks` sees only content hunks, so a
-        # stage that is purely a rename or a mode change is invisible to it and
-        # would read as an empty one.
+        # Staged paths by name first: a rename or a mode change has no content
+        # hunk and would otherwise look like an empty index.
         names = [n for n in _git(["diff", "--cached", "--name-only"], repo).split("\n") if n]
         staged = _hunks(["diff", "--cached", "-U0"], repo)
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
         print(f"REFUSED: git could not be consulted: {exc}", file=sys.stderr)
         return 2
     except (ValueError, KeyError, OSError) as exc:
-        # ValueError covers json.JSONDecodeError. A snapshot that cannot be
-        # read is "the gate could not look", not "your diff is clean".
+        # ValueError includes json.JSONDecodeError. An unreadable snapshot
+        # means the check could not run.
         print(f"REFUSED: the snapshot {snap} could not be read "
               f"({type(exc).__name__}: {exc}). Take a fresh one.", file=sys.stderr)
         return 2
@@ -1014,9 +1257,8 @@ def cmd_precommit(args):
         if carried:
             bad[f] = len(carried)
 
-    # `staged_files` keeps its original meaning -- files carrying content hunks
-    # -- so a number quoted in an older report is still comparable. The index's
-    # own count is the NEW key beside it.
+    # `staged_files` counts files with content hunks, `staged_path_count` every
+    # staged path.
     verdict(staged_files=len(staged), staged_paths=names,
             staged_path_count=len(names), your_hunks=mine,
             pre_existing_hunks_staged=bad)
@@ -1026,9 +1268,8 @@ def cmd_precommit(args):
               "      disclose them explicitly in the commit message.", file=sys.stderr)
         return 1
     if not staged:
-        # Staged, but nothing `git diff -U0` can hash: a pure rename, a mode
-        # change, or an empty file. Said out loud rather than counted as a
-        # verified diff.
+        # Paths are staged but none has a content hunk (a rename, a mode change
+        # or an empty file), so nothing was compared line by line.
         print(f"\nPASS with a caveat: {len(names)} path(s) are staged but none carries a\n"
               f"      content hunk (a rename, a mode change or an empty file). Nothing\n"
               f"      pre-existing rode along, and nothing was line-by-line verified.")
@@ -1039,9 +1280,26 @@ def cmd_precommit(args):
 
 # ------------------------------------------------- precommit selftest (hermetic)
 def _pc_run(tool, argv, cwd, ptm=None):
-    """One `precommit` invocation against `tool`, in a throwaway checkout."""
-    env = _git_env()          # GIT_DIR/GIT_WORK_TREE would point every child
-    env.pop("PTM", None)      # at the caller's real repository
+    """Run ``tool precommit argv`` in a scratch checkout.
+
+    Parameters
+    ----------
+    tool : str
+        The ``ptm_qa.py`` to run.
+    argv : list of str
+        Arguments after ``precommit``.
+    cwd : str
+        Directory to run in.
+    ptm : str, optional
+        Value of ``$PTM`` for the child. Unset when None.
+
+    Returns
+    -------
+    tuple of (int, str)
+        Exit code, and standard output followed by standard error.
+    """
+    env = _git_env()          # no GIT_* from the caller's environment
+    env.pop("PTM", None)      # $PTM only as given
     if ptm is not None:
         env["PTM"] = ptm
     out = subprocess.run([sys.executable, tool, "precommit"] + argv, cwd=cwd,
@@ -1050,13 +1308,16 @@ def _pc_run(tool, argv, cwd, ptm=None):
 
 
 def _pc_git(argv, cwd):
-    """git inside a throwaway repo, insulated from the developer's setup.
+    """Run git in a scratch repository, independent of the user's git setup.
 
-    Without `env=_git_env()` an exported `GIT_DIR`/`GIT_WORK_TREE` -- the
-    ordinary state inside a hook or `git rebase -x` -- makes these `add` and
-    `commit` calls operate on the USER'S REAL repository. The two `-c` flags
-    remove the global settings that make a scratch commit fail on other
-    machines (a signing key that is not present, a hooks path that rejects).
+    ``GIT_*`` variables are removed so that the commands cannot reach the
+    user's repository, and commit signing and hooks are turned off so that a
+    global setting cannot make the scratch commit fail.
+
+    Raises
+    ------
+    subprocess.CalledProcessError
+        If git exits non-zero.
     """
     subprocess.run([GIT, "-c", "commit.gpgsign=false",
                     "-c", "core.hooksPath=/dev/null"] + argv,
@@ -1065,7 +1326,7 @@ def _pc_git(argv, cwd):
 
 
 def _pc_repo(root, name):
-    """A one-commit git repository at `root/name`."""
+    """Create a git repository at ``root/name`` with one commit of ``tracked.txt`` and return its path."""
     path = os.path.join(root, name)
     os.makedirs(path)
     _pc_git(["init", "-q"], path)
@@ -1079,17 +1340,21 @@ def _pc_repo(root, name):
 
 
 def cmd_precommit_selftest(args):
-    """Exercise `precommit` against throwaway repositories.
+    """Run ``precommit`` against scratch git repositories and check its verdicts.
 
-    Hermetic on purpose: no fixture, no network, no PTM3D output. It answers
-    the only question that matters about a gate -- can it fail? Point `--tool`
-    at another checkout's `ptm_qa.py` to measure that one instead, which is how
-    the pre-fix behavior in these cases was recorded rather than asserted.
+    Five cases: nothing staged (exit 1), ``$PTM`` naming a checkout other than
+    the current directory (exit 2), the same checkout named in another letter
+    case (exit 0, skipped on a case-sensitive file system), a staged edit made
+    after the snapshot (exit 0), and a staged hunk that predates the snapshot
+    (exit 1). Each case is checked by its exit code and by a phrase of its
+    output, since exit 1 has more than one cause, and every ``--snapshot`` call
+    must succeed. ``--tool`` selects another copy of ``ptm_qa.py`` to test.
+    Needs no PTM3D output.
 
-    Every case asserts an exit code AND a substring of the message. Exit codes
-    alone are ambiguous here: 1 is both "foreign hunks" and "no snapshot", so a
-    `--snapshot` that quietly failed would satisfy case 1 for the wrong reason.
-    The `--snapshot` calls are checked too, for the same reason.
+    Returns
+    -------
+    int
+        1 if any case fails or the repositories cannot be built, else 0.
     """
     import shutil
     import tempfile
@@ -1098,29 +1363,28 @@ def cmd_precommit_selftest(args):
     cases, bad = [], 0
 
     def snapshot(path):
+        """Take a snapshot in ``path``. Raises RuntimeError if it fails."""
         rc, out = _pc_run(tool, ["--snapshot"], path, ptm=path)
         if rc != 0:
             raise RuntimeError(f"--snapshot failed in {path} (exit {rc}): {out}")
 
     try:
         def stage_a_new_hunk(path, text):
+            """Append a line to tracked.txt in ``path`` and stage it."""
             with open(os.path.join(path, "tracked.txt"), "w") as fh:
                 fh.write("original\n" + text + "\n")
             _pc_git(["add", "tracked.txt"], path)
 
-        # -- 1. nothing staged: a verdict about a commit that does not exist ---
-        # The snapshot is taken in the SAME repo the verify resolves, so that a
-        # "no snapshot" short circuit cannot stand in for the answer -- and the
-        # expected message is asserted, so it cannot stand in silently either.
+        # 1. Nothing staged. A snapshot exists, so the exit 1 must come from
+        # the empty index and not from a missing snapshot.
         a = _pc_repo(root, "empty_index")
         snapshot(a)
         rc, out = _pc_run(tool, ["--verify"], a, ptm=a)
         cases.append(("empty index must be REFUSED, not passed", rc, 1,
                       "nothing staged", out))
 
-        # -- 2. the wrong checkout: a PASS about a tree it never looked at ----
-        # BOTH trees get a snapshot -- which is the real situation, since the
-        # main checkout named by $PTM carries one from an earlier session.
+        # 2. $PTM names another checkout. Both carry a snapshot, as a main
+        # checkout often does from an earlier session.
         b = _pc_repo(root, "the_tree_you_are_in")
         c = _pc_repo(root, "the_other_tree")
         snapshot(b)
@@ -1130,12 +1394,10 @@ def cmd_precommit_selftest(args):
         cases.append(("a repo that disagrees with the cwd must be REFUSED",
                       rc, 2, "DIFFERENT checkout", out))
 
-        # -- 3. DO-NO-HARM: the same tree, spelled in another case, still passes
-        # NOT a proof that `samefile` is required. `git rev-parse
-        # --show-toplevel` canonicalizes through the child's own getcwd, so both
-        # sides of the comparison arrive in the filesystem's spelling and `==`
-        # would agree here too (measured). This arm exists so that the refusal
-        # added above cannot start firing on a legitimate run.
+        # 3. The same checkout named in another letter case must still pass.
+        # git returns both paths in the stored spelling, so this case shows
+        # that the cross-check does not stop a valid run. It does not show
+        # that samefile is needed in place of ==.
         cs = _pc_repo(root, "Case_Spelling")
         other_case = os.path.join(root, "case_spelling")
         if os.path.isdir(other_case) and os.path.samefile(other_case, cs):
@@ -1148,7 +1410,7 @@ def cmd_precommit_selftest(args):
             print("  [skip] this filesystem is case-SENSITIVE; the case arm "
                   "cannot be built here")
 
-        # -- 4. a genuine verify still passes ---------------------------------
+        # 4. An edit made after the snapshot and staged passes.
         d = _pc_repo(root, "genuine")
         snapshot(d)
         stage_a_new_hunk(d, "mine, written after the snapshot")
@@ -1156,18 +1418,17 @@ def cmd_precommit_selftest(args):
         cases.append(("a genuine staged edit must PASS", rc, 0,
                       "PASS: every staged hunk", out))
 
-        # -- 5. the tool's actual job: a pre-existing hunk is caught ----------
+        # 5. An edit made before the snapshot and then staged fails.
         e = _pc_repo(root, "foreign_hunk")
         with open(os.path.join(e, "tracked.txt"), "w") as fh:
             fh.write("someone else's held edit\n")
-        snapshot(e)                                 # snapshot AFTER their edit
+        snapshot(e)                                 # after the pre-existing edit
         _pc_git(["add", "tracked.txt"], e)
         rc, out = _pc_run(tool, ["--verify"], e, ptm=e)
         cases.append(("a hunk that predates the snapshot must FAIL", rc, 1,
                       "existed BEFORE this session", out))
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-        # A scenario that could not be BUILT is reported as a failed selftest,
-        # not as a traceback that says nothing about the five cases.
+        # A case that cannot be built counts as a failure.
         print(f"[ FAIL ] the selftest could not build its fixtures: "
               f"{type(exc).__name__}: {exc}")
         bad += 1
@@ -1189,11 +1450,22 @@ def cmd_precommit_selftest(args):
 
 # ------------------------------------------------------------------ selftest
 def _registered_run(name):
-    """A locally registered run directory, or None.
+    """Run directory registered under a name in the local fixture registry.
 
-    Reads ``~/.ptm3d/test_fixtures.json`` through the suite's own helper when
-    it is importable, so there is one place that answers "where is that run on
-    this machine" rather than two that can disagree.
+    The registry is ``~/.ptm3d/test_fixtures.json`` (or the file named by
+    ``$PTM3D_TEST_FIXTURES``), read through ``src/python/tests/local_fixtures.py``.
+
+    Parameters
+    ----------
+    name : str
+        Fixture name.
+
+    Returns
+    -------
+    str or pathlib.Path or None
+        The run directory, or None when the name is not registered, the path
+        is not a directory, or the helper cannot be imported (a note is
+        printed in that case).
     """
     tests_dir = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -1203,9 +1475,7 @@ def _registered_run(name):
     try:
         import local_fixtures
     except ImportError as exc:
-        # Say so. A helper that answered "not registered" when the real answer
-        # was "I could not look" is how a dropped case reads as a deliberate
-        # one.
+        # Printed, so that "could not look" is not mistaken for "not registered".
         print(f"NOTE: the local test-fixture helper could not be imported "
               f"from {tests_dir} ({exc}); registered runs are unavailable.")
         return None
@@ -1214,6 +1484,20 @@ def _registered_run(name):
 
 
 def cmd_selftest(args):
+    """Run the thermal, signal and derived checks on archived runs and compare exit codes.
+
+    Inputs are asteroid runs and renders under ``$PTM_EMA_ROOT`` (default
+    ``output/ema``, relative to the current directory), a global lunar run
+    without radiation at a fixed path under the home directory, and the run
+    registered as ``lunar_radiation_run`` (`_registered_run`). Each case
+    expects a given exit code, including cases that must fail. A case whose
+    input is absent is dropped and listed. Reports go to ``/tmp/_qa_*.json``.
+
+    Returns
+    -------
+    int
+        1 if no case ran or any case gave an unexpected exit code, else 0.
+    """
     E = os.environ.get("PTM_EMA_ROOT", "output/ema")
     C = f"{E}/thermal/623chimaera"
     cases = [
@@ -1227,9 +1511,9 @@ def cmd_selftest(args):
         ("signal: Chimaera IR (real) must PASS",
          ["signal", f"{E}/camera/623chimaera/flyby/anim", "--ext", "TEMP_K",
           "--max-frames", "2", "--out", "/tmp/_qa_real.json"], 0),
-        # WHY BOTH GATES EXIST: Rockox's 'noisy' IR *does* differ from its clean parent
-        # (noise on a zero field, Planck-inverted to ~133 K), so the no-op gate passes.
-        # Only the signal gate catches that there was never anything to noise.
+        # Noise added to Rockox's all-zero IR field still differs from its parent,
+        # so the derived check passes. Only the signal check finds that the
+        # parent field was empty.
         ("derived: Rockox noisy-vs-clean PASSES the no-op gate -- which is why `signal` exists",
          ["derived", "--parent", f"{E}/camera/13294rockox/flyby/visible/anim",
           "--derived", f"{E}/camera/13294rockox/flyby/visible/anim/noisy",
@@ -1238,8 +1522,9 @@ def cmd_selftest(args):
          ["derived", "--parent", f"{E}/camera/623chimaera/flyby/anim",
           "--derived", f"{E}/camera/623chimaera/flyby/anim/noisy",
           "--ext", "TEMP_K", "--max-frames", "3", "--out", "/tmp/_qa_noise.json"], 0),
-        # Cross-body generality: the coherence gate must NOT cry wolf on healthy runs from
-        # other bodies, meshes, and code paths. Moon3D also proves the inversion precondition.
+        # The thermal checks must pass healthy runs of other bodies, meshes and
+        # code paths. The lunar run has inversions from a window shorter than
+        # one rotation, which must stay a WARN.
         ("cross-body: Moon3D global 509k must PASS (5 'inversions' are a short-window artifact)",
          ["thermal", os.path.expanduser("~/dev/heat3d/moon3d_verify/radoff"),
           "--out", "/tmp/_qa_moon3d.json"], 0),
@@ -1248,11 +1533,9 @@ def cmd_selftest(args):
           "--derived", f"{E}/camera/623chimaera/flyby/anim",
           "--ext", "TEMP_K", "--max-frames", "3", "--out", "/tmp/_qa_noop.json"], 1),
     ]
-    # The cross-body polar landing-site run is a real production output, and its path names a
-    # site this project does not publish -- so it is REGISTERED locally rather
-    # than written here (src/python/tests/local_fixtures.py). Dropping it is
-    # PRINTED: a selftest that quietly ran one case fewer is a selftest whose
-    # tally means nothing.
+    # The large lunar production run is not published, so its path comes from
+    # the local fixture registry. When it is not registered the case is
+    # dropped and that is printed.
     a3gt_run = _registered_run("lunar_radiation_run")
     if a3gt_run is not None:
         cases.insert(-1, (
@@ -1263,12 +1546,10 @@ def cmd_selftest(args):
               "'lunar_radiation_run' is registered in "
               "~/.ptm3d/test_fixtures.json. This selftest ran one case fewer.")
 
-    # Most cases read archived research outputs (the flyby campaign under
-    # $PTM_EMA_ROOT, a registered Moon3D run). Where those are absent the case
-    # cannot be run, and running it anyway would report a gate FAILURE that is
-    # really a missing input. So an absent input DROPS the case, out loud, and
-    # a selftest that ran nothing is not a pass.
+    # A case whose input is absent would report the missing input as a check
+    # failure, so it is dropped and listed. A selftest that ran nothing fails.
     def _inputs(argv):
+        """Input paths named in a case's arguments."""
         out = []
         if argv and argv[0] in ("thermal", "signal") and len(argv) > 1:
             out.append(argv[1])
@@ -1304,6 +1585,7 @@ def cmd_selftest(args):
 
 # ------------------------------------------------------------------ cli
 def main(argv=None):
+    """Parse the command line, run the subcommand and return its exit status."""
     p = argparse.ArgumentParser(prog="ptm_qa.py", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1345,8 +1627,8 @@ def main(argv=None):
     fg.add_argument("--check", action="store_true"); fg.set_defaults(fn=cmd_figure)
 
     pc = sub.add_parser("precommit")
-    # Exactly one, and REQUIRED. A bare `precommit` used to fall through to
-    # verify, so a mistyped flag silently ran the other mode.
+    # Exactly one mode is required, so a missing or mistyped flag cannot run
+    # the other mode.
     mode = pc.add_mutually_exclusive_group(required=True)
     mode.add_argument("--snapshot", action="store_true")
     mode.add_argument("--verify", action="store_true")
