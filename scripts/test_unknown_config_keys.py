@@ -10,7 +10,7 @@ simulation) on small generated configs and checks four things:
   K2  an unrecognized command-line flag and a stray positional argument are each
       named as unrecognized.
   K3  examples/quickstart_moon_diurnal.yaml, which uses only real keys, is
-      accepted (rc 0) with no unknown key and not "with warnings".
+      accepted (rc 0), with no "unknown key:" line and no "WITH WARNINGS".
   K4  keys the parser reads directly rather than through its default helper
       (sequences, sub-maps) are not reported as unknown.
 

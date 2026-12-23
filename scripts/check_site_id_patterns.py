@@ -366,8 +366,12 @@ def image_text(mime, payload):
     -------
     list of tuple or None
         ``(label, text)`` per metadata block, or None if the payload does not
-        decode as that format. A PNG compressed text chunk that does not
-        inflate raises zlib.error.
+        decode as that format.
+
+    Raises
+    ------
+    zlib.error
+        A PNG compressed text chunk does not inflate.
     """
     try:
         data = base64.b64decode("".join(payload.split()), validate=True)
