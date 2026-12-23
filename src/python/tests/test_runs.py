@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""ptm.runs against run folders written in a temporary directory.
+
+No engine, no SPICE, no GPU, no network. Each test writes the files the engine
+writes (``mesh.ply``, ``time_steps.txt``, ``metadata.txt`` and per-step frames
+of a uint32 count followed by one float32 per facet) and reads them back
+through :func:`ptm.runs.open`.
+
+What is checked:
+
+1. a single run and a two-chunk run open, with steps numbered on across
+   chunks, times kept as written, and the mesh read as stored;
+2. frame values are the float32 values written, bit for bit, through a
+   read-only memory map, and opening a run reads no frame;
+3. fields carry the labels and units of the ptm.results catalog, and a field
+   written at some steps only says which;
+4. the uint16 quantization is labeled as such and recovers each value to
+   within half a code step;
+5. a wrong count header, a short file, a missing frame, a frame beyond the
+   time axis, a gap in the chunks, chunks with different meshes, and folders
+   that are not runs all raise an error naming the problem.
+
+Run directly (no pytest needed)::
+
+    python3 src/python/tests/test_runs.py
+"""
+
+from __future__ import annotations
+
+import shutil
+import struct
+import sys
+import tempfile
+import warnings
+import zlib
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO_ROOT / "src" / "python"))
+
+import numpy as np                                              # noqa: E402
+
+from ptm import runs                                            # noqa: E402
+
+MOON_RADIUS_KM = 1737.4
+# Synthetic first output time [s past J2000], with a fraction so that the
+# six printed decimals are exercised.
+START_ET = 1.0e9 + 0.123456
+CADENCE_S = 900.0
+
+
+# --- writing run folders as the engine does ----------------------------------
+
+def _icosphere(radius):
+    """Icosahedron subdivided once and scaled to ``radius``: 42 vertices, 80 faces."""
+    phi = (1.0 + 5.0 ** 0.5) / 2.0
+    verts = [(-1, phi, 0), (1, phi, 0), (-1, -phi, 0), (1, -phi, 0),
+             (0, -1, phi), (0, 1, phi), (0, -1, -phi), (0, 1, -phi),
+             (phi, 0, -1), (phi, 0, 1), (-phi, 0, -1), (-phi, 0, 1)]
+    faces = [(0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11),
+             (1, 5, 9), (5, 11, 4), (11, 10, 2), (10, 7, 6), (7, 1, 8),
+             (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9),
+             (4, 9, 5), (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1)]
+    verts = [np.array(v, dtype=float) / np.linalg.norm(v) for v in verts]
+    midpoint, new_faces = {}, []
+
+    def _mid(a, b):
+        key = (min(a, b), max(a, b))
+        if key not in midpoint:
+            m = verts[a] + verts[b]
+            verts.append(m / np.linalg.norm(m))
+            midpoint[key] = len(verts) - 1
+        return midpoint[key]
+
+    for a, b, c in faces:
+        ab, bc, ca = _mid(a, b), _mid(b, c), _mid(c, a)
+        new_faces += [(a, ab, ca), (b, bc, ab), (c, ca, bc), (ab, bc, ca)]
+    return np.array(verts) * radius, np.array(new_faces, dtype=np.int32)
+
+
+def write_ply(path, vertices, faces):
+    """``mesh.ply`` in the engine's layout: 6 float64 per vertex, then per face
+    a uchar 3, three int32 indices and float32 latitude and longitude [deg]."""
+    centers = vertices[faces].mean(axis=1)
+    radius = np.linalg.norm(centers, axis=1)
+    lat = np.degrees(np.arcsin(centers[:, 2] / radius))
+    lon = np.degrees(np.arctan2(centers[:, 1], centers[:, 0]))
+    with open(path, "wb") as handle:
+        handle.write(
+            b"ply\nformat binary_little_endian 1.0\n"
+            b"element vertex %d\n"
+            b"property double x\nproperty double y\nproperty double z\n"
+            b"property double nx\nproperty double ny\nproperty double nz\n"
+            b"element face %d\n"
+            b"property list uchar int vertex_indices\n"
+            b"property float latitude\nproperty float longitude\n"
+            b"end_header\n" % (len(vertices), len(faces)))
+        block = np.zeros((len(vertices), 6), dtype="<f8")
+        block[:, :3] = vertices
+        handle.write(block.tobytes())
+        for i, (a, b, c) in enumerate(faces):
+            handle.write(struct.pack("<B3iff", 3, a, b, c, lat[i], lon[i]))
+
+
+def write_frame(path, values, count=None):
+    """A frame file: uint32 count (default the number of values), then float32."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    values = np.asarray(values, dtype="<f4")
+    with open(path, "wb") as handle:
+        handle.write(struct.pack("<I", values.size if count is None else count))
+        handle.write(values.tobytes())
+
+
+def utc_label(et):
+    """A UTC-like label with milliseconds, distinct per step.
+
+    The reader keeps the label as text, so it need not match ``et``.
+    """
+    seconds = et - START_ET
+    return "%04d-%02d-%02dT%02d:%02d:%06.3f" % (
+        2031, 9, 9, int(seconds // 3600), int(seconds % 3600 // 60),
+        seconds % 60 + 0.125)
+
+
+def write_times(path, ets):
+    """``time_steps.txt`` as the engine writes it."""
+    with open(path, "w") as handle:
+        handle.write("# Time steps metadata\n"
+                     "# Column 1: Ephemeris time, seconds past J2000 (TDB)\n"
+                     "# Column 2: UTC time\n")
+        for et in ets:
+            handle.write("%.6f\t%s\n" % (et, utc_label(et)))
+
+
+def field_values(field, step, n_faces, salt=0.0):
+    """Distinct float32 values for each (field, step, face), not round numbers.
+
+    ``salt`` (the first time of the folder) makes chunks differ at equal
+    local steps, so a frame read from the wrong chunk is detected."""
+    rng = np.random.default_rng(zlib.crc32(f"{field}/{step}/{salt!r}".encode()))
+    base = {"temperature": 250.0, "direct_solar": 600.0}.get(field, 10.0)
+    return (base + 100.0 * rng.standard_normal(n_faces)).astype(np.float32)
+
+
+def make_single(root, n_steps=6, fields=("temperature", "direct_solar"),
+                first_et=START_ET, mesh=True, metadata=True, steps_of=None):
+    """A run folder. ``steps_of`` maps a field to the steps it is written at."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    vertices, faces = _icosphere(MOON_RADIUS_KM)
+    if mesh:
+        write_ply(root / "mesh.ply", vertices, faces)
+    ets = first_et + CADENCE_S * np.arange(n_steps)
+    write_times(root / "time_steps.txt", ets)
+    if metadata:
+        (root / "metadata.txt").write_text(
+            f"faces={len(faces)}\ntime_steps={n_steps}\nis_custom_mesh=false\n")
+    expected = {}
+    for field in fields:
+        steps = (steps_of or {}).get(field, range(n_steps))
+        for step in steps:
+            values = field_values(field, step, len(faces), salt=first_et)
+            write_frame(root / field / f"{field}_{step:06d}.bin", values)
+            expected[(field, step)] = values
+    return root, vertices, faces, ets, expected
+
+
+def make_chunked(root, chunk_steps=(4, 3), fields=("temperature",)):
+    """A chunked run as the chunked runner leaves it: the mesh in chunk_000 and
+    in the parent, none in later chunks, and the joined time_steps.txt in the
+    parent."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    expected, all_ets, first = {}, [], 0
+    et0 = START_ET
+    for k, n in enumerate(chunk_steps):
+        chunk, vertices, faces, ets, values = make_single(
+            root / f"chunk_{k:03d}", n_steps=n, fields=fields, first_et=et0,
+            mesh=(k == 0), metadata=False)
+        for (field, step), v in values.items():
+            expected[(field, first + step)] = v
+        all_ets.extend(ets)
+        first += n
+        et0 = ets[-1] + CADENCE_S
+    shutil.copyfile(root / "chunk_000" / "mesh.ply", root / "mesh.ply")
+    write_times(root / "time_steps.txt", all_ets)
+    return root, vertices, faces, np.array(all_ets), expected
+
+
+def same_bits(a, b):
+    """True if two float32 arrays are equal bit for bit, NaN included."""
+    a = np.ascontiguousarray(a, dtype=np.float32)
+    b = np.ascontiguousarray(b, dtype=np.float32)
+    return a.shape == b.shape and np.array_equal(a.view(np.uint32), b.view(np.uint32))
+
+
+def expect_raises(kind, fragment, call):
+    """Call and require an exception of ``kind`` whose message has ``fragment``."""
+    try:
+        call()
+    except kind as exc:
+        assert fragment in str(exc), f"{kind.__name__} without {fragment!r}: {exc}"
+        return exc
+    raise AssertionError(f"expected {kind.__name__} containing {fragment!r}")
+
+
+# --- single run ---------------------------------------------------------------
+
+def test_single_run_opens_with_counts_and_times(tmp):
+    root, _, faces, ets, _ = make_single(tmp / "single")
+    run = runs.open(root)
+    assert run.layout == "single" and len(run.segments) == 1
+    assert run.n_faces == len(faces) == 80
+    assert run.n_steps == 6
+    times = run.times()
+    assert np.array_equal(times.et, np.array([float("%.6f" % e) for e in ets]))
+    assert times.utc == tuple(utc_label(e) for e in ets)
+    assert times.utc[1].endswith(".125"), "UTC must keep its milliseconds"
+    assert np.allclose(times.elapsed_hours, np.arange(6) * CADENCE_S / 3600.0,
+                       rtol=0, atol=1e-12)
+
+
+def test_frames_are_the_written_float32_bits(tmp):
+    root, _, _, _, expected = make_single(tmp / "bits")
+    run = runs.open(root)
+    for (field, step), values in expected.items():
+        frame = run.frame(field, step)
+        assert isinstance(frame, np.memmap), "frame must be a memory map"
+        assert frame.dtype == np.dtype("<f4") and frame.shape == (run.n_faces,)
+        assert not frame.flags.writeable, "frame must be read-only"
+        assert same_bits(frame, values), f"{field} step {step} differs"
+
+
+def test_opening_reads_no_frame(tmp):
+    root, _, _, _, _ = make_single(tmp / "lazy")
+    bad = root / "temperature" / "temperature_000003.bin"
+    write_frame(bad, np.zeros(5, dtype=np.float32))
+    run = runs.open(root)
+    assert run.frame("temperature", 2) is not None
+    expect_raises(runs.FrameFormatError, "count header 5",
+                  lambda: run.frame("temperature", 3))
+
+
+def test_fields_carry_catalog_labels_and_units(tmp):
+    root, _, _, _, _ = make_single(
+        tmp / "catalog",
+        fields=("temperature", "direct_solar", "indirect_ir",
+                "temperature_z0p050m", "mystery"))
+    run = runs.open(root)
+    specs = {s.name: s for s in run.fields()}
+    assert [s.name for s in run.fields()][:3] == ["direct_solar", "indirect_ir",
+                                                  "temperature"]
+    assert (specs["temperature"].label, specs["temperature"].units) == ("Temperature", "K")
+    assert (specs["direct_solar"].label, specs["direct_solar"].units) == ("Direct Solar", "W/m^2")
+    assert specs["indirect_ir"].units == "W/m^2"
+    depth = specs["temperature_z0p050m"]
+    assert (depth.units, depth.depth_m) == ("K", 0.05) and "0.05 m" in depth.label
+    assert specs["temperature"].depth_m is None
+    assert specs["mystery"].units is None, "an unknown field must not get units"
+    assert specs["direct_solar"].flux == "incident"
+    assert specs["indirect_ir"].flux == "absorbed"
+    assert specs["temperature"].flux is None and specs["mystery"].flux is None
+    assert all(s.complete and s.steps == tuple(range(6)) for s in specs.values())
+
+
+def test_sparse_field_lists_its_steps_and_raises_on_the_others(tmp):
+    root, _, _, _, expected = make_single(
+        tmp / "sparse", n_steps=8, steps_of={"direct_solar": [1, 5]})
+    run = runs.open(root)
+    spec = run.field("direct_solar")
+    assert spec.steps == (1, 5) and not spec.complete and spec.n_steps == 8
+    assert run.field("temperature").complete
+    expect_raises(runs.FrameNotWrittenError, "no frame at step 2",
+                  lambda: run.frame("direct_solar", 2))
+    expect_raises(runs.FrameNotWrittenError, "6 of the 8",
+                  lambda: run.series("direct_solar", 3))
+    got = run.series("direct_solar", 3, steps=spec.steps)
+    assert same_bits(got, [expected[("direct_solar", s)][3] for s in (1, 5)])
+    expect_raises(KeyError, "no per-step field", lambda: run.frame("albedo", 0))
+
+
+def test_series_gathers_exact_values(tmp):
+    root, _, _, _, expected = make_single(tmp / "series")
+    run = runs.open(root)
+    one = run.series("temperature", 17)
+    assert one.shape == (6,) and one.dtype == np.float32
+    assert same_bits(one, [expected[("temperature", s)][17] for s in range(6)])
+    several = run.series("temperature", [0, 79, 17], steps=[5, 0])
+    assert several.shape == (2, 3)
+    for row, step in enumerate([5, 0]):
+        assert same_bits(several[row], expected[("temperature", step)][[0, 79, 17]])
+    many = np.arange(79, 9, -1)
+    block = run.series("temperature", many, steps=[2, 4])
+    assert block.shape == (2, 70), "more facets than the seek-and-read limit"
+    for row, step in enumerate([2, 4]):
+        assert same_bits(block[row], expected[("temperature", step)][many])
+    expect_raises(IndexError, "face index", lambda: run.series("temperature", 80))
+    expect_raises(IndexError, "step 6", lambda: run.series("temperature", 0, steps=[6]))
+    expect_raises(TypeError, "integer", lambda: run.series("temperature", True))
+    expect_raises(TypeError, "integer", lambda: run.frame("temperature", 1.0))
+
+
+def test_u16_is_named_lossy_and_within_half_a_step(tmp):
+    root, _, _, _, expected = make_single(tmp / "u16")
+    path = root / "direct_solar" / "direct_solar_000004.bin"
+    values = expected[("direct_solar", 4)].copy()
+    values[[3, 9, 11]] = [np.nan, np.inf, -np.inf]
+    write_frame(path, values)
+    run = runs.open(root)
+    q = run.frame("direct_solar", 4, dtype="u16")
+    assert isinstance(q, runs.QuantizedFrame) and q.codes.dtype == np.uint16
+    finite = np.isfinite(values)
+    assert q.codes[[3, 9, 11]].tolist() == [runs.U16_NAN, runs.U16_POSINF,
+                                            runs.U16_NEGINF]
+    assert q.offset == float(values[finite].min())
+    assert q.codes[finite].max() == runs.U16_MAX_FINITE and q.codes[finite].min() == 0
+    recovered = q.values()
+    assert np.isnan(recovered[3]) and recovered[9] == np.inf and recovered[11] == -np.inf
+    error = np.abs(recovered[finite] - values[finite].astype(np.float64))
+    assert error.max() <= q.scale / 2 * (1 + 1e-9), (error.max(), q.scale)
+    flat = runs._quantize_u16(np.full(4, 7.5, dtype=np.float32))
+    assert flat.scale == 0.0 and np.all(flat.values() == 7.5)
+    expect_raises(ValueError, "'f32' or 'u16'",
+                  lambda: run.frame("direct_solar", 4, dtype="f16"))
+
+
+def test_geometry_is_the_stored_mesh_and_is_kept(tmp):
+    root, vertices, faces, _, _ = make_single(tmp / "geom")
+    run = runs.open(root)
+    geometry = run.geometry()
+    assert geometry is run.geometry(), "geometry is read once"
+    assert geometry.vertices.dtype == np.float64 and np.array_equal(geometry.vertices, vertices)
+    assert geometry.faces.dtype == np.int32 and np.array_equal(geometry.faces, faces)
+    v = vertices[faces]
+    assert np.array_equal(geometry.centers, (v[:, 0] + v[:, 1] + v[:, 2]) / 3.0)
+    area = 0.5 * np.linalg.norm(np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0]), axis=1)
+    assert np.array_equal(geometry.areas, area)
+    sphere = 4 * np.pi * MOON_RADIUS_KM ** 2
+    assert 0.9 * sphere < geometry.areas.sum() < sphere
+    r = np.linalg.norm(geometry.centers, axis=1)
+    assert np.allclose(np.sin(np.radians(geometry.lat)), geometry.centers[:, 2] / r)
+    assert geometry.lon.min() >= -180 and geometry.lon.max() <= 180
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        report = run.length_unit(body_radius_km=MOON_RADIUS_KM)
+    assert report.unit == "km" and report.corroborated, report
+
+
+# --- chunked run --------------------------------------------------------------
+
+def test_chunked_run_steps_continue_across_chunks(tmp):
+    root, _, faces, ets, expected = make_chunked(tmp / "chunked", chunk_steps=(4, 3))
+    run = runs.open(root)
+    assert run.layout == "chunked" and run.n_steps == 7 and run.n_faces == len(faces)
+    assert [(s.path.name, s.first_step, s.n_steps, s.mesh_checked)
+            for s in run.segments] == [("chunk_000", 0, 4, True),
+                                       ("chunk_001", 4, 3, False)]
+    assert np.array_equal(run.times().et, np.array([float("%.6f" % e) for e in ets]))
+    assert np.allclose(run.times().elapsed_hours, np.arange(7) * 0.25, rtol=0, atol=1e-12)
+    for step in range(7):
+        assert same_bits(run.frame("temperature", step), expected[("temperature", step)])
+    assert same_bits(run.series("temperature", 42),
+                     [expected[("temperature", s)][42] for s in range(7)])
+    assert run.field("temperature").complete
+
+
+def test_chunk_with_its_own_identical_mesh_is_checked(tmp):
+    root, _, _, _, _ = make_chunked(tmp / "own_mesh")
+    shutil.copyfile(root / "mesh.ply", root / "chunk_001" / "mesh.ply")
+    run = runs.open(root)
+    assert all(s.mesh_checked for s in run.segments)
+
+
+def test_chunks_with_different_meshes_raise(tmp):
+    root, vertices, faces, _, _ = make_chunked(tmp / "other_mesh")
+    moved = vertices.copy()
+    moved[5] *= 1.0 + 1e-12
+    write_ply(root / "chunk_001" / "mesh.ply", moved, faces)
+    expect_raises(runs.RunLayoutError, "not the same mesh", lambda: runs.open(root))
+
+
+def test_chunk_layout_errors(tmp):
+    root, _, _, _, _ = make_chunked(tmp / "gap", chunk_steps=(2, 2, 2))
+    shutil.rmtree(root / "chunk_001")
+    expect_raises(runs.RunLayoutError, "chunk_001 is missing", lambda: runs.open(root))
+
+    root, _, _, _, _ = make_chunked(tmp / "no_times")
+    (root / "chunk_001" / "time_steps.txt").unlink()
+    expect_raises(runs.RunLayoutError, "no time_steps.txt", lambda: runs.open(root))
+
+    root, _, _, _, _ = make_chunked(tmp / "order")
+    write_times(root / "chunk_001" / "time_steps.txt",
+                START_ET + CADENCE_S * np.arange(3))
+    (root / "time_steps.txt").unlink()
+    expect_raises(runs.RunLayoutError, "do not follow", lambda: runs.open(root))
+
+    root, _, _, ets, _ = make_chunked(tmp / "parent_times")
+    write_times(root / "time_steps.txt", ets[:-1])
+    expect_raises(runs.RunLayoutError, "joined in order", lambda: runs.open(root))
+
+    root, _, faces, _, _ = make_chunked(tmp / "both")
+    write_frame(root / "temperature" / "temperature_000000.bin", np.zeros(len(faces)))
+    expect_raises(runs.RunLayoutError, "next to chunk folders", lambda: runs.open(root))
+
+    root, _, _, _, _ = make_chunked(tmp / "no_mesh")
+    (root / "mesh.ply").unlink()
+    (root / "chunk_000" / "mesh.ply").unlink()
+    expect_raises(runs.RunLayoutError, "no mesh.ply", lambda: runs.open(root))
+
+
+def test_chunk_frame_with_wrong_count_raises_on_read(tmp):
+    root, _, faces, _, _ = make_chunked(tmp / "chunk_count")
+    write_frame(root / "chunk_001" / "temperature" / "temperature_000001.bin",
+                np.zeros(len(faces) + 1), count=len(faces) + 1)
+    run = runs.open(root)
+    expect_raises(runs.FrameFormatError, f"count header {len(faces) + 1}",
+                  lambda: run.frame("temperature", 5))
+    expect_raises(runs.FrameFormatError, "count header",
+                  lambda: run.series("temperature", 0))
+
+
+# --- frame files that do not match the run --------------------------------------
+
+def test_wrong_count_or_size_is_never_padded_or_cut(tmp):
+    root, _, faces, _, _ = make_single(tmp / "count")
+    n = len(faces)
+    write_frame(root / "temperature" / "temperature_000001.bin",
+                np.zeros(n - 1), count=n - 1)
+    write_frame(root / "temperature" / "temperature_000002.bin",
+                np.zeros(n - 1), count=n)
+    write_frame(root / "temperature" / "temperature_000003.bin",
+                np.zeros(n + 1), count=n)
+    (root / "temperature" / "temperature_000004.bin").write_bytes(b"\x50")
+    write_frame(root / "temperature" / "temperature_000005.bin",
+                np.zeros(n), count=n + 7)
+    run = runs.open(root)
+    expect_raises(runs.FrameFormatError, f"count header {n - 1}",
+                  lambda: run.frame("temperature", 1))
+    expect_raises(runs.FrameFormatError, f"{4 + 4 * (n - 1)} bytes",
+                  lambda: run.frame("temperature", 2))
+    expect_raises(runs.FrameFormatError, f"{4 + 4 * (n + 1)} bytes",
+                  lambda: run.frame("temperature", 3, dtype="u16"))
+    expect_raises(runs.FrameFormatError, "count header None",
+                  lambda: run.frame("temperature", 4))
+    expect_raises(runs.FrameFormatError, f"count header {n + 7}",
+                  lambda: run.frame("temperature", 5))
+
+
+def test_frame_beyond_the_time_axis_raises(tmp):
+    root, _, faces, _, _ = make_single(tmp / "beyond", n_steps=4)
+    write_frame(root / "temperature" / "temperature_000004.bin", np.zeros(len(faces)))
+    expect_raises(runs.RunLayoutError, "beyond the 4 rows", lambda: runs.open(root))
+
+
+def test_mixed_index_widths_raise(tmp):
+    root, _, faces, _, _ = make_single(tmp / "widths", n_steps=4)
+    write_frame(root / "temperature" / "temperature_0002.bin", np.zeros(len(faces)))
+    expect_raises(runs.RunLayoutError, "more than one", lambda: runs.open(root))
+
+
+def test_metadata_face_count_must_match_the_mesh(tmp):
+    root, _, _, _, _ = make_single(tmp / "meta")
+    (root / "metadata.txt").write_text("faces=81\ntime_steps=6\n")
+    expect_raises(runs.RunLayoutError, "faces=81", lambda: runs.open(root))
+
+
+def test_time_axis_errors(tmp):
+    root, _, _, _, _ = make_single(tmp / "times_order", n_steps=3)
+    (root / "time_steps.txt").write_text("# c\n10.0\ta\n10.0\tb\n20.0\tc\n")
+    expect_raises(runs.RunLayoutError, "do not increase", lambda: runs.open(root))
+    (root / "time_steps.txt").write_text("# c\n10.0\n")
+    expect_raises(runs.RunLayoutError, "UTC string", lambda: runs.open(root))
+    (root / "time_steps.txt").write_text("# only comments\n")
+    expect_raises(runs.RunLayoutError, "no time rows", lambda: runs.open(root))
+
+
+def test_mesh_file_errors(tmp):
+    root, vertices, faces, _, _ = make_single(tmp / "ascii")
+    text = ["ply", "format ascii 1.0", f"element vertex {len(vertices)}",
+            "property double x", "property double y", "property double z",
+            f"element face {len(faces)}", "property list uchar int vertex_indices",
+            "end_header"]
+    (root / "mesh.ply").write_text("\n".join(text) + "\n")
+    expect_raises(runs.RunLayoutError, "binary little-endian", lambda: runs.open(root))
+
+    root, vertices, faces, _, _ = make_single(tmp / "short_mesh")
+    data = (root / "mesh.ply").read_bytes()
+    (root / "mesh.ply").write_bytes(data[:-3])
+    expect_raises(runs.RunLayoutError, "bytes", lambda: runs.open(root))
+
+
+# --- folders that are not runs --------------------------------------------------
+
+def test_folders_that_are_not_runs(tmp):
+    expect_raises(FileNotFoundError, "not a folder",
+                  lambda: runs.open(tmp / "does_not_exist"))
+    empty = tmp / "empty"
+    empty.mkdir()
+    expect_raises(runs.RunLayoutError, "no time_steps.txt and no mesh.ply",
+                  lambda: runs.open(empty))
+    campaign = tmp / "campaign"
+    make_single(campaign / "cell_a", n_steps=2)
+    make_single(campaign / "cell_b", n_steps=2)
+    expect_raises(runs.RunLayoutError, "holds 2 run folder(s)",
+                  lambda: runs.open(campaign))
+    root, _, _, _, _ = make_single(tmp / "no_mesh", mesh=False)
+    expect_raises(runs.RunLayoutError, "no mesh.ply", lambda: runs.open(root))
+
+
+def test_run_writes_nothing(tmp):
+    root, _, _, _, _ = make_chunked(tmp / "readonly")
+    before = {p: p.stat().st_mtime_ns for p in root.rglob("*")}
+    run = runs.open(root)
+    run.geometry()
+    run.series("temperature", 1)
+    run.frame("temperature", 6, dtype="u16")
+    after = {p: p.stat().st_mtime_ns for p in root.rglob("*")}
+    assert before == after, "reading a run must not create or change files"
+
+
+TESTS = [
+    test_single_run_opens_with_counts_and_times,
+    test_frames_are_the_written_float32_bits,
+    test_opening_reads_no_frame,
+    test_fields_carry_catalog_labels_and_units,
+    test_sparse_field_lists_its_steps_and_raises_on_the_others,
+    test_series_gathers_exact_values,
+    test_u16_is_named_lossy_and_within_half_a_step,
+    test_geometry_is_the_stored_mesh_and_is_kept,
+    test_chunked_run_steps_continue_across_chunks,
+    test_chunk_with_its_own_identical_mesh_is_checked,
+    test_chunks_with_different_meshes_raise,
+    test_chunk_layout_errors,
+    test_chunk_frame_with_wrong_count_raises_on_read,
+    test_wrong_count_or_size_is_never_padded_or_cut,
+    test_frame_beyond_the_time_axis_raises,
+    test_mixed_index_widths_raise,
+    test_metadata_face_count_must_match_the_mesh,
+    test_time_axis_errors,
+    test_mesh_file_errors,
+    test_folders_that_are_not_runs,
+    test_run_writes_nothing,
+]
+
+
+def main():
+    tmp = Path(tempfile.mkdtemp(prefix="ptm_runs_"))
+    failures = 0
+    try:
+        for test in TESTS:
+            case = tmp / test.__name__
+            case.mkdir()
+            try:
+                test(case)
+            except AssertionError as exc:
+                failures += 1
+                print(f"FAIL {test.__name__}\n     {exc}")
+            except Exception as exc:                   # noqa: BLE001
+                failures += 1
+                print(f"ERROR {test.__name__}: {type(exc).__name__}: {exc}")
+            else:
+                print(f"PASS {test.__name__}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    total = len(TESTS)
+    print(f"\n[test_runs] {total - failures}/{total} passed")
+    if failures:
+        print("[test_runs] FAIL")
+        return 1
+    print("[test_runs] PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
