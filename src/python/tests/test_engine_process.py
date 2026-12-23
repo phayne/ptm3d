@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Behavior of ptm.run.EngineProcess, against a stand-in for the engine.
+"""Tests of the engine launcher in ptm.run, against stand-ins for the engine.
 
-The engine writes informational and warning banners to *stderr* during
-successful runs, so anything that routes by stream reports a good run as
-failed. That is the property most worth pinning, and it needs no engine to
-check: a small Python child that emits the same shapes of line does it in a
-second, on any machine, with no GPU and no SPICE kernels.
+The engine writes informational and warning banners to stderr during
+successful runs, so a launcher that classified lines by stream would report a
+good run as failed. These tests check line classification, progress
+extraction, the stop of a running child, line splitting at exit,
+``build_command``, ``run_engine``, ``binary_provenance``, ``resolve_engine``
+and the engine log. Small Python child processes stand in for the engine, so
+no engine, GPU or SPICE kernels are needed. Prints PASS, FAIL or ERROR per
+test and exits 1 if any test fails.
 
 Run directly::
 
@@ -29,8 +32,10 @@ from ptm.run import (CompletedRun, EngineProcess, binary_provenance,  # noqa: E4
                      build_command, classify_severity, extract_progress,
                      resolve_engine, run_engine)
 
-# Lines the engine really emits, and the severity each must be given. The
-# stderr banners are the point: a successful PTM3D run prints all of these.
+# Lines of the kinds the engine and the C++ runtime print, and the severity
+# each must be given. Some are current engine messages, shortened. Others are
+# older wordings or written for the test. The info and warning lines are of
+# kinds that appear in successful runs.
 CLASSIFICATION_CASES = [
     ("[eq-seed] equilibration seed from cold-face analytic", "info"),
     ("[machine-profile] no host profile; using CONSERVATIVE defaults", "warning"),
@@ -38,7 +43,7 @@ CLASSIFICATION_CASES = [
     ("Calculating illumination: 42.5%", "info"),
     ("Simulation completed in 5.030 seconds (5030 ms)", "info"),
     ("FATAL: Failed to load mesh from crater.ply", "error"),
-    # The startup guards tag their fatals. Verbatim from the engine:
+    # Tagged fatal messages of the startup checks and the signal handler
     ("FATAL [gpu]: this binary was built WITHOUT GPU support, but the run "
      "requests the GPU thermal solver.", "error"),
     ("FATAL [mesh-units]: mesh units are ambiguous", "error"),
@@ -46,7 +51,7 @@ CLASSIFICATION_CASES = [
     ("FATAL [exchange]: unknown exchange_selection", "error"),
     ("[FATAL] Caught signal 11", "error"),
     ("[FATAL] Backtrace:", "error"),
-    # ...and the word inside another word must not fire.
+    # "fatal" inside another word, or a count of errors, is not an error
     ("fatality rate of the cold trap", "info"),
     ("0 errors", "info"),
     ("[Statistics] Exported to output/quickstart_moon_diurnal/statistics", "info"),
@@ -55,7 +60,7 @@ CLASSIFICATION_CASES = [
     ("Segmentation fault: 11", "error"),
     ("WARNING: falling back to the legacy grid", "warning"),
     ("[config] WARNING: 3 key(s) under `thermophysical:` are read by nothing", "warning"),
-    # The GPU self-test and compensated-column fatals. Verbatim from the engine:
+    # Fatal messages of the GPU buffer self-test and the compensated column
     ("[OpenCL] FATAL: buffer zeroing self-test failed on 'GPU 0': "
      "a blocking clEnqueueWriteBuffer of zeros left element 0 = 12345", "error"),
     ("[GPU Thermal] FATAL: thermal.gpu_column_precision: compensated, but the "
@@ -68,6 +73,8 @@ CLASSIFICATION_CASES = [
      "CL_INVALID_ARG_INDEX", "error"),
 ]
 
+# Child that writes progress and banners to both streams, runs ``tail`` and
+# exits with ``code``
 CHILD = textwrap.dedent("""
     import sys, time
     print("Mesh created with 642 vertices and 1280 faces", flush=True)
@@ -83,6 +90,26 @@ CHILD = textwrap.dedent("""
 
 
 def _run_child(code=0, tail="pass", log_path=None):
+    """Run CHILD through EngineProcess and collect what each callback receives.
+
+    Parameters
+    ----------
+    code : int, optional
+        Exit status of the child, default 0.
+    tail : str, optional
+        Python statement the child runs before it exits, default "pass".
+    log_path : str or Path, optional
+        Engine log passed to EngineProcess, default None (no log).
+
+    Returns
+    -------
+    returncode : int
+        Value returned by ``EngineProcess.run``.
+    seen : dict of list
+        What each callback received: lines under "info", "warning" and
+        "error", percentages under "progress" and (message, stalled) pairs
+        under "beat".
+    """
     seen = {"info": [], "warning": [], "error": [], "progress": [], "beat": []}
     proc = EngineProcess(
         [sys.executable, "-c", CHILD.format(code=code, tail=tail)],
@@ -97,19 +124,25 @@ def _run_child(code=0, tail="pass", log_path=None):
 
 
 def test_classification_of_real_engine_lines():
+    """Every line in CLASSIFICATION_CASES is given its expected severity."""
     for text, expected in CLASSIFICATION_CASES:
         got = classify_severity(text)
         assert got == expected, f"{text!r} classified {got}, expected {expected}"
 
 
 def test_progress_extraction():
+    """extract_progress reads 42.5 and 40 from two readout forms, and None without a percentage."""
     assert extract_progress("Calculating illumination: 42.5%") == 42.5
     assert extract_progress("[####      ] 40%") == 40.0
     assert extract_progress("no percentage here") is None
 
 
 def test_stderr_banners_are_not_errors():
-    """A clean run must report zero errors even though it writes to stderr."""
+    """A clean run that writes banners to stderr reports no errors.
+
+    The warning banner is a warning, the informational stderr banner is info,
+    and the one readout gives the progress value 42.5.
+    """
     rc, seen = _run_child(code=0)
     assert rc == 0, f"child exited {rc}"
     assert not seen["error"], f"clean run reported errors: {seen['error']}"
@@ -122,6 +155,7 @@ def test_stderr_banners_are_not_errors():
 
 
 def test_failure_is_reported_and_exit_code_propagates():
+    """A child that writes a FATAL line and exits 3 returns 3, and the line is an error."""
     rc, seen = _run_child(
         code=3, tail='sys.stderr.write("FATAL: mesh unreadable\\\\n")')
     assert rc == 3, f"exit status not propagated: {rc}"
@@ -129,7 +163,10 @@ def test_failure_is_reported_and_exit_code_propagates():
 
 
 def test_stop_terminates_the_process_group():
-    """stop() must kill a child that ignores nothing and never return late."""
+    """stop() ends a child that loops forever.
+
+    run() returns and the child has exited within 15 s of stop().
+    """
     child = "import time\nwhile True: time.sleep(0.05)\n"
     proc = EngineProcess([sys.executable, "-c", child])
     import threading
@@ -151,21 +188,19 @@ def test_stop_terminates_the_process_group():
 
 
 def test_output_left_in_the_pipe_at_exit_is_still_split_into_lines():
-    """The end of a run must arrive as lines, not welded into one.
+    """Output still in the pipes when the child exits arrives as separate lines.
 
-    EngineProcess reads the pipes in 4 KB chunks while the child lives and
-    reads whatever is left once it has exited. That last read routinely holds
-    the whole end of the run, and emitting it unsplit made it a single "line":
-    on_progress fired for none of it, and a consumer that decides from the
-    first percentage in a line -- run_engine's throttle does -- then decided
-    for all of it at once, dropping the completion banner welded in with the
-    bar art. That was a real capture truncation, seen in CI.
+    EngineProcess reads the pipes in 4096-byte chunks while the child runs and
+    reads the rest after it exits. That last read can hold the whole end of a
+    run. Passed on as one line, its readouts would not reach on_progress, and
+    run_engine's throttle, which decides from the first percentage in a line,
+    could drop the completion line with the progress text.
 
-    The child flushes and _exit()s, so its death is observed before the reader
-    can drain: a C++ engine exits that way, and CPython only avoids it by
-    spending a few ms in finalization after flushing. It writes more than one
-    4 KB read of bar art, so the final read cannot be empty however the two
-    processes happen to be scheduled.
+    The child writes more than one 4096-byte read of progress text, flushes
+    and calls os._exit, so its exit is seen before the reader drains the
+    pipes, as when the C++ engine exits. Expected: no callback receives a
+    carriage return or newline, on_progress fires 202 times and ends at 100,
+    and the last line is the completion line.
     """
     child = textwrap.dedent("""
         import os, sys
@@ -199,6 +234,11 @@ def test_output_left_in_the_pipe_at_exit_is_still_split_into_lines():
 
 
 def test_build_command_shape():
+    """build_command adds the GPU and generic-body flags from the config, and no radiation flag.
+
+    thermal.use_gpu: true adds --use-gpu-thermal, generic_body.config_file adds
+    --generic-body-config FILE, and radiation keys add nothing.
+    """
     base = build_command("/bin/engine", "cfg.yaml", None)
     assert base == ["/bin/engine", "--config", "cfg.yaml"]
 
@@ -218,10 +258,12 @@ def test_build_command_shape():
 
 
 # --- run_engine ---------------------------------------------------------------
-# A stub that emits what the engine emits: two carriage-return progress bars
-# 0..100, a "Progress i/N" step counter, an stderr banner, and a result line.
-# Both bars matter -- with one shared throttle the second one is silent until it
-# finishes, which is the phase a reader is actually waiting on.
+# A stub engine: two carriage-return progress bars from 0 to 100, a
+# "Progress i/8" step counter, a stderr banner and the completion line. The
+# second bar checks that the echo throttle restarts for a new bar, which would
+# otherwise print nothing until that bar reached 100. The stub lists two flags
+# for --help, writes its arguments to argv.json in the output directory, and
+# exits with the status given by --rc (default 0).
 
 RUN_STUB = '''\
 import sys, json
@@ -261,12 +303,22 @@ raise SystemExit(int(sys.argv[sys.argv.index("--rc") + 1]) if "--rc" in sys.argv
 
 
 def _require_pyyaml(what):
-    """Fail naming the missing package, not the symptom it produces.
+    """Raise an AssertionError naming PyYAML if it cannot be imported.
 
-    ``run_engine`` reads ``output.directory`` out of the config with PyYAML.
-    Without it the run still happens, a warning goes to stderr and
-    ``output_dir`` is ``None`` -- so an assertion on ``output_dir`` reports an
-    unsatisfied dependency as though the code were wrong.
+    ``run_engine`` reads ``output.directory`` from the config with PyYAML.
+    Without it the run still completes, a message goes to stderr and
+    ``output_dir`` is None, so a check on ``output_dir`` would fail for the
+    missing package rather than for the code.
+
+    Parameters
+    ----------
+    what : str
+        What needs PyYAML, for the message.
+
+    Raises
+    ------
+    AssertionError
+        If PyYAML is not installed.
     """
     try:
         import yaml                                          # noqa: F401
@@ -280,12 +332,22 @@ def _require_pyyaml(what):
 
 
 def _check_runnable(exe):
-    """Prove the stub can be executed at all, and say why when it cannot.
+    """Run the stub with --help and raise with the reason if it does not work.
 
-    ``run_engine`` takes a path and execs it, so the exec bit and an
-    exec-permitted directory are irreducible here. When either is missing the
-    failure otherwise lands much later as an exit status on an unrelated
-    assertion, which is unreadable; it is diagnosed at the source instead.
+    ``run_engine`` executes the stub by path, so the file needs its execute
+    bit and a directory that allows execution. Checked here, a failure is
+    reported at its cause rather than as an exit status in a later assertion.
+
+    Parameters
+    ----------
+    exe : Path
+        Stub executable.
+
+    Raises
+    ------
+    AssertionError
+        If the stub cannot be executed, exits non-zero, or does not list
+        --config in its help.
     """
     try:
         proc = subprocess.run([str(exe), "--help"], capture_output=True,
@@ -302,21 +364,23 @@ def _check_runnable(exe):
 
 
 def _stub_engine(tmp):
-    """A stand-in engine on disk, with no interpreter path in its shebang.
+    """Write the stub engine into ``tmp`` and check that it runs.
 
-    ``run_engine`` takes one path to one executable file, so the stub must be
-    executable -- but nothing requires the *interpreter* to be named on the
-    ``#!`` line, and naming it there is what made this test report the machine
-    instead of the code. A shebang is parsed by the kernel: it is truncated
-    past a fixed length, it does not quote (a space in the path splits it),
-    and it may not point at another script. An interpreter path that is long,
-    spaced, or itself a wrapper therefore fails as an exec error or as a
-    "command not found" exit status, which surfaces here as "the engine exited
-    127" -- a green-or-red verdict decided by where Python is installed.
+    The executable ``ptm_thermal_sim`` is a ``/bin/sh`` script that execs the
+    current Python interpreter on ``stub_engine.py``. The interpreter is a
+    quoted argument to the shell, not a ``#!`` line, because the kernel
+    truncates a long ``#!`` line, does not quote a path with spaces, and on
+    some systems does not accept a script as the interpreter.
 
-    Passing the interpreter to ``/bin/sh`` as a quoted argument has none of
-    those limits: ``/bin/sh`` is POSIX-mandated at a fixed short path, and the
-    interpreter is resolved by the shell rather than the kernel.
+    Parameters
+    ----------
+    tmp : Path
+        Directory for the stub.
+
+    Returns
+    -------
+    Path
+        The executable.
     """
     payload = tmp / "stub_engine.py"
     payload.write_text(RUN_STUB)
@@ -329,6 +393,7 @@ def _stub_engine(tmp):
 
 
 def _stub_config(tmp, outdir="out/run_a"):
+    """Write a Moon config with output.directory ``outdir`` and return its path."""
     cfg = tmp / "cfg.yaml"
     cfg.write_text("simulation:\n  body: Moon\n"
                    f"output:\n  directory: {outdir}\n")
@@ -346,6 +411,11 @@ def _capture(fn):
 
 
 def test_run_engine_quiet_returns_everything_and_prints_nothing():
+    """Without echo, run_engine prints nothing and returns every line and the output directory.
+
+    The CompletedRun is ok with exit 0, holds 202 percentage readouts and the
+    completion line, and output_dir is out/run_a under the working directory.
+    """
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -358,13 +428,18 @@ def test_run_engine_quiet_returns_everything_and_prints_nothing():
         # Every progress readout is kept in .lines even when nothing is echoed.
         assert sum("%" in ln for ln in done.lines) == 202, len(done.lines)
         # output.directory comes from the config, which run_engine reads with
-        # PyYAML; say so rather than asserting into a None.
+        # PyYAML. A missing PyYAML is reported by name.
         _require_pyyaml("resolving output.directory from the config")
         assert done.output_dir == (tmp / "out" / "run_a").resolve()
         assert done.matching("Simulation completed in"), "matching() found nothing"
 
 
 def test_run_engine_echo_throttles_both_progress_bars():
+    """With echo and progress_every=25, the readouts are thinned per bar and per counter.
+
+    Each bar prints 0, 25, 50, 75 and 100 %, the step counter prints steps 1,
+    3, 5, 7 and 8, and the completion line and the stderr banner are printed.
+    """
     import re as _re
     import tempfile
     with tempfile.TemporaryDirectory() as td:
@@ -381,6 +456,7 @@ def test_run_engine_echo_throttles_both_progress_bars():
 
 
 def test_run_engine_show_prints_only_the_asked_for_lines():
+    """Without echo, ``show`` prints only the matching completion line and no readout."""
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -392,6 +468,7 @@ def test_run_engine_show_prints_only_the_asked_for_lines():
 
 
 def test_run_engine_output_override_and_results_handoff():
+    """--output in extra_args sets output_dir, and results() there raises FileNotFoundError."""
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -401,8 +478,8 @@ def test_run_engine_output_override_and_results_handoff():
         assert done.output_dir == (tmp / "elsewhere" / "run_b").resolve(), \
             done.output_dir
         assert done.output_dir.is_dir()
-        # The stub writes no mesh.ply/metadata.txt, so Results must refuse --
-        # and refuse for the right reason, not with an AttributeError.
+        # The stub writes no mesh.ply or metadata.txt, so results() must raise
+        # FileNotFoundError and no other error
         try:
             done.results()
         except FileNotFoundError:
@@ -412,6 +489,7 @@ def test_run_engine_output_override_and_results_handoff():
 
 
 def test_run_engine_raises_on_failure_and_check_false_does_not():
+    """Exit 4 raises a RuntimeError naming the code, or with check=False returns a failed run."""
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -430,10 +508,11 @@ def test_run_engine_raises_on_failure_and_check_false_does_not():
 
 
 def test_binary_provenance_identifies_a_binary_with_no_run():
-    """The build-side question the run directory cannot answer.
+    """binary_provenance describes a binary that has not run.
 
-    Results.provenance() reads what the engine wrote about itself, which is
-    complete -- but only after a run exists. This is the one asked first.
+    It reports the md5, the size, the modification time in UTC and the two
+    flags of --help. Outside a git checkout the commit is None and listed as
+    unavailable.
     """
     import hashlib
     import tempfile
@@ -447,13 +526,14 @@ def test_binary_provenance_identifies_a_binary_with_no_run():
         assert prov.help_ok is True and prov.n_flags == 2, prov.as_dict()
         text = str(prov)
         assert "md5" in text and prov.md5 in text
-        # Not a git checkout: reported, not silently dropped.
+        # tmp is not a git checkout
         assert prov.git_sha is None
         assert any("git commit" in item for item in prov.unavailable), \
             prov.unavailable
 
 
 def test_binary_provenance_flags_a_binary_that_cannot_answer_help():
+    """A binary whose --help prints nothing gives help_ok False and a broken-build note."""
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -467,6 +547,7 @@ def test_binary_provenance_flags_a_binary_that_cannot_answer_help():
 
 
 def test_resolve_engine_names_the_build_command_when_absent():
+    """A missing engine raises FileNotFoundError whose message holds ``cmake --build``."""
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         try:
@@ -478,18 +559,21 @@ def test_resolve_engine_names_the_build_command_when_absent():
 
 
 # ------------------------------------------------------------------ the log
-# A GUI-launched run left NO engine stdout or stderr anywhere on disk. On
-# 2026-09-02 a lunar polar flux-cube run had to be verified without its
-# `[PTM_HMATRIX_VF_REPLACE] ROUTE = ...` banner and without its
-# coupling-convergence report, because the only place either had ever existed
-# was a console widget that the next launch clears.
+# With log_path, EngineProcess appends both output streams to a file, so the
+# output of a run launched from a console widget survives after the widget is
+# cleared.
 
 def _log_lines(path):
+    """Non-blank lines of a text file."""
     return [l for l in Path(path).read_text().split("\n") if l.strip()]
 
 
 def test_the_engine_log_holds_every_line_the_child_wrote():
-    """Both streams, in the file, alongside the callbacks."""
+    """The log holds both streams, the command, the working directory and the exit.
+
+    The log's parent directory is created, and the callbacks still receive
+    the lines.
+    """
     with tempfile.TemporaryDirectory() as tmp:
         log = Path(tmp) / "deeper" / "engine.log"
         rc, seen = _run_child(code=0, log_path=log)
@@ -506,17 +590,17 @@ def test_the_engine_log_holds_every_line_the_child_wrote():
             "the log does not say what was run or where"
         assert "engine exit status 0" in text, \
             "the log does not record how the run ended"
-        # The console is unchanged: everything in the file is also in a callback.
+        # The callbacks receive the lines as they do without a log
         assert any("Mesh created" in l for l in seen["info"])
         assert seen["progress"] == [42.5], seen["progress"]
 
 
 def test_the_log_survives_a_failing_run_and_appends_on_the_next():
-    """THE CASE THE LOG EXISTS FOR, and the one that must not truncate.
+    """The log of a failed run is appended to, not truncated, by the next run.
 
-    A crash is exactly when the record is wanted. And a chunked or resumed run
-    writes into the same output directory more than once -- a second launch
-    that erased the first one's diagnosis would recreate the gap.
+    The first run logs its FATAL line and exit status 3. A chunked or resumed
+    run writes into the same output directory more than once, so after a
+    second run the log holds the first run's FATAL line and two start banners.
     """
     with tempfile.TemporaryDirectory() as tmp:
         log = Path(tmp) / "engine.log"
@@ -539,7 +623,7 @@ def test_the_log_survives_a_failing_run_and_appends_on_the_next():
 
 
 def test_no_log_path_writes_no_file_and_changes_nothing():
-    """DO-NO-HARM: every existing caller passes nothing and is unaffected."""
+    """Without log_path no file is written, and the run reports as usual."""
     with tempfile.TemporaryDirectory() as tmp:
         before = sorted(Path(tmp).iterdir())
         rc, seen = _run_child(code=0)
@@ -550,7 +634,7 @@ def test_no_log_path_writes_no_file_and_changes_nothing():
 
 
 def test_a_log_that_cannot_be_opened_warns_and_the_run_continues():
-    """Failing a run over its own diagnostics would be worse than the gap."""
+    """A log that cannot be opened gives a "no engine log" warning, and the run completes."""
     with tempfile.TemporaryDirectory() as tmp:
         blocker = Path(tmp) / "not_a_directory"
         blocker.write_text("this is a file")
@@ -561,6 +645,7 @@ def test_a_log_that_cannot_be_opened_warns_and_the_run_continues():
             f"{seen['warning']}")
 
 
+# Run in this order by main()
 TESTS = [
     test_classification_of_real_engine_lines,
     test_progress_extraction,
@@ -585,6 +670,7 @@ TESTS = [
 
 
 def main():
+    """Run every test in TESTS and return 1 if any fails or errs, 0 otherwise."""
     failures = 0
     for test in TESTS:
         try:

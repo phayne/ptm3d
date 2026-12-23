@@ -1,28 +1,25 @@
 #!/usr/bin/env python3
-"""GPU illumination runs with a NOTICE, not a refusal.
+"""Check that a GPU illumination run is accepted with a notice, not refused.
 
-The GPU shadow-ray tracer was validated against CPU Embree on an AMD Radeon Pro
-W6800X for lunar meshes. A run that asks for it is accepted and told what was
-validated and how to check other hardware (`ptm gpu-selfcheck`). The opt-in
-that the unreleased guard required (`illumination.gpu_experimental`,
-`--gpu-illumination-experimental`) is retired; a config or command line that
-still carries it is told so by the ordinary unknown-key/argument warning.
+The GPU shadow-ray tracer has been compared with CPU Embree on one GPU model
+only. A config or command line that asks for it is accepted, and the engine
+prints a notice that names the GPU it was validated on, the CPU reference and
+the self-check to run on other hardware (`ptm gpu-selfcheck`). The key
+illumination.gpu_experimental and the flag --gpu-illumination-experimental are
+not part of the engine's interface and must be reported, not dropped.
 
 Runs `ptm_thermal_sim --validate-config` (parse only: no mesh, no SPICE, no
-simulation) on small generated configs and checks:
-
-  G1  illumination.use_gpu: true is ACCEPTED (rc 0, "ACCEPTED"), with no
-      refusal, and prints the NOTICE naming the validated GPU, what it was
-      validated against and `ptm gpu-selfcheck`;
-  G2  the CLI flag --use-gpu-illumination alone is accepted the same way;
-  G3  the default (CPU) config prints no NOTICE and no refusal;
-  G4  the retired key illumination.gpu_experimental is reported as an unknown
-      key (not silently dropped), and the run is still accepted;
-  G5  the retired flag --gpu-illumination-experimental is reported as an
-      unrecognized argument, not silently accepted.
-
-The NOTICE is printed in every build (CPU-only as well as OpenCL), so this test
-needs no GPU.
+simulation) on small generated configs and checks that
+  - illumination.use_gpu: true is accepted (exit 0, "ACCEPTED", no
+    illumination FATAL line) and prints the complete notice,
+  - the flag --use-gpu-illumination alone is accepted with the notice,
+  - the default CPU config prints neither the notice nor a refusal,
+  - illumination.gpu_experimental is reported as an unknown key and the
+    config is still accepted,
+  - --gpu-illumination-experimental is reported as an unrecognized
+    command-line argument.
+The notice is printed in every build (CPU-only and OpenCL), so no GPU is
+needed. Prints PASS or FAIL for each check and exits 1 if any fails.
 
 Usage: python3 scripts/test_gpu_illumination_guard.py [--binary build/bin/ptm_thermal_sim]
 """
@@ -37,12 +34,36 @@ BASE = "simulation:\n  body: Moon\nthermal:\n  run_thermal_mesh: true\n"
 
 
 def validate(binary, cfg, extra=()):
+    """Validate one config with the engine, from the repository root.
+
+    Parameters
+    ----------
+    binary : str or Path
+        Engine executable.
+    cfg : Path
+        YAML config to validate.
+    extra : sequence of str, optional
+        Further command-line arguments, default none.
+
+    Returns
+    -------
+    returncode : int
+        Exit status of the engine.
+    output : str
+        Standard output followed by standard error.
+
+    Raises
+    ------
+    subprocess.TimeoutExpired
+        If the engine runs longer than 120 s.
+    """
     p = subprocess.run([str(binary), "--config", str(cfg), "--validate-config", *extra],
                        cwd=REPO, capture_output=True, text=True, timeout=120)
     return p.returncode, p.stdout + p.stderr
 
 
 def main():
+    """Run the checks, print a verdict and exit 1 if any check fails, 0 otherwise."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--binary", default=str(REPO / "build/bin/ptm_thermal_sim"))
@@ -50,14 +71,17 @@ def main():
     fails = 0
 
     def check(name, ok, detail=""):
+        """Print one result, with ``detail`` on failure, and count a failure."""
         nonlocal fails
         print(f"  [{name}] {'PASS' if ok else 'FAIL'}" + (f"  {detail}" if detail and not ok else ""))
         fails += not ok
 
+    # Start of the notice, and the prefix of an illumination refusal
     notice = "[illumination] NOTICE: GPU illumination requested"
     refused = "FATAL [illumination]"
 
     def notice_complete(out):
+        """Whether ``out`` holds the notice with the GPU model, the reference and the self-check."""
         return (notice in out and "W6800X" in out and "Validated against CPU Embree" in out
                 and "ptm gpu-selfcheck" in out)
 
