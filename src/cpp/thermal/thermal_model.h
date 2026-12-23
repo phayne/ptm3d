@@ -341,7 +341,6 @@ std::vector<double> spatialGrid(double zs, int m, int n, int b);
 /// Like spatialGrid(), but with no layer thinner than max(1 mm, skin_depth/100),
 /// and a top layer one growth step thicker, (skin_depth/m)(1 + 1/n).
 std::vector<double> generateStableGrid(double skin_depth, int m, int n, int b, bool verbose = false);
-double albedoVar(double A0, double a, double b, double i);
 /// Noon radiative equilibrium temperature [K] at latitude lat [rad] for zero
 /// solar declination: ((1 - A) S cos(lat) / (eps sigma))^(1/4).
 double T_radeq(const Planet& planet, double lat);
@@ -349,8 +348,6 @@ double T_radeq(const Planet& planet, double lat);
 /// At lat = 0 it is the temperature of an isothermal body (Hayne et al., 2017,
 /// Eq. A35). Not used by the current solvers.
 double T_eq(const Planet& planet, double lat);
-std::vector<double> heatCapacity(const Planet& planet, const std::vector<double>& T);
-std::vector<double> thermCond(const std::vector<double>& kc, const std::vector<double>& T, double R350);
 /// Set the surface node of p from the energy balance with absorbed flux Qs [W m^-2].
 void surfTemp(Profile& p, double Qs);
 /// Set the bottom node of p so the bottom layer conducts the interior heat flow Qb [W m^-2].
@@ -593,14 +590,6 @@ double topCellFourierNumber(const Profile& profile, double dt);
  */
 void warnIfTopCellFourierHigh(const Profile& profile, double dt,
                               const char* context, double fo_warn = 1.0);
-
-void autoTuneTimeStepping(const Planet& planet,
-                          double lat,
-                          const Profile& profile,
-                          Config& cfg,
-                          const std::vector<double>& flux_times = {},
-                          const std::vector<double>& flux_values = {},
-                          bool verbose = false);
 
 /**
  * @brief Bulk and thermophysical properties of a planetary body.
