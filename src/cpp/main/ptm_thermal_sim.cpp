@@ -180,8 +180,6 @@ struct JoiningThread {
     std::thread t;
     template <class F>
     explicit JoiningThread(F&& f) : t(std::forward<F>(f)) {}
-    JoiningThread(JoiningThread&&) = default;
-    JoiningThread& operator=(JoiningThread&&) = default;
     ~JoiningThread() { if (t.joinable()) t.join(); }
     void join() { if (t.joinable()) t.join(); }
 };
@@ -423,75 +421,13 @@ static bool loadAsciiDTMPLY(
     return true;
 }
 
-/**
- * @brief Import a triangulated mesh, with the ASCII PLY reader as a fallback.
- *
- * MeshUtils::importTriangulatedMesh is tried first. If it fails and the file
- * extension is .ply, loadAsciiDTMPLY() is tried and the vertices are scaled.
- *
- * @param filename      Mesh file
- * @param mesh_out      Set to the mesh on success
- * @param scale_factor  Factor applied to vertex coordinates
- * @return true if either reader succeeded.
- */
-static bool importMeshWithFallback(const std::string& filename,
-                                   std::shared_ptr<Mesh>& mesh_out,
-                                   double scale_factor = 1.0)
-{
-    MeshUtils mu;
-    if (mu.importTriangulatedMesh(filename, scale_factor)) {
-        mesh_out = mu.getMesh();
-        return true;
-    }
-
-    // The fallback reads only .ply files
-    std::string ext;
-    auto p = filename.find_last_of('.');
-    if (p != std::string::npos) {
-        ext = filename.substr(p + 1);
-        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-    }
-    if (ext == "ply") {
-        std::cerr << "[Mesh Import] Standard loader failed; attempting ASCII fallback...\n";
-        if (loadAsciiDTMPLY(filename, mesh_out)) {
-            if (scale_factor != 1.0 && mesh_out) {
-                #pragma omp parallel for schedule(static)
-                for (size_t i = 0; i < mesh_out->vertices.size(); ++i) {
-                    mesh_out->vertices[i][0] *= scale_factor;
-                    mesh_out->vertices[i][1] *= scale_factor;
-                    mesh_out->vertices[i][2] *= scale_factor;
-                }
-                // Uniform scaling leaves unit normals and latitude and longitude
-                // unchanged, so only the centers are recomputed
-                #pragma omp parallel for schedule(static)
-                for (size_t i = 0; i < mesh_out->faces.size(); ++i) {
-                    const auto& f = mesh_out->faces[i];
-                    const auto& a = mesh_out->vertices[f[0]];
-                    const auto& b = mesh_out->vertices[f[1]];
-                    const auto& c = mesh_out->vertices[f[2]];
-                    mesh_out->face_centers[i] = {
-                        (a[0]+b[0]+c[0])/3.0,
-                        (a[1]+b[1]+c[1])/3.0,
-                        (a[2]+b[2]+c[2])/3.0
-                    };
-                }
-            }
-            return true;
-        }
-        std::cerr << "[Mesh Import] Fallback also failed.\n";
-    }
-    return false;
-}
 // ================= END PLY ASCII FALLBACK LOADER =====================
 
 // Range accepted for an albedo value read from a map or per-facet file.
-// DEFAULT_ICE_ALBEDO is not used.
 namespace {
     constexpr double MIN_VALID_ALBEDO = 0.01;
     
     constexpr double MAX_VALID_ALBEDO = 0.99;
-    
-    constexpr double DEFAULT_ICE_ALBEDO = 0.55;
 }
 
 // ---------------------------------------------------------------------------
@@ -745,11 +681,6 @@ public:
 static std::vector<std::tuple<std::string,double,double>> readLocationsCSV(const std::string& filename);
 static std::vector<double> readDepthsFile(const std::string& filename);
 static int findNearestFaceIndexByLatLon(const std::shared_ptr<Mesh>& mesh, double lat_deg, double lon_deg);
-static bool writeLocationDepthCSV(const std::string& out_path,
-                           const std::string& location_name,
-                           const std::vector<std::string>& time_strings,
-                           const std::vector<double>& depths_m,
-                           const std::vector<std::vector<double>>& T_depths);
 // Re-solves one location's column at the requested depths (documented at the definition)
 static std::vector<std::vector<double>> runThermalModelDepthSeries(
     const std::vector<double>& flux_values,
