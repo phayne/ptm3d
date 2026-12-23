@@ -14,6 +14,9 @@ Endpoints (JSON unless marked binary, formats in :mod:`ptm_workbench.formats`)::
     GET /api/runs[?rescan=1]                      run library of the root folder
     GET /api/run/<id>                             one run, with its time axis
     GET /api/run/<id>/geometry                    binary: local mesh
+    GET /api/run/<id>/map                         which 2-D view the run gets (ptm_workbench.maps)
+    GET /api/run/<id>/mapmesh                     binary: longitude-latitude map mesh, with
+                                                  its counts in X-PTM-Map-Counts (JSON)
     GET /api/run/<id>/range/<field>               default color limits
     GET /api/run/<id>/frame/<field>/<step>        binary: one frame
         [?dtype=f32|u16][&pad=W]
@@ -79,6 +82,8 @@ _ROUTES = [
     ("runs", re.compile(r"^/api/runs$")),
     ("detail", re.compile(r"^/api/run/(?P<id>[0-9a-f]+)$")),
     ("geometry", re.compile(r"^/api/run/(?P<id>[0-9a-f]+)/geometry$")),
+    ("map", re.compile(r"^/api/run/(?P<id>[0-9a-f]+)/map$")),
+    ("mapmesh", re.compile(r"^/api/run/(?P<id>[0-9a-f]+)/mapmesh$")),
     ("range", re.compile(rf"^/api/run/(?P<id>[0-9a-f]+)/range/(?P<field>{_NAME})$")),
     ("frame", re.compile(rf"^/api/run/(?P<id>[0-9a-f]+)/frame/(?P<field>{_NAME})/(?P<step>\d+)$")),
     ("series", re.compile(rf"^/api/run/(?P<id>[0-9a-f]+)/series/(?P<field>{_NAME})/(?P<face>\d+)$")),
@@ -279,6 +284,12 @@ class Handler(BaseHTTPRequestHandler):
             if name == "geometry":
                 return self._send(200, library.geometry_body(args["id"]),
                                   "application/octet-stream")
+            if name == "map":
+                return self._json(library.map_info(args["id"]))
+            if name == "mapmesh":
+                body, counts = library.map_mesh(args["id"])
+                return self._send(200, body, "application/octet-stream",
+                                  {"X-PTM-Map-Counts": json.dumps(counts, separators=(",", ":"))})
             if name == "range":
                 return self._json(library.value_range(args["id"], args["field"]))
             if name == "frame":

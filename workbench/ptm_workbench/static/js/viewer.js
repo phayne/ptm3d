@@ -1,8 +1,12 @@
 // The Run page: 3-D view of one run with a field selector, colormap and limits, colorbar, and a
 // step slider with playback. A new step replaces the facet values only; the mesh stays on the GPU.
+// A toggle switches to a 2-D view: a longitude-latitude map of a global run or a plan view of a
+// regional one. Both views draw the same value texture, so limits, colormap, step and pick are
+// shared, and a pick in either view drives the same series panel.
 
 import { api, ApiError } from './api.js';
-import { M4, OrbitCamera } from './camera.js';
+import { M4, MapCamera, OrbitCamera } from './camera.js';
+import { AXES_BOTTOM, AXES_LEFT, drawMapAxes } from './mapaxes.js';
 import { drawColorbar } from './colorbar.js';
 import { drawSeries } from './series.js';
 import { createRenderer, TEXTURE_WIDTH } from './renderer.js';
@@ -61,6 +65,7 @@ export class RunViewer {
     await this._startRenderer(geometry);
     if (this.closed) return;
     this._bindControls();
+    this._loadMapInfo();
     this.step = 0;
     this.shownKey = null;
     await this._setField(preferred.name);
@@ -84,7 +89,10 @@ export class RunViewer {
     this.renderer.setColormap(this.colormapRow);
     this.renderer.setShading(els.shading.checked);
     this.renderer.setBackground(this.dark);
-    this.camera = new OrbitCamera(geometry.extent);
+    this.camera3d = new OrbitCamera(geometry.extent);
+    this.camera = this.camera3d;
+    this.mode = '3d';
+    this.extent = geometry.extent;
     this.canvas = canvas;
     const info = this.renderer.info();
     els.rendererInfo.textContent = `${info.api}; ${info.gpu}.` + (geometry.rotated
@@ -144,7 +152,7 @@ export class RunViewer {
     this._on(els.lo, 'change', () => applyLimit('lo'));
     this._on(els.hi, 'change', () => applyLimit('hi'));
     this._on(els.auto, 'click', () => this._autoLimits().catch(e => this.onError(e)));
-    this._on(els.shading, 'change', () => { this.renderer.setShading(els.shading.checked); this.dirty = true; });
+    this._on(els.shading, 'change', () => { this.renderer.setShading(els.shading.checked && this.mode !== 'map'); this.dirty = true; });
     this._on(els.slider, 'input', () => { this.playing = false; this._syncPlay(); this.requestStep(parseInt(els.slider.value, 10)); });
     this._on(els.first, 'click', () => this.requestStep(0));
     this._on(els.last, 'click', () => this.requestStep(this.detail.steps - 1));
@@ -153,6 +161,8 @@ export class RunViewer {
     this._on(els.play, 'click', () => { this.playing = !this.playing; this._syncPlay(); });
     this._on(els.speed, 'change', () => { this.speed = parseFloat(els.speed.value); });
     this._on(els.pickClear, 'click', () => this.clearPick());
+    this._on(els.view3d, 'click', () => this.setView('3d').catch(e => this.onError(e)));
+    this._on(els.view2d, 'click', () => this.setView('2d').catch(e => this.onError(e)));
     this._on(window, 'keydown', e => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
       // A focused button already acts on space and Enter.
@@ -161,6 +171,9 @@ export class RunViewer {
       else if (e.key === 'ArrowLeft') { this.requestStep(this.step - 1); e.preventDefault(); }
       else if (e.key === ' ') { this.playing = !this.playing; this._syncPlay(); e.preventDefault(); }
       else if (e.key === 'Escape') this.clearPick();
+      else if (e.key.toLowerCase() === 'm' && !e.metaKey && !e.ctrlKey && !e.altKey && this.mapInfo && this.mapInfo.kind !== 'none') {
+        this.setView(this.mode === '3d' ? '2d' : '3d').catch(err => this.onError(err));
+      }
     });
   }
 
@@ -178,7 +191,7 @@ export class RunViewer {
       if (Math.abs(e.clientX - down.x0) + Math.abs(e.clientY - down.y0) > 3) down.moved = true;
       if (!down.moved) return;
       if (down.pan) this.camera.pan(dx, dy, this._viewSize()[1]);
-      else this.camera.orbit(dx, dy);
+      else this.camera.orbit(dx, dy, this._viewSize()[1]);
       down.x = e.clientX; down.y = e.clientY;
       this.dirty = true;
     });
@@ -196,12 +209,18 @@ export class RunViewer {
     });
     this._on(canvas, 'wheel', e => {
       e.preventDefault();
-      this.camera.zoom(Math.exp(e.deltaY * 0.0012));
+      const factor = Math.exp(e.deltaY * 0.0012);
+      if (this.camera.zoomAt) {
+        const r = canvas.getBoundingClientRect();
+        this.camera.zoomAt(factor, e.clientX - r.left, e.clientY - r.top, r.width, r.height);
+      } else {
+        this.camera.zoom(factor);
+      }
       this.dirty = true;
     }, { passive: false });
     // Double-click resets the view and keeps the pick held before it.
     this._on(canvas, 'dblclick', () => {
-      this.camera.reset();
+      this._resetCamera();
       this.dirty = true;
       this._restorePick(this.pickBeforeClicks === undefined ? -1 : this.pickBeforeClicks).catch(err => this.onError(err));
     });
@@ -283,6 +302,98 @@ export class RunViewer {
     if (this.renderer) { this.renderer.setBackground(dark); this.dirty = true; }
     this._colorbar();
     this._drawPick();
+  }
+
+  // --- 3-D view and 2-D view ------------------------------------------------------------------
+
+  // Which 2-D view the run gets, asked once the 3-D view is up.
+  async _loadMapInfo() {
+    const els = this.els;
+    els.view2d.disabled = true;
+    els.view2d.textContent = 'Map';
+    try {
+      this.mapInfo = await api.map(this.id);
+    } catch (e) {
+      if (this.closed) return;
+      this.mapInfo = { kind: 'none', reason: `The 2-D view could not be prepared: ${e.message || e}` };
+    }
+    if (this.closed) return;
+    const info = this.mapInfo;
+    els.view2d.textContent = info.kind === 'plan' ? 'Plan' : 'Map';
+    els.view2d.disabled = info.kind === 'none';
+    els.view2d.title = info.kind === 'none' ? info.reason
+      : info.kind === 'plan' ? 'Plan view from above, in meters (M)' : 'Longitude-latitude map (M)';
+    if (info.kind === 'none') {
+      els.mapNotes.textContent = `No 2-D view: ${info.reason}`;
+      els.mapNotes.hidden = false;
+    }
+  }
+
+  async setView(mode) {
+    const els = this.els, info = this.mapInfo;
+    if (mode === this.mode || (mode === '2d' && this.mode !== '3d')) return;
+    if (mode === '3d') {
+      this.mode = '3d';
+      this.renderer.setMode('3d');
+      this.camera = this.camera3d;
+    } else {
+      if (!info || info.kind === 'none') throw new Error(info ? `No 2-D view: ${info.reason}` : 'The 2-D view is not ready yet.');
+      const [w, h] = this._viewSize();
+      if (info.kind === 'lonlat') {
+        if (!this.renderer.hasMapMesh()) {
+          // One download, however many times the toggle is pressed while it runs.
+          if (this.mapLoading) return;
+          this._message('Loading the map ...');
+          let map;
+          this.mapLoading = true;
+          try {
+            map = await api.mapMesh(this.id);
+          } finally {
+            this.mapLoading = false;
+            // Only this message is cleared; on failure the error is shown in the alert bar.
+            if (this.els.viewMessage.textContent === 'Loading the map ...') this._message(null);
+          }
+          if (this.closed) return;
+          if (map.nFaces !== this.detail.faces) throw new Error(`map has ${map.nFaces} facets, the run ${this.detail.faces}`);
+          let zmin = Infinity, zmax = -Infinity;
+          for (let i = 2; i < map.corners.length; i += 3) { const z = map.corners[i]; if (z < zmin) zmin = z; if (z > zmax) zmax = z; }
+          this.mapCenters = map.centers;
+          if (map.counts.not_drawn) {
+            info.notes = [...info.notes, `${map.counts.not_drawn.toLocaleString('en-US')} facets have two or more `
+              + 'vertices on the polar axis and are not drawn on the map; they can be picked in 3-D only.'];
+          }
+          this.renderer.setMapMesh(map.corners, map.faceOf, [-180, -90, 180, 90]);
+          this.mapCamera = new MapCamera([-180, 180, -90, 90], [zmin, zmax]);
+          this.mapCamera.reset(w / h, { w, h, left: AXES_LEFT, bottom: AXES_BOTTOM });
+        }
+        this.renderer.setMode('map');
+        this.camera = this.mapCamera;
+      } else {
+        if (!this.planCamera) {
+          const [ex, ey, ez] = this.extent;
+          this.planCamera = new MapCamera([-ex / 2, ex / 2, -ey / 2, ey / 2], [-ez / 2, ez / 2]);
+          this.planCamera.reset(w / h, { w, h, left: AXES_LEFT, bottom: AXES_BOTTOM });
+        }
+        this.renderer.setMode('plan');
+        this.camera = this.planCamera;
+      }
+      this.mode = info.kind === 'lonlat' ? 'map' : 'plan';
+    }
+    const flat = this.mode !== '3d';
+    els.view3d.classList.toggle('on', !flat);
+    els.view2d.classList.toggle('on', flat);
+    els.view3d.setAttribute('aria-pressed', String(!flat));
+    els.view2d.setAttribute('aria-pressed', String(flat));
+    els.mapAxes.hidden = !flat;
+    els.mapNotes.hidden = !flat;
+    if (flat) {
+      els.mapNotes.replaceChildren(...info.notes.map(n => { const p = document.createElement('span'); p.textContent = n + ' '; return p; }));
+    }
+    // Shading needs the surface's own normals, which the plan view keeps and the map does not.
+    els.shading.disabled = this.mode === 'map';
+    this.renderer.setShading(this.mode !== 'map' && els.shading.checked);
+    this.occlusionKey = null;
+    this.dirty = true;
   }
 
   // --- steps -----------------------------------------------------------------------------------
@@ -399,10 +510,14 @@ export class RunViewer {
     clearTimeout(this.occlusionTimer);
     if (this.face < 0) { els.pickMarker.hidden = true; return; }
     const [w, h] = this._viewSize();
-    const p = M4.project(this.camera.matrices(w / h).viewProj, this._center(this.face), w, h);
+    const center = this.mode === 'map'
+      ? [this.mapCenters[2 * this.face], this.mapCenters[2 * this.face + 1], 1] : this._center(this.face);
+    const p = M4.project(this.camera.matrices(w / h).viewProj, center, w, h);
     els.pickMarker.hidden = !p;
     if (!p) return;
     els.pickMarker.style.transform = `translate(${p[0]}px, ${p[1]}px)`;
+    // A map has no far side: the ring is shown wherever the center is in view.
+    if (this.mode === 'map') { els.pickMarker.hidden = p[0] < 0 || p[1] < 0 || p[0] > w || p[1] > h; return; }
     // Tested again only when the view or the pick changed, not on a new step.
     const key = `${this.face} ${p[0]} ${p[1]} ${this.camera.distance}`;
     if (key !== this.occlusionKey) {
@@ -428,7 +543,8 @@ export class RunViewer {
       edge = Math.max(edge, Math.hypot(vertices[i] - vertices[j], vertices[i + 1] - vertices[j + 1], vertices[i + 2] - vertices[j + 2]));
     }
     const eye = this.camera.eye(), [, h] = this._viewSize();
-    const pixel = 2 * Math.hypot(a[0] - eye[0], a[1] - eye[1], a[2] - eye[2]) * Math.tan(this.camera.fov / 2) / h;
+    const pixel = this.camera.pixelSize ? this.camera.pixelSize(h)
+      : 2 * Math.hypot(a[0] - eye[0], a[1] - eye[1], a[2] - eye[2]) * Math.tan(this.camera.fov / 2) / h;
     const near = b && Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) <= Math.max(3 * edge, 3 * pixel);
     this.occlusionHidden = !near;
     this.els.pickMarker.hidden = !near;
@@ -504,6 +620,7 @@ export class RunViewer {
     if (this.dirty && this.renderer) {
       this.dirty = false;
       this.renderer.render(this.camera);
+      if (this.mode !== '3d') this._drawAxes();
       this._placeMarker();
     }
   }
@@ -520,6 +637,17 @@ export class RunViewer {
     const [w, h] = this._viewSize();
     this.renderer.resize(w, h, Math.min(window.devicePixelRatio || 1, MAX_DPR));
     this.dirty = true;
+  }
+
+  _resetCamera() {
+    const [w, h] = this._viewSize();
+    this.camera.reset(w / h, { w, h, left: AXES_LEFT, bottom: AXES_BOTTOM });
+  }
+
+  _drawAxes() {
+    const info = this.mapInfo;
+    drawMapAxes(this.els.mapAxes, this.camera, { kind: info.kind, x_label: info.x_label, y_label: info.y_label,
+      scale: info.kind === 'plan' ? info.meters_per_unit : 1 }, this.dark);
   }
 
   _message(text) {

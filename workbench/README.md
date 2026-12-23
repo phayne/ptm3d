@@ -36,12 +36,21 @@ and nothing from the network. There is no build step.
   change only shader constants. The colorbar gives the field and its units.
   A field written at some steps only says so at the other steps, rather than
   showing old values.
+- **Map or plan**: the toggle above the field (or the M key) switches to a
+  2-D view of the same values, with the same colormap, limits, step and
+  picked facet. A global run gets an equirectangular map in east longitude
+  and latitude; a facet on the 180 degree meridian is drawn on both sides
+  and a facet at a pole reaches the pole line (see `ptm_workbench/maps.py`).
+  A regional run gets a plan view from above, in meters from the center of
+  the mesh, with no coordinates.
 
 Values are the float32 values the engine wrote, sent unchanged. The mesh is
 moved into a local frame for display: its bounding box is centered on the
 origin, and a regional mesh is turned so that the radial direction through its center
 points up (its azimuth is arbitrary, so up the screen is not north).
-Absolute positions and latitudes and longitudes are not sent to the page.
+Absolute positions are not sent to the page. Longitudes and latitudes are
+sent only for the map of a global run; a regional run's plan view uses the
+local frame alone.
 
 ## Access
 
@@ -57,5 +66,6 @@ browser cannot read run data. The API is read-only.
 | `ptm_workbench/server.py` | HTTP server, access checks, endpoints |
 | `ptm_workbench/library.py` | run folders under the root, opened through `ptm.runs` |
 | `ptm_workbench/formats.py` | binary formats of the geometry, frame and series endpoints |
+| `ptm_workbench/maps.py` | longitude-latitude map mesh of a global run, and which 2-D view a run gets |
 | `ptm_workbench/static/` | page, styles, scripts; `js/renderer.js` is the renderer interface and `js/renderer_three.js` its three.js implementation |
 | `tests/test_workbench.py` | HTTP tests against run folders written in a temporary directory (`python3 workbench/tests/test_workbench.py`) |

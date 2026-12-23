@@ -24,7 +24,7 @@ import numpy as np
 
 from ptm import runs
 
-from . import formats
+from . import formats, maps
 
 __all__ = ["Entry", "Library", "axis_label", "display_label", "field_notes", "scrub_paths",
            "units_display"]
@@ -212,6 +212,8 @@ class Library:
         self._entries: Optional[List[Entry]] = None
         self._truncated = False
         self._geometry: "OrderedDict[str, bytes]" = OrderedDict()
+        self._maps: "OrderedDict[str, Tuple[bytes, dict]]" = OrderedDict()
+        self._map_info: Dict[str, dict] = {}
         self._ranges: Dict[Tuple[str, str], dict] = {}
         # Incremented by each scan, so a result computed from a run of an
         # earlier scan is not cached after it.
@@ -254,6 +256,8 @@ class Library:
             self._entries = entries
             self._generation += 1
             self._geometry.clear()
+            self._maps.clear()
+            self._map_info.clear()
             self._ranges.clear()
             return entries
 
@@ -400,6 +404,60 @@ class Library:
             while len(self._geometry) > _GEOMETRY_CACHE:
                 self._geometry.popitem(last=False)
         return body
+
+    def map_info(self, entry_id: str) -> dict:
+        """Which two-dimensional view a run gets (:func:`ptm_workbench.maps.describe_map`).
+
+        Cheap: the map mesh is not built. Paths are removed from the text.
+        """
+        with self._lock:
+            cached = self._map_info.get(entry_id)
+            if cached is not None:
+                return cached
+            generation = self._generation
+        info = maps.describe_map(self.run(entry_id))
+        for key in ("reason", "unit_note"):
+            if info.get(key):
+                info[key] = scrub_paths(info[key], self.root)
+        info["notes"] = [scrub_paths(n, self.root) for n in info.get("notes", [])]
+        with self._lock:
+            if generation == self._generation:
+                self._map_info[entry_id] = info
+        return info
+
+    def map_mesh(self, entry_id: str) -> Tuple[bytes, dict]:
+        """Longitude-latitude map mesh body of a global run, built on first use, and its counts.
+
+        Returns
+        -------
+        body : bytes
+            :func:`ptm_workbench.maps.encode_map_mesh`.
+        counts : dict
+            Facets by how they were drawn (:class:`ptm_workbench.maps.LonLatMesh`).
+
+        Raises
+        ------
+        LookupError
+            If the run gets no longitude-latitude map, with the reason.
+        """
+        info = self.map_info(entry_id)
+        if info["kind"] != maps.KIND_LONLAT:
+            raise LookupError(f"This run has no longitude-latitude map: {info['reason']}")
+        with self._lock:
+            cached = self._maps.get(entry_id)
+            if cached is not None:
+                self._maps.move_to_end(entry_id)
+                return cached
+            generation = self._generation
+        geometry = self.run(entry_id).geometry()
+        mesh = maps.lonlat_mesh(geometry.vertices, geometry.faces)
+        out = (maps.encode_map_mesh(mesh), mesh.counts)
+        with self._lock:
+            if generation == self._generation:
+                self._maps[entry_id] = out
+                while len(self._maps) > _GEOMETRY_CACHE:
+                    self._maps.popitem(last=False)
+        return out
 
     def value_range(self, entry_id: str, field: str) -> dict:
         """Default color limits of a field, from a sample of its frames.

@@ -13,6 +13,10 @@
 //   render(camera)               camera.matrices(aspect) -> { viewProj, eye }
 //   pick(camera, x, y) -> int    facet under the CSS pixel (x, y) of the view, or -1
 //   setHighlight(face)           draw one facet in the highlight color (cyan), -1 for none
+//   setMapMesh(corners, faceOf, clip)  longitude-latitude map: Float32Array of 9 per triangle,
+//                                Uint32Array facet per triangle, [x0, y0, x1, y1] frame
+//   setMode(mode)                '3d' or 'plan' (the 3-D mesh) or 'map' (the map mesh); the
+//                                values, limits, colormap and highlight are shared
 //   resize(cssWidth, cssHeight, dpr)
 //   info() -> { api, gpu }
 //   dispose()
