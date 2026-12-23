@@ -25,6 +25,9 @@ free one from 8780), `--depth N` how many levels of folders are searched
 below the root (default 2), and `--open` opens the page in the default
 browser. Stop the server with Ctrl-C.
 
+`--session-log FILE` appends the page's diagnostics records to FILE, one JSON
+object per line (see below); the folder must exist.
+
 The server needs Python 3.8 or later and numpy, and nothing else. The page
 loads three.js from `ptm_workbench/static/third_party/` (see `VENDOR.md` there)
 and nothing from the network. There is no build step.
@@ -68,7 +71,24 @@ local frame alone.
 The server listens on 127.0.0.1 only. Every API request must carry the
 launch token. Requests whose `Host` is not the loopback address, or whose
 `Origin` is another site, are refused, so other web pages open in the same
-browser cannot read run data. The API is read-only.
+browser cannot read run data. The API reads runs and never writes to them.
+
+## Client diagnostics
+
+So that a report such as "the view is smooth" can be tied to a display, the
+page posts a small record (`POST /api/diagnostics`, schema in
+`ptm_workbench/diagnostics.py`) when it loads, when the window is resized,
+when the device pixel ratio changes (the window moved to another display, or
+the zoom changed), when a run opens or the view switches between 3-D and 2-D,
+and every 10 s while the view is being turned, zoomed or played. A record
+holds the screen size in CSS pixels, the device pixel ratio, the window and
+view sizes in CSS and device pixels, the GPU and browser names the browser
+reports, and, while the view is worked, the median and 95th percentile of
+the time between animation frames and of the draw call. The server prints
+one line per record on standard error and, with `--session-log FILE`,
+appends the record to FILE. Nothing leaves the machine. Records are checked
+against the schema (no other keys, ASCII text of bounded length, at most
+4 kB) and need the access token.
 
 ## Layout
 
@@ -77,7 +97,9 @@ browser cannot read run data. The API is read-only.
 | `ptm_workbench/server.py` | HTTP server, access checks, endpoints |
 | `ptm_workbench/library.py` | run folders under the root, opened through `ptm.runs` |
 | `ptm_workbench/formats.py` | binary formats of the geometry, frame and series endpoints |
+| `ptm_workbench/diagnostics.py` | the page's diagnostics record: schema, check, one-line summary, session log |
 | `ptm_workbench/maps.py` | longitude-latitude map mesh of a global run, and which 2-D view a run gets |
 | `ptm_workbench/static/` | page, styles, scripts; `js/renderer.js` is the renderer interface and `js/renderer_three.js` its three.js implementation |
 | `tests/test_workbench.py` | HTTP tests against run folders written in a temporary directory (`python3 workbench/tests/test_workbench.py`) |
 | `tests/test_ptm_import.py` | which `ptm` is imported when an older one is first on the path: this checkout's, or a refusal naming the one imported (`python3 workbench/tests/test_ptm_import.py`) |
+| `tests/test_diagnostics.py` | the diagnostics endpoint: token, size cap, validation, standard error and session log (`python3 workbench/tests/test_diagnostics.py`) |

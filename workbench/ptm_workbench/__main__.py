@@ -113,6 +113,10 @@ def _parser() -> argparse.ArgumentParser:
                         help="levels of folders searched below the root (default: 2)")
     parser.add_argument("--open", action="store_true",
                         help="open the page in the default browser")
+    parser.add_argument("--session-log", metavar="FILE", default=None,
+                        help="append the page's diagnostics records (display, device pixel ratio, "
+                             "GPU, browser, frame times) to FILE as JSON lines; they are always "
+                             "printed on standard error")
     return parser
 
 
@@ -120,6 +124,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Parse arguments, start the server and serve until interrupted."""
     args = _parser().parse_args(argv)
     _import_ptm()
+    from .diagnostics import SessionLog
     from .library import Library
     from .server import WorkbenchServer
 
@@ -127,12 +132,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         library = Library(args.root, depth=args.depth)
     except FileNotFoundError as exc:
         raise SystemExit(str(exc)) from None
+    try:
+        session_log = SessionLog(args.session_log)
+    except OSError as exc:
+        raise SystemExit(f"cannot append to the session log {args.session_log}: {exc}") from None
 
     ports = [args.port] if args.port is not None else range(DEFAULT_PORT, DEFAULT_PORT + PORT_TRIES)
     server = None
     for port in ports:
         try:
-            server = WorkbenchServer(library, port=port)
+            server = WorkbenchServer(library, port=port, session_log=session_log)
             break
         except OSError as exc:
             last_error = exc
@@ -143,6 +152,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     n_runs = sum(e.status == "run" for e in entries)
     print(f"PTM3D workbench: {n_runs} run(s) in {len(entries)} folder(s) under {library.root}")
     print(f"Open this address in Chrome or Safari (it carries the access token):\n  {server.url}")
+    if session_log.path is not None:
+        print(f"Client diagnostics are appended to {session_log.path}")
     print("Serving on 127.0.0.1 only. Stop with Ctrl-C.", flush=True)
     if args.open:
         webbrowser.open(server.url)

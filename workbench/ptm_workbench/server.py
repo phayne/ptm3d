@@ -5,7 +5,9 @@ every request under ``/api/`` must carry it in the header ``X-PTM-Token``.
 The page learns the token from the URL printed at launch. Requests whose
 ``Host`` header is not this server's loopback address, or whose ``Origin``
 header names another site, are refused, so a web page open in the same
-browser cannot read the run data. Only GET and HEAD are served.
+browser cannot read the run data. GET and HEAD read; the only POST is the
+page's diagnostics record (:mod:`ptm_workbench.diagnostics`), which goes to
+standard error and, if the server was given one, a local session log.
 
 Endpoints (JSON unless marked binary, formats in :mod:`ptm_workbench.formats`)::
 
@@ -24,6 +26,8 @@ Endpoints (JSON unless marked binary, formats in :mod:`ptm_workbench.formats`)::
     GET /api/run/<id>/profile/<face>/<step>       binary: one facet, one step, surface and
                                                   depth fields
     GET /api/run/<id>/profilerange/<face>         range of one facet's profile through the run
+    POST /api/diagnostics                         display, browser, GPU and frame times of
+                                                  the page (JSON body)
 
 Errors are JSON ``{"error": "<message>"}`` with no absolute path in the text.
 """
@@ -46,7 +50,7 @@ import numpy as np
 
 from ptm import runs
 
-from . import __version__, formats
+from . import __version__, diagnostics, formats
 from .library import Library, scrub_paths
 
 __all__ = ["STATIC_DIR", "TOKEN_HEADER", "WorkbenchServer"]
@@ -94,6 +98,8 @@ _ROUTES = [
     ("series", re.compile(rf"^/api/run/(?P<id>[0-9a-f]+)/series/(?P<field>{_NAME})/(?P<face>\d+)$")),
 ]
 
+_POST_ROUTES = [("diagnostics", re.compile(r"^/api/diagnostics$"))]
+
 
 class HTTPError(Exception):
     """An error reply with a status code and a message."""
@@ -115,6 +121,8 @@ class WorkbenchServer(ThreadingHTTPServer):
         TCP port, 0 for any free port. Default 0.
     token : str, optional
         Access token. Default a new random token.
+    session_log : diagnostics.SessionLog, optional
+        Where the page's diagnostics records go. Default standard error only.
     """
 
     daemon_threads = True
@@ -122,9 +130,11 @@ class WorkbenchServer(ThreadingHTTPServer):
     #: Print one line per failed request on standard error.
     log_failures = True
 
-    def __init__(self, library: Library, port: int = 0, token: Optional[str] = None):
+    def __init__(self, library: Library, port: int = 0, token: Optional[str] = None,
+                 session_log: Optional[diagnostics.SessionLog] = None):
         super().__init__(("127.0.0.1", int(port)), Handler)
         self.library = library
+        self.session_log = session_log or diagnostics.SessionLog()
         self.token = token or secrets.token_urlsafe(32)
         self.port = int(self.server_address[1])
         self.allowed_hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
@@ -229,9 +239,66 @@ class Handler(BaseHTTPRequestHandler):
         # The request body is not read, so the connection cannot carry another request.
         self.close_connection = True
         self._started = False
-        self._error(405, f"{self.command} is not served. The workbench API is read-only.")
+        self._error(405, f"{self.command} is not served. The workbench API reads runs; "
+                         f"the only POST is the page's diagnostics record.")
 
-    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _refuse_method
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _refuse_method
+
+    def do_POST(self) -> None:  # noqa: N802
+        """Take a diagnostics record. Any other POST is refused as before."""
+        self._started = False
+        path = unquote(urlsplit(self.path).path)
+        if not any(pattern.match(path) for _, pattern in _POST_ROUTES):
+            return self._refuse_method()
+        try:
+            self._check_access(True)
+            body = self._read_json(diagnostics.MAX_BODY)
+            self._diagnostics(body)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except HTTPError as exc:
+            self._error(exc.status, exc.message)
+        except Exception as exc:                      # noqa: BLE001
+            self._error(500, f"{type(exc).__name__}: {exc}")
+
+    def _read_json(self, limit: int):
+        """Read a JSON request body of 1 to ``limit`` bytes; an unread body closes the connection."""
+        if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+            self.close_connection = True
+            raise HTTPError(415, "The request body must be sent as application/json.")
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self.close_connection = True
+            raise HTTPError(411, "The request needs a Content-Length.") from None
+        if not 0 < length <= limit:
+            self.close_connection = True
+            raise HTTPError(413, f"The request body is 1 to {limit} bytes, got {length}.")
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPError(400, f"The request body is not JSON: {exc}") from None
+
+    def _diagnostics(self, body) -> None:
+        try:
+            record = diagnostics.validate(body)
+        except diagnostics.DiagnosticsError as exc:
+            raise HTTPError(400, f"diagnostics record refused: {exc}") from None
+        run_name = None
+        if record["run"] is not None:
+            try:
+                run_name = self.server.library.get(record["run"]).name
+            except KeyError:
+                raise HTTPError(404, f"diagnostics record names no run of this server "
+                                     f"({record['run']})") from None
+        log = self.server.session_log
+        if not log.write(record, run_name, __version__):
+            if log.count > diagnostics.MAX_RECORDS:
+                raise HTTPError(429, f"{diagnostics.MAX_RECORDS} diagnostics records received; "
+                                     f"this server takes no more.")
+            raise HTTPError(503, "The diagnostics record was printed but could not be appended "
+                                 "to the session log; the server's standard error says why.")
+        self._json({"received": True, "session_log": log.path is not None})
 
     def _check_access(self, api: bool) -> None:
         """Refuse foreign hosts and origins always, and a missing token on the API."""

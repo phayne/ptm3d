@@ -41,6 +41,19 @@ export async function getBinary(path) {
   return { buffer: await response.arrayBuffer(), headers: response.headers };
 }
 
+// POST a small JSON body. keepalive lets a record sent as the page closes still arrive.
+export async function postJson(path, body) {
+  const token = sessionStorage.getItem(TOKEN_KEY) || '';
+  const response = await fetch(path, { method: 'POST', cache: 'no-store', keepalive: true,
+    headers: { 'X-PTM-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (!response.ok) {
+    let message = `HTTP ${response.status}`;
+    try { message = (await response.json()).error || message; } catch (e) { /* body was not JSON */ }
+    throw new ApiError(response.status, message);
+  }
+  return response.json();
+}
+
 const enc = encodeURIComponent;
 
 export const api = {

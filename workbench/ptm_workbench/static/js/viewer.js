@@ -797,7 +797,9 @@ export class RunViewer {
     }
     if (this.dirty && this.renderer) {
       this.dirty = false;
+      const t0 = performance.now();
       this.renderer.render(this.camera);
+      if (this.onDraw) this.onDraw(performance.now() - t0);   // client diagnostics (diagnostics.js)
       if (this.mode !== '3d') this._drawAxes();
       this._placeMarker();
     }
