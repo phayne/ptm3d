@@ -263,6 +263,12 @@ jobs:
       - name: Engine jobs (ptm.jobs, fake engine)
         run: python3 src/python/tests/test_jobs.py
 
+      # Campaigns of fake-engine jobs: refused keys and GPU cells, DONE and FAILED
+      # cells, resume and explicit retry, the measured ETA, the job limit, and
+      # percentile gates (a maximum is refused).
+      - name: Campaigns and gates (ptm.campaign, fake engine)
+        run: python3 src/python/tests/test_campaign.py
+
       # Discovery and the run preflight: the report names the right fetch command for each
       # missing kernel set (the Europa kernel and the Moon kernels need different ones).
       - name: Paths and preflight (ptm.paths)

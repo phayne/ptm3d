@@ -5,7 +5,8 @@ package reads the run directories it writes (:mod:`ptm.results` and
 :mod:`ptm.readers`), plots them (:mod:`ptm.plots`), integrates thermal
 emission over the visible disk for an observer (:mod:`ptm.observe`), launches
 the engine and parameter sweeps (:mod:`ptm.run` and :mod:`ptm.sweep`) or a
-detached job with a heartbeat and checked outputs (:mod:`ptm.jobs`), and
+detached job with a heartbeat and checked outputs (:mod:`ptm.jobs`), runs
+campaigns of such jobs with versioned gates (:mod:`ptm.campaign`), and
 provides the ``ptm`` command (:mod:`ptm.cli`). :mod:`ptm.paths` locates the
 repository and the executables, and :mod:`ptm.engine_config` holds the
 configuration keys and defaults the engine reads. The distribution also
@@ -15,8 +16,8 @@ HORIZONS ephemerides and body configurations).
 
 __version__ = "0.5.0"
 
-__all__ = ["Results", "Sweep", "__version__", "cli", "engine_config", "jobs", "paths",
-           "plots", "readers", "results", "run", "runs", "sweep"]
+__all__ = ["Results", "Sweep", "__version__", "campaign", "cli", "engine_config", "jobs",
+           "paths", "plots", "readers", "results", "run", "runs", "sweep"]
 
 _LAZY = {"Results": ("results", "Results"), "Sweep": ("sweep", "Sweep")}
 
