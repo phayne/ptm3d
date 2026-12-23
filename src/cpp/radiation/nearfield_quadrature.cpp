@@ -89,7 +89,7 @@ void reportVisibilityUnresolvable(const char* builder) {
               << "\n      information. The scene's absolute coordinates are too big for its"
               << "\n      facets: recenter the mesh (the engine's radiation scene does this"
               << "\n      automatically; vf_dump_sparse and the harnesses do not). Those"
-              << "\n      pairs were recorded VISIBLE. ***\n" << std::endl;
+              << "\n      pairs are traced with a clamped margin or counted visible, so their\n      occlusion is unreliable. ***\n" << std::endl;
 }
 
 }  // namespace radiation

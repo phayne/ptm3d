@@ -679,7 +679,7 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
                << (static_cast<double>(nnz) * 8.0 + (N + 1.0) * 8.0) / 1e9 << " GB in memory";
             const std::string side = std::string(vfr) + ".vf_stats.json";
             std::ifstream sj(side);
-            os << "; sidecar " << (sj.good() ? side : std::string("ABSENT (pre-C4 assembler)"));
+            os << "; sidecar " << (sj.good() ? side : std::string("ABSENT (written by vf_stats.py)"));
             std::cout << os.str() << std::endl;
         }
         if (nover > 0 || neg < -1e-9) {
@@ -702,9 +702,9 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
             vf_replace_path_ = vfr;
             std::cout << "  [PTM_HMATRIX_VF_REPLACE] REPLACED H-matrix with symmetric per-partner referee "
                          "VF from '" << vfr << "': nnz=" << nnz << ", max ΣF=" << maxrs << ", rows>1=0, "
-                         "min entry=" << neg << ", mesh-hash OK. Occlusion-exact; fixes over-count + floor "
-                         "under-coupling; reciprocity by construction. Installed as the CPU "
-                         "SparseVFOperator; initGPU() promotes it to the GPU radiosity operator when "
+                         "min entry=" << neg << ", mesh-hash OK. Entries come from occlusion-tested pairs, "
+                         "and the assembly makes them reciprocal. Installed as the CPU "
+                         "SparseVFOperator. initGPU() promotes it to the GPU radiosity operator when "
                          "radiation.use_gpu is set, and names the route it took."
                       << std::endl;
             // F_ptr_, the ViewFactorMatrix of the sparse constructor, is not
@@ -719,9 +719,9 @@ void RadiositySolver::initCommon(const std::vector<double>& emissivity,
                           << " nnz) that this replacement does NOT correct. Gauss-Seidel and "
                              "the GPU-decline paths read THAT matrix, not the corrected CSR, so "
                              "results from this configuration may not be the corrected physics. "
-                             "Every validated A3GT config pairs the corrected CSR with an "
-                             "H-matrix/empty-stub base, where this cannot happen. If you see "
-                             "this line, verify which matrix your run actually solved before "
+                             "A configuration that pairs the corrected CSR with an H-matrix "
+                             "or empty-stub base cannot reach this state. If you see "
+                             "this line, check which matrix the run solved before "
                              "trusting it.\n";
             }
         }
@@ -1206,8 +1206,8 @@ void RadiositySolver::initGPU() {
             case gpu::guardrails::MarginVerdict::Pass:
                 break;                                  // handled above
             case gpu::guardrails::MarginVerdict::Advisory:
-                msg << "ADVISORY ONLY on this host -- the co-residency wedge "
-                       "this floor guards against was measured on macOS+AMD. "
+                msg << "ADVISORY ONLY on this host. The co-residency wedge "
+                       "this floor guards against is known on macOS with AMD GPUs. "
                        "Proceeding with the GPU rung. Set "
                        "gpu.min_vram_margin_gib explicitly (or "
                        "PTM_GPU_MIN_VRAM_MARGIN_GIB) to enforce it here.\n";
@@ -2767,7 +2767,7 @@ FaceClassification FaceSelector::classify(
                   << (illumination_series.empty() ? 0 : illumination_series[0].size())
                   << " illumination samples), so the result depends on how the run"
                      " was chunked. Use exchange_selection: all (default) unless you"
-                     " are reproducing a pre-2026-08-05 run." << std::endl;
+                     " need to reproduce a run made with the shadow selection." << std::endl;
     }
 
     if (config_.verbose) {
@@ -2882,8 +2882,8 @@ void vfReplaceOrientationGate(const ptm::Mesh& mesh, bool illum_batch_path) {
     msg << "the CSR '" << vfr << "' was traced on a DIFFERENT surface side than this run illuminates "
         << "(CSR rule " << csrRule << ", digest " << csrDigest << "; engine rule " << eng.rule
         << ", digest " << engDigest << ", " << eng.n_reversed << "/" << eng.n_faces
-        << " faces reversed vs raw winding). This is how the Moon3D 509k v4 matrix came to describe the "
-           "crater's UNDERSIDE. Rebuild the CSR with the referee under the SAME "
+        << " faces reversed vs raw winding). Where the sides differ, the matrix describes the other side of the surface "
+           "(for a crater, its underside). Rebuild the CSR with the referee under the SAME "
            "PTM_ILLUM_TRUE_NORMALS setting as this run, or match this run to the CSR.";
     const char* ov = std::getenv("PTM_VF_ORIENT_OVERRIDE");
     if (ov && ov[0] == '1') {
@@ -2995,7 +2995,7 @@ void RadiationExchangeManager::reportBeamCost() const {
            / (1024.0 * 1024.0)) << " MiB)\n"
        << "  [beam-cost] per-timestep: " << beam_flux_s_ << " s total over "
        << beam_flux_calls_ << " addBeamedFlux call(s) = " << per_call_ms
-       << " ms/call; one-shot Gate-2 audit " << beam_audit_s_ << " s\n"
+       << " ms/call; one-shot energy audit " << beam_audit_s_ << " s\n"
        << "  [beam-cost] beaming total (setup + passes + audit) = "
        << (beam_chi_build_s_ + beam_pair_build_s_ + beam_flux_s_ + beam_audit_s_) << " s";
     std::cout << os.str() << std::endl;
@@ -4113,15 +4113,15 @@ void RadiationExchangeManager::auditBeamViewFactorSource(
     os << std::defaultfloat << std::setprecision(6);
     os << "  [beam-vf-audit] " << sample.size() << " sampled receivers. "
        << "Sum_j F_ij USED by the beam pass (referee CSR '" << beam_vf_source_
-       << "') vs the in-engine ViewFactorCalculator the pass used to build for itself:\n"
+       << "') vs the in-engine ViewFactorCalculator rows the pass would build without the CSR:\n"
        << "  [beam-vf-audit]   referee total " << sum_ref
        << ", in-engine total " << sum_eng
        << "  => in-engine/referee = " << (sum_ref > 0 ? sum_eng / sum_ref : 0.0) << "\n"
        << "  [beam-vf-audit]   per-receiver relative difference (in-engine - referee)/referee: "
        << "p05 " << pct(0.05) << ", p50 " << pct(0.50) << ", p95 " << pct(0.95) << "\n"
-       << "  [beam-vf-audit]   The beam pass reads the referee, so its own error vs the "
-          "radiosity's matrix is 0 by construction; the spread above is the size of the "
-          "mixed-matrix error this fix removed.";
+       << "  [beam-vf-audit]   The beam pass reads the referee CSR, the same matrix the "
+          "radiosity solves. The spread above is the error a pass with its own view "
+          "factors would add.";
     std::cout << os.str() << std::endl;
 }
 
@@ -4143,9 +4143,9 @@ bool RadiationExchangeManager::auditBeamEnergy(
         // from there. The audit then reports that it could not run and returns
         // true, so it is not retried on every step.
         std::cerr << "  [beam-gate2] ERROR: emitter state is " << beam_emit_.size()
-                  << " long against " << n << " beam faces, so Gate 2 CANNOT RUN. This "
+                  << " long against " << n << " beam faces, so the energy audit cannot run. This "
                      "run makes no statement about its chi closure or its energy "
-                     "admissibility. Do not treat it as gated." << std::endl;
+                     "admissibility. Do not treat it as audited." << std::endl;
         return true;   // the audit is done, and the message above is its report
     }
     const float sx = static_cast<float>(sun_dir[0]);

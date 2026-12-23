@@ -194,9 +194,9 @@ int main(int argc, char** argv) {
         // --ns-threshold set a different quantity, Ns = r / (A_i A_j)^(1/4),
         // so it is refused rather than mapped onto --window-factor
         else if (a == "--ns-threshold")
-            fail("--ns-threshold was removed with adaptive_ns_threshold (2026-08-23). "
-                 "The near/far switch is now r < w (sqrt(A_i) + sqrt(A_j)); use "
-                 "--window-factor w. They are NOT the same number: the old default 5 "
+            fail("--ns-threshold is not supported. "
+                 "The near/far switch is r < w (sqrt(A_i) + sqrt(A_j)); use "
+                 "--window-factor w. They are NOT the same number: a threshold of 5 "
                  "corresponds to w = 2.5 on an equal-area pair only.");
         else if (a == "--max-neighbors") max_neighbors = std::stoi(need("--max-neighbors"));
         else if (a == "--adaptive-neighbors") adaptive = true;

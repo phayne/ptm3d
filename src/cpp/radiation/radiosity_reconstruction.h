@@ -96,8 +96,8 @@ inline bool checkReconstructible(const std::vector<double>& emissivity,
             reason = "face " + std::to_string(i) + " has emissivity " +
                      std::to_string(emissivity[i]) + " <= " +
                      std::to_string(kReconMinEmissivity) +
-                     "; the IR radiosity inversion divides by emissivity and the "
-                     "solver's own REFL_GUARD fallback is not observable from the host";
+                     "; the IR radiosity inversion divides by emissivity, so the absorbed "
+                     "flux cannot determine the reflected part";
             return false;
         }
     }

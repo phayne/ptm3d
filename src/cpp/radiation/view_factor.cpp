@@ -310,7 +310,7 @@ static void initializeSIMDVisibility() {
         if (g_use_avx512) {
             std::cout << "  Using AVX-512 16-wide ray packets for visibility testing" << std::endl;
         } else {
-            std::cout << "  Using AVX2 8-wide ray packets for visibility testing" << std::endl;
+            std::cout << "  Using 8-wide ray packets for visibility testing" << std::endl;
         }
         g_simd_initialized = true;
     }
@@ -636,13 +636,13 @@ bool ViewFactorMatrix::readBinary(const std::string& filename) {
         // no near-field entries and gets no notice. The PTM_HMATRIX_VF_REPLACE
         // route loads such a file as a placeholder.
         std::cout << "\n  *** LOADED A v" << version << " SPARSE VIEW-FACTOR FILE: "
-                  << filename << "\n      Its near-field (M2) entries were built by the "
-                     "one-sided estimator retired on\n      2026-08-23, which reads about "
+                  << filename << "\n      Its near-field entries were built by the older "
+                     "one-sided estimator, which\n      reads about "
                      "-22% low on edge/vertex-touching pairs and\n      -3.9% "
                      "mass-weighted over the near field. This run reproduces THAT physics,"
                   << "\n      not the current estimator's. Rebuild the matrix to get the "
-                     "corrected near\n      field -- but check the size first: "
-                     "forbids rebuilding a production\n      .vf by accident. ***\n"
+                     "corrected near\n      field. A rebuild of a large mesh is expensive, so check "
+                     "the mesh size\n      first. ***\n"
                   << std::endl;
     }
 

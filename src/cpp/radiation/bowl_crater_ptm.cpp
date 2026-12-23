@@ -542,10 +542,10 @@ int main(int argc, char** argv) {
     const double vis_thresh = env_dbl("PTM_BOWL_VISTHRESH", 5e-10);
     if (env_c("PTM_BOWL_NSTHRESH")) {
         std::fprintf(stderr,
-                     "FATAL: PTM_BOWL_NSTHRESH was removed with adaptive_ns_threshold "
-                     "(2026-08-23). The near/far switch is now r < w (sqrt(A_i) + "
-                     "sqrt(A_j)); use PTM_BOWL_WINDOW=w. The old default 5 is w = 2.5 "
-                     "on an equal-area pair, and nothing at all on an unequal one.\n");
+                     "FATAL: PTM_BOWL_NSTHRESH is not supported. "
+                     "The near/far switch is r < w (sqrt(A_i) + "
+                     "sqrt(A_j)); use PTM_BOWL_WINDOW=w. A threshold of 5 is w = 2.5 "
+                     "on an equal-area pair, with no fixed equivalent on an unequal one.\n");
         std::exit(2);
     }
     const double window_factor = env_dbl("PTM_BOWL_WINDOW", 4.0);
@@ -728,10 +728,10 @@ int main(int argc, char** argv) {
             // one-sided kernel is recorded as m2_onesided_legacy.
             if (kprobe == "m2" || kprobe == "m2_legacy") {
                 if (kprobe == "m2") {
-                    std::cerr << "[bowl] WARNING: PTM_BOWL_KPROBE=m2 selects the RETIRED "
-                                 "one-sided near-field kernel, which production dropped on "
-                                 "2026-08-23. Production's near-field M2 is now the "
-                                 "symmetric double-area rule -- that is PTM_BOWL_KPROBE="
+                    std::cerr << "[bowl] WARNING: PTM_BOWL_KPROBE=m2 selects the "
+                                 "one-sided near-field kernel, which the engine does not "
+                                 "use. The engine's near-field rule is the symmetric "
+                                 "double-area quadrature, probed by PTM_BOWL_KPROBE="
                                  "refined. Recording this row as m2_onesided_legacy."
                               << std::endl;
                 }
