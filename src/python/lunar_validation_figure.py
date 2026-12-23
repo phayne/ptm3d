@@ -34,7 +34,8 @@ from ptm.readers import frame_path
 LUNAR_DAY_S = 29.530588 * 86400.0  # Synodic month [s]
 
 
-# Equatorial reference temperatures from Hayne et al. (2017):
+# Equatorial reference temperatures from Hayne et al. (2017), Table A2
+# (Vasavada et al., 2012):
 # name -> (local time [h], T [K])
 HAYNE_REF = {
     "peak":     (12.0, 385.0),
@@ -42,7 +43,8 @@ HAYNE_REF = {
     "minimum":  (5.0, 95.0),
 }
 
-# Night cooling at three latitudes from Hayne et al. (2017), Fig. A2 [K]
+# Diviner night temperatures at three latitudes, read from Hayne
+# et al. (2017), Fig. A2 [K]
 HAYNE_NIGHT_HOURS = np.array([20, 22, 24, 26, 28])  # local time [h], 24 + h after midnight
 HAYNE_NIGHT = {
     0:  np.array([109.0, 104.0, 100.0,  97.0, 94.5]),

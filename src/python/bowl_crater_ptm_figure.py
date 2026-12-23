@@ -12,8 +12,11 @@ program's sweep of beta against T_w (1 - F_sky)^(1/4), and panel (c) the mean
 IR flux absorbed by the floor against eps sigma T_w^4 times the mean floor row
 sum, where T_w is the effective wall temperature of the mesh. The dashed
 curves have one factor of eps fewer than the mesh values, so for a shadowed
-floor they lie about 1.3% (temperature) and 5% (flux) above them. The default
-output file is also the one written by bowl_crater_3d_figure.py.
+floor they lie about 1.3% (temperature) and 5% (flux) above them. The floor
+is the bowl faces within 0.18 rim radii of the axis, and above about
+0.83 beta_c some of them are sunlit, so the highest sweep points are not
+shadow temperatures. The default output file is also the one written by
+bowl_crater_3d_figure.py.
 
 Usage::
 

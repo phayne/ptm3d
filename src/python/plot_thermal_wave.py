@@ -82,11 +82,12 @@ def detect_solver_bottom(depths: np.ndarray, amp: np.ndarray,
     """Index of the deepest depth to keep.
 
     The engine's grid ends at b skin depths delta = sqrt(kappa P / pi) of the
-    surface layer (key thermal_b, default 15). The engine stops a run that asks
-    for a depth below it, and older versions extrapolated such depths. Scanning
-    upward from the bottom, this function finds the first pair of neighboring
-    depths whose temperature ranges differ by more than tol_K and keeps the
-    column down to the deeper of the two. Deep layers whose ranges change by
+    surface layer (key thermal_b, default 15). The engine stops a run whose
+    depths file goes below it, and files written by an engine that extrapolated
+    such depths end in a tail of depths with nearly the same temperature
+    range. Scanning upward from the bottom, this function finds the first pair
+    of neighboring depths whose temperature ranges differ by more than tol_K
+    and keeps the column down to the deeper of the two. Deep layers whose ranges change by
     less than tol_K from one depth to the next are dropped as well.
 
     Parameters

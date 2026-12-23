@@ -162,9 +162,9 @@ def per_layer_residual(times_s: np.ndarray, T: np.ndarray,
     if t_cy.size < 4:
         raise SystemExit("not enough samples in last lunation")
 
-    # Drop depths below the solved grid. The engine stops a run that asks for
-    # them, so only files from older versions, which extrapolated there, have
-    # such a tail.
+    # Drop depths below the solved grid. The engine stops a run whose depths
+    # file goes below its grid, so only files written by an engine that
+    # extrapolated there have such a tail.
     amp = T_cy.max(axis=0) - T_cy.min(axis=0)
     bot = detect_solver_bottom(depths, amp)
     depths = depths[: bot + 1]

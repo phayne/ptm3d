@@ -15,8 +15,9 @@ T_w is the effective wall temperature of the mesh and f = 1 - sin^2(alpha).
 Panel (b) compares the mean IR flux absorbed by the floor with
 eps sigma T_w^4 times the mean floor row sum of F. The floor is the bowl faces
 within 0.18 rim radii of the axis, and above about 0.83 beta_c some of them
-are sunlit. No engine output is read. The default output file is also the one
-written by bowl_crater_ptm_figure.py.
+are sunlit, so the highest sweep points are not shadow temperatures. No engine
+output is read. The default output file is also the one written by
+bowl_crater_ptm_figure.py.
 """
 from __future__ import annotations
 
