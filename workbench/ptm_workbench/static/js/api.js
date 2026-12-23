@@ -1,0 +1,74 @@
+// Requests to the workbench server. Every API request carries the launch token in a header.
+// The token arrives once in the page URL (?token=...), is kept for this tab in sessionStorage,
+// and is removed from the address bar.
+
+const TOKEN_KEY = 'ptm-workbench-token';
+
+export function takeTokenFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get('token');
+  if (token) {
+    sessionStorage.setItem(TOKEN_KEY, token);
+    history.replaceState(null, '', window.location.pathname + window.location.hash);
+  }
+  return sessionStorage.getItem(TOKEN_KEY);
+}
+
+export class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function request(path) {
+  const token = sessionStorage.getItem(TOKEN_KEY) || '';
+  const response = await fetch(path, { headers: { 'X-PTM-Token': token }, cache: 'no-store' });
+  if (!response.ok) {
+    let message = `HTTP ${response.status}`;
+    try { message = (await response.json()).error || message; } catch (e) { /* body was not JSON */ }
+    throw new ApiError(response.status, message);
+  }
+  return response;
+}
+
+export async function getJson(path) {
+  return (await request(path)).json();
+}
+
+export async function getBinary(path) {
+  const response = await request(path);
+  return { buffer: await response.arrayBuffer(), headers: response.headers };
+}
+
+const enc = encodeURIComponent;
+
+export const api = {
+  runs: (rescan = false) => getJson(rescan ? '/api/runs?rescan=1' : '/api/runs'),
+  run: id => getJson(`/api/run/${enc(id)}`),
+  range: (id, field) => getJson(`/api/run/${enc(id)}/range/${enc(field)}`),
+
+  // Geometry body: 32-byte header, float32 vertices, uint32 indices (ptm_workbench.formats).
+  async geometry(id) {
+    const { buffer } = await getBinary(`/api/run/${enc(id)}/geometry`);
+    const head = new DataView(buffer, 0, 32);
+    const magic = new TextDecoder().decode(new Uint8Array(buffer, 0, 8));
+    if (magic !== 'PTMWGEO1') throw new Error(`geometry starts with "${magic}", expected PTMWGEO1`);
+    const nVertices = head.getUint32(8, true), nFaces = head.getUint32(12, true);
+    const flags = head.getUint32(16, true);
+    const extent = [head.getFloat32(20, true), head.getFloat32(24, true), head.getFloat32(28, true)];
+    const expected = 32 + 12 * nVertices + 12 * nFaces;
+    if (buffer.byteLength !== expected) throw new Error(`geometry is ${buffer.byteLength} bytes, header declares ${expected}`);
+    return {
+      vertices: new Float32Array(buffer, 32, 3 * nVertices),
+      faces: new Uint32Array(buffer, 32 + 12 * nVertices, 3 * nFaces),
+      rotated: (flags & 1) === 1, extent, nFaces,
+    };
+  },
+
+  // One frame as float32, followed by zeros up to a multiple of `pad` values.
+  async frame(id, field, step, pad) {
+    const { buffer, headers } = await getBinary(`/api/run/${enc(id)}/frame/${enc(field)}/${step}?pad=${pad}`);
+    return { values: new Float32Array(buffer), step, field, faces: parseInt(headers.get('X-PTM-Faces'), 10) };
+  },
+};
