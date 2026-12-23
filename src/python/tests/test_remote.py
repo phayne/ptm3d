@@ -98,7 +98,8 @@ if spec.get("stall_s"):
     import time
     time.sleep(spec["stall_s"])
 if spec.get("noise"):
-    sys.stdout.write("Welcome! .cshrc says hello\n")
+    sys.stdout.write("Welcome! .cshrc says hello\nPTM_REMOTE_RESULT {\"ok\": false, "
+                     "\"message\": \"start-up file noise\"}\n")
     sys.stdout.flush()
 os.execve("/bin/sh", ["/bin/sh", "-c", command], env)
 '''
@@ -354,6 +355,15 @@ def test_check_reports_and_launches_nothing(tmp):
                        local_cwd=local, host_cwd=str(there), env={"PTM_FAKE_MODE": "good"})
     assert [d["name"] for d in diffs] == ["OMP_NUM_THREADS"], diffs
     assert sorted(p.name for p in there.iterdir()) == ["locations.txt", "run.yaml"]
+    # Agreeing: nothing to report, and still nothing launched
+    os.environ["OMP_NUM_THREADS"] = "5"
+    try:
+        assert host.check(local / "run.yaml", str(there / "run.yaml"), local_exe=exe,
+                          local_cwd=local, host_cwd=str(there),
+                          env={"PTM_FAKE_MODE": "good"}) == []
+    finally:
+        del os.environ["OMP_NUM_THREADS"]
+    assert sorted(p.name for p in there.iterdir()) == ["locations.txt", "run.yaml"]
 
 
 # --- 6. push ------------------------------------------------------------------------------
@@ -489,6 +499,7 @@ def test_local_read_error_leaves_no_ssh_behind(tmp):
         while not pidfile.exists():
             time.sleep(0.05)
         raise OSError("local file not available")
+    started = time.time()
     try:
         host._request("receive", None, data=failing(), path="/nowhere", partial="/nowhere.p",
                       offset=0, size_bytes=1, sha256="0")
@@ -496,6 +507,7 @@ def test_local_read_error_leaves_no_ssh_behind(tmp):
         pass
     else:
         raise AssertionError("the local error must reach the caller")
+    assert time.time() - started < 10.0, "ssh must be stopped, not waited out"
     pid = int(pidfile.read_text())
     try:
         os.kill(pid, 0)
