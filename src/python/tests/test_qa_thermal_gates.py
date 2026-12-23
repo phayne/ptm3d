@@ -1,21 +1,16 @@
 #!/usr/bin/env python3
-"""`ptm_qa.py thermal`: the never-lit gate must fail the right runs.
+"""Tests of the never-lit face checks of ``scripts/ptm_qa.py thermal``.
 
-The gate used to be one line -- ``std(Tmin) <= 3 K`` over every face with
-``direct_solar_max == 0`` -- calibrated on 623 Chimaera, a run with no
-radiation coupling at all. It then FAILED the 2026-09-02 lunar polar flux-cube
-product, which 57 independent checks passed: 10,707 never-lit faces at
-std 8.17 K, of which the 9 receiving zero indirect flux sit at std 0.0020 K and
-the other 10,698 track the indirect flux their neighbors send them. The
-scatter was physics.
-
-Raising the threshold would have been a clamp, and a clamp in the direction
-that hides the worse failure: a run whose view-factor matrix contributes
-nothing puts every never-lit face at exactly the geothermal floor, std 0.00 K,
-and the old check PASSES it.
-
-Both directions are measured here -- on the archived fixtures where they
-exist, and on synthesized runs where a defect has to be manufactured.
+On a run without indirect flux every never-lit face has the same forcing, so a spread of
+minimum temperatures above 3 K means a defect. On a radiation-coupled run the never-lit
+faces are forced by their own indirect flux, so the check compares each with the
+equilibrium temperature of that flux instead. A face colder by more than 0.5 K than the
+equilibrium of its smallest absorbed indirect flux fails, which also catches a run whose
+view factors contribute nothing (all never-lit faces at the geothermal floor, spread
+0 K). The tests run the script on synthetic run directories for both kinds of run, for
+the case of coupling without band statistics, and for several ``--emissivity`` values,
+and on archived real runs where they are available (skipped otherwise). The script exits
+1 if any test fails, else 0.
 
 Run directly::
 
@@ -44,13 +39,13 @@ EPS = 0.95
 #: The Moon's documented geothermal floor, (Q_b/(eps*sigma))^(1/4).
 T_GEO = 24.0428
 
-#: Real runs, used where they exist. Each arm SKIPS rather than passing when
-#: its fixture is absent -- a gate that cannot look is not a gate that agrees.
+#: Archived real runs, used where they exist. A test whose run is absent is
+#: skipped, not passed.
 EMA = Path(os.environ.get("PTM_EMA_ROOT", "/nonexistent/ema"))
 CHIMAERA_BROKEN = EMA / "thermal/623chimaera/flyby_preTerminatorFix_20260704_142231"
 CHIMAERA_GOOD = EMA / "thermal/623chimaera/flyby"
-#: A finished, radiation-coupled lunar polar run. Registered locally rather
-#: than named here -- see src/python/tests/local_fixtures.py.
+#: Name of a finished radiation-coupled lunar polar run in the local fixture
+#: file (see src/python/tests/local_fixtures.py).
 LUNAR_RUN_FIXTURE = "lunar_radiation_run"
 
 _SCRATCH = None
@@ -61,6 +56,9 @@ class Skip(Exception):
 
 
 def scratch():
+    """Temporary directory for the synthetic runs, created on first use and removed by
+    :func:`main`.
+    """
     global _SCRATCH
     if _SCRATCH is None:
         _SCRATCH = tempfile.mkdtemp(prefix="ptm_qa_gate_")
@@ -68,11 +66,36 @@ def scratch():
 
 
 def t_eq(flux, floor=T_GEO, eps=EPS):
-    """The closed form the gate uses: eps*sigma*T^4 = F_absorbed + Q_b."""
+    """Equilibrium surface temperature for an absorbed flux, as the check computes it.
+
+    eps sigma T^4 = eps sigma T_floor^4 + F, so T = (T_floor^4 + F/(eps sigma))^(1/4).
+
+    Parameters
+    ----------
+    flux : float
+        Absorbed flux [W m^-2].
+    floor : float, optional
+        Temperature with no flux [K], default ``T_GEO``.
+    eps : float, optional
+        Emissivity, default ``EPS`` (0.95).
+
+    Returns
+    -------
+    float
+        Temperature [K].
+    """
     return (floor ** 4 + flux / (eps * SIGMA)) ** 0.25
 
 
 def write_bin(path, values):
+    """Write a statistics file: a little-endian uint32 count, then float32 values.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        File to write. Parent directories are created.
+    values : sequence of float
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "wb") as fh:
         fh.write(struct.pack("<I", len(values)))
@@ -80,7 +103,30 @@ def write_bin(path, values):
 
 
 def make_run(name, tmin, direct_max, f_lo=None, f_hi=None, radiation=None):
-    """A run directory with just the files the thermal gate reads."""
+    """Write a run directory holding only the files the thermal check reads.
+
+    Parameters
+    ----------
+    name : str
+        Directory name under :func:`scratch`. An existing one is replaced.
+    tmin : sequence of float
+        Per-face minimum temperature [K], ``temperature_min.bin``.
+    direct_max : sequence of float
+        Per-face maximum direct solar flux [W m^-2], ``direct_solar_max.bin``.
+    f_lo, f_hi : sequence of float, optional
+        Per-face minimum and maximum absorbed indirect flux [W m^-2], written as
+        ``indirect_ir_min.bin`` and ``indirect_ir_max.bin`` with zero
+        ``indirect_solar`` files. No band files when None.
+    radiation : bool, optional
+        If given, writes ``config_used.yaml`` with ``radiation.enabled`` set to
+        it. No config when None.
+
+    Returns
+    -------
+    pathlib.Path
+        The run directory. Its ``mesh.ply`` holds only a header with the face
+        count.
+    """
     run = scratch() / name
     if run.exists():
         shutil.rmtree(run)
@@ -93,9 +139,8 @@ def make_run(name, tmin, direct_max, f_lo=None, f_hi=None, radiation=None):
     write_bin(run / "statistics" / "temperature_min.bin", tmin)
     write_bin(run / "statistics" / "direct_solar_max.bin", direct_max)
     if f_lo is not None:
-        # The two bands sum to the absorbed indirect flux; splitting the whole
-        # of it into indirect_ir and leaving indirect_solar at zero is a legal
-        # decomposition and keeps the arithmetic here readable.
+        # The two bands sum to the absorbed indirect flux. All of it goes into
+        # indirect_ir here, with indirect_solar zero.
         zeros = [0.0] * n
         write_bin(run / "statistics" / "indirect_ir_min.bin", f_lo)
         write_bin(run / "statistics" / "indirect_ir_max.bin", f_hi)
@@ -110,6 +155,24 @@ def make_run(name, tmin, direct_max, f_lo=None, f_hi=None, radiation=None):
 
 
 def run_qa(run_dir, *extra):
+    """Run ``ptm_qa.py thermal`` on a run directory.
+
+    Parameters
+    ----------
+    run_dir : str or pathlib.Path
+        Run directory.
+    *extra : str
+        Further command-line arguments.
+
+    Returns
+    -------
+    rc : int
+        Exit code.
+    report : dict
+        The JSON report, ``{}`` if none was written.
+    out : str
+        Standard output followed by standard error.
+    """
     out = scratch() / (Path(run_dir).name + "_qa.json")
     p = subprocess.run([sys.executable, str(QA), "thermal", str(run_dir),
                         "--out", str(out)] + list(extra),
@@ -119,7 +182,13 @@ def run_qa(run_dir, *extra):
 
 
 def check(report, needle):
-    """The one check whose name contains `needle`."""
+    """The single check in a report whose name contains ``needle``.
+
+    Raises
+    ------
+    AssertionError
+        If not exactly one check matches.
+    """
     hits = [c for c in report.get("checks", []) if needle in c["check"]]
     assert len(hits) == 1, (
         f"expected exactly one check matching {needle!r}, found "
@@ -129,14 +198,27 @@ def check(report, needle):
 
 # ---------------------------------------------------------------- synthetic
 def _coherent_shadow_field(n_never=40, n_lit=60):
-    """A run with no indirect flux and coherent shadow faces. PASSES."""
+    """Minimum temperatures and direct flux for a run with no indirect flux.
+
+    The 40 never-lit faces lie within 0.2 K of ``T_GEO`` and the 60 lit faces are at
+    200 K under 800 W m^-2.
+
+    Returns
+    -------
+    tmin : list of float
+        [K]
+    direct : list of float
+        [W m^-2]
+    """
     tmin = [T_GEO + 0.1 * (i % 3) for i in range(n_never)] + [200.0] * n_lit
     direct = [0.0] * n_never + [800.0] * n_lit
     return tmin, direct
 
 
 def test_a_run_with_no_indirect_flux_still_uses_the_tight_threshold():
-    """DO-NO-HARM. Nothing changes for a run the old gate judged correctly."""
+    """A run without indirect flux whose never-lit faces agree passes the coherence
+    check, with exit 0.
+    """
     tmin, direct = _coherent_shadow_field()
     rc, rep, _ = run_qa(make_run("nobands_good", tmin, direct))
     c = check(rep, "never-lit face coherence")
@@ -145,11 +227,8 @@ def test_a_run_with_no_indirect_flux_still_uses_the_tight_threshold():
 
 
 def test_scrambled_shadow_faces_with_no_indirect_flux_still_fail():
-    """THE ORIGINAL DETECTOR. The 5bfbdbe signature, synthesized.
-
-    A scrambled initial condition freezes never-lit faces at unrelated
-    temperatures. With no indirect flux there is nothing that could explain
-    the spread, and it must still be a FAILURE.
+    """A run without indirect flux whose never-lit faces are scattered by tens of K
+    fails the coherence check, with exit 1.
     """
     _, direct = _coherent_shadow_field()
     n_never = sum(1 for d in direct if d <= 0)
@@ -162,11 +241,27 @@ def test_scrambled_shadow_faces_with_no_indirect_flux_still_fail():
 
 
 def _forced_field(n_unforced=12, n_forced=80, n_lit=40, temper=lambda t, i: t):
-    """A radiation-coupled run: unforced faces at the floor, forced faces at
-    equilibrium with a flux that varies from face to face.
+    """Fields of a radiation-coupled run with unforced, forced and lit faces.
 
-    `temper` is where a defect is injected: it receives the physically correct
-    temperature and the face index, and returns what the run actually recorded.
+    Unforced faces are at ``T_GEO`` with no indirect flux. Forced faces are never lit,
+    with an absorbed indirect flux between ``f_lo`` and ``f_hi`` that grows with the
+    face index, and a temperature ``temper(t_eq(mid), i)``, where mid is the midpoint of
+    the two. Lit faces are at 260 K under 900 W m^-2.
+
+    Parameters
+    ----------
+    n_unforced, n_forced, n_lit : int, optional
+        Face counts, default 12, 80 and 40.
+    temper : callable, optional
+        ``temper(t, i)`` returns the recorded temperature of forced face ``i``
+        from its equilibrium temperature ``t`` [K]. Defects are injected here.
+        Default: ``t`` unchanged.
+
+    Returns
+    -------
+    tmin, direct, f_lo, f_hi : list of float
+        Per-face minimum temperature [K], direct flux and indirect flux bounds
+        [W m^-2].
     """
     tmin, direct, f_lo, f_hi = [], [], [], []
     for _ in range(n_unforced):
@@ -191,7 +286,12 @@ def _forced_field(n_unforced=12, n_forced=80, n_lit=40, temper=lambda t, i: t):
 
 
 def test_a_radiation_coupled_run_whose_faces_track_their_flux_passes():
-    """THE REAL RUN'S SHAPE, synthesized: wide scatter, entirely explained."""
+    """A coupled run whose forced faces sit at their equilibrium passes all three checks
+    with exit 0.
+
+    The unforced coherence, the below-equilibrium count and the bracket check all pass,
+    although the spread of all never-lit faces exceeds 3 K.
+    """
     tmin, direct, lo, hi = _forced_field()
     run = make_run("bands_good", tmin, direct, lo, hi, radiation=True)
     rc, rep, _ = run_qa(run)
@@ -202,8 +302,8 @@ def test_a_radiation_coupled_run_whose_faces_track_their_flux_passes():
     assert below["status"] == "PASS", below
     assert inside["status"] == "PASS", inside
     assert rc == 0, f"a coherent coupled run must pass (exit {rc})"
-    # And the arm has to be about something: the OLD statistic on this run is
-    # far outside the old threshold, so a gate that still applied it would fail.
+    # The spread of all never-lit faces exceeds 3 K, so a spread threshold
+    # alone would fail this run.
     import statistics as st
     never = [t for t, d in zip(tmin, direct) if d <= 0]
     assert st.pstdev(never) > 3.0, (
@@ -212,7 +312,9 @@ def test_a_radiation_coupled_run_whose_faces_track_their_flux_passes():
 
 
 def test_faces_colder_than_their_own_forcing_fail():
-    """The energy-forbidden direction, and the one that is a FAILURE."""
+    """Half the forced faces 25 K below their equilibrium fail the below-equilibrium
+    check, with exit 1.
+    """
     tmin, direct, lo, hi = _forced_field(
         temper=lambda t, i: t - 25.0 if i % 2 == 0 else t)
     tmin = [max(t, 3.0) for t in tmin]
@@ -224,14 +326,12 @@ def test_faces_colder_than_their_own_forcing_fail():
 
 
 def test_flux_that_never_reached_the_temperatures_fails_where_std_alone_passed():
-    """⭐ THE INVERSION. The failure the old check waved through.
+    """All never-lit faces at ``T_GEO`` despite their indirect flux fail the
+    below-equilibrium check, with exit 1.
 
-    Every never-lit face sits at exactly the geothermal floor while the run's
-    own indirect-flux statistics say those faces are being warmed by their
-    neighbors -- the signature of a coupling that was computed and never
-    reached the boundary condition, and of a view-factor matrix that
-    contributes nothing. `std(Tmin)` over the never-lit faces is 0.00 K, which
-    the old threshold PASSES.
+    This is a run whose computed indirect flux did not reach the temperatures, or whose
+    view factors contribute nothing. The spread of the never-lit faces is 0 K, so a
+    spread threshold alone would pass it.
     """
     tmin, direct, lo, hi = _forced_field(temper=lambda t, i: T_GEO)
     rc, rep, _ = run_qa(make_run("bands_flat", tmin, direct, lo, hi,
@@ -249,11 +349,12 @@ def test_flux_that_never_reached_the_temperatures_fails_where_std_alone_passed()
 
 
 def test_coupling_without_band_statistics_is_a_warning_not_a_verdict():
-    """"I cannot tell" said out loud, rather than a coin toss either way.
+    """A coupled run without indirect-band statistics gets WARN with a note on the
+    missing statistics, and exit 0.
 
-    Gray-radiosity and multi-GPU-pool runs couple indirect flux and write no
-    band statistics (ptm_thermal_sim.cpp:21754). Failing them is the never-lit coherence defect;
-    passing them silently is the same defect with the sign flipped.
+    Gray-radiosity and multi-GPU-pool runs couple indirect flux but write no band
+    statistics, so their spread cannot be attributed. Neither PASS nor FAIL would be
+    correct.
     """
     _, direct = _coherent_shadow_field()
     n_never = sum(1 for d in direct if d <= 0)
@@ -268,7 +369,9 @@ def test_coupling_without_band_statistics_is_a_warning_not_a_verdict():
 
 
 def test_the_bracket_verdict_does_not_turn_on_the_assumed_emissivity():
-    """If the answer moved with `--emissivity`, it would be a tuning knob."""
+    """The below-equilibrium check passes with exit 0 for ``--emissivity`` 0.85, 0.90,
+    0.95 and 1.00.
+    """
     tmin, direct, lo, hi = _forced_field()
     run = make_run("bands_eps", tmin, direct, lo, hi, radiation=True)
     for eps in ("0.85", "0.90", "0.95", "1.00"):
@@ -280,12 +383,25 @@ def test_the_bracket_verdict_does_not_turn_on_the_assumed_emissivity():
 
 # ----------------------------------------------------------- real fixtures
 def _require(path, what):
+    """Raise Skip unless ``<path>/statistics/temperature_min.bin`` exists.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        Run directory.
+    what : str
+        Description for the skip message.
+    """
     if not (Path(path) / "statistics" / "temperature_min.bin").exists():
         raise Skip(f"{what} is not on this machine ({path})")
 
 
 def test_the_archived_broken_chimaera_field_still_fails():
-    """REAL DATA, the direction the threshold was calibrated on: 18.00 K."""
+    """The archived broken run of asteroid 623 Chimaera fails the coherence check with a
+    spread of 18.x K and exit 1.
+
+    Needs ``PTM_EMA_ROOT``. Skipped otherwise.
+    """
     _require(CHIMAERA_BROKEN, "the archived broken 623 Chimaera field")
     rc, rep, _ = run_qa(CHIMAERA_BROKEN)
     c = check(rep, "never-lit face coherence")
@@ -296,7 +412,9 @@ def test_the_archived_broken_chimaera_field_still_fails():
 
 
 def test_the_archived_good_chimaera_field_still_passes():
-    """REAL DATA, do-no-harm: 0.96 K on the fixed binary."""
+    """The archived corrected run of 623 Chimaera passes the coherence check with
+    exit 0. Needs ``PTM_EMA_ROOT``.
+    """
     _require(CHIMAERA_GOOD, "the archived good 623 Chimaera field")
     rc, rep, _ = run_qa(CHIMAERA_GOOD)
     c = check(rep, "never-lit face coherence")
@@ -304,7 +422,13 @@ def test_the_archived_good_chimaera_field_still_passes():
 
 
 def test_the_real_flux_cube_run_passes():
-    """⭐ REAL DATA, THE RUN THAT PROVOKED THIS. 57/57 other checks agreed."""
+    """A registered radiation-coupled lunar polar run passes with exit 0 and no face
+    below its equilibrium.
+
+    The unforced coherence and below-equilibrium checks pass, and the latter reports
+    "0 of" faces. The run is the local fixture ``lunar_radiation_run`` (see
+    ``local_fixtures.py``). Skipped without it.
+    """
     run = local_fixtures.fixture_path(LUNAR_RUN_FIXTURE, Skip)
     _require(run, "the lunar polar flux-cube run")
     rc, rep, _ = run_qa(run)
@@ -332,6 +456,9 @@ TESTS = [
 
 
 def main():
+    """Run every test, remove the scratch directory, and return 1 if any fails, else 0
+    (skips do not fail).
+    """
     failures = skipped = 0
     for test in TESTS:
         try:

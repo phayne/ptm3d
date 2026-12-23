@@ -1,30 +1,14 @@
 #!/usr/bin/env python3
-"""The Sweep layer, driven end to end against a stub engine.
+"""Tests of ``ptm.sweep`` and ``ptm.run`` flag detection against a stub engine.
 
-No C++ engine, no SPICE, no GPU, no network. A 40-line Python script stands in
-for ``ptm_thermal_sim``: it answers ``--help`` with a flag list this test
-controls, and on ``--config`` it writes a run directory in the exact byte
-layouts the engine writes (reusing ``test_results_api.make_run``). That makes
-the interesting cases -- what happens when a point is killed halfway, what
-happens when the engine grows a flag -- testable rather than argued about.
-
-What is asserted, in the order it would break:
-
-1. **Flag detection is whole-token.** Today's engine advertises
-   ``--albedo-map`` and no ``--albedo``; a substring test says yes to both, and
-   the sweep would then hand the engine a flag it does not have.
-2. **The flag route and the config route are interchangeable**: the parameter
-   is delivered exactly once either way, never twice and never zero times.
-3. **Resume is decided on evidence.** A point killed mid-run leaves a directory
-   full of files and no results; a point whose base config changed is stale; a
-   point marked complete whose outputs were deleted is not complete.
-4. The generated config is written beside its own outputs, with the one
-   YAML-relative engine path anchored so it still resolves.
-5. The collection accessors return the grid in grid order.
-6. ``jobs > 1`` refuses to start on a GPU config.
-7. The depth-series reader trims equilibration by matching the time axis, and
-   never guesses when it cannot.
-8. Both sweep figures draw.
+A short Python script stands in for ``ptm_thermal_sim``: it prints a flag list the test
+controls for ``--help``, and for ``--config`` writes a run directory with
+``test_results_api.make_run``. No compiled engine, SPICE kernels, GPU or network access
+are needed. The tests cover flag detection, the choice between the flag and the config
+route, the generated configs, resume decisions, failure recording, the sweep manifest,
+use without an engine, the ``jobs > 1`` GPU guard, the depth-series reader, the sweep
+figures and ``--vary`` parsing. Each test prints PASS, FAIL or ERROR, and the script
+exits 1 if any test fails, else 0.
 
 Run directly (no pytest needed)::
 
@@ -89,7 +73,21 @@ print("Output written to " + str(outdir))
 
 
 def write_stub(path, extra_flags=()):
-    """A stub engine advertising ``extra_flags`` on top of the real ones."""
+    """Write an executable stub engine.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        File to write. It is made executable and runs under ``sys.executable``.
+    extra_flags : sequence of str, optional
+        Flags listed in ``--help`` in addition to ``--config``,
+        ``--albedo-map`` and ``--thermal-inertia-map``.
+
+    Returns
+    -------
+    pathlib.Path
+        ``path``.
+    """
     lines = "\n".join(f"  {flag} VALUE           override" for flag in extra_flags)
     text = (STUB.replace("EXTRA_FLAGS", lines)
                 .replace("TESTS_DIR", str(Path(__file__).resolve().parent))
@@ -100,6 +98,25 @@ def write_stub(path, extra_flags=()):
 
 
 def write_base_config(path, outdir, gpu=False, view_factor=None):
+    """Write a minimal Moon base config for a sweep.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        YAML file to write. Parent directories are created.
+    outdir : pathlib.Path
+        Value of ``output.directory``.
+    gpu : bool, optional
+        Value of ``thermal.use_gpu``, default False.
+    view_factor : str, optional
+        If given, sets ``radiation.enabled: true`` and
+        ``radiation.view_factor_file`` to this path.
+
+    Returns
+    -------
+    pathlib.Path
+        ``path``.
+    """
     config = {
         "simulation": {"body": "Moon", "duration_days": 1.0, "timesteps": 8},
         "mesh": {"resolution": 3},
@@ -118,6 +135,11 @@ def write_base_config(path, outdir, gpu=False, view_factor=None):
 # --- 1. flag detection ----------------------------------------------------------
 
 def test_flag_detection_is_whole_token(tmp):
+    """A flag counts as listed only as a whole token.
+
+    ``--albedo-map`` does not imply ``--albedo``, and ``--thermal-inertia-map`` does not
+    imply ``--thermal-inertia``. Both are found once the stub lists them.
+    """
     exe = write_stub(tmp / "engine_old.py")
     assert run_mod.engine_supports_flag(exe, "--albedo-map"), (
         "the stub advertises --albedo-map")
@@ -135,6 +157,7 @@ def test_flag_detection_is_whole_token(tmp):
 
 
 def test_missing_engine_reports_rather_than_claims_support(tmp):
+    """A path with no binary yields an empty flag set."""
     flags = run_mod.engine_flags(tmp / "does_not_exist")
     assert flags == frozenset(), "a missing binary advertises nothing"
 
@@ -142,6 +165,7 @@ def test_missing_engine_reports_rather_than_claims_support(tmp):
 # --- 2. the two routes are interchangeable ---------------------------------------
 
 def _one_point_config_and_argv(sweep):
+    """Config dictionary and command line of the first point of a sweep."""
     point = sweep.points[0]
     return point.config(), point.command()
 
@@ -150,6 +174,9 @@ NEW_FLAGS = ("--thermal-inertia", "--constant-thermal-inertia", "--albedo")
 
 
 def test_config_route_when_the_flag_is_absent(tmp):
+    """Without its flag in ``--help``, ``constant_thermal_inertia`` goes to the config
+    key only.
+    """
     base = write_base_config(tmp / "cfg" / "base.yaml", tmp / "out")
     sweep = Sweep(base, grid={"constant_thermal_inertia": [50.0, 200.0]},
                   outdir=tmp / "sweep_cfg", exe=write_stub(tmp / "old.py"),
@@ -163,6 +190,9 @@ def test_config_route_when_the_flag_is_absent(tmp):
 
 
 def test_flag_route_when_the_engine_has_it(tmp):
+    """With its flag in ``--help``, ``constant_thermal_inertia`` goes on the command
+    line only.
+    """
     base = write_base_config(tmp / "cfg" / "base.yaml", tmp / "out")
     sweep = Sweep(base, grid={"constant_thermal_inertia": [50.0, 200.0]},
                   outdir=tmp / "sweep_flag",
@@ -179,7 +209,13 @@ def test_flag_route_when_the_engine_has_it(tmp):
 
 
 def test_the_parameter_is_delivered_exactly_once(tmp):
-    """Whichever route is taken, the value appears once. Never both, never none."""
+    """Each named parameter is in exactly one of the config and the command line.
+
+    Checked for ``constant_thermal_inertia`` and ``albedo`` on stub engines with and
+    without their flags. A ``thermal_inertia`` axis goes by flag only, and neither
+    ``thermophysical.constant_thermal_inertia`` nor ``thermophysical.ks_override`` is
+    written.
+    """
     base = write_base_config(tmp / "cfg" / "base.yaml", tmp / "out")
     for name, extra in (("old", ()), ("new", NEW_FLAGS)):
         sweep = Sweep(base,
@@ -213,9 +249,13 @@ def test_the_parameter_is_delivered_exactly_once(tmp):
 
 
 def test_thermal_inertia_refuses_rather_than_switching_convention(tmp):
-    """The 3a contract: --thermal-inertia is ks-scaling, constant_thermal_inertia
-    is cp-solving, and they differ by ~3 K. An engine without the flag must get
-    an error, never the other convention wearing the same name."""
+    """A ``thermal_inertia`` axis raises when its flag cannot be used.
+
+    Checked with an engine that lacks the flag and with ``use_flags=False``.
+    ``--thermal-inertia`` scales ks and ``constant_thermal_inertia`` solves for cp, so
+    the RuntimeError or FileNotFoundError must name ``constant_thermal_inertia`` and
+    contain "NOT THE SAME PHYSICS" instead of falling back to the other convention.
+    """
     base = write_base_config(tmp / "cfg" / "base.yaml", tmp / "out")
     old = write_stub(tmp / "old_ti.py")
     for kwargs, why in (({}, "an engine without the flag"),
@@ -239,6 +279,9 @@ def test_thermal_inertia_refuses_rather_than_switching_convention(tmp):
 
 
 def test_the_two_thermal_inertia_conventions_cannot_both_be_swept(tmp):
+    """A grid holding both ``thermal_inertia`` and ``constant_thermal_inertia`` raises
+    ValueError mentioning "two conventions".
+    """
     base = write_base_config(tmp / "cfg" / "base.yaml", tmp / "out")
     try:
         Sweep(base, grid={"thermal_inertia": [50.0],
@@ -253,6 +296,9 @@ def test_the_two_thermal_inertia_conventions_cannot_both_be_swept(tmp):
 
 
 def test_requiring_an_absent_flag_is_an_error(tmp):
+    """``use_flags=True`` with an engine that lacks ``--albedo`` raises RuntimeError
+    naming the flag.
+    """
     base = write_base_config(tmp / "cfg" / "base.yaml", tmp / "out")
     sweep = Sweep(base, grid={"albedo": [0.1]}, outdir=tmp / "sweep_req",
                   exe=write_stub(tmp / "old2.py"), workdir=tmp,
@@ -268,6 +314,9 @@ def test_requiring_an_absent_flag_is_an_error(tmp):
 # --- 3. the generated config ------------------------------------------------------
 
 def test_generated_config_lands_beside_its_outputs(tmp):
+    """A point's config holds the swept value and the point directory as
+    ``output.directory``, and is written in that directory.
+    """
     base = write_base_config(tmp / "cfg" / "base.yaml", tmp / "out")
     sweep = Sweep(base, grid={"thermal.equilibration_orbits": [1.0, 5.0]},
                   outdir=tmp / "sweep_cfgdir", exe=write_stub(tmp / "e.py"),
@@ -282,7 +331,9 @@ def test_generated_config_lands_beside_its_outputs(tmp):
 
 
 def test_view_factor_path_is_anchored_to_the_base_config(tmp):
-    """The one key the engine resolves against the YAML's own directory."""
+    """A relative ``radiation.view_factor_file`` becomes an absolute, normalized path
+    under the base config's directory.
+    """
     base = write_base_config(tmp / "cfg" / "base.yaml", tmp / "out",
                              view_factor="vf/moon.hmat")
     sweep = Sweep(base, grid={"albedo": [0.1]}, outdir=tmp / "sweep_vf",
@@ -299,6 +350,7 @@ def test_view_factor_path_is_anchored_to_the_base_config(tmp):
 
 
 def test_fixed_overrides_apply_to_every_point(tmp):
+    """An ``overrides=`` key is set in the config of every point."""
     base = write_base_config(tmp / "cfg" / "base.yaml", tmp / "out")
     sweep = Sweep(base, grid={"albedo": [0.1, 0.2]}, outdir=tmp / "sweep_ovr",
                   overrides={"thermal.threads": 4}, exe=write_stub(tmp / "e3.py"),
@@ -308,6 +360,10 @@ def test_fixed_overrides_apply_to_every_point(tmp):
 
 
 def test_derived_keys_come_from_the_callers_own_relation(tmp):
+    """A ``derived=`` key is computed per point by the caller's function.
+
+    Emissivity set to one minus the albedo gives 0.9 and 0.6.
+    """
     base = write_base_config(tmp / "cfg" / "base.yaml", tmp / "out")
     sweep = Sweep(base, grid={"albedo": [0.1, 0.4]}, outdir=tmp / "sweep_der",
                   derived={"thermophysical.emissivity_override":
@@ -321,7 +377,12 @@ def test_derived_keys_come_from_the_callers_own_relation(tmp):
 # --- 4. the grid ------------------------------------------------------------------
 
 def test_an_undeclared_bare_axis_name_is_refused(tmp):
-    """A label axis must be declared, or it lands in the YAML as a dead key."""
+    """An axis that is neither a named parameter nor a dotted key raises ValueError
+    naming ``label_axes``.
+
+    Declared in ``label_axes`` the same axis is accepted, is not written to the config,
+    and feeds a ``derived=`` key.
+    """
     base = write_base_config(tmp / "cfg" / "base.yaml", tmp / "out")
     try:
         Sweep(base, grid={"dem": ["agenor", "cilix"]},
@@ -345,6 +406,9 @@ def test_an_undeclared_bare_axis_name_is_refused(tmp):
 
 
 def test_grid_is_a_cartesian_product_in_order(tmp):
+    """Two axes of 3 and 2 values give shape (3, 2), 6 points with the last axis varying
+    fastest, and the expected point name.
+    """
     base = write_base_config(tmp / "cfg" / "base.yaml", tmp / "out")
     sweep = Sweep(base, grid={"albedo": [0.1, 0.2, 0.3],
                               "thermal_inertia": [50.0, 100.0]},
@@ -356,6 +420,7 @@ def test_grid_is_a_cartesian_product_in_order(tmp):
 
 
 def test_colliding_point_names_are_refused(tmp):
+    """Two points that map to the same directory name raise ValueError naming it."""
     base = write_base_config(tmp / "cfg" / "base.yaml", tmp / "out")
     try:
         Sweep(base, grid={"albedo": [0.1, 0.2]}, outdir=tmp / "sweep_col",
@@ -370,6 +435,26 @@ def test_colliding_point_names_are_refused(tmp):
 # --- 5. running, and resuming -------------------------------------------------------
 
 def _run_sweep(tmp, name, grid=None, **kwargs):
+    """Build and run a sweep on a fresh stub engine.
+
+    Parameters
+    ----------
+    tmp : pathlib.Path
+        Case directory.
+    name : str
+        Name of the sweep directory, base config and stub engine.
+    grid : dict, optional
+        Sweep grid, default ``{"albedo": [0.1, 0.2, 0.3]}``.
+    **kwargs
+        ``base`` (a base config path, written fresh if absent) and further
+        arguments to :class:`ptm.sweep.Sweep`.
+
+    Returns
+    -------
+    sweep : ptm.sweep.Sweep
+    summary : dict
+        Return value of :meth:`Sweep.run`.
+    """
     base = kwargs.pop("base", None) or write_base_config(
         tmp / "cfg" / f"{name}.yaml", tmp / "out")
     sweep = Sweep(base, grid=grid or {"albedo": [0.1, 0.2, 0.3]},
@@ -379,6 +464,9 @@ def _run_sweep(tmp, name, grid=None, **kwargs):
 
 
 def test_a_sweep_runs_and_collects(tmp):
+    """Three points run to ``complete``, and ``values``, ``collect``, ``stat`` (shape
+    (3, 320)) and ``table`` return one entry per point.
+    """
     sweep, summary = _run_sweep(tmp, "sweep_run")
     assert summary["complete"] == 3 and summary["failed"] == 0
     assert [p.status() for p in sweep] == ["complete"] * 3
@@ -391,6 +479,7 @@ def test_a_sweep_runs_and_collects(tmp):
 
 
 def test_resume_skips_only_what_is_genuinely_done(tmp):
+    """Running a completed sweep again skips all 3 points and plans none."""
     sweep, _ = _run_sweep(tmp, "sweep_resume")
     again = sweep.run()
     assert again["skipped"] == 3 and again["planned"] == 0, (
@@ -398,6 +487,9 @@ def test_resume_skips_only_what_is_genuinely_done(tmp):
 
 
 def test_an_interrupted_point_is_not_complete(tmp):
+    """A marker left at status ``running`` makes the point incomplete, and the next run
+    plans 1 point.
+    """
     sweep, _ = _run_sweep(tmp, "sweep_killed")
     point = sweep.points[1]
     marker = json.loads(point.marker_path.read_text())
@@ -411,6 +503,9 @@ def test_an_interrupted_point_is_not_complete(tmp):
 
 
 def test_a_changed_base_config_invalidates_a_point(tmp):
+    """After the base config changes, a finished point is incomplete with reason "config
+    changed".
+    """
     base = write_base_config(tmp / "cfg" / "chg.yaml", tmp / "out")
     sweep, _ = _run_sweep(tmp, "sweep_changed", base=base)
     config = yaml.safe_load(base.read_text())
@@ -425,6 +520,9 @@ def test_a_changed_base_config_invalidates_a_point(tmp):
 
 
 def test_deleted_outputs_invalidate_a_complete_marker(tmp):
+    """A point marked complete but missing its ``statistics/`` directory is incomplete,
+    with "statistics" in the reason.
+    """
     sweep, _ = _run_sweep(tmp, "sweep_deleted")
     shutil.rmtree(sweep.points[0].dir / "statistics")
     complete, why = sweep.points[0].completeness()
@@ -433,6 +531,9 @@ def test_deleted_outputs_invalidate_a_complete_marker(tmp):
 
 
 def test_a_failing_engine_is_recorded_as_failed(tmp):
+    """An engine exiting with code 3 is counted as failed, with "exited 3" in the
+    reason.
+    """
     base = write_base_config(tmp / "cfg" / "fail.yaml", tmp / "out")
     broken = tmp / "broken.py"
     broken.write_text(f"#!{sys.executable}\n"
@@ -449,6 +550,9 @@ def test_a_failing_engine_is_recorded_as_failed(tmp):
 
 
 def test_exit_zero_without_outputs_is_still_a_failure(tmp):
+    """An engine exiting 0 without writing outputs is counted as failed with reason
+    "metadata.txt is missing".
+    """
     base = write_base_config(tmp / "cfg" / "empty.yaml", tmp / "out")
     quiet_liar = tmp / "liar.py"
     quiet_liar.write_text(f"#!{sys.executable}\n"
@@ -462,6 +566,7 @@ def test_exit_zero_without_outputs_is_still_a_failure(tmp):
 
 
 def test_dry_run_launches_nothing(tmp):
+    """A dry run plans 2 points and writes no ``metadata.txt``."""
     base = write_base_config(tmp / "cfg" / "dry.yaml", tmp / "out")
     sweep = Sweep(base, grid={"albedo": [0.1, 0.2]}, outdir=tmp / "sweep_dry",
                   exe=write_stub(tmp / "dry_engine.py"), workdir=tmp, quiet=True)
@@ -471,6 +576,9 @@ def test_dry_run_launches_nothing(tmp):
 
 
 def test_the_manifest_round_trips(tmp):
+    """``load_sweep`` on a finished sweep gives the same axes and point names, all
+    complete.
+    """
     sweep, _ = _run_sweep(tmp, "sweep_manifest")
     reopened = load_sweep(sweep.outdir)
     assert reopened.axes == sweep.axes
@@ -479,6 +587,9 @@ def test_the_manifest_round_trips(tmp):
 
 
 def test_provenance_is_recorded_with_the_point(tmp):
+    """``sweep_point.json`` holds the parameters, overrides, engine and its md5, both
+    config hashes, the command, wall time and start time.
+    """
     sweep, _ = _run_sweep(tmp, "sweep_prov")
     marker = sweep.points[0].marker()
     for key in ("params", "config_overrides", "engine", "engine_md5",
@@ -489,25 +600,33 @@ def test_provenance_is_recorded_with_the_point(tmp):
 
 
 # --- 5b. no engine present ------------------------------------------------------------
-# The python-layer CI job never builds the engine, and neither does a colleague
-# who was handed a results directory. Everything that is analysis must work
-# without one; only launching may demand it.
+# Reading and analyzing existing results must work without a built engine.
+# Only launching a run needs one.
 
 class _NoEngine:
-    """Make ptm.paths.find_engine_executable find nothing, as on a fresh clone."""
+    """Context manager making ``ptm.paths.find_engine_executable`` return None, as in a
+    clone without a build.
+    """
 
     def __enter__(self):
+        """Replace the engine lookup."""
         from ptm import paths
         self._paths, self._real = paths, paths.find_engine_executable
         paths.find_engine_executable = lambda *a, **k: None
         return self
 
     def __exit__(self, *exc):
+        """Restore the engine lookup. Exceptions are not suppressed."""
         self._paths.find_engine_executable = self._real
         return False
 
 
 def test_a_sweep_is_usable_with_no_engine_at_all(tmp):
+    """Without an engine a sweep builds its points, configs, route and dry-run commands,
+    and only ``run()`` raises FileNotFoundError.
+
+    The error must mention ``PTM_BUILD_DIR`` and ``load_sweep``.
+    """
     base = write_base_config(tmp / "cfg" / "base.yaml", tmp / "out")
     with _NoEngine():
         sweep = Sweep(base,
@@ -529,8 +648,8 @@ def test_a_sweep_is_usable_with_no_engine_at_all(tmp):
         assert summary["planned"] == 3 and summary["dry_run"]
         assert sweep.points[0].command()[0] == "ptm_thermal_sim"
 
-        # and launching is the one thing that fails, with a message that says
-        # reading does not need one.
+        # Launching is the only step that fails, and the message points to
+        # load_sweep for reading.
         try:
             sweep.run()
         except FileNotFoundError as exc:
@@ -540,7 +659,9 @@ def test_a_sweep_is_usable_with_no_engine_at_all(tmp):
 
 
 def test_a_finished_sweep_is_readable_with_no_engine(tmp):
-    """Analysis of results that already exist must never need a binary."""
+    """A finished sweep reopened without an engine gives values, tables, grids, a CSV
+    file and a curve figure.
+    """
     sweep, _ = _run_sweep(tmp, "sweep_read")
     (tmp / "sweep_read_engine.py").unlink()      # the binary is gone
     with _NoEngine():
@@ -565,7 +686,9 @@ def test_a_finished_sweep_is_readable_with_no_engine(tmp):
 
 
 def test_a_finished_flag_route_sweep_reopens_without_asking_the_engine(tmp):
-    """The manifest records the route, so reopening never re-detects."""
+    """A reopened flag-route sweep takes its route from the manifest, so no engine is
+    asked.
+    """
     base = write_base_config(tmp / "cfg" / "flagged.yaml", tmp / "out")
     sweep = Sweep(base, grid={"thermal_inertia": [50.0, 200.0]},
                   outdir=tmp / "sweep_flagged",
@@ -585,6 +708,9 @@ def test_a_finished_flag_route_sweep_reopens_without_asking_the_engine(tmp):
 # --- 6. parallelism is opt-in and CPU-only ------------------------------------------
 
 def test_parallel_refuses_a_gpu_config(tmp):
+    """``run(jobs=2)`` on a config with ``thermal.use_gpu: true`` raises RuntimeError
+    mentioning "one GPU".
+    """
     base = write_base_config(tmp / "cfg" / "gpu.yaml", tmp / "out", gpu=True)
     sweep = Sweep(base, grid={"albedo": [0.1, 0.2]}, outdir=tmp / "sweep_gpu",
                   exe=write_stub(tmp / "gpu_engine.py"), workdir=tmp, quiet=True)
@@ -597,6 +723,7 @@ def test_parallel_refuses_a_gpu_config(tmp):
 
 
 def test_parallel_runs_a_cpu_sweep(tmp):
+    """``run(jobs=2)`` on a CPU config completes all 4 points."""
     base = write_base_config(tmp / "cfg" / "par.yaml", tmp / "out")
     sweep = Sweep(base, grid={"albedo": [0.1, 0.2, 0.3, 0.4]},
                   outdir=tmp / "sweep_par",
@@ -607,6 +734,19 @@ def test_parallel_runs_a_cpu_sweep(tmp):
 # --- 7. the depth-series product -----------------------------------------------------
 
 def _write_depth_csv(path, utc, depths, temperature):
+    """Write a ``<location>_depths.csv`` file in the engine's layout.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        File to write. Parent directories are created.
+    utc : sequence of str
+        Time label of each row.
+    depths : sequence of float
+        Depth of each column [m], written to three decimals.
+    temperature : array_like, shape (n_rows, n_depths)
+        Temperatures [K].
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     header = "time," + ",".join(f"T(z={d:.3f} m)" for d in depths)
     lines = ["# Location: equator", header]
@@ -616,6 +756,9 @@ def _write_depth_csv(path, utc, depths, temperature):
 
 
 def test_depth_series_round_trips(tmp):
+    """``read_depth_series`` returns the location, depths and temperatures that were
+    written.
+    """
     depths = np.array([0.0, 0.01, 0.05, 0.2])
     utc = [f"2026-04-{i + 1:02d}T00:00:00.000" for i in range(4)]
     temperature = np.arange(16, dtype=float).reshape(4, 4) + 100.0
@@ -628,11 +771,16 @@ def test_depth_series_round_trips(tmp):
 
 
 def test_depth_series_trims_equilibration_by_matching_the_time_axis(tmp):
+    """With 16 equilibration rows before the 8 output rows, ``depth_series()`` keeps the
+    last 8 and reports 16 trimmed.
+
+    ``window="all"`` keeps all 24 rows and reports none trimmed.
+    """
     root = make_run(tmp / "depth_run", n_steps=8)
     run = Results(root)
     output_utc = list(run.times().utc)
-    # The engine writes the equilibration period into this file and into no
-    # other product: 8 output rows preceded here by 16 equilibration rows.
+    # The depth file also holds the equilibration period: 16 equilibration rows
+    # precede the 8 output rows.
     utc = [f"2026-03-{i + 1:02d}T00:00:00.000" for i in range(16)] + output_utc
     depths = np.array([0.0, 0.02, 0.1])
     temperature = np.arange(len(utc) * 3, dtype=float).reshape(len(utc), 3)
@@ -649,6 +797,9 @@ def test_depth_series_trims_equilibration_by_matching_the_time_axis(tmp):
 
 
 def test_depth_series_refuses_to_guess_the_window(tmp):
+    """A depth file whose times do not match the run raises ValueError ("cannot be
+    identified").
+    """
     root = make_run(tmp / "depth_bad", n_steps=8)
     run = Results(root)
     utc = [f"2099-01-{i + 1:02d}T00:00:00.000" for i in range(12)]
@@ -664,6 +815,9 @@ def test_depth_series_refuses_to_guess_the_window(tmp):
 
 
 def test_collapsed_depth_headings_warn(tmp):
+    """Two columns with the same three-decimal depth heading raise a warning mentioning
+    "three decimals".
+    """
     # The file prints depths to three decimals: 0.0021 and 0.0024 both become
     # 'T(z=0.002 m)', and the second column is then unattributable.
     path = tmp / "dup" / "equator_depths.csv"
@@ -680,6 +834,9 @@ def test_collapsed_depth_headings_warn(tmp):
 # --- 8. rotation counting and the figures ----------------------------------------------
 
 def test_multi_rotation_window_says_so(tmp):
+    """A one-rotation run counts 1 rotation, ``local_solar_time_curve`` does not warn,
+    and ``rotation_steps`` holds all 8 steps.
+    """
     run = Results(make_run(tmp / "rot_run", n_steps=8))
     assert run.n_rotations() == 1
     with warnings.catch_warnings(record=True) as caught:
@@ -690,6 +847,9 @@ def test_multi_rotation_window_says_so(tmp):
 
 
 def test_both_sweep_figures_draw(tmp):
+    """``plot_curves`` and ``plot_residuals`` write their files, and the legend entries
+    are the bare axis values.
+    """
     import matplotlib
     matplotlib.use("Agg")
     sweep, _ = _run_sweep(tmp, "sweep_figs")
@@ -714,18 +874,22 @@ def test_both_sweep_figures_draw(tmp):
 
 
 def test_a_flat_axis_is_visible_in_the_collection(tmp):
-    """The collection must make 'the axis did nothing' checkable."""
+    """``collect`` returns the per-point values unchanged, so identical stub outputs
+    show a spread of 0.
+    """
     sweep, _ = _run_sweep(tmp, "sweep_flat")
     values = sweep.collect(lambda r: float(r.stat("temperature", "max").mean()))
-    # The stub writes the same field for every point, so the spread is zero --
-    # which is exactly what a sweep whose parameter never reached the solver
-    # looks like, and the accessor shows it rather than hiding it.
+    # The stub writes the same field for every point, so the spread is zero, as
+    # for a sweep whose parameter never reaches the solver.
     assert float(np.ptp(values)) == 0.0
 
 
 # --- 9. the CLI's grid parsing -----------------------------------------------------------
 
 def test_vary_parsing():
+    """``_parse_vary`` parses ``NAME=V1,V2`` specs into a grid with the axes in the
+    order given.
+    """
     from ptm.cli import _parse_vary
     grid = _parse_vary(["thermal_inertia=50,100,200",
                         "thermal.equilibration_orbits=1.5,3"])
@@ -778,6 +942,7 @@ TESTS = [
 
 
 def main():
+    """Run every test in a temporary directory and return 1 if any fails, else 0."""
     tmp = Path(tempfile.mkdtemp(prefix="ptm_sweep_"))
     failures = 0
     try:

@@ -1,22 +1,17 @@
 #!/usr/bin/env python3
-"""scripts/fetch_data.py against file:// URLs, and the Europa terrain manifest entry.
+"""Tests of ``scripts/fetch_data.py`` with ``file://`` URLs, and of the Europa terrain
+manifest entry.
 
-No network and no downloads: each arm builds a tiny archive in a temporary
-directory, writes a manifest that points at it with a file:// URL, and runs the
-real script as a subprocess. What is pinned:
-
-* a dataset published in its OWN record (a per-dataset "base_url") is fetched
-  from there, verified and unpacked where its "unpack_to" says;
-* --base-url (a staging copy) still overrides it;
-* a wrong checksum is refused and nothing is unpacked;
-* a placeholder record is refused with a message, never a silent skip;
-* the shipped "europa-terrain" entry is well formed and unpacks to exactly the
-  directory every configs/europa_*.yaml reads its mesh and view factors from.
-
-Optional arm: with PTM_EUROPA_TERRAIN_STAGE=<dir holding the staged
-europa_terrain_socet_v1.tar.gz>, the real archive is fetched through file:// and
-every file the configurations name must arrive. Without it the arm SKIPS and
-says so.
+Each test builds a small archive in a temporary directory, writes a manifest that points
+to it with a ``file://`` URL, and runs the script as a subprocess, so no network access
+is needed. The tests check that a dataset with its own ``base_url`` is fetched from it
+and unpacked to its ``unpack_to``, that ``--base-url`` overrides that record, that a
+wrong checksum fails with nothing unpacked, that a placeholder record fails with a
+message, and that the shipped ``europa-terrain`` entry is well formed and unpacks to the
+directory the ``configs/europa_*.yaml`` files read. With ``PTM_EUROPA_TERRAIN_STAGE``
+set to a directory holding ``europa_terrain_socet_v1.tar.gz``, a further test fetches
+that archive and checks that every file the configs name arrives. Without it that test
+is skipped. The script exits 1 if any test fails, else 0.
 
 Run directly::
 
@@ -46,7 +41,22 @@ class Skip(Exception):
 
 
 def _archive(path, files):
-    """A gzip tar of {name: bytes}; returns (sha256, size)."""
+    """Write a gzip tar archive.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        Archive file to write.
+    files : dict
+        ``{member name: bytes}``.
+
+    Returns
+    -------
+    sha256 : str
+        Hex digest of the archive.
+    size : int
+        Archive size [bytes].
+    """
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for name, data in files.items():
@@ -58,16 +68,56 @@ def _archive(path, files):
 
 
 def _manifest(path, dataset, manifest_base="file:///nonexistent/manifest-level"):
+    """Write a manifest holding one dataset named ``demo``.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        Manifest file to write.
+    dataset : dict
+        The ``demo`` dataset record.
+    manifest_base : str, optional
+        Manifest-level ``base_url``, by default a ``file://`` URL that does not
+        exist, so a fetch from it fails.
+    """
     path.write_text(json.dumps({"manifest_version": 1, "base_url": manifest_base,
                                 "datasets": {"demo": dataset}}, indent=2))
 
 
 def _run(*args):
+    """Run ``scripts/fetch_data.py`` with the given arguments.
+
+    Returns
+    -------
+    rc : int
+        Exit code.
+    out : str
+        Standard output followed by standard error.
+    """
     r = subprocess.run([sys.executable, str(FETCH), *args], capture_output=True, text=True)
     return r.returncode, r.stdout + r.stderr
 
 
 def _setup(tmp, sha=None, base_url=None):
+    """Build a ``demo`` archive and its manifest in a temporary directory.
+
+    The archive ``record/demo.tar.gz`` holds ``a.ply`` and ``a.vf`` and unpacks to
+    ``data/external/demo_set/``.
+
+    Parameters
+    ----------
+    tmp : str or pathlib.Path
+        Directory to fill.
+    sha : str, optional
+        Checksum to record, by default the archive's own.
+    base_url : str, optional
+        Dataset ``base_url``, by default the ``file://`` URL of ``record/``.
+
+    Returns
+    -------
+    pathlib.Path
+        ``tmp``. The manifest is ``manifest.json`` there.
+    """
     tmp = Path(tmp)
     (tmp / "record").mkdir()
     real_sha, size = _archive(tmp / "record" / "demo.tar.gz",
@@ -81,6 +131,9 @@ def _setup(tmp, sha=None, base_url=None):
 
 
 def test_a_dataset_with_its_own_record_is_fetched_from_it():
+    """A dataset with its own ``base_url`` is fetched and unpacked with exit 0, and
+    ``--verify`` then reports "unpacked content OK".
+    """
     with tempfile.TemporaryDirectory() as t:
         tmp = _setup(t)
         rc, out = _run("--manifest", str(tmp / "manifest.json"), "--dataset", "demo",
@@ -95,6 +148,9 @@ def test_a_dataset_with_its_own_record_is_fetched_from_it():
 
 
 def test_base_url_on_the_command_line_overrides_the_dataset_record():
+    """``--base-url`` replaces a placeholder dataset ``base_url``, and the fetch
+    succeeds.
+    """
     with tempfile.TemporaryDirectory() as t:
         tmp = _setup(t, base_url="https://zenodo.org/records/ZENODO_PLACEHOLDER_X/files")
         rc, out = _run("--manifest", str(tmp / "manifest.json"), "--dataset", "demo",
@@ -104,6 +160,7 @@ def test_base_url_on_the_command_line_overrides_the_dataset_record():
 
 
 def test_a_wrong_checksum_is_refused_and_nothing_is_unpacked():
+    """A checksum mismatch gives a nonzero exit code and unpacks nothing."""
     with tempfile.TemporaryDirectory() as t:
         tmp = _setup(t, sha="0" * 64)
         rc, out = _run("--manifest", str(tmp / "manifest.json"), "--dataset", "demo",
@@ -114,6 +171,9 @@ def test_a_wrong_checksum_is_refused_and_nothing_is_unpacked():
 
 
 def test_a_placeholder_record_is_refused_out_loud():
+    """A placeholder ``base_url`` gives a nonzero exit code and the message "not
+    published yet".
+    """
     with tempfile.TemporaryDirectory() as t:
         tmp = _setup(t, base_url="https://zenodo.org/records/ZENODO_PLACEHOLDER_X/files")
         rc, out = _run("--manifest", str(tmp / "manifest.json"), "--dataset", "demo",
@@ -123,7 +183,13 @@ def test_a_placeholder_record_is_refused_out_loud():
 
 
 def _europa_needs():
-    """{file name} every configs/europa_*.yaml reads under data/external/sutton_DEMs/."""
+    """File names the ``configs/europa_*.yaml`` files read from the Europa terrain
+    directory.
+
+    Returns
+    -------
+    set of str
+    """
     need = set()
     for p in (REPO_ROOT / "configs").glob("europa_*.yaml"):
         need |= set(re.findall(r"data/external/sutton_DEMs/([\w.]+)", p.read_text()))
@@ -131,6 +197,13 @@ def _europa_needs():
 
 
 def test_the_europa_terrain_entry_is_well_formed():
+    """The ``europa-terrain`` manifest entry is complete and consistent.
+
+    It has license CC-BY-4.0, credits source record 16904632, and holds one archive with
+    a 64-digit hex sha256, a size above 1e8 bytes and the ``unpack_to`` directory the
+    configs read. The configs name 10 files (5 meshes and 5 view-factor files). The
+    record number in the DOI equals the one in ``base_url``.
+    """
     m = json.loads(MANIFEST.read_text())
     ds = m["datasets"].get("europa-terrain")
     assert ds, "data_manifest.json has no europa-terrain entry"
@@ -149,6 +222,9 @@ def test_the_europa_terrain_entry_is_well_formed():
 
 
 def test_the_staged_europa_archive_delivers_every_configured_file():
+    """The staged Europa archive, fetched through ``file://``, contains every file the
+    configs name. Skipped without ``PTM_EUROPA_TERRAIN_STAGE``.
+    """
     stage = os.environ.get("PTM_EUROPA_TERRAIN_STAGE", "").strip()
     if not stage:
         raise Skip("set PTM_EUROPA_TERRAIN_STAGE to the directory holding the staged "
@@ -173,6 +249,9 @@ TESTS = [
 
 
 def main():
+    """Run every test, print a tally, and return 1 if any fails, else 0 (skips do not
+    fail).
+    """
     failures = skipped = 0
     for test in TESTS:
         try:

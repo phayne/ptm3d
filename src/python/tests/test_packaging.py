@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
-"""What the distribution ships, and that it says one version.
+"""Tests of what the Python distribution ships and of the version numbers.
 
-Two things drift silently and are cheap to pin:
-
-1. **The version.** ``pyproject.toml`` carried a literal ``0.1.0`` while
-   ``ptm/__init__.py`` said ``0.3.0``, so ``pip show ptm`` and
-   ``ptm --version`` disagreed and neither was obviously wrong. The version is
-   now single-sourced; this fails if anyone puts a literal back.
-2. **The packages.** ``damit`` and ``horizons`` are part of the small-body
-   workflow and were reachable only through ``sys.path`` surgery -- tutorial 04
-   inserted a path for one import. They are in the distribution now, and they
-   must stay importable without any path fiddling and without pulling in a
-   dependency the project does not already declare.
+The tests check that ``pyproject.toml`` takes its version from ``ptm.__version__`` and
+holds no literal version, that the installed metadata agrees with the package, that the
+release in ``CITATION.cff`` agrees with the engine version in ``CMakeLists.txt`` and the
+GUI's version strings, that ``damit`` and ``horizons`` are listed packages that import
+without changes to ``sys.path``, and that their imports need no dependency beyond the
+standard library and a declared set. A test that cannot run in this interpreter records
+a skip and counts as passed. The script exits 1 if any test fails, else 0.
 
 Run directly::
 
@@ -34,6 +30,9 @@ SKIPPED = []
 
 
 def test_version_is_single_sourced():
+    """``pyproject.toml`` declares ``dynamic = ["version"]`` from ``ptm.__version__``
+    and has no literal ``version = "..."`` line.
+    """
     assert re.search(r'^dynamic\s*=\s*\[\s*"version"\s*\]', PYPROJECT,
                      re.MULTILINE), \
         "pyproject.toml no longer declares a dynamic version"
@@ -46,6 +45,9 @@ def test_version_is_single_sourced():
 
 
 def test_installed_metadata_matches_the_package():
+    """The installed ``ptm`` distribution version equals ``ptm.__version__``. Skipped
+    when ``ptm`` is not installed.
+    """
     import ptm
     try:
         import importlib.metadata as metadata
@@ -59,6 +61,9 @@ def test_installed_metadata_matches_the_package():
 
 
 def test_damit_and_horizons_are_in_the_distribution():
+    """The ``packages`` list in ``pyproject.toml`` contains ``ptm``, ``damit`` and
+    ``horizons``.
+    """
     match = re.search(r'^packages\s*=\s*\[([^\]]*)\]', PYPROJECT, re.MULTILINE)
     assert match, "pyproject.toml lists no packages"
     listed = set(re.findall(r'"([^"]+)"', match.group(1)))
@@ -66,10 +71,12 @@ def test_damit_and_horizons_are_in_the_distribution():
 
 
 def test_damit_and_horizons_import_with_no_path_surgery():
-    """Importable in a subprocess whose sys.path this test did not touch.
+    """``damit`` and ``horizons`` and their main classes import in a fresh interpreter
+    run from the home directory.
 
-    Importing them here would pass on the ``sys.path.insert`` at the top of
-    this file, which is exactly the thing being removed.
+    A subprocess is used because the ``sys.path`` insert at the top of this file would
+    make an import here pass. Skipped when the packages are not installed ("No module
+    named" in stderr).
     """
     code = ("import damit, horizons;"
             "from damit import DAMITClient;"
@@ -87,7 +94,14 @@ def test_damit_and_horizons_import_with_no_path_surgery():
 
 
 def test_they_add_no_new_dependency():
-    """Their imports stay inside the standard library plus the declared set."""
+    """Every top-level import in ``damit/*.py`` and ``horizons/*.py`` is standard
+    library, one of the two packages, or declared.
+
+    The declared set is numpy, pyyaml (yaml), matplotlib and scipy. Lines are matched as
+    text: any line whose first word is ``from`` or ``import``, docstring lines included,
+    counts as an import of the next word. Skipped before Python 3.10, which lacks
+    ``sys.stdlib_module_names``.
+    """
     stdlib = getattr(sys, "stdlib_module_names", None)
     if stdlib is None:                                    # Python < 3.10
         SKIPPED.append("test_they_add_no_new_dependency "
@@ -110,13 +124,13 @@ def test_they_add_no_new_dependency():
 
 
 def test_release_version_agrees():
-    """The release number is written in four files; they must name one release.
+    """The release in ``CITATION.cff`` (``vX.Y.Z``) agrees with the engine and GUI
+    version strings.
 
-    ``CITATION.cff`` carries the release (``vX.Y.Z``). The engine reports
-    major.minor (``project(... VERSION X.Y)`` in CMakeLists.txt, printed as
-    ``engine X.Y`` and written as ``engine_version`` in provenance.txt), and
-    the desktop application's About box and application version give the
-    release. The Python package keeps its own number (``ptm.__version__``).
+    ``project(... VERSION X.Y)`` in ``CMakeLists.txt`` equals its major.minor. The About
+    box in ``gui/ptm3d_gui.py`` and every ``setApplicationVersion`` call in
+    ``gui/ptm3d_gui.py`` and ``gui/run_gui.py`` give X.Y.Z. The Python package keeps its
+    own number in ``ptm.__version__``.
     """
     cff = (REPO_ROOT / "CITATION.cff").read_text()
     match = re.search(r'^version:\s*v(\d+)\.(\d+)\.(\d+)\s*$', cff, re.MULTILINE)
@@ -154,6 +168,7 @@ TESTS = [
 
 
 def main():
+    """Run every test, list skips, and return 1 if any fails, else 0."""
     failures = 0
     for test in TESTS:
         try:
