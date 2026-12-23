@@ -1174,9 +1174,9 @@ jobs:
   # Branch protection requires checks by name, and `changes` may drop a macOS matrix leg, so a
   # rule naming a leg would wait forever. This job always runs (if: always()), needs every job
   # in the file, and passes only if (scripts/ci_gate.py, self-tested first):
-  #   * every needed job is `success`, and for a matrix job the API reports its legs and every
-  #     blocking leg is `success`. `skipped` fails: no other job has a job-level `if:`, so a
-  #     skip means a dependency failed.
+  #   * every needed job is `success`, and for a matrix job whose legs the API reports, at
+  #     least one leg is found and every blocking leg is `success`. `skipped` fails: no other
+  #     job has a job-level `if:`, so a skip means a dependency failed.
   #   * the only exception is the macos-latest leg of a job with
   #     `continue-on-error: ${{ matrix.os == 'macos-latest' }}`, read from this file. A failed
   #     or canceled non-blocking leg is a ::warning::. Such a job's name must contain
