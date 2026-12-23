@@ -5579,8 +5579,7 @@ void HMatrixViewFactor::matvecMmapBlock(size_t block_idx, const double* x, doubl
             const int* col_idx = reinterpret_cast<const int*>(data_ptr);
             data_ptr += num_col_idx * sizeof(int);
 
-            // Read row_ptrs
-            size_t num_row_ptrs = *reinterpret_cast<const size_t*>(data_ptr);
+            // Skip the stored row_ptrs count (unused), then point at row_ptrs
             data_ptr += sizeof(size_t);
             const int* row_ptrs = reinterpret_cast<const int*>(data_ptr);
 
@@ -5628,10 +5627,9 @@ void HMatrixViewFactor::matvecMmapBlock(size_t block_idx, const double* x, doubl
                 data_ptr += static_cast<size_t>(sigma_size) * sizeof(double);
             }
 
-            // Read V dimensions and data
+            // Read v_rows, skip v_cols (unused), then point at the V data
             int v_rows = *reinterpret_cast<const int*>(data_ptr);
             data_ptr += sizeof(int);
-            int v_cols = *reinterpret_cast<const int*>(data_ptr);
             data_ptr += sizeof(int);
             const double* V_data = reinterpret_cast<const double*>(data_ptr);
 

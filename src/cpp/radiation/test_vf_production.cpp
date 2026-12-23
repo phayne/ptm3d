@@ -450,7 +450,6 @@ size_t injectFarFieldScale(DenseVF& d, const BuiltMesh& b, double window_factor,
             if (d.at(i, j) == 0.0) continue;
             const double dx = C[j][0] - C[i][0], dy = C[j][1] - C[i][1], dz = C[j][2] - C[i][2];
             const double r = std::sqrt(dx * dx + dy * dy + dz * dz);
-            const double A_eff = std::sqrt(b.areas[i] * b.areas[j]);
             if (!radiation::isNearFieldPair(r, b.areas[i], b.areas[j], window_factor)) {
                 d.at(i, j) *= scale;
                 ++touched;
@@ -612,7 +611,6 @@ RecipResult reciprocity(const DenseVF& d, const BuiltMesh& b, double window_fact
             }
             const double dx = C[j][0] - C[i][0], dy = C[j][1] - C[i][1], dz = C[j][2] - C[i][2];
             const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-            const double A_eff = std::sqrt(b.areas[i] * b.areas[j]);
             const double rel = std::fabs(a - c) / std::max(a, c);
             absdiff += std::fabs(a - c);
             maxsum += std::max(a, c);

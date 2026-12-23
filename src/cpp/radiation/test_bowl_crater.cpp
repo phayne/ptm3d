@@ -541,9 +541,9 @@ void runBowlCraterTest(double diameter,
     std::cout << "  Mesh: " << n_rings << " rings x " << n_azimuth << " azimuth" << std::endl;
 
     // Generate mesh
-    auto t_start = std::chrono::high_resolution_clock::now();
+    std::chrono::high_resolution_clock::now();
     auto mesh = generateBowlCraterMesh(diameter, depth_to_diameter, n_rings, n_azimuth, latitude_deg);
-    auto t_mesh = std::chrono::high_resolution_clock::now();
+    std::chrono::high_resolution_clock::now();
 
     std::cout << "\nMesh generated:" << std::endl;
     std::cout << "  Vertices: " << mesh->vertices.size() << std::endl;

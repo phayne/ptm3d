@@ -390,7 +390,7 @@ int main(int argc, char** argv) {
 
     for (double tol : tolerances) {
         std::cout << "\nTolerance: " << tol << std::endl;
-        auto result = radiation::benchmark::runBenchmark(15, 36, tol);
+        radiation::benchmark::runBenchmark(15, 36, tol);
     }
 
     // Save and reload: the reloaded matrix must reproduce the product to 1e-10

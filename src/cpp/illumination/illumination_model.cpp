@@ -222,41 +222,6 @@ inline bool primaryDiskOverlap(const std::array<double,3>& ray_origin,
 } // anonymous namespace
 
 namespace {
-/**
- * @brief Fraction of a flat circular disk above a straight horizon.
- *
- * With y the altitude of the disk center and r the disk radius, the segment
- * beyond the horizon has area r^2 acos(|y|/r) - |y| sqrt(r^2 - y^2).
- *
- * @param altitude_rad  Altitude of the disk center [rad]
- * @param disk_rad      Angular radius of the disk [rad]
- * @return Visible fraction in [0, 1]. Not used.
- */
-inline double solarDiskHorizonVisibility(double altitude_rad, double disk_rad) {
-    if (disk_rad <= 0.0) return 0.0;
-    if (altitude_rad >= disk_rad) return 1.0;
-    if (altitude_rad <= -disk_rad) return 0.0;
-    const double r = disk_rad;
-    const double r2 = r*r;
-    if (altitude_rad >= 0.0) {
-        double y = altitude_rad;
-        double A_cut = r2 * std::acos(y / r) - y * std::sqrt(std::max(0.0, r2 - y*y));
-        return 1.0 - A_cut / (M_PI * r2);
-    } else {
-        double y = -altitude_rad;
-        double A_vis = r2 * std::acos(y / r) - y * std::sqrt(std::max(0.0, r2 - y*y));
-        return A_vis / (M_PI * r2);
-    }
-}
-/// Empirical smooth step 3x^2 - 2x^3 in x = (altitude + r)/(2 r) across a disk
-/// of angular radius r [rad] crossing the horizon. Not used.
-inline double limbProjectionFactor(double altitude_rad, double disk_rad) {
-    if (altitude_rad >= disk_rad) return 1.0;
-    if (altitude_rad <= -disk_rad) return 0.0;
-    double x = (altitude_rad + disk_rad) / (2.0 * disk_rad); // 0 to 1 as the disk rises
-    return std::clamp(x*x*(3.0 - 2.0*x), 0.0, 1.0);
-}
-
 /// 32-bit integer hash (xorshift-multiply finalizer).
 inline uint32_t mix32(uint32_t x) {
     x ^= x >> 16; x *= 0x7feb352dU;
@@ -310,13 +275,6 @@ thread_local std::vector<int> IlluminationModel::tls_ray_results;
 thread_local size_t IlluminationModel::tls_batch_size = 0;
 
 thread_local IlluminationModel::RayBatch IlluminationModel::tls_batch;
-
-namespace {
-/// Print an Embree device error. Not used (EmbreeErrorCallback is registered).
-inline void embreeErrorFunction(void* userPtr, RTCError error, const char* str) {
-    std::cerr << "[Embree] Error " << int(error) << ": " << (str ? str : "(null)") << std::endl;
-}
-}
 
 IlluminationModel::IlluminationModel(bool debug_output) 
     : embree_device_(nullptr), embree_scene_(nullptr), debug_output_enabled_(debug_output), show_progress_(true) {
@@ -2704,16 +2662,10 @@ bool IlluminationModel::calculateIlluminationOptimized(
     
     thermal::ProgressBar progressBar(time_steps_, "Illumination calculation", 50, show_progress_);
     
-    // Not used
-    size_t batch_size = is_very_large_mesh ? 16 : (is_large_mesh ? 32 : COLLECTION_BATCH_SIZE);
-    
     for (int t = 0; t < time_steps_; ++t) {
         debugPrint("Debug: Processing time step " + std::to_string(t+1) + " of " + std::to_string(time_steps_));
         const auto& sun_pos = sun_positions_[t];
         const auto& primary_pos = primary_positions_[t];
-        
-        // Not used: the per-step arrays below hold every face
-        const size_t chunk_faces = is_very_large_mesh ? 1000000 : mesh_faces.size();
         
         // Flux components of this step [W m^-2], one value per face
         std::vector<double> timestep_direct_solar(mesh_faces.size(), 0.0);
@@ -3769,7 +3721,7 @@ bool IlluminationModel::debugSpice() {
     std::cout << "==== SPICE Debug Information ====" << std::endl;
     
     // Test body ID lookups
-    SpiceInt sunID, europaID, jupiterID;
+    SpiceInt sunID, europaID;
     SpiceBoolean found;
     
     // Try all possible name formats

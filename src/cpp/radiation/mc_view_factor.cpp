@@ -486,7 +486,6 @@ ViewFactorMatrix computeMonteCarlo(
 
     // Keep the max_neighbors largest entries of each row, drop entries below
     // visibility_threshold, and assemble the CSR matrix
-    const double inv_n_rays = 1.0 / static_cast<double>(rays_per_face);
     const double min_value = std::max(config.visibility_threshold, 0.0);
 
     std::vector<int> row_indices;

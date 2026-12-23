@@ -42,7 +42,7 @@ static double hemisphericalMean(const std::vector<float>& tbl, int ns, int ne, i
         for (int ip = 0; ip < Nphi; ++ip) {
             double phi = (ip + 0.5) * dphi;
             // Emission direction d, and cos_psi = d . s_hat
-            double dx = sin_e * std::cos(phi), dy = sin_e * std::sin(phi), dz = cos_e;
+            double dx = sin_e * std::cos(phi), dz = cos_e;
             double cos_psi = dx * sin_sun + dz * cos_sun;
             double chi = smith::evalChi(tbl, ns, ne, np, cos_sun, cos_e, cos_psi);
             acc += chi * cos_e * sin_e * dtheta * dphi;
