@@ -66,6 +66,14 @@ export const api = {
     };
   },
 
+  // Values of one facet at every written step: uint32 N, uint32 steps[N], float32 values[N].
+  async series(id, field, face) {
+    const { buffer } = await getBinary(`/api/run/${enc(id)}/series/${enc(field)}/${face}`);
+    const n = new DataView(buffer).getUint32(0, true);
+    if (buffer.byteLength !== 4 + 8 * n) throw new Error(`series is ${buffer.byteLength} bytes, count ${n} needs ${4 + 8 * n}`);
+    return { steps: new Uint32Array(buffer, 4, n), values: new Float32Array(buffer, 4 + 4 * n, n), field, face };
+  },
+
   // One frame as float32, followed by zeros up to a multiple of `pad` values.
   async frame(id, field, step, pad) {
     const { buffer, headers } = await getBinary(`/api/run/${enc(id)}/frame/${enc(field)}/${step}?pad=${pad}`);
