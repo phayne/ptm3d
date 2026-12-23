@@ -276,17 +276,6 @@ if(TARGET dark_horse_viewshed)
     )
 endif()
 
-# ============================================================================
-# Testing
-# ============================================================================
-
-if(BUILD_TESTS)
-    # Add viewshed-specific tests here
-    # add_executable(test_viewshed test_viewshed.cpp)
-    # target_link_libraries(test_viewshed viewshed)
-    # add_test(NAME ViewshedTest COMMAND test_viewshed)
-endif()
-
 message(STATUS "Viewshed module configured")
 message(STATUS "  HDF5 support: ${HDF5_FOUND}")
 message(STATUS "  GDAL support: ${GDAL_FOUND}")

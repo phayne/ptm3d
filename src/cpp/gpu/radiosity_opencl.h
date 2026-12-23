@@ -488,9 +488,8 @@ private:
 /**
  * @brief OpenCL C source of the radiosity kernels, compiled at run time.
  *
- * This embedded string is the only kernel text the solver compiles.
- * radiosity_kernels.cl in the source tree is not loaded by any code and does
- * not match this string.
+ * This embedded string is the only kernel text the solver compiles; there is
+ * no separate .cl file for the radiosity kernels.
  */
 std::string getRadiosityKernelSource();
 

@@ -420,8 +420,6 @@ view factors they name are downloaded with
 
 ## 9. Notes
 
-- `BUILD_TESTS=ON` refers to a top-level `tests/` directory that does not exist. Build the
-  test programs individually as in section 7.
 - `rebuild.sh` is a macOS developer script that always configures the same build (GPU on,
   native instruction set, shared libraries). Use section 4 for any other build.
   `./rebuild.sh --dry-run` prints the commands without running them.

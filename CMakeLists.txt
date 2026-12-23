@@ -1075,15 +1075,6 @@ else()
 endif()
 
 # ============================================================================
-# Testing
-# ============================================================================
-option(BUILD_TESTS "Build test programs" OFF)
-if(BUILD_TESTS)
-    enable_testing()
-    add_subdirectory(tests)
-endif()
-
-# ============================================================================
 # Installation
 # ============================================================================
 install(DIRECTORY data/kernels 
@@ -1136,7 +1127,6 @@ message(STATUS "")
 message(STATUS "Options:")
 message(STATUS "  Optimizations: ${USE_AGGRESSIVE_OPTIMIZATIONS}")
 message(STATUS "  Python:        ${BUILD_PYTHON_BINDINGS}")
-message(STATUS "  Tests:         ${BUILD_TESTS}")
 message(STATUS "===========================================================")
 message(STATUS "")
 
