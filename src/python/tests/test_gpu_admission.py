@@ -574,7 +574,8 @@ def test_soft_stop_after_its_time_above_the_limit(tmp):
     tmp = Path(tmp)
     # Reading 0 is the one at submit. Reading 2 dips below the limit, which
     # restarts the soft-stop clock at reading 3
-    _, exe, config, policy = gpu_setup(tmp, temps="85 85 70 85 85 85 86",
+    listed = [85.0, 85.0, 70.0, 85.0, 85.0, 85.0, 86.0]
+    _, exe, config, policy = gpu_setup(tmp, temps=" ".join(str(t) for t in listed),
                                        soft_stop={"above_c": 80, "for_s": 1.0})
     job = gpu_submit(tmp, exe, config, policy, mode="hang")
     complete = _stopped(job, "temperature stop: dies above 80.0 C for")
@@ -582,8 +583,13 @@ def test_soft_stop_after_its_time_above_the_limit(tmp):
     # Stopped by the last reading, at least for_s after reading 3 (less a margin
     # for the monitor's start-up time). Without the restart it comes about
     # two reading intervals sooner
+    assert len(times) > 4, times
     assert times[-1] - times[3] >= 0.9, f"stopped {times[-1] - times[3]:.2f} s after the dip"
-    assert complete["gpu"]["peak_c"] == 86.0
+    # On a loaded machine the readings are farther apart than monitor_every_s, so
+    # the stop can come before the last listed value is read: the peak is the
+    # hottest reading actually taken
+    taken = [listed[min(k, len(listed) - 1)] for k in range(len(times))]
+    assert complete["gpu"]["peak_c"] == max(taken), (complete["gpu"], taken)
 
 
 def test_a_stopped_job_is_never_done(tmp):
