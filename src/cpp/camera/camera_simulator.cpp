@@ -272,7 +272,10 @@ bool CameraSimulator::initializeSPICE() {
         if (failed_c()) {
             char msg[1024];
             getmsg_c("LONG", sizeof(msg), msg);
-            std::cerr << "[CameraSimulator] Meta-kernel error (will try individual kernels): " << msg << std::endl;
+            std::cerr << "[CameraSimulator] WARNING: meta-kernel not loaded. Continuing "
+                         "with the IK and CK, if given, and the standard kernels in the kernel "
+                         "directory only. SPICE lookups that need other kernels fail. "
+                         "SPICE message: " << msg << std::endl;
             reset_c();
         }
     }

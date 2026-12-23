@@ -4569,7 +4569,7 @@ bool RadiationExchangeManager::loadViewFactors(const std::string& filename) {
             }
         } else {
             hmatrix_view_factors_.reset();
-            std::cerr << "Error: Failed to load H-matrix view factors from: " << filename << std::endl;
+            std::cerr << "Warning: H-matrix view factors not loaded from: " << filename << std::endl;
         }
     } else if (magic == 0x5646464D) {
         // Sparse matrix
@@ -4592,7 +4592,7 @@ bool RadiationExchangeManager::loadViewFactors(const std::string& filename) {
                           << " MB" << std::endl;
             }
         } else {
-            std::cerr << "Error: Failed to load sparse view factors from: " << filename << std::endl;
+            std::cerr << "Warning: sparse view factors not loaded from: " << filename << std::endl;
         }
     } else {
         std::cerr << "Error: Unknown view factor file format (magic: 0x"

@@ -766,7 +766,8 @@ bool RadiosityOpenCLSolver::initialize() {
         createBuffers();
     } catch (const std::exception& e) {
         if (config_.verbose) {
-            std::cerr << "OpenCL initialization error: " << e.what() << "\n";
+            std::cerr << "WARNING: GPU radiosity solver not set up (in a simulation, radiosity "
+                         "is then solved on the CPU). OpenCL message: " << e.what() << "\n";
         }
         release();
         return false;
@@ -802,8 +803,9 @@ bool RadiosityOpenCLSolver::initialize(const OpenCLDeviceInfo& device_handle) {
         createBuffers();
     } catch (const std::exception& e) {
         if (config_.verbose) {
-            std::cerr << "OpenCL initialization error on " << device_handle.name
-                      << ": " << e.what() << "\n";
+            std::cerr << "WARNING: GPU radiosity solver not set up (in a simulation, the multi-GPU "
+                         "pool is dropped and the run tries a single GPU, then the CPU). Device "
+                      << device_handle.name << ": " << e.what() << "\n";
         }
         release();
         return false;
