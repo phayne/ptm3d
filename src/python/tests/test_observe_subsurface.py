@@ -11,8 +11,8 @@ periodic and thin-skin closed forms. Group 3 checks disk integrals of an
 isothermal sphere and their reduction to the surface mode. Group 4 compares
 the intensity of single faces with ``brightness_temperature`` of the
 per-site emission script. Group 5 requires an emissivity in the subsurface
-mode and a column that does not start at the surface to be refused. Group 6
-checks the depth-list warnings. The exit code is 1 if any check fails.
+mode and a column that does not start at the surface to raise ValueError.
+Group 6 checks the depth-list warnings. The exit code is 1 if any check fails.
 """
 
 import math
@@ -80,7 +80,8 @@ def test_column():
     t (T0 + g L mu_t (1 - exp(-Z/(L mu_t)))), both to a relative 1e-9. A
     periodic profile has amplitude 1/sqrt((1+b)^2 + b^2) and lag
     atan(b/(1+b)), b = L mu_t / l, to 1e-6. A 1 um electrical skin depth on
-    an exponential profile gives the exact limit to 1e-6 K.
+    the profile 100 + 30 exp(-z/d) gives t (100 + 30 k d / (k d + 1)),
+    k = 1/(L_e mu_t), to 1e-6 K, which is within 5e-4 K of t T(0).
     """
     print("2. one column at 50 deg, Rayleigh-Jeans limit, constant properties")
     nu = 1.0e3

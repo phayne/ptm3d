@@ -10,16 +10,19 @@ frame per output step at every depth, a z = 0 frame equal to the surface
 frame bit for bit, frames that reduce to statistics/<field>_{avg,max,min}.bin
 (max and min exactly, the mean to 1e-4 K), and frames equal to
 locations/<site>_depths.csv at two sites, every step and depth, to 2e-5 K.
-Check 5 repeats checks 1-2 on a run that sets ``thermal.use_simd_batch:
-false``. Check 6 requires the engine to exit with an error for
-``map_depths_per_step`` without ``map_depths_m`` and with
-``thermal.batch_checkpoint``. Check 7 repeats checks 1-4 with no spin-up,
-where the window starts at step 0. Check 8 requires the time-outer driver to
-give frames equal bit for bit to the default driver, and with lateral
-conduction on, frames that pass checks 1-3 and differ from the uncoupled
-run. The engine exits with an error instead of writing frames when any
-(step, face) value was not stored, so complete frames show that each solver
-path stores its values.
+Check 5 repeats checks 1-2 on a run whose configuration sets
+``thermal.use_simd_batch: false``. The engine reads that setting only from
+``--no-simd-batch``, so this run takes the default SIMD-batch path. Check 6
+requires the engine to exit with an error for ``map_depths_per_step``
+without ``map_depths_m`` and with ``thermal.batch_checkpoint``. Check 7
+repeats checks 1-4 with no spin-up, where window step 0 is stored at the
+initial column rather than after a time step. Check 8 requires the
+time-outer driver to give frames equal bit for bit to the default driver,
+and with lateral conduction on, frames that pass checks 1-3 and differ
+from the uncoupled run. The engine exits with an error instead of writing
+frames when any (step, face) value was not stored, so complete frames show
+that the default path, the initial-column store and the time-outer driver
+store their values. The scalar path is not reached.
 
 The test needs the built engine and the Europa kernels
 (``python3 scripts/fetch_kernels.py --bodies europa``). The exit code is 2 if

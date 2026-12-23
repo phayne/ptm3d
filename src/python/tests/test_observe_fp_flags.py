@@ -119,7 +119,10 @@ def test_strict_evaluation():
 
 
 def _is_errstate(item):
-    """Whether a ``with`` item calls a function or method named ``errstate``."""
+    """Whether a ``with`` item calls an attribute named ``errstate``.
+
+    ``np.errstate(...)`` counts. A bare ``errstate(...)`` call does not.
+    """
     f = item.context_expr.func if isinstance(item.context_expr, ast.Call) else None
     return isinstance(f, ast.Attribute) and f.attr == "errstate"
 

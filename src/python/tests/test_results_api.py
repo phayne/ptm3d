@@ -4,7 +4,7 @@
 Each test builds a run directory in a temporary directory with the byte
 layouts the engine writes and reads it back. The tests cover the file formats
 (including the albedo map's 8-byte count and float64 values), the mesh length
-unit decided as the engine decides it, discovery of fields and statistics
+unit inferred by the engine's rule, discovery of fields and statistics
 from the directory, the two flux-unit spellings, run provenance, and the
 canned plots on the Agg backend. No engine, SPICE or GPU is needed. Run
 directly. The exit code is 1 if any test fails::
@@ -184,7 +184,8 @@ def make_run(root, unit="km", n_steps=8, extra_fields=()):
         for s in range(n_steps)])
     for moment, func in (("avg", np.mean), ("max", np.max), ("min", np.min)):
         _write_bin(stats / f"temperature_{moment}.bin", func(stack, axis=0))
-    # The engine writes effective_albedo.bin in every run.
+    # Thermal runs write effective_albedo.bin, except with streamed thermal
+    # storage, so the fixture includes it.
     _write_bin(stats / "effective_albedo.bin", np.full(n_faces, 0.12))
     for name in extra_fields:
         _write_bin(stats / f"{name}_avg.bin", np.full(n_faces, 2.0))
@@ -273,7 +274,7 @@ def test_body_positions_and_subsolar_point(tmp):
 
 
 def test_find_nearest_face_is_longitude_convention_safe(tmp):
-    """Longitudes -170 and 190 deg select the same face, with separations equal to 1e-9 deg."""
+    """Longitudes -170 and 190 deg select one face, with separations that agree to 1e-9 deg."""
     run = Results(make_run(tmp / "km_run"))
     index_a, sep_a = run.face_at_verbose(30.0, -170.0)
     index_b, sep_b = run.face_at_verbose(30.0, 190.0)   # the same meridian
@@ -498,7 +499,7 @@ def test_provenance_reads_the_engine_record(tmp):
     assert prov["mesh_units_recorded_by_engine"] == "kilometers"
 
     # With shared project libraries, the executable md5 does not cover the
-    # whole engine, and provenance must say so.
+    # whole engine, and ``not_recorded`` must state it.
     (root / "provenance.txt").write_text(
         (root / "provenance.txt").read_text().replace(
             "engine_shared_libraries=false", "engine_shared_libraries=true"))

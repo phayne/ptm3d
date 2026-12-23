@@ -3,7 +3,7 @@
 
 ``statistics/ice_depth.bin`` holds the flux-threshold depth when written by an
 engine without the retention criterion and the retention depth otherwise.
-``ptm.ice_products`` decides which from ``ice_retention.txt`` and the CRC-32
+``ptm.ice_products`` determines which from ``ice_retention.txt`` and the CRC-32
 of the files on disk. The tests check that a retention product matching its
 record is accepted by ``ptm.ice_products``, ``Results.stat``, the site lookup
 script and the viewer label, that an ``ice_depth.bin`` with no record is

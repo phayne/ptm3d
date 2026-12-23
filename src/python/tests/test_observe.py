@@ -13,7 +13,7 @@ SPICE ``subpnt`` and pinned values, the occultation flag on 8 January 2025
 with an angular classification, and the Sun direction of a Europa run with
 SPICE. Group 4 compares the Planck function and a flux density with a hand
 calculation. Group 5 matches a time to the output steps. Group 6 requires
-open, dented and two-piece meshes to be refused.
+open, dented and two-piece meshes to raise NonConvexMeshError.
 
 Groups 3 and 5 need the Europa kernels
 (``python3 scripts/fetch_kernels.py --bodies europa``). The run checks in
@@ -240,7 +240,7 @@ def test_units():
     B = float(observe.planck_nu(100.0, 233e9))
     check("B_nu(100 K, 233 GHz) = 1.575e-15 W m^-2 Hz^-1 sr^-1",
           abs(B / 1.5750e-15 - 1) < 1e-3, f"{B:.5e}")
-    # Omega = pi (1560.8 / 6.27e8)^2 = 1.9467e-11 sr; F = B Omega = 3.066e-26 = 3.066 Jy
+    # Omega = pi (1560.8 / 6.27e8)^2 = 1.9467e-11 sr. F = B Omega = 3.066e-26 = 3.066 Jy
     mesh = icosphere(6, R_KM)
     g = observe.explicit_geometry(0, 0, 6.27e8)
     em = observe.disk_emission(mesh, np.full(len(mesh["faces"]), 100.0), g,

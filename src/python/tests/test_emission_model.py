@@ -11,9 +11,10 @@ integral against closed forms. The exit code is 1 if any check fails::
 
     python3 src/python/tests/test_emission_model.py
 
-Exact equality holds only for one math-library backend. On some
-OpenBLAS-backed numpy builds a few permittivity values move by 1-3 ULP, which
-is a backend difference. A larger change, or one confined to the
+Exact equality depends on the math library. On some OpenBLAS-backed numpy
+builds about 35 values move by 1 to 4 ULP, starting in the permittivity and
+carried into the absorption coefficient and the brightness temperatures.
+That is a backend difference. A larger change, or one confined to the
 brightness-temperature rows, is a change in the model.
 """
 

@@ -12,12 +12,12 @@ limit. Group 3 takes an isothermal sphere. Group 4 takes a sphere in
 instantaneous radiative equilibrium at zero phase, T = T_ss cos(i)^(1/4) on
 the day side, against one-dimensional integrals. Group 5 compares the
 single-frequency face fluxes with the same expressions written out here, bit
-for bit. Group 6 requires unusable inputs to be refused. Group 7 compares
-reflected sunlight at phase angles of 30, 90 and 150 deg with the Lambert
-sphere phase law [sin a + (pi - a) cos a] / pi. Group 8 checks the ratio of
-reflected to thermal radiance when the thermal band radiance is zero. No
-SPICE kernels or model runs are needed. The exit code is 1 if any check
-fails.
+for bit. Group 6 requires unusable inputs to raise ValueError or TypeError.
+Group 7 compares reflected sunlight at phase angles of 30, 90 and 150 deg
+with the Lambert sphere phase law [sin a + (pi - a) cos a] / pi. Group 8
+checks the ratio of reflected to thermal radiance when the thermal band
+radiance is zero. No SPICE kernels or model runs are needed. The exit code
+is 1 if any check fails.
 """
 
 import math
