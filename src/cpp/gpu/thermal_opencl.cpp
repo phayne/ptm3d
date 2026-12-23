@@ -2961,7 +2961,7 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
         if (arg != kArgDepthFirst) {
             std::cerr << "[GPU Thermal] FATAL: the persistent kernel's depth args "
                          "start at index " << arg << ", not the "
-                      << kArgDepthFirst << " the per-cycle accumulator switch assumes. The arg "
+                      << kArgDepthFirst << " the per-cycle gate assumes. The arg "
                          "list moved; fix kArgDepthFirst/kArgDoDepthAccum.\n";
             depth_args.release();
             clReleaseMemObject(buf_flux_all);
@@ -2976,7 +2976,7 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
     // and the flux buffer fills its slot.
     {
         if (arg != kArgNSession) {
-            std::cerr << "[GPU Thermal] FATAL: the persistent kernel's flux-interpolation args start at index "
+            std::cerr << "[GPU Thermal] FATAL: the persistent kernel's PTM-808 args start at index "
                       << arg << ", not " << kArgNSession << "; fix kArgNSession/kArgFluxNext/kArgFluxMode.\n";
             depth_args.release();
             clReleaseMemObject(buf_flux_all);
@@ -3480,7 +3480,7 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
         if (arg != kArgDepthFirst) {
             std::cerr << "[GPU Thermal] FATAL: the persistent kernel's depth args "
                          "start at index " << arg << ", not the "
-                      << kArgDepthFirst << " the per-cycle accumulator switch assumes. The arg "
+                      << kArgDepthFirst << " the per-cycle gate assumes. The arg "
                          "list moved; fix kArgDepthFirst/kArgDoDepthAccum.\n";
             depth_args.release();
             clReleaseMemObject(buf_flux_all);
@@ -3509,7 +3509,7 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
         flux_next = nullptr;
     }
     if (arg != kArgNSession) {
-        std::cerr << "[GPU Thermal] FATAL: the persistent kernel's flux-interpolation args start at index "
+        std::cerr << "[GPU Thermal] FATAL: the persistent kernel's PTM-808 args start at index "
                   << arg << ", not " << kArgNSession << "; fix kArgNSession/kArgFluxNext/kArgFluxMode.\n";
         depth_args.release();
         clReleaseMemObject(buf_flux_all);
