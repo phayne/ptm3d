@@ -301,9 +301,10 @@ def find_or_build_mc_ref_pp(explicit, work):
 
     Candidates in order: explicit, $PTM_MC_REF_PP, the fixed path
     tools/vf_referee/mc_ref_pp. The first that is an executable file is
-    smoke-tested and returned. A binary at the fixed path is used even if it is
-    older than the source, so callers that need the current source use
-    resolve_current(). Without a candidate the source is compiled into work.
+    smoke-tested and returned. An unusable $PTM_MC_REF_PP is skipped without a
+    message. A binary at the fixed path is used even if it is older than the
+    source, so callers that need the current source use resolve_current().
+    Without a candidate the source is compiled into work.
 
     Parameters
     ----------
@@ -321,8 +322,7 @@ def find_or_build_mc_ref_pp(explicit, work):
     ------
     SystemExit
         When explicit is given but is not an executable file (no other binary
-        is substituted), or a build or smoke test fails. An unusable
-        $PTM_MC_REF_PP is skipped without a message.
+        is substituted), or a build or smoke test fails.
     """
     if explicit and not (Path(explicit).is_file() and os.access(str(explicit), os.X_OK)):
         raise SystemExit(f"FATAL: --mc-ref-pp {explicit} is missing or not executable. "

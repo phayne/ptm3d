@@ -15,7 +15,8 @@ order, and only the data movement differs:
      running total is carried into the next bucket (added to its first element
      before a sequential cumsum). Pairs (a, b, Ssym) go to pair files.
   D  Cap: row sums add every a-half contribution in global pair order, then every
-     b-half one, with np.add.at as in core. Scaled F is spilled only when the cap
+     b-half one, with np.add.at as in core (np.bincount would change the
+     summation order and the bits). Scaled F is spilled only when the cap
      scales.
   E  Write in row blocks. Within a row the a-half entries (cols > row, ascending)
      precede the b-half entries (cols < row, ascending), as the in-core stable sort

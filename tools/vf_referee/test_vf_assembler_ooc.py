@@ -67,6 +67,25 @@ def write_chunks(d, nf, nfiles=5, seed=7):
 def run_pair(work, mesh, glob_, nrays, min_hits, logs, div, ram):
     """Assemble one sweep in core and out of core and compare the outputs.
 
+    Parameters
+    ----------
+    work : Path
+        Directory for the outputs.
+    mesh : Path or str
+        Mesh file.
+    glob_ : str
+        Glob of the chunk files.
+    nrays : int or str
+        Rays per face of the sweep (str when given with --real).
+    min_hits : int, float or str
+        Keep threshold passed to both assemblers.
+    logs : str or None
+        Glob of the sweep logs, passed as --sweep-logs when given.
+    div : str
+        Symmetrization divisor, 'tried' or 'hits'.
+    ram : str
+        --ram-gib value for the out-of-core assembler.
+
     Returns
     -------
     same_csr, same_rs : bool

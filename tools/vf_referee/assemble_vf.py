@@ -515,7 +515,7 @@ def main():
               "matrix below IS BIASED on those faces. ***", file=sys.stderr)
 
     I = np.concatenate(Is); J = np.concatenate(Js); V = np.concatenate(Vs)
-    del Is, Js, Vs                       # the per-chunk lists duplicate I/J/V; drop them now
+    del Is, Js, Vs                       # the per-chunk lists duplicate I, J and V
     print(f"[assemble] NEW rule directed nnz={len(I)} ({len(I)/1e6:.2f}M)  {time.time()-t0:.0f}s")
 
     # ---- --floor-idx report ----
@@ -537,10 +537,12 @@ def main():
               f"ratio new/old={new_far_sum/max(old_far_sum,1e-12):.2f}x")
 
     # ---- symmetrize each undirected pair ----
-    # S_ij = A_i F_ij has two unbiased directed estimates, A_i V_ij and A_j V_ji.
+    # S_ij = A_i F_ij is estimated from both directions, by A_i V_ij and A_j V_ji. Each is an
+    # unbiased estimate of the view factor from its launch face's centroid, so on near pairs
+    # the two can differ from each other and from the area-averaged S_ij.
     # tried:  S_ij = (A_i V_ij + A_j V_ji) / 2. A direction with no kept entry counts as
-    #         zero, since complete coverage means both directions were sampled. Unbiased
-    #         at every ray budget.
+    #         zero, since complete coverage means both directions were sampled. Its
+    #         expectation does not depend on the ray budget.
     # hits:   the sum divided by the number of directions present (1 or 2). Conditioning on
     #         detection inflates weakly sampled entries by up to a factor of 2 and makes the
     #         result depend on the ray budget. Kept for test_vf_assembler_gate.py, which
@@ -575,7 +577,7 @@ def main():
         Ssym = (csum[ge] - csum[gs]) / ndir
     print(f"[assemble] symmetrization divisor = {a.symmetrize_divisor} "
           f"({'2 (directions tried; unbiased)' if a.symmetrize_divisor == 'tried' else ('POOLED hits / (1/A_i + 1/A_j) (reciprocal, minimum variance)' if pooled else 'directions HIT -- DEFECTIVE, gate use only')})")
-    del S, lo, hi, key, o, csum, bnd, gs, ge   # grouping scratch; a_idx/b_idx/Ssym carry it now
+    del S, lo, hi, key, o, csum, bnd, gs, ge   # grouping arrays, replaced by a_idx, b_idx and Ssym
     print(f"[assemble] unique undirected pairs={len(a_idx)} ({len(a_idx)/1e6:.2f}M)  {time.time()-t0:.0f}s")
 
     rows = np.concatenate([a_idx, b_idx]); cols = np.concatenate([b_idx, a_idx]); Sd = np.concatenate([Ssym, Ssym])

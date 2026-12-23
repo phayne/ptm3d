@@ -77,7 +77,20 @@ def macros_in(tex):
 
 
 def classify(tex):
-    """(blocked [(macro, reason)], unverified [macro]) for one math expression, in order."""
+    """Blocked and unverified macros in one math expression, in order of appearance.
+
+    Parameters
+    ----------
+    tex : str
+        TeX source of the expression.
+
+    Returns
+    -------
+    blocked : list of tuple
+        ``(macro, reason)`` for each distinct macro on the block list.
+    unverified : list of str
+        Distinct macros on neither list.
+    """
     blocked, unverified = [], []
     for m in macros_in(tex):
         if m in _BLOCK:

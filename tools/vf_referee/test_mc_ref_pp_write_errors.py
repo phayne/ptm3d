@@ -5,7 +5,7 @@ Three runs on the 3-face smoke geometry of ensure_mc_ref_pp (2,000 rays, one
 24-byte record):
   [W0] Control, no limit: exit 0 and a 24-byte file.
   [W1] Short write: RLIMIT_FSIZE of 16 bytes with SIGXFSZ ignored, so the write
-       fails with EFBIG, the error a full disk gives at the same call. Exit 4
+       fails with EFBIG at the call where a full disk would fail with ENOSPC. Exit 4
        and " failed for " on stderr.
   [W2] Output path in a directory that does not exist: exit 4 and
        "fopen failed for" on stderr.

@@ -6,14 +6,15 @@
  * For each listed face, nrays cosine-weighted directions are drawn over the hemisphere
  * of its oriented normal from the face centroid (Halton bases 2 and 3, so a run is
  * reproducible) and traced with Embree. The hit fraction h_j / nrays of each face j
- * hit is the directed estimate of F_ij. assemble_vf.py symmetrizes the partner records
+ * hit estimates the view factor from the centroid of face i to face j, a point
+ * approximation of F_ij. assemble_vf.py symmetrizes the partner records
  * into a reciprocal sparse matrix.
  *
  * Usage: mc_ref_pp <mesh.ply> <tmax.bin> <facelist.txt> <nrays> [offset_m=1e-4]
  *        [keps=0.2] [min_hits_or_frac=1e-5] [outbin=pp_out.bin]
  *
  * Faces are oriented by the engine's rule (mesh/face_orientation.h): radial_per_face,
- * or winding_majority when PTM_ILLUM_TRUE_NORMALS starts with 1, t or y, as in the
+ * or winding_majority when PTM_ILLUM_TRUE_NORMALS starts with 1, t, T, y or Y, as in the
  * engine's illumination. Environment variables:
  * - PTM_PP_ORIENT=engine (default) or raw (trace the mesh winding unchanged).
  * - PTM_PP_ORIENT_MAX_REVERSED_PCT (default 1): reversing more than this percentage of
@@ -139,7 +140,7 @@ static Mesh loadPLY(const char* path,const char* tag){
     int fcnt_sz=ply_typesize(fcnt_t,tag),fidx_sz=ply_typesize(fidx_t,tag);
     int lead=0; for(auto&t:face_lead) lead+=ply_typesize(t,tag);
     int trail=0; for(auto&t:face_trail) trail+=ply_typesize(t,tag);
-    long long face_stride=(long long)lead+fcnt_sz+3LL*fidx_sz+trail; // assumes triangles; proven below
+    long long face_stride=(long long)lead+fcnt_sz+3LL*fidx_sz+trail; // triangles only, checked per face below
     long long predicted=header_bytes+(long long)nv*vstride+(long long)nf*face_stride;
     f.seekg(0,std::ios::end); long long actual=(long long)f.tellg(); f.seekg(header_bytes);
     fprintf(stderr,"# PLY[%s] %s\n#   nv=%zu vstride=%d (x@%d%s y@%d%s z@%d%s)  nf=%zu faceStride=%lld (lead=%d cnt=%d idx=%d*3 trail=%d)  header=%lld\n",
@@ -184,6 +185,9 @@ static Mesh loadPLY(const char* path,const char* tag){
  * default 1e-4), keps (self-relief threshold as a fraction of the median edge, default
  * 0.2), min_hits_or_frac (default 1e-5) and outbin (default pp_out.bin).
  *
+ * @param argc  Number of command-line arguments, at least 5
+ * @param argv  mesh.ply, tmax.bin, facelist.txt, nrays, then the optional offset_m, keps,
+ *              min_hits_or_frac and outbin described above
  * @return Exit status as listed in the file header.
  */
 int main(int argc,char**argv){
@@ -194,9 +198,10 @@ int main(int argc,char**argv){
     double OFF=(argc>5)?atof(argv[5]):1e-4; double KEPS=(argc>6)?atof(argv[6]):0.2;
     double THR_ARG=(argc>7)?atof(argv[7]):1e-5; const char* OUTB=(argc>8)?argv[8]:"pp_out.bin";
     // A partner is kept when it received at least MIN_HITS hits. An argument >= 1 is that
-    // count. An argument < 1 is a fraction of the rays, converted once to
-    // MIN_HITS = max(1, round(frac * NR)) (1e-5 at NR = 200000 gives 2). A fixed fraction
-    // would raise the detection floor as NR grows and drop more of the far field.
+    // count, so the smallest kept view factor, MIN_HITS/NR, falls as NR grows. An argument
+    // < 1 is a fraction of the rays, converted to MIN_HITS = max(1, round(frac * NR))
+    // (1e-5 at NR = 200000 gives 2), so the smallest kept view factor stays near frac at any
+    // NR. assemble_vf.py's 'tried' divisor needs a count of 1.
     long MIN_HITS = (THR_ARG>=1.0) ? (long)llround(THR_ARG)
                                     : std::max(1L, (long)llround(THR_ARG*NR));
     fprintf(stderr,"# keep-rule: MIN_HITS=%ld (from THR_ARG=%.6g, NR=%d)\n",MIN_HITS,THR_ARG,NR);

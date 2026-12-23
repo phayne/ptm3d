@@ -15,7 +15,7 @@ GitHub serves for Markdown files:
               of a line of a $$ block. Use \\lbrace \\rbrace \\thinspace \\negthinspace \\Vert
               (not \\thickspace: see macro), or write the expression as $`...`$ or in a ```math block.
   underscore  An '_' after a closing brace or parenthesis ('}_', ')_') can open emphasis, and a
-              later '_' in the same paragraph can close it; everything between them is then
+              later '_' in the same paragraph can close it, and everything between them is then
               italic text instead of math. Write that expression as $`...`$.
   dash        A '$' right after a dash does not open math: in $a$–$b$ the second expression is
               left as text. Write $a\\text{–}b$ or put spaces around the dash.
@@ -26,9 +26,9 @@ GitHub serves for Markdown files:
               taken from GitHub's MathML): \\thickspace is printed as red text, and \\tag
               collapses the equation into a column. Write the operator alone (a = b), \\thinspace
               between a number and a unit, and \\qquad \\text{(B1)} for an equation number.
-              Macros not yet seen working on GitHub are listed as warnings ("unverified"); they
+              Macros not yet seen working on GitHub are listed as warnings ("unverified"), which
               do not change the exit status.
-  notebook    Jupyter does not understand $`...`$ or ```math; notebooks use $...$ and $$...$$.
+  notebook    Jupyter does not understand $`...`$ or ```math. Notebooks use $...$ and $$...$$.
 
 Prints one line per finding and a summary line. Exit status 1 if anything other than an
 unverified macro is flagged, 0 otherwise.
@@ -111,7 +111,7 @@ def strip_code_spans(s):
 
 
 def math_spans(par):
-    """(kind, start, end) of math in one paragraph string; end is exclusive of the delimiter."""
+    """(kind, start, end) of math in one paragraph string, end exclusive of the delimiter."""
     spans = []
     i = 0
     s = par
@@ -256,7 +256,19 @@ def check_paragraph(start, lines, in_table):
 
 
 def check_markdown(path):
-    """Findings (line, rule, text) for one Markdown file, ```math blocks included."""
+    """Findings for one Markdown file, ```math blocks included.
+
+    Parameters
+    ----------
+    path : str or Path
+        Markdown file.
+
+    Returns
+    -------
+    list of tuple
+        ``(line, rule, text)`` for each finding. ``rule`` is one of the rules in
+        the module docstring or ``unverified``.
+    """
     text = Path(path).read_text()
     issues = []
     lines = text.splitlines()
@@ -267,7 +279,7 @@ def check_markdown(path):
         issues += check_paragraph(start, block, in_table)
         # display block placement: $$ opening a line inside a block that is not only that block
         for off, line in enumerate(block):
-            # A one-line $$...$$ inside a list item is still math; a multi-line one is not.
+            # A one-line $$...$$ inside a list item is still math, a multi-line one is not.
             one_line = line.strip().startswith('$$') and line.strip().endswith('$$') and line.strip().count('$$') == 2
             if line.lstrip().startswith('$$') and line != line.lstrip() and not one_line \
                     and block[0] != '\0indented-math-fence':
@@ -284,6 +296,17 @@ def check_notebook(path):
 
     Flags GitHub-only math syntax ($`...`$ or ```math) and, of the paragraph
     rules, only star, display, macro and unverified, which also affect Jupyter.
+
+    Parameters
+    ----------
+    path : str or Path
+        .ipynb file.
+
+    Returns
+    -------
+    list of tuple
+        ``(where, rule, text)``, where ``where`` is ``'cell <i>'`` or
+        ``'cell <i> line <n>'``.
     """
     nb = json.loads(Path(path).read_text())
     issues = []

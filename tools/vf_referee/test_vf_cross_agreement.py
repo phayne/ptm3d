@@ -11,8 +11,10 @@ Every face sees every other face, so the whole matrix is compared.
 The referee is swept at NRAYS (--nrays) and 2 NRAYS with keps = --keps, at
 2 NRAYS with keps = --keps-production, and at --nrays-fc08 rays. The engine
 side is compared with the 2 NRAYS sweep. Per-entry statistics use only entries
-with lambda = NRAYS F >= --lambda-floor, lambda taken on the larger of the two
-values, since an entry with few expected hits is dominated by sampling noise.
+with lambda = n F >= --lambda-floor, with n the ray budget of the comparison
+(2 NRAYS for engine against referee, NRAYS for the referee against itself) and
+F the larger of the two values, since an entry with few expected hits is
+dominated by sampling noise.
   [X0]  At least --min-significant entries pass the lambda cut.
   [X1]  Mean |row-sum difference| <= --disc-factor x the larger of the two sides'
         |mean row sum - f|.
@@ -26,14 +28,16 @@ values, since an entry with few expected hits is dominated by sampling noise.
         within --fc08-tol-pct percent of the engine's.
 Row sums are scored against the discretization scale, not the ray noise: the
 referee estimates the point view factor at each centroid, the engine integrates
-over the face area, and on a curved faceted surface the two differ at first
-order in the facet size. [X4] bounds both sides against f, so this tolerance
+over the face area, and on a curved faceted surface the two differ by an amount
+that shrinks as the facets are refined. [X4] bounds both sides against f, so this tolerance
 cannot grow without limit. [X6] checks for the 'hits' divisor bias, which is
 absent when lambda >> 1 and inflates entries by up to 2x when lambda is of
 order 1. --referee-divisor hits runs that estimator as a negative control
 that must fail. The keps of 0.2 that other callers pass removes real near-field
 partners on a smooth surface, so the comparison sweeps use 0.01 and [X5]
-bounds the effect.
+bounds the effect. mc_ref_pp uses one fixed Halton sequence, so the referee's
+noise is estimated by doubling the ray budget, not by repeating with another
+seed.
 Not covered: the near-field estimator (a centroid launch cannot score an
 area-integrated near-field entry, so test_vf_production covers it), the
 H-matrix and Monte Carlo in-engine builders, neighbor truncation, and
