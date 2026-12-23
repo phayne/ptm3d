@@ -1,6 +1,16 @@
 #!/usr/bin/env python3
 """
-Extract time series data from exosphere VTU files for specified lat/lon locations.
+Time series of per-step output fields at chosen latitudes and longitudes.
+
+Reads the output directory of an exosphere run: mesh.ply, time_steps.txt with
+one time [s] per line, and one subdirectory per field holding frames
+<field>_<index>.bin (a uint32 face count, then float32 values). Each location
+is matched to the facet whose center is nearest on the sphere. The CSV goes to
+stdout or --output: a time column, the frame index, and one column per location
+and field, NaN where a frame is missing or has the wrong size. Exit code 0 on
+success, 1 if the directory, fields, locations, mesh or frames are missing.
+The time_steps.txt of ptm_thermal_sim (ephemeris time and a UTC label on each
+line) cannot be read, and the script stops with a ValueError.
 
 Usage:
     # Single location
@@ -27,7 +37,22 @@ import sys
 
 
 def parse_ply_header(f):
-    """Parse PLY header and return metadata."""
+    """Parse a PLY header.
+
+    Parameters
+    ----------
+    f : file object
+        PLY file opened in binary mode at its start. On return it is
+        positioned after the ``end_header`` line.
+
+    Returns
+    -------
+    dict
+        ``format``, ``num_vertices``, ``num_faces``, ``vertex_props`` (list of
+        (type, name)), ``face_props`` (list of (type, name), or of
+        ('list', count type, index type, name) for a list property) and
+        ``header_lines``.
+    """
     header_lines = []
     format_type = 'ascii'
     num_vertices = 0
@@ -77,9 +102,39 @@ def parse_ply_header(f):
 
 
 def read_binary_mesh_flexible(file_path):
-    """Read PLY mesh file (binary or ASCII) and extract vertices, faces, and compute lat/lon."""
+    """Read a triangle mesh from a PLY file, with facet latitudes and longitudes.
+
+    Vertex properties must be float or double. Binary faces are read as a uchar
+    count followed by 32-bit indices and, if the header declares a face
+    property ``latitude``, two float32 values (latitude, longitude). ASCII
+    faces are read as triangles. Without latitude and longitude in the file,
+    they are computed from the facet centroids of a body centered at the
+    origin.
+
+    Parameters
+    ----------
+    file_path : str
+        PLY file.
+
+    Returns
+    -------
+    vertices : numpy.ndarray
+        Shape (n_vertices, 3).
+    faces : numpy.ndarray of int32
+        Shape (n_faces, 3).
+    face_centers : numpy.ndarray
+        Facet centroids, shape (n_faces, 3).
+    latitudes : numpy.ndarray
+        Facet latitudes [deg], shape (n_faces,).
+    longitudes : numpy.ndarray
+        Facet longitudes in [0, 360) [deg], shape (n_faces,).
+
+    Raises
+    ------
+    ValueError
+        If the format or a vertex property type is not supported.
+    """
     with open(file_path, 'rb') as f:
-        # Parse header
         header = parse_ply_header(f)
 
         num_vertices = header['num_vertices']
@@ -104,7 +159,6 @@ def read_binary_mesh_flexible(file_path):
             else:
                 raise ValueError(f"Unsupported vertex property type: {prop_type}")
 
-        # Read vertices
         if 'binary' in header['format']:
             vertex_dtype = np.dtype([(name, endian + dtype) for dtype, name in vertex_format])
             vertex_buffer = f.read(num_vertices * bytes_per_vertex)
@@ -125,7 +179,7 @@ def read_binary_mesh_flexible(file_path):
                 parts = line.split()
                 vertices[i] = [float(parts[0]), float(parts[1]), float(parts[2])]
 
-        # Check for lat/lon in face properties
+        # Facet latitude and longitude, if the header declares them
         has_lat_lon = False
         for prop in header['face_props']:
             if len(prop) == 2 and prop[1] == 'latitude':
@@ -143,9 +197,8 @@ def read_binary_mesh_flexible(file_path):
 
         if 'binary' in header['format']:
             for i in range(num_faces):
-                # Read vertex count (first byte for list property)
+                # Vertex count as uchar, then 32-bit indices
                 count = struct.unpack('B', f.read(1))[0]
-                # Read vertex indices (unsigned int)
                 if count >= 3:
                     indices = struct.unpack(f'{endian}{count}I', f.read(count * 4))
                     faces[i] = indices[:3]
@@ -169,7 +222,6 @@ def read_binary_mesh_flexible(file_path):
                     latitudes_from_file[i] = float(parts[4])
                     longitudes_from_file[i] = float(parts[5])
 
-    # Compute face centers
     face_centers = np.zeros((num_faces, 3), dtype=np.float64)
     for i in range(num_faces):
         v0, v1, v2 = faces[i]
@@ -194,11 +246,26 @@ def read_binary_mesh_flexible(file_path):
 
 
 def find_nearest_face(target_lat, target_lon, latitudes, longitudes):
-    """Find the face index nearest to the target lat/lon."""
-    # Normalize target longitude to [0, 360)
+    """Facet nearest to a given latitude and longitude.
+
+    Distances are great-circle angles from the haversine formula.
+
+    Parameters
+    ----------
+    target_lat, target_lon : float
+        Location [deg]. Either longitude convention may be used.
+    latitudes, longitudes : numpy.ndarray
+        Facet latitudes and longitudes [deg], shape (n_faces,).
+
+    Returns
+    -------
+    index : int
+        Index of the nearest facet.
+    separation : float
+        Angular distance to it [deg].
+    """
     target_lon = target_lon % 360.0
 
-    # Compute angular distance using haversine-like formula
     lat1 = np.radians(target_lat)
     lon1 = np.radians(target_lon)
     lat2 = np.radians(latitudes)
@@ -217,21 +284,30 @@ def find_nearest_face(target_lat, target_lon, latitudes, longitudes):
 
 
 def read_binary_timestep(file_path, num_faces):
-    """Read a binary data file for a single timestep.
+    """Read one per-step frame.
 
-    File format (from C++ writeBinaryArray):
-    - 4 bytes: uint32 face count header
-    - N * 4 bytes: float32 data values
+    A frame is a uint32 face count followed by that many float32 values.
+
+    Parameters
+    ----------
+    file_path : pathlib.Path
+        Frame file.
+    num_faces : int
+        Number of facets in the mesh.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        Values as float64, shape (num_faces,), or None if the file is missing
+        or its count or size differs from num_faces.
     """
     try:
         with open(file_path, 'rb') as f:
-            # Read header (uint32 face count)
             header = f.read(4)
             if len(header) < 4:
                 return None
             count = np.frombuffer(header, dtype=np.uint32)[0]
 
-            # Read float32 data
             data = np.frombuffer(f.read(), dtype=np.float32)
 
             if len(data) == count == num_faces:
@@ -243,7 +319,24 @@ def read_binary_timestep(file_path, num_faces):
 
 
 def read_time_steps(input_dir):
-    """Read time values from time_steps.txt."""
+    """Read the output times from ``time_steps.txt``.
+
+    Parameters
+    ----------
+    input_dir : pathlib.Path
+        Output directory.
+
+    Returns
+    -------
+    list of float
+        One value per line that is not empty and does not start with '#', or
+        an empty list if the file does not exist.
+
+    Raises
+    ------
+    ValueError
+        If a line holds more than one number, as in ptm_thermal_sim output.
+    """
     time_file = input_dir / "time_steps.txt"
     time_values = []
 
@@ -258,11 +351,10 @@ def read_time_steps(input_dir):
 
 
 def discover_fields(input_dir):
-    """Discover available data fields from directory structure."""
+    """Names of the subdirectories that hold .bin files, sorted. Hidden directories are skipped."""
     fields = []
     for item in input_dir.iterdir():
         if item.is_dir() and not item.name.startswith('.'):
-            # Check if it contains .bin files
             bin_files = list(item.glob("*.bin"))
             if bin_files:
                 fields.append(item.name)
@@ -270,10 +362,24 @@ def discover_fields(input_dir):
 
 
 def discover_timesteps(input_dir, fields):
-    """Discover available timesteps from the first available field.
+    """Frame indices present for the first field.
 
-    Returns a dict mapping timestep number to the actual filename suffix used.
-    This handles both zero-padded (0000) and non-padded (10000) numbering.
+    The index is the integer after the last underscore of
+    ``<field>_<index>.bin``, so any zero padding is accepted.
+
+    Parameters
+    ----------
+    input_dir : pathlib.Path
+        Output directory.
+    fields : list of str
+        Field names. Only ``fields[0]`` is searched.
+
+    Returns
+    -------
+    timestep_to_suffix : dict
+        Frame index to the index text in the file name.
+    timesteps : list of int
+        Frame indices in increasing order.
     """
     if not fields:
         return {}, []
@@ -283,7 +389,6 @@ def discover_timesteps(input_dir, fields):
 
     for f in field_dir.glob(f"{fields[0]}_*.bin"):
         try:
-            # Extract the suffix after the last underscore (e.g., "0000" or "10000")
             suffix = f.stem.split('_')[-1]
             ts = int(suffix)
             timestep_to_suffix[ts] = suffix
@@ -295,7 +400,22 @@ def discover_timesteps(input_dir, fields):
 
 
 def parse_locations(args):
-    """Parse location arguments into list of (lat, lon, label) tuples."""
+    """Locations from --lat and --lon, --locations and --locations-file.
+
+    --lat is used only together with --lon. Entries are "lat,lon" or
+    "lat,lon,label", and the label defaults to ``lat<lat>_lon<lon>``. A
+    --locations-file that does not exist is ignored without a message.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed command line.
+
+    Returns
+    -------
+    list of tuple
+        (lat [deg], lon [deg], label) for each location.
+    """
     locations = []
 
     if args.lat is not None and args.lon is not None:
@@ -328,6 +448,7 @@ def parse_locations(args):
 
 
 def main():
+    """Write the CSV for the command-line options. Returns the exit code, 0 or 1."""
     parser = argparse.ArgumentParser(
         description='Extract time series data from exosphere VTU files',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -355,7 +476,6 @@ def main():
         print(f"Error: Input directory not found: {input_dir}", file=sys.stderr)
         return 1
 
-    # Discover available fields
     available_fields = discover_fields(input_dir)
 
     if args.list_fields:
@@ -368,7 +488,6 @@ def main():
         print("Error: No data fields found in input directory", file=sys.stderr)
         return 1
 
-    # Parse locations
     locations = parse_locations(args)
     if not locations:
         print("Error: No locations specified. Use --lat/--lon, --locations, or --locations-file",
@@ -391,7 +510,6 @@ def main():
         print("Error: No valid fields to extract", file=sys.stderr)
         return 1
 
-    # Load mesh
     mesh_file = input_dir / "mesh.ply"
     if not mesh_file.exists():
         print(f"Error: Mesh file not found: {mesh_file}", file=sys.stderr)
@@ -420,21 +538,18 @@ def main():
         return 1
     print(f"  Found {len(timesteps)} timesteps", file=sys.stderr)
 
-    # Read time values from time_steps.txt or compute from epoch numbers
     time_values_from_file = read_time_steps(input_dir)
 
-    # Try to match time values to timesteps
-    # time_steps.txt may not include timestep 0 (initial state), so we need to handle that
+    # Match times to frames. A time_steps.txt that lacks frame 0 gets t = 0 prepended.
     if len(time_values_from_file) == len(timesteps):
         time_values = time_values_from_file
     elif len(time_values_from_file) == len(timesteps) - 1 and timesteps[0] == 0:
-        # time_steps.txt doesn't include initial timestep 0
         time_values = [0.0] + time_values_from_file
         print(f"  Note: Added t=0 for initial timestep", file=sys.stderr)
     else:
-        # Compute time from epoch numbers
-        # Each epoch = cycles_per_epoch * diurnal_period
-        # Default: 100 cycles * 3.55 days = 355.12 days ≈ 0.972 years
+        # Otherwise the frame index is taken as an epoch number of a multi-timescale
+        # Europa run with the default 100 diurnal cycles of 3.5512 d per epoch
+        # (about 0.972 yr). For any other run these times are wrong.
         SECONDS_PER_YEAR = 365.25 * 24 * 3600
         DIURNAL_PERIOD_SECONDS = 3.5512 * 24 * 3600  # Europa's orbital period
         CYCLES_PER_EPOCH = 100
@@ -445,7 +560,7 @@ def main():
               f"(time_steps.txt has {len(time_values_from_file)} entries, "
               f"found {len(timesteps)} timesteps)", file=sys.stderr)
 
-    # Convert time units
+    # Output time unit, with a year of 365.25 d
     time_scale = 1.0
     time_label = "time_seconds"
     if args.time_unit == 'days':
@@ -455,29 +570,24 @@ def main():
         time_scale = 1.0 / (365.25 * 86400.0)
         time_label = "time_years"
 
-    # Extract data
     print(f"\nExtracting {len(fields)} fields for {len(locations)} locations...", file=sys.stderr)
 
-    # Build header
     header_parts = [time_label, "timestep_idx"]
     for idx, label, actual_lat, actual_lon in face_indices:
         for field in fields:
             header_parts.append(f"{label}_{field}")
 
-    # Open output
     if args.output:
         out_file = open(args.output, 'w')
     else:
         out_file = sys.stdout
 
-    # Write header
     out_file.write(','.join(header_parts) + '\n')
 
-    # Process each timestep
+    # One row per frame
     for ts_idx, ts in enumerate(timesteps):
         row = [f"{time_values[ts_idx] * time_scale:.6e}", str(ts)]
 
-        # Get the actual filename suffix for this timestep
         suffix = timestep_to_suffix[ts]
 
         for face_idx, label, _, _ in face_indices:

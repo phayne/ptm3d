@@ -31,7 +31,12 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class CachedBody:
-    """Metadata for a cached body."""
+    """Index entry of one cached body.
+
+    Paths are as stored in ``index.json``. ``cache_date`` is the local time of
+    storing in ISO format, and ``spk_start`` and ``spk_stop`` are the requested
+    SPK coverage. Fields missing from the entry are empty strings, False or 0.
+    """
     name: str
     naif_id: str = ""
     body_type: str = ""
@@ -47,20 +52,27 @@ class CachedBody:
 
 
 class DataManager:
-    """Manage the local cache of HORIZONS/DAMIT data."""
+    """Local cache of HORIZONS and DAMIT downloads and the body configurations made from them.
+
+    Each body has a directory ``bodies/<name>/``, with spaces and slashes in the
+    name replaced by underscores, and an entry in ``index.json`` keyed by its
+    name. Lookups by name ignore case. Paths in the index are used as
+    stored, so relative paths, as in the index kept in the repository, resolve
+    against the current working directory.
+    """
 
     def __init__(self, cache_dir: str = ""):
         """
         Parameters
         ----------
         cache_dir : str
-            Path to the cache directory. Defaults to 'data/horizons_cache'
-            relative to the project root.
+            Cache directory. The default is ``data/horizons_cache`` under the
+            nearest directory above this file that holds ``CMakeLists.txt``, or
+            under the current working directory if there is none.
         """
         if cache_dir:
             self.cache_dir = Path(cache_dir)
         else:
-            # Auto-detect project root (look for CMakeLists.txt)
             here = Path(__file__).resolve().parent
             for parent in [here] + list(here.parents):
                 if (parent / "CMakeLists.txt").exists():
@@ -73,27 +85,27 @@ class DataManager:
         self.index_path = self.cache_dir / "index.json"
 
     def initialize(self) -> None:
-        """Create cache directory structure."""
+        """Create the cache and ``bodies`` directories and an empty index if there is none."""
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.bodies_dir.mkdir(parents=True, exist_ok=True)
         if not self.index_path.exists():
             self._save_index({})
 
     def _load_index(self) -> dict:
-        """Load the master index."""
+        """Index as a dict of body name to entry, empty if ``index.json`` does not exist."""
         if not self.index_path.exists():
             return {}
         with open(self.index_path) as f:
             return json.load(f)
 
     def _save_index(self, index: dict) -> None:
-        """Save the master index."""
+        """Write the index to ``index.json``."""
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         with open(self.index_path, "w") as f:
             json.dump(index, f, indent=2)
 
     def _body_dir(self, name: str) -> Path:
-        """Get the cache directory for a specific body."""
+        """Directory of a body, with spaces and slashes in the name replaced by underscores."""
         safe_name = name.replace(" ", "_").replace("/", "_")
         return self.bodies_dir / safe_name
 
@@ -102,12 +114,15 @@ class DataManager:
     # ------------------------------------------------------------------
 
     def is_cached(self, name: str) -> bool:
-        """Check if a body is in the cache."""
+        """True if the index has an entry of this name, ignoring case."""
         index = self._load_index()
         return name.lower() in {k.lower() for k in index}
 
     def get_config_path(self, name: str) -> Optional[str]:
-        """Get the path to a cached body's YAML config file."""
+        """Path of the cached ``body_config.yaml``.
+
+        Returns None if the body has no configuration or the file does not exist.
+        """
         index = self._load_index()
         for k, v in index.items():
             if k.lower() == name.lower():
@@ -117,7 +132,7 @@ class DataManager:
         return None
 
     def get_cached_body(self, name: str) -> Optional[CachedBody]:
-        """Get full cache metadata for a body."""
+        """Index entry of a body as a CachedBody, or None if it is not cached."""
         index = self._load_index()
         for k, v in index.items():
             if k.lower() == name.lower():
@@ -138,7 +153,11 @@ class DataManager:
         return None
 
     def list_cached(self) -> list[CachedBody]:
-        """List all cached bodies."""
+        """All cached bodies.
+
+        Only name, naif_id, body_type, cache_date, config_path and
+        has_damit_shape are filled in.
+        """
         index = self._load_index()
         return [
             CachedBody(
@@ -171,32 +190,36 @@ class DataManager:
         damit_id: int = 0,
     ) -> CachedBody:
         """
-        Store a body's data in the cache.
+        Write a body's files to its cache directory and record it in the index.
+
+        Each file is written only when its content is given:
+        ``body_config.yaml``, ``ephemeris.spk``, ``metakernel.tm``,
+        ``shape.obj`` and ``horizons_raw.json``. The index entry replaces any
+        previous entry of the same name and records every path except that of
+        ``horizons_raw.json``.
 
         Parameters
         ----------
         name : str
-            Body name (used as cache key).
+            Body name, the index key.
         naif_id : str
-            NAIF/SPK ID.
+            NAIF id of the body.
         body_type : str
-            Body type ("asteroid", "comet", etc.).
+            Body type, such as "asteroid" or "comet".
         config_yaml : str
-            Content of the body_config.yaml file.
+            Text of ``body_config.yaml``.
         spk_data : bytes, optional
-            Binary SPK file content.
+            Contents of the SPK file.
         metakernel_content : str
-            Content of the .tm meta-kernel.
+            Text of the SPICE metakernel.
         shape_obj : str
-            Content of the OBJ shape file.
+            Text of the OBJ shape model. Sets ``has_damit_shape``.
         horizons_raw : dict, optional
-            Raw API response data for debugging.
-        spk_start : str
-            SPK coverage start time.
-        spk_stop : str
-            SPK coverage stop time.
+            HORIZONS response, written as JSON.
+        spk_start, spk_stop : str
+            SPK coverage.
         damit_id : int
-            DAMIT database ID.
+            DAMIT model id, 0 for none.
 
         Returns
         -------
@@ -216,41 +239,35 @@ class DataManager:
             "damit_id": damit_id,
         }
 
-        # Write config YAML
         if config_yaml:
             config_path = str(body_dir / "body_config.yaml")
             with open(config_path, "w") as f:
                 f.write(config_yaml)
             entry["config_path"] = config_path
 
-        # Write SPK
         if spk_data:
             spk_path = str(body_dir / "ephemeris.spk")
             with open(spk_path, "wb") as f:
                 f.write(spk_data)
             entry["spk_path"] = spk_path
 
-        # Write meta-kernel
         if metakernel_content:
             mk_path = str(body_dir / "metakernel.tm")
             with open(mk_path, "w") as f:
                 f.write(metakernel_content)
             entry["metakernel_path"] = mk_path
 
-        # Write shape OBJ
         if shape_obj:
             shape_path = str(body_dir / "shape.obj")
             with open(shape_path, "w") as f:
                 f.write(shape_obj)
             entry["shape_path"] = shape_path
 
-        # Write raw HORIZONS data
         if horizons_raw:
             raw_path = str(body_dir / "horizons_raw.json")
             with open(raw_path, "w") as f:
                 json.dump(horizons_raw, f, indent=2)
 
-        # Update index
         index = self._load_index()
         index[name] = entry
         self._save_index(index)
@@ -260,7 +277,7 @@ class DataManager:
         return CachedBody(name=name, **{k: v for k, v in entry.items() if k != "name"})
 
     def clear_cache(self, name: str) -> bool:
-        """Remove a body from the cache."""
+        """Delete a body's directory and index entry. Returns False if it is not cached."""
         index = self._load_index()
         key_to_remove = None
         for k in index:
@@ -282,7 +299,10 @@ class DataManager:
         return True
 
     def clear_all(self) -> int:
-        """Remove all cached bodies. Returns count of removed entries."""
+        """Delete every body directory and empty the index.
+
+        Returns the number of index entries removed.
+        """
         index = self._load_index()
         count = len(index)
 
@@ -308,15 +328,15 @@ class DataManager:
         ----------
         name : str
             Body name.
-        sim_start : str
-            Simulation start time (ISO format).
-        sim_stop : str
-            Simulation stop time (ISO format).
+        sim_start, sim_stop : str
+            Simulation window, ISO 8601 times.
 
         Returns
         -------
         bool
-            True if SPK coverage includes the simulation window.
+            True if the recorded SPK coverage contains the window. False if the
+            body is not cached, has no recorded coverage, or a time cannot be
+            parsed.
         """
         cached = self.get_cached_body(name)
         if not cached or not cached.spk_start or not cached.spk_stop:
@@ -334,9 +354,18 @@ class DataManager:
 
     def check_offline_ready(self, name: str) -> dict[str, bool]:
         """
-        Verify all local files exist for offline operation.
+        Whether each cached file of a body exists.
 
-        Returns a dict of file_type -> exists_bool.
+        Parameters
+        ----------
+        name : str
+            Body name.
+
+        Returns
+        -------
+        dict of str to bool
+            Keys ``config``, ``spk``, ``metakernel`` and ``shape``. All False if
+            the body is not cached.
         """
         cached = self.get_cached_body(name)
         if not cached:
@@ -353,31 +382,27 @@ class DataManager:
 def read_spk_body_id(
     spk_path: str, fallback_naif_id: str = ""
 ) -> Optional[str]:
-    """Read the body id actually stored in a downloaded SPK file.
+    """Target body id stored in an SPK file.
 
-    HORIZONS writes small bodies into SPK files under either the old
-    ``2000000 + number`` or the new ``20000000 + number`` convention, and the
-    two are not interchangeable: spkpos/spkez fail with SPKINSUFFDATA if you
-    query the wrong one.  Rather than guess, read the segment summaries from
-    the SPK itself and return the body id that is genuinely present.
-
-    Robust to both conventions: whatever id the SPK declares is returned as-is.
-    The body (target) ids in HORIZONS small-body SPKs are large positive
-    integers; the only other id present is normally the Sun/SSB center
-    (0 or 10), which we ignore.
+    HORIZONS writes a small body under the id 2000000 + number or
+    20000000 + number, and SPICE finds no data under the other one. The id is
+    therefore read from the segment summaries of the file, with spiceypy if it
+    is available and otherwise from the DAF records directly. Targets 0
+    (solar-system barycenter) and 10 (Sun) are ignored unless no other target
+    is present. If several targets remain, the largest is returned and a
+    warning is logged.
 
     Parameters
     ----------
     spk_path : str
         Path to the binary SPK file.
     fallback_naif_id : str
-        Value to return if the SPK cannot be read (e.g. SPICE unavailable).
+        Id to return if the file does not exist or cannot be read.
 
     Returns
     -------
     str or None
-        The body id as a string, or ``fallback_naif_id`` (possibly empty) if
-        it could not be determined.
+        The body id, or ``fallback_naif_id``, or None if that is empty.
     """
     if not spk_path or not os.path.exists(spk_path):
         return fallback_naif_id or None
@@ -389,16 +414,12 @@ def read_spk_body_id(
         cell = sp.spkobj(spk_path)
         ids = [cell[i] for i in range(len(cell))]
     except Exception:
-        # Fall back to a minimal DAF traversal if spiceypy is unavailable or
-        # errors out.  This reads SPK segment summaries directly: each segment
-        # descriptor stores the target body id as the third integer component.
         try:
             ids = _daf_spk_body_ids(spk_path)
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning("Could not read body id from SPK %s: %s", spk_path, exc)
             return fallback_naif_id or None
 
-    # Ignore generic ephemeris centers (Solar System Barycenter / Sun).
     body_ids = [i for i in ids if i not in (0, 10)]
     if not body_ids:
         body_ids = ids
@@ -412,18 +433,31 @@ def read_spk_body_id(
             spk_path, sorted(set(body_ids)), max(body_ids),
         )
 
-    # Prefer the largest id: HORIZONS small-body ids dwarf any incidental
-    # planetary center that might appear.
+    # Small-body ids are larger than any planetary or barycenter id
     return str(max(body_ids))
 
 
 def _daf_spk_body_ids(spk_path: str) -> list[int]:
-    """Read SPK target body ids by walking the DAF structure directly.
+    """Target body ids of the segments of an SPK file, read from its DAF records.
 
-    This is a dependency-free fallback for read_spk_body_id used only when
-    spiceypy is not importable.  It parses the DAF file/summary records and
-    extracts the third integer component of each segment descriptor, which for
-    SPK files is the target body id.
+    Used by read_spk_body_id when spiceypy is not available or fails. The
+    summary records are followed from the file record, and the target of each
+    segment is the first integer of its descriptor, after the ND doubles.
+
+    Parameters
+    ----------
+    spk_path : str
+        SPK file.
+
+    Returns
+    -------
+    list of int
+        One target id per segment.
+
+    Raises
+    ------
+    ValueError
+        If the file does not start with ``DAF/SPK``.
     """
     import struct
 
@@ -432,7 +466,8 @@ def _daf_spk_body_ids(spk_path: str) -> list[int]:
         if not file_record.startswith(b"DAF/SPK"):
             raise ValueError("not a DAF/SPK file")
 
-        # Endianness marker lives at bytes 88..96 ("LTL-IEEE" / "BIG-IEEE").
+        # File record: ND at bytes 8-11, NI at 12-15, the first summary record at
+        # 76-79, and the binary format ("LTL-IEEE" or "BIG-IEEE") at 88-95
         bff = file_record[88:96].rstrip(b"\x00 ").decode("ascii", "replace")
         endian = "<" if bff.startswith("LTL") else ">"
 
@@ -440,7 +475,7 @@ def _daf_spk_body_ids(spk_path: str) -> list[int]:
         ni = struct.unpack(endian + "i", file_record[12:16])[0]
         fward = struct.unpack(endian + "i", file_record[76:80])[0]
 
-        # Number of 8-byte words per descriptor (doubles + packed ints).
+        # 8-byte words per descriptor: ND doubles, then NI integers packed two per word
         ss = nd + (ni + 1) // 2
 
         body_ids: list[int] = []
@@ -454,8 +489,7 @@ def _daf_spk_body_ids(spk_path: str) -> list[int]:
             for _ in range(nsum):
                 desc = rec[offset : offset + ss * 8]
                 offset += ss * 8
-                # Integer components follow the nd doubles; the SPK descriptor
-                # integers are [target, center, frame, type, baddr, eaddr].
+                # SPK descriptor integers: target, center, frame, type, begin and end address
                 int_off = nd * 8
                 target = struct.unpack(
                     endian + "i", desc[int_off : int_off + 4]
@@ -477,32 +511,44 @@ def fetch_and_cache_body(
     equilibration_orbits: int = 10,
 ) -> Optional[str]:
     """
-    High-level convenience function: search, download, and cache a body.
+    Look up a body in HORIZONS, download its data and cache a body configuration.
+
+    If the cache has an entry named ``query`` with an existing configuration,
+    that path is returned without checking its SPK coverage or ephemeris
+    source. Otherwise the orbital and physical elements come from HORIZONS.
+    With ``ephemeris_source="spice"`` an SPK is downloaded, and its body id is
+    read from the file. If the download raises RuntimeError, the body falls back
+    to Keplerian elements. With ``fetch_damit`` the first DAMIT model found is
+    used, with its spin state, unless its asteroid number differs from the
+    HORIZONS record.
+    The configuration is written by ``horizons.body_config_writer`` and stored
+    under the HORIZONS name of the body. Progress is printed.
 
     Parameters
     ----------
     query : str
-        Body name or number to search in HORIZONS.
+        Body name or number for the HORIZONS search.
     cache_dir : str
-        Cache directory path.
-    spk_start : str
-        SPK ephemeris start date.
-    spk_stop : str
-        SPK ephemeris end date.
+        Cache directory. Empty selects the DataManager default.
+    spk_start, spk_stop : str
+        SPK coverage, ISO dates (defaults in the signature).
     fetch_damit : bool
-        Whether to search DAMIT for a shape model.
+        Search DAMIT for a shape model. Default True.
     ephemeris_source : str
-        "keplerian" or "spice".
+        "keplerian" (default) or "spice".
     kernels_base_dir : str
-        Path to SPICE kernels directory.
+        SPICE kernels directory for the metakernel.
     equilibration_orbits : int
-        Number of day/night equilibration cycles. The SPK start date
-        will be extended backward to cover the equilibration period.
+        Diurnal cycles of spin-up the simulation will use, default 10. It is
+        not written to the configuration. With "spice" and a known rotation
+        period, spk_start moves earlier by 1.2 equilibration_orbits rotation
+        periods and is truncated to a date.
 
     Returns
     -------
     str or None
-        Path to the generated body_config.yaml, or None on failure.
+        Path of ``body_config.yaml``, or None if HORIZONS gives no semi-major
+        axis.
     """
     from horizons import HorizonsClient
     from horizons.spk_generator import SPKGenerator
@@ -511,14 +557,12 @@ def fetch_and_cache_body(
     dm = DataManager(cache_dir)
     dm.initialize()
 
-    # Check cache first
     if dm.is_cached(query):
         config_path = dm.get_config_path(query)
         if config_path:
             logger.info("Using cached config for '%s': %s", query, config_path)
             return config_path
 
-    # Fetch from HORIZONS
     client = HorizonsClient()
     print(f"Searching HORIZONS for '{query}'...")
     body = client.get_body(query)
@@ -536,14 +580,13 @@ def fetch_and_cache_body(
     if body.physical.rotation_period_hours > 0:
         print(f"  Rotation period: {body.physical.rotation_period_hours:.3f} hours")
 
-    # Extend SPK start backward to cover the equilibration period.
-    # The C++ simulation pushes start_time backward by
-    # equilibration_orbits * synodic_day (≈ rotation period for asteroids).
+    # The engine spins up on the ephemeris before the output window, so the SPK
+    # must start earlier by the spin-up time (the synodic day is close to the
+    # rotation period for an asteroid)
     if ephemeris_source == "spice" and equilibration_orbits > 0:
         rot_hours = body.physical.rotation_period_hours
         if rot_hours > 0:
             rot_days = rot_hours / 24.0
-            # Add 20% margin beyond the equilibration period
             eq_days = equilibration_orbits * rot_days * 1.2
             from datetime import datetime, timedelta
             try:
@@ -559,12 +602,9 @@ def fetch_and_cache_body(
             except Exception:
                 pass  # keep original spk_start
 
-    # Download SPK if using SPICE ephemeris
     spk_data = None
     spk_path = ""
-    # NAIF id used for SPK queries.  For SPICE mode this is overwritten with
-    # the id actually found inside the downloaded SPK (see read_spk_body_id),
-    # so it is robust to HORIZONS' old (2000000+N) vs new (20000000+N) scheme.
+    # Id written to the configuration. With "spice" it is the id read from the SPK.
     spk_naif_id = body.naif_id
     if ephemeris_source == "spice":
         try:
@@ -572,8 +612,7 @@ def fetch_and_cache_body(
             body_dir = dm._body_dir(body.name)
             body_dir.mkdir(parents=True, exist_ok=True)
             spk_path = str(body_dir / "ephemeris.spk")
-            # For asteroids/comets, append ";" so HORIZONS interprets the
-            # ID as a small-body record number (not a major-body NAIF ID).
+            # A trailing ";" makes HORIZONS read the id as a small-body record number
             spk_cmd = body.naif_id or query
             if body.body_type in ("asteroid", "comet"):
                 spk_cmd = spk_cmd.rstrip(";") + ";"
@@ -582,9 +621,6 @@ def fetch_and_cache_body(
                 spk_data = f.read()
             print(f"  SPK downloaded: {len(spk_data)} bytes")
 
-            # Read the body id actually stored in the SPK.  Computing it from
-            # the asteroid number is unreliable because HORIZONS migrated
-            # small-body SPK ids from 2000000+N to 20000000+N.
             spk_body_id = read_spk_body_id(spk_path, fallback_naif_id=body.naif_id)
             if spk_body_id:
                 spk_naif_id = spk_body_id
@@ -597,7 +633,6 @@ def fetch_and_cache_body(
             print("  Falling back to Keplerian ephemeris")
             ephemeris_source = "keplerian"
 
-    # Fetch DAMIT shape if requested
     shape_obj_content = ""
     shape_path = ""
     damit_id = 0
@@ -608,11 +643,10 @@ def fetch_and_cache_body(
 
             print(f"Searching DAMIT for shape model...")
             damit = DAMITClient(verify_ssl=False)
-            # Use the body name from HORIZONS (cleaner than raw query)
+            # Search by the HORIZONS name, then require the same asteroid number
             damit_query = body.name if body.name else query
             results = damit.search_asteroid(damit_query)
 
-            # Extract asteroid number from HORIZONS body for validation
             _body_number = None
             if body.naif_id:
                 try:
@@ -621,7 +655,6 @@ def fetch_and_cache_body(
                     pass
 
             if results:
-                # Verify the DAMIT result matches the queried body
                 if _body_number is not None and results[0].get("number") != _body_number:
                     print(f"  DAMIT result mismatch: got ({results[0].get('number')}) "
                           f"{results[0].get('name', '')}, expected ({_body_number}). "
@@ -674,7 +707,6 @@ def fetch_and_cache_body(
         except Exception as e:
             print(f"  DAMIT fetch failed: {e}")
 
-    # Generate meta-kernel
     metakernel_content = ""
     if ephemeris_source == "spice" and spk_path:
         spk_gen = SPKGenerator(kernels_base_dir)
@@ -684,7 +716,6 @@ def fetch_and_cache_body(
         with open(mk_path) as f:
             metakernel_content = f.read()
 
-    # Generate body config YAML
     writer = BodyConfigWriter()
     body_dir = dm._body_dir(body.name)
     body_dir.mkdir(parents=True, exist_ok=True)
@@ -711,11 +742,9 @@ def fetch_and_cache_body(
         damit_spin=damit_spin,
     )
 
-    # Read back the config content for caching
     with open(config_path) as f:
         config_yaml = f.read()
 
-    # Store in cache
     dm.store_body(
         name=body.name,
         naif_id=spk_naif_id,

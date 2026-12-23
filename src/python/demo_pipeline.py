@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""Minimal demonstration of ice_depth_pipeline
+"""Demonstration of the ice-depth pipeline on synthetic temperatures.
 
-Creates synthetic binary temperature files, runs the pipeline, and prints results.
-This is a quick way to verify the installation and see the module in action.
+Writes 10 frames of 50 facet temperatures [K] (a sinusoid in time, a linear
+gradient across facets and uniform noise of up to 1 K, not seeded) to a
+temporary directory, runs ``ptm_ice.ice_depth_pipeline.run_pipeline`` on them
+with the numpy backend, and prints a summary of the ``ice_depth.csv`` it
+writes. The temporary directory is deleted at the end. The frames are
+headerless float32 files ``temperature_NNNN.bin``, the layout the pipeline's
+binary reader expects. Frames written by the engine start with a uint32 face
+count and differ from them in this.
 
 Usage:
     python demo_pipeline.py
@@ -13,7 +19,7 @@ import tempfile
 import shutil
 import numpy as np
 
-# Add parent dir to path if running directly
+# When run as a script, put the directory of this file, which holds ptm_ice, on the path
 if __name__ == '__main__':
     sys.path.insert(0, os.path.dirname(__file__))
 
@@ -21,11 +27,11 @@ from ptm_ice.ice_depth_pipeline import run_pipeline
 
 
 def main():
+    """Run the demonstration and print the results."""
     print("=" * 70)
     print("Ice Depth Pipeline Demo")
     print("=" * 70)
     
-    # Configuration
     n_faces = 50
     n_timesteps = 10
     
@@ -33,16 +39,15 @@ def main():
     print(f"   Faces: {n_faces}")
     print(f"   Timesteps: {n_timesteps}")
     
-    # Create temp directory
     temp_dir = tempfile.mkdtemp()
     
     try:
-        # Generate synthetic binary files
+        # Mean 90 K with a 15 K amplitude over the 10 frames
         for t in range(n_timesteps):
             phase = 2 * np.pi * t / n_timesteps
             base_temp = 90.0 + 15.0 * np.sin(phase)
             
-            # Spatial gradient + noise
+            # 10 K gradient across the facets plus noise
             temps = np.linspace(base_temp + 5, base_temp - 5, n_faces)
             temps += np.random.uniform(-1, 1, n_faces)
             
@@ -51,7 +56,6 @@ def main():
         
         print(f"   ✓ Created {n_timesteps} binary files in {temp_dir}")
         
-        # Run pipeline
         print(f"\n2. Running ice depth pipeline...")
         out_dir = os.path.join(temp_dir, 'output')
         
@@ -69,14 +73,12 @@ def main():
         print(f"   ✓ Pipeline complete")
         print(f"   ✓ Output: {csv_path}")
         
-        # Read and display results
         print(f"\n3. Results preview:")
         import csv
         with open(csv_path, 'r') as f:
             reader = csv.DictReader(f)
             rows = list(reader)
         
-        # Statistics
         depths = np.array([
             float(r['ice_depth']) if r['ice_depth'] != 'nan' else np.nan
             for r in rows
@@ -96,7 +98,7 @@ def main():
             print(f"   Ice depth range:  [{np.nanmin(depths):.6f}, {np.nanmax(depths):.6f}] m")
             print(f"   Mean depth:       {np.nanmean(depths):.6f} m")
         
-        # Show sample rows
+        # First, middle and last facet
         print(f"\n   Sample entries:")
         print(f"   {'Face':<6} {'T_mean (K)':<12} {'T_max (K)':<12} {'Depth (m)':<12}")
         print(f"   {'-'*48}")
@@ -115,7 +117,6 @@ def main():
         print(f"  - Run 'python -m ptm_ice.ice_depth_pipeline --help' for CLI usage")
         
     finally:
-        # Cleanup
         shutil.rmtree(temp_dir)
 
 

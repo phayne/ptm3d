@@ -1,35 +1,23 @@
 #!/usr/bin/env python3
-"""Robust, body-agnostic surface-mesh cleaner for PTM3D.
+"""Remove degenerate and near-coincident triangles from a surface mesh.
 
-PTM3D is a physics-based framework: view factors must satisfy the energy-
-conservation bound Sum_j F_ij <= 1 for every face. Pathological mesh geometry
-(degenerate triangles, duplicate faces, and decimation "fold-over" sandwiches
--- pairs of near-coincident triangles, often with antiparallel normals)
-drives the centroid view-factor estimator r -> 0, which makes F_ij overshoot
-and pushes row sums above 1. These artifacts are sub-resolution: the offending
-triangles are typically 100-1000x smaller than the median face, so removing
-them changes the resolved surface negligibly while restoring energy
-conservation.
-
-This tool removes that pathology without any clamps or arbitrary caps -- it
-fixes the geometry so the physics-based view factors are well-posed. All
-thresholds are *relative* to the mesh's own median face size, so the defaults
-work across bodies (Moon, Europa, ...), units (m, km, cm), and resolutions.
-
-Pipeline (each step reports before/after counts):
-  1. merge coincident vertices (within --merge-tol, relative to median edge)
-  2. drop topologically degenerate faces (a repeated vertex index)
-  3. drop zero / sub-resolution faces (area < --rel-area-min * median area)
-  4. drop exact duplicate faces (same vertex set)
-  5. break near-coincident pairs (centroid sep < --coincident-frac * size):
-     greedily remove the smaller-area face of each pair so no overshoot pair
-     survives -- this kills fold-over sandwiches
-  6. (optional) drop slivers with shape quality < --sliver-qual
-  7. (optional) keep only the largest connected region (--largest-region)
-  8. recompute consistently oriented vertex/face normals
+A view factor evaluated between facet centroids grows as 1/r^2 as the centroid
+separation r goes to 0, so near-coincident triangles, such as the fold-over
+pairs left by mesh decimation, push view-factor row sums above 1. The script
+merges vertices closer than --merge-tol median edge lengths, then drops faces
+with a repeated vertex, faces smaller than --rel-area-min times the median
+area, duplicate faces, and the smaller face of each near-coincident pair.
+Optionally it drops slivers (--sliver-qual) and keeps only the largest
+connected region (--largest-region). It then computes consistently oriented
+normals and writes the mesh in the format given by the output extension.
+Thresholds are relative to the median face size, so the defaults apply to any
+length unit and resolution. Each step prints a count. --report-only skips the
+vertex merge and writes nothing.
 
 Usage:
-  clean_mesh.py --in mesh.vtk --out mesh_clean.vtk [options] [--report-only]
+  clean_mesh.py --in mesh.vtk [--out mesh_clean.vtk] [options] [--report-only]
+
+The output defaults to the input name with its extension replaced by _clean.vtk.
 """
 import argparse, sys
 import numpy as np
@@ -38,6 +26,32 @@ from scipy.spatial import cKDTree
 
 
 def tri_geom(v, f):
+    """Per-triangle geometry.
+
+    Parameters
+    ----------
+    v : numpy.ndarray
+        Vertices, shape (n_vertices, 3).
+    f : numpy.ndarray
+        Vertex indices of the triangles, shape (n_faces, 3).
+
+    Returns
+    -------
+    p0, p1, p2 : numpy.ndarray
+        Corner coordinates, each shape (n_faces, 3).
+    area : numpy.ndarray
+        Triangle areas, shape (n_faces,).
+    nrm : numpy.ndarray
+        Unit normals from the vertex order, shape (n_faces, 3). Zero for a
+        triangle of zero area.
+    cen : numpy.ndarray
+        Centroids, shape (n_faces, 3).
+    qual : numpy.ndarray
+        Shape quality 4 sqrt(3) area / (sum of squared edge lengths), 1 for an
+        equilateral triangle and 0 for a degenerate one, shape (n_faces,).
+    L : numpy.ndarray
+        Edge lengths, shape (n_faces, 3).
+    """
     p0, p1, p2 = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
     cross = np.cross(p1 - p0, p2 - p0)
     twoA = np.linalg.norm(cross, axis=1)
@@ -54,10 +68,24 @@ def tri_geom(v, f):
 
 
 def faces_of(mesh):
+    """Vertex indices of the faces of an all-triangle pyvista mesh, shape (n_faces, 3)."""
     return mesh.faces.reshape(-1, 4)[:, 1:].copy()
 
 
 def rebuild(mesh, keep_mask):
+    """Mesh made of the kept faces, with points no face uses removed.
+
+    Parameters
+    ----------
+    mesh : pyvista.PolyData
+        All-triangle mesh.
+    keep_mask : numpy.ndarray of bool
+        True for each face to keep, shape (n_faces,).
+
+    Returns
+    -------
+    pyvista.PolyData
+    """
     f = faces_of(mesh)[keep_mask]
     out = pv.PolyData(mesh.points.copy(),
                       np.hstack([np.full((len(f), 1), 3, np.int64), f]).ravel())
@@ -65,6 +93,7 @@ def rebuild(mesh, keep_mask):
 
 
 def main():
+    """Clean the mesh named on the command line. Returns 0."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--in", dest="inp", required=True)
@@ -128,6 +157,10 @@ def main():
     print(f"[clean] exact duplicate faces: {int(dup.sum())}")
 
     # --- step 5: break near-coincident pairs (fold-over sandwiches) ------
+    # A pair is near-coincident when its centroid separation is below
+    # --coincident-frac times the smaller sqrt(area) of the two faces. Candidate
+    # pairs come from a k-d tree search within --coincident-frac times the median
+    # sqrt(area), so two faces larger than the median must lie within that radius.
     rad = np.sqrt(np.maximum(area, 0.0))
     med_rad = float(np.median(rad))
     tree = cKDTree(cen)
@@ -144,7 +177,7 @@ def main():
         bi, bj, br = i[bad], j[bad], ratio[bad]
         dot = np.sum(nrm[bi] * nrm[bj], axis=1)
         antiparallel = int((dot < -0.5).sum())
-        # greedy: closest first; remove the smaller-area face of each surviving pair
+        # Closest pairs first: drop the smaller face of each pair whose faces are both kept
         for k in np.argsort(br):
             ii, jj = bi[k], bj[k]
             if not (keep[ii] and keep[jj]):
@@ -176,12 +209,12 @@ def main():
         print(f"[clean] kept largest connected region: {m.n_cells} -> {bodies.n_cells} faces")
         m = bodies.extract_surface().triangulate()
 
-    # consistent outward-ish normals (auto-orient connected components)
+    # Consistently oriented normals, pointing outward where the surface is closed
     m = m.compute_normals(cell_normals=True, point_normals=True,
                           auto_orient_normals=True, consistent_normals=True,
                           non_manifold_traversal=False)
 
-    # final energy-conservation-relevant report
+    # Final counts, median area and smallest shape quality
     f2 = faces_of(m)
     _, _, _, area2, _, _, qual2, _ = tri_geom(m.points, f2)
     print(f"[clean] output: {m.n_cells} faces, {m.n_points} verts  "

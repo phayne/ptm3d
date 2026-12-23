@@ -1,3 +1,17 @@
+"""1-D thermal model of chosen locations driven by fluxes read from a VTK file.
+
+Reads a VTK mesh with per-facet ``latitude`` and ``longitude`` arrays and
+per-step flux arrays ``illumination_<t>`` (or ``solar_flux_<t>``) and
+``jupiter_ir_<t>`` (or ``jupiter_thermal_<t>``) [W m^-2]. For each location it
+takes the nearest facet, runs the thermal model of the Python module
+``thermal_model_cpp`` with Europa parameters on the absorbed flux, and writes a
+flux CSV, a temperature CSV and a PNG figure. The module is imported when this
+file is loaded, and the script exits with code 1 if the import fails. Its
+source (``src/cpp/thermal/thermal_model_bindings.cpp``) is not in this
+repository, and the call ``tm.Model(planet, lat, ndays, flux, config)`` does not
+match the current C++ constructor, whose third argument is a list of output
+times. The engine does not write a VTK file with these arrays.
+"""
 import os
 import sys
 import numpy as np
@@ -8,26 +22,23 @@ from datetime import datetime
 import argparse
 from tqdm import tqdm
 
-# Add necessary paths
+# Search paths for thermal_model_cpp: the repository, src/python, build and build/python_modules
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
 sys.path.insert(0, project_root)
 sys.path.insert(0, os.path.join(project_root, 'src/python'))
 sys.path.insert(0, os.path.join(project_root, 'build'))
 
-# Try to import thermal model
+# Import the module and create a test Planet when this file is loaded
 print(f"Build directory: {os.path.abspath('build')}")
 print(f"Python path: {sys.path}")
 
-# Add the build directory to the path if needed
 sys.path.insert(0, 'build')
-# Add python_modules directory to path to find thermal_model_cpp
 sys.path.insert(0, os.path.join(project_root, 'build/python_modules'))
 
 try:
     import thermal_model_cpp as tm
     print(f"Successfully imported thermal_model_cpp")
     
-    # Test creating a basic object
     config = tm.Config()
     planet = tm.Planet("Europa")
     print(f"Created Planet object named: {planet.name}")
@@ -39,13 +50,23 @@ except ImportError as e:
     sys.exit(1)
 
 def read_vtk_mesh(vtk_file):
-    """Read VTK file and return the mesh object"""
+    """Read a VTK file with pyvista and print its array names.
+
+    Parameters
+    ----------
+    vtk_file : str
+        VTK file.
+
+    Returns
+    -------
+    pyvista.DataSet or None
+        The mesh, or None if it cannot be read.
+    """
     print(f"Reading VTK file: {vtk_file}")
     try:
         mesh = pv.read(vtk_file)
         print(f"Loaded mesh with {mesh.n_points} points and {mesh.n_cells} cells")
         
-        # Print available arrays to help with debugging
         print("Available arrays in the mesh:")
         for name in mesh.array_names:
             print(f"  - {name}")
@@ -56,24 +77,37 @@ def read_vtk_mesh(vtk_file):
         return None
 
 def extract_times_from_vtk(mesh):
-    """Extract time values from the VTK file"""
+    """Step times of the flux arrays.
+
+    The times come from the field-data array ``TIME_STEPS`` if present.
+    Otherwise the step numbers t of the ``illumination_<t>`` arrays are spread
+    over one Europa day of 3.55 d as t * day / n_arrays, and without such
+    arrays 360 times span one day.
+
+    Parameters
+    ----------
+    mesh : pyvista.DataSet or None
+        Mesh from read_vtk_mesh.
+
+    Returns
+    -------
+    numpy.ndarray or list
+        Times [s], or an empty list if mesh is None.
+    """
     if not mesh:
         return []
         
-    # Try to find time data in field data
     if 'TIME_STEPS' in mesh.field_data:
         times = mesh.field_data['TIME_STEPS']
         print(f"Found {len(times)} time steps in VTK file")
         return times
     else:
         print("No TIME_STEPS field found, checking for time series arrays...")
-        # Count the number of illumination arrays
         illumination_arrays = [key for key in mesh.array_names if key.startswith('illumination_')]
         
         if illumination_arrays:
             print(f"Found {len(illumination_arrays)} illumination time series arrays")
             
-            # Extract time step from array names (format: illumination_X where X is the time step)
             times = []
             for arr_name in illumination_arrays:
                 try:
@@ -82,58 +116,86 @@ def extract_times_from_vtk(mesh):
                 except (IndexError, ValueError):
                     pass
             
-            # Sort times and convert to Europa day fraction
             times = sorted(times)
             
-            # Europa day in seconds
             europa_day = 3.55 * 24 * 3600
             
-            # If we found time steps, convert them to seconds
             if times:
                 normalized_times = [t * (europa_day / len(times)) for t in times]
                 return np.array(normalized_times)
         
-        # If no time data found, create evenly spaced points across one Europa day
         print("No time data found, creating dummy time values")
         europa_day = 3.55 * 24 * 3600  # Europa day in seconds
         return np.linspace(0, europa_day, 360)  # Default to 360 points
 
 def find_nearest_location_on_mesh(mesh, lat, lon):
-    """Find the nearest face on the mesh to a given lat/lon point"""
-    # Make sure we have lat/lon data
+    """Facet nearest to a location.
+
+    The distance is sqrt(dlat^2 + (dlon cos(lat))^2) in degrees, with the
+    longitude difference wrapped to at most 180 deg and scaled by the cosine of
+    the requested latitude.
+
+    Parameters
+    ----------
+    mesh : pyvista.DataSet
+        Mesh with cell arrays ``latitude`` and ``longitude`` [deg].
+    lat, lon : float
+        Location [deg].
+
+    Returns
+    -------
+    int or None
+        Facet index, or None if the mesh has no latitude or longitude array.
+    """
     if 'latitude' not in mesh.array_names or 'longitude' not in mesh.array_names:
         print("Error: Mesh does not have latitude/longitude data")
         return None
     
-    # Get mesh lat/lon values
     mesh_lats = mesh['latitude']
     mesh_lons = mesh['longitude']
     
-    # Handle longitude wrapping
+    # Mesh longitudes above 180 deg move to negative values for a negative lon
     mesh_lons_adj = np.copy(mesh_lons)
     if lon < 0:
         mesh_lons_adj[mesh_lons_adj > 180] -= 360
     
-    # Calculate spherical distance
     dlat = mesh_lats - lat
     dlon = mesh_lons_adj - lon
-    # Handle longitude wrapping at boundaries
     dlon = np.minimum(np.abs(dlon), 360 - np.abs(dlon))
     
-    # Weight latitude more heavily to account for convergence at poles
+    # Longitude differences shrink as cos(lat) toward the poles
     dist = np.sqrt(dlat**2 + (dlon * np.cos(np.radians(lat)))**2)
     
-    # Find index of closest point
     face_idx = np.argmin(dist)
     
-    # Print match info
     print(f"Location (lat={lat:.2f}, lon={lon:.2f}) mapped to mesh face {face_idx}")
     print(f"  Mesh face coordinates: lat={mesh_lats[face_idx]:.2f}, lon={mesh_lons[face_idx]:.2f}")
     
     return face_idx
 
 def extract_flux_data_for_location(mesh, face_idx, times):
-    """Extract solar and IR flux time series data for a specific mesh face"""
+    """Solar and Jupiter infrared flux series and albedos of one facet.
+
+    A step whose arrays are missing gets zero flux. The albedos default to 0.67
+    (visible) and 0.05 (infrared) unless the mesh has ``albedo`` and
+    ``ir_albedo`` arrays.
+
+    Parameters
+    ----------
+    mesh : pyvista.DataSet
+        Mesh with the per-step flux arrays.
+    face_idx : int
+        Facet index.
+    times : array_like
+        Step times [s]. Only the number of steps is used.
+
+    Returns
+    -------
+    solar_flux, jupiter_ir : numpy.ndarray
+        Incident fluxes [W m^-2], shape (n_steps,).
+    vis_albedo, ir_albedo : float
+        Albedos used for the absorbed flux.
+    """
     if not mesh or face_idx is None:
         return None, None
     
@@ -141,7 +203,6 @@ def extract_flux_data_for_location(mesh, face_idx, times):
     solar_flux = np.zeros(time_steps)
     jupiter_ir = np.zeros(time_steps)
     
-    # Get visible albedo for this face
     vis_albedo = 0.67  # Default Europa albedo
     ir_albedo = 0.05   # Default IR albedo
     
@@ -153,7 +214,6 @@ def extract_flux_data_for_location(mesh, face_idx, times):
         ir_albedo = mesh['ir_albedo'][face_idx]
         print(f"Using mesh IR albedo: {ir_albedo}")
     
-    # Extract flux values for each time step
     for t in range(time_steps):
         solar_name = f'illumination_{t}'
         ir_name = f'jupiter_ir_{t}'
@@ -177,25 +237,24 @@ def extract_flux_data_for_location(mesh, face_idx, times):
     return solar_flux, jupiter_ir, vis_albedo, ir_albedo
 
 def create_europa_thermal_model():
-    """Create a Europa planet object with appropriate parameters"""
+    """Europa ``Planet`` of thermal_model_cpp with the parameter values set below."""
     europa = tm.Planet("Europa")
     
-    # Set Europa parameters from thermal_model.cpp
     europa.albedo = 0.67       # Europa's average albedo
     europa.emissivity = 0.95   # Typical ice emissivity
     europa.day = 3.55 * 24 * 3600  # Rotation period in seconds (~3.55 Earth days)
-    europa.year = europa.day   # Same as day for synchronous rotation)
+    europa.year = europa.day   # Same as day for synchronous rotation
     europa.rAU = 5.2           # Distance from Sun in AU
-    europa.S = 50.0            # Solar constant at Europa's orbit (~50 W/m²)
-    europa.Qb = 0.02           # Internal heat flux (20 mW/m²)
+    europa.S = 50.0            # Solar flux at 5.2 AU [W m^-2]
+    europa.Qb = 0.02           # Internal heat flow [W m^-2]
     
     # Ice thermal properties
-    europa.ks = 0.4            # Surface thermal conductivity
-    europa.kd = 5.0            # Deep thermal conductivity of ice
-    europa.rhos = 400.0        # Surface density (kg/m³)
-    europa.rhod = 920.0        # Deep density (solid ice)
-    europa.H = 0.1             # Scale height for density/conductivity change
-    europa.cp0 = 900.0         # Reference heat capacity of ice (J/kg/K)
+    europa.ks = 0.4            # Surface thermal conductivity [W m^-1 K^-1]
+    europa.kd = 5.0            # Deep thermal conductivity [W m^-1 K^-1]
+    europa.rhos = 400.0        # Surface density [kg m^-3]
+    europa.rhod = 920.0        # Deep density, solid ice [kg m^-3]
+    europa.H = 0.1             # Scale height of density and conductivity [m]
+    europa.cp0 = 900.0         # Heat capacity [J kg^-1 K^-1]
     
     # Temperature-dependent properties
     europa.cpCoeff = [7.0, 0.0]  # Heat capacity coefficients
@@ -204,39 +263,55 @@ def create_europa_thermal_model():
     return europa
 
 def run_thermal_model_with_flux(lat, lon, times, solar_flux, jupiter_ir, vis_albedo=0.67, ir_albedo=0.05, ndays=2):
+    """Run the thermal model at one location on the absorbed flux series.
+
+    The absorbed flux is solar_flux (1 - vis_albedo) + jupiter_ir (1 - ir_albedo).
+    The model runs with Fourier number 0.05, 5 equilibration orbits and 48
+    steps per day.
+
+    Parameters
+    ----------
+    lat : float
+        Latitude [deg].
+    lon : float
+        Longitude [deg]. Not used.
+    times : numpy.ndarray
+        Step times [s], shape (n_steps,).
+    solar_flux, jupiter_ir : numpy.ndarray
+        Incident fluxes [W m^-2], shape (n_steps,).
+    vis_albedo, ir_albedo : float
+        Albedos, defaults 0.67 and 0.05.
+    ndays : int
+        Days to simulate, default 2.
+
+    Returns
+    -------
+    thermal_model_cpp.Model
+        The model after run().
     """
-    Run thermal model using flux data from illumination model.
-    """
-    # Create Europa planet object
     europa = create_europa_thermal_model()
     
-    # Override with provided albedo
     europa.albedo = vis_albedo
     
-    # Create configuration with safer parameters for numerical stability
     config = tm.Config()
-    config.F = 0.05          # Reduced Fourier number for better stability
-    config.NYEARSEQ = 5      # Fewer equilibration days to avoid overshooting
-    config.NPERDAY = 48      # Keep higher time resolution for output
+    config.F = 0.05          # Fourier mesh number
+    config.NYEARSEQ = 5      # Equilibration orbits
+    config.NPERDAY = 48      # Time steps per day
     
-    # Calculate absorbed flux
     absorbed_solar = solar_flux * (1.0 - vis_albedo)
     absorbed_ir = jupiter_ir * (1.0 - ir_albedo)
     absorbed_flux = absorbed_solar + absorbed_ir
     
-    # Report flux statistics
     print(f"  Flux statistics:")
     print(f"    Solar flux range: {solar_flux.min():.3f} to {solar_flux.max():.3f} W/m²")
     print(f"    Jupiter IR range: {jupiter_ir.min():.3f} to {jupiter_ir.max():.3f} W/m²")
     print(f"    Total absorbed flux range: {absorbed_flux.min():.3f} to {absorbed_flux.max():.3f} W/m²")
     
-    # Create flux array for thermal model
+    # Flux table of (time [s], absorbed flux [W m^-2]) rows
     flux_array = np.column_stack((times, absorbed_flux))
     
-    # Convert latitude to radians
     lat_rad = np.radians(lat)
     
-    # Create and run the model
     model = tm.Model(europa, lat_rad, ndays, flux_array, config)
     model.run()
     
@@ -244,10 +319,36 @@ def run_thermal_model_with_flux(lat, lon, times, solar_flux, jupiter_ir, vis_alb
 
 def plot_thermal_results(model, times, solar_flux, jupiter_ir, latitude, longitude, 
                         vis_albedo, ir_albedo, output_file=None):
-    """Plot thermal model results with flux inputs"""
+    """Four-panel figure of the fluxes, surface temperature and depth profiles.
+
+    The panels show the solar flux, the Jupiter infrared flux, the surface
+    temperature against time [h], and temperature profiles at the output
+    nearest to day fractions 0, 0.25, 0.5 and 0.75, labeled midnight, dawn,
+    noon and dusk. The value labeled "Skin Depth" is 8 times the depth of the
+    first node below the surface.
+
+    Parameters
+    ----------
+    model : thermal_model_cpp.Model
+        Model after run().
+    times : array_like
+        Flux step times [s].
+    solar_flux, jupiter_ir : numpy.ndarray
+        Incident fluxes [W m^-2].
+    latitude, longitude : float
+        Location [deg], for the title.
+    vis_albedo, ir_albedo : float
+        Albedos, for the parameter box.
+    output_file : str, optional
+        PNG file written at 300 dpi. Not written if None.
+
+    Returns
+    -------
+    fig : matplotlib.figure.Figure
+    axes : tuple of matplotlib.axes.Axes
+    """
     plt.figure(figsize=(12, 12))
     
-    # Create four subplots
     gs = plt.GridSpec(4, 1, height_ratios=[1, 1, 1, 1.5])
     
     # 1. Plot input solar flux
@@ -268,7 +369,6 @@ def plot_thermal_results(model, times, solar_flux, jupiter_ir, latitude, longitu
     
     # 3. Plot surface temperature
     ax3 = plt.subplot(gs[2], sharex=ax1)
-    # Convert time to hours
     model_hours = model.lt / 3600.0
     surface_temp = model.T[:, 0]
     ax3.plot(model_hours, surface_temp, 'b-', lw=2)
@@ -279,21 +379,17 @@ def plot_thermal_results(model, times, solar_flux, jupiter_ir, latitude, longitu
     ax4 = plt.subplot(gs[3])
     depths = np.array(model.profile.z)
     
-    # Select a few representative times
     time_indices = []
     
-    # Find indices for key times (midnight, dawn, noon, dusk)
     day_fraction = model_hours / (model.planet.day/3600)
     day_fraction = day_fraction % 1.0  # Get fractional part of the day
     
-    # Find closest indices to desired day fractions
     key_fractions = [0.0, 0.25, 0.5, 0.75]  # midnight, dawn, noon, dusk
     
     for frac in key_fractions:
         idx = np.argmin(np.abs(day_fraction - frac))
         time_indices.append(idx)
     
-    # Plot depth profiles
     labels = ['Midnight', 'Dawn', 'Noon', 'Dusk']
     colors = ['purple', 'orange', 'red', 'blue']
     
@@ -308,7 +404,6 @@ def plot_thermal_results(model, times, solar_flux, jupiter_ir, latitude, longitu
     ax4.grid(True, alpha=0.3)
     ax4.legend()
     
-    # Add model parameters as text
     props = dict(boxstyle='round', facecolor='wheat', alpha=0.3)
     param_text = (f"Visible Albedo: {vis_albedo:.2f}\n"
                  f"IR Albedo: {ir_albedo:.2f}\n"
@@ -327,8 +422,29 @@ def plot_thermal_results(model, times, solar_flux, jupiter_ir, latitude, longitu
     return plt.gcf(), (ax1, ax2, ax3, ax4)
 
 def save_temperature_data(model, times, solar_flux, jupiter_ir, lat, lon, output_file):
-    """Save temperature time series data to CSV file"""
-    # Create dataframe with times, fluxes, and temperatures
+    """Write the surface temperature and fluxes at the model output times to a CSV file.
+
+    The fluxes are interpolated linearly to the output times. Temperatures of
+    nodes 0, 1, 2, 5, 10 and 20, where present, follow in columns named by depth.
+
+    Parameters
+    ----------
+    model : thermal_model_cpp.Model
+        Model after run().
+    times : array_like
+        Flux step times [s].
+    solar_flux, jupiter_ir : numpy.ndarray
+        Incident fluxes [W m^-2].
+    lat, lon : float
+        Location [deg]. Not used.
+    output_file : str
+        CSV file.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The table written.
+    """
     data = {
         'Time_Seconds': model.lt,
         'Time_Hours': model.lt / 3600.0,
@@ -337,7 +453,6 @@ def save_temperature_data(model, times, solar_flux, jupiter_ir, lat, lon, output
         'Jupiter_IR_Wm2': np.interp(model.lt, times, jupiter_ir)
     }
     
-    # Add some deeper layer temperatures
     depths = np.array(model.profile.z)
     layer_indices = [0, 1, 2, 5, 10, 20]
     for i in layer_indices:
@@ -351,39 +466,55 @@ def save_temperature_data(model, times, solar_flux, jupiter_ir, lat, lon, output
     return df
 
 def process_location(vtk_file, lat, lon, vis_albedo=None, ir_albedo=None, ndays=2, output_dir='output'):
-    """Process a single location from the VTK file"""
-    # Create output directory
+    """Fluxes, thermal model, figure and CSV files for one location.
+
+    Writes ``flux_lat<lat>_lon<lon>_<time stamp>.csv``,
+    ``thermal_lat<lat>_lon<lon>_<time stamp>.png`` and
+    ``temp_lat<lat>_lon<lon>_<time stamp>.csv`` to output_dir.
+
+    Parameters
+    ----------
+    vtk_file : str
+        VTK file with the flux arrays.
+    lat, lon : float
+        Location [deg].
+    vis_albedo, ir_albedo : float, optional
+        Albedos. None takes the mesh value or its default.
+    ndays : int
+        Days to simulate, default 2.
+    output_dir : str
+        Output directory, created if needed. Default 'output'.
+
+    Returns
+    -------
+    thermal_model_cpp.Model or None
+        The model, or None if the file, its times or the location cannot be
+        read.
+    """
     os.makedirs(output_dir, exist_ok=True)
     
-    # Generate timestamp for output files
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     
-    # Read the VTK file
     mesh = read_vtk_mesh(vtk_file)
     if mesh is None:
         print("Failed to read VTK file")
         return None
     
-    # Extract times from VTK file
     times = extract_times_from_vtk(mesh)
     if len(times) == 0:
         print("No time steps found in VTK file")
         return None
     
-    # Find the nearest face on the mesh
     face_idx = find_nearest_location_on_mesh(mesh, lat, lon)
     if face_idx is None:
         print("Failed to find matching location on mesh")
         return None
     
-    # Extract flux data for the location
     solar_flux, jupiter_ir, mesh_vis_albedo, mesh_ir_albedo = extract_flux_data_for_location(mesh, face_idx, times)
     
-    # Use provided albedo values if available, otherwise use mesh values
     final_vis_albedo = vis_albedo if vis_albedo is not None else mesh_vis_albedo
     final_ir_albedo = ir_albedo if ir_albedo is not None else mesh_ir_albedo
     
-    # Save flux data to file
     flux_file = os.path.join(output_dir, f"flux_lat{lat:.1f}_lon{lon:.1f}_{timestamp}.csv")
     flux_df = pd.DataFrame({
         'Time_Seconds': times,
@@ -396,7 +527,6 @@ def process_location(vtk_file, lat, lon, vis_albedo=None, ir_albedo=None, ndays=
     flux_df.to_csv(flux_file, index=False)
     print(f"Saved flux data to {flux_file}")
     
-    # Run thermal model
     model = run_thermal_model_with_flux(
         lat, lon, times, solar_flux, jupiter_ir, 
         vis_albedo=final_vis_albedo, 
@@ -404,26 +534,39 @@ def process_location(vtk_file, lat, lon, vis_albedo=None, ir_albedo=None, ndays=
         ndays=ndays
     )
     
-    # Plot and save results
     plot_file = os.path.join(output_dir, f"thermal_lat{lat:.1f}_lon{lon:.1f}_{timestamp}.png")
     plot_thermal_results(
         model, times, solar_flux, jupiter_ir, 
         lat, lon, final_vis_albedo, final_ir_albedo, plot_file
     )
     
-    # Save temperature data
     temp_file = os.path.join(output_dir, f"temp_lat{lat:.1f}_lon{lon:.1f}_{timestamp}.csv")
     save_temperature_data(model, times, solar_flux, jupiter_ir, lat, lon, temp_file)
     
     return model
 
 def read_locations_file(filename):
-    """Read locations from a file with format: lat lon name"""
+    """Locations from a text file of lines "lat lon [name]".
+
+    Fields are separated by white space, and the name may contain spaces.
+    Empty lines and lines starting with '#' are skipped. A read error is
+    printed and the locations read so far are returned.
+
+    Parameters
+    ----------
+    filename : str
+        Locations file.
+
+    Returns
+    -------
+    list of tuple
+        (lat [deg], lon [deg], name). The name defaults to
+        ``Location_<lat>_<lon>``.
+    """
     locations = []
     try:
         with open(filename, 'r') as f:
             for line in f:
-                # Skip comments and empty lines
                 if line.strip() == '' or line.strip().startswith('#'):
                     continue
                     
@@ -439,7 +582,12 @@ def read_locations_file(filename):
     return locations
 
 def main():
-    """Main function to run the illumination to thermal pipeline"""
+    """Process the locations given on the command line.
+
+    Each location of a --locations file is written to a subdirectory of
+    --output named after it. Returns 1 if neither --lat and --lon nor
+    --locations is given, otherwise 0.
+    """
     parser = argparse.ArgumentParser(description="Convert illumination model output to thermal model temperatures")
     parser.add_argument('--vtk', required=True, help='Path to VTK file with illumination data')
     parser.add_argument('--lat', type=float, help='Single latitude to process')
@@ -452,10 +600,8 @@ def main():
     
     args = parser.parse_args()
     
-    # Create output directory
     os.makedirs(args.output, exist_ok=True)
     
-    # Process either a single location or multiple locations from file
     if args.locations:
         locations = read_locations_file(args.locations)
         print(f"Processing {len(locations)} locations from file: {args.locations}")
