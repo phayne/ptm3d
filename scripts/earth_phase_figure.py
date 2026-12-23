@@ -1,28 +1,33 @@
 #!/usr/bin/env python3
-"""Earth's reflected light vs phase angle: the two PTM3D laws against observations.
+"""Earth's reflected light against phase angle: the two PTM3D laws and observations.
 
-Draws docs/figures/earth_phase_function.png and prints the residuals of the
-`earth_empirical` and `lambert` laws against the disk-integrated measurements
-the law was fit to:
+Draws docs/figures/earth_phase_function.png (or ``--out``) and prints, as JSON,
+the residuals of the earth_empirical and lambert laws against the
+disk-integrated measurements the earth_empirical law was fit to:
 
-  * earthshine apparent albedo 1998-2014, visible (Palle et al. 2016, Fig. 1;
-    12 points read off the published curve, 1-sigma band of the nightly values);
+  * earthshine apparent albedo 1998-2014, visible (Palle et al. 2016, Fig. 1,
+    12 points read off the published curve, with the 1-sigma band of the
+    nightly values),
   * DSCOVR/EPIC disk-mean reflectance near full phase, 2-12 deg (Jiang et al.
-    2018, Fig. 4; reflectance definition of Geogdzhayev & Marshak 2018),
-    expressed as a broadband geometric albedo 0.225 +- 0.03;
+    2018, Fig. 4, with the reflectance definition of Geogdzhayev and Marshak
+    2018), taken as a broadband geometric albedo 0.225 +- 0.03 at 8 deg,
   * EPOXI apparent albedo, 300-1000 nm, at 57 and 77 deg (Cowan et al. 2009).
 
-The quantity compared is the Lambert-equivalent apparent albedo A*(a): the
-irradiance divided by F (R/d)^2 (2/3) Phi_L(a). Lambert is A* = 0.306 at every
-phase. With --run, the A* the ENGINE delivered is recovered from a finished
-Moon run (primary_reflected, body_positions.csv and mesh.ply; faces with a
-clear view of the whole disk only) and drawn over the curve.
+The quantity compared is the Lambert-equivalent apparent albedo
+A*(a) = E / (F (R/d)^2 (2/3) Phi_L(a)), with E the normal irradiance at
+distance d from Earth's center. The lambert law has A* = 0.306 at every phase. The JSON
+also holds the Bond albedo of the law, (4/3) integral of A* Phi_L sin a over
+a from 0 to pi. With ``--run``, the A* the engine delivered is recovered from a
+finished Moon run made with earth_empirical (primary_reflected,
+body_positions.csv and mesh.ply), at face-steps where Earth is more than
+30 deg above the face plane, drawn as 5-deg means over the curve and
+integrated over 1-deg phase bins for the engine's Bond albedo.
 
 Usage:
   python3 scripts/earth_phase_figure.py [--run RUN_DIR] [--out PNG] [--json OUT.json]
 
-Needs numpy and matplotlib; uses the pretty_plots style when it is
-installed and says so when it is not.
+Needs NumPy and matplotlib. It uses the pretty_plots style when that package
+is installed, and says so when it is not.
 """
 import argparse
 import json
@@ -38,9 +43,9 @@ import ptm_primary_flux_check as pfc  # noqa: E402
 
 S0, KM_PER_AU, R_EARTH, A_LAMBERT = 1361.0, 149597870.7, 6371.0, 0.306
 D_MEAN = 384400.0
-G = S0 * (R_EARTH / D_MEAN) ** 2           # W m^-2 per unit geometric albedo
+G = S0 * (R_EARTH / D_MEAN) ** 2           # W m^-2 per unit geometric albedo, at full phase
 
-# Palle et al. (2016) Fig. 1, cubic-fit line read off the figure; sigma = 1-sigma band.
+# Palle et al. (2016) Fig. 1: cubic-fit line read off the figure, sigma the 1-sigma band.
 ES_PHASE = np.array([30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140.])
 ES_A = np.array([.26, .25, .245, .245, .255, .275, .31, .37, .45, .55, .66, .80])
 ES_SIG = np.array([.03, .03, .03, .03, .03, .03, .03, .035, .04, .05, .06, .08])
@@ -49,15 +54,34 @@ EPOXI = [(57.0, 0.21, 0.025), (77.0, 0.21, 0.025)]
 
 
 def phi_l(a):
+    """Lambert-sphere phase function [sin a + (pi - a) cos a] / pi, a [rad]."""
     return (np.sin(a) + (np.pi - a) * np.cos(a)) / np.pi
 
 
 def a_star(a):
+    """Apparent albedo A*(a) of the earth_empirical law, a [rad]."""
     return pfc.apparent_albedo("earth_empirical", None, np.asarray(a, dtype=float))
 
 
 def engine_astar(run_dir):
-    """(phase deg, A*) recovered from a run's own outputs on clear-view faces."""
+    """Apparent albedo the engine delivered, recovered from a run's outputs.
+
+    Uses the radial direction of each face centroid as the face normal, as
+    the engine does on an icosphere, and keeps face-steps with
+    cos theta > 0.5 and Phi_L(a) > 1e-3.
+
+    Parameters
+    ----------
+    run_dir : str or pathlib.Path
+        A finished Moon run.
+
+    Returns
+    -------
+    phase : numpy.ndarray
+        Phase angle of each kept face-step [deg].
+    a_star : numpy.ndarray
+        A* = E / (F (R/d)^2 (2/3) Phi_L(a) cos theta) at the same face-steps.
+    """
     import csv
     run_dir = Path(run_dir)
     rows = list(csv.DictReader(open(run_dir / "body_positions.csv")))
@@ -86,6 +110,19 @@ def engine_astar(run_dir):
 
 
 def score(engine=None):
+    """Residuals of both laws against the observations, and Bond albedos.
+
+    Parameters
+    ----------
+    engine : tuple of numpy.ndarray, optional
+        (phase [deg], A*) from :func:`engine_astar`. Adds the engine's
+        deviation from the law and its Bond albedo.
+
+    Returns
+    -------
+    dict
+        JSON-ready results.
+    """
     out = {}
     r = a_star(np.radians(ES_PHASE)) - ES_A
     out["earthshine_residual_new"] = r.tolist()
@@ -111,9 +148,9 @@ def score(engine=None):
         out["engine_phase_range_deg"] = [float(ph.min()), float(ph.max())]
         dev = ast / a_star(np.radians(ph)) - 1.0
         out["engine_vs_law_max_rel"] = float(np.abs(dev).max())
-        # Bond albedo from the engine's own A*: bin by phase, integrate with the
-        # analytic weight (4/3) Phi_L sin a; the closed form fills the phases
-        # the run did not visit.
+        # Bond albedo from the engine's own A*: 1-deg phase bins, integrated
+        # with the weight (4/3) Phi_L sin a. The law fills the bins the run did
+        # not visit.
         edges = np.linspace(0, 180, 181)
         idx = np.digitize(ph, edges) - 1
         mid = 0.5 * (edges[1:] + edges[:-1])
@@ -127,6 +164,7 @@ def score(engine=None):
 
 
 def figure(out_png, engine=None):
+    """Draw A* (top) and the normal irradiance at 384,400 km (bottom) against phase angle."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -191,6 +229,7 @@ def figure(out_png, engine=None):
 
 
 def main():
+    """Score the laws, print and optionally write the JSON, and draw the figure."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run", default=None, help="a Moon run made with earth_empirical")

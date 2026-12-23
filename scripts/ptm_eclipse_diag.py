@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
-"""Eclipse diagnostic for PTM3D satellite runs (Europa/Jupiter, Moon/Earth, ...).
+"""Eclipse diagnostic for PTM3D runs of a satellite (Europa and Jupiter, Moon and Earth, ...).
 
-Answers one question with no rebuild and no GPU: *does the run's direct-solar
-field actually go dark when the target passes through its primary's umbra?*
+Checks, from a finished run alone, whether the direct-solar flux goes dark
+while the primary blocks the Sun. It reads ``body_positions.csv`` (Sun and
+primary positions relative to the target's center [km]) and, when present,
+``mesh.ply`` and the direct_solar and temperature frames. It prints:
 
-It compares three things over the run's own recorded ephemeris
-(``body_positions.csv``, written by every run):
+1. The geometric eclipse steps: the primary lies on the sunward side
+   (projection onto the Sun direction > 0) and its center is closer than R_p
+   to the line from the target's center to the Sun (impact parameter b < R_p).
+   This is a cylindrical shadow of radius R_p tested at the target's center,
+   without the convergence of the umbra or the penumbra.
+2. The same test with b multiplied by ``--code-scale`` (default 1000), which
+   models an engine that converts the primary position from km to m but not
+   its radius. The current engine scales both alike, which is
+   ``--code-scale 1``.
+3. The direct_solar and temperature series of the face nearest ``--lat`` and
+   ``--lon``, and a verdict on the deep-umbra steps (b < R_p / 2): eclipse
+   present if direct_solar there stays below 5 percent of its maximum outside the
+   eclipse steps.
 
-1. TRUTH   -- the geometric umbra predicate, evaluated in consistent km:
-              Jupiter (or Earth) lies between the target and the Sun and the
-              shadow-axis impact parameter b is smaller than the primary radius.
-2. CODE    -- the predicate as the illumination model evaluates it. The engine
-              converts the primary POSITION km->m (``kmToMeters``) but leaves
-              ``primary_radius_`` in km, so the effective test is b*1000 < R_p.
-              Pass ``--code-scale 1.0`` to model the fixed engine.
-3. MEASURED -- the direct-solar (and temperature) time series of the face
-              closest to a requested lat/lon, read straight out of the run.
+Only deep-umbra steps decide the verdict. The engine traces from each face,
+not the body center, so near the shadow edge a face on the far limb can
+remain lit (the Moon's radius is about 38 percent of Earth's umbra radius at
+the Moon).
 
 Usage
 -----
@@ -23,7 +31,9 @@ Usage
                                        [--primary-radius-km 69911]
                                        [--plot output/eclipse_diag/europa.png]
 
-Exit code 0 always; the verdict is printed and (optionally) plotted.
+Returns 0 after printing. It exits 1 with a message if the primary is unknown
+and no radius is given, body_positions.csv is empty, mesh.ply has no header
+end or is not binary little-endian, or the face index is out of range.
 """
 
 import argparse
@@ -36,9 +46,10 @@ import numpy as np
 
 
 def _frame_file(directory, name, t):
-    """Frame ``t`` of ``name`` under either naming.
+    """Path of frame ``t`` of component ``name``.
 
-    Current engines pad the index to >= 6 digits; runs written before used 4.
+    Index widths of 6 to 12 digits are tried, then the older 4-digit width,
+    which is returned if no file exists.
     """
     for w in range(6, 13):
         p = os.path.join(str(directory), "%s_%0*d.bin" % (name, w, t))
@@ -47,7 +58,7 @@ def _frame_file(directory, name, t):
     return os.path.join(str(directory), "%s_%04d.bin" % (name, t))
 
 
-# Primary radii exactly as the engine defines them (src/cpp/constants/constants.cpp).
+# Primary radii as the engine defines them (src/cpp/constants/constants.cpp) [km].
 PRIMARY_RADIUS_KM = {
     "JUPITER": 69911.0,
     "EARTH": 6371.0,
@@ -57,7 +68,16 @@ PRIMARY_RADIUS_KM = {
 
 
 def read_body_positions(path):
-    """Return (utc[list], sun_km[N,3], primary_km[N,3])."""
+    """Read body_positions.csv.
+
+    Returns
+    -------
+    utc : list of str
+        Time label of each step.
+    sun, primary : numpy.ndarray
+        Sun and primary positions relative to the target's center [km],
+        shape (n_steps, 3).
+    """
     with open(path, newline="") as fh:
         rows = list(csv.DictReader(fh))
     if not rows:
@@ -71,8 +91,22 @@ def read_body_positions(path):
 
 
 def umbra_geometry(sun_km, primary_km):
-    """Impact parameter b [km] of the primary's center off the target->Sun line,
-    and the sunward projection (positive => primary is between target and Sun)."""
+    """Distance of the primary's center from the target-Sun line, and its sunward projection.
+
+    Parameters
+    ----------
+    sun_km, primary_km : numpy.ndarray
+        Sun and primary positions relative to the target's center [km],
+        shape (n_steps, 3).
+
+    Returns
+    -------
+    b : numpy.ndarray
+        Impact parameter [km], shape (n_steps,).
+    proj : numpy.ndarray
+        Projection of the primary's position onto the Sun direction [km],
+        positive when the primary is on the sunward side.
+    """
     d = sun_km / np.linalg.norm(sun_km, axis=1)[:, None]
     proj = np.einsum("ij,ij->i", primary_km, d)
     perp = primary_km - proj[:, None] * d
@@ -116,7 +150,24 @@ def read_ply_face_latlon(path):
 
 
 def read_series(out_dir, component, face_idx, n_steps):
-    """Per-timestep value of one face for a component directory."""
+    """Value of one face in every frame of a component, NaN where a frame is missing.
+
+    Parameters
+    ----------
+    out_dir : str
+        Run output directory.
+    component : str
+        Component directory and file prefix, e.g. "direct_solar".
+    face_idx : int
+        Face index.
+    n_steps : int
+        Number of frames to read.
+
+    Returns
+    -------
+    numpy.ndarray
+        Shape (n_steps,).
+    """
     vals = np.full(n_steps, np.nan)
     for t in range(n_steps):
         path = _frame_file(os.path.join(out_dir, component), component, t)
@@ -132,6 +183,7 @@ def read_series(out_dir, component, face_idx, n_steps):
 
 
 def main(argv=None):
+    """Print the eclipse diagnostic of one run, optionally plot it, and return 0."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("output_dir")
@@ -184,10 +236,9 @@ def main(argv=None):
         print("probe face    : %d at lat %.3f lon %.3f (requested %.1f/%.1f)"
               % (face, lat[face], lon[face], args.lat, args.lon))
 
-    # Verdict uses the DEEP umbra (b < R_p/2) only. The engine traces from each
-    # FACE, not the body center, so near the umbra limb a face on the far limb can
-    # legitimately still be lit -- for the Moon the body radius is 38% of the umbra
-    # radius, so the limb steps are genuinely ambiguous and must not drive the call.
+    # Only steps with b < R_p/2 decide the verdict. The engine traces from each
+    # face, not the body center, so near the shadow edge a face on the far limb
+    # can remain lit.
     deep = (b < 0.5 * rp) & (proj > 0.0)
 
     ds = temp = None
@@ -219,7 +270,8 @@ def main(argv=None):
         import matplotlib.pyplot as plt
         os.makedirs(os.path.dirname(os.path.abspath(args.plot)), exist_ok=True)
         hours = np.arange(n, dtype=float)
-        # elapsed hours from time_steps.txt if available, else step index
+        # Hours from the first column of time_steps.txt (ephemeris time, s past
+        # J2000), else the step index
         ts = os.path.join(out, "time_steps.txt")
         if os.path.exists(ts):
             secs = []

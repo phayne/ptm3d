@@ -1,41 +1,32 @@
 #!/usr/bin/env python3
-"""Assert that PTM3D per-step frames are filed under the right time index.
+"""Check that PTM3D per-step temperature frames are filed under the right time index.
 
-THE CONVENTION, which every solver path must honor:
+temperature/temperature_NNNN.bin must hold the surface state at the epoch on
+line NNNN of time_steps.txt, the epoch at which the illumination frames of the
+same index are sampled. A path that files the state at the end of interval
+NNNN under index NNNN runs one output step ahead. Window statistics and
+comparisons of a path with itself barely show that, so the check uses an
+anchor outside the series at index 0, where no time has elapsed and the flux
+quadrature within an interval plays no part. The first temperature frame must
+match the anchor within ``--tol`` on every face.
 
-    temperature/temperature_NNNN.bin holds the surface state AT the epoch on
-    line NNNN of time_steps.txt -- the same epoch the illumination frames
-    direct_solar_NNNN.bin / illumination_NNNN.bin are sampled at.
+Anchors (give at least one):
 
-A path that stores the state at the END of interval NNNN under index NNNN
-produces a file whose temperatures run one output step ahead of their own
-epochs and one output step ahead of their own illumination. That defect is
-invisible to `statistics/*.bin` (integrated over the window, it moved the
-per-face mean by 0.037 K max on the 80 N crater) and invisible to any
-comparison of a path against itself, so it needs an anchor outside the series.
+  --checkpoint <file.ptmt>   The PTMT state a GPU run warm-started from
+                             (thermal.initial_state_file). Its surface layer
+                             must equal frame 0. For the GPU path only: the
+                             CPU drivers re-solve frame 0 of a warm start at
+                             its epoch, which differs by up to a few tenths of
+                             a kelvin. For CPU warm starts use
+                             scripts/test_chunk_seam_equivalence.py.
 
-Two anchors work, and this script checks either one. Both pin index 0, where
-ZERO time has elapsed, so neither depends on the flux quadrature inside an
-interval:
+  --seed-csv <file.csv>      The spin-up seed written by a run with
+                             thermal.equilibration_orbits = 0 and
+                             PTM_DUMP_SEED=<file.csv>. Its T_surface_K column
+                             must equal frame 0.
 
-  --checkpoint <file.ptmt>   A warm-started GPU run (thermal.initial_state_file)
-                             reproduces the checkpoint's surface layer exactly
-                             at index 0. GPU PATH ONLY. Since the warm-start seam fix
-                             the CPU drivers re-solve a warm start's index-0
-                             surface at its own epoch -- the number an
-                             unchunked run files there -- so on a CPU run this
-                             anchor differs by the forcing-epoch correction
-                             (tenths of a kelvin at a sunrise) and is the
-                             wrong test. For CPU warm starts use
-                             scripts/test_chunk_seam_equivalence.py, which
-                             compares every frame against the unchunked run.
-
-  --seed-csv <file.csv>      A run with thermal.equilibration_orbits = 0 starts
-                             at the shared analytic spin-up seed, which every
-                             path records under PTM_DUMP_SEED=<file.csv>. Works
-                             on all three solver paths.
-
-Exit status is 1 on failure, so this can gate a build.
+The exit status is 1 if a comparison fails or an input is missing or
+malformed, and 0 otherwise.
 
 Example
 -------
@@ -54,7 +45,11 @@ PTMT_MAGIC = 0x50544D54
 
 
 def read_frame(path):
-    """A PTM3D frame is an int32 face count then that many FLOAT32 -- not f64."""
+    """Values of one frame: a uint32 face count (read as int32), then that many float32.
+
+    Exits 1 if the file is shorter than 4 bytes or its length disagrees with
+    the count.
+    """
     with open(path, 'rb') as fh:
         raw = fh.read()
     if len(raw) < 4:
@@ -67,6 +62,7 @@ def read_frame(path):
 
 
 def first_temperature_frame(rundir):
+    """Values and path of the temperature frame with the lowest index. Exits 1 if there is none."""
     files = sorted(glob.glob(os.path.join(rundir, 'temperature', 'temperature_*.bin')),
                    key=lambda p: int(str(p).rsplit("_", 1)[1][:-4]))
     if not files:
@@ -75,7 +71,11 @@ def first_temperature_frame(rundir):
 
 
 def checkpoint_surface(path):
-    """PTMT: magic, n_faces, n_layers (uint32) then layer-major float32."""
+    """Surface layer (layer 0) of a PTMT state file [K].
+
+    The file starts with uint32 magic 0x50544D54, n_faces and n_layers, then
+    float32 temperatures, layer-major. Exits 1 on a short file or a wrong magic.
+    """
     with open(path, 'rb') as fh:
         head = fh.read(12)
         if len(head) < 12:
@@ -90,6 +90,7 @@ def checkpoint_surface(path):
 
 
 def seed_surface(path):
+    """T_surface_K per face [K] from a PTM_DUMP_SEED CSV. Exits 1 if it has no rows."""
     with open(path) as fh:
         rows = list(csv.DictReader(l for l in fh if not l.startswith('#')))
     if not rows:
@@ -101,6 +102,25 @@ def seed_surface(path):
 
 
 def compare(frame, reference, tol, what, frame_path, ref_path):
+    """Compare frame 0 with an anchor face by face and print the result.
+
+    Parameters
+    ----------
+    frame, reference : list of float
+        Frame 0 and anchor temperatures [K], one per face.
+    tol : float
+        Largest allowed absolute difference [K].
+    what : str
+        Anchor name, "checkpoint" or "seed".
+    frame_path, ref_path : str
+        File names, for the report.
+
+    Returns
+    -------
+    int
+        0 if every face is within ``tol``, 1 otherwise. Exits 1 if the face
+        counts differ.
+    """
     if len(frame) != len(reference):
         raise SystemExit('face-count mismatch: frame %d, %s %d'
                          % (len(frame), what, len(reference)))
@@ -128,6 +148,7 @@ def compare(frame, reference, tol, what, frame_path, ref_path):
 
 
 def main():
+    """Check frame 0 against each anchor given. Returns 1 if any check fails, else 0."""
     ap = argparse.ArgumentParser()
     ap.add_argument('rundir')
     ap.add_argument('--checkpoint', help='PTMT T(z) file the run warm-started from')

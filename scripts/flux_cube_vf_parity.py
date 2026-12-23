@@ -1,28 +1,21 @@
 #!/usr/bin/env python3
-"""Finding 1, decisive measurement: the ENGINE's own view-factor row for a level
-facet, entry by entry, against the flux cube's zenith row at parity height.
+"""Compare a flux cube's view-factor row with the matrix row of the facet beneath it.
 
-This is a PURELY GEOMETRIC comparison. No temperature, no radiosity, no solver
-enters it, so it cannot be confounded by any thermal difference -- if the two
-rows agree the flux gap is not a view-factor gap, and if they disagree the gap
-is exactly the disagreement.
+For each of the first ``--max-cubes`` cubes (default 40) in a .fcg cache, reads
+the ray-traced row of one cube face (``--face``, default zenith) and the row of
+the facet beneath the cube from a sparse view-factor matrix (``--csr``). It
+prints both row sums, their ratio, both entry counts and the matrix weight on
+facets that the cube row also contains. Only geometry enters, no temperature
+or radiosity. For a cube a small height above a level facet, the zenith face sees nearly
+the same hemisphere as the facet, so the two row sums should agree.
 
-Three-way outcome:
-  A. Row sums agree (within MC error) -> the cube's VF row is right.
-     RESOLVED 2026-08-19: this is the outcome against the CORRECTED matrix. The
-     original 0.51x was outcome B, and the defect was in the offline assembler
-     (divide by hit count rather than by 2), not in the cube.
-  B. The ENGINE's row sum is systematically LARGER than the ray-traced one, by
-     about the observed flux ratio -> the engine over-counts near-field view
-     factor on level terrain. Documented failure class; the cube is the
-     instrument that found it.
-  C. The cube's row sum is larger, or the two disagree in a way that does not
-     track the flux ratio -> the cube geometry is wrong and Finding 1 is mine.
-
-The engine row is read directly out of the corrected CSR by seeking, so nothing
-is re-derived and no intermediate tool can distort it. Format (documented at
-radiation_exchange.cpp:265): int32 n, float64 geomhash, int64 indptr[n+1],
-int64 nnz, int32 cols[nnz], float data[nnz].
+The median ratio cube/matrix is reported as one of three outcomes: within
+[0.9, 1.1] the rows agree, below 0.9 the matrix row is larger, above 1.1 the
+cube row is larger. The matrix file layout is int32 n, float64 geometry hash,
+int64 indptr[n + 1], int64 nnz, int32 cols[nnz], float32 data[nnz], the layout
+the engine reads with PTM_HMATRIX_VF_REPLACE. Rows are read by seeking, so the
+matrix is not loaded. The exit status is 2 if the geometry hashes of the cache
+and the matrix differ by more than 1e-3 relative, and 0 otherwise.
 """
 import argparse, struct, sys
 import numpy as np
@@ -34,6 +27,7 @@ FACE = ["zenith", "nadir", "north", "south", "east", "west"]
 
 
 def load_fcg(path):
+    """Read a .fcg cache: header, cube and patch records, VF columns and values, names."""
     b = open(path, "rb").read()
     hs = struct.calcsize(HDR); v = struct.unpack_from(HDR, b, 0)
     nc, nf, nnz, jl, hn = v[2], v[3], v[4], v[-2], v[-1]
@@ -52,7 +46,10 @@ def load_fcg(path):
 
 
 class CSR:
+    """Row access to a CSR view-factor matrix file without loading it."""
+
     def __init__(self, path):
+        """Open the file and read n, the geometry hash and nnz from its header."""
         self.f = open(path, "rb")
         self.n = struct.unpack("<i", self.f.read(4))[0]
         self.gh = struct.unpack("<d", self.f.read(8))[0]
@@ -63,6 +60,7 @@ class CSR:
         self.data_off = self.cols_off + 4 * self.nnz
 
     def row(self, j):
+        """Column indices (int32) and values (float32) of row j."""
         self.f.seek(self.indptr_off + 8 * j)
         a, b = struct.unpack("<qq", self.f.read(16))
         k = b - a
@@ -76,6 +74,7 @@ class CSR:
 
 
 def main():
+    """Compare the rows and print the outcome. Returns 2 on a geometry-hash mismatch, else 0."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--fcg", required=True)
     ap.add_argument("--csr", required=True)
@@ -109,7 +108,7 @@ def main():
         ecol, eval_ = csr.row(j)
         ecol = ecol.astype(np.int64); eval_ = eval_.astype(np.float64)
         cs_, es = cval.sum(), eval_.sum()
-        # weight the engine puts on faces the cube also sees
+        # Matrix weight on facets that the cube row also contains
         inter = np.isin(ecol, ccol)
         ov = eval_[inter].sum() if ecol.size else 0.0
         rc.append(cs_); re_.append(es); rr.append(cs_ / es if es > 0 else np.nan)

@@ -1,53 +1,52 @@
 #!/usr/bin/env python3
-"""Primary reflected-light acceptance harness for the primary-body ("Jupiter-shine",
-"Earthshine") flux paths.
+"""Checks of the primary-body reflected and infrared flux in a finished run.
 
-Two independent checks, both on a finished run's own outputs.
+Each subcommand reads a run's own outputs: body_positions.csv, mesh.ply and the
+primary_ir and primary_reflected frames.
 
-PHASE-LAW GATE
------------------------
-Compares the engine's ``primary_reflected`` against the closed-form
-Lambert-sphere law
+phase: compares primary_reflected / primary_ir on every face with the closed
+form
 
-    E = p * F * sin^2(alpha) * Phi_L(a) * <cos theta>,
-    p = (2/3) A_bond,   Phi_L(a) = [sin a + (pi - a) cos a] / pi
+    primary_reflected     p F Phi_L(a) sin^2(alpha)
+    ----------------- = ---------------------------
+       primary_ir              J Omega/pi
 
-or, with ``--phase-law earth_empirical`` (a run made with
-``illumination.primary_phase_function: earth_empirical``), the same law with
-A_bond replaced by the apparent albedo A*(a) = c0 + c1 cos a + c2 cos^2 a
-(``EARTH_EMPIRICAL_PHASE_COEFFS``, src/cpp/illumination/primary_disk.h).
+where p = (2/3) A, Phi_L(a) = [sin a + (pi - a) cos a] / pi is the
+Lambert-sphere phase function at phase angle a, F the solar flux at the
+primary, alpha the angular radius of the primary seen from the face,
+Omega/pi = 2 (1 - cos alpha) and J the primary's emitted infrared flux. For the
+lambert law A is the Bond albedo. For earth_empirical it is the apparent
+albedo A*(a) = c0 + c1 cos a + c2 cos^2 a (EARTH_EMPIRICAL_PHASE_COEFFS,
+src/cpp/illumination/primary_disk.h). Both fluxes carry the same mean cosine
+over the disk and the same terrain visibility, so the ratio needs no face
+normals and tests the photometry alone. The law is read from the run's
+provenance.txt unless --phase-law names one. A satellite sweeps the whole
+phase range every orbit, so one diurnal run covers the phase curve. A face
+counts at a step when primary_ir exceeds 1e-6 of that step's maximum and the
+expected ratio exceeds 1e-6. The check passes when the worst relative error
+is at most --tol over at least --min-steps steps.
 
-*through the ratio to* ``primary_ir``:
+compare: counts, over all face-steps of two runs of one config, how
+primary_ir changed: unchanged, changed but nonzero in both, 0 to nonzero and
+nonzero to 0, with the largest change and ratio. A visibility test with one
+ray to the disk center gives only 0 or the full flux, so changed nonzero
+values show where a finite-disk treatment differs from it.
 
-    primary_reflected     p * F * Phi_L(a) * sin^2(alpha)
-    ----------------- =  ---------------------------------
-       primary_ir            J * Omega/pi
-
-Both terms carry the SAME ``<cos theta>`` and the same terrain visibility, so
-the ratio cancels them.  The gate therefore needs no face normals, is immune to
-the primary-body occlusion probe, and isolates the photometry alone.  That matters: on a global icosphere
-the face normal is only approximately the radial direction, and a gate that had
-to assume it would be testing the mesh instead of the physics.
-
-A body orbiting its primary sweeps the full phase range every orbit (Europa:
-0 to 180 deg in 1.77 d), so ONE diurnal run exercises the whole phase curve.
-
-QUANTIZATION GATE
---------------------------
-Given two runs of the same config, one from a build BEFORE the fix and one
-after, reports the distribution of ``primary_ir_after / primary_ir_before``.
-The pre-fix code decided the primary's visibility with a single ray to the disk
-center and zeroed the flux at ``cos theta <= 0``, so that ratio can only be 0,
-1, or +inf (0 -> nonzero) before the fix and takes intermediate values after it.
-The count of intermediate values IS the defect's footprint.
+horizon: every face-step whose analytic mean cosine A over the part of the
+primary's disk above the face plane is positive must have primary_ir > 0. It
+also prints the number of faces with A <= 0 at step 0, to compare with the
+engine census printed when PTM_PRIMARY_DISK_STATS=1.
 
 Usage
 -----
     python scripts/ptm_primary_flux_check.py phase  RUN_DIR [--primary JUPITER]
                                                     [--phase-law auto|lambert|earth_empirical]
     python scripts/ptm_primary_flux_check.py compare BEFORE_DIR AFTER_DIR
+    python scripts/ptm_primary_flux_check.py horizon RUN_DIR [--primary JUPITER]
 
-Exit codes: 0 pass, 1 fail, 3 refused (not enough usable samples).
+Exit codes: 0 pass, 1 fail, 3 refused (phase: fewer than --min-steps usable
+steps, or earth_empirical with a primary other than EARTH). compare always
+returns 0.
 """
 
 import argparse
@@ -60,9 +59,10 @@ import numpy as np
 
 
 def _frame_file(directory, name, t):
-    """Frame ``t`` of ``name`` under either naming.
+    """Path of frame ``t`` of component ``name``.
 
-    Current engines pad the index to >= 6 digits; runs written before used 4.
+    Index widths of 6 to 12 digits are tried, then the older 4-digit width,
+    which is returned if no file exists.
     """
     for w in range(6, 13):
         p = os.path.join(str(directory), "%s_%0*d.bin" % (name, w, t))
@@ -82,16 +82,28 @@ PRIMARY = {
     "MARS":    (3389.5,  0.250, 110.3),
 }
 
-# primary_disk.h EARTH_EMPIRICAL_PHASE_COEFFS (illumination.primary_phase_function:
-# earth_empirical). A*(a) = c0 + c1 cos a + c2 cos^2 a; Bond 0.294.
+# primary_disk.h EARTH_EMPIRICAL_PHASE_COEFFS, the earth_empirical law of
+# illumination.primary_phase_function: A*(a) = c0 + c1 cos a + c2 cos^2 a,
+# Bond albedo c0 + 4 c1/9 + 3 c2/8 = 0.294. test_earth_phase_function.py checks
+# that these equal the header's.
 EARTH_EMPIRICAL_PHASE_COEFFS = (0.31023921659870246, -0.3445299470848181, 0.36502721154102225)
 
 
 def run_phase_law(run_dir):
-    """The law a run used, from its provenance.txt (``primary_phase_function_effect``).
+    """Phase law a run used, from the ``primary_phase_function_effect`` line of provenance.txt.
 
-    Returns (law, note). A run without the record predates the option and is
-    a Lambert-sphere run.
+    Parameters
+    ----------
+    run_dir : str
+        Run output directory.
+
+    Returns
+    -------
+    law : str
+        "earth_empirical" if that line names it, else "lambert", also when the
+        file or the line is absent (engines without the option used lambert).
+    note : str
+        Where the law came from, for the report.
     """
     path = os.path.join(run_dir, "provenance.txt")
     if not os.path.exists(path):
@@ -105,7 +117,22 @@ def run_phase_law(run_dir):
 
 
 def apparent_albedo(phase_law, bond, a):
-    """Lambert-equivalent albedo the law applies at phase angle ``a`` (rad)."""
+    """Lambert-equivalent albedo of a phase law.
+
+    Parameters
+    ----------
+    phase_law : str
+        "lambert" or "earth_empirical".
+    bond : float
+        Bond albedo, returned at every phase for "lambert". Not used otherwise.
+    a : numpy.ndarray
+        Phase angle [rad].
+
+    Returns
+    -------
+    numpy.ndarray
+        Albedo, same shape as ``a``.
+    """
     if phase_law == "lambert":
         return np.full_like(a, bond)
     c0, c1, c2 = EARTH_EMPIRICAL_PHASE_COEFFS
@@ -114,13 +141,14 @@ def apparent_albedo(phase_law, bond, a):
 
 
 def read_bin(path):
-    """One PTM3D per-face binary: int32 count then count float32."""
+    """Values of one per-face binary as float64: a uint32 count (read as int32), then float32."""
     with open(path, "rb") as fh:
         n = struct.unpack("<i", fh.read(4))[0]
         return np.frombuffer(fh.read(4 * n), dtype="<f4").astype(np.float64)
 
 
 def read_body_positions(path):
+    """UTC labels and the Sun and primary positions [km], (n_steps, 3), from body_positions.csv."""
     with open(path, newline="") as fh:
         rows = list(csv.DictReader(fh))
     if not rows:
@@ -133,12 +161,18 @@ def read_body_positions(path):
 
 
 def read_mesh(path):
-    """Face centroids and OUTWARD geometric face normals, mesh's own units.
+    """Face centroids, in the mesh's own units, and outward geometric face normals.
 
-    The normal is the vertex cross product, flipped to point away from the body
-    center.  On a convex global icosphere that is exactly the normal the engine
-    uses; on a DEM patch it is not necessarily so, which is why the horizon
-    census below is only offered for global meshes.
+    The normal is the cross product of two triangle edges, flipped to point
+    away from the body center. On an icosphere the engine uses the radial
+    direction of the centroid instead, which differs from this by up to a few
+    degrees on a coarse mesh. The file must be binary little-endian with six
+    float64 per vertex and int32 indices followed by two float32 per face.
+
+    Returns
+    -------
+    cent, norm : numpy.ndarray
+        Shape (n_faces, 3) each.
     """
     with open(path, "rb") as fh:
         header = b""
@@ -176,13 +210,21 @@ def read_mesh(path):
 
 
 def horizon_mean_g(t):
+    """Python copy of ptm::disk::horizonMeanG, g(t) for t = h / alpha clipped to [-1, 1]."""
     t = np.clip(t, -1.0, 1.0)
     s = np.sqrt(np.maximum(0.0, 1.0 - t * t))
     return (t * (np.pi / 2) + t * t * s + t * np.arcsin(t) + (2.0 / 3.0) * s ** 3) / np.pi
 
 
 def disk_mean_cos_above_horizon(c0, alpha):
-    """Mirror of ptm::disk::diskMeanCosAboveHorizon."""
+    """Mean cosine over the part of the primary's disk above the face plane.
+
+    Python copy of ptm::disk::diskMeanCosAboveHorizon. c0 is the cosine
+    between the face normal and the direction to the disk center, and alpha
+    the disk's angular radius [rad]. Returns c0 when the disk is wholly above
+    the plane, 0 when wholly below, and sin(alpha g(h / alpha)) with
+    h = asin(c0) in between.
+    """
     c = np.clip(c0, -1.0, 1.0)
     h = np.arcsin(c)
     out = np.where(h >= alpha, c, np.where(h <= -alpha, 0.0,
@@ -191,7 +233,7 @@ def disk_mean_cos_above_horizon(c0, alpha):
 
 
 def read_centroids(path):
-    """Face centroids in the mesh's own units."""
+    """Face centroids in the mesh's own units, shape (n_faces, 3), from a binary mesh.ply."""
     with open(path, "rb") as fh:
         header = b""
         while b"end_header" not in header:
@@ -222,15 +264,18 @@ def read_centroids(path):
 
 
 def lambert_phase(a):
+    """Lambert-sphere phase function [sin a + (pi - a) cos a] / pi, a [rad]."""
     return (np.sin(a) + (np.pi - a) * np.cos(a)) / np.pi
 
 
 def n_steps(run_dir, component):
+    """Number of .bin files in a run's component directory."""
     d = os.path.join(run_dir, component)
     return len([f for f in os.listdir(d) if f.endswith(".bin")])
 
 
 def cmd_phase(args):
+    """The phase subcommand. Returns 0 pass, 1 fail, 3 refused."""
     run = args.run_dir
     radius, bond, ir_flux = PRIMARY[args.primary]
     law_note = "given on the command line"
@@ -246,8 +291,8 @@ def cmd_phase(args):
 
     utc, sun, pri = read_body_positions(os.path.join(run, "body_positions.csv"))
     cent = read_centroids(os.path.join(run, "mesh.ply"))
-    # Mesh unit: km icosphere or meter DEM patch (the engine's own |c| > 10000
-    # discriminator, illumination_model.cpp kmToNativeScale).
+    # Centroids more than 10,000 units from the center are in meters, as in
+    # the engine's kmToNativeScale. Positions here are in km.
     if np.linalg.norm(cent[0]) > 10000.0:
         cent = cent / 1000.0
 
@@ -276,7 +321,7 @@ def cmd_phase(args):
                   * lambert_phase(a) * sin_alpha ** 2
                   / (ir_flux * omega_over_pi))
 
-        # Only faces that actually receive both terms carry information.
+        # Only faces that receive both fluxes are compared.
         m = (ir > 1e-6 * ir.max(initial=0.0)) & (ir > 0) & (expect > 1e-6)
         if not np.any(m):
             continue
@@ -310,12 +355,13 @@ def cmd_phase(args):
 
 
 def cmd_compare(args):
+    """The compare subcommand. Prints the counts and returns 0."""
     before, after = args.before_dir, args.after_dir
     nt = min(n_steps(before, "primary_ir"), n_steps(after, "primary_ir"))
     tot = 0
     n_zero_to_pos = 0
     n_pos_to_zero = 0
-    n_partial = 0            # 0 < ratio < 1 - eps : the disk is partly hidden
+    n_partial = 0            # Both nonzero, ratio differs from 1 by more than 1e-6
     n_same = 0
     max_gain = 0.0
     max_abs_dw = 0.0
@@ -351,9 +397,11 @@ def cmd_compare(args):
 
 
 def cmd_horizon(args):
-    """Horizon-clip acceptance: no face whose analytic horizon clip A > 0 may be
-    reported with primary_ir == 0, and the engine's `below horizon` census must
-    equal the purely geometric count."""
+    """The horizon subcommand. Returns 1 if a face-step with A > 0 has primary_ir <= 0, else 0.
+
+    The count of faces with A <= 0 at step 0 is printed for comparison with
+    the engine census, not checked.
+    """
     run = args.run_dir
     radius, _bond, _ir = PRIMARY[args.primary]
     utc, sun, pri = read_body_positions(os.path.join(run, "body_positions.csv"))
@@ -397,6 +445,7 @@ def cmd_horizon(args):
 
 
 def main(argv=None):
+    """Parse the subcommand and its arguments, and return its exit code."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)

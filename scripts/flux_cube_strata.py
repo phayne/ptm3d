@@ -1,39 +1,24 @@
 #!/usr/bin/env python3
-"""Stratified analysis of a flux-cube product, for the physics review gate.
+"""Flux components of a flux-cube product, grouped by illumination.
 
-TERMINOLOGY, and it matters
----------------------------
-A **PSR** -- permanently shadowed region -- is dark in ALL seasons. A cube that
-is dark for one evaluated window is NOT a PSR sample: if it were truly
-permanently shadowed it would also have been dark in the summer window. This
-script therefore calls that stratum **window-dark**, never "PSR".
+Reads one .fcb and prints, for each group of cubes, the median and maximum of
+every flux component on every face, and the maximum's share of the face's
+maximum total. Nothing is thresholded: the script reports and exits 0.
 
-  window-dark   max direct solar == 0 over the ENTIRE evaluated window
-  grazing       0 < max direct <= 50 W/m^2
-  sunlit        max direct  > 50 W/m^2
+The cube groups are set by the cube's peak direct flux over all faces and
+steps: window_dark (peak 0), grazing (0 < peak <= ``--grazing-max``, default
+50 W m^-2) and sunlit (peak above it). A cube dark for one window is not
+necessarily in a permanently shadowed region (PSR), which must be dark in all
+seasons, so window_dark is not a PSR sample. Whether a cube sits on a PSR is
+decided by the site's psr_mask, not by one window.
 
-The window-dark stratum is still the right thing to measure: it exercises the
-**indirect-only flux path** -- the physics regime a genuine PSR cube lives in,
-where direct solar is identically zero, terrain IR falls to the tens of
-mW/m^2, and the primary body's IR stops being negligible. It validates the
-dark-flux path. It does not sample a PSR, and this script will not say it does.
-
-Whether a cube sits on a genuine PSR is a separate question answered by the
-site's psr_mask, not by any single window. Measured for lunar polar site A inside the
-500 m production grid: 441 one-meter PSR pixels (346 counting only mask==1
-interior), nearest 118.7 m from the site, in 7 patches, the largest 195 m^2 and
-only 15 x 15 m across. Against a 0.785 km^2 grid that is ~0.06% areal coverage,
-so a 25 m lattice is expected to land on ~0.7 of them -- and in fact lands on
-**0 of 1257**. Genuine PSR cubes require a targeted dense array, not a finer
-global lattice.
-
-The sunlit stratum is forgiving: direct solar is ~1000 W/m^2 and swamps
-everything, so a sign error, a dropped term or a units slip in any small
-component is invisible there. The dark strata are where those become visible.
-
-Reported per stratum, per face: the window max and median of every component,
-the component's share of the total, and the dynamic range. Nothing is
-thresholded or hidden -- the physics review reads the numbers, not a verdict.
+Three more sections follow. The coldest and warmest tenth of the cubes by
+minimum T_face, with terrain_ir, primary_ir and primary_refl at each cube's own
+coldest step. The dark cube-steps, where the direct flux is 0 on all six faces,
+which exercise the indirect-only flux path even when no cube is dark for the
+whole window. And the dynamic range of the nonzero irradiance. In the sunlit
+group the direct flux dominates, so an error in a small component is hard to
+see there and shows in the dark groups.
 
 Usage:
   python3 scripts/flux_cube_strata.py <run>/flux_cubes/flux_cubes.fcb
@@ -50,6 +35,7 @@ from ptm_flux_cubes_to_hdf5 import read_fcb, idx, FACE_NAMES, COMP_NAMES, SIGMA 
 
 
 def percentile(v, p):
+    """Nearest-rank quantile p (0 to 1) of a list, or NaN if it is empty."""
     if not v:
         return float("nan")
     s = sorted(v)
@@ -58,6 +44,7 @@ def percentile(v, p):
 
 
 def main():
+    """Print the grouped flux summary of one .fcb and return 0."""
     ap = argparse.ArgumentParser()
     ap.add_argument("fcb")
     ap.add_argument("--grazing-max", type=float, default=50.0)
@@ -65,7 +52,7 @@ def main():
     d = read_fcb(a.fcb)
     nc, nf, ns = d["n_cubes"], d["n_faces"], d["n_steps"]
 
-    # --- stratify on the cube's own peak direct solar over the window ---
+    # --- Group cubes by their peak direct flux over all faces and steps ---
     peak = []
     for cu in range(nc):
         m = 0.0
@@ -92,7 +79,7 @@ def main():
         n = len(strata[k])
         print("  %-12s %5d cubes (%5.1f%%)" % (k, n, 100.0 * n / max(1, nc)))
 
-    # --- T_face by stratum: the independent cross-check on the classification
+    # --- T_face by group, a check on the grouping ---
     print("\n--- underlying face temperature by stratum (K) ---")
     print("%-12s %10s %10s %10s" % ("stratum", "min", "median", "max"))
     for k in ("window_dark", "grazing", "sunlit"):
@@ -103,7 +90,7 @@ def main():
             print("%-12s %10.3f %10.3f %10.3f"
                   % (k, min(vals), percentile(vals, 0.5), max(vals)))
 
-    # --- per stratum, per face, per component ---
+    # --- Per group, per face, per component ---
     for k in ("window_dark", "grazing", "sunlit"):
         cubes = strata[k]
         if not cubes:
@@ -129,12 +116,9 @@ def main():
                          percentile(vals, 0.5), mx, share))
             print("")
 
-    # --- COLD stratum, cut on the cube's own minimum T_face over the window ---
-    # A site/window can contain NO permanently shadowed cube at all and still
-    # have a cold stratum that matters: the epoch-wise minimum is when a
-    # radiator sees its coldest sink, and it is where the small components stop
-    # being negligible. Cutting on peak direct solar alone cannot find it, so
-    # this cut is always reported, PSR cubes or not.
+    # --- Coldest and warmest tenth of the cubes by minimum T_face ---
+    # The coldest step is where the small components matter most. A cut on
+    # peak direct flux cannot find it, so this section is always printed.
     tmin = [min(d["t_face"][cu * ns:(cu + 1) * ns]) for cu in range(nc)]
     order = sorted(range(nc), key=lambda c: tmin[c])
     ncold = max(1, nc // 10)
@@ -148,8 +132,8 @@ def main():
         print("  %-8s %14s %14s %14s %10s" %
               ("face", "terrain_ir", "primary_ir", "primary_refl", "pIR/tIR"))
         for fa in range(nf):
-            # Evaluate at each cube's OWN coldest epoch: that is the moment the
-            # question is about, and a window max would hide it.
+            # Each cube is evaluated at its own coldest step. A window maximum
+            # would hide that step.
             tir = pir = prf = 0.0
             for cu in grp:
                 seg = d["t_face"][cu * ns:(cu + 1) * ns]
@@ -164,13 +148,9 @@ def main():
                   % (FACE_NAMES[fa], tir, pir, prf, r))
     print("\n  (means over the stratum, each cube evaluated at its OWN coldest epoch)")
 
-    # --- DARK CUBE-EPOCHS: the correct cut for the indirect-only flux path ----
-    # Darkness is a property of an EPOCH, not of a cube over a whole window. Over
-    # a 30-day lunar window every cube at this site sees the Sun at some point, so
-    # the cube-level window_dark stratum comes out empty and would wrongly suggest
-    # the indirect-only path is untested. The regime actually runs at every
-    # (cube, epoch) where the direct beam is zero on ALL SIX faces, and that is
-    # what this measures.
+    # --- Dark cube-steps: direct flux 0 on all six faces ---
+    # The indirect-only flux path runs at every such (cube, step), even when a
+    # window that spans a lunar day leaves the window_dark group empty.
     print("\n=== DARK CUBE-EPOCHS (direct == 0 on all six faces) ===")
     print("This is the cut that exercises the INDIRECT-ONLY flux path. It is an")
     print("epoch-wise property; the cube-level window_dark stratum above answers a")
@@ -198,7 +178,7 @@ def main():
             print("  (means over all dark cube-epochs)")
             dsum = F[:, :, 0, :][:, :, :]
             assert True
-            # Direct must be identically zero there -- the definition, verified.
+            # Maximum direct flux at these cube-steps, 0 by the definition of the cut
             mx = float(F[:, :, 0, :].transpose(0, 2, 1)[dark].max()) if n_dark else 0.0
             print("\n  verification: max direct over dark cube-epochs = %.3e W/m^2 (must be 0)" % mx)
             tot_dark = F[:, :, 5, :].transpose(0, 2, 1)[dark]
@@ -207,7 +187,7 @@ def main():
     except ImportError:
         print("  (numpy unavailable; skipped)")
 
-    # --- dark-flux headline: is Earthshine comparable to terrain IR there? ---
+    # --- Window-dark group: primary-body IR against terrain IR ---
     if not strata["window_dark"]:
         print("\n--- cube-level window-dark stratum: EMPTY for this product ---")
         print("  Every one of the %d cubes receives direct sunlight at some epoch of this" % nc)
@@ -234,7 +214,7 @@ def main():
         print(" and whether a cube sits on one is decided by the site psr_mask, not by this")
         print(" window. At lunar polar site A no 25 m lattice point lands on a PSR pixel (0 of 1257).")
 
-    # --- dynamic range, which sets the float64 requirement ---
+    # --- Dynamic range of the nonzero irradiance, the reason for float64 ---
     allv = [x for x in d["flux"] if x > 0]
     if allv:
         print("\ndynamic range of non-zero irradiance: %.4g .. %.4g W/m^2 (%.1f orders)"

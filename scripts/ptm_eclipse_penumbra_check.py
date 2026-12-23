@@ -1,61 +1,47 @@
 #!/usr/bin/env python3
-"""Penumbral-eclipse acceptance harness: does the engine's direct-solar track the TRUE
-fraction of the solar disk left visible during a partial (penumbral) eclipse?
+"""Check the engine's direct-solar flux against the visible solar-disk fraction in an eclipse.
 
-The engine's eclipse model is a ray/sphere test of the primary's *geometric*
-sphere against each sample direction on the finite solar disk, so the physical
-truth this harness computes uses the identical assumption -- two circles on the
-sky, the primary's disk of angular radius ``asin(R_p/d_p)`` occulting the Sun's
-disk of angular radius ``asin(R_sun/d_sun)``.  No umbra-cone convergence, no
-atmospheric refraction, no limb darkening: those are separate tickets, and the
-point here is to test the *normalization*, not the shadow shape.
+The engine tests each sample direction on the finite solar disk against the
+primary's geometric sphere. The reference here makes the same assumptions: the
+primary's disk, of angular radius asin(R_p/d_p), covers part of the Sun's
+disk, of angular radius asin(R_sun/d_sun), and the visible fraction is 1 minus
+the overlap area of the two circles (planar lens formula) over the area of the
+Sun's disk. Umbra-cone convergence, refraction and limb darkening are not
+modeled, since the check is of the normalization, not the shadow shape.
 
-Geometry is evaluated FROM THE PROBE FACE (not the body center), exactly as the
-illumination model does, using the run's own ``body_positions.csv`` and the face
-latitude/longitude carried in ``mesh.ply``.
+Geometry is evaluated from the probe face, the face of mesh.ply nearest
+``--lat``/``--lon``, with the Sun and primary positions of body_positions.csv.
+The engine's fraction is direct_solar / (S cos i), with
+S = 1361 W m^-2 (1 AU / d_sun)^2 and i the angle between the Sun direction and
+the radial direction through the face centroid.
 
 Usage
 -----
-    python scripts/ptm_eclipse_penumbra_check.py OUTPUT_DIR \
+    python scripts/ptm_eclipse_penumbra_check.py OUTPUT_DIR \\
         [--primary EARTH] [--lat 0 --lon 0] [--steps 80:95]
 
 Prints a per-step table of
 
     visible_fraction_true | direct_solar/full_flux (engine) | difference
 
-then an aggregate line, and exits
+over ``--steps a:b`` or, by default, every step whose true visible fraction is
+below 1, then the RMS, worst and mean of the difference over the steps with a
+partial disk (0 < fraction < 1), and exits
 
-    0  PASS      RMS <= --rms-tol AND worst <= --worst-tol
+    0  PASS      RMS <= --rms-tol and worst <= --worst-tol
     1  FAIL      one of those tolerances is exceeded
     3  REFUSED   fewer than --min-partial-samples partial-phase steps
 
-(2 is argparse's usage-error code and is deliberately not reused.)
+(2 is argparse's usage-error code and is not reused.)
 
-The REFUSED exit exists because this gate is trivially defeated by
-UNDER-SAMPLING.  The residual is a sampling-quantization error, so a coarse
-output cadence draws only a handful of partial-phase steps and is unlikely to
-land on the tail of that distribution.  Measured on the 2026-03-03 lunar
-eclipse, same engine build, same probe face, the ONLY difference being output
-cadence:
-
-    15 min cadence (144 steps):   10 partial steps, worst 0.0147, RMS 0.0095
-    75 s  cadence (1728 steps):  109 partial steps, worst 0.0406, RMS 0.0137
-
-The 15-minute arm "passes" a worst-case tolerance of 1/64 that the 75-second
-arm exceeds by 2.6x.  Nothing about the engine changed between those two rows.
-A single-number worst-case gate at low sample count therefore certifies
-nothing, so this harness refuses to render a verdict below
-``--min-partial-samples`` (default 30) instead of printing a green PASS.
-
-The tolerance is likewise stated as a PAIR.  The physically meaningful claim is
-that the residual is unbiased sampling noise, not a systematic offset:
-
-    RMS   <= 1/64 = 0.015625   the quantum of the heavyN = 64 disk sampling
-    worst <= 3/64 = 0.046875   a ~3-sigma tail excursion of that same quantum
-
-with the mean residual reported for inspection (measured -0.0002 of full flux
-at 75 s cadence -- unbiased to 4 decimal places, which is the energy-conserving
-property that actually matters for a diurnal or seasonal integration).
+The difference is a quantization error of the disk sampling. A coarse output
+cadence gives few partial-phase steps and is unlikely to sample the tail of
+its distribution, so no verdict is given below ``--min-partial-samples``
+(default 30). The default tolerances are a pair: RMS <= 1/64 = 0.015625, the
+weight of one sample at the minimum penumbral sample count of 64, and
+worst <= 3/64 = 0.046875, about a 3-sigma excursion of that quantum. The mean
+difference is printed for inspection: near zero, it means the direct energy
+over the eclipse is conserved.
 """
 
 import argparse
@@ -70,9 +56,12 @@ from ptm_eclipse_diag import (PRIMARY_RADIUS_KM, read_body_positions,  # noqa: E
 
 
 def read_ply_face_centroids(path):
-    """Face centroids [n_face, 3] in the mesh's own units, from a PTM3D
-    binary_little_endian mesh.ply (vertex: 6 doubles; face: uchar count +
-    count*int32 + float lat + float lon)."""
+    """Face centroids in the mesh's own units, shape (n_faces, 3).
+
+    The mesh.ply must be binary little-endian, with six float64 per vertex and,
+    per face, a uchar count, that many int32 indices, and float32 latitude and
+    longitude.
+    """
     import struct
     with open(path, "rb") as fh:
         header = b""
@@ -103,14 +92,18 @@ def read_ply_face_centroids(path):
         cent[i] = verts[list(idx)].mean(axis=0)
     return cent
 
-SUN_RADIUS_KM = 695700.0          # constants.cpp SUN_RADIUS
-SOLAR_CONSTANT = 1361.0           # constants.cpp SOLAR_CONSTANT
+SUN_RADIUS_KM = 695700.0          # constants.cpp SUN_RADIUS [km]
+SOLAR_CONSTANT = 1361.0           # constants.cpp SOLAR_CONSTANT [W m^-2]
 KM_PER_AU = 149597870.7           # constants.cpp KM_PER_AU
 
 
 def circle_overlap_area(r1, r2, d):
-    """Area of the lens where two disks of radii r1, r2 whose centers are d
-    apart overlap.  Standard closed form; vectorized over d."""
+    """Overlap area of two circles of radii r1 and r2 whose centers are d apart.
+
+    Planar lens formula, vectorized over d. Returns 0 for separate circles and
+    the smaller circle's area when one contains the other. Units are those of
+    the inputs squared (rad^2 for angular radii).
+    """
     r1 = np.asarray(r1, dtype=float)
     r2 = np.asarray(r2, dtype=float)
     d = np.asarray(d, dtype=float)
@@ -133,7 +126,28 @@ def circle_overlap_area(r1, r2, d):
 
 
 def visible_fraction(sun_km, primary_km, face_km, primary_radius_km):
-    """Fraction of the solar disk still visible from ``face_km`` at each step."""
+    """Fraction of the solar disk not covered by the primary, seen from a face.
+
+    Parameters
+    ----------
+    sun_km, primary_km : numpy.ndarray
+        Sun and primary positions relative to the target's center [km],
+        shape (n_steps, 3).
+    face_km : numpy.ndarray
+        Face position [km], shape (n_steps, 3).
+    primary_radius_km : float
+        Primary radius R_p [km].
+
+    Returns
+    -------
+    visible : numpy.ndarray
+        Visible fraction in [0, 1], 1 when the primary is farther than the Sun.
+    d_sun : numpy.ndarray
+        Face-Sun distance [km].
+    sep, ang_sun, ang_pri : numpy.ndarray
+        Angle between the Sun and primary centers, and the angular radii of
+        the Sun and the primary [rad].
+    """
     sun_rel = sun_km - face_km
     pri_rel = primary_km - face_km
     d_sun = np.linalg.norm(sun_rel, axis=1)
@@ -152,6 +166,7 @@ def visible_fraction(sun_km, primary_km, face_km, primary_radius_km):
 
 
 def main(argv=None):
+    """Run the check on one run directory and return 0 (pass), 1 (fail) or 3 (refused)."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("output_dir")
@@ -163,9 +178,8 @@ def main(argv=None):
     ap.add_argument("--lon", type=float, default=0.0)
     ap.add_argument("--steps", default=None,
                     help="step window 'a:b' to gate on (default: every partial step)")
-    # NOTE: the old single --tol was removed rather than aliased.  A stale
-    # invocation carrying it must fail loudly on an unrecognized argument, not
-    # silently gate on something other than what it says.
+    # There is no single --tol: a command line that gives one fails as an
+    # unrecognized argument.
     ap.add_argument("--rms-tol", type=float, default=1.0 / 64.0,
                     help="max allowed RMS |engine - truth| over partial steps, "
                          "in units of full flux (default 1/64, the heavyN=64 quantum)")
@@ -192,16 +206,15 @@ def main(argv=None):
     dlon = np.abs(((lon - args.lon + 180.0) % 360.0) - 180.0)
     face = int(np.argmin((lat - args.lat) ** 2 + dlon ** 2))
 
-    # Probe-face position in the body frame, read from the mesh itself (no
-    # assumed body radius).  Global icosphere meshes are built in KM, DEM/site
-    # meshes in METERS -- the same |c| > 10000 discriminator the engine uses
-    # (kmToNativeScale) converts to km here.
+    # Probe-face position from the mesh itself, converted to km. Centroids more
+    # than 10,000 units from the center are in meters, as in the engine's
+    # kmToNativeScale.
     cent = read_ply_face_centroids(os.path.join(out, "mesh.ply"))
     fc = cent[face]
     r_native = float(np.linalg.norm(fc))
     fc_km = fc / 1000.0 if r_native > 10000.0 else fc
     r_body = float(np.linalg.norm(fc_km))
-    if args.body_radius_km is not None:      # explicit override for cross-checks
+    if args.body_radius_km is not None:      # Rescale the face position to this radius
         fc_km = fc_km / r_body * args.body_radius_km
         r_body = args.body_radius_km
     face_dir = fc_km / np.linalg.norm(fc_km)
@@ -212,7 +225,7 @@ def main(argv=None):
     full = SOLAR_CONSTANT / (d_sun / KM_PER_AU) ** 2   # W/m^2 at normal incidence
 
     ds = read_series(out, "direct_solar", face, n)
-    # cos(incidence) at the probe face, from the run's own geometry.
+    # cos(incidence) at the probe face, with the radial direction as its normal.
     sun_rel = sun - face_km
     sun_dir = sun_rel / np.linalg.norm(sun_rel, axis=1)[:, None]
     cos_inc = np.clip(np.einsum("ij,ij->i", sun_dir, np.broadcast_to(face_dir, (n, 3))), 0.0, 1.0)
