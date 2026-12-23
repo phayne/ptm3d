@@ -37,8 +37,11 @@ GPU_TIMING_RE = re.compile(
 
 def write_variant(src: Path, dst: Path, out_dir: Path,
                   use_gpu: bool, use_map: bool) -> None:
-    """Write a copy of ``src`` with thermal.use_gpu, thermal.use_default_property_map
-    and output.directory set."""
+    """Write a copy of ``src`` to ``dst`` with three keys set.
+
+    The keys are thermal.use_gpu, thermal.use_default_property_map and
+    output.directory.
+    """
     cfg = yaml.safe_load(src.read_text())
     cfg.setdefault("thermal", {})
     cfg["thermal"]["use_gpu"] = use_gpu

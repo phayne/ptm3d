@@ -24,8 +24,8 @@ checks:
       illumination_gpu_fallback_pass=none.
 
 Needs an OpenCL build of ptm_thermal_sim and the Moon SPICE kernels. No GPU is
-used. A binary without OpenCL support prints SKIP and exits 2. Exits 0 when every
-check passes and 1 otherwise.
+used. A binary whose --list-gpu-devices probe reports no OpenCL support or exits
+nonzero prints SKIP and exits 2. Exits 0 when every check passes and 1 otherwise.
 
 Usage: python3 scripts/test_gpu_host_parity.py [--binary build/bin/ptm_thermal_sim] [--keep DIR]
 """
@@ -58,9 +58,10 @@ def read_core_vertices():
 def write_ring(path, verts):
     """Write an ASCII PLY occluder ring around the crater.
 
-    The annulus spans 1.5-8 km from the mean vertex position, in 16 rings of 64
-    points, and rises from 20 m above the local sphere at its inner edge to 470 m
-    at its outer edge.
+    The annulus spans 1.5-8 km from the mean vertex position, in 17 rings of 64
+    points (16 bands of triangles) spaced as (i/16)^1.5, and rises linearly with
+    radius from 20 m above the sphere through the mean vertex at its inner edge
+    to 470 m at its outer edge.
 
     Parameters
     ----------
@@ -103,8 +104,11 @@ def write_ring(path, verts):
 
 
 def config(out, ring, use_gpu):
-    """YAML text of an illumination-only run: 36 frames over 29.53 days, output to ``out``,
-    with the occluder ``ring`` if given and illumination.use_gpu from ``use_gpu``."""
+    """YAML text of an illumination-only run of 36 frames over 29.53 days.
+
+    Output goes to ``out``, the occluder ``ring`` is used if given, and
+    illumination.use_gpu is set from ``use_gpu``.
+    """
     occ = f"  occluder_file: {ring}\n" if ring else ""
     return ("simulation:\n  start_time: '2026-04-05T00:00:00'\n  duration_days: 29.53\n"
             f"  timesteps: {FRAMES}\n  body: Moon\n"
@@ -145,6 +149,7 @@ def main():
     fails = 0
 
     def check(name, ok, detail=""):
+        """Print one check line, with ``detail`` when it fails, and count a failure."""
         nonlocal fails
         print(f"  [{name}] {'PASS' if ok else 'FAIL'}" + (f"  {detail}" if detail and not ok else ""))
         fails += not ok
@@ -156,6 +161,11 @@ def main():
         write_ring(ring, read_core_vertices())
 
         def run(name, env_extra, use_gpu, with_ring=True):
+            """Run one case and return its exit code, log text and output directory.
+
+            ``env_extra`` is added after the inherited PTM_ILLUM_* and host-kernel
+            variables are removed. ``with_ring`` adds the occluder ring.
+            """
             out = work / name
             cfg = work / f"{name}.yaml"
             cfg.write_text(config(out, ring if with_ring else None, use_gpu))

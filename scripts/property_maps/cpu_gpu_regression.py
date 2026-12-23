@@ -26,8 +26,11 @@ import yaml
 
 def write_yaml(src_yaml: Path, dst_yaml: Path,
                output_dir: Path, use_gpu: bool, use_map: bool) -> None:
-    """Write a copy of ``src_yaml`` with thermal.use_gpu, thermal.use_default_property_map
-    and output.directory set."""
+    """Write a copy of ``src_yaml`` to ``dst_yaml`` with three keys set.
+
+    The keys are thermal.use_gpu, thermal.use_default_property_map and
+    output.directory.
+    """
     cfg = yaml.safe_load(src_yaml.read_text())
     cfg.setdefault("thermal", {})
     cfg["thermal"]["use_gpu"] = use_gpu

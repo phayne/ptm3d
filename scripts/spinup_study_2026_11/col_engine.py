@@ -7,8 +7,10 @@ and the heat capacity polynomial cp(T) (Hayne et al., 2017), solves the surface
 energy balance F + k0 (T1 - T0)/dz0 = eps sigma T0^4 for T0 by Newton iteration,
 advances the interior nodes by Crank-Nicolson, sets the bottom node from the heat
 flow Qb, and holds every node at or above T_geo = (Qb/(eps sigma))^(1/4).
-Properties are the engine's Moon values (planetary_properties.h). The module also
-reads PTMT column state files and writes a new column into a copy of one.
+Properties are the engine's Moon values (planetary_properties.h). The conductive
+flux at the surface is a two-point difference, as in the engine, not the
+three-point form of Hayne et al. (2017, Eq. A24). The module also reads PTMT
+column state files and writes a new column into a copy of one.
 """
 import numpy as np, numba as nb
 
@@ -29,7 +31,8 @@ class Grid:
     Parameters
     ----------
     z : array_like
-        Node depths [m], node 0 at the surface.
+        Node depths [m], node 0 at the surface. Normally the run's own grid, from
+        statistics/_raw/depth_grid.bin (score.grid).
     Qb : float
         Interior heat flow [W m^-2].
 
@@ -74,8 +77,9 @@ def _substep(T, F, dt, z, dz, g1, g2, kc, rho, R350, Qb, Tgeo, a, b, c, d, k, cp
         k[i] = kc[i] * (1.0 + R350 * Ti * Ti * Ti)
         cp[i] = -3.6125 + Ti * (2.7431 + Ti * (2.3616e-3 + Ti * (-1.2340e-5 + Ti * 8.9093e-9)))
     # Surface energy balance by Newton iteration (solveSurfaceBC), seeded at max(T1, T_eq).
-    # Stops when |f| / (4 eps sigma T^3) <= 1e-4 K, after at most 10 iterations. Each step
-    # is limited to between half and four times the current temperature.
+    # Stops when |f| / (4 eps sigma T^3) <= 1e-4 K, tested from the second iteration on, or
+    # after 10 iterations. Each new iterate is clamped to between half and four times the
+    # previous one (solveSurfaceBC allows up to five times, a limit not reached from this seed).
     es = EPS * SIG; T1 = T[1]; k0 = k[0]; dz0 = dz[0]
     Tn = T1
     if F > 0.0:

@@ -7,9 +7,10 @@ Evaluates premarch.torus_flux at the table's own sample epochs, without the
 distance correction, and prints its largest difference from the table. Then
 evaluates it with the correction at the epochs of the first 960 steps (8 lunations)
 of an engine run's absorbed flux (a PTMFLXR1 file written with PTM_DUMP_ABSORBED)
-and prints, for each lunation and for all 8, the mean flux of both, the largest and
+and prints, for each lunation, the mean flux of both, the largest and
 99th-percentile absolute difference of the per-face means [W m^-2], and the
-99th-percentile relative difference over faces with a mean above 1 W m^-2.
+99th-percentile relative difference over faces with a mean above 1 W m^-2,
+then the same differences over all 8 lunations.
 """
 import sys,numpy as np; sys.path.insert(0,'/Users/paha3326/projects/spinup_2026-11-08/tools'); import premarch as PM
 K='/Users/paha3326/projects/spinup_2026-11-08'; w=sys.argv[1]

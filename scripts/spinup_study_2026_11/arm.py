@@ -114,7 +114,7 @@ def main():
     finally:
         subprocess.run(['rm', '-rf', lk])
     # Provenance line: engine md5, commit of the working tree (+dirty), statistics file count
-    md5 =hashlib.md5(open(exe, 'rb').read()).hexdigest()
+    md5 = hashlib.md5(open(exe, 'rb').read()).hexdigest()
     sha = subprocess.run([GIT, '-C', W, 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True).stdout.strip()
     dirty = subprocess.run([GIT, '-C', W, 'status', '--porcelain', '--untracked-files=no'], capture_output=True,
                            text=True).stdout.strip()

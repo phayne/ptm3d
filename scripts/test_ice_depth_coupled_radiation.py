@@ -76,6 +76,11 @@ def config(work, label, threads, radiation, depths_file=None):
         Turn on radiation exchange with coupling re-thermal.
     depths_file : pathlib.Path, optional
         Depths at which the site series are recorded.
+
+    Returns
+    -------
+    pathlib.Path
+        The config file, ``work/<label>.yaml``.
     """
     cfg = {
         "simulation": {"start_time": "2026-04-05T00:00:00", "duration_days": 29.53,
@@ -186,6 +191,17 @@ def worst_reconstruction(rundir, site, face, n_eq):
     Nodes j >= 1 are compared. A node where both are 0 (colder than 30 K for the
     whole window) is not counted. Node 0 is skipped, since the accumulator holds
     the solved surface node and the series the re-evaluated output surface.
+
+    Parameters
+    ----------
+    rundir : pathlib.Path
+        Run directory.
+    site : str
+        Site name of the recorded depth series.
+    face : int
+        Facet index of the site.
+    n_eq : int
+        First interval of the accumulation window, from the engine log.
 
     Returns
     -------
