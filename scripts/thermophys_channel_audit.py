@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
-"""Measure which thermophysical config keys actually reach the solver.
+"""Check which thermophysical config keys and options change the solution.
 
-For every key that claims to set a material property, run the engine twice --
-once at the body default, once at a deliberately different value -- and report
-the temperature-field difference. A key whose max |dT| over all faces is
-identically zero did not reach the solver, whatever the log said.
+Each case in ``CASES`` runs ``ptm_thermal_sim`` on an example config with
+dotted YAML overrides, removed keys or extra command-line arguments, and
+compares the ``statistics/temperature_{max,min,avg}.bin`` fields with those of
+its reference case. A key whose arm differs from its reference by zero on
+every facet did not reach the solver, whatever the log reports. The ``expect``
+label of a case (LIVE, DEAD, ~SAME, IDENTICAL, ?) is printed for the reader
+and is not checked.
 
-This exists because a log line that says "override applied" is not evidence:
-The built-in-body override and geothermal heat-flow defects are cases where the banner announced a
-change the solver never saw.
+Under ``--workdir`` the script writes the configs to ``configs/<tag>/``, the
+engine logs to ``configs/logs/``, the runs to ``out/<tag>/<case>/`` and the
+results to ``results_<tag>.json``, and it creates the uniform per-face maps
+and heat-flow mask the cases name (1280 facets, the ico3 mesh of the Moon
+example). A case whose ``temperature_max.bin`` exists is not run again unless
+``--force`` is given. Reference cases are added to the selection as needed.
+The exit status is 0 whether or not the engine runs succeed. An unknown
+``--case`` raises KeyError.
 
 Usage (from the repository root):
 
     python3 scripts/thermophys_channel_audit.py --list
     python3 scripts/thermophys_channel_audit.py --engine build-cpu/bin/ptm_thermal_sim \
-        --workdir ~/projects/thermophys-audit --case ks_override
-
-Every case is one entry in CASES below: a base config, a set of dotted YAML
-overrides and/or extra CLI arguments, and the arm it is compared against.
+        --workdir <dir> --case ks_override
 """
 
 from __future__ import annotations
@@ -45,6 +50,8 @@ AST_BASE = "examples/quickstart_asteroid_diurnal.yaml"
 # --- config plumbing ---------------------------------------------------------
 
 def set_dotted(config, dotted, value):
+    """Set a dotted key such as ``thermal.thermal_m`` in a nested dict,
+    creating or replacing intermediate sections that are not dicts."""
     node = config
     parts = dotted.split(".")
     for part in parts[:-1]:
@@ -57,6 +64,7 @@ def set_dotted(config, dotted, value):
 
 
 def del_dotted(config, dotted):
+    """Remove a dotted key from a nested dict if it is present."""
     node = config
     parts = dotted.split(".")
     for part in parts[:-1]:
@@ -70,7 +78,36 @@ def del_dotted(config, dotted):
 
 def run_arm(engine, base, overrides, drops, extra_args, outdir, cfgdir, name,
             force=False):
-    """Run one arm; return (outdir, log_text, returncode, seconds)."""
+    """Write the config of one case and run the engine on it.
+
+    Parameters
+    ----------
+    engine : pathlib.Path
+        Engine executable.
+    base : str
+        Example config, relative to the repository root.
+    overrides : dict
+        Dotted keys and values set on top of ``base``.
+    drops : list of str
+        Dotted keys removed before the overrides are applied.
+    extra_args : list of str
+        Arguments appended to ``--config <cfg> --output <outdir>``.
+    outdir : str or pathlib.Path
+        Output directory of the run.
+    cfgdir : str or pathlib.Path
+        Directory for the config. The log goes to ``<cfgdir>/../logs``.
+    name : str
+        Base name of the config and log files.
+    force : bool, optional
+        Run even if ``<outdir>/statistics/temperature_max.bin`` exists,
+        default False.
+
+    Returns
+    -------
+    tuple
+        (outdir, log text, engine return code, run time [s]). A run that is
+        skipped returns its saved log, return code 0 and 0.0 s.
+    """
     outdir = Path(outdir)
     cfg_path = Path(cfgdir) / f"{name}.yaml"
     log_path = Path(cfgdir).parent / "logs" / f"{name}.log"
@@ -99,6 +136,12 @@ def run_arm(engine, base, overrides, drops, extra_args, outdir, cfgdir, name,
 
 
 def read_bin(path, n=None):
+    """Read a per-face statistics file as float64.
+
+    The file is a little-endian uint32 count followed by that many float32.
+    A file whose length does not match its count is read as float32 from the
+    first byte. ``n`` is not used.
+    """
     data = Path(path).read_bytes()
     count = struct.unpack("<I", data[:4])[0]
     if len(data) == 4 + count * 4:
@@ -109,16 +152,28 @@ def read_bin(path, n=None):
 
 
 def field(outdir, which="max"):
+    """Per-face ``temperature_<which>`` statistic of a run [K]."""
     return read_bin(Path(outdir) / "statistics" / f"temperature_{which}.bin")
 
 
 def md5(path):
+    """MD5 hex digest of a file."""
     h = hashlib.md5()
     h.update(Path(path).read_bytes())
     return h.hexdigest()
 
 
 def compare(ref_dir, arm_dir):
+    """Differences between the temperature statistics of two runs.
+
+    Returns
+    -------
+    dict
+        For each of max, min and avg the largest |dT| [K], the mean dT [K] and
+        both medians, the median diurnal amplitude (max - min) of each run,
+        the MD5 of both ``temperature_max.bin`` files and whether they are
+        equal (``bytes_identical``).
+    """
     out = {}
     for which in ("max", "min", "avg"):
         a = field(ref_dir, which)
@@ -130,7 +185,7 @@ def compare(ref_dir, arm_dir):
             "ref_median": float(np.median(a)),
             "arm_median": float(np.median(b)),
         }
-    # diurnal amplitude, median over faces
+    # Median over facets of the amplitude max - min
     amp_a = np.median(field(ref_dir, "max") - field(ref_dir, "min"))
     amp_b = np.median(field(arm_dir, "max") - field(arm_dir, "min"))
     out["amplitude_median"] = {"ref": float(amp_a), "arm": float(amp_b),
@@ -142,11 +197,12 @@ def compare(ref_dir, arm_dir):
 
 
 # --- the cases ----------------------------------------------------------------
-# Each: base config, overrides applied on top of the REFERENCE arm's config.
-# "ref" names another case (or "base") whose run is the comparison arm.
+# Each case applies its overrides to its own base config. "ref" names the case
+# whose run it is compared with, None for a reference case.
 
 def C(name, base, overrides=None, drops=None, args=(), ref="moon_base",
       note="", expect="LIVE"):
+    """One case of ``CASES`` as a dict."""
     return dict(name=name, base=base, overrides=overrides or {}, drops=drops or [],
                 args=list(args), ref=ref, note=note, expect=expect)
 
@@ -185,7 +241,7 @@ CASES = [
       {"thermophysical.use_default_albedo": False},
       note="sets only the albedo_explicit flag"),
 
-    # ---- thermophysical: plainly-named keys (unread-config-key suspects) ---------------
+    # ---- thermophysical: plain names without _override ---------------------
     C("plain_albedo", MOON_BASE, {"thermophysical.albedo": 0.30},
       note="plain name, not *_override", expect="DEAD"),
     C("plain_emissivity", MOON_BASE, {"thermophysical.emissivity": 0.80},
@@ -236,18 +292,11 @@ CASES = [
     C("h_parameter_map", MOON_BASE, {"thermal.h_parameter_map": "HMAP"},
       note="uniform H=0.30 m map", expect="LIVE"),
 
-    # ---- the per-face-H equivalence discriminator ---------------------------
-    # A UNIFORM per-face H map states exactly the same physics as the scalar
-    # H_override, so on any path that honors both they must agree. This is the
-    # check that catches a silent no-op: "the map loaded" is a log line, "the
-    # map changed the answer, by the right amount" is evidence.
-    #
-    # TWO tolerances, deliberately. The map is float32 on disk, so a YAML 0.03
-    # and a map 0.03 are NOT the same number (0.03 has no exact binary32 form);
-    # that pair can only be compared to round-off. 0.03125 = 2^-5 IS exact in
-    # both, so that pair must be BYTE-IDENTICAL -- which is the stronger claim,
-    # and the one that proves the two channels reach the same code rather than
-    # merely landing nearby.
+    # ---- per-face H map against the scalar H_override -----------------------
+    # A uniform H map and the same scalar H describe the same column, so the
+    # two must agree. The map is float32 on disk and 0.03 has no exact binary32
+    # form, so that pair agrees only to round-off. 0.03125 = 2^-5 is exact in
+    # both, so that pair is expected to give identical output.
     C("h_map_0p06", MOON_BASE, {"thermal.h_parameter_map": "HMAP06"},
       note="uniform H = the Moon default 0.06 m; must equal moon_base to f32",
       expect="~SAME"),
@@ -304,14 +353,14 @@ CASES = [
     C("gb_ks_override", AST_BASE, {"thermophysical.ks_override": 0.03333333},
       ref="ast_base", note="*_override on a generic body"),
 
-    # ---- the two TI conventions on the asteroid (phase 3a's TI pair) -------
+    # ---- the two thermal-inertia options on the asteroid --------------------
     C("ast_ti200_flag", AST_BASE, args=["--thermal-inertia", "200"], ref="ast_base"),
     C("ast_ti200_const", AST_BASE, args=["--constant-thermal-inertia", "200"],
       ref="ast_base"),
 
-    # ---- the gb_* forwarding still uses the 6-decimal setter --------
-    # generic_body.surface.ks and thermophysical.ks_override request the SAME
-    # physical value; only the second travels at full precision.
+    # ---- precision of small ks values ---------------------------------------
+    # generic_body.surface.ks and thermophysical.ks_override set the same
+    # value. Each pair checks that both routes give the same result.
     C("prec_gb_ks", AST_BASE, {"generic_body.surface.ks": 1.2345e-5,
                                "generic_body.surface.kd": 1.2345e-5},
       ref="ast_base", note="ks 1.2345e-5 via generic_body.surface"),
@@ -325,7 +374,7 @@ CASES = [
                                      "thermophysical.kd_override": 4e-7},
       ref="ast_base", note="the SAME tiny ks via *_override", expect="?"),
 
-    # ---- the OTHER CPU path: legacy scalar Model::run -----------------------
+    # ---- scalar CPU solver (--no-simd-batch) --------------------------------
     C("scalar_base", MOON_BASE, args=["--no-simd-batch"], ref=None,
       note="Moon, legacy scalar CPU solver (reference)"),
     C("scalar_ks_override", MOON_BASE, {"thermophysical.ks_override": 0.00296},
@@ -348,10 +397,12 @@ CASES = [
 
 
 def by_name():
+    """Cases keyed by name."""
     return {c["name"]: c for c in CASES}
 
 
 def main(argv=None):
+    """Command-line entry point. Returns 0."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", default="build-cpu/bin/ptm_thermal_sim")
     ap.add_argument("--workdir", default=str(Path.home() / "projects/thermophys-audit"))
@@ -374,22 +425,19 @@ def main(argv=None):
     cfgdir.mkdir(parents=True, exist_ok=True)
     outroot.mkdir(parents=True, exist_ok=True)
 
-    # a heat-flow mask covering every face of the ico3 mesh
+    # Heat-flow mask listing every facet of the ico3 mesh
     mask = work / "heatmask_all_faces.txt"
     if not mask.exists():
         mask.write_text("\n".join(str(i) for i in range(1280)) + "\n")
-    # uniform per-face property maps (binary float32, one value per face)
+    # Uniform per-face maps, one little-endian float32 per facet
     timap = work / "ti_map_200_ico3.bin"
     if not timap.exists():
         timap.write_bytes(np.full(1280, 200.0, dtype="<f4").tobytes())
     hmap = work / "h_map_0p30_ico3.bin"
     if not hmap.exists():
         hmap.write_bytes(np.full(1280, 0.30, dtype="<f4").tobytes())
-    # The equivalence pair: a uniform map at the body default (0.06 m) and one
-    # at the swept value (0.03 m). float32 on disk, so the literals are chosen
-    # to round-trip exactly in binary32 -- 0.03 does not, which is precisely why
-    # the scalar arm below reads its target back out of the file rather than
-    # trusting the YAML literal.
+    # Uniform H maps at the lunar default 0.06 m, at 0.03 m and at 0.03125 m.
+    # Only 0.03125 is exact in float32.
     hmap06 = work / "h_map_0p06_ico3.bin"
     if not hmap06.exists():
         hmap06.write_bytes(np.full(1280, 0.06, dtype="<f4").tobytes())
@@ -408,7 +456,7 @@ def main(argv=None):
 
     todo = CASES if not args.case else [by_name()[n] for n in args.case]
     names = {c["name"] for c in todo}
-    # always run the reference arms the selected cases need
+    # Add the reference cases the selected cases need, ahead of them
     for c in list(todo):
         ref = c.get("ref")
         while ref and ref not in names:

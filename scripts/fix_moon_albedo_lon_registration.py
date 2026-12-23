@@ -1,35 +1,26 @@
 #!/usr/bin/env python3
-"""Re-register the lunar Bond-albedo FITS map that is offset 180 deg in longitude.
+"""Re-register a lunar Bond-albedo FITS map that is offset 180 deg in longitude.
 
-BUG: ``data/albedo_maps/Moon-BondAlbedo.fits`` is a mislabeled data file.
-Its WCS header declares ``CRVAL1=0, CRPIX1=1, CDELT1=1`` -- i.e. image column 0 =
-IAU_MOON longitude 0 (east-positive, 0..360). But the raster data is actually laid
-out as a "-180..180 centered" world map: IAU longitude 0 (the mean sub-Earth prime
-meridian) sits at the *center* column (col 180), not column 0. The engine's FITS
-reader (``src/cpp/maps/fits_reader.cpp:193``) honors the (wrong) header, so the
-albedo is sampled 180 deg off: the dark nearside maria land on the bright farside
-highlands and vice-versa.
+The header of the lunar map declares column 0 at IAU_MOON longitude 0,
+increasing east over 0-360 deg. A copy whose raster is centered on longitude 0
+puts the dark nearside maria on the bright farside highlands. The engine reads
+the header, so the fault is in the data file. The Europa maps use the same
+header convention and are registered correctly, so the loader is not changed.
 
-Ground truth used to prove it (summarized in docs/KNOWN_LIMITATIONS.md):
-  * The topographic mesh (topo_moon_ico*.bin) is CORRECT vs IAU_MOON -- South
-    Pole-Aitken basin (53S, 191E) is the deepest point (-5.9 km), every nearside
-    mare is low, the farside is high.
-  * As loaded, the albedo has nearside maria BRIGHT and farside highlands DARK --
-    physically impossible. A +180 deg longitude roll makes the maria dark
-    (Bond albedo ~0.07-0.09) and highlands bright, matching reality.
-  * The Europa FITS (SAME loader, SAME CRVAL1=0 convention) registers CORRECTLY,
-    so this is a data problem specific to the Moon file, NOT a loader bug. Patching
-    the shared loader would misregister Europa (NOT do-no-harm).
-
-FIX: roll the image data by half its width (nx/2 = 180 columns) so the data matches
-its own 0..360-east WCS header and IAU_MOON. Latitude is untouched (it is correct).
-The original is backed up to ``<name>.orig-mislabeled-180`` before writing.
-
-This script is idempotent-guarded: it refuses to roll a map that already passes the
-maria-dark physical test (so re-running cannot re-break a corrected file).
+The script samples five maria and five highland points at their IAU
+coordinates. If the highlands are already brighter (contrast > 0) it changes
+nothing. Otherwise it fills longitude columns that are constant in latitude
+(the wrap-seam fill) by cyclic linear interpolation, so that they do not end
+up inside the map, rolls the raster by half its width, and checks that the
+maria are now darker. It then copies the original to
+``<fits>.orig-mislabeled-180`` (once), writes the rolled map with the original
+header, data type and a HISTORY card, and prints notes on derived files.
+Exit status 0 when the map passes, would be written (``--dry-run``) or was
+written, and 1 when the file is missing or the roll does not make the maria
+darker. Requires astropy.
 
 Usage:
-  python3 scripts/fix_moon_albedo_lon_registration.py \
+  python3 scripts/fix_moon_albedo_lon_registration.py
       [--fits data/albedo_maps/Moon-BondAlbedo.fits] [--dry-run]
 """
 import argparse
@@ -39,17 +30,17 @@ import sys
 import numpy as np
 from astropy.io import fits
 
-# Authoritative IAU_MOON (mean-Earth/polar, east-positive 0..360) anchors.
-# Maria are dark + low; highlands are bright. (SPA is farside-but-dark, so it is
-# deliberately excluded from the highland set.)
-MARIA = [  # (lat, lon_east) -- expected DARK
+# Reference points in IAU_MOON (mean Earth/polar axis), (lat, east lon) [deg].
+# Maria are dark and highlands bright. The South Pole-Aitken basin is dark
+# farside terrain and is not a highland point.
+MARIA = [  # expected dark
     (28.0, 17.5),   # Mare Serenitatis
     (32.8, 344.4),  # Mare Imbrium
     (17.0, 58.4),   # Mare Crisium
     (20.0, 302.0),  # Oceanus Procellarum
     (8.5, 31.4),    # Mare Tranquillitatis
 ]
-HIGHLANDS = [  # (lat, lon_east) -- expected BRIGHT
+HIGHLANDS = [  # expected bright
     (0.0, 180.0),   # farside highlands (anti-sub-Earth)
     (-4.4, 202.6),  # Korolev region (farside highlands)
     (0.0, 160.0),
@@ -59,9 +50,22 @@ HIGHLANDS = [  # (lat, lon_east) -- expected BRIGHT
 
 
 def _sample(data, lat, lon):
-    """Nearest-pixel sample honoring header CRVAL1=0/CRVAL2=-90, CDELT=1, east-lon.
+    """Nearest-pixel value of a global map at one point.
 
-    Row 0 = lat -90 (CRVAL2=-90 at CRPIX2=1); col 0 = lon 0 east (CRVAL1=0).
+    The header is not read. The map is assumed to span latitude -90 to 90 deg
+    from row 0 and east longitude 0 to 360 deg from column 0.
+
+    Parameters
+    ----------
+    data : ndarray, shape (ny, nx)
+        Map.
+    lat, lon : float
+        Latitude and east longitude [deg].
+
+    Returns
+    -------
+    float
+        Map value.
     """
     ny, nx = data.shape
     r = int(np.clip(round((lat + 90.0) * (ny / 180.0)), 0, ny - 1))
@@ -70,21 +74,44 @@ def _sample(data, lat, lon):
 
 
 def _contrast(data):
-    """highland_mean - maria_mean. Physically must be > 0 (maria darker)."""
+    """Mean maria and highland values and their contrast.
+
+    Parameters
+    ----------
+    data : ndarray, shape (ny, nx)
+        Map, sampled as in ``_sample``.
+
+    Returns
+    -------
+    tuple of float
+        (maria mean, highland mean, highland mean - maria mean). A correctly
+        registered map has a positive contrast.
+    """
     m = np.mean([_sample(data, la, lo) for la, lo in MARIA])
     h = np.mean([_sample(data, la, lo) for la, lo in HIGHLANDS])
     return m, h, h - m
 
 
 def _heal_constant_columns(data):
-    """Replace fill columns (constant across latitude = the wrap-seam fill) with a
-    cyclic linear interpolation of the nearest real columns, per row.
+    """Fill the columns that are constant in latitude from their neighbors.
 
-    The source map fills its longitude wrap seam (edge columns) with the constant
-    default albedo. Those edge fills are healed by the engine at load. But a 180 deg
-    roll would relocate them to the map interior, where the engine's edge-only healer
-    would leave them as a visible 2-deg seam. Healing here (before rolling) keeps the
-    corrected map seamless everywhere. Returns (healed_data, n_healed).
+    The source map fills its edge columns, the longitude wrap seam, with a
+    constant albedo. The engine fills edge columns when it loads a map, but a
+    roll by half the width moves them to the middle of the map, where the
+    engine leaves them. Each constant column (standard deviation below 1e-9)
+    is replaced, row by row, by linear interpolation between the nearest
+    other columns on either side, cyclic in longitude.
+
+    Parameters
+    ----------
+    data : ndarray, shape (ny, nx)
+        Map.
+
+    Returns
+    -------
+    tuple
+        (filled map, number of columns filled). The input is returned
+        unchanged when no column, or every column, is constant.
     """
     ny, nx = data.shape
     fill = np.std(data, axis=0) < 1e-9  # constant columns
@@ -97,7 +124,7 @@ def _heal_constant_columns(data):
     real_idx = np.where(real)[0]
     out = data.copy()
     for c in np.where(fill)[0]:
-        # nearest real column to the left and right on the cyclic axis
+        # Nearest non-constant columns on each side, cyclic in longitude
         left = real_idx[real_idx < c]
         left = left[-1] if left.size else real_idx[-1]
         right = real_idx[real_idx > c]
@@ -110,6 +137,7 @@ def _heal_constant_columns(data):
 
 
 def main(argv=None):
+    """Command-line entry point. Returns 0, or exits with status 1 on failure."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--fits",
@@ -124,7 +152,7 @@ def main(argv=None):
         sys.exit(f"ERROR: FITS not found: {path}")
 
     with fits.open(path) as hdul:
-        orig_dtype = hdul[0].data.dtype  # preserve storage precision (do-no-harm)
+        orig_dtype = hdul[0].data.dtype  # written back in the same data type
         data = hdul[0].data.astype(np.float64)
         header = hdul[0].header.copy()
 
@@ -144,15 +172,13 @@ def main(argv=None):
               "not the known-mislabeled file. No changes made.")
         return 0
 
-    # Heal the wrap-seam fill columns BEFORE rolling so they do not land in the map
-    # interior (where the engine's edge-only seam healer would leave them).
+    # Fill the seam columns before the roll moves them to the middle of the map
     healed, n_fill = _heal_constant_columns(data)
     if n_fill:
         print(f"[fix-moon-albedo] healed {n_fill} constant fill column(s) "
               "(wrap seam) before rolling")
 
-    # Roll longitude by exactly half the width. For a 0..360 map mislabeled as a
-    # -180..180-centered raster, the correction is a structural half-width roll.
+    # A raster centered on longitude 0 is corrected by a roll of half the width
     if nx % 2 != 0:
         print(f"[fix-moon-albedo] WARNING: width {nx} is odd; rolling by {nx // 2} "
               "columns (half-width); verify the anchor test result below.")
@@ -172,7 +198,7 @@ def main(argv=None):
               "+180 deg longitude misregistration; roll fixes it.")
         return 0
 
-    # Back up the ORIGINAL bytes (copy, not move) so provenance is preserved.
+    # Copy the original once. An existing backup is not overwritten.
     backup = path + ".orig-mislabeled-180"
     if not os.path.exists(backup):
         import shutil
@@ -181,8 +207,7 @@ def main(argv=None):
     else:
         print(f"[fix-moon-albedo] backup already exists -> {backup} (not overwritten)")
 
-    # Preserve the header (CRVAL1=0 is now HONEST for the rolled data) and record
-    # the correction in HISTORY so the provenance is not silent.
+    # The header now describes the rolled data. A HISTORY card records the roll.
     header.add_history("Rolled longitude axis by nx/2 (+180 deg) to correct "
                        "a -180..180-centered raster mislabeled as 0..360 east. "
                        "Now data col 0 = IAU_MOON lon 0. "

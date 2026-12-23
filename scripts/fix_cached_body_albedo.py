@@ -1,59 +1,28 @@
 #!/usr/bin/env python3
 """Rewrite cached ``body_config.yaml`` albedos from geometric p_V to Bond.
 
-WHAT WAS WRONG
---------------
+The engine reads ``generic_body.surface.albedo`` as a Bond albedo and absorbs
+a fraction 1 - albedo of the insolation. Cached body files written from SBDB
+hold the geometric albedo p_V in that field. For every
+``<cache>/bodies/*/body_config.yaml`` this script converts it with
+``horizons.albedo.bond_albedo_from_pv``, A_B = p_V (0.290 + 0.684 G) (Bowell et
+al., 1989), and rewrites the file in place with ``albedo`` (the Bond value),
+``albedo_type: bond``, ``albedo_geometric_pv``, ``albedo_slope_parameter_g``
+and ``albedo_provenance``, which records where G came from.
 
-``generic_body.surface.albedo`` is a BOND albedo to the engine: it computes
-``1 - albedo`` and multiplies the solar constant by it
-(``thermal_model.cpp:2906``).  ``BodyConfigWriter._default_surface`` wrote
-SBDB's GEOMETRIC albedo p_V into that field, emitted a ``logger.warning`` about
-it, and wrote it anyway.  Every ``body_config.yaml`` in
-``data/horizons_cache/bodies`` was produced that way, and the Asteroid card
-copied the value straight into a run configuration.
-
-A warning in a log is not a guard.  On 2026-08-27 a generated (101955) Bennu
-configuration reached a run carrying ``surface.albedo: 0.044``, which is
-Bennu's p_V; its Bond albedo is 0.0118.
-
-WHAT THIS DOES
---------------
-
-For each cached body it converts ``surface.albedo`` with
-``horizons.albedo.bond_albedo_from_pv`` -- A_B = p_V x (0.290 + 0.684 G),
-Bowell et al. 1989 -- and rewrites the file with:
-
-    albedo:                    the Bond albedo
-    albedo_type:               "bond"          <- so no later reader guesses
-    albedo_geometric_pv:       the p_V it came from
-    albedo_slope_parameter_g:  the G used
-    albedo_provenance:         one line saying which, and whether G was assumed
-
-G comes from SBDB when ``--online`` is given (the default), and from the IAU
-default 0.15 when it is not, or when SBDB publishes none.  Which one was used
-is recorded per body; it is never silently substituted.
-
-IDEMPOTENT.  A file that already says ``albedo_type: bond`` is left alone and
-reported as already done.
-
-⚠️ THIS CHANGES WHAT A CACHED BODY MEANS, and one consumer wants the OTHER
-convention.  a flyby campaign driver (research tooling) reads the same field
-(``albedo=float(gb['surface']['albedo'])``) and
-uses it as the GEOMETRIC albedo p -- deliberately; its comment at lines 79-83
-says so, and its Hapke single-scattering albedos ``w`` are calibrated to
-reproduce those p values.  Running this over the EMA campaign's cache would
-silently change the number that campaign is built on.  So:
-
-  * the default target is the repository's own cache
-    (``<repo>/data/horizons_cache``), which is what the GUI reads;
-  * any other target must be named explicitly with ``--cache-dir``;
-  * ``--dry-run`` prints the table and writes nothing.
+G is the SBDB value for the body, or the default 0.15 when SBDB publishes none
+or ``--offline`` is given. A file that already has ``albedo_type: bond`` is
+left alone, and a body whose SBDB lookup fails or whose albedo is not a usable
+p_V is reported and not rewritten. Other tools may read ``surface.albedo`` as
+a geometric albedo, so the default target is this repository's cache and any
+other cache must be named with ``--cache-dir``. A table of every body is
+printed. The exit status is 0, or 2 when ``<cache>/bodies`` is not a directory.
 
 Usage::
 
     python3 scripts/fix_cached_body_albedo.py --dry-run
     python3 scripts/fix_cached_body_albedo.py
-    python3 scripts/fix_cached_body_albedo.py --offline      # IAU default G
+    python3 scripts/fix_cached_body_albedo.py --offline
 """
 
 from __future__ import annotations
@@ -76,10 +45,26 @@ SBDB_API_URL = "https://ssd-api.jpl.nasa.gov/sbdb.api"
 
 
 def sbdb_slope_parameter(query, timeout=20):
-    """SBDB's fitted G for this body, or ``None`` if it publishes none.
+    """Slope parameter G of a body from the JPL SBDB API.
 
-    ``None`` is a real answer here and is NOT the same as 0.15: the IAU default
-    is an assumption and the caller has to be able to record that it made one.
+    Parameters
+    ----------
+    query : str
+        SBDB search string (``sstr``), such as an asteroid number.
+    timeout : float, optional
+        Network timeout [s], default 20.
+
+    Returns
+    -------
+    float or None
+        The published G, or None when SBDB lists no G or its value is not a
+        number. None is kept distinct from the default 0.15 so that the
+        caller can record that the default was assumed.
+
+    Raises
+    ------
+    Exception
+        Network and JSON errors from the request propagate to the caller.
     """
     url = SBDB_API_URL + "?" + urllib.parse.urlencode(
         {"sstr": str(query), "phys-par": "1"})
@@ -95,7 +80,24 @@ def sbdb_slope_parameter(query, timeout=20):
 
 
 def body_query(generic, directory_name):
-    """What to ask SBDB about: the asteroid number, which is unambiguous."""
+    """SBDB search string for a cached body.
+
+    The leading asteroid number of the body name (or of the directory name,
+    with underscores read as spaces) when there is one, otherwise the whole
+    name.
+
+    Parameters
+    ----------
+    generic : dict
+        The ``generic_body`` section of the file.
+    directory_name : str
+        Name of the body's cache directory, used when the section has no name.
+
+    Returns
+    -------
+    str
+        The query.
+    """
     name = str(generic.get("name") or directory_name).strip()
     head = name.replace("_", " ").split()
     if head and head[0].isdigit():
@@ -104,7 +106,27 @@ def body_query(generic, directory_name):
 
 
 def rewrite(path, online=True, dry_run=False):
-    """One cached config. Returns a row dict for the report."""
+    """Convert the albedo of one cached ``body_config.yaml``.
+
+    The file is written to ``body_config.yaml.part`` and then moved into
+    place, so an interrupted run leaves the old file whole.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        The ``body_config.yaml`` file.
+    online : bool, optional
+        Ask SBDB for G (default True). Otherwise G = 0.15 is assumed.
+    dry_run : bool, optional
+        Compute the conversion but write nothing, default False.
+
+    Returns
+    -------
+    dict
+        Row of the report: ``body``, ``status`` and, when the albedo was
+        converted or could be, ``p_v``, ``bond``, ``G``, ``G_source`` and the
+        phase integral ``q``.
+    """
     import yaml
 
     text = path.read_text()
@@ -162,8 +184,7 @@ def rewrite(path, online=True, dry_run=False):
           f"scripts/fix_cached_body_albedo.py on "
           f"{datetime.now().strftime('%Y-%m-%d')}; G from {slope_source}.")
 
-    # Written to a scratch name and moved into place, so an interrupted run
-    # cannot leave a half-written body_config.yaml where a whole one was.
+    # Write to a scratch file and move it into place
     scratch = path.with_suffix(".yaml.part")
     scratch.write_text(yaml.dump(data, default_flow_style=False,
                                  sort_keys=False))
@@ -172,6 +193,7 @@ def rewrite(path, online=True, dry_run=False):
 
 
 def main(argv=None):
+    """Command-line entry point. Returns 0, or exits with 2 on a bad cache."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument(
         "--cache-dir", default=str(REPO / "data" / "horizons_cache"),

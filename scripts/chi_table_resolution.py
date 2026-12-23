@@ -1,35 +1,26 @@
 #!/usr/bin/env python3
-"""The falsifying test for the smith_beaming.h chi-table parametrization.
+"""Accuracy of the tabulated thermal-beaming factor chi on the geometry of a run.
 
-QUESTION: is the chi lookup table accurate on the geometry that actually delivers
-wall->floor IR flux at a lunar pole?
+The script reproduces the Smith (1967) beaming factor of
+src/cpp/radiation/smith_beaming.h (33-node Gaussian slope quadrature with
+micro-facet area weight 1/m_z, Smith masking, normalization Z over 24 x 48
+emission cells, values limited to [0, 4]) at w = 32.5 deg. It draws
+flux-weighted (cos_sun, cos_e, cos_psi) triples from the pair distribution
+of a run, evaluates chi at each triple directly, and compares the mean
+with the trilinear lookup of tables indexed by (cos_sun, cos_e, cos_psi) at six
+resolutions and by (cos_sun, cos_e, cos_phi), the axes smith_beaming.h uses, at
+four. On a regular cos_psi grid many cells are geometrically unreachable and
+hold chi = 1, which biases the lookup near cos_phi = 1. Unlike the engine, the
+direct evaluation and the cos_phi lookup return 1 for any |cos_phi| > 1, with
+no tolerance for rounding. The tables are printed. Requires scipy.
 
-This ports src/cpp/radiation/smith_beaming.h verbatim (Nq=33 Gaussian-slope
-quadrature, G1 masking, Z normalization over Nt=24 x Np=48, clamp [0,4]) and
-compares, on a MEASURED flux-weighted (i, e, phi) pair distribution:
-  * EXACT   chi(cos_sun, cos_e, cos_psi) evaluated pointwise, against
-  * LOOKUP  trilinear interpolation of the flat table evalChi() reads,
-for BOTH third-axis parametrizations -- the retired cos_psi one and the cos_phi
-one the header now uses -- at several grid resolutions.
-
-ANSWER (w = 32.5 deg, 5.3M measured pairs): exact 1.657; cos_psi-indexed
-24x24x33 reads 1.595 (-3.8%, p95 pointwise 24%) and does NOT converge with
-refinement (64x128x129 still reads 1.617), because most cells of a regular
-(cos_sun, cos_e, cos_psi) grid are geometrically unreachable and hold chi = 1,
-and the polar wall->floor flux sits right on that boundary.  Re-indexed on
-cos_phi the SAME 24x24x33 reads 1.652 (-0.33%) and 48x48x65 reads 1.655
-(-0.12%).  That is why the header changed axis, not resolution.  These values
-were computed before the micro-facet area weight 1/m_z was added to the
-integrand, and a rerun gives larger chi.
-
-INPUT: --pairs is an .npy of shape (N, >=6) with columns
-  2 = the IR flux the pair delivers (the weight),
-  3 = cos(incidence on the emitting wall),
-  4 = cos(emission angle from the wall toward the receiver),
-  5 = cos(phase angle) = d . s_hat,
-produced by the physics review's calc10_geom.py from a run's own view-factor matrix and
-temperature field.  It is a multi-hundred-MB measurement, NOT in the repo; the
-default path is where the 2026-08-24 review left it.
+The pair distribution (--pairs, or the PTM_CHI_PAIRS environment variable,
+default calc10_pairs.npy in the current directory) is an .npy array of shape
+(N, >= 6) with column 2 the IR flux the pair delivers (the weight), column 3
+cos(incidence) on the emitting facet, column 4 cos(emission) toward the
+receiver and column 5 cos_psi = d . s_hat. It is computed from a run's view
+factors and temperatures by a separate script and is not in the repository.
+The exit status is 1 when the file does not exist, otherwise 0.
 """
 import os
 import argparse
@@ -39,22 +30,26 @@ from scipy.special import erfc
 
 DEFAULT_PAIRS = Path(os.environ.get("PTM_CHI_PAIRS", "calc10_pairs.npy"))
 PAIRS = DEFAULT_PAIRS
-W_DEG = 32.5
-NQ = 33
-NT, NP = 24, 48
+W_DEG = 32.5    # RMS slope w [deg]
+NQ = 33         # slope quadrature nodes per axis
+NT, NP = 24, 48  # polar and azimuth cells of the normalization Z
 
+# Gaussian slope quadrature: nodes u in [-4, 4], weights exp(-u^2/2) summing to 1
 U = np.linspace(-4.0, 4.0, NQ)
 GW = np.exp(-0.5 * U * U)
 GW /= GW.sum()
 
 
 def lam(a):
+    """Smith (1967) Lambda(a) = (exp(-a^2)/(a sqrt(pi)) - erfc(a))/2, 0 for a > 8,
+    with a held at 1e-6 or above."""
     a = np.maximum(a, 1e-6)
     out = 0.5 * (np.exp(-a * a) / (a * np.sqrt(np.pi)) - erfc(a))
     return np.where(a > 8.0, 0.0, out)
 
 
 def G1(ct, w):
+    """Smith masking G_1 = 1/(1 + Lambda(cot(theta)/(sqrt(2) w))), 0 at cos <= 0, 1 at cos >= 1."""
     ct = np.clip(ct, 0.0, 1.0)
     st = np.sqrt(np.maximum(0.0, 1.0 - ct * ct))
     return np.where(ct <= 0.0, 0.0,
@@ -63,7 +58,20 @@ def G1(ct, w):
 
 
 def micro(w):
-    """Micro-facet normals m and their Gaussian weights (the header's `integral`)."""
+    """Micro-facet normals m = (-p, -q, 1)/sqrt(1 + p^2 + q^2) and their weights.
+
+    Parameters
+    ----------
+    w : float
+        Slope standard deviation [rad].
+
+    Returns
+    -------
+    M : ndarray, shape (NQ * NQ, 3)
+        Unit normals for slopes p, q = w u on the quadrature grid.
+    Wt : ndarray, shape (NQ * NQ,)
+        Products of the one-dimensional weights.
+    """
     P, Q = np.meshgrid(w * U, w * U, indexing="ij")
     Wt = np.outer(GW, GW)
     inv = 1.0 / np.sqrt(1.0 + P * P + Q * Q)
@@ -72,13 +80,29 @@ def micro(w):
 
 
 def I_of(s, d, M, Wt):
-    """smith::integral, with each micro-facet weighted by its true area 1/m_z."""
+    """Slope integral I = Σ Wt max(0, m . s) max(0, m . d) / m_z (smith::integral).
+
+    Parameters
+    ----------
+    s, d : ndarray, shape (3,)
+        Sun and emission directions in the frame of the mean normal.
+    M, Wt : ndarray
+        Normals and weights from ``micro``.
+
+    Returns
+    -------
+    float
+        I(s, d).
+    """
     ms = M @ s
     md = M @ d
     return float((Wt * np.maximum(ms, 0.0) * np.maximum(md, 0.0) / M[:, 2]).sum())
 
 
 def Z_of(cs, w, M, Wt):
+    """Normalization Z = ∫ G_1 I dOmega over the emission hemisphere for cos_sun =
+    ``cs``, midpoint rule on NT x NP cells, held at 1e-12 or above
+    (smith::chiNormalization)."""
     ss = np.sqrt(max(0.0, 1.0 - cs * cs))
     s = np.array([ss, 0.0, cs])
     Z = 0.0
@@ -96,7 +120,27 @@ def Z_of(cs, w, M, Wt):
 
 
 def chi_point(cs, ce, cp, w, M, Wt, Zc):
-    """smith::buildChiTable's inner expression, at an arbitrary (cs, ce, cp)."""
+    """chi = pi G_1(cos_e) I / (cos_e Z) at one (cos_sun, cos_e, cos_psi), limited to [0, 4].
+
+    The azimuth cosine is cos_phi = (cos_psi - cos_sun cos_e)/(sin_sun sin_e).
+    Returns 1 when sin_sun sin_e <= 1e-9 or |cos_phi| > 1.
+
+    Parameters
+    ----------
+    cs, ce, cp : float
+        cos_sun, cos_e and cos_psi.
+    w : float
+        Slope standard deviation [rad].
+    M, Wt : ndarray
+        Normals and weights from ``micro``.
+    Zc : float
+        Normalization Z for this cos_sun.
+
+    Returns
+    -------
+    float
+        chi.
+    """
     ss = np.sqrt(max(0.0, 1.0 - cs * cs))
     se = np.sqrt(max(0.0, 1.0 - ce * ce))
     den = ss * se
@@ -113,7 +157,16 @@ def chi_point(cs, ce, cp, w, M, Wt, Zc):
 
 
 def build_table(ns, ne, npsi, w, M, Wt):
-    """smith::buildChiTable(w, ns, ne, npsi)."""
+    """Table of chi at cell centers of a regular (cos_sun, cos_e, cos_psi) grid.
+
+    Unreachable cells hold 1. This is the cos_psi indexing, not the cos_phi
+    indexing of smith::buildChiTable (see ``build_table_cphi``).
+
+    Returns
+    -------
+    ndarray, shape (ns, ne, npsi)
+        chi.
+    """
     tab = np.ones((ns, ne, npsi))
     for i_s in range(ns):
         cs = (i_s + 0.5) / ns
@@ -127,7 +180,11 @@ def build_table(ns, ne, npsi, w, M, Wt):
 
 
 def eval_table(tab, cs, ce, cp):
-    """smith::evalChi -- trilinear, clamped to cell centers (vectorized)."""
+    """Trilinear lookup in a table, with indices held within the cell centers.
+
+    The third coordinate is whatever the table is indexed by, on [-1, 1].
+    Returns 1 where cos_sun <= 0 or cos_e <= 0.
+    """
     ns, ne, npsi = tab.shape
     out = np.ones_like(cs)
     act = (cs > 0.0) & (ce > 0.0)
@@ -149,6 +206,13 @@ def eval_table(tab, cs, ce, cp):
 
 
 def main(nsamp=4000):
+    """Compare the direct chi with cos_psi-indexed tables at six resolutions.
+
+    Draws ``nsamp`` pairs with probability proportional to column 2 (seed 7),
+    keeps those with cos_sun > 0 and cos_e > 0, and prints the percentiles of
+    the three cosines, the direct flux-weighted mean chi, and for each table
+    its mean, bias and percentiles of the relative error.
+    """
     w = np.radians(W_DEG)
     M, Wt = micro(w)
     R = np.load(PAIRS, mmap_mode="r")
@@ -170,7 +234,7 @@ def main(nsamp=4000):
     print(f"# cos_psi  p05={np.percentile(cp,5):.4f} p50={np.percentile(cp,50):.4f} "
           f"p95={np.percentile(cp,95):.4f}")
 
-    # EXACT: Z on a fine cos_sun grid (Z is smooth; 200 nodes is well past converged)
+    # Direct evaluation, with Z interpolated from 200 cos_sun nodes
     csg = np.linspace(0.0025, 0.9975, 200)
     Zt = np.array([Z_of(c, w, M, Wt) for c in csg])
     exact = np.empty(n)
@@ -196,16 +260,15 @@ def main(nsamp=4000):
 
 
 # ---------------------------------------------------------------------------
-# Diagnosis arm: the shipped table is indexed by cos_psi, but chi is only
-# DEFINED where |cphi| = |(cos_psi - cos_sun cos_e)/(sin_sun sin_e)| <= 1.
-# On a regular (cos_sun, cos_e, cos_psi) grid most cells are outside that
-# admissible wedge and are filled with chi = 1, so every trilinear stencil that
-# straddles the boundary is dragged toward 1 -- and the measured wall->floor
-# flux sits right ON that boundary (near-zero phase, cphi ~ +1).  Re-index the
-# SAME chi on (cos_sun, cos_e, cphi): the domain becomes the full box, there are
-# no dead cells, and chi is smooth in cphi.
+# Tables indexed by cos_phi. chi is defined only where
+# |cos_phi| = |(cos_psi - cos_sun cos_e)/(sin_sun sin_e)| <= 1, so on a regular
+# cos_psi grid many cells are unreachable and hold 1, and every stencil across
+# that boundary is pulled toward 1. The wall-to-floor flux lies near
+# cos_phi = 1. On (cos_sun, cos_e, cos_phi) every cell is reachable.
 # ---------------------------------------------------------------------------
 def build_table_cphi(ns, ne, nph, w, M, Wt):
+    """Table of chi at cell centers of a regular (cos_sun, cos_e, cos_phi) grid
+    (smith::buildChiTable), shape (ns, ne, nph)."""
     tab = np.ones((ns, ne, nph))
     for i_s in range(ns):
         cs = (i_s + 0.5) / ns
@@ -226,18 +289,27 @@ def build_table_cphi(ns, ne, nph, w, M, Wt):
 
 
 def eval_table_cphi(tab, cs, ce, cp):
+    """Trilinear lookup in a cos_phi table at (cos_sun, cos_e, cos_psi).
+
+    cos_phi is computed from cos_psi. The result is 1 where
+    sin_sun sin_e <= 1e-9, |cos_phi| > 1, cos_sun <= 0 or cos_e <= 0.
+    """
     ss = np.sqrt(np.maximum(0.0, 1.0 - cs * cs))
     se = np.sqrt(np.maximum(0.0, 1.0 - ce * ce))
     den = ss * se
     cphi = np.where(den > 1e-9, (cp - cs * ce) / np.maximum(den, 1e-30), 0.0)
     ok = (den > 1e-9) & (cphi >= -1.0) & (cphi <= 1.0) & (cs > 0) & (ce > 0)
     cphi = np.clip(cphi, -1.0, 1.0)
-    # same trilinear kernel, third axis now cphi in [-1, 1]
+    # Same trilinear lookup, with cos_phi on the third axis
     v = eval_table(tab, cs, ce, cphi)
     return np.where(ok, v, 1.0)
 
 
 def arm2(nsamp=4000):
+    """Compare the direct chi with cos_phi-indexed tables at four resolutions.
+
+    Uses the same draws as ``main`` (seed 7) and prints the same table.
+    """
     w = np.radians(W_DEG)
     M, Wt = micro(w)
     R = np.load(PAIRS, mmap_mode="r")
@@ -267,6 +339,7 @@ def arm2(nsamp=4000):
 
 
 def _cli():
+    """Command-line entry point. Exits with status 1 if the pair file is missing."""
     global PAIRS
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)

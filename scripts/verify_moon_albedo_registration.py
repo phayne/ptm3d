@@ -1,61 +1,52 @@
 #!/usr/bin/env python3
-"""Verify per-face lunar Bond-albedo bins are correctly longitude/latitude
-registered against IAU_MOON.
+"""Check the longitude and latitude registration of per-face lunar albedo files.
 
-Discriminating tests (a mis-registered bin FAILS these; a correct one PASSES):
+For each resolution N the script reads ``<bins-dir>/Moon_Albedo_res<N>.bin``
+and the facet latitudes and longitudes of ``<topo-dir>/topo_moon_ico<N>.bin``,
+which share the icosphere face order, and runs these tests:
 
-  (1) maria-dark test -- using the TOPO mesh's own per-face TRUE IAU lat/lon
-      (topo_moon_ico{N}.bin, PTMTOPO format; the topo is ground-truth-correct),
-      the nearside maria must sample DARK (Bond ~0.07-0.09) and the highlands
-      BRIGHT, so contrast (highland_mean - maria_mean) > 0. Bright anchors are
-      TYCHO (349E) and the farside (180E) -- NOT Aristarchus (sub-pixel at
-      1 deg/pixel, reads dark -> false negative).
+  maria-dark   the nearest facets to five maria must be darker on average
+               than those nearest five highland points, by more than 0.02.
+  FITS RMS     with --fits, the RMS difference from the FITS map sampled at
+               the facet coordinates must be below 0.02 and below the RMS
+               against the map rolled by 180 deg. On failure the RMS under
+               all four candidate transformations (longitude roll, latitude
+               flip, both, neither) names the most likely fault.
+  geographic   with --geographic, area statistics that need no FITS: within
+               35 deg of the equator the nearside (|lon| <= 90 deg) must be
+               darker than the farside, the minimum of the zonal mean must
+               lie at -60 to -15 deg E, two mare boxes and one farside
+               highland box must fall in their albedo ranges, and the Apollo
+               15 and 17 sites must read 0.12 or less where the mesh resolves
+               them.
 
-  (2) RMS-vs-corrected-FITS test -- for every face, sample the CORRECTED FITS at
-      the face's TRUE IAU (lat, lon) and compute RMS(bin - fits). A correctly
-      registered bin gives a small RMS (discretization/averaging residual, ~0.008
-      at fine res); a 180-off bin gives ~0.044. The script also reports RMS vs
-      the FITS sampled at lon+180 as the explicit discriminator (should be the
-      LARGE value for a correct bin).
-
-  (3) geographic test (--geographic; needs NO FITS) -- AREA statistics rather
-      than point anchors, so a single mis-sampled facet cannot swing the verdict:
-        - nearside (|lon|<=90) must be DARKER than farside, because the nearside
-          is mare-dominated. A 180-off map inverts this, and the inversion is the
-          cheapest single number that convicts the map.
-        - the equatorial zonal-mean albedo minimum must land in the
-          Procellarum/Imbrium longitude band (-60..-15 E).
-        - named mare boxes must read mare-dark and farside highlands bright.
-        - the Apollo 15 and 17 landing sites (both mare) must read mare-dark.
-      This is the detector quoted in the albedo-map longitude-roll acceptance report; it is
-      deliberately independent of the FITS the bins were generated from, so it
-      cannot be fooled by a FITS that is itself mis-registered.
-
-The topo mesh and the albedo bin share the MeshUtils icosphere face ordering, so
-face f in the bin == face f in the topo mesh. That ordering assumption is itself
-cross-checked at res9 by the independent camera-bin element-wise match (which
-needs no topo mesh).
+Without --fits the RMS test is skipped and the maria-dark test still counts.
+A face-count mismatch between the two files fails that resolution. With
+--camera-bin the res9 file is also compared element by element with that file
+(RMS below 1e-6 PASS, below 5e-3 CLOSE, otherwise FAIL). At least one of
+--fits and --geographic must be given. Results are printed. The exit status
+is 0 when every test passes, 1 when one fails or a file cannot be read, and 2
+for a usage error.
 
 Usage:
-  verify_moon_albedo_registration.py --bins-dir DIR --topo-dir DIR \
-      [--fits corrected.fits] [--fits-mislabeled old.fits] [--geographic] \
+  verify_moon_albedo_registration.py --bins-dir DIR --topo-dir DIR
+      [--fits corrected.fits] [--fits-mislabeled old.fits] [--geographic]
       [--camera-bin Moon_Albedo_res9_camera.bin] [--res 3 4 5 6 7 8 9]
-
-At least one of --fits and --geographic must be given.
 """
 import argparse
 import struct
 
 import numpy as np
 
-MARIA = [  # (lat, lon_east) -- expected DARK
+# Reference points (lat, east lon) [deg] in IAU_MOON
+MARIA = [  # expected dark
     (28.0, 17.5),   # Mare Serenitatis
     (32.8, 344.4),  # Mare Imbrium
     (17.0, 58.4),   # Mare Crisium
     (20.0, 302.0),  # Oceanus Procellarum
     (8.5, 31.4),    # Mare Tranquillitatis
 ]
-HIGHLANDS = [  # (lat, lon_east) -- expected BRIGHT
+HIGHLANDS = [  # expected bright
     (0.0, 180.0),    # farside highlands (anti-sub-Earth)
     (-4.4, 202.6),   # Korolev region (farside highlands)
     (0.0, 160.0),
@@ -63,31 +54,32 @@ HIGHLANDS = [  # (lat, lon_east) -- expected BRIGHT
     (-43.3, 348.8),  # Tycho ejecta (bright, 349E)
 ]
 
-# --- geographic (area-statistic) detector -------------------------------------
-# Boxes are (name, lat_lo, lat_hi, lon_lo, lon_hi, expect_lo, expect_hi) with
-# longitudes in SIGNED east degrees (-180..180). Expected ranges are Bond albedo.
+# --- geographic (area-statistic) test ----------------------------------------
+# Boxes are (name, lat_lo, lat_hi, lon_lo, lon_hi, expect_lo, expect_hi), with
+# signed east longitudes in [-180, 180) [deg] and Bond albedo ranges. A box with
+# lon_lo > lon_hi crosses the antimeridian.
 GEO_BOXES = [
-    # Mare basalts: true Bond albedo ~0.07-0.09, so a correct map lands 0.08-0.11
-    # once icosphere facet averaging mixes in the surrounding highland rim.
+    # Mare basalt has a Bond albedo of about 0.07-0.09. Facet averaging mixes
+    # in the brighter rim, hence 0.08-0.11.
     ("Oceanus Procellarum", 5.0, 35.0, -75.0, -40.0, 0.08, 0.11),
     ("Mare Serenitatis", 18.0, 38.0, 8.0, 28.0, 0.08, 0.11),
-    # Farside highlands: anorthositic, bright.
+    # Anorthositic farside highlands
     ("Farside highlands", -20.0, 20.0, 150.0, -150.0, 0.15, 0.17),
 ]
 
-# Apollo landing sites -- both sit on mare basalt and must read mare-dark.
+# Apollo 15 and 17 (lat, east lon) [deg], both on mare basalt
 APOLLO_SITES = [
     ("Apollo 15 (Hadley/Mare Imbrium)", 26.132, 3.634),
     ("Apollo 17 (Taurus-Littrow)", 20.191, 30.772),
 ]
-APOLLO_MARE_MAX = 0.12  # above this the site is reading highland, not mare
+APOLLO_MARE_MAX = 0.12  # Bond albedo above which a site reads as highland
 
-# Equatorial band used for the nearside/farside and zonal-minimum statistics.
+# Half-width of the equatorial band of the nearside/farside and zonal tests [deg]
 EQ_BAND_LAT = 35.0
-# Procellarum/Imbrium longitude band where the zonal albedo minimum must land.
+# Longitude range of the zonal minimum (Procellarum/Imbrium) and bin width [deg]
 ZONAL_MIN_LON_LO, ZONAL_MIN_LON_HI = -60.0, -15.0
 ZONAL_BIN_DEG = 15.0
-# Radius of the disk averaged around each Apollo site.
+# Radius of the disk averaged around each Apollo site [deg]
 SITE_RADIUS_DEG = 2.0
 
 
@@ -97,18 +89,38 @@ def signed_lon(lon):
 
 
 def in_lon_range(lon_s, lo, hi):
-    """Boolean mask for signed longitudes in [lo, hi], handling the +-180 wrap
-    (lo > hi means the box straddles the antimeridian)."""
+    """Mask of signed longitudes in [lo, hi], wrapping across +-180 deg when lo > hi."""
     if lo <= hi:
         return (lon_s >= lo) & (lon_s <= hi)
     return (lon_s >= lo) | (lon_s <= hi)
 
 
 def geographic_report(alb, flat, flon, area=None):
-    """Area statistics that convict a longitude-rolled lunar albedo map.
+    """Geographic registration test of a per-face lunar albedo map.
 
-    Returns (ok, lines). `area` weights each face; None means equal weights,
-    which is exact for an icosphere (facet areas differ by <1%).
+    Runs the nearside/farside, zonal-minimum, box and Apollo-site tests
+    described in the module docstring. An Apollo site with no facet center
+    within ``SITE_RADIUS_DEG`` is reported from its nearest facet as advisory
+    and does not count, because a coarse facet mixes mare with the brighter
+    rim.
+
+    Parameters
+    ----------
+    alb : ndarray, shape (n_faces,)
+        Bond albedo of each facet.
+    flat, flon : ndarray, shape (n_faces,)
+        Facet latitude and east longitude [deg].
+    area : ndarray, shape (n_faces,), optional
+        Weights of the facet means. None (default) gives equal weights, which
+        approximates area weights on an icosphere, whose facet areas differ
+        by up to about 30%.
+
+    Returns
+    -------
+    ok : bool
+        True if every counted test passes.
+    lines : list of str
+        Report lines.
     """
     lon_s = signed_lon(flon)
     w = np.ones_like(alb) if area is None else np.asarray(area, dtype=float)
@@ -116,12 +128,13 @@ def geographic_report(alb, flat, flon, area=None):
     ok = True
 
     def wmean(mask):
+        """Weighted mean albedo and facet count of a mask, (NaN, 0) if empty."""
         m = np.asarray(mask)
         if not m.any():
             return float("nan"), 0
         return float(np.average(alb[m], weights=w[m])), int(m.sum())
 
-    # (a) nearside vs farside -- the headline inversion test.
+    # (a) Nearside darker than farside. A 180 deg roll inverts this.
     eq = np.abs(flat) <= EQ_BAND_LAT
     near_m = eq & (np.abs(lon_s) <= 90.0)
     far_m = eq & (np.abs(lon_s) > 90.0)
@@ -134,7 +147,7 @@ def geographic_report(alb, flat, flon, area=None):
                  f"delta = {near - far:+.4f}  -> "
                  f"{'PASS (nearside darker)' if near_ok else 'FAIL (nearside BRIGHTER -- inverted)'}")
 
-    # (b) longitudinal minimum of the equatorial zonal mean.
+    # (b) Longitude of the minimum of the equatorial zonal mean
     edges = np.arange(-180.0, 180.0 + ZONAL_BIN_DEG, ZONAL_BIN_DEG)
     centers, means = [], []
     for lo, hi in zip(edges[:-1], edges[1:]):
@@ -150,7 +163,7 @@ def geographic_report(alb, flat, flon, area=None):
                  f"{'PASS' if zonal_ok else 'FAIL'} "
                  f"(want {ZONAL_MIN_LON_LO:+.0f}..{ZONAL_MIN_LON_HI:+.0f} E, Procellarum/Imbrium)")
 
-    # (c) named boxes.
+    # (c) Named boxes
     for name, la_lo, la_hi, lo_lo, lo_hi, exp_lo, exp_hi in GEO_BOXES:
         m = (flat >= la_lo) & (flat <= la_hi) & in_lon_range(lon_s, lo_lo, lo_hi)
         val, n = wmean(m)
@@ -159,19 +172,10 @@ def geographic_report(alb, flat, flon, area=None):
         lines.append(f"  {name:<22s} A = {val:.4f} (n={n:5d})  "
                      f"want {exp_lo:.2f}-{exp_hi:.2f}  -> {'PASS' if box_ok else 'FAIL'}")
 
-    # (d) Apollo landing sites (mare -> dark).
-    #
-    # These are POINT sites, so unlike the boxes above they are only a fair test
-    # when the mesh can actually resolve them. At res3-res4 a facet spans several
-    # degrees and necessarily averages the mare basalt together with the highland
-    # rim around it, pulling the value toward the highlands: measured 0.1116
-    # (Apollo 15, res3) and 0.1149 (Apollo 17, res4) on a KNOWN-CORRECT map, only
-    # ~0.005 under the 0.12 mare gate. Gating on that would make a correct map
-    # fail at coarse resolution for a meshing reason, so when no face center falls
-    # inside the site disk the value is reported ADVISORY and does not vote. The
-    # area statistics (a)-(c) carry the verdict at those resolutions; they are
-    # resolution-independent and stay decisive (nearside/farside splits by 0.0345
-    # even at res3).
+    # (d) Apollo sites. Point sites are a fair test only where facet centers
+    # fall inside the site disk. On a coarse mesh the nearest facet is reported
+    # as advisory and does not count, since it mixes mare with the brighter rim,
+    # and tests (a)-(c) decide.
     fv = unit_vecs(flat, lon_s)
     cos_r = np.cos(np.radians(SITE_RADIUS_DEG))
     for name, la, lo in APOLLO_SITES:
@@ -197,7 +201,23 @@ def geographic_report(alb, flat, flon, area=None):
 
 
 def read_albedo_bin(path):
-    """size_t num_faces header (8 bytes) + num_faces float64."""
+    """Read a per-face albedo file: uint64 face count, then that many float64.
+
+    Parameters
+    ----------
+    path : str
+        File path.
+
+    Returns
+    -------
+    ndarray, shape (n_faces,)
+        Albedo of each facet.
+
+    Raises
+    ------
+    ValueError
+        If the file holds fewer values than its count.
+    """
     with open(path, "rb") as f:
         n = struct.unpack("<Q", f.read(8))[0]
         a = np.fromfile(f, dtype="<f8", count=n)
@@ -207,17 +227,36 @@ def read_albedo_bin(path):
 
 
 def read_topo_latlon(path):
-    """Read per-face latitudes/longitudes from a PTMTOPO mesh bin.
+    """Read the facet latitudes and longitudes of a PTMTOPO mesh file.
 
-    Layout (mesh_utils.cpp exportMeshToFile): magic 'PTMTOPO'(7) + int32 res +
-    size_t nv + size_t nf + nv*3 f64 verts + nf*3 i32 faces + nv f64 elevations +
-    nf*3 f64 normals + nf*3 f64 centers + nf f64 lat + nf f64 lon.
+    The layout, as written by ``MeshUtils::exportMeshToFile``, is the 7-byte
+    magic "PTMTOPO", int32 resolution, uint64 nv, uint64 nf, nv x 3 float64
+    vertices, nf x 3 int32 faces, nv float64 elevations, nf x 3 float64
+    normals, nf x 3 float64 centers, nf float64 latitudes and nf float64
+    longitudes, little-endian.
+
+    Parameters
+    ----------
+    path : str
+        File path.
+
+    Returns
+    -------
+    nf : int
+        Number of facets.
+    lat, lon : ndarray, shape (nf,)
+        Facet latitudes and longitudes [deg].
+
+    Raises
+    ------
+    ValueError
+        If the magic is wrong or the file is short.
     """
     with open(path, "rb") as f:
         magic = f.read(7)
         if magic != b"PTMTOPO":
             raise ValueError(f"{path}: bad magic {magic!r}")
-        struct.unpack("<i", f.read(4))  # resolution
+        struct.unpack("<i", f.read(4))  # resolution, not used
         nv = struct.unpack("<Q", f.read(8))[0]
         nf = struct.unpack("<Q", f.read(8))[0]
         off = 7 + 4 + 8 + 8
@@ -235,8 +274,23 @@ def read_topo_latlon(path):
 
 
 def fits_sample(data, lat, lon):
-    """Nearest-pixel sample honoring CRVAL2=-90 (row 0 = lat -90) and CRVAL1=0
-    (col 0 = lon 0 east, 0..360). lat/lon are arrays of TRUE IAU coordinates."""
+    """Nearest-pixel values of a global map at many points.
+
+    The header is not read. The map is assumed to span latitude -90 to 90 deg
+    from row 0 and east longitude 0 to 360 deg from column 0.
+
+    Parameters
+    ----------
+    data : ndarray, shape (ny, nx)
+        Map.
+    lat, lon : ndarray
+        IAU_MOON latitudes and east longitudes [deg].
+
+    Returns
+    -------
+    ndarray
+        Map values.
+    """
     ny, nx = data.shape
     r = np.clip(np.round((lat + 90.0) * (ny / 180.0)).astype(int), 0, ny - 1)
     c = (np.round((np.mod(lon, 360.0)) * (nx / 360.0)).astype(int)) % nx
@@ -244,6 +298,7 @@ def fits_sample(data, lat, lon):
 
 
 def unit_vecs(lat_deg, lon_deg):
+    """Unit vectors, shape (..., 3), of latitudes and longitudes in degrees."""
     la = np.radians(lat_deg)
     lo = np.radians(lon_deg)
     return np.stack([np.cos(la) * np.cos(lo),
@@ -252,6 +307,7 @@ def unit_vecs(lat_deg, lon_deg):
 
 
 def nearest_face_albedo(anchor_lat, anchor_lon, face_lat, face_lon, alb):
+    """Albedo, latitude and longitude of the facet nearest to a point [deg]."""
     av = unit_vecs(np.array([anchor_lat]), np.array([anchor_lon]))[0]
     fv = unit_vecs(face_lat, face_lon)
     dot = fv @ av
@@ -260,6 +316,7 @@ def nearest_face_albedo(anchor_lat, anchor_lon, face_lat, face_lon, alb):
 
 
 def main(argv=None):
+    """Command-line entry point. Returns 0 if every test passes, else 1."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--bins-dir", required=True)
     ap.add_argument("--topo-dir", required=True)
@@ -293,7 +350,7 @@ def main(argv=None):
             ok = False
             continue
 
-        # maria-dark test
+        # Maria-dark test
         m_alb = [nearest_face_albedo(la, lo, flat, flon, alb)[0] for la, lo in MARIA]
         h_alb = [nearest_face_albedo(la, lo, flat, flon, alb)[0] for la, lo in HIGHLANDS]
         m_mean, h_mean = float(np.mean(m_alb)), float(np.mean(h_alb))
@@ -309,8 +366,7 @@ def main(argv=None):
                 ok = False
 
         if data is None:
-            # The point-anchor contrast is a real detector, not decoration: gate on
-            # it here too, or --geographic-only silently drops half the check.
+            # Without a FITS map the maria-dark test decides alone
             contrast_ok = contrast > 0.02
             if not contrast_ok:
                 ok = False
@@ -320,12 +376,9 @@ def main(argv=None):
                   f"(FITS RMS checks skipped -- no --fits given)")
             continue
 
-        # RMS vs the corrected FITS under every candidate mis-registration. The
-        # transform with the SMALLEST RMS is the one that actually explains the
-        # bin, which is what names the defective axis -- the maria-dark contrast
-        # alone cannot: a pure longitude roll also drives the north/south
-        # statistic negative, and a pure latitude flip lands near the contrast
-        # gate. This is the attribution the engine's load-time guard defers to.
+        # RMS against the FITS map under each candidate misregistration. The one
+        # with the smallest RMS names the faulty axis, which the maria-dark
+        # contrast alone cannot do.
         transforms = {
             "true (+lat, lon)": (flat, flon),
             "lon+180 (longitude roll)": (flat, flon + 180.0),
@@ -355,7 +408,7 @@ def main(argv=None):
             print("           highland per-anchor: " +
                   ", ".join(f"{lo:.0f}E={a:.3f}" for (la, lo), a in zip(HIGHLANDS, h_alb)))
 
-    # camera-bin element-wise match (independent of topo ordering)
+    # Element-by-element comparison with the camera file (no topo mesh needed)
     if args.camera_bin:
         regen9 = read_albedo_bin(f"{args.bins_dir}/Moon_Albedo_res9.bin")
         cam = read_albedo_bin(args.camera_bin)
@@ -376,7 +429,7 @@ def main(argv=None):
     if args.fits_mislabeled:
         from astropy.io import fits
         with fits.open(args.fits_mislabeled) as h:
-            _ = h[0].data  # provenance touch
+            _ = h[0].data  # opened and named in the output only, not tested
         print(f"[verify] (mislabeled FITS referenced: {args.fits_mislabeled})")
 
     print(f"[verify] OVERALL: {'PASS' if ok else 'FAIL'}")

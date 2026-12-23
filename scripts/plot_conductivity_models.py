@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
-"""Martinez & Siegler (2021) vs Hayne et al. (2017) regolith conductivity.
+"""Martinez and Siegler (2021) and Hayne et al. (2017) regolith conductivity.
 
-Reproduces the two laws PTM3D can now select between, evaluated with PTM3D's own
-lunar thermophysical defaults, and writes two clean figures plus a machine-readable
-table of the ratios.
+Evaluates the two conductivity laws of the engine with its lunar defaults at
+densities of 1100, 1300 and 1800 kg m^-3, and writes to ``--outdir`` (default
+docs/figures/conductivity) the figures ``fig_conductivity_models`` (k against
+T) and ``fig_conductivity_ratio`` (their ratio), each as PNG and PDF, and
+``conductivity_models.json`` with the coefficients and a table of both laws at
+30-400 K. The curves are computed from the published coefficients,
+independently of the C++ implementation (thermal/conductivity_model.h), which
+tools/test_conductivity_model.cpp checks against the same published values.
 
-Provenance
-----------
-Model coefficients: Martinez, A., & Siegler, M. A. (2021), "A Global Thermal
-Conductivity Model for Lunar Regolith at Low Temperatures", JGR Planets 126,
-e2021JE006829, Eqs. 9 and 10.
-Hayne defaults: src/cpp/thermal/planetary_properties.h::getMoonProperties()
-(ks 7.4e-4, kd 3.4e-3 W/m/K; rhos 1100, rhod 1800 kg/m^3; chi 2.7; H 0.06 m).
-
-The curves here are computed in Python directly from the published coefficients,
-i.e. INDEPENDENTLY of the C++ implementation -- which is the point: the C++
-anchor test (build/bin/test_conductivity_model) checks the code against these
-same published numbers, so agreement between the two is evidence, not tautology.
+Martinez, A., and Siegler, M. A. (2021), A global thermal conductivity model
+for lunar regolith at low temperatures, JGR Planets 126, e2021JE006829,
+Eqs. 9 and 10. Hayne, P. O., et al. (2017), JGR Planets 122, 2371, Eqs. A3 and
+A4, with ks = 7.4e-4 and kd = 3.4e-3 W m^-1 K^-1, rhos = 1100 and rhod =
+1800 kg m^-3 and chi = 2.7, the engine's lunar values.
 
 Usage:  python3 scripts/plot_conductivity_models.py --outdir docs/figures/conductivity
 """
@@ -30,44 +28,74 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-# --- Martinez & Siegler (2021) Eq. 9 -----------------------------------------
+# --- Martinez and Siegler (2021) Eq. 9, k_am(T) [W m^-1 K^-1] -----------------
 AC, BC, CC, DC, EC, FC, GC, HC, IC = (
     -0.203297, -11.472, 22.5793, -14.3084, 3.41742,
     0.01101, -2.8049e-5, 3.35837e-8, -1.40021e-11,
 )
-# --- Martinez & Siegler (2021) Eq. 10 ----------------------------------------
+# --- Martinez and Siegler (2021) Eq. 10 density coefficients ------------------
 A1, A2, B1, B2 = 5.0821e-6, 5.1e-3, 2.0022e-13, 1.953e-10
-T_MIN = 2.7  # PTM3D's ABSOLUTE_ZERO_K; Eq. 9 diverges below ~1 K
+# Lowest temperature [K], the engine's ABSOLUTE_ZERO_K. k_am is negative below
+# 0.99 K and tends to -inf as T -> 0.
+T_MIN = 2.7
 
-# --- PTM3D lunar defaults (Hayne et al. 2017) --------------------------------
+# --- Engine lunar defaults: ks, kd [W m^-1 K^-1], rhos, rhod [kg m^-3], chi, H [m]
 KS, KD = 7.4e-4, 3.4e-3
 RHOS, RHOD = 1100.0, 1800.0
 CHI, H = 2.7, 0.06
 
 
 def k_am(T):
+    """Martinez and Siegler (2021) Eq. 9 amorphous conductivity k_am [W m^-1 K^-1].
+
+    k_am = Ac + Bc T^-4 + Cc T^-3 + Dc T^-2 + Ec T^-1 + Fc T + Gc T^2 + Hc T^3
+    + Ic T^4, with T [K] held at ``T_MIN`` or above.
+    """
     t = np.maximum(np.asarray(T, float), T_MIN)
     return (AC + BC * t**-4 + CC * t**-3 + DC * t**-2 + EC * t**-1
             + FC * t + GC * t**2 + HC * t**3 + IC * t**4)
 
 
 def k_martinez(T, rho):
+    """Martinez and Siegler (2021) Eq. 10, k = (A1 rho - A2) k_am(T) + (B1 rho - B2) T^3.
+
+    Parameters
+    ----------
+    T : float or ndarray
+        Temperature [K], held at ``T_MIN`` or above.
+    rho : float or ndarray
+        Bulk density [kg m^-3].
+
+    Returns
+    -------
+    float or ndarray
+        Conductivity [W m^-1 K^-1].
+    """
     t = np.maximum(np.asarray(T, float), T_MIN)
     return (A1 * rho - A2) * k_am(t) + (B1 * rho - B2) * t**3
 
 
 def kc_hayne(rho):
-    """Hayne's kc(z) re-expressed in the local density, since both kc(z) and
-    rho(z) are the same exponential blend."""
+    """Contact conductivity kc = kd - (kd - ks)(rhod - rho)/(rhod - rhos) [W m^-1 K^-1].
+
+    Hayne et al. (2017, Eq. A3) relate kc to the local density, so the depth
+    profile is not needed.
+    """
     df = (RHOD - np.asarray(rho, float)) / (RHOD - RHOS)
     return KD + (KS - KD) * df
 
 
 def k_hayne(T, rho):
+    """Hayne et al. (2017, Eq. A4) conductivity k = kc(rho) (1 + chi (T/350)^3) [W m^-1 K^-1]."""
     return kc_hayne(rho) * (1.0 + CHI * (np.asarray(T, float) / 350.0) ** 3)
 
 
 def git_sha(repo):
+    """Short commit hash of ``repo``, or "unknown" if git fails.
+
+    The git executable path is fixed to /Library/Developer/CommandLineTools/
+    usr/bin/git, so on systems without it the result is "unknown".
+    """
     try:
         return subprocess.run(
             ["/Library/Developer/CommandLineTools/usr/bin/git", "-C", str(repo),
@@ -78,6 +106,7 @@ def git_sha(repo):
 
 
 def main():
+    """Command-line entry point. Writes the figures and the table."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--outdir", default="docs/figures/conductivity")
     args = ap.parse_args()
@@ -87,7 +116,7 @@ def main():
 
     T = np.linspace(T_MIN, 400.0, 1200)
 
-    # ---- Figure 1: k(T) at the surface, mid and deep density nodes ----------
+    # ---- Figure 1: k(T) at the surface, intermediate and deep densities -------
     fig, ax = plt.subplots(figsize=(7.0, 5.0))
     colors = {1100: "#1b6ca8", 1300: "#0f8b8d", 1800: "#a63d40"}
     for rho in (1100, 1300, 1800):
@@ -107,7 +136,7 @@ def main():
         fig.savefig(out / f"fig_conductivity_models.{ext}", dpi=200)
     plt.close(fig)
 
-    # ---- Figure 2: the ratio, which is what actually drives the run --------
+    # ---- Figure 2: ratio of the two laws ------------------------------------
     fig, ax = plt.subplots(figsize=(7.0, 4.4))
     for rho in (1100, 1300, 1800):
         ax.plot(T, k_martinez(T, rho) / k_hayne(T, rho), color=colors[rho], lw=2.0,
@@ -125,7 +154,7 @@ def main():
         fig.savefig(out / f"fig_conductivity_ratio.{ext}", dpi=200)
     plt.close(fig)
 
-    # ---- Machine-readable table + provenance sidecar -----------------------
+    # ---- Table of both laws, the coefficients and the commit ----------------
     rows = []
     for rho in (1100, 1300, 1800):
         for t in (30, 60, 100, 150, 200, 250, 300, 350, 400):
