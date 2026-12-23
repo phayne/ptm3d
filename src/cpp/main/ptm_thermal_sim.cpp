@@ -1561,13 +1561,13 @@ static void printDepthGridPreflight(const thermal::Config& config,
              "    stored ceiling is " << std::setprecision(9)
           << static_cast<double>(static_cast<float>(z_max))
           << std::setprecision(6) << " (z_max cast to float32).\n"
-          << "    COUNT the censored fraction for YOUR run and put it in the "
-             "caption. No figure is printed\n"
-             "    here on purpose: the published one for a lunar polar site was "
-             "later shown to be driven\n"
-             "    substantially by its SPIN-UP, not by its grid, so any number "
-             "quoted from another run is\n"
-             "    a different run's answer to a different question.\n"
+          << "    Count the censored fraction for this run and put it in the "
+             "caption. No fraction is printed\n"
+             "    here, because it depends on the spin-up as well as on the "
+             "grid (see below), so a\n"
+             "    fraction quoted from another run "
+             "does not apply "
+             "to this one.\n"
           << "    IT DEPENDS ON TWO KNOBS, NOT ONE. A deeper column (larger "
              "thermal_b) MOVES the ceiling\n"
              "    but does not remove it; and an UNDER-EQUILIBRATED column has "
@@ -2300,8 +2300,8 @@ static inline bool legacyAlbedoNormalA0() {
         bool on = (e && std::string(e) != "0" && e[0] != '\0');
         if (on) {
             std::cerr << "[Thermal] PTM_LEGACY_ALBEDO_NORMAL_A0=1: Hapke normal-incidence"
-                         " short-circuit (VESTIGIAL under per-face w — A_h(1;w_face)==A0_face,"
-                         " so this is a no-op)\n";
+                         " short-circuit (no effect: w is computed per face, so A_h(1) equals"
+                         " A0 on every face already)\n";
         }
         return on;
     }();
@@ -2753,8 +2753,8 @@ static void noteSeedWindow(bool used, int equilibration_steps, double dt_s, doub
     g_seed_window_record.effect = std::string("fallback to legacy window (") + path + "): " + why;
     if (!g_seed_window_record.warned_fallback) {
         g_seed_window_record.warned_fallback = true;
-        std::cerr << "[eq-seed] WARNING: thermal.seed_window: eq_span cannot act on this run -- "
-                  << why << ". The seed uses the LEGACY window (whole forcing table; T_w with "
+        std::cerr << "[eq-seed] WARNING: thermal.seed_window: eq_span cannot act on this run: "
+                  << why << ". The seed uses the legacy window (whole forcing table, T_w with "
                      "the plain profile where radiation is on)." << std::endl;
     }
 }
@@ -3023,9 +3023,9 @@ static inline bool legacyRadiosityStaticAlbedo() {
         bool on = (e && std::string(e) != "0" && e[0] != '\0');
         if (on) {
             std::cerr << "[radiation.albedo] PTM_LEGACY_RADIOSITY_STATIC_ALBEDO=1: the two-band "
-                         "visible SOURCE reverts to the STATIC base albedo. This REINSTATES the "
-                         "energy leak at grazing incidence (reflected sunlight is lost "
-                         "from the budget). Use for A/B comparison only.\n";
+                         "visible source uses the static base albedo A0, not A(theta). The "
+                         "difference (A(theta) - A0) Q of reflected sunlight is lost "
+                         "from the energy budget. Use for comparisons only.\n";
         }
         return on;
     }();
@@ -7938,8 +7938,8 @@ static double midpointMainTargetDt(double planet_day, double legacy_target_dt) {
         if (!(target <= planet_day / kMidpointMaxDtDiv)) {
             std::cerr << "[column-step] FATAL: the midpoint-step substep target " << target << " s exceeds P/"
                       << static_cast<int>(kMidpointMaxDtDiv) << " = " << planet_day / kMidpointMaxDtDiv << " s (PTM_CN_SUBSTEP_DIV = "
-                      << cnSubstepDiv() << "). The midpoint step is not accurate there (P/96: 85 K max error). "
-                         "Refusing rather than clamping silently." << std::endl;
+                      << cnSubstepDiv() << "). The midpoint step is not accurate at longer substeps, and the "
+                         "target is not clamped. Set PTM_CN_SUBSTEP_DIV to 0.5 or more, or unset it." << std::endl;
             std::exit(1);
         }
         if (diag)
@@ -8281,11 +8281,11 @@ static std::string clampSummary(const long long lc[3], const double ldsum[3], co
     for (double e : eface) pmax = std::max(pmax, e);
     if (span_s > 0.0) pmax /= span_s;   // W m^-2, run-average injected power of the worst face
     bool ok = ldmax[0] <= 0.01 && ldmax[1] <= 0.01 && ldmax[2] <= 0.01 && pmax <= 1e-3 * qb;
-    m << "; R-CLAMP-1 by layer:";
+    m << "; geothermal-floor clamps by layer:";
     for (int g = 0; g < 3; ++g)
         m << " " << nm[g] << " count " << lc[g] << " deficit sum " << ldsum[g] << " K max " << ldmax[g] << " K;";
     m << " capacitive injected power, worst face (run average) " << pmax << " W m^-2 (bar 1e-3 Qb = " << 1e-3 * qb
-      << ") [" << (ok ? "R-CLAMP-1 pass" : "R-CLAMP-1 FAIL: investigate") << "]";
+      << ") [" << (ok ? "clamps within bounds" : "clamps exceed bounds: investigate") << "]";
     return m.str();
 }
 
@@ -8583,8 +8583,8 @@ bool runThermalModelsForAllFacesBatchSoA(
         std::cerr << "[SIMD Batch] TIME-OUTER driver: every batch is advanced one CN substep in lockstep "
                      "(state saved/loaded per batch between substeps). "
                   << (std::getenv("PTM_THERMAL_TIME_OUTER") ? "Requested by PTM_THERMAL_TIME_OUTER=1 (lateral "
-                                                               "conduction OFF: products must be byte-identical "
-                                                               "to the batch-outer driver, gate G0b)." : "")
+                                                               "conduction off). All its products must equal those "
+                                                               "of the default batch-outer driver." : "")
                   << std::endl;
     }
     if (g_occ.active && (time_outer || streamed)) {
@@ -9128,8 +9128,8 @@ bool runThermalModelsForAllFacesBatchSoA(
             std::cerr << "[eq-seed] WARNING: ";
             if (e_perface && e_perface[0] != '\0') {
                 std::cerr << "PTM_EQ_PERFACE_FLUX is set but is superseded by "
-                             "thermal.spinup_seed (the per-face seed is now the "
-                             "default on EVERY path); ";
+                             "thermal.spinup_seed (the per-face seed is the "
+                             "default on every path); ";
             }
             if (e_legacy && e_legacy[0] != '\0') {
                 std::cerr << "PTM_EQ_LEGACY_SEED is set but is read by no code "
@@ -11231,7 +11231,7 @@ bool runThermalModelsForAllFacesBatchSoA(
               << "; Fo_max " << lat_fo_max << "; energy closure worst |sum Q|/sum|Q| = " << lat_closure_worst
               << " (implicit), " << lat_expl_closure_worst << " (explicit stage); node-steps below the "
                  "geothermal floor after the lateral correction: " << lat_below_geo
-              << (lat_below_geo ? "  <-- WARNING (G15 bar: never below T_geo)" : "")
+              << (lat_below_geo ? "  <-- WARNING (no node may fall below T_geo)" : "")
               << (g_lateral.monolithic ? "; scheme MONOLITHIC (Picard passes " + std::to_string(g_lateral.picard) +
                                              "); node-steps raised by the geothermal floor: " +
                                              std::to_string(lat_floor_clamps) +
@@ -11701,18 +11701,18 @@ static bool resolveEqExtrapolation(const thermal::Config& config,
 
     if (o.order_p < ptm::eqextrap::kMinOrderP) {
         std::cerr << "[Thermal] ERROR: eq_extrapolation.order_p=" << o.order_p
-                  << " is refused. order_p=2 is not merely weak, it is HARMFUL "
-                     "(54.82 K worst-column error vs 31.88 K for plain 2-pass "
-                     "cycling): the DC seed sits outside the linear regime and a "
+                  << " is refused. order_p=2 gives a larger worst-column error "
+                     "than plain cycling with no extrapolation: the DC seed sits "
+                     "outside the linear regime and a "
                      "degree-1 annihilator cannot remove it. Minimum is "
                   << ptm::eqextrap::kMinOrderP
-                  << ". Refusing rather than silently raising it.\n";
+                  << ". The order is not raised automatically.\n";
         return false;
     }
     if (o.order_p > ptm::eqextrap::kMaxValidatedOrderP) {
         std::cout << "[Thermal] WARNING: eq_extrapolation.order_p=" << o.order_p
-                  << " is above the validated range (3-4). It will run, but no "
-                     "acceptance threshold has been measured for it.\n";
+                  << " is above the validated range (3-4). It will run, but its "
+                     "accuracy has not been tested.\n";
     }
     if (!(o.hold_K > 0.0)) {
         std::cerr << "[Thermal] ERROR: eq_extrapolation.hold_K must be > 0; got "
@@ -12190,9 +12190,9 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
                       << max_ts_raw << " exceeds the absolute sanity cap " << cap
                       << " — clamping (measurement may be degenerate).\n";
         } else {
-            std::cout << "[calibrate-gpu] INFO (F3): representative grid — ceiling "
+            std::cout << "[calibrate-gpu] INFO: representative grid: ceiling "
                       << max_ts << " keeps one dispatch under " << pr.ceiling_s
-                      << " s; 4x clamp not applied.\n";
+                      << " s. No safety-factor cap.\n";
         }
     } else {
         // A generic grid may not represent the run, so the ceiling is capped at
@@ -12201,7 +12201,7 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
         max_ts = static_cast<int>(std::min<long>(max_ts_raw, cap));
         if (max_ts < 1) max_ts = 1;
         if (max_ts_raw > cap) {
-            std::cerr << "[calibrate-gpu] WARNING (F3): calibrated ceiling "
+            std::cerr << "[calibrate-gpu] WARNING: calibrated ceiling "
                       << max_ts_raw << " timesteps/dispatch is >> " << pr.safety_factor
                       << "x the conservative default (" << conservative << "); this "
                          "often means the probe grid is NOT representative of your "
@@ -12520,7 +12520,7 @@ static void gpuColumnPrecisionAdvisory(const thermal::Profile& prof, const therm
     const double yr = 365.25 * 86400.0;
     const double r_hi = 0.5 * std::ldexp(1.0, -16) / dt_sub * yr;   // half an ulp at 128-256 K, per year
     std::ostringstream o;
-    o << std::setprecision(2) << "[GPU Thermal] PTM-1058 ADVISORY: this run's GPU column is float32 "
+    o << std::setprecision(2) << "[GPU Thermal] ADVISORY: this run's GPU column is float32 "
          "(thermal.gpu_column_precision: float32) and reaches z_max = " << z[nl - 1] << " m. With a ~"
       << std::setprecision(3) << dt_sub << " s substep, a node at 128-256 K cannot follow a secular change "
          "slower than ~" << std::setprecision(2) << r_hi << " K/yr (~" << r_hi / 2 << " K/yr at 64-128 K): "
@@ -12737,16 +12737,16 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             const bool has_lo = (st == thermal::state_io::TrailerStatus::Ok) && !tr.T_lo.empty();
             if (has_lo && comp) {
                 loaded_initial_T_lo = std::move(tr.T_lo);
-                std::cout << "[GPU Thermal] PTM-1058: the checkpoint carries the compensated column's "
-                             "low part (PTMT v3); restored with T.\n";
+                std::cout << "[GPU Thermal] The checkpoint carries the compensated column's "
+                             "low part T_lo (PTMT v3), restored with T.\n";
             } else if (has_lo) {
-                std::cerr << "[GPU Thermal] WARNING (PTM-1058): the checkpoint was written by a COMPENSATED "
+                std::cerr << "[GPU Thermal] WARNING: the checkpoint was written by a compensated "
                              "column (PTMT v3, T + T_lo), but this run's column is float32 "
-                             "(thermal.gpu_column_precision: float32). It restores T only: the state rounded "
-                             "to float32 once (<= half an ulp per node), and from here on the float32 "
-                             "column's deep-layer stagnation applies again.\n";
+                             "(thermal.gpu_column_precision: float32). It restores T only: the state is rounded "
+                             "to float32 once (<= half an ulp per node), and from here on deep nodes "
+                             "cannot follow changes smaller than half an ulp per substep.\n";
             } else if (comp) {
-                std::cout << "[GPU Thermal] PTM-1058: the checkpoint has no T_lo (PTMT v1/v2); the "
+                std::cout << "[GPU Thermal] The checkpoint has no T_lo (PTMT v1/v2), so the "
                              "compensated column starts from T_lo = 0, which is exact for a float32 "
                              "state.\n";
             }
@@ -12894,7 +12894,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                       << " equivalent diurnal cycles";
         }
         std::cout << "  [" << eq_cycles_source << "; default = "
-                  << kDefaultEquilibrationPasses << " pass, pre-2026-08-11 = "
+                  << kDefaultEquilibrationPasses << " pass, default of older releases = "
                   << kHistoricalEquilibrationPasses << "]" << std::endl;
         std::cout.flags(bf);
         std::cout.precision(bp);
@@ -13641,7 +13641,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                             static_cast<double>(eq_output_discard[static_cast<size_t>(t) * batch_n + f]);
                 }
             } else if (g_gpu_rethermal_seed_series && surface_temps_out) {
-                std::cerr << "[GPU Thermal] WARNING (PTM-812): equilibration frames not recorded for"
+                std::cerr << "[GPU Thermal] WARNING: equilibration frames not recorded for"
                              " batch at face " << batch_start << " (eq output size "
                           << eq_output_discard.size() << ", expected "
                           << static_cast<size_t>(equilibration_steps) * batch_n
@@ -13839,7 +13839,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 try {
                     solver.downloadAllTempsLo(batch_T_lo_final);
                 } catch (const std::exception& e) {
-                    std::cerr << "[GPU Thermal] WARNING (PTM-1058): downloadAllTempsLo failed: "
+                    std::cerr << "[GPU Thermal] WARNING: downloadAllTempsLo failed (the checkpoint is written without T_lo): "
                               << e.what() << "\n";
                     batch_T_lo_final.clear();
                 }
@@ -14448,7 +14448,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                             static_cast<double>(eq_output_discard[static_cast<size_t>(t) * batch_n + f]);
                 }
             } else if (g_gpu_rethermal_seed_series && surface_temps_out) {
-                std::cerr << "[GPU Thermal] WARNING (PTM-812): equilibration frames not recorded for"
+                std::cerr << "[GPU Thermal] WARNING: equilibration frames not recorded for"
                              " batch at face " << batch_start << " (eq output size "
                           << eq_output_discard.size() << ", expected "
                           << static_cast<size_t>(equilibration_steps) * batch_n
@@ -14638,7 +14638,7 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 try {
                     solver.downloadAllTempsLo(batch_T_lo_final);
                 } catch (const std::exception& e) {
-                    std::cerr << "[GPU Thermal] WARNING (PTM-1058): downloadAllTempsLo failed: "
+                    std::cerr << "[GPU Thermal] WARNING: downloadAllTempsLo failed (the checkpoint is written without T_lo): "
                               << e.what() << "\n";
                     batch_T_lo_final.clear();
                 }
@@ -14821,12 +14821,12 @@ post_batch_loop:
         bool wrote_lo = false;
         if (!assembled_final_T_lo.empty()) {
             if (!have_trailer) {
-                std::cerr << "[GPU Thermal] WARNING (PTM-1058): the compensated column's T_lo is NOT in the "
+                std::cerr << "[GPU Thermal] WARNING: the compensated column's T_lo is not in the "
                              "checkpoint (no identity trailer to carry it); the next chunk restarts from T "
                              "rounded to float32 once.\n";
             } else if (final_T_lo_failed_batches.load() > 0) {
-                std::cerr << "[GPU Thermal] WARNING (PTM-1058): " << final_T_lo_failed_batches.load()
-                          << " batch(es) did not return T_lo; the checkpoint is written WITHOUT it (PTMT v2): "
+                std::cerr << "[GPU Thermal] WARNING: final state: " << final_T_lo_failed_batches.load()
+                          << " batch(es) did not return T_lo, so the checkpoint is written without it (PTMT v2): "
                              "the next chunk restarts from T rounded to float32 once.\n";
             } else {
                 tr.T_lo = assembled_final_T_lo;
@@ -15069,7 +15069,7 @@ bool runThermalForSelectedFaces_GPU(
         std::cout << "  [Re-thermal] gpu_rethermal: seed_series -- warm start (no equilibration span):"
                      " the pass restores the checkpoint column, as the CPU does." << std::endl;
     } else if (g_gpu_rethermal_seed_series && !rt_seed_series) {
-        std::cerr << "[Re-thermal] WARNING (PTM-812): gpu_rethermal: seed_series cannot act on this"
+        std::cerr << "[Re-thermal] WARNING: gpu_rethermal: seed_series cannot act on this"
                   << " pass (" << (equilibration_steps <= 0 ? "no equilibration span: warm start"
                                    : config.spinup_seed != thermal::EqSeedMode::Physical
                                        ? "spinup_seed is not physical" : "invalid equilibration_cycles")
@@ -15123,9 +15123,9 @@ bool runThermalForSelectedFaces_GPU(
                                   : std::string("is not ready or is on a different mesh or "
                                                 "depth grid"))
                       << ". Refusing rather than writing an ice_depth.bin built from two "
-                         "different windows. (Fatal: returning false here would send the "
-                         "whole selection to the CPU fallback, which refuses the same thing "
-                         "hours later under another name.)" << std::endl;
+                         "different windows. The CPU re-thermal would stop at the same "
+                         "check, so the run stops here and does not fall back "
+                         "to it." << std::endl;
             std::_Exit(1);
         }
         std::cout << "  [Ice stability] coupling re-thermal: <E(z)> of the " << n_selected
@@ -15330,7 +15330,7 @@ bool runThermalForSelectedFaces_GPU(
                                 static_cast<double>(eq_out[static_cast<size_t>(t) * batch_n + f]);
                     }
                 } else {
-                    std::cerr << "[Re-thermal] WARNING (PTM-812): re-equilibration frames not recorded"
+                    std::cerr << "[Re-thermal] WARNING: re-equilibration frames not recorded"
                                  " (size " << eq_out.size() << "); the next sweep sees the previous"
                                  " pass's equilibration span for this batch.\n";
                 }
@@ -15439,9 +15439,9 @@ bool runThermalForSelectedFaces_GPU(
                 }
             }
             if (batch_idx == 0) {
-                std::cout << "  [Re-thermal] Re-equilibrated WITH indirect flux ("
+                std::cout << "  [Re-thermal] Re-equilibrated with indirect flux ("
                           << eq_indirect_cycles << " cycle(s) x " << equilibration_steps
-                          << " steps, phase-mapped) — PTM_EQ_WITH_INDIRECT" << std::endl;
+                          << " steps, phase-mapped), set by PTM_EQ_WITH_INDIRECT" << std::endl;
             }
         }
 
@@ -15585,12 +15585,12 @@ bool runThermalForSelectedFaces_GPU(
                     (*final_T_touched)[gf] = 1;
                 }
             } else {
-                std::cerr << "[Re-thermal] WARNING: post-coupling state NOT captured for"
+                std::cerr << "[Re-thermal] WARNING: post-coupling state not captured for"
                              " batch " << batch_idx << " (download size "
                           << batch_T_final.size() << ", active=" << active
                           << ", batch_n=" << batch_n << ", n_layers=" << n_layers
-                          << "); the chunk checkpoint keeps iter-0's un-coupled column"
-                             " for these faces\n";
+                          << "). The chunk checkpoint keeps the last captured column for these faces"
+                             " (the uncoupled column of coupling iteration 0 if none was captured).\n";
             }
         }
 
@@ -15612,8 +15612,8 @@ bool runThermalForSelectedFaces_GPU(
         if (batch_idx == 0 && kReThermalWarmupSkip > 0) {
             std::cout << "  [Re-thermal] PTM_RETHERMAL_WARMUP_SKIP="
                       << kReThermalWarmupSkip << ": the first "
-                      << kReThermalWarmupSkip << " output step(s) keep iter-0's"
-                         " UN-COUPLED temperature (legacy behavior)"
+                      << kReThermalWarmupSkip << " output step(s) keep the uncoupled"
+                         " temperature of coupling iteration 0 (for reproducing older results)"
                       << std::endl;
         }
         // The skip splices two integrations into one series, which the depth
@@ -15621,7 +15621,7 @@ bool runThermalForSelectedFaces_GPU(
         // temperature_*.bin, so the pass fails (returns false).
         if (depthMapOn() && kReThermalWarmupSkip > 0) {
             std::cerr << "\n[depth-map] FATAL: PTM_RETHERMAL_WARMUP_SKIP="
-                      << kReThermalWarmupSkip << " keeps iteration 0's UN-COUPLED"
+                      << kReThermalWarmupSkip << " keeps iteration 0's uncoupled"
                          " surface temperature for the first output step(s), but the"
                          " depth accumulator records the re-thermal's value at every"
                          " step. The z=0 map would not match temperature_*.bin and"
@@ -15742,8 +15742,8 @@ bool runThermalForSelectedFaces_GPU(
             // so the message names it.
             std::cout << "  [GPU Thermal Pool] Selected-faces multi-GPU dispatch "
                          "across " << selected.size() << " device(s)"
-                      << " -- LOCAL pool (no hoisted pool supplied): this"
-                         " context is built and torn down every coupling"
+                      << ", local pool (no usable shared pool): its OpenCL"
+                         " contexts are built and released every coupling"
                          " iteration" << std::endl;
 
             ThermalOpenCLConfig opencl_config;
@@ -17291,9 +17291,9 @@ MeshUnitReport inspectMeshLengthUnit(const std::shared_ptr<ptm::Mesh>& mesh,
               << r.median << " but median |vertex| = " << vmedian
               << " (ratio " << ratio << "). Face centers are vertex averages, so "
                  "these cannot legitimately differ. Something rescaled one array "
-                 "and not the other -- if mesh.scale_factor is set, that is a known defect "
-                 "(the vertices are scaled, the face centers/areas/normals are not, "
-                 "and the run prints 'Applied scale factor' anyway).";
+                 "and not the other. If mesh.scale_factor is set, it is the cause: "
+                 "it scales the vertices but not the face centers, areas and "
+                 "normals, although the run prints 'Applied scale factor'.";
             r.fatal = true; r.message = m.str();
             return r;
         }
@@ -17332,10 +17332,10 @@ MeshUnitReport inspectMeshLengthUnit(const std::shared_ptr<ptm::Mesh>& mesh,
         m << "the body radius CONTRADICTS the |face_center| > " << kDiscriminator
           << " heuristic. R_body = " << body_radius_km << " km and the median "
           << "|face_center| is " << r.median << ", which is "
-          << (radius_says_km ? "KILOMETERS" : "METERS") << " -- but the heuristic "
+          << (radius_says_km ? "KILOMETERS" : "METERS") << ", but the heuristic "
           << "every consumer uses says " << (r.meters ? "METERS" : "KILOMETERS")
           << ". Running would scale SPICE positions and shadow radii by 1000x in "
-             "the wrong direction .";
+             "the wrong direction.";
         r.fatal = true; r.message = m.str();
         return r;
     }
@@ -17401,7 +17401,7 @@ void showUsage(const char* programName) {
     std::cout << "                             1 = refused; the parser's own messages\n";
     std::cout << "                             go to stdout/stderr. Checks only what\n";
     std::cout << "                             is knowable before the mesh and SPICE\n";
-    std::cout << "                             load -- see the scope note it prints.\n";
+    std::cout << "                             load. See the scope note it prints.\n";
     std::cout << "  --help                     Show this help message\n\n";
     
     std::cout << "Note: Command-line arguments OVERRIDE config file values.\n";
@@ -17432,17 +17432,17 @@ void showUsage(const char* programName) {
     std::cout << "  --thermal-mesh             Run thermal model for all mesh faces\n";
     std::cout << "  --thermal-threads N        Number of parallel threads (default: auto)\n";
     std::cout << "  --use-simd-batch           Use SIMD batch solver (default on; flag kept for compatibility)\n";
-    std::cout << "  --no-simd-batch            Force legacy Model::run scalar thermal path\n";
+    std::cout << "  --no-simd-batch            Force the scalar Model::run thermal path\n";
     std::cout << "  --use-gpu-thermal          Use GPU persistent kernel solver (OpenCL)\n";
     std::cout << "  --list-gpu-devices         Print enumerated OpenCL GPUs and exit\n";
     std::cout << "  --gpu-devices N|auto       Number of GPUs for the thermal pool (default: 1).\n";
     std::cout << "                             'auto'/'all' = use every enumerated GPU.\n";
     std::cout << "  --gpu-device-ids 0,1,...   Explicit GPU indices (overrides --gpu-devices).\n";
     std::cout << "                             Indices come from --list-gpu-devices.\n";
-    std::cout << "  --gpu-batch-size N         Per-device max faces/batch (default: 0 = legacy 6 GB cap).\n";
-    std::cout << "                             Smaller batches reduce macOS+AMD watchdog hang risk.\n";
+    std::cout << "  --gpu-batch-size N         Per-device max faces/batch (default: 0 = built-in cap, 6 GB or 500,000 faces).\n";
+    std::cout << "                             Smaller batches lower the risk of a GPU watchdog hang.\n";
     std::cout << "  --gpu-inter-batch-pause-ms N  Sleep ms between batches on the same device (default: 0).\n";
-    std::cout << "  --gpu-column-precision P   compensated (default) | float32: the GPU column state (PTM-1058).\n";
+    std::cout << "  --gpu-column-precision P   compensated (default) | float32: precision of the GPU column state.\n";
     std::cout << "  --use-gpu-illumination     Use GPU BVH ray tracer for shadow rays (default: CPU Embree)\n";
     std::cout << "  --illum-gpu-devices N|auto Number of GPUs for the illumination pool (default: 1)\n";
     std::cout << "  --illum-gpu-device-ids 0,1,...  Explicit illumination GPU indices\n";
@@ -17455,8 +17455,8 @@ void showUsage(const char* programName) {
     std::cout << "                             The block is equilibration-orbits / N cycles long,\n";
     std::cout << "                             so the integrated total is unchanged and only the\n";
     std::cout << "                             flux RAM and illumination cost fall (by N).\n";
-    std::cout << "                             Before 2026-08-11 the default was 2 and the total\n";
-    std::cout << "                             was N x equilibration-orbits.\n";
+    std::cout << "                             The run warns when the block is not a whole\n";
+    std::cout << "                             number of diurnal cycles.\n";
     std::cout << "                             Env override: PTM_EQUILIBRATION_CYCLES.\n";
     std::cout << "  --equilibration-steps-per-day N   Explicit equilibration cadence (steps/Earth-day);\n";
     std::cout << "                             -1 (default) = auto (use --equilibration-samples-per-diurnal).\n";
@@ -17464,7 +17464,7 @@ void showUsage(const char* programName) {
     std::cout << "  --equilibration-samples-per-diurnal N  Accuracy-based default:\n";
     std::cout << "                             target illumination samples per diurnal cycle on the\n";
     std::cout << "                             target body (24=<2 K accuracy, 48=<1 K, 12=marginal,\n";
-    std::cout << "                             <=0=legacy/match output cadence).\n";
+    std::cout << "                             <=0 = match the output cadence).\n";
     std::cout << "  --thermal-inertia-map FILE Path to thermal inertia map file\n";
     std::cout << "  --thermal-inertia TI       Set the nominal SURFACE thermal inertia [SI:\n";
     std::cout << "                             J m^-2 K^-1 s^-1/2] on any body, built-in or generic.\n";
@@ -17472,9 +17472,9 @@ void showUsage(const char* programName) {
     std::cout << "                             heat capacity are held at the body's values and the\n";
     std::cout << "                             conductivity carries the change, ks = TI^2/(rhos*cp);\n";
     std::cout << "                             kd is scaled by the SAME factor, so the kd/ks depth\n";
-    std::cout << "                             contrast is preserved. This is the convention already\n";
-    std::cout << "                             used by scripts/ema_campaign_driver.py, divval_sweep.py\n";
-    std::cout << "                             and examples/quickstart_asteroid_diurnal_ti200_check.yaml.\n";
+    std::cout << "                             contrast is preserved. The example\n";
+    std::cout << "                             examples/quickstart_asteroid_diurnal_ti200_check.yaml\n";
+    std::cout << "                             follows the same convention.\n";
     std::cout << "                             cp(T) and chi are NOT altered, so on a body that has them\n";
     std::cout << "                             the delivered TI varies with temperature about TI; the\n";
     std::cout << "                             number is nominal, at the Hayne et al. (2017) 273 K\n";
@@ -17486,7 +17486,7 @@ void showUsage(const char* programName) {
     std::cout << "                             --thermal-inertia.\n";
     std::cout << "  --albedo A0                Bond albedo A0 in [0,1), on any body. Same as\n";
     std::cout << "                             thermophysical.albedo_override. A per-face albedo MAP\n";
-    std::cout << "                             out-ranks it for absorbed solar flux -- the run warns if\n";
+    std::cout << "                             out-ranks it for absorbed solar flux, and the run warns if\n";
     std::cout << "                             one is configured; set illumination.use_albedo_map: false\n";
     std::cout << "                             to sweep albedo directly. With incidence_angle_albedo the\n";
     std::cout << "                             angular model is re-anchored on the new A0.\n";
@@ -17521,20 +17521,20 @@ void showUsage(const char* programName) {
     std::cout << "  --rad-use-gpu              Use GPU for radiosity solver (OpenCL)\n";
     std::cout << "  --rad-verbose              Print detailed radiation progress\n";
     std::cout << "  --rad-view-factor-file F   Save/load view factors from file\n";
-    std::cout << "  --rad-coupling-iter N      Max coupling iterations (default: 10)\n";
+    std::cout << "  --rad-coupling-iter N      Max coupling iterations (default: 16)\n";
     std::cout << "  --rad-coupling-temp-tol K  Temperature convergence threshold [K] (default: 0.5)\n";
     std::cout << "  --rad-coupling-flux-tol W  Flux change threshold [W/m2] for LEGACY mode (default: 0.1)\n";
     std::cout << "  --rad-coupling-face-frac F Face fraction still changing to stop (default: 0.01)\n";
     std::cout << "                                   LEGACY coupling mode only (see --rad-coupling-mode).\n";
     std::cout << "  --rad-coupling-mode MODE   chunk-decomposition independence:\n";
     std::cout << "                                   bounded (default): absolute selection threshold, no\n";
-    std::cout << "                                     face-fraction exit -- a chunked run reproduces the\n";
+    std::cout << "                                     face-fraction exit, so a chunked run reproduces the\n";
     std::cout << "                                     single-shot field.\n";
     std::cout << "                                   fixed:   as bounded, and always runs coupling-iter\n";
     std::cout << "                                     sweeps (iteration count cannot depend on the window).\n";
-    std::cout << "                                   legacy:  pre-2026-08-05 behavior, bit-for-bit. Use ONLY\n";
-    std::cout << "                                     to reproduce a published run; it re-introduces the\n";
-    std::cout << "                                     chunk dependence. Env: PTM_COUPLING_MODE.\n";
+    std::cout << "                                   legacy:  threshold temp_tol x safety and the face-fraction\n";
+    std::cout << "                                     exit, which make the result depend on the chunking.\n";
+    std::cout << "                                     Use only to reproduce published runs. Env: PTM_COUPLING_MODE.\n";
     std::cout << "  --rad-coupling-select-dt K Absolute predicted-ΔT selection threshold for bounded/fixed\n";
     std::cout << "                                   (default: 0 = every face carrying indirect flux). >0\n";
     std::cout << "                                   trades accuracy for speed and warns.\n";
@@ -17555,15 +17555,15 @@ void showUsage(const char* programName) {
     std::cout << "  --rad-cluster-cull         Enable the approximate cluster-pair cull during VF assembly\n";
     std::cout << "                             (drops visible pairs on rough terrain and prints a warning)\n";
     std::cout << "  --rad-no-cluster-cull      Disable it (default: disabled)\n";
-    std::cout << "  --rad-force-hmatrix        Force the H-matrix path (vestigial: the large-mesh\n";
-    std::cout << "                             auto-disable it defeated no longer exists)\n";
+    std::cout << "  --rad-force-hmatrix        Same as --rad-hmatrix (kept for\n";
+    std::cout << "                             compatibility)\n";
     std::cout << "  --rad-vf-monte-carlo       Compute view factors by Monte Carlo ray-gather instead of\n";
     std::cout << "                             the analytic double-area integral\n";
     std::cout << "  --rad-mc-rays N            Rays per face for --rad-vf-monte-carlo (default: 100000)\n";
     std::cout << "  --rad-gpu-devices N|auto   Number of GPUs for the radiosity pool (default: 1).\n";
-    std::cout << "                             1 = legacy single-GPU; auto = all enumerated GPUs.\n";
+    std::cout << "                             1 = one GPU, auto = all enumerated GPUs.\n";
     std::cout << "  --rad-gpu-device-ids 0,1,...  Explicit radiosity GPU indices (overrides --rad-gpu-devices).\n";
-    std::cout << "  --rad-gpu-batch-size N     Timesteps dispatched per pool round (default: auto = 4 * N_devices).\n";
+    std::cout << "  --rad-gpu-batch-size N     Timesteps dispatched per pool round (default: auto, sized from free host memory, at least 4 per device).\n";
     std::cout << "  --rad-gpu-inter-batch-pause-ms N  Sleep between consecutive batches on same device (default: 0).\n\n";
 
     std::cout << "═══════════════════════════════════════════════════════════════\n";
@@ -19301,7 +19301,7 @@ static bool depthMapWrite(const std::string& output_dir, bool write_raw) {
     }
     if (n_uncovered || n_wrong_count) {
         std::cerr << "\n[depth-map] FATAL: the depth accumulator does not cover the "
-                     "mesh exactly once -- " << n_uncovered
+                     "mesh exactly once: " << n_uncovered
                   << " face(s) were never integrated by a path that carries it, and "
                   << n_wrong_count << " face(s) contributed a number of samples other "
                      "than the " << want << " output frames in the window (worst "
@@ -20158,8 +20158,8 @@ int main(int argc, char** argv) {
             std::cerr << "FATAL: failed to load config file '" << config_file
                       << "': " << e.what() << "\n"
                       << "  Refusing to run. Continuing on built-in defaults would "
-                         "silently replace the body, mesh, timesteps, thermophysical "
-                         "properties and output directory you configured.\n"
+                         "replace the body, mesh, timesteps, thermophysical "
+                         "properties and output directory you configured, with no message.\n"
                       << "  See docs/KNOWN_LIMITATIONS.md." << std::endl;
             return 1;
         }
@@ -20195,19 +20195,19 @@ int main(int argc, char** argv) {
                       << "  Implemented bodies (thermophysical properties, radius, "
                          "rotation period and SPICE metakernel all present): "
                       << thermal::implementedBodiesList() << ".\n"
-                      << "  For anything else -- an asteroid, a comet, a moon this "
-                         "engine has no properties for -- use the generic-body "
+                      << "  For anything else (an asteroid, a comet, a moon this "
+                         "engine has no properties for), use the generic-body "
                          "route:\n"
                          "    add a `generic_body:` block naming the shape, orbit, "
                          "spin and surface properties\n"
                          "    (see examples/quickstart_asteroid_diurnal.yaml for "
                          "Keplerian, examples/quickstart_asteroid_bennu.yaml for "
                          "SPICE).\n"
-                      << "  Refusing to run. Continuing would silently substitute "
+                      << "  Refusing to run. Continuing would substitute "
                          "Europa's radius, metakernel and thermophysical "
                          "properties for the body you named, and produce a "
                          "complete-looking output directory with zero absorbed "
-                         "flux on every face."
+                         "flux on every face, with no message."
                       << std::endl;
             return 1;
         }
@@ -20246,15 +20246,15 @@ int main(int argc, char** argv) {
     // inside, so no moment holds every face at the same output step. A
     // nonzero value prints a warning and is otherwise ignored.
     if (sim_config.thermal.checkpoint_every_output_steps > 0) {
-        std::cerr << "[Phase R/R4] WARNING: thermal.checkpoint_every_output_steps="
+        std::cerr << "[checkpoint] WARNING: thermal.checkpoint_every_output_steps="
                   << sim_config.thermal.checkpoint_every_output_steps
-                  << " is set, but per-output-step full-mesh checkpointing is NOT "
-                     "active on the GPU persistent solver (batch-outer/time-inner: "
-                     "no wall-clock moment holds all faces at the same output step; "
-                     "a partial dump is a resume footgun). Use the runner's chunk "
-                     "split (run_yearlong_wedge_safe.py --stage-b-nchunks) for "
-                     "blast-radius bounding. This knob is reserved for the CPU-first "
-                     "solver path (portability Phase 1)." << std::endl;
+                  << " is set, but per-output-step checkpoints of the whole mesh are "
+                     "not implemented on any solver path, and the key is ignored. "
+                     "The GPU persistent solver runs each face batch through every "
+                     "time step before the next batch, so no moment holds every face at the same output "
+                     "step. To bound the work a failure can cost, split the run into "
+                     "chunks (run_yearlong_wedge_safe.py --stage-b-nchunks)."
+                  << std::endl;
     }
 
     // ========================================================================
@@ -20496,14 +20496,14 @@ int main(int argc, char** argv) {
         std::cerr << "\nFATAL: radiation.nearfield_window_factor = "
                   << rad_nearfield_window_factor << " is out of range. It is the w in the\n"
                   << "       near-field test r < w (sqrt(A_i) + sqrt(A_j)), so it must be\n"
-                  << "       finite and non-negative. 0 forces the M1 centroid estimator on\n"
+                  << "       finite and non-negative. 0 forces the centroid estimator on\n"
                   << "       every pair; the default is 4.\n";
         return 1;
     }
     if (rad_nearfield_window_factor == 0.0) {
         std::cout << "[config] WARNING: radiation.nearfield_window_factor = 0 disables the\n"
-                  << "[config]          near-field quadrature entirely -- every pair, however\n"
-                  << "[config]          close, is estimated by the M1 centroid formula, which\n"
+                  << "[config]          near-field quadrature entirely: every pair, however\n"
+                  << "[config]          close, is estimated by the centroid formula, which\n"
                   << "[config]          over-counts a touching pair by tens of percent.\n";
     }
     if (rad_nearfield_quadrature_order < 1 ||
@@ -20518,8 +20518,8 @@ int main(int argc, char** argv) {
     }
     if (rad_nearfield_quadrature_order == 1) {
         std::cout << "[config] WARNING: radiation.nearfield_quadrature_order = 1 puts ONE "
-                     "sample at each\n         face centroid, which is exactly the M1 "
-                     "centroid estimator -- the near field\n         gets no special "
+                     "sample at each\n         face centroid, which is the single-point "
+                     "centroid estimator, so the near field\n         gets no special "
                      "treatment at all. On the touching-pair closed form it reads\n"
                      "         +51.7% (order 3 reads +18.5%). This is a diagnostic setting, "
                      "not a\n         production one." << std::endl;
@@ -20536,7 +20536,7 @@ int main(int argc, char** argv) {
                      "         rms_slope_deg is the RMS sub-facet slope w in DEGREES. "
                      "Literature range 20-37 deg:\n"
                      "           32.5  Jhoti et al. (2024) Table 1, lunar highlands "
-                     "(the validated polar value)\n"
+                     "(recommended for lunar polar terrain)\n"
                      "           ~20   Bandfield et al. (2015), Diviner global regolith fit\n"
                      "           ~37   Rubanenko et al. (2020), steep-slope end of the range\n"
                      "         Set a value in that range, or remove 'beaming: true'."
@@ -20705,7 +20705,7 @@ int main(int argc, char** argv) {
             config.setProperty("use_simd_batch", true);
         } else if (arg == "--no-simd-batch") {
             config.setProperty("use_simd_batch", false);
-            std::cout << "SIMD batch solver disabled; using legacy Model::run scalar path" << std::endl;
+            std::cout << "SIMD batch solver disabled; using the scalar Model::run path" << std::endl;
         } else if (arg == "--seed-indirect" && i + 1 < argc) {
             // Indirect flux in the spin-up seed (thermal.seed_indirect).
             // off reproduces runs made before indirect flux entered the seed.
@@ -20770,7 +20770,7 @@ int main(int argc, char** argv) {
             sim_config.thermal.gpu_batch_size = static_cast<size_t>(std::max<long long>(0, v));
             std::cout << "[Multi-GPU] gpu_batch_size = "
                       << sim_config.thermal.gpu_batch_size
-                      << (sim_config.thermal.gpu_batch_size == 0 ? " (=legacy formula)" : "")
+                      << (sim_config.thermal.gpu_batch_size == 0 ? " (built-in cap)" : "")
                       << std::endl;
         } else if (arg == "--gpu-column-precision" && i + 1 < argc) {
             sim_config.thermal.gpu_column_precision = argv[++i];   // validated with the config key below
@@ -20820,7 +20820,7 @@ int main(int argc, char** argv) {
             sim_config.thermal.equilibration_cycles = std::stoi(argv[++i]);
             std::cout << "Equilibration passes over the eq forcing array: "
                       << sim_config.thermal.equilibration_cycles
-                      << " (legacy = 2)" << std::endl;
+                      << " (default 1)" << std::endl;
         } else if (arg == "--equilibration-steps-per-day" && i + 1 < argc) {
             eq_steps_per_day_cli = std::stod(argv[++i]);
         } else if (arg == "--equilibration-samples-per-diurnal" && i + 1 < argc) {
@@ -21053,7 +21053,7 @@ int main(int argc, char** argv) {
                       << " (exchange_selection: shadow only)" << std::endl;
         } else if (arg == "--rad-use-svd") {
             rad_use_aca = false;
-            std::cout << "Using SVD compression for H-matrix (slower but more accurate)" << std::endl;
+            std::cout << "Using SVD compression for H-matrix (slower than ACA)" << std::endl;
         } else if (arg == "--rad-aca-tolerance" && i + 1 < argc) {
             rad_aca_tolerance = std::stod(argv[++i]);
             std::cout << "ACA tolerance: " << rad_aca_tolerance << std::endl;
@@ -21078,7 +21078,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--rad-force-hmatrix") {
             rad_force_hmatrix = true;
             rad_use_hmatrix = true;  // forcing implies using
-            std::cout << "H-matrix: FORCED (vestigial flag; large-mesh auto-disable already removed)"
+            std::cout << "H-matrix: FORCED (same as --rad-hmatrix)"
                       << std::endl;
         } else if (arg == "--rad-vf-monte-carlo") {
             rad_use_monte_carlo_vf = true;
@@ -21165,11 +21165,11 @@ int main(int argc, char** argv) {
                 && rad_coupling_mode != "legacy") {
             std::cerr << "FATAL [coupling]: radiation.coupling_mode='" << rad_coupling_mode
                       << "' is not one of bounded|fixed|legacy.\n"
-                         "  bounded (default) = fix: absolute selection threshold, no"
+                         "  bounded (default) = absolute selection threshold, no"
                          " face-fraction exit.\n"
                          "  fixed             = as bounded, plus a fixed iteration count.\n"
-                         "  legacy            = pre-2026-08-05 behavior, for reproducing published"
-                         " runs." << std::endl;
+                         "  legacy            = window-dependent selection and face-fraction exit,"
+                         " for reproducing published runs." << std::endl;
             return 1;
         }
         if (rad_coupling_select_dt < 0.0) {
@@ -21202,22 +21202,22 @@ int main(int argc, char** argv) {
         if (rad_exchange_selection != "all" && rad_exchange_selection != "shadow") {
             std::cerr << "FATAL [exchange]: radiation.exchange_selection='"
                       << rad_exchange_selection << "' is not one of all|shadow.\n"
-                         "  all (default) = fix: every face keeps the indirect flux the\n"
+                         "  all (default) = every face keeps the indirect flux the\n"
                          "                  radiosity solve computed for it. Window-independent.\n"
-                         "  shadow        = pre-2026-08-05 shadow-fraction gate, for reproducing\n"
-                         "                  published runs. Window-DEPENDENT." << std::endl;
+                         "  shadow        = only faces shadowed at least min_shadow_fraction of\n"
+                         "                  the time, for reproducing published runs. Window-DEPENDENT." << std::endl;
             return 1;
         }
         if (rad_exchange_selection == "shadow") {
-            std::cout << "[exchange] WARNING: radiation.exchange_selection='shadow' re-introduces"
-                         " the set of faces that receive indirect flux is measured over"
+            std::cout << "[exchange] WARNING: radiation.exchange_selection='shadow':"
+                         " the set of faces that receive indirect flux is counted over"
                          " THIS window (equilibration + output steps), so the result depends on"
-                         " how the run was chunked. Use it only to reproduce a pre-2026-08-05 run,"
+                         " how the run was chunked. Use it only to reproduce a published run,"
                          " and pair it with coupling_mode: legacy." << std::endl;
             if (rad_coupling_mode != "legacy") {
                 std::cout << "[exchange] NOTE: exchange_selection='shadow' with coupling_mode='"
-                          << rad_coupling_mode << "' reproduces NEITHER the pre-2026-08-05 nor the"
-                             " current behavior exactly; pre-2026-08-05 reproduction needs"
+                          << rad_coupling_mode << "' matches NEITHER the published-run settings nor the"
+                             " default behavior; reproducing a published run needs"
                              " coupling_mode: legacy as well." << std::endl;
             }
             if (!(rad_min_shadow_fraction >= 0.0 && rad_min_shadow_fraction <= 1.0)) {
@@ -21255,7 +21255,7 @@ int main(int argc, char** argv) {
                          "(illumination.use_gpu: true; the default is CPU Embree).\n"
                          "[illumination]   Validated against CPU Embree on AMD Radeon Pro "
                          "W6800X (macOS) for lunar meshes, with the default illumination "
-                         "settings and with the fine-mesh PTM_ILLUM_* recipe (PTM-794 fixed).\n"
+                         "settings and with the fine-mesh PTM_ILLUM_* recipe.\n"
                          "[illumination]   On any other GPU hardware or driver, run "
                          "`ptm gpu-selfcheck` (or build/bin/ptm_gpu_selfcheck) before "
                          "production use." << std::endl;
@@ -21319,9 +21319,9 @@ int main(int argc, char** argv) {
             std::cerr << "FATAL [gpu]: gpu.placement_policy='" << gpol.placement
                       << "' is not one of auto|shared|disjoint.\n"
                          "  auto     = separate the radiosity replica from the GPU thermal pool\n"
-                         "             only when the post-fit VRAM margin is thin, on the host\n"
-                         "             where the co-residency wedge was measured (macOS+AMD).\n"
-                         "  shared   = never separate them (the behavior before 2026-08-22).\n"
+                         "             only when the post-fit VRAM margin is thin, on macOS with\n"
+                         "             an AMD GPU, where co-residency can hang the GPU.\n"
+                         "  shared   = never separate them.\n"
                          "  disjoint = always separate them when both pools want the GPU."
                       << std::endl;
             return 1;
@@ -21341,8 +21341,8 @@ int main(int argc, char** argv) {
             std::cerr << "FATAL [gpu]: gpu.thin_margin_policy='"
                       << gpol.thin_margin_policy << "' is not one of refuse|separate.\n"
                          "  refuse   = a margin below gpu.min_vram_margin_gib gives up the GPU\n"
-                         "             rung and radiosity runs on the CPU (default).\n"
-                         "  separate = keep the GPU rung when the two pools are on DISJOINT\n"
+                         "             rung and radiosity runs on the CPU.\n"
+                         "  separate = (default) keep the GPU rung when the two pools are on DISJOINT\n"
                          "             dies, and refuse only below gpu.hard_min_vram_margin_gib."
                       << std::endl;
             return 1;
@@ -21454,7 +21454,7 @@ int main(int argc, char** argv) {
                   << "[validate-config]            this build, and every "
                      "command-line override applied above.\n"
                   << "[validate-config]   NOT checked: anything that needs the "
-                     "mesh, the body or SPICE --\n"
+                     "mesh, the body or SPICE:\n"
                   << "[validate-config]            mesh loading and units, "
                      "generic-body construction, SPICE kernels\n"
                   << "[validate-config]            (including whether the SPK "
@@ -21467,17 +21467,17 @@ int main(int argc, char** argv) {
                      "strings, and whether\n"
                   << "[validate-config]            "
                      "primary_phase_function fits the body's primary.\n"
-                  << "[validate-config]            ALSO NOT checked, and these "
-                     "need nothing but the config -- they\n"
-                  << "[validate-config]            simply live below this exit, "
+                  << "[validate-config]            ALSO NOT checked, although they "
+                     "need nothing but the config, since they\n"
+                  << "[validate-config]            are read below this exit, "
                      "inside a block that also reads their\n"
                   << "[validate-config]            environment overrides: "
                      "thermal.eq_indirect_source (valid: auto |\n"
                   << "[validate-config]            converged | off) and "
                      "thermal.eq_indirect_passes (must be >= 1).\n"
-                  << "[validate-config]            Moving them up would mean a "
-                     "second copy of those rules, which is\n"
-                  << "[validate-config]            worse; the GUI checks both "
+                  << "[validate-config]            Checking them here would need a "
+                     "second copy of those rules.\n"
+                  << "[validate-config]            The GUI checks both "
                      "itself.\n"
                   << "[validate-config]            rc=0 means the configuration "
                      "is well formed, NOT that the run\n"
@@ -21843,8 +21843,8 @@ int main(int argc, char** argv) {
                          "map is also configured\n  ("
                       << thermal_inertia_map_file
                       << "). The map's TI values are inverted to per-face H against the "
-                         "body's ks/kd;\n  rescaling ks/kd underneath it would silently "
-                         "move every face off the TI the map asked for.\n"
+                         "body's ks/kd;\n  rescaling ks/kd underneath it would move "
+                         "every face off the TI the map asked for, with no message.\n"
                          "  Use one or the other." << std::endl;
             return 1;
         }
@@ -22158,7 +22158,7 @@ int main(int argc, char** argv) {
             std::cerr << "FATAL: Failed to load mesh from file '" << mesh_file
                       << "'. Refusing to substitute a default icosphere for a requested "
                          "import. Check the path/format (legacy VTK 5.1 BINARY is not "
-                         "supported -- convert to PLY)." << std::endl;
+                         "supported: convert to PLY)." << std::endl;
             return 1;
         }
     } else {
@@ -22222,7 +22222,7 @@ int main(int argc, char** argv) {
     }
 
     if (!validateMesh(mesh)) {
-        std::cerr << "Warning: Final mesh validation failed; proceeding anyway." << std::endl;
+        std::cerr << "Warning: Final mesh validation failed." << std::endl;
     }
     
     // An invalid mesh stops the run
@@ -22302,15 +22302,15 @@ int main(int argc, char** argv) {
                           << "  At or near the roughness scale itself this mesh "
                              "ALREADY resolves the roughness geometrically, so the "
                              "Smith sub-facet model would count it a second time. "
-                             "The limit is " << kBeamRefuseBelowM << " m -- one "
-                             "decade above the top of the millimeter-to-centimeter "
+                             "The limit is " << kBeamRefuseBelowM << " m, five "
+                             "times the top (1 cm) of the millimeter-to-centimeter "
                              "thermal-isolation band of "
                              "docs/radiation-exchange.md section 8.4.\n"
                           << "  Remove 'beaming: true' (the mesh resolves the "
                              "roughness on its own), or run beaming on a mesh whose "
                              "facets are meters across.\n"
                           << "  Refusing rather than returning a doubly-counted "
-                             "roughness that looks like a result "
+                             "roughness that looks like a result."
                              "" << std::endl;
                 return 1;
             }
@@ -22792,8 +22792,8 @@ int main(int argc, char** argv) {
                       << ": reflected light from " << illumination_model->getPrimaryBodyName()
                       << " uses the '" << resolved << "' phase law (see provenance.txt)."
                       << (il.primary_phase_function == "auto"
-                              ? " This is the default; primary_phase_function: lambert restores "
-                                "the earlier Lambert-sphere law."
+                              ? " This is the default; primary_phase_function: lambert selects "
+                                "the Lambert-sphere law."
                               : "")
                       << std::endl;
         }
@@ -22859,7 +22859,7 @@ int main(int argc, char** argv) {
         if (chord_fast && il.solar_disk_scheme != "chord") {
             std::cerr << "[config] FATAL: illumination.solar_disk_chord_check_adaptive_n / _fallback_n / _temporal "
                          "are set but solar_disk_scheme = '" << il.solar_disk_scheme
-                      << "'; they apply to the chord scheme only and would be silently ignored." << std::endl;
+                      << "'; they apply to the chord scheme only and would be ignored without a warning." << std::endl;
             return 1;
         }
         if (!illumination_model->setSolarDiskChordCheckAdaptiveN(il.solar_disk_chord_check_adaptive_n)) {
@@ -22883,7 +22883,7 @@ int main(int argc, char** argv) {
         std::cerr << "[config] FATAL: illumination.solar_limb_darkening = '"
                   << sim_config.illumination.solar_limb_darkening
                   << "' needs a non-legacy solar_disk_scheme (chord or reference): the legacy "
-                     "rule samples a uniform disk and would silently ignore it." << std::endl;
+                     "rule samples a uniform disk and would ignore it without a warning." << std::endl;
         return 1;
     }
 
@@ -22914,7 +22914,7 @@ int main(int argc, char** argv) {
         } else {
             std::cout << "[Illum GPU] GPU ray tracer enabled. Validated on AMD Radeon Pro "
                          "W6800X; on other hardware run `ptm gpu-selfcheck` first "
-                         "(PTM-794)." << std::endl;
+                         "(build/bin/ptm_gpu_selfcheck)." << std::endl;
         }
     }
 #endif
@@ -22951,7 +22951,7 @@ int main(int argc, char** argv) {
         sim_config.thermal.equilibration_cycles, nullptr, &eq_passes_source);
     if (eq_passes_requested <= 0) {
         std::cerr << "Error: invalid thermal.equilibration_cycles; aborting rather "
-                     "than silently equilibrating for a different length than the "
+                     "than equilibrating for a different length than the "
                      "config states.\n";
         return 1;
     }
@@ -23181,7 +23181,7 @@ int main(int argc, char** argv) {
             std::cerr << "[eq-seed] seasonal seed correction ON (thermal.seed_seasonal: " << m << ", " << m_src
                       << "): " << K << " phases x " << NS << " samples over a " << g_seasonal.period_s / 86400.0
                       << "-day seasonal period; the seed moves to the column's seasonal storage state. "
-                         "Reproduce earlier outputs with thermal.seed_seasonal: off." << std::endl;
+                         "Set thermal.seed_seasonal: off to run without it." << std::endl;
         }
         // Always printed, with the value and source of both seed settings, so a run whose seed
         // differs from what its config author expected (an archived config under newer
@@ -23224,17 +23224,17 @@ int main(int argc, char** argv) {
     g_lateral.picard       = sim_config.thermal.lateral_picard;
     g_lateral.zero_coupling = sim_config.thermal.lateral_zero_coupling;
     if (g_lateral.enabled && g_lateral.zero_coupling)
-        std::cerr << "[lateral] thermal.lateral_zero_coupling: ON -- the lateral machinery runs with EVERY edge "
+        std::cerr << "[lateral] thermal.lateral_zero_coupling: ON. The lateral machinery runs with EVERY edge "
                      "inactive (G = 0): this is the lateral-OFF COMPANION on the lateral-ON code path (same scheme, "
                      "Picard passes, driver and all-faces re-thermal). No heat crosses any edge." << std::endl;
     if (g_lateral.enabled && g_lateral.monolithic && thermal::solverEqFixEnabled()) {
-        std::cerr << "[lateral] FATAL: PTM_SOLVER_EQFIX is refused on the CPU SIMD batch path (BUGS.md PTM-216), "
-                     "including the monolithic lateral scheme." << std::endl;
+        std::cerr << "[lateral] FATAL: PTM_SOLVER_EQFIX is refused on the CPU SIMD batch path, including the "
+                     "monolithic lateral scheme, since that path always applies the geothermal floor. Unset PTM_SOLVER_EQFIX." << std::endl;
         return 1;
     }
     g_rethermal_all_faces  = sim_config.thermal.rethermal_all_faces;
     if (g_rethermal_all_faces && !g_lateral.enabled)
-        std::cerr << "[rethermal] thermal.rethermal_all_faces: ON -- every coupling re-thermal integrates ALL faces "
+        std::cerr << "[rethermal] thermal.rethermal_all_faces: ON. Every coupling re-thermal integrates ALL faces "
                      "instead of the physics-selected subset (the lateral-OFF companion of a lateral-ON run)." << std::endl;
     if (g_lateral.enabled) {
         // This executable does not call ConfigParser::validate(), so these two checks repeat
@@ -23263,8 +23263,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (sim_config.thermal.use_gpu) {
-            std::cerr << "[lateral] FATAL: thermal.lateral_conduction runs on the CPU SIMD path only (GPU lateral "
-                         "is not built for R1). Set thermal.use_gpu: false." << std::endl;
+            std::cerr << "[lateral] FATAL: thermal.lateral_conduction runs on the CPU SIMD path only (the GPU "
+                         "solvers have no lateral conduction). Set thermal.use_gpu: false." << std::endl;
             return 1;
         }
         if (!config.getPropertyBool("use_simd_batch", true)) {
@@ -23273,7 +23273,7 @@ int main(int argc, char** argv) {
                          "hand-off)." << std::endl;
             return 1;
         }
-        std::cerr << "[lateral] thermal.lateral_conduction: ON -- 2.5-D conductive network on every capacitive "
+        std::cerr << "[lateral] thermal.lateral_conduction: ON. 2.5-D conductive network on every capacitive "
                      "node (surface and bottom nodes excluded), "
                   << (sim_config.thermal.lateral_scheme == "monolithic"
                           ? "MONOLITHIC scheme (lateral_scheme: monolithic): the vertical CN rows and a backward-Euler "
@@ -23321,7 +23321,7 @@ int main(int argc, char** argv) {
                 std::cerr << "[column-step] FATAL: thermal.column_step_passes = " << th.column_step_passes
                           << ". The midpoint scheme is DEFINED as 2 passes; 0 and 1 are diagnostics. 3 or more "
                              "passes are NOT more accurate (they converge toward the pass fixed point, which is "
-                             "worse than 2 passes at flash faces; PTM-846, Fermi 2026-11-08), so they are refused."
+                             "worse than 2 passes at faces lit by a sudden flux step), so they are refused."
                           << std::endl;
                 return 1;
             }
@@ -23373,25 +23373,25 @@ int main(int argc, char** argv) {
                           << (th.initial_state_file.empty() ? "" : "initial_state_file")
                           << (!th.initial_state_file.empty() && !th.final_state_file.empty() ? " + " : "")
                           << (th.final_state_file.empty() ? "" : "final_state_file")
-                          << "). Chunked/warm-start equivalence is NOT yet validated on the midpoint step "
-                             "(scripts/test_chunk_seam_equivalence.py not run); the checkpoint carries the "
-                             "midpoint surface, half a substep stale. Prefer a single-shot run until it passes."
+                          << "). Chunked/warm-start equivalence is NOT validated on the midpoint step "
+                             "(scripts/test_chunk_seam_equivalence.py not run on it); the checkpoint carries the "
+                             "midpoint surface, half a substep stale. Prefer a single-shot run."
                           << std::endl;
             }
-            std::cerr << "[column-step] thermal.column_step: midpoint (PTM-846 OPT-IN), "
+            std::cerr << "[column-step] thermal.column_step: midpoint (opt-in), "
                       << th.column_step_passes << " midpoint pass(es): the massless surface is linearized and "
                          "coupled into the implicit half of the top CN row"
                       << (th.column_step_passes == 2 ? "; k, cp and the surface re-linearized at the step midpoint "
                                                        "(the scheme: second order)"
                           : th.column_step_passes == 1 ? "; DIAGNOSTIC (not the scheme): ONE midpoint pass, k, cp and "
-                                                         "the surface re-linearized once (measured ~O(dt^1.3))"
+                                                         "the surface re-linearized once (about O(dt^1.3))"
                                                        : "; DIAGNOSTIC (not the scheme): 0 passes, k, cp lagged at "
                                                          "T^n (first order)")
                       << ". Not the production default." << std::endl;
         } else if (th.column_step_passes != 2) {
             std::cerr << "[column-step] FATAL: thermal.column_step_passes = " << th.column_step_passes
                       << " is set but thermal.column_step is 'legacy'; it applies to the midpoint step only and "
-                         "would be silently ignored." << std::endl;
+                         "would be ignored without a warning." << std::endl;
             return 1;
         }
         if (energyLedgerPath()) {
@@ -23429,10 +23429,10 @@ int main(int argc, char** argv) {
             if (sim_config.thermal.use_gpu || !config.getPropertyBool("use_simd_batch", true)) {
                 std::cerr << "[diag] FATAL: " << n << " is a CPU SIMD-batch diagnostic; this run takes "
                           << (sim_config.thermal.use_gpu ? "thermal.use_gpu" : "the CPU scalar path")
-                          << ", where it would be silently ignored. Refusing." << std::endl;
+                          << ", where it would be ignored without a warning. Refusing." << std::endl;
                 return 1;
             }
-            std::cerr << "[diag] " << n << "=" << e << " armed (spin-up study diagnostic; default runs never set it)."
+            std::cerr << "[diag] " << n << "=" << e << " armed (spin-up diagnostic; default runs never set it)."
                       << std::endl;
         }
     }
@@ -23458,8 +23458,8 @@ int main(int argc, char** argv) {
         gpu::opencl::setFluxInterpolation(mode == "interpolate");
 #endif
         if (mode == "hold" && sim_config.thermal.use_gpu) {
-            std::cerr << "[GPU Thermal] WARNING (PTM-808): " << src << " = hold. The GPU kernel holds"
-                         " flux[t] over each output interval (the pre-2026-11-04 behavior) instead of"
+            std::cerr << "[GPU Thermal] WARNING: flux interpolation: " << src << " = hold. The GPU kernel holds"
+                         " flux[t] constant over each output interval instead of"
                          " interpolating as the CPU does; T_max and the sunrise/sunset frames differ"
                          " from the CPU path. Use only to reproduce archived GPU products.\n";
         }
@@ -23479,7 +23479,7 @@ int main(int argc, char** argv) {
             // Announced for a GPU thermal run or an explicit request. A CPU run with the default
             // has nothing to announce (its column is float64).
             if (sim_config.thermal.use_gpu || explicit_mode)
-                std::cerr << "[GPU Thermal] PTM-1058: thermal.gpu_column_precision = compensated"
+                std::cerr << "[GPU Thermal] thermal.gpu_column_precision = compensated"
                           << (explicit_mode ? "" : " (default)") << ": the GPU column state "
                              "is T + T_lo (two float32) integrated in increment form (legacy and midpoint steps); "
                              "+4 bytes per face-layer of device memory; T_lo rides in the checkpoint (PTMT v3)."
@@ -23510,10 +23510,10 @@ int main(int argc, char** argv) {
         g_gpu_rethermal_seed_series = (mode == "seed_series");
         g_gpu_rethermal_record = mode + " (" + src + ")";
         if (!g_gpu_rethermal_seed_series && sim_config.thermal.use_gpu && sim_config.radiation.enabled) {
-            std::cerr << "[GPU Thermal] WARNING (PTM-812): " << src << " = resume. GPU coupling re-thermals"
-                         " resume the iteration-0 post-equilibration column instead of re-seeding and"
-                         " re-equilibrating on the current indirect flux as the CPU does; T_min and"
-                         " T_avg differ from the CPU path (+1.9 K T_min on a 4990-face crater). Use only"
+            std::cerr << "[GPU Thermal] WARNING: coupling re-thermal: " << src << " = resume. GPU coupling re-thermals"
+                         " resume the post-equilibration column of the uncoupled iteration 0 instead"
+                         " of re-seeding and re-equilibrating on the current indirect flux as the CPU"
+                         " does, so T_min and T_avg differ from the CPU path. Use only"
                          " to reproduce archived GPU products.\n";
         }
     }
@@ -23556,15 +23556,15 @@ int main(int argc, char** argv) {
                       ? "  (cycle-mean lumped-substrate anchor; the run's"
                         " per-face census and its QUADRATURE are printed by"
                         " the solver)"
-                      : "  (fourth-moment T_w only -- the pre-2026-08-12"
-                        " anchor)")
+                      : "  (fourth-moment warm bound T_w"
+                        " only)")
               << std::endl;
     std::cout << "Spin-up seed: " << thermal::eqSeedModeName(resolved_seed_mode)
               << (resolved_seed_mode == thermal::EqSeedMode::Physical
                       ? "  (shared per-face conductive steady profile, identical"
                         " on every solver path)"
-                      : "  (pre-2026-08-11 per-path seeds + analytic"
-                        " pre-conditioner)")
+                      : "  (per-path seeds + analytic"
+                        " pre-conditioner on CPU solvers)")
               << std::endl;
     if (!eq_gpu_thermal) {
         // The CPU scalar and SIMD equilibrators can also run an analytic
@@ -23590,7 +23590,7 @@ int main(int argc, char** argv) {
                       << std::endl;
         } else {
             std::cout << "Equilibration (analytic seed, CPU paths only): 0 "
-                         "day/night cycles  (OFF -- spin-up is the configured "
+                         "day/night cycles  (OFF: spin-up is the configured "
                          "equilibration under the REAL forcing)" << std::endl;
         }
         if (!simd_path && using_generic_body && seed_cycles > 1000.0) {
@@ -23766,7 +23766,7 @@ int main(int argc, char** argv) {
             // look-ahead, so the run stops rather than write a checkpoint at
             // the wrong epoch
             std::cerr << "ERROR: checkpoint_lookahead_steps > 0 cannot be honored"
-                         " on the legacy fallback cadence; fix the time-step"
+                         " on the fallback cadence; fix the time-step"
                          " configuration instead.\n";
             return 1;
         }
@@ -23847,12 +23847,12 @@ int main(int argc, char** argv) {
                              "per-face H map is loaded ("
                           << planet.face_H_overrides.size() << " faces).\n"
                              "  That path builds a depth grid per face, and a "
-                             "per-face H map makes those grids differ -- so there is "
+                             "per-face H map makes those grids differ, so there is "
                              "no single resolved depth for the file name and no "
                              "single (node, weight) pair or error figure for "
                              "statistics/depth_map_z.json. Reusing the reference "
-                             "grid's weights there is 's failure "
-                             "exactly.\n"
+                             "grid's weights there would sample the wrong "
+                             "depth on those faces.\n"
                              "  Run the shipped default CPU SIMD-batch solver or the "
                              "GPU solver, drop the property map, or drop "
                              "output.map_depths_m. Without a per-face map the CPU "
@@ -24453,8 +24453,8 @@ int main(int argc, char** argv) {
     g_solar_irr_per_step.clear();
     if (legacyFixedSolarConst()) {
         std::cerr << "[solar-const] PTM_LEGACY_FIXED_SOLARCONST=1: incidence albedo "
-                     "uses the FIXED 1-AU solar constant (legacy; sawtooth "
-                     "may reappear near perihelion under GPU+Hapke)\n";
+                     "uses the FIXED solar constant planet.S at the body's mean distance (a sawtooth "
+                     "may appear near perihelion under GPU+Hapke)\n";
     } else {
         g_solar_irr_per_step.assign(static_cast<size_t>(total_time_steps), 0.0);
         size_t n_ok = 0; double s_min = 1e30, s_max = 0.0;
@@ -24473,12 +24473,12 @@ int main(int argc, char** argv) {
         }
         if (n_ok != static_cast<size_t>(total_time_steps)) {
             std::cerr << "[solar-const] WARNING: only " << n_ok << "/" << total_time_steps
-                      << " timesteps have a valid sun distance; the rest fall back to the "
-                         "fixed 1-AU solar constant (incidence fix partially inactive)\n";
+                      << " timesteps have a valid sun distance; the rest get S_inst = 0, so the "
+                         "incidence albedo there takes its normal-incidence value\n";
         }
         if (n_ok > 0) {
             std::cerr << "[solar-const] incidence albedo uses the INSTANTANEOUS heliocentric "
-                         "solar constant (fix, default ON); S_inst range ["
+                         "solar constant (default ON); S_inst range ["
                       << std::fixed << std::setprecision(1) << s_min << ", " << s_max
                       << "] W/m^2\n";
         }
@@ -26371,7 +26371,7 @@ int main(int argc, char** argv) {
                                      " 'Using provided albedo map' / 'Failed to load explicit"
                                      " albedo_map' line above), the surface boundary condition"
                                      " and the radiosity source albedo are DIFFERENT fields in"
-                                     " this run. See ." << std::endl;
+                                     " this run." << std::endl;
                     } else {
                         std::cout << "  Albedo map loading disabled (use_albedo_map: false):"
                                      " radiation coupling uses the uniform albedo "
@@ -26405,7 +26405,7 @@ int main(int argc, char** argv) {
                               << fmt_albedo(default_visible_albedo)
                               << " (difference " << std::scientific << std::setprecision(3)
                               << std::abs(planet.albedo - default_visible_albedo)
-                              << std::defaultfloat << "). See ." << std::endl;
+                              << std::defaultfloat << "). The radiation coupling uses the first value." << std::endl;
                 }
 
                 // Warn when no per-face map was found, since the radiosity then runs
@@ -26442,9 +26442,9 @@ int main(int argc, char** argv) {
                     std::cerr << "\n[radiation] FATAL: use_albedo_map is FALSE but the"
                                  " radiation coupling still loaded the per-face map "
                               << albedo_source_rad << ".\n"
-                                 "  That is the mixed-albedo state  removed;"
-                                 " reaching it means the\n"
-                                 "  gate on the map search above was bypassed. Refusing"
+                                 "  The map search above is skipped when use_albedo_map"
+                                 " is false, so this state\n"
+                                 "  should be unreachable. Refusing"
                                  " rather than running two\n"
                                  "  different albedo fields in one simulation." << std::endl;
                     return 1;
@@ -26517,7 +26517,7 @@ int main(int argc, char** argv) {
                     std::cerr << "  [radiation.band_separated] WARNING: GRAY radiosity "
                                  "(band_separated: false) with an incidence-dependent surface BC ("
                               << (planet.use_hapke_albedo ? "Hapke" : "Hayne 2017")
-                              << "). The visible-source consistency fix does NOT apply on "
+                              << "). The incidence-consistent visible source does NOT apply on "
                                  "the gray path: the gray solve has no separate visible band, and "
                                  "with no per-face Bond albedo installed its reflected-solar "
                                  "source falls back to the THERMAL reflectivity 1-eps = "
@@ -26612,8 +26612,8 @@ int main(int argc, char** argv) {
                 std::cout << std::defaultfloat << std::setprecision(6);
                 std::cout << "  Coupling mode: " << rad_coupling_mode
                           << (rad_coupling_legacy_mode
-                                  ? "  (PRE-2026-08-05: window-dependent selection + unbounded"
-                                    " face-fraction exit -- results depend on how the window"
+                                  ? "  (window-dependent selection + unbounded face-fraction"
+                                    " exit: results depend on how the window"
                                     " was chunked)"
                                   : "  (absolute selection threshold, no face-fraction"
                                     " exit)")
@@ -26810,10 +26810,10 @@ int main(int argc, char** argv) {
                         } else {
                             if (!explicit_si) {
                                 // Default changed: one message on stderr
-                                std::cerr << "[eq-seed] DEFAULT CHANGED: this coupled run"
-                                             " seeds the spin-up WITH indirect flux (thermal.seed_indirect:"
-                                          << si << "); results differ from runs before the change."
-                                             " Reproduce them with thermal.seed_indirect: off or"
+                                std::cerr << "[eq-seed] DEFAULT: this coupled run"
+                                             " seeds the spin-up with indirect flux (thermal.seed_indirect:"
+                                          << si << "). For a spin-up seed without indirect flux,"
+                                             " set thermal.seed_indirect: off or"
                                              " --seed-indirect off." << std::endl;
                             }
                             if (g_seed_eq_span)
@@ -26856,38 +26856,38 @@ int main(int argc, char** argv) {
                                " solve(s) and " << eq_indirect_passes
                             << " extra coupling loop(s) on top of the one loop an"
                                " eq_indirect_source: off run performs.\n"
-                            << "      Measured on the 12,800-face 80 N crater (CPU): 1.94x"
-                               " the wall time of eq_indirect_source: off at 1 pass, 2.86x"
-                               " at 2, 3.78x at 3.\n"
-                            << "      This is the estimator that closes the iteration-0"
-                               " bias; eq_indirect_source: auto does not, at any pass"
-                               " count. Knee at 1 pass\n"
-                            << "      (pass 2 moved the shadowed deep column a further"
-                               " 0.06 K on that crater).\n";
+                            << "      This estimator closes the iteration-0"
+                               " bias, which eq_indirect_source: auto does not"
+                               " close at any pass count.\n"
+                            << "      One pass is usually"
+                               " enough: a second pass changes the"
+                               " shadowed deep column"
+                            << " much less than"
+                               " the first.\n";
                     } else {
                         std::cout
                             << "    Each pass = one radiosity sweep + one whole-mesh"
                                " thermal solve, on top of the one solve and the coupling"
                                " sweeps an\n"
-                            << "      eq_indirect_source: off run performs. Measured on the"
-                               " 12,800-face 80 N crater (CPU): 1.21x the wall time of off"
-                               " at 1 pass,\n"
-                            << "      1.47x at 2, 1.71x at 3.\n"
+                            << "      eq_indirect_source: off run performs. That costs less"
+                               " than one pass of eq_indirect_source: converged, which"
+                               " re-runs\n"
+                            << "      the whole coupling loop.\n"
                             << "    LIMIT OF THIS ESTIMATOR: it reads the coupling"
                                " ITERATION-0 sweep, whose emitters carry no output-window"
                                " indirect yet, so\n"
-                            << "      <q_ind> stays ~13% low no matter how many passes run."
-                               " On that crater the auto fixed point sits 3.61 K BELOW the"
-                               " converged\n"
-                            << "      one on the shadowed deep column."
-                               " thermal.eq_indirect_source: converged removes that gap,"
-                               " at 1.94x instead of 1.21x.\n"
-                            << "    Default is 1 pass. Pass 2 IS this estimator's own knee,"
-                               " but it is the worst kelvin per second on offer here: it"
-                               " moved that\n"
-                            << "      deep column 0.284 K for +0.26x wall, where switching"
-                               " to eq_indirect_source: converged at ONE pass moved it"
-                               " 3.90 K for +0.73x.\n"
+                            << "      <q_ind> stays lower than the converged value no matter how many"
+                               " passes run (in a polar crater about 10% lower), and the shadowed"
+                               " deep column\n"
+                            << "      equilibrates too cold."
+                               " thermal.eq_indirect_source: converged removes that gap"
+                               " at a higher cost per pass.\n"
+                            << "    Default is 1 pass. A second pass changes the result"
+                               " much less than switching to"
+                               " eq_indirect_source:\n"
+                            << "      converged at one"
+                               " pass."
+                               "\n"
                             << "      Its solve also scales with the equilibration span, so"
                                " it gets worse value as equilibration_orbits grows. Raise"
                                " the pass count\n"
@@ -26941,10 +26941,10 @@ int main(int argc, char** argv) {
                 const bool rad_skip_forced = radSkipEqStepsForced();
                 if (!radSkipEqStepsEnabled()) {
                     std::cout << "  [rad-skip-eq] PTM_RAD_SKIP_EQ_STEPS=0 (KILL SWITCH): the"
-                                 " radiosity sweep runs over the equilibration span too, as"
-                                 " it did before 2026-08-15. On a two-phase run those steps"
-                                 " solve the enclosure against a 0 K surface; measured cost"
-                                 " on a 509k lunar chunk is 46.5% of the run." << std::endl;
+                                 " radiosity sweep runs over the equilibration span too."
+                                 " On a two-phase run those steps"
+                                 " solve the enclosure against a 0 K surface and can take"
+                                 " close to 50% of the run time." << std::endl;
                 } else if (!thermal_config.getPropertyBool("use_gpu_thermal", false)) {
                     // The CPU selected-faces re-thermal integrates the whole span
                     // again, from a flux that includes indirect_flux_series
@@ -27064,8 +27064,8 @@ int main(int argc, char** argv) {
                                      " (KILL SWITCH): the face selector reduces max-indirect"
                                      " over ALL " << total_time_steps << " steps, including"
                                      " the " << rad_eq_audit_hi << " equilibration steps."
-                                     " On a two-phase GPU run that is a RESULTS CHANGE back to"
-                                     " the pre-2026-08-15 selector, which freezes faces whose"
+                                     " On a two-phase GPU run that changes the results: the"
+                                     " selector then freezes faces whose"
                                      " output-window indirect is still rising." << std::endl;
                     } else if (rad_select_output_window && !rad_eq_span_is_artifact) {
                         std::cout << "  [rad-select-window] WARNING:"
@@ -27075,16 +27075,16 @@ int main(int argc, char** argv) {
                                      " flux there is genuine and the re-thermal re-integrates"
                                      " it, so clipping the selector to step " << rad_sel_t_lo
                                   << " can UNDER-select. Honoring the explicit request anyway;"
-                                     " unset the variable to let the engine gate it."
+                                     " unset the variable to let the engine decide."
                                   << std::endl;
                     } else if (rad_select_output_window) {
                         std::cout << "  [rad-select-window] the face selector's max-indirect"
                                      " reduction starts at absolute step " << rad_sel_t_lo
                                   << " of " << total_time_steps
-                                  << " -- the equilibration span (solved against a 0 K"
+                                  << ": the equilibration span (solved against a 0 K"
                                      " enclosure) sets no face's dF."
-                                     " PTM_RAD_SELECT_OUTPUT_WINDOW=0 restores the"
-                                     " pre-2026-08-15 whole-span reduction." << std::endl;
+                                     " PTM_RAD_SELECT_OUTPUT_WINDOW=0 reduces over the"
+                                     " whole span instead." << std::endl;
                     } else {
                         std::cout << "  [rad-select-window] STOOD DOWN: this run is not"
                                      " two-phase on the GPU re-thermal (or the GPU re-thermal"
@@ -27202,13 +27202,13 @@ int main(int argc, char** argv) {
                                               << " sweeps this operator's spectrum implies for"
                                                  " a 1 K increment. The loop truncates on the"
                                                  " most enclosed faces, and the truncation is"
-                                                 " one-signed: a capped run is COLD there"
-                                                 " (measured +26.2 K on the worst face of the"
-                                                 " 509k lunar flagship at 5 sweeps). This bound"
-                                                 " is conservative -- that same mesh crossed"
-                                                 " 1 K at 16 measured sweeps against a bound of"
-                                                 " 23 -- so treat it as an upper limit, not a"
-                                                 " required setting. Advisory only; the run"
+                                                 " one-signed: a capped run is too cold there."
+                                                 " The bound"
+                                                 " is conservative,"
+                                                 " so"
+                                                 " treat it as an upper limit, not a"
+                                                 " required setting."
+                                                 " Advisory only, the run"
                                                  " continues." << std::endl;
                                 }
                             } else {
@@ -27321,8 +27321,8 @@ int main(int argc, char** argv) {
                                       << (rerun_max_from_env
                                               ? "PTM_RAD_RERUN_MAX_GPUS"
                                               : "built-in default")
-                                      << ") to reduce macOS+AMD driver "
-                                         "pressure during rad-coupling."
+                                      << ") to reduce GPU driver "
+                                         "load during rad-coupling."
                                       << std::endl;
                             rerun_devs.resize(rerun_max);
                         }
@@ -27430,7 +27430,7 @@ int main(int argc, char** argv) {
                 }
                 if (aa.on) {
                     std::cout << "  [anderson] radiation.anderson_acceleration: ON -- depth m = " << aa.m
-                              << (aa.m == 0 ? " (bookkeeping only: legacy mixing + legacy stopping, the depth-0 gate)" : "")
+                              << (aa.m == 0 ? " (bookkeeping only: the plain coupling update and stopping rule apply)" : "")
                               << ", beta = " << aa.beta << " (the coupling relaxation), Tikhonov " << aa.tik
                               << " x max diag, K-weights 1/(4 eps sigma T^3) with eps " << aa.eps << " and T floored at T_geo "
                               << aa.Tgeo << " K; variable = indirect_flux_series over the swept span [" << rad_sweep_t_lo
@@ -27520,7 +27520,7 @@ int main(int argc, char** argv) {
                     if (!eqi_wholecycle_mean.empty() && eqi_wholecycle_mean.size() == q_ind_mean.size()) {
                         double a0 = 0.0, a1 = 0.0;
                         for (size_t f = 0; f < num_faces; ++f) { a0 += q_ind_mean[f]; a1 += eqi_wholecycle_mean[f]; }
-                        std::cout << "  [Eq indirect] PTM-806: output window shorter than one cycle; the window mean "
+                        std::cout << "  [Eq indirect] output window shorter than one cycle; the window mean "
                                   << a0 / std::max<size_t>(1, num_faces) << " W/m^2 (phase-biased) is replaced by the "
                                   << "whole-cycle estimate " << a1 / std::max<size_t>(1, num_faces) << " W/m^2 ("
                                   << eqi_wholecycle_note << ")." << std::endl;
@@ -27610,7 +27610,7 @@ int main(int argc, char** argv) {
                                 g_seed_indirect.t_lo = eqi_phase_lo;
                                 g_seed_indirect.t_hi = eqi_phase_hi;
                                 if (g_seed_window_auto) g_seed_eq_span_auto_active = true;   // rest of the run
-                                std::cout << "    [eq-seed] PTM-812: sub-cycle output window; the equilibration"
+                                std::cout << "    [eq-seed] sub-cycle output window; the equilibration"
                                              " forcing carries the coupling sweep's indirect over eq steps ["
                                           << eqi_phase_lo << ", " << eqi_phase_hi << "), folded by phase"
                                              " (thermal.eq_indirect_subcycle: phase)." << std::endl;
@@ -28274,11 +28274,11 @@ int main(int argc, char** argv) {
                         const long spc_eq = (dt_eq > 0.0) ? std::lround(cyc / dt_eq) : 0;
                         if (subcycle && sim_config.thermal.eq_indirect_subcycle == "legacy") {
                             g_eqi_subcycle_effect = "legacy: phase-biased window mean kept (sub-cycle window)";
-                            std::cout << "  [Eq indirect] PTM-806: sub-cycle output window; thermal.eq_indirect_subcycle:"
+                            std::cout << "  [Eq indirect] sub-cycle output window; thermal.eq_indirect_subcycle:"
                                          " legacy keeps the phase-biased window mean." << std::endl;
                         } else if (subcycle && (spc_eq < 2 || equilibration_steps < spc_eq)) {
                             g_eqi_subcycle_effect = "fallback: eq span under one cycle, window mean kept";
-                            std::cerr << "[Eq indirect] WARNING (PTM-806): the output window is shorter than one cycle"
+                            std::cerr << "[Eq indirect] WARNING: the output window is shorter than one cycle"
                                          " and the eq span holds less than one whole cycle (" << equilibration_steps
                                       << " of " << spc_eq << " samples), so no whole-cycle estimate exists; the"
                                          " phase-biased window mean is kept." << std::endl;
@@ -28293,7 +28293,7 @@ int main(int argc, char** argv) {
                             else if (!(g_seed_eq_span || g_seed_window_auto))
                                 why = "thermal.seed_window is legacy (the seed would read the folded eq span twice)";
                             if (why.empty()) return true;
-                            std::cerr << "[Eq indirect] WARNING (PTM-812): eq_indirect_subcycle: phase cannot act ("
+                            std::cerr << "[Eq indirect] WARNING: eq_indirect_subcycle: phase cannot act ("
                                       << why << "); the whole-cycle MEAN is installed instead (whole_cycle)."
                                       << std::endl;
                             return false;
@@ -28368,7 +28368,7 @@ int main(int argc, char** argv) {
                                 + std::to_string(spc_eq) + " samples), " + std::to_string(std::min(pass, 6))
                                 + " radiosity pass(es)";
                             if (pass > 6)
-                                std::cerr << "[Eq indirect] WARNING (PTM-806): whole-cycle estimate not converged after 6"
+                                std::cerr << "[Eq indirect] WARNING: whole-cycle estimate not converged after 6"
                                              " passes (last max change " << dq << " W/m^2); using the last pass." << std::endl;
                         }
                     }
@@ -28700,10 +28700,10 @@ int main(int argc, char** argv) {
                                   << " faces; the GPU re-thermal was attempted and failed)."
                                      " That path re-integrates the equilibration"
                                      " span from a combined flux built out of"
-                                     " indirect_flux_series, which this run deliberately"
+                                     " indirect_flux_series, which this run"
                                      " left at zero there.\n"
-                                  << "  Refusing to write silently mis-forced results."
-                                     " The skip is ON by default since 2026-08-15; re-run"
+                                  << "  Refusing to write results with the wrong forcing."
+                                     " The skip is on by default. Re-run"
                                      " with PTM_RAD_SKIP_EQ_STEPS=0 to sweep the whole span"
                                      " and let this iteration use the CPU re-thermal.\n";
                         return 1;
@@ -28728,11 +28728,11 @@ int main(int argc, char** argv) {
                                      "  Those faces' depth maps would still hold"
                                      " iteration 0's uncoupled values while their"
                                      " statistics/temperature_*.bin holds the coupled"
-                                     " ones -- a disagreement nothing downstream could"
-                                     " see.\n"
-                                     "  Refusing to write. Re-run with"
-                                     " thermal.use_gpu: true (the GPU re-thermal DOES"
-                                     " carry it), or drop output.map_depths_m.\n";
+                                     " ones. Nothing downstream would see the"
+                                     " disagreement.\n"
+                                     "  Refusing to write. The GPU re-thermal, which"
+                                     " does carry it, failed (see the message above). Correct"
+                                     " the cause it names, or drop output.map_depths_m.\n";
                         return 1;
                     }
                     // CPU re-run on the SIMD-batch integrator. The whole mesh was solved
@@ -29160,9 +29160,9 @@ int main(int argc, char** argv) {
                         // the file holds.
                         std::cerr << " The coupled end-of-window T(z) hand-off is"
                                      " empty (CPU thermal path). '" << spath
-                                  << "' therefore holds the UN-COUPLED iter-0 column;"
+                                  << "' therefore holds the uncoupled column of coupling iteration 0, and"
                                      " the next chunk resumes radiation-fed faces from"
-                                     " it. This is  on the CPU path, not a"
+                                     " it. This is a limit of the CPU path, not a"
                                      " write failure.\n";
                     } else if (!ok) {
                         std::cerr << " WARNING: cannot re-read the iter-0 checkpoint -- "
@@ -29205,7 +29205,7 @@ int main(int argc, char** argv) {
                                 for (size_t l = 0; l < f_nl; ++l)
                                     keep_tr.T_lo[l * num_faces + f] = 0.0f;
                             }
-                            std::cout << " PTM-1058: the " << n_touched << " re-thermal'd face(s) carry "
+                            std::cout << " The " << n_touched << " re-thermal'd face(s) carry "
                                          "T_lo = 0 in the re-archived checkpoint (their coupled column "
                                          "is float32-rounded once at the re-thermal start)." << std::endl;
                         }
@@ -29358,8 +29358,8 @@ int main(int argc, char** argv) {
                     const std::ios_base::fmtflags fl2 = std::cout.flags();
                     const std::streamsize pr2 = std::cout.precision();
                     std::cout << std::fixed << std::setprecision(2);
-                    std::cout << "  [Eq indirect] Forcing accuracy, measured on THIS run,"
-                                 " not imported from another mesh: the installed <q_ind>\n"
+                    std::cout << "  [Eq indirect] Forcing accuracy on this mesh"
+                                 ": the installed <q_ind>\n"
                                  "    sits " << std::setprecision(4) << dq_mean
                               << " W/m^2 (" << std::setprecision(2) << rel_pct
                               << "%) under the converged coupling loop's -> a residual COLD"
@@ -29876,8 +29876,8 @@ int main(int argc, char** argv) {
                     }
 
                     if (sim_config.output.skip_time_series) {
-                        cout << "[output] skip_time_series=true (stride-based path) — "
-                                "per-step binary files NOT written; only mesh + statistics.\n";
+                        cout << "[output] skip_time_series=true (stride-based path): "
+                                "per-step binary files NOT written, only mesh + statistics.\n";
                         // Continue to the metadata block below
                     } else {
                     // Create per-step output directories
@@ -30164,7 +30164,7 @@ int main(int argc, char** argv) {
         const int out_steps = time_steps;                 // output steps, as set by the filtering above
 
         if (skip_eq + out_steps > full_steps) {
-            std::cerr << "Thermal filter: adjusting output steps (skip+out exceeds full)." << std::endl;
+            std::cerr << "Thermal filter: equilibration + output steps exceed the full series. Output steps past the end of a face's series are set to 50 K." << std::endl;
         }
 
         filtered_surface_temps.resize(face_count);
@@ -30349,7 +30349,7 @@ int main(int argc, char** argv) {
             std::cerr << "ERROR: Failed to export data in binary format!" << std::endl;
         }
     } else if (output_format == "binary" && sim_config.output.skip_time_series) {
-        std::cout << "[output] skip_time_series=true — per-step binary files NOT written; "
+        std::cout << "[output] skip_time_series=true: per-step binary files NOT written; "
                      "writing mesh + time metadata + statistics only." << std::endl;
         try {
             std::filesystem::create_directories(output_dir);
@@ -30510,7 +30510,7 @@ int main(int argc, char** argv) {
                           << ice_stability_accum.n_samples << ", layers = "
                           << ice_stability_accum.n_layers << std::endl;
             } else {
-                std::cerr << "[Ice stability] WARNING: criterion: flux (legacy, kept for one release). "
+                std::cerr << "[Ice stability] WARNING: criterion: flux is deprecated. "
                              "Only statistics/ice_depth_flux.bin is written; statistics/ice_depth.bin "
                              "(the ice-table depth after an age) is NOT. With output.write_raw_stats "
                              "the saved sums let ptm_merge_chunks --ice-only compute it later."
@@ -30518,11 +30518,11 @@ int main(int argc, char** argv) {
             }
             if (want_retention && want_flux) {
                 std::cerr << "[Ice stability] NOTICE: this config sets thermal.ice_stability."
-                             "flux_threshold_kgm2s. statistics/ice_depth.bin now holds the ice-table "
-                             "depth under the retention criterion; the flux-threshold depth it used to "
-                             "hold is written to statistics/ice_depth_flux.bin. Remove "
+                             "flux_threshold_kgm2s. statistics/ice_depth.bin holds the ice-table "
+                             "depth under the retention criterion, and the flux-threshold depth "
+                             "is written to statistics/ice_depth_flux.bin. Remove "
                              "flux_threshold_kgm2s to write the retention product alone, or set "
-                             "criterion: flux for the legacy product alone." << std::endl;
+                             "criterion: flux for the flux-threshold product alone." << std::endl;
             }
 
             // Raw sums first, so that a failure below still leaves sums from
@@ -30687,8 +30687,8 @@ int main(int argc, char** argv) {
                       << ", faces=" << ice_stability_accum.n_faces << ", layers="
                       << ice_stability_accum.n_layers << "), so NO ice_depth.bin was written. "
                          "The supported solver paths are refused up front when they cannot carry "
-                         "it; reaching here means the accumulation window was empty or a path "
-                         "slipped the gate."
+                         "it; reaching here means the accumulation window was empty or a solver "
+                         "path that cannot carry it was not refused."
                       << (run_thermal_mesh ? " The run will exit non-zero."
                                            : " (thermal.run_thermal_mesh is false; warned up front.)")
                       << std::endl;
@@ -31138,8 +31138,8 @@ int main(int argc, char** argv) {
                 std::cerr << "[shadow-depth] WARNING: the direct-solar array is "
                           << direct_solar_values.size() << " long, not the expected "
                           << expect << " (a streamed illumination path frees it). The "
-                             "consistency gate against direct_solar will NOT run, and "
-                             "statistics/shadow_depth.json records that it did not -- "
+                             "consistency check against direct_solar will NOT run, and "
+                             "statistics/shadow_depth.json records that it did not, so "
                              "it is not a pass.\n";
             }
         }
@@ -31460,10 +31460,10 @@ int main(int argc, char** argv) {
                     if (sim_config.radiation.coupling_temp_threshold > 0.0) {
                         std::cerr << "[location export] NOTE: radiation.coupling_temp_threshold = "
                                   << fmtSig(sim_config.radiation.coupling_temp_threshold)
-                                  << " K, so the mesh-wide re-thermal may have skipped faces that "
-                                     "DO carry indirect flux. These depth columns include the term "
-                                     "at every site, so at a skipped face the CSV will read WARMER "
-                                     "than the mesh-wide temperature." << std::endl;
+                                  << " K. The mesh-wide re-thermal runs only the faces the coupling loop selects, which at the defaults is"
+                                     " every face with indirect flux. coupling_select_dt > 0, coupling_mode: legacy (threshold: this value x"
+                                     " coupling_select_safety) or another coupling_select_mode can leave some out, and at such a face the CSV,"
+                                     " which includes the indirect term at every site, reads warmer than the mesh-wide temperature." << std::endl;
                     }
                 } else if (!loc_mesh_backed && sim_config.radiation.enabled) {
                     // Radiation was requested but no indirect series exists, so
@@ -31770,10 +31770,10 @@ int main(int argc, char** argv) {
                                       << "\n  " << loc_n_too_deep << " of "
                                       << depths_m.size()
                                       << " requested depths are below this site's bottom "
-                                         "node. A per-face thermal-inertia / H map gives "
-                                         "each site its own grid, so a depth that the "
-                                         "reference grid reaches can still be out of reach "
-                                         "here.\n  The mesh-wide statistics in this output "
+                                         "node. The grid bottom is set by the surface "
+                                         "thermal properties, the length of the day and "
+                                         "thermal.thermal_b, not by a per-face H map."
+                                         "\n  The mesh-wide statistics in this output "
                                          "directory are complete and unaffected; no "
                                          "*_depths.csv was written for this site.\n";
                             return 1;
