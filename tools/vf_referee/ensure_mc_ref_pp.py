@@ -1,57 +1,26 @@
 #!/usr/bin/env python3
-"""Single source of truth for locating a CURRENT mc_ref_pp binary.
+"""Build, locate and check the mc_ref_pp view-factor referee binary.
 
-tools/vf_referee/mc_ref_pp is an UNTRACKED compiled artifact -- there is no
-build step or CI job that keeps it in sync with mc_ref_pp.cpp. A copy compiled
-before a merged source fix (e.g. the back-face cull, 44210d8/ce3ca8c) silently
-produces defective view factors, and nothing catches it if a script just runs
-./mc_ref_pp by its fixed path. That happened: a binary compiled 2026-07-23 sat
-at that path and was used verbatim by tools/vf_referee/run_pp_sweep.sh.
+tools/vf_referee/mc_ref_pp is an untracked compiled file that no build step
+keeps in step with mc_ref_pp.cpp, so callers resolve the binary here instead.
+resolve_current() compiles the current source, cached under
+tools/vf_referee/.mc_ref_pp_cache in a directory named by a hash of the source,
+the shared face_orientation.h header and the compile command.
+find_or_build_mc_ref_pp() serves the tests: it takes an explicit --mc-ref-pp
+path (fatal if unusable), else $PTM_MC_REF_PP, else the fixed path, else a fresh
+build. Every binary returned has passed smoke_test() on a closed-form geometry.
+$PTM_EMBREE_ROOT (or $EMBREE_ROOT) selects the Embree install prefix, and $CXX
+the compiler.
 
-Every caller in this repository now resolves the referee through this module
-instead of a bare path, so there is exactly one place that knows how to build
-mc_ref_pp and exactly one place that decides whether an existing binary may be
-trusted. Two entry points, for two different callers:
-
-  resolve_current(cache_root=None)
-      The guard production scripts use (run_pp_sweep.sh, via the CLI below).
-      ALWAYS compiles mc_ref_pp.cpp: there is no persistent "trust this old
-      binary" state, so there is no staleness left to detect by construction.
-      Compiles are cached under a directory keyed by a hash of the source
-      bytes plus the exact compile command, so re-running with an unchanged
-      tree is a hash check and a stat rather than a fresh compile (a real
-      source or toolchain change always misses the cache).
-
-  find_or_build_mc_ref_pp(explicit, work)
-      The EXPLICIT-override resolution the regression gates use
-      (test_vf_assembler_gate.py, test_vf_cross_agreement.py, both --mc-ref-pp
-      and $PTM_MC_REF_PP). An operator naming a specific binary is pinning it
-      on purpose -- e.g. to gate a scratch build before promoting it -- so a
-      missing/non-executable explicit path is FATAL rather than silently
-      replaced. Unchanged from the pre-2026-09-03 copy of this function that
-      used to live in test_vf_assembler_gate.py.
-
-CLI (called by run_pp_sweep.sh so the shell script never hardcodes the compile
-recipe or the staleness check):
-  ensure_mc_ref_pp.py               resolve a fresh binary, verify the legacy
-                                     fixed path (tools/vf_referee/mc_ref_pp)
-                                     against it if that path exists, REFUSE
-                                     (nonzero exit, message naming the stale
-                                     path and the rebuild command) on a
-                                     mismatch, and print ONLY the resolved
-                                     path to stdout (all other output goes to
-                                     stderr, so `BIN=$(...)` is safe).
-  ensure_mc_ref_pp.py --replace     also overwrite the legacy fixed path with
-                                     the fresh binary (on-disk hygiene).
-  ensure_mc_ref_pp.py --check-only  exit 0/1 only; no path on stdout.
-  ensure_mc_ref_pp.py --self-test   dyld-load regression check (two uncached
-                                     builds, closed-form smoke run, equal
-                                     LC_UUID-masked digests).
-
-Every binary this module returns has just been EXECUTED on a closed-form mesh
-(smoke_test); a binary that links but cannot load is fatal.
-Embree: $PTM_EMBREE_ROOT (or $EMBREE_ROOT) pins an install prefix; the R1
-benchmark uses ~/opt/embree-4.3.3-avx512, matching the revision engine.
+usage: ensure_mc_ref_pp.py [--replace | --check-only | --self-test]
+  (no option)   build or reuse a current binary, compare the fixed path
+                tools/vf_referee/mc_ref_pp with it if that file exists (exit 1
+                on a mismatch), and print only the resolved path on stdout
+  --replace     copy the current binary over the fixed path instead of comparing
+  --check-only  as without options, but print no path
+  --self-test   build twice without the cache, smoke-test both, and require equal
+                digests with LC_UUID masked (exit 0 on PASS)
+All diagnostics go to stderr. Every failure exits 1.
 """
 import argparse
 import hashlib
@@ -70,16 +39,17 @@ CACHE_ROOT = HERE / ".mc_ref_pp_cache"
 
 
 def _log(*args):
+    """Print to stderr, so stdout carries only the resolved path."""
     print(*args, file=sys.stderr)
 
 
 def _compiler():
+    """C++ compiler: $CXX, else the CommandLineTools clang++ when present, else c++."""
     cxx = os.environ.get("CXX")
     if cxx:
         return cxx
-    # The /usr/bin/c++ shim on this machine is a stub; prefer the Xcode
-    # CommandLineTools clang++ where it exists. CI runs this on Linux too, so
-    # fall back to a plain "c++" rather than assuming that path exists.
+    # On macOS /usr/bin/c++ can be a non-working shim, so the CommandLineTools clang++ is
+    # preferred where it exists. Linux falls back to c++.
     for cand in ("/Library/Developer/CommandLineTools/usr/bin/clang++", "c++"):
         if cand == "c++" or Path(cand).is_file():
             return cand
@@ -87,11 +57,20 @@ def _compiler():
 
 
 def _embree_root():
-    """$PTM_EMBREE_ROOT (or $EMBREE_ROOT, the name CMake already honors) selects
-    an explicit Embree install prefix. Unset -> the historical pkg-config /
-    /usr/local search, unchanged. A set-but-unusable root is FATAL: silently
-    falling back to a different Embree would build a referee whose ISA the
-    caller did not ask for."""
+    """Embree install prefix from $PTM_EMBREE_ROOT or $EMBREE_ROOT (the name CMake reads).
+
+    Returns
+    -------
+    Path or None
+        The prefix, or None when neither variable is set (pkg-config and the
+        usual prefixes are searched instead).
+
+    Raises
+    ------
+    SystemExit
+        When the prefix has no include/embree4/rtcore.h. Another Embree is not
+        substituted, since it could have a different instruction set.
+    """
     raw = os.environ.get("PTM_EMBREE_ROOT") or os.environ.get("EMBREE_ROOT")
     if not raw:
         return None
@@ -103,27 +82,35 @@ def _embree_root():
 
 
 def _build_command(out_path, cxx):
-    """Portable build. mc_ref_pp is one translation unit against Embree 4, so
-    it needs no CMake. Include/library roots: pkg-config first, then the usual
-    prefixes."""
+    """Compile command for mc_ref_pp.cpp, one translation unit against Embree 4 (no CMake).
+
+    Embree is taken from _embree_root() when set, else from pkg-config, else from
+    /usr/local, /opt/homebrew or /usr.
+
+    Parameters
+    ----------
+    out_path : str or Path
+        Output binary.
+    cxx : str
+        Compiler.
+
+    Returns
+    -------
+    list of str
+        The command.
+    """
     cmd = [cxx, "-O3", "-std=c++17"]
     if sys.platform == "darwin":
         sdk = subprocess.run(["/usr/bin/xcrun", "--show-sdk-path"],
                               capture_output=True, text=True).stdout.strip()
         if sdk:
             cmd += ["-isysroot", sdk]
-        # NO `-Wl,-no_uuid`. That flag (added 2026-09-03 to make two
-        # compiles md5-identical) produces a binary with no LC_UUID load
-        # command, and the macOS 26 dyld refuses to load it ("dyld: missing
-        # LC_UUID load command"): the referee built but could never run. The
-        # UUID is ld's only non-content byte range, so the staleness guard now
-        # compares a digest with LC_UUID masked (content_digest below) instead
-        # of asking the linker to omit the command.
+        # Do not add -Wl,-no_uuid: dyld does not load a binary without an LC_UUID load
+        # command. content_digest() masks the UUID when comparing builds instead.
     embree_root = _embree_root()
     if embree_root is not None:
-        # Explicit Embree install (e.g. the canonical multi-ISA build at
-        # ~/opt/embree-4.3.3-avx512). Its dylib install name is @rpath-relative,
-        # so the rpath is required for the binary to load at all.
+        # The install name of the Embree dylib is @rpath-relative, so the binary needs the
+        # rpath to load
         cmd += ["-I" + str(embree_root / "include"), str(MC_SRC),
                 "-L" + str(embree_root / "lib"), "-Wl,-rpath," + str(embree_root / "lib"),
                 "-lembree4", "-o", str(out_path)]
@@ -153,9 +140,24 @@ def _build_command(out_path, cxx):
 
 
 def build_mc_ref_pp(out_path):
-    """Compile mc_ref_pp.cpp to out_path, then prove it loads and runs
-    (smoke_test). FATAL (SystemExit) on either failure, with the compiler's own
-    stdout/stderr surfaced first."""
+    """Compile mc_ref_pp.cpp and smoke-test the result.
+
+    Parameters
+    ----------
+    out_path : str or Path
+        Output binary.
+
+    Returns
+    -------
+    str
+        out_path.
+
+    Raises
+    ------
+    SystemExit
+        When the compile fails (the compiler output is printed first) or the
+        smoke test fails.
+    """
     cmd = _build_command(out_path, _compiler())
     _log("  mc_ref_pp: building --", " ".join(cmd))
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -167,21 +169,19 @@ def build_mc_ref_pp(out_path):
     return str(out_path)
 
 
-# ---- dyld-load regression check: the binary must LOAD and RUN, not just link ----------------
-# A successful link proves nothing about loadability: the -no_uuid binary linked cleanly for
-# five weeks and dyld refused it every time. So every binary this module hands out is first
-# executed on a tiny mesh with a closed-form answer.
-#
-# Geometry: a small launch triangle at z=0 (normal +z, centroid at the origin) under a 2x2
-# square at height h=1 (two triangles, normal -z). mc_ref_pp launches cosine-weighted rays from
-# the launch-face centroid, so its row sum estimates the point-to-rectangle view factor
-#   F = 4 * (1/2pi) [ A/sqrt(1+A^2) atan(B/sqrt(1+A^2)) + B/sqrt(1+B^2) atan(A/sqrt(1+B^2)) ]
-# with A = B = 1 (each quadrant is a 1x1 rectangle with a corner above the point) = 0.55415.
+# ---- smoke test: the binary must load and run, not only link ----
+# Geometry: a small launch triangle at z = 0 (normal +z, centroid at the origin) under a 2 x 2
+# square at height 1 (two triangles, normal -z). Rays leave from the launch-face centroid, so
+# the row sum estimates the view factor from a point to a parallel rectangle, here four 1 x 1
+# rectangles each with a corner above the point:
+#   F = 4 (1/(2 pi)) [A/sqrt(1+A^2) atan(B/sqrt(1+A^2)) + B/sqrt(1+B^2) atan(A/sqrt(1+B^2))]
+# with A = B = 1, F = 0.55413.
 SMOKE_NRAYS = 20000
-SMOKE_TOL = 2e-3      # absolute on SumF; measured error at 2e4 rays: 3.7e-4 (2026-10-12, both Embree ISAs)
+SMOKE_TOL = 2e-3      # absolute tolerance on SumF
 
 
 def _smoke_expected():
+    """Closed-form view factor of the smoke geometry (about 0.55413)."""
     import math
     A = B = 1.0
     q = (A / math.sqrt(1 + A * A) * math.atan(B / math.sqrt(1 + A * A))
@@ -190,6 +190,19 @@ def _smoke_expected():
 
 
 def _write_smoke_inputs(work):
+    """Write the smoke mesh, a tmax.bin of 100 K and a face list holding face 0.
+
+    Parameters
+    ----------
+    work : str or Path
+        Directory for the files.
+
+    Returns
+    -------
+    ply, tmax, fl : Path
+        smoke.ply (binary PLY, double vertices, 3 faces), smoke_tmax.bin and
+        smoke_faces.txt.
+    """
     import struct
     V = [(-0.01, -0.01, 0.0), (0.02, -0.01, 0.0), (-0.01, 0.02, 0.0),
          (-1.0, -1.0, 1.0), (1.0, -1.0, 1.0), (1.0, 1.0, 1.0), (-1.0, 1.0, 1.0)]
@@ -212,18 +225,37 @@ def _write_smoke_inputs(work):
 
 
 def smoke_test(binary):
-    """Run `binary` on the closed-form mesh above. FATAL on: failure to load/exit 0, a row sum off the closed form, an output record that does not
-    hold exactly the two receiver faces, or any back-face hit. Returns the
-    measured SumF."""
+    """Run a referee binary on the closed-form geometry and check its output.
+
+    The run uses 20,000 rays, offset 1e-4 m, keps 0.2 and min_hits 1. It must
+    exit 0, print one row for face 0 with |SumF - F| <= 2e-3 and
+    |SumF + F_sky - 1| <= 2e-4, report zero back-face hits with the cull on, and
+    write one 24-byte record for face 0 with partners 1 and 2 whose values sum to
+    SumF within 2e-4.
+
+    Parameters
+    ----------
+    binary : str or Path
+        Binary under test.
+
+    Returns
+    -------
+    float
+        SumF of face 0.
+
+    Raises
+    ------
+    SystemExit
+        When any check fails (the tail of the binary's output is printed first).
+    """
     import struct
     import tempfile
     with tempfile.TemporaryDirectory(prefix="mc_ref_pp_smoke_") as work:
         ply, tmax, fl = _write_smoke_inputs(work)
         outb = Path(work) / "smoke_out.bin"
-        # the closed-form geometry is two facing plates in a LOCAL frame (receiver
-        # wound to face the source, not the outside of a body), so no radial orientation rule
-        # applies to it. The smoke test checks the integrator and the dyld load, not the
-        # orientation (test_mc_ref_pp_orientation.py does that), so it traces the raw winding.
+        # The two facing plates are in a local frame, wound to face each other, so the
+        # engine's orientation rule does not apply. The raw winding is traced, and
+        # test_mc_ref_pp_orientation.py checks the orientation instead.
         env = dict(os.environ, PTM_PP_ORIENT="raw")
         r = subprocess.run([str(binary), str(ply), str(tmax), str(fl), str(SMOKE_NRAYS),
                             "1e-4", "0.2", "1", str(outb)],
@@ -265,14 +297,33 @@ def smoke_test(binary):
 
 
 def find_or_build_mc_ref_pp(explicit, work):
-    """Explicit-override resolution used by the regression gates. See module
-    docstring: an EXPLICITLY named binary that cannot be used is fatal -- the
-    point of naming one is to gate that exact build, and silently substituting
-    a fresh compile would return a PASS that describes a different binary.
-    With no override, an already-built binary at the legacy fixed path is
-    reused as-is; gate callers accept that trust because a caller who wants a
-    guaranteed-current binary regardless of what sits on disk should call
-    resolve_current() instead (this is what run_pp_sweep.sh does)."""
+    """Referee binary for the tests: an explicit one, an existing one, or a fresh build.
+
+    Candidates in order: explicit, $PTM_MC_REF_PP, the fixed path
+    tools/vf_referee/mc_ref_pp. The first that is an executable file is
+    smoke-tested and returned. A binary at the fixed path is used even if it is
+    older than the source, so callers that need the current source use
+    resolve_current(). Without a candidate the source is compiled into work.
+
+    Parameters
+    ----------
+    explicit : str or None
+        Path given with --mc-ref-pp.
+    work : str or Path
+        Directory for a fresh build.
+
+    Returns
+    -------
+    str
+        Path of the binary.
+
+    Raises
+    ------
+    SystemExit
+        When explicit is given but is not an executable file (no other binary
+        is substituted), or a build or smoke test fails. An unusable
+        $PTM_MC_REF_PP is skipped without a message.
+    """
     if explicit and not (Path(explicit).is_file() and os.access(str(explicit), os.X_OK)):
         raise SystemExit(f"FATAL: --mc-ref-pp {explicit} is missing or not executable. "
                           "Refusing to substitute a different binary.")
@@ -285,13 +336,19 @@ def find_or_build_mc_ref_pp(explicit, work):
 
 
 def _source_key():
-    """sha256 of mc_ref_pp.cpp + its local headers + the exact compile command, truncated to 16 hex
-    chars for a directory name. Covers a source edit AND a toolchain/flag
-    change (e.g. a different Embree found by pkg-config) -- either can change
-    what the binary does, so either must bust the cache."""
+    """Cache key: the first 16 hex digits of a sha256 over the source, its local headers and the compile command.
+
+    A change of source, header, flags or Embree location (through the command)
+    gives a new key and so a new build.
+
+    Raises
+    ------
+    SystemExit
+        When a listed header is missing.
+    """
     h = hashlib.sha256()
     h.update(MC_SRC.read_bytes())
-    for hdr in MC_HEADERS:          # a header edit must miss the cache exactly like a .cpp edit
+    for hdr in MC_HEADERS:
         if not hdr.is_file():
             raise SystemExit(f"FATAL: mc_ref_pp header {hdr} is missing")
         h.update(hdr.read_bytes())
@@ -300,23 +357,35 @@ def _source_key():
 
 
 def resolve_current(cache_root=None):
-    """Return a binary GUARANTEED to be a fresh compile of the mc_ref_pp.cpp
-    currently on disk. Nothing is cached by BINARY identity -- only by
-    source+toolchain hash -- so a source change always misses the cache and
-    always recompiles; there is no stale-binary state this function can be in.
+    """Binary compiled from the current mc_ref_pp.cpp, built or taken from the cache.
 
-    Builds to a PID-suffixed temp file and os.replace()s it into place, so two
-    callers racing on the same cache entry (e.g. a sweep and a regression gate
-    launched together) never hand either one a half-written binary: the loser
-    of the race simply overwrites an already-complete file with a byte-identical
-    one, and a caller that lands between mkdir and the rename falls through to
-    building its own temp file rather than reading a partial out_path."""
+    The cache directory is named by _source_key(), so a source or command change
+    always builds anew. A cached binary is smoke-tested on every call, since a
+    library it links can move or change. A new build goes to a file with the
+    process id in its name and is renamed into place, so concurrent callers never
+    see a partly written binary.
+
+    Parameters
+    ----------
+    cache_root : str or Path, optional
+        Cache directory. Default tools/vf_referee/.mc_ref_pp_cache.
+
+    Returns
+    -------
+    str
+        Path of the binary.
+
+    Raises
+    ------
+    SystemExit
+        When the build or the smoke test fails.
+    """
     cache_root = Path(cache_root) if cache_root else CACHE_ROOT
     out_dir = cache_root / _source_key()
     out_path = out_dir / "mc_ref_pp"
     if out_path.is_file() and os.access(str(out_path), os.X_OK):
-        # Re-prove loadability on every resolve (~0.1 s): a cached binary can stop
-        # loading when a dylib it links (Embree, libc++) moves or is upgraded.
+        # Smoke-test on every call: a cached binary stops loading if a library it links
+        # (Embree, libc++) moves or changes
         smoke_test(out_path)
         return str(out_path)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -327,23 +396,33 @@ def resolve_current(cache_root=None):
 
 
 def _md5(path):
+    """md5 hex digest of a file."""
     return hashlib.md5(Path(path).read_bytes()).hexdigest()
 
 
-LC_UUID = 0x1b
+LC_UUID = 0x1b              # Mach-O load command numbers
 LC_CODE_SIGNATURE = 0x1d
 
 
 def content_digest(path):
-    """md5 of the binary with its link-time identity bytes neutralized.
+    """md5 of a binary with its link-time identity bytes masked.
 
-    ld64 writes a 16-byte LC_UUID whose value depends on more than the code:
-    measured 2026-10-12 (ld-1267), the same source and command linked to two
-    different output paths differ in exactly those 16 bytes. Removing the
-    command (-no_uuid) is what broke loading, so the comparison masks
-    it instead. On a signed Mach-O the signature blob covers the UUID, so it is
-    excluded too. Anything that is not a thin 64-bit little-endian Mach-O (e.g.
-    an ELF, whose build-id is already a content hash) is hashed as-is."""
+    The macOS linker writes a 16-byte LC_UUID that differs between two links of
+    the same source and command to different output paths, so it is zeroed. On a
+    signed Mach-O the code signature covers the UUID, so the signature's offset
+    and size fields are zeroed and the file is cut at the signature. A file that
+    is not a thin 64-bit little-endian Mach-O (for example ELF) is hashed as is.
+
+    Parameters
+    ----------
+    path : str or Path
+        Binary.
+
+    Returns
+    -------
+    str
+        md5 hex digest.
+    """
     import struct
     data = bytearray(Path(path).read_bytes())
     if len(data) >= 32 and struct.unpack_from("<I", data, 0)[0] == 0xFEEDFACF:
@@ -364,15 +443,22 @@ def content_digest(path):
 
 
 def verify_or_refuse(candidate=None, fresh=None):
-    """Compare `candidate` (default: the legacy fixed-name binary
-    tools/vf_referee/mc_ref_pp) against a fresh compile of current source.
-    Returns quietly if candidate does not exist (nothing to be stale) or its
-    content matches. REFUSES -- SystemExit, nonzero exit -- naming `candidate`
-    and the exact rebuild command if it exists and differs.
+    """Check that an existing binary matches a build of the current source.
 
-    This is the check that would have caught the incident this module exists
-    for: mc_ref_pp compiled 2026-07-23, predating the back-face-cull fix
-    (44210d8, ce3ca8c), sitting at this fixed path and used verbatim."""
+    Parameters
+    ----------
+    candidate : str or Path, optional
+        Binary to check. Default the fixed path tools/vf_referee/mc_ref_pp.
+    fresh : str, optional
+        Current build. Default resolve_current().
+
+    Raises
+    ------
+    SystemExit
+        When candidate exists and its content_digest() differs from that of the
+        current build. The message names both files and the --replace command.
+        A missing candidate passes.
+    """
     candidate = Path(candidate) if candidate else LEGACY_BIN
     if not candidate.is_file():
         return
@@ -393,6 +479,7 @@ def verify_or_refuse(candidate=None, fresh=None):
 
 
 def main():
+    """Command-line entry: resolve, compare or replace the binary, or run the self-test."""
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--replace", action="store_true",

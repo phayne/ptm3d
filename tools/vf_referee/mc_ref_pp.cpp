@@ -1,23 +1,36 @@
-// CORRECTED occlusion-aware MC VF referee (view-factor row-sum overshoot study).
-//   - 0.1 mm ray offset (default; param)
-//   - face orientation by the ENGINE's rule (src/cpp/mesh/face_orientation.h):
-//     radial_per_face by default, winding_majority under PTM_ILLUM_TRUE_NORMALS=1 -- the same
-//     env var and the same code the engine's illumination uses. Before 2026-10-15 this tool
-//     traced along the RAW winding (this line used to claim 'forced-outward normals', which the
-//     code never did), so an inward-wound mesh silently gave the UNDERSIDE view factor.
-//     A reversal of more than PTM_PP_ORIENT_MAX_REVERSED_PCT (default 1) % of faces is FATAL
-//     unless PTM_PP_ORIENT_EXPECT_REVERSAL=1 acknowledges it. PTM_PP_ORIENT=raw restores the
-//     raw-winding behavior (A/B and v4 reproduction only; loud WARNING).
-//   - grazing guard: rise-march skips self-relief hits (out-of-plane rise < k*edge), re-casts
-//   - deterministic Halton QMC (bit-reproducible, no std::rand)
-// Usage: mc_ref <mesh.ply> <tmax.bin> <facelist.txt> <nrays> [offset_m=1e-4] [keps=0.2]
-//              [min_hits_or_legacy_frac] [outbin]
-//   env PTM_PP_RING_PLY=<ring.ply>  attaches a second mesh as an OCCLUDER ONLY: rays that hit
-//     it are treated as blocked (not sky) but are NEVER recorded as partners -- so no partner
-//     index >= core-face-count can ever enter the output .bin. Distinguished by Embree geomID,
-//     NOT primID, so a ring face whose primID coincides with the launch face index cannot be
-//     mistaken for a self-hit.
-// Out per face: SumF F_sky F_warm384 Qir  (occlusion-exact, grazing-robust)
+/**
+ * @file mc_ref_pp.cpp
+ * @brief Offline Monte Carlo estimate of per-partner view factors, for cross-checking
+ *        the engine's view-factor matrix.
+ *
+ * For each listed face, nrays cosine-weighted directions are drawn over the hemisphere
+ * of its oriented normal from the face centroid (Halton bases 2 and 3, so a run is
+ * reproducible) and traced with Embree. The hit fraction h_j / nrays of each face j
+ * hit is the directed estimate of F_ij. assemble_vf.py symmetrizes the partner records
+ * into a reciprocal sparse matrix.
+ *
+ * Usage: mc_ref_pp <mesh.ply> <tmax.bin> <facelist.txt> <nrays> [offset_m=1e-4]
+ *        [keps=0.2] [min_hits_or_frac=1e-5] [outbin=pp_out.bin]
+ *
+ * Faces are oriented by the engine's rule (mesh/face_orientation.h): radial_per_face,
+ * or winding_majority when PTM_ILLUM_TRUE_NORMALS starts with 1, t or y, as in the
+ * engine's illumination. Environment variables:
+ * - PTM_PP_ORIENT=engine (default) or raw (trace the mesh winding unchanged).
+ * - PTM_PP_ORIENT_MAX_REVERSED_PCT (default 1): reversing more than this percentage of
+ *   faces relative to the winding stops the run with exit 5, unless
+ *   PTM_PP_ORIENT_EXPECT_REVERSAL=1.
+ * - PTM_PP_RING_PLY: a second mesh that only occludes. Its hits block a ray (not sky)
+ *   and are never recorded as partners, so every partner index is a core face index.
+ *   Ring hits are told apart by Embree geomID, not primID.
+ * - PTM_PP_NO_BACKFACE_CULL=1: record hits on the back of a core face as partners
+ *   (for comparison only, wrong on open meshes).
+ *
+ * Outputs: stdout gets one row per face "face SumF F_sky F_warm384 Qir nkept". outbin gets,
+ * per face, an int32 face index, an int32 partner count, then (int32 j, float32 h_j/nrays)
+ * per kept partner. stderr gets diagnostics and one "# STATS {json}" line read by vf_stats.py.
+ * Exit status: 0 success, 2 usage or bad PTM_PP_ORIENT, 3 unreadable input mesh or
+ * tmax.bin, 4 failed write of an output, 5 unacknowledged orientation reversal.
+ */
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,33 +44,44 @@
 #include <embree4/rtcore.h>
 #include "../../src/cpp/mesh/face_orientation.h"  // shared with the engine
 #include <unordered_map>
-#include <algorithm>  // std::max/min({...}) initializer-list overloads: NOT transitive on Linux libstdc++
+#include <algorithm>  // std::max/min({...}) overloads (not included transitively by libstdc++)
 #include <chrono>
 using V3=std::array<double,3>;
-// every write is checked. A full disk or a quota used to truncate the partner
-// .bin silently and exit 0; the assembler then saw a short final record (or a clean
-// boundary) and the sweep looked complete. Now any failed open/write/flush/close is FATAL
-// with exit status 4, naming the file and errno.
+
+/**
+ * @brief Report a failed output operation and exit with status 4.
+ *
+ * Every open, write, flush and close of an output is checked, so a full disk or a quota
+ * cannot leave a truncated partner file behind an exit status of 0.
+ *
+ * @param what  Name of the failed call
+ * @param path  File it was called on
+ */
 [[noreturn]] static void write_fail(const char* what,const char* path){
     fprintf(stderr,"FATAL: %s failed for '%s': %s (errno %d). Output is incomplete; "
                    "refusing to exit 0.\n",what,path,std::strerror(errno),errno);
     std::exit(4); }
+/// Write n bytes from p to f, or exit through write_fail().
 static void wr(const void* p,size_t n,FILE* f,const char* path){
     if(std::fwrite(p,n,1,f)!=1) write_fail("fwrite",path); }
+/// Dot product.
 static double dot(const V3&a,const V3&b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
+/// Cross product a x b.
 static V3 cross(const V3&a,const V3&b){return{{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]}};}
+/// Unit vector along a (a unchanged if its length is 0).
 static V3 nrm(const V3&a){double L=std::sqrt(dot(a,a));return L>0?V3{{a[0]/L,a[1]/L,a[2]/L}}:a;}
+/// Element i of the Halton (radical-inverse) sequence in base b, in [0, 1).
 static double halton(int i,int b){double f=1,r=0; while(i>0){f/=b; r+=f*(i%b); i/=b;} return r;}
 
-// ---- fail-loud, header-aware binary-little-endian PLY loader ----------------------------------
-// Proves the byte layout it deduces from the header by reconstructing the EXACT file size
-// (header + nv*vstride + nf*face_stride) and aborting on any mismatch. Never silently misreads:
-// an unknown property type, a missing x/y/z, a non-triangulated face, an out-of-range index, or
-// a non-finite coordinate all abort loudly. Handles the three production layouts (verified by
-// file-size identity): moon3d 48 B vertex (6xf64) / 21 B face (uchar+3xi32+2xf32); AGT 60 B
-// vertex (3xf64 xyz + 3xf32 normal + 3xf64 latlon-elev) / 13 B face (uchar+3xi32); Haworth
-// 24 B vertex (6xf32) / 13 B face.
+/// Triangle mesh: vertex positions [m] and vertex indices of each face.
 struct Mesh { std::vector<V3> V; std::vector<std::array<int,3>> F; };
+/**
+ * @brief Size in bytes of a PLY scalar type.
+ * @param ty   PLY type name (char, uchar, short, ushort, int, uint, float, double or the
+ *             sized aliases such as int32 and float64)
+ * @param tag  Mesh label for messages
+ * @return 1, 2, 4 or 8. An unknown type exits with status 3.
+ */
 static int ply_typesize(const std::string& ty,const char* tag){
     if(ty=="float"||ty=="float32"||ty=="int"||ty=="int32"||ty=="uint"||ty=="uint32")return 4;
     if(ty=="double"||ty=="float64")return 8;
@@ -66,8 +90,24 @@ static int ply_typesize(const std::string& ty,const char* tag){
     fprintf(stderr,"FATAL[%s]: unknown PLY property type '%s' -- cannot prove byte layout; refusing to guess.\n",tag,ty.c_str());
     std::exit(3);
 }
-static unsigned long ply_rd_le(const unsigned char* b,int n){ // little-endian unsigned reconstruct
+/// Unsigned integer from n little-endian bytes.
+static unsigned long ply_rd_le(const unsigned char* b,int n){
     unsigned long v=0; for(int k=n-1;k>=0;--k) v=(v<<8)|b[k]; return v; }
+/**
+ * @brief Read a binary little-endian PLY triangle mesh, checking its layout against the file size.
+ *
+ * The vertex stride and the face record size (scalar properties before and after the
+ * vertex_indices list, count and index types) are taken from the header, and the
+ * predicted size header + nv vstride + nf face_stride must equal the file size. Vertex
+ * x, y, z may be float or double. ASCII PLY, an unknown property type, missing x/y/z, a
+ * face that is not a triangle, an index out of range or a non-finite coordinate (in a
+ * sample of about 1000 vertices) exits with status 3. Vertex radii far from the lunar
+ * radius only produce a warning, since local-frame meshes are valid input.
+ *
+ * @param path  PLY file
+ * @param tag   Label for messages ("core" or "ring")
+ * @return The mesh, in file order.
+ */
 static Mesh loadPLY(const char* path,const char* tag){
     std::ifstream f(path,std::ios::binary);
     if(!f){ fprintf(stderr,"FATAL[%s]: cannot open PLY '%s'\n",tag,path); std::exit(3); }
@@ -124,8 +164,8 @@ static Mesh loadPLY(const char* path,const char* tag){
         if(id[0]<0||id[1]<0||id[2]<0||(size_t)id[0]>=nv||(size_t)id[1]>=nv||(size_t)id[2]>=nv){
             fprintf(stderr,"FATAL[%s]: face %zu vertex index out of range (%d,%d,%d) nv=%zu\n",tag,i,id[0],id[1],id[2],nv); std::exit(3); }
         M.F[i]={{id[0],id[1],id[2]}}; }
-    // xyz sanity spot-check: non-finite is fatal; not-near-lunar is a loud WARN (local-frame
-    // meshes are legitimate, e.g. the Haworth validation ring), so it does not abort.
+    // Spot-check of about 1000 vertices: a non-finite coordinate exits, radii far from the
+    // lunar radius only warn (local-frame meshes are valid input)
     { double rmin=1e300,rmax=0; size_t step=std::max<size_t>(1,nv/1000),ns=0;
       for(size_t i=0;i<nv;i+=step){ double r=std::sqrt(dot(M.V[i],M.V[i]));
           if(!std::isfinite(r)){ fprintf(stderr,"FATAL[%s]: non-finite vertex coordinate at vertex %zu\n",tag,i); std::exit(3);}
@@ -135,6 +175,17 @@ static Mesh loadPLY(const char* path,const char* tag){
     return M;
 }
 
+/**
+ * @brief Sweep the listed faces and write their view-factor estimates.
+ *
+ * Arguments: mesh.ply, tmax.bin (int32 count then float32 temperature per face [K],
+ * used only for the F_warm384 and Qir columns), facelist.txt (face indices, whitespace
+ * separated), nrays, and optionally offset_m (ray start offset along the ray [m],
+ * default 1e-4), keps (self-relief threshold as a fraction of the median edge, default
+ * 0.2), min_hits_or_frac (default 1e-5) and outbin (default pp_out.bin).
+ *
+ * @return Exit status as listed in the file header.
+ */
 int main(int argc,char**argv){
     if(argc<5){fprintf(stderr,"usage: mc_ref mesh.ply tmax.bin facelist.txt nrays [offset_m] [keps] [min_hits_or_legacy_frac] [outbin]\n"
                               "  env PTM_PP_RING_PLY=<ring.ply>  ring occluder (blocked, never a recorded partner)\n");return 2;}
@@ -142,22 +193,15 @@ int main(int argc,char**argv){
     const char* ply=argv[1]; const char* tf=argv[2]; const char* fl=argv[3]; int NR=atoi(argv[4]);
     double OFF=(argc>5)?atof(argv[5]):1e-4; double KEPS=(argc>6)?atof(argv[6]):0.2;
     double THR_ARG=(argc>7)?atof(argv[7]):1e-5; const char* OUTB=(argc>8)?argv[8]:"pp_out.bin";
-    // 2026-07-21 fix (approved Fig-8/Haworth VF design): the keep-rule was a FIXED
-    // FRACTION of rays (hits/tot>=THR), so raising NR with THR held fixed made the absolute
-    // detection floor STRICTER, not looser -- measured on haworth_radcore_r32c.ply: 200k vs
-    // 2M rays made the far-field-below-threshold fraction WORSE (99.4%->99.9%), and >99% of a
-    // floor face's aggregate far-crater-wall flux was silently dropped either way. Fix: keep by
-    // an ABSOLUTE minimum hit count, independent of NR. Backward-compatible dual interpretation
-    // (no new CLI flag): THR_ARG>=1 is read directly as an integer min-hit-count (NEW calls,
-    // e.g. "1"); THR_ARG<1 is treated as the OLD fractional convention and converted ONCE to
-    // its equivalent absolute count at THIS run's NR -- so an old-style invocation at the
-    // HISTORICAL NR=200000, THR=1e-5 reproduces MIN_HITS=2 exactly (byte-identical moon3d
-    // regression), it just no longer silently re-scales if NR changes.
+    // A partner is kept when it received at least MIN_HITS hits. An argument >= 1 is that
+    // count. An argument < 1 is a fraction of the rays, converted once to
+    // MIN_HITS = max(1, round(frac * NR)) (1e-5 at NR = 200000 gives 2). A fixed fraction
+    // would raise the detection floor as NR grows and drop more of the far field.
     long MIN_HITS = (THR_ARG>=1.0) ? (long)llround(THR_ARG)
                                     : std::max(1L, (long)llround(THR_ARG*NR));
     fprintf(stderr,"# keep-rule: MIN_HITS=%ld (from THR_ARG=%.6g, NR=%d)\n",MIN_HITS,THR_ARG,NR);
 
-    // ---- load core mesh (fail-loud, header-aware) ----
+    // ---- core mesh ----
     Mesh core=loadPLY(ply,"core");
     size_t nv=core.V.size(), nf=core.F.size();
     std::vector<V3>& Vv=core.V; std::vector<std::array<int,3>>& Fc=core.F;
@@ -173,13 +217,13 @@ int main(int argc,char**argv){
     for(size_t i=0;i<nf;++i){ const V3&a=Vv[Fc[i][0]],&b=Vv[Fc[i][1]],&c=Vv[Fc[i][2]];
         ctr[i]={{(a[0]+b[0]+c[0])/3,(a[1]+b[1]+c[1])/3,(a[2]+b[2]+c[2])/3}};
         V3 e1={{b[0]-a[0],b[1]-a[1],b[2]-a[2]}},e2={{c[0]-a[0],c[1]-a[1],c[2]-a[2]}},e3={{c[0]-b[0],c[1]-b[1],c[2]-b[2]}};
-        V3 n=nrm(cross(e1,e2)); nn[i]=n; /* RAW winding = builder normal, NO radial flip */
+        V3 n=nrm(cross(e1,e2)); nn[i]=n; /* winding normal, oriented below */
         double l1=std::sqrt(dot(e1,e1)),l2=std::sqrt(dot(e2,e2)),l3=std::sqrt(dot(e3,e3));
         double mx=std::max({l1,l2,l3}),mn=std::min({l1,l2,l3}); edge[i]=l1+l2+l3-mx-mn; }  // median edge
-    // ---- orient every face by the ENGINE's rule, never by the raw winding alone ----
-    // nn[] is both the launch-hemisphere axis and the back-face test normal, so one sign flip here
-    // moves the whole referee to the surface side the engine illuminates. A mesh the rule leaves
-    // untouched (every reversal sign +1) is byte-identical to the pre-fix tool.
+    // ---- orient every face by the engine's rule ----
+    // nn[] is both the launch-hemisphere axis and the back-face test normal, so this one sign
+    // flip puts the whole sweep on the surface side the engine illuminates. A face the rule
+    // keeps (sign +1) is traced along its winding.
     ptm::orient::FaceOrientation ORI;
     { const char* om=getenv("PTM_PP_ORIENT"); const std::string mode=(om&&om[0])?om:"engine";
       if(mode=="raw"){
@@ -201,6 +245,7 @@ int main(int argc,char**argv){
         fprintf(stderr,"# WARN: winding_majority was requested (PTM_ILLUM_TRUE_NORMALS) but %zu manifold half-edges "
                        "are inconsistent (> 1%% of faces); using radial_per_face, exactly as the engine does.\n",
                 ORI.inconsistent);
+    // A mesh wound against the engine's surface side stops the run unless acknowledged
     { double maxpct=1.0; if(const char* e=getenv("PTM_PP_ORIENT_MAX_REVERSED_PCT")) maxpct=atof(e);
       const char* ack=getenv("PTM_PP_ORIENT_EXPECT_REVERSAL"); const bool acked=ack&&ack[0]=='1';
       if(ORI_REV_PCT>maxpct){
@@ -216,6 +261,8 @@ int main(int argc,char**argv){
                          "(acknowledged by PTM_PP_ORIENT_EXPECT_REVERSAL=1): tracing the ENGINE's surface side. ***\n",
                   ORI_REV_PCT);
       } }
+    // Embree takes float32 vertices, so both meshes are shifted to the center of the core's
+    // bounding box to keep body-centered coordinates precise
     V3 bbmin=Vv[0],bbmax=Vv[0]; for(auto&v:Vv)for(int k=0;k<3;++k){if(v[k]<bbmin[k])bbmin[k]=v[k];if(v[k]>bbmax[k])bbmax[k]=v[k];}
     V3 sh={{0.5*(bbmin[0]+bbmax[0]),0.5*(bbmin[1]+bbmax[1]),0.5*(bbmin[2]+bbmax[2])}};
     RTCDevice dev=rtcNewDevice(nullptr); RTCScene sc=rtcNewScene(dev); rtcSetSceneFlags(sc,RTC_SCENE_FLAG_ROBUST);
@@ -235,6 +282,8 @@ int main(int argc,char**argv){
         rtcCommitGeometry(rg); ring_geom=rtcAttachGeometry(sc,rg); rtcReleaseGeometry(rg);
         fprintf(stderr,"# geomID: core=%u ring=%u\n",core_geom,ring_geom); }
     rtcCommitScene(sc);
+    // Per-face temperature [K] for the F_warm384 and Qir columns. A short file or a header
+    // count that differs from the face count only warns, and missing values read as 0.
     std::vector<float> tmax(nf,0.f);
     { std::ifstream t(tf,std::ios::binary);
       if(!t){ fprintf(stderr,"FATAL: cannot open tmax.bin '%s'\n",tf); std::exit(3); }
@@ -244,21 +293,16 @@ int main(int argc,char**argv){
       int h=0; t.read((char*)&h,4);
       if(h!=(int)nf && h!=0) fprintf(stderr,"# WARN: tmax.bin header count %d != mesh face count %zu\n",h,nf);
       t.read((char*)tmax.data(),nf*4); }
+    // Stefan-Boltzmann constant [W m^-2 K^-4] and emissivity for the Qir column
     const double SIG=5.670374419e-8, EPS=0.95;
     std::vector<long> want; { std::ifstream L(fl); long x; while(L>>x)want.push_back(x); }
-    // View-factor divisor follow-up (2026-08-19): BACK-FACE CULL, default ON.
-    // A ray that strikes the BACK of a core face has reached the underside of an opaque,
-    // one-sided surface. That face cannot radiate toward the source and cannot receive from
-    // it, so it is NOT a radiative partner -- but the surface is still opaque, so the ray is
-    // BLOCKED, exactly as a ring hit is: not sky, not a partner. Before this, such a hit was
-    // recorded as a full partner; after the divisor fix it would have been kept at half
-    // weight, which is not better than dropping a physically impossible exchange.
-    // The test is n_j . d >= 0, with n_j the RAW winding normal (this tool never radially
-    // flips) and d the ray direction. On a closed mesh it can never fire.
-    // WINDING WARNING: on a mesh with inconsistent winding a genuine partner reads as
-    // back-facing and its flux is lost. The cull count is therefore ALWAYS reported, and a
-    // large fraction means "check the winding", not "the cull is working".
-    // Set PTM_PP_NO_BACKFACE_CULL=1 to restore the pre-ruling behavior (A/B measurement only).
+    // Back-face cull, on by default. A ray that strikes the back of a core face has reached
+    // the underside of an opaque one-sided surface. That face cannot exchange radiation with
+    // the source, so it is not a partner, but the ray is blocked (not sky), as by a ring
+    // hit. The test is n_j . d >= 0, with n_j the oriented normal of the face hit and d the
+    // ray direction. On a mesh with inconsistent winding a real partner reads as back-facing
+    // and its flux is lost, so the count is always reported and a large fraction points to
+    // the winding. PTM_PP_NO_BACKFACE_CULL=1 records such hits as partners (comparison only).
     bool BACKCULL=true;
     if(const char* e=std::getenv("PTM_PP_NO_BACKFACE_CULL")) if(e[0]=='1'){
         BACKCULL=false;
@@ -267,25 +311,31 @@ int main(int argc,char**argv){
                        "WRONG on open meshes. A/B measurement only. ***\n"); }
     fprintf(stderr,"# CORRECTED referee: offset=%.6g m  keps=%.3f  nrays=%d%s  backface_cull=%s\n",
             OFF,KEPS,NR,hasRing?"  (+ring occluder)":"",BACKCULL?"ON":"OFF");
-    // nkept (appended 2026-10-13): partners kept for this face (= its .bin record nnz), so a
-    // row-sampled sweep that writes no bins can still estimate nnz per face with a true SE.
+    // nkept is the number of partners kept for the face (its record count in outbin), so
+    // nnz per face can also be read from stdout alone
     printf("# face SumF F_sky F_warm384 Qir nkept\n");
     RTCIntersectArguments ia; rtcInitIntersectArguments(&ia);
     long ring_total=0, ray_total=0, back_total=0, backseen_total=0;
-    FILE* fb=nullptr;   // partner .bin, opened at the first record (as before)
-    // C4 sweep statistics (stderr STATS line only; the .bin output is unaffected).
+    FILE* fb=nullptr;   // partner .bin, opened at the first record
+    // Sweep totals for the STATS line on stderr
     long terr_total=0, faces_swept=0, partners_seen=0, partners_kept=0, max_kept=0;
+    // Face indices outside [0, nf) in the list are skipped. Each face gets an orthonormal
+    // frame (bx, by, ax) about its oriented normal ax.
     for(long pf:want){ if(pf<0||pf>=(long)nf)continue; const V3&c=ctr[pf]; V3 ax=nn[pf]; double heps=KEPS*edge[pf];
         V3 t=(std::fabs(ax[2])<0.9)?V3{{0,0,1}}:V3{{1,0,0}}; V3 bx=nrm(cross(ax,t)),by=cross(ax,bx);
         long terr=0,warm=0,tot=0,ringhit=0,backhit=0,backseen=0; double Qir=0; std::unordered_map<int,long> hits;
         for(int s=0;s<NR;++s){
-            double u1=halton(s+1,2),u2=halton(s+1,3), rr=std::sqrt(u1),ph=2*M_PI*u2;  // deterministic QMC
+            // Cosine-weighted direction: sin(theta) = sqrt(u1), cos(theta) = sqrt(1 - u1),
+            // azimuth 2 pi u2, with (u1, u2) from the Halton sequence
+            double u1=halton(s+1,2),u2=halton(s+1,3), rr=std::sqrt(u1),ph=2*M_PI*u2;
             V3 d=nrm({{ rr*std::cos(ph)*bx[0]+rr*std::sin(ph)*by[0]+std::sqrt(1-u1)*ax[0],
                         rr*std::cos(ph)*bx[1]+rr*std::sin(ph)*by[1]+std::sqrt(1-u1)*ax[1],
                         rr*std::cos(ph)*bx[2]+rr*std::sin(ph)*by[2]+std::sqrt(1-u1)*ax[2] }});
             tot++;
-            // rise-march: skip self-relief hits (rise<heps), take first real-terrain hit.
-            // hitface: >=0 core partner primID ; -2 ring occlusion (blocked, no partner) ; -1 sky.
+            // Rise march: a hit whose rise along ax is below heps = keps * median edge, or on
+            // the launch face itself, is the face's own relief. The ray restarts 1e-5 m past
+            // it, up to 32 casts. hitface: >= 0 partner face, -1 sky (also after 32 casts),
+            // -2 ring occlusion, -3 back face.
             double tstart=OFF; int steps=0; long hitface=-1;
             while(steps++<32){
                 RTCRayHit rh; std::memset(&rh,0,sizeof(rh));
@@ -298,28 +348,28 @@ int main(int argc,char**argv){
                 unsigned p=rh.hit.primID; double thit=tstart+rh.ray.tfar;
                 V3 P={{c[0]+thit*d[0], c[1]+thit*d[1], c[2]+thit*d[2]}};
                 double rise=dot(V3{{P[0]-c[0],P[1]-c[1],P[2]-c[2]}}, ax);  // out-of-plane rise from face pf
-                // A ring hit is a different geometry, so it can never be the launch face's own
-                // self-relief (the p==pf skip is gated on isCore). Above the relief floor it
-                // blocks the ray as a genuine occluder without becoming a partner.
+                // A ring hit is never the launch face (the p == pf test applies to core hits
+                // only). Above the relief floor it blocks the ray without becoming a partner.
                 if(rise>=heps && !(isCore && (long)p==pf)){
-                    // Back-face cull: we struck the underside of an opaque one-sided facet.
-                    // It blocks the ray but can exchange no radiation -> -3, like a ring hit.
-                    // The geometric condition is counted whether or not the cull ACTS, so the
-                    // OFF arm reports the same population it is choosing to keep.
+                    // Back-face hits are counted whether or not the cull is on, so both
+                    // settings report the same population
                     if(isCore && dot(nn[p],d)>=0.0){
                         backseen++;
                         if(BACKCULL){ hitface=-3; break; }
                     }
                     hitface = isCore ? (long)p : -2; break;
                 }
-                tstart=thit+1e-5;  // self-relief or self: advance past and continue
+                tstart=thit+1e-5;  // own relief: restart past it
             }
             if(hitface>=0){ terr++; double Tj=tmax[hitface]; if(Tj>384.f)warm++; Qir+=SIG*Tj*Tj*Tj*Tj; hits[hitface]++; }
             else if(hitface==-2){ ringhit++; }  // occluded by ring: not sky, not a partner
             else if(hitface==-3){ backhit++; }  // opaque back side: not sky, not a partner
         }
-        // F_sky excludes ring occlusion and back-face blocking (a blocked ray is not sky).
-        // Byte-identical to 1-SumF when neither fires (ringhit==0 && backhit==0).
+        // SumF = terrain hits / rays (all partners, kept or not). F_sky counts only rays that
+        // reached space, so it equals 1 - SumF when no ring or back-face hit occurred.
+        // F_warm384 = fraction of rays hitting a face with tmax > 384 K.
+        // Qir = eps^2 sigma <T_j^4> over all rays, with T_j = 0 for rays that hit no core face
+        // [W m^-2].
         double SumF=double(terr)/tot, Fsky=double(tot-terr-ringhit-backhit)/tot, Fw=double(warm)/tot, Qir_abs=EPS*EPS*(Qir/tot);
         long nkept=0; for(auto&kv:hits) if(kv.second>=MIN_HITS) ++nkept;
         printf("%7ld %.4f %.4f %.4f %.1f %ld\n",pf,SumF,Fsky,Fw,Qir_abs,nkept);
@@ -327,6 +377,8 @@ int main(int argc,char**argv){
         terr_total+=terr; ++faces_swept; partners_seen+=(long)hits.size();
         { long kept=0; for(auto&kv:hits) if(kv.second>=MIN_HITS) ++kept;
           partners_kept+=kept; if(kept>max_kept) max_kept=kept; }
+        // Partner record: face, count, then (j, h_j/NR) for each partner with >= MIN_HITS hits,
+        // in hash-map order, flushed after each face
         { if(!fb){ fb=fopen(OUTB,"wb"); if(!fb) write_fail("fopen",OUTB); }
           int nnz=0; for(auto&kv:hits){ if(kv.second>=MIN_HITS) nnz++; }
           int src=(int)pf; wr(&src,4,fb,OUTB); wr(&nnz,4,fb,OUTB);
@@ -335,15 +387,15 @@ int main(int argc,char**argv){
     }
     if(hasRing) fprintf(stderr,"# RING summary: %ld ring-occlusion hits over %ld rays (%.4f) -- none recorded as partners\n",
                         ring_total,ray_total,ray_total?double(ring_total)/ray_total:0.0);
-    // ALWAYS reported, including the zero: a closed mesh must show 0, and a large fraction on
-    // an open mesh means "check the mesh winding" before it means "the cull is working".
+    // Always reported, including zero. A closed mesh shows 0, and a large fraction on an open
+    // mesh points first to the mesh winding.
     fprintf(stderr,"# BACKFACE summary: cull=%s  %ld back-side hits DETECTED over %ld rays (%.6f); "
                    "%ld BLOCKED (not sky, not a partner), %ld recorded as partners anyway%s\n",
             BACKCULL?"ON":"OFF",backseen_total,ray_total,
             ray_total?double(backseen_total)/ray_total:0.0,back_total,backseen_total-back_total,
             BACKCULL?"":"  <-- PHYSICALLY WRONG, cull disabled by env");
-    // One machine-readable line for the R1 benchmark (C4): ray accounting and wall time of
-    // THIS process (one chunk of a sweep). Parsed by tools/vf_referee/vf_stats.py.
+    // One machine-readable line with the ray accounting and wall time of this process (one
+    // chunk of a sweep), read by vf_stats.py
     { const double wall=std::chrono::duration<double>(std::chrono::steady_clock::now()-wall_t0).count();
       const long sky=ray_total-terr_total-ring_total-back_total;
       fprintf(stderr,"# STATS {\"n_faces_mesh\":%zu,\"faces_swept\":%ld,\"nrays\":%d,\"min_hits\":%ld,"

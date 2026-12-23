@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Byte-identity gate: assemble_vf_ooc.py vs assemble_vf.py.
+"""Test that assemble_vf_ooc.py writes the same files as assemble_vf.py.
 
-Synthetic, no external data. A small radially placed grid mesh and synthetic referee chunk
-files whose F values are large enough that many rows exceed 1, so the symmetric cap actually
-SCALES (the path real meshes have never taken). Run for both divisors and at a RAM budget tiny
-enough to force many lo-buckets and row blocks (every carry and merge path is exercised).
-PASS = the .csr and .rowsum.npy are byte-identical and the provenance agrees on every shared key.
+Synthetic: a 24 x 24 vertex grid (1,058 faces) at lunar radius and five
+referee chunk files with random partners, whose values make many row sums
+exceed 1 so that the symmetric cap scales. Each divisor ('tried', 'hits') is
+assembled at nrays 1000 and min_hits 1 in core and out of core, with
+--ram-gib 0.00002 (many buckets and row blocks) and 64 (one bucket). PASS
+requires identical bytes in the .csr and .rowsum.npy and equal provenance values
+on every key except assembler, assembler_mode, assembled_utc and sweep_glob.
+With --real, the 'tried' divisor is compared on a given sweep instead. Exits 0
+on PASS, 1 otherwise.
   usage: test_vf_assembler_ooc.py [--real <mesh> <chunks_glob> <nrays> <min_hits> <logs_glob> <ram_gib>]
 """
 import json, os, struct, subprocess, sys, tempfile
@@ -18,6 +22,7 @@ SKIP_KEYS = {"assembler", "assembler_mode", "assembled_utc"}
 
 
 def write_mesh(path, n=24):
+    """Write an n x n vertex grid over [0, 1]^2 m at z = 1737400 m plus a small bump. Returns the face count."""
     xs = np.linspace(0, 1.0, n)
     X, Y = np.meshgrid(xs, xs)
     Z = 0.05 * np.sin(3 * X) * np.cos(2 * Y)
@@ -39,6 +44,12 @@ def write_mesh(path, n=24):
 
 
 def write_chunks(d, nf, nfiles=5, seed=7):
+    """Write synthetic mc_ref_pp partner files pp_00.bin ... into d.
+
+    Every face appears once, in shuffled order across the files, with up to 59
+    random partners of value up to 0.06. About 10 percent of the values are
+    1e-6, below the keep threshold.
+    """
     rng = np.random.default_rng(seed)
     order = rng.permutation(nf)                     # sources in scrambled order across files
     for k, chunk in enumerate(np.array_split(order, nfiles)):
@@ -54,6 +65,24 @@ def write_chunks(d, nf, nfiles=5, seed=7):
 
 
 def run_pair(work, mesh, glob_, nrays, min_hits, logs, div, ram):
+    """Assemble one sweep in core and out of core and compare the outputs.
+
+    Returns
+    -------
+    same_csr, same_rs : bool
+        The .csr and .rowsum.npy files are identical.
+    pdiff : list of str
+        Provenance keys whose values differ (assembler, assembler_mode,
+        assembled_utc and sweep_glob excluded).
+    cap : list of str
+        Out-of-core log lines on the cap and the bucket count.
+
+    Raises
+    ------
+    SystemExit
+        When an assembler exits nonzero (for the in-core one, only when no CSR
+        was written).
+    """
     outs = {}
     for tag, script, extra in (("incore", "assemble_vf.py", []),
                                ("ooc", "assemble_vf_ooc.py", ["--ram-gib", str(ram), "--vf-stats", "off"])):
@@ -75,6 +104,7 @@ def run_pair(work, mesh, glob_, nrays, min_hits, logs, div, ram):
 
 
 def main():
+    """Run the comparisons. Returns 0 when all are identical, 1 otherwise."""
     fails = []
     with tempfile.TemporaryDirectory(prefix="ooc_gate_") as w:
         work = Path(w)
@@ -88,7 +118,7 @@ def main():
             mesh = work / "grid.ply"; nf = write_mesh(mesh)
             (work / "sw").mkdir(); write_chunks(work / "sw", nf)
             for div in ("tried", "hits"):
-                for ram in ("0.00002", "64"):                  # ~20 KB budget -> dozens of buckets; and one bucket
+                for ram in ("0.00002", "64"):                  # about 21 kB (many buckets), and one bucket
                     c, r, p, cap = run_pair(work, mesh, str(work / "sw" / "pp_*.bin"), 1000, 1, None, div, ram)
                     print(f"{div} ram={ram}: csr_identical={c} rowsum_identical={r} provenance_diffs={p}\n  " + "\n  ".join(cap))
                     if not (c and r and not p): fails.append(f"{div}/{ram}")

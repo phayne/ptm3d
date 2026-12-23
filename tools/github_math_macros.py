@@ -6,8 +6,9 @@
 
     python3 tools/github_math_macros.py --derive SAVED.html   # list macros seen in a saved page
 
-The list was measured from the MathML GitHub serves for a Markdown file view, not from
-stock MathJax (which accepts macros GitHub's renderer does not). See the data file header.
+The list comes from the MathML GitHub serves for a Markdown file view, not from stock
+MathJax, which accepts macros GitHub's renderer does not. See the data file header. Run
+without --derive, the script prints this text and exits 2.
 """
 import html
 import re
@@ -20,10 +21,33 @@ MACRO = re.compile(r'\\(?:(?:begin|end)\{[A-Za-z*]+\}|[A-Za-z]+|.)', re.S)
 
 
 def _key(tok):
+    """Token key: a control space (backslash before space, newline or tab) becomes '\\<space>'."""
     return '\\<space>' if tok in ('\\ ', '\\\n', '\\\t') else tok
 
 
 def load(path=DATA):
+    """Read the macro list.
+
+    Lines are 'allow <macro>' or 'block <macro> <reason>'. Blank lines and lines
+    starting with '#' are skipped.
+
+    Parameters
+    ----------
+    path : Path, optional
+        Data file. Default github_math_macros.txt next to this module.
+
+    Returns
+    -------
+    allow : set of str
+        Macros known to render.
+    block : dict
+        Macro -> reason it does not render.
+
+    Raises
+    ------
+    ValueError
+        On a line of another kind.
+    """
     allow, block = set(), {}
     for line in Path(path).read_text().splitlines():
         if not line.strip() or line.lstrip().startswith('#'):
@@ -43,6 +67,7 @@ _ALLOW, _BLOCK = load()
 
 
 def macros_in(tex):
+    """Macro tokens of a TeX string in order, with \\end{...} left out."""
     out = []
     for tok in MACRO.findall(tex):
         if tok.startswith('\\end{'):
@@ -64,7 +89,21 @@ def classify(tex):
 
 
 def derive(saved_html):
-    """Macros in a saved GitHub file view: (rendered, red)."""
+    """Macros seen in a saved GitHub file view.
+
+    Parameters
+    ----------
+    saved_html : str or Path
+        HTML of the page.
+
+    Returns
+    -------
+    rendered : set of str
+        Macros that rendered, from the data-latex attributes of the MathML.
+    red : set of str
+        Macros printed in red (not rendered), plus \\tag when a labeled row
+        appears.
+    """
     h = Path(saved_html).read_text(encoding='utf-8', errors='replace')
     rendered, red = set(), set()
     for m in re.findall(r'<math-renderer[^>]*>(.*?)</math-renderer>', h, re.S):

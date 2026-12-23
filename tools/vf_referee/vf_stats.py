@@ -1,37 +1,27 @@
 #!/usr/bin/env python3
-"""View-factor matrix statistics (Moon3D R1, change C4).
+"""Sparsity and row-sum statistics of a view-factor matrix in CSR form.
 
-Reviewer 1 asked how sparse the radiation operator is, how many partners each
-facet keeps, and what "total view factor" means when not every pair is
-evaluated. Nothing on disk answered that: the CSR header carries only N and a
-mesh hash, and the provenance sidecar only N, nnz and the row-sum mean/max.
-This module computes the numbers once and writes them next to the matrix:
+Reads a CSR written by assemble_vf.py or assemble_vf_ooc.py and writes the
+statistics as JSON to <csr>.vf_stats.json (or --out). The assemblers call
+compute() after writing the matrix and do not change it. Exits 0 after writing
+the JSON and 1 when the CSR is malformed or --mesh has another face count.
 
-    <csr>.vf_stats.json
+    vf_stats.py <csr> [--nrays NR] [--sweep-logs 'dir/log_*.txt'] [--mesh PLY]
+                [--spectral] [--out JSON]
 
-Called by assemble_vf.py after it writes a CSR (stats only: the CSR
-bytes are unchanged), and usable standalone on any existing CSR:
+Definitions, also written into the JSON:
+  sum_f[i]      sum_j F_ij over the stored entries of row i, the terrain view
+                factor of face i.
+  f_sky[i]      1 - sum_f[i], the view factor to space, which is at 0 K.
+  saturation    (nnz/N) / (2 NR <sum_f>): stored partners per row over the most
+                a row could hold if every terrain ray in both sweep directions
+                found a new partner. Below 0.1 the hint is "detect-all" (nnz is
+                set by the geometry), above 0.5 "ray-budget-capped", otherwise
+                "transitional". The thresholds are a hint, not a test.
+  directed_saturation  partners_kept / terrain_hits summed over the STATS
+                lines of the sweep logs, when --sweep-logs is given.
 
-    vf_stats.py <csr> [--nrays NR] [--sweep-logs 'dir/log_*.txt'] [--spectral]
-
-Definitions (all stated in the JSON so a reader never has to guess):
-  sum_f[i]      = sum_j F_ij over the STORED entries of row i (terrain view factor)
-  f_sky[i]      = 1 - sum_f[i]. Space is at 0 K; there is no separate "total
-                  view factor". With mc_ref_pp (MIN_HITS=1, divisor 2) the row
-                  sum is the terrain-hit fraction of NR cosine-weighted rays, so
-                  it is unbiased however many partners are kept.
-  saturation    = (nnz/N) / (2 NR <sum_f>): stored partners per row over the
-                  most a row could hold if every terrain ray found a new partner
-                  in both sweep directions. Near 0 = every visible partner is
-                  already detected many times (nnz is set by geometry and grows
-                  with the visible set); near 1 = rows are capped by the ray
-                  budget. A HINT, not a classification: the thresholds below are
-                  engineering choices pending the physics review.
-  directed_saturation = partners_kept / terrain_hits from the sweep STATS lines
-                  (per launch ray, how often a hit found a partner not seen
-                  before), when sweep logs are given.
-
-numpy only; scipy is used for the optional spectral radius if present.
+numpy only. scipy, if installed, speeds up the optional spectral radius.
 """
 import argparse
 import glob
@@ -45,14 +35,40 @@ import numpy as np
 
 STATS_RE = re.compile(r"^# STATS (\{.*\})\s*$")
 SCHEMA = "ptm.vf_stats/1"
-EPS_DEFAULT = 0.95
-SPECTRAL_NNZ_CAP = 50_000_000   # in-assembler default; standalone --spectral ignores it
+EPS_DEFAULT = 0.95              # emissivity used in the Picard rate bound
+SPECTRAL_NNZ_CAP = 50_000_000   # spectral="auto" skips rho(F) above this nnz, --spectral does not
 
 
 def read_csr(path):
-    """CSR as written by assemble_vf.py / read by PTM_HMATRIX_VF_REPLACE:
-    int32 n, float64 geomhash, int64 indptr[n+1], int64 nnz, int32 cols[nnz],
-    float32 data[nnz]. Fails loudly on a size mismatch."""
+    """Read a view-factor matrix in the assembler's CSR format.
+
+    The file holds int32 n, float64 geomhash, int64 indptr[n+1], int64 nnz,
+    int32 cols[nnz] and float32 data[nnz], little-endian, in that order. This is
+    the format the engine reads through PTM_HMATRIX_VF_REPLACE.
+
+    Parameters
+    ----------
+    path : str
+        CSR file.
+
+    Returns
+    -------
+    n : int
+        Number of faces.
+    geomhash : float
+        Mesh identity hash from the header.
+    indptr : ndarray of int64, shape (n + 1,)
+        Row pointers.
+    cols : ndarray of int32, shape (nnz,)
+        Column indices.
+    data : ndarray of float32, shape (nnz,)
+        View factors F_ij.
+
+    Raises
+    ------
+    SystemExit
+        When the file size, nnz or indptr[-1] disagree with the header.
+    """
     with open(path, "rb") as fh:
         n = int(np.fromfile(fh, "<i4", 1)[0])
         geomhash = float(np.fromfile(fh, "<f8", 1)[0])
@@ -69,9 +85,30 @@ def read_csr(path):
 
 
 def parse_sweep_stats(pattern):
-    """Sum the '# STATS {...}' lines mc_ref_pp prints (one per chunk process).
-    Returns (totals dict, n_lines, n_files). Files without a STATS line (an older
-    referee, or a killed chunk) are COUNTED and reported, never skipped silently."""
+    """Sum the '# STATS {...}' lines that mc_ref_pp prints, one per chunk process.
+
+    Counters are summed. The per-chunk constants (face count, nrays, min_hits and
+    the orientation keys) are collected and reported as one value when all chunks
+    agree, or as a sorted list when they differ. max_partners_kept and the longest
+    chunk wall time are maxima. Files without a STATS line are returned by name.
+
+    Parameters
+    ----------
+    pattern : str
+        Glob of mc_ref_pp chunk logs (stderr).
+
+    Returns
+    -------
+    totals : dict
+        Summed counters and collected constants, plus wall_s_sum and
+        wall_s_max_chunk [s].
+    n_lines : int
+        Number of STATS lines read.
+    n_files : int
+        Number of files matched by the glob.
+    missing : list of str
+        Base names of the files that carry no STATS line.
+    """
     files = sorted(glob.glob(pattern))
     tot, n_lines, missing = {}, 0, []
     max_kept, wall_max = 0, 0.0
@@ -88,7 +125,7 @@ def parse_sweep_stats(pattern):
                 for k, v in d.items():
                     if k in ("n_faces_mesh", "nrays", "min_hits",
                              "orientation_rule", "orientation_reversed", "orientation_digest"):
-                        # per-chunk constants (surface-side orientation included): collected, not summed
+                        # Per-chunk constants are collected, not summed
                         tot.setdefault(k, set()).add(v)
                     elif k == "max_partners_kept":
                         max_kept = max(max_kept, v)
@@ -103,13 +140,14 @@ def parse_sweep_stats(pattern):
               "orientation_rule", "orientation_reversed", "orientation_digest"):
         if k in tot:
             vals = sorted(tot[k])
-            tot[k] = vals[0] if len(vals) == 1 else vals   # a list here means MIXED sweeps
+            tot[k] = vals[0] if len(vals) == 1 else vals   # a list means the chunks were swept differently
     tot["max_partners_kept"] = max_kept
     tot["wall_s_max_chunk"] = wall_max
     return tot, n_lines, len(files), missing
 
 
 def _pct(x, qs=(5, 50, 95)):
+    """Percentiles p5, p50, p95 plus min, max and mean of x as a dict ({} when x is empty)."""
     if len(x) == 0:
         return {}
     out = {f"p{q}": float(np.percentile(x, q)) for q in qs}
@@ -118,15 +156,37 @@ def _pct(x, qs=(5, 50, 95)):
 
 
 def spectral_radius(indptr, cols, data, n, iters=200, rtol=1e-6):
-    """Power iteration for rho(F). F = A^-1 S with S symmetric (reciprocity), so F
-    is similar to a symmetric matrix and its eigenvalues are real; the dominant one
-    is the Perron root for a nonnegative F. Advisory, as the engine's own estimate
-    (radiation_exchange.h SpectralRadiusEstimate) is."""
+    """Spectral radius rho(F) of the view-factor matrix by power iteration.
+
+    With reciprocity, F = A^-1 S with S symmetric, so F is similar to a symmetric
+    matrix and its eigenvalues are real. For a nonnegative F the dominant one is
+    the Perron root. Each step sets lambda = ||F x|| and x = F x / lambda, starting
+    from a uniform unit vector. The result is advisory, like the engine's own
+    estimate.
+
+    Parameters
+    ----------
+    indptr, cols, data : ndarray
+        CSR arrays as returned by read_csr.
+    n : int
+        Number of faces.
+    iters : int, optional
+        Maximum number of iterations. Default 200.
+    rtol : float, optional
+        Stop after more than six iterations once the relative change of lambda
+        is at most rtol. Default 1e-6.
+
+    Returns
+    -------
+    dict
+        {"ok": True, "rho", "iterations", "rtol"}, or {"ok": False, "reason"}
+        when F x = 0. Reaching iters without meeting rtol is not flagged.
+    """
     try:
         import scipy.sparse as sp
         M = sp.csr_matrix((data.astype(np.float64), cols, indptr), shape=(n, n))
         mv = M.dot
-    except ImportError:   # numpy fallback: row-wise reduce
+    except ImportError:   # numpy fallback: scatter-add of the products into their rows
         rows = np.repeat(np.arange(n), np.diff(indptr))
         d64 = data.astype(np.float64)
 
@@ -151,12 +211,47 @@ def spectral_radius(indptr, cols, data, n, iters=200, rtol=1e-6):
 def compute(indptr, cols, data, n, area=None, nrays=None, min_hits=None,
             cap_sweeps=None, rows_scaled=None, sweep_logs=None, csr_path=None,
             spectral="auto", eps=EPS_DEFAULT):
+    """Statistics of one view-factor matrix, as a JSON-ready dict.
+
+    Parameters
+    ----------
+    indptr, cols, data : array_like
+        CSR arrays (memory-mapped arrays are accepted).
+    n : int
+        Number of faces.
+    area : array_like, optional
+        Face areas [m^2], shape (n,). Adds area-weighted means of sum_f and f_sky.
+    nrays : int, optional
+        Rays per face of the sweep. Enables the saturation statistic.
+    min_hits : float, optional
+        Keep threshold of the sweep, recorded only.
+    cap_sweeps, rows_scaled : int, optional
+        Passes of the symmetric sum_f <= 1 cap and rows scaled by its first pass,
+        recorded only.
+    sweep_logs : str, optional
+        Glob of mc_ref_pp chunk logs. Adds the summed STATS counters, ray
+        fractions and directed_saturation, and warns on stderr for logs without
+        a STATS line.
+    csr_path : str, optional
+        CSR path, recorded with its size.
+    spectral : {"auto", True, False}, optional
+        "auto" computes the spectral radius when nnz <= SPECTRAL_NNZ_CAP, True
+        always, False never. Default "auto".
+    eps : float, optional
+        Emissivity in picard_rate_bound = eps rho / (1 - (1 - eps) rho).
+        Default EPS_DEFAULT (0.95).
+
+    Returns
+    -------
+    dict
+        Statistics keyed as written to <csr>.vf_stats.json (schema ptm.vf_stats/1).
+    """
     t0 = time.time()
     nnz = int(len(data))
     per_row = np.diff(indptr).astype(np.int64)
     # Row sums by a float64 prefix sum: one 8 B/nnz temporary and no row-index
-    # array, because this runs inside the assembler right after its memory peak.
-    # Absolute error ~1e-16 x (total mass), i.e. ~1e-11 at N = 5e5.
+    # array, because the assembler calls this right after its memory peak.
+    # The absolute error is about 1e-16 times the total sum.
     cs = np.zeros(nnz + 1)
     np.cumsum(data, dtype=np.float64, out=cs[1:])
     rs = cs[indptr[1:]] - cs[indptr[:-1]]
@@ -189,8 +284,8 @@ def compute(indptr, cols, data, n, area=None, nrays=None, min_hits=None,
         "symmetric_cap_sweeps": cap_sweeps,
         "symmetric_cap_rows_scaled": rows_scaled,
         "csr_bytes": os.path.getsize(csr_path) if csr_path and os.path.exists(csr_path) else None,
-        # GPU radiosity holds int32 cols + float32 values + int64 row pointers per
-        # device, replicated on every die of the pool (radiosity_gpu_pool.h).
+        # GPU radiosity holds int32 cols, float32 values and int64 row pointers on
+        # every device of the pool, so this is the memory per device.
         "gpu_replica_bytes_est": 8 * nnz + 8 * (n + 1),
     }
     if area is not None:
@@ -235,7 +330,18 @@ def compute(indptr, cols, data, n, area=None, nrays=None, min_hits=None,
 
 
 def banner(s):
-    """One human line for logs, matching the engine's [VF-STATS] banner fields."""
+    """One-line [VF-STATS] summary of a compute() result for logs.
+
+    Parameters
+    ----------
+    s : dict
+        Result of compute().
+
+    Returns
+    -------
+    str
+        The summary line.
+    """
     sf, fk, pr = s["sum_f"], s["f_sky"], s["nnz_per_face"]
     sat = s.get("saturation")
     return (f"[VF-STATS] N={s['n_faces']} nnz={s['nnz']} nnz/face={s['nnz_per_face_mean']:.1f} "
@@ -248,6 +354,7 @@ def banner(s):
 
 
 def write_sidecar(csr_path, stats):
+    """Write stats to <csr_path>.vf_stats.json and return that path."""
     out = str(csr_path) + ".vf_stats.json"
     with open(out, "w") as fh:
         json.dump(stats, fh, indent=2, sort_keys=True)
@@ -255,6 +362,7 @@ def write_sidecar(csr_path, stats):
 
 
 def main():
+    """Command-line entry: compute the statistics of one CSR and write the JSON."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("csr")

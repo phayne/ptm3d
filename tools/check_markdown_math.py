@@ -4,9 +4,9 @@
     python3 tools/check_markdown_math.py                 # docs/, README.md, examples/, notebooks
     python3 tools/check_markdown_math.py FILE [FILE...]
 
-GitHub parses Markdown before it hands math to MathJax, so some characters inside $...$ and
-$$...$$ are consumed by the Markdown parser first. The rules below were measured against the
-HTML GitHub serves for Markdown files (2026-11):
+GitHub parses Markdown before it hands math to its math renderer, so some characters inside
+$...$ and $$...$$ are consumed by the Markdown parser first. The rules below follow the HTML
+GitHub serves for Markdown files:
 
   star        '*' inside $...$ or $$...$$ pairs with another '*' as emphasis, and the math
               falls apart. Write \\ast (D^{\\ast} renders the same as D^*).
@@ -23,17 +23,15 @@ HTML GitHub serves for Markdown files (2026-11):
   display     A $$ block must stand alone, with blank lines before and after it and no
               indentation. Inside a list item or right after a line of text it is not math.
   macro       A macro GitHub's math renderer does not handle (tools/github_math_macros.txt,
-              measured from GitHub's MathML): \\thickspace is printed as red text, and \\tag
+              taken from GitHub's MathML): \\thickspace is printed as red text, and \\tag
               collapses the equation into a column. Write the operator alone (a = b), \\thinspace
               between a number and a unit, and \\qquad \\text{(B1)} for an equation number.
               Macros not yet seen working on GitHub are listed as warnings ("unverified"); they
               do not change the exit status.
   notebook    Jupyter does not understand $`...`$ or ```math; notebooks use $...$ and $$...$$.
 
-Exit status 1 if anything other than an unverified macro is flagged.
-
-Earlier versions passed pages that were broken on GitHub because they only modeled the
-Markdown stage (is the math recognized?), not the renderer's macro set.
+Prints one line per finding and a summary line. Exit status 1 if anything other than an
+unverified macro is flagged, 0 otherwise.
 """
 import json
 import re
@@ -43,14 +41,19 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from github_math_macros import classify  # noqa: E402
 
-FENCE = re.compile(r'^(\s*)(```+|~~~+)\s*(\S*)')
-MATH_FENCE = re.compile(r'^[ \t]*```+math[ \t]*\n(.*?)^[ \t]*```', re.M | re.S)
-ESCAPABLE = r'!"#%&\'()*+,\-./:;<=>?@\[\]^_`{|}~'
+FENCE = re.compile(r'^(\s*)(```+|~~~+)\s*(\S*)')   # indent, fence, info word
+MATH_FENCE = re.compile(r'^[ \t]*```+math[ \t]*\n(.*?)^[ \t]*```', re.M | re.S)   # ```math body
+ESCAPABLE = r'!"#%&\'()*+,\-./:;<=>?@\[\]^_`{|}~'   # Markdown-escapable
 ESCAPE = re.compile(r'\\([' + ESCAPABLE + r'])')
 
 
 def paragraphs(text):
-    """Yield (first_line_number, lines) for every block outside code fences."""
+    """Yield (first_line_number, lines) for every block outside code fences.
+
+    Blocks are separated by blank lines and fences. A ```math fence that is
+    indented yields the single line '\\0indented-math-fence' as a marker for
+    check_paragraph.
+    """
     block, start, fence = [], None, None
     for n, line in enumerate(text.splitlines(), 1):
         m = FENCE.match(line)
@@ -159,6 +162,7 @@ def _flank(s, k):
 
 
 def macro_issues(line_no, tex):
+    """Findings (line_no, 'macro' or 'unverified', text) for one math expression."""
     blocked, unverified = classify(tex)
     issues = [(line_no, 'macro', f'{m}: {why}') for m, why in blocked]
     issues += [(line_no, 'unverified', m) for m in unverified]
@@ -166,6 +170,22 @@ def macro_issues(line_no, tex):
 
 
 def check_paragraph(start, lines, in_table):
+    """Apply the math rules of the module docstring to one paragraph.
+
+    Parameters
+    ----------
+    start : int
+        Line number of the first line.
+    lines : list of str
+        Lines of the paragraph.
+    in_table : bool
+        The paragraph contains a table row.
+
+    Returns
+    -------
+    list of tuple
+        (line number, rule, offending text) for each finding.
+    """
     issues = []
     if lines == ['\0indented-math-fence']:
         return [(start, 'display', 'indented ```math block (inside a list) is shown as code')]
@@ -236,6 +256,7 @@ def check_paragraph(start, lines, in_table):
 
 
 def check_markdown(path):
+    """Findings (line, rule, text) for one Markdown file, ```math blocks included."""
     text = Path(path).read_text()
     issues = []
     lines = text.splitlines()
@@ -259,6 +280,11 @@ def check_markdown(path):
 
 
 def check_notebook(path):
+    """Findings for the Markdown cells of a notebook.
+
+    Flags GitHub-only math syntax ($`...`$ or ```math) and, of the paragraph
+    rules, only star, display, macro and unverified, which also affect Jupyter.
+    """
     nb = json.loads(Path(path).read_text())
     issues = []
     for i, cell in enumerate(nb.get('cells', [])):
@@ -275,6 +301,7 @@ def check_notebook(path):
 
 
 def default_files(root):
+    """Existing README.md and the .md and .ipynb files under docs/ and examples/."""
     files = [root / 'README.md']
     for sub in ('docs', 'examples'):
         files += sorted((root / sub).rglob('*.md'))
@@ -283,6 +310,7 @@ def default_files(root):
 
 
 def main(argv):
+    """Check the given files (default_files() when none). Returns 1 on any problem, else 0."""
     root = Path(__file__).resolve().parent.parent
     files = [Path(a) for a in argv] if argv else default_files(root)
     total = warned = 0

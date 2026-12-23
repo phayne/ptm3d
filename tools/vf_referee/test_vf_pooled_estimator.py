@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Gate for assemble_vf.py --symmetrize-divisor pooled. No external data.
+"""Test the 'pooled' symmetrization of assemble_vf.py against the 'tried' one. No external data.
 
-(a) EXACT synthetic: small faces (area a) paired with large faces (area 7a), true exchange G per pair.
-    Directed hits are drawn binomially, h_ij ~ Bin(NR, G/A_i), h_ji ~ Bin(NR, beta * G/A_j), and fed
-    through the real assembler as chunk files. beta = 1 (unbiased reverse) and beta = 0.914 (the physics review's
-    measured 509k reverse deficit). Checks:
-      - reciprocity exact for both estimators (A_i F_ij == A_j F_ji to float32);
-      - beta = 1: both unbiased on the small-face row sums (|mean bias| < 4 SE), pooled variance lower;
-      - beta = 0.914: 'tried' row-sum bias ~ (beta-1)/2 = -4.3%, 'pooled' ~ (beta-1) * A_i/(A_i+A_j)
-        = -1.1% (the large face's weight in the pooled estimate).
-(b) GEOMETRIC: a small square plate facing a 7x larger parallel plate (relief-free, so the keps
-    rise filter only acts through its edge scale), swept by the current referee at NR 2e4 and keps
-    0.2 / 0.01; reference = the small plate's own forward sum at NR 2e6. Reports the reverse/forward
-    ratio and the tried / pooled small-row error. Informational (prints), plus a sanity bar.
+(a) Synthetic counts through the assembler: 3,000 pairs of a small face (area a)
+    and a large face (area 7a) with true exchange G = A_i F_ij per pair. Hits are
+    drawn as h_ij ~ Bin(NR, G/A_i) and h_ji ~ Bin(NR, beta G/A_j) with NR = 20,000.
+    With beta = 1: both estimators unbiased on the small-face entries
+    (|mean bias| <= 4 standard errors), reciprocity A_i F_ij = A_j F_ji to 2e-6
+    relative, and a lower rms error for 'pooled'. With beta = 0.914 (a reverse
+    direction biased low): 'tried' bias within 0.006 of (beta - 1)/2 = -0.043 and
+    'pooled' bias within 0.004 of (beta - 1) A_i/(A_i + A_j) = -0.0108.
+(b) Geometry through the current referee: a small square plate (8 x 8 cells)
+    facing a parallel plate of 7 times the area 0.15 m above it, swept at 20,000
+    rays with keps 0.2 and 0.01. The reference is the small plate's forward sum
+    at 2e6 rays. The two estimators are formed in the test from the sweep, and
+    for each keps 'pooled' must be closer to the reference than 'tried' and
+    within 2 percent of it.
+Prints the results and PASS and exits 0, or lists the failures and exits 1.
 """
 import json, os, struct, subprocess, sys, tempfile
 from pathlib import Path
@@ -24,6 +27,7 @@ sys.path.insert(0, str(HERE))
 
 
 def write_ply(path, V, F):
+    """Write a binary little-endian PLY with double vertices and uchar/int32 faces."""
     hdr = (f"ply\nformat binary_little_endian 1.0\nelement vertex {len(V)}\nproperty double x\n"
            f"property double y\nproperty double z\nelement face {len(F)}\n"
            "property list uchar int vertex_indices\nend_header\n")
@@ -34,6 +38,7 @@ def write_ply(path, V, F):
 
 
 def read_csr(p):
+    """Read an assembler CSR. Returns n, indptr, cols, data."""
     b = open(p, "rb").read(); n = struct.unpack_from("<i", b, 0)[0]
     ip = np.frombuffer(b, "<i8", n + 1, 12); nnz = struct.unpack_from("<q", b, 12 + 8 * (n + 1))[0]
     c0 = 12 + 8 * (n + 1) + 8
@@ -41,6 +46,7 @@ def read_csr(p):
 
 
 def assemble(work, mesh, glob_, nr, div, tag):
+    """Run assemble_vf.py with min_hits 1 and divisor div and read the CSR. Exits 1 if none is written."""
     out = work / f"{tag}.csr"
     r = subprocess.run([PY, str(HERE / "assemble_vf.py"), str(mesh), glob_, str(nr), "1", str(out),
                         "--symmetrize-divisor", div], capture_output=True, text=True)
@@ -50,8 +56,27 @@ def assemble(work, mesh, glob_, nr, div, tag):
 
 
 def synthetic(work, beta, seed):
-    """P pairs: face 2k (area a), face 2k+1 (area 7a). Geometry is irrelevant to the assembler
-    except through the areas, so each face is its own isolated triangle of the right area."""
+    """Assemble synthetic hit counts with both divisors and score the small-face entries.
+
+    Face 2k has area a and face 2k+1 area 7a. The assembler sees the geometry only
+    through the areas, so each face is a separate right triangle.
+
+    Parameters
+    ----------
+    work : Path
+        Scratch directory.
+    beta : float
+        Mean of the reverse (large to small) estimate relative to the truth.
+    seed : int
+        Random seed.
+
+    Returns
+    -------
+    dict
+        For 'tried' and 'pooled': bias (mean relative error of A_i F_ij against
+        G), se (its standard error), rms, and recip_maxrel (largest relative
+        |A_i F_ij - A_j F_ji|).
+    """
     P, NR, a = 3000, 20000, 1e-4
     rng = np.random.default_rng(seed)
     V, F, area = [], [], []
@@ -88,7 +113,7 @@ def synthetic(work, beta, seed):
 
 
 def plate(n, side, z, up, R0=1737400.0):
-    """n x n grid of 2n^2 triangles, centered, at height z, wound to face +z (up) or -z."""
+    """Square plate of side `side` [m] as an n x n grid of 2 n^2 triangles at z = R0 + z, facing +z (up) or -z."""
     xs = np.linspace(-side / 2, side / 2, n + 1)
     V = [(x, y, R0 + z) for y in xs for x in xs]
     F = []
@@ -100,9 +125,28 @@ def plate(n, side, z, up, R0=1737400.0):
 
 
 def geometric(work, keps, n=8):
-    """Small plate (faces of area a) facing a 7x-area-per-face large plate, both resolved by n x n
-    grids: the regime of small cold-floor faces partnered by larger wall faces. Reference: the small
-    faces' own forward sums at NR 2e6 (centroid launch is accurate for the small faces)."""
+    """Sweep two facing plates with mc_ref_pp and compare the 'tried' and 'pooled' plate-to-plate exchange.
+
+    The small plate (side 0.1 m) faces a plate of 7 times its area at 0.15 m, both
+    n x n grids, so each large face has 7 times the area of a small one. The
+    reference is the small plate's forward sum of A_i F_ij at 2e6 rays.
+
+    Parameters
+    ----------
+    work : Path
+        Scratch directory.
+    keps : float
+        Self-relief threshold passed to mc_ref_pp.
+    n : int, optional
+        Grid cells per side. Default 8.
+
+    Returns
+    -------
+    dict
+        keps, face counts, area_ratio, and the relative errors fwd_err, tried_err
+        and pooled_err of the forward, 'tried' and 'pooled' sums at 20,000 rays,
+        and rev_over_fwd.
+    """
     from ensure_mc_ref_pp import resolve_current
     mc = resolve_current()
     s, h = 0.1, 0.15; L = s * np.sqrt(7)
@@ -114,7 +158,7 @@ def geometric(work, keps, n=8):
     A = 0.5 * np.linalg.norm(np.cross(Vn[Fn[:, 1]] - Vn[Fn[:, 0]], Vn[Fn[:, 2]] - Vn[Fn[:, 0]]), axis=1)
     tm = work / "t.bin"; tm.write_bytes(struct.pack("<i", nf) + np.zeros(nf, "<f4").tobytes())
     fl = work / "f.txt"; fl.write_text("\n".join(map(str, range(nf))) + "\n")
-    env = dict(os.environ, PTM_PP_ORIENT="raw")  # two facing plates: the raw winding IS the facing side
+    env = dict(os.environ, PTM_PP_ORIENT="raw")  # the plates are wound to face each other
     out = {}
     for nr in (20000, 2000000):
         b = work / f"pp_{keps}_{nr}.bin"
@@ -138,6 +182,7 @@ def geometric(work, keps, n=8):
 
 
 def main():
+    """Run parts (a) and (b). Returns 0 on PASS, 1 on any failure."""
     fails = []
     with tempfile.TemporaryDirectory(prefix="pooled_") as w:
         work = Path(w)
