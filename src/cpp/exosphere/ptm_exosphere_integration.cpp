@@ -1202,7 +1202,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         }
         if (a.dep_excess_rel > 1e-6 || a.deposition_from_sublimation > a.sublimation * (1.0 + 1e-6)) {
             throw std::runtime_error("sputter mass audit failed at " + std::string(when) +
-                                     ": deposition exceeds its sources (c regression)");
+                                     ": deposition exceeds its sources");
         }
     }
 
@@ -2111,7 +2111,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         if (bad_avail > 0 || bad_albedo > 0) {
             throw std::logic_error("lag barrier t = 0 invariance failed: " + std::to_string(bad_avail) +
                                    " availabilities and " + std::to_string(bad_albedo) +
-                                   " albedos differ from the legacy values at d = 0");
+                                   " albedos differ from their values without the lag at d = 0");
         }
 
         double bmin = std::numeric_limits<double>::infinity(), bmax = 0.0, xmin = 1.0, xmax = 0.0;
@@ -2147,7 +2147,7 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         std::cout << "  x_n (frozen t = 0 non-ice fraction): " << xmin << " .. " << xmax << "; pure-ice faces "
                   << "(no lag forms): " << n_pure << "; faces with no ice: " << n_noice << std::endl;
         std::cout << "  Frost veneer: deposition beyond the face's barriered loss builds unbarriered frost; "
-                  << "deposition never removes lag (the legacy layer overflow now has a home)" << std::endl;
+                  << "deposition never removes lag" << std::endl;
         if (albedo_mapper_) {
             std::cout << "  Lag albedo: A = A_lag + (A_mix - A_lag) exp(-d/delta_opt), delta_opt = "
                       << c.optical_depth << " m, A_lag = forward albedo at c = 1 (" << albedo_mapper_->computeAlbedo(1.0, 0)
@@ -2176,12 +2176,12 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                               : std::string("Costello et al. 2021 Eq. 1, 99%, Case ") + c.garden_case + ", h = "
                                 + std::to_string(c.garden_h) + ", c = " + std::to_string(c.garden_c) + ", UNVERIFIED")
                           << "); column entrained at the t = 0 composition. The box starts at h_mm, so "
-                          << "ice_mass at t = 0 differs from the legacy 5 cm layer (composition unchanged)" << std::endl;
+                          << "ice_mass at t = 0 differs from the fixed 5 cm layer (composition unchanged)" << std::endl;
             } else {
                 std::cout << "  Gardening OFF (--no-gardening): fixed box " << c.box_depth0 << " m, v_m = 0" << std::endl;
             }
         }
-        std::cout << "  t = 0 invariance: availability and albedo bit-identical to the legacy values on all "
+        std::cout << "  t = 0 invariance: availability and albedo equal their values without the lag on all "
                   << n << " faces" << std::endl;
         std::cout << std::fixed;
     }
@@ -2362,8 +2362,8 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         if (!analytical_acceleration || cache_refresh_interval != 0) {
             throw std::invalid_argument(
                 "runMultiTimescaleSimulation: analytical_acceleration=false and "
-                "cache_refresh_interval!=0 are not implemented (they were previously "
-                "accepted and silently ignored)");
+                "cache_refresh_interval!=0 are not implemented. Use the defaults "
+                "(true and 0)");
         }
 
         multiscale_evolution_ = std::make_unique<MultiTimescaleEvolution>(num_faces_, config);
@@ -2415,9 +2415,9 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
                           << (r * 180.0 / M_PI) << " deg radius (EXO_DEP_SMOOTH_DEG), applied to "
                           << "deposition, sublimation and sputtering" << std::endl;
             } else {
-                std::cout << "[exosphere] spatial smoothing OFF (default). It existed to suppress "
-                          << "mesh-topology (pentagon) artifacts; the K0 fix (EXO-01) removed most "
-                          << "of that bias. Opt in with EXO_DEP_SMOOTH_DEG=<degrees>." << std::endl;
+                std::cout << "[exosphere] spatial smoothing OFF (default). It suppresses "
+                          << "mesh-topology (pentagon) artifacts, which the K0 transport kernel "
+                          << "already keeps small. Opt in with EXO_DEP_SMOOTH_DEG=<degrees>." << std::endl;
             }
         }
 

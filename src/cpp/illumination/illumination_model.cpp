@@ -926,16 +926,16 @@ bool IlluminationModel::initializeScene(
                       << rise_keps_ << ", mean facet edge " << mean_e*1000.0 << " mm -> mean h_eps "
                       << rise_keps_*mean_e*1000.0 << " mm, " << ncore << " core faces; ray marches from "
                          "the centroid, a hit counts as a real occluder iff it rises >= h_eps out of the "
-                         "source face plane). Separates ~0.12 mm self-relief from the ~2.47 mm rim the "
-                         "1 cm offset hops.\n";
+                         "source face plane). This separates sub-facet self-relief from real rims that a "
+                         "1 cm ray offset would hop over.\n";
             if (rise_habs_ >= 0.0) {
-                std::cout << "[IlluminationModel] Class-2 fix: ABSOLUTE self-relief floor "
+                std::cout << "[IlluminationModel] rise-epsilon: ABSOLUTE self-relief floor "
                              "OVERRIDE h_eps = " << rise_habs_*1000.0 << " mm (env PTM_ILLUM_RISE_HABS), "
                              "replacing the edge-proportional " << rise_keps_ << "*edge (~"
                           << rise_keps_*mean_e*1000.0 << " mm). h_abs=0 => exact source-triangle-only "
                              "self-exclusion (resolved relief shadows). "
-                             "knob table: 0.2*edge kills 0.9% of grazing occlusions, h_abs=0 kills 100% "
-                             "with 0 acne.\n";
+                             "Reference values: 0.2*edge kills 0.9% of grazing occlusions, h_abs=0 kills 100% "
+                             "with no acne.\n";
             }
             if (use_rise_eps2_) {
                 // Recentered float64 vertices of every core face, for the refinement's
@@ -949,11 +949,11 @@ bool IlluminationModel::initializeScene(
                                                      vv[2] - scene_origin_offset_[2] }};
                     }
                 }
-                std::cout << "[IlluminationModel] rise-epsilon MULTI-HIT refinement (OPTION 3) "
+                std::cout << "[IlluminationModel] rise-epsilon MULTI-HIT refinement "
                              "ENABLED (bary_eps=" << rise_bary_eps_ << "): a hit ALSO blocks iff it is a "
                              "float64-INTERIOR crossing whose TRIANGLE max-vertex rise >= h_eps (catches "
-                             "the near-coplanar occluder crossed near its shared edge; STEP-1 recall "
-                             "24%->84%, ~0 incremental acne). Strict superset of the base rise-eps blocks.\n";
+                             "the near-coplanar occluder crossed near its shared edge, which raises recall "
+                             "24%->84% with ~0 incremental acne). Strict superset of the base rise-eps blocks.\n";
             }
             if (use_topo_selfskip_)
                 std::cout << "[IlluminationModel] NOTE: both rise-epsilon and topological self-skip are "
@@ -2157,9 +2157,9 @@ std::vector<std::array<int, 3>> IlluminationModel::buildInteriorHoleFill(
     std::cout << "[IlluminationModel] interior hole-seal ENABLED: sealed " << n_holes
               << " interior hole(s) -> " << fills.size() << " shadow-only fill triangle(s); excluded "
               << n_skip_outer << " outer/spanning boundary component(s); skipped " << n_skip_open
-              << " open/non-manifold boundary component(s) (NOT sealed -- a residual grazing-sun flash "
-                 "may persist there; see docs/KNOWN_LIMITATIONS.md). Default OFF -> "
-                 "byte-identical.\n";
+              << " open/non-manifold boundary component(s) (NOT sealed: a residual grazing-sun flash "
+                 "may persist there, see docs/KNOWN_LIMITATIONS.md). Off by default, "
+                 "which leaves results unchanged.\n";
     return fills;
 }
 
@@ -3438,7 +3438,7 @@ bool IlluminationModel::checkSpkCoverage(double et_start, double et_end, bool st
                      " unset: SPICE does not\n"
                      "  recognize human-readable small-body names from an SPK. Every"
                      " epoch would then be\n"
-                     "  served silently by the Keplerian fallback;"
+                     "  served by the Keplerian fallback, and"
                      " the end-of-run fallback\n"
                      "  summary is the only remaining detector."
                   << std::endl;
@@ -3615,7 +3615,7 @@ bool IlluminationModel::checkSpkCoverage(double et_start, double et_end, bool st
                      "  Fetch a kernel spanning the window, or move start_time /"
                      " shorten equilibration_orbits,\n"
                      "  or clear simulation.spice_coverage_strict to accept the"
-                     " fallback deliberately."
+                     " fallback."
                   << std::endl;
         return false;
     }
@@ -3661,7 +3661,7 @@ void IlluminationModel::reportEphemerisFallback() const {
         os << "\n  ...and there is no Keplerian propagator on this body, so those"
               " epochs received a ZERO Sun vector.";
     }
-    os << "\n  This run's ephemeris is NOT purely `spice`. ."
+    os << "\n  This run's ephemeris is NOT purely `spice`."
        << std::endl;
 }
 
@@ -4349,12 +4349,12 @@ bool IlluminationModel::calculateIlluminationFromMesh(
     if (use_true_normals && mesh->analytic_radial_normals) {
         std::cout << "[IlluminationModel] TRUE normals DECLINED (env "
                      "PTM_ILLUM_TRUE_NORMALS is set): this mesh carries ANALYTIC RADIAL "
-                     "normals that MeshUtils::setupMesh deliberately substituted for the "
+                     "normals that MeshUtils::setupMesh substituted for the "
                      "geometric winding normals (the smooth-icosphere pentagon-vertex bias "
                      "fix). Recomputing winding normals would undo that fix. Keeping the "
                      "radial normals; 0 of " << mesh->faces.size()
                   << " illumination normals overridden. A smooth icosphere has no overhang "
-                     "faces by construction, so this override has nothing to correct here.\n";
+                     "faces, so this override has nothing to correct here.\n";
         use_true_normals = false;
     }
 
@@ -4464,7 +4464,7 @@ bool IlluminationModel::calculateIlluminationFromMesh(
                       << "%) are orientation REVERSALS; " << overhang << " overhang faces ("
                       << (100.0*overhang/std::max<size_t>(nfc,1)) << "%) keep their true radial-INWARD "
                          "normal instead of being flipped outward -> darkens spurious direct sun on "
-                         "ledge undersides / rock-base slope breaks (Class 1). Illumination normal only; "
+                         "ledge undersides / rock-base slope breaks. Illumination normal only; "
                          "thermal/VF normals unchanged.\n";
         }
     }
@@ -6422,8 +6422,8 @@ void IlluminationModel::updatePrimaryDiskVisibility(
             std::cerr << "[illumination] PTM_PRIMARY_DISK_BUDGET=0: the per-face "
                          "primary-disk ray budget is DISABLED; every escalating face "
                          "gets " << ptm::disk::PRIMARY_DISK_SAMPLES
-                      << " rays. THIS CHANGES RESULTS (back to the pre-2026-08-16 "
-                         "behavior)." << std::endl;
+                      << " rays. THIS CHANGES RESULTS and runs slower than the "
+                         "budgeted default." << std::endl;
         }
         return off;
     }();
@@ -6445,10 +6445,10 @@ void IlluminationModel::updatePrimaryDiskVisibility(
         primary_disk_body_cull_announced_ = true;
         if (!primary_disk_body_cull_) {
             std::cerr << "[illumination] WARNING: illumination.primary_disk_body_cull = false: "
-                         "primary-disk rays are NOT tested against the body sphere (pre-PTM-819 "
-                         "behavior). On an open patch a face tilted toward a primary below the "
+                         "primary-disk rays are NOT tested against the body sphere. "
+                         "On an open patch a face tilted toward a primary below the "
                          "limb receives its IR and reflected light through the body. THIS "
-                         "CHANGES RESULTS; use only to reproduce pre-fix runs." << std::endl;
+                         "CHANGES RESULTS. Use it only to reproduce runs made without the cull." << std::endl;
         } else {
             std::cout << "[illumination] primary-disk body cull: "
                       << (body_cull ? "ON (open mesh; R_occ, same test as the direct Sun)"
@@ -6879,7 +6879,7 @@ void IlluminationModel::updatePrimaryDiskVisibility(
         // probes included.
         std::cerr << "[illumination] primary disk budget: ";
         if (!budget_on) {
-            std::cerr << "OFF (" << (budget_opt_out ? "opt-out" : "no floor flux supplied")
+            std::cerr << "OFF (" << (budget_opt_out ? "opt-out" : "PTM_PRIMARY_DISK_ALWAYS_SAMPLE or not armed")
                       << ") -- ";
         } else {
             std::cerr << "floor " << budget_floor_flux << " W/m^2, T_floor "
@@ -6892,7 +6892,7 @@ void IlluminationModel::updatePrimaryDiskVisibility(
         }
         std::cerr << "(" << n_capped << " over budget at the cap); "
                   << n_rays << " primary-disk rays this epoch" << std::endl;
-        std::cerr << "[illumination] primary disk body cull (PTM-819): "
+        std::cerr << "[illumination] primary disk body cull: "
                   << (body_cull ? "on" : "off") << "; " << n_body_faces
                   << " faces with the disk reaching the body re-evaluated, "
                   << n_body_pass_rays << " rays cast, " << n_body_rays
@@ -6907,9 +6907,9 @@ void IlluminationModel::warnPrimaryBudgetUnconfiguredOnce() const {
     static std::once_flag once;
     std::call_once(once, [](){
         std::cerr << "[illumination] NOTE: the per-face primary-disk ray budget was "
-                     "never armed (setPrimaryDiskBudget not called, or Qb <= 0). "
-                     "Every escalating face keeps PRIMARY_DISK_SAMPLES rays -- the "
-                     "pre-2026-08-16 cost, and the pre-2026-08-16 accuracy. "
+                     "never armed (setPrimaryDiskBudget not called, or called with a non-positive emissivity). "
+                     "Every escalating face casts all PRIMARY_DISK_SAMPLES rays: "
+                     "full accuracy at full cost. "
                      "Warned once." << std::endl;
     });
 }
@@ -7137,8 +7137,8 @@ double IlluminationModel::calculatePrimaryHeating(
     else {
         // Unknown primary: 0, as in calculatePrimaryIRBatch, with a warning.
         warnUnknownPrimaryOnce(primary_body_name_, "primary IR heating",
-                               "contributing 0 W/m^2, matching the batch path "
-                               "(it used to silently assume 250 K here)");
+                               "contributing 0 W/m^2, "
+                               "matching the batch path");
         return 0.0;
     }
     
@@ -7328,7 +7328,7 @@ std::string IlluminationModel::primaryPhaseFunctionRefusal() const {
     return "illumination.primary_phase_function = 'earth_empirical' is Earth's measured phase "
            "curve (with Earth's own Bond albedo 0.294), but this body's primary is " + primary +
            ". Use 'lambert' or 'auto', or set illumination.primary_phase_function_force_any_primary: "
-           "true to apply Earth's curve to this primary deliberately.";
+           "true to apply Earth's curve to this primary.";
 }
 
 ptm::disk::PrimaryPhotometry IlluminationModel::primaryPhotometry() const {

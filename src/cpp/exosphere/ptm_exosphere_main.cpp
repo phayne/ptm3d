@@ -2128,8 +2128,8 @@ int main(int argc, char** argv)
                       << "  and recomputes the diurnal cycle only on the first epoch or when\n"
                       << "  --albedo-coupling changes temperatures by more than\n"
                       << "  --albedo-update-threshold. There is no periodic or adaptive cache\n"
-                      << "  refresh and no way to disable super-stepping. (Earlier builds accepted\n"
-                      << "  these flags and silently ignored them.)" << std::endl;
+                      << "  refresh and no way to disable super-stepping.\n"
+                      << "  Remove the flag and run again." << std::endl;
             return 1;
         }
         else if (a == "--diurnal-stride" && i+1 < argc) {
@@ -2427,7 +2427,7 @@ int main(int argc, char** argv)
             std::cout << "                         to an area-weighted mean of 1 at Cassidy's 2e27 H2O/s\n";
             std::cout << "  --sputter-ion-map-absolute FILE  Per-face H2O-equivalent molecules cm^-2 s^-1 at\n";
             std::cout << "                         T_ref (e.g. Addison et al. 2022); sets pattern AND total\n";
-            std::cout << "  --sputter-legacy-params  Pre-2026-09-23 parameters (f 0.85; escape 0.10/0.90/0.95;\n";
+            std::cout << "  --sputter-legacy-params  Earlier parameter set (f 0.85; escape 0.10/0.90/0.95;\n";
             std::cout << "                         683 K; stepped tau(T) on the whole yield, 50 K cutoff;\n";
             std::cout << "                         count-normalized weights). Reproduces earlier products\n";
             std::cout << "  --sputter-escape-h2o F / --sputter-escape-o2 F / --sputter-escape-h2 F\n";
@@ -2439,7 +2439,7 @@ int main(int argc, char** argv)
             std::cout << "Ice layer model options (lag deposit tracking):\n";
             std::cout << "  --ice-layer            Enable multi-layer ice model with lag deposits\n";
             std::cout << "  --no-ice-layer         Disable ice layer model (default)\n";
-            std::cout << "  --dust-fraction F      Dust volume fraction in ice (default: 0.05 = 5%%)\n";
+            std::cout << "  --dust-fraction F      Dust volume fraction in ice (default: 0.05 = 5 percent)\n";
             std::cout << "                         Controls lag deposit accumulation rate\n\n";
             std::cout << "Multi-timescale evolution options (geological timescales):\n";
             std::cout << "  --multiscale           Enable multi-timescale simulation\n";
@@ -2452,7 +2452,7 @@ int main(int argc, char** argv)
             std::cout << "   temperature updates)\n";
             std::cout << "  --convergence-threshold T  Max concentration change per epoch for convergence\n";
             std::cout << "                         (default: 1e-6)\n";
-            std::cout << "  --flux-convergence T   Flux imbalance fraction for convergence (default: 0.01 = 1%%)\n";
+            std::cout << "  --flux-convergence T   Flux imbalance fraction for convergence (default: 0.01 = 1 percent)\n";
             std::cout << "  --max-superstep-epochs N  Cap one super-step at N epochs (default: none; for\n";
             std::cout << "                         step-size refinement checks)\n";
             std::cout << "  --albedo-refresh-global  Recompute the full transport at every albedo refresh\n";
@@ -2475,7 +2475,7 @@ int main(int argc, char** argv)
             std::cout << "                         and --sputter-legacy-escape-only unless given)\n";
             std::cout << "  --albedo-response-trust X  Diurnal law trust radius in |ln(r / r_anchor)| (default 0.35):\n";
             std::cout << "                         beyond it a face is re-anchored by an exact periodic solve at its\n";
-            std::cout << "                         current r. 0 = never (the 65cd8c5 law, degrades above\n";
+            std::cout << "                         current r. 0 = never (each face keeps its first anchor, degrades above\n";
             std::cout << "                         |ln r| ~ 0.4: +0.5 K and +15% HK at r ~ 3)\n";
             std::cout << "  --garden-subcycle-kappa K  Garden mode: integrate a face whose box ice turns over within\n";
             std::cout << "                         the step in substeps of at most K x its turnover time, with the\n";
@@ -2486,8 +2486,8 @@ int main(int argc, char** argv)
             std::cout << "                         refresh threshold (legacy; reproduces earlier products)\n";
             std::cout << "  --no-lag-barrier       Legacy well-mixed layer: lost ice becomes non-ice volume and\n";
             std::cout << "                         nothing limits sublimation but the exposed ice area (for\n";
-            std::cout << "                         comparison; default: the lag-layer diffusion barrier). Products\n";
-            std::cout << "                         made before 2026-09-28 also used --albedo-response rescale\n";
+            std::cout << "                         comparison; default: the lag-layer diffusion barrier). To reproduce\n";
+            std::cout << "                         products from before the lag barrier, also use --albedo-response rescale\n";
             std::cout << "  Lag barrier (default on in --multiscale): sublimation J_0 f / (1 + d/l) through a lag\n";
             std::cout << "  of thickness d left by the lost ice; sputtering is not barriered; deposition beyond\n";
             std::cout << "  the face's loss builds an unbarriered frost veneer; the lag darkens the face,\n";
@@ -2501,10 +2501,10 @@ int main(int argc, char** argv)
             std::cout << "  --no-gardening         No micrometeoroid gardening (v_m = 0, fixed 5 cm box)\n";
             std::cout << "  --no-sputter-shield    H2O sputter ejection not barriered by the lag\n";
             std::cout << "  --no-sputter-operator-cache  Recompute the sputtered-H2O transport kernel at every\n";
-            std::cout << "                         refresh (683f1cc behavior). Default: build the fixed-launch-\n";
+            std::cout << "                         refresh (slower). Default: build the fixed-launch-\n";
             std::cout << "                         temperature operator once and reuse it\n";
             std::cout << "  --gardening-rate V     Lag/veneer gardening rate v_m [um/yr] (default 0.3; Johnson\n";
-            std::cout << "                         et al. 2004 Table 20.2, citing Cooper et al. 2001; arm 1.2)\n";
+            std::cout << "                         et al. 2004 Table 20.2, citing Cooper et al. 2001)\n";
             std::cout << "  --gardening-case A|B   Costello et al. 2021 secondary rate for the box depth\n";
             std::cout << "                         h_g = sqrt(h_mm^2 + K99 t) (default B, 3.84e-9 m^2/yr)\n";
             std::cout << "  --gardening-box-depth H  h_mm [m] (default 0.01)\n";
@@ -2518,7 +2518,7 @@ int main(int argc, char** argv)
             std::cout << "                         each super-step (legacy; not mass-conserving;\n";
             std::cout << "                         reproduces earlier products only)\n";
             std::cout << "  --diurnal-stride N     Use every Nth timestep in diurnal averaging (default: 1)\n";
-            std::cout << "                         stride=4 gives ~4x faster diurnal computation, <2%% error\n\n";
+            std::cout << "                         stride=4 gives ~4x faster diurnal computation, <2 percent error\n\n";
             std::cout << "Albedo-composition coupling options (thermal segregation feedback):\n";
             std::cout << "  --albedo-coupling      Enable composition-dependent albedo feedback\n";
             std::cout << "  --albedo-ice A         Pure ice Bond albedo endmember (default: 0.65)\n";
@@ -2553,7 +2553,7 @@ int main(int argc, char** argv)
             std::cout << "                      thermal run used there, so composition and temperature\n";
             std::cout << "                      agree; faces with no usable value get 1 - --dust-fraction\n";
             std::cout << "      uniform         every fill face gets exposed ice fraction 1 - --dust-fraction\n";
-            std::cout << "                      (legacy behavior; disagrees with the thermal albedo)\n";
+            std::cout << "                      (the composition then disagrees with the thermal albedo)\n";
             std::cout << "  --ice-albedo A     ice endmember Bond albedo (default: 0.80)\n";
             std::cout << "  --nonice-albedo A  pin the non-ice endmember Bond albedo (e.g. 0.3814); overrides\n";
             std::cout << "                     the default, which is the map's area-weighted percentile below.\n";
@@ -2694,7 +2694,7 @@ int main(int argc, char** argv)
     integrator.setSputterOperatorCache(!no_sputter_operator_cache);
     if (no_sputter_operator_cache) {
         std::cout << "Sputter transport operator cache OFF (--no-sputter-operator-cache): the kernel is "
-                  << "recomputed at every refresh (683f1cc behavior)" << std::endl;
+                  << "recomputed at every refresh, which is slower" << std::endl;
     }
 
     // With --mesh the integrator loads the file again, and the mesh loaded above only
@@ -2903,7 +2903,7 @@ int main(int argc, char** argv)
                       << (superstep_legacy_deposition ? "--superstep-legacy-deposition"
                           : no_albedo_step_limit      ? "--no-albedo-step-limit"
                                                       : "--sputter-legacy-escape-only")
-                      << " implies --albedo-response rescale (reproduces pre-fix products)" << std::endl;
+                      << " implies --albedo-response rescale (reproduces earlier products)" << std::endl;
         }
         if (albedo_response == "rescale") {
             std::cout << "Albedo response: rescale (legacy uniform ((1-A)/(1-A_ref))^(1/4) law)" << std::endl;
@@ -2974,7 +2974,7 @@ int main(int argc, char** argv)
         if (sputtering_enabled && sputter_cfg.legacy_escape_only && !no_albedo_step_limit) {
             no_albedo_step_limit = true;
             std::cerr << "WARNING: --sputter-legacy-escape-only implies --no-albedo-step-limit "
-                      << "(reproduces pre-fix products)" << std::endl;
+                      << "(reproduces earlier products)" << std::endl;
         }
         if (no_albedo_step_limit && albedo_coupling_enabled) {
             std::cerr << "WARNING: --no-albedo-step-limit: super-steps are not limited by the albedo "
@@ -2988,8 +2988,8 @@ int main(int argc, char** argv)
             std::cerr << "WARNING: --albedo-refresh-fraction " << albedo_refresh_fraction
                       << ": faces are re-based at different times, which injects face-scale temperature "
                       << "jitter; the albedo-sublimation feedback is linearly unstable on warm faces "
-                      << " and amplifies it, so local extremes can differ from the coherent "
-                      << "refresh (phase 0 cosine case: max non-ice 35.9% vs 18.2%)." << std::endl;
+                      << "and amplifies it, so local extremes can differ from the coherent "
+                      << "refresh (cosine test case: max non-ice 35.9% vs 18.2%)." << std::endl;
         }
         integrator.setMaxSuperstepEpochs(max_superstep_epochs);
         integrator.setGardenSubcycle(garden_subcycle_kappa, 1024);
@@ -3010,7 +3010,7 @@ int main(int argc, char** argv)
             no_lag_barrier = true;
             std::cerr << "WARNING [lag]: " << (superstep_legacy_deposition ? "--superstep-legacy-deposition"
                                                                            : "--sputter-legacy-escape-only")
-                      << " implies --no-lag-barrier (reproduces pre-lag products)" << std::endl;
+                      << " implies --no-lag-barrier (reproduces products made without the lag)" << std::endl;
         }
         lag_cfg.enabled = !no_lag_barrier;
         if (!garden_param_flag.empty() && (no_lag_barrier || no_gardening)) {
