@@ -644,18 +644,18 @@ class Library:
             samples.append(values[np.isfinite(values)])
         sample = np.concatenate(samples) if samples else np.empty(0)
         method = (f"1st to 99th percentile of the finite values of {picks.size} "
-                  f"of {written.size} written steps, {which}")
+                  f"of {written.size} stored steps, {which}")
         lo = hi = None
         if sample.size:
             lo, hi = (float(x) for x in np.percentile(sample, [1.0, 99.0]))
             if not hi > lo:
                 lo, hi = float(sample.min()), float(sample.max())
                 method = (f"minimum to maximum of the finite values of {picks.size} "
-                          f"of {written.size} written steps, {which} (the 1st and "
+                          f"of {written.size} stored steps, {which} (the 1st and "
                           f"99th percentiles were equal)")
             if not hi > lo:
                 method = (f"every finite value of {picks.size} of {written.size} "
-                          f"written steps, {which}, equals {lo:g}; the upper limit "
+                          f"stored steps, {which}, equals {lo:g}; the upper limit "
                           f"is set just above it")
         out = {"lo": lo, "hi": hi, "method": method}
         with self._lock:
