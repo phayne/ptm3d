@@ -4,8 +4,8 @@
 Reads ``mesh.ply``, ``time_steps.txt``, the per-step frames of illumination,
 direct_solar, primary_reflected, primary_ir and temperature, and the
 ``statistics/<field>_{avg,max,min}.bin`` files of those fields. A field is
-read only when its frame directory exists, so a run written with
-``output.skip_time_series`` gives no statistics files. Writes one XML unstructured
+read only when its frame directory exists, so for a run written with
+``output.skip_time_series`` no statistics are converted. Writes one XML unstructured
 grid per step (``simulation_<t>.vtu``, index padded to four digits) with a
 ``simulation.pvd`` collection, ``statistics_{avg,max,min}.vtu`` with
 ``statistics.pvd``, and on request ``.npz`` archives or
