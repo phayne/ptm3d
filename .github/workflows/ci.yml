@@ -251,6 +251,12 @@ jobs:
       - name: Engine run driver (ptm.run, no engine needed)
         run: python3 src/python/tests/test_engine_process.py
 
+      # Detached jobs against a fake engine script: the job record, heartbeat,
+      # states, stops, refusals (GPU, foreign view factors) and the command
+      # that reproduces a job.
+      - name: Engine jobs (ptm.jobs, fake engine)
+        run: python3 src/python/tests/test_jobs.py
+
       # Discovery and the run preflight: the report names the right fetch command for each
       # missing kernel set (the Europa kernel and the Moon kernels need different ones).
       - name: Paths and preflight (ptm.paths)
