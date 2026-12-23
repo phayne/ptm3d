@@ -562,8 +562,8 @@ def main():
     bnd = np.concatenate(([0], np.nonzero(np.diff(key))[0] + 1, [len(key)]))
     gs = bnd[:-1]; ge = bnd[1:]; csum = np.concatenate(([0.0], np.cumsum(S)))
     if a.symmetrize_divisor == "hits":
-        print("[assemble] *** WARNING: --symmetrize-divisor hits reproduces the pre-2026-08-19 "
-              "DEFECTIVE pre-2026-08-19 estimator: far-field entries are inflated by up to 2x and the "
+        print("[assemble] *** WARNING: --symmetrize-divisor hits reproduces the "
+              "DEFECTIVE estimator: far-field entries are inflated by up to 2x and the "
               "result depends on the ray budget. This CSR is for gate use only -- DO NOT USE "
               "IT FOR SCIENCE. ***", file=sys.stderr)
         ndir = (ge - gs).astype(np.float64)
