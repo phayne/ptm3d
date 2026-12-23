@@ -517,10 +517,10 @@ def fetch_and_cache_body(
     that path is returned without checking its SPK coverage or ephemeris
     source. Otherwise the orbital and physical elements come from HORIZONS.
     With ``ephemeris_source="spice"`` an SPK is downloaded, and its body id is
-    read from the file. If the download raises RuntimeError, the body falls back
-    to Keplerian elements. With ``fetch_damit`` the first DAMIT model found is
-    used, with its spin state, unless its asteroid number differs from the
-    HORIZONS record.
+    read from the file, or is the HORIZONS id if the file cannot be read. If the
+    download raises RuntimeError, the body falls back to Keplerian elements.
+    With ``fetch_damit`` the first DAMIT model found is used, with its spin
+    state, unless its asteroid number differs from the HORIZONS record.
     The configuration is written by ``horizons.body_config_writer`` and stored
     under the HORIZONS name of the body. Progress is printed.
 
@@ -604,7 +604,8 @@ def fetch_and_cache_body(
 
     spk_data = None
     spk_path = ""
-    # Id written to the configuration. With "spice" it is the id read from the SPK.
+    # Id written to the configuration. With "spice" it is the id read from the SPK,
+    # or the HORIZONS id if the file cannot be read.
     spk_naif_id = body.naif_id
     if ephemeris_source == "spice":
         try:

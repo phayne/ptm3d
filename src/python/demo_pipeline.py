@@ -6,9 +6,9 @@ gradient across facets and uniform noise of up to 1 K, not seeded) to a
 temporary directory, runs ``ptm_ice.ice_depth_pipeline.run_pipeline`` on them
 with the numpy backend, and prints a summary of the ``ice_depth.csv`` it
 writes. The temporary directory is deleted at the end. The frames are
-headerless float32 files ``temperature_NNNN.bin``, the layout the pipeline's
-binary reader expects. Frames written by the engine start with a uint32 face
-count and differ from them in this.
+headerless float32 files ``temperature_NNNN.bin``, the layout read by the
+pipeline's binary reader. Frames written by the engine differ: they start with
+a uint32 face count.
 
 Usage:
     python demo_pipeline.py

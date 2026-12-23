@@ -294,7 +294,7 @@ def run_thermal_model_with_flux(lat, lon, times, solar_flux, jupiter_ir, vis_alb
     europa.albedo = vis_albedo
     
     config = tm.Config()
-    config.F = 0.05          # Fourier mesh number
+    config.F = 0.05          # Fourier mesh number, below the 0.5 stability limit
     config.NYEARSEQ = 5      # Equilibration orbits
     config.NPERDAY = 48      # Time steps per day
     
