@@ -1,20 +1,13 @@
 #!/usr/bin/env python3
-"""The Python lateral-conduction advisor (ptm.lateral_advisor) against the paper and the engine.
+"""Tests of the Python lateral-conduction advisor (ptm.lateral_advisor).
 
-Checks, in the order they would break:
-
-1. D*(T) reproduces the values for lunar regolith in Hayne et al. (2027),
-   JGR-Planets, Section 2, and the same pinned numbers as the engine's
-   ``test_lateral_advisor`` (0.8650 mm, 6.5289 mm, 2.0493 cm, 4.3531 cm).
-2. The thresholds, representative temperatures and Martinez coefficients equal
-   the constants in the C++ headers (re-read from source, so the two advisors
-   cannot drift apart silently).
-3. Verdicts on synthetic meshes: millimeter -> RECOMMENDED, 250 m -> not
-   needed, 1 m -> not needed (rock caveat), a 0.5%-area fine patch ->
-   BORDERLINE, empty -> UNMEASURED.
-4. advise_config end to end on a PLY written to a temporary directory, a
-   procedural icosphere config, lateral-ON wording, constant thermal inertia,
-   and an unrecognized conductivity law (a NOTE, never silence).
+Checks the critical length D*(T) for lunar regolith against Hayne et al.
+(2027), JGR-Planets, Section 2, and against the values pinned in the engine's
+``test_lateral_advisor``. Also checks that the advisor constants equal those in
+the C++ headers (read as text), the verdicts on synthetic meshes,
+``advise_config`` on configs written to a temporary directory, and the
+``ptm advise`` command. Needs NumPy and PyYAML but no engine. Prints PASS or
+FAIL per test and exits 1 if any test fails.
 
 Run directly (no pytest needed)::
 
@@ -39,6 +32,7 @@ from ptm.body_table import BODY_CAPABILITIES  # noqa: E402
 
 
 def _moon():
+    """Surface material of the Moon from the body table, with chi = 2.7."""
     p = BODY_CAPABILITIES["Moon"]
     return la.SurfaceMaterial(ks=p["ks"], rhos=p["rhos"], cp0=p["cp0"],
                               cp_coeff=tuple(p["cpCoeff"]), emissivity=p["emissivity"],
@@ -46,6 +40,25 @@ def _moon():
 
 
 def _grid(L, s, x0=0.0):
+    """Flat square mesh of right triangles in the plane z = 0.
+
+    Parameters
+    ----------
+    L : float
+        Side of the square [m].
+    s : float
+        Grid spacing [m]. Each triangle has legs ``s`` and a mean edge length
+        of about 1.14 ``s``.
+    x0 : float, optional
+        Offset of the square along x [m], default 0.0.
+
+    Returns
+    -------
+    V : numpy.ndarray, shape (n_vertices, 3)
+        Vertex coordinates [m].
+    F : numpy.ndarray, shape (n_faces, 3)
+        Vertex indices of each triangle.
+    """
     n = int(round(L / s))
     xs = x0 + np.arange(n + 1) * s
     X, Y = np.meshgrid(xs, np.arange(n + 1) * s)
@@ -58,10 +71,17 @@ def _grid(L, s, x0=0.0):
 
 
 def _verdict(V, F, m):
+    """Advisor result for mesh ``V``, ``F`` (in meters) and material ``m``."""
     return la.evaluate(*la.facet_sizes(V, F), m)
 
 
 def test_paper_values():
+    """D* at 300, 110, 70 and 50 K is 0.9 mm, 6.5 mm, 2 cm and 4 cm, and the pinned values to 1e-6.
+
+    The pinned values (0.8650 mm, 6.5289 mm, 2.0493 cm and 4.3531 cm) are
+    those of the engine's test_lateral_advisor, and 1e-6 is a relative
+    tolerance.
+    """
     m = _moon()
     d = {T: la.critical_length(m, T) for T in (300.0, 110.0, 70.0, 50.0)}
     assert round(d[300.0] * 1e4) == 9, d          # 0.9 mm
@@ -74,6 +94,20 @@ def test_paper_values():
 
 
 def _header_constants(path, names):
+    """Values of ``constexpr double`` constants read from a C++ header.
+
+    Parameters
+    ----------
+    path : str
+        Header path relative to the repository root.
+    names : sequence of str
+        Constant names. Each must be defined in the header.
+
+    Returns
+    -------
+    dict
+        Value of each constant, by name.
+    """
     text = (REPO_ROOT / path).read_text()
     out = {}
     for name in names:
@@ -84,6 +118,7 @@ def _header_constants(path, names):
 
 
 def test_constants_match_engine():
+    """Advisor thresholds, temperatures and Martinez coefficients equal the C++ constants."""
     c = _header_constants("src/cpp/thermal/lateral_advisor.h", (
         "kAdvisorColdT", "kAdvisorIceT", "kAdvisorSunlitT", "kAdvisorRecommendAreaFraction",
         "kAdvisorBorderlineFloor", "kAdvisorBorderlineFactor", "kAdvisorRockCaveatFactor"))
@@ -104,6 +139,13 @@ def test_constants_match_engine():
 
 
 def test_synthetic_verdicts():
+    """Verdicts on synthetic meshes, by facet size (mean edge length).
+
+    2.5 mm facets give RECOMMENDED, 250 m and 1 m facets give "not needed"
+    (the 1 m case with the rock caveat), a 1 m mesh with a fine patch of 0.5%
+    of its area gives BORDERLINE, and no facets give UNMEASURED with a first
+    line saying the advisor did not run.
+    """
     m = _moon()
     assert _verdict(*_grid(0.3, 2.2e-3), m).verdict == "RECOMMENDED"
     assert _verdict(*_grid(50000.0, 220.0), m).verdict == "not needed"
@@ -122,6 +164,7 @@ def test_synthetic_verdicts():
 
 
 def _write_ply(path, V, F):
+    """Write vertices ``V`` and triangles ``F`` as an ASCII PLY file."""
     with open(path, "w") as fh:
         fh.write("ply\nformat ascii 1.0\nelement vertex %d\nproperty float x\nproperty float y\n"
                  "property float z\nelement face %d\nproperty list uchar int vertex_indices\n"
@@ -133,6 +176,14 @@ def _write_ply(path, V, F):
 
 
 def test_advise_config_end_to_end():
+    """advise_config reads a config and its PLY mesh and words its advice by case.
+
+    A mesh of 2.5 mm facets is RECOMMENDED and the verdict for the mesh read
+    in kilometers is stated. With lateral conduction on, the advice says so.
+    An unrecognized conductivity law is reported. Constant thermal inertia I
+    gives chi = 0, no cp polynomial and cp0 = I^2 / (ks rhos). A procedural
+    icosphere is "not needed".
+    """
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         V, F = _grid(0.1, 2.2e-3)
@@ -144,7 +195,8 @@ def test_advise_config_end_to_end():
         a = la.advise_config(tmp / "fine.yaml")
         assert a.verdict == "RECOMMENDED", a.lines
         assert a.lines[0].startswith("[lateral-advisor] RECOMMENDED")
-        # local patch, magnitude alone says km: read as meters, other reading stated
+        # The patch is centered at the origin, so no body radius confirms its
+        # unit. It is read as meters and the verdict in kilometers is stated.
         assert any("Read as kilometers instead" in line for line in a.lines), a.lines
 
         cfg["thermal"]["lateral_conduction"] = True
@@ -166,6 +218,7 @@ def test_advise_config_end_to_end():
 
 
 def test_cli():
+    """``ptm advise CONFIG`` and ``ptm advise CONFIG --json`` return 0."""
     from ptm import cli
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -177,6 +230,7 @@ def test_cli():
 
 
 def main():
+    """Run every test_* function and return 1 if any fails, 0 otherwise."""
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0
     for t in tests:

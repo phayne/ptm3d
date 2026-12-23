@@ -1,103 +1,114 @@
 #!/usr/bin/env python3
-"""Ice stability end to end: production defaults, both criteria, offline re-evaluation, chunks.
+"""End-to-end test of ice stability: defaults, both criteria, offline re-evaluation, chunks.
 
-Complements ``test_ice_depth_coupled_radiation.py`` (which pins the spin-up so
-that the coupled and uncoupled whole-mesh solves are the same integration) and
-the analytic unit gates ``test_ice_retention`` (retention criterion) and
-``test_ice_stability_criterion`` (flux criterion). The case is the public
-synthetic bowl crater ``data/meshes/lunar_crater_80N.ply`` (1 km across, 200 m
-deep, at 80N), on the CPU, one lunation at 118 steps.
+Complements test_ice_depth_coupled_radiation.py, which pins the spin-up so that
+the coupled and uncoupled whole-mesh solves are the same integration, and the
+analytic unit tests test_ice_retention (retention criterion) and
+test_ice_stability_criterion (flux criterion). The case is the synthetic bowl
+crater data/meshes/lunar_crater_80N.ply (1 km across, 200 m deep, at 80 N) on
+the CPU, one lunation in 118 steps. Each check prints its label and PASS or
+FAIL. The script exits 1 if a check fails, a binary or the kernels are
+missing, or a run that must succeed fails, and exits 0 when every check
+passes. The work directory is kept when a check or a run fails.
 
 Runs:
-  off       radiation exchange off, every other setting at its default;
-  coupled   radiation exchange on, every other setting at its default (seed
-            anchor, seed indirect and the eq-indirect pass are NOT pinned);
-  flux_only the off case with thermal.ice_stability.criterion: flux;
-  chunk_000/001  the coupled case as two chunks of 59 steps, built the way
-            scripts/run_chunked_simulation.py builds them (start-time offset,
-            warm start from the previous chunk's final state, look-ahead 1),
-            with thermal.ice_stability.flux_threshold_kgm2s set to the
-            literature value 1 kg m^-2 Gyr^-1 (a config written for the old
-            product), then merged by ptm_merge_chunks exactly as the runner
-            calls it.
+  off        radiation exchange off, ice settings at their defaults
+  coupled    radiation exchange on, ice settings at their defaults, and the
+             spin-up seed options (seed anchor, seed indirect, eq-indirect
+             pass) not set
+  flux_only  the off case with thermal.ice_stability.criterion: flux
+  chunk_000, chunk_001
+             the coupled case as two chunks of 59 steps, configured as
+             scripts/run_chunked_simulation.py configures chunks (start-time
+             offset, warm start from the previous chunk's final state,
+             look-ahead 1), with thermal.ice_stability.flux_threshold_kgm2s
+             set to the literature value 1 kg m^-2 Gyr^-1, then merged with
+             ptm_merge_chunks as the runner calls it (--chunks, --output)
 The flux-criterion products of off and coupled are computed from their saved
-sums with ptm_merge_chunks --ice-only (the documented offline command).
+sums with ptm_merge_chunks --ice-only.
 
-Gates (retention criterion, the default product ice_depth.bin):
-  D1  defaults, sign: coupled vs off, no face shallower, >= 100 faces deeper,
-      and no SURFACE-node <E> sum lower;
-  R1  every face of off and coupled against the separate closed-form
-      reference integrator (scripts/ice_retention_reference.py: 64 sub-steps,
-      exact exponential integral, bisection root; no code or quadrature shared
-      with the engine): the same class on every face, ice-table depth within
-      5e-6 m, top-layer lifetime within 1e-3 (measured 9e-7 m and 1e-4; the
-      16-sub-step trapezoid this replaced gave 3.1e-5 m and 0.11, because it
-      overestimates the integral where <E> drops steeply between nodes);
-  R2  nesting: every face retained is stable under J0 = 3e-14 (1 m of exposed
-      ice per Gyr), and every face stable under 1 kg m^-2 Gyr^-1 (1 mm per
-      Gyr) is retained;
-  R3  one implementation: ptm_merge_chunks --ice-only on the coupled run
-      reproduces the engine's six retention files byte for byte;
-  R4  offline re-evaluation at 3 Gyr: warns that it overrides the run, records
-      the override, and no ice table is shallower than at 1 Gyr;
-  D3  provenance.txt and statistics/ice_retention.txt state the criterion, age,
-      inventory, density profile, transport length and grid, and the record's
-      checksums verify every retention file the engine and the offline
-      re-evaluation wrote (ptm.ice_products).
-Gates (stale products in a reused directory):
-  S1  a run with criterion: flux into a directory that holds a complete,
-      verified retention product (and its saved sums) from an earlier run
-      removes all of it before the run, says so, and leaves no ice_depth.bin;
-  S2  a merge that writes only the flux product into a directory holding a
-      retention product removes it and says so;
-  S3  a refused --ice-only re-evaluation in place leaves the run's existing
-      products untouched;
-  S4  a run without ice stability into a directory with ice products warns
-      that they do not describe it and leaves them.
-Gates (the body):
-  B1  a generic body (the Keplerian quickstart asteroid) is refused before the
-      run until thermal.ice_stability.grain_density_kgm3 is set, and then runs
-      with that value, recorded with the body;
-  B2  Europa (a regolith of ice grains) is refused before the run, also with a
-      grain density set; the Moon (D3) takes its own 3100 kg m^-3.
-Gates (flux criterion, legacy):
-  D2  the flux product of off and coupled (offline, 3e-14) against Schorghofer
-      & Taylor (2007) Eq. 11 with the surface rule, face by face;
-  L1  criterion: flux writes ice_depth_flux.bin and no ice_depth.bin, says so,
-      and equals the offline flux product from the same sums byte for byte.
-Gates (chunks):
-  C1  merged chunks: ice_depth.bin is the reference solution of the summed sums
-      (class for class, 5e-6 m) and ice_depth_flux.bin the Eq. 11 solution at
-      the CONFIGURED threshold (not 3e-14), with the summed sample count;
-  C2  each chunk records radiation-coupled ice temperatures, its threshold and
-      the retention settings, and its log carries the notice that
-      flux_threshold_kgm2s now also writes ice_depth_flux.bin;
-  C3  ptm_merge_chunks --J0 3e-14 writes the second flux layer from the same
-      sums, warns that it overrides the chunks' threshold, and matches D2;
-  C4  ptm_merge_chunks refuses chunks recorded with different thresholds;
-  C5  coupled chunked vs direct: the merged retention product against the
-      direct coupled run. Not an identity: each chunk's coupling re-thermal
-      re-seeds its own spin-up (PTM-862), so classes must agree on >= 99% of
-      faces and the numbers are printed;
-  C7  chunks written before the retention criterion: the merge warns and still
-      writes their flux product; mixed with new chunks and given the density
-      profile, it writes both products, identical to the new-format merge;
-  C6  chunked = direct where the two ARE the same integration: radiation off,
-      both started from the same mid-window checkpoint, one 59-step run against
-      29 + 30 steps merged; the same class on every face, depth within 1e-4 m,
-      the same sample count.
-  C8  the same with radiation exchange ON, from the coupled mid-window
-      checkpoint (each coupled chunk re-seeds its coupling re-thermal,
-      PTM-862, so this is not an identity): every face whose class differs
-      between direct and chunked has a different summed <E> (relative
-      difference above 1e-6 at some node), i.e. the difference is inherited
-      from the thermal solution and none is introduced by the ice code. C5
-      (runner-style chunks) is checked the same way. Counts are printed.
+Checks of the retention criterion (the default product, ice_depth.bin):
+  - coupled against off: no face has a shallower ice table, at least 100
+    faces a deeper one, and no surface-node <E> sum is lower;
+  - every face of off and coupled against the reference integrator
+    scripts/ice_retention_reference.py (64 sub-steps, closed-form integral,
+    bisection root, no code shared with the engine): the same class,
+    ice-table depth within 5e-6 m and top-layer lifetime within a relative
+    1e-3;
+  - nesting: every retained face is stable at J0 = 3e-14 kg m^-2 s^-1 (about
+    1 m of exposed ice per Gyr), and every face stable at 1 kg m^-2 Gyr^-1
+    (about 1 mm per Gyr) is retained;
+  - ptm_merge_chunks --ice-only on the coupled run reproduces the engine's
+    six retention files byte for byte;
+  - an offline re-evaluation at 3 Gyr warns that it overrides the run,
+    records the age and the option, and gives no ice table shallower than at
+    1 Gyr;
+  - provenance.txt and statistics/ice_retention.txt state the criterion, age,
+    inventory, density profile, transport length, grid, body and grain
+    density (the Moon's default 3100 kg m^-3), and the record's checksums
+    verify every retention file of the engine run and of its offline
+    reproduction (ptm.ice_products).
+Checks of stale products in a reused directory:
+  - a run with criterion: flux into a directory that holds a verified
+    retention product and its saved sums removes the retention files and
+    their record before the run, logs the removal and leaves no
+    ice_depth.bin;
+  - a merge that writes only the flux product into a directory holding a
+    retention product removes it and logs the removal;
+  - a refused --ice-only re-evaluation in place (a chunk without a density
+    profile) leaves the existing products untouched;
+  - a run without ice stability into a directory with ice products warns that
+    they do not describe the run and leaves them in place.
+Checks of the body:
+  - a generic body (the Keplerian asteroid of
+    examples/quickstart_asteroid_diurnal.yaml) is refused before the run
+    until thermal.ice_stability.grain_density_kgm3 is set, then runs and
+    records that value with the body;
+  - Europa (a regolith of ice grains) is refused before the run, also with a
+    grain density set, and the message points to criterion: flux.
+Checks of the flux criterion (legacy):
+  - the offline flux products of off and coupled, at 3e-14 kg m^-2 s^-1 and
+    at 1 kg m^-2 Gyr^-1, against Schorghofer and Taylor (2007) Eq. 11 with
+    the surface rule, face by face;
+  - criterion: flux writes ice_depth_flux.bin and no ice_depth.bin, warns
+    that the criterion is deprecated, and equals byte for byte the offline
+    flux product of the same sums.
+Checks of chunks:
+  - merged chunks: ice_depth.bin is the reference solution of the summed sums
+    (the same class, 5e-6 m), and ice_depth_flux.bin the Eq. 11 solution at
+    the configured threshold (not at 3e-14), with the summed sample count;
+  - each chunk records radiation-coupled ice temperatures, its threshold and
+    the retention settings, and the first chunk's log carries the notice that
+    flux_threshold_kgm2s also writes ice_depth_flux.bin;
+  - ptm_merge_chunks --J0 3e-14 writes the flux product at that threshold
+    from the same sums, warns that it overrides the chunks' threshold, and
+    passes the Eq. 11 check;
+  - ptm_merge_chunks refuses chunks recorded with different thresholds;
+  - chunks in the format written before the retention criterion (a two-line
+    record): the merge warns and writes their flux product, and mixed with a
+    new-format chunk and given the density profile it writes both products,
+    identical to those of the new-format merge;
+  - coupled chunks against the direct coupled run: classes agree on at least
+    99% of faces, and every class difference is on a face whose summed <E>
+    differs. This is not an identity, because each coupled chunk re-seeds the
+    spin-up of its coupling re-thermal;
+  - radiation off, both started from the same mid-window state: one 59-step
+    run against 29 + 30 steps merged gives the same class on every face,
+    depths within 1e-4 m and the same sample count;
+  - the same with radiation exchange on, from the coupled mid-window state:
+    every class difference is on a face whose summed <E> differs by more than
+    a relative 1e-6 at some node, and the sample counts agree.
 
 Needs the Moon SPICE kernels (python3 scripts/fetch_kernels.py --bodies moon),
-build/bin/ptm_thermal_sim and build/bin/ptm_merge_chunks. Standard library only.
+build/bin/ptm_thermal_sim and build/bin/ptm_merge_chunks. Standard library
+only.
 
   python3 scripts/test_ice_stability_engine.py [--threads N] [--keep DIR]
+      [--engine EXE] [--merge EXE]
+
+--threads (default 2) sets the engine threads and OMP_NUM_THREADS. --keep DIR
+writes all runs to DIR and keeps it. Otherwise the runs go to a temporary
+directory, which is removed after a pass.
 """
 import argparse
 import json
@@ -117,6 +128,9 @@ from ptm import ice_products    # noqa: E402  (standard library only)
 
 REPO = Path(__file__).resolve().parent.parent
 MESH = REPO / "data/meshes/lunar_crater_80N.ply"
+# One lunation [d] in 118 steps. Water molecule mass [kg] and transport
+# length [m]. Flux thresholds [kg m^-2 s^-1]: the engine default and the
+# literature value.
 STEPS, DAYS = 118, 29.53
 MU, ELL = 2.99e-26, 75e-6
 J_CODE = 3.0e-14
@@ -126,6 +140,51 @@ TAG = "[test_ice_stability_engine]"
 
 def config(work, label, threads, radiation, steps=STEPS, days=DAYS, offset_s=None,
            initial=None, J0=None, criterion=None, ice=True, body="Moon", grain=None):
+    """Write the config of one crater run and return its path.
+
+    The run writes its output to ``work/label`` and its final state to
+    ``work/label_final.ptmt``. The config is written as JSON, which is valid
+    YAML.
+
+    Parameters
+    ----------
+    work : Path
+        Work directory.
+    label : str
+        Run name, used for the config file, output directory and final state.
+    threads : int
+        thermal.threads, and radiation.hmatrix_threads when ``radiation``.
+    radiation : bool
+        Radiation exchange on, with coupling iterations and the view factors
+        stored in ``work/crater80N.vf``.
+    steps : int, optional
+        simulation.timesteps, default STEPS.
+    days : float, optional
+        simulation.duration_days [d], default DAYS.
+    offset_s : float, optional
+        simulation.start_time_offset_seconds [s]. When given,
+        thermal.checkpoint_lookahead_steps is also set to 1, as for a chunk.
+        Default None (not set).
+    initial : Path, optional
+        thermal.initial_state_file (warm start), default None (not set).
+    J0 : float, optional
+        thermal.ice_stability.flux_threshold_kgm2s [kg m^-2 s^-1], default
+        None (not set).
+    criterion : str, optional
+        thermal.ice_stability.criterion, default None (not set).
+    ice : bool, optional
+        thermal.compute_ice_stability, default True.
+    body : str, optional
+        simulation.body, default "Moon".
+    grain : float, optional
+        thermal.ice_stability.grain_density_kgm3 [kg m^-3], default None (not
+        set).
+
+    Returns
+    -------
+    Path
+        The config file, ``work/label.yaml``.
+    """
     th = {"run_thermal_mesh": True, "threads": threads, "equilibration_orbits": 1.0,
           "equilibration_steps_per_day": -1.0, "use_gpu": False,
           "compute_statistics": True, "enable_shadow_flux": False,
@@ -134,7 +193,7 @@ def config(work, label, threads, radiation, steps=STEPS, days=DAYS, offset_s=Non
           "final_state_file": str(work / (label + "_final.ptmt"))}
     sim = {"start_time": "2026-04-05T00:00:00", "duration_days": days,
            "timesteps": steps, "body": body}
-    if offset_s is not None:                     # run_chunked_simulation.py:469-484
+    if offset_s is not None:                     # as run_chunked_simulation.py sets chunks
         sim["start_time_offset_seconds"] = float(offset_s)
         th["checkpoint_lookahead_steps"] = 1
     if initial is not None:
@@ -170,8 +229,29 @@ def config(work, label, threads, radiation, steps=STEPS, days=DAYS, offset_s=Non
 
 
 def asteroid_config(work, label, threads, grain=None):
-    """The Keplerian generic body of examples/quickstart_asteroid_diurnal.yaml
-    (no SPICE), shortened: 320 faces, one 5 h rotation at 24 steps."""
+    """Write the config of a short asteroid run and return its path.
+
+    The body is the Keplerian generic body of
+    examples/quickstart_asteroid_diurnal.yaml (no SPICE), shortened to 320
+    faces and one 5 h rotation in 24 steps.
+
+    Parameters
+    ----------
+    work : Path
+        Work directory. The run writes to ``work/label``.
+    label : str
+        Run name, used for the config file and output directory.
+    threads : int
+        thermal.threads.
+    grain : float, optional
+        thermal.ice_stability.grain_density_kgm3 [kg m^-3], default None (not
+        set).
+
+    Returns
+    -------
+    Path
+        The config file, ``work/label.yaml``.
+    """
     th = {"run_thermal_mesh": True, "threads": threads, "equilibration_orbits": 2.0,
           "equilibration_steps_per_day": 230.4, "use_gpu": False, "compute_statistics": True,
           "enable_shadow_flux": False, "crater_dd_ratio": 8.0, "geothermal_heat_flow": -1.0,
@@ -204,6 +284,30 @@ def asteroid_config(work, label, threads, grain=None):
 
 
 def run(cmd, log, expect_ok=True):
+    """Run a command from the repository root with its output in a log file.
+
+    Parameters
+    ----------
+    cmd : sequence
+        Program and arguments, converted to str.
+    log : Path
+        Log file for standard output and standard error.
+    expect_ok : bool, optional
+        Stop the test when the command fails, default True.
+
+    Returns
+    -------
+    returncode : int
+        Exit status of the command.
+    text : str
+        Contents of the log.
+
+    Raises
+    ------
+    SystemExit
+        With a FAIL message, after printing the end of the log, when
+        ``expect_ok`` is true and the command exits non-zero.
+    """
     with open(log, "w") as fh:
         r = subprocess.run([str(c) for c in cmd], cwd=REPO, stdout=fh, stderr=subprocess.STDOUT)
     if expect_ok and r.returncode != 0:
@@ -214,12 +318,32 @@ def run(cmd, log, expect_ok=True):
 
 
 def read_bin(path):
+    """Values of a statistics .bin file: a uint32 count, then that many float32 (little-endian)."""
     b = Path(path).read_bytes()
     n = struct.unpack_from("<I", b, 0)[0]
     return struct.unpack_from("<%df" % n, b, 4)
 
 
 def read_raw(rundir):
+    """Saved ice sums of a run, from ``statistics/_raw``.
+
+    Parameters
+    ----------
+    rundir : Path
+        Output directory of the run.
+
+    Returns
+    -------
+    nl, nf : int
+        Number of nodes and faces.
+    sum_e : tuple of float
+        Sums of <E> over the samples, node-major (index ``j * nf + f``), from
+        ice_depth_sum_E.bin [m^-2 s^-1].
+    n_samples : int
+        Number of samples, from ice_depth_n_samples.txt.
+    z : tuple of float
+        Node depths, from depth_grid.bin [m].
+    """
     raw = Path(rundir) / "statistics" / "_raw"
     b = (raw / "ice_depth_sum_E.bin").read_bytes()
     nl, nf = struct.unpack_from("<II", b, 0)
@@ -231,9 +355,41 @@ def read_raw(rundir):
 
 
 def criterion_check(z_eng, nl, nf, sum_e, n, z, J0):
-    """Every face against S&T Eq. 11 with the surface rule, independently of the
-    engine's bisection. Returns (n_bad, classes {surface, depth, censored}, worst
-    depth error in units of the tolerance)."""
+    """Check a flux-criterion depth product face by face against Eq. 11.
+
+    A face is at the surface when its mean <E> at the surface node is not
+    positive or mu <E> <= J0, and its depth must then be 0. Otherwise the ice
+    table is at the first depth where z >= mu ell <E(z)> / (2 J0)
+    (Schorghofer and Taylor, 2007, Eq. 11), with ln <E> linear between nodes.
+    Where no node meets this the face is censored, and its depth must be the
+    bottom node depth (as float32). A depth passes if it lies within 1.01/512
+    of its node interval plus 1e-7 m of the root, found here independently of
+    the engine.
+
+    Parameters
+    ----------
+    z_eng : sequence of float
+        Depth of each face from the product [m].
+    nl, nf : int
+        Number of nodes and faces.
+    sum_e : sequence of float
+        Sums of <E>, node-major [m^-2 s^-1].
+    n : int
+        Number of samples in the sums.
+    z : sequence of float
+        Node depths [m].
+    J0 : float
+        Flux threshold [kg m^-2 s^-1].
+
+    Returns
+    -------
+    n_bad : int
+        Number of faces that fail.
+    classes : list of int
+        Number of faces at the surface, at depth and censored.
+    worst : float
+        Largest distance of a failing depth from the root, in tolerances.
+    """
     pref = 0.5 * MU * ELL / J0
     bad, cls, worst = 0, [0, 0, 0], 0.0
     zcap = float(struct.unpack("<f", struct.pack("<f", z[-1]))[0])
@@ -262,7 +418,7 @@ def criterion_check(z_eng, nl, nf, sum_e, n, z, J0):
         a, b = max(lo, ze - tol), min(hi, ze + tol)
         ok = g(a) <= 0 <= g(b) or abs(g(ze)) <= 1e-12
         if not ok:
-            # distance to the true root, in tolerances (bisection to 1e-12)
+            # Distance to the root, in tolerances (80 bisections)
             x0, x1 = lo, hi
             for _ in range(80):
                 xm = 0.5 * (x0 + x1)
@@ -276,6 +432,7 @@ GYR = 1e9 * 365.25 * 86400.0
 
 
 def read_record(rundir):
+    """Entries of ``statistics/_raw/ice_depth_params.txt`` (a key and a value per line), as strings."""
     rec = {}
     for ln in (Path(rundir) / "statistics/_raw/ice_depth_params.txt").read_text().splitlines():
         k, v = ln.split(None, 1)
@@ -284,17 +441,48 @@ def read_record(rundir):
 
 
 def reference_retention(sum_e, n, nl, nf, z, rec, age_gyr=1.0):
-    """Every face by the separate closed-form reference integrator
-    (scripts/ice_retention_reference.py), which shares no code or quadrature
-    with the engine. Returns per face (depth, class 0/1/2, t_top Gyr)."""
+    """Retention depth and class of every face from the reference integrator.
+
+    scripts/ice_retention_reference.py shares no code or quadrature with the
+    engine. The arguments are those returned by ``read_raw`` and
+    ``read_record``, and ``age_gyr`` is the age [Gyr], default 1.0.
+
+    Returns
+    -------
+    list of tuple
+        Per face (depth [m], class, t_top [Gyr]), with class 0 for the top
+        layer, 1 at depth and 2 for none in the column.
+    """
     return ice_retention_reference.retention_faces(sum_e, n, nl, nf, z, rec, age_gyr)
 
 
 def inherited(cls_a, cls_b, sum_a, n_a, sum_b, n_b, nl, nf, rel=1e-6):
-    """(class differences on faces whose mean <E> agrees at every node within
-    `rel`, faces whose mean <E> differs somewhere). The first must be 0: the
-    retention product is a function of the sums, so a class can differ only
-    where the sums do."""
+    """Count class differences that the sums of <E> do not explain.
+
+    The retention product is a function of the sums, so a class can differ
+    between two runs only on a face whose mean <E> differs at some node.
+
+    Parameters
+    ----------
+    cls_a, cls_b : sequence of float
+        Retention class of each face in the two runs.
+    sum_a, sum_b : sequence of float
+        Sums of <E> of the two runs, node-major [m^-2 s^-1].
+    n_a, n_b : int
+        Number of samples in each.
+    nl, nf : int
+        Number of nodes and faces.
+    rel : float, optional
+        Relative difference of the mean <E> at a node above which a face's
+        sums differ, default 1e-6.
+
+    Returns
+    -------
+    unexplained : int
+        Class differences on faces whose sums agree at every node (0 expected).
+    n_differ : int
+        Faces whose sums differ at some node.
+    """
     differs = [False] * nf
     for j in range(nl):
         base = j * nf
@@ -309,10 +497,12 @@ def inherited(cls_a, cls_b, sum_a, n_a, sum_b, n_b, nl, nf, rel=1e-6):
 
 
 def read_vec(path):
+    """Same as ``read_bin``."""
     return read_bin(path)
 
 
 def provenance(rundir, key):
+    """Value of ``key`` in the run's provenance.txt (``key=value`` lines), or "" if absent."""
     for ln in (Path(rundir) / "provenance.txt").read_text().splitlines():
         if ln.startswith(key + "="):
             return ln.split("=", 1)[1]
@@ -320,6 +510,7 @@ def provenance(rundir, key):
 
 
 def main():
+    """Run the cases and the checks, print a verdict, and return 1 if a check fails, 0 otherwise."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--engine", default=str(REPO / "build/bin/ptm_thermal_sim"))
     ap.add_argument("--merge", default=str(REPO / "build/bin/ptm_merge_chunks"))
@@ -339,11 +530,12 @@ def main():
     fails = []
 
     def gate(name, ok, detail):
+        """Print one check result and record a failure."""
         print("  %-3s %-78s %s" % (name, detail, "PASS" if ok else "FAIL"), flush=True)
         if not ok:
             fails.append(name)
 
-    # ---- defaults: off vs coupled -------------------------------------------
+    # ---- Defaults: coupled against off ---------------------------------------
     run([a.engine, "--config", config(work, "off", a.threads, False)], work / "off.log")
     run([a.engine, "--config", config(work, "coupled", a.threads, True)], work / "coupled.log")
     z_off, z_on = read_bin(work / "off/statistics/ice_depth.bin"), read_bin(work / "coupled/statistics/ice_depth.bin")
@@ -357,7 +549,7 @@ def main():
          "retention defaults: %d deeper, %d shallower, %d surface sums lower (%d deep-node sums lower)"
          % (n_deep, n_shallow, surf_lower, deep_lower))
 
-    # ---- R1: engine vs the reference script, every face ---------------------
+    # ---- Engine against the reference integrator, every face ---------------
     ret = {}
     for label, ee, nn in (("off", e_off, n_off), ("coupled", e_on, n_on)):
         rec = read_record(work / label)
@@ -374,8 +566,9 @@ def main():
              "%s vs reference: %d class diffs, max |dz| %.2g m, t_top %.1e (top/depth/none/uf %d/%d/%d/%d)"
              % (label, n_cls, dz, dt, *cnt))
 
-    # ---- flux criterion offline from the saved sums (3e-14, 1 kg/m2/Gyr) ----
+    # ---- Flux criterion offline from the saved sums (3e-14, 1 kg/m2/Gyr) ----
     def offline(label, out, *extra, expect_ok=True):
+        """Run ptm_merge_chunks --ice-only on run ``label`` into ``out``, with ``extra`` arguments."""
         return run([a.merge, "--ice-only", "--allow-nonstandard-names", "--chunks", work / label,
                     "--output", work / out, *extra], work / (out + ".log"), expect_ok)
     zf = {}
@@ -390,7 +583,7 @@ def main():
                  "%s flux product at %.3g (offline): %d bad faces (surface/depth/censored %d/%d/%d)"
                  % (label, J, bad, *cls) + ("" if bad == 0 else ", worst %.1f tol" % worst))
 
-    # ---- R2: nesting ---------------------------------------------------------
+    # ---- Nesting of the retention and flux products ------------------------
     zcap = float(struct.unpack("<f", struct.pack("<f", zg[-1]))[0])
     for label in ("off", "coupled"):
         _, c_e = ret[label]
@@ -403,7 +596,7 @@ def main():
              "%s nesting: retained %d, stable at 1 m/Gyr %d, at 1 mm/Gyr %d; violations %d, %d"
              % (label, sum(kept), sum(st_code), sum(st_lit), v1, v2))
 
-    # ---- R3: one implementation (offline == engine, byte for byte) ----------
+    # ---- Offline evaluation reproduces the engine's files byte for byte -----
     offline("coupled", "coupled_offline")
     names = ("ice_depth.bin", "ice_table_layer.bin", "ice_retention_class.bin",
              "ice_toplayer_lifetime.bin", "ice_column_lifetime.bin", "ice_exposed_loss_tau.bin")
@@ -413,7 +606,7 @@ def main():
          "ptm_merge_chunks --ice-only reproduces the engine's retention files: %d of %d identical"
          % (len(same), len(names)))
 
-    # ---- R4: re-evaluation at another age -----------------------------------
+    # ---- Re-evaluation at another age ----------------------------------------
     rc, rlog = offline("coupled", "coupled_3gyr", "--retention-age-gyr", "3")
     z3 = read_bin(work / "coupled_3gyr/statistics/ice_depth.bin")
     c3 = read_bin(work / "coupled_3gyr/statistics/ice_retention_class.bin")
@@ -424,7 +617,7 @@ def main():
          "3 Gyr offline: warned, recorded; retained %d (1 Gyr: %d), %d ice tables shallower"
          % (sum(1 for c in c3 if c != 2), sum(1 for c in ret["coupled"][1] if c != 2), shallower))
 
-    # ---- D3: provenance --------------------------------------------------------
+    # ---- Provenance ----------------------------------------------------------
     pr = provenance(work / "coupled", "ice_retention")
     rt = (work / "coupled/statistics/ice_retention.txt").read_text()
     verified = [ice_products.provenance(work / d / "statistics", n_).verified
@@ -437,7 +630,7 @@ def main():
          "provenance: criterion, age, inventory, density, transport length, grid; %d of %d "
          "files verified by their record" % (sum(verified), len(verified)))
 
-    # ---- L1 + S1: the legacy criterion alone, into a reused directory ------
+    # ---- The legacy criterion alone, into a reused directory ---------------
     # The directory first holds a complete, verified retention product of
     # another run (the coupled one) and its saved sums.
     fz = work / "flux_only/statistics"
@@ -460,7 +653,7 @@ def main():
          and provenance(work / "flux_only", "ice_depth_flux_threshold").startswith("J0 = 3e-14"),
          "criterion: flux: ice_depth_flux.bin only, warned, = offline flux product from the same sums")
 
-    # ---- chunked, literature threshold set (a config for the old product) ---
+    # ---- Chunks, with the literature threshold set --------------------------
     half, days_half = STEPS // 2, DAYS * (STEPS // 2) / STEPS
     cadence_s = DAYS * 86400.0 / STEPS
     c0 = config(work, "chunk_000", a.threads, True, steps=half, days=days_half, offset_s=0.0, J0=J_LIT)
@@ -561,12 +754,12 @@ def main():
          "coupled chunked vs direct: classes agree on %d of %d faces; at-depth |dz| max %.2g m; "
          "%d class diffs without a sum difference (%d faces' sums differ)"
          % (agree, nf, max(dzc) if dzc else 0.0, n_unexpl, n_sumdiff))
-    # The identity itself. A chunked window differs from a single-shot window
-    # in its spin-up (each chunk-0 equilibrates over its own sub-window,
-    # PTM-802; each coupled chunk re-seeds its re-thermal, PTM-862), so the
-    # comparison starts BOTH from the same checkpoint: the off-radiation state
-    # at mid-window (offchunk_000's final state). Direct: the second half in
-    # one run. Chunked: the same 59 steps as 29 + 30, merged.
+    # Chunked equals direct when both start from the same state. A chunked
+    # window differs from a single run in its spin-up (the first chunk
+    # equilibrates over its own sub-window, and each coupled chunk re-seeds
+    # its re-thermal), so both start from the same checkpoint: the
+    # radiation-off state at mid-window (offchunk_000's final state). Direct:
+    # the second half in one run. Chunked: the same 59 steps as 29 + 30, merged.
     o0 = config(work, "offchunk_000", a.threads, False, steps=half, days=days_half, offset_s=0.0)
     run([a.engine, "--config", o0], work / "offchunk_000.log")
     mid = work / "offchunk_000_final.ptmt"
@@ -596,7 +789,7 @@ def main():
          "same start state, 1 run vs 2 chunks: %d class diffs, max |dz| %.2g m, samples %d/%d "
          "(T_avg max |dT| %.2g K)" % (n_cd, dzo, n_wd, n_wm, dto))
 
-    # C8: the same, radiation exchange ON, from the coupled mid-window state
+    # The same with radiation exchange on, from the coupled mid-window state
     # (chunk_000's final state). The literature threshold of the chunk configs
     # is not set here: retention only.
     cmid = work / "chunk_000_final.ptmt"
@@ -627,7 +820,7 @@ def main():
          "difference (%d faces' sums differ); at-depth |dz| max %.2g m; T_avg max |dT| %.2g K"
          % (n_cd8, n_unexpl8, n_sumdiff8, max(dz8) if dz8 else 0.0, dT8))
 
-    # ---- B1, B2: the grain density is a property of the body ----------------
+    # ---- The grain density is a property of the body -----------------------
     rc_a, alog = run([a.engine, "--config", asteroid_config(work, "ast_nograin", a.threads)],
                      work / "ast_nograin.log", expect_ok=False)
     rc_b, blog = run([a.engine, "--config", asteroid_config(work, "ast_grain", a.threads, grain=3300.0)],
@@ -651,7 +844,7 @@ def main():
          "Europa: retention refused before the run (exit %d; %d with a grain density set)"
          % (rc_e, rc_e2))
 
-    # ---- S4: a run without ice stability into a directory with ice products
+    # ---- A run without ice stability into a directory with ice products
     s4 = work / "noice/statistics"
     if s4.exists():
         shutil.rmtree(s4)
