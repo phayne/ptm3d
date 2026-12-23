@@ -55,6 +55,17 @@ CLASSIFICATION_CASES = [
     ("Segmentation fault: 11", "error"),
     ("WARNING: falling back to the legacy grid", "warning"),
     ("[config] WARNING: 3 key(s) under `thermophysical:` are read by nothing", "warning"),
+    # The GPU self-test and compensated-column fatals. Verbatim from the engine:
+    ("[OpenCL] FATAL: buffer zeroing self-test failed on 'GPU 0': "
+     "a blocking clEnqueueWriteBuffer of zeros left element 0 = 12345", "error"),
+    ("[GPU Thermal] FATAL: thermal.gpu_column_precision: compensated, but the "
+     "compensation self-test could not run (CL_OUT_OF_RESOURCES).", "error"),
+    ("[GPU Thermal] FATAL: the device compiler did not keep the Fast2Sum "
+     "compensation (it reassociated it away under -cl-fast-relaxed-math).", "error"),
+    ("[GPU Thermal] FATAL: compensated column requested but the T_lo "
+     "buffer was not allocated.", "error"),
+    ("[GPU Thermal] FATAL: could not set the T_lo kernel arg (index 45): "
+     "CL_INVALID_ARG_INDEX", "error"),
 ]
 
 CHILD = textwrap.dedent("""

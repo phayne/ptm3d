@@ -107,7 +107,7 @@ struct SubstepCapLedger {
                   << solves_bound << " of " << solves << " GPU thermal solves (" << face_sessions_bound
                   << " face-sessions in all; worst " << worst_faces << " / " << worst_of
                   << " faces at dt_out = " << worst_dt << " s). Those columns ran a longer substep than "
-                     "Fo < 0.49 asked for (PTM-857).\n";
+                     "Fo < 0.49 asks for.\n";
     }
 };
 SubstepCapLedger g_cap_ledger;
@@ -176,7 +176,7 @@ bool midpointGpuSubsteps(double dt_out, double planet_day, int* n_rule_out, int*
             o << "the GPU watchdog cap (" << kGpuSubstepsMax << " substeps per output step) would make the "
                  "midpoint substep " << dt_sub << " s = P/" << planet_day / dt_sub << ", longer than P/"
               << static_cast<int>(kMidpointCapMaxDtDivGpu) << " = " << planet_day / kMidpointCapMaxDtDivGpu
-              << " s; the measured second-order ladder puts the max error above 0.5 K there (~2 K at P/384). "
+              << " s, above which the largest error of the midpoint step can exceed 0.5 K. "
                  "The cap binds above dt_out = 0.195 P and is refused above 0.26 P (dt_out = " << dt_out
               << " s = " << dt_out / planet_day << " P here). Use a shorter output cadence, or the CPU path";
             *why = o.str();
@@ -477,8 +477,8 @@ static cl_int enqueuePersistentSelfChunked(cl_kernel kernel,
                           << cur << " -> " << next
                           << " timesteps/dispatch for the rest of this run. The "
                              "calibrated ceiling (" << max_ts
-                          << ") was measured on a colder, darker probe column "
-                             "than this solve.\n";
+                          << ") came from a probe on a cold uniform column, "
+                             "which costs less per step than this solve.\n";
             }
         }
         cur = next;
@@ -2106,12 +2106,12 @@ void ThermalOpenCLSolver::buildKernels() {
             std::cerr << "\n[GPU Thermal] FATAL: PTM_SOLVER_EQFIX asks for the "
                          "T_geo floor to be released, but the GPU persistent "
                          "kernel applies it unconditionally, every substep.\n"
-                         "  Running here under the gate would keep the floor while "
-                         "the log claimed it was released, and nothing would say "
-                         "so.\n"
-                         "  (The surface-Newton criterion is NOT the issue: this "
-                         "kernel implements the same specification as the CPU "
-                         "solveSurfaceBC as of fix/surface-bc-unification.)\n"
+                         "  A GPU run would keep the floor while the log "
+                         "reports it released, and nothing would flag the "
+                         "difference.\n"
+                         "  (The surface-Newton criterion is not the cause: this "
+                         "kernel solves the surface balance to the same "
+                         "specification as the CPU solveSurfaceBC.)\n"
                          "  Use a CPU scalar run, or unset PTM_SOLVER_EQFIX."
                       << std::endl;
             std::exit(1);
@@ -2167,15 +2167,15 @@ void ThermalOpenCLSolver::buildKernels() {
             std::cout << "[GPU Thermal] compiling kernels from FILE: "
                       << config_.kernel_path << "\n";
             if (source != embedded) {
-                std::cerr << "[GPU Thermal] WARNING (F5): external kernel file '"
-                          << config_.kernel_path << "' DIFFERS from the validated "
+                std::cerr << "[GPU Thermal] WARNING: external kernel file '"
+                          << config_.kernel_path << "' differs from the validated "
                              "embedded kernel source. The compiled physics may not "
-                             "match the byte-identity-validated solver. Leave "
+                             "match the validated solver. Leave "
                              "kernel_path empty to use the embedded kernel, or run "
                              "scripts/sync_cl_from_embedded.py to resync the .cl.\n";
             }
         } else {
-            std::cerr << "[GPU Thermal] WARNING (F5): kernel_path '"
+            std::cerr << "[GPU Thermal] WARNING: kernel_path '"
                       << config_.kernel_path << "' could not be opened; falling "
                          "back to the embedded kernel source.\n";
         }
@@ -2266,7 +2266,7 @@ void ThermalOpenCLSolver::buildKernels() {
         clGetKernelWorkGroupInfo(persistent_kernel_, device, CL_KERNEL_WORK_GROUP_SIZE,
                                  sizeof(wg_max), &wg_max, nullptr);
         std::cout << "[GPU Thermal] persistentThermalKernel ("
-                  << (midpoint_program ? "PTM-846 midpoint program" : "legacy program")
+                  << (midpoint_program ? "midpoint column-step program" : "legacy program")
                   << "): private " << priv << " B/work-item, local " << local_mem
                   << " B, max work-group " << wg_max << "\n";
     }
@@ -2298,7 +2298,7 @@ bool ThermalOpenCLSolver::compensationSelfTest(cl_device_id device) {
     if (buf) clReleaseMemObject(buf);
     if (k) clReleaseKernel(k);
     if (err != CL_SUCCESS) {
-        std::cerr << "[GPU Thermal] FATAL (PTM-1058): thermal.gpu_column_precision: compensated, but the "
+        std::cerr << "[GPU Thermal] FATAL: thermal.gpu_column_precision: compensated, but the "
                      "compensation self-test could not run (" << clErrorString(err) << "). Refusing to run "
                      "a column whose compensation is unverified.\n";
         return false;
@@ -2315,16 +2315,16 @@ bool ThermalOpenCLSolver::compensationSelfTest(cl_device_id device) {
     const std::string key = std::string(name) + "#" + std::to_string(reinterpret_cast<std::uintptr_t>(device));
     if (!ok || announced.insert(key).second) {
         std::ostringstream o;
-        o << std::setprecision(9) << "[GPU Thermal] PTM-1058 compensated column self-test on '" << name << "': "
+        o << std::setprecision(9) << "[GPU Thermal] compensated column self-test on '" << name << "': "
           << kN << " adds of " << kInc << " K to 150 K -> hi + lo = " << got << " (exact " << exact
           << ", plain float32 " << out[2] << "): " << (ok ? "PASS" : "FAIL");
         (ok ? std::cout : std::cerr) << o.str() << std::endl;
     }
     if (!ok) {
-        std::cerr << "[GPU Thermal] FATAL (PTM-1058): the device compiler did not keep the Fast2Sum "
-                     "compensation (it reassociated it away under -cl-fast-relaxed-math). The compensated "
-                     "column would run as plain float32. Refusing. Use thermal.gpu_column_precision: float32 "
-                     "(and expect PTM-1058's deep-column stagnation) or the CPU path.\n";
+        std::cerr << "[GPU Thermal] FATAL: the device compiler did not keep the Fast2Sum compensation (it "
+                     "reassociated it away under -cl-fast-relaxed-math). The compensated column would run as plain "
+                     "float32. Refusing. Use thermal.gpu_column_precision: float32, in which a deep node stops "
+                     "changing when its increment per substep is below float32 resolution, or the CPU path.\n";
     }
     return ok;
 }
@@ -2382,8 +2382,8 @@ void ThermalOpenCLSolver::reportSurfaceBCCertificate() {
       << std::defaultfloat << max_surf_iters_ << " Newton steps, "
       << faces_at_iter_cap_ << " / " << n_faces_
       << " faces reached the 10-step cap. Values above tol_K are the float32 "
-         "round-off floor of the residual test, not a solver failure -- "
-         "reported so they are never silent.";
+         "round-off floor of the residual test, "
+         "not a solver failure.";
     std::cout << o.str() << std::endl;
 }
 
@@ -2417,8 +2417,8 @@ bool ThermalOpenCLSolver::setColumnStepArgs(float dt_output) {
         // on the last bit. dt_output is float here and double on the CPU.
         const double near = std::nearbyint(r);
         if (first && near >= kMidpointMinSubstepsGpu && std::fabs(r - near) <= 1e-6 * near) {
-            std::cerr << "[column-step][GPU] WARNING (PTM-848): dt_out / (P/1024) = " << std::setprecision(17)
-                      << r << " is within 1e-6 of an integer; the substep count " << n_rule
+            std::cerr << "[column-step][GPU] WARNING: dt_out / (P/1024) = " << std::setprecision(17)
+                      << r << " is within a relative 1e-6 of an integer; the substep count " << n_rule
                       << " may differ by one from the CPU's (fast-math rounding, float dt_out). "
                          "Compare the two logs' n_sub before a GPU-vs-CPU parity claim.\n"
                       << std::setprecision(6);
@@ -2454,13 +2454,13 @@ bool ThermalOpenCLSolver::setColumnStepArgs(float dt_output) {
     // entry points call this function.
     if (columnCompensated()) {
         if (!buf_T_lo_) {
-            std::cerr << "[GPU Thermal] FATAL (PTM-1058): compensated column requested but the T_lo "
+            std::cerr << "[GPU Thermal] FATAL: compensated column requested but the T_lo "
                          "buffer was not allocated.\n";
             return false;
         }
         e = clSetKernelArg(persistent_kernel_, kArgTLo, sizeof(cl_mem), &buf_T_lo_);
         if (e != CL_SUCCESS) {
-            std::cerr << "[GPU Thermal] FATAL (PTM-1058): could not set the T_lo kernel arg (index "
+            std::cerr << "[GPU Thermal] FATAL: could not set the T_lo kernel arg (index "
                       << kArgTLo << "): " << clErrorString(e) << "\n";
             return false;
         }
@@ -2504,7 +2504,7 @@ void ThermalOpenCLSolver::reportSubstepCap(cl_command_queue queue, float dt_outp
         std::cerr << "[GPU Thermal] WARNING: the GPU substep floor max(1 s, dt_out/" << kGpuSubstepsMax
                   << ") (the watchdog cap) BOUND on " << n << " / " << n_faces_active_
                   << " faces in this solve (dt_out = " << dt_output << " s): their Fo < 0.49 substep count "
-                     "was shortened (PTM-857). One summary line follows at the end of the run.\n";
+                     "was reduced. One summary line follows at the end of the run.\n";
     }
 }
 
@@ -3503,7 +3503,7 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
     cl_mem buf_next_wrap = nullptr, buf_next_final = nullptr;
     const size_t nf_act = n_faces_active_;
     if (flux_next && flux_next->size() != nf_act) {
-        std::cerr << "[GPU Thermal] WARNING (PTM-808): next-frame flux has " << flux_next->size()
+        std::cerr << "[GPU Thermal] WARNING: next-frame flux has " << flux_next->size()
                   << " values, not the " << nf_act << " active faces; the session's last interval"
                      " holds its flux instead of interpolating.\n";
         flux_next = nullptr;
