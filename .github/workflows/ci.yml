@@ -289,6 +289,11 @@ jobs:
       - name: Run-directory API (ptm.results / ptm.readers / ptm.plots)
         run: python3 src/python/tests/test_results_api.py
 
+      # Difference B - A of two synthetic runs, checked bit for bit, and the
+      # refusals for different meshes and different time axes.
+      - name: Run comparison (ptm.compare)
+        run: python3 src/python/tests/test_compare.py
+
       # Run folders read through memory maps: a single run and a chunked run
       # written in a temporary directory, frame values compared bit for bit,
       # and the errors for wrong counts, missing frames and mismatched chunks.
