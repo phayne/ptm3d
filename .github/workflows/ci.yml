@@ -242,6 +242,12 @@ jobs:
       - name: Workbench server (workbench/ptm_workbench)
         run: python3 workbench/tests/test_workbench.py
 
+      # Which ptm the workbench imports when an older ptm (without ptm.runs)
+      # is first on the path: the checkout's copy, or a refusal naming the
+      # copy actually imported. Never one copy announced and another used.
+      - name: Workbench uses this checkout's ptm (workbench/ptm_workbench)
+        run: python3 workbench/tests/test_ptm_import.py
+
       # statistics/ice_depth.bin meant the flux depth before the retention
       # criterion and the retention depth since; readers verify which from
       # ice_retention.txt and refuse or label a file they cannot tie to it.

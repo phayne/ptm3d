@@ -13,6 +13,12 @@ From the repository root, with `ptm` installed (`pip install -e .`) or not:
 PYTHONPATH=workbench python3 -m ptm_workbench --root /path/to/runs
 ```
 
+Run from a checkout, the workbench uses that checkout's `src/python/ptm`, even
+when the Python environment can import another (older) `ptm`, and its first
+line names the copy used. If the copy Python actually imports is a different
+one, or lacks `ptm.runs`, it stops and prints that copy's path and version and
+how to fix it.
+
 Open the address it prints in Chrome or Safari. The address carries an access
 token made for this launch. `--port N` picks the port (default: the first
 free one from 8780), `--depth N` how many levels of folders are searched
@@ -69,3 +75,4 @@ browser cannot read run data. The API is read-only.
 | `ptm_workbench/maps.py` | longitude-latitude map mesh of a global run, and which 2-D view a run gets |
 | `ptm_workbench/static/` | page, styles, scripts; `js/renderer.js` is the renderer interface and `js/renderer_three.js` its three.js implementation |
 | `tests/test_workbench.py` | HTTP tests against run folders written in a temporary directory (`python3 workbench/tests/test_workbench.py`) |
+| `tests/test_ptm_import.py` | which `ptm` is imported when an older one is first on the path: this checkout's, or a refusal naming the one imported (`python3 workbench/tests/test_ptm_import.py`) |
