@@ -7,11 +7,12 @@ output directory. The readers expect an older output layout: float32 vertex
 coordinates and faces without per-face properties in ``mesh.ply``,
 comma-separated ``time_steps.txt``, and headerless float32 frames numbered
 from 1.
-Output of the current engine (float64 vertices, latitude and longitude on
-each face, tab-separated times, a uint32 count before each frame, frames
-from 0) is not read correctly. ``vtk_converter.py`` reads it. Exit code 1
-when ParaView's Python modules, ``mesh.ply`` or ``time_steps.txt`` are
-missing, otherwise 0.
+Output of the engine (float64 vertices, latitude and longitude on each
+face, tab-separated times under '#' header lines, a uint32 count before each
+frame, frames from 0) is not read: the mesh is misread and
+``time_steps.txt`` raises ValueError at its header. ``vtk_converter.py``
+reads it. Exit code 1 when ParaView's Python modules, ``mesh.ply`` or
+``time_steps.txt`` are missing, or on an uncaught error, otherwise 0.
 
 Usage::
 
@@ -130,8 +131,10 @@ def read_binary_mesh(mesh_file):
 def read_time_steps(time_file):
     """Read a comma-separated ``time_steps.txt``.
 
-    Only lines with exactly two comma-separated fields are used, so the
-    tab-separated file of the current engine gives no steps.
+    Only lines with exactly two comma-separated fields are used. The engine
+    file raises ValueError, since its header line "# Column 1: Ephemeris
+    time, seconds past J2000 (TDB)" splits into two fields and the first is
+    not a number.
 
     Parameters
     ----------
@@ -144,6 +147,11 @@ def read_time_steps(time_file):
         First field of each line.
     time_strings : list of str
         Second field of each line.
+
+    Raises
+    ------
+    ValueError
+        If the first field of a two-field line is not a number.
     """
     times = []
     time_strings = []

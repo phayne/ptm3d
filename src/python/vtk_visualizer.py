@@ -4,9 +4,13 @@
 Reads the ``.vtu`` files listed in the collection (as written by
 ``vtk_converter.py``), draws one cell array on the mesh of the first
 readable file with a color bar, and writes one movie frame per file, labeled
-with the UTC time of the step. The UTC labels come from ``time_steps.txt``
-next to the collection or given with ``--time-file``. A ``.vtu`` with data
-after its closing tag is truncated in place before it is read. Exit code 1
+with the UTC time of the step. The UTC label of a step is its row of
+``time_steps.txt``, found next to the collection or given with
+``--time-file``. vtk_converter.py does not copy that file to its output
+directory, so pass ``--time-file RUN/time_steps.txt``. Without it the
+collection time is read as Unix time, which gives a date 30 years early for
+vtk_converter.py output (seconds past J2000). A ``.vtu`` that fails to read
+is truncated in place after its last ``</VTKFile>`` and read again. Exit code 1
 when the collection is missing or empty, no file can be read, or no cell
 array exists, otherwise 0.
 

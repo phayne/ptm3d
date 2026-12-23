@@ -5,18 +5,20 @@ The cell arrays of ``statistics_{avg,max,min}.vtu`` (from ``statistics.pvd``
 or a directory) become variables ``<field>_avg``, ``<field>_max`` and
 ``<field>_min``. An array equal in all three files is written once under its
 own name. The default grid mode interpolates each facet field to a regular
-latitude-longitude grid for viewers such as Panoply. Mesh mode writes the
-UGRID triangle mesh. Both modes need the mesh geometry, which is read from
-the file in ``NETCDF_GEOM_SRC`` or from ``<output>/../../vtk/statistics_*.vtu``.
-Without it no field variables are written. Exit codes: 1 for a missing
-netCDF4, vtk or scipy package, 2 for an input file type that cannot be
-inferred, 3 when no average statistics are found, 5 when a PVD input is not
-found, otherwise 0.
+latitude-longitude grid for viewers such as Panoply. Mesh mode (UGRID
+triangle mesh) stops with UnboundLocalError whenever the geometry is found,
+so ``--mode mesh`` and ``--mode both`` end with exit code 1. Both modes need
+the mesh geometry, which is read from the file in ``NETCDF_GEOM_SRC`` or from
+``statistics_*.vtu`` in the ``vtk`` directory beside the output file's parent
+directory. Without it no field variables are written and the exit code is
+still 0. Exit codes: 1 for a missing netCDF4, vtk or scipy package or an
+uncaught error, 2 for an input file type that cannot be inferred, 3 when no
+average statistics are found, 5 when a PVD input is not found, otherwise 0.
 
 Usage::
 
     python netcdf_converter.py --input SIM/vtk/statistics.pvd --output SIM/netcdf/statistics.nc
-    python netcdf_converter.py --input SIM/vtk --output SIM/netcdf/statistics.nc --format vtu --mode both
+    python netcdf_converter.py --input SIM/vtk --output SIM/netcdf/statistics.nc --format vtu
     python netcdf_converter.py --input FILE.h5 --output FILE.nc --format hdf5
 """
 
@@ -249,10 +251,13 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
     along each axis clamped to 100-1000. Each node takes the
     inverse-square-distance weighted mean of its three nearest facets in
     (longitude, latitude) degrees, ignoring non-finite values, with no
-    distance limit. Mesh mode writes node coordinates, face connectivity,
-    facet latitude, longitude and elevation (centroid radius minus the
-    median vertex radius) and one ``nele`` variable per field. Field
-    variables carry no units attribute.
+    distance limit. Grid mode also writes the gridded elevation [mesh
+    units, labeled meters]. Mesh output ('mesh' or 'both') writes node
+    coordinates, face connectivity, facet latitude and longitude and the
+    facet elevation (centroid radius minus the median vertex radius), then
+    raises UnboundLocalError before the mesh topology and any field
+    variable, and the file is left open. Field variables carry no units
+    attribute.
 
     Parameters
     ----------
@@ -268,6 +273,8 @@ def write_netcdf_from_vtu(stats, shared, output_nc: Path, mode: str = 'grid'):
     ------
     RuntimeError
         If there are no average statistics.
+    UnboundLocalError
+        In mesh output whenever the geometry is found.
     """
     import numpy as np
     import netCDF4 as nc
