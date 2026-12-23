@@ -112,7 +112,7 @@ static void testEnergyClosure() {
         q_old += 2.0 * ((1.0 + std::cos(a)) / 2.0) * std::sin(a) * (M_PI / N);
     }
     checkClose("phase integral q (Lambert) = 3/2", q, 1.5, 1e-6);
-    checkClose("phase integral q of the pre-fix (1+cos a)/2", q_old, 2.0, 1e-6);
+    checkClose("phase integral q of the control (1+cos a)/2", q_old, 2.0, 1e-6);
 
     // Irradiance integrated over a sphere of radius d around Jupiter seen from
     // Europa (A = 0.343, F = 50.26 W m^-2) equals the reflected power
@@ -125,7 +125,7 @@ static void testEnergyClosure() {
         total += E * d * d * 2.0 * M_PI * std::sin(a) * (M_PI / N);
     }
     const double want = A * F * M_PI * R * R;
-    checkClose("emitted power / A*F*pi*R^2 (fixed)", total / want, 1.0, 1e-4);
+    checkClose("emitted/A*F*pi*R^2 (Lambert-based)", total / want, 1.0, 1e-4);
 
     // Control: the law F A (1 + cos a)/2 Omega/(4 pi), Omega = 2 pi (1 - cos alpha),
     // radiates 1/(1 + cos alpha) of that power
@@ -140,7 +140,7 @@ static void testEnergyClosure() {
     // That is 1/2 in the small-angle limit. The factor 2/(1 + cos alpha) is the
     // ratio of Omega/(4 pi) to sin^2(alpha)/4, 1.0027 for Jupiter seen from Europa.
     const double alpha_J = std::asin(R / d);
-    checkClose("emitted power / A*F*pi*R^2 (PRE-FIX) = 1/2 * 2/(1+cos a)",
+    checkClose("emitted power / A*F*pi*R^2 (control) = 1/2 * 2/(1+cos a)",
                total_old / want, 0.5 * 2.0 / (1.0 + std::cos(alpha_J)), 1e-4);
 }
 
@@ -235,8 +235,8 @@ static void testHorizonMeanCos() {
 
     // For scale, printed only: sin(alpha), the mean cosine of the fully visible
     // disk at h = alpha
-    std::printf("     (pre-fix step at the horizon was %.4g in <cos theta>, "
-                "i.e. the FULL flux)\n", std::sin(alphas[0]));
+    std::printf("     (for scale: sin(alpha) = %.4g in <cos theta>, "
+                "the FULL flux at h = alpha)\n", std::sin(alphas[0]));
 }
 
 // ---------------------------------------------------------------------------
@@ -377,7 +377,7 @@ static void testHalfPlaneOccluder() {
     check(maxstep <= PRIMARY_DISK_WORST_VISIBILITY_ERROR,
           "largest single step in the sweep within the stated budget",
           maxstep, 0.0, PRIMARY_DISK_WORST_VISIBILITY_ERROR);
-    std::printf("     (the pre-fix center ray stepped 1.0000 at edge = 0)\n");
+    std::printf("     (a single center ray steps 1.0000 at edge = 0)\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -465,7 +465,7 @@ static void testPerFaceBudget() {
     // The temperature budget is the one free parameter of the ladder. It is
     // pinned at 0.163 K, so a change to it fails here.
     check(std::fabs(PRIMARY_DISK_TEMPERATURE_BUDGET_K - 0.163) < 1e-12,
-          "kelvin budget is the accepted 0.163 K worst face",
+          "kelvin budget is 0.163 K on the worst lunar face",
           PRIMARY_DISK_TEMPERATURE_BUDGET_K, 0.163, 1e-12);
 
     // (a) The selector takes the first rung that fits, so the table must be
@@ -511,18 +511,18 @@ static void testPerFaceBudget() {
     //     x only) against the worst error over orientation at N = 128, the
     //     corresponding temperature error on the coldest lunar face, the worst
     //     error at N = 512, and the fit 0.49 N^-0.65 at N = 64.
-    std::printf("     INHERITED vs CORRECTED at the cap: "
+    std::printf("     At the cap: "
                 "PRIMARY_DISK_WORST_VISIBILITY_ERROR = %.4f (x-aligned sweep only), "
-                "measured over orientation = %.4f, ratio %.2fx.\n",
+                "worst over orientation = %.4f, ratio %.2fx.\n",
                 PRIMARY_DISK_WORST_VISIBILITY_ERROR, worstRungError(128, alpha, 180),
                 worstRungError(128, alpha, 180) / PRIMARY_DISK_WORST_VISIBILITY_ERROR);
-    std::printf("     The 0.163 K the cap was accepted against is therefore "
-                "~%.2f K at the coldest lunar face. Unchanged by this ladder; "
-                "N = 512 measures %.4f, so raising N is a poor lever.\n",
+    std::printf("     The 0.163 K budget assumes the x-aligned error. Over all "
+                "orientations the coldest lunar face sees ~%.2f K. The tier ladder does not change this. "
+                "N = 512 gives %.4f, so raising N helps little.\n",
                 0.163 * worstRungError(128, alpha, 180) / PRIMARY_DISK_WORST_VISIBILITY_ERROR,
                 worstRungError(512, alpha, 180));
-    std::printf("     fitted 0.49*N^-0.65 at N=64 gives %.4f against a measured "
-                "%.4f -- optimistic\n", 0.49 * std::pow(64.0, -0.65),
+    std::printf("     fitted 0.49*N^-0.65 at N=64 gives %.4f against a computed "
+                "%.4f, too low\n", 0.49 * std::pow(64.0, -0.65),
                 worstRungError(64, alpha, 180));
 
     // (e) On the Moon (eps = 0.95, Qb = 0.018 W m^-2, T_floor = 24.04 K) at the
@@ -535,7 +535,7 @@ static void testPerFaceBudget() {
     std::printf("     Moon T_floor = %.4f K; at the peak flux 0.087 W/m^2 the rule "
                 "allows dV = %.4f\n", std::pow(qb_moon / es_moon, 0.25), dv_moon);
     check(dv_moon < PRIMARY_DISK_WORST_VISIBILITY_ERROR,
-          "rule at the peak lunar flux is stricter than the inherited constant",
+          "rule at the peak lunar flux is tighter than the visibility constant",
           dv_moon, PRIMARY_DISK_WORST_VISIBILITY_ERROR,
           PRIMARY_DISK_WORST_VISIBILITY_ERROR);
     check(primaryDiskSamplesForAllowedError(dv_moon) == PRIMARY_DISK_SAMPLES,
@@ -607,7 +607,7 @@ static void testPerFaceBudget() {
               primaryDiskAllowedVisibilityError(0.0, qb_moon, es_moon)), 0, 0);
     check(primaryDiskSamplesForAllowedError(
               primaryDiskAllowedVisibilityError(0.087, 0.0, es_moon)) == PRIMARY_DISK_SAMPLES,
-          "no deep-heat floor -> inherited count, not a cheaper one",
+          "no deep-heat floor: PRIMARY_DISK_SAMPLES, not fewer rays",
           primaryDiskSamplesForAllowedError(
               primaryDiskAllowedVisibilityError(0.087, 0.0, es_moon)),
           PRIMARY_DISK_SAMPLES, 0);
@@ -653,8 +653,8 @@ static void testTerrainReuseBudget() {
     // savings from whole runs, which are smaller than the half-plane worst
     // case. The check below uses the half-plane worst case, against which the
     // sample count was set.
-    std::printf("     measured worst face-frame |dT| and PRIMARY RAYS REMOVED\n"
-                "     (2026-08-15; Moon polar 100.6 M face-frames at the 1.0 h\n"
+    std::printf("     whole-run worst face-frame |dT| and PRIMARY RAYS REMOVED\n"
+                "     (Moon polar mesh, 100.6 M face-frames at the 1.0 h\n"
                 "     production cadence, Europa Pwyll DEM 1.36 M at 1.78 h):\n");
     std::printf("       %-7s %-11s %-9s %-11s %-9s\n",
                 "f", "Moon |dT|", "rays", "Europa |dT|", "rays");
@@ -675,7 +675,7 @@ static void testTerrainReuseBudget() {
           worst, 0.0, PRIMARY_DISK_WORST_VISIBILITY_ERROR);
     if (PRIMARY_DISK_REUSE_CELL_FRACTION == 0.0) {
         std::printf("     (reuse is OFF by default: the engine recomputes the terrain\n"
-                    "      factor every timestep and this path is exactly free)\n");
+                    "      factor every timestep and this path costs nothing)\n");
     }
 }
 
@@ -692,7 +692,7 @@ static void reportJupiterTable() {
     const double omega_over_pi = 2.0 * (1.0 - std::cos(alpha));
     std::printf("     F at Jupiter %.3f W/m^2, alpha %.3f deg, sin^2 %.5e\n",
                 F, alpha * 180.0 / M_PI, (R / d) * (R / d));
-    std::printf("     %-10s %-14s %-14s %-8s\n", "phase", "pre-fix", "fixed", "ratio");
+    std::printf("     %-10s %-14s %-14s %-8s\n", "phase", "control", "Lambert", "ratio");
     for (double dg : {0.0, 45.0, 90.0, 135.0, 180.0}) {
         const double a = dg * M_PI / 180.0;
         const double old_v = F * A * ((1.0 + std::cos(a)) / 2.0) * (omega_over_pi / 4.0);

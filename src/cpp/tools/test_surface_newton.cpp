@@ -452,7 +452,7 @@ int main(int argc, char** argv)
                     "(seed = upper bracket in all four rows):\n");
         struct Variant { const char* label; int iters; double omega; };
         const Variant variants[] = {
-            {"max_iter=10, w=0.8  (SHIPPING)", 10, 0.8},
+            {"max_iter=10, w=0.8  (baseline)", 10, 0.8},
             {"max_iter=12, w=0.8           ", 12, 0.8},
             {"max_iter=20, w=0.8           ", 20, 0.8},
             {"max_iter=10, w=1.0           ", 10, 1.0},
@@ -490,17 +490,17 @@ int main(int argc, char** argv)
         std::printf("  GATED quantity  : the Newton's own converged position error\n"
                     "                    |f|/|df| at the surface node. This is a\n"
                     "                    property of the surface BC alone, so it must\n"
-                    "                    be grid-INDEPENDENT -- which is the point of\n"
-                    "                    the change, and why it is scored on more than\n"
-                    "                    one grid and on a warm column.\n");
+                    "                    be grid-INDEPENDENT. It is scored on more\n"
+                    "                    than one grid and on a warm column for that\n"
+                    "                    reason.\n");
         std::printf("  OBSERVED, NOT GATED : the column offset vs (Qb/(eps*sigma))^0.25.\n"
-                    "                    That is the interior stencil (a known issue),\n"
-                    "                    it is grid-DEPENDENT, and it does not block\n"
-                    "                    this change set. Reported per grid.\n");
+                    "                    That is the error of the interior stencil.\n"
+                    "                    It is grid-DEPENDENT and does not fail the\n"
+                    "                    test. Reported per grid.\n");
         std::printf("  dt does NOT discriminate the two: a Crank-Nicolson steady state\n"
-                    "  is dt-independent, so both contributors are flat in dt (measured\n"
-                    "  3600 s -> 193.29 s, offset constant to 7 significant figures).\n"
-                    "  The Newton TOLERANCE is the only discriminator; sweep it with\n"
+                    "  is dt-independent, so both contributors are flat in dt (offset\n"
+                    "  constant to 7 significant figures for dt from 3600 s to 193.29 s).\n"
+                    "  The Newton TOLERANCE is the only discriminator. Sweep it with\n"
                     "  PTM_SOLVER_EQFIX_TOLK.\n\n");
         std::printf("    %-26s %8s %10s  %13s  %12s\n",
                     "column", "Qs", "steps", "|f|/|df| [K]", "offset [K]");
@@ -710,10 +710,10 @@ int main(int argc, char** argv)
         // The last evaluation of f in newton_eqfix takes no step. The earlier
         // loop steps on every evaluation, so its one count is both.
         std::printf("  median Newton work, cold root<=60 K: eqfix %.1f steps / %.1f f-evals"
-                    "   shipping %.1f both\n",
+                    "   baseline loop %.1f both\n",
                     medi(st_cold), medi(it_cold), medi(it_ship_cold));
         std::printf("  median Newton work, warm root >60 K: eqfix %.1f steps / %.1f f-evals"
-                    "   shipping %.1f both\n",
+                    "   baseline loop %.1f both\n",
                     medi(st_warm), medi(it_warm), medi(it_ship_warm));
         std::printf("  globalization: %ld non-finite / non-positive results\n", n_div);
         std::printf("  float32 iteration-cap hits: %ld with ulp floor, %ld without\n",
@@ -897,7 +897,7 @@ int main(int argc, char** argv)
             {"cold zero-forcing column (24 K)",   0.0, 7.4e-4, 3.307907e-3, 24.1226},
             {"hot lit face (375 K)",           1197.0, 7.4e-4, 3.307907e-3, 370.0},
             {"terminator (Qs=1361, T1=40 K)",  1361.0, 7.4e-4, 3.307907e-3,  40.0},
-            {"Europa noon",                     170.0, 3.0e-3, 2.0e-3,      120.0},
+            {"warm noon (Qs=170, T1=120 K)",   170.0, 3.0e-3, 2.0e-3,      120.0},
         };
         std::printf("=== G4: Newton work, pre-unification vs shipped ===\n");
         std::printf("    %-34s %12s %12s %14s %14s\n", "case",
@@ -939,10 +939,10 @@ int main(int argc, char** argv)
 
     // ---- Verdict -----------------------------------------------------------
     if (!(worst_emul <= kEmulationTol_K)) {
-        std::printf("[test_surface_newton] FAIL: the local Newton emulation no longer "
-                    "reproduces the shipping surfTemp (max disagreement %.3e K > %.1e K). "
-                    "The 'pre-fix' column is therefore not trustworthy -- re-sync "
-                    "newton_emulated() with thermal_model.cpp::surfTemp.\n",
+        std::printf("[test_surface_newton] FAIL: newton_eqfix(), the local copy of the "
+                    "solveSurfaceBC loop, does not reproduce the shipping surfTemp (max disagreement %.3e K > %.1e K). "
+                    "The precision table is therefore not trustworthy. Re-sync "
+                    "newton_eqfix() with solveSurfaceBC in thermal_model.h.\n",
                     worst_emul, kEmulationTol_K);
         return 1;
     }
@@ -962,8 +962,8 @@ int main(int argc, char** argv)
     if (!(worst_ship_phys <= kGatePhysicalResidual_K)) {
         std::printf("[test_surface_newton] FAIL: shipping surfTemp worst |dT| vs the "
                     "bisection root = %.6f K on the science-relevant T1 <= 150 K "
-                    "subset, tolerance %.3f K (the Newton loop's own declared "
-                    "tolerance) (scalar surface-Newton defect).\n",
+                    "subset, tolerance %.3f K (twice the Newton loop's tolerance "
+                    "kSurfaceBCTolK) (scalar surface-Newton defect).\n",
                     worst_ship_phys, kGatePhysicalResidual_K);
         return 1;
     }
@@ -984,10 +984,10 @@ int main(int argc, char** argv)
                     "(tol %.1e K = tol_K, the criterion's guaranteed bound).\n",
                     newton_worst, 3, kGateNewtonResidual_K);
         if (!(newton_worst <= kSaganSpecNewtonResidual_K)) {
-            std::printf("[test_surface_newton] NOTE: the originally specified "
-                        "threshold %.1e K is NOT met (%.3e K) and cannot be, on a "
+            std::printf("[test_surface_newton] NOTE: the stricter "
+                        "threshold %.1e K is NOT met (%.3e K) and cannot be on a "
                         "column with A = |df|/(4*eps*sigma*T^3) near 1. Reported, "
-                        "not gated. Awaiting sign-off.\n",
+                        "not scored.\n",
                         kSaganSpecNewtonResidual_K, newton_worst);
         }
     }

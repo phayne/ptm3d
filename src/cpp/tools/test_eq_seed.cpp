@@ -239,7 +239,7 @@ int main() {
               "physical mode: pre-conditioner OFF");
         check(thermal::analyticSeedCycles(thermal::EqSeedMode::Legacy, -1.0,
                                           day, year, 2) == 24.0,
-              "legacy mode: 24 lunar cycles, the historic length");
+              "legacy mode: pre-conditioner runs 24 lunar cycles");
         check(thermal::analyticSeedCycles(thermal::EqSeedMode::Physical, 3.0,
                                           day, year, 2) == 3.0,
               "an explicit request wins over the mode");

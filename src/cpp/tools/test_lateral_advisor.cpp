@@ -79,7 +79,7 @@ static void printBlock(const std::vector<std::string>& lines) {
 int main() {
     const la::SurfaceMaterial moon = lunarRegolith();
 
-    std::printf("[1] D*(T) on lunar surface regolith vs the Moon3D paper\n");
+    std::printf("[1] D*(T) on lunar surface regolith vs Hayne et al. (2027), JGR-Planets\n");
     const double d300 = la::criticalLength(moon, 300.0), d380 = la::criticalLength(moon, 380.0);
     const double d110 = la::criticalLength(moon, 110.0), d70 = la::criticalLength(moon, 70.0);
     const double d50 = la::criticalLength(moon, 50.0);

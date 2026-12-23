@@ -206,7 +206,7 @@ static void testCertificateAlgebra() {
               ex::clampRhat(0.0, 4.0, 0.9995), 1e-6, 1e-15);
     // At pass stride rhat is typically 0.3-0.6, so r/(1 - r) is of order 1
     const double r = 0.4;
-    checkNear("amplification r/(1-r) at a measured pass-stride r=0.4",
+    checkNear("amplification r/(1-r) at a typical pass-stride r=0.4",
               r / (1.0 - r), 0.6666666666666666, 1e-15);
 }
 

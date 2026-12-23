@@ -270,7 +270,7 @@ int main() {
         std::printf("  [derivation] m=10: mis-decay %.4e / skin depth, "
                     "mis-phase %.4e rad / skin depth\n", mis_decay, mis_phase);
         std::printf("               absolute amplitude error at 1 skin depth = "
-                    "%.3e * A   (physics review, independently: 3.06e-4 * A)\n",
+                    "%.3e * A   (expected exp(-1) * 8.33e-4 = 3.06e-4 * A)\n",
                     std::exp(-1.0) * mis_decay);
         check(std::fabs(mis_decay - 8.33e-4) < 0.02 * 8.33e-4 &&
               std::fabs(mis_phase + 8.33e-4) < 0.02 * 8.33e-4,
@@ -342,7 +342,7 @@ int main() {
                     kProbeDeltas, Zd, contamination);
         check(contamination < 1.0e-6,
               "W2: the finite column is semi-infinite to far better than the "
-              "error floor at the deepest probe (needs Zd >= 4.6 + z/delta; "
+              "error floor at the deepest probe (needs Zd >= 6.9 + z/delta; "
               "b = 15 gives Zd = 15)");
     }
 
