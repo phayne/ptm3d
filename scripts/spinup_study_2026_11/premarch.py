@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
-"""Rank-1 seasonal PRE-MARCH seed, Python prototype (Ada 2026-11-08; design: Fermi 2026-11-08).
+"""Build a spin-up seed by marching the column model through a seasonal forcing table.
 
-  premarch.py WIN(203009|203102) NFINE [--years Y] [--project | --no-project] [--no-r2] [--tag TAG]
+usage: premarch.py WIN NFINE [--years Y] [--no-project] [--no-r2] [--tag TAG] [--table FILE]
 
-1. Forcing torus F(phi_season, tau_local) per face from the engine's Tier-2 pre-pass table
-   (PTM_DUMP_SEASONAL_TABLE: K phases x NS samples over the eclipse year ending at the window start; composed
-   absorbed flux, Earthshine as phase means, no indirect -- radiation off here).
-   Seasonal phase: linear between adjacent phase centers (cyclic). Local time: the sample with the same ABSOLUTE
-   synodic phase inside each phase's own lunation (linear between samples, cyclic).
-   Real 1/r^2: each table sample is rescaled from the Earth-Sun distance at ITS epoch to the distance at the
-   marching epoch (Keplerian Earth orbit; the Moon's own offset recurs with the synodic phase).
-2. March the engine's own column (col_engine.py, parity 3.8e-6 K = float32 state quantization) on a virtual
-   grid of P/120 (the engine eq cadence, P/768 substeps) through Y table periods ending at t_inj = W - NFINE*P,
-   from a plain conductive seed at the table-mean flux.
-3. Slow-mode projection (default on): at the end of period Y-1, Aitken extrapolation of the deep-node series at
-   the period boundaries (the seasonal wave is exactly periodic on the torus there; the diurnal wave is ~0 at
-   0.47 m), applied as a uniform column shift; then one more period. Faces with a non-geometric sequence are not
-   projected (counted).
-4. Write the state at t_inj into a copy of the truth dump TRD<N>_<win>.bin (same epoch/trailer; CRC recomputed),
-   for the engine run "P": equilibration_orbits = NFINE with PTM_SEED_STATE_FILE.
+Computes the column state at t_inj = W - NFINE synodic months, where W is the window
+start selected by WIN (a key of WET), for an engine run that starts from it with
+PTM_SEED_STATE_FILE and NFINE equilibration orbits.
+
+1. Forcing. The engine's seasonal phase table (written with PTM_DUMP_SEASONAL_TABLE:
+   absorbed flux of K phases x NS samples per face over one table period ending at
+   the window start, Earthshine as phase means, no indirect flux) defines a flux on
+   a torus of season and local time. See :func:`torus_flux`.
+2. March. col_engine advances every column through Y table periods (default 4)
+   ending at t_inj, with steps of at most P_syn/120 and Qb = 0.022 W m^-2, from a
+   conductive profile in radiative balance with the table-mean flux.
+3. Projection (skipped with --no-project). At the end of period Y-1 the deep-node
+   changes d1 and d2 over the last two periods give rho = d2/d1. Where
+   0 < rho < 0.9 and |d1| > 1e-6 K, the whole column is shifted by d2 rho/(1 - rho),
+   the limit of a geometric sequence (Aitken), and held at or above T_geo. One more
+   period follows.
+4. Output. The state is written into a copy of the reference state file for t_inj
+   (same epoch and trailer, CRC recomputed) as states/<TAG><NFINE>_<WIN>.bin, with a
+   JSON summary of the projection and of the difference from the reference state.
 """
 import sys, time, json, argparse, numpy as np
 sys.path.insert(0, '/Users/paha3326/projects/spinup_2026-11-08/tools')
@@ -27,11 +30,12 @@ import col_engine as C, score as S
 K = '/Users/paha3326/projects/spinup_2026-11-08'
 WET = {'203009': 967723269.182627, '203102': 982411269.185171}
 PSYN = C.PDAY
-# Keplerian Earth orbit (J2000): perihelion 2000-01-03 05:18 UT ~ ET +148,700 s; anomalistic year; eccentricity
+# Keplerian Earth orbit: perihelion epoch [s past J2000], anomalistic year [s], eccentricity
 T_PERI, Y_ANOM, ECC = 148700.0, 365.259636 * 86400.0, 0.0167086
 
 
 def inv_r2(et):
+    """(a/r)^2 of the Earth-Sun distance at ephemeris time ``et`` [s], from Kepler's equation."""
     M = 2 * np.pi * ((np.asarray(et) - T_PERI) / Y_ANOM)
     E = M.copy()
     for _ in range(6): E = E - (E - ECC * np.sin(E) - M) / (1 - ECC * np.cos(E))
@@ -39,6 +43,21 @@ def inv_r2(et):
 
 
 def load_table(path):
+    """Read a PTMSEAS1 seasonal phase table.
+
+    Parameters
+    ----------
+    path : str
+        Table written by the engine with PTM_DUMP_SEASONAL_TABLE.
+
+    Returns
+    -------
+    dict
+        Counts 'K' (phases), 'NS' (samples per phase) and 'nf' (faces), the
+        table 'period' and lunation length 'cycle' [s], the sample epochs 'ets'
+        [s] and instantaneous solar flux 'S' [W m^-2], each of shape (K, NS), and
+        the absorbed flux 'A' of shape (nf, K, NS) [W m^-2].
+    """
     raw = open(path, 'rb').read(); o = 8
     Kp, NS, nf = np.frombuffer(raw[o:o + 12], '<i4'); o += 12
     period, cycle, tau = np.frombuffer(raw[o:o + 24], '<f8'); o += 24
@@ -49,9 +68,29 @@ def load_table(path):
 
 
 def torus_flux(tab, t, r2=True):
-    """F (len(t), nf) on the torus at epochs t. For each phase k, the sample with the SAME absolute synodic phase
-    as t (linear between samples of that phase's lunation) sits at epoch s_k(t), seasonal coordinate
-    u_k = (s_k - tc0) mod P; the flux is linear in season between the two u_k that bracket t's own coordinate."""
+    """Absorbed flux on the season x local-time torus at the epochs ``t``.
+
+    For each phase k, the flux is taken at the same position within that phase's
+    lunation as ``t`` (linear between samples, without interpolating across the
+    lunation's last and first samples), at epoch s_k. The result is linear in season
+    between the two phases whose u_k = s_k - tc0 bracket (t - tc0) mod period, where
+    tc0 is the mean epoch of the first phase.
+
+    Parameters
+    ----------
+    tab : dict
+        Table from :func:`load_table`.
+    t : ndarray, shape (nt,)
+        Ephemeris times [s].
+    r2 : bool, optional
+        Scale each sample from the Earth-Sun distance at its epoch to the distance
+        at ``t``. Default True.
+
+    Returns
+    -------
+    ndarray, shape (nt, nf)
+        Absorbed flux [W m^-2].
+    """
     Kp, NS, P = tab['K'], tab['NS'], tab['period']; ets, A = tab['ets'], tab['A']; C_ = tab['cycle']
     tc0 = ets[0].mean(); dts = C_ / NS; nt = len(t)
     pos = np.mod(t[:, None] - ets[None, :, 0], C_) / dts                 # (nt, K)
@@ -80,6 +119,7 @@ def torus_flux(tab, t, r2=True):
 
 
 def main():
+    """March the seed, project it, and write the state file and its JSON summary."""
     ap = argparse.ArgumentParser()
     ap.add_argument('win'); ap.add_argument('nfine', type=float)
     ap.add_argument('--years', type=int, default=4); ap.add_argument('--no-project', action='store_true')
@@ -90,11 +130,11 @@ def main():
     P = tab['period']; Wet = WET[a.win]; N = int(a.nfine)
     t_inj = Wet - a.nfine * PSYN
     z = S.grid(f'{K}/runs/TR64_{a.win}'); G = C.Grid(z, 0.022)
-    # seed: plain conductive profile at the table-mean flux
+    # Seed: surface in radiative balance with the table-mean flux plus Qb, conductive gradient Qb below
     Fm = tab['A'].reshape(tab['nf'], -1).mean(1)
     T0s = ((Fm + G.Qb) / (C.EPS * C.SIG)) ** 0.25
     T = T0s[:, None] + G.Qb * G.Rk[None, :]
-    nper = int(np.ceil(P / (PSYN / 120.0))); dtp = P / nper     # virtual eq-cadence grid, whole periods
+    nper = int(np.ceil(P / (PSYN / 120.0))); dtp = P / nper     # whole periods, steps of at most P_syn/120
     t0 = time.time(); deep = [T[:, -1].copy()]; nproj = 0; proj_info = {}
     for y in range(a.years):
         ts = t_inj - (a.years - y) * P + dtp * np.arange(nper + 1)
@@ -102,6 +142,7 @@ def main():
         T = C.advance(G, T, F, np.full(nper, dtp))
         deep.append(T[:, -1].copy())
         if (not a.no_project) and y == a.years - 2 and len(deep) >= 3:
+            # Aitken projection of the slow mode from the last three period-end deep temperatures
             d1 = deep[-2] - deep[-3]; d2 = deep[-1] - deep[-2]
             with np.errstate(divide='ignore', invalid='ignore'):
                 rho = d2 / d1
@@ -114,6 +155,7 @@ def main():
                              rho_med=float(np.median(rho[ok])) if ok.any() else None)
         print(f'  period {y+1}/{a.years}: deep-node change max {np.abs(deep[-1]-deep[-2]).max():.4f} K, '
               f'p99 {np.percentile(np.abs(deep[-1]-deep[-2]), 99):.4f} K  ({time.time()-t0:.0f} s)', flush=True)
+    # Write into a copy of the reference state for t_inj and report the difference from it
     tmpl = open(f'{K}/states/TRD{N}_{a.win}.bin', 'rb').read()
     out = f'{K}/states/{a.tag}{N}_{a.win}.bin'
     C.write_state_like(tmpl, T, out)

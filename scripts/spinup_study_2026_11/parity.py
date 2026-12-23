@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
-"""Column parity (Ada 2026-11-08): Python port vs engine on the engine's own dumped forcing.
-From the truth state at W - 8P (TRD8), march the 960 eq steps of abs_PAR8 and compare with the engine's state at W."""
+"""Compare the numba column model with the engine on the engine's own forcing.
+
+Reads the absorbed flux of an engine run (a PTMFLXR1 file written with
+PTM_DUMP_ABSORBED, with its .et epochs), a depth grid, and two PTMT states: the
+state the run started from, 8 lunations before the window, and the run's state at
+the window start. From the first state it marches 960 steps (8 lunations of 120
+steps) with col_engine and Qb = 0.022 W m^-2, then prints the largest and mean
+difference from the second state at selected nodes, and the face and node of the
+largest difference. The input paths are fixed in the script.
+"""
 import sys, time, numpy as np
 sys.path.insert(0, '/Users/paha3326/projects/spinup_2026-11-08/tools'); import col_engine as C, score as S
 K = '/Users/paha3326/projects/spinup_2026-11-08'

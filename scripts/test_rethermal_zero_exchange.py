@@ -1,40 +1,30 @@
 #!/usr/bin/env python3
-"""Regression test: radiation exchange that is ~zero must change ~nothing.
+"""Radiation exchange that is close to zero must change the temperatures by almost nothing.
 
-Convex-shape drift. The coupled CPU run solves the whole mesh on the SIMD-batch
-integrator and then re-integrates every face carrying ANY indirect flux (the
-default selection threshold is 0 K). Until 2026-09-24 that re-integration used
-the SCALAR integrator, whose flux sampling lags by half a substep, so a
-selected face moved by the two solvers' difference whatever its indirect flux:
-0.26 K on Justitia TWG Case 3, where the exchange is <= 2.4e-5 W/m^2.
+A coupled CPU run solves the whole mesh on the SIMD-batch integrator and then
+re-solves every face that carries any indirect flux (in the default coupling mode
+the selection threshold coupling_select_dt is 0 K). The re-solve must use the same
+integrator, or a selected face moves by the difference between two integrators
+whatever its indirect flux.
 
-The test body is the shipped DAMIT Justitia shape, which is strictly convex:
-its view factors are zero except for a few near-coplanar facet pairs, so a
-handful of faces ARE selected (the test refuses to pass if none is -- that
-would be vacuous) while the physical effect of the exchange is below 1e-4 K.
+The body is the shipped DAMIT shape model of asteroid 269 (MESH), which is strictly
+convex: its view factors are zero except for a few near-coplanar facet pairs, so a
+few faces are selected while the physical effect of the exchange is below 1e-4 K.
+The test fails if no face is selected, since it would then check nothing.
 
-Both arms pin ``thermal.seed_anchor: warm``. With radiation on, the engine
-falls back from the derived seed anchor to the warm one on EVERY face
-(``seed_forcing_radiation_coupled``), a spin-up choice that leaves ~1 mK after
-the equilibration here and is not the exchange path; pinning it makes the two
-arms start from the same state, so the comparison isolates the re-thermal.
+Both runs pin ``thermal.seed_anchor: warm``, because with radiation on the engine
+replaces the derived seed anchor by the warm one on every face
+(``seed_forcing_radiation_coupled``). Both also pin ``thermal.seed_indirect: off``,
+because the default ``series`` re-solves each column's spin-up with indirect flux
+only when radiation is on, and the spin-up difference left after 20 equilibration
+orbits would exceed the tolerance.
 
-Both arms also pin ``thermal.seed_indirect: off``. Since v1.1 the default is
-``series``, which in a radiation-coupled run re-solves EVERY column's spin-up
-from its absorbed flux plus the first radiation solution's indirect flux; with
-radiation off it is inert. Under the default the two arms therefore start from
-different spin-up states, and the residual is spin-up memory, not exchange,
-measured 2026-10-29 on this shape: max |dT| 6.46 mK after 20 equilibration
-orbits, 2.94 mK after 40 and 0.85 mK after 80, on ~1,100 faces of which only 4
-carry any indirect flux. With the seed pinned off, the same comparison gives
-1.53e-5 K, the value this gate was written against.
+Passes when all 144 frames are written and every face of every frame agrees
+between radiation on and off to within ``--tol`` (default 1e-4 K), on the default
+CPU (SIMD-batch) solver. Exits 0 on pass and 1 otherwise.
 
-Pass: every frame of every face within ``--tol`` (default 1e-4 K) between
-radiation on and radiation off, on the default CPU (SIMD-batch) solver.
-
-Usage:  python3 scripts/test_rethermal_zero_exchange.py \\
+Usage:  python3 scripts/test_rethermal_zero_exchange.py
             --exe build/bin/ptm_thermal_sim --workdir <scratch dir>
-Stdlib only. Exit 0 = pass.
 """
 from __future__ import annotations
 
@@ -49,6 +39,7 @@ import subprocess
 import sys
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Shape model, spin period [h], output steps per rotation, and the radiation-off config
 MESH = os.path.join(_REPO, "data", "horizons_cache", "bodies", "269_Justitia_(A887_SA)",
                     "shape.obj")
 PERIOD_H = 33.1296
@@ -83,6 +74,11 @@ BASE = {
 
 
 def run(exe, cfg, wd, label, extra=()):
+    """Run the engine on ``cfg`` with output in ``wd``/``label``.
+
+    Returns the output directory and the log text. Raises SystemExit if the
+    engine exits with a nonzero code.
+    """
     out = os.path.join(wd, label)
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out)
@@ -101,6 +97,7 @@ def run(exe, cfg, wd, label, extra=()):
 
 
 def frames(rundir):
+    """Per-step temperature frames of a run in index order, each a tuple of per-face values [K]."""
     d = os.path.join(rundir, "temperature")
     names = sorted((n for n in os.listdir(d) if re.fullmatch(r"temperature_\d+\.bin", n)),
                    key=lambda n: int(n[len("temperature_"):-4]))
@@ -113,6 +110,7 @@ def frames(rundir):
 
 
 def main():
+    """Run radiation off and on and compare every frame. Returns 0 on pass and 1 on fail."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--exe", default=os.path.join(_REPO, "build", "bin", "ptm_thermal_sim"))
     ap.add_argument("--workdir", required=True)
@@ -131,6 +129,7 @@ def main():
                            "max_coupling_iterations": 10, "coupling_temp_threshold": 0.5}
     on, log = run(exe, on_cfg, wd, "radon")
 
+    # Faces selected for re-thermal and the integrator used, from the log
     sel = [int(m) for m in re.findall(r"Re-running thermal model for (\d+) faces", log)]
     path = re.findall(r"RE-THERMAL \(radiation coupling\): (\S+)", log)
     print("  re-thermal selections %s, path %s" % (sel, sorted(set(path))))

@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
-"""Wall-time split per arm from PTM_TIMING_JSON (Ada 2026-11-08). usage: timing.py ARM [ARM ...]
-radiosity = radiosity_sweep; thermal = thermal_whole_mesh + rethermal; illumination; total; coupling sweeps."""
+"""Print a Markdown table of engine wall times per run.
+
+usage: timing.py RUN [RUN ...]
+
+Reads runs/<RUN>.timing.json in the study directory (written with PTM_TIMING_JSON)
+and prints the total, radiosity_sweep, thermal (thermal_whole_mesh plus rethermal)
+and illumination wall times [s] and the number of coupling iterations.
+"""
 import sys, json, os
 R = '/Users/paha3326/projects/spinup_2026-11-08/runs'
 print('| arm | total s | radiosity s | thermal s (whole-mesh + re-thermal) | illumination s | sweeps |')

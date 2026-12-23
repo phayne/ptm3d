@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
-"""
-Convert PTM3D per-face statistics binaries to Cloud Optimized GeoTIFFs (COGs).
+r"""Convert PTM3D per-face statistics files to Cloud Optimized GeoTIFFs (COGs).
 
-Generic across PTM3D runs: takes a mesh, a statistics/ directory, and an
-output directory; writes one COG per available stats field. Site-centered
-polar stereographic when |lat| > 70 everywhere; equirectangular otherwise.
+Reads a mesh (.ply) and a statistics/ directory and writes one COG per available
+statistics field to the output directory, and a derived permanent-shadow mask
+(psr_mask.tif) when direct_solar_max is present. The grid is polar stereographic
+when every face lies poleward of 70 degrees in one hemisphere and equirectangular
+otherwise, with the central meridian from --fixed-meridian (default 0). The pixel
+size is estimated from the face spacing unless --resolution or --resolution-m is
+given. Ice products are exported as their retention record classifies them
+(ptm.ice_products). Needs rasterio, and GDAL for the export. Exits 0 when every
+field is written or skipped, 1 when an argument or input is invalid or any field
+fails, and 2 when rasterio cannot be imported or the arguments do not parse.
 
-Example:
+Example::
 
-    python3 \\
-        scripts/ptm3d_stats_to_cog.py \\
-        --mesh   <RUN_DIR>/mesh.ply \\
-        --stats  <RUN_DIR>/statistics \\
-        --output <RUN_DIR>/cog
-
-Default resolution is auto-estimated from face spacing. For the polar landing-site 1 m/px
-meshes pass ``--resolution-m 1`` to force 1 m pixels (matches the colleague's
-example COGs).
+    python3 scripts/ptm3d_stats_to_cog.py --mesh <RUN_DIR>/mesh.ply \
+        --stats <RUN_DIR>/statistics --output <RUN_DIR>/cog --resolution-m 1
 """
 
 import argparse
@@ -53,12 +52,20 @@ from ptm import ice_products
 
 
 def _expected_field_files(stats_dir=None):
-    """All (field_name, basename) pairs the converter knows about.
+    """Field names and file names of every field the converter can export.
 
-    ``stats_dir`` adds this run's subsurface temperature maps. They are not in
-    ``STATISTICS_FIELDS`` and cannot be -- their names carry the depth, so the
-    set belongs to the run -- and without them a run that asked for depth maps
-    would silently export only its surface products.
+    Parameters
+    ----------
+    stats_dir : str or pathlib.Path, optional
+        Statistics directory whose subsurface temperature maps are added. Their
+        names carry the depth, so they are found per run and are not in
+        ``STATISTICS_FIELDS``.
+
+    Returns
+    -------
+    list of (str, str)
+        ``(field_name, file_name)``: ``<base>.bin`` for a scalar field, and
+        ``<base>_<stat>.bin`` for each statistic in ``STAT_TYPES`` otherwise.
     """
     catalog = dict(STATISTICS_FIELDS)
     if stats_dir is not None:
@@ -74,12 +81,19 @@ def _expected_field_files(stats_dir=None):
 
 
 def _declared_nodata_faces(tif_path):
-    """``PTM_FACES_NAN`` from an existing raster's band 1, or -1.
+    """Number of faces without a value declared by an existing raster.
 
-    -1 for "this file does not say" -- it predates the census tags, or it
-    cannot be opened. -1 never equals a face count, so the caller re-exports,
-    which is the safe direction: a mask that does not declare its unresolved
-    population may well be one that stamped it "not permanently shadowed".
+    Parameters
+    ----------
+    tif_path : str or pathlib.Path
+        Existing GeoTIFF.
+
+    Returns
+    -------
+    int
+        The ``PTM_FACES_NAN`` tag of band 1, or -1 when the tag is missing or the
+        file cannot be opened. -1 never equals a face count, so the caller
+        re-exports such a file.
     """
     try:
         with rasterio.open(tif_path) as ds:
@@ -89,12 +103,25 @@ def _declared_nodata_faces(tif_path):
 
 
 def _interpolated_labels(tif_path, field_name):
-    """True when ``field_name`` is categorical and the raster at ``tif_path``
-    does not declare the nearest-face mapping in its ``PTM_RESAMPLING`` band
-    tag: it was written before PTM-983 and its pixels are interpolated labels
-    (values such as 0.4 in a 0/1 mask). An unreadable file counts as stale,
-    the safe direction. Once re-exported the tag is present, so ``--resume``
-    skips it from then on."""
+    """Whether an existing categorical raster holds interpolated labels.
+
+    A categorical field is exported from the nearest face, and the band then
+    carries a ``PTM_RESAMPLING`` tag starting with ``categorical``. A raster
+    without it has interpolated values, such as 0.4 in a 0/1 mask.
+
+    Parameters
+    ----------
+    tif_path : str or pathlib.Path
+        Existing GeoTIFF.
+    field_name : str
+        Field the raster holds.
+
+    Returns
+    -------
+    bool
+        True when the field is categorical and band 1 lacks the tag, or the
+        file cannot be opened. False for a field that is not categorical.
+    """
     if not is_categorical(field_name):
         return False
     try:
@@ -106,6 +133,7 @@ def _interpolated_labels(tif_path, field_name):
 
 
 def main():
+    """Export every requested field and the PSR mask, and exit 1 if any export fails."""
     parser = argparse.ArgumentParser(
         description="Convert PTM3D statistics .bin files to COG GeoTIFFs",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -186,18 +214,14 @@ def main():
                              "outside the circular mesh).")
     args = parser.parse_args()
 
+    # A comparison with a non-finite threshold or clip radius is False for every
+    # face, which would mark no face permanently shadowed.
     if not np.isfinite(args.psr_threshold):
-        # Every comparison against a non-finite threshold is False, so this
-        # would have produced a silent "nothing here is permanently shadowed"
-        # map from a perfectly good run.
         sys.exit(f"ERROR: --psr-threshold must be finite, not "
                  f"{args.psr_threshold!r}")
     if args.psr_clip_radius_km is not None and not (
             np.isfinite(args.psr_clip_radius_km)
             and args.psr_clip_radius_km > 0.0):
-        # The same hazard one flag over: `hypot(...) < nan` is False for every
-        # face, and so is `< 0`, so the clip would have emptied the mask and
-        # reported "nothing here is permanently shadowed" just as quietly.
         sys.exit(f"ERROR: --psr-clip-radius-km must be a positive finite "
                  f"number, not {args.psr_clip_radius_km!r}")
 
@@ -220,7 +244,7 @@ def main():
         sys.exit(f"ERROR: stats directory not found: {stats_dir}")
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Load mesh + derive face lat/lon
+    # Mesh and face latitudes and longitudes
     t0 = time.time()
     print(f"[1/4] Loading mesh from {mesh_path} ...", flush=True)
     mesh = read_ply_mesh_minimal(mesh_path)
@@ -228,7 +252,7 @@ def main():
     print(f"      {n_faces} faces, {mesh['n_vertices']} vertices "
           f"({time.time() - t0:.1f}s)", flush=True)
 
-    # Body radius
+    # Body radius: --body-radius, else detected from the mesh, else the Moon
     if args.body_radius is not None:
         body_radius = float(args.body_radius)
         body_label = f"user ({body_radius:.0f} m)"
@@ -242,7 +266,7 @@ def main():
             body_label = f"Moon default ({body_radius:.0f} m)"
     print(f"      body radius: {body_label}", flush=True)
 
-    # Resolution
+    # Pixel size [deg]: --resolution-m, else --resolution, else from the face spacing
     if args.resolution_m is not None:
         resolution_deg = float(args.resolution_m) / body_radius * (180.0 / np.pi)
         res_label = f"{args.resolution_m} m -> {resolution_deg:.6g} deg"
@@ -264,7 +288,7 @@ def main():
     if not have_names:
         sys.exit("ERROR: no stats binaries with non-NaN data found")
 
-    # Pick fields
+    # Requested fields that exist, with a warning for the others
     if args.fields:
         requested = set(args.fields)
         missing = requested - have_names
@@ -275,7 +299,7 @@ def main():
     else:
         targets = sorted(have_names)
 
-    # Resolve --fixed-meridian
+    # Central meridian: a number, or auto, site or sitecentered for one chosen from the mesh
     fm = args.fixed_meridian
     if isinstance(fm, str) and fm.lower() in ('auto', 'site', 'sitecentered'):
         forced_center_lon = None
@@ -310,15 +334,10 @@ def main():
     # Export
     print(f"[3/4] Writing COGs to {output_dir} ...", flush=True)
     fields_to_basename = dict(_expected_field_files(stats_dir))
-    # What the run recorded about each depth: the depth asked for and the
-    # residual left after moving to the nearest depth it solves on. Read ONCE,
-    # and empty when the run wrote no manifest -- in which case each raster
-    # still carries the depth from its own file name, and no other depth is
-    # invented.
+    # Requested depth and residual of each depth map from the run's manifest. Without
+    # a manifest each band reports only the depth in its file name.
     depth_manifest = depth_entries(stats_dir)
-    # Counted over what will ACTUALLY be written, not over what exists: with
-    # `--fields temperature_avg` on a run with two depths, counting the
-    # available set announced six depth bands and wrote none of them.
+    # Count the depth maps among the fields to be written, not among those present
     n_depth_fields = sum(1 for f in targets if depth_band_tags(f))
     if n_depth_fields:
         print(f"      subsurface temperature maps: {n_depth_fields} band(s)"
@@ -334,12 +353,9 @@ def main():
         bin_name = fields_to_basename[field_name]
         bin_path = stats_dir / bin_name
         out_path = output_dir / f"{field_name}.tif"
-        # An ice file is exported as what its record says it is
-        # (ptm.ice_products), never as what its name used to mean: the
-        # retention product only when it matches the checksum in
-        # ice_retention.txt; an ice_depth.bin with no record as the legacy
-        # flux depth it is; a file whose criterion cannot be established not
-        # at all (FAIL, with the reason).
+        # Ice files follow their retention record (ptm.ice_products). A file whose
+        # criterion cannot be verified is not exported (FAIL), and ice_depth.bin
+        # without a record is written as ice_depth_flux_legacy.tif.
         if bin_name in ice_products.RETENTION_FILES:
             prov = ice_products.provenance(stats_dir, bin_name)
             if prov is not None and prov.criterion == ice_products.UNVERIFIED:
@@ -356,13 +372,10 @@ def main():
         face_values = read_binary_data(bin_path, n_faces)
 
         if args.resume and out_path.is_file():
-            # ⛔ The main band alone is not a complete product. `export_field`
-            # writes the band first and the `+inf` companion second, and the
-            # band has ALREADY had the unresolved pixels stamped to nodata --
-            # so resuming past a pair that was interrupted between the two
-            # writes leaves that population unrecoverable, which is the failure
-            # the companion exists to prevent. Re-export when the field carries
-            # +inf and the companion is missing.
+            # An existing raster is re-exported when the field has +inf faces and
+            # the companion layer is missing, or when its labels were interpolated.
+            # export_field writes the band, with those pixels set to nodata, before
+            # the companion, so a band alone may come from an interrupted export.
             needs_companion = (
                 face_values is not None
                 and int(np.isposinf(np.asarray(face_values,
@@ -411,33 +424,23 @@ def main():
               flush=True)
         written += 1
 
-    # Derived PSR-mask layer: permanently-shadowed faces (direct_solar_max <
-    # threshold over the integration window), optionally clipped to a core
-    # radius to drop the mesh-edge ring where boundary faces read 0 from
-    # incomplete illumination. Generated automatically when direct_solar_max
-    # is present (the standard stats loop only handles raw fields, not this
-    # derived layer). Disable with --no-psr-mask.
+    # Derived PSR mask (psr_mask_values): 1 where direct_solar_max is below
+    # --psr-threshold [W m^-2], 0 at or above it, and nodata where it is not finite.
+    # --psr-clip-radius-km sets faces with a value beyond that radius to 0, to drop
+    # edge faces with incomplete illumination. Skipped with --no-psr-mask.
     if not args.no_psr_mask and 'direct_solar_max' in have_names:
         out_path = output_dir / "psr_mask.tif"
         dmax = read_binary_data(stats_dir / "direct_solar_max.bin", n_faces)
-        # ⛔ Read BEFORE the resume check. A psr_mask.tif written by the old
-        # rule has its unresolved facets stamped 0 = "not permanently
-        # shadowed", and resuming past it would keep that answer forever in
-        # every already-converted output directory. Re-export when the source
-        # carries a facet with no value; skip, exactly as before, when it does
-        # not -- which is every product on disk today.
+        # With --resume an existing mask is re-exported when the source has faces
+        # without a value and the mask does not declare the same number in its
+        # PTM_FACES_NAN tag (an older mask set those faces to 0), or when its labels
+        # were interpolated. A mask that declares the same number is kept, so
+        # repeated --resume passes do not rewrite it.
         n_nonfinite_src = (0 if dmax is None else
                            int((~np.isfinite(np.asarray(
                                dmax, dtype=np.float64))).sum()))
-        # ...but only once. An existing raster that already declares the same
-        # unresolved population in its PTM_FACES_NAN band tag was written by
-        # this rule and is correct, so `--resume` still skips it -- otherwise
-        # the campaign watcher, which resumes on every pass, would re-export a
-        # multi-million-face mask forever.
         stale_rule = bool(n_nonfinite_src) and (
             _declared_nodata_faces(out_path) != n_nonfinite_src)
-        # A mask written before PTM-983 holds interpolated values between 0
-        # and 1 along every shadow edge; redo it once, as above.
         interpolated = (out_path.is_file()
                         and _interpolated_labels(out_path, 'psr_mask'))
         if (args.resume and out_path.is_file() and not stale_rule
@@ -463,6 +466,8 @@ def main():
                 unresolved = np.isnan(psr)
                 clip_note = ""
                 if args.psr_clip_radius_km is not None:
+                    # Distance from the mean face latitude and longitude, local
+                    # equirectangular approximation [km]
                     flat = np.asarray(mesh['face_latitudes'], dtype=np.float64)
                     flon = np.asarray(mesh['face_longitudes'], dtype=np.float64)
                     lat0 = float(flat.mean())
@@ -471,21 +476,14 @@ def main():
                           * np.cos(np.radians(lat0)) / 1000.0)
                     nn = np.radians(flat - lat0) * body_radius / 1000.0
                     inside = np.hypot(ee, nn) < args.psr_clip_radius_km
-                    # Unchanged for a facet that HAS a value: beyond the clip
-                    # radius it reports "not permanently shadowed". A facet
-                    # with NO value stays no data -- the clip is a statement
-                    # about where the mesh edge is, not a measurement that
-                    # could resolve a facet the run never resolved.
+                    # Faces with a value outside the radius become 0. Faces without one stay nodata.
                     psr = np.where(inside | unresolved, psr, 0.0)
                     clip_note = f", r<{args.psr_clip_radius_km:g} km"
                 n_psr = int(np.count_nonzero(psr == 1.0))
                 n_unresolved = int(np.count_nonzero(unresolved))
                 if n_unresolved:
-                    # Never silent: this population is written as nodata, which
-                    # is invisible in a viewer that hides nodata, and it is
-                    # exactly the population a PSR map is read for. The three
-                    # sentinels are counted separately here because the raster
-                    # cannot keep them apart -- a 0/1 mask has one spare state.
+                    # Report these faces by kind, since the mask stores NaN, +inf
+                    # and -inf alike as nodata
                     d64 = np.asarray(dmax, dtype=np.float64)
                     print(f"      WARNING: {n_unresolved} of {n_faces} faces "
                           f"carry a non-finite direct_solar_max "

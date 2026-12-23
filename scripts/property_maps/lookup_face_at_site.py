@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""
-Find the mesh face nearest a given (lat, lon) on a PTM3D PLY mesh and print
-the per-face statistics computed by `compute_statistics: true`.
+"""Print the per-face statistics of the mesh face nearest a latitude and longitude.
 
-Statistics directory layout (per writeStatisticsBinary):
-  <stats-dir>/<datatype>_<avg|max|min>.bin   — uint32 N + N float32 values
-  datatypes: temperature, illumination, direct_solar, primary_reflected,
-             primary_ir, ice_depth (avg only).
+Reads a binary little-endian PLY mesh whose face records hold only a uchar count
+and three int32 indices. The run's own mesh.ply also carries latitude and
+longitude on its faces and is not read correctly. The nearest face is the one whose
+center direction is closest to the target direction. For that face it prints the
+max, avg and min of temperature, illumination, direct_solar, primary_reflected and
+primary_ir from <stats-dir>/<field>_<stat>.bin (uint32 count, then float32 values),
+and the ice depth from ice_depth.bin labeled by its retention record, or from
+ice_depth_avg.bin when only that exists. Distances are in meters on a sphere of
+--body-radius (default 1737400 m): the great-circle distance to the face center and
+the center's height above the sphere. Exits 1 when the mesh or statistics directory
+is missing or a face is not a triangle.
 
 Usage:
-  python lookup_face_at_site.py \
-      --mesh data/dem/<region>/<site>.ply \
-      --stats-dir output/mm_site1_yearly/statistics \
-      --lat -84.36705 --lon 39.14019
+  python lookup_face_at_site.py --mesh <mesh>.ply --stats-dir <run>/statistics
+      --lat <deg> --lon <deg> [--body-radius <m>]
 """
 from __future__ import annotations
 
@@ -30,7 +33,17 @@ from ptm import ice_products  # noqa: E402
 
 
 def parse_ply_header(path: Path):
-    """Return (header_size_bytes, n_vertices, n_faces, vertex_dtype, has_face_lat_lon)."""
+    """Parse a PLY header.
+
+    Returns
+    -------
+    header_size : int
+        Bytes up to and including ``end_header``.
+    n_vertices, n_faces : int
+        Element counts.
+    vertex_dtype : numpy.dtype
+        Little-endian record of the vertex properties with known scalar types.
+    """
     with open(path, "rb") as f:
         n_v = n_f = None
         props_v = []
@@ -46,7 +59,6 @@ def parse_ply_header(path: Path):
             elif line.startswith("element face"):
                 n_f = int(line.split()[2]); in_v = False; in_f = True
             elif line.startswith("property") and in_v:
-                # property TYPE NAME
                 parts = line.split()
                 props_v.append((parts[1], parts[2]))
             elif line.startswith("property") and in_f:
@@ -65,6 +77,10 @@ def parse_ply_header(path: Path):
 
 
 def read_vertices(path: Path):
+    """Read the vertex records.
+
+    Returns the records, the vertex and face counts, and the byte offset of the faces.
+    """
     header_size, n_v, n_f, vdtype = parse_ply_header(path)
     with open(path, "rb") as f:
         f.seek(header_size)
@@ -73,10 +89,9 @@ def read_vertices(path: Path):
 
 
 def read_faces_indices(path: Path, face_data_offset: int, n_f: int):
-    """Read face vertex indices. PLY face format: uchar count + count*int32 indices."""
+    """Read ``n_f`` face records of 13 bytes each: a uchar count and three int32 indices."""
     with open(path, "rb") as f:
         f.seek(face_data_offset)
-        # For triangulated mesh, each face is 1 + 3*4 = 13 bytes
         raw = f.read(n_f * 13)
     arr = np.frombuffer(raw, dtype=np.dtype([('count', '<u1'),
                                               ('a', '<i4'),
@@ -86,6 +101,7 @@ def read_faces_indices(path: Path, face_data_offset: int, n_f: int):
 
 
 def read_stat(path: Path) -> np.ndarray:
+    """Read a statistics file: a uint32 count, then that many float32 values."""
     with open(path, "rb") as f:
         n = struct.unpack("<I", f.read(4))[0]
         arr = np.frombuffer(f.read(n * 4), dtype="<f4")
@@ -93,6 +109,7 @@ def read_stat(path: Path) -> np.ndarray:
 
 
 def main() -> int:
+    """Find the nearest face and print its statistics. Returns 0."""
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mesh", required=True)
     ap.add_argument("--stats-dir", required=True)
@@ -112,7 +129,7 @@ def main() -> int:
     v, n_v, n_f, faces_offset = read_vertices(mesh_path)
     print(f"  vertices: {n_v:,}   faces: {n_f:,}")
 
-    # Compute face centers from vertex indices
+    # Face centers, and their directions from the body center
     print("  reading faces...")
     faces = read_faces_indices(mesh_path, faces_offset, n_f)
     if not np.all(faces['count'] == 3):
@@ -125,7 +142,7 @@ def main() -> int:
     cr = np.sqrt(cx*cx + cy*cy + cz*cz)
     cx_n, cy_n, cz_n = cx/cr, cy/cr, cz/cr
 
-    # Target unit vector
+    # Direction of the target, and the face with the largest cosine to it
     rl, rln = math.radians(args.lat), math.radians(args.lon)
     tx = math.cos(rl) * math.cos(rln)
     ty = math.cos(rl) * math.sin(rln)
@@ -165,8 +182,7 @@ def main() -> int:
                 row.append("oob")
         print(f"  {dtype:<20s}  max={row[0]:>10s}  avg={row[1]:>10s}  min={row[2]:>10s}")
 
-    # Ice depth (single file, no avg/max/min split). Falls back to the legacy
-    # ice_depth_avg.bin if the new file isn't present.
+    # Ice depth: ice_depth.bin (one value per face), else the older ice_depth_avg.bin
     new_p = stats_dir / "ice_depth.bin"
     legacy_p = stats_dir / "ice_depth_avg.bin"
     if new_p.exists():
@@ -176,8 +192,8 @@ def main() -> int:
             v_str = "nan" if math.isnan(v_) else f"{v_:.5f} m  ({v_*100:.2f} cm)"
         else:
             v_str = "oob"
-        # What the file is, from its record, not from its name: the retention
-        # depth only when it matches the checksum in ice_retention.txt.
+        # Label from the retention record (ptm.ice_products). The value is withheld
+        # when the criterion cannot be verified.
         prov = ice_products.provenance(stats_dir, "ice_depth.bin")
         cls_prov = ice_products.provenance(stats_dir, "ice_retention_class.bin")
         if prov.criterion == ice_products.LEGACY_FLUX:
@@ -188,8 +204,8 @@ def main() -> int:
             tag = ("[ice-table depth after the retention age; class file "
                    + ("missing" if cls_prov is None else "UNVERIFIED: " + cls_prov.reason) + "]")
         else:
-            # The class decides what the depth means: on a face with no ice
-            # within the column it is the column bottom, a bound.
+            # The retention class gives the meaning of the depth. With no ice in the
+            # column it is the column bottom, a lower bound.
             cls = read_stat(stats_dir / "ice_retention_class.bin")
             tag = "[not evaluated]"
             if fi < cls.size and not math.isnan(cls[fi]):

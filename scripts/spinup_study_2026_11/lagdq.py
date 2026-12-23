@@ -1,19 +1,31 @@
 #!/usr/bin/env python3
-"""Lagged-vs-converged indirect flux (Ada 2026-11-09; Fermi step 1, no new physics).
-usage: lagdq.py WIN
-TRUTH = series/TRf64_<win>.ids (eq 64, converged, full-span re-seed): the last 3000 steps are the E24 grid.
-LAG   = series/LAG1_E24_<win>.ids (eq 24, ONE coupling sweep: the series a frozen history would carry).
-Reports, per face class (from the radiation-off truth TR64_<win>) and per lunation of the 24-lunation history:
-  dq/q = <q_lag>/<q_conv> - 1 of the lunation-mean (and history-mean) indirect flux, for faces with <q_conv> > 0.05 W/m2;
-  candidate (a): rescale the lag per face by <q_conv>/<q_lag> measured on the last N_fine eq lunations (N_fine = 2, 4, 8);
-  split into the visible and IR bands.
-Pass guide (Fermi): |dq/q| <~ 2.5% for N_fine = 4, <~ 4% for N_fine = 8."""
+"""Compare a lagged indirect-flux series with the converged one, face by face.
+
+usage: lagdq.py WIN [LAG_NAME]
+
+Reads two indirect-flux series (PTMIDS01 files, as written with the engine's
+PTM_INDIRECT_SERIES_OUT) from series/ in the study directory: the converged series
+of a run with 64 equilibration lunations, whose last 3000 steps match the 24
+equilibration lunations and the window of the second run, and the lagged series
+LAG_NAME of a 24-lunation run after a single coupling sweep (3000 steps). Faces
+are grouped by the illumination classes (score.classes) of a radiation-off run.
+For the total flux and each band, and for N = 2, 4 and 8, it prints per class the
+median of dq/q = <q_lag>/<q_conv> - 1 over the first 24 - N lunations and the 90th
+and 99th percentiles of |dq/q|, for faces with <q_conv> > 0.05 W m^-2. It then
+prints the same after each face's lagged series is scaled by its converged-to-lagged
+mean ratio over the last N lunations, and the mesh median of dq/q in each lunation.
+"""
 import sys, numpy as np
 sys.path.insert(0, '/Users/paha3326/projects/spinup_2026-11-08/tools'); import score as S
 K = '/Users/paha3326/projects/spinup_2026-11-08'
 
 
 def load(p):
+    """Read a PTMIDS01 indirect-flux series.
+
+    Returns a dict with the total flux 'tot', and the bands 'vis' and 'ir' when the
+    file has them, each of shape (nF, nT) [W m^-2], and the first step index 'lo'.
+    """
     raw = open(p, 'rb').read()
     assert raw[:8] == b'PTMIDS01'
     nF, nT, lo = np.frombuffer(raw[8:32], '<u8'); bands = raw[32]
@@ -28,10 +40,10 @@ Tr = load(f'{K}/series/TRf64_{w}.ids'); Lg = load(f'{K}/series/' + (sys.argv[2] 
 nE = Lg['tot'].shape[1]; assert nE == 3000, nE
 off = Tr['tot'].shape[1] - nE
 cls = S.classes(f'{S.R}/TR64_{w}')
-P = 120; nl = 24   # eq lunations of E24 (steps 0..2879), then the 120-step window
+P = 120; nl = 24   # steps per lunation, and lunations of equilibration before the 120-step window
 
 
-def lun(a, b0, b1):  # mean over eq lunations [b0, b1)
+def lun(a, b0, b1):  # per-face mean over equilibration lunations [b0, b1)
     return a[:, b0 * P:b1 * P].astype(float).mean(1)
 
 
@@ -44,7 +56,7 @@ for band in ('tot', 'ir', 'vis'):
         qc = C[:, hist].astype(float).mean(1); ql = L[:, hist].astype(float).mean(1)
         ok = qc > 0.05
         dq = ql / np.where(ok, qc, 1) - 1
-        # candidate (a): per-face ratio from the last N fine eq lunations
+        # Per-face scale factor from the means over the last N equilibration lunations
         rc = lun(C, nl - N, nl); rl = lun(L, nl - N, nl)
         ratio = np.where(rl > 1e-6, rc / np.maximum(rl, 1e-12), 1.0)
         dqa = ql * ratio / np.where(ok, qc, 1) - 1
@@ -57,7 +69,7 @@ for band in ('tot', 'ir', 'vis'):
                   f'{np.percentile(a,99)*100:.1f}% | rescaled med {np.median(dqa[mm])*100:+.1f}% |p90| {np.percentile(b,90)*100:.1f}% '
                   f'|p99| {np.percentile(b,99)*100:.1f}%;')
         print(s)
-    # per-lunation (season) mesh median of dq/q, all faces with q > 0.05
+    # Mesh median of dq/q in each lunation, faces with <q_conv> > 0.05 W m^-2
     row = []
     for k in range(nl):
         qc = lun(C, k, k + 1); ql = lun(L, k, k + 1); ok = qc > 0.05
