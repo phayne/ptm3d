@@ -509,13 +509,13 @@ defaults ($r$ = 5 µm, $\phi_{\mathrm{lag}}$ = 0.6, $\tau$ = 2). **Sputtering is
 barriered** (energetic ions reach cm depths; default since 2026-09-24). Deposition offsets a
 face's net loss (the lag then tends to $d^{\ast} = \ell\thinspace [J_0 f/(B - J_{\mathrm{sput}} f) - 1]$,
 where the face stops being a net source); deposition above the free-frost loss builds an
-unbarriered frost veneer, which replaces the legacy off-book layer overflow; in between
+unbarriered frost veneer; in between
 the face recycles what lands on it. Deposition never removes lag. The lag darkens the
 face, $A = A_{\mathrm{lag}} + (A_{\mathrm{mix}} - A_{\mathrm{lag}})\thinspace e^{-d/\delta_{\mathrm{opt}}}$
 ($\delta_{\mathrm{opt}}$ = 10 µm; $A_{\mathrm{lag}}$ = the non-ice endmember). Each step is
 integrated in closed form ($d + d^2/2\ell = \beta J_0 f t$ without deposition). At $t = 0$
-($d = 0$) every availability and albedo equals the legacy value bit for bit (checked at
-startup). The thermal inertia is unchanged (WARNING above 5 mm of lag); the veneer is
+($d = 0$) every availability and albedo equals its value without the lag, bit for bit
+(checked at startup). The thermal inertia is unchanged (WARNING above 5 mm of lag); the veneer is
 optically neutral. Snapshots add `lag_thickness_m`, `frost_veneer_kg_m2`,
 `substrate_ice_kg_m2`, `lag_nonice_mass_kg_m2`, `lag_class` (0 mixed, 1 frost veneer,
 2 sealed, $d > 10\ell$), `lag_regime` and `sublimation_availability`; `lag/lag_timeseries.csv`
@@ -537,7 +537,7 @@ ho_{\mathrm{ice}}(1 - \phi) v_m$`. The box deepens as `$h_g = \sqrt{h_{\mathrm{m
 ($h_{\mathrm{mm}}$ = 1 cm; $K_{99}$ = 3.84e-9 m$`^2`$/yr, Costello et al. 2021 Eq. 1 Case B, 99%;
 $h$ = 0.04 and $c$ = 1 UNVERIFIED), entraining column material at the $t = 0$ composition
 (booked as an external supply in the mass audit). The box starts at 1 cm, so `ice_mass`
-at $t = 0$ differs from the legacy 5 cm layer; the composition does not. Snapshots add
+at $t = 0$ differs from that of the fixed 5 cm layer; the composition does not. Snapshots add
 `box_nonice_volume_m3_m2` and `sputter_h2o_share`; `lag_regime` 4 = Spencer-absorbing.
 See Appendix D.6.6.
 
@@ -732,7 +732,7 @@ The worst point of the trust region was tested against two true re-solves (HIGH 
 - r = 2–3.1: peak-T p95 at most 0.095 K and HK at most 0.94%, against 0.28–0.58 K and 7–16% for the untrusted law.
 - Brightening faces (r < 0.8): 0.020 K and −0.55%.
 
-Each re-anchor costs about 10 ms of one thread. Re-anchors are counted in the summary, and the first one prints a WARNING. `--albedo-response-trust 0` reproduces the 65cd8c5 law.
+Each re-anchor costs about 10 ms of one thread. Re-anchors are counted in the summary, and the first one prints a WARNING. `--albedo-response-trust 0` never re-anchors: each face keeps its first anchor, the thermal run.
 
 **Garden-step subcycling.** In the refresh loop of the HIGH albedo-map phase-2 and phase-6 runs, one full refresh fired per step from about 500 kyr, triggered by two faces. The cause was not the temperature law. Those faces started as pure ice and had exhausted their gardening box: about 3e-5 kg/m² of ice remained, against 3.7e-8 m³/m² of non-ice. So their c and albedo are set by a flow-through balance of entrainment, deposition and sublimation that turns over within one epoch.
 
@@ -1008,12 +1008,12 @@ Albedo coupling (`--albedo-coupling`, `percentile`, `hapke-intimate`) refuses to
 | `--export-interval` $N$ | 100 | Export every $N$ epochs, plus the final state (0 = the final state only; earlier builds wrote nothing for 0). Snapshot $L$ is the state after exactly $L$ epochs ($`t = L\,\Delta t_{\mathrm{epoch}}`$); the last is labeled `--epochs`. `time_steps.txt` lists one time per snapshot; earlier builds wrote state fields after the epoch's super-step, up to one interval past the label, and omitted the final snapshot from `time_steps.txt`) |
 | `--max-superstep-epochs` $N$ | none | Cap one super-step at $N$ epochs (step-size refinement checks; the physical bound is the emission-weighted availability change) |
 | `--albedo-response` $L$ | `diurnal` | Temperature law at an albedo refresh: `diurnal` = the per-face diurnal-shape response of the thermal column (see *Diurnal-shape albedo response*); `rescale` = the legacy uniform ¼-power law (reproduces earlier products) |
-| `--albedo-response-trust` $X$ | 0.35 | Trust radius of the diurnal law in $\lvert \ln(r/r_a)\rvert$: beyond it a face is re-anchored by an exact periodic solve at its current $r$. 0 = never (the 65cd8c5 law, which runs +0.5 K / +15% HK warm at $r \approx 3$) |
+| `--albedo-response-trust` $X$ | 0.35 | Trust radius of the diurnal law in $\lvert \ln(r/r_a)\rvert$: beyond it a face is re-anchored by an exact periodic solve at its current $r$. 0 = never (each face keeps its first anchor, the thermal run, and the law then runs +0.5 K / +15% HK warm at $r \approx 3$) |
 | `--garden-subcycle-kappa` $K$ | 0.1 | Garden mode: a frost-free face whose box entrains more than $K$ of its ice within a step is integrated in substeps of at most $K$ × its turnover time. 0 = the single call, whose equilibrium on exhausted-box faces depends on the super-step length |
 | `--albedo-refresh-global` | off | Recompute the full diurnal cycle and transport, and rescale every face, at each albedo refresh (earlier). By default the refresh is face-local in the transport: every face whose albedo moved is rescaled as before, the diurnal cycle is recomputed (cheap), and the transport is updated source by source from cached raw sums, only for the sources whose emission or temperature moved beyond the tolerance (see below). Implied by `--sputter-legacy-escape-only` |
 | `--albedo-refresh-fraction` $F$ | 0 | Face-local refresh: rescale only faces whose albedo deviation exceeds $F$ × `--albedo-update-threshold`. The default 0 rescales every face that moved, as the global refresh does; $F > 0$ is faster but re-bases faces at different times, face-scale jitter that the albedo feedback amplifies |
 | `--albedo-refresh-tolerance` $\epsilon$ | $10^{-2}$ | Face-local refresh: sources left un-updated may differ from the current source field by at most $\epsilon$ of the total emission (emission change plus emission × relative temperature change) and $\epsilon$ of the total area in relative temperature change (0 = update every source that changed; with $F = 0$ this reproduces the global refresh) |
-| `--no-sputter-operator-cache` | off | Recompute the sputtered-H$`_2`$O transport kernel (per-pair $K_0$, taper and spatial-index query) at every refresh, as builds up to 683f1cc did (byte-identical to them). By default the fixed-launch-temperature operator is built once per run and reused; see below) |
+| `--no-sputter-operator-cache` | off | Recompute the sputtered-H$`_2`$O transport kernel (per-pair $K_0$, taper and spatial-index query) at every refresh, which is slower. By default the fixed-launch-temperature operator is built once per run and reused (see below) |
 | `--no-albedo-step-limit` | off | Legacy step: super-steps are not ended when a face's albedo would pass `--albedo-update-threshold`, so the temperature refresh can lag by a whole step and the answer depends on the step size. Implied by `--sputter-legacy-escape-only`. By default, with `--albedo-coupling`, each super-step ends at the first epoch count whose predicted albedo deviation (from the albedo the temperatures correspond to) exceeds the threshold (bisection on the closed-form step), so every refresh fires within one epoch of being due |
 | `--no-lag-barrier` | off | Legacy well-mixed layer (lost ice becomes non-ice volume; no diffusion barrier), for comparison. Implied, with a WARNING, by `--superstep-legacy-deposition` and `--sputter-legacy-escape-only` |
 | `--lag-barrier-length` $\ell$ | Knudsen value (4.23e-6 m) | Barrier length [m] directly |

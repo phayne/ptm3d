@@ -163,7 +163,7 @@ observed UTC  emitted UTC (at body)  steps  shift deg  obs lat  obs lon  phase d
 ```
 
 At 12:00 UTC the disk brightness temperature is 119.2 K, about 4 K above the mean surface
-temperature of the visible disk weighted by projected area. A few minutes after Europa leaves
+temperature of the visible disk weighted by solid angle. A few minutes after Europa leaves
 Jupiter's shadow it is 107.7 K, and the flux is about a third of its value at 12:00 UTC.
 
 The next block draws the hemisphere that faces Earth at the same two times, centered on the

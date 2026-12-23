@@ -160,7 +160,7 @@ For a band (`--band-um` or `--response`, `observe.band_emission`):
 | `mean_radiance_w_m2_sr` | W m<sup>−2</sup> sr<sup>−1</sup> | Flux divided by the solid angle of the visible faces |
 | `tb_k` | K | Band brightness temperature of the disk |
 | `tb_thermal_k` | K | The same without the reflected sunlight |
-| `mean_temperature_k` | K | Mean surface temperature of the visible disk, weighted by projected area |
+| `mean_temperature_k` | K | Mean surface temperature of the visible disk, weighted by the solid angle of each face |
 | `reflected_fraction_disk` | none | Reflected over thermal flux of the disk |
 | `reflected_fraction_max_face` | none | Largest ratio of reflected to thermal radiance on any visible face |
 | `omega_projected_sr` | sr | Solid angle of the visible faces |
