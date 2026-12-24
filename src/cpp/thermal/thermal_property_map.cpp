@@ -16,19 +16,6 @@ namespace thermal {
 
 namespace {
 
-/// cp(T) = cp0 + sum_j cpCoeff[j] T^(j+1) [J kg^-1 K^-1]. Values below 100 are replaced by
-/// 600 J kg^-1 K^-1, as in lunar_property_map_generator.
-double cpAtT(const ThermophysicalProperties& props, double T) {
-    double cp = props.cp0;
-    double T_pow = T;
-    for (size_t j = 0; j < props.cpCoeff.size(); ++j) {
-        cp += props.cpCoeff[j] * T_pow;
-        T_pow *= T;
-    }
-    if (cp < 100.0) cp = 600.0;
-    return cp;
-}
-
 /// Diurnal skin depth zs = sqrt(kappa P / pi) [m] of a column with e-folding depth H_face,
 /// with kappa from the exp(-z/L)-weighted means over depth,
 /// <k> = kd + (ks - kd) H/(H + L) and <rho> = rhod + (rhos - rhod) H/(H + L), and cp at
