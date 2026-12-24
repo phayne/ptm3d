@@ -2312,8 +2312,9 @@ void Model::run() {
             std::cerr << "\n*** THERMAL DEBUG: Output written to " << debug_output_path << " ***\n" << std::endl;
         }
     } catch (const std::exception& e) {
-        // Reported but not rethrown, so the caller sees a normal return
+        // T may be partly filled, so the caller must not use it
         std::cerr << "ERROR in thermal model: " << e.what() << std::endl;
+        throw;
     }
 }
 

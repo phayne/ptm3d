@@ -14,6 +14,15 @@
   `--calibrate-gpu` returns 5. Runs whose solves complete are unchanged. New test
   `test_gpu_solve_status` (GPU build, needs no device), run in CI.
 
+- **CPU scalar thermal: a failed column stops the run instead of reporting 200 K (exit code 1):**
+  on the scalar paths (`--no-simd-batch`, the streamed path, the scalar re-thermal), a facet
+  whose column model failed, or returned the wrong number of temperatures, used to be given a
+  constant 200 K at every step, with one ERROR line per facet and exit code 0. The exception
+  inside the column model (`Model::run`) was also caught and not passed on, so the caller saw a
+  normal return. The failure is now passed to the driver, which names the facet and stops with
+  exit code 1. No placeholder temperature is written anywhere. Runs whose columns complete are
+  unchanged.
+
 - **Removed: source files and a build option that nothing builds or loads:** the adaptive
   time-stepper factory `thermal_utils.h` (it included two headers that are not in the
   repository), the H-matrix profiler `profile_hmatrix.cpp` (no target), the unused copy of the

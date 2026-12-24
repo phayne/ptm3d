@@ -4811,8 +4811,9 @@ static void scoreSpinupCensusGpuBatch(thermal::EqSpinupCensus* census,
  * @param loc_column_face      Global facet index for the location column recorder, -1 for none
  * @param spinup_census        Spin-up census, or null
  * @return Surface temperature at each time [K]. Empty on empty input, NaN for a
- *         rejected warm start, 200 K after an exception or a wrong-size model
- *         output.
+ *         rejected warm start.
+ * @throws std::runtime_error if the column model fails or returns a wrong-size
+ *         output. No temperature is substituted, and callers stop the run.
  * @note fold_depth_map and spinup_census are set only by the two whole-mesh CPU
  * scalar drivers. The radiation-coupling re-thermal calls this function for a
  * subset of facets, and must neither add a second contribution to the
@@ -5043,23 +5044,20 @@ std::vector<double> runThermalModelWithMatchedTimes(
                 }
             }
         } else {
-            std::cerr << "ERROR: Unexpected thermal model output size: " 
-                      << model.T.rows() << "x" << model.T.cols() 
-                      << " (expected " << N << "xN_z)" << std::endl;
-            // 200 K placeholder, with the error above
-            std::fill(temps_out.begin(), temps_out.end(), 200.0);
+            throw std::runtime_error(
+                "the thermal model returned " + std::to_string(model.T.rows()) + " x " +
+                std::to_string(model.T.cols()) + " temperatures for " + std::to_string(N) +
+                " output times (latitude " + std::to_string(latitude) + " deg)");
         }
         
         return temps_out;
         
-    } catch (const std::exception& e) {
-        std::cerr << "Exception in thermal model: " << e.what() << std::endl;
+    } catch (const std::exception&) {
         // A facet that threw has no T(z) column. With a checkpoint requested it
         // is counted, so that the driver does not write the file.
         if (state && (state->in_column || state->out_column) && state->refusals)
             ++(*state->refusals);
-        temps_out.resize(N, 200.0);  // Default temperature
-        return temps_out;
+        throw;
     }
 }
 
@@ -5448,6 +5446,7 @@ bool runThermalModelsForAllFacesStreamed(
     thermal::ProgressBar progressBar(n_faces, "Thermal Simulation", 50, true);
 
     std::atomic<int> completed_faces{0};
+    std::atomic<bool> column_failed{false};   // a facet's column model failed
     std::atomic<bool> progress_done{false};
     JoiningThread progress_thread([&](){
         using namespace std::chrono_literals;
@@ -5509,13 +5508,22 @@ bool runThermalModelsForAllFacesStreamed(
                 st_ptr = &st;
             }
 
-            std::vector<double> temps = runThermalModelWithMatchedTimes(
-                face_flux, times, mesh->latitudes[f], config, /*equilibration_steps*/0,
-                face_qb, face_H, static_cast<long long>(f),
-                &seed_floor_faces, &anchor_census, st_ptr,
-                /*fold_depth_map=*/true,
-                /*loc_column_face=*/static_cast<long long>(f),
-                spinup_census.get());
+            std::vector<double> temps;
+            try {
+                temps = runThermalModelWithMatchedTimes(
+                    face_flux, times, mesh->latitudes[f], config, /*equilibration_steps*/0,
+                    face_qb, face_H, static_cast<long long>(f),
+                    &seed_floor_faces, &anchor_census, st_ptr,
+                    /*fold_depth_map=*/true,
+                    /*loc_column_face=*/static_cast<long long>(f),
+                    spinup_census.get());
+            } catch (const std::exception& e) {
+                #pragma omp critical
+                std::cerr << "ERROR: the thermal column of face " << f << " failed: "
+                          << e.what() << std::endl;
+                column_failed.store(true, std::memory_order_relaxed);
+                continue;
+            }
 
             if (ckpt.want_out && st.out_column) ckpt.scatterOut(f, st_out.data());
 
@@ -5552,6 +5560,11 @@ bool runThermalModelsForAllFacesStreamed(
               << std::fixed << std::setprecision(3)
               << (ms/1000.0) << " s (" << ms << " ms)" << std::endl;
 
+    if (column_failed.load()) {
+        std::cerr << "Error: at least one thermal column failed (see above). These faces "
+                     "have no temperatures, so the run stops." << std::endl;
+        return false;
+    }
     if (!ckpt.finish()) return false;
     if (!depthMapScalarGridCheckPassed("streamed CPU scalar")) return false;
 
@@ -27341,6 +27354,7 @@ int main(int argc, char** argv) {
                         // integrator is also the whole-mesh solver. Faces run in parallel.
                         thermal::ProgressBar rerun_progress(faces_to_rerun.size(), "Thermal re-run", 50, true);
                         std::atomic<int> rerun_completed{0};
+                        std::atomic<bool> rerun_failed{false};   // a facet's column model failed
 
                         // This call passes no per-face Qb, so with a heat-flow mask
                         // the selected faces are re-run at the scalar planet.Qb,
@@ -27365,29 +27379,38 @@ int main(int argc, char** argv) {
                             const double face_H = planet.face_H_overrides.empty()
                                                 ? -1.0
                                                 : planet.H_for_face(f);
-                            std::vector<double> new_temps = runThermalModelWithMatchedTimes(
-                                combined_flux[idx],
-                                times,
-                                latitude,
-                                thermal_config,
-                                equilibration_steps,
-                                /*Qb_override=*/-1.0,
-                                face_H,
-                                // The seed recorder and census stay off, since this
-                                // is a re-integration, not a new seed. The location
-                                // column recorder is on, so the depth CSV of these
-                                // faces matches their new surface temperatures.
-                                /*seed_record_face=*/-1,
-                                /*seed_floor_faces=*/nullptr,
-                                /*anchor_census=*/nullptr,
-                                /*state=*/nullptr,
-                                // The depth-map fold stays off: the map is a window
-                                // average, and folding again would add a second
-                                // contribution to iteration 0's. The depth CSV is a
-                                // per-frame series that is replaced, not accumulated.
-                                /*fold_depth_map=*/false,
-                                /*loc_column_face=*/static_cast<long long>(f)
-                            );
+                            std::vector<double> new_temps;
+                            try {
+                                new_temps = runThermalModelWithMatchedTimes(
+                                    combined_flux[idx],
+                                    times,
+                                    latitude,
+                                    thermal_config,
+                                    equilibration_steps,
+                                    /*Qb_override=*/-1.0,
+                                    face_H,
+                                    // The seed recorder and census stay off, since this
+                                    // is a re-integration, not a new seed. The location
+                                    // column recorder is on, so the depth CSV of these
+                                    // faces matches their new surface temperatures.
+                                    /*seed_record_face=*/-1,
+                                    /*seed_floor_faces=*/nullptr,
+                                    /*anchor_census=*/nullptr,
+                                    /*state=*/nullptr,
+                                    // The depth-map fold stays off: the map is a window
+                                    // average, and folding again would add a second
+                                    // contribution to iteration 0's. The depth CSV is a
+                                    // per-frame series that is replaced, not accumulated.
+                                    /*fold_depth_map=*/false,
+                                    /*loc_column_face=*/static_cast<long long>(f)
+                                );
+                            } catch (const std::exception& e) {
+                                #pragma omp critical
+                                std::cerr << "ERROR: the thermal column of face " << f << " failed in the "
+                                             "coupling re-thermal: " << e.what() << std::endl;
+                                rerun_failed.store(true, std::memory_order_relaxed);
+                                continue;
+                            }
 
                             #pragma omp critical
                             {
@@ -27403,6 +27426,11 @@ int main(int argc, char** argv) {
                             }
                         }
                         rerun_progress.finish();
+                        if (rerun_failed.load()) {
+                            std::cerr << "Error during the coupling re-thermal: at least one "
+                                         "thermal column failed (see above). Stopping." << std::endl;
+                            return 1;
+                        }
                     }
 
                     // Convergence check after the re-run: the largest change this
