@@ -130,11 +130,8 @@ export class RunViewer {
       : `Frames complete: ${rec.frames.map(f => `${f.field} ${f.found}/${f.expected}`).join(', ')}.`;
     // The completion state and the checks for older runs, each stated once, here only
     const done = `Completion: ${rec.completion.text}.`;
-    const legacy = !rec.legacy.ran ? ''
-      : rec.legacy.findings ? ` ${rec.legacy.text}`
-      : ' Checks for a run not recorded as complete (heuristics) found none of the values '
-        + 'older engines wrote where they computed no temperature; this does not show that '
-        + 'the solve completed.';
+    // The text names what was read and checked (ptm.completion.legacy_checks)
+    const legacy = rec.legacy.ran ? ` ${rec.legacy.text}` : '';
     els.record.textContent = `${done}${legacy} ${frames} Engine ${rec.engine}. View factors: ${rec.view_factors}.`
       + (rec.markers.length ? ` Markers: ${rec.markers.join(', ')}.` : ' No marker files.')
       + (rec.unknown ? ` ${rec.unknown} item(s) the run does not record (see the record).` : '');

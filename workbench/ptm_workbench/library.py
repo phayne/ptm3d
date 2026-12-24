@@ -56,14 +56,20 @@ _DISPLAY_LABELS = {"illumination": "Illumination (direct solar + primary reflect
 
 #: What a reader of each field must know to interpret its values.
 _FIELD_NOTES = {
-    "temperature": ("Values as the engine wrote them. An engine that writes the "
-                    "completion record stops rather than write a temperature it "
-                    "did not compute. Older engines wrote 50 K in a frame for a "
-                    "temperature that was missing, not finite, at or below 0 K, "
-                    "or at or above 10000 K, with no mark in the file, and their "
-                    "statistics kept such values (0 K after a failed GPU solve). "
-                    "The run record says whether the run has the completion "
-                    "record and what the checks for older runs found."),
+    "temperature": ("Values as the engine wrote them. An engine built from the "
+                    "main branch since the completion record was added stops "
+                    "rather than write a temperature it did not compute. Older "
+                    "engines wrote 50 K in a frame for a temperature that was "
+                    "missing, not finite, at or below 0 K, or at or above "
+                    "10000 K, and 200 K at every step for a failed CPU column, "
+                    "with no mark in the file. Their statistics were computed "
+                    "from the values the solve left, without a check: 0 K where "
+                    "a GPU batch failed or a streamed step was missing, 50 K "
+                    "where a CPU facet failed or an in-memory step was missing, "
+                    "200 K for a failed CPU column, and a NaN or infinite mean "
+                    "where a value was not finite. The run record says whether "
+                    "the run has the completion record and what the checks for "
+                    "older runs found."),
     "illumination": ("Incident flux, direct solar plus primary reflected as "
                      "the engine sums them. It does not include thermal "
                      "infrared or the indirect bands."),

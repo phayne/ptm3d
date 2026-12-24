@@ -347,11 +347,15 @@ def test_scrub_paths_and_labels(tmp):
                  "indirect_solar", "indirect_ir"):
         assert field_notes(name), f"no note for {name}"
     assert "primary body" in field_notes("primary_ir") and "50 K" in field_notes("temperature")
-    # Older engines filled frames outside (0, 10000) K, 0 K included; statistics kept it.
+    # Older engines filled frames outside (0, 10000) K, 0 K included, and wrote 200 K
+    # for a failed CPU column; their statistics took what the solve left
     note = field_notes("temperature")
     assert "at or below 0 K, or at or above 10000 K" in note, note
-    assert "statistics kept such values (0 K after a failed GPU solve)" in note, note
-    assert "stops rather than write a temperature it did not compute" in note, note
+    assert "200 K at every step for a failed CPU column" in note, note
+    assert ("0 K where a GPU batch failed or a streamed step was missing, 50 K where a "
+            "CPU facet failed or an in-memory step was missing, 200 K for a failed CPU "
+            "column, and a NaN or infinite mean") in note, note
+    assert "built from the main branch since the completion record was added" in note, note
 
 
 def test_vendored_files_match_vendor_record(tmp):
@@ -553,6 +557,7 @@ def test_completion_record_is_listed_and_stated_once(tmp):
     assert records["done"]["completion"]["state"] == "complete"
     assert records["done"]["legacy"]["ran"] is False
     assert records["old"]["legacy"]["ran"] and records["old"]["legacy"]["findings"] == 0
+    assert "(0 K, 50 K, 200 K, a uniform field)" in records["old"]["legacy"]["text"]
     filled = records["filled"]["legacy"]
     assert filled["findings"] >= 2 and "exactly 50 K" in filled["text"], filled
     assert "heuristics" in filled["text"]
