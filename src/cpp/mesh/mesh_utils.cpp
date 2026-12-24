@@ -982,7 +982,14 @@ bool ptm::MeshUtils::exportMeshToVTK(const std::string& filename) const {
             vtk << lon << "\n";
         }
         
+        // A failed write or a failed flush at close leaves no truncated file behind
         vtk.close();
+        if (!vtk) {
+            std::cerr << "Error: could not write " << filename << std::endl;
+            std::error_code ec;
+            std::filesystem::remove(filename, ec);
+            return false;
+        }
         return true;
     }
     catch (const std::exception& e) {
@@ -1135,7 +1142,14 @@ bool ptm::MeshUtils::exportIlluminationToVTK(
         }
         std::cerr << std::endl << "Illumination data written successfully." << std::endl;
         
+        // A failed write or a failed flush at close leaves no truncated file behind
         vtk.close();
+        if (!vtk) {
+            std::cerr << "Error: could not write " << filename << std::endl;
+            std::error_code ec;
+            std::filesystem::remove(filename, ec);
+            return false;
+        }
         return true;
         
     } catch (const std::exception& e) {

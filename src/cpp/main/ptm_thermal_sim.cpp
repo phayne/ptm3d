@@ -71,6 +71,7 @@
 #include "../radiation/radiation_config.h"
 #include "../radiation/radiation_exchange.h"
 #include "run_timing.h"   // PTM_TIMING_JSON per-component timing (inert when unset)
+#include "temperature_window.h"
 
 // Orbital mechanics module (generic bodies)
 #include "../orbital/generic_body.h"
@@ -2835,16 +2836,69 @@ static void reportSourceAlbedoConsistency() {
     std::cout.precision(pr);
 }
 
+/// Temporary name a whole-file writer writes under before it renames the file into place
+static std::string partialPath(const std::string& path) { return path + ".partial"; }
+
+/**
+ * @brief Report an output file that could not be opened for writing.
+ *
+ * @param path  Final path of the file
+ * @param who   Writer name, for the message
+ * @return false, for the caller to return
+ */
+static bool outputOpenFailed(const std::string& path, const char* who) {
+    const int e = errno;
+    std::cerr << who << " ERROR: cannot open " << path << " for writing: "
+              << (e ? std::strerror(e) : "unknown error") << std::endl;
+    return false;
+}
+
+/**
+ * @brief Close an output file written at partialPath(path) and move it to path.
+ *
+ * A failed write, a failed close (a full disk is often reported only when the
+ * buffer is flushed) or a failed rename removes the partial file, so no
+ * truncated file is left under the final name.
+ *
+ * @param out   Stream opened on partialPath(path)
+ * @param path  Final path of the file
+ * @param who   Writer name, for the message
+ * @return false, with a message naming the path and the system error, on any failure.
+ */
+static bool commitOutputFile(std::ofstream& out, const std::string& path, const char* who) {
+    const bool wrote = static_cast<bool>(out);
+    errno = 0;
+    out.close();
+    const int e = errno;
+    std::error_code ec;
+    if (!wrote || !out) {
+        std::cerr << who << " ERROR: could not write " << path << ": "
+                  << (e ? std::strerror(e) : "write failed") << std::endl;
+        std::filesystem::remove(partialPath(path), ec);
+        return false;
+    }
+    std::filesystem::rename(partialPath(path), path, ec);
+    if (ec) {
+        std::cerr << who << " ERROR: could not move " << partialPath(path) << " to "
+                  << path << ": " << ec.message() << std::endl;
+        std::filesystem::remove(partialPath(path), ec);
+        return false;
+    }
+    return true;
+}
+
 /**
  * @brief Write statistics/effective_albedo.bin and report the global flux-weighted albedo.
  *
  * The file holds uint32 n followed by float32[n], NaN for facets never lit in
  * the window. A warning is printed when nothing can be written.
  *
- * @param output_dir  Output directory
+ * @param output_dir    Output directory
+ * @param write_failed  Set true if the file could not be written in full (as
+ *                      opposed to having no data to write)
  * @return false if the file was not written.
  */
-static bool writeEffectiveAlbedo(const std::string& output_dir) {
+static bool writeEffectiveAlbedo(const std::string& output_dir, bool* write_failed) {
     if (!g_eff_albedo_valid || g_eff_albedo_den.empty()) {
         std::cerr << "WARNING: statistics/effective_albedo.bin NOT written -- the per-face "
                      "effective-albedo accumulator was never filled (no thermal flux path "
@@ -2877,11 +2931,10 @@ static bool writeEffectiveAlbedo(const std::string& output_dir) {
     try {
         std::filesystem::create_directories(output_dir + "/statistics");
         const std::string fn = output_dir + "/statistics/effective_albedo.bin";
-        std::ofstream out(fn, std::ios::binary);
+        std::ofstream out(partialPath(fn), std::ios::binary);
         if (!out) {
-            std::cerr << "WARNING: could not open " << fn
-                      << " for the effective-albedo output." << std::endl;
-            return false;
+            *write_failed = true;
+            return outputOpenFailed(fn, "[albedo]");
         }
         // The layout of every statistics/*.bin, uint32 facet count then
         // float32[n], which the readers expect
@@ -2891,7 +2944,10 @@ static bool writeEffectiveAlbedo(const std::string& output_dir) {
         for (size_t f = 0; f < n; ++f) a_eff_f[f] = static_cast<float>(a_eff[f]);
         out.write(reinterpret_cast<const char*>(a_eff_f.data()),
                   static_cast<std::streamsize>(n * sizeof(float)));
-        out.close();
+        if (!commitOutputFile(out, fn, "[albedo]")) {
+            *write_failed = true;
+            return false;
+        }
         std::ios_base::fmtflags fl(std::cout.flags());
         std::streamsize pr = std::cout.precision();
         std::cout << "[albedo] effective surface albedo (flux-weighted over the "
@@ -2911,7 +2967,8 @@ static bool writeEffectiveAlbedo(const std::string& output_dir) {
         std::cout.precision(pr);
         return true;
     } catch (const std::exception& e) {
-        std::cerr << "WARNING: effective-albedo output failed: "
+        *write_failed = true;
+        std::cerr << "ERROR: effective-albedo output failed: "
                   << e.what() << std::endl;
         return false;
     }
@@ -5068,7 +5125,7 @@ std::vector<double> runThermalModelWithMatchedTimes(
  * @param sun_positions      Sun position per step
  * @param primary_positions  Primary-body position per step
  * @param time_strings       Time labels, one row per entry
- * @return false if the file cannot be opened.
+ * @return false if the file cannot be written in full.
  */
 bool exportBodyPositions(
     const std::string& output_file,
@@ -5076,11 +5133,8 @@ bool exportBodyPositions(
     const std::vector<std::array<double, 3>>& primary_positions,
     const std::vector<std::string>& time_strings) {
     
-    std::ofstream output(output_file);
-    if (!output.is_open()) {
-        std::cerr << "Failed to open body positions file: " << output_file << std::endl;
-        return false;
-    }
+    std::ofstream output(partialPath(output_file));
+    if (!output.is_open()) return outputOpenFailed(output_file, "[body-positions]");
     
     // Write CSV header
     output << "time,sun_x,sun_y,sun_z,primary_x,primary_y,primary_z" << std::endl;
@@ -5096,6 +5150,7 @@ bool exportBodyPositions(
                << std::endl;
     }
     
+    if (!commitOutputFile(output, output_file, "[body-positions]")) return false;
     std::cout << "Body positions written to " << output_file << std::endl;
     return true;
 }
@@ -5675,6 +5730,16 @@ bool runThermalModelsForAllFaces(
     
     size_t n_faces = mesh->faces.size();
 
+    // An empty or short array means the flux could not be computed (the error is
+    // printed above). Integrating without it would give every facet zero flux.
+    if (absorbed_flux.size() != n_faces * static_cast<size_t>(total_time_steps)) {
+        std::cerr << "[Thermal] ERROR: the absorbed flux holds " << absorbed_flux.size()
+                  << " values, but " << n_faces << " faces x " << total_time_steps
+                  << " steps are needed. No temperatures can be computed, so the run stops."
+                  << std::endl;
+        return false;
+    }
+
     // Per-facet time-mean indirect flux, added to the equilibration steps
     // [0, equilibration_steps) only. An empty vector adds nothing.
     if (!eq_indirect_flux.empty() && equilibration_steps > 0) {
@@ -5803,17 +5868,10 @@ bool runThermalModelsForAllFaces(
             size_t f = start_face + local_idx;
             
             try {
-                // Steps beyond the flux array get zero flux. This includes every
-                // step if calculateAbsorbedFlux() returned an empty vector.
+                // The array size was checked above
                 std::vector<double> face_flux(total_time_steps);
-                for (int t = 0; t < total_time_steps; t++) {
-                    size_t idx = f * total_time_steps + t;
-                    if (idx < absorbed_flux.size()) {
-                        face_flux[t] = absorbed_flux[idx];
-                    } else {
-                        face_flux[t] = 0.0;
-                    }
-                }
+                for (int t = 0; t < total_time_steps; t++)
+                    face_flux[t] = absorbed_flux[f * total_time_steps + t];
 
                 // Per-facet Qb and H, -1 for the planet's value
                 double face_qb = (face_Qb && f < face_Qb->size()) ? (*face_Qb)[f] : -1.0;
@@ -10861,17 +10919,15 @@ bool addThermalDataToVTK(
     
     content.insert(content.begin() + insert_pos, temp_data.begin(), temp_data.end());
     
-    std::ofstream outfile(vtk_file);
-    if (!outfile.is_open()) {
-        std::cerr << "Failed to open output VTK file for writing" << std::endl;
-        return false;
-    }
+    // Rewritten in place, so the new content replaces the file only when complete
+    std::ofstream outfile(partialPath(vtk_file));
+    if (!outfile.is_open()) return outputOpenFailed(vtk_file, "[vtk]");
     
     for (const auto& line : content) {
         outfile << line << std::endl;
     }
     
-    outfile.close();
+    if (!commitOutputFile(outfile, vtk_file, "[vtk]")) return false;
     std::cout << "Temperature data added to VTK file: " << vtk_file << std::endl;
     std::cout << "Thermal VTK file generated successfully" << std::endl;
     return true;
@@ -11524,8 +11580,7 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
     if (pr.is_run_grid) {
         // The run's own grid: max_ts_raw already bounds the dispatch time, so
         // only a loose cap remains, against a slope near zero
-        constexpr long kAbsSanityCap = 50000;
-        cap = kAbsSanityCap;
+        cap = gpu::kMaxPlausibleTimestepsPerDispatch;
         max_ts = static_cast<int>(std::min<long>(max_ts_raw, cap));
         if (max_ts < 1) max_ts = 1;
         if (max_ts_raw > cap) {
@@ -11539,8 +11594,10 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
         }
     } else {
         // A generic grid may not represent the run, so the ceiling is capped at
-        // safety_factor times the conservative default, with a warning
-        cap = static_cast<long>(pr.safety_factor * conservative);
+        // safety_factor times the conservative default, with a warning, and
+        // never above the cap a stored profile is checked against on load
+        cap = std::min<long>(static_cast<long>(pr.safety_factor * conservative),
+                             gpu::kMaxPlausibleTimestepsPerDispatch);
         max_ts = static_cast<int>(std::min<long>(max_ts_raw, cap));
         if (max_ts < 1) max_ts = 1;
         if (max_ts_raw > cap) {
@@ -11582,6 +11639,8 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
         std::strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&t));
         out.created_utc = ts;
     }
+    out.engine        = std::string(PTM_BUILD_VERSION) + " @ " + PTM_BUILD_GIT_SHA;
+    out.pass_complete = 1;   // both probes ran and the fit succeeded
 
     std::cout << "[calibrate-gpu] two-point: wall(" << pr.probe_steps_1 << ")=" << wall1
               << "s wall(" << pr.probe_steps_2 << ")=" << wall2 << "s => per-step="
@@ -11706,7 +11765,8 @@ static void ensureGpuCalibrated(const thermal::Config& config,
 
     // (4) A profile named by PTM_MACHINE_PROFILE. A grid mismatch uses the
     //     conservative ceiling and leaves the file unchanged. A missing or
-    //     unreadable file is created by the probe below.
+    //     unreadable file leads to the probe below, which, like every in-run
+    //     probe, writes only the grid cache beside that path.
     const char* explicit_profile = std::getenv("PTM_MACHINE_PROFILE");
     const bool  has_explicit = explicit_profile && explicit_profile[0] != '\0';
     if (has_explicit) {
@@ -11803,23 +11863,21 @@ static void ensureGpuCalibrated(const thermal::Config& config,
         return;
     }
 
-    // Apply the new ceiling and save it to the grid cache and the profile
+    // Apply the new ceiling and save it to the grid cache. The host profile is
+    // not written: only `--calibrate-gpu` writes it.
     setDispatchCeilingOverride(out.max_timesteps_per_dispatch);
     g_calibrated_key = key;
 
-    std::string cache_file = gpu::calibCacheFileForGrid(n_layers, dz_min,
-                                                        dt_worst_s, kappa, ibatch);
-    bool saved_cache = !cache_file.empty() && gpu::saveMachineProfile(out, cache_file);
-    std::string default_path = has_explicit ? std::string(explicit_profile)
-                                            : std::string("");
-    bool saved_default = gpu::saveMachineProfile(out, default_path);
+    std::string cache_file;
+    const bool saved_cache = gpu::saveAutoCalibration(out, n_layers, dz_min, dt_worst_s,
+                                                      kappa, ibatch, cache_file);
 
     std::cout << "[auto-calibrate] representative ceiling = "
               << out.max_timesteps_per_dispatch << " timesteps/dispatch (per-step "
               << out.kernel_ms_per_step_per_batch << " ms, keeps one dispatch under "
               << out.safe_dispatch_ceiling_s << " s)"
               << (saved_cache ? "" : " [cache write skipped]")
-              << (saved_default ? "" : " [profile write skipped]") << "\n";
+              << "; host profile unchanged\n";
 }
 
 /**
@@ -15571,7 +15629,7 @@ static std::vector<std::vector<double>> runThermalModelDepthSeries(
  * @param T_depths      Temperature [K], [depth][step]
  * @param provenance    Which integration produced the column, for the
  *                      "# Integration:" line (omitted if empty)
- * @return false if the sizes disagree or the file cannot be opened
+ * @return false if the sizes disagree or the file cannot be written in full
  */
 static bool writeLocationDepthCSV(const std::string& out_path,
                            const std::string& location_name,
@@ -15581,8 +15639,8 @@ static bool writeLocationDepthCSV(const std::string& out_path,
                            const std::string& provenance)
 {
     if (depths_m.size() != T_depths.size()) return false;
-    std::ofstream out(out_path);
-    if (!out.is_open()) return false;
+    std::ofstream out(partialPath(out_path));
+    if (!out.is_open()) return outputOpenFailed(out_path, "[location export]");
 
     out << "# Location: " << (location_name.empty() ? "unnamed" : location_name) << "\n";
     // The integration is recorded in the file itself, since the same file name
@@ -15603,8 +15661,7 @@ static bool writeLocationDepthCSV(const std::string& out_path,
         }
         out << "\n";
     }
-    out.flush();
-    return true;
+    return commitOutputFile(out, out_path, "[location export]");
 }
 
 /**
@@ -15910,11 +15967,8 @@ bool exportLocationIlluminationAndTemperature(
         return false;
     }
 
-    std::ofstream output(output_file);
-    if (!output.is_open()) {
-        std::cerr << "Failed to open output file: " << output_file << std::endl;
-        return false;
-    }
+    std::ofstream output(partialPath(output_file));
+    if (!output.is_open()) return outputOpenFailed(output_file, "[location export]");
 
     // Header
     const bool have_indirect = !indirect_flux.empty();
@@ -15973,6 +16027,7 @@ bool exportLocationIlluminationAndTemperature(
         output << "\n";
     }
 
+    if (!commitOutputFile(output, output_file, "[location export]")) return false;
     std::cout << "Location illumination and temperature data written to " << output_file << std::endl;
     return true;
 }
@@ -16643,57 +16698,6 @@ std::string generateSimulationFilename(
     return output_dir + "/ptm_" + body_name + "_" + clean_time + "_" + suffix + ".vtk";
 }
 
-/// Temporary name a whole-file writer writes under before it renames the file into place
-static std::string partialPath(const std::string& path) { return path + ".partial"; }
-
-/**
- * @brief Report an output file that could not be opened for writing.
- *
- * @param path  Final path of the file
- * @param who   Writer name, for the message
- * @return false, for the caller to return
- */
-static bool outputOpenFailed(const std::string& path, const char* who) {
-    const int e = errno;
-    std::cerr << who << " ERROR: cannot open " << path << " for writing: "
-              << (e ? std::strerror(e) : "unknown error") << std::endl;
-    return false;
-}
-
-/**
- * @brief Close an output file written at partialPath(path) and move it to path.
- *
- * A failed write, a failed close (a full disk is often reported only when the
- * buffer is flushed) or a failed rename removes the partial file, so no
- * truncated file is left under the final name.
- *
- * @param out   Stream opened on partialPath(path)
- * @param path  Final path of the file
- * @param who   Writer name, for the message
- * @return false, with a message naming the path and the system error, on any failure.
- */
-static bool commitOutputFile(std::ofstream& out, const std::string& path, const char* who) {
-    const bool wrote = static_cast<bool>(out);
-    errno = 0;
-    out.close();
-    const int e = errno;
-    std::error_code ec;
-    if (!wrote || !out) {
-        std::cerr << who << " ERROR: could not write " << path << ": "
-                  << (e ? std::strerror(e) : "write failed") << std::endl;
-        std::filesystem::remove(partialPath(path), ec);
-        return false;
-    }
-    std::filesystem::rename(partialPath(path), path, ec);
-    if (ec) {
-        std::cerr << who << " ERROR: could not move " << partialPath(path) << " to "
-                  << path << ": " << ec.message() << std::endl;
-        std::filesystem::remove(partialPath(path), ec);
-        return false;
-    }
-    return true;
-}
-
 /**
  * @brief Write time_steps.txt, the list of output epochs.
  *
@@ -16845,48 +16849,6 @@ struct FilteredData {
     std::vector<std::array<double,3>> sun_pos;
     std::vector<std::array<double,3>> primary_pos;
 };
-
-/**
- * @brief Check that every face has a surface temperature at every step of a window.
- *
- * A series shorter than the window, or a value that is not finite or not above
- * 0 K, is a temperature the thermal solve did not produce. No product may show
- * a substitute for it, so the caller stops the run.
- *
- * @param temps  Surface temperature [face][absolute step] [K]
- * @param first  First absolute step of the window
- * @param end    One past the last absolute step of the window
- * @param what   Products that read the window, for the message
- * @return false, with a message naming the first missing value, if any is missing.
- */
-static bool temperatureWindowComplete(const std::vector<std::vector<double>>& temps,
-                                      int first, int end, const std::string& what) {
-    size_t short_faces = 0, bad_values = 0;
-    long long first_face = -1;
-    int first_step = -1;
-    for (size_t f = 0; f < temps.size(); ++f) {
-        const auto& T = temps[f];
-        if (static_cast<int>(T.size()) < end) {
-            ++short_faces;
-            if (first_face < 0) { first_face = static_cast<long long>(f); first_step = static_cast<int>(T.size()); }
-        }
-        const int stop = std::min(end, static_cast<int>(T.size()));
-        for (int t = std::max(first, 0); t < stop; ++t) {
-            if (!(std::isfinite(T[t]) && T[t] > 0.0)) {
-                ++bad_values;
-                if (first_face < 0) { first_face = static_cast<long long>(f); first_step = t; }
-            }
-        }
-    }
-    if (short_faces == 0 && bad_values == 0) return true;
-    std::cerr << "ERROR: the surface temperatures needed for " << what << " (steps " << first
-              << " to " << end - 1 << ") are incomplete: " << short_faces
-              << " face(s) have a series that ends early and " << bad_values
-              << " value(s) are not finite or not above 0 K. The first is face " << first_face
-              << " at step " << first_step << ". No product is written with a substitute "
-                 "temperature, so the run stops." << std::endl;
-    return false;
-}
 
 /**
  * @brief Cut the equilibration steps off the full-run arrays.
@@ -17408,20 +17370,12 @@ bool writeIndirectBandOutputs(
         auto write_frame = [&](const std::string& path,
                                const std::vector<float>& buf) -> bool {
             const uint32_t cnt = static_cast<uint32_t>(F);
-            const std::string tmp = path + ".tmp";
-            {
-                std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-                if (!out.is_open()) return false;
-                out.write(reinterpret_cast<const char*>(&cnt), sizeof(uint32_t));
-                out.write(reinterpret_cast<const char*>(buf.data()),
-                          static_cast<std::streamsize>(F) * sizeof(float));
-                out.flush();
-                if (!out.good()) return false;
-            }
-            std::error_code ec;
-            std::filesystem::rename(tmp, path, ec);
-            if (ec) { std::error_code rm; std::filesystem::remove(tmp, rm); return false; }
-            return true;
+            std::ofstream out(partialPath(path), std::ios::binary | std::ios::trunc);
+            if (!out.is_open()) return outputOpenFailed(path, "[indirect-bands]");
+            out.write(reinterpret_cast<const char*>(&cnt), sizeof(uint32_t));
+            out.write(reinterpret_cast<const char*>(buf.data()),
+                      static_cast<std::streamsize>(F) * sizeof(float));
+            return commitOutputFile(out, path, "[indirect-bands]");
         };
 
         std::vector<float> buf_vis(F), buf_ir(F);
@@ -17445,7 +17399,7 @@ bool writeIndirectBandOutputs(
             if (!write_frame(output_dir + "/indirect_ir/indirect_ir_" + ts + ".bin", buf_ir)) ++fail;
         }
         if (fail) {
-            std::cerr << "[indirect-bands] WARNING: " << fail << " frame write failure(s).\n";
+            std::cerr << "[indirect-bands] ERROR: " << fail << " frame write failure(s).\n";
             ok = false;
         } else {
             std::cout << "[indirect-bands] Wrote " << out_steps
@@ -17507,9 +17461,13 @@ bool writeIndirectBandOutputs(
             }
             mi.close();
             if (patched) {
-                std::ofstream mo(meta_path, std::ios::trunc);
-                if (mo) { for (auto& l : lines) mo << l << "\n"; }
-                else { std::cerr << "[indirect-bands] WARNING: cannot rewrite metadata.txt\n"; ok = false; }
+                std::ofstream mo(partialPath(meta_path), std::ios::trunc);
+                if (!mo) {
+                    ok = outputOpenFailed(meta_path, "[indirect-bands]");
+                } else {
+                    for (auto& l : lines) mo << l << "\n";
+                    if (!commitOutputFile(mo, meta_path, "[indirect-bands]")) ok = false;
+                }
             }
         } else {
             std::cerr << "[indirect-bands] WARNING: metadata.txt not found; "
@@ -17552,25 +17510,25 @@ bool writeRawStatsBinary(
 
         // <data_type>_sum.bin
         {
-            std::ofstream os(raw_dir + "/" + data_type + "_sum.bin",
-                             std::ios::binary);
-            if (!os) return false;
+            const std::string fn = raw_dir + "/" + data_type + "_sum.bin";
+            std::ofstream os(partialPath(fn), std::ios::binary);
+            if (!os) return outputOpenFailed(fn, "[raw-stats]");
             uint32_t N = static_cast<uint32_t>(num_faces);
             os.write(reinterpret_cast<const char*>(&N), sizeof(uint32_t));
             os.write(reinterpret_cast<const char*>(stats.sum.data()),
                      stats.sum.size() * sizeof(double));
-            if (!os.good()) return false;
+            if (!commitOutputFile(os, fn, "[raw-stats]")) return false;
         }
         // <data_type>_count.bin
         {
-            std::ofstream os(raw_dir + "/" + data_type + "_count.bin",
-                             std::ios::binary);
-            if (!os) return false;
+            const std::string fn = raw_dir + "/" + data_type + "_count.bin";
+            std::ofstream os(partialPath(fn), std::ios::binary);
+            if (!os) return outputOpenFailed(fn, "[raw-stats]");
             uint32_t N = static_cast<uint32_t>(num_faces);
             os.write(reinterpret_cast<const char*>(&N), sizeof(uint32_t));
             os.write(reinterpret_cast<const char*>(stats.count.data()),
                      stats.count.size() * sizeof(uint32_t));
-            if (!os.good()) return false;
+            if (!commitOutputFile(os, fn, "[raw-stats]")) return false;
         }
         return true;
     } catch (const std::exception& e) {
@@ -17682,20 +17640,23 @@ bool writeIceStabilityRaw(
         std::filesystem::create_directories(raw_dir);
 
         {
-            std::ofstream os(raw_dir + "/ice_depth_sum_E.bin", std::ios::binary);
-            if (!os) return false;
+            const std::string fn = raw_dir + "/ice_depth_sum_E.bin";
+            std::ofstream os(partialPath(fn), std::ios::binary);
+            if (!os) return outputOpenFailed(fn, "[Ice stability]");
             uint32_t nl = static_cast<uint32_t>(acc.n_layers);
             uint32_t nf = static_cast<uint32_t>(acc.n_faces);
             os.write(reinterpret_cast<const char*>(&nl), sizeof(uint32_t));
             os.write(reinterpret_cast<const char*>(&nf), sizeof(uint32_t));
             os.write(reinterpret_cast<const char*>(acc.sum_E.data()),
                      acc.sum_E.size() * sizeof(float));
-            if (!os.good()) return false;
+            if (!commitOutputFile(os, fn, "[Ice stability]")) return false;
         }
         {
-            std::ofstream os(raw_dir + "/ice_depth_n_samples.txt");
-            if (!os) return false;
+            const std::string fn = raw_dir + "/ice_depth_n_samples.txt";
+            std::ofstream os(partialPath(fn));
+            if (!os) return outputOpenFailed(fn, "[Ice stability]");
             os << acc.n_samples << "\n";
+            if (!commitOutputFile(os, fn, "[Ice stability]")) return false;
         }
         // The criterion the chunk was configured with (both criteria, and the
         // regolith density profile the retention criterion needs), so that
@@ -17705,13 +17666,14 @@ bool writeIceStabilityRaw(
         if (face_H && !face_H->empty() &&
             !ice::writeFaceH(raw_dir + "/ice_column_H.bin", *face_H)) return false;
         {
-            std::ofstream os(raw_dir + "/depth_grid.bin", std::ios::binary);
-            if (!os) return false;
+            const std::string fn = raw_dir + "/depth_grid.bin";
+            std::ofstream os(partialPath(fn), std::ios::binary);
+            if (!os) return outputOpenFailed(fn, "[Ice stability]");
             uint32_t nl = static_cast<uint32_t>(acc.n_layers);
             os.write(reinterpret_cast<const char*>(&nl), sizeof(uint32_t));
             os.write(reinterpret_cast<const char*>(acc.z.data()),
                      acc.z.size() * sizeof(double));
-            if (!os.good()) return false;
+            if (!commitOutputFile(os, fn, "[Ice stability]")) return false;
         }
         return true;
     } catch (const std::exception& e) {
@@ -18462,7 +18424,9 @@ void printBanner() {
  * max_timesteps_per_dispatch = floor(ceiling_s / per_step), clamped to
  * safety_factor times the conservative default. The profile goes to
  * --profile-out if given, otherwise to $PTM_MACHINE_PROFILE or
- * ~/.ptm3d/machine_profile.json.
+ * ~/.ptm3d/machine_profile.json. This command is the only writer of that
+ * file. A previous file is kept as "<path>.bak-<UTC time stamp>", and the new
+ * one records the engine and the probe grid.
  *
  * @param argc  Argument count
  * @param argv  Arguments. Probe settings: --batch-size, --n-layers,
@@ -18561,13 +18525,18 @@ static int runGpuCalibration(int argc, char** argv) {
     int rc = calibrateGpuCore(pr, p);
     if (rc != 0) return rc;
 
-    if (!gpu::saveMachineProfile(p, profile_out)) {
+    std::string backup;
+    if (!gpu::saveHostMachineProfile(p, profile_out, backup)) {
         std::cerr << "[calibrate-gpu] FAILED to write profile.\n";
         return 5;
     }
     std::string where = profile_out.empty()
         ? gpu::machine_profile_detail::defaultProfilePath() : profile_out;
-    std::cout << "[calibrate-gpu] wrote profile to " << where << "\n";
+    std::cout << "[calibrate-gpu] wrote profile to " << where << " (engine "
+              << p.engine << "; generic probe grid n_layers=" << n_layers
+              << ", batch=" << batch_size << ", dt=" << dt_output_s << " s)\n";
+    if (!backup.empty())
+        std::cout << "[calibrate-gpu] previous profile kept as " << backup << "\n";
     return 0;
 }
 #endif  // PTM_GPU_OPENCL
@@ -28304,14 +28273,14 @@ int main(int argc, char** argv) {
                           << " steps. Stopping." << std::endl;
                 return 1;
             }
-            if (!temperatureWindowComplete(surface_temps, equilibration_steps,
-                                           equilibration_steps + time_steps,
-                                           "the output frames"))
+            if (!ptm::temperatureWindowComplete(surface_temps, equilibration_steps,
+                                                equilibration_steps + time_steps,
+                                                "the output frames"))
                 return 1;
             if (compute_statistics &&
-                !temperatureWindowComplete(surface_temps, stats_start_step,
-                                           std::min(stats_start_step + stats_steps, total_time_steps),
-                                           "the statistics"))
+                !ptm::temperatureWindowComplete(surface_temps, stats_start_step,
+                                                std::min(stats_start_step + stats_steps, total_time_steps),
+                                                "the statistics"))
                 return 1;
         }
 
@@ -28606,10 +28575,10 @@ int main(int argc, char** argv) {
 
                 // metadata.txt, with the counts of written and failed steps
                 {
-                    std::ofstream meta(output_dir + "/metadata.txt");
+                    const std::string meta_path = output_dir + "/metadata.txt";
+                    std::ofstream meta(partialPath(meta_path));
                     if (!meta.is_open()) {
-                        std::cerr << "[stride-export] ERROR: cannot write "
-                                  << output_dir << "/metadata.txt\n";
+                        outputOpenFailed(meta_path, "[stride-export]");
                         stride_io_ok = false;
                     } else {
                         meta << "faces=" << face_count << "\n"
@@ -28618,12 +28587,8 @@ int main(int argc, char** argv) {
                              << "failed_timesteps=" << stride_fail_steps << "\n"
                              << "is_custom_mesh=false\n"
                              << "components=illumination,direct_solar,primary_reflected,primary_ir,temperature\n";
-                        meta.close();
-                        if (!meta) {
-                            std::cerr << "[stride-export] ERROR: failed writing "
-                                      << output_dir << "/metadata.txt\n";
+                        if (!commitOutputFile(meta, meta_path, "[stride-export]"))
                             stride_io_ok = false;
-                        }
                     }
                 }
 
@@ -28835,12 +28800,12 @@ int main(int argc, char** argv) {
 
     // Sun and primary positions over the output interval
     std::string positions_output = output_dir + "/body_positions.csv";
-    exportBodyPositions(
-        positions_output,
-        filtered_sun_positions,
-        filtered_primary_positions,
-        filtered_time_strings
-    );
+    if (!exportBodyPositions(
+            positions_output,
+            filtered_sun_positions,
+            filtered_primary_positions,
+            filtered_time_strings))
+        output_write_unmet = true;
 
     // Default VTK file names in the output directory
     std::string illumination_vtk_file = output_dir + "/ptm_illumination.vtk";
@@ -29056,7 +29021,9 @@ int main(int argc, char** argv) {
         // for energy-closure checks. Written only for a thermal run, since an
         // illumination-only run has no surface boundary condition.
         if (run_thermal_mesh) {
-            writeEffectiveAlbedo(output_dir);
+            bool aeff_write_failed = false;
+            writeEffectiveAlbedo(output_dir, &aeff_write_failed);
+            if (aeff_write_failed) output_write_unmet = true;
             reportSourceAlbedoConsistency();
             // The location depth export composes its absorbed flux after the
             // Kirchhoff check below, so its infrared absorptivity is recorded
@@ -29329,8 +29296,9 @@ int main(int argc, char** argv) {
                 stats_start_step, stats_steps,     // stats window
                 write_frames, compute_statistics);
             if (!ib_ok) {
-                std::cerr << "[indirect-bands] WARNING: one or more indirect-band "
+                std::cerr << "[indirect-bands] ERROR: one or more indirect-band "
                              "outputs failed to write.\n";
+                output_write_unmet = true;
             }
         } else {
             std::cerr << "[indirect-bands] Band-separated indirect outputs OMITTED "
@@ -30395,7 +30363,8 @@ int main(int argc, char** argv) {
                     const std::string out_path = loc_out_dir + "/" + base + "_depths.csv";
                     if (!writeLocationDepthCSV(out_path, name, time_strings, depths_m,
                                                T_depths, loc_provenance)) {
-                        std::cerr << "Warning: Failed to write depth series for location '" << name << "'" << std::endl;
+                        std::cerr << "ERROR: Failed to write depth series for location '" << name << "'" << std::endl;
+                        location_series_unmet = true;
                     } else {
                         std::cout << "Wrote depth temperature series: " << out_path << std::endl;
                     }

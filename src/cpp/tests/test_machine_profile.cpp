@@ -7,8 +7,11 @@
  * round trip, the grid match that decides whether a stored profile is reused, the fallback to
  * the default with a warning when no profile exists, the reduction on load of a stored step
  * ceiling that exceeds the budget, rejection of a corrupt profile, and the PTM_MACHINE_PROFILE
- * path. The GPU measurement itself (`ptm_thermal_sim --calibrate-gpu`) is not tested here.
- * Writes scratch files in /tmp. Pass: every check passes (exit 0).
+ * path. It also checks the schema-3 provenance: a schema-2 profile still loads, an incomplete or
+ * implausible one is rejected, an in-run calibration writes only the grid cache and leaves the
+ * host profile byte-identical, and every host write keeps the previous file as a backup. The GPU
+ * measurement itself (`ptm_thermal_sim --calibrate-gpu`) is not tested here. Writes scratch files
+ * in /tmp only, never under $HOME. Pass: every check passes (exit 0).
  *
  * The test has no CMake target. Build and run it with
  *   clang++ -std=c++17 src/cpp/tests/test_machine_profile.cpp -o /tmp/tmp_test && /tmp/tmp_test
@@ -20,6 +23,10 @@
 #include <cstdlib>
 #include <cmath>
 #include <string>
+#include <fstream>
+#include <sstream>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static int failures = 0;
 #define CHECK(cond, msg) do { \
@@ -27,6 +34,26 @@ static int failures = 0;
     else         { std::fprintf(stdout, "ok:   %s\n", msg); } } while (0)
 
 static bool approx(double a, double b) { return std::fabs(a - b) < 1e-9; }
+
+/// Whole file as a string, empty if it cannot be read.
+static std::string readFile(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+/// Write `text` to `path`.
+static void writeFile(const std::string& path, const std::string& text) {
+    std::ofstream f(path, std::ios::binary);
+    f << text;
+}
+
+/// True if a file exists at `path`.
+static bool exists(const std::string& path) {
+    struct stat st{};
+    return ::stat(path.c_str(), &st) == 0;
+}
 
 int main() {
     using namespace gpu;
@@ -80,6 +107,8 @@ int main() {
         p.dt_output_probe_s = 3600.0;
         p.kappa_probe = 3.03e-9;
         p.is_run_grid = 1;
+        p.pass_complete = 1;   // as written by a finished calibration
+        p.engine = "9.9 @ abc1234";
         p.host = "TestHost.local";
         p.device_name = "Synthetic GPU";
         p.created_utc = "2026-07-21T05:00:00Z";
@@ -98,6 +127,8 @@ int main() {
         CHECK(approx(q.dt_output_probe_s, 3600.0), "round-trip dt_output_probe_s (v2)");
         CHECK(approx(q.kappa_probe, 3.03e-9), "round-trip kappa_probe (v2)");
         CHECK(q.is_run_grid == 1, "round-trip is_run_grid (v2)");
+        CHECK(q.pass_complete == 1, "round-trip pass_complete (v3)");
+        CHECK(q.engine == p.engine, "round-trip engine identity (v3)");
         CHECK(q.host == "TestHost.local", "round-trip host string");
         CHECK(q.device_name == "Synthetic GPU", "round-trip device string");
     }
@@ -168,6 +199,7 @@ int main() {
         p.dt_output_probe_s = 2556.0;
         p.kappa_probe = 2.412985e-08;
         p.is_run_grid = 1;
+        p.pass_complete = 1;   // as written by a finished calibration
         CHECK(saveMachineProfile(p, stale), "stale profile written");
 
         MachineProfile q;
@@ -228,6 +260,100 @@ int main() {
         CHECK(loadMachineProfile(q, ""), "empty path uses PTM_MACHINE_PROFILE");
         CHECK(q.max_timesteps_per_dispatch == 417, "env-resolved profile loads");
         unsetenv("PTM_MACHINE_PROFILE");
+    }
+
+    // 6. Provenance, plausibility and who may write the host profile. Uses a
+    //    scratch directory so the cache and backups never touch $HOME.
+    {
+        const std::string dir = "/tmp/ptm_test_mp_" + std::to_string(::getpid());
+        ::mkdir(dir.c_str(), 0755);
+        const std::string host = dir + "/machine_profile.json";
+        setenv("PTM_MACHINE_PROFILE", host.c_str(), 1);
+
+        // 6a. A schema-2 profile (no engine, no pass_complete), in the exact
+        //     format written before schema 3, still loads.
+        const std::string legacy =
+            "{\n  \"schema_version\": 2,\n  \"source\": \"calibrate-gpu\",\n"
+            "  \"host\": \"TestHost\",\n  \"device_name\": \"Synthetic GPU\",\n"
+            "  \"created_utc\": \"2000-01-01T00:00:00Z\",\n"
+            "  \"safe_dispatch_ceiling_s\": 1.500000,\n"
+            "  \"max_timesteps_per_dispatch\": 56,\n  \"recommended_batch_size\": 150000,\n"
+            "  \"kernel_ms_per_step_per_batch\": 26.321705,\n  \"overhead_per_batch_s\": 0.023222,\n"
+            "  \"n_layers_probe\": 43,\n  \"batch_size_probe\": 150000,\n"
+            "  \"dz_min_probe\": 3.307907e-03,\n  \"kappa_probe\": 9.346463e-10,\n"
+            "  \"dt_output_probe_s\": 106310.117188,\n  \"is_run_grid\": 1\n}\n";
+        writeFile(host, legacy);
+        MachineProfile q;
+        CHECK(loadMachineProfile(q, "") && q.max_timesteps_per_dispatch == 56,
+              "schema-2 profile without pass_complete still loads (ceiling 56)");
+
+        // 6b. A schema-3 profile whose pass did not finish, or that was cut
+        //     short before its last field, is rejected and the default is used.
+        MachineProfile c;
+        c.max_timesteps_per_dispatch = 300; c.kernel_ms_per_step_per_batch = 1.0;
+        c.engine = "9.9 @ abc1234"; c.pass_complete = 0;
+        const std::string inc = dir + "/incomplete.json";
+        CHECK(saveMachineProfile(c, inc), "incomplete profile written");
+        CHECK(!loadMachineProfile(q, inc), "schema-3 profile with pass_complete 0 rejected");
+        CHECK(loadMachineProfileOrDefault(inc).max_timesteps_per_dispatch == 50,
+              "rejected profile falls back to the conservative 50 timesteps");
+        c.pass_complete = 1;
+        CHECK(saveMachineProfile(c, inc), "complete profile written");
+        std::string text = readFile(inc);
+        writeFile(inc, text.substr(0, text.find("\"pass_complete\"")));
+        CHECK(!loadMachineProfile(q, inc), "schema-3 profile cut before pass_complete rejected");
+
+        // 6c. Implausible values are rejected.
+        c.max_timesteps_per_dispatch = kMaxPlausibleTimestepsPerDispatch + 1;
+        CHECK(saveMachineProfile(c, inc) && !loadMachineProfile(q, inc),
+              "ceiling above the plausible maximum rejected");
+        c.max_timesteps_per_dispatch = 300; c.kernel_ms_per_step_per_batch = -1.0;
+        CHECK(saveMachineProfile(c, inc) && !loadMachineProfile(q, inc),
+              "negative per-step cost rejected");
+        c.kernel_ms_per_step_per_batch = std::nan("");
+        CHECK(saveMachineProfile(c, inc) && !loadMachineProfile(q, inc),
+              "non-finite per-step cost rejected");
+        CHECK(!exists(inc + ".tmp"), "no temporary file left after a write");
+
+        // 6d. An in-run auto-calibration writes the grid cache only: the host
+        //     profile keeps its bytes.
+        writeFile(host, legacy);
+        MachineProfile a;
+        a.max_timesteps_per_dispatch = 2723; a.kernel_ms_per_step_per_batch = 0.55;
+        a.n_layers_probe = 33; a.batch_size_probe = 1280; a.dz_min_probe = 6.4e-4;
+        a.kappa_probe = 6.9e-9; a.dt_output_probe_s = 375.0; a.is_run_grid = 1;
+        a.engine = "9.9 @ abc1234"; a.pass_complete = 1;
+        std::string cache_file;
+        CHECK(saveAutoCalibration(a, 33, 6.4e-4, 375.0, 6.9e-9, 1280, cache_file),
+              "auto-calibration result saved");
+        CHECK(cache_file.rfind(dir + "/calib_cache/", 0) == 0 && exists(cache_file),
+              "auto-calibration result is in the grid cache beside the profile");
+        CHECK(readFile(host) == legacy, "auto-calibration leaves the host profile byte-identical");
+        CHECK(loadMachineProfile(q, cache_file) && q.max_timesteps_per_dispatch == 2723,
+              "cached auto-calibration loads");
+
+        // 6e. The explicit host write keeps the previous file, byte for byte,
+        //     under a distinct name on every write.
+        std::string bak1, bak2;
+        CHECK(saveHostMachineProfile(a, "", bak1), "host profile written");
+        CHECK(!bak1.empty() && readFile(bak1) == legacy, "previous host profile kept byte-identical");
+        CHECK(loadMachineProfile(q, "") && q.max_timesteps_per_dispatch == 2723 &&
+              q.engine == "9.9 @ abc1234" && q.pass_complete == 1,
+              "new host profile records engine and completion");
+        const std::string first_new = readFile(host);
+        CHECK(saveHostMachineProfile(c, "", bak2), "second host write");
+        CHECK(!bak2.empty() && bak2 != bak1 && readFile(bak2) == first_new,
+              "second write keeps a second, distinct backup");
+        std::string none;
+        const std::string fresh = dir + "/fresh.json";
+        CHECK(saveHostMachineProfile(a, fresh, none) && none.empty(),
+              "no backup when there was no previous file");
+
+        unsetenv("PTM_MACHINE_PROFILE");
+        for (const std::string& f : {host, inc, fresh, cache_file, bak1, bak2})
+            std::remove(f.c_str());
+        ::rmdir((dir + "/calib_cache").c_str());
+        ::rmdir(dir.c_str());
     }
 
     std::remove(path.c_str());
