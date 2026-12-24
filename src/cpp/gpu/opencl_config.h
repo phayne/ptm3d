@@ -84,20 +84,27 @@ inline const char* clErrorString(cl_int error) {
     }
 }
 
+/// Failures counted by the logging form of CL_CHECK on this thread. A caller
+/// compares the count before and after a sequence of calls to learn whether
+/// any of them failed.
+inline thread_local unsigned long cl_check_failures = 0;
+
 /**
  * @brief Check the cl_int result of an OpenCL call.
  *
  * By default a failure throws std::runtime_error with file, line and error
  * name. With PTM_OPENCL_NO_THROW defined before this header is included, a
- * failure is only logged to stderr and execution continues. On macOS an
- * exception thrown out of a shared library built with aggressive optimization
- * can end in SIGILL, which is why some translation units use the logging form.
+ * failure is logged to stderr, counted in cl_check_failures, and execution
+ * continues. On macOS an exception thrown out of a shared library built with
+ * aggressive optimization can end in SIGILL, which is why some translation
+ * units use the logging form.
  */
 #ifdef PTM_OPENCL_NO_THROW
 #define CL_CHECK(call)                                                      \
     do {                                                                    \
         cl_int _cl_err = (call);                                            \
         if (_cl_err != CL_SUCCESS) {                                        \
+            ++gpu::opencl::cl_check_failures;                               \
             std::cerr << "[OpenCL Error] "                                  \
                       << gpu::opencl::clErrorString(_cl_err)                \
                       << " at " << __FILE__ << ":" << __LINE__              \
