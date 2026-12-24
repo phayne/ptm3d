@@ -328,10 +328,6 @@ void IlluminationModel::setExternalTimeGrid(const std::vector<double>& ets_tdb) 
     std::cout << std::endl;
 }
 
-void IlluminationModel::clearExternalTimeGrid() {
-    external_ets_.clear();
-}
-
 void IlluminationModel::setAlbedo(double albedo) {
     albedo_ = albedo;
 }
@@ -2807,94 +2803,6 @@ if (!runDirectSolarGPU(face_centers, face_normals, sun_pos, primary_pos,
     
     debugPrint("Debug: Illumination calculation completed successfully");
     return true;
-}
-
-std::map<int, std::vector<double>> IlluminationModel::calculateLocationIllumination(
-    const std::vector<std::pair<double, double>>& locations,
-    const std::string& start_time,
-    double duration_days) {
-    
-    if (!precomputed_positions_loaded_ && !initialize_spice()) { 
-        std::cerr << "Failed to initialize SPICE" << std::endl;
-        return {};
-    }
-    
-    // Positions already present (from a file or an earlier call) are reused, and
-    // start_time and duration_days are then ignored. An external grid whose length
-    // differs from time_steps_ is ignored here without a message, and the uniform grid is used.
-    if (sun_positions_.empty() || primary_positions_.empty()) {
-        times_.resize(time_steps_);
-        time_strings_.resize(time_steps_);
-        sun_positions_.resize(time_steps_);
-        primary_positions_.resize(time_steps_);
-
-        if (!external_ets_.empty() &&
-            static_cast<int>(external_ets_.size()) == time_steps_) {
-            for (int t = 0; t < time_steps_; ++t) {
-                times_[t] = external_ets_[t];
-                char time_str[41];
-                et2utc_c(times_[t], "ISOC", 3, sizeof(time_str), time_str);
-                time_strings_[t] = std::string(time_str);
-                sun_positions_[t] = getSunPosition(times_[t]);
-                primary_positions_[t] = getPrimaryPosition(times_[t]);
-            }
-        } else {
-            double start_et = convertTimeToET(start_time);
-            double duration_seconds = duration_days * constants::SECONDS_PER_DAY;
-            double step_size = duration_seconds / time_steps_;
-            for (int t = 0; t < time_steps_; ++t) {
-                double et = start_et + t * step_size;
-                times_[t] = et;
-                char time_str[41];
-                et2utc_c(et, "ISOC", 3, sizeof(time_str), time_str);
-                time_strings_[t] = std::string(time_str);
-                sun_positions_[t] = getSunPosition(times_[t]);
-                primary_positions_[t] = getPrimaryPosition(times_[t]);
-            }
-        }
-    }
-
-    // Location index to direct solar flux [W m^-2] per time step
-    std::map<int, std::vector<double>> location_illumination;
-    
-    std::vector<std::array<double, 3>> positions;
-    std::vector<std::array<double, 3>> normals;
-    
-    for (const auto& [lat, lon] : locations) {
-        // Point on a sphere of radius constants::BODY_RADIUS (Europa's, 1560.8 km, for
-        // every body) at planetocentric lat, lon [deg], body-fixed [km]. The normal is radial.
-        std::array<double, 3> position = cartesianFromLatLon(lat, lon, constants::BODY_RADIUS);
-        positions.push_back(position);
-        
-        normals.push_back(normalize(position));
-    }
-    
-    for (int t = 0; t < times_.size(); ++t) {
-        const auto& sun_pos = sun_positions_[t];
-        const auto& primary_pos = primary_positions_[t];
-
-        for (size_t loc_idx = 0; loc_idx < locations.size(); ++loc_idx) {
-            const auto& position = positions[loc_idx];
-            const auto& normal = normals[loc_idx];
-            
-            // No source face, so the self-skip and rise-epsilon tests are off
-            double illumination = calculateSolarIlluminationWithFiniteDisk(
-                position,
-                normal,
-                sun_pos,
-                primary_pos,
-                constants::N_SOLAR_SAMPLES  // base solar-disk sample count
-            );
-            
-            if (location_illumination.find(loc_idx) == location_illumination.end()) {
-                location_illumination[loc_idx] = std::vector<double>(times_.size(), 0.0);
-            }
-            
-            location_illumination[loc_idx][t] = illumination;
-        }
-    }
-    
-    return location_illumination;
 }
 
 const std::vector<double>& IlluminationModel::getIllumination() const {

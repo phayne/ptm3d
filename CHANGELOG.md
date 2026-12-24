@@ -73,6 +73,12 @@
   element size. The sparse builder's structure is now private to its file. No change on x86-64,
   where the merged code was not used; H-matrix matrices that an arm64 build of an earlier version
   completed on rough meshes may be corrupt and should be rebuilt.
+- **Removed: unused functions of `ptm_thermal_sim.cpp`:** fifteen functions that nothing calls
+  (the old location exports and per-location thermal runs, a checkpoint writer, two ASCII VTK
+  writers, and older binary frame writers with their index helper), with
+  `IlluminationModel::calculateLocationIllumination`, whose only caller was one of them, and the
+  two unused time-grid accessors `clearExternalTimeGrid` and `hasExternalTimeGrid`. Results are
+  unchanged.
 - **Sparse view factors: the cluster cull is off by default (changes results on rough
   terrain):** `radiation.use_cluster_cull` now defaults to `false` in the engine, the parser and
   the Python defaults. The cull drops candidate pairs on the mean normals of octree leaves, not
