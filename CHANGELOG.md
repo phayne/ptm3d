@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **GPU thermal: a solve that does not complete stops the run (exit code 1):** when a persistent
+  GPU thermal solve returned early (no kernel, a buffer or kernel-argument failure, a failed
+  OpenCL call that was only logged), the run used to carry on with the batch's temperatures at
+  0 K whenever ice stability was off. It printed the error in the middle of the log, wrote
+  statistics/temperature_* of 0 K and temperature frames of 50 K, and exited 0. The two solves
+  now return whether they completed (`[[nodiscard]] bool`), a failed OpenCL call inside them
+  fails the solve, and the driver stops at the first failed solve with one message naming the
+  batch: the whole-mesh solve and the coupling re-thermal (which no longer falls back to the
+  CPU for this failure) end with exit code 1 before any product is written, and
+  `--calibrate-gpu` returns 5. Runs whose solves complete are unchanged. New test
+  `test_gpu_solve_status` (GPU build, needs no device), run in CI.
+
+- **CPU scalar thermal: a failed column stops the run instead of reporting 200 K (exit code 1):**
+  on the scalar paths (`--no-simd-batch`, the streamed path, the scalar re-thermal), a facet
+  whose column model failed, or returned the wrong number of temperatures, used to be given a
+  constant 200 K at every step, with one ERROR line per facet and exit code 0. The exception
+  inside the column model (`Model::run`) was also caught and not passed on, so the caller saw a
+  normal return. The failure is now passed to the driver, which names the facet and stops with
+  exit code 1. No placeholder temperature is written anywhere. Runs whose columns complete are
+  unchanged.
+
+- **Temperature frames: no 50 K placeholder (exit code 1 instead):** the frame export used to
+  write 50 K wherever a surface temperature was missing, not finite or not above 0 K, and two
+  window copies filled steps past the end of a facet's series with 50 K, one of them with no
+  message. A failed GPU solve, for example, produced frames of a uniform 50 K that look like a
+  cold body. Before the frames and statistics are built, the run now checks that every facet has
+  a finite temperature above 0 K at every step they read, and stops with exit code 1, naming
+  the first missing value, if not. A window longer than the thermal series is an error. Runs
+  with complete temperatures are unchanged.
+
 - **Output files: a failed write stops the run (exit code 1) and the run marks its own
   completion:** a run whose output files could not be written (a read-only directory, a full
   disk, a name taken by a directory) used to print errors and the warning "Failed to write

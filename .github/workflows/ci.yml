@@ -1187,6 +1187,13 @@ jobs:
             exit 1
           fi
 
+      # The GPU thermal solves return failure to the driver, which stops the run. No device.
+      - name: GPU thermal solve status (GPU=ON, no device)
+        run: |
+          set -uo pipefail
+          cmake --build build-gpu --target test_gpu_solve_status -j2
+          ./build-gpu/bin/test_gpu_solve_status
+
       - name: Negative control (GPU=ON) -- 2x far-field inflation must FAIL
         env:
           PTM_VFGATE_INJECT_SCALE: '2.0'

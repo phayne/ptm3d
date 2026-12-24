@@ -973,7 +973,7 @@ public:
     // flat-surface solution lacking shadowing and scattered or thermal flux.
     bool warm_started = false;
 
-    void run();                 // equilibrate, then integrate over the output times
+    void run();                 // equilibrate, then integrate over the output times. Rethrows a failure.
     void advance();             // one step toward the next output time
     void updateOrbit();         // flat-surface absorbed flux Sabs at time t
     void surfFlux();            // set Qs from the flux series or from updateOrbit()
