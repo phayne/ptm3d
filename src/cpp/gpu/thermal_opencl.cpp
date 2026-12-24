@@ -2832,7 +2832,7 @@ void ThermalOpenCLSolver::synchronize() {
     }
 }
 
-void ThermalOpenCLSolver::solvePersistentAllTimesteps(
+bool ThermalOpenCLSolver::solvePersistentAllTimesteps(
     const std::vector<float>& all_flux,
     std::vector<float>& output_temps,
     int n_timesteps,
@@ -2843,10 +2843,11 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
     const DepthAccumIO* depth)
 {
     last_solve_ok_ = false;     // set true only at the successful end
+    const unsigned long cl_failures_at_entry = cl_check_failures;
     bool io_ok = true;
     if (!initialized_) {
         std::cerr << "[GPU Thermal] Solver not initialized\n";
-        return;
+        return false;
     }
 
     auto start = std::chrono::high_resolution_clock::now();
@@ -2859,7 +2860,7 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
     if (all_flux.size() != expected_flux_size) {
         std::cerr << "[GPU Thermal] all_flux size mismatch: expected "
                   << expected_flux_size << ", got " << all_flux.size() << "\n";
-        return;
+        return false;
     }
 
     output_temps.resize(expected_flux_size);
@@ -2882,7 +2883,7 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
         std::cerr << "[GPU Thermal] ERROR: persistent_kernel_ is null!\n";
         clReleaseMemObject(buf_flux_all);
         clReleaseMemObject(buf_output_temps);
-        return;
+        return false;
     }
 
     // Ice-stability accumulator, n_layers x n_active, or a 4-byte placeholder so
@@ -2956,7 +2957,7 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
             clReleaseMemObject(buf_flux_all);
             clReleaseMemObject(buf_output_temps);
             clReleaseMemObject(buf_avg_E);
-            return;
+            return false;
         }
         if (arg != kArgDepthFirst) {
             std::cerr << "[GPU Thermal] FATAL: the persistent kernel's depth args "
@@ -2967,7 +2968,7 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
             clReleaseMemObject(buf_flux_all);
             clReleaseMemObject(buf_output_temps);
             clReleaseMemObject(buf_avg_E);
-            return;
+            return false;
         }
         CL_CHECK(depth_args.setArgs(persistent_kernel_, arg, &arg));
     }
@@ -2982,7 +2983,7 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
             clReleaseMemObject(buf_flux_all);
             clReleaseMemObject(buf_output_temps);
             clReleaseMemObject(buf_avg_E);
-            return;
+            return false;
         }
         int n_session = n_timesteps;
         int flux_mode = fluxInterpolation() ? 2 : 0;
@@ -2997,7 +2998,7 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
         clReleaseMemObject(buf_flux_all);
         clReleaseMemObject(buf_output_temps);
         clReleaseMemObject(buf_avg_E);
-        return;
+        return false;
     }
 
     // One work item per face, the global size rounded up to whole work groups
@@ -3118,7 +3119,10 @@ void ThermalOpenCLSolver::solvePersistentAllTimesteps(
 
     std::cout << "[GPU Thermal] Persistent kernel processed " << n_timesteps << " timesteps for "
               << n_faces_active_ << " faces in " << last_kernel_time_ms_ << " ms\n";
+    // A failed OpenCL call that was only logged also fails the solve
+    if (cl_check_failures != cl_failures_at_entry) io_ok = false;
     last_solve_ok_ = io_ok;
+    return io_ok;
 }
 
 namespace {
@@ -3346,7 +3350,7 @@ void eqScoreCertificate(const std::vector<float>& T_out,
 
 }  // namespace
 
-void ThermalOpenCLSolver::solvePersistentMultipleCycles(
+bool ThermalOpenCLSolver::solvePersistentMultipleCycles(
     const std::vector<float>& all_flux,
     std::vector<float>& output_temps,
     int n_timesteps,
@@ -3362,14 +3366,15 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
     bool final_wraps)
 {
     last_solve_ok_ = false;     // set true only at the successful end
+    const unsigned long cl_failures_at_entry = cl_check_failures;
     bool io_ok = true;
     if (!initialized_) {
         std::cerr << "[GPU Thermal] Solver not initialized\n";
-        return;
+        return false;
     }
     if (!persistent_kernel_) {
         std::cerr << "[GPU Thermal] ERROR: persistent_kernel_ is null!\n";
-        return;
+        return false;
     }
     if (n_equil_cycles < 0) n_equil_cycles = 0;
 
@@ -3383,7 +3388,7 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
     if (all_flux.size() != expected_flux_size) {
         std::cerr << "[GPU Thermal] all_flux size mismatch: expected "
                   << expected_flux_size << ", got " << all_flux.size() << "\n";
-        return;
+        return false;
     }
 
     output_temps.resize(expected_flux_size);
@@ -3475,7 +3480,7 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
             clReleaseMemObject(buf_flux_all);
             clReleaseMemObject(buf_output_temps);
             clReleaseMemObject(buf_avg_E);
-            return;
+            return false;
         }
         if (arg != kArgDepthFirst) {
             std::cerr << "[GPU Thermal] FATAL: the persistent kernel's depth args "
@@ -3486,7 +3491,7 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
             clReleaseMemObject(buf_flux_all);
             clReleaseMemObject(buf_output_temps);
             clReleaseMemObject(buf_avg_E);
-            return;
+            return false;
         }
         const int want_do = depth_args.do_accum;
         depth_args.do_accum = 0;
@@ -3515,7 +3520,7 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
         clReleaseMemObject(buf_flux_all);
         clReleaseMemObject(buf_output_temps);
         clReleaseMemObject(buf_avg_E);
-        return;
+        return false;
     }
     {
         // Copy of frame 0, the wrap target. It always exists, and fills the
@@ -3541,7 +3546,7 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
         clReleaseMemObject(buf_avg_E);
         if (buf_next_wrap) clReleaseMemObject(buf_next_wrap);
         if (buf_next_final) clReleaseMemObject(buf_next_final);
-        return;
+        return false;
     }
     auto set_cycle_forcing = [&](bool final_cycle) -> cl_int {
         int mode = 0;
@@ -3735,7 +3740,10 @@ void ThermalOpenCLSolver::solvePersistentMultipleCycles(
               << n_timesteps << " timesteps for " << n_faces_active_ << " faces in "
               << last_kernel_time_ms_ << " ms ("
               << (last_kernel_time_ms_ / total_cycles) << " ms/cycle avg)\n";
+    // A failed OpenCL call that was only logged also fails the solve
+    if (cl_check_failures != cl_failures_at_entry) io_ok = false;
     last_solve_ok_ = io_ok;
+    return io_ok;
 }
 
 const OpenCLDeviceInfo& ThermalOpenCLSolver::getDeviceInfo() const {

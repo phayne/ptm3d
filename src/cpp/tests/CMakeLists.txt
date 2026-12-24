@@ -78,6 +78,12 @@ if(ENABLE_GPU AND TARGET ptm_gpu)
     # bit for bit (float32 and compensated columns, 1..8 devices, uneven last
     # batch, self-chunk split). Runs on the OpenCL CPU device only, never a GPU;
     # exits 77 (SKIPPED, printed) where no CPU device exists.
+    # The GPU thermal solves report failure to their caller. Needs no device.
+    add_executable(test_gpu_solve_status test_gpu_solve_status.cpp)
+    target_link_libraries(test_gpu_solve_status PRIVATE ptm_gpu)
+    set_target_properties(test_gpu_solve_status PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
     add_executable(test_gpu_pool_cpu_equivalence test_gpu_pool_cpu_equivalence.cpp)
     target_link_libraries(test_gpu_pool_cpu_equivalence PRIVATE ptm_gpu)
     set_target_properties(test_gpu_pool_cpu_equivalence PROPERTIES

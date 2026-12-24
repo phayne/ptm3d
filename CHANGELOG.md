@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **GPU thermal: a solve that does not complete stops the run (exit code 1):** when a persistent
+  GPU thermal solve returned early (no kernel, a buffer or kernel-argument failure, a failed
+  OpenCL call that was only logged), the run used to carry on with the batch's temperatures at
+  0 K whenever ice stability was off. It printed the error in the middle of the log, wrote
+  statistics/temperature_* of 0 K and temperature frames of 50 K, and exited 0. The two solves
+  now return whether they completed (`[[nodiscard]] bool`), a failed OpenCL call inside them
+  fails the solve, and the driver stops at the first failed solve with one message naming the
+  batch: the whole-mesh solve and the coupling re-thermal (which no longer falls back to the
+  CPU for this failure) end with exit code 1 before any product is written, and
+  `--calibrate-gpu` returns 5. Runs whose solves complete are unchanged. New test
+  `test_gpu_solve_status` (GPU build, needs no device), run in CI.
+
 - **Removed: source files and a build option that nothing builds or loads:** the adaptive
   time-stepper factory `thermal_utils.h` (it included two headers that are not in the
   repository), the H-matrix profiler `profile_hmatrix.cpp` (no target), the unused copy of the
