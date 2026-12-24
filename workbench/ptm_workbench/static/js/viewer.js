@@ -128,10 +128,15 @@ export class RunViewer {
     const frames = missing.length
       ? `INCOMPLETE: ${missing.map(f => `${f.field} ${f.found}/${f.expected}${f.missing ? ` (missing ${f.missing})` : ''}`).join('; ')}.`
       : `Frames complete: ${rec.frames.map(f => `${f.field} ${f.found}/${f.expected}`).join(', ')}.`;
-    els.record.textContent = `${frames} Engine ${rec.engine}. View factors: ${rec.view_factors}.`
+    // The completion state and the checks for older runs, each stated once, here only
+    const done = `Completion: ${rec.completion.text}.`;
+    // The text names what was read and checked (ptm.completion.legacy_checks)
+    const legacy = rec.legacy.ran ? ` ${rec.legacy.text}` : '';
+    els.record.textContent = `${done}${legacy} ${frames} Engine ${rec.engine}. View factors: ${rec.view_factors}.`
       + (rec.markers.length ? ` Markers: ${rec.markers.join(', ')}.` : ' No marker files.')
       + (rec.unknown ? ` ${rec.unknown} item(s) the run does not record (see the record).` : '');
-    els.record.classList.toggle('warn', missing.length > 0);
+    els.record.classList.toggle('warn', missing.length > 0 || rec.legacy.findings > 0
+      || !['complete', 'no record'].includes(rec.completion.state));
     els.recordLines.textContent = rec.lines.join('\n');
     els.recordDetails.hidden = false;
   }

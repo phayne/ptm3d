@@ -7,6 +7,11 @@ as not a run. Nothing is skipped without a line in the listing.
 
 Text sent to the browser carries no absolute path. Run names are paths
 relative to the root, and the root folder itself is not named.
+
+Whether a run records that the engine finished it (:mod:`ptm.completion`)
+is given with each run, and stated once on its page, not as warnings. A
+run whose completion marker records that it did not finish is listed as a
+run, with that state, so what it wrote can still be looked at.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from ptm import results, runs
+from ptm.completion import CompletionWarning
 
 from . import formats, maps
 
@@ -50,10 +56,20 @@ _DISPLAY_LABELS = {"illumination": "Illumination (direct solar + primary reflect
 
 #: What a reader of each field must know to interpret its values.
 _FIELD_NOTES = {
-    "temperature": ("Values as the engine wrote them. A temperature that was "
-                    "missing, not finite, below 0 K or above 10000 K is "
-                    "written as 50 K, with no mark in the file; an exact 0 K "
-                    "is kept."),
+    "temperature": ("Values as the engine wrote them. An engine built from the "
+                    "main branch since the completion record was added stops "
+                    "rather than write a temperature it did not compute. Older "
+                    "engines wrote 50 K in a frame for a temperature that was "
+                    "missing, not finite, at or below 0 K, or at or above "
+                    "10000 K, and 200 K at every step for a failed CPU column, "
+                    "with no mark in the file. Their statistics were computed "
+                    "from the values the solve left, without a check: 0 K where "
+                    "a GPU batch failed or a streamed step was missing, 50 K "
+                    "where a CPU facet failed or an in-memory step was missing, "
+                    "200 K for a failed CPU column, and a NaN or infinite mean "
+                    "where a value was not finite. The run record says whether "
+                    "the run has the completion record and what the checks for "
+                    "older runs found."),
     "illumination": ("Incident flux, direct solar plus primary reflected as "
                      "the engine sums them. It does not include thermal "
                      "infrared or the indirect bands."),
@@ -152,6 +168,38 @@ def field_notes(name: str) -> Optional[str]:
     return _FIELD_NOTES.get(name)
 
 
+#: Short label of each completion state, for the Runs table.
+_COMPLETION_LABELS = {
+    "complete": "complete",
+    "no record": "no record",
+    "partly recorded": "partly recorded",
+    "interrupted write": "interrupted write",
+    "not complete": "NOT complete",
+}
+
+
+def completion_summary(run: runs.Run, root: Optional[Path] = None) -> dict:
+    """JSON-ready completion state of a run (:attr:`ptm.runs.Run.completion`).
+
+    Parameters
+    ----------
+    run : ptm.runs.Run
+    root : pathlib.Path, optional
+        Root folder of the library, to remove absolute paths from the text.
+
+    Returns
+    -------
+    dict
+        ``state`` (as :class:`ptm.completion.Completion`), ``label`` (short,
+        for a table), ``complete`` (True only if the run records that it
+        finished) and ``text`` (one sentence).
+    """
+    done = run.completion
+    text = done.text if root is None else scrub_paths(done.text, root)
+    return {"state": done.state, "label": _COMPLETION_LABELS.get(done.state, done.state),
+            "complete": done.complete, "text": text}
+
+
 def _profile_fields(run: runs.Run) -> Tuple[List[runs.FieldSpec], Optional[str]]:
     """Depth fields of a run, shallowest first, and its surface temperature field or None."""
     depth = sorted((s for s in run.fields() if s.depth_m is not None), key=lambda s: s.depth_m)
@@ -242,7 +290,10 @@ class Library:
         relative = os.path.relpath(folder, self.root)
         entry_id = _run_id(relative)
         try:
-            run = runs.open(folder)
+            # The completion state is shown with the run, not raised or warned
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", CompletionWarning)
+                run = runs.open(folder, allow_incomplete=True)
         except (runs.RunLayoutError, OSError, ValueError) as exc:
             status = STATUS_REFUSED if _looks_like_run(folder) else STATUS_NOT_A_RUN
             return Entry(entry_id, relative, status,
@@ -379,6 +430,7 @@ class Library:
             "first_utc": times.utc[0],
             "last_utc": times.utc[-1],
             "fields": [self.field_summary(spec) for spec in run.fields()],
+            "completion": completion_summary(run, self.root),
         })
         return out
 
@@ -667,24 +719,39 @@ class Library:
     def record(self, entry_id: str) -> dict:
         """What the run folder records about how it was made (:meth:`ptm.runs.Run.record`).
 
+        The checks for runs made before the completion marker
+        (:meth:`ptm.runs.Run.legacy_checks`) are run here, once per run, for
+        a run without a complete record. Their warning is not issued; the
+        result is returned for the page to state.
+
         Returns
         -------
         dict
-            ``complete`` (every field has the frames the run expected),
-            ``frames`` (per field: found, expected, missing steps),
-            ``engine`` (version and git sha as recorded, or UNKNOWN with the
-            reason), ``view_factors`` (the route line), ``markers``, and
-            ``lines``, the record's summary, absolute paths removed.
+            ``frames_complete`` (every field has the frames the run
+            expected), ``frames`` (per field: found, expected, missing
+            steps), ``completion`` (as :func:`completion_summary`),
+            ``legacy`` (``ran``, ``findings``, the number of signs found,
+            and ``text``), ``engine`` (version and git sha as recorded, or
+            UNKNOWN with the reason), ``view_factors`` (the route line),
+            ``markers``, and ``lines``, the record's summary, absolute paths
+            removed.
         """
-        rec = self.run(entry_id).record()
+        run = self.run(entry_id)
+        rec = run.record()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", CompletionWarning)
+            legacy = run.legacy_checks()
         frames = [{"field": name, "found": int(c.found), "expected": int(c.expected),
                    "missing": c.missing or ""}
                   for name, c in rec.completeness["fields"].items()]
         vf = rec.view_factors
         clean = lambda text: scrub_paths(str(text), self.root)          # noqa: E731
         return {
-            "complete": all(f["found"] == f["expected"] for f in frames),
+            "frames_complete": all(f["found"] == f["expected"] for f in frames),
             "frames": frames,
+            "completion": completion_summary(run, self.root),
+            "legacy": {"ran": legacy.ran, "findings": len(legacy.findings),
+                       "text": clean(legacy.text)},
             "engine": clean(f"version {rec.engine['version']}, git sha {rec.engine['git_sha']}"),
             "view_factors": clean(f"{vf.source}; nnz {vf.nnz}; mesh hash {vf.mesh_hash}"),
             "markers": list(rec.markers),

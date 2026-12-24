@@ -60,6 +60,9 @@ function renderRuns(data) {
     cell(tr, run.first_utc);
     cell(tr, run.last_utc);
     cell(tr, run.layout === 'chunked' ? `chunked (${run.segments})` : 'single');
+    const done = cell(tr, run.completion.label,
+      ['complete', 'no record'].includes(run.completion.state) ? '' : 'warn');
+    done.title = run.completion.text;
     tr.addEventListener('click', e => { if (e.target.tagName !== 'A') window.location.hash = `#/run/${run.id}`; });
     tr.addEventListener('keydown', e => { if (e.key === 'Enter') window.location.hash = `#/run/${run.id}`; });
     body.appendChild(tr);
