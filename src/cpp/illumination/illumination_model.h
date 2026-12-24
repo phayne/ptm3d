@@ -215,13 +215,9 @@ public:
      *
      * @param ets_tdb  Ephemeris times [s past J2000, TDB]
      * @note calculateIlluminationOptimized() stops with an error on a size mismatch, while
-     *       calculateIlluminationFromMesh() and calculateLocationIllumination() use the uniform grid.
+     *       calculateIlluminationFromMesh() uses the uniform grid.
      */
     void setExternalTimeGrid(const std::vector<double>& ets_tdb);
-    /// Remove the grid set by setExternalTimeGrid().
-    void clearExternalTimeGrid();
-    /// True if an external time grid is set.
-    bool hasExternalTimeGrid() const { return !external_ets_.empty(); }
     /// SPICE kernel directory. Takes precedence over PTM_SPICE_KERNELS, PTM_DATA_ROOT/kernels and the
     /// compiled-in SPICE_KERNELS_DIR, and is used as given (see initialize_spice()).
     void setKernelsPath(const std::string& path) {
@@ -392,26 +388,6 @@ public:
         const std::string& start_time,
         double duration_days);
     
-    /**
-     * @brief Direct solar irradiance [W m^-2] at points on a sphere of radius constants::BODY_RADIUS
-     *        (Europa's radius [km], whatever the body).
-     *
-     * Each point has the radial normal. The single-facet legacy rule is used, with terrain
-     * shadowing only if a scene has already been built. If Sun and primary positions are already
-     * present (from an earlier calculation or loadPositionsFromFile()), they and their time grid
-     * are reused, and start_time and duration_days are ignored.
-     *
-     * @param locations      (latitude, longitude) pairs [deg]
-     * @param start_time     UTC start time (str2et_c format)
-     * @param duration_days  Length of the uniform grid [days]
-     * @return Map from location index to the series over the time grid. Empty if SPICE fails.
-     */
-    std::map<int, std::vector<double>> calculateLocationIllumination(
-        const std::vector<std::pair<double, double>>& locations,
-        const std::string& start_time,
-        double duration_days
-    );
-    
     /// Illumination (direct plus primary-reflected) [W m^-2], flat [face * time_steps + t]. Empty
     /// when the series are held in chunks.
     const std::vector<double>& getIllumination() const;
@@ -433,8 +409,8 @@ public:
      * Lines starting with # at the top are skipped. Each data line is
      * "index, ET, sun_x, sun_y, sun_z, primary_x, primary_y, primary_z", with positions in the
      * target body-fixed frame [km]. A count other than setTimeSteps() is warned about, not refused.
-     * Used by calculateIllumination(), calculateIlluminationOptimized() and
-     * calculateLocationIllumination(), not by calculateIlluminationFromMesh().
+     * Used by calculateIllumination() and calculateIlluminationOptimized(), not by
+     * calculateIlluminationFromMesh().
      * @param filename  Path of the positions file
      * @return false if the file cannot be opened.
      */
