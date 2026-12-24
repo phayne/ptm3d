@@ -410,14 +410,6 @@ public:
     /// warning. Pass std::move(batch) to avoid a copy.
     void setSolarSourceAlbedoBatch(std::vector<std::vector<double>> source_albedo);
 
-    /// Remove A_src, single and batch, so that A_src = A again.
-    void clearSolarSourceAlbedo();
-
-    /// True if an A_src is set, single or batch.
-    bool hasSolarSourceAlbedo() const {
-        return !solar_albedo_source_.empty() || !solar_albedo_source_batch_.empty();
-    }
-
     /// Turn on the two-band solve (radiation.band_separated). It needs a Bond
     /// albedo from setSolarAlbedo(). Without one it warns and stays single-band.
     void enableTwoBand();
@@ -717,10 +709,6 @@ public:
         const std::vector<std::vector<double>>& illumination_series,
         const std::vector<std::vector<double>>& temperatures = {});
 
-    /// classify() with no illumination history, so every shadow fraction is 0.
-    /// It does not use the geometry.
-    FaceClassification classifyGeometric();
-
     /// Fraction of time steps in which each face receives less than 1e-6 W m^-2.
     std::vector<double> computeShadowFractions(
         const std::vector<std::vector<double>>& illumination_series) const;
@@ -880,8 +868,6 @@ public:
     /// single-band solve.
     const std::vector<std::vector<double>>& lastIndirectVisibleBatch() const { return indirect_vis_batch_; }
     const std::vector<std::vector<double>>& lastIndirectIRBatch() const { return indirect_ir_batch_; }
-
-    const FaceClassification& getClassification() const { return classification_; }
 
     /// The sparse view-factor matrix, after prepare(). Empty when an H-matrix is used.
     const ViewFactorMatrix& getViewFactorMatrix() const { return view_factors_; }

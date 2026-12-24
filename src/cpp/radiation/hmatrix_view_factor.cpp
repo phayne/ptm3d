@@ -370,21 +370,6 @@ void QuadtreeNode::build(const std::vector<std::array<double, 3>>& face_centers,
     }
 }
 
-void QuadtreeNode::getLeaves(std::vector<QuadtreeNode*>& leaves) {
-    if (is_leaf) {
-        if (!face_indices.empty()) {
-            leaves.push_back(this);
-        }
-        return;
-    }
-
-    for (int q = 0; q < 4; ++q) {
-        if (children[q]) {
-            children[q]->getLeaves(leaves);
-        }
-    }
-}
-
 void QuadtreeNode::getNodesAtDepth(int target_depth, std::vector<QuadtreeNode*>& nodes) {
     if (depth == target_depth || is_leaf) {
         if (!face_indices.empty()) {
@@ -469,21 +454,6 @@ void OctreeNode::build(const std::vector<std::array<double, 3>>& face_centers,
             children[o] = std::make_unique<OctreeNode>();
             children[o]->build(face_centers, child_indices[o],
                                max_depth, min_size, current_depth + 1);
-        }
-    }
-}
-
-void OctreeNode::getLeaves(std::vector<OctreeNode*>& leaves) {
-    if (is_leaf) {
-        if (!face_indices.empty()) {
-            leaves.push_back(this);
-        }
-        return;
-    }
-
-    for (int o = 0; o < 8; ++o) {
-        if (children[o]) {
-            children[o]->getLeaves(leaves);
         }
     }
 }

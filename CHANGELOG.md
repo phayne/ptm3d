@@ -140,6 +140,16 @@
   `resolve_occultations: true`. Terrain sunrise frames have the same inference and are not
   corrected. See [KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md).
 
+- **Removed: unused functions in the radiation module:** the source files `face_selection.cpp`
+  and `face_selection.h` (horizon angles, permanently shadowed faces and depression faces; no
+  file includes the header), the `getLeaves` methods of the H-matrix quadtree and octree, four
+  `ViewFactorCalculator` methods (`computePair`, `computeSkyViewFactor`,
+  `computeWithPrecomputed`, `computeFaceArea`), `ViewFactorMatrix::getRowNNZ`, and accessors
+  that nothing calls (`buildThreads` and `isMemoryMapped` of `HMatrixViewFactor`,
+  `clearSolarSourceAlbedo` and `hasSolarSourceAlbedo` of `RadiositySolver`,
+  `FaceSelector::classifyGeometric`, `RadiationExchangeManager::getClassification`). Results are
+  unchanged.
+
 - **Fixed: faces in eclipse lost their direct sunlight under the chord and reference solar-disk
   schemes (PTM-1053).** With `illumination.solar_disk_scheme: chord` or `reference`, a face whose
   solar disk the primary overlaps (an eclipse; the Earth for the Moon) is computed by the legacy

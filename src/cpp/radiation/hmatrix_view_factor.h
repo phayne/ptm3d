@@ -133,9 +133,6 @@ struct QuadtreeNode {
                const std::vector<int>& indices,
                int max_depth, int min_size, int current_depth = 0);
 
-    /// Append the non-empty leaves.
-    void getLeaves(std::vector<QuadtreeNode*>& leaves);
-
     /// Append the non-empty nodes at target_depth, or the leaf above it on a shorter branch.
     void getNodesAtDepth(int target_depth, std::vector<QuadtreeNode*>& nodes);
 };
@@ -165,9 +162,6 @@ struct OctreeNode {
     void build(const std::vector<std::array<double, 3>>& face_centers,
                const std::vector<int>& indices,
                int max_depth, int min_size, int current_depth = 0);
-
-    /// Append the non-empty leaves.
-    void getLeaves(std::vector<OctreeNode*>& leaves);
 
     /// Append the non-empty nodes at target_depth, or the leaf above it on a shorter branch.
     void getNodesAtDepth(int target_depth, std::vector<OctreeNode*>& nodes);
@@ -405,9 +399,6 @@ public:
     /// have applied the same shift to the Embree scene, and can check it here.
     const std::array<double, 3>& sceneOriginShift() const { return scene_origin_shift_; }
 
-    /// Thread count of the block assembly, 0 before build().
-    int buildThreads() const { return hmatrix_build_threads_; }
-
     /// Pairs evaluated by the ACA row and column generators
     /// (computeViewFactorRow/Column) in the last build(), process-wide.
     static size_t crossGeneratorPairs();
@@ -461,8 +452,6 @@ public:
      * @return false if the file cannot be mapped or indexed.
      */
     bool readBinaryMmap(const std::string& filename);
-    /// True after a successful readBinaryMmap().
-    bool isMemoryMapped() const { return mmap_loaded_; }
 
     /// Unmaps and closes any mapped or out-of-core file.
     ~HMatrixViewFactor();
