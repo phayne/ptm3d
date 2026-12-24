@@ -81,10 +81,6 @@ public:
     /// std::out_of_range if i is out of range.
     const OpenCLDeviceInfo& deviceAt(size_t i) const;
 
-    /// Stats summed over the devices that still have a tracer. Times are sums
-    /// over devices, not wall time.
-    BVHRayTracer::Stats getAggregatedStats() const;
-
     /// Free every device tracer's host-side scratch (see BVHRayTracer).
     void releaseHostScratch();
 

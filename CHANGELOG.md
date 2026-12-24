@@ -201,6 +201,10 @@
   `docs/thermal-model.md` §6.5. New tests: `test_gpu_column_compensation` (the kernel source on
   the CPU in three precisions, in CI) and `test_gpu_pool_cpu_equivalence` (the multi-device
   thermal pool on the OpenCL CPU device).
+- **Removed: unused GPU helpers:** `OpenCLContext::buildProgram` and `buildProgramFromFile`
+  (every kernel build calls the OpenCL C API directly), `printOpenCLInfo`,
+  `BVHGPUPool::getAggregatedStats` with `IlluminationModel::getGPURayTracerStats`, its only
+  caller, and `IlluminationModel::uploadMeshToGPU`, which did nothing. Results are unchanged.
 - **GPU: the engine never zeroes an OpenCL buffer with a fill call, and checks its zeroing at
   initialization.** On the AMD Radeon PRO W6800X under Apple OpenCL 1.2, `clEnqueueFillBuffer`
   reports success and leaves garbage in the buffer. A development version of the compensated

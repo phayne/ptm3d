@@ -164,19 +164,6 @@ const OpenCLDeviceInfo& BVHGPUPool::deviceAt(size_t i) const {
     return slots_[i]->handle;
 }
 
-BVHRayTracer::Stats BVHGPUPool::getAggregatedStats() const {
-    BVHRayTracer::Stats agg;
-    for (const auto& slot_ptr : slots_) {
-        if (!slot_ptr || !slot_ptr->tracer) continue;
-        const auto& s = slot_ptr->tracer->getStats();
-        agg.rays_traced   += s.rays_traced;
-        agg.total_time_ms += s.total_time_ms;
-        agg.upload_time_ms += s.upload_time_ms;
-        agg.kernel_time_ms += s.kernel_time_ms;
-    }
-    return agg;
-}
-
 void BVHGPUPool::releaseHostScratch() {
     for (auto& slot_ptr : slots_) {
         if (!slot_ptr || !slot_ptr->tracer) continue;
