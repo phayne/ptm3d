@@ -123,14 +123,6 @@ def _xy_to_latlon_stere(x, y, body_radius, latitude_of_origin, central_meridian)
     return lat, lon
 
 
-def _latlon_to_xy_eqc(lat, lon, body_radius, central_meridian, standard_parallel):
-    """Equirectangular x, y [m] from latitude and longitude [deg]."""
-    cos_ts = np.cos(np.radians(standard_parallel))
-    x = body_radius * cos_ts * np.radians(np.asarray(lon) - central_meridian)
-    y = body_radius * np.radians(np.asarray(lat))
-    return x, y
-
-
 def _latlon_to_xy_stere(lat, lon, body_radius, latitude_of_origin, central_meridian):
     """Polar stereographic x, y [m] on a sphere from latitude and longitude [deg].
 

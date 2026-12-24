@@ -383,46 +383,6 @@ def get_utc_from_grid_or_map(grid: pv.UnstructuredGrid,
         return utc_from_epoch(fallback_epoch, fmt)
     return ""
 
-def parse_pvd(pvd_path: Path) -> List[Tuple[Path, float]]:
-    """Data sets of a ``.pvd`` collection that have both a file and a timestep.
-
-    Not called by main, which uses parse_pvd_with_index.
-
-    Parameters
-    ----------
-    pvd_path : pathlib.Path
-        Collection file.
-
-    Returns
-    -------
-    list of (pathlib.Path, float)
-        Absolute ``.vtu`` path and ``timestep`` value, in file order.
-    """
-    tree = ET.parse(str(pvd_path))
-    root = tree.getroot()
-    coll = root.find('Collection')
-    if coll is None:
-        coll = root.find('{*}Collection')
-    datasets = []
-    for ds in coll.findall('DataSet') + coll.findall('{*}DataSet'):
-        file_attr = ds.attrib.get('file') or ds.attrib.get('source')  # some writers use 'source'
-        t_attr = ds.attrib.get('timestep')
-        if file_attr is None or t_attr is None:
-            continue
-        vtu_path = (pvd_path.parent / file_attr).resolve()
-        try:
-            tval = float(t_attr)
-        except Exception:
-            tval = 0.0
-        datasets.append((vtu_path, tval))
-    return datasets
-
-def ensure_field(grid: pv.UnstructuredGrid, field: str) -> None:
-    """Raise KeyError if ``field`` is not a cell array of ``grid``. Not called by main."""
-    if field not in grid.cell_data:
-        names = list(grid.cell_data.keys())
-        raise KeyError(f"Field '{field}' not found in cell_data. Available: {names}")
-
 def add_configured_light(plotter: pv.Plotter, kind: str,
                          light_pos: Optional[Tuple[float,float,float]],
                          focal_point: Optional[Tuple[float,float,float]],

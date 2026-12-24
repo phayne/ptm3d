@@ -268,6 +268,12 @@
   `flux_threshold_kgm2s` of 3e-14 kg m-2 s-1 is now described as about 1 m of ice per billion
   years (it was described as 1 mm); the value is unchanged.
 
+- **Removed: unused Python functions:** `HorizonsClient._fetch_raw`, a helper of the ice-depth
+  pipeline tests, a helper of `scripts/test_ice_stability_engine.py`, an equirectangular
+  projection helper in `ptm_geotiff.py`, the five glyph and XML helpers of
+  `viewshed_pv_animator.py` (with the three imports only they used), and `parse_pvd` and
+  `ensure_field` in `vtk_visualizer.py`. Nothing in the repository called them.
+
 - **No false "encountered in matmul" warnings from `ptm observe` on Apple silicon:** on Apple
   M-series processors the BLAS library behind NumPy's `@` can leave the divide-by-zero, overflow
   and invalid flags set after a correct product, and NumPy then warns "divide by zero encountered
