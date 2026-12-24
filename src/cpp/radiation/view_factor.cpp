@@ -3,6 +3,7 @@
  * @brief Sparse view-factor matrix: CSR storage, .vf file format, and the builder.
  */
 #include "view_factor.h"
+#include "host_total_memory.h"
 #include "../thermal/thermal_model.h"  // ProgressBar
 
 #include <embree4/rtcore.h>
@@ -56,26 +57,6 @@ static size_t getAvailableMemory() {
     return 0;
 #else
     return 0;  // Unknown platform
-#endif
-}
-
-/// Total host memory [bytes], 0 if it cannot be read.
-static size_t getTotalMemory() {
-#ifdef __APPLE__
-    int64_t memsize;
-    size_t len = sizeof(memsize);
-    if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0) {
-        return static_cast<size_t>(memsize);
-    }
-    return 0;
-#elif defined(__linux__)
-    struct sysinfo info;
-    if (sysinfo(&info) == 0) {
-        return info.totalram * info.mem_unit;
-    }
-    return 0;
-#else
-    return 0;
 #endif
 }
 

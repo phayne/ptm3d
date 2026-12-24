@@ -295,6 +295,12 @@
   also report macros the renderer is known to break, from the list `tools/github_math_macros.txt`
   measured on a GitHub page, and warn about macros not yet seen working there.
   `scripts/test_check_github_math.py` tests both and runs in CI.
+
+- **Removed: a duplicate of the total-memory query of the view-factor builders:**
+  `view_factor.cpp` and `hmatrix_view_factor.cpp` each defined the same `getTotalMemory`. It is
+  now defined once, in the internal header `src/cpp/radiation/host_total_memory.h` that both
+  include. Results are unchanged.
+
 - **DEM tools build with GDAL 3.13:** GDAL 3.13 (current Homebrew) returns a constant string list
   from `GetMetadata()`, and `dtm_to_ply_delaunay`, `dem_mesh_generator` and `test_dem_elevation`
   stopped compiling ("cannot initialize a variable of type 'char **' with an rvalue of type
