@@ -547,31 +547,6 @@ class HorizonsClient:
                 f"HORIZONS answered with something that is not JSON "
                 f"({e}): {raw[:300]}", server_text=raw) from e
 
-    def _fetch_raw(self, url: str, params: dict) -> str:
-        """GET a URL with query parameters and return the reply as text.
-
-        Raises HorizonsHTTPError or HorizonsNetworkError as
-        :meth:`_fetch_json` does. A read timeout is not converted.
-        """
-        query = urllib.parse.urlencode(params)
-        full_url = f"{url}?{query}"
-        logger.debug("Fetching raw: %s", full_url)
-
-        req = urllib.request.Request(full_url)
-        req.add_header("User-Agent", "PTM3D-HorizonsClient/1.0")
-
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return resp.read().decode("utf-8")
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", errors="replace")
-            raise HorizonsHTTPError(
-                f"HORIZONS API error {e.code}: {body[:500]}",
-                status=e.code, server_text=body) from e
-        except urllib.error.URLError as e:
-            raise HorizonsNetworkError(
-                f"Network error contacting HORIZONS: {e.reason}") from e
-
     # ------------------------------------------------------------------
     # Search
     # ------------------------------------------------------------------
