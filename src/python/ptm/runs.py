@@ -7,6 +7,13 @@ recognizes both and returns a :class:`Run`. Opening reads the time axis, the
 mesh header and the names of the frame files, but no field values. Frames are
 read through memory maps when asked for, and values are returned as the
 engine wrote them, in float32, with no interpolation.
+
+Opening also reads the engine's completion marker, ``run_complete.txt``, in
+each run folder (:mod:`ptm.completion`). :attr:`Run.completion` says whether
+the run records that it finished. A run whose marker records anything other
+than a complete run with exit code 0 is refused unless asked for. A run with
+no marker is opened with one warning, since the files cannot tell an older
+engine's finished run from one that stopped.
 """
 
 from __future__ import annotations
@@ -23,6 +30,7 @@ from typing import BinaryIO, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from . import completion as _completion
 from . import ice_products
 from . import readers
 from . import results
@@ -36,6 +44,7 @@ __all__ = [
     "Geometry",
     "QuantizedFrame",
     "Run",
+    "RunIncompleteError",
     "RunLayoutError",
     "RunTimes",
     "Segment",
@@ -97,6 +106,10 @@ class RunLayoutError(ValueError):
     """A folder is not a run folder this module can read, or is inconsistent."""
 
 
+class RunIncompleteError(RunLayoutError):
+    """The run's completion marker records that it did not finish."""
+
+
 class FrameFormatError(ValueError):
     """A frame file does not hold one float32 value per facet of the run."""
 
@@ -133,10 +146,13 @@ class FieldSpec:
 
     Notes
     -----
-    Frames hold what the engine wrote, including its fills. A temperature
-    that was missing, not finite, or outside (0, 10000) K is written as
-    50 K, and a missing flux value as 0, with no mark in the file. Such a
-    50 K cannot be told from a cold facet by its value.
+    Frames hold what the engine wrote. Engines that write the completion
+    marker stop instead of writing a temperature they did not compute.
+    Older engines wrote 50 K in a frame for a temperature that was missing,
+    not finite, or outside (0, 10000) K, with no mark in the file, and such
+    a 50 K cannot be told from a cold facet by its value.
+    :meth:`Run.legacy_checks` looks for these values in runs without the
+    marker. A missing flux value is written as 0.
     """
 
     name: str
@@ -578,6 +594,10 @@ class Run:
         Number of facets.
     n_steps : int
         Number of output steps, the rows of the time axis.
+    completion : ptm.completion.Completion
+        Whether every folder of the run holds the engine's completion
+        marker, what the markers record, and any ``*.partial`` file. Only
+        ``completion.complete`` means the run records that it finished.
     """
 
     def __init__(self, path: Path, layout: str, segments: Sequence[Segment],
@@ -601,6 +621,9 @@ class Run:
                 name=name, label=label, units=units,
                 steps=tuple(sorted(frames[name])), n_steps=self.n_steps,
                 depth_m=depth_m, flux=FLUX_KIND.get(name))
+        self.completion = _completion.read_completion(
+            path, [seg.path for seg in self.segments], layout == "chunked")
+        self._legacy: Optional[_completion.LegacyChecks] = None
 
     @staticmethod
     def _field_order(frames: Dict[str, Dict[int, Path]]) -> List[str]:
@@ -611,7 +634,45 @@ class Run:
     def __repr__(self) -> str:
         return (f"<Run {self.path.name}: {self.layout}, {len(self.segments)} "
                 f"folder(s), {self.n_faces} faces, {self.n_steps} steps, "
-                f"fields {list(self._fields)}>")
+                f"fields {list(self._fields)}, {self.completion.state}>")
+
+    # --- completion -----------------------------------------------------------
+
+    def legacy_checks(self) -> _completion.LegacyChecks:
+        """Look for values an older engine wrote where it computed no temperature.
+
+        For a run without its completion record only: the checks are
+        heuristics, described in :func:`ptm.completion.legacy_checks` with
+        their cost. They run once, on the first call or on the first read
+        of a temperature (a field or statistic in kelvin) through
+        :meth:`frame`, :meth:`series` or :meth:`stat`, and the result is
+        kept. One warning is issued if they find anything.
+
+        Returns
+        -------
+        ptm.completion.LegacyChecks
+            ``ran`` False, with the reason, for a run that has its record.
+
+        Warns
+        -----
+        ptm.completion.CompletionWarning
+            Once per run, if a check finds values of a failed solve.
+        """
+        return self._run_legacy_checks(stacklevel=3)
+
+    def _run_legacy_checks(self, stacklevel: int) -> _completion.LegacyChecks:
+        """The legacy checks, run on the first call, warning once if they find anything."""
+        if self._legacy is None:
+            self._legacy = _completion.legacy_checks(self)
+            if self._legacy.findings:
+                warnings.warn(f"{self.path}: {self._legacy.text}",
+                              _completion.CompletionWarning, stacklevel=stacklevel)
+        return self._legacy
+
+    def _before_read(self, units: Optional[str]) -> None:
+        """Run the legacy checks before the first temperature is read."""
+        if units == "K" and self._legacy is None:
+            self._run_legacy_checks(stacklevel=4)
 
     # --- description --------------------------------------------------------
 
@@ -826,10 +887,17 @@ class Run:
             If the frame file does not hold n_faces float32 values.
         ValueError
             If ``dtype`` is not ``'f32'`` or ``'u16'``.
+
+        Warns
+        -----
+        ptm.completion.CompletionWarning
+            On the first temperature read of a run without its completion
+            record, if :meth:`legacy_checks` finds values of a failed solve.
         """
         if dtype not in ("f32", "u16"):
             raise ValueError(f"dtype must be 'f32' or 'u16', got {dtype!r}")
         path = self._frame_file(field, step)
+        self._before_read(self._fields[field].units)
         self._check_frame_file(path)
         values = np.memmap(path, dtype="<f4", mode="r", offset=_HEADER_BYTES,
                            shape=(self.n_faces,))
@@ -883,6 +951,8 @@ class Run:
         UserWarning
             If a series cache of the field exists but does not match the
             frame files.
+        ptm.completion.CompletionWarning
+            As for :meth:`frame`.
         """
         spec = self.field(field)
         scalar = np.ndim(face) == 0
@@ -901,6 +971,7 @@ class Run:
                 f"requested steps, first at step {missing[0]}. It was written "
                 f"at {len(spec.steps)} of {self.n_steps} steps. Pass "
                 f"steps=run.field({field!r}).steps to read those.")
+        self._before_read(spec.units)
         cached = self._valid_cache(field)
         if cached is not None:
             table = np.memmap(cached.data_path, dtype="<f4", mode="r",
@@ -1108,6 +1179,11 @@ class Run:
         ptm.ice_products.IceProvenanceError
             If an ice product's record is missing, does not match the file,
             or gives another age or threshold than asked for.
+
+        Warns
+        -----
+        ptm.completion.CompletionWarning
+            As for :meth:`frame`.
         """
         stats_dir = self._stats_dir()
         spec = self._stat_spec(stats_dir, field, moment)
@@ -1120,6 +1196,7 @@ class Run:
         elif spec.path.name == "ice_depth_flux.bin":
             spec, provenance = self._flux_product(stats_dir, spec, flux_threshold_kgm2s)
         self._check_frame_file(spec.path, what="statistics file")
+        self._before_read(spec.units)
         values = np.memmap(spec.path, dtype="<f4", mode="r", offset=_HEADER_BYTES,
                            shape=(self.n_faces,))
         return Statistic(values=values, spec=spec, provenance=provenance)
@@ -1402,7 +1479,20 @@ def _open_chunked(root: Path, chunk_dirs: List[Tuple[int, Path]]) -> Run:
                tuple(utcs), frames)
 
 
-def open(path: Union[str, Path]) -> Run:  # noqa: A001
+def _checked_completion(run: Run, allow_incomplete: bool) -> Run:
+    """The run, refused or with one warning when it does not record completion."""
+    state = run.completion
+    if state.state == _completion.NOT_COMPLETE and not allow_incomplete:
+        raise RunIncompleteError(
+            f"{run.path}: {state.text}. The engine did not finish this run. Pass "
+            f"allow_incomplete=True to read what it wrote.")
+    if not state.complete:
+        warnings.warn(f"{run.path}: {state.text}", _completion.CompletionWarning,
+                      stacklevel=3)
+    return run
+
+
+def open(path: Union[str, Path], *, allow_incomplete: bool = False) -> Run:  # noqa: A001
     """Open a run folder.
 
     A folder holding ``time_steps.txt`` and ``mesh.ply`` is one run. A folder
@@ -1414,10 +1504,22 @@ def open(path: Union[str, Path]) -> Run:  # noqa: A001
     also has ``time_steps.txt``, it must equal the chunks' rows joined in
     order.
 
+    The completion marker ``run_complete.txt`` of each folder (each chunk of
+    a chunked run) is read and given as :attr:`Run.completion`. A marker
+    that records a status other than ``complete`` or a nonzero exit code,
+    or that is malformed, means the run did not finish, and the run is
+    refused unless ``allow_incomplete`` is True. A run with no marker, with
+    markers in some chunks only, or with a ``*.partial`` file (a write that
+    stopped part way) is opened with one warning saying so. A folder without
+    a marker is not called failed: older engines do not write one.
+
     Parameters
     ----------
     path : str or pathlib.Path
         The run folder.
+    allow_incomplete : bool, optional
+        Open a run whose marker records that it did not finish, with a
+        warning. Default False.
 
     Returns
     -------
@@ -1427,6 +1529,10 @@ def open(path: Union[str, Path]) -> Run:  # noqa: A001
     ------
     FileNotFoundError
         If ``path`` is not a folder.
+    RunIncompleteError
+        If a marker records that the run did not finish and
+        ``allow_incomplete`` is False. The message names the folder and
+        what the marker records.
     RunLayoutError
         If the folder is neither layout, or its parts disagree: a missing or
         unreadable time axis, times that do not increase, a frame beyond the
@@ -1434,6 +1540,11 @@ def open(path: Union[str, Path]) -> Run:  # noqa: A001
         ``mesh.ply``, a gap in the chunk numbers, chunks holding different
         meshes, or a parent that holds per-step frames next to chunk folders.
         The message names the file and what was expected.
+
+    Warns
+    -----
+    ptm.completion.CompletionWarning
+        Once, when the run does not record that it finished.
     """
     root = Path(path).expanduser().resolve()
     if not root.is_dir():
@@ -1441,9 +1552,9 @@ def open(path: Union[str, Path]) -> Run:  # noqa: A001
 
     chunk_dirs = _chunk_dirs(root)
     if chunk_dirs:
-        return _open_chunked(root, chunk_dirs)
+        return _checked_completion(_open_chunked(root, chunk_dirs), allow_incomplete)
     if (root / "time_steps.txt").is_file() and (root / "mesh.ply").is_file():
-        return _open_single(root)
+        return _checked_completion(_open_single(root), allow_incomplete)
 
     runs_inside = [p.name for p in sorted(root.iterdir())
                    if p.is_dir() and (p / "time_steps.txt").is_file()]

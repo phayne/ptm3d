@@ -236,6 +236,12 @@ jobs:
       - name: Run-folder reader (ptm.runs)
         run: python3 src/python/tests/test_runs.py
 
+      # The engine's completion marker, partial files and the checks for runs
+      # made before the marker: synthetic runs with and without run_complete.txt,
+      # refused and flagged cases, and the fill values of older engines.
+      - name: Run completion record (ptm.completion)
+        run: python3 src/python/tests/test_completion.py
+
       # The page's diagnostics record (display, device pixel ratio, GPU, frame
       # times): token and size cap, validation, standard error and session log.
       - name: Workbench client diagnostics (workbench/ptm_workbench)
