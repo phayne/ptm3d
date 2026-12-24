@@ -647,15 +647,9 @@ void ExosphereModel::setLatitudinalIceDistribution(double equatorial_thickness,
         const __m512d eq_thick = _mm512_set1_pd(equatorial_thickness);
         const __m512d thick_diff = _mm512_set1_pd(thickness_diff);
         const __m512d ice_dens = _mm512_set1_pd(constants::ICE_DENSITY);
-        const __m512d pi_180 = _mm512_set1_pd(M_PI / 180.0);
-        const __m512d two = _mm512_set1_pd(2.0);
         
         size_t i = 0;
         for (; i + 8 <= num_faces_; i += 8) {
-            __m512d lat_deg = _mm512_loadu_pd(&face_latitudes_[i]);
-            
-            __m512d lat_rad = _mm512_mul_pd(lat_deg, pi_180);
-            
             alignas(64) double sin_vals[8];
             for (int j = 0; j < 8; ++j) {
                 sin_vals[j] = std::sin(face_latitudes_[i + j] * M_PI / 180.0);
@@ -1791,8 +1785,6 @@ Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrixCached(
     double theta_cutoff_min = compute_theta_cutoff(T_min);
     double theta_cutoff_max = compute_theta_cutoff(T_max);
 
-    double cos_cutoff_min = std::cos(theta_cutoff_min);
-    double cos_cutoff_max = std::cos(theta_cutoff_max);
 
     bool use_cutoff = true;
     if (const char* envp = std::getenv("EXO_NO_CUTOFF")) {

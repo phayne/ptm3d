@@ -62,10 +62,6 @@ std::array<double, 3> unit3(std::array<double, 3> v) {
     return v;
 }
 
-double dot3(const std::array<double, 3>& a, const std::array<double, 3>& b) {
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
 // Angle in degrees between two unit vectors, computed via the chord length so
 // it stays accurate for small angles (acos of a near-1 dot product does not).
 double angle_deg(const std::array<double, 3>& u, const std::array<double, 3>& v) {

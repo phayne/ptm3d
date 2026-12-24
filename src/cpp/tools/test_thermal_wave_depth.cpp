@@ -436,7 +436,6 @@ int main() {
         std::printf("\n  --- surface-node output epoch (node 0 vs node 1) ---\n");
         bool ok = true;
         for (int n = 1; n <= 2; ++n) {
-            const double d_n = delta / std::sqrt(static_cast<double>(n));
             const std::vector<cd> pred = predictedExponent(base, n);
             const double lag = wrapPi(std::arg(base.H[n][0]) -
                                       std::arg(base.H[n][1]));

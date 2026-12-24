@@ -502,8 +502,8 @@ int main(int argc, char** argv) {
         // Stored DEM value per vertex. Zero marks a vertex without a valid sample.
         std::vector<double> vertex_elevations(mesh->vertices.size(), 0.0);
         
-        // Printed only, not used below
-        double lon_buffer = calculateLongitudeBuffer(resolution);
+        // Prints the longitude buffer; the value is not used below
+        calculateLongitudeBuffer(resolution);
         
         // Sample the DEM at each vertex's latitude and longitude [deg, lon in 0-360]
         std::cout << "Mapping DEM elevations to vertices..." << std::endl;

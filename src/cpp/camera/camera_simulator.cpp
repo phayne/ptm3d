@@ -763,7 +763,6 @@ std::vector<PixelData> CameraSimulator::renderFrame(const std::string& utc_time)
                       << utc_time << " — falling back to look-at" << std::endl;
         }
     }
-    auto cam_pos = camera_.position();  // Mesh units
 
     // Sun position relative to the body center [km]
     auto sun_pos_km = getSunPosition(et);
