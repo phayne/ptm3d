@@ -144,6 +144,13 @@
   must equal the legacy run on every face for four shadow-ray configurations; the sampler on any
   subset of face ids must equal the full call), run in CI.
 
+- **Removed: unused code in the illumination and radiation modules:** three file-scope helpers
+  of `illumination_model.cpp` that nothing calls (a flat-disk horizon fraction, a limb
+  projection factor and an Embree error callback that is never registered), the Embree device
+  handle `ViewFactorCalculator` stored but never used (the constructor keeps its parameter), an
+  unused counter in `view_factor.cpp` and unused local variables in the two modules and their
+  tests and tools. Results are unchanged.
+
 - **Behavior change: the GPU thermal column is compensated by default**
   (`thermal.gpu_column_precision: compensated | float32`). **`float32` restores the previous
   behavior exactly**, bit for bit. GPU thermal runs change by about 1e-3 K on short cases (at most

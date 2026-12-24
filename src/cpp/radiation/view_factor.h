@@ -283,7 +283,6 @@ private:
     static std::array<double, 3> normalize(const std::array<double, 3>& v);
 
     std::shared_ptr<ptm::Mesh> mesh_;
-    RTCDevice device_;
     RTCScene scene_;
     RadiationConfig config_;
 

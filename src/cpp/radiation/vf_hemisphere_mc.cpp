@@ -142,7 +142,7 @@ int main(int argc,char**argv){
         }
         Fterr=double(terr)/tot; Fwarm=double(warm)/tot; Ffar=double(far)/tot;
     };
-    double a1,a2,a3,b1,b2,b3;
+    double a1,a2,a3;
     sample(up, a1,a2,a3);                 // hemisphere around up
     double Ft,Fw,Ff; long np=0; // hemisphere around each facet normal
     { std::mt19937 rng(777); std::uniform_real_distribution<double> U(0,1);

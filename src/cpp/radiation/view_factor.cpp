@@ -677,10 +677,10 @@ bool ViewFactorMatrix::readBinary(const std::string& filename) {
 // ============================================================================
 
 ViewFactorCalculator::ViewFactorCalculator(const std::shared_ptr<ptm::Mesh>& mesh,
-                                           RTCDevice device,
+                                           RTCDevice /*device*/,
                                            RTCScene scene,
                                            const RadiationConfig& config)
-    : mesh_(mesh), device_(device), scene_(scene), config_(config) {
+    : mesh_(mesh), scene_(scene), config_(config) {
     if (config_.verbose) {
         std::cout << "ViewFactorCalculator initialized with visibility_threshold="
                   << config_.visibility_threshold << std::endl;
@@ -818,7 +818,6 @@ static std::atomic<int> g_accepted{0};
 static std::atomic<bool> g_first_accept_printed{false};
 
 // Pair counts for the log, near pairs (quadrature)
-static std::atomic<int> g_subdiv_angle_reject{0};
 static std::atomic<int> g_subdiv_vis_reject{0};
 static std::atomic<int> g_subdiv_accepted{0};
 static std::atomic<int> g_subdiv_weight_zero{0};
