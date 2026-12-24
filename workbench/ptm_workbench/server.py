@@ -5,9 +5,11 @@ every request under ``/api/`` must carry it in the header ``X-PTM-Token``.
 The page learns the token from the URL printed at launch. Requests whose
 ``Host`` header is not this server's loopback address, or whose ``Origin``
 header names another site, are refused, so a web page open in the same
-browser cannot read the run data. GET and HEAD read; the only POST is the
-page's diagnostics record (:mod:`ptm_workbench.diagnostics`), which goes to
-standard error and, if the server was given one, a local session log.
+browser cannot read the run data. GET and HEAD read; the only POST requests
+are the page's diagnostics record (:mod:`ptm_workbench.diagnostics`), which
+goes to standard error and, if the server was given one, a local session
+log, and the two exports, which write into a folder outside the served folder
+(:mod:`ptm_workbench.actions`). Run folders are never written to.
 
 Endpoints (JSON unless marked binary, formats in :mod:`ptm_workbench.formats`)::
 
@@ -26,6 +28,20 @@ Endpoints (JSON unless marked binary, formats in :mod:`ptm_workbench.formats`)::
     GET /api/run/<id>/profile/<face>/<step>       binary: one facet, one step, surface and
                                                   depth fields
     GET /api/run/<id>/profilerange/<face>         range of one facet's profile through the run
+    GET /api/run/<id>/record                      what the folder records about how the run was made
+    GET /api/compare/<a>/<b>[?rule=R&tol=X|&sa=I&sb=J]
+                                                  can A and B be compared, how their steps
+                                                  pair by rule R (ptm.pairing; default the
+                                                  shared output times), and the solar
+                                                  geometry of each pair
+    GET /api/compare/<a>/<b>/frame/<field>/<sa>/<sb>[?pad=W][&rule=...]
+                                                  binary: B - A at step sa of A and its
+                                                  paired step sb of B, its statistics,
+                                                  rule and solar geometry in X-PTM-Diff
+    GET /api/compare/<a>/<b>/sun/<face>/<sa>/<sb>  Sun elevation at a facet in A and B
+    GET /api/export/capabilities                  which exports this server can write
+    POST /api/export/figure, /api/export/animation  start an export (JSON body), 202 + job
+    GET /api/jobs, /api/job/<n>                   state, files and provenance of exports
     POST /api/diagnostics                         display, browser, GPU and frame times of
                                                   the page (JSON body)
 
@@ -50,7 +66,7 @@ import numpy as np
 
 from ptm import runs
 
-from . import __version__, diagnostics, formats
+from . import __version__, actions, diagnostics, formats
 from .library import Library, scrub_paths
 
 __all__ = ["STATIC_DIR", "TOKEN_HEADER", "WorkbenchServer"]
@@ -63,6 +79,9 @@ TOKEN_HEADER = "X-PTM-Token"
 
 #: Largest texture width a client may ask the frame to be padded to.
 MAX_PAD = 65536
+
+#: Largest POST body [bytes].
+MAX_BODY = 65536
 
 _SECURITY_HEADERS = {
     "Content-Security-Policy": ("default-src 'self'; script-src 'self'; style-src 'self'; "
@@ -96,9 +115,19 @@ _ROUTES = [
     ("profilerange", re.compile(r"^/api/run/(?P<id>[0-9a-f]+)/profilerange/(?P<face>\d+)$")),
     ("profile", re.compile(r"^/api/run/(?P<id>[0-9a-f]+)/profile/(?P<face>\d+)/(?P<step>\d+)$")),
     ("series", re.compile(rf"^/api/run/(?P<id>[0-9a-f]+)/series/(?P<field>{_NAME})/(?P<face>\d+)$")),
+    ("record", re.compile(r"^/api/run/(?P<id>[0-9a-f]+)/record$")),
+    ("compare", re.compile(r"^/api/compare/(?P<a>[0-9a-f]+)/(?P<b>[0-9a-f]+)$")),
+    ("compareframe", re.compile(rf"^/api/compare/(?P<a>[0-9a-f]+)/(?P<b>[0-9a-f]+)/frame/"
+                                rf"(?P<field>{_NAME})/(?P<sa>\d+)/(?P<sb>\d+)$")),
+    ("comparesun", re.compile(r"^/api/compare/(?P<a>[0-9a-f]+)/(?P<b>[0-9a-f]+)/sun/"
+                              r"(?P<face>\d+)/(?P<sa>\d+)/(?P<sb>\d+)$")),
+    ("capabilities", re.compile(r"^/api/export/capabilities$")),
+    ("jobs", re.compile(r"^/api/jobs$")),
+    ("job", re.compile(r"^/api/job/(?P<job>[0-9]+)$")),
 ]
 
-_POST_ROUTES = [("diagnostics", re.compile(r"^/api/diagnostics$"))]
+_POST_ROUTES = [("diagnostics", re.compile(r"^/api/diagnostics$")),
+                ("export", re.compile(r"^/api/export/(?P<kind>figure|animation)$"))]
 
 
 class HTTPError(Exception):
@@ -139,6 +168,7 @@ class WorkbenchServer(ThreadingHTTPServer):
         self.port = int(self.server_address[1])
         self.allowed_hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
         self.allowed_origins = {f"http://{h}" for h in self.allowed_hosts}
+        self.jobs = actions.ExportJobs(library)
 
     def server_bind(self) -> None:
         """Bind to the address without looking up its host name.
@@ -240,20 +270,28 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self._started = False
         self._error(405, f"{self.command} is not served. The workbench API reads runs; "
-                         f"the only POST is the page's diagnostics record.")
+                         f"the only POST requests are the page's diagnostics record and the exports.")
 
     do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _refuse_method
 
     def do_POST(self) -> None:  # noqa: N802
-        """Take a diagnostics record. Any other POST is refused as before."""
+        """Take a diagnostics record or start an export. Any other POST is refused as before."""
         self._started = False
         path = unquote(urlsplit(self.path).path)
-        if not any(pattern.match(path) for _, pattern in _POST_ROUTES):
+        name = match = None
+        for route, pattern in _POST_ROUTES:
+            match = pattern.match(path)
+            if match:
+                name = route
+                break
+        if match is None:
             return self._refuse_method()
         try:
             self._check_access(True)
-            body = self._read_json(diagnostics.MAX_BODY)
-            self._diagnostics(body)
+            if name == "diagnostics":
+                self._diagnostics(self._read_json(diagnostics.MAX_BODY, "A diagnostics record"))
+            else:
+                self._export(match.group("kind"), self._read_json(MAX_BODY, "An export request"))
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except HTTPError as exc:
@@ -261,19 +299,19 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:                      # noqa: BLE001
             self._error(500, f"{type(exc).__name__}: {exc}")
 
-    def _read_json(self, limit: int):
+    def _read_json(self, limit: int, what: str):
         """Read a JSON request body of 1 to ``limit`` bytes; an unread body closes the connection."""
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
             self.close_connection = True
-            raise HTTPError(415, "The request body must be sent as application/json.")
+            raise HTTPError(415, f"{what} must be sent as application/json.")
         try:
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
             self.close_connection = True
-            raise HTTPError(411, "The request needs a Content-Length.") from None
+            raise HTTPError(411, f"{what} needs a Content-Length.") from None
         if not 0 < length <= limit:
             self.close_connection = True
-            raise HTTPError(413, f"The request body is 1 to {limit} bytes, got {length}.")
+            raise HTTPError(413, f"{what} is 1 to {limit} bytes, got {length}.")
         try:
             return json.loads(self.rfile.read(length).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -299,6 +337,21 @@ class Handler(BaseHTTPRequestHandler):
             raise HTTPError(503, "The diagnostics record was printed but could not be appended "
                                  "to the session log; the server's standard error says why.")
         self._json({"received": True, "session_log": log.path is not None})
+
+    def _export(self, kind: str, body: dict) -> None:
+        library = self.server.library
+        try:
+            request = actions.parse_export_request(kind, body, library)
+            job = self.server.jobs.submit(request)
+        except actions.RefusedError as exc:
+            raise HTTPError(409, str(exc)) from None
+        except actions.BusyError as exc:
+            raise HTTPError(409, str(exc)) from None
+        except KeyError as exc:
+            raise HTTPError(404, str(exc.args[0]) if exc.args else "not found") from None
+        except LookupError as exc:
+            raise HTTPError(409, str(exc)) from None
+        self._json(job.to_json(), 202)
 
     def _check_access(self, api: bool) -> None:
         """Refuse foreign hosts and origins always, and a missing token on the API."""
@@ -375,6 +428,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, formats.encode_profile(written, values), "application/octet-stream",
                                   {"X-PTM-Fields": ",".join(names), "X-PTM-Face": args["face"],
                                    "X-PTM-Step": args["step"]})
+            if name == "record":
+                return self._json(library.record(args["id"]))
+            if name == "compare":
+                rule, param = actions.parse_pair_query(query)
+                return self._json(actions.compare_check(library, args["a"], args["b"], rule, param))
+            if name == "comparesun":
+                return self._json(actions.sun_at_facet(library, args["a"], args["b"], int(args["face"]),
+                                                       int(args["sa"]), int(args["sb"])))
+            if name == "compareframe":
+                return self._compare_frame(args, query)
+            if name == "capabilities":
+                return self._json(actions.export_capabilities())
+            if name == "jobs":
+                return self._json({"jobs": [j.to_json() for j in self.server.jobs.all()]})
+            if name == "job":
+                return self._json(self.server.jobs.get(args["job"]).to_json())
+        except actions.RefusedError as exc:
+            raise HTTPError(409, str(exc)) from None
         except runs.FrameNotWrittenError as exc:
             raise HTTPError(404, str(exc)) from None
         except KeyError as exc:
@@ -426,6 +497,31 @@ class Handler(BaseHTTPRequestHandler):
             if padding:
                 self.wfile.write(bytes(padding))
         del frame, data
+
+    def _pad(self, query: Dict[str, str]) -> int:
+        try:
+            pad = int(query.get("pad", "1"))
+        except ValueError:
+            raise HTTPError(400, f"pad must be an integer, got {query.get('pad')!r}") from None
+        if not 1 <= pad <= MAX_PAD:
+            raise HTTPError(400, f"pad must be in 1..{MAX_PAD}, got {pad}")
+        return pad
+
+    def _compare_frame(self, args: Dict[str, str], query: Dict[str, str]) -> None:
+        pad = self._pad(query)
+        rule, param = actions.parse_pair_query(query)
+        values, info = actions.compare_frame(self.server.library, args["a"], args["b"],
+                                             args["field"], int(args["sa"]), int(args["sb"]),
+                                             rule, param)
+        data = np.ascontiguousarray(values, dtype="<f4")
+        padding = (formats.padded_length(data.size, pad) - data.size) * data.itemsize
+        headers = {"X-PTM-Faces": str(data.size), "X-PTM-Field": args["field"],
+                   "X-PTM-Diff": json.dumps(info, separators=(",", ":"), allow_nan=False)}
+        self._start(200, "application/octet-stream", data.nbytes + padding, headers)
+        if self.command != "HEAD":
+            self.wfile.write(memoryview(data).cast("B"))
+            if padding:
+                self.wfile.write(bytes(padding))
 
     def _series(self, entry_id: str, field: str, face: int) -> None:
         run = self.server.library.run(entry_id)
