@@ -52,7 +52,7 @@ constexpr double kAdvisorBorderlineFactor = 2.0;
 constexpr double kAdvisorRockCaveatFactor = 100.0;
 
 /// Material of the surface node, as the batch solver sets it at z = 0 (kc = ks and
-/// rho = rhos in initializeBatchGrid, k and cp in updateMaterialPropertiesBatchSIMD).
+/// rho = rhos in copyGridFromProfile, k and cp in updateMaterialPropertiesBatchSIMD).
 struct SurfaceMaterial {
     double ks = 0.0;                    // surface contact conductivity [W m^-1 K^-1]
     double rhos = 0.0;                  // surface density [kg m^-3]

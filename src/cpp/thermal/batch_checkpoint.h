@@ -801,8 +801,6 @@ class Session {
     std::uint64_t restoredFaces() const { return cov_.faces_covered; }
     /// Batches covered by validated records, restored by open() or flushed since.
     std::size_t restoredBatches() const { return cov_.batch_to_digest.size(); }
-    /// Partial files known to the session, restored by open() or flushed since.
-    std::size_t filesWritten() const { return files_.size(); }
 
     /**
      * @brief Open the partial directory for run `id` and load what it holds.
