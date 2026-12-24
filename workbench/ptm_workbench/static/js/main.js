@@ -5,6 +5,7 @@ import { startDiagnostics } from './diagnostics.js';
 import { webgl2Available } from './renderer.js';
 import { RunViewer } from './viewer.js';
 import { CompareViewer } from './compare.js';
+import { IceViewer } from './ice.js';
 import { ExportPanel } from './exportpanel.js';
 
 const $ = id => document.getElementById(id);
@@ -135,6 +136,8 @@ function runEls() {
     compareGeometryWarning: $('compare-geometry-warning'), compareSun: $('compare-sun'),
     compareStats: $('compare-stats'),
     record: $('run-record'), recordDetails: $('record-details'), recordLines: $('record-lines'),
+    iceSection: $('ice-section'), iceBack: $('ice-back'), iceLegend: $('ice-legend'), iceHead: $('ice-head'),
+    iceProducts: $('ice-products'), iceLegacy: $('ice-legacy'), iceRecord: $('ice-record'),
   };
 }
 
@@ -176,7 +179,7 @@ async function fillComparePicker(idA, faces) {
 async function showRun(id) {
   $('page-runs').hidden = true;
   $('page-run').hidden = false;
-  $('page-run').classList.remove('compare-mode');
+  $('page-run').classList.remove('compare-mode', 'ice-mode', 'ice-refused');
   $('compare-section').hidden = true;
   $('compare-pick').hidden = true;
   if (!webgl2Available()) throw new Error('This browser offers no WebGL2, which the 3-D view needs.');
@@ -193,6 +196,7 @@ async function showRun(id) {
 async function showCompare(a, b) {
   $('page-runs').hidden = true;
   $('page-run').hidden = false;
+  $('page-run').classList.remove('ice-mode', 'ice-refused');
   $('page-run').classList.add('compare-mode');
   $('export-section').hidden = true;
   $('compare-pick').hidden = true;
@@ -213,6 +217,36 @@ async function showCompare(a, b) {
   document.title = `Compare - PTM3D workbench`;
 }
 
+// The Ice stability page: the run's ice products through Run.stat, or why they are not shown.
+async function showIce(id) {
+  $('page-runs').hidden = true;
+  $('page-run').hidden = false;
+  $('page-run').classList.remove('compare-mode', 'ice-refused');
+  $('page-run').classList.add('ice-mode');
+  $('export-section').hidden = true;
+  $('compare-pick').hidden = true;
+  $('compare-section').hidden = true;
+  if (!webgl2Available()) throw new Error('This browser offers no WebGL2, which the 3-D view needs.');
+  await loadColormaps();
+  const own = new IceViewer(runEls(), colormaps, { onError: showAlert, dark: document.body.classList.contains('dark') });
+  viewer = own;
+  try {
+    await own.open(id);
+  } catch (e) {
+    // No map: the reason is shown in the view, the header and each product's refusal stay in
+    // the panel, and nothing is drawn.
+    if (viewer !== own) return;
+    $('page-run').classList.add('ice-refused');
+    $('view-message').hidden = false;
+    $('view-message').textContent = e.message || String(e);
+    $('crumb').textContent = 'ice stability: no map';
+    return;
+  }
+  if (viewer !== own) return;
+  $('crumb').textContent = `${own.detail.name}: ice stability`;
+  document.title = `Ice stability - ${own.detail.name} - PTM3D workbench`;
+}
+
 let routeCount = 0;
 
 async function route() {
@@ -222,10 +256,12 @@ async function route() {
   if (exportPanel) { exportPanel.close(); exportPanel = null; }
   const match = window.location.hash.match(/^#\/run\/([0-9a-f]+)$/);
   const cmp = window.location.hash.match(/^#\/compare\/([0-9a-f]+)\/([0-9a-f]+)$/);
+  const ice = window.location.hash.match(/^#\/ice\/([0-9a-f]+)$/);
   if (match || cmp) localStorage.setItem('ptm-workbench-last', window.location.hash);
   try {
     if (match) await showRun(match[1]);
     else if (cmp) await showCompare(cmp[1], cmp[2]);
+    else if (ice) await showIce(ice[1]);
     else await showRuns();
   } catch (e) {
     if (mine === routeCount) showAlert(e);
@@ -246,6 +282,7 @@ function start() {
     $('compare-pick').hidden = false;
     fillComparePicker(viewer.id, viewer.detail.faces).catch(showAlert);
   });
+  $('ice-show').addEventListener('click', () => { if (viewer) window.location.hash = `#/ice/${viewer.id}`; });
   $('compare-close').addEventListener('click', () => { $('compare-pick').hidden = true; });
   $('compare-go').addEventListener('click', () => {
     const b = $('compare-b').value;

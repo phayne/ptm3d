@@ -49,21 +49,29 @@
       <p id="run-facts" class="muted"></p>
       <p id="run-record" class="small run-only"></p>
       <details id="record-details" class="small run-only" hidden><summary>Run record (ptm.runs Run.record)</summary><pre id="record-lines" class="sidecar"></pre></details>
-      <div class="row segmented" role="group" aria-label="View">
+      <div class="row segmented ice-needs-map" role="group" aria-label="View">
         <button id="view-3d" type="button" class="on" aria-pressed="true">3-D</button><button id="view-2d" type="button" aria-pressed="false" disabled>Map</button>
       </div>
       <p id="map-notes" class="note" hidden></p>
-      <label class="row">Field <select id="field"></select></label>
+      <label class="row ice-needs-map">Field <select id="field"></select></label>
       <p id="field-note" class="note" hidden></p>
-      <label class="row">Colormap <select id="colormap"></select></label>
-      <div class="row limits">
+      <label class="row no-ice">Colormap <select id="colormap"></select></label>
+      <div class="row limits no-ice">
         <label>Min <input id="lo" type="number" step="any"></label>
         <label>Max <input id="hi" type="number" step="any"></label>
         <button id="auto" type="button">Auto</button>
       </div>
       <canvas id="colorbar" class="colorbar"></canvas>
-      <p id="frame-note" class="muted small" hidden></p>
-      <p id="limits-method" class="muted small"></p>
+      <p id="frame-note" class="muted small no-ice" hidden></p>
+      <p id="limits-method" class="muted small no-ice"></p>
+      <section id="ice-section" class="ice" hidden>
+        <p class="small"><a id="ice-back" href="#/">Back to the run</a></p>
+        <ul id="ice-legend" class="ice-legend small"></ul>
+        <p id="ice-head" class="small"></p>
+        <ul id="ice-products" class="small ice-products"></ul>
+        <p id="ice-legacy" class="muted small" hidden></p>
+        <details class="small"><summary>The run's ice record (statistics/ice_retention.txt)</summary><pre id="ice-record" class="sidecar"></pre></details>
+      </section>
       <section id="compare-section" hidden>
         <p id="compare-head" class="small"></p>
         <p id="compare-refusal" class="refusal small" hidden></p>
@@ -93,6 +101,7 @@
         <button id="figure-show" type="button">Figure...</button>
         <button id="animation-show" type="button">Animation...</button>
         <button id="compare-show" type="button">Compare...</button>
+        <button id="ice-show" type="button">Ice stability</button>
       </div>
       <section id="export-section" class="export run-only" hidden>
         <h2 id="export-title"></h2>
@@ -143,7 +152,7 @@
       <section id="pick-section" class="pick" hidden>
         <div class="pick-head"><h2 id="pick-face"></h2><button id="pick-clear" type="button" title="Clear the pick (Esc)">Clear</button></div>
         <p id="pick-value"></p>
-        <canvas id="series-plot" class="series-plot"></canvas>
+        <canvas id="series-plot" class="series-plot no-ice"></canvas>
         <p id="pick-stats" class="muted small"></p>
         <div id="profile-section" class="profile" hidden>
           <h2>Temperature with depth</h2>
@@ -162,7 +171,7 @@
       <p id="renderer-info" class="muted small"></p>
     </aside>
   </div>
-  <div class="stepbar">
+  <div class="stepbar no-ice">
     <button id="first" type="button" title="First step">|&lt;</button>
     <button id="prev" type="button" title="Previous step">&lt;</button>
     <button id="play" type="button" class="play">Play</button>
