@@ -167,7 +167,19 @@ with open(os.path.join(out, "statistics", "temperature_max.bin"), "wb") as h:
 with open(os.path.join(out, "provenance.txt"), "w") as h:
     h.write(f"schema=ptm3d-provenance-1\nengine_binary_md5={md5}\nengine_git_sha=abc1234\n"
             f"engine_binary={sys.argv[0]}\nengine_shared_libraries=false\nconfig_copy=none\n")
+# An engine from 209774d on (setup(new_engine=True)) writes the completion
+# marker last, unless PTM_FAKE_MARKER=skip
+if "MARKER_WRITER" in globals() and os.environ.get("PTM_FAKE_MARKER") != "skip":
+    with open(os.path.join(out, "run_complete.txt"), "w") as h:
+        h.write("status=complete\nexit_code=0\nengine=abc1234\n")
 print("Simulation complete", flush=True)
+'''
+
+# The text of the engine's marker writer, held by an engine binary from 209774d on
+MARKER_WRITER = '''
+MARKER_WRITER = """status=complete
+exit_code=0
+engine="""
 '''
 
 BASE = """simulation:
@@ -179,20 +191,23 @@ radiation:
 """
 
 
-def setup(tmp, base=BASE):
-    """Fake engine and base configuration in ``tmp``."""
+def setup(tmp, base=BASE, new_engine=False):
+    """Fake engine and base configuration in ``tmp``.
+
+    The engine predates the completion marker unless ``new_engine``."""
     tmp = Path(tmp)
     exe = tmp / "fake_engine"
-    exe.write_text(f"#!{sys.executable}\n" + FAKE_ENGINE)
+    exe.write_text(f"#!{sys.executable}\n" + (MARKER_WRITER if new_engine else "")
+                   + FAKE_ENGINE)
     exe.chmod(0o755)
     config = tmp / "base.yaml"
     config.write_text(base)
     return exe, config
 
 
-def make(tmp, cells, name="camp", env=None, base=BASE, **kwargs):
+def make(tmp, cells, name="camp", env=None, base=BASE, new_engine=False, **kwargs):
     """A campaign of the fake engine with test intervals."""
-    exe, config = setup(tmp, base)
+    exe, config = setup(tmp, base, new_engine)
     return campaign.Campaign(config, cells, Path(tmp) / name, exe=exe, cwd=tmp,
                              env=dict({"PTM_FAKE_MODE": "good"}, **(env or {})),
                              heartbeat_s=BEAT, **kwargs)
@@ -282,6 +297,8 @@ def test_cells_done_and_failed_with_their_record(tmp):
     st = {s.name: s for s in camp.status()}
     assert st["a0"].state == "DONE" and st["a1"].state == "DONE", camp.table()
     assert st["bad"].state == "FAILED" and "code 3" in st["bad"].reason, st["bad"]
+    # This engine predates the completion marker, and the cell says so
+    assert st["a0"].reason.endswith("the engine predates the completion marker"), st["a0"]
     # DONE comes from the job's completion record
     complete = json.loads((st["a0"].run_dir / "job" / "complete.json").read_text())
     assert complete["exit_code"] == 0 and all(c["passed"] for c in complete["checks"])
@@ -302,6 +319,23 @@ def test_cells_done_and_failed_with_their_record(tmp):
     settle(odd)
     table = camp.table()
     assert "a1" in table and "FAILED" in table and "ETA:" in table, table
+
+
+def test_cell_of_an_engine_that_did_not_mark_its_run_complete_is_failed(tmp):
+    cells = {"a0": {"thermophysical.albedo_override": 0.0},
+             "a1": {"thermophysical.albedo_override": 0.1}}
+    camp = make(Path(tmp), cells, name="marked", new_engine=True)
+    settle(camp, max_concurrent=2)
+    st = {s.name: s for s in camp.status()}
+    assert st["a0"].state == "DONE" and "predates" not in st["a0"].reason, st["a0"]
+    (Path(tmp) / "skip").mkdir()
+    camp = make(Path(tmp) / "skip", cells, name="unmarked", new_engine=True,
+                env={"PTM_FAKE_MARKER": "skip"})
+    settle(camp, max_concurrent=2)
+    for s in camp.status():
+        assert s.state == "FAILED", s
+        assert "engine exited 0 but did not mark the run complete" in s.reason, s
+        assert s.job.failed_check == "completion marker"
 
 
 def test_resume_reruns_only_cells_not_done_and_retry_is_explicit(tmp):

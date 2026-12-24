@@ -7,7 +7,9 @@ writes ``job/exit.json`` and then ``job/complete.json`` with the output
 checks. The job outlives the process that submitted it. :func:`attach` opens
 a job from its folder, and :meth:`Job.status` judges its state from these
 files alone. A job is ``DONE`` only when its completion record exists and
-every output check passed. GPU jobs run one at a time per machine by
+every output check passed. For an engine that writes the completion marker
+``run_complete.txt``, one check is that the run wrote it, recording a
+complete run by the engine the job launched (:func:`marker_support`). GPU jobs run one at a time per machine by
 default, with the engine's source recorded; a machine policy, when the
 machine has one, adds its rules (:mod:`ptm.gpu_admission`).
 :func:`gpu_admission` runs those checks without launching anything.
@@ -54,6 +56,7 @@ __all__ = [
     "engine_identity",
     "gpu_admission",
     "list_jobs",
+    "marker_support",
     "output_checks",
     "parse_progress",
     "submit",
@@ -96,6 +99,15 @@ _GPU_KEYS = ("thermal.use_gpu", "radiation.use_gpu", "illumination.use_gpu")
 _FALSE_WORDS = {"", "0", "false", "no", "off", "n", "f"}
 _VF_REPLACE_VAR = "PTM_HMATRIX_VF_REPLACE"
 _VF_MAGIC = {0x5646464D: "sparse", 0x484D4154: "H-matrix"}
+
+#: Text the engine writes into ``run_complete.txt`` before its commit. It is
+#: compiled into every engine binary that writes the marker, from commit
+#: 209774d on (``src/cpp/main/ptm_thermal_sim.cpp``, the end of ``main``),
+#: and into none before.
+MARKER_WRITER_TEXT = b"status=complete\nexit_code=0\nengine="
+
+#: Commit that added the completion marker to the engine.
+MARKER_SINCE = "209774d"
 
 # Input files named by the configuration: dotted key and what it holds. The
 # engine resolves view_factor_file against the YAML folder and the others by
@@ -496,6 +508,47 @@ def engine_identity(exe: Union[str, Path], env: Optional[Mapping[str, str]] = No
     return out
 
 
+def marker_support(exe: Union[str, Path], md5: Optional[str] = None) -> Dict[str, Any]:
+    """Whether an engine binary writes the completion marker ``run_complete.txt``.
+
+    The engine's version number did not change when the marker was added, so
+    the binary itself is read: an engine that writes the marker holds the
+    text it writes (:data:`MARKER_WRITER_TEXT`), and an older one does not
+    (:data:`MARKER_SINCE`).
+
+    Parameters
+    ----------
+    exe : str or pathlib.Path
+        Engine binary.
+    md5 : str, optional
+        md5 the binary must have, e.g. the one recorded when the job was
+        submitted. A binary that has changed since is not read.
+
+    Returns
+    -------
+    dict
+        ``writes_marker`` (True, False, or None when it cannot be told) and
+        ``detail``, how it was decided or why it could not be.
+    """
+    exe = Path(exe)
+    try:
+        data = exe.read_bytes()
+    except OSError as exc:
+        return {"writes_marker": None,
+                "detail": f"{exe} cannot be read ({exc.strerror or exc})"}
+    if md5 is not None and hashlib.md5(data).hexdigest() != md5:
+        return {"writes_marker": None,
+                "detail": f"{exe} has changed since the job was submitted (md5 "
+                          f"{hashlib.md5(data).hexdigest()}, recorded {md5})"}
+    if MARKER_WRITER_TEXT in data:
+        return {"writes_marker": True,
+                "detail": f"{exe.name} holds the completion marker writer (engine commit "
+                          f"{MARKER_SINCE} or later)"}
+    return {"writes_marker": False,
+            "detail": f"{exe.name} does not hold the completion marker writer: the engine "
+                      f"predates the completion marker (added in {MARKER_SINCE})"}
+
+
 def _resolve_data_path(value: str, repo_root: Optional[Path], cwd: Path,
                        env: Mapping[str, str]) -> Path:
     """A path-valued key resolved by the engine's data-path rules (``resolveDataPath``)."""
@@ -790,6 +843,7 @@ def submit(config: Union[str, Path], outdir: Union[str, Path], host: Optional[st
                  or "--radiation-exchange" in args)
     view_factors = _check_view_factors(cfg, inputs, radiation)
     identity = engine_identity(exe, passed)
+    identity["completion_marker"] = marker_support(exe, identity.get("md5"))
     gpu_record: Dict[str, Any] = {"requested": False, "keys_read": list(_GPU_KEYS)}
     if gpu:
         from . import gpu_admission as admission
@@ -1041,9 +1095,12 @@ class Job:
             failed = next((c for c in complete.get("checks", []) if not c["passed"]), None)
             stopped = complete.get("stop_reason")
             if code == 0 and failed is None and complete.get("checks") and not stopped:
-                return JobStatus("DONE", f"exit code 0 and all {len(complete['checks'])} "
-                                         f"output checks passed", age, progress, 0.0,
-                                 "finished", 0)
+                why = f"exit code 0 and all {len(complete['checks'])} output checks passed"
+                marker = next((c for c in complete["checks"]
+                               if c["name"] == "completion marker"), None)
+                if marker is not None and marker.get("writes_marker") is False:
+                    why += "; the engine predates the completion marker"
+                return JobStatus("DONE", why, age, progress, 0.0, "finished", 0)
             if stopped:
                 why = stopped
             elif code != 0:
@@ -1253,9 +1310,15 @@ def command(job: Union[Job, Mapping[str, Any]], output: Optional[Union[str, Path
 def output_checks(outdir: Union[str, Path], record: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """Checks of a finished job's outputs, through :mod:`ptm.runs`.
 
-    ``run opens``: the folder opens as a run. ``frames``: every field the
-    engine declared or wrote has a frame at every step, and ``metadata.txt``
-    reports no failed step. ``statistics``: every file in ``statistics/``
+    ``run opens``: the folder opens as a run. ``completion marker``: for an
+    engine that writes ``run_complete.txt`` (:func:`marker_support`), the run
+    wrote it, it records status complete and exit code 0, it names the
+    commit held by the binary the job launched, and no ``*.partial`` file is
+    left. An engine exit code of 0 without the marker fails this check. For
+    an older engine the check passes and says the engine predates the
+    marker; a marker found there, or a partial file, fails it. ``frames``:
+    every field the engine declared or wrote has a frame at every step, and
+    ``metadata.txt`` reports no failed step. ``statistics``: every file in ``statistics/``
     holds a uint32 count equal to the facet count and that many float32
     values. ``engine identity``: ``provenance.txt`` records the md5 of the
     binary the job launched. ``view-factor route``: the log shows the route
@@ -1279,15 +1342,21 @@ def output_checks(outdir: Union[str, Path], record: Mapping[str, Any]) -> List[D
     outdir = Path(outdir)
     checks: List[Dict[str, Any]] = []
 
-    def add(name: str, passed: bool, detail: str) -> None:
-        checks.append({"name": name, "passed": bool(passed), "detail": detail})
+    def add(name: str, passed: bool, detail: str, **extra: Any) -> None:
+        checks.append(dict({"name": name, "passed": bool(passed), "detail": detail}, **extra))
 
+    from .completion import CompletionWarning
     try:
-        run = runs.open(outdir)
+        # The completion record is judged by the check below, not by a warning
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", CompletionWarning)
+            run = runs.open(outdir, allow_incomplete=True)
     except Exception as exc:                                    # noqa: BLE001
         add("run opens", False, f"{type(exc).__name__}: {exc}")
         return checks
     add("run opens", True, f"{run.n_faces} facets, {run.n_steps} steps")
+    passed, detail, support = _marker_check(run, record)
+    add("completion marker", passed, detail, writes_marker=support)
     rec = run.record(logs=[outdir / ENGINE_LOG] if (outdir / ENGINE_LOG).is_file() else [])
 
     comp = rec.completeness
@@ -1339,6 +1408,66 @@ def output_checks(outdir: Union[str, Path], record: Mapping[str, Any]) -> List[D
     add("view-factor route", ok,
         f"expected {expected}. The log shows {vf.source}, mesh hash {vf.mesh_hash}")
     return checks
+
+
+def _marker_check(run, record: Mapping[str, Any]) -> Tuple[bool, str, Optional[bool]]:
+    """The ``completion marker`` check: passed, detail, and whether the engine writes it."""
+    engine = record.get("engine", {})
+    support = engine.get("completion_marker")
+    if support is None:
+        # A job submitted before the marker was recorded at submit
+        support = marker_support(engine.get("path", ""), engine.get("md5"))
+    writes = support.get("writes_marker")
+    done = run.completion
+    marker = done.markers[0]
+    if done.partial_files:
+        return (False, f"{done.text}. {support['detail']}", writes)
+    if writes is False:
+        if marker.present:
+            return (False, f"{support['detail']}, yet the folder holds run_complete.txt "
+                           f"({marker.describe()}), which this job's engine did not write",
+                    writes)
+        return (True, support["detail"], writes)
+    if not marker.present:
+        if writes is None:
+            return (False, f"no run_complete.txt, and whether the engine writes one cannot "
+                           f"be told: {support['detail']}", writes)
+        return (False, f"engine exited 0 but did not mark the run complete (no "
+                       f"run_complete.txt; {support['detail']})", writes)
+    if not marker.complete:
+        return (False, f"run_complete.txt records {marker.describe()}", writes)
+    held = _binary_holds(engine, marker.engine or "")
+    if held is False:
+        return (False, f"run_complete.txt names engine {marker.engine}, which the binary the "
+                       f"job launched does not hold", writes)
+    how = ("held by the binary the job launched" if held
+           else "not compared with the binary, which has changed since the job was "
+                "submitted; provenance.txt names the same engine")
+    return (True, f"run_complete.txt: status=complete, exit_code=0, engine {marker.engine}, "
+                  f"{how}", writes)
+
+
+def _binary_holds(engine: Mapping[str, Any], text: str) -> Optional[bool]:
+    """Whether the launched binary or its project libraries hold ``text``.
+
+    None when the binary is not the one recorded at submit any more.
+    """
+    exe = Path(engine.get("path", ""))
+    try:
+        data = exe.read_bytes()
+    except OSError:
+        return None
+    if engine.get("md5") and hashlib.md5(data).hexdigest() != engine["md5"]:
+        return None
+    if text.encode() in data:
+        return True
+    for lib in engine.get("libraries") or []:
+        try:
+            if text.encode() in Path(lib.get("path", "")).read_bytes():
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _truthy(value: Any) -> bool:
