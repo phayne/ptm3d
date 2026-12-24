@@ -53,33 +53,6 @@ static std::atomic<int> debug_face_counter{0};
 
 namespace thermal {
 
-// Per-thread work arrays for the tridiagonal solve
-thread_local struct {
-    std::vector<double> a_vec, b_vec, c_vec, d_vec;
-    size_t cached_capacity = 0;
-
-    void ensure_capacity(size_t n) {
-        if (cached_capacity != n) {
-            a_vec.resize(n);
-            b_vec.resize(n);
-            c_vec.resize(n);
-            d_vec.resize(n);
-            cached_capacity = n;  // Update cached size
-        }
-    }
-    
-    double* a() { return a_vec.data(); }
-    double* b() { return b_vec.data(); }
-    double* c() { return c_vec.data(); }
-    double* d() { return d_vec.data(); }
-} memory_pool;
-
-namespace {
-inline bool cp_is_temperature_dependent(const Planet& planet) {
-    return !planet.cpCoeff.empty();
-}
-}
-
 // Forward declarations for existing functions
 void solveTridiagonal(double* a, double* b, double* c, double* d, int n);
 void solveTridiagonalOptimized(double* a, double* b, double* c, double* d, int n);
@@ -1069,7 +1042,6 @@ void Profile::update_T(double dt, double Qs, double Qb) {
     std::copy(grid.T.begin(), grid.T.end(), T_old.begin());
 
     double* __restrict Tptr         = grid.T.data();
-    const double* __restrict kappa  = grid.kappa.data();
     const double* __restrict g1p    = grid.g1.data();   // p_i, coupling to node i-1
     const double* __restrict g2p    = grid.g2.data();   // q_i, coupling to node i+1
 
@@ -1224,134 +1196,6 @@ void Profile::update_T(double dt, double Qs, double Qb) {
 
         Tptr[i] = T_old[i] + inv_rhocp * (alpha * T_old[i-1] - (alpha + beta) * T_old[i] + beta * T_old[i+1]);
     }
-
-#if 0  // Disabled: uses kappa in place of the link conductances above
-#if defined(AVX512_ENABLED)
-    {
-        const size_t VS = 8;
-        const size_t last = n_tot - 2;
-        size_t i = 1;
-        __m512d half = _mm512_set1_pd(0.5);
-        __m512d one  = _mm512_set1_pd(1.0);
-        __m512d dtv  = _mm512_set1_pd(dt);
-
-        #pragma omp parallel if(!omp_in_parallel())
-        {
-            #pragma omp for schedule(static)
-            for (i = 1; i + VS - 1 <= last; i += VS) {
-                __m512d Told_im1 = _mm512_loadu_pd(&T_old[i-1]);
-                __m512d Told_i   = _mm512_loadu_pd(&T_old[i]);
-                __m512d Told_ip1 = _mm512_loadu_pd(&T_old[i+1]);
-
-                __m512d kappav = _mm512_loadu_pd(&kappa[i]);
-                __m512d r      = _mm512_mul_pd(dtv, kappav);
-
-                __m512d g1v = _mm512_loadu_pd(&g1p[i-1]);
-                __m512d g2v = _mm512_loadu_pd(&g2p[i-1]);
-                __m512d sumg = _mm512_add_pd(g1v, g2v);
-
-                __m512d half_r = _mm512_mul_pd(half, r);
-                __m512d a = _mm512_mul_pd(_mm512_set1_pd(-1.0), _mm512_mul_pd(half_r, g1v));
-                __m512d c = _mm512_mul_pd(_mm512_set1_pd(-1.0), _mm512_mul_pd(half_r, g2v));
-                __m512d b = _mm512_add_pd(one, _mm512_mul_pd(half_r, sumg));
-
-                __m512d term_left   = _mm512_mul_pd(g1v, Told_im1);
-                __m512d term_right  = _mm512_mul_pd(g2v, Told_ip1);
-                __m512d term_center = _mm512_mul_pd(sumg, Told_i);
-                __m512d bracket     = _mm512_sub_pd(_mm512_add_pd(term_left, term_right), term_center);
-                __m512d rhs         = _mm512_add_pd(Told_i, _mm512_mul_pd(half_r, bracket));
-
-                __m512d num = _mm512_sub_pd(
-                                  _mm512_sub_pd(rhs, _mm512_mul_pd(a, Told_im1)),
-                                  _mm512_mul_pd(c, Told_ip1));
-                __m512d Tnew = _mm512_div_pd(num, b);
-                _mm512_storeu_pd(&Tptr[i], Tnew);
-            }
-        }
-        for (; i <= last; ++i) {
-            const double r    = dt * kappa[i];
-            const double g1v  = g1p[i-1];
-            const double g2v  = g2p[i-1];
-            const double sumg = g1v + g2v;
-            const double a    = -0.5 * r * g1v;
-            const double c    = -0.5 * r * g2v;
-            const double b    =  1.0 + 0.5 * r * sumg;
-            const double rhs  =  T_old[i] + 0.5 * r * (g1v * T_old[i-1] + g2v * T_old[i+1] - sumg * T_old[i]);
-            const double num  = rhs - a * T_old[i-1] - c * T_old[i+1];
-            Tptr[i] = num / b;
-        }
-    }
-#elif defined(AVX2_ENABLED)
-    {
-        const size_t VS = 4;
-        const size_t last = n_tot - 2;
-        size_t i = 1;
-        __m256d half = _mm256_set1_pd(0.5);
-        __m256d one  = _mm256_set1_pd(1.0);
-        __m256d dtv  = _mm256_set1_pd(dt);
-
-        #pragma omp parallel if(!omp_in_parallel())
-        {
-            #pragma omp for schedule(static)
-            for (i = 1; i + VS - 1 <= last; i += VS) {
-                __m256d Told_im1 = _mm256_loadu_pd(&T_old[i-1]);
-                __m256d Told_i   = _mm256_loadu_pd(&T_old[i]);
-                __m256d Told_ip1 = _mm256_loadu_pd(&T_old[i+1]);
-
-                __m256d kappav = _mm256_loadu_pd(&kappa[i]);
-                __m256d r      = _mm256_mul_pd(dtv, kappav);
-
-                __m256d g1v = _mm256_loadu_pd(&g1p[i-1]);
-                __m256d g2v = _mm256_loadu_pd(&g2p[i-1]);
-                __m256d sumg = _mm256_add_pd(g1v, g2v);
-
-                __m256d half_r = _mm256_mul_pd(half, r);
-                __m256d a = _mm256_mul_pd(_mm256_set1_pd(-1.0), _mm256_mul_pd(half_r, g1v));
-                __m256d c = _mm256_mul_pd(_mm256_set1_pd(-1.0), _mm256_mul_pd(half_r, g2v));
-                __m256d b = _mm256_add_pd(one, _mm256_mul_pd(half_r, sumg));
-
-                __m256d term_left   = _mm256_mul_pd(g1v, Told_im1);
-                __m256d term_right  = _mm256_mul_pd(g2v, Told_ip1);
-                __m256d term_center = _mm256_mul_pd(sumg, Told_i);
-                __m256d bracket     = _mm256_sub_pd(_mm256_add_pd(term_left, term_right), term_center);
-                __m256d rhs         = _mm256_add_pd(Told_i, _mm256_mul_pd(half_r, bracket));
-
-                __m256d num = _mm256_sub_pd(
-                                  _mm256_sub_pd(rhs, _mm256_mul_pd(a, Told_im1)),
-                                  _mm256_mul_pd(c, Told_ip1));
-                __m256d Tnew = _mm256_div_pd(num, b);
-                _mm256_storeu_pd(&Tptr[i], Tnew);
-            }
-        }
-        for (; i <= last; ++i) {
-            const double r    = dt * kappa[i];
-            const double g1v  = g1p[i-1];
-            const double g2v  = g2p[i-1];
-            const double sumg = g1v + g2v;
-            const double a    = -0.5 * r * g1v;
-            const double c    = -0.5 * r * g2v;
-            const double b    =  1.0 + 0.5 * r * sumg;
-            const double rhs  =  T_old[i] + 0.5 * r * (g1v * T_old[i-1] + g2v * T_old[i+1] - sumg * T_old[i]);
-            const double num  = rhs - a * T_old[i-1] - c * T_old[i+1];
-            Tptr[i] = num / b;
-        }
-    }
-#else
-    #pragma omp parallel for schedule(static) if(!omp_in_parallel())
-    for (size_t i = 1; i < n_tot - 1; ++i) {
-        const double r    = dt * kappa[i];
-        const double g1v  = g1p[i-1];
-        const double g2v  = g2p[i-1];
-        const double sumg = g1v + g2v;
-        const double a    = -0.5 * r * g1v;
-        const double c    = -0.5 * r * g2v;
-        const double b    =  1.0 + 0.5 * r * sumg;
-        const double rhs  =  T_old[i] + 0.5 * r * (g1v * T_old[i-1] + g2v * T_old[i+1] - sumg * T_old[i]);
-        const double num  = rhs - a * T_old[i-1] - c * T_old[i+1];
-        Tptr[i] = num / b;
-    }
-#endif  // AVX512/AVX2/scalar
-#endif  // #if 0 - disabled SIMD paths
 
     // Non-finite values and lower bound, as above
     #pragma omp parallel for schedule(static) if(n_tot > 1024)
@@ -1939,9 +1783,8 @@ double Model::chooseAdaptiveDt(double target_time) {
         if (hi == 0) hi = 1;
         if (hi < flux_times.size()) {
             size_t lo = hi - 1;
-            double t0 = flux_times[lo], t1 = flux_times[hi];
+            double t1 = flux_times[hi];
             double v0 = flux_values[lo], v1 = flux_values[hi];
-            double seg_dt = std::max(1e-9, t1 - t0);
             double dQ = std::abs(v1 - v0);
 
             if (dQ >= config->FLUX_DQ_TARGET) {
@@ -2284,7 +2127,7 @@ void Model::run() {
 
         // Debug output (--thermal-debug) for the first column in the process
         // with |lat| below DEBUG_LAT_THRESHOLD [deg]
-        int my_face_id = debug_face_counter.fetch_add(1);
+        debug_face_counter.fetch_add(1);
         double lat_deg = std::abs(lat * 180.0 / M_PI);
         static std::atomic<bool> equatorial_face_found{false};
         bool is_debug_face = false;

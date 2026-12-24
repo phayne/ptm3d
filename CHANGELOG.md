@@ -77,6 +77,11 @@
   one warning that it is approximate. A matrix already saved to `view_factor_file` is read as
   stored, so a cached matrix built with the cull is reused until it is deleted or renamed. New
   test: `test_vf_cluster_cull`.
+- **Removed: unused code in the thermal solver:** a file-scope set of per-thread work arrays
+  that the member `Profile::memory_pool` hides, an unused helper, four declarations of functions
+  that are never defined (`albedoVar`, `heatCapacity`, `thermCond`, `autoTuneTimeStepping`), a
+  disabled `#if 0` block of SIMD update paths in `thermal_model.cpp` and unused local variables.
+  Results are unchanged.
 - **Sparse view factors at every mesh size (changes results above 100,000 faces):** the engine
   no longer switches to the H-matrix for meshes of more than 100,000 faces. A run that builds its
   view factors gets the sparse matrix, the validated default, unless the configuration sets
