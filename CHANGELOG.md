@@ -364,6 +364,10 @@
   `scripts/test_ice_depth_coupled_radiation.py` tests this and runs in CI. The default
   `flux_threshold_kgm2s` of 3e-14 kg m-2 s-1 is now described as about 1 m of ice per billion
   years (it was described as 1 mm); the value is unchanged.
+- **Removed: duplicated PLY readers in four view-factor tools:** `illum_check`,
+  `vf_examine_pairs`, `vf_hemisphere_mc` and `vf_mc_flux` each had a copy of one of two binary
+  PLY readers. One copy of each now lives in `src/cpp/radiation/vf_tool_ply_reader.h`, which the
+  four tools include. The readers are unchanged, including their known limits.
 
 - **Removed: unused Python functions:** `HorizonsClient._fetch_raw`, a helper of the ice-depth
   pipeline tests, a helper of `scripts/test_ice_stability_engine.py`, an equirectangular

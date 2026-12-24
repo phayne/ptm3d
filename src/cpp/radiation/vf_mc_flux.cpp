@@ -46,42 +46,13 @@
 #include <random>
 #include <algorithm>
 #include <embree4/rtcore.h>
+#include "vf_tool_ply_reader.h"
 #include "../constants/stefan_boltzmann.h"  // ptm::kStefanBoltzmann
 
 using V3 = std::array<double, 3>;
 static double dot(const V3&a,const V3&b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
 static V3 cross(const V3&a,const V3&b){return {{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]}};}
 static V3 norm3(const V3&a){double L=std::sqrt(dot(a,a));return L>0?V3{{a[0]/L,a[1]/L,a[2]/L}}:a;}
-
-// Size in bytes of a PLY scalar type (4 for any type not listed)
-static int plySize(const std::string&t){
-    if(t=="float"||t=="float32"||t=="int"||t=="int32"||t=="uint"||t=="uint32")return 4;
-    if(t=="double"||t=="float64")return 8; if(t=="char"||t=="uchar"||t=="int8"||t=="uint8")return 1;
-    if(t=="short"||t=="ushort"||t=="int16"||t=="uint16")return 2; return 4; }
-// Read vertices, optional vertex normals and faces from a binary
-// little-endian PLY. Only the first three indices of each face are kept.
-static bool readPLY(const std::string&path,std::vector<V3>&verts,std::vector<std::array<int,3>>&faces,std::vector<V3>&vn){
-    std::ifstream f(path,std::ios::binary); if(!f)return false;
-    std::string line; size_t nv=0,nf=0; bool inV=false; std::vector<std::pair<std::string,std::string>> vp;
-    while(std::getline(f,line)){ if(!line.empty()&&line.back()=='\r')line.pop_back();
-        std::istringstream is(line); std::string t; is>>t;
-        if(t=="element"){std::string w;size_t n;is>>w>>n; if(w=="vertex"){nv=n;inV=true;}else{inV=false;} if(w=="face")nf=n;}
-        else if(t=="property"){if(inV){std::string ty,nm;is>>ty>>nm;vp.push_back({ty,nm});}}
-        else if(t=="end_header")break; }
-    if(nv==0||nf==0)return false;
-    int off[3]={-1,-1,-1},nof[3]={-1,-1,-1}; std::string ty[3],nty[3]; int stride=0;
-    for(auto&p:vp){ if(p.second=="x"){off[0]=stride;ty[0]=p.first;} else if(p.second=="y"){off[1]=stride;ty[1]=p.first;}
-        else if(p.second=="z"){off[2]=stride;ty[2]=p.first;} else if(p.second=="nx"){nof[0]=stride;nty[0]=p.first;}
-        else if(p.second=="ny"){nof[1]=stride;nty[1]=p.first;} else if(p.second=="nz"){nof[2]=stride;nty[2]=p.first;}
-        stride+=plySize(p.first); }
-    bool hv=(nof[0]>=0&&nof[1]>=0&&nof[2]>=0);
-    verts.resize(nv); vn.assign(nv,{{0,0,0}}); std::vector<char> row(stride);
-    auto rd=[&](int o,const std::string&t)->double{ if(t=="double"||t=="float64"){double d;std::memcpy(&d,row.data()+o,8);return d;} float fl;std::memcpy(&fl,row.data()+o,4);return fl; };
-    for(size_t i=0;i<nv;++i){ f.read(row.data(),stride); for(int k=0;k<3;++k)verts[i][k]=rd(off[k],ty[k]); if(hv)for(int k=0;k<3;++k)vn[i][k]=rd(nof[k],nty[k]); }
-    faces.resize(nf);
-    for(size_t i=0;i<nf;++i){ unsigned char c; f.read((char*)&c,1); std::vector<int> idx(c); f.read((char*)idx.data(),c*sizeof(int)); faces[i]={idx[0],idx[1],idx[2]}; }
-    return true;
-}
 
 int main(int argc,char**argv){
     if(argc<3){ std::cerr<<"usage: vf_mc_flux <mesh.ply> <tmax.bin> [n_rays=8000] [eps=0.95] [out.bin]\n"; return 2; }
@@ -90,7 +61,7 @@ int main(int argc,char**argv){
     std::string outp = (argc>5)?argv[5]:"";
     const double SIG = ptm::kStefanBoltzmann;
     std::vector<V3> V,VN; std::vector<std::array<int,3>> Fc;
-    if(!readPLY(argv[1],V,Fc,VN)){ std::cerr<<"load failed\n"; return 1; }
+    if(!readPLYAllNormals(argv[1],V,Fc,VN)){ std::cerr<<"load failed\n"; return 1; }
     size_t nf=Fc.size();
     std::vector<V3> ctr(nf),nrm(nf);
     for(size_t i=0;i<nf;++i){ const V3&a=V[Fc[i][0]],&b=V[Fc[i][1]],&c=V[Fc[i][2]];
