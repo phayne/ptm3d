@@ -146,13 +146,14 @@ class FieldSpec:
 
     Notes
     -----
-    Frames hold what the engine wrote. Engines that write the completion
-    marker stop instead of writing a temperature they did not compute.
-    Older engines wrote 50 K in a frame for a temperature that was missing,
-    not finite, or outside (0, 10000) K, with no mark in the file, and such
-    a 50 K cannot be told from a cold facet by its value.
-    :meth:`Run.legacy_checks` looks for these values in runs without the
-    marker. A missing flux value is written as 0.
+    Frames hold what the engine wrote. An engine built from the main
+    branch since the completion marker was added (fc531c7) stops instead of
+    writing a temperature it did not compute. Older engines wrote 50 K in a
+    frame for a temperature that was missing, not finite, or outside
+    (0, 10000) K, and 200 K at every step for a failed CPU column, with no
+    mark in the file, and such values cannot be told from a solved
+    temperature by their value. :meth:`Run.legacy_checks` looks for them in
+    runs not recorded as complete. A missing flux value is written as 0.
     """
 
     name: str

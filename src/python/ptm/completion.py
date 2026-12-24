@@ -454,9 +454,12 @@ def legacy_checks(run) -> LegacyChecks:
 
     These are heuristics for runs not recorded as complete: runs without the
     completion marker, and runs whose marker or files say they did not
-    finish. Engines that write the marker stop instead of writing such
-    values, so for a run recorded as complete the marker and the exit code
-    are the signal, and these checks are not run.
+    finish. An engine built from the main branch since the marker was added
+    (fc531c7) stops instead of writing such values, so for a run recorded as
+    complete the marker and the exit code are the signal, and these checks
+    are not run. A build of the commit that added the marker (209774d),
+    before it was merged with the fixes that stop on a failed solve, writes
+    the marker and can still write these values.
 
     The rules below are applied to the temperature statistics (the
     ``_min``, ``_max`` and ``_avg`` files of the surface and subsurface
