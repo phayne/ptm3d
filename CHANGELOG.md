@@ -339,6 +339,14 @@
   `scripts/test_ice_stability_engine.py` (production defaults, every face against the
   criterion, and a chunked run at a non-default threshold); both run in CI.
 
+- **Removed: unused functions of the viewshed, camera and tool modules:** five
+  `ViewshedAnalyzer` functions (`analyzeRegionVisibility`, `getFacesInRegion`, `getFacesFromMask`,
+  `batchRaycastWithDistance`, `cartesianToLatLon`), `printViewshedSummary` in
+  `dark_horse_viewshed`, `PhotometricModel::reflectedIF`, `fixOutOfRangeElevations` in
+  `dem_mesh_generator`, two projection helpers in `dtm_to_ply_delaunay`, and the read-back and
+  reset functions of the thermal-solver disclosure had no caller and are deleted. Nothing any
+  program computes or writes changes.
+
 - **Ice depth from the radiation-coupled temperatures:** with radiation exchange on, the
   ice-stability depth (`statistics/ice_depth.bin`) was computed from the whole-mesh solve made
   before the indirect flux was added, while the temperatures beside it came from the coupled

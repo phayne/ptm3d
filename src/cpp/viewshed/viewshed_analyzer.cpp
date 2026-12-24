@@ -742,51 +742,6 @@ void ViewshedAnalyzer::computeSingleViewshed(
     result.rays_hit = static_cast<int>(std::count(result.visibility.begin(), result.visibility.end(), 1.0f));
 }
 
-std::vector<std::pair<int, double>> ViewshedAnalyzer::batchRaycastWithDistance(
-    const std::vector<std::array<double, 3>>& origins,
-    const std::vector<std::array<double, 3>>& directions,
-    const std::vector<double>& target_distances,
-    bool use_simd) const {
-    
-    std::vector<std::pair<int, double>> hits(origins.size(), {-1, 0.0});
-    
-    for (size_t i = 0; i < origins.size(); ++i) {
-        // Shift into the centered scene
-        const double ox = origins[i][0] - scene_origin_offset_[0];
-        const double oy = origins[i][1] - scene_origin_offset_[1];
-        const double oz = origins[i][2] - scene_origin_offset_[2];
-        const double r_local = std::sqrt(ox*ox + oy*oy + oz*oz);
-
-        RTCRayHit rayhit;
-        rayhit.ray.org_x = static_cast<float>(ox);
-        rayhit.ray.org_y = static_cast<float>(oy);
-        rayhit.ray.org_z = static_cast<float>(oz);
-
-        rayhit.ray.dir_x = static_cast<float>(directions[i][0]);
-        rayhit.ray.dir_y = static_cast<float>(directions[i][1]);
-        rayhit.ray.dir_z = static_cast<float>(directions[i][2]);
-
-        rayhit.ray.tnear = static_cast<float>(std::max(1e-6 * r_local, 0.01));
-        // 1 m past the target, so the target face itself can be hit
-        rayhit.ray.tfar = target_distances[i] + 1.0f;
-        rayhit.ray.mask = 0xFFFFFFFF;
-        rayhit.ray.flags = 0;
-        
-        rayhit.hit.geomID = RTC_INVALID_GEOMETRY_ID;
-        
-        RTCIntersectArguments args;
-        rtcInitIntersectArguments(&args);
-        rtcIntersect1(embree_scene_, &rayhit, &args);
-        
-        if (rayhit.hit.geomID != RTC_INVALID_GEOMETRY_ID) {
-            hits[i].first = rayhit.hit.primID;
-            hits[i].second = rayhit.ray.tfar; // Distance to the hit [m]
-        }
-    }
-    
-    return hits;
-}
-
 std::vector<int> ViewshedAnalyzer::batchRaycast(
     const std::vector<std::array<double, 3>>& origins,
     const std::vector<std::array<double, 3>>& directions,
@@ -1113,18 +1068,6 @@ std::array<double, 3> ViewshedAnalyzer::latLonToCartesian(
     }
 }
 
-std::pair<double, double> ViewshedAnalyzer::cartesianToLatLon(
-    const std::array<double, 3>& position) const {
-    std::array<double,3> ecef = position;
-    if (coord_frame_ == CoordFrame::LOCAL_ENU) {
-        ecef = enuToEcef(position);
-    }
-    double r = std::sqrt(ecef[0]*ecef[0] + ecef[1]*ecef[1] + ecef[2]*ecef[2]);
-    double lat = std::asin(ecef[2] / r) * RAD_TO_DEG;
-    double lon = std::atan2(ecef[1], ecef[0]) * RAD_TO_DEG;
-    return {lat, lon};
-}
-
 std::array<double, 3> ViewshedAnalyzer::calculateSafeRayOrigin(
     const std::array<double, 3>& surface_point,
     const std::array<double, 3>& normal,
@@ -1168,81 +1111,6 @@ std::vector<ViewshedResult> ViewshedAnalyzer::computeMultipleViewsheds(
     
     std::cout << std::endl;
     return results;
-}
-
-ViewshedResult ViewshedAnalyzer::analyzeRegionVisibility(
-    const ViewLocation& observer,
-    const std::vector<int>& target_faces,
-    const ViewshedParams& params) {
-    
-    ViewshedResult result = computeViewshed(observer, params);
-    
-    int visible_in_region = 0;
-    double visible_region_area = 0.0;
-    double total_region_area = 0.0;
-    
-    for (int face_idx : target_faces) {
-        if (face_idx >= 0 && face_idx < result.visibility.size()) {
-            double face_area = mesh_utils_->getFaceArea(face_idx);
-            total_region_area += face_area / 1e6;  // [km^2]
-            
-            if (result.visibility[face_idx] > 0) {
-                visible_in_region++;
-                visible_region_area += face_area / 1e6;
-            }
-        }
-    }
-    
-    std::cout << "Region visibility analysis:\n";
-    std::cout << "  Target region: " << target_faces.size() << " faces\n";
-    std::cout << "  Visible in region: " << visible_in_region 
-              << " (" << std::fixed << std::setprecision(1)
-              << (100.0 * visible_in_region / target_faces.size()) << "%)\n";
-    std::cout << "  Visible region area: " << std::setprecision(2) 
-              << visible_region_area << " km²\n";
-    std::cout << "  Total region area: " << total_region_area << " km²\n";
-    std::cout << "  Coverage: " << std::setprecision(1)
-              << (100.0 * visible_region_area / total_region_area) << "%\n";
-    
-    return result;
-}
-
-std::vector<int> ViewshedAnalyzer::getFacesInRegion(
-    double center_lat, double center_lon, double radius_km) const {
-    
-    std::vector<int> faces;
-    
-    if (!mesh_) return faces;
-    
-    auto center = latLonToCartesian(center_lat, center_lon, 0.0);
-    double radius_m = radius_km * 1000.0;
-    
-    for (size_t i = 0; i < mesh_->face_centers.size(); ++i) {
-        const auto& face_center = mesh_->face_centers[i];
-        
-        double dx = face_center[0] - center[0];
-        double dy = face_center[1] - center[1];
-        double dz = face_center[2] - center[2];
-        double distance = std::sqrt(dx*dx + dy*dy + dz*dz);
-        
-        if (distance <= radius_m) {
-            faces.push_back(i);
-        }
-    }
-    
-    return faces;
-}
-
-std::vector<int> ViewshedAnalyzer::getFacesFromMask(const std::vector<bool>& mask) const {
-    std::vector<int> faces;
-    
-    for (size_t i = 0; i < mask.size() && i < mesh_->faces.size(); ++i) {
-        if (mask[i]) {
-            faces.push_back(i);
-        }
-    }
-    
-    return faces;
 }
 
 std::vector<ViewLocation> ViewshedAnalyzer::loadViewpointsFromFile(

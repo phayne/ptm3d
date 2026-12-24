@@ -66,41 +66,6 @@ struct ThermalSeries {
     bool is_statistics = false;
 };
 
-// Print the statistics of one viewshed and, if present, its thermal summary.
-// Not called in this program.
-void printViewshedSummary(const ViewshedResult& result, 
-                          const std::string& location_name,
-                          const ThermalData& thermal = ThermalData()) {
-    std::cout << "\n=== Viewshed Analysis: " << location_name << " ===" << std::endl;
-    std::cout << "Location: Lat=" << std::fixed << std::setprecision(3) 
-              << result.location.latitude << "°, Lon=" 
-              << result.location.longitude << "°" << std::endl;
-    std::cout << "Height above surface: " << result.location.height << " m" << std::endl;
-    
-    std::cout << "\nVisibility Statistics:" << std::endl;
-    std::cout << "  Visible faces: " << result.num_visible_faces 
-              << " (" << std::setprecision(1) 
-              << (100.0 * result.num_visible_faces / result.visibility.size()) 
-              << "%)" << std::endl;
-    std::cout << "  Visible area: " << std::setprecision(2) 
-              << result.visible_area_km2 << " km²" << std::endl;
-    std::cout << "  Max range: " << result.max_visible_range_km << " km" << std::endl;
-    std::cout << "  Mean range: " << result.mean_visible_range_km << " km" << std::endl;
-    
-    if (thermal.has_data) {
-        std::cout << "\nThermal Environment:" << std::endl;
-        std::cout << "  Temperature range: " << std::setprecision(1) 
-                  << thermal.temperature_min << " - " 
-                  << thermal.temperature_max << " K" << std::endl;
-        std::cout << "  Mean temperature: " << thermal.temperature_mean << " K" << std::endl;
-        std::cout << "  Mean solar flux: " << std::setprecision(2) 
-                  << thermal.solar_flux_mean << " W/m^2" << std::endl;
-    }
-    
-    std::cout << "\nComputation time: " << std::setprecision(2) 
-              << result.computation_time_ms << " ms" << std::endl;
-}
-
 // Read waypoints from CSV rows label,lat,lon[,height[,utc]]. Height defaults to
 // 2 m. Lines that are empty, start with '#', or contain "label" or "lat" anywhere
 // are skipped, so a data row whose label contains "lat" is also skipped.

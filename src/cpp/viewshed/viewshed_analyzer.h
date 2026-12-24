@@ -197,17 +197,6 @@ public:
         const std::vector<ViewLocation>& locations,
         const ViewshedParams& params = ViewshedParams());
     
-    /**
-     * @brief Viewshed from one observer, with a printed summary of how much of a
-     *        set of target faces is visible (count and area [km^2]).
-     *
-     * @return The viewshed from observer.
-     */
-    ViewshedResult analyzeRegionVisibility(
-        const ViewLocation& observer,
-        const std::vector<int>& target_faces,
-        const ViewshedParams& params = ViewshedParams());
-    
     /// Declared but not defined: a call does not link.
     std::vector<ViewLocation> findOptimalViewpoints(
         const std::vector<int>& target_faces,  // Faces to be observed
@@ -265,28 +254,10 @@ public:
         const std::vector<ViewshedResult>& results) const;
 #endif
     
-    /**
-     * @brief Faces whose centers lie within radius_km of a point.
-     *
-     * The point is on the reference sphere at (center_lat, center_lon) [deg]. The
-     * distance is the straight-line distance in 3-D [km].
-     *
-     * @param center_lat, center_lon  Center of the region [deg]
-     * @param radius_km               Radius of the region [km]
-     * @return Indices of the faces in the region, empty without a mesh.
-     */
-    std::vector<int> getFacesInRegion(
-        double center_lat, double center_lon, 
-        double radius_km) const;
-    
     /// Declared but not defined: a call does not link.
     std::vector<int> getFacesBelowTemperature(
         double max_temp_k,
         const std::vector<double>& temperatures) const;
-    
-    /// Indices of the faces where mask is true
-    std::vector<int> getFacesFromMask(
-        const std::vector<bool>& mask) const;
     
     /// Declared but not defined: a call does not link.
     bool loadFaceSelectionFromFile(const std::string& filename);
@@ -423,27 +394,11 @@ private:
         bool use_simd = true) const;
 
     /**
-     * @brief First face hit and its distance [m] for each ray, (-1, 0) for a miss.
-     *
-     * Scalar rays with tfar = target_distances + 1 m. use_simd is not used. No
-     * caller in the repository.
-     */
-    std::vector<std::pair<int, double>> batchRaycastWithDistance(
-        const std::vector<std::array<double, 3>>& origins,
-        const std::vector<std::array<double, 3>>& directions,
-        const std::vector<double>& target_distances,
-        bool use_simd = true) const;
-    
-    /**
      * @brief Point at a latitude and longitude [deg] and a height above the
      *        reference sphere [m], in the mesh frame.
      */
     std::array<double, 3> latLonToCartesian(
         double lat, double lon, double elevation = 0.0) const;
-    
-    /// Planetocentric latitude and longitude [deg] of a point in the mesh frame
-    std::pair<double, double> cartesianToLatLon(
-        const std::array<double, 3>& position) const;
     
     /// Declared but not defined.
     ViewLocation convertToFaceIndex(const ViewLocation& location) const;
